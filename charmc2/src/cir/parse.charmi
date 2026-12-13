@@ -18,6 +18,7 @@ import cir.func.Attrs
 import cir.func.Builder
 import cir.func.Function
 import cir.func.Inline
+import cir.func.Recursion
 import cir.func.Site
 import cir.ids.BlockId
 import cir.ids.DeferId
@@ -53,6 +54,8 @@ import cir.inst.RawAddr
 import cir.inst.Ref
 import cir.inst.Repeat
 import cir.inst.Slice
+import cir.inst.Spawn
+import cir.inst.SpawnKind
 import cir.inst.SwitchCase
 import cir.inst.SwitchInt
 import cir.inst.Terminator
@@ -106,14 +109,14 @@ const Env = struct {
     fn ty(self: &Env, scan: &mut Scan) ParseError!TypeId {
         var reader = self.reader(scan)
         let found = reader.read_type()? ?? return Err(refusal(scan, &reader))
-        scan.at = end_of(scan.text, scan.at, reader.scan.at)
+        scan.at = reader.scan.at
         Ok(found)
     }
 
     fn value(self: &Env, scan: &mut Scan) ParseError!ValueId {
         var reader = self.reader(scan)
         let found = reader.read_value()? ?? return Err(refusal(scan, &reader))
-        scan.at = end_of(scan.text, scan.at, reader.scan.at)
+        scan.at = reader.scan.at
         Ok(found)
     }
 
@@ -122,7 +125,7 @@ const Env = struct {
         scan.expect("@", "`@` and a function")?
         var reader = self.reader(scan)
         let found = reader.read_fn_ref()? ?? return Err(refusal(scan, &reader))
-        scan.at = end_of(scan.text, scan.at, reader.scan.at)
+        scan.at = reader.scan.at
         Ok(found)
     }
 
@@ -136,18 +139,6 @@ const Env = struct {
         scan.at += taken
         Ok(decl)
     }
-}
-
-// Where what a reader read from `start` ends, given where the reader stopped: the reader may stop
-// after the spaces and line breaks that follow, which here end a line.
-fn end_of(text: []u8, start: usize, stopped: usize) usize {
-    var end = stopped
-    while end > start {
-        let before = *(text.get(end - 1) ?? break)
-        if before != b' ' and before != b'\t' and before != b'\n' and before != b'\r' { break }
-        end -= 1
-    }
-    end
 }
 
 // Moves the scanner to where `reader` stopped: after what it read, or, when it refused the text,
@@ -361,7 +352,11 @@ fn survey_item(
         let ty = env.ty(scan)?
         if not (env.types.key(ty) is .Fn(_)) { return Err(scan.fail("a function type")) }
         let value = register(env, scan, survey, target, ty)?
-        program.declare(value, host)?
+        var stack_hint: ?u32 = None
+        if scan.eat_word("stack_hint") {
+            stack_hint = Some(parenthesized_u32(scan, "a stack hint")?)
+        }
+        program.declare(value, host, stack_hint)?
         return scan.end_line()
     }
     if scan.eat_word("vtable") {
@@ -376,7 +371,7 @@ fn survey_item(
     for local in locals.as_slice().slice(0, head.params) ?? &[] {
         params.push(Param { ty: local.ty, escape: Escape.May })?
     }
-    let key = FnKey { params: &params, result: head.result, conv: head.attrs.conv }
+    let key = FnKey { params: &params, result: head.result, conv: head.attrs.conv, variadic: false }
     let ty = env.types.pool.intern_type(env.ctx, env.types.decls, TypeKey.Fn(key))?
     _ = register(env, scan, survey, head.target, ty)?
     skip_body(scan)
@@ -486,6 +481,19 @@ fn local_decl(env: &Env, scan: &mut Scan, expected: usize, mutable: bool) ParseE
 // `@lo..hi in #K`, or nothing.
 fn span_text(scan: &mut Scan) ParseError!?SpanText {
     if not scan.eat("@") { return Ok(None) }
+    Ok(Some(span_body(scan)?))
+}
+
+// The span after an operand: `@(lo..hi)` or `@(lo..hi in #N)`.
+fn operand_span_text(scan: &mut Scan) ParseError!?SpanText {
+    if not scan.eat("@(") { return Ok(None) }
+    let text = span_body(scan)?
+    scan.expect(")", "`)`")?
+    Ok(Some(text))
+}
+
+// `lo..hi`, optionally followed by `in #N`.
+fn span_body(scan: &mut Scan) ParseError!SpanText {
     let lo = scan.number_u32() ?? return Err(scan.fail("a span's start"))
     scan.expect("..", "`..`")?
     let hi = scan.number_u32() ?? return Err(scan.fail("a span's end"))
@@ -494,7 +502,7 @@ fn span_text(scan: &mut Scan) ParseError!?SpanText {
         scan.expect("#", "`#`")?
         origin = Some(scan.number_u32() ?? return Err(scan.fail("an origin's number")))
     }
-    Ok(Some(SpanText { lo, hi, origin }))
+    Ok(SpanText { lo, hi, origin })
 }
 
 fn attributes(ctx: &Ctx, scan: &mut Scan) ParseError!Attrs {
@@ -506,11 +514,9 @@ fn attributes(ctx: &Ctx, scan: &mut Scan) ParseError!Attrs {
         match word {
             "cold" => { attrs.cold = true },
             "no_trap" => { attrs.no_trap = true },
-            "recursive" => {
-                scan.expect("(", "`(`")?
-                attrs.recursion = Some(scan.number_u32() ?? return Err(scan.fail("a depth")))
-                scan.expect(")", "`)`")?
-            },
+            "unsafe" => { attrs.unsafe_fn = true },
+            "recursive" => { attrs.recursion = recursion(scan)? },
+            "stack_hint" => { attrs.stack_hint = Some(parenthesized_u32(scan, "a stack hint")?) },
             "features" => { attrs.features = features(scan)? },
             "conv" => {
                 scan.expect("(", "`(`")?
@@ -527,12 +533,35 @@ fn attributes(ctx: &Ctx, scan: &mut Scan) ParseError!Attrs {
                 scan.expect(")", "`)`")?
             },
             "inline" => { attrs.inlining = inlining(scan)? },
+            "result_below" => {
+                attrs.result_below = Some(parenthesized_u32(scan, "a parameter's index")?)
+            },
             _ => {
                 scan.at = before
                 return Ok(attrs)
             },
         }
     }
+}
+
+// After `recursive`: `(N)` or `(grow)`.
+fn recursion(scan: &mut Scan) ParseError!Recursion {
+    scan.expect("(", "`(`")?
+    if scan.eat_word("grow") {
+        scan.expect(")", "`)`")?
+        return Ok(.Grow)
+    }
+    let depth = scan.number_u32() ?? return Err(scan.fail("a depth or `grow`"))
+    scan.expect(")", "`)`")?
+    Ok(.Bounded(depth))
+}
+
+// `(N)`, `what` naming N in a failure.
+fn parenthesized_u32(scan: &mut Scan, comptime what: []u8) ParseError!u32 {
+    scan.expect("(", "`(`")?
+    let number = scan.number_u32() ?? return Err(scan.fail(what))
+    scan.expect(")", "`)`")?
+    Ok(number)
 }
 
 // After `inline`: `(always)` or `(never)`.
@@ -621,6 +650,9 @@ const Body = linear struct {
     defers_made: u32,
     notes: List(Note),
     kinds: List(ObligationKind),
+    // The operands of the statement being read so far, and the spans written after them.
+    operand_count: u32,
+    operand_spans: List((u32, SpanId)),
     // Where the line being read starts, for errors about the whole line.
     line_start: usize,
 
@@ -639,25 +671,29 @@ const Body = linear struct {
             defers_made: 0,
             notes: List(Note).init(alloc),
             kinds: List(ObligationKind).init(alloc),
+            operand_count: 0,
+            operand_spans: List((u32, SpanId)).init(alloc),
             line_start: 0,
         }
     }
 
     // Gives up the function.
     fn abandon(self: Body) void {
-        let Body { builder, local_types, spans, notes, kinds, .. } = self
+        let Body { builder, local_types, spans, notes, kinds, operand_spans, .. } = self
         builder.abandon()
         local_types.deinit()
         spans.deinit()
         notes.deinit()
         kinds.deinit()
+        operand_spans.deinit()
     }
 
     // The finished function, when its obligation annotations say what it carries.
     fn finish(self: Body) ParseError!Function {
-        let Body { env, builder, local_types, spans, notes, kinds, .. } = self
+        let Body { env, builder, local_types, spans, notes, kinds, operand_spans, .. } = self
         local_types.deinit()
         spans.deinit()
+        operand_spans.deinit()
         defer notes.deinit()
         defer kinds.deinit()
         let made = builder.finish(&env.types)?
@@ -791,6 +827,8 @@ const Body = linear struct {
     fn statement(self: &mut Body) ParseError!bool {
         self.scan.skip_lines()
         self.line_start = self.scan.at
+        self.operand_count = 0
+        self.operand_spans.clear()
         if self.scan.peek() != Some(b'%') { return self.operation(None) }
         let dst = self.place()?
         self.scan.expect("=", "`=`")?
@@ -964,7 +1002,32 @@ const Body = linear struct {
             callee = Callee.Indirect(target)
         }
         self.operands(&mut args)?
-        self.emit(Inst.Call(Call { dst, callee, args: &args }))
+        let in_unsafe = self.scan.eat_word("unsafe")
+        let spawn = if self.scan.eat_word("spawn") { Some(self.spawn()?) } else { None }
+        self.emit(Inst.Call(Call { dst, callee, args: &args, in_unsafe, spawn }))
+    }
+
+    // After a call's `spawn`: `(kind, stack, @body)`.
+    fn spawn(self: &mut Body) ParseError!Spawn {
+        self.scan.expect("(", "`(`")?
+        self.scan.skip_spaces()
+        let kind = match self.scan.word() ?? "" {
+            "thread" => SpawnKind.Thread,
+            "scoped" => SpawnKind.Scoped,
+            "fiber" => SpawnKind.Fiber,
+            _ => return Err(self.fail("`thread`, `scoped` or `fiber`")),
+        }
+        self.scan.expect(",", "`,`")?
+        self.scan.skip_spaces()
+        var stack: ?u64 = None
+        if not self.scan.eat("_") {
+            let bytes = self.scan.number() ?? return Err(self.fail("a stack size or `_`"))
+            stack = Some(u64.try_from(bytes) ?? return Err(self.fail("a stack size below 2^64")))
+        }
+        self.scan.expect(",", "`,`")?
+        let body = function_ref(&self.env, &mut self.scan, self.survey)?
+        self.scan.expect(")", "`)`")?
+        Ok(Spawn { kind, stack, body })
     }
 
     // `ns.name(operands)`, whose `ns` was read from `before` on.
@@ -1065,7 +1128,18 @@ const Body = linear struct {
         }
     }
 
+    // An operand and the span written after it, if any.
     fn operand(self: &mut Body) ParseError!Operand {
+        let operand = self.operand_text()?
+        let index = self.operand_count
+        self.operand_count += 1
+        if self.span(operand_span_text(&mut self.scan)?)? is Some(span) {
+            self.operand_spans.push((index, span))?
+        }
+        Ok(operand)
+    }
+
+    fn operand_text(self: &mut Body) ParseError!Operand {
         if self.scan.eat_word("copy") { return Ok(Operand.Copy(self.place()?)) }
         if self.scan.eat_word("move") { return Ok(Operand.Move(self.place()?)) }
         if self.scan.eat_word("const") { return Ok(Operand.Const(self.env.value(&mut self.scan)?)) }
@@ -1168,6 +1242,9 @@ const Body = linear struct {
             return Err(fail_at(&mut self.scan, self.line_start, refusal.text()))
         }
         let id = self.builder.push(inst, span)?
+        for (index, operand_span) in self.operand_spans.as_slice() {
+            self.builder.operand_span(id, index, operand_span)?
+        }
         if written is Some((first, len)) {
             self.notes.push(Note { at: Site.Inst(id), text_at: self.line_start, first, len })?
         }
@@ -1176,6 +1253,9 @@ const Body = linear struct {
 
     // The notes and the end of the line; then the block is ended.
     fn end(self: &mut Body, term: Terminator) ParseError!bool {
+        if self.operand_spans.len() > 0 {
+            return Err(fail_at(&mut self.scan, self.line_start, "no operand span on a terminator"))
+        }
         let written = self.kinds_note()?
         let span = self.span(span_text(&mut self.scan)?)?
         self.scan.end_line()?

@@ -10,11 +10,17 @@ import diag.codes.COUNT
 import diag.codes.Code
 import diag.diagnostic.Builder
 import diag.diagnostic.Diagnostic
+import diag.diagnostic.Label
+import diag.diagnostic.LineAt
 import diag.diagnostic.Pos
 import diag.diagnostic.Safety
+import diag.diagnostic.message_of
 import diag.human
 import diag.machine
 import diag.place.Anchor
+import diag.place.Locator
+import diag.place.NoDecls
+import diag.place.OneDecl
 import diag.place.place
 import diag.severity.Severity
 import diag.sink.ERROR_LIMIT
@@ -47,7 +53,7 @@ const GOLDEN_JSON: []u8 = @embed_file("fixtures/json.txt")
 const GOLDEN_EVENTS: []u8 = @embed_file("fixtures/json_events.txt")
 
 // The cases of the fixture; `case_diagnostic(.., CASES)` is a repeat of case 0.
-const CASES: usize = 8
+const CASES: usize = 10
 
 // The two files' ids, which the workers of the determinism test share.
 const Ids = struct {
@@ -66,6 +72,11 @@ const Ids = struct {
         Span { file: self.main, lo: lo.truncate(u32), hi: (lo + len).truncate(u32) }
     }
 }
+
+// A locator that knows no declaration: for buffers with absolute positions only.
+const NOWHERE: NoDecls = NoDecls.init()
+
+fn nowhere() dyn &Locator { dyn Locator(&NOWHERE) }
 
 // Two files: the main one and a second one that a label points into.
 const Project = linear struct {
@@ -101,8 +112,31 @@ fn case_diagnostic(alloc: Allocator, p: &Ids, which: usize) Diagnostic {
         5 => warning(alloc, p),
         6 => with_fixes(alloc, p),
         7 => other_file(alloc, p),
+        8 => bare_with_help(alloc),
+        9 => bare_message_only(alloc),
         _ => at_start(alloc, p),
     }
+}
+
+// No position (probed): a manifest entry that is missing altogether.
+fn bare_with_help(alloc: Allocator) Diagnostic {
+    var b = Builder.bare(
+        alloc,
+        .InvalidManifest,
+        "`build.step` in `charmi.toml` needs `run` and `out`",
+    )
+    b.help("write `[[build.step]]` with `run = \"./gen.sh\"` and `out = \"gen/out.txt\"` below it")
+    b.finish()
+}
+
+// The installed compiler's `X0104`: the whole text, help line included, is the message.
+fn bare_message_only(alloc: Allocator) Diagnostic {
+    let b = Builder.bare(
+        alloc,
+        .LintConfig,
+        "charmi.toml:4: error: `lints.foo` is \"bar\"\n  help: write \"allow\" (off), \"lint\" (a warning; or \"warn\"), \"forbid\" (an error; or \"deny\") or \"fix\" (`charmi fmt` applies its fix)\n",
+    )
+    b.finish()
 }
 
 fn at_start(alloc: Allocator, p: &Ids) Diagnostic {
@@ -200,9 +234,15 @@ fn other_file(alloc: Allocator, p: &Ids) Diagnostic {
         "linear value `y` is not consumed on this path",
     )
     let lo = 4u32
-    b.label(Pos.Abs(Span { file: p.other, lo, hi: lo + 5 }), "`const` is declared here")
+    let declared = b.line(LineAt.Abs(p.other, lo))
+    b.label(
+        Pos.Abs(Span { file: p.other, lo, hi: lo + 5 }),
+        message_of(alloc, fmt("`const` is declared here, on line {}", declared).to_string(alloc)),
+    )
     let wide = 19u32
     b.label(Pos.Abs(Span { file: p.other, lo: wide, hi: wide + 6 }), "two wide characters")
+    let end = b.line(LineAt.Abs(p.main, p.span("}").lo))
+    b.help(message_of(alloc, fmt("consume `y` before line {}", end).to_string(alloc)))
     b.finish()
 }
 
@@ -218,7 +258,7 @@ fn finished_fixture(alloc: Allocator, p: &Project) Stop!Finished {
     errdefer sink.deinit()
     var buf = Buf.for_file(scratch.allocator())
     report_all(&mut buf, scratch.allocator(), &p.ids())
-    sink.merge(buf, None)?
+    sink.merge(buf, nowhere())?
     sink.finish(&p.files, &p.rank())
 }
 
@@ -266,6 +306,16 @@ fn shuffled(alloc: Allocator, seed: u32) Stop!List(usize) {
     Ok(cases)
 }
 
+// The buffer a case is reported into: the two cases without a position come from buffers of
+// different files, so that their order (main file first) is the buffers' and not the merge's.
+fn case_buf(alloc: Allocator, p: &Ids, which: usize) Buf {
+    match which {
+        8 => Buf.for_source(alloc, p.main),
+        9 => Buf.for_source(alloc, p.other),
+        _ => Buf.for_file(alloc),
+    }
+}
+
 // One worker: its share of the cases, each in a buffer of its own merged into `sink`.
 fn run_worker(
     sink: &Sink,
@@ -287,9 +337,9 @@ fn run_worker(
             _ = failed.fetch_add(1, .Relaxed)
             continue
         }
-        var buf = Buf.for_file(scratch.allocator())
+        var buf = case_buf(scratch.allocator(), p, which)
         buf.report(case_diagnostic(scratch.allocator(), p, which))
-        if sink.merge(buf, None) is Err(_) { _ = failed.fetch_add(1, .Relaxed) }
+        if sink.merge(buf, nowhere()) is Err(_) { _ = failed.fetch_add(1, .Relaxed) }
         scratch.deinit()
     }
 }
@@ -371,12 +421,16 @@ test "the code enum is the table" {
     expect Code.nth(COUNT) is None
 }
 
-// A buffer for a declaration (whose key is `KEY`) with one diagnostic at `x + z` relative to the
+// The key of the declaration of `relative_buf`.
+fn relative_key() Fingerprint {
+    let seed = [7u8] ** 16
+    Fingerprint.from_bytes(&seed)
+}
+
+// A buffer for a declaration (whose key is `relative_key()`) with one diagnostic at `x + z` relative to the
 // declaration's first byte, which is the first byte of the file.
 fn relative_buf(alloc: Allocator) Buf {
-    let seed = [7u8] ** 16
-    let key = Fingerprint.from_bytes(&seed)
-    var buf = Buf.for_decl(alloc, key)
+    var buf = Buf.for_decl(alloc, relative_key())
     let lo = (mem.index_of_slice(u8, MAIN_TEXT, "x + z") ?? 0).truncate(u32)
     let b = Builder.init(alloc, .TypeMismatch, Pos.rel(lo, lo + 5), "here", "mismatched")
     buf.report(b.finish())
@@ -386,9 +440,10 @@ fn relative_buf(alloc: Allocator) Buf {
 // The text the one diagnostic of `finished` points at, and its line.
 fn pointed_at(files: &Files, finished: &Finished) (usize, u32) {
     let d = finished.as_slice().get(0) ?? return (0, 0)
-    let bytes = files.bytes(d.primary.at.file)
-    let text = bytes.slice(d.primary.at.lo as usize, d.primary.at.hi as usize) ?? ""
-    (text.len, files.line_col(d.primary.at.file, d.primary.at.lo, ColUnit.Chars).line)
+    let primary = d.primary ?? return (0, 0)
+    let bytes = files.bytes(primary.at.file)
+    let text = bytes.slice(primary.at.lo as usize, primary.at.hi as usize) ?? ""
+    (text.len, files.line_col(primary.at.file, primary.at.lo, ColUnit.Chars).line)
 }
 
 test "a buffer made for a declaration points at the moved text" (backing: Allocator) {
@@ -404,23 +459,128 @@ test "a buffer made for a declaration points at the moved text" (backing: Alloca
     ].enumerate() {
         let sink = Sink.init(Levels.init())?
         errdefer sink.deinit()
-        sink.merge(relative_buf(scratch.allocator()), Some(anchor))?
+        let own = OneDecl { key: relative_key(), at: anchor }
+        sink.merge(relative_buf(scratch.allocator()), dyn Locator(&own))?
         defer let finished = sink.finish(&files, &[anchor.file])?
         let (len, line) = pointed_at(&files, &finished)
         expect len == 5
         let d = finished.as_slice().get(0) ?? return Err(testing.fail("no diagnostic"))
         let bytes = files.bytes(anchor.file)
-        expect bytes.slice(d.primary.at.lo as usize, d.primary.at.hi as usize) == Some("x + z")
+        let primary = d.primary ?? return Err(testing.fail("no primary label"))
+        expect bytes.slice(primary.at.lo as usize, primary.at.hi as usize) == Some("x + z")
         lines[i] = line
     }
     expect lines[1] == lines[0] + 10
+}
+
+// The key of the second declaration the line references name.
+fn other_key() Fingerprint {
+    let seed = [9u8] ** 16
+    Fingerprint.from_bytes(&seed)
+}
+
+// A locator that knows the declarations of `relative_key()` and `other_key()`.
+const TwoDecls = struct {
+    own: Anchor,
+    other: Anchor,
+
+    pub fn anchor(self: &TwoDecls, decl: Fingerprint) ?Anchor {
+        if decl.eql(&relative_key()) { return Some(self.own) }
+        if decl.eql(&other_key()) { return Some(self.other) }
+        None
+    }
+}
+
+// A buffer for the declaration `relative_key()` whose message names the line of `x + z` in it and
+// the line of `foo(` in the declaration `other_key()`.
+fn lines_buf(alloc: Allocator) Buf {
+    var buf = Buf.for_decl(alloc, relative_key())
+    let lo = (mem.index_of_slice(u8, MAIN_TEXT, "x + z") ?? 0).truncate(u32)
+    let call = (mem.index_of_slice(u8, MAIN_TEXT, "foo(") ?? 0).truncate(u32)
+    var b = Builder.bare(alloc, .TypeMismatch, "")
+    let own = b.line(LineAt.Own(lo))
+    let other = b.line(LineAt.Decl(other_key(), call))
+    b.help(
+        message_of(
+            alloc,
+            fmt("consumed on line {}, stored on line {}", own, other).to_string(alloc),
+        ),
+    )
+    buf.report(b.finish())
+    buf
+}
+
+test "a text names lines of its own declaration and of another, wherever each is now" (
+    backing: Allocator,
+) {
+    defer var scratch = Scratch.init(backing)?
+    var files = Files.init(backing, Anchors.init(backing))
+    defer files.deinit()
+    let before = files.add("a.charmi", MAIN_TEXT)?
+    let moved = files.add("b.charmi", MOVED_TEXT)?
+    let here = Anchor { file: before, start: 0 }
+    let lower = Anchor { file: moved, start: 10 }
+    for (own, other, want) in [
+        (here, here, "consumed on line 3, stored on line 4"),
+        (lower, here, "consumed on line 13, stored on line 4"),
+        (here, lower, "consumed on line 3, stored on line 14"),
+        (lower, lower, "consumed on line 13, stored on line 14"),
+    ] {
+        let sink = Sink.init(Levels.init())?
+        errdefer sink.deinit()
+        let decls = TwoDecls { own, other }
+        sink.merge(lines_buf(scratch.allocator()), dyn Locator(&decls))?
+        defer let finished = sink.finish(&files, &[before, moved])?
+        defer var out = List(u8).init(backing)
+        human.render(&mut out, &finished, &files)?
+        expect mem.index_of_slice(u8, out.as_slice(), want) is Some(_)
+    }
+}
+
+test "a line reference to a declaration the session does not know is an internal error" (
+    backing: Allocator,
+) {
+    defer var scratch = Scratch.init(backing)?
+    let sink = Sink.init(Levels.init())?
+    defer sink.deinit()
+    expect sink.merge(lines_buf(scratch.allocator()), nowhere()) is Err(Stop.Bug)
+}
+
+test "line references keep their byte form; one into a file has none" (backing: Allocator) {
+    defer var scratch = Scratch.init(backing)?
+    let alloc = scratch.allocator()
+    defer let buf = lines_buf(alloc)
+    let original = *(buf.as_slice().get(0) ?? return Err(testing.fail("no diagnostic")))
+    defer var bytes = List(u8).init(backing)
+    expect codec.encode(&original, &mut bytes)?
+    let Some(back) = codec.decode(bytes.as_slice(), alloc)? else {
+        return Err(testing.fail("an encoding was not read back"))
+    }
+    expect same_diagnostic(&original, &back) and back.lines.len == 2
+    for (at, line) in original.lines.enumerate() {
+        let Some(other) = back.lines.get(at) else { return Err(testing.fail("a line is missing")) }
+        expect same_line(line, *other)
+    }
+    var b = Builder.bare(alloc, .TypeMismatch, "")
+    _ = b.line(LineAt.Abs(FileId.MIN, 3))
+    let absolute = b.finish()
+    expect codec.is_absolute(&absolute)
+}
+
+fn same_line(a: LineAt, b: LineAt) bool {
+    match (a, b) {
+        (.Own(x), .Own(y)) => x == y,
+        (.Decl(k, x), .Decl(j, y)) => k.eql(&j) and x == y,
+        (.Abs(f, x), .Abs(g, y)) => f == g and x == y,
+        _ => false,
+    }
 }
 
 test "a relative position without an anchor is an internal error" (backing: Allocator) {
     defer var scratch = Scratch.init(backing)?
     let sink = Sink.init(Levels.init())?
     defer sink.deinit()
-    expect sink.merge(relative_buf(scratch.allocator()), None) is Err(Stop.Bug)
+    expect sink.merge(relative_buf(scratch.allocator()), nowhere()) is Err(Stop.Bug)
 }
 
 // A diagnostic of `code` at the start of the main file, with the lint rule `rule` when given.
@@ -452,7 +612,7 @@ test "levels: allow drops, forbid makes an error, warn a warning; by rule or by 
     buf.report(lint_finding(alloc, &ids, .FmtPluginLint, Some("too-long-fn")))
     buf.report(lint_finding(alloc, &ids, .FmtPluginLint, Some("quiet")))
     buf.report(lint_finding(alloc, &ids, .UnexpectedToken, None))
-    sink.merge(buf, None)?
+    sink.merge(buf, nowhere())?
     defer let finished = sink.finish(&p.files, &p.rank())?
     // dropped: the allowed code; forbidden rule: an error; the others: warnings
     expect finished.error_count() == 1
@@ -473,7 +633,7 @@ test "the error limit counts errors only, and cuts after the 50th" (backing: All
         let b = Builder.init(alloc, kind, Pos.Abs(Span { file: p.main, lo, hi: lo + 1 }), "", "n")
         buf.report(b.finish())
     }
-    sink.merge(buf, None)?
+    sink.merge(buf, nowhere())?
     defer let finished = sink.finish(&p.files, &p.rank())?
     expect finished.error_count() as usize == ERROR_LIMIT
     expect finished.warning_count() == 6
@@ -522,7 +682,7 @@ fn two_line_text(alloc: Allocator, p: &Project, first: []u8, second: []u8) !List
     var out = List(u8).init(alloc)
     errdefer out.deinit()
     let d = b.finish()
-    let placed = place(scratch.allocator(), &d, None, Severity.Error)?
+    let placed = place(scratch.allocator(), &d, None, nowhere(), Severity.Error)?
     human.render_one(&mut out, &placed, &p.files)?
     Ok(out)
 }
@@ -557,12 +717,17 @@ fn relative_pos(pos: Pos) Pos {
 
 // `d` with every position made relative: the form the diagnostics of a declaration have.
 fn relative(alloc: Allocator, d: &Diagnostic) Stop!Diagnostic {
-    var labels = List(@type_of(d.primary)).init(alloc)
+    var labels = List(Label(Pos)).init(alloc)
     errdefer labels.deinit()
     for label in d.labels {
-        labels.push(@type_of(d.primary) { at: relative_pos(label.at), text: label.text })?
+        labels.push(Label(Pos) { at: relative_pos(label.at), text: label.text })?
     }
-    var b = Builder.init(alloc, d.code, relative_pos(d.primary.at), d.primary.text, d.message)
+    var b = match d.primary {
+        Some(primary) => {
+            Builder.init(alloc, d.code, relative_pos(primary.at), primary.text, d.message)
+        },
+        None => Builder.bare(alloc, d.code, d.message),
+    }
     for label in labels.as_slice() { b.label(label.at, label.text) }
     labels.deinit()
     for note in d.notes { b.note(note) }
@@ -580,6 +745,15 @@ fn same_pos(a: Pos, b: Pos) bool {
     if a is .Rel(x) and b is .Rel(y) { x.lo == y.lo and x.hi == y.hi } else { false }
 }
 
+fn same_primary(a: ?Label(Pos), b: ?Label(Pos)) bool {
+    match (a, b) {
+        (Some(x), Some(y)) => same_pos(x.at, y.at) and x.text == y.text,
+        (None, None) => true,
+        (Some(_), None) => false,
+        (None, Some(_)) => false,
+    }
+}
+
 fn same_text(a: ?[]u8, b: ?[]u8) bool {
     if a is Some(x) and b is Some(y) { return x == y }
     a is None and b is None
@@ -589,7 +763,7 @@ fn same_text(a: ?[]u8, b: ?[]u8) bool {
 fn same_diagnostic(a: &Diagnostic, b: &Diagnostic) bool {
     if a.code != b.code or a.severity != b.severity or a.message != b.message { return false }
     if not same_text(a.rule, b.rule) or not same_text(a.help, b.help) { return false }
-    if not same_pos(a.primary.at, b.primary.at) or a.primary.text != b.primary.text { return false }
+    if not same_primary(a.primary, b.primary) { return false }
     if a.labels.len != b.labels.len or a.notes.len != b.notes.len or a.fixes.len != b.fixes.len {
         return false
     }
@@ -625,9 +799,12 @@ test "the byte form round-trips every case of the fixture made relative; an abso
     defer var bytes = List(u8).init(backing)
     for which in 0..CASES {
         let absolute = case_diagnostic(alloc, &ids, which)
-        expect codec.is_absolute(&absolute)
-        expect not codec.encode(&absolute, &mut bytes)?
-        testing.expect_eq(0usize, bytes.len())?
+        let located = absolute.primary is Some(_)
+        expect codec.is_absolute(&absolute) == located
+        if located {
+            expect not codec.encode(&absolute, &mut bytes)?
+            testing.expect_eq(0usize, bytes.len())?
+        }
         let original = relative(alloc, &absolute)?
         expect codec.encode(&original, &mut bytes)?
         let Some(back) = codec.decode(bytes.as_slice(), alloc)? else {
@@ -641,5 +818,59 @@ test "the byte form round-trips every case of the fixture made relative; an abso
         if bytes.get_mut(0) is Some(version) { *version = codec.VERSION + 1 }
         expect codec.decode(bytes.as_slice().slice(0, bytes.len() - 1) ?? "", alloc)? is None
         bytes.clear()
+    }
+}
+
+// A buffer holding the bare diagnostics with these messages, in this order.
+fn bare_buf(alloc: Allocator, file: ?FileId, messages: [][]u8) Buf {
+    var buf = match file {
+        Some(f) => Buf.for_source(alloc, f),
+        None => Buf.for_file(alloc),
+    }
+    for message in messages {
+        let b = Builder.bare(alloc, .InvalidManifest, message)
+        buf.report(b.finish())
+    }
+    buf
+}
+
+// Merges the four buffers in this order; all are consumed whatever happens.
+fn merge_four(sink: &Sink, a: Buf, b: Buf, c: Buf, d: Buf) Stop!void {
+    let first = sink.merge(a, nowhere())
+    let second = sink.merge(b, nowhere())
+    let third = sink.merge(c, nowhere())
+    let fourth = sink.merge(d, nowhere())
+    first?
+    second?
+    third?
+    fourth
+}
+
+test "diagnostics without a position come first, by buffer and report order, whatever the merge order" (
+    backing: Allocator,
+) {
+    defer let p = Project.init(backing)?
+    for flip in [false, true] {
+        defer var scratch = Scratch.init(backing)?
+        let alloc = scratch.allocator()
+        let sink = Sink.init(Levels.init())?
+        errdefer sink.deinit()
+        let ids = p.ids()
+        let late = bare_buf(alloc, Some(p.other), &["b other", "a other"])
+        let early = bare_buf(alloc, Some(p.main), &["z main", "y main"])
+        let unnamed = bare_buf(alloc, None, &["unnamed"])
+        var located = Buf.for_file(alloc)
+        located.report(case_diagnostic(alloc, &ids, 0))
+        if flip {
+            merge_four(&sink, unnamed, late, located, early)?
+        } else {
+            merge_four(&sink, early, located, late, unnamed)?
+        }
+        defer let finished = sink.finish(&p.files, &p.rank())?
+        defer var out = List(u8).init(backing)
+        machine.render_short(&mut out, &finished, &p.files)?
+        let want =
+            "<unknown>:0:0: error[K0001]: z main\n<unknown>:0:0: error[K0001]: y main\n<unknown>:0:0: error[K0001]: b other\n<unknown>:0:0: error[K0001]: a other\n<unknown>:0:0: error[K0001]: unnamed\nsrc/main.charmi:1:1: error[S0001]: unexpected `fn`\n"
+        testing.expect_eq([]u8, want, out.as_slice())?
     }
 }

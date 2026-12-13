@@ -1,0 +1,198 @@
+// analysis.ranges.ranges: the range analysis of one function: what chapter 5 lets the compiler
+// prove about integers, and the answer to every obligation.
+//
+// Exports (`import analysis.ranges.ranges.check`): `check`, `Checked`.
+//
+// The directory
+// -------------
+//
+//   num      `Num`, `Interval`: integers of 129 bits and a sign, saturating; intervals of them.
+//   wide     exact sums and products of bounds, for the notes of the diagnostics.
+//   terms    `Terms`, `TermId`: the values of a function the analysis tracks.
+//   fact     `Fact`: what is known at one point; `join`, `widen`, the closure of differences.
+//   eval     the interval of each operator's result.
+//   refine   what a condition that held (or did not) adds to a fact.
+//   transfer `RangeProblem`: the `Problem(Fact)` of `analysis.flow.solve`.
+//   narrow   the two descending passes after the solve.
+//   prove    the answer to each obligation, into `cir.side.Proofs`.
+//   report   the diagnostics P0001, P0002, P0101 to P0104.
+//   summary  `RangeSummary`, `Callees`: what crosses a call.
+//   ranges   `check`: all of it for one function.
+//
+// Terms
+// -----
+//
+// A term is one value the analysis keeps facts about:
+//
+//   - an integer place: its type's base is an integer type (`Range` and `distinct` included);
+//   - a `bool` place;
+//   - `len(p)`, the length of a slice place `p` (an array's length is a constant, 5.2).
+//
+// A place is tracked when its path has no index by a local and no constant index into a slice
+// (elements of arrays at constant indexes are tracked), and its local's address is never taken
+// with `RawAddr`.  The term table is built once per function, before the solve, from the places
+// the function interns, the lengths of its slice places, and the places a call's summary names
+// (`xs.*.len` for `xs.len()`), each with the same sub-places as the aggregate it is copied from
+// or to.  Terms are numbered in pre-order of (local, path), `len(p)` right after `p`, so the terms
+// below a place are a run of ids and a write to a place forgets one run.
+//
+// Facts
+// -----
+//
+// A `Fact` is: `reached`; per term an interval (5.2 "each integer value has an interval"), stored
+// only where it is narrower than the term's type gives; a set of differences `x - y <= c` between
+// two terms (5.2 "the analysis keeps the difference of two values"); per `bool` term what holds
+// when it is true and when it is false (a comparison of two terms or constants, `never`, or
+// nothing).  All three are sorted arrays keyed by `TermId`: a fact's size is the number of live
+// terms something is known about, not the number of terms.
+//
+// The interval of a term never exceeds its type's: `[lo, hi - 1]` for `Range(T, lo, hi)`, the
+// bounds of the integer type otherwise, `[0, isize.MAX]` for a length (5.2).  An interval may be
+// EMPTY: the payload of a variant the value was not built as.  EMPTY is the identity of `join`
+// and makes no path unreachable; an obligation on an EMPTY operand is proven.
+//
+// Differences are kept closed: adding `x - y <= c` also adds what follows by one addition from
+// the differences of `x` and `y` already kept, and tightens the intervals of both (`hi(x) <=
+// hi(y) + c`, `lo(y) >= lo(x) - c`) and of the terms related to them.  A term keeps at most
+// `ROW_MAX` (8) differences on each side; one more is not recorded.  Narrowing a term's interval
+// tightens the intervals of the terms it has a difference with, so copies narrow together.
+//
+// The lattice
+// -----------
+//
+//   bottom    not reached.
+//   join      intervals: the hull (a term absent on one side: its type's interval);
+//             differences: `x - y <= max(cA, cB)`, where a side that does not keep the pair
+//             gives `hi(x) - lo(y)` of its intervals; kept when tighter than the joined
+//             intervals imply.  `bool` sides: `never` is the identity, equal conditions stay.
+//   widen     as join, but an interval bound that moved goes to the next *threshold* in its
+//             direction: a constant the function compares or switches on (K, K - 1, K + 1), else
+//             the type's bound; after `WIDEN_STEPS` (8) widenings of one block's input every
+//             moving bound goes to the type's bound.  A difference whose `c` grew is dropped.
+//             (5.2: "widen to the type bounds at loop heads after 2 iterations": the solver's
+//             two joins come first.)
+//   narrowing after the solve, two passes over the blocks in reverse post-order recompute each
+//             block's input from its predecessors (5.2 "at most two descending passes"); any
+//             transfer of a sound fact is sound, so no pass needs the result to be a fixpoint.
+//
+// Inference rules (each with its sentence of chapter 5)
+// -----------------------------------------------------
+//
+//   I1  a constant has the interval `[v, v]` (5.2 "literals").
+//   I2  a parameter, a call's result and any place nothing is known about has its type's
+//       interval (5.2 "parameters and returns use their declared types", "`Range` types").
+//   I3  `len p` of an array is its length; of a slice it equals the term `len(p)` (5.2).
+//   I4  on the edge where `a < b` (`<= > >= ==`) held, the difference is added (5.2
+//       "comparisons ... narrowing in the taken branch", "`i < xs.len` proves `xs[i]`"); `!=`
+//       against a one-value interval removes that value when it is an end of the other
+//       interval (5.2 "`!=` narrows only at an end of it").  `SwitchInt`: the arm's value on
+//       its edge, `!=` each arm on the default edge.
+//   I5  an edge whose condition contradicts the fact is not taken; blocks no edge reaches carry
+//       no obligations (5.2 "code the analysis finds unreachable").
+//   I6  `d = copy a`, a lossless `int_widen`, `from_range`, a proven `to_range` and `distinct`:
+//       `d - a = 0`, for each tracked sub-place of an aggregate too (5.2 "the fact survives a
+//       copy").  `int_truncate` and `bit_cast` link nothing: `d` gets `a`'s interval when it
+//       fits the target, else the type's.
+//   I7  `d = a + b`, `a - b`: the interval is the exact sum or difference cut to the type (the
+//       operation trapped or was reported otherwise, 5.2); every difference of an operand holds
+//       for `d` shifted by the other operand's interval; `d = a - b` is at least `-c` when
+//       `a - b >= -c` is kept (5.2 "`if a < b { b - a }` cannot underflow").  The result is not
+//       related to its own operands (5.2 "the difference of an expression is not kept").
+//   I8  `* / % << >> & | ^`, negation, the `checked_*` payloads, `saturating_*`, `bool_to_int`,
+//       `min`, `max`: the interval by the operator's arithmetic on the operands' intervals (5.2
+//       "`%` by a positive constant, `&` with a mask, min, max, clamp").  `min(a, b) <= a, b` and
+//       `max(a, b) >= a, b` are kept as differences (5.3 "the shorter of two lengths bounds
+//       both").  Wrapping operators: exact when the exact result fits, else the type's interval.
+//   I9  `d = slice p, lo..hi`: `len(d) = hi - lo` as an interval, and `len(d) - hi' <= -lo(lo)`,
+//       `len(d) = hi'` when `lo` is 0, where `hi'` is `hi` or `len(p)` (5.3 "the new slice's
+//       `len` is `b - a`").  `ArrayToSlice`: the array's length.  `mut_to_shared`: a copy.
+//   I10 a `bool` made by a comparison remembers it for both of its values; `not` swaps them; a
+//       constant `bool` holds `never` for its other value; `Branch` on it adds the remembered
+//       condition (5.2 "comparisons in `if`/`while` conditions").  The memory dies with either
+//       operand's value.
+//   I11 a write to a place forgets every term at or below it; `Ref mut`, `Slice mut` and `RawAddr`
+//       of a place forget them when the borrow is made, except a borrow that is one call's
+//       argument, which forgets at the call what the callee's summary says it may write (5.3
+//       "the fact lasts until the container may change", "keeps the facts of the fields its
+//       callee cannot write").  `StorageDead` forgets the local's terms.
+//   I12 a call's result: its type's interval; then the callee's summary (below): the copy of a
+//       field of an argument (5.3 "a call of an accessor is a copy of that underlying field"), a
+//       slice of that length, or an index below an argument's length (5.3 `@result_below`).
+//   I13 loop heads: the lattice above (5.2 "loop counters", "widen ... then narrow").
+//
+// Transfer, per instruction kind
+// ------------------------------
+//
+//   Assign(d, a)        forget d; I1 or I6
+//   Ref(d, p, k)        forget d; Shared: nothing more.  Exclusive, Reserved: I11
+//   RawAddr(d, p, _)    forget d (p's local is never tracked)
+//   Slice(d, p, lo, hi) forget d; I9; Exclusive: I11 for the elements of p (not `len(p)`)
+//   Unary(d, op, a)     forget d; Neg: I8; Not: I10; BitNot: I8
+//   Binary(d, op, a, b) forget d; arithmetic: I7, I8; comparison: I10
+//   Cast(d, kind, a)    forget d; I6, I8 (`bool_to_int` `[0, 1]`, `enum_to_int` `[0, cases)`)
+//   Aggregate(d, ..)    forget d; each operand as an Assign to the sub-place it fills; the
+//                       payload terms of the variants a `Case` does not build become EMPTY
+//   Repeat(d, a)        forget d
+//   Len(d, p)           forget d; I3
+//   Discriminant(d, p)  forget d; `[0, cases)`
+//   Call(d, f, a..)     I11 for each `&mut` argument; forget d; I12
+//   MakeView, ViewUpcast, ViewConst    forget d (a mutable view: I11 as `Ref mut`)
+//   Intrinsic(d, op, ..) forget d; I8 for `int.*`; `mem.from_raw_parts*`: `len(d)` = the count;
+//                       `vec.count`, `math.*`: the result type's interval or `[0, bits]`; an
+//                       operation given a `&mut` or `[]mut` argument: I11
+//   StorageLive(l)      nothing        StorageDead(l)    forget l
+//   Deferred            nothing (its group follows as ordinary instructions)
+//   Goto, Return, Unreachable: nothing.  Branch, SwitchInt: I4, I5, I10 on the edges.
+//   SwitchCase: nothing (the payload terms are read in the target block).
+//
+// Summaries
+// ---------
+//
+// `RangeSummary` is all a caller knows of a callee's ranges, so a function is analyzed once:
+//
+//   result   `None`; `Field(param, path)`: the result is a copy of that place of the argument;
+//            `LenOf(param, path)`: the result is a slice whose length is that integer place;
+//            `Below(param)`: the result is `?usize` and its `Some` payload is below the length
+//            of that slice argument.
+//   writes   per parameter: `Nothing`, `Paths` (at most 4 field paths of at most 4 steps below
+//            the referent that the callee may write) or `All` (also: the reference may be kept,
+//            returned or handed to an unknown callee).
+//   traps    an `Overflow` of the body was answered `Traps`.
+//
+// A caller gets summaries through the interface `Callees` (`summary(f) ?&RangeSummary`); a callee
+// without one (indirect, a `dyn` method, `declare`d) is `result: None`, `writes: All`.  `check`
+// computes the function's own summary: `result` from the fact at each `Return` (the result's
+// term equals an unwritten parameter place on every return), `writes` by one scan of the
+// instructions.  The functions of a call-graph component start from the least summary and are
+// checked again while a summary grows (at most 6 rounds: the lattice has that height).
+//
+// Obligations and diagnostics
+// ---------------------------
+//
+// After narrowing, one walk of each reached block answers its obligations in instruction order:
+//
+//   Overflow          the exact result's interval fits the type         Traps, or P0101 in a
+//                                                                       `@no_trap` function
+//   DivisorNonZero    0 is outside the divisor's interval               P0102
+//   DivisionOverflow  the dividend excludes MIN or the divisor -1       P0103
+//   ShiftAmount       the amount's interval is inside `[0, bits)`       P0104
+//   Index             `i - len <= -1` kept, or by the intervals         P0001
+//   SliceBounds       `lo <= hi` and `hi <= len`, each likewise         P0001
+//   LenEq             `len(a) - len(b) = 0` kept, or equal constants    P0001
+//   RangeFit          the interval is inside the `Range`'s; or `>= 0`   P0002
+//
+// Each failure is one diagnostic at the span of the instruction (of the operand, where CIR gives
+// one): the message names the operator or the place, a note gives the intervals, the help the
+// fix, as the installed compiler words them (`report`).  When the failed `Index` or `SliceBounds`
+// had its length forgotten by a call or borrow, a second label points there (5.3 "points at
+// the call or borrow that may have changed the container").  Obligations of a block that is not
+// reached are `Proven` and report nothing.
+//
+// Cost
+// ----
+//
+// T terms, I instructions, E edges, F the largest fact (live terms with knowledge; differences at
+// most `2 * ROW_MAX * F`).  A transfer is O(log F) lookups plus O(ROW_MAX^2) per difference
+// added; a join or widen is O(F * ROW_MAX).  The solve makes at most d + 2 + WIDEN_STEPS sweeps
+// (d: the nesting of retreating edges), narrowing two, proving one: O((d + 13) * (I * ROW_MAX^2
+// + E * F * ROW_MAX)) time and one fact per block of memory.

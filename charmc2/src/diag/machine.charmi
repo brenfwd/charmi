@@ -3,7 +3,8 @@
 // Exports, each imported by name (`import diag.machine.render_short`): `render_short`,
 // `render_json`, `render_json_finished`.
 //
-// Short: one line per diagnostic, `path:line:col: error[CODE]: message`, no footer.  JSON: one
+// Short: one line per diagnostic, `path:line:col: error[CODE]: message`, no footer (`<unknown>:0:0`
+// for a diagnostic with no position; JSON then has `"file":null,"line":0,"column":0`).  JSON: one
 // object per line,
 //
 // ```text
@@ -23,28 +24,39 @@ import diag.diagnostic.Placed
 import diag.emit.push
 import diag.emit.push_byte
 import diag.emit.push_number
+import diag.lines.has_mark
+import diag.lines.push_text
 import diag.sink.Finished
 import source.files.Files
 import source.lines.ColUnit
 import source.span.Span
+import std.heap
 import std.str.utf8
 import std.testing
+
+// What the short form prints in place of `path:line:col` for a diagnostic with no position.
+const NOWHERE: []u8 = "<unknown>:0:0"
 
 /// Appends one line per diagnostic in the short form.
 pub fn render_short(out: &mut List(u8), finished: &Finished, files: &Files) Stop!void {
     for d in finished.as_slice() {
-        let at = files.line_col(d.primary.at.file, d.primary.at.lo, ColUnit.Chars)
-        push(out, files.path(d.primary.at.file))?
-        push_byte(out, b':')?
-        push_number(out, at.line as u64)?
-        push_byte(out, b':')?
-        push_number(out, at.col as u64)?
+        match d.primary {
+            Some(primary) => {
+                let at = files.line_col(primary.at.file, primary.at.lo, ColUnit.Chars)
+                push(out, files.path(primary.at.file))?
+                push_byte(out, b':')?
+                push_number(out, at.line as u64)?
+                push_byte(out, b':')?
+                push_number(out, at.col as u64)?
+            },
+            None => push(out, NOWHERE)?,
+        }
         push(out, ": ")?
         push(out, d.severity.text())?
         push_byte(out, b'[')?
         push(out, d.code.text())?
         push(out, "]: ")?
-        push(out, d.message)?
+        push_text(out, d.message, d.lines, files)?
         push_byte(out, b'\n')?
     }
     Ok()
@@ -79,24 +91,18 @@ fn json_diagnostic(out: &mut List(u8), d: &Placed, files: &Files, with_fixes: bo
     push(out, ",\"level\":")?
     json_string(out, d.severity.text())?
     push(out, ",\"message\":")?
-    json_string(out, d.message)?
-    push(out, ",\"file\":")?
-    json_string(out, files.path(d.primary.at.file))?
-    let at = files.line_col(d.primary.at.file, d.primary.at.lo, ColUnit.Chars)
-    push(out, ",\"line\":")?
-    push_number(out, at.line as u64)?
-    push(out, ",\"column\":")?
-    push_number(out, at.col as u64)?
+    json_text(out, d.message, d, files)?
+    json_primary_position(out, d, files)?
     push(out, ",\"labels\":[")?
     json_labels(out, d, files)?
     push(out, "],\"notes\":[")?
     for (i, note) in d.notes.enumerate() {
         if i > 0 { push_byte(out, b',')? }
-        json_string(out, note)?
+        json_text(out, note, d, files)?
     }
     push(out, "],\"help\":")?
     match d.help {
-        Some(help) => json_string(out, help)?,
+        Some(help) => json_text(out, help, d, files)?,
         None => push(out, "null")?,
     }
     if with_fixes {
@@ -107,22 +113,36 @@ fn json_diagnostic(out: &mut List(u8), d: &Placed, files: &Files, with_fixes: bo
     push_byte(out, b'}')
 }
 
+// `"file":..,"line":..,"column":..` of the primary position; `null`, 0 and 0 without one.
+fn json_primary_position(out: &mut List(u8), d: &Placed, files: &Files) Stop!void {
+    push(out, ",\"file\":")?
+    let Some(primary) = d.primary else {
+        return push(out, "null,\"line\":0,\"column\":0")
+    }
+    json_string(out, files.path(primary.at.file))?
+    let at = files.line_col(primary.at.file, primary.at.lo, ColUnit.Chars)
+    push(out, ",\"line\":")?
+    push_number(out, at.line as u64)?
+    push(out, ",\"column\":")?
+    push_number(out, at.col as u64)
+}
+
 fn json_labels(out: &mut List(u8), d: &Placed, files: &Files) Stop!void {
     var first = true
-    if d.primary.text.len > 0 {
-        json_label(out, files, d.primary.at, d.primary.text)?
+    if d.primary is Some(primary) and primary.text.len > 0 {
+        json_label(out, d, files, primary.at, primary.text)?
         first = false
     }
     for label in d.labels {
         if label.text.len == 0 { continue }
         if not first { push_byte(out, b',')? }
-        json_label(out, files, label.at, label.text)?
+        json_label(out, d, files, label.at, label.text)?
         first = false
     }
     Ok()
 }
 
-fn json_label(out: &mut List(u8), files: &Files, at: Span, text: []u8) Stop!void {
+fn json_label(out: &mut List(u8), d: &Placed, files: &Files, at: Span, text: []u8) Stop!void {
     let pos = files.line_col(at.file, at.lo, ColUnit.Chars)
     push(out, "{\"file\":")?
     json_string(out, files.path(at.file))?
@@ -131,8 +151,17 @@ fn json_label(out: &mut List(u8), files: &Files, at: Span, text: []u8) Stop!void
     push(out, ",\"column\":")?
     push_number(out, pos.col as u64)?
     push(out, ",\"message\":")?
-    json_string(out, text)?
+    json_text(out, text, d, files)?
     push_byte(out, b'}')
+}
+
+// A text of `d` as a JSON string, the lines it names written out.
+fn json_text(out: &mut List(u8), text: []u8, d: &Placed, files: &Files) Stop!void {
+    if not has_mark(text) { return json_string(out, text) }
+    var written = List(u8).init(heap.page())
+    defer written.deinit()
+    push_text(&mut written, text, d.lines, files)?
+    json_string(out, written.as_slice())
 }
 
 fn json_fixes(out: &mut List(u8), d: &Placed, files: &Files) Stop!void {

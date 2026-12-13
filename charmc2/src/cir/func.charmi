@@ -1,7 +1,8 @@
 // cir.func: a function of CIR, its reader and its builder.
 //
 // Exports, each imported by name (`import cir.func.Function`): `Function`, `Builder`, `Refusal`,
-// `Local`, `LocalKind`, `Place`, `Span`, `Origin`, `Attrs`, `Inline`, `Site`, `Obligation`.
+// `Local`, `LocalKind`, `Place`, `Span`, `Origin`, `Attrs`, `Recursion`, `Inline`, `Site`,
+// `Obligation`.
 //
 // A `Function` is flat arrays: locals, places with their projection runs, blocks, one 16-byte
 // record per instruction, and side arrays for what does not fit three slots (operand runs, calls,
@@ -11,6 +12,14 @@
 // A reader passes the `&Function` as a parameter of its own.  A view struct has one lifetime for
 // all its references, so a struct that held the function beside the job's `Ctx` would keep the
 // function borrowed for as long as the session lives.
+//
+// The reader's accessors are total: an id of another function (a local, place, instruction,
+// block, span, origin or obligation) is a broken invariant of the compiler, not of the input, and
+// ends the process through `base.stop.fatal_bug`, the way a table handed an id it did not issue
+// does.  No input reaches them: the builder refuses an id it did not issue, every `Function` is
+// made by a builder (`cir.parse` included), and none is made from stored bytes.  A decoder of
+// stored functions, should one come, would have to check what it reads and stop with
+// `ctx.bug(what)` instead.
 //
 // A function is made once, by a `Builder`, and never changes.  The builder fills one block at a
 // time: `block` makes a block, `switch_to` opens an empty one when no block is open, `push`
@@ -61,6 +70,7 @@ import cir.inst.RawAddr
 import cir.inst.Ref
 import cir.inst.Repeat
 import cir.inst.Slice
+import cir.inst.Spawn
 import cir.inst.SwitchCase
 import cir.inst.SwitchInt
 import cir.inst.Terminator
@@ -111,6 +121,18 @@ pub const Place = struct {
     pub path: []Projection,
 }
 
+// The span of one operand of one instruction.  12 bytes.
+const OperandSpan = struct {
+    inst: InstId,
+    index: u32,
+    span: SpanId,
+
+    fn key(self: &OperandSpan) u64 { span_key(self.inst, self.index) }
+}
+
+// The order of operand spans: by instruction, then by operand.
+fn span_key(inst: InstId, index: u32) u64 { (inst.raw() as u64) << 32 | index as u64 }
+
 /// A source range: byte offsets from the first byte of the function's declaration.  12 bytes.
 pub const Span = struct {
     pub lo: u32,
@@ -132,31 +154,55 @@ pub const Inline = enum(u8) {
     Never,
 }
 
+/// What a function says about recursing through itself (5.5).
+pub const Recursion = enum {
+    /// Not marked: a cycle through it is P0201 unless something else on the cycle allows it.
+    None,
+    /// `@recursive(max_depth = N)`.
+    Bounded(u32),
+    /// `@recursive(grow)`: accepted by the checks, F0204 when a build reaches it.
+    Grow,
+}
+
 /// The attributes of a function.
 pub const Attrs = struct {
     /// Rarely called (`@cold`).
     pub cold: bool,
     /// An unproven `Overflow` obligation is an error, not a trap (`@no_trap`).
     pub no_trap: bool,
-    /// The bound of `@recursive(max_depth = N)`.
-    pub recursion: ?u32,
+    /// `@recursive`.
+    pub recursion: Recursion,
+    /// An `unsafe fn` (7.1).
+    pub unsafe_fn: bool,
+    /// `@stack_hint(N)`: the stack an `extern` function is assumed to use (5.5).
+    pub stack_hint: ?u32,
     /// The features of `@target_features`, beyond the build's.
     pub features: Features,
     pub conv: CallConv,
     /// The symbol of `@export`.
     pub export_name: ?Sym,
     pub inlining: Inline,
+    /// `@result_below(s)` (10.2): the index of the slice parameter `s`.  The result is a `?usize`
+    /// whose `Some` payload is promised to be below that argument's length (5.3).
+    pub result_below: ?u32,
+
+    /// True for a function C may call: an item-level `extern "c" fn` with a body, or an
+    /// `@export` (5.5: its stack is what a C caller leaves).
+    pub fn c_entry(self: &Attrs) bool { self.conv == .C or self.export_name is Some(_) }
 
     /// No attribute, the compiler's own calling convention.
     pub fn plain() Attrs {
         Attrs {
             cold: false,
             no_trap: false,
-            recursion: None,
+            recursion: .None,
+            unsafe_fn: false,
+            stack_hint: None,
             features: Features.empty(),
             conv: .Charmi,
             export_name: None,
             inlining: .Auto,
+            result_below: None,
         }
     }
 }
@@ -282,6 +328,8 @@ const CallRec = struct {
     callee: Callee,
     first: u32,
     len: u32,
+    in_unsafe: bool,
+    spawn: ?Spawn,
 }
 
 const BlockRec = struct {
@@ -323,6 +371,8 @@ pub const Function = linear struct {
     blocks: List(BlockRec),
     insts: List(Rec),
     inst_spans: List(?SpanId),
+    // The spans of operands that have syntax of their own, ordered by (instruction, index).
+    operand_spans: List(OperandSpan),
     operands: List(Operand),
     calls: List(CallRec),
     int_arms: List(IntArm),
@@ -347,6 +397,7 @@ pub const Function = linear struct {
             blocks: List(BlockRec).init(alloc),
             insts: List(Rec).init(alloc),
             inst_spans: List(?SpanId).init(alloc),
+            operand_spans: List(OperandSpan).init(alloc),
             operands: List(Operand).init(alloc),
             calls: List(CallRec).init(alloc),
             int_arms: List(IntArm).init(alloc),
@@ -372,6 +423,7 @@ pub const Function = linear struct {
             blocks,
             insts,
             inst_spans,
+            operand_spans,
             operands,
             calls,
             int_arms,
@@ -388,6 +440,7 @@ pub const Function = linear struct {
         blocks.deinit()
         insts.deinit()
         inst_spans.deinit()
+        operand_spans.deinit()
         operands.deinit()
         calls.deinit()
         int_arms.deinit()
@@ -483,6 +536,21 @@ pub const Function = linear struct {
     pub fn inst_span(self: &Function, id: InstId) ?SpanId {
         let span = self.inst_spans.get(id.raw() as usize) ?? return None
         *span
+    }
+
+    /// The span of operand `index` of instruction `id`, numbered as `Inst.operands` lists them,
+    /// when lowering gave it one (an operand with syntax of its own: an argument, a field value).
+    pub fn operand_span(self: &Function, id: InstId, index: u32) ?SpanId {
+        let spans = self.operand_spans.as_slice()
+        var lo: usize = 0
+        var hi = spans.len
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let entry = spans.get(mid) ?? return None
+            if entry.key() < span_key(id, index) { lo = mid + 1 } else { hi = mid }
+        }
+        let found = spans.get(lo) ?? return None
+        if found.key() == span_key(id, index) { Some(found.span) } else { None }
     }
 
     /// The span of the terminator of `block`.
@@ -634,7 +702,14 @@ pub const Function = linear struct {
     fn encode_call(self: &mut Function, v: &Call) Stop!Rec {
         let first = self.keep_operands(v.args)?
         let at = count(self.calls.len())
-        self.calls.push(CallRec { callee: v.callee, first, len: count(v.args.len) })?
+        let rec = CallRec {
+            callee: v.callee,
+            first,
+            len: count(v.args.len),
+            in_unsafe: v.in_unsafe,
+            spawn: v.spawn,
+        }
+        self.calls.push(rec)?
         Ok(plain(.Call, 0, raw_or_none(v.dst), at, 0))
     }
 
@@ -754,7 +829,9 @@ pub const Function = linear struct {
         Call {
             dst: PlaceId.try_from(rec.a),
             callee: call.callee,
-            args: self.operand_run(call.first, call.len)
+            args: self.operand_run(call.first, call.len),
+            in_unsafe: call.in_unsafe,
+            spawn: call.spawn,
         }
     }
 
@@ -1113,6 +1190,27 @@ pub const Builder = linear struct {
         Ok(id)
     }
 
+    /// Gives operand `index` of instruction `id` (numbered as `Inst.operands` lists them) the
+    /// span `span`.  Operands are given spans in increasing (instruction, index) order.
+    pub fn operand_span(self: &mut Builder, id: InstId, index: u32, span: SpanId) Stop!void {
+        if not self.has_span(Some(span)) { return Err(self.ctx.bug("cir builder: a foreign span")) }
+        if id.raw() as usize >= self.function.insts.len() {
+            return Err(self.ctx.bug("cir builder: an operand span of a foreign instruction"))
+        }
+        var operands = List(Operand).init(self.ctx.alloc())
+        defer operands.deinit()
+        self.function.inst(id).operands(&mut operands)?
+        if index as usize >= operands.len() {
+            return Err(self.ctx.bug("cir builder: an operand span past the last operand"))
+        }
+        let entry = OperandSpan { inst: id, index, span }
+        if self.function.operand_spans.last() is Some(previous) and previous.key() >= entry.key() {
+            return Err(self.ctx.bug("cir builder: operand spans out of order"))
+        }
+        self.function.operand_spans.push(entry)?
+        Ok()
+    }
+
     /// What `end(term, span)` would refuse, if anything.
     pub fn check_end(self: &Builder, term: &Terminator, span: ?SpanId) ?Refusal {
         if self.open is None { return Some(.NoOpenBlock) }
@@ -1362,10 +1460,11 @@ fn mark_registers(function: &mut Function, types: &Types, ctx: &Ctx) Stop!void {
     }
 }
 
-test "an instruction record is 16 bytes, a place 8, a local 16, a span 12" {
+test "an instruction record is 16 bytes, a place 8, a local 16, a span 12, an operand's 12" {
     testing.expect_eq(16usize, Rec.size)?
     testing.expect_eq(8usize, PlaceRec.size)?
     testing.expect_eq(16usize, Local.size)?
     testing.expect_eq(12usize, Span.size)?
+    testing.expect_eq(12usize, OperandSpan.size)?
     expect Projection.size <= 12
 }

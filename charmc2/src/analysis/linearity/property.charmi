@@ -1,0 +1,236 @@
+// analysis.linearity.property: the analysis against a brute-force oracle on generated programs.
+//
+// Exports: nothing; the module is its tests.
+//
+// A generated function has a few linear locals and a few blocks whose edges go forward only, so
+// every path from the entry ends at the last block, which returns.  Each block opens or closes
+// some locals.  The oracle walks every path and accepts the function when, on each of them, every
+// local is closed only while it holds a value, opened only while it holds none, and holds none at
+// the return: every linear value is moved exactly once.  The analysis must report an error exactly
+// when the oracle rejects.
+
+import analysis.flow.flow.FnFlow
+import analysis.linearity.env.CallName
+import analysis.linearity.env.NoneAfter
+import analysis.linearity.linearity.check
+import analysis.linearity.report.Options
+import base.stop.Stop
+import cir.func.Function
+import cir.inst.Operand
+import cir.parse.parse
+import cir.types.Types
+import diag.buf.Buf
+import diag.diagnostic.message_of
+import std.str.format.FormatError
+import std.testing
+import types.facts.Nominals
+import types.key.TypeId
+import types.key.ValueId
+import types.kit.Kit
+
+const LOCALS: usize = 3
+const MAX_BLOCKS: u32 = 6
+const MAX_ACTIONS: u32 = 3
+const PROGRAMS: u32 = 400
+// One action in this many goes against the plan.
+const MISTAKE: u32 = 12
+// The number of the first linear local: `%0` is the condition, `%1` the result.
+const FIRST_LOCAL: u32 = 2
+
+// An environment that knows no function by name.
+const NoEnv = struct {
+    pub fn consumers(self: &NoEnv, ty: TypeId, out: &mut List(ValueId)) Stop!void { Ok() }
+    pub fn call_name(self: &NoEnv, callee: ValueId) ?CallName { None }
+    pub fn none_after(self: &NoEnv, callee: ValueId, args: []Operand) ?NoneAfter { None }
+}
+
+// What a block does to one local.
+const Action = struct {
+    local: u32,
+    open: bool,
+}
+
+// How a block ends.
+const End = enum {
+    Return,
+    Goto(u32),
+    Branch(u32, u32),
+}
+
+const Block = struct {
+    actions: []Action,
+    end: End,
+}
+
+// A linear congruential generator: the same seed gives the same programs.
+const Random = struct {
+    state: u64,
+
+    fn below(self: &mut Random, n: u32) u32 {
+        if n == 0 { return 0 }
+        self.state = self.state *% 6364136223846793005 +% 1442695040888963407
+        ((self.state >> 33) % (n as u64)).truncate(u32)
+    }
+}
+
+// A program of `count` blocks.
+fn generate(alloc: Allocator, random: &mut Random, count: u32) ![]Block {
+    var blocks = List(Block).init(alloc)
+    errdefer blocks.deinit()
+    // The locals holding a value after the blocks so far, in the order of their numbers: the
+    // actions mostly follow it, so that about half of the programs are right.
+    var held = [false, false, false]
+    for index in 0..count {
+        var actions = List(Action).init(alloc)
+        errdefer actions.deinit()
+        let last = index + 1 == count
+        for _ in 0..random.below(MAX_ACTIONS + 1) {
+            let local = random.below(LOCALS.truncate(u32))
+            let slot = held.get_mut(local as usize) ?? continue
+            let open = if random.below(MISTAKE) == 0 { *slot } else { not *slot }
+            *slot = open
+            actions.push(Action { local, open })?
+        }
+        if last {
+            for (local, value) in held.enumerate() {
+                if value and random.below(MISTAKE) != 0 {
+                    actions.push(Action { local: local.truncate(u32), open: false })?
+                }
+            }
+        }
+        blocks.push(Block { actions: actions.leak(), end: ending(random, index, count) })?
+    }
+    Ok(blocks.leak())
+}
+
+// The end of block `index` of `count`: the last returns, the others go to later blocks.
+fn ending(random: &mut Random, index: u32, count: u32) End {
+    let later = count - index - 1
+    if later == 0 { return End.Return }
+    if later == 1 or random.below(2) == 0 { return End.Goto(index + 1 + random.below(later)) }
+    let first = index + 1 + random.below(later - 1)
+    End.Branch(first, first + 1 + random.below(count - first - 1))
+}
+
+// True when every path from the entry moves every value exactly once: each path is walked
+// with the locals that hold a value.
+fn accepted(alloc: Allocator, blocks: []Block) !bool {
+    defer var work = List((u32, [LOCALS]bool)).init(alloc)
+    work.push((0, [false, false, false]))?
+    while work.pop() is Some((at, live)) {
+        var held = live
+        let block = blocks.get(at as usize) ?? continue
+        for action in block.actions {
+            let slot = held.get_mut(action.local as usize) ?? return Ok(false)
+            if *slot == action.open { return Ok(false) }
+            *slot = action.open
+        }
+        match block.end {
+            .Return => { for value in held { if value { return Ok(false) } } },
+            .Goto(next) => work.push((next, held))?,
+            .Branch(one, other) => {
+                work.push((one, held))?
+                work.push((other, held))?
+            },
+        }
+    }
+    Ok(true)
+}
+
+// The program as CIR text.
+fn written(alloc: Allocator, blocks: []Block) ![]u8 {
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    text.extend_from_slice(
+        "linear struct t::R { h: i32 }\ndeclare fn @t::open: fn(i32) t::R\ndeclare fn @t::close: fn(t::R) void\nfn @t::g (%0 \"c\": bool) %1: void {\n",
+    )?
+    for local in 0..LOCALS.truncate(u32) {
+        text.extend_from_slice(
+            line(
+                alloc,
+                fmt("    var %{} \"v{}\": t::R\n", FIRST_LOCAL + local, local).to_string(alloc),
+            ),
+        )?
+    }
+    for (index, block) in blocks.enumerate() {
+        text.extend_from_slice(line(alloc, fmt("bb{}:\n", index).to_string(alloc)))?
+        for action in block.actions {
+            let local = FIRST_LOCAL + action.local
+            let step = if action.open {
+                fmt("    %{} = call @t::open (const 0i32)\n", local).to_string(alloc)
+            } else {
+                fmt("    call @t::close (move %{})\n", local).to_string(alloc)
+            }
+            text.extend_from_slice(line(alloc, step))?
+        }
+        let end = match block.end {
+            .Return => fmt("    %1 = const void{{}}\n    return\n").to_string(alloc),
+            .Goto(next) => fmt("    goto bb{}\n", next).to_string(alloc),
+            .Branch(one, other) => fmt("    branch copy %0, bb{}, bb{}\n", one, other).to_string(
+                alloc,
+            ),
+        }
+        text.extend_from_slice(line(alloc, end))?
+    }
+    text.extend_from_slice("}\n")?
+    Ok(text.leak())
+}
+
+fn line(alloc: Allocator, built: FormatError!String) []u8 { message_of(alloc, built) }
+
+// `accepted` or `rejected`, then the program, for a failure message that shows it.
+fn verdict(alloc: Allocator, accepts: bool, text: []u8) []u8 {
+    line(
+        alloc,
+        fmt("{}:\n{}", if accepts { "accepted" } else { "rejected" }, text).to_string(alloc),
+    )
+}
+
+// True when the analysis reports no error for `function`.
+fn analysis_accepts(kit: &Kit, function: &Function, types: &Types) !bool {
+    let job = kit.ctx()
+    defer _ = job.finish()
+    defer var flow = FnFlow.build(&job, function, types)?
+    defer var buf = Buf.for_file(job.alloc())
+    let env = NoEnv {}
+    let result = check(NoEnv, &job, function, &flow, types, &env, Options {}, &mut buf)?
+    result.deinit()
+    for d in buf.as_slice() { if d.code.default_severity() == .Error { return Ok(false) } }
+    Ok(true)
+}
+
+// True when the analysis reports no error for the one function of `text`.
+fn accepts_text(kit: &Kit, text: []u8) !bool {
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = match parse(&ctx, &kit.pool, &kit.decls, text) {
+        Ok(parsed) => parsed,
+        Err(_) => return Err(error.Refused),
+    }
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+    analysis_accepts(kit, parsed.program.function(0) ?? return Err(error.NoFunction), &types)
+}
+
+test "generated programs: an error exactly when some path moves a value twice or never" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    var random = Random { state: 0x5eed }
+    var rejected: u32 = 0
+    for _ in 0..PROGRAMS {
+        let blocks = generate(ctx.alloc(), &mut random, 1 + random.below(MAX_BLOCKS))?
+        let expected = accepted(ctx.alloc(), blocks)?
+        if not expected { rejected += 1 }
+        let text = written(ctx.alloc(), blocks)?
+        let found = accepts_text(&kit, text)?
+        testing.expect_eq(
+            []u8,
+            verdict(ctx.alloc(), expected, text),
+            verdict(ctx.alloc(), found, text),
+        )?
+    }
+    // Both outcomes are exercised.
+    expect rejected > PROGRAMS / 10 and rejected < PROGRAMS - PROGRAMS / 10
+}

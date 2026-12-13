@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 import xcore
-from xcore import lang, text as T
+from xcore import clean_room, lang, text as T
 from xcore.cli import dispatch
 from xcore.text import (
     MAX_BODY, MAX_OUTLINE, Entry, entries_of, find_file, git, k_pattern, looks_like_path, missing_file, per_name,
@@ -71,7 +71,7 @@ def definition_hits(top: str, pattern: str, paths: list[str]) -> list[tuple[str,
                 missing_file(p)
             else:
                 specs.append(p)
-    res = subprocess.run(["git", "-C", top, "grep", "-nEw", pattern, "--", *specs], capture_output=True, text=True,
+    res = subprocess.run(["git", "-C", top, "grep", "-nEw", pattern, "--", *T.guard_specs(specs)], capture_output=True, text=True,
                          check=False)
     hits = []
     for row in res.stdout.splitlines():
@@ -207,12 +207,18 @@ def cmd_at(args: argparse.Namespace) -> int:
 
 def cmd_map(args: argparse.Namespace) -> int:
     """Each source file under a directory: its line count and the first line of its header comment."""
-    base = os.path.join(T.ROOT, args.dir) if not os.path.isdir(args.dir) else args.dir
+    given = args.dir or setting("nav", "map", ".")
+    base = os.path.join(T.ROOT, given) if not os.path.isdir(given) else given
     if not os.path.isdir(base):
-        sys.exit(f"x map: no such directory: {args.dir}")
+        sys.exit(f"x map: no such directory: {given}")
+    if args.dir:
+        clean_room.guard_file(base, T.ROOT)
+    clean_room.note_skipped(len(clean_room.covered(base, T.ROOT)))
+    if clean_room.is_skipped(base, T.ROOT):  # the default directory is itself forbidden
+        return 0
     rows = []
     for folder, dirs, files in os.walk(base):
-        dirs[:] = sorted(d for d in dirs if not d.startswith((".", "__")))
+        dirs[:] = sorted(d for d in dirs if not d.startswith((".", "__")) and not clean_room.is_skipped(os.path.join(folder, d), T.ROOT))
         for name in sorted(files):
             if not name.endswith(lang.source_extensions() + (".sh",)):
                 continue
@@ -263,7 +269,7 @@ class PatternRejected(Exception):
 
 def git_grep_hits(flags: list[str], pattern: str, paths: list[str], rev: str | None = None) -> dict[str, list[tuple[int, str]]]:
     """`git grep -n FLAGS PATTERN [REV] -- PATHS` as {file: [(line, text)]}; raises PatternRejected on an error."""
-    res = subprocess.run(["git", "-C", T.ROOT, "grep", "-nI", *flags, "-e", pattern, *([rev] if rev else []), "--", *paths],
+    res = subprocess.run(["git", "-C", T.ROOT, "grep", "-nI", *flags, "-e", pattern, *([rev] if rev else []), "--", *T.guard_specs(paths)],
                          capture_output=True, text=True, check=False)
     if res.returncode > 1:
         raise PatternRejected(res.stderr.strip() or f"rc={res.returncode}")
@@ -385,7 +391,7 @@ def closest_names(pattern: str, specs: list[str]) -> list[str]:
     words = IDENTIFIER.findall(pattern)
     if not words:
         return []
-    res = subprocess.run(["git", "-C", T.ROOT, "grep", "-ohIE", IDENTIFIER.pattern, "--", *specs],
+    res = subprocess.run(["git", "-C", T.ROOT, "grep", "-ohIE", IDENTIFIER.pattern, "--", *T.guard_specs(specs)],
                          capture_output=True, text=True, check=False)
     known = sorted(set(res.stdout.split()))
     return difflib.get_close_matches(max(words, key=len), known, n=CLOSEST_NAMES, cutoff=0.6)
@@ -694,7 +700,7 @@ def add_at(sub) -> None:
 
 def add_map(sub) -> None:
     m = sub.add_parser("map")
-    m.add_argument("dir", nargs="?", default=setting("nav", "map", "."))
+    m.add_argument("dir", nargs="?")
     m.add_argument("-k", metavar="PATTERN")
     m.set_defaults(run=cmd_map)
 

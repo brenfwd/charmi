@@ -1,0 +1,202 @@
+// backend.abi.aapcs: the AAPCS64 C convention (Arm IHI 0055, 6.8) and Apple's arm64 variant of
+// it ("Writing ARM64 code for Apple platforms"), as clang applies them.
+//
+// Exports, each imported by name (`import backend.abi.aapcs.aapcs`): `aapcs`, `aapcs_scalar`,
+// `aapcs_scalar_result`, `AAPCS_INTS`, `AAPCS_FLOATS`.
+//
+// Both:
+// - Integers, `bool` and pointers take the next of 8 integer registers (`x0`-`x7`), floats the
+//   next of 8 float registers (`v0`-`v7`).  `i128` takes two integer registers.
+// - A homogeneous float aggregate (1 to 4 floats of one type) takes one float register per
+//   member, all or none: when they do not fit, no float register is used any more (NSRN = 8)
+//   and the value goes to the stack.
+// - Another aggregate of at most 16 bytes takes one integer register per 8 bytes, all or none:
+//   when they do not fit, no integer register is used any more (NGRN = 8) and the value goes to
+//   the stack.  A larger one is copied, and the copy's address travels as an integer argument.
+// - Results: `x0`, `x0`-`x1`, `v0`, `v0`-`v3` for a float aggregate, `x0`-`x1` for an aggregate
+//   of at most 16 bytes; a larger one is written where `x8` says (`Sret`).
+// Linux (AAPCS64):
+// - `i128` and an aggregate aligned to 16 start at an even register; every stack slot is a
+//   multiple of 8 bytes and aligned to 8 (16 for those).  Nothing is extended.
+// - A variadic call places its arguments as any other call.
+// Apple:
+// - No even register for `i128` or 16-aligned aggregates.  A scalar on the stack takes its own
+//   size and alignment (a `u8` one byte), a float aggregate its size at its member's alignment.
+//   The caller extends `bool`, `i8`, `u8`, `i16` and `u16` to 32 bits.
+// - Every variadic argument goes on the stack, in a slot rounded to 8 bytes and aligned to 8
+//   (16 for `i128`); a larger aggregate is copied and its address goes on the stack.
+
+import backend.abi.parts.Part
+import backend.abi.place.Builder
+import backend.abi.place.Call
+import backend.abi.place.Extras
+import backend.abi.place.chunk_bytes
+import backend.abi.place.round8
+import backend.abi.place.scalar_ext
+import backend.abi.shape.Ext
+import base.ctx.Ctx
+import base.stop.Stop
+import targets.target.CAbi
+import types.abi.AbiClass
+import types.abi.Aggregate
+import types.abi.FloatMembers
+import types.abi.Scalar
+
+/// The integer argument registers: `x0` to `x7`.
+pub const AAPCS_INTS: u32 = 8
+/// The float argument registers: `v0` to `v7`.
+pub const AAPCS_FLOATS: u32 = 8
+
+/// Places the pieces of `call` by AAPCS64 (`abi` `.Aapcs64`) or Apple's variant (`.AppleArm64`).
+pub fn aapcs(ctx: &Ctx, b: &mut Builder, call: &Call, abi: CAbi) Stop!Extras {
+    let apple = abi == .AppleArm64
+    var extras = Extras.NONE
+    match call.result {
+        .Zero => {},
+        .Scalar(scalar) => aapcs_scalar_result(b, scalar, scalar_ext(abi, scalar))?,
+        .Vector(_) => return Err(ctx.unimplemented("abi: a vector in a C signature")),
+        .Aggregate(aggregate) => {
+            if aggregate.float_members() is Some(members) {
+                let bytes = member_bytes(members)
+                for index in 0..members.count { b.result_float(index * bytes, bytes)? }
+            } else if aggregate.size <= 16 {
+                for index in 0..chunks(&aggregate) {
+                    b.result_int(index * 8, chunk_bytes(aggregate.size, index), .None)?
+                }
+            } else {
+                extras.result_pointer = Some(Part.Sret)
+            }
+        },
+    }
+    for (index, class) in call.params.enumerate() {
+        ctx.check()?
+        param(ctx, b, class, abi, apple and call.is_variadic(index))?
+        b.close()?
+    }
+    Ok(extras)
+}
+
+// One argument; `on_stack` for Apple's variadic arguments.
+fn param(ctx: &Ctx, b: &mut Builder, class: AbiClass, abi: CAbi, on_stack: bool) Stop!void {
+    let apple = abi == .AppleArm64
+    match class {
+        .Zero => Ok(),
+        .Scalar(scalar) => {
+            let ext = scalar_ext(abi, scalar)
+            if on_stack {
+                variadic_scalar(b, scalar, ext)
+            } else {
+                aapcs_scalar(b, scalar, ext, apple)
+            }
+        },
+        .Vector(_) => Err(ctx.unimplemented("abi: a vector in a C signature")),
+        .Aggregate(aggregate) => {
+            if on_stack {
+                variadic_aggregate(b, &aggregate)
+            } else {
+                aggregate_arg(b, &aggregate, apple)
+            }
+        },
+    }
+}
+
+/// A scalar argument by AAPCS64's rule, or Apple's when `apple`.
+pub fn aapcs_scalar(b: &mut Builder, scalar: Scalar, ext: Ext, apple: bool) Stop!void {
+    let bytes = scalar.bytes(8)
+    match scalar {
+        .Int(.I128) | .Int(.U128) => {
+            if not apple { b.align_pair() }
+            if b.has_ints(2) {
+                b.int(0, 8, .None)?
+                b.int(8, 8, .None)
+            } else {
+                b.give_up_ints()
+                b.slot(0, 16, .None, 16, 16)
+            }
+        },
+        .Float(_) => if b.has_floats(1) {
+            b.float(0, bytes)
+        } else {
+            stack_scalar(b, bytes, .None, apple)
+        },
+        .Bool | .Int(_) | .Pointer => if b.has_ints(1) {
+            b.int(0, bytes, ext)
+        } else {
+            stack_scalar(b, bytes, ext, apple)
+        },
+    }
+}
+
+/// A scalar result: `x0` (`x0`-`x1` for `i128`) or `v0`.
+pub fn aapcs_scalar_result(b: &mut Builder, scalar: Scalar, ext: Ext) Stop!void {
+    match scalar {
+        .Int(.I128) | .Int(.U128) => {
+            b.result_int(0, 8, .None)?
+            b.result_int(8, 8, .None)
+        },
+        .Float(_) => b.result_float(0, scalar.bytes(8)),
+        .Bool | .Int(_) | .Pointer => b.result_int(0, scalar.bytes(8), ext),
+    }
+}
+
+// A scalar in the stack area: an 8-byte slot on Linux, its own size on Apple.
+fn stack_scalar(b: &mut Builder, bytes: u32, ext: Ext, apple: bool) Stop!void {
+    let size = if apple { bytes } else { 8 }
+    b.slot(0, bytes, ext, size, size)
+}
+
+// An aggregate argument: a float aggregate in float registers, a small one in integer registers,
+// a large one by the address of a copy.
+fn aggregate_arg(b: &mut Builder, aggregate: &Aggregate, apple: bool) Stop!void {
+    let size = aggregate.size.truncate(u32)
+    if aggregate.float_members() is Some(members) {
+        let bytes = member_bytes(members)
+        if b.has_floats(members.count) {
+            for index in 0..members.count { b.float(index * bytes, bytes)? }
+            return Ok()
+        }
+        b.give_up_floats()
+        return if apple {
+            b.slot(0, size, .None, size, bytes)
+        } else {
+            b.slot(0, size, .None, round8(aggregate.size), 8)
+        }
+    }
+    if aggregate.size > 16 { return b.by_copy(size, 8) }
+    let wide = aggregate.align == 16
+    if wide and not apple { b.align_pair() }
+    let count = chunks(aggregate)
+    if b.has_ints(count) {
+        for index in 0..count { b.int(index * 8, chunk_bytes(aggregate.size, index), .None)? }
+        return Ok()
+    }
+    b.give_up_ints()
+    b.slot(0, size, .None, round8(aggregate.size), if wide { 16 } else { 8 })
+}
+
+// A variadic scalar on Apple: an 8-byte slot (16 for `i128`).
+fn variadic_scalar(b: &mut Builder, scalar: Scalar, ext: Ext) Stop!void {
+    let bytes = scalar.bytes(8)
+    let size = round8(bytes as u64)
+    b.slot(0, bytes, ext, size, size)
+}
+
+// A variadic aggregate on Apple: at most 16 bytes in a slot rounded to 8, a larger one by the
+// address of a copy in an 8-byte slot.
+fn variadic_aggregate(b: &mut Builder, aggregate: &Aggregate) Stop!void {
+    let size = aggregate.size.truncate(u32)
+    if aggregate.size > 16 and aggregate.float_members() is None {
+        return b.by_copy_on_stack(size, 8)
+    }
+    b.slot(0, size, .None, round8(aggregate.size), if aggregate.align == 16 { 16 } else { 8 })
+}
+
+fn member_bytes(members: FloatMembers) u32 {
+    match members.kind {
+        .F32 => 4,
+        .F64 => 8,
+    }
+}
+
+// The number of 8-byte chunks of an aggregate.
+fn chunks(aggregate: &Aggregate) u32 { round8(aggregate.size) / 8 }

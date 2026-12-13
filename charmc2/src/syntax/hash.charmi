@@ -1,6 +1,7 @@
 // syntax.hash: what an item is, as a fingerprint.
 //
-// Exports, each imported by name (`import syntax.hash.item_hash`): `item_hash`, `doc_hash`.
+// Exports, each imported by name (`import syntax.hash.item_hash`): `item_hash`, `doc_hash`,
+// `head_hash`, `body_hash`.
 //
 // `item_hash` covers an item's token kinds and token texts in order, and nothing else: not
 // offsets, not spacing, not comments, not where lines break.  Two items that differ only in
@@ -12,6 +13,14 @@
 // right before a closing `)`, `]` or `}`, a comma right after a `}` (between match arms), a
 // comma directly inside the braces of an `interface` or an `extern` block (between members),
 // and empty captures `||` after `fn`.
+//
+// `head_hash` and `body_hash` split one declaration (a function, a constant, a test, a closure, a
+// type body; top-level or nested) by the same rules.  The body is the block of a function, test or
+// closure, or the initializer of a constant whose value is not a type body; the head is the rest
+// of the declaration with its attributes and visibility.  Neither covers the body of a function
+// or constant declared in a type body inside it: that declaration has its own hashes, so an edit
+// inside one method's body changes that method's body hash and no other hash.  A body left out is
+// hashed as one marker token, so a function with a body and an intrinsic without one differ.
 //
 // `doc_hash` covers the `///` comments of an item: those before it and those inside it.  A
 // `@doc(..)` attribute is tokens, and so is in `item_hash`.
@@ -25,7 +34,11 @@ import syntax.token.Tok
 import syntax.token.TokenKind
 import syntax.tree.Item
 import syntax.tree.ItemId
+import syntax.tree.Node
 import syntax.tree.Syntax
+import syntax.view.ClosureView
+import syntax.view.Decl
+import syntax.view.FnView
 
 fn tok_of(raw: u32) Tok { Tok.try_from(raw) ?? Tok.from(0) }
 
@@ -93,6 +106,17 @@ fn is_layout(syn: &Syntax, tok: Tok, has_prev: bool) bool {
     }
 }
 
+// One token: its kind and its text, or a group's tokens.
+fn hash_token(syn: &Syntax, tok: Tok, hasher: &mut Hasher) void {
+    let kind = syn.token_kind(tok)
+    hasher.update_u8(kind as u8)
+    match kind {
+        .Group => hash_group(syn, tok, true, hasher),
+        .CodeGroup => hash_group(syn, tok, false, hasher),
+        _ => hasher.update_bytes(syn.token_text(tok)),
+    }
+}
+
 /// The fingerprint of the item's tokens: their kinds and texts in order.
 pub fn item_hash(syn: Syntax, item: ItemId) Fingerprint {
     var hasher = Hasher.init()
@@ -100,17 +124,127 @@ pub fn item_hash(syn: Syntax, item: ItemId) Fingerprint {
     var nesting = Nesting {}
     for raw in found.first_tok.raw()..found.last_tok.raw() + 1 {
         let tok = tok_of(raw)
-        let kind = syn.token_kind(tok)
-        let member_comma = nesting.step(kind)
+        let member_comma = nesting.step(syn.token_kind(tok))
         if member_comma or is_layout(&syn, tok, raw > found.first_tok.raw()) { continue }
-        hasher.update_u8(kind as u8)
-        match kind {
-            .Group => hash_group(&syn, tok, true, &mut hasher),
-            .CodeGroup => hash_group(&syn, tok, false, &mut hasher),
-            _ => hasher.update_bytes(syn.token_text(tok)),
-        }
+        hash_token(&syn, tok, &mut hasher)
     }
     hasher.finish()
+}
+
+// The marker that stands for a body left out of a hash: no token kind has this byte.
+const LEFT_OUT: u8 = 0xff
+
+// The body node of the declaration `core`: a block or an initializer.
+fn body_of(syn: &Syntax, core: Node) ?Node {
+    match syn.kind(core) {
+        .Fn | .Family => {
+            let view = FnView.from(*syn, core)?
+            view.body()
+        },
+        .Test | .Bench | .Fuzz => syn.child(core, 1),
+        .Closure => {
+            let view = ClosureView.from(*syn, core)?
+            view.body()
+        },
+        .Const => {
+            let value = syn.child(core, 1)?
+            if is_type_body(syn, value) { None } else { Some(value) }
+        },
+        _ => None,
+    }
+}
+
+// True for a type body, under its attributes.
+fn is_type_body(syn: &Syntax, node: Node) bool {
+    let core = Decl.from(*syn, node).core
+    match syn.kind(core) {
+        .StructType | .EnumType | .UnionType | .InterfaceType => true,
+        _ => false,
+    }
+}
+
+// The first node of the subtree of `node`.
+fn subtree_first(syn: &Syntax, node: Node) Node {
+    var at = node
+    while syn.children(at).next() is Some(child) { at = child }
+    at
+}
+
+// The token ranges left out of a hash of the subtree of `root`: `skip` (a body, when given) and
+// the bodies of the declarations of the type bodies inside, in token order.
+fn left_out(syn: &Syntax, root: Node, skip: ?Node, out: &mut List((u32, u32))) AllocError!void {
+    if skip is Some(body) {
+        out.push((syn.tree.first_token(body).raw(), syn.tree.last_token(body).raw()))?
+    }
+    let first = subtree_first(syn, root).raw()
+    for raw in first..root.raw() + 1 {
+        let node = Node.try_from(raw) ?? continue
+        if not is_type_body(syn, node) or Decl.from(*syn, node).core != node { continue }
+        var members = syn.list(node)
+        while members.next() is Some(member) {
+            let body = body_of(syn, Decl.from(*syn, member).core) ?? continue
+            out.push((syn.tree.first_token(body).raw(), syn.tree.last_token(body).raw()))?
+        }
+    }
+    out.sort_unstable_with(fn (a: &(u32, u32), b: &(u32, u32)) bool { a.0 < b.0 })
+    Ok()
+}
+
+// The tokens from `first` to `last` but those of `skip`, each skipped run as one marker.
+fn hash_range(syn: &Syntax, first: u32, last: u32, skip: []((u32, u32))) Fingerprint {
+    var hasher = Hasher.init()
+    var raw = first
+    var next: usize = 0
+    while raw <= last {
+        if skip.get(next) is Some(range) and range.0 <= raw {
+            if range.1 >= raw {
+                hasher.update_u8(LEFT_OUT)
+                raw = range.1 + 1
+            }
+            next += 1
+            continue
+        }
+        hash_token(syn, tok_of(raw), &mut hasher)
+        raw += 1
+    }
+    hasher.finish()
+}
+
+/// The fingerprint of the head of the declaration `decl` (its outermost node: the first
+/// attribute, the visibility or the declaration itself): its tokens but its body's and the
+/// bodies of the declarations in type bodies inside it.  `alloc` holds the list of left-out ranges.
+pub fn head_hash(alloc: Allocator, syn: Syntax, decl: Node) AllocError!Fingerprint {
+    let body = body_of(&syn, Decl.from(syn, decl).core)
+    var skip = List((u32, u32)).init(alloc)
+    defer skip.deinit()
+    left_out(&syn, decl, body, &mut skip)?
+    Ok(
+        hash_range(
+            &syn,
+            syn.tree.first_token(decl).raw(),
+            syn.tree.last_token(decl).raw(),
+            skip.as_slice(),
+        ),
+    )
+}
+
+/// The fingerprint of the body of the declaration `decl`, with the bodies of the declarations in
+/// type bodies inside it left out; `None` for a declaration without a body.
+pub fn body_hash(alloc: Allocator, syn: Syntax, decl: Node) AllocError!?Fingerprint {
+    let body = body_of(&syn, Decl.from(syn, decl).core) ?? return Ok(None)
+    var skip = List((u32, u32)).init(alloc)
+    defer skip.deinit()
+    left_out(&syn, body, None, &mut skip)?
+    Ok(
+        Some(
+            hash_range(
+                &syn,
+                syn.tree.first_token(body).raw(),
+                syn.tree.last_token(body).raw(),
+                skip.as_slice(),
+            ),
+        ),
+    )
 }
 
 /// The fingerprint of the item's doc comments: the `///` lines before it and inside it.
@@ -137,6 +271,59 @@ fn hashes(alloc: Allocator, source: []u8, out: &mut [2]Fingerprint) !void {
         out[1] = doc_hash(syn, first)
         Ok()
     })
+}
+
+// The head and body hashes of every declaration of `source` whose name or keyword starts at a
+// line's first column, in order, after the first top-level item.
+fn split_hashes(alloc: Allocator, source: []u8, out: &mut List(Fingerprint)) !void {
+    with_syntax(alloc, source, fn |alloc, out| (syn) {
+        if collect_split(alloc, syn, out) is Err(_) { return Err(testing.fail("out of memory")) }
+        Ok()
+    })
+}
+
+fn collect_split(alloc: Allocator, syn: Syntax, out: &mut List(Fingerprint)) AllocError!void {
+    let first = syn.items().get(0) ?? return Ok()
+    let root = Decl.from(syn, first.root).core
+    let body = syn.child(root, 1) ?? return Ok()
+    out.push(head_hash(alloc, syn, first.root)?)?
+    var members = syn.list(Decl.from(syn, body).core)
+    while members.next() is Some(member) {
+        out.push(head_hash(alloc, syn, member)?)?
+        out.push(body_hash(alloc, syn, member)? ?? Hasher.init().finish())?
+    }
+    Ok()
+}
+
+// True when both lists have equal fingerprints at `i`.
+fn same_at(a: &List(Fingerprint), b: &List(Fingerprint), i: usize) bool {
+    let left = a.get(i) ?? return false
+    let right = b.get(i) ?? return false
+    left.eql(right)
+}
+
+test "an edit in one method's body changes that body hash only" (alloc: Allocator) {
+    let base =
+        "const S = struct {\n    x: u32,\n    fn a(self: &S) u32 { self.x + 1 }\n    fn b() u32 { 2 }\n}\n"
+    let edited =
+        "const S = struct {\n    x: u32,\n    fn a(self: &S) u32 { self.x + 7 }\n    fn b() u32 { 2 }\n}\n"
+    let signed =
+        "const S = struct {\n    x: u32,\n    fn a(self: &S) u64 { self.x + 1 }\n    fn b() u32 { 2 }\n}\n"
+    defer var one = List(Fingerprint).init(alloc)
+    defer var two = List(Fingerprint).init(alloc)
+    defer var three = List(Fingerprint).init(alloc)
+    split_hashes(alloc, base, &mut one)?
+    split_hashes(alloc, edited, &mut two)?
+    split_hashes(alloc, signed, &mut three)?
+    // [S head, x head, x body, a head, a body, b head, b body]
+    testing.expect_eq(7usize, one.len())?
+    for i in 0usize..7 {
+        expect same_at(&one, &two, i) == (i != 4)
+    }
+    // A signature is part of the method's head and of the type's.
+    expect not same_at(&one, &three, 0)
+    expect not same_at(&one, &three, 3)
+    expect same_at(&one, &three, 4)
 }
 
 test "layout, comments and the commas the formatter adds change no item hash; a doc comment changes the doc hash only" (

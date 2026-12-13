@@ -1,0 +1,256 @@
+// index.repo_test: the module graphs of the repository's standard library, packages and examples.
+//
+// Each is built from the files on disk (the test runs in `charmc2/`) and rendered as
+// `index.graph_test` renders a fixture; the rendering is compared with a stored listing in
+// `fixtures/repo/`.  The graph of `std/` starts from every file of `std/` and lists what each
+// import names; the graph of a package under `pkg/` starts from every file of its `src/`; the
+// graph of an example starts from its file, with the modules every program loads (`std.meta`, and
+// `std.env` unless `main` takes no `env`), as the installed compiler's `charmi debug modules`
+// does.  The listings of packages and examples name the modules only.
+
+import base.ctx.Scratch
+import base.stop.Stop
+import index.graph.PackageInput
+import index.graph_test.render_build
+import index.lookup.RootSpec
+import index.lookup.join
+import source.fsloader.FsLoader
+import source.loader.Loader
+import std.mem
+import std.testing.expect
+
+const LISTINGS = @embed_dir("fixtures/repo")
+
+// The tests run in `charmc2/`.
+const STD = RootSpec { kind: .Std, dir: "../std", mount: "std", id: "" }
+const STD_ONLY: []RootSpec = &[STD]
+
+// The first-party package `web` as its dependents see it: its own modules unprefixed in its view.
+const WEB_ROOTS: []RootSpec = &[
+    RootSpec { kind: .Dependency, dir: "../pkg/web/src", mount: "", id: "" },
+    STD,
+]
+
+// Every `.charmi` file below `dir`, in byte order, appended to `out` (separated by newlines).
+fn files_below(alloc: Allocator, loader: dyn &Loader, dir: []u8, out: &mut List(u8)) Stop!void {
+    var pending = List(List(u8)).init(alloc)
+    defer pending.deinit()
+    pending.push(List(u8).from_slice(alloc, dir)?)?
+    while pending.pop() is Some(here) {
+        defer here.deinit()
+        let names = match loader.list(alloc, here.as_slice()) {
+            Ok(found) => found,
+            Err(_) => continue,
+        }
+        defer names.deinit()
+        // Pushed in reverse, so that the walk visits directories in byte order.
+        var i = names.len()
+        while i > 0 {
+            i -= 1
+            var path = List(u8).init(alloc)
+            if join(&mut path, here.as_slice(), names.get(i) ?? "") is Err(e) {
+                path.deinit()
+                return Err(e)
+            }
+            let is_dir = if loader.list(alloc, path.as_slice()) is Ok(inner) {
+                inner.deinit()
+                true
+            } else {
+                false
+            }
+            if is_dir {
+                pending.push(path)?
+            } else {
+                let added = if mem.ends_with(path.as_slice(), ".charmi") {
+                    add_line(out, path.as_slice())
+                } else {
+                    Ok()
+                }
+                path.deinit()
+                added?
+            }
+        }
+    }
+    Ok()
+}
+
+// Appends `line` and a newline to `out`.
+fn add_line(out: &mut List(u8), line: []u8) Stop!void {
+    out.extend_from_slice(line)?
+    out.push(b'\n')?
+    Ok()
+}
+
+// The lines of `text`.
+fn lines(text: []u8, out: &mut List([]u8)) Stop!void {
+    var rest = text
+    while mem.index_of(u8, rest, b'\n') is Some(at) {
+        out.push(rest.slice(0, at) ?? "")?
+        rest = rest.slice(at + 1, rest.len) ?? ""
+    }
+    if rest.len > 0 { out.push(rest)? }
+    Ok()
+}
+
+// Appends the rendering of the graph of package `name` (roots `roots`, besides `std`) built from
+// `entries` (with `loads` loaded) to `out`, under a heading; its diagnostics are built in `messages`.
+fn add_graph(
+    alloc: Allocator,
+    messages: Allocator,
+    loader: dyn &Loader,
+    heading: []u8,
+    name: []u8,
+    roots: []RootSpec,
+    entries: [][]u8,
+    loads_env: ?bool,
+    with_imports: bool,
+    out: &mut List(u8),
+) Stop!void {
+    let inputs = [
+        PackageInput { name, roots, note: None, dev_dependencies: &[] },
+        PackageInput { name: "std", roots: STD_ONLY, note: None, dev_dependencies: &[] },
+        PackageInput { name: "web", roots: WEB_ROOTS, note: None, dev_dependencies: &[] },
+    ]
+    let first: []PackageInput = if name == "std" { inputs.slice(1, 2) ?? &[] } else { &inputs }
+    var starts = List((u32, []u8)).init(alloc)
+    defer starts.deinit()
+    for entry in entries { starts.push((0, entry))? }
+    var loads = List((u32, []u8)).init(alloc)
+    defer loads.deinit()
+    if loads_env is Some(env_too) {
+        loads.push((0, "std.meta"))?
+        if env_too { loads.push((0, "std.env"))? }
+    }
+    let rendered = render_build(
+        alloc,
+        messages,
+        first,
+        starts.as_slice(),
+        loads.as_slice(),
+        loader,
+        with_imports,
+    )?
+    defer rendered.deinit()
+    out.extend_from_slice("=== ")?
+    out.extend_from_slice(heading)?
+    out.push(b'\n')?
+    out.extend_from_slice(rendered.as_slice())?
+    Ok()
+}
+
+// Compares `got` with the listing `name`; prints it between marker lines when they differ.
+fn compare(env: &Env, name: []u8, got: []u8) bool {
+    let want = LISTINGS.get(name) ?? ""
+    if got == want { return true }
+    env.eprintln("=== {}\n{}=== end", name, got)
+    false
+}
+
+test "the graph of std is its listing" (env: &Env) {
+    let alloc = env.allocator()
+    // Declared before the loader (see `render_build`).
+    defer var messages = Scratch.init(alloc)?
+    let loader = FsLoader.init(env.fs())
+    var found = List(u8).init(alloc)
+    defer found.deinit()
+    files_below(alloc, &loader, "../std", &mut found)?
+    var entries = List([]u8).init(alloc)
+    defer entries.deinit()
+    lines(found.as_slice(), &mut entries)?
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    add_graph(
+        alloc,
+        messages.allocator(),
+        &loader,
+        "std",
+        "std",
+        STD_ONLY,
+        entries.as_slice(),
+        None,
+        true,
+        &mut out,
+    )?
+    expect compare(env, "std.expect", out.as_slice())
+}
+
+test "the graph of each package is its listing" (env: &Env) {
+    let alloc = env.allocator()
+    // Declared before the loader (see `render_build`).
+    defer var messages = Scratch.init(alloc)?
+    let loader = FsLoader.init(env.fs())
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    let packages = loader.list(alloc, "../pkg")?
+    defer packages.deinit()
+    for i in 0..packages.len() {
+        let name = packages.get(i) ?? continue
+        var src = List(u8).init(alloc)
+        defer src.deinit()
+        src.extend_from_slice("../pkg/")?
+        src.extend_from_slice(name)?
+        src.extend_from_slice("/src")?
+        var found = List(u8).init(alloc)
+        defer found.deinit()
+        files_below(alloc, &loader, src.as_slice(), &mut found)?
+        var entries = List([]u8).init(alloc)
+        defer entries.deinit()
+        lines(found.as_slice(), &mut entries)?
+        // A first-party package may depend on `web` (`web = "toolchain"`).
+        let roots = [
+            RootSpec { kind: .Own, dir: src.as_slice(), mount: "", id: "" },
+            RootSpec { kind: .Dependency, dir: "../pkg/web/src", mount: "web", id: "" },
+            STD,
+        ]
+        add_graph(
+            alloc,
+            messages.allocator(),
+            &loader,
+            name,
+            name,
+            &roots,
+            entries.as_slice(),
+            None,
+            false,
+            &mut out,
+        )?
+    }
+    expect compare(env, "pkg.expect", out.as_slice())
+}
+
+test "the graph of each example is its listing" (env: &Env) {
+    let alloc = env.allocator()
+    // Declared before the loader (see `render_build`).
+    defer var messages = Scratch.init(alloc)?
+    let loader = FsLoader.init(env.fs())
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    let examples = loader.list(alloc, "../examples")?
+    defer examples.deinit()
+    let roots = [RootSpec { kind: .Own, dir: "../examples", mount: "", id: "" }, STD]
+    for i in 0..examples.len() {
+        let name = examples.get(i) ?? continue
+        if not mem.ends_with(name, ".charmi") { continue }
+        var path = List(u8).init(alloc)
+        defer path.deinit()
+        join(&mut path, "../examples", name)?
+        let entries = [path.as_slice()]
+        let source = loader.read(alloc, path.as_slice())?
+        // A `main` without `env` does not load `std.env`.
+        let env_too = mem.index_of_slice(u8, source.as_slice(), "fn main()") is None
+        source.deinit()
+        add_graph(
+            alloc,
+            messages.allocator(),
+            &loader,
+            name,
+            "app",
+            &roots,
+            &entries,
+            Some(env_too),
+            false,
+            &mut out,
+        )?
+    }
+    expect compare(env, "examples.expect", out.as_slice())
+}

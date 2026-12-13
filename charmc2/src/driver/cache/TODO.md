@@ -11,7 +11,6 @@ names describe the previous implementation; this contract replaces them, and the
 
 | Entry | Key | Holds |
 |---|---|---|
-| file | content hash of a source file | tokens, tree, index |
 | query results | the session's query table: per result, its fingerprint and the fingerprints it read | values of the queries marked cacheable; diagnostics |
 | function | `cir.fingerprint` + the summaries it used + settings | `Proofs`, `Defers`, the function's summary, its diagnostics |
 | code | function fingerprint + tables + target + back end + options | the emitted function (machine code or bitcode) |
@@ -50,3 +49,10 @@ All keys are built from content hashes and stable names; none contains an absolu
 - Corruption tests: truncated, bit-flipped and wrong-key entries are ignored and replaced.
 - Remote cache tests against a local file store and a local HTTP server, including a server that returns a
   wrong body.
+
+## Decided: source files are not cached between sessions
+
+Lexing, parsing and indexing are fast enough to redo (the parser reads more than two million lines a second on
+one core; the index of a whole program is tens of milliseconds), so there is no per-file entry: a cold session
+parses and indexes every reachable file, in parallel, and reuse starts at the query table.  Inside a
+long-lived session a file's tree and index are kept by content key.  `index/` records the measured numbers.

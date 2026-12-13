@@ -1,0 +1,120 @@
+// backend.obj.llvm_test: the readers take objects that LLVM wrote.
+//
+// `fixtures/llvm/frames.c`, compiled by clang 21 with
+//
+//     clang --target=T -c -O1 -ffunction-sections -fstack-size-section \
+//         -fno-asynchronous-unwind-tables -fno-stack-protector -fno-ident frames.c -o frames_NAME.o
+//
+// for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `arm64-apple-macos11`.  These
+// objects have what the stack-bound check reads: one code section per function, LLVM's
+// `.stack_sizes` sections (ELF) relocated against them, calls between the functions, and a
+// thread-local variable; and sections this directory never writes, kept by name.
+
+import backend.obj.elf_read.read_elf
+import backend.obj.macho_read.read_macho
+import backend.obj.object.ObjectFile
+import backend.obj.object.ReadTarget
+import std.mem
+import std.testing
+
+const OBJECTS = @embed_dir("fixtures/llvm")
+
+// True when a call relocation in `file` targets the symbol named `callee`.
+fn calls(file: &ObjectFile, callee: []u8) bool {
+    for r in file.relocs() {
+        let kind = r.kind ?? continue
+        if kind != .X86Call32 and kind != .A64Call26 { continue }
+        if r.to is ReadTarget.Symbol(id) and
+            file.symbol(id) is Some(sym) and
+            file.symbol_name(&sym) == callee {
+            return true
+        }
+    }
+    false
+}
+
+// True when `file` defines `name` as a symbol of `kind` (the kind is not checked in Mach-O, which
+// records none, unless thread-local).
+fn defines(file: &ObjectFile, name: []u8) bool {
+    for sym in file.symbols() {
+        if file.symbol_name(&sym) == name and sym.section is Some(_) { return true }
+    }
+    false
+}
+
+// The number of `.stack_sizes` relocations against a function's own code section.
+fn stack_size_entries(file: &ObjectFile) usize {
+    var n: usize = 0
+    for r in file.relocs() {
+        let s = file.section(r.section) ?? continue
+        if file.section_name(&s) != ".stack_sizes" { continue }
+        if r.to is ReadTarget.Section(id) and file.section(id) is Some(code) {
+            let name = file.section_name(&code)
+            if name == ".text.leaf" or name == ".text.caller" { n += 1 }
+        }
+    }
+    n
+}
+
+fn has_thread_local(file: &ObjectFile, name: []u8) bool {
+    for sym in file.symbols() {
+        if file.symbol_name(&sym) == name and sym.kind == .ThreadLocal { return true }
+    }
+    false
+}
+
+test "LLVM's ELF objects read with their functions, calls and stack sizes" (alloc: Allocator) {
+    for name in ["frames_x86_64_elf.o", "frames_aarch64_elf.o"] {
+        let bytes = OBJECTS.get(name) ?? return Err(testing.fail("a fixture object is missing"))
+        let file = read_elf(alloc, bytes)?
+        defer file.deinit()
+        testing.expect(defines(&file, "leaf") and defines(&file, "caller"))?
+        testing.expect(calls(&file, "leaf"))?
+        testing.expect_eq(usize, 2, stack_size_entries(&file))?
+        testing.expect(has_thread_local(&file, "depth") and file.stack_note)?
+        testing.expect(file.find_section(".llvm_addrsig") is Some(_))?
+    }
+}
+
+test "LLVM's Mach-O object reads with its functions, calls and thread-local variable" (
+    alloc: Allocator,
+) {
+    let bytes = OBJECTS.get("frames_aarch64_macho.o")
+        ?? return Err(testing.fail("a fixture object is missing"))
+    let file = read_macho(alloc, bytes)?
+    defer file.deinit()
+    testing.expect(defines(&file, "leaf") and defines(&file, "caller"))?
+    testing.expect(calls(&file, "leaf"))?
+    testing.expect(has_thread_local(&file, "depth"))?
+    testing.expect(file.find_section("__TEXT,__text") is Some(_))?
+}
+
+// The listing of `name` as read; `fixtures/llvm/NAME.listing` records it.
+fn listing_of(alloc: Allocator, name: []u8, bytes: []u8) !List(u8) {
+    let file = if mem.ends_with(name, "_macho.o") {
+        read_macho(alloc, bytes)?
+    } else {
+        read_elf(alloc, bytes)?
+    }
+    defer file.deinit()
+    Ok(file.listing(alloc)?)
+}
+
+test "the listings of LLVM's objects are as recorded" (env: &Env) {
+    let alloc = env.allocator()
+    var failed: usize = 0
+    for e in OBJECTS.entries() {
+        if not mem.ends_with(e.path, ".o") { continue }
+        let got = listing_of(alloc, e.path, e.bytes)?
+        defer got.deinit()
+        var want_path = List(u8).init(alloc)
+        defer want_path.deinit()
+        want_path.extend_from_slice(e.path.slice(0, e.path.len - 2) ?? e.path)?
+        want_path.extend_from_slice(".listing")?
+        if got.as_slice() != (OBJECTS.get(want_path.as_slice()) ?? "") {
+            failed += 1
+            env.eprintln("=== {}\n{}=== end", want_path.as_slice(), got.as_slice())
+        }
+    }
+    testing.expect_eq(0usize, failed)?
+}

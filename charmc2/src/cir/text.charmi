@@ -13,7 +13,7 @@
 // -------
 //
 //     program   = { definition } { item }                  `definition`: an item of `types.text`
-//     item      = "declare" [ "host" ] "fn" fn-ref ":" type
+//     item      = "declare" [ "host" ] "fn" fn-ref ":" type [ "stack_hint" "(" N ")" ]
 //               | "vtable" type "for" type "{" [ fn-ref { "," fn-ref } ] [ ";" value { "," value } ] "}"
 //               | function
 //     function  = "fn" fn-ref " " "(" [ param { "," param } ] ")" local ":" type { attr } "{"
@@ -22,8 +22,10 @@
 //                 { block }
 //                 "}"
 //     param     = [ "var" ] local [ string ] ":" type [ span ]
-//     attr      = "cold" | "no_trap" | "recursive" "(" N ")" | "features" "(" arch ":" features ")"
+//     attr      = "cold" | "no_trap" | "unsafe" | "recursive" "(" ( N | "grow" ) ")"
+//               | "stack_hint" "(" N ")" | "features" "(" arch ":" features ")"
 //               | "conv" "(" "c" ")" | "export" "(" string ")" | "inline" "(" ( "always" | "never" ) ")"
+//               | "result_below" "(" N ")"                 N: the index of a slice parameter
 //     block     = "bb" N ":" { inst notes } term notes
 //     notes     = [ "[" kind { "," kind } "]" ] [ span ]
 //     span      = "@" N ".." N [ "in" "#" N ]
@@ -46,15 +48,19 @@
 //               | place "=" "repeat" operand
 //               | place "=" "len" place
 //               | place "=" "discriminant" place
-//               | [ place "=" ] "call" fn-ref " " operands                   Direct
-//               | [ place "=" ] "call" ( "copy" | "move" ) place " " operands   Indirect
-//               | [ place "=" ] "call" "method" N ":" type " " operands      Method
+//               | [ place "=" ] "call" fn-ref " " operands call-facts        Direct
+//               | [ place "=" ] "call" ( "copy" | "move" ) place " " operands call-facts
+//                                                                            Indirect
+//               | [ place "=" ] "call" "method" N ":" type " " operands call-facts
+//                                                                            Method
 //               | place "=" "view" ( "shared" | "mut" | "linear" ) type operand
 //               | place "=" "upcast" operand
 //               | place "=" "view_const" place "," N
 //               | [ place "=" ] intrinsic operands                           atomic.load ..
 //               | "live" local | "dead" local
 //               | "deferred" "d" N "," N
+//     call-facts = [ "unsafe" ] [ "spawn" "(" ( "thread" | "scoped" | "fiber" ) "," ( N | "_" ) ","
+//                  fn-ref ")" ]
 //     term      = "goto" label
 //               | "branch" operand "," label "," label
 //               | "switch_int" operand "{" { value "=>" label "," } "_" "=>" label "}"
@@ -176,6 +182,11 @@ pub fn print(
         write_constant(&words, types, entry.name, out)?
         out.extend_from_slice(": ")?
         words.write_type(out, types.type_of(entry.name))?
+        if entry.stack_hint is Some(hint) {
+            out.extend_from_slice(" stack_hint(")?
+            push_u128(out, hint as u128)?
+            out.push(b')')?
+        }
         out.push(b'\n')?
     }
     for index in 0..program.vtable_count() {
@@ -207,7 +218,14 @@ pub fn print(
 /// Appends the text of one function, from `fn` to the line of its closing brace.
 pub fn print_function(ctx: &Ctx, function: &Function, types: &Types, out: &mut List(u8)) Stop!void {
     let words = TypePrinter.init(ctx, types.pool, types.decls)
-    var printer = Printer { ctx, types, words, out: List(u8).init(out.alloc) }
+    var printer = Printer {
+        ctx,
+        types,
+        words,
+        out: List(u8).init(out.alloc),
+        site: None,
+        next_operand: 0,
+    }
     defer printer.deinit()
     printer.whole(function)?
     Ok(out.extend_from_slice(&printer.out)?)
@@ -246,6 +264,9 @@ const Printer = linear struct {
     types: &Types,
     words: TypePrinter,
     out: List(u8),
+    // The instruction whose operands are being printed, and the number of the next one.
+    site: ?InstId,
+    next_operand: u32,
 
     fn deinit(self: Printer) void {
         let Printer { out, .. } = self
@@ -314,9 +335,19 @@ const Printer = linear struct {
         let attrs = function.attrs
         if attrs.cold { self.text(" cold")? }
         if attrs.no_trap { self.text(" no_trap")? }
-        if attrs.recursion is Some(depth) {
-            self.text(" recursive(")?
-            self.number(depth)?
+        if attrs.unsafe_fn { self.text(" unsafe")? }
+        match attrs.recursion {
+            .None => {},
+            .Bounded(depth) => {
+                self.text(" recursive(")?
+                self.number(depth)?
+                self.text(")")?
+            },
+            .Grow => self.text(" recursive(grow)")?,
+        }
+        if attrs.stack_hint is Some(hint) {
+            self.text(" stack_hint(")?
+            self.number(hint)?
             self.text(")")?
         }
         var features = attrs.features.iter()
@@ -337,6 +368,11 @@ const Printer = linear struct {
             .Auto => {},
             .Always => self.text(" inline(always)")?,
             .Never => self.text(" inline(never)")?,
+        }
+        if attrs.result_below is Some(param) {
+            self.text(" result_below(")?
+            self.number(param)?
+            self.text(")")?
         }
     }
 
@@ -450,7 +486,25 @@ const Printer = linear struct {
         self.number(index)
     }
 
+    // The operand, then its span when it has one: `move %2 @(14..15)`.
     fn operand(self: &mut Printer, function: &Function, operand: &Operand) Stop!void {
+        self.operand_text(function, operand)?
+        let id = self.site ?? return Ok()
+        let index = self.next_operand
+        self.next_operand += 1
+        let span = function.span(function.operand_span(id, index) ?? return Ok())
+        self.text(" @(")?
+        self.number(span.lo)?
+        self.text("..")?
+        self.number(span.hi)?
+        if span.origin is Some(origin) {
+            self.text(" in #")?
+            self.number(origin.raw())?
+        }
+        self.text(")")
+    }
+
+    fn operand_text(self: &mut Printer, function: &Function, operand: &Operand) Stop!void {
         match *operand {
             .Copy(place) => {
                 self.text("copy ")?
@@ -512,6 +566,14 @@ const Printer = linear struct {
     }
 
     fn inst(self: &mut Printer, function: &Function, id: InstId) Stop!void {
+        self.site = Some(id)
+        self.next_operand = 0
+        let printed = self.inst_text(function, id)
+        self.site = None
+        printed
+    }
+
+    fn inst_text(self: &mut Printer, function: &Function, id: InstId) Stop!void {
         match function.inst(id) {
             .Assign(v) => {
                 self.assign(function, Some(v.dst), "")?
@@ -616,7 +678,19 @@ const Printer = linear struct {
             },
         }
         self.text(" ")?
-        self.operands(function, v.args)
+        self.operands(function, v.args)?
+        if v.in_unsafe { self.text(" unsafe")? }
+        let spawn = v.spawn ?? return Ok()
+        self.text(" spawn(")?
+        self.text(spawn.kind.text())?
+        self.text(", ")?
+        match spawn.stack {
+            Some(bytes) => push_u128(&mut self.out, bytes as u128)?,
+            None => self.text("_")?,
+        }
+        self.text(", ")?
+        write_constant(&self.words, self.types, spawn.body, &mut self.out)?
+        self.text(")")
     }
 
     fn term(self: &mut Printer, function: &Function, term: &Terminator) Stop!void {

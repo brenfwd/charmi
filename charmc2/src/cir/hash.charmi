@@ -12,8 +12,8 @@
 // - `fingerprint`: the function's name, attributes, locals, places, blocks, instructions and
 //   terminators.  Positions and the names of locals are left out, so an edit that only moves
 //   code or renames a variable keeps it; the cache of generated code is keyed by it.
-// - `debug_fingerprint`: the same and the spans, the origins and the names of locals: what debug
-//   information depends on.
+// - `debug_fingerprint`: the same and the spans (of instructions, terminators and operands), the
+//   origins and the names of locals: what debug information and diagnostics depend on.
 // - `merge_key`: `fingerprint` without the function's own name, and with every reference to the
 //   function itself replaced by a marker.  Two instances with equal keys have the same code and
 //   are compiled once.
@@ -25,11 +25,13 @@ import base.hash.Fingerprint
 import base.hash.Hasher
 import base.stop.Stop
 import cir.func.Function
+import cir.ids.InstId
 import cir.ids.SpanId
 import cir.inst.Callee
 import cir.inst.Inst
 import cir.inst.Operand
 import cir.inst.Projection
+import cir.inst.Spawn
 import cir.inst.Terminator
 import cir.types.Types
 import types.key.TypeId
@@ -79,6 +81,7 @@ fn content(ctx: &Ctx, function: &Function, types: &Types, scope: Scope) Stop!Fin
         for id in insts.iter() {
             writer.inst(&function.inst(id))
             writer.span(function, function.inst_span(id))
+            if scope.positions { writer.operand_spans(ctx, function, id)? }
         }
         writer.term(&function.terminator(block))
         writer.span(function, function.term_span(block))
@@ -122,10 +125,17 @@ const Writer = struct {
         let attrs = function.attrs
         self.hasher.update_bool(attrs.cold)
         self.hasher.update_bool(attrs.no_trap)
-        self.option(attrs.recursion)
+        match attrs.recursion {
+            .None => self.hasher.update_u8(0),
+            .Bounded(depth) => self.pair(1, depth),
+            .Grow => self.hasher.update_u8(2),
+        }
+        self.hasher.update_bool(attrs.unsafe_fn)
+        self.option(attrs.stack_hint)
         self.hasher.update_u64(attrs.features.raw())
         self.hasher.update_u8(attrs.conv as u8)
         self.hasher.update_u8(attrs.inlining as u8)
+        self.option(attrs.result_below)
         if attrs.export_name is Some(name) {
             self.hasher.update_u8(TAG_SOME)
             self.hasher.update_sym(self.ctx.symbols, name)
@@ -194,6 +204,16 @@ const Writer = struct {
     fn operands(self: &mut Writer, operands: []Operand) void {
         self.hasher.update_u64(operands.len as u64)
         for operand in operands { self.operand(&operand) }
+    }
+
+    // The spans of the operands of instruction `id`, each or its absence.
+    fn operand_spans(self: &mut Writer, ctx: &Ctx, function: &Function, id: InstId) Stop!void {
+        defer var operands = List(Operand).init(ctx.alloc())
+        function.inst(id).operands(&mut operands)?
+        for index in 0..operands.len() {
+            self.span(function, function.operand_span(id, index.truncate(u32)))
+        }
+        Ok()
     }
 
     // A span with its chain of origins, when positions are part of the fingerprint.
@@ -283,6 +303,8 @@ const Writer = struct {
                 self.option(if v.dst is Some(dst) { Some(dst.raw()) } else { None })
                 self.callee(&v.callee)
                 self.operands(v.args)
+                self.hasher.update_bool(v.in_unsafe)
+                self.spawn(v.spawn)
             },
             .MakeView(v) => {
                 self.pair(12, v.dst.raw())
@@ -312,6 +334,22 @@ const Writer = struct {
                 self.hasher.update_u32(v.len)
             },
         }
+    }
+
+    fn spawn(self: &mut Writer, spawn: ?Spawn) void {
+        let Some(started) = spawn else {
+            self.hasher.update_u8(TAG_NONE)
+            return
+        }
+        self.hasher.update_u8(TAG_SOME)
+        self.hasher.update_u8(started.kind as u8)
+        if started.stack is Some(bytes) {
+            self.hasher.update_u8(TAG_SOME)
+            self.hasher.update_u64(bytes)
+        } else {
+            self.hasher.update_u8(TAG_NONE)
+        }
+        self.value(started.body)
     }
 
     fn callee(self: &mut Writer, callee: &Callee) void {

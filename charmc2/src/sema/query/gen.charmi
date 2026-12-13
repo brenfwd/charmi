@@ -3,277 +3,271 @@
 // Exports: nothing outside `sema/query`.
 //
 // The core holds what never changes in a process: the key tables (a key's number is the same in
-// every generation), the session arenas (each inside a job state that is lent to one `Db` at a
-// time), the diagnostics kept with results.  A generation holds the state of one revision: per
-// query a table block (records, cells, the compute function), the cycles found, the futures its
-// waiters slept on.  Both are counted blocks: a generation holds its core and, until it is sealed,
-// the generation before it.
+// every generation), the job states with their session memory (each lent to one `Db` at a time),
+// the diagnostics kept with results.  A generation holds the state of one revision: per query a
+// table (cells, records, the compute function), the cycles found, the futures its waiters slept
+// on.  Both are shared by counted handles (`base.counted`): a generation holds its core, and an
+// engine holds its generation and, until it is sealed, the generation before it.
 //
-// Nothing here knows a key or a result type: a query's typed code is reached through its `Ops`.
+// The tables of the queries are of different types; they sit in `base.typed` places, one per
+// `SLOT`, and the engine's untyped code reaches a query's typed code through its `Ops`.
 
+import base.counted.Counted
 import base.hash.Fingerprint
+import base.once.Once
+import base.slots.Slots
 import base.stop.Stop
+import base.table.AppendTable
+import base.typed.Typed
 import jobs.pool.Future
-import sema.query.asker.Asker
 import sema.query.cycle.Cycle
+import sema.query.db.Db
+import sema.query.decl.KeyId
 import sema.query.decl.Limits
 import sema.query.decl.MAX_QUERIES
 import sema.query.decl.Node
 import sema.query.decl.Stats
 import sema.query.decl.Store
-import sema.query.saved.free_table
-import sema.query.slots.Slots
-import sema.query.state.Group
+import sema.query.saved.Table as SavedTable
 import sema.query.state.Kept
 import sema.query.state.Local
 import sema.query.state.MAX_DEPTH
 import sema.query.state.Record
 import sema.query.state.Tally
-import sema.query.state.free_local
-import sema.query.state.new_local
 import std.heap
-import std.mem
 import std.sync.Atomic
 import std.sync.Mutex
 
-/// A query's typed code, as functions over numbers and addresses.
-pub(package) const Ops = struct {
-    /// `Q.NAME`, `Q.STORE`, `Q.VERSION`.
-    pub name: []u8,
-    pub store: Store,
-    pub version: u32,
-    /// The address of the state word of key `key` in the table block at `table`.
-    pub state: fn(usize, u32) Stop!usize,
-    /// Runs the compute function for the key and writes the value into its cell.
-    pub compute: fn(Asker, u32) Stop!Fingerprint,
-    /// The same with `Q.recover`.
-    pub recover: fn(Asker, u32, &Cycle) Stop!Fingerprint,
-    /// Copies the key's value from the old table block (second) into the new one (first); false
-    /// when the old generation does not have it in memory.
-    pub carry: fn(usize, usize, u32) Stop!bool,
-    /// Reads the key's value from saved bytes into its cell (`.Value` queries).
-    pub load: fn(Asker, u32, []u8) Stop!void,
-    /// Appends the key's stable bytes.
-    pub save_key: fn(Asker, u32, &mut List(u8)) Stop!void,
-    /// Appends the value's bytes; false when the query does not save values.
-    pub save: fn(Asker, u32, &mut List(u8)) Stop!bool,
-    /// The number of the key those stable bytes name now.
-    pub find_key: fn(Asker, []u8) Stop!?u32,
-    /// How many keys the key table at this address has.
-    pub key_count: fn(usize) u32,
-    /// A table block for another generation, made from the one at the first address, over the key
-    /// table at the second: the address of the block and of the records inside it.
-    pub clone: fn(usize, usize) Stop!(usize, usize),
-    /// An empty key table.
-    pub new_keys: fn() Stop!usize,
-    /// Frees a table block; frees a key table.
-    pub drop: fn(usize) void,
-    pub drop_keys: fn(usize) void,
+/// The activations of `Db.descend`, the engine's one recursive function, on one stack segment:
+/// its `@recursive(max_depth = NESTING)`.  The compiler checks `NESTING` activations against the
+/// segment's `jobs.pool.SEGMENT` bytes (P0202) in every build that reaches the engine.  One costs
+/// about 4 KiB (the engine's frames down to a compute function, or down to the switch to another
+/// segment when it waits: a job a wait runs never runs on the waiter's stack), so 64 take about
+/// a quarter of a 1 MiB segment, leaving the rest for the frames a compute function adds.
+pub(package) const NESTING: u32 = 64
+
+/// The most stack frames `Limits.frames_per_stack` may ask for: three quarters of `NESTING`, so
+/// that the activations a frame adds outside the count (a validation's demands, a refused call)
+/// stay within the bound.
+pub(package) const MAX_FRAMES_PER_STACK: u32 = NESTING / 4 * 3
+
+/// The key table of a query whose keys are `K`: one for all generations of a core, held by the
+/// core and by each generation's table of the query.
+pub(package) fn KeyTable(comptime K: type) type {
+    return linear struct {
+        handle: Counted(AppendTable(K, KeyId)),
+
+        const Self = @This()
+
+        /// An empty key table.
+        pub fn init() Stop!Self {
+            match Counted(AppendTable(K, KeyId)).init(AppendTable(K, KeyId).init()?) {
+                Ok(handle) => Ok(Self { handle }),
+                Err((_, back)) => {
+                    back.deinit()
+                    Err(.OutOfMemory)
+                },
+            }
+        }
+
+        /// Drops this hold; the last one frees the table.
+        pub fn deinit(self: Self) void {
+            let Self { handle } = self
+            if handle.into_inner() is Some(table) { table.deinit() }
+        }
+
+        /// One more hold on the same table.
+        pub fn share(self: &Self) Self { Self { handle: self.handle.clone() } }
+
+        /// The table.
+        pub fn get(self: &Self) &AppendTable(K, KeyId) { self.handle.get() }
+    }
 }
 
-/// Where a generation's previous records are.
-pub(package) const Past = enum {
-    /// Nowhere: everything is computed.
-    None,
-    /// In the generation at this address, which this one holds.
-    Generation(usize),
-    /// In the saved table at this address, which this one owns.
-    Table(usize),
+/// A node's state word and its record.
+pub(package) const Place = struct {
+    pub state: &Atomic(u64),
+    pub record: &Record,
+}
+
+/// A query's typed code, as functions over key numbers.
+pub(package) fn Ops(comptime H: type) type {
+    return struct {
+        /// `Q.NAME`, `Q.STORE`, `Q.VERSION`.
+        pub name: []u8,
+        pub store: Store,
+        pub version: u32,
+        /// The state word and the record of a key in a generation.
+        pub place: fn(&Gen(H), u32) Stop!Place,
+        /// The record of a key when its part of the table is mapped.
+        pub peek: fn(&Gen(H), u32) ?&Record,
+        /// Runs the compute function for the key and puts the value into its cell.
+        pub compute: fn(&Db(H), u32) Stop!Fingerprint,
+        /// The same with `Q.recover`.
+        pub recover: fn(&Db(H), u32, &Cycle) Stop!Fingerprint,
+        /// Copies the key's value from the old generation (second) into the new one (first);
+        /// false when the old one does not have it in memory.
+        pub carry: fn(&Gen(H), &Gen(H), u32) Stop!bool,
+        /// Reads the key's value from saved bytes into its cell (`.Value` queries).
+        pub load: fn(&Db(H), u32, []u8) Stop!void,
+        /// The key's stable bytes, in the job's scratch memory.
+        pub save_key: fn(&Db(H), u32) Stop!List(u8),
+        /// The value's bytes, in the job's scratch memory; `None` when the query does not save
+        /// values.
+        pub save: fn(&Db(H), u32) Stop!?List(u8),
+        /// The number of the key those stable bytes name now.
+        pub find_key: fn(&Db(H), []u8) Stop!?u32,
+        /// How many keys the query has in this core.
+        pub key_count: fn(&Core) u32,
+        /// Gives the generation (first) its table of the query, with the compute function the
+        /// other generation (second) has, and its core the key table if it has none.
+        pub adopt: fn(&Gen(H), &Gen(H)) Stop!void,
+    }
+}
+
+/// Where a generation's previous records are.  An engine owns it and lends it to its `Db`s.
+pub(package) fn Past(comptime H: type) type {
+    return enum {
+        /// Nowhere: everything is computed.
+        None,
+        /// In the generation before.
+        Generation(Counted(Gen(H))),
+        /// In a loaded table.
+        Table(Counted(SavedTable)),
+
+        const Self = @This()
+
+        /// Gives up what the past holds.
+        pub fn deinit(self: Self) void {
+            match self {
+                .None => {},
+                .Generation(handle) => drop_gen(H, handle),
+                .Table(handle) => {
+                    if handle.into_inner() is Some(table) { table.deinit() }
+                },
+            }
+        }
+    }
+}
+
+/// Drops one handle on a generation; the last one frees it.
+pub(package) fn drop_gen(comptime H: type, handle: Counted(Gen(H))) void {
+    if handle.into_inner() is Some(gen) { gen.deinit() }
 }
 
 /// What the generations of one engine share.
 pub(package) const Core = linear struct {
-    refs: Atomic(usize),
     pub limits: Limits,
-    /// The address of each query's key table; 0: not declared.
-    pub keys: [MAX_QUERIES]usize,
-    drop_keys: [MAX_QUERIES]?fn(usize) void,
-    /// The job states no `Db` holds, and every job state made.
-    idle: Mutex(List(usize)),
-    made: Mutex(List(usize)),
-    /// The diagnostics kept with results: group `n` is slot `n`.
-    kept: Slots(Kept),
+    /// The key table of each query, in the place of its slot.
+    pub keys: Typed(MAX_QUERIES),
+    /// The job states made so far, and the numbers of those no `Db` holds.
+    locals: Slots(Local),
+    local_count: Atomic(u32),
+    idle: Mutex(List(u32)),
+    /// The diagnostics kept with results: group `n` is slot `n - 1`.
+    kept: Slots(Once(Kept)),
     kept_count: Atomic(u32),
     /// Session bytes taken by every computation of every generation.
     pub held: Atomic(u64),
 
-    /// A core with no query, held once.
-    pub fn init(limits: Limits) Stop!*mut Core {
-        let block = heap.page().alloc(Core, 1)?
-        let bounded = Limits {
-            depth: limits.depth.min(MAX_DEPTH),
-            frames_per_stack: limits.frames_per_stack.max(1),
-            waste_floor: limits.waste_floor,
-        }
-        // SAFETY: the block is fresh and has room for one core.
-        unsafe {
-            block.write(Core {
-                refs: Atomic(usize).init(1),
-                limits: bounded,
-                keys: [0usize] ** MAX_QUERIES,
-                drop_keys: [None] ** MAX_QUERIES,
-                idle: Mutex(List(usize)).init(List(usize).init(heap.page())),
-                made: Mutex(List(usize)).init(List(usize).init(heap.page())),
-                kept: Slots(Kept).init(),
-                kept_count: Atomic(u32).init(0),
-                held: Atomic(u64).init(0),
-            })
-        }
-        Ok(block)
-    }
-
-    /// Registers the key table of the query in `slot`; the core frees it with `drop`.
-    pub fn set_keys(self: &mut Core, slot: usize, table: usize, drop: fn(usize) void) void {
-        if slot < MAX_QUERIES {
-            self.keys[slot] = table
-            self.drop_keys[slot] = Some(drop)
+    /// A core with no query.
+    pub fn init(limits: Limits) Core {
+        Core {
+            limits: Limits {
+                depth: limits.depth.min(MAX_DEPTH),
+                frames_per_stack: limits.frames_per_stack.max(1).min(MAX_FRAMES_PER_STACK),
+                waste_floor: limits.waste_floor,
+            },
+            keys: Typed(MAX_QUERIES).init(),
+            locals: Slots(Local).init(),
+            local_count: Atomic(u32).init(0),
+            idle: Mutex(List(u32)).init(List(u32).init(heap.page())),
+            kept: Slots(Once(Kept)).init(),
+            kept_count: Atomic(u32).init(0),
+            held: Atomic(u64).init(0),
         }
     }
 
-    /// The key table of the query in `slot`; 0 when it is not declared.
-    pub fn keys_of(self: &Core, slot: usize) usize {
-        if slot < MAX_QUERIES { self.keys[slot] } else { 0 }
+    /// Frees the key tables and the session memory.
+    pub fn deinit(self: Core) void {
+        let Core { limits: _, keys, locals, local_count, idle, kept, kept_count, held } = self
+        keys.deinit()
+        locals.deinit_each(local_count.into_inner(), fn (local: Local) { local.deinit() })
+        idle.into_inner().deinit()
+        kept.deinit_each(kept_count.into_inner(), fn (group: Once(Kept)) { group.deinit() })
+        held.deinit()
     }
 
-    /// A job state for one `Db`: an idle one, or a new one.
-    pub fn lend(self: &Core) Stop!*mut Local {
+    /// A job state for one `Db`: its number and the state; an idle one, or a new one.
+    pub fn lend(self: &Core) Stop!u32 {
         var idle = self.idle.lock()
         let free = idle.get_mut().pop()
         idle.unlock()
-        // SAFETY: an address in the idle list is a job state nobody holds.
-        if free is Some(address) { return Ok(unsafe { @bit_cast(*mut Local, address) }) }
-        let local = new_local()?
-        // SAFETY: a pointer and a `usize` have the same representation.
-        let address = unsafe { @bit_cast(usize, local) }
-        var made = self.made.lock()
-        let listed = made.get_mut().push(address)
-        made.unlock()
-        if listed is Err(_) {
-            free_local(local)
-            return Err(.OutOfMemory)
-        }
-        Ok(local)
+        let number = free ?? self.local_count.fetch_add(1, .Relaxed)
+        self.locals.at(number)?.reset()
+        Ok(number)
     }
 
     /// Takes a job state back.  One that cannot be listed stays out of use until the core ends.
-    pub fn take_back(self: &Core, local: *mut Local) void {
+    pub fn take_back(self: &Core, number: u32) void {
         var idle = self.idle.lock()
-        // SAFETY: a pointer and a `usize` have the same representation.
-        _ = idle.get_mut().push(unsafe { @bit_cast(usize, local) })
+        _ = idle.get_mut().push(number)
         idle.unlock()
     }
 
-    /// Keeps a group of diagnostics; its number plus one.
+    /// The job state whose number is `number`.
+    pub fn local(self: &Core, number: u32) ?&Local { self.locals.peek(number) }
+
+    /// Keeps a group of diagnostics; its link (never 0).
     pub fn keep(self: &Core, group: Kept) Stop!u32 {
         let number = self.kept_count.fetch_add(1, .Relaxed)
-        let slot = self.kept.at(number)?
-        // SAFETY: the number was issued once, so this is the slot's only writer; readers get the
-        // number from a record published after this write.
-        unsafe { slot.write(group) }
+        _ = self.kept.at(number)?.set(group)
         Ok(number + 1)
     }
 
-    /// The group whose number plus one is `link`.
+    /// The group of `link`.
     pub fn kept_at(self: &Core, link: u32) ?&Kept {
-        let slot = self.kept.peek(link.checked_sub(1)?)?
-        // SAFETY: a link comes from `keep`, which wrote the slot; it is never written again.
-        Some(unsafe { &*slot })
-    }
-
-    /// Sets the link of group `link` to the next group of the same result.  Only the job that
-    /// made the group calls it, before the result is published.
-    pub fn chain_kept(self: &Core, link: u32, next: u32) void {
-        let Some(number) = link.checked_sub(1) else { return }
-        // SAFETY: the group is not published yet: its maker is its only user.
-        if self.kept.peek(number) is Some(slot) { unsafe { (*slot).next = next } }
+        let place = self.kept.peek(link.checked_sub(1)?)?
+        place.get()
     }
 }
-
-/// One more holder of the core at `core`.
-pub(package) fn hold_core(core: *mut Core) void {
-    // SAFETY: the caller holds the core, so the block is live.
-    unsafe { _ = (*core).refs.fetch_add(1, .Relaxed) }
-}
-
-/// Drops one hold on the core at `core`; the last one frees the key tables and the session memory.
-pub(package) fn release_core(core: *mut Core) void {
-    // SAFETY: the caller's hold keeps the block live until the count is read; the last holder is
-    // the only one left, so it reads the core out and frees it.
-    unsafe {
-        if (*core).refs.fetch_sub(1, .AcqRel) != 1 { return }
-        let Core {
-            refs,
-            limits: _,
-            keys,
-            drop_keys,
-            idle,
-            made,
-            kept,
-            kept_count,
-            held,
-        } = core.read()
-        heap.page().free(Core, core, 1)
-        refs.deinit()
-        kept_count.deinit()
-        held.deinit()
-        for (slot, table) in keys.enumerate() {
-            if table != 0 and drop_keys[slot] is Some(drop) { drop(table) }
-        }
-        idle.into_inner().deinit()
-        let locals = made.into_inner()
-        for address in locals.as_slice() { free_local(@bit_cast(*mut Local, address)) }
-        locals.deinit()
-        kept.deinit()
-    }
-}
-
-/// A future some waiter made for a running node.
-const Parked = linear struct { future: Future(void) }
 
 /// The state of one revision.
-pub(package) const Gen = linear struct {
-    refs: Atomic(usize),
-    pub core: *mut Core,
-    /// Per query: the address of its table block, of the records inside it, and its typed code.
-    pub tables: [MAX_QUERIES]usize,
-    records: [MAX_QUERIES]usize,
-    pub ops: [MAX_QUERIES]?Ops,
-    groups: Slots(Group),
-    group_count: Atomic(u32),
-    parked: Slots(Parked),
-    parked_count: Atomic(u32),
-    pub mut past: Past,
-    /// Session bytes of the results valid in this generation.
-    pub live: Atomic(u64),
-    computed: Atomic(u64),
-    reused: Atomic(u64),
-    loaded: Atomic(u64),
-    recovered: Atomic(u64),
-    waits: Atomic(u64),
-    cycles: Atomic(u64),
-    across: Atomic(u64),
+pub(package) fn Gen(comptime H: type) type {
+    return linear struct {
+        core: Counted(Core),
+        /// The table of each query, in the place of its slot, and its typed code.
+        pub tables: Typed(MAX_QUERIES),
+        // In places of their own, like the tables: a `fn` over this very type cannot be a field.
+        ops: Typed(MAX_QUERIES),
+        /// The cycles found: the nodes on each, the root first.
+        groups: Slots(Once([]u32)),
+        group_count: Atomic(u32),
+        /// The futures made for the waiters of running nodes.
+        parked: Slots(Once(Future(void))),
+        parked_count: Atomic(u32),
+        /// Session bytes of the results valid in this generation.
+        pub live: Atomic(u64),
+        computed: Atomic(u64),
+        reused: Atomic(u64),
+        loaded: Atomic(u64),
+        recovered: Atomic(u64),
+        waits: Atomic(u64),
+        cycles: Atomic(u64),
+        across: Atomic(u64),
 
-    /// A generation over `core` (whose hold it takes) with no query and the given past (whose
-    /// hold it takes).
-    pub fn init(core: *mut Core, past: Past) Stop!*mut Gen {
-        let block = heap.page().alloc(Gen, 1) else |_| {
-            release_past(past)
-            release_core(core)
-            return Err(.OutOfMemory)
-        }
-        // SAFETY: the block is fresh and has room for one generation.
-        unsafe {
-            block.write(Gen {
-                refs: Atomic(usize).init(1),
+        const Self = @This()
+
+        /// A generation over `core` with no query.
+        pub fn init(core: Counted(Core)) Self {
+            Self {
                 core,
-                tables: [0usize] ** MAX_QUERIES,
-                records: [0usize] ** MAX_QUERIES,
-                ops: [None] ** MAX_QUERIES,
-                groups: Slots(Group).init(),
+                tables: Typed(MAX_QUERIES).init(),
+                ops: Typed(MAX_QUERIES).init(),
+                groups: Slots(Once([]u32)).init(),
                 group_count: Atomic(u32).init(0),
-                parked: Slots(Parked).init(),
+                parked: Slots(Once(Future(void))).init(),
                 parked_count: Atomic(u32).init(0),
-                past,
                 live: Atomic(u64).init(0),
                 computed: Atomic(u64).init(0),
                 reused: Atomic(u64).init(0),
@@ -282,199 +276,141 @@ pub(package) const Gen = linear struct {
                 waits: Atomic(u64).init(0),
                 cycles: Atomic(u64).init(0),
                 across: Atomic(u64).init(0),
-            })
-        }
-        Ok(block)
-    }
-
-    /// Whether nobody but the caller holds this generation or its core: no later generation
-    /// exists.
-    pub fn sole(self: &Gen) bool {
-        self.refs.load(.Acquire) == 1 and self.shared().refs.load(.Acquire) == 1
-    }
-
-    /// The core.
-    pub fn shared(self: &Gen) &Core {
-        // SAFETY: a generation holds its core.
-        unsafe { &*self.core }
-    }
-
-    /// Registers a query: its table block, the records inside the block, its typed code.
-    pub fn set_query(self: &mut Gen, slot: usize, table: usize, records: usize, ops: Ops) void {
-        if slot < MAX_QUERIES {
-            self.tables[slot] = table
-            self.records[slot] = records
-            self.ops[slot] = Some(ops)
-        }
-    }
-
-    /// The typed code of `node`'s query; `None` when no query is declared in its slot.
-    pub fn ops_of(self: &Gen, node: Node) ?&Ops {
-        let slot = node.slot()
-        if slot >= MAX_QUERIES { return None }
-        if &self.ops[slot] is Some(ops) { Some(ops) } else { None }
-    }
-
-    /// The table block of the query in `slot`; 0 when it is not declared.
-    pub fn table_of(self: &Gen, slot: usize) usize {
-        if slot < MAX_QUERIES { self.tables[slot] } else { 0 }
-    }
-
-    /// The record of `node`, mapped when this is its first use.
-    pub fn record(self: &Gen, node: Node) Stop!*mut Record {
-        let slot = node.slot()
-        let address = if slot < MAX_QUERIES { self.records[slot] } else { 0 }
-        if address == 0 { return Err(.Bug) }
-        // SAFETY: the address is the record array inside the query's table block, which lives as
-        // long as the generation.
-        unsafe { (*@bit_cast(*Slots(Record), address)).at(node.key()) }
-    }
-
-    /// The record of `node` if its part of the array is mapped: a look that allocates nothing.
-    pub fn peek_record(self: &Gen, node: Node) ?*mut Record {
-        let slot = node.slot()
-        let address = if slot < MAX_QUERIES { self.records[slot] } else { 0 }
-        if address == 0 { return None }
-        // SAFETY: as in `record`.
-        unsafe { (*@bit_cast(*Slots(Record), address)).peek(node.key()) }
-    }
-
-    /// The state word of `node`.
-    pub fn state(self: &Gen, node: Node) Stop!&Atomic(u64) {
-        let ops = self.ops_of(node) ?? return Err(.Bug)
-        let address = ops.state(self.table_of(node.slot()), node.key())?
-        // SAFETY: the address of a state word in a cell array of this generation.
-        Ok(unsafe { &*@bit_cast(*Atomic(u64), address) })
-    }
-
-    /// Records a cycle; its number.
-    pub fn add_group(self: &Gen, group: Group) Stop!u32 {
-        let number = self.group_count.fetch_add(1, .Relaxed)
-        let slot = self.groups.at(number)?
-        // SAFETY: the number was issued once; readers get it from a state word stored later.
-        unsafe { slot.write(group) }
-        Ok(number)
-    }
-
-    /// The nodes of cycle `number`, the root first.
-    pub fn chain(self: &Gen, number: u32) []u32 {
-        let Some(slot) = self.groups.peek(number) else { return &[] }
-        // SAFETY: a group is written once before its number is published; its chain is in
-        // session memory, which outlives the generation.
-        unsafe { mem.from_raw_parts(u32, @bit_cast(*u32, (*slot).chain), (*slot).len as usize) }
-    }
-
-    /// Keeps a future for the waiters of a node; its token (never 0).
-    pub fn park(self: &Gen, future: Future(void)) Stop!u32 {
-        let number = self.parked_count.fetch_add(1, .Relaxed)
-        let slot = self.parked.at(number) else |e| {
-            future.deinit()
-            return Err(e)
-        }
-        // SAFETY: the number was issued once; the token is published after this write.
-        unsafe { slot.write(Parked { future }) }
-        Ok(number + 1)
-    }
-
-    /// The future of `token`.
-    pub fn parked_at(self: &Gen, token: u32) ?&Future(void) {
-        let slot = self.parked.peek(token.checked_sub(1)?)?
-        // SAFETY: a token comes from `park`, which wrote the slot; it lives until the generation
-        // ends.
-        Some(unsafe { &(*slot).future })
-    }
-
-    /// Adds a job's counts to the totals.
-    pub fn add_tally(self: &Gen, tally: &Tally) void {
-        _ = self.computed.fetch_add(tally.computed, .Relaxed)
-        _ = self.reused.fetch_add(tally.reused, .Relaxed)
-        _ = self.loaded.fetch_add(tally.loaded, .Relaxed)
-        _ = self.recovered.fetch_add(tally.recovered, .Relaxed)
-        _ = self.waits.fetch_add(tally.waits, .Relaxed)
-        _ = self.cycles.fetch_add(tally.cycles, .Relaxed)
-        _ = self.across.fetch_add(tally.across, .Relaxed)
-    }
-
-    /// The totals of the jobs whose `Db` is finished.
-    pub fn stats(self: &Gen) Stats {
-        Stats {
-            computed: self.computed.load(.Relaxed),
-            reused: self.reused.load(.Relaxed),
-            loaded: self.loaded.load(.Relaxed),
-            recovered: self.recovered.load(.Relaxed),
-            waits: self.waits.load(.Relaxed),
-            cycles: self.cycles.load(.Relaxed),
-            across: self.across.load(.Relaxed),
-        }
-    }
-}
-
-/// One more holder of the generation at `gen`.
-pub(package) fn hold_gen(gen: *mut Gen) void {
-    // SAFETY: the caller holds the generation, so the block is live.
-    unsafe { _ = (*gen).refs.fetch_add(1, .Relaxed) }
-}
-
-/// Drops one hold on the generation at `gen`; the last one frees its tables, its futures and its
-/// holds on the core and on its past.
-pub(package) fn release_gen(gen: *mut Gen) void {
-    // SAFETY: the caller's hold keeps the block live until the count is read; the last holder
-    // reads the generation out and frees it.
-    unsafe {
-        if (*gen).refs.fetch_sub(1, .AcqRel) != 1 { return }
-        let Gen {
-            refs,
-            core,
-            tables,
-            records: _,
-            ops,
-            groups,
-            group_count,
-            parked,
-            parked_count,
-            past,
-            live,
-            computed,
-            reused,
-            loaded,
-            recovered,
-            waits,
-            cycles,
-            across,
-        } = gen.read()
-        heap.page().free(Gen, gen, 1)
-        refs.deinit()
-        group_count.deinit()
-        live.deinit()
-        computed.deinit()
-        reused.deinit()
-        loaded.deinit()
-        recovered.deinit()
-        waits.deinit()
-        cycles.deinit()
-        across.deinit()
-        for (slot, table) in tables.enumerate() {
-            if table != 0 and ops[slot] is Some(query) { query.drop(table) }
-        }
-        for number in 0u32..parked_count.into_inner() {
-            if parked.peek(number) is Some(slot) {
-                let Parked { future } = slot.read()
-                future.deinit()
             }
         }
-        parked.deinit()
-        groups.deinit()
-        release_past(past)
-        release_core(core)
+
+        /// Frees the tables and the futures, and drops the hold on the core.
+        pub fn deinit(self: Self) void {
+            let Self {
+                core,
+                tables,
+                ops,
+                groups,
+                group_count,
+                parked,
+                parked_count,
+                live,
+                computed,
+                reused,
+                loaded,
+                recovered,
+                waits,
+                cycles,
+                across,
+            } = self
+            tables.deinit()
+            ops.deinit()
+            groups.deinit_each(group_count.into_inner(), fn (group: Once([]u32)) { group.deinit() })
+            parked.deinit_each(parked_count.into_inner(), fn (place: Once(Future(void))) {
+                if place.into_inner() is Some(future) { future.deinit() }
+            })
+            live.deinit()
+            computed.deinit()
+            reused.deinit()
+            loaded.deinit()
+            recovered.deinit()
+            waits.deinit()
+            cycles.deinit()
+            across.deinit()
+            if core.into_inner() is Some(last) { last.deinit() }
+        }
+
+        /// The core.
+        pub fn shared(self: &Self) &Core { self.core.get() }
+
+        /// One more handle on the core.
+        pub fn core_handle(self: &Self) Counted(Core) { self.core.clone() }
+
+        /// Whether no other generation shares this one's core.
+        pub fn alone(self: &Self) bool { self.core.handle_count() == 1 }
+
+        /// Registers the typed code of the query in `slot`; false when the slot has one.
+        pub fn set_ops(self: &Self, slot: usize, ops: Ops(H)) Stop!bool {
+            Ok(self.ops.put(Ops(H), slot, ops) is None)
+        }
+
+        /// The typed code of the query in `slot`; `None` when none is declared there.
+        pub fn ops_in(self: &Self, slot: usize) ?&Ops(H) {
+            self.ops.get(Ops(H), slot)
+        }
+
+        /// The typed code of `node`'s query.
+        pub fn ops_of(self: &Self, node: Node) ?&Ops(H) { self.ops_in(node.slot()) }
+
+        /// The state word and the record of `node`, mapped when this is its first use.
+        pub fn place(self: &Self, node: Node) Stop!Place {
+            let ops = self.ops_of(node) ?? return Err(.Bug)
+            let place = ops.place
+            place(self, node.key())
+        }
+
+        /// The record of `node` if its part of the table is mapped: a look that allocates nothing.
+        pub fn peek_record(self: &Self, node: Node) ?&Record {
+            let ops = self.ops_of(node)?
+            let peek = ops.peek
+            peek(self, node.key())
+        }
+
+        /// Records a cycle; its number.
+        pub fn add_group(self: &Self, chain: []u32) Stop!u32 {
+            let number = self.group_count.fetch_add(1, .Relaxed)
+            _ = self.groups.at(number)?.set(chain)
+            Ok(number)
+        }
+
+        /// The nodes of cycle `number`, the root first.
+        pub fn chain(self: &Self, number: u32) []u32 {
+            let Some(place) = self.groups.peek(number) else { return &[] }
+            match place.get() {
+                Some(chain) => *chain,
+                None => &[],
+            }
+        }
+
+        /// Keeps a future for the waiters of a node; its token (never 0).
+        pub fn park(self: &Self, future: Future(void)) Stop!u32 {
+            let number = self.parked_count.fetch_add(1, .Relaxed)
+            let place = self.parked.at(number) else |e| {
+                future.deinit()
+                return Err(e)
+            }
+            if place.set(future) is Some(unused) { unused.deinit() }
+            Ok(number + 1)
+        }
+
+        /// The future of `token`.
+        pub fn parked_at(self: &Self, token: u32) ?&Future(void) {
+            let place = self.parked.peek(token.checked_sub(1)?)?
+            place.get()
+        }
+
+        /// Adds a job's counts to the totals.
+        pub fn add_tally(self: &Self, tally: &Tally) void {
+            _ = self.computed.fetch_add(tally.computed.load(.Relaxed), .Relaxed)
+            _ = self.reused.fetch_add(tally.reused.load(.Relaxed), .Relaxed)
+            _ = self.loaded.fetch_add(tally.loaded.load(.Relaxed), .Relaxed)
+            _ = self.recovered.fetch_add(tally.recovered.load(.Relaxed), .Relaxed)
+            _ = self.waits.fetch_add(tally.waits.load(.Relaxed), .Relaxed)
+            _ = self.cycles.fetch_add(tally.cycles.load(.Relaxed), .Relaxed)
+            _ = self.across.fetch_add(tally.across.load(.Relaxed), .Relaxed)
+        }
+
+        /// The totals of the jobs whose `Db` is finished.
+        pub fn stats(self: &Self) Stats {
+            Stats {
+                computed: self.computed.load(.Relaxed),
+                reused: self.reused.load(.Relaxed),
+                loaded: self.loaded.load(.Relaxed),
+                recovered: self.recovered.load(.Relaxed),
+                waits: self.waits.load(.Relaxed),
+                cycles: self.cycles.load(.Relaxed),
+                across: self.across.load(.Relaxed),
+            }
+        }
     }
 }
 
-/// Drops what a `Past` holds.
-pub(package) fn release_past(past: Past) void {
-    match past {
-        .None => {},
-        // SAFETY: the address of a generation this past holds.
-        .Generation(address) => release_gen(unsafe { @bit_cast(*mut Gen, address) }),
-        .Table(address) => free_table(address),
-    }
+/// The fingerprint a past record had, when there is one.
+pub(package) fn same_print(was: ?Fingerprint, now: &Fingerprint) bool {
+    if was is Some(old) { old.eql(now) } else { false }
 }

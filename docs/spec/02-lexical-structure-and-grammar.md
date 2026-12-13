@@ -39,7 +39,8 @@ let n = 10
 - **Hex byte strings:** `x"de ad be ef"`: the bytes as pairs of hex digits (either case), with spaces, tabs or newlines between bytes but not inside one; the same type as `"..."` (it compares, matches and coerces like one, to `Str` only when its bytes are UTF-8: T0403). A group with a non-hex character or an odd number of digits is S0007. For test fixtures and binary constants.
 - **Char literals:** `'a'`, type `u32` (Unicode scalar) unless the context expects another integer type: `b == '\n'` with `b: u8`, `let c: u8 = 'z'` take that type when the code point fits it (T0401 at the literal when it does not). Byte: `b'a'`, type `u8`. Both take the escapes of string literals; only a byte literal takes `\x80` to `\xff`.
 - **Keywords:** `fn struct enum union interface type const let var mut if else while for in loop break continue return match comptime pub import package extern unsafe linear dyn and or not true false null defer errdefer try as quote`. `null` is the value of the nullable raw pointer types `?*T` and `?*mut T` and of nothing else: it has no type of its own (`let p = null` is T0002) and is not an option value (`let x: ?i32 = null` is T0001: write `None`). `self` and `Self` are ordinary names (`const Self = @This()`), not keywords, and so is `error`: `error.Name` (an error of an inferred set, 5.1) is a built-in name that a declaration named `error` hides.
-- **Contextual keywords** are identifiers except in one position, so they stay usable as names: `is` (a pattern test after an operand on the same line, Pattern tests below), `impl` (before the `fn` of a result type, 3.3), `distinct` (before a type or an option list, 3), `select` and `biased` (before `{`, 7.4), `inline` (before `for`, 6.1), `test`, `bench` and `fuzz` (before a string at module level, 7.5), `measure` (before `{` in a `bench`), `expect` (at the start of a statement, 7.5), `destructure` (after a visibility, before a type expression, 7.3).
+- **Contextual keywords** are identifiers except in one position, so they stay usable as names: `is` (a pattern test after an operand on the same line, Pattern tests below), `impl` (in a result type, before a type: `impl fn(..) R`, 3.3; before anything but a `fn` type it is I0002, and as a parameter's type S0001), `distinct` (before a type or an option list, 3), `select` and `biased` (before `{`, 7.4; in the head of an `if`, `while`, `match` or `for`, where a `{` opens the body, `select` is a name: `if select { .. }`), `inline` (before `for`, 6.1), `test`, `bench` and `fuzz` (before a string at module level, 7.5), `measure` (before `{` in a `bench`), `expect` (at the start of a statement, with an expression after it on its line; `expect(x)` and `expect.x` written without a space are a call and a path; 7.5), `destructure` (after a visibility, before a type expression, 7.3).
+- **Names after `.`:** after a `.` a reserved word is a member name, so reflection and fields may use one: `T.linear` (observed: also with spacing between the `.` and the word).
 - **Builtins and attributes:** `@` followed by an identifier is one token: a builtin call (`@type_of(x)`, `@field(s, "a")`, 6) or an attribute before a declaration, a field, a variant, a parameter or a type expression (`@repr(c)`, `@from`, `@noescape`, `@doc("..")`, user annotations, 3.2).
 
 ### Grammar (EBNF, abridged)
@@ -49,14 +50,18 @@ module      = [ "package" IDENT { "." IDENT } ] { item } ;           (* 7.6 *)
 item        = { attribute } [ vis ] ( fn_decl | const_decl | import_decl | extern_block | c_fn_decl )
             | test_decl | "comptime" block | call ;                 (* call: a module-level macro call, 6.4 *)
 vis         = "pub" [ "(" ( "package" | "test" ) ")" ] ;              (* 7.6 *)
-attribute   = "@" IDENT [ "(" [ expr { "," expr } ] ")" ] ;          (* `k = v` arguments too, 3.2 *)
+attribute   = "@" IDENT { "." IDENT } [ "(" [ attr_arg { "," attr_arg } ] ")" ] ;   (* a dotted name has no spaces, 3.2 *)
+attr_arg    = expr [ "=" expr ] | "package" ;                       (* `k = v`; `@sealed(package)`; see Attributes *)
 import_decl = "import" ( path | rel_path ) ( "." "*" | [ "as" IDENT ] ) ;
 path        = IDENT { "." IDENT } ;
 rel_path    = ( "./" | "../" { "../" } ) IDENT { "/" IDENT } ;      (* parsed only to report N0201, 7.3 *)
 const_decl  = "const" IDENT [ ":" expr ] "=" expr ;
-fn_decl     = [ "unsafe" ] "fn" IDENT "(" [ params ] ")" [ result ] block ;
+fn_decl     = [ "unsafe" ] "fn" IDENT "(" [ params ] ")" [ result ] [ block ] ;
+                (* without a block only right after an attribute: an intrinsic; see Bindings, functions and loops *)
 c_fn_decl   = "extern" STRING fn_decl ;                             (* a Charmi body with the C ABI, 7.2 *)
 result      = [ expr ] [ "!" [ "impl" ] ] expr ;                     (* `T`, `E!T`, `!T`, `impl fn(..) R`, 3.3 *)
+                (* an expression that starts on the line of the ")": also `Meters / Seconds` (3),
+                   `comptime if c { T } else { U }` (6.1); a "{" after it opens the body, never a struct literal *)
 params      = param { "," param } [ "," ] ;
 param       = { attribute } [ "comptime" ] IDENT ":" [ ".." ] expr [ "=" expr ] ;
                 (* "..": a macro's variadic parameter (6.4) or a method family's argument tuple (3.2);
@@ -66,7 +71,8 @@ extern_fn   = { attribute } [ vis ] "fn" IDENT "(" [ params ] [ "," "..." ] ")" 
 test_decl   = ( "test" | "bench" | "fuzz" ) STRING [ "(" params ")" ] block ;   (* 7.5 *)
 
 block       = [ "unsafe" | "comptime" ] "{" { stmt } [ expr ] "}" ;
-stmt        = let_stmt | var_stmt | const_decl | assign | defer_stmt | errdefer_stmt | "expect" expr | expr ;
+stmt        = let_stmt | var_stmt | const_decl | assign | defer_stmt | errdefer_stmt | "expect" expr
+            | "measure" block | expr ;                              (* measure: the timed block of a `bench`, 7.5 *)
 let_stmt    = "let" pattern [ ":" expr ] "=" expr [ "else" [ "|" IDENT "|" ] block ] ;
 var_stmt    = "var" IDENT [ ":" expr ] "=" expr [ "else" [ "|" IDENT "|" ] block ] ;
 assign      = place ( "=" | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "/=" | "%=" | "<<=" | ">>="
@@ -77,7 +83,7 @@ errdefer_stmt = "errdefer" ( expr | "_" "=" expr | let_stmt | var_stmt ) ;   (* 
 
 expr        = unary { BINOP unary } | expr "is" pattern | expr "as" unary ;   (* precedence table below *)
 unary       = ( "-" | "not" | "~" | "&" [ "mut" ] | "*" | "try" ) unary | postfix [ "!" unary ] ;
-postfix     = primary { "(" [ expr { "," expr } [ "," ] ] ")" | "." ( IDENT | INT ) | "[" expr "]" | "?"
+postfix     = primary { "(" [ expr { "," expr } [ "," ] ] ")" | "." ( IDENT | INT | KEYWORD ) | "[" expr "]" | "?"
                       | "{" [ field_init { "," field_init } [ "," ] ] "}" } ;
                 (* `xs[a..b]` slices; `T { .. }` is a struct literal *)
 field_init  = IDENT [ ":" expr ] ;
@@ -105,7 +111,8 @@ type_expr   = { attribute } ( struct_type | enum_type | union_type | interface_t
                 (* `[]T`, `[]mut T`, `[N]T`, `[_]T` *)
 fn_type     = [ "extern" STRING ] "fn" "(" [ fn_type_param { "," fn_type_param } [ "," ] ] ")" [ expr ] ;
 fn_type_param = [ "@noescape" | "@escapes" ] [ IDENT ":" ] expr ;  (* 4.4; names: all or none, 3 *)
-dyn_type    = [ "linear" ] "dyn" [ "&" ] expr ;                     (* 3.5; `dyn I(&x)` makes a view *)
+dyn_type    = [ "linear" ] "dyn" [ "&" ] ( path | "(" expr ")" ) [ "(" expr ")" ] ;
+                (* 3.5; `dyn I`, `dyn &I`, `dyn (Iter(u8))`; `dyn I(&x)` makes a view; see `dyn` forms below *)
 distinct_type = "distinct" [ "(" option { "," option } ")" ] expr ;
 option      = "." IDENT [ "=" expr ] ;                              (* .additive .all .secret .niche .scale, 3 *)
 struct_type = [ vis "destructure" ] [ "linear" ] "struct" "{" { member } "}" ;   (* destructure: 7.3 *)
@@ -148,13 +155,30 @@ field_pat   = [ "var" ] IDENT [ ":" pattern ] ;
 | 13 | `\|>` (pipeline, see Pipelines below) | left |
 | 14 | `..` `..=` (range, below) | none (no chaining) |
 
-Chaining a comparison (`a < b < c`) is S0201, chaining a range (`0..2..3`) S0001.  `&&` and `||` are S0001 with
-the fix (`and`, `or`).  There is no prefix `!`: `!b` reads as the error-union type `!T` (3), so in a value position it
+Chaining a comparison (`a < b < c`) is S0201, chaining a range (`0..2..3`) S0001.  As binary operators `&&` and `||` are S0001 with
+the fix (`and`, `or`).  In prefix position the tokens `&&`, `**` and `??` are each two prefix operators: `&&T` is a
+reference to a reference (`&&mut c`), `**p` two dereferences, `??T` an option of an option.  There is no prefix `!`: `!b` reads as the error-union type `!T` (3), so in a value position it
 is N0006, whose help names `not`.  A unit value `LIT in U` (3) is one operand, as a literal is, so a prefix operator
 applies to all of it: `-3.0 in m` is `-(3.0 in m)`.  The pattern after `is` takes the `|` alternatives that follow it
 (`x is .A | .B` is one test, not a bitwise or).
 
 The struct-literal ambiguity (`if x { ... }`) is resolved like Rust: struct literals are not allowed directly in `if`/`while`/`match`/`for` heads unless parenthesized.
+
+**Braces after an operand.**  A `{` on the line of a name, a path, a call or a builtin call is read as follows.  In the
+head of an `if`, `while`, `match` or `for` it opens the body; the one exception is a method path `x.m { .. }` whose
+braces close, after which the head goes on on that line (`?`, `.`, a binary operator, `is`, `as`, `{`) and its body opens
+on that line: those braces are a brace argument (6.4).  Outside a head the braces are read as a struct literal with
+ordinary lexing; when that reading is malformed they are a brace group instead (6.4), and the problems of the
+struct-literal reading are reported only if the operand turns out to be no macro, so a mistake in a struct literal is
+an error at the mistake.  A call argument that starts with `{` and the body of `quote` are always brace groups.  In a
+head, `break` and `return` take no `{ .. }` as their value: in `for x in a ?? break { .. }` the block is the body.
+
+**`dyn` forms.**  After `dyn` (or `linear dyn`) comes the interface: a path, or any type expression in parentheses
+(`dyn (Iter(u8))`), with `&` before it for the shared view type (`dyn &I`).  One argument in parentheses after the
+interface makes it a conversion (`dyn I(&x)`, `linear dyn I(b)`, 3.5), and what follows belongs to the whole
+expression: `dyn Shape(&t).area()` calls `area` on the view.  S0001: `dyn` without an interface, `dyn &mut I` (a
+`dyn I` is the mutable view), `dyn &I(x)` (the `&` goes on the argument), a conversion with no argument or with
+several, and `linear dyn &I` (an owning value has no shared form).
 
 ### Bindings, functions and loops
 
@@ -162,8 +186,41 @@ The struct-literal ambiguity (`if x { ... }`) is resolved like Rust: struct lite
   mut x` is S0001 (write `var x`), as is `->` before a result type.
 - A named function is declared at module level or in a type's body.  A `fn` declaration inside a block is S0101: use
   a closure (3.3) or a module-level function.
+- A function has a body.  Three kinds of function have none: a method of an interface without a default (3.5), a
+  function of an `extern` block (7.2), and a function that stands right after an attribute, which is how the standard
+  library declares its intrinsics (`@intrinsic("math.sqrt") pub fn sqrt(x: f64) f64`; observed).  Any other function
+  without a body is S0001.
+- `expect COND` is a statement of the body of a `test`, `bench` or `fuzz`, and of a closure written there; in any other
+  function it is S0101 (7.5).
+- The value of a `break` or a `return` starts on the keyword's line; an expression on the next line is the next
+  statement (observed).
 - `loop { .. }` is the one loop with a value: `break v` ends it with `v` (`let first = loop { if i * i > 50 { break i }
   i += 1 }`).  `break v` in a `while` or a `for` is an error whose help names `loop`; a plain `break` leaves any loop.
+
+### Attributes
+
+- An attribute stands before what it applies to: a declaration, a field, a variant, a parameter or a type expression.
+  Several may stand in a row, before the visibility: `@inline @export("f") pub fn f() void { .. }`.
+- Its name is one name or a dotted path written without spaces (3.2).  Its arguments are expressions, `name = value`
+  pairs, and the word `package` (`@sealed(package)`).
+- At module level an attribute with no declaration after it belongs to the module: `@link("m")`, also as the last line
+  of a file (observed).  `@doc` is the exception: it documents the declaration after it and needs one (Tokens above).
+- Where no attribute may stand (observed): before a `test`, `bench` or `fuzz` (S0101, as a visibility there; `@doc`
+  may), before a member of an interface (S0001; `@doc` may), and after a variant (`Io(IoError) @from` is S0001:
+  attributes go before the variant).  `@doc` and `pub` before a module-level macro call are S0101: the items a macro
+  makes carry their own docs and visibility.
+
+### Limits and recovery
+
+- **Nesting.**  The parser nests at most 256 levels of blocks, expressions, types and patterns.  The token that would
+  start level 257 is I0102, and nothing after it in the file is parsed or reported (observed; the limit is this
+  compiler's, not the language's).
+- **A block that is never closed** (observed).  The file ending inside braces is S0002, once, at the innermost `{`
+  left open.  Inside braces, a line that starts an item in column 1 (`fn`, `pub`, `const`, `import`, `extern`,
+  `unsafe`, `package` or an attribute; observed for `pub fn`) ends every open block when the braces of the rest of the file cannot close them
+  all; the item is then parsed as usual.  The one S0002 is at the block whose `}` stands at another indentation than
+  the first line of its statement, or, when there is none, at the innermost `{` left open.  A file that ends inside a
+  raw brace group is M0002 at the group's `{` (6.4), with no S0002 for the delimiters around it.
 
 ### Ranges
 

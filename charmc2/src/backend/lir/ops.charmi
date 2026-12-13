@@ -1,0 +1,466 @@
+// backend.lir.ops: what the computing instructions of LIR give, as functions of their operands.
+//
+// Exports, each imported by name (`import backend.lir.ops.Fault`): `Fault`, and one function per
+// group of instructions: `unary`, `binary`, `carry`, `checked`, `compare`, `convert`,
+// `float_unary`, `float_binary`, `fma`, `rmw`.
+//
+// A value is the 64 bits of a register: an integer of class `iN` in its low N bits with zeros
+// above, a float as its bits (an `f32` in the low 32).  Every function takes values in that form
+// and gives them in that form.  This is the definition of section 3 of `backend.lir.inst` in
+// code: `backend.lir.eval` runs programs with it, and an encoder's tests compare a machine with
+// it.  Where the definition leaves the bits of a NaN open, these functions give the quiet NaN
+// with no sign and no payload.
+
+import backend.lir.inst.BinaryOp
+import backend.lir.inst.CarryOp
+import backend.lir.inst.Class
+import backend.lir.inst.Cond
+import backend.lir.inst.ConvertOp
+import backend.lir.inst.FloatBinaryOp
+import backend.lir.inst.FloatUnaryOp
+import backend.lir.inst.RmwOp
+import backend.lir.inst.TrapOp
+import backend.lir.inst.UnaryOp
+import std.math
+import std.math.float
+import std.testing
+
+/// Why a program has no meaning (section 7 of `backend.lir.inst`), and why `eval` cannot go on.
+pub const Fault = enum {
+    /// division by zero
+    DivisionByZero,
+    /// the lowest value divided by -1
+    DivisionOverflow,
+    /// a float that does not fit the integer it is converted to
+    ConversionOutOfRange,
+    /// an access outside mapped memory
+    OutOfBounds,
+    /// a copy whose ranges overlap in part
+    Overlap,
+    /// an atomic access at an address that is not a multiple of its width
+    Misaligned,
+    /// `unreachable` was reached
+    Unreachable,
+    /// a parameter part the caller did not pass
+    MissingPart,
+    /// a result part the callee did not return
+    MissingResult,
+    /// a call of what is not a function
+    BadCallee,
+    /// a symbol the program does not define
+    UnknownSymbol,
+    /// the stack is exhausted
+    StackOverflow,
+    /// a switch to a context that is neither fresh nor saved
+    BadContext,
+    /// an instruction the verifier refuses
+    Invalid,
+    /// more instructions than the run was allowed
+    StepLimit,
+}
+
+const QUIET_NAN_F64: u64 = 0x7FF8_0000_0000_0000
+const QUIET_NAN_F32: u64 = 0x7FC0_0000
+const SIGN_F64: u64 = 0x8000_0000_0000_0000
+const SIGN_F32: u64 = 0x8000_0000
+
+// `a`, an integer of `class`, read as signed.
+fn signed(class: Class, a: u64) i64 {
+    match class {
+        .I8 => a.truncate(u8).bit_cast(i8) as i64,
+        .I16 => a.truncate(u16).bit_cast(i16) as i64,
+        .I32 | .F32 => a.truncate(u32).bit_cast(i32) as i64,
+        .I64 | .F64 => a.bit_cast(i64),
+    }
+}
+
+// The lowest signed value of `class`.
+fn lowest(class: Class) i64 {
+    match class {
+        .I8 => i8.MIN as i64,
+        .I16 => i16.MIN as i64,
+        .I32 | .F32 => i32.MIN as i64,
+        .I64 | .F64 => i64.MIN,
+    }
+}
+
+// The low bits of a signed number, as many as `class` has.
+fn cut(class: Class, value: i64) u64 { value.bit_cast(u64) & class.mask() }
+
+fn f64_of(bits: u64) f64 { bits.bit_cast(f64) }
+
+fn f32_of(bits: u64) f32 { bits.truncate(u32).bit_cast(f32) }
+
+// The bits of an arithmetic result: a NaN is the quiet one without sign or payload.
+fn bits_of_f64(x: f64) u64 { if float.is_nan(x) { QUIET_NAN_F64 } else { x.bit_cast(u64) } }
+
+fn bits_of_f32(x: f32) u64 {
+    if float.is_nan_f32(x) { QUIET_NAN_F32 } else { x.bit_cast(u32) as u64 }
+}
+
+/// `move`, `not`, `neg`, `clz`, `ctz`, `popcnt`, `bswap` of `a`, an integer of `class` (any
+/// value for `move`).
+pub fn unary(op: UnaryOp, class: Class, a: u64) u64 {
+    let bits = class.bits()
+    match op {
+        .Move => a,
+        .Not => ~a & class.mask(),
+        .Neg => (0 -% a) & class.mask(),
+        .Clz => (math.leading_zeros(u64, a) as u64).saturating_sub(64 - bits as u64),
+        .Ctz => if a == 0 { bits as u64 } else { math.trailing_zeros(u64, a) as u64 },
+        .Popcnt => math.count_ones(u64, a) as u64,
+        .Bswap => math.byte_swap(u64, a).shr_wrapping(64 - bits),
+    }
+}
+
+/// `add` to `rotr` of `a` and `b`, integers of `class`.  For a shift or rotate `b` is the
+/// amount, of any class.
+pub fn binary(op: BinaryOp, class: Class, a: u64, b: u64) Fault!u64 {
+    let mask = class.mask()
+    let amount = (b & (class.bits() as u64 - 1)).truncate(u32)
+    match op {
+        .Add => Ok((a +% b) & mask),
+        .Sub => Ok((a -% b) & mask),
+        .Mul => Ok((a *% b) & mask),
+        .Umulh => Ok((((a as u128) * (b as u128)).shr_wrapping(class.bits())).truncate(u64) & mask),
+        .Udiv => if b == 0 { Err(.DivisionByZero) } else { Ok(a / b) },
+        .Urem => if b == 0 { Err(.DivisionByZero) } else { Ok(a % b) },
+        .Sdiv | .Srem => signed_division(op == .Sdiv, class, a, b),
+        .And => Ok(a & b),
+        .Or => Ok(a | b),
+        .Xor => Ok(a ^ b),
+        .Shl => Ok(a.shl_wrapping(amount) & mask),
+        .Shr => Ok(a.shr_wrapping(amount)),
+        .Sar => Ok(cut(class, signed(class, a).shr_wrapping(amount))),
+        .Rotl => Ok(rotate_left(class, a, amount)),
+        .Rotr => Ok(rotate_left(class, a, (class.bits() - amount) & (class.bits() - 1))),
+    }
+}
+
+fn signed_division(quotient: bool, class: Class, a: u64, b: u64) Fault!u64 {
+    let x = signed(class, a)
+    let y = signed(class, b)
+    if y == 0 { return Err(.DivisionByZero) }
+    if x == lowest(class) and y == -1 { return Err(.DivisionOverflow) }
+    let result = if quotient { x.checked_div(y) } else { x.checked_rem(y) }
+    Ok(cut(class, result ?? return Err(.DivisionOverflow)))
+}
+
+// `a` rotated left by `amount`, which is less than the bits of `class`.
+fn rotate_left(class: Class, a: u64, amount: u32) u64 {
+    if amount == 0 { return a }
+    (a.shl_wrapping(amount) | a.shr_wrapping(class.bits() - amount)) & class.mask()
+}
+
+/// `add_carry` and `sub_borrow`: the result and the carry or borrow out.
+pub fn carry(op: CarryOp, class: Class, a: u64, b: u64, carry_in: u64) (u64, u64) {
+    let mask = class.mask()
+    let one = carry_in & 1
+    match op {
+        .AddCarry => {
+            let sum = (a as u128) + (b as u128) + (one as u128)
+            (sum.truncate(u64) & mask, if sum > mask as u128 { 1u64 } else { 0u64 })
+        },
+        .SubBorrow => {
+            let taken = (b as u128) + (one as u128)
+            ((a -% b -% one) & mask, if taken > a as u128 { 1u64 } else { 0u64 })
+        },
+    }
+}
+
+/// A checked form: the result, or `None` when the exact result does not fit `class`.  `b` is
+/// not read for `Neg`.
+pub fn checked(op: TrapOp, is_signed: bool, class: Class, a: u64, b: u64) ?u64 {
+    if not is_signed { return checked_unsigned(op, class, a, b) }
+    let x = signed(class, a) as i128
+    let y = signed(class, b) as i128
+    let exact = match op {
+        .Add => x + y,
+        .Sub => x - y,
+        .Mul => x * y,
+        .Neg => 0 - x,
+    }
+    let low = lowest(class) as i128
+    if exact < low or exact > -(low + 1) { return None }
+    Some(exact.truncate(u64) & class.mask())
+}
+
+fn checked_unsigned(op: TrapOp, class: Class, a: u64, b: u64) ?u64 {
+    let exact: u128 = match op {
+        .Add => (a as u128) + (b as u128),
+        .Sub => if b > a { return None } else { (a - b) as u128 },
+        .Mul => (a as u128) * (b as u128),
+        .Neg => if a == 0 { 0 } else { return None },
+    }
+    if exact > class.mask() as u128 { return None }
+    Some(exact.truncate(u64))
+}
+
+/// Whether `cond` holds of `a` and `b`, values of `class`.
+pub fn compare(cond: Cond, class: Class, a: u64, b: u64) bool {
+    match cond {
+        .Eq => a == b,
+        .Ne => a != b,
+        .Slt => signed(class, a) < signed(class, b),
+        .Sle => signed(class, a) <= signed(class, b),
+        .Sgt => signed(class, a) > signed(class, b),
+        .Sge => signed(class, a) >= signed(class, b),
+        .Ult => a < b,
+        .Ule => a <= b,
+        .Ugt => a > b,
+        .Uge => a >= b,
+        .Feq | .Fne | .Flt | .Fle | .Fgt | .Fge => compare_floats(cond, class, a, b),
+    }
+}
+
+fn compare_floats(cond: Cond, class: Class, a: u64, b: u64) bool {
+    let x = if class == .F32 { f32_of(a) as f64 } else { f64_of(a) }
+    let y = if class == .F32 { f32_of(b) as f64 } else { f64_of(b) }
+    match cond {
+        .Feq => x == y,
+        .Fne => x != y,
+        .Flt => x < y,
+        .Fle => x <= y,
+        .Fgt => x > y,
+        .Fge => x >= y,
+        .Eq | .Ne | .Slt | .Sle | .Sgt | .Sge | .Ult | .Ule | .Ugt | .Uge => false,
+    }
+}
+
+/// A conversion of `a`, a value of class `from`, to class `to`.
+pub fn convert(op: ConvertOp, from: Class, to: Class, a: u64) Fault!u64 {
+    match op {
+        .Sext => Ok(cut(to, signed(from, a))),
+        .Zext | .Bitcast => Ok(a & to.mask()),
+        .Trunc => Ok(a & to.mask()),
+        .Sitof => Ok(
+            if to == .F32 {
+                bits_of_f32(f32.round_from(signed(from, a)))
+            } else {
+                bits_of_f64(f64.round_from(signed(from, a)))
+            },
+        ),
+        .Uitof => Ok(
+            if to == .F32 {
+                bits_of_f32(f32.round_from(a))
+            } else {
+                bits_of_f64(f64.round_from(a))
+            },
+        ),
+        .Ftosi => float_to_int(from, to, a, true).ok_or(Fault.ConversionOutOfRange),
+        .Ftoui => float_to_int(from, to, a, false).ok_or(Fault.ConversionOutOfRange),
+        .FtosiSat => Ok(float_to_int(from, to, a, true) ?? saturated(from, to, a, true)),
+        .FtouiSat => Ok(float_to_int(from, to, a, false) ?? saturated(from, to, a, false)),
+        .Fpromote => Ok(bits_of_f64(f32_of(a) as f64)),
+        .Fdemote => Ok(bits_of_f32(f32.round_from(f64_of(a)))),
+    }
+}
+
+// The float `a` of class `from` rounded toward zero, when that fits the integer class `to`.
+fn float_to_int(from: Class, to: Class, a: u64, is_signed: bool) ?u64 {
+    let x = if from == .F32 { f32_of(a) as f64 } else { f64_of(a) }
+    if float.is_nan(x) { return None }
+    let whole = float.trunc(x)
+    if is_signed {
+        if to == .I32 { return Some(cut(to, i32.try_from(whole)? as i64)) }
+        return Some((i64.try_from(whole)?).bit_cast(u64))
+    }
+    if to == .I32 { return Some(u32.try_from(whole)? as u64) }
+    u64.try_from(whole)
+}
+
+// What a float that does not fit gives when the conversion saturates: 0 for a NaN, else the
+// bound on its side.
+fn saturated(from: Class, to: Class, a: u64, is_signed: bool) u64 {
+    let x = if from == .F32 { f32_of(a) as f64 } else { f64_of(a) }
+    if float.is_nan(x) { return 0 }
+    if x < 0.0 { return if is_signed { cut(to, lowest(to)) } else { 0 } }
+    if is_signed { to.mask() >> 1 } else { to.mask() }
+}
+
+/// `fneg`, `fabs`, `fsqrt` of `a`, a float of `class`.
+pub fn float_unary(op: FloatUnaryOp, class: Class, a: u64) u64 {
+    let sign = if class == .F32 { SIGN_F32 } else { SIGN_F64 }
+    match op {
+        .Fneg => a ^ sign,
+        .Fabs => a & ~sign,
+        .Fsqrt => if class == .F32 {
+            bits_of_f32(float.sqrt_f32(f32_of(a)))
+        } else {
+            bits_of_f64(float.sqrt(f64_of(a)))
+        },
+    }
+}
+
+/// `fadd` to `fmax` of `a` and `b`, floats of `class`.
+pub fn float_binary(op: FloatBinaryOp, class: Class, a: u64, b: u64) u64 {
+    if class == .F32 {
+        let x = f32_of(a)
+        let y = f32_of(b)
+        return bits_of_f32(
+            match op {
+                .Fadd => x + y,
+                .Fsub => x - y,
+                .Fmul => x * y,
+                .Fdiv => x / y,
+                .Fmin => float.minimum_f32(x, y),
+                .Fmax => float.maximum_f32(x, y),
+            },
+        )
+    }
+    let x = f64_of(a)
+    let y = f64_of(b)
+    bits_of_f64(
+        match op {
+            .Fadd => x + y,
+            .Fsub => x - y,
+            .Fmul => x * y,
+            .Fdiv => x / y,
+            .Fmin => float.minimum(x, y),
+            .Fmax => float.maximum(x, y),
+        },
+    )
+}
+
+/// `a * b + c` rounded once, floats of `class`.
+pub fn fma(class: Class, a: u64, b: u64, c: u64) u64 {
+    if class == .F32 { return bits_of_f32(float.fma_f32(f32_of(a), f32_of(b), f32_of(c))) }
+    bits_of_f64(float.fma(f64_of(a), f64_of(b), f64_of(c)))
+}
+
+/// What an `atomic_rmw` leaves in memory: `op` of the value there, `old`, and `value`.
+pub fn rmw(op: RmwOp, class: Class, old: u64, value: u64) u64 {
+    let mask = class.mask()
+    match op {
+        .Xchg => value,
+        .Add => (old +% value) & mask,
+        .Sub => (old -% value) & mask,
+        .And => old & value,
+        .Or => old | value,
+        .Xor => old ^ value,
+        .Smin => if signed(class, value) < signed(class, old) { value } else { old },
+        .Smax => if signed(class, value) > signed(class, old) { value } else { old },
+        .Umin => if value < old { value } else { old },
+        .Umax => if value > old { value } else { old },
+    }
+}
+
+test "integers wrap at their class; shifts and rotates take the amount modulo the bits" {
+    testing.expect_eq(u64, 0x00, binary(.Add, .I8, 0xFF, 1)?)?
+    testing.expect_eq(u64, 0xFFFF, binary(.Sub, .I16, 0, 1)?)?
+    testing.expect_eq(u64, 0xFFFF_FFFE, binary(.Mul, .I32, 0x7FFF_FFFF, 2)?)?
+    testing.expect_eq(u64, 0xFFFF_FFFF_FFFF_FFFE, binary(.Umulh, .I64, u64.MAX, u64.MAX)?)?
+    testing.expect_eq(u64, 0x02, binary(.Shl, .I8, 0x01, 9)?)?
+    testing.expect_eq(u64, 0x40, binary(.Shr, .I8, 0x80, 0xF1)?)?
+    testing.expect_eq(u64, 0xC0, binary(.Sar, .I8, 0x80, 1)?)?
+    testing.expect_eq(u64, 0x03, binary(.Rotl, .I8, 0x81, 1)?)?
+    testing.expect_eq(u64, 0xC0, binary(.Rotr, .I8, 0x81, 1)?)?
+    testing.expect_eq(u64, 0x81, binary(.Rotr, .I8, 0x81, 8)?)?
+    testing.expect_eq(u64, 0x8000_0000_0000_0000, binary(.Rotr, .I64, 1, 65)?)?
+}
+
+test "division rounds toward zero; by zero and the lowest value by -1 are faults" {
+    testing.expect_eq(u64, 0xFE, binary(.Sdiv, .I8, 0xF9, 3)?)?
+    testing.expect_eq(u64, 0xFF, binary(.Srem, .I8, 0xF9, 3)?)?
+    testing.expect_eq(u64, 83, binary(.Udiv, .I8, 0xF9, 3)?)?
+    testing.expect_eq(u64, 1, binary(.Srem, .I64, 7, (-3i64).bit_cast(u64))?)?
+    expect binary(.Udiv, .I32, 1, 0) is Err(.DivisionByZero)
+    expect binary(.Srem, .I32, 1, 0) is Err(.DivisionByZero)
+    expect binary(.Sdiv, .I8, 0x80, 0xFF) is Err(.DivisionOverflow)
+    expect binary(.Srem, .I64, 0x8000_0000_0000_0000, u64.MAX) is Err(.DivisionOverflow)
+    testing.expect_eq(u64, 0x80, binary(.Sdiv, .I8, 0x80, 1)?)?
+}
+
+test "the unary operations count within the class" {
+    testing.expect_eq(u64, 8, unary(.Clz, .I8, 0))?
+    testing.expect_eq(u64, 3, unary(.Clz, .I8, 0x10))?
+    testing.expect_eq(u64, 16, unary(.Ctz, .I16, 0))?
+    testing.expect_eq(u64, 4, unary(.Ctz, .I64, 0x10))?
+    testing.expect_eq(u64, 63, unary(.Clz, .I64, 1))?
+    testing.expect_eq(u64, 5, unary(.Popcnt, .I32, 0xF000_0001))?
+    testing.expect_eq(u64, 0x3412, unary(.Bswap, .I16, 0x1234))?
+    testing.expect_eq(u64, 0x7856_3412, unary(.Bswap, .I32, 0x1234_5678))?
+    testing.expect_eq(u64, 0x80, unary(.Neg, .I8, 0x80))?
+    testing.expect_eq(u64, 0xFFFE, unary(.Not, .I16, 1))?
+}
+
+test "carries and borrows chain; the checked forms refuse what does not fit" {
+    expect carry(.AddCarry, .I64, u64.MAX, 0, 1) == (0u64, 1u64)
+    expect carry(.AddCarry, .I32, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFE) == (0xFFFF_FFFEu64, 1u64)
+    expect carry(.SubBorrow, .I64, 0, 0, 1) == (u64.MAX, 1u64)
+    expect carry(.SubBorrow, .I32, 5, 5, 0) == (0u64, 0u64)
+    expect checked(.Add, true, .I8, 0x7F, 1) is None
+    expect checked(.Add, false, .I8, 0x7F, 1) == Some(0x80)
+    expect checked(.Add, false, .I8, 0xFF, 1) is None
+    expect checked(.Sub, true, .I8, 0x80, 1) is None
+    expect checked(.Sub, false, .I16, 0, 1) is None
+    expect checked(.Mul, true, .I64, 0x8000_0000_0000_0000, u64.MAX) is None
+    expect checked(.Mul, true, .I64, (-3i64).bit_cast(u64), 5) == Some((-15i64).bit_cast(u64))
+    expect checked(.Mul, false, .I64, 1 << 32, 1 << 32) is None
+    expect checked(.Neg, true, .I32, 0x8000_0000, 0) is None
+    expect checked(.Neg, true, .I32, 1, 0) == Some(0xFFFF_FFFF)
+    expect checked(.Neg, false, .I32, 0, 0) == Some(0) and checked(.Neg, false, .I32, 1, 0) is None
+}
+
+const ONE: u64 = 0x3FF0_0000_0000_0000
+const MINUS_ZERO: u64 = 0x8000_0000_0000_0000
+const INFINITY: u64 = 0x7FF0_0000_0000_0000
+const SIGNALING_NAN: u64 = 0x7FF0_0000_0000_0001
+
+test "floats: one rounding, the quiet NaN, minimum and maximum of zeros and NaNs" {
+    testing.expect_eq(u64, 0x4000_0000_0000_0000, float_binary(.Fadd, .F64, ONE, ONE))?
+    testing.expect_eq(u64, QUIET_NAN_F64, float_binary(.Fsub, .F64, INFINITY, INFINITY))?
+    testing.expect_eq(u64, QUIET_NAN_F64, float_binary(.Fadd, .F64, SIGNALING_NAN, ONE))?
+    testing.expect_eq(u64, MINUS_ZERO, float_binary(.Fmin, .F64, 0, MINUS_ZERO))?
+    testing.expect_eq(u64, 0, float_binary(.Fmax, .F64, MINUS_ZERO, 0))?
+    testing.expect_eq(u64, QUIET_NAN_F64, float_binary(.Fmin, .F64, ONE, SIGNALING_NAN))?
+    testing.expect_eq(u64, 0x4040_0000, float_binary(.Fmul, .F32, 0x3FC0_0000, 0x4000_0000))?
+    testing.expect_eq(u64, SIGNALING_NAN | SIGN_F64, float_unary(.Fneg, .F64, SIGNALING_NAN))?
+    testing.expect_eq(u64, 0x7FC0_0001, float_unary(.Fabs, .F32, 0xFFC0_0001))?
+    testing.expect_eq(u64, QUIET_NAN_F64, float_unary(.Fsqrt, .F64, ONE | SIGN_F64))?
+    testing.expect_eq(
+        u64,
+        0x401C_0000_0000_0000,
+        fma(.F64, 0x4000_0000_0000_0000, 0x4008_0000_0000_0000, ONE),
+    )?
+    expect compare(.Fne, .F64, QUIET_NAN_F64, QUIET_NAN_F64) and
+        not compare(.Feq, .F64, QUIET_NAN_F64, ONE)
+    expect compare(.Feq, .F64, 0, MINUS_ZERO) and not compare(.Flt, .F64, MINUS_ZERO, 0)
+    expect not compare(.Fge, .F32, QUIET_NAN_F32, 0) and
+        compare(.Fle, .F32, 0x3FC0_0000, 0x4000_0000)
+}
+
+test "conversions: extension, rounding, the strict and the saturating float to integer" {
+    testing.expect_eq(u64, 0xFFFF_FF80, convert(.Sext, .I8, .I32, 0x80)?)?
+    testing.expect_eq(u64, 0x80, convert(.Zext, .I8, .I64, 0x80)?)?
+    testing.expect_eq(u64, 0x34, convert(.Trunc, .I16, .I8, 0x1234)?)?
+    testing.expect_eq(u64, 0x4340_0000_0000_0000, convert(.Sitof, .I64, .F64, 9007199254740993)?)?
+    testing.expect_eq(u64, 0x43F0_0000_0000_0000, convert(.Uitof, .I64, .F64, u64.MAX)?)?
+    testing.expect_eq(u64, 0xBF80_0000, convert(.Sitof, .I32, .F32, 0xFFFF_FFFF)?)?
+    testing.expect_eq(u64, 0x4F80_0000, convert(.Uitof, .I32, .F32, 0xFFFF_FFFF)?)?
+    testing.expect_eq(u64, 0xFFFF_FFFD, convert(.Ftosi, .F64, .I32, 0xC00F_EB85_1EB8_51EC)?)?
+    expect convert(.Ftosi, .F64, .I32, 0x41E0_0000_0000_0000) is Err(.ConversionOutOfRange)
+    expect convert(.Ftoui, .F64, .I64, QUIET_NAN_F64) is Err(.ConversionOutOfRange)
+    testing.expect_eq(u64, 0, convert(.Ftoui, .F64, .I64, 0xBFE0_0000_0000_0000)?)?
+    testing.expect_eq(u64, 0x7FFF_FFFF, convert(.FtosiSat, .F64, .I32, 0x41E0_0000_0000_0000)?)?
+    testing.expect_eq(u64, 0x8000_0000, convert(.FtosiSat, .F32, .I32, 0xFF80_0000)?)?
+    testing.expect_eq(u64, 0, convert(.FtosiSat, .F64, .I64, QUIET_NAN_F64)?)?
+    testing.expect_eq(u64, u64.MAX, convert(.FtouiSat, .F64, .I64, INFINITY)?)?
+    testing.expect_eq(u64, 0, convert(.FtouiSat, .F64, .I32, 0xC000_0000_0000_0000)?)?
+    testing.expect_eq(
+        u64,
+        0x8000_0000_0000_0000,
+        convert(.FtosiSat, .F64, .I64, 0xC3E0_0000_0000_0001)?,
+    )?
+    testing.expect_eq(u64, 0x3FF8_0000_0000_0000, convert(.Fpromote, .F32, .F64, 0x3FC0_0000)?)?
+    testing.expect_eq(u64, 0x3DCC_CCCD, convert(.Fdemote, .F64, .F32, 0x3FB9_9999_9999_999A)?)?
+    testing.expect_eq(u64, 0x7F80_0000, convert(.Fdemote, .F64, .F32, 0x7E37_E43C_8800_759C)?)?
+}
+
+test "what an atomic read-modify-write leaves" {
+    testing.expect_eq(u64, 0x00, rmw(.Add, .I8, 0xFF, 1))?
+    testing.expect_eq(u64, 0xFF, rmw(.Smin, .I8, 1, 0xFF))?
+    testing.expect_eq(u64, 0xFF, rmw(.Umax, .I8, 1, 0xFF))?
+    testing.expect_eq(u64, 1, rmw(.Smax, .I8, 1, 0xFF))?
+    testing.expect_eq(u64, 7, rmw(.Xchg, .I32, 1, 7))?
+}

@@ -1,0 +1,809 @@
+// backend.lir.verify: checks that a function obeys the definition of LIR.
+//
+// Exports, each imported by name (`import backend.lir.verify.verify`): `verify`, `Violation`,
+// `Rule`.
+//
+// `verify` reads a function once and reports everything section 1 to 6 of `backend.lir.inst`
+// forbid that a reader can see without running it: the shape of blocks, the block-local rule,
+// the classes of section 4, immediates and constants that do not fit, ids of things the function
+// does not have, accesses outside a slot or the `out` area that are plain in the text, the
+// orderings of atomics, the parts of calls, and instructions of an optional group the given
+// capabilities lack.  It never fails on a function, however wrong: a `Builder` makes any
+// sequence of instructions, and the reader of the text form builds what it is given.
+//
+// The violations come in the order of the blocks and instructions, the function's own first.
+
+import backend.abi.parts.Part
+import backend.lir.builder.Builder
+import backend.lir.caps.Capabilities
+import backend.lir.caps.needs
+import backend.lir.function.Function
+import backend.lir.inst.Addr
+import backend.lir.inst.AtomicCmpXchg
+import backend.lir.inst.Binary
+import backend.lir.inst.BlockId
+import backend.lir.inst.Call
+import backend.lir.inst.Carry
+import backend.lir.inst.Class
+import backend.lir.inst.CmpBranch
+import backend.lir.inst.Cond
+import backend.lir.inst.Convert
+import backend.lir.inst.Inst
+import backend.lir.inst.InstId
+import backend.lir.inst.Load
+import backend.lir.inst.Operand
+import backend.lir.inst.Param
+import backend.lir.inst.PartReg
+import backend.lir.inst.Select
+import backend.lir.inst.SlotId
+import backend.lir.inst.Store
+import backend.lir.inst.Switch
+import backend.lir.inst.SymbolId
+import backend.lir.inst.TrapArith
+import backend.lir.inst.TrapId
+import backend.lir.inst.Unary
+import backend.lir.inst.VReg
+import base.ctx.Ctx
+import base.stop.Stop
+import base.sym.Sym
+import std.testing.expect
+import types.kit.Kit
+
+/// What a function did wrong.
+pub const Rule = enum {
+    /// the function has no block
+    NoBlocks,
+    /// a block does not end with a terminator, or has one before its end
+    NoTerminator,
+    /// a branch to a block the function does not have
+    BadBlock,
+    /// a branch to the entry block
+    BranchToEntry,
+    /// a register the function does not have
+    BadRegister,
+    /// a register used before its definition in the block, or defined in another block
+    UseBeforeDef,
+    /// a register defined twice
+    Redefined,
+    /// a register no instruction defines
+    NeverDefined,
+    /// a slot the function does not have
+    BadSlot,
+    /// a symbol the function does not have
+    BadSymbol,
+    /// a trap site the function does not have
+    BadTrapSite,
+    /// a register of a class the instruction does not accept
+    WrongClass,
+    /// an immediate that does not fit the class of the operation
+    ImmediateRange,
+    /// a constant that does not fit the class of its register
+    ConstantRange,
+    /// an index register after a base that takes none
+    IndexedBase,
+    /// an ordering the atomic instruction does not accept
+    BadOrder,
+    /// a `param` that is not among the first instructions of the entry block
+    ParamNotFirst,
+    /// a register whose class the part cannot carry
+    PartClass,
+    /// two registers in one part
+    PartTwice,
+    /// `sret` among results
+    SretResult,
+    /// a stack part outside the stack bytes of its call
+    StackPartRange,
+    /// an access outside its slot
+    SlotRange,
+    /// an access outside the `out` area of the function's calls, or before `in`
+    AreaRange,
+    /// a slot whose alignment is not a power of two
+    BadSlotLayout,
+    /// a trap message that is not a symbol of the program
+    BadTrapMessage,
+    /// a variable of a slot the function does not have, or whose scope ends before it begins
+    BadSlotVar,
+    /// a pointer class that is not `i32` or `i64`
+    BadPointerClass,
+    /// an instruction of an optional group the target lacks
+    NeedsLegalizing,
+}
+
+/// One thing a function did wrong, and where.
+pub const Violation = struct {
+    pub rule: Rule,
+    /// The block, `None` for the function as a whole.
+    pub block: ?BlockId,
+    /// The instruction, `None` for a block or the function as a whole.
+    pub inst: ?InstId,
+}
+
+/// Everything `f` does that LIR forbids, for a target that encodes the groups of `caps`
+/// (`Capabilities.all()` for a function not yet legalized).  Empty for a correct function.
+pub fn verify(ctx: &Ctx, f: &Function, caps: Capabilities) Stop!List(Violation) {
+    var checker = Checker {
+        f,
+        caps,
+        found: List(Violation).init(ctx.alloc()),
+        defined: List(u32).init(ctx.alloc()),
+        block: None,
+        inst: None,
+        params_over: false,
+    }
+    let done = checker.run(ctx)
+    let Checker { f: _, caps: _, found, defined, block: _, inst: _, params_over: _ } = checker
+    defined.deinit()
+    if done is Err(stop) {
+        found.deinit()
+        return Err(stop)
+    }
+    Ok(found)
+}
+
+const Checker = linear struct {
+    f: &Function,
+    caps: Capabilities,
+    found: List(Violation),
+    // Per register: 0 until an instruction defines it, then one more than its block's number.
+    defined: List(u32),
+    block: ?BlockId,
+    inst: ?InstId,
+    // True once the entry block has an instruction that is neither `param` nor `pos`.
+    params_over: bool,
+
+    fn run(self: &mut Checker, ctx: &Ctx) Stop!void {
+        for _ in 0..self.f.vreg_count() { self.defined.push(0)? }
+        self.function()?
+        for block in self.f.block_ids().iter() {
+            ctx.check()?
+            self.block = Some(block)
+            self.one_block(block)?
+            self.params_over = true
+        }
+        self.block = None
+        self.inst = None
+        var missing: usize = 0
+        for mark in self.defined.as_slice() { if mark == 0 { missing += 1 } }
+        for _ in 0..missing { self.fail(.NeverDefined)? }
+        Ok()
+    }
+
+    fn fail(self: &mut Checker, rule: Rule) Stop!void {
+        self.found.push(Violation { rule, block: self.block, inst: self.inst })?
+        Ok()
+    }
+
+    // The tables of the function: pointer class, slots, variables, trap sites.
+    fn function(self: &mut Checker) Stop!void {
+        if self.f.pointer != .I32 and self.f.pointer != .I64 { self.fail(.BadPointerClass)? }
+        if self.f.block_ids().is_empty() { self.fail(.NoBlocks)? }
+        for id in self.f.slot_ids().iter() {
+            if self.f.slot(id) is Some(slot) and
+                (slot.align == 0 or slot.align & (slot.align - 1) != 0) {
+                self.fail(.BadSlotLayout)?
+            }
+        }
+        for variable in self.f.slot_vars() {
+            if self.f.slot(variable.slot) is None or variable.scope_from > variable.scope_to {
+                self.fail(.BadSlotVar)?
+            }
+        }
+        for id in self.f.trap_ids().iter() {
+            let site = self.f.trap(id) ?? continue
+            let message = self.f.symbol(site.message)
+            if message is Some(symbol) and symbol.linkage == .Program { continue }
+            self.fail(.BadTrapMessage)?
+        }
+        Ok()
+    }
+
+    fn one_block(self: &mut Checker, block: BlockId) Stop!void {
+        let run = self.f.block(block)
+        self.inst = None
+        if run.is_empty() { return self.fail(.NoTerminator) }
+        for (place, id) in run.iter().enumerate() {
+            self.inst = Some(id)
+            let inst = self.f.inst(id)
+            let last = place + 1 == run.len as usize
+            if inst.is_terminator() != last { self.fail(.NoTerminator)? }
+            if not self.caps.covers(needs(self.f, &inst)) { self.fail(.NeedsLegalizing)? }
+            self.entry_order(&inst)?
+            self.one_inst(&inst)?
+        }
+        Ok()
+    }
+
+    // The `param` instructions come first in the entry block, with nothing but `pos` among them.
+    fn entry_order(self: &mut Checker, inst: &Inst) Stop!void {
+        if *inst is .Param(_) {
+            if self.params_over { self.fail(.ParamNotFirst)? }
+        } else if not (*inst is .Pos(_)) {
+            self.params_over = true
+        }
+        Ok()
+    }
+
+    fn one_inst(self: &mut Checker, inst: &Inst) Stop!void {
+        match *inst {
+            .IConst(i) => self.iconst(i.dst, i.value),
+            .FConst(i) => self.fconst(i.dst, i.bits),
+            .AddrOf(i) => self.addr_of(i.dst, i.addr),
+            .TlsAddr(i) => self.addr_of(i.dst, Addr.at(.Symbol(i.symbol), i.addend)),
+            .Unary(i) => self.unary(i),
+            .Convert(i) => self.convert(i),
+            .Binary(i) => self.binary(i),
+            .Carry(i) => self.carry(i),
+            .TrapArith(i) => self.trap_arith(i),
+            .CmpTrap(i) => self.compare(i.cond, i.a, i.b, None, Some(i.site)),
+            .FloatUnary(i) => self.float_op(i.dst, i.a, None, None),
+            .FloatBinary(i) => self.float_op(i.dst, i.a, Some(i.b), None),
+            .Fma(i) => self.float_op(i.dst, i.a, Some(i.b), Some(i.c)),
+            .CmpSet(i) => self.compare(i.cond, i.a, i.b, Some(i.dst), None),
+            .Select(i) => self.select(i),
+            .Load(i) => self.load(i),
+            .Store(i) => self.store(i),
+            .Copy(i) => self.block_op(i.dst, Some(i.src), None, i.len),
+            .Fill(i) => self.block_op(i.dst, None, Some(i.byte), i.len),
+            .AtomicLoad(i) => self.atomic(i.ptr, None, Some(i.dst), i.order.for_load()),
+            .AtomicStore(i) => self.atomic(i.ptr, Some(i.value), None, i.order.for_store()),
+            .AtomicRmw(i) => self.atomic(i.ptr, Some(i.value), Some(i.dst), true),
+            .AtomicCmpXchg(i) => self.cmpxchg(i),
+            .Fence(order) => if order == .Relaxed { self.fail(.BadOrder) } else { Ok() },
+            .Jump(to) => self.target(to),
+            .CmpBranch(i) => self.cmp_branch(i),
+            .Switch(i) => self.switch_table(i),
+            .Ret(parts) => self.parts(parts, false, None),
+            .Trap(site) => self.site(site),
+            .Unreachable | .Pos(_) => Ok(),
+            .Call(i) => self.call(i),
+            .CtxSwitch(i) => self.pointers(i.from, Some(i.to), None),
+            .Param(i) => self.param(i),
+            .StackCheck(i) => self.pointers(i.limit, None, Some(i.dst)),
+        }
+    }
+
+    // `dst` is the address `addr`.
+    fn addr_of(self: &mut Checker, dst: VReg, addr: Addr) Stop!void {
+        self.addr(addr, 0)?
+        self.def_as(dst, self.f.pointer)
+    }
+
+    // `copy` (with `src`) and `fill` (with `byte`).
+    fn block_op(self: &mut Checker, dst: VReg, src: ?VReg, byte: ?Operand, len: Operand) Stop!void {
+        self.use_as(dst, self.f.pointer)?
+        if src is Some(from) { self.use_as(from, self.f.pointer)? }
+        if byte is Some(value) { self.operand(value, .I8)? }
+        self.length(len)
+    }
+
+    // An atomic load, store or read-modify-write: `value` is what it writes, `dst` what it reads.
+    fn atomic(self: &mut Checker, ptr: VReg, value: ?VReg, dst: ?VReg, order_ok: bool) Stop!void {
+        self.use_as(ptr, self.f.pointer)?
+        var class: ?Class = None
+        if value is Some(written) { class = self.use_int(written)? }
+        if not order_ok { self.fail(.BadOrder)? }
+        let read = dst ?? return Ok()
+        if value is None {
+            _ = self.def_int(read)?
+            return Ok()
+        }
+        self.def_like(read, class)
+    }
+
+    fn cmp_branch(self: &mut Checker, i: CmpBranch) Stop!void {
+        self.compare(i.cond, i.a, i.b, None, None)?
+        self.target(i.then)?
+        self.target(i.otherwise)
+    }
+
+    // `ctx_switch` (two addresses) and `stack_check` (an address and an integer result).
+    fn pointers(self: &mut Checker, first: VReg, second: ?VReg, dst: ?VReg) Stop!void {
+        self.use_as(first, self.f.pointer)?
+        if second is Some(other) { self.use_as(other, self.f.pointer)? }
+        if dst is Some(result) { _ = self.def_int(result)? }
+        Ok()
+    }
+
+    fn param(self: &mut Checker, i: Param) Stop!void {
+        let class = self.define(i.dst)? ?? return Ok()
+        self.part_class(i.part, class)
+    }
+
+    // -- registers ----------------------------------------------------------------------------
+
+    // The class of `reg` as an operand, `None` (and a violation) when the function has no such
+    // register.  A register defined in another block, or later, is a violation too.
+    fn used(self: &mut Checker, reg: VReg) Stop!?Class {
+        let mark = self.defined.get(reg.raw() as usize) ?? {
+            self.fail(.BadRegister)?
+            return Ok(None)
+        }
+        if *mark != self.block_mark() { self.fail(.UseBeforeDef)? }
+        Ok(Some(self.f.class_of(reg)))
+    }
+
+    // The class of `reg` as a result, `None` (and a violation) when the function has no such
+    // register.  A second definition is a violation.
+    fn define(self: &mut Checker, reg: VReg) Stop!?Class {
+        let now = self.block_mark()
+        let mark = self.defined.get_mut(reg.raw() as usize) ?? {
+            self.fail(.BadRegister)?
+            return Ok(None)
+        }
+        let before = *mark
+        *mark = now
+        if before != 0 { self.fail(.Redefined)? }
+        Ok(Some(self.f.class_of(reg)))
+    }
+
+    // One more than the number of the block being read.
+    fn block_mark(self: &Checker) u32 {
+        if self.block is Some(block) { block.raw().saturating_add(1) } else { 0 }
+    }
+
+    fn use_as(self: &mut Checker, reg: VReg, want: Class) Stop!void {
+        let class = self.used(reg)? ?? return Ok()
+        if class != want { self.fail(.WrongClass)? }
+        Ok()
+    }
+
+    // Uses `reg` as `want`, when a class is wanted (the operand it must agree with was itself
+    // a register of the function).
+    fn use_like(self: &mut Checker, reg: VReg, want: ?Class) Stop!void {
+        if want is Some(class) { self.use_as(reg, class) } else { self.skip_use(reg) }
+    }
+
+    fn skip_use(self: &mut Checker, reg: VReg) Stop!void {
+        _ = self.used(reg)?
+        Ok()
+    }
+
+    fn use_int(self: &mut Checker, reg: VReg) Stop!?Class {
+        let class = self.used(reg)? ?? return Ok(None)
+        if not class.is_int() { self.fail(.WrongClass)? }
+        Ok(Some(class))
+    }
+
+    fn use_float(self: &mut Checker, reg: VReg) Stop!?Class {
+        let class = self.used(reg)? ?? return Ok(None)
+        if not class.is_float() { self.fail(.WrongClass)? }
+        Ok(Some(class))
+    }
+
+    fn def_as(self: &mut Checker, reg: VReg, want: Class) Stop!void {
+        let class = self.define(reg)? ?? return Ok()
+        if class != want { self.fail(.WrongClass)? }
+        Ok()
+    }
+
+    fn def_like(self: &mut Checker, reg: VReg, want: ?Class) Stop!void {
+        let class = self.define(reg)? ?? return Ok()
+        if want is Some(wanted) and class != wanted { self.fail(.WrongClass)? }
+        Ok()
+    }
+
+    fn def_int(self: &mut Checker, reg: VReg) Stop!?Class {
+        let class = self.define(reg)? ?? return Ok(None)
+        if not class.is_int() { self.fail(.WrongClass)? }
+        Ok(Some(class))
+    }
+
+    // A register of `class`, or an immediate that fits it.
+    fn operand(self: &mut Checker, operand: Operand, class: Class) Stop!void {
+        match operand {
+            .Reg(reg) => self.use_as(reg, class),
+            .Imm(value) => if fits(class, value as i64) {
+                Ok()
+            } else {
+                self.fail(.ImmediateRange)
+            },
+        }
+    }
+
+    fn operand_like(self: &mut Checker, operand: Operand, class: ?Class) Stop!void {
+        match operand {
+            .Reg(reg) => self.use_like(reg, class),
+            .Imm(value) => {
+                if class is Some(wanted) and not fits(wanted, value as i64) {
+                    self.fail(.ImmediateRange)?
+                }
+                Ok()
+            },
+        }
+    }
+
+    // A length in bytes: a register of the pointer class, or an immediate of 0 or more.
+    fn length(self: &mut Checker, len: Operand) Stop!void {
+        match len {
+            .Reg(reg) => self.use_as(reg, self.f.pointer),
+            .Imm(value) => if value < 0 { self.fail(.ImmediateRange) } else { Ok() },
+        }
+    }
+
+    // -- ids ----------------------------------------------------------------------------------
+
+    fn target(self: &mut Checker, to: BlockId) Stop!void {
+        if not self.f.block_ids().contains(to) { return self.fail(.BadBlock) }
+        if to == BlockId.MIN { return self.fail(.BranchToEntry) }
+        Ok()
+    }
+
+    fn symbol(self: &mut Checker, symbol: SymbolId) Stop!void {
+        if self.f.symbol(symbol) is None { self.fail(.BadSymbol)? }
+        Ok()
+    }
+
+    fn site(self: &mut Checker, site: TrapId) Stop!void {
+        if self.f.trap(site) is None { self.fail(.BadTrapSite)? }
+        Ok()
+    }
+
+    // An address through which `bytes` bytes are accessed (0 for `addr`, which reads nothing).
+    fn addr(self: &mut Checker, addr: Addr, bytes: u32) Stop!void {
+        let end = (addr.disp as i64) + (bytes as i64)
+        var indexable = false
+        match addr.base {
+            .Reg(reg) => {
+                self.use_as(reg, self.f.pointer)?
+                indexable = true
+            },
+            .Slot(id) => {
+                indexable = true
+                if self.f.slot(id) is Some(slot) {
+                    let outside = addr.disp < 0 or end > slot.size as i64
+                    if addr.index is None and outside { self.fail(.SlotRange)? }
+                } else {
+                    self.fail(.BadSlot)?
+                }
+            },
+            .Symbol(symbol) => self.symbol(symbol)?,
+            .In => if addr.disp < 0 { self.fail(.AreaRange)? },
+            .Out => if addr.disp < 0 or end > self.f.out_bytes as i64 { self.fail(.AreaRange)? },
+        }
+        let index = addr.index ?? return Ok()
+        if not indexable { self.fail(.IndexedBase)? }
+        self.use_as(index.reg, self.f.pointer)
+    }
+
+    // -- the instructions with rules of their own ---------------------------------------------
+
+    fn iconst(self: &mut Checker, dst: VReg, value: i64) Stop!void {
+        let class = self.def_int(dst)? ?? return Ok()
+        if class.is_int() and not fits(class, value) { self.fail(.ConstantRange)? }
+        Ok()
+    }
+
+    fn fconst(self: &mut Checker, dst: VReg, bits: u64) Stop!void {
+        let class = self.define(dst)? ?? return Ok()
+        if not class.is_float() { return self.fail(.WrongClass) }
+        if bits & ~class.mask() != 0 { self.fail(.ConstantRange)? }
+        Ok()
+    }
+
+    fn unary(self: &mut Checker, i: Unary) Stop!void {
+        let class = self.used(i.a)?
+        if class is Some(of) {
+            let accepted = match i.op {
+                .Move => true,
+                .Not | .Neg | .Clz | .Ctz | .Popcnt => of.is_int(),
+                .Bswap => of.is_int() and of != .I8,
+            }
+            if not accepted { self.fail(.WrongClass)? }
+        }
+        self.def_like(i.dst, class)
+    }
+
+    fn convert(self: &mut Checker, i: Convert) Stop!void {
+        let from = self.used(i.a)?
+        let to = self.define(i.dst)?
+        let a = from ?? return Ok()
+        let d = to ?? return Ok()
+        let wide = d == .I32 or d == .I64
+        let accepted = match i.op {
+            .Sext | .Zext => a.is_int() and d.is_int() and a.bits() < d.bits(),
+            .Trunc => a.is_int() and d.is_int() and a.bits() > d.bits(),
+            .Sitof | .Uitof => (a == .I32 or a == .I64) and d.is_float(),
+            .Ftosi | .Ftoui | .FtosiSat | .FtouiSat => a.is_float() and wide,
+            .Fpromote => a == .F32 and d == .F64,
+            .Fdemote => a == .F64 and d == .F32,
+            .Bitcast => a.is_int() != d.is_int() and a.bits() == d.bits(),
+        }
+        if not accepted { self.fail(.WrongClass)? }
+        Ok()
+    }
+
+    fn binary(self: &mut Checker, i: Binary) Stop!void {
+        let class = self.use_int(i.a)?
+        if i.op == .Umulh and class is Some(of) and of != .I64 { self.fail(.WrongClass)? }
+        if i.op.is_shift() and i.b is .Reg(amount) {
+            _ = self.use_int(amount)?
+        } else {
+            self.operand_like(i.b, class)?
+        }
+        self.def_like(i.dst, class)
+    }
+
+    fn carry(self: &mut Checker, i: Carry) Stop!void {
+        let class = self.use_int(i.a)?
+        if class is Some(of) and of != .I32 and of != .I64 { self.fail(.WrongClass)? }
+        self.use_like(i.b, class)?
+        self.use_as(i.carry_in, .I8)?
+        self.def_like(i.dst, class)?
+        self.def_as(i.carry_out, .I8)
+    }
+
+    fn trap_arith(self: &mut Checker, i: TrapArith) Stop!void {
+        let class = self.use_int(i.a)?
+        if i.b is Some(b) { self.operand_like(b, class)? }
+        self.site(i.site)?
+        self.def_like(i.dst, class)
+    }
+
+    // The operands of a comparison: integers for an integer condition, floats for a float one,
+    // of one class; an immediate only for integers.
+    // `set` is the integer result of a `cmp_set`, `site` the trap site of a `cmp_trap`.
+    fn compare(
+        self: &mut Checker,
+        cond: Cond,
+        a: VReg,
+        b: Operand,
+        set: ?VReg,
+        site: ?TrapId,
+    ) Stop!void {
+        let class = if cond.is_float() { self.use_float(a)? } else { self.use_int(a)? }
+        if cond.is_float() and b is .Imm(_) {
+            self.fail(.WrongClass)?
+        } else {
+            self.operand_like(b, class)?
+        }
+        if site is Some(at) { self.site(at)? }
+        if set is Some(dst) { _ = self.def_int(dst)? }
+        Ok()
+    }
+
+    fn float_op(self: &mut Checker, dst: VReg, a: VReg, b: ?VReg, c: ?VReg) Stop!void {
+        let class = self.use_float(a)?
+        if b is Some(second) { self.use_like(second, class)? }
+        if c is Some(third) { self.use_like(third, class)? }
+        self.def_like(dst, class)
+    }
+
+    fn select(self: &mut Checker, i: Select) Stop!void {
+        self.compare(i.cond, i.a, i.b, None, None)?
+        let class = self.used(i.then)?
+        self.use_like(i.otherwise, class)?
+        self.def_like(i.dst, class)
+    }
+
+    fn load(self: &mut Checker, i: Load) Stop!void {
+        self.addr(i.addr, i.mem.bytes())?
+        let class = self.define(i.dst)? ?? return Ok()
+        let narrower = class.is_int() and i.mem.is_int() and i.mem.bits() < class.bits()
+        let same = i.mem == class and i.ext == .Zero
+        if not same and not narrower { self.fail(.WrongClass)? }
+        Ok()
+    }
+
+    fn store(self: &mut Checker, i: Store) Stop!void {
+        self.addr(i.addr, i.mem.bytes())?
+        match i.value {
+            .Reg(reg) => {
+                let class = self.used(reg)? ?? return Ok()
+                let wider = class.is_int() and i.mem.is_int() and class.bits() > i.mem.bits()
+                if class != i.mem and not wider { self.fail(.WrongClass)? }
+            },
+            .Imm(value) => {
+                if not i.mem.is_int() { return self.fail(.WrongClass) }
+                if not fits(i.mem, value as i64) { self.fail(.ImmediateRange)? }
+            },
+        }
+        Ok()
+    }
+
+    fn cmpxchg(self: &mut Checker, i: AtomicCmpXchg) Stop!void {
+        self.use_as(i.ptr, self.f.pointer)?
+        let class = self.use_int(i.expected)?
+        self.use_like(i.replacement, class)?
+        if not i.success.allows_failure(i.failure) { self.fail(.BadOrder)? }
+        self.def_like(i.dst, class)?
+        self.def_as(i.ok, .I8)
+    }
+
+    fn switch_table(self: &mut Checker, i: Switch) Stop!void {
+        _ = self.use_int(i.value)?
+        self.target(i.default)?
+        for to in i.targets { self.target(to)? }
+        Ok()
+    }
+
+    fn call(self: &mut Checker, i: Call) Stop!void {
+        match i.callee {
+            .Direct(symbol) => self.symbol(symbol)?,
+            .Indirect(reg) => self.use_as(reg, self.f.pointer)?,
+        }
+        self.parts(i.args, true, Some(i.info.stack_bytes))?
+        var seen = Seen.empty()
+        for result in i.results {
+            let class = self.define(result.reg)? ?? continue
+            self.part_class(result.part, class)?
+            if result.part is .Sret { self.fail(.SretResult)? }
+            if seen.twice(result.part) { self.fail(.PartTwice)? }
+            self.stack_part(result.part, class, Some(i.info.stack_bytes))?
+        }
+        Ok()
+    }
+
+    // The parts of the arguments of a call (`args`) or of a `ret`: each register is used, fits
+    // its part, and no register part is taken twice.
+    fn parts(self: &mut Checker, parts: []PartReg, args: bool, stack_bytes: ?u32) Stop!void {
+        var seen = Seen.empty()
+        for part in parts {
+            if not args and part.part is .Sret { self.fail(.SretResult)? }
+            if seen.twice(part.part) { self.fail(.PartTwice)? }
+            let class = self.used(part.reg)? ?? continue
+            self.part_class(part.part, class)?
+            self.stack_part(part.part, class, stack_bytes)?
+        }
+        Ok()
+    }
+
+    fn part_class(self: &mut Checker, part: Part, class: Class) Stop!void {
+        let accepted = match part {
+            .Int(_) | .Sret => class.is_int(),
+            .Float(_) => class.is_float(),
+            .Stack(_) => true,
+        }
+        if not accepted { self.fail(.PartClass)? }
+        Ok()
+    }
+
+    // A stack part of a call lies within the stack bytes the call says it uses.
+    fn stack_part(self: &mut Checker, part: Part, class: Class, stack_bytes: ?u32) Stop!void {
+        let limit = stack_bytes ?? return Ok()
+        if part is .Stack(offset) and (offset as u64) + (class.bytes() as u64) > limit as u64 {
+            self.fail(.StackPartRange)?
+        }
+        Ok()
+    }
+}
+
+// True when `value` is between -2^(N-1) and 2^N - 1 for the N bits of `class`.
+fn fits(class: Class, value: i64) bool {
+    match class {
+        .I8 => value >= -128 and value <= 255,
+        .I16 => value >= -32768 and value <= 65535,
+        .I32 | .F32 => value >= -2147483648 and value <= 4294967295,
+        .I64 | .F64 => true,
+    }
+}
+
+// The register parts a list has named so far.
+const Seen = struct {
+    ints: [4]u64,
+    floats: [4]u64,
+    sret: bool,
+
+    fn empty() Seen { Seen { ints: [0] ** 4, floats: [0] ** 4, sret: false } }
+
+    // Notes `part`; true when the list already had it.  Stack parts are not followed.
+    fn twice(self: &mut Seen, part: Part) bool {
+        match part {
+            .Int(k) => mark(&mut self.ints, k),
+            .Float(k) => mark(&mut self.floats, k),
+            .Sret => {
+                let before = self.sret
+                self.sret = true
+                before
+            },
+            .Stack(_) => false,
+        }
+    }
+}
+
+// Sets bit `k` of `bits`; true when it was set.
+fn mark(bits: &mut [4]u64, k: u8) bool {
+    let word = (k >> 6) as usize
+    let bit = (1u64).shl_wrapping(k & 63)
+    if word >= 4 { return false }
+    let before = bits[word] & bit != 0
+    bits[word] |= bit
+    before
+}
+
+fn v(n: u32) VReg { VReg.try_from(n) ?? VReg.MIN }
+
+// A function that adds its two parameters and returns the sum; `broken` makes it use the sum
+// before the addition, and adds a block that is wrong twice.  The rules of its first four
+// violations, and how many there were.
+fn rules_of_sum(ctx: &Ctx, name: Sym, broken: bool, caps: Capabilities) Stop!([4]?Rule, usize) {
+    var builder = Builder.init(ctx, name, .Charmi, .I64)
+    errdefer builder.discard()
+    let entry = builder.block()?
+    builder.begin(entry)?
+    let a = builder.param(.I8, .Int(0))?
+    let b = builder.param(.I8, .Int(1))?
+    if broken { builder.ret(&[PartReg { part: .Int(0), reg: v(2) }])? }
+    if broken {
+        let late = builder.block()?
+        builder.begin(late)?
+    }
+    let sum = builder.binary(.Add, a, if broken { .Imm(300) } else { .Reg(b) })?
+    if broken { builder.jump(entry)? } else { builder.ret(&[PartReg { part: .Int(0), reg: sum }])? }
+    defer let f = builder.finish()?
+    defer let found = verify(ctx, &f, caps)?
+    var rules: [4]?Rule = [None] ** 4
+    for (at, violation) in found.as_slice().enumerate() {
+        if at < 4 { rules[at] = Some(violation.rule) }
+    }
+    Ok((rules, found.len()))
+}
+
+test "a correct function has no violation, and one with a narrow addition needs legalizing" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    let name = kit.sym("app.sum")?
+    let ctx = kit.ctx()
+    let plain = rules_of_sum(&ctx, name, false, Capabilities.all())
+    let bare = rules_of_sum(&ctx, name, false, Capabilities.none())
+    _ = ctx.finish()
+    let clean: [4]?Rule = [None] ** 4
+    let narrow: [_]?Rule = [Some(.NeedsLegalizing), None, None, None]
+    expect plain? == (clean, 0usize)
+    expect bare? == (narrow, 1usize)
+}
+
+test "violations come in the order of the instructions" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let name = kit.sym("app.sum")?
+    let ctx = kit.ctx()
+    let found = rules_of_sum(&ctx, name, true, Capabilities.all())
+    _ = ctx.finish()
+    let want: [_]?Rule = [
+        Some(.UseBeforeDef),
+        Some(.UseBeforeDef),
+        Some(.ImmediateRange),
+        Some(.BranchToEntry),
+    ]
+    expect found? == (want, 4usize)
+}
+
+// A function that names what it does not have: a slot, a register, a symbol, a trap site and a
+// block, and that has a register nothing defines.  Only a builder makes one; the reader of the
+// text form refuses each.  The rules of its violations.
+fn rules_of_strangers(ctx: &Ctx, name: Sym) Stop!([6]?Rule, usize) {
+    var builder = Builder.init(ctx, name, .C, .I64)
+    errdefer builder.discard()
+    let entry = builder.block()?
+    builder.begin(entry)?
+    let slot = SlotId.try_from(3) ?? SlotId.MIN
+    builder.store(.I64, Addr.at(.Slot(slot), 0), .Reg(v(9)))?
+    let address = builder.addr(Addr.at(.Symbol(SymbolId.try_from(5) ?? SymbolId.MIN), 0))?
+    builder.cmp_trap(.Eq, address, .Imm(0), TrapId.try_from(4) ?? TrapId.MIN)?
+    _ = builder.fresh(.I32)?
+    builder.jump(BlockId.try_from(7) ?? BlockId.MIN)?
+    defer let f = builder.finish()?
+    defer let found = verify(ctx, &f, Capabilities.all())?
+    var rules: [6]?Rule = [None] ** 6
+    for (at, violation) in found.as_slice().enumerate() {
+        if at < 6 { rules[at] = Some(violation.rule) }
+    }
+    Ok((rules, found.len()))
+}
+
+test "what a function names and does not have is a violation each" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let name = kit.sym("app.strangers")?
+    let ctx = kit.ctx()
+    let found = rules_of_strangers(&ctx, name)
+    _ = ctx.finish()
+    let want: [_]?Rule = [
+        Some(.BadSlot),
+        Some(.BadRegister),
+        Some(.BadSymbol),
+        Some(.BadTrapSite),
+        Some(.BadBlock),
+        Some(.NeverDefined),
+    ]
+    expect found? == (want, 6usize)
+}

@@ -1,0 +1,1304 @@
+// backend.lir.read: reads the text form of `backend.lir.text`.
+//
+// Exports, each imported by name (`import backend.lir.read.Reader`): `Reader`, `Failure`.
+//
+// The reader builds what the text says with a `Builder` and checks only what it needs to build
+// it: the grammar, and that every register, block, slot, symbol and trap site named is one the
+// text declares.  Whether the function is correct LIR is `backend.lir.verify`'s question, so a
+// fixture can hold a function that the verifier must refuse.  No text makes the reader fail in
+// any other way than by saying where it stopped and why.
+
+import backend.abi.parts.CallInfo
+import backend.abi.parts.Part
+import backend.lir.builder.Builder
+import backend.lir.caps.Capabilities
+import backend.lir.function.Function
+import backend.lir.function.SlotVar
+import backend.lir.inst.Addr
+import backend.lir.inst.AddrOf
+import backend.lir.inst.AtomicCmpXchg
+import backend.lir.inst.AtomicLoad
+import backend.lir.inst.AtomicRmw
+import backend.lir.inst.AtomicStore
+import backend.lir.inst.Base
+import backend.lir.inst.Binary
+import backend.lir.inst.BlockId
+import backend.lir.inst.Call
+import backend.lir.inst.Callee
+import backend.lir.inst.Carry
+import backend.lir.inst.Class
+import backend.lir.inst.CmpBranch
+import backend.lir.inst.CmpSet
+import backend.lir.inst.CmpTrap
+import backend.lir.inst.Cond
+import backend.lir.inst.Convert
+import backend.lir.inst.Copy
+import backend.lir.inst.CtxSwitch
+import backend.lir.inst.Ext
+import backend.lir.inst.FConst
+import backend.lir.inst.Fill
+import backend.lir.inst.FloatBinary
+import backend.lir.inst.FloatUnary
+import backend.lir.inst.Fma
+import backend.lir.inst.IConst
+import backend.lir.inst.Index
+import backend.lir.inst.Inst
+import backend.lir.inst.Linkage
+import backend.lir.inst.Load
+import backend.lir.inst.Operand
+import backend.lir.inst.Order
+import backend.lir.inst.Param
+import backend.lir.inst.PartReg
+import backend.lir.inst.Scale
+import backend.lir.inst.Select
+import backend.lir.inst.SlotId
+import backend.lir.inst.StackCheck
+import backend.lir.inst.Store
+import backend.lir.inst.Switch
+import backend.lir.inst.SymbolId
+import backend.lir.inst.TlsAddr
+import backend.lir.inst.TrapArith
+import backend.lir.inst.TrapId
+import backend.lir.inst.TrapOp
+import backend.lir.inst.Unary
+import backend.lir.inst.VReg
+import backend.lir.text.BINARY_OPS
+import backend.lir.text.CARRY_OPS
+import backend.lir.text.CLASSES
+import backend.lir.text.CONDS
+import backend.lir.text.CONVERT_OPS
+import backend.lir.text.CONVS
+import backend.lir.text.FLOAT_BINARY_OPS
+import backend.lir.text.FLOAT_UNARY_OPS
+import backend.lir.text.ORDERS
+import backend.lir.text.Printer
+import backend.lir.text.RMW_OPS
+import backend.lir.text.TRAP_OPS
+import backend.lir.text.UNARY_OPS
+import backend.lir.text.is_digit
+import backend.lir.text.is_name_byte
+import backend.lir.text.named_in
+import backend.lir.verify.verify
+import base.ctx.Ctx
+import base.decl.Decls
+import base.stop.Stop
+import base.sym.Sym
+import base.text.push_unescaped
+import std.heap
+import std.mem
+import std.str
+import std.testing
+import types.kit.Kit
+import types.pool.Pool
+import types.read.Reader as TypeReader
+
+/// Where and why reading stopped.
+pub const Failure = struct {
+    /// The byte of the text at which reading stopped.
+    pub at: usize,
+    /// What the grammar wanted there.
+    pub what: []u8,
+}
+
+// Why a reading function gave up: the text (the failure is kept in the reader), or the compiler.
+pub(package) const ReadError = enum {
+    /// text outside the grammar
+    Syntax,
+    @from Stopped(Stop),
+    @from(AllocError) OutOfMemory,
+}
+
+// What the text of one function has declared so far.
+const Scope = linear struct {
+    // The class each register is defined with, by its number.
+    classes: List(?Class),
+    symbols: Map(Sym, SymbolId),
+    blocks: u32,
+    slots: u32,
+    traps: u32,
+    // The definitions before the `=` of the instruction being read.
+    defs: List(VReg),
+    // The parts and labels of the instruction being read.
+    args: List(PartReg),
+    results: List(PartReg),
+    labels: List(BlockId),
+
+    fn init(alloc: Allocator) Scope {
+        Scope {
+            classes: List(?Class).init(alloc),
+            symbols: Map(Sym, SymbolId).init(alloc),
+            blocks: 0,
+            slots: 0,
+            traps: 0,
+            defs: List(VReg).init(alloc),
+            args: List(PartReg).init(alloc),
+            results: List(PartReg).init(alloc),
+            labels: List(BlockId).init(alloc),
+        }
+    }
+
+    fn deinit(self: Scope) void {
+        let Scope { classes, symbols, blocks: _, slots: _, traps: _, defs, args, results, labels } =
+            self
+        classes.deinit()
+        symbols.deinit()
+        defs.deinit()
+        args.deinit()
+        results.deinit()
+        labels.deinit()
+    }
+}
+
+/// Reads the text form.  `text` is the whole text and `at` the position in it, as in
+/// `types.read.Reader`: `read_function` starts at `at` and leaves `at` after the function, so a
+/// reader of a larger form (a fixture with data and expectations) shares the position.
+pub const Reader = struct {
+    ctx: &Ctx,
+    pool: &Pool,
+    decls: &Decls,
+    /// The text being read.
+    pub text: []u8,
+    /// The position of the next byte to read.
+    pub at: usize,
+    failed: ?Failure,
+
+    /// A reader at the start of `text`.
+    pub fn init(ctx: &Ctx, pool: &Pool, decls: &Decls, text: []u8) Reader {
+        Reader { ctx, pool, decls, text, at: 0, failed: None }
+    }
+
+    /// Why `read_function` gave `None`.
+    pub fn failure(self: &Reader) ?Failure { self.failed }
+
+    /// Skips spaces, tabs, line breaks and `//` comments.
+    pub fn skip(self: &mut Reader) void {
+        loop {
+            if self.text.get(self.at) is Some(byte) and
+                (*byte == b' ' or *byte == b'\t' or *byte == b'\n' or *byte == b'\r') {
+                self.at += 1
+            } else if mem.starts_with(u8, self.rest(), "//") {
+                while self.text.get(self.at) is Some(byte) and *byte != b'\n' { self.at += 1 }
+            } else {
+                return
+            }
+        }
+    }
+
+    /// True when the text at the position begins a function.
+    pub fn at_function(self: &Reader) bool { mem.starts_with(u8, self.rest(), "fn ") }
+
+    /// True when nothing is left to read.
+    pub fn at_end(self: &Reader) bool { self.at >= self.text.len }
+
+    /// The function written at the position; `None` for a text outside the grammar, when
+    /// `failure()` says where and why and the reader reads nothing more.
+    pub fn read_function(self: &mut Reader) Stop!?Function {
+        if self.failed is Some(_) { return Ok(None) }
+        match self.function() {
+            Ok(f) => Ok(Some(f)),
+            Err(.Syntax) => Ok(None),
+            Err(.Stopped(stop)) => Err(stop),
+            Err(.OutOfMemory) => Err(.OutOfMemory),
+        }
+    }
+
+    /// Records that the text is outside the grammar at the position, for a reader of a larger
+    /// form that shares the position.  The first failure is the one kept.
+    pub fn refuse(self: &mut Reader, what: []u8) void {
+        if self.failed is None { self.failed = Some(Failure { at: self.at, what }) }
+    }
+
+    // -- the function ---------------------------------------------------------------------------
+
+    fn function(self: &mut Reader) ReadError!Function {
+        self.word_is("fn", "expected `fn`")?
+        self.spaces()
+        let name = self.name()?
+        self.spaces()
+        let conv = named_in(&CONVS, self.word())
+            ?? return Err(self.fail("expected `c` or `charmi`"))
+        self.spaces()
+        self.word_is("ptr", "expected `ptr`")?
+        self.spaces()
+        let pointer = self.class()?
+        self.spaces()
+        self.byte_is(b'{', "expected `{`")?
+        self.eol()?
+        var builder = Builder.init(self.ctx, name, conv, pointer)
+        var scope = Scope.init(self.ctx.alloc())
+        let read = self.body(&mut builder, &mut scope)
+        scope.deinit()
+        if read is Err(error) {
+            builder.discard()
+            return Err(error)
+        }
+        Ok(builder.finish()?)
+    }
+
+    fn body(self: &mut Reader, b: &mut Builder, scope: &mut Scope) ReadError!void {
+        self.survey(scope)?
+        for class in scope.classes.as_slice() {
+            _ = b.fresh(class ?? return Err(self.fail("a register number without a definition")))?
+        }
+        for _ in 0..scope.blocks { _ = b.block()? }
+        self.skip()
+        while not self.at_label() and not self.byte_at(b'}') {
+            self.decl(b, scope)?
+            self.eol()?
+            self.skip()
+        }
+        var next: u32 = 0
+        while self.at_label() {
+            self.ctx.check()?
+            let label = self.id(b'b', "expected a block label")?
+            if label != next { return Err(self.fail("the blocks are numbered from b0 in order")) }
+            next += 1
+            self.byte_is(b':', "expected `:`")?
+            self.eol()?
+            b.begin(BlockId.try_from(label) ?? BlockId.MIN)?
+            self.skip()
+            var ended = false
+            while not self.at_label() and not self.byte_at(b'}') {
+                if self.at_end() { return Err(self.fail("expected `}`")) }
+                if ended {
+                    return Err(self.fail("an instruction after the terminator of its block"))
+                }
+                ended = self.inst(b, scope)?
+                self.eol()?
+                self.skip()
+            }
+            if not ended { return Err(self.fail("a block without a terminator")) }
+        }
+        self.byte_is(b'}', "expected a declaration, a block label or `}`")?
+        self.eol()
+    }
+
+    // Reads ahead, to the line that closes the function, for what the instructions name before
+    // the text declares it: the class of every register and the number of blocks.
+    fn survey(self: &mut Reader, scope: &mut Scope) ReadError!void {
+        let start = self.at
+        loop {
+            self.skip()
+            if self.at_end() or self.byte_at(b'}') { break }
+            if self.at_label() {
+                scope.blocks += 1
+            } else if self.at_reg() {
+                self.survey_defs(scope)?
+            }
+            while self.text.get(self.at) is Some(byte) and *byte != b'\n' { self.at += 1 }
+        }
+        self.at = start
+        Ok()
+    }
+
+    // The definitions that begin the line at the position: `vN:class, vM:class`.
+    fn survey_defs(self: &mut Reader, scope: &mut Scope) ReadError!void {
+        loop {
+            if not self.at_reg() { return Ok() }
+            self.at += 1
+            let number = self.digits() ?? return Ok()
+            if not self.byte_at(b':') { return Ok() }
+            self.at += 1
+            let class = named_in(&CLASSES, self.word()) ?? return Ok()
+            // A register number is below the number of definitions, which the text bounds.
+            if number as usize >= self.text.len {
+                return Err(self.fail("a register number too large"))
+            }
+            while scope.classes.len() <= number as usize { scope.classes.push(None)? }
+            if scope.classes.get_mut(number as usize) is Some(slot) and *slot is None {
+                *slot = Some(class)
+            }
+            self.spaces()
+            if not self.byte_at(b',') { return Ok() }
+            self.at += 1
+            self.spaces()
+        }
+    }
+
+    // One declaration: a symbol, a slot, a variable of a slot, or a trap site.
+    fn decl(self: &mut Reader, b: &mut Builder, scope: &mut Scope) ReadError!void {
+        let word = self.word()
+        self.spaces()
+        match word {
+            "program" => self.decl_symbol(b, scope, .Program),
+            "foreign" => self.decl_symbol(b, scope, .Foreign),
+            "slot" => {
+                let slot = self.id(b's', "expected a slot")?
+                if slot != scope.slots {
+                    return Err(self.fail("the slots are numbered from s0 in order"))
+                }
+                scope.slots += 1
+                self.spaces()
+                let size = self.count("expected a size")?
+                self.spaces()
+                self.word_is("align", "expected `align`")?
+                self.spaces()
+                _ = b.slot(size, self.count("expected an alignment")?)?
+                Ok()
+            },
+            "var" => self.decl_var(b, scope),
+            "trap" => {
+                let site = self.id(b't', "expected a trap site")?
+                if site != scope.traps {
+                    return Err(self.fail("the trap sites are numbered from t0 in order"))
+                }
+                scope.traps += 1
+                self.spaces()
+                let message = self.symbol(scope)?
+                self.spaces()
+                _ = b.trap_site(message, self.count("expected the length of the message")?)?
+                Ok()
+            },
+            _ => Err(self.fail("expected a declaration, a block label or `}`")),
+        }
+    }
+
+    fn decl_symbol(
+        self: &mut Reader,
+        b: &mut Builder,
+        scope: &mut Scope,
+        linkage: Linkage,
+    ) ReadError!void {
+        let name = self.name()?
+        if scope.symbols.contains(&name) { return Err(self.fail("a symbol declared twice")) }
+        let id = b.symbol(name, linkage)?
+        _ = scope.symbols.insert(name, id)?
+        Ok()
+    }
+
+    // `var sN "name" from..to : type`.
+    fn decl_var(self: &mut Reader, b: &mut Builder, scope: &mut Scope) ReadError!void {
+        let slot = self.slot(scope)?
+        self.spaces()
+        let name = self.quoted()?
+        self.spaces()
+        let scope_from = self.count("expected the first position of the scope")?
+        if not mem.starts_with(u8, self.rest(), "..") { return Err(self.fail("expected `..`")) }
+        self.at += 2
+        let scope_to = self.count("expected the end of the scope")?
+        self.spaces()
+        self.byte_is(b':', "expected `:`")?
+        self.spaces()
+        var types = TypeReader.init(self.ctx, self.pool, self.decls, self.text)
+        types.scan.at = self.at
+        let read = types.read_type()?
+        self.at = types.scan.at
+        let ty = read ?? return Err(self.fail("expected a type"))
+        b.slot_var(SlotVar { slot, name, ty, scope_from, scope_to })?
+        Ok()
+    }
+
+    // -- one instruction ------------------------------------------------------------------------
+
+    // Reads one instruction into the block begun; true when it ends the block.
+    fn inst(self: &mut Reader, b: &mut Builder, scope: &mut Scope) ReadError!bool {
+        scope.defs.clear()
+        if self.at_reg() {
+            loop {
+                let reg = self.reg(scope)?
+                self.byte_is(b':', "expected `:` and the class of the register")?
+                let class = self.class()?
+                let declared = *(scope.classes.get(reg.raw() as usize) ?? &None)
+                if declared != Some(class) {
+                    return Err(self.fail("a register defined with two classes"))
+                }
+                scope.defs.push(reg)?
+                self.spaces()
+                if not self.byte_at(b',') { break }
+                self.at += 1
+                self.spaces()
+            }
+            self.byte_is(b'=', "expected `=`")?
+            self.spaces()
+        }
+        let start = self.at
+        let word = self.word()
+        self.spaces()
+        let written = scope.defs.len()
+        let inst = self.operation(scope, word, start)?
+        if inst.defs().len() != written {
+            self.at = start
+            return Err(self.fail("the instruction defines another number of registers"))
+        }
+        b.emit(inst)?
+        Ok(inst.is_terminator())
+    }
+
+    // The instruction named `word`, whose operands are at the position.  Its definitions are
+    // `scope.defs`; `inst` checks that it wanted as many as there are.
+    fn operation(self: &mut Reader, scope: &mut Scope, word: []u8, start: usize) ReadError!Inst {
+        let dst = *(scope.defs.first() ?? &VReg.MIN)
+        let second = *(scope.defs.get(1) ?? &VReg.MIN)
+        if named_in(&UNARY_OPS, word) is Some(op) {
+            return Ok(.Unary(Unary { op, dst, a: self.reg(scope)? }))
+        }
+        if named_in(&CONVERT_OPS, word) is Some(op) {
+            return Ok(.Convert(Convert { op, dst, a: self.reg(scope)? }))
+        }
+        if named_in(&BINARY_OPS, word) is Some(op) {
+            let a = self.reg(scope)?
+            return Ok(.Binary(Binary { op, dst, a, b: self.next_operand(scope)? }))
+        }
+        if named_in(&CARRY_OPS, word) is Some(op) {
+            let a = self.reg(scope)?
+            let b = self.next_reg(scope)?
+            return Ok(.Carry(Carry {
+                op,
+                dst,
+                carry_out: second,
+                a,
+                b,
+                carry_in: self.next_reg(scope)?
+            }))
+        }
+        if named_in(&FLOAT_UNARY_OPS, word) is Some(op) {
+            return Ok(.FloatUnary(FloatUnary { op, dst, a: self.reg(scope)? }))
+        }
+        if named_in(&FLOAT_BINARY_OPS, word) is Some(op) {
+            let a = self.reg(scope)?
+            return Ok(.FloatBinary(FloatBinary { op, dst, a, b: self.next_reg(scope)? }))
+        }
+        if word.len > 1 and named_in(&TRAP_OPS, word.slice(1, word.len) ?? word) is Some(op) {
+            let sign = *(word.get(0) ?? &0)
+            if sign == b's' or sign == b'u' { return self.trap_arith(scope, op, sign == b's', dst) }
+        }
+        self.keyword(scope, word, start, dst, second)
+    }
+
+    // The instructions that are not one of a table of operations.
+    fn keyword(
+        self: &mut Reader,
+        scope: &mut Scope,
+        word: []u8,
+        start: usize,
+        dst: VReg,
+        second: VReg,
+    ) ReadError!Inst {
+        match word {
+            "iconst" => Ok(.IConst(IConst { dst, value: self.constant()? })),
+            "fconst" => Ok(.FConst(FConst { dst, bits: self.hex()? })),
+            "addr" => Ok(.AddrOf(AddrOf { dst, addr: self.addr(scope)? })),
+            "tls_addr" => self.tls_addr(scope, dst),
+            "cmp_trap" => self.cmp_trap(scope),
+            "fma" => self.fma(scope, dst),
+            "cmp_set" => self.cmp_set(scope, dst),
+            "select" => self.select(scope, dst),
+            "load" => self.load(scope, dst),
+            "store" => self.store(scope),
+            "copy" => self.copy(scope),
+            "fill" => self.fill(scope),
+            "atomic_load" => self.atomic_load(scope, dst),
+            "atomic_store" => self.atomic_store(scope),
+            "atomic_rmw" => self.atomic_rmw(scope, dst),
+            "atomic_cmpxchg" => self.cmpxchg(scope, dst, second),
+            "fence" => Ok(.Fence(self.order()?)),
+            "jump" => Ok(.Jump(self.label(scope)?)),
+            "cmp_branch" => self.cmp_branch(scope),
+            "switch" => self.switch_table(scope),
+            "ret" => self.ret(scope),
+            "trap" => Ok(.Trap(self.site(scope)?)),
+            "unreachable" => Ok(.Unreachable),
+            "call" => self.call(scope),
+            "ctx_switch" => self.ctx_switch(scope),
+            "param" => Ok(.Param(Param { dst, part: self.part()? })),
+            "stack_check" => Ok(.StackCheck(StackCheck { dst, limit: self.reg(scope)? })),
+            "pos" => Ok(.Pos(self.count("expected a position")?)),
+            _ => {
+                self.at = start
+                Err(self.fail("expected an instruction"))
+            },
+        }
+    }
+
+    fn trap_arith(
+        self: &mut Reader,
+        scope: &mut Scope,
+        op: TrapOp,
+        signed: bool,
+        dst: VReg,
+    ) ReadError!Inst {
+        let a = self.reg(scope)?
+        let b: ?Operand = if op == .Neg { None } else { Some(self.next_operand(scope)?) }
+        self.comma()?
+        Ok(.TrapArith(TrapArith { op, signed, dst, a, b, site: self.site(scope)? }))
+    }
+
+    fn tls_addr(self: &mut Reader, scope: &mut Scope, dst: VReg) ReadError!Inst {
+        let symbol = self.symbol(scope)?
+        Ok(.TlsAddr(TlsAddr { dst, symbol, addend: self.offset()? }))
+    }
+
+    fn cmp_trap(self: &mut Reader, scope: &mut Scope) ReadError!Inst {
+        let cond = self.cond()?
+        let a = self.reg(scope)?
+        let b = self.next_operand(scope)?
+        self.comma()?
+        Ok(.CmpTrap(CmpTrap { cond, a, b, site: self.site(scope)? }))
+    }
+
+    fn fma(self: &mut Reader, scope: &mut Scope, dst: VReg) ReadError!Inst {
+        let a = self.reg(scope)?
+        let b = self.next_reg(scope)?
+        Ok(.Fma(Fma { dst, a, b, c: self.next_reg(scope)? }))
+    }
+
+    fn cmp_set(self: &mut Reader, scope: &mut Scope, dst: VReg) ReadError!Inst {
+        let cond = self.cond()?
+        let a = self.reg(scope)?
+        Ok(.CmpSet(CmpSet { cond, dst, a, b: self.next_operand(scope)? }))
+    }
+
+    fn select(self: &mut Reader, scope: &mut Scope, dst: VReg) ReadError!Inst {
+        let cond = self.cond()?
+        let a = self.reg(scope)?
+        let b = self.next_operand(scope)?
+        let then = self.next_reg(scope)?
+        Ok(.Select(Select { cond, dst, a, b, then, otherwise: self.next_reg(scope)? }))
+    }
+
+    // `load ADDR`, or `load s16 ADDR` for a memory class narrower than the register's.
+    fn load(self: &mut Reader, scope: &mut Scope, dst: VReg) ReadError!Inst {
+        if self.byte_at(b'[') {
+            let mem = *(scope.classes.get(dst.raw() as usize) ?? &None) ?? Class.I64
+            return Ok(.Load(Load { dst, mem, ext: .Zero, addr: self.addr(scope)? }))
+        }
+        let ext: Ext = if self.byte_at(b's') { .Sign } else { .Zero }
+        if not self.byte_at(b's') and not self.byte_at(b'u') {
+            return Err(self.fail("expected an address or a memory class"))
+        }
+        self.at += 1
+        let float = self.byte_at(b'f')
+        if float { self.at += 1 }
+        let mem: Class = match self.digits() ?? 0 {
+            8 => if float { return Err(self.fail("expected a memory class")) } else { .I8 },
+            16 => if float { return Err(self.fail("expected a memory class")) } else { .I16 },
+            32 => if float { .F32 } else { .I32 },
+            64 => if float { .F64 } else { .I64 },
+            _ => return Err(self.fail("expected a memory class")),
+        }
+        self.spaces()
+        Ok(.Load(Load { dst, mem, ext, addr: self.addr(scope)? }))
+    }
+
+    fn store(self: &mut Reader, scope: &mut Scope) ReadError!Inst {
+        let mem = self.class()?
+        self.spaces()
+        let addr = self.addr(scope)?
+        Ok(.Store(Store { mem, addr, value: self.next_operand(scope)? }))
+    }
+
+    fn copy(self: &mut Reader, scope: &mut Scope) ReadError!Inst {
+        let dst = self.reg(scope)?
+        let src = self.next_reg(scope)?
+        Ok(.Copy(Copy { dst, src, len: self.next_operand(scope)? }))
+    }
+
+    fn fill(self: &mut Reader, scope: &mut Scope) ReadError!Inst {
+        let dst = self.reg(scope)?
+        let byte = self.next_operand(scope)?
+        Ok(.Fill(Fill { dst, byte, len: self.next_operand(scope)? }))
+    }
+
+    fn atomic_load(self: &mut Reader, scope: &mut Scope, dst: VReg) ReadError!Inst {
+        let ptr = self.reg(scope)?
+        self.comma()?
+        Ok(.AtomicLoad(AtomicLoad { dst, ptr, order: self.order()? }))
+    }
+
+    fn atomic_store(self: &mut Reader, scope: &mut Scope) ReadError!Inst {
+        let ptr = self.reg(scope)?
+        let value = self.next_reg(scope)?
+        self.comma()?
+        Ok(.AtomicStore(AtomicStore { ptr, value, order: self.order()? }))
+    }
+
+    fn atomic_rmw(self: &mut Reader, scope: &mut Scope, dst: VReg) ReadError!Inst {
+        let op = named_in(&RMW_OPS, self.word())
+            ?? return Err(self.fail("expected an atomic operation"))
+        self.spaces()
+        let ptr = self.reg(scope)?
+        let value = self.next_reg(scope)?
+        self.comma()?
+        Ok(.AtomicRmw(AtomicRmw { op, dst, ptr, value, order: self.order()? }))
+    }
+
+    fn cmpxchg(self: &mut Reader, scope: &mut Scope, dst: VReg, ok: VReg) ReadError!Inst {
+        let weak = not self.at_reg()
+        if weak {
+            self.word_is("weak", "expected a register or `weak`")?
+            self.spaces()
+        }
+        let ptr = self.reg(scope)?
+        let expected = self.next_reg(scope)?
+        let replacement = self.next_reg(scope)?
+        self.comma()?
+        let success = self.order()?
+        self.comma()?
+        let failure = self.order()?
+        Ok(.AtomicCmpXchg(AtomicCmpXchg {
+            weak,
+            dst,
+            ok,
+            ptr,
+            expected,
+            replacement,
+            success,
+            failure
+        }))
+    }
+
+    fn cmp_branch(self: &mut Reader, scope: &mut Scope) ReadError!Inst {
+        let cond = self.cond()?
+        let a = self.reg(scope)?
+        let b = self.next_operand(scope)?
+        self.comma()?
+        let then = self.label(scope)?
+        self.comma()?
+        Ok(.CmpBranch(CmpBranch { cond, a, b, then, otherwise: self.label(scope)? }))
+    }
+
+    fn switch_table(self: &mut Reader, scope: &mut Scope) ReadError!Inst {
+        let value = self.reg(scope)?
+        self.comma()?
+        let default = self.label(scope)?
+        self.comma()?
+        self.byte_is(b'[', "expected `[`")?
+        scope.labels.clear()
+        self.spaces()
+        while not self.byte_at(b']') {
+            if scope.labels.len() != 0 { self.comma()? }
+            let label = self.label(scope)?
+            scope.labels.push(label)?
+            self.spaces()
+        }
+        self.at += 1
+        Ok(.Switch(Switch { value, default, targets: scope.labels.as_slice() }))
+    }
+
+    fn ret(self: &mut Reader, scope: &mut Scope) ReadError!Inst {
+        scope.args.clear()
+        if self.byte_at(b'(') { self.parts(scope, false)? }
+        Ok(.Ret(scope.args.as_slice()))
+    }
+
+    // `call CONV callee (args) [-> (results)] [stack N] [variadic]`.
+    fn call(self: &mut Reader, scope: &mut Scope) ReadError!Inst {
+        let conv = named_in(&CONVS, self.word())
+            ?? return Err(self.fail("expected `c` or `charmi`"))
+        self.spaces()
+        let callee: Callee = if self.at_reg() {
+            .Indirect(self.reg(scope)?)
+        } else {
+            .Direct(self.symbol(scope)?)
+        }
+        self.spaces()
+        scope.args.clear()
+        scope.results.clear()
+        self.parts(scope, false)?
+        self.spaces()
+        if mem.starts_with(u8, self.rest(), "->") {
+            self.at += 2
+            self.spaces()
+            self.parts(scope, true)?
+            self.spaces()
+        }
+        var info = CallInfo.plain(conv)
+        if mem.starts_with(u8, self.rest(), "stack") {
+            self.at += 5
+            self.spaces()
+            info.stack_bytes = self.count("expected the stack bytes of the call")?
+            self.spaces()
+        }
+        if mem.starts_with(u8, self.rest(), "variadic") {
+            self.at += 8
+            info.variadic = true
+        }
+        Ok(.Call(Call {
+            callee,
+            info,
+            args: scope.args.as_slice(),
+            results: scope.results.as_slice()
+        }))
+    }
+
+    fn ctx_switch(self: &mut Reader, scope: &mut Scope) ReadError!Inst {
+        let from = self.reg(scope)?
+        Ok(.CtxSwitch(CtxSwitch { from, to: self.next_reg(scope)? }))
+    }
+
+    // `(part = reg, ..)` into `scope.args`; or, for the results of a call, `(part, ..)` into
+    // `scope.results`, each with the definition of the same place.
+    fn parts(self: &mut Reader, scope: &mut Scope, results: bool) ReadError!void {
+        self.byte_is(b'(', "expected `(`")?
+        self.spaces()
+        var place: usize = 0
+        while not self.byte_at(b')') {
+            if place != 0 { self.comma()? }
+            let part = self.part()?
+            self.spaces()
+            if results {
+                let reg = *(scope.defs.get(place)
+                    ?? return Err(self.fail("a result part without a definition")))
+                scope.results.push(PartReg { part, reg })?
+            } else {
+                self.byte_is(b'=', "expected `=`")?
+                self.spaces()
+                let reg = self.reg(scope)?
+                scope.args.push(PartReg { part, reg })?
+            }
+            place += 1
+            self.spaces()
+        }
+        self.at += 1
+        Ok()
+    }
+
+    pub(package) fn part(self: &mut Reader) ReadError!Part {
+        let word = self.word()
+        self.spaces()
+        match word {
+            "int" => Ok(.Int(self.small("expected the number of an integer register")?)),
+            "float" => Ok(.Float(self.small("expected the number of a float register")?)),
+            "stack" => Ok(.Stack(self.count("expected a stack offset")?)),
+            "sret" => Ok(.Sret),
+            _ => Err(self.fail("expected a part: `int`, `float`, `stack` or `sret`")),
+        }
+    }
+
+    // `[base + index*scale + disp]`.
+    fn addr(self: &mut Reader, scope: &mut Scope) ReadError!Addr {
+        self.byte_is(b'[', "expected `[`")?
+        self.spaces()
+        let base: Base = if self.at_reg() {
+            .Reg(self.reg(scope)?)
+        } else if self.byte_at(b's') {
+            .Slot(self.slot(scope)?)
+        } else if self.byte_at(b'@') {
+            .Symbol(self.symbol(scope)?)
+        } else {
+            match self.word() {
+                "in" => .In,
+                "out" => .Out,
+                _ => return Err(self.fail("expected the base of an address")),
+            }
+        }
+        var index: ?Index = None
+        self.spaces()
+        if self.byte_at(b'+') and self.reg_follows() {
+            self.at += 1
+            self.spaces()
+            let reg = self.reg(scope)?
+            self.byte_is(b'*', "expected `*` and a scale")?
+            let scale = Scale.of_factor(self.digits() ?? 0)
+                ?? return Err(self.fail("expected a scale: 1, 2, 4 or 8"))
+            index = Some(Index { reg, scale })
+            self.spaces()
+        }
+        let disp = self.offset()?
+        self.spaces()
+        self.byte_is(b']', "expected `]`")?
+        Ok(Addr { base, index, disp })
+    }
+
+    // True when, after the `+` at the position and spaces, a register follows.
+    fn reg_follows(self: &Reader) bool {
+        var at = self.at + 1
+        while self.text.get(at) is Some(byte) and *byte == b' ' { at += 1 }
+        self.peek(at) == b'v' and is_digit(self.peek(at + 1))
+    }
+
+    // ` + K` or ` - K` as a displacement; 0 when neither follows.
+    pub(package) fn offset(self: &mut Reader) ReadError!i32 {
+        self.spaces()
+        let negative = self.byte_at(b'-')
+        if not negative and not self.byte_at(b'+') { return Ok(0) }
+        self.at += 1
+        self.spaces()
+        let start = self.at
+        let size = self.digits() ?? return Err(self.fail("expected a number"))
+        let value = (i64.try_from(size) ?? i64.MAX) *% (if negative { -1 } else { 1 })
+        if i32.try_from(value) is Some(disp) { return Ok(disp) }
+        self.at = start
+        Err(self.fail("a displacement outside 32 bits"))
+    }
+
+    // -- words, numbers and names ---------------------------------------------------------------
+
+    pub(package) fn rest(self: &Reader) []u8 { self.text.slice(self.at, self.text.len) ?? "" }
+
+    pub(package) fn fail(self: &mut Reader, what: []u8) ReadError {
+        self.refuse(what)
+        ReadError.Syntax
+    }
+
+    // The byte at `at`; 0, which no rule of the grammar wants, past the end.
+    fn peek(self: &Reader, at: usize) u8 { *(self.text.get(at) ?? &0) }
+
+    pub(package) fn byte_at(self: &Reader, byte: u8) bool {
+        not self.at_end() and self.peek(self.at) == byte
+    }
+
+    // True when a register is at the position: `v` and a digit.
+    fn at_reg(self: &Reader) bool {
+        self.byte_at(b'v') and is_digit(self.peek(self.at + 1))
+    }
+
+    // True when a block label is at the position: `b`, digits and `:`.
+    fn at_label(self: &Reader) bool {
+        if not self.byte_at(b'b') { return false }
+        var at = self.at + 1
+        while self.text.get(at) is Some(byte) and is_digit(*byte) { at += 1 }
+        at > self.at + 1 and self.peek(at) == b':'
+    }
+
+    pub(package) fn spaces(self: &mut Reader) void {
+        while self.text.get(self.at) is Some(byte) and (*byte == b' ' or *byte == b'\t') {
+            self.at += 1
+        }
+    }
+
+    // The end of a line: spaces, a comment, and the line break or the end of the text.
+    pub(package) fn eol(self: &mut Reader) ReadError!void {
+        self.spaces()
+        if mem.starts_with(u8, self.rest(), "//") {
+            while self.text.get(self.at) is Some(byte) and *byte != b'\n' { self.at += 1 }
+        }
+        if self.byte_at(b'\r') { self.at += 1 }
+        if self.at_end() { return Ok() }
+        self.byte_is(b'\n', "expected the end of the line")
+    }
+
+    pub(package) fn byte_is(self: &mut Reader, byte: u8, what: []u8) ReadError!void {
+        if not self.byte_at(byte) { return Err(self.fail(what)) }
+        self.at += 1
+        Ok()
+    }
+
+    // `, ` between operands.
+    pub(package) fn comma(self: &mut Reader) ReadError!void {
+        self.spaces()
+        self.byte_is(b',', "expected `,`")?
+        self.spaces()
+        Ok()
+    }
+
+    // The word at the position (letters, digits, `_`, `.`, `$`), which may be empty.
+    pub(package) fn word(self: &mut Reader) []u8 {
+        let start = self.at
+        while self.text.get(self.at) is Some(byte) and is_name_byte(*byte) { self.at += 1 }
+        self.text.slice(start, self.at) ?? ""
+    }
+
+    pub(package) fn word_is(self: &mut Reader, word: []u8, what: []u8) ReadError!void {
+        let start = self.at
+        if self.word() == word { return Ok() }
+        self.at = start
+        Err(self.fail(what))
+    }
+
+    // The decimal number at the position, `None` (and nothing read) when there is none or it
+    // does not fit 64 bits.
+    fn digits(self: &mut Reader) ?u64 {
+        let start = self.at
+        var value: u64 = 0
+        while self.text.get(self.at) is Some(byte) and is_digit(*byte) {
+            let next = value.checked_mul(10) ?? return self.back_to(start)
+            value = next.checked_add((*byte - b'0') as u64) ?? return self.back_to(start)
+            self.at += 1
+        }
+        if self.at == start { None } else { Some(value) }
+    }
+
+    fn back_to(self: &mut Reader, start: usize) ?u64 {
+        self.at = start
+        None
+    }
+
+    // A number that fits 32 bits.
+    pub(package) fn count(self: &mut Reader, what: []u8) ReadError!u32 {
+        let start = self.at
+        if self.digits() is Some(value) and u32.try_from(value) is Some(small) { return Ok(small) }
+        self.at = start
+        Err(self.fail(what))
+    }
+
+    // A number that fits 8 bits.
+    fn small(self: &mut Reader, what: []u8) ReadError!u8 {
+        let start = self.at
+        if self.digits() is Some(value) and u8.try_from(value) is Some(tiny) { return Ok(tiny) }
+        self.at = start
+        Err(self.fail(what))
+    }
+
+    // `letter` and a number: `v12`, `b3`.
+    fn id(self: &mut Reader, letter: u8, what: []u8) ReadError!u32 {
+        let start = self.at
+        if self.byte_at(letter) {
+            self.at += 1
+            if self.digits() is Some(value) and u32.try_from(value) is Some(number) {
+                return Ok(number)
+            }
+        }
+        self.at = start
+        Err(self.fail(what))
+    }
+
+    // The constant of an `iconst`: a decimal number of 64 bits, signed or unsigned.
+    pub(package) fn constant(self: &mut Reader) ReadError!i64 {
+        let negative = self.byte_at(b'-')
+        if negative { self.at += 1 }
+        let size = self.digits() ?? return Err(self.fail("expected a number"))
+        if not negative { return Ok(size.bit_cast(i64)) }
+        if size > 1 << 63 { return Err(self.fail("a constant outside 64 bits")) }
+        Ok((0u64 -% size).bit_cast(i64))
+    }
+
+    // `0x` and hexadecimal digits.
+    pub(package) fn hex(self: &mut Reader) ReadError!u64 {
+        if not mem.starts_with(u8, self.rest(), "0x") {
+            return Err(self.fail("expected `0x` and the bits"))
+        }
+        self.at += 2
+        let start = self.at
+        var value: u64 = 0
+        while self.text.get(self.at) is Some(byte) and hex_digit(*byte) is Some(digit) {
+            if value >> 60 != 0 { return Err(self.fail("more than 64 bits")) }
+            value = (value << 4) | digit as u64
+            self.at += 1
+        }
+        if self.at == start { return Err(self.fail("expected `0x` and the bits")) }
+        Ok(value)
+    }
+
+    pub(package) fn class(self: &mut Reader) ReadError!Class {
+        let start = self.at
+        if named_in(&CLASSES, self.word()) is Some(class) { return Ok(class) }
+        self.at = start
+        Err(self.fail("expected a class: i8, i16, i32, i64, f32 or f64"))
+    }
+
+    fn cond(self: &mut Reader) ReadError!Cond {
+        let start = self.at
+        if named_in(&CONDS, self.word()) is Some(cond) {
+            self.spaces()
+            return Ok(cond)
+        }
+        self.at = start
+        Err(self.fail("expected a condition"))
+    }
+
+    fn order(self: &mut Reader) ReadError!Order {
+        let start = self.at
+        if named_in(&ORDERS, self.word()) is Some(order) { return Ok(order) }
+        self.at = start
+        Err(self.fail("expected an ordering"))
+    }
+
+    // A register the text defines.
+    fn reg(self: &mut Reader, scope: &Scope) ReadError!VReg {
+        let start = self.at
+        let number = self.id(b'v', "expected a register")?
+        if number as usize >= scope.classes.len() {
+            self.at = start
+            return Err(self.fail("a register without a definition"))
+        }
+        Ok(VReg.try_from(number) ?? VReg.MIN)
+    }
+
+    // `, ` and a register.
+    fn next_reg(self: &mut Reader, scope: &Scope) ReadError!VReg {
+        self.comma()?
+        self.reg(scope)
+    }
+
+    // `, ` and a register or an immediate.
+    fn next_operand(self: &mut Reader, scope: &Scope) ReadError!Operand {
+        self.comma()?
+        if self.at_reg() { return Ok(.Reg(self.reg(scope)?)) }
+        let start = self.at
+        let value = self.constant()?
+        if i32.try_from(value) is Some(small) { return Ok(.Imm(small)) }
+        self.at = start
+        Err(self.fail("an immediate outside 32 bits"))
+    }
+
+    fn label(self: &mut Reader, scope: &Scope) ReadError!BlockId {
+        let start = self.at
+        let number = self.id(b'b', "expected a block")?
+        if number < scope.blocks { return Ok(BlockId.try_from(number) ?? BlockId.MIN) }
+        self.at = start
+        Err(self.fail("a block the function does not have"))
+    }
+
+    fn slot(self: &mut Reader, scope: &Scope) ReadError!SlotId {
+        let start = self.at
+        let number = self.id(b's', "expected a slot")?
+        if number < scope.slots { return Ok(SlotId.try_from(number) ?? SlotId.MIN) }
+        self.at = start
+        Err(self.fail("a slot the function does not declare"))
+    }
+
+    fn site(self: &mut Reader, scope: &Scope) ReadError!TrapId {
+        let start = self.at
+        let number = self.id(b't', "expected a trap site")?
+        if number < scope.traps { return Ok(TrapId.try_from(number) ?? TrapId.MIN) }
+        self.at = start
+        Err(self.fail("a trap site the function does not declare"))
+    }
+
+    // A symbol the function declares.
+    fn symbol(self: &mut Reader, scope: &Scope) ReadError!SymbolId {
+        let start = self.at
+        let name = self.name()?
+        if scope.symbols.get(&name) is Some(id) { return Ok(*id) }
+        self.at = start
+        Err(self.fail("a symbol the function does not declare"))
+    }
+
+    // `@name` or `@"name"`, interned.
+    pub(package) fn name(self: &mut Reader) ReadError!Sym {
+        self.byte_is(b'@', "expected `@` and a name")?
+        if self.byte_at(b'"') { return self.quoted() }
+        let word = self.word()
+        if word.len == 0 { return Err(self.fail("expected a name")) }
+        Ok(self.ctx.symbols.intern(word)?)
+    }
+
+    // A string between double quotes, interned.
+    fn quoted(self: &mut Reader) ReadError!Sym {
+        defer var bytes = List(u8).init(self.ctx.alloc())
+        self.string(&mut bytes)?
+        Ok(self.ctx.symbols.intern(&bytes)?)
+    }
+
+    /// Appends to `out` the bytes of the string between double quotes at the position.
+    pub(package) fn string(self: &mut Reader, out: &mut List(u8)) ReadError!void {
+        self.byte_is(b'"', "expected `\"`")?
+        let start = self.at
+        while self.text.get(self.at) is Some(byte) and *byte != b'"' and *byte != b'\n' {
+            self.at += if *byte == b'\\' { 2 } else { 1 }
+        }
+        let spelled = self.text.slice(start, self.at) ?? ""
+        if not self.byte_at(b'"') { return Err(self.fail("expected `\"`")) }
+        match push_unescaped(out, spelled) {
+            Ok(_) => {},
+            Err(.OutOfMemory) => return Err(.OutOfMemory),
+            Err(.InvalidEscape) => {
+                self.at = start
+                return Err(self.fail("an escape `base.text` does not have"))
+            },
+        }
+        self.at += 1
+        Ok()
+    }
+}
+
+fn hex_digit(byte: u8) ?u8 {
+    if is_digit(byte) { return Some(byte - b'0') }
+    if byte >= b'a' and byte <= b'f' { return Some(byte - b'a' + 10) }
+    if byte >= b'A' and byte <= b'F' { return Some(byte - b'A' + 10) }
+    None
+}
+
+const EXAMPLE: []u8 = @embed_file("fixtures/text/example.lir")
+
+// Reads every function of `text` and writes each back, an empty line between two; `None` when
+// the reader refused the text.  `violations` counts what the verifier finds in all of them.
+fn rewritten(kit: &Kit, ctx: &Ctx, text: []u8, violations: &mut usize) Stop!?List(u8) {
+    var out = List(u8).init(ctx.alloc())
+    errdefer out.deinit()
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
+    let printer = Printer.init(ctx, &kit.pool, &kit.decls)
+    reader.skip()
+    while not reader.at_end() {
+        let read = reader.read_function()?
+        let Some(f) = read else {
+            out.deinit()
+            return Ok(None)
+        }
+        defer f.deinit()
+        if out.len() != 0 { out.push(b'\n')? }
+        printer.write_function(&mut out, &f)?
+        defer let found = verify(ctx, &f, Capabilities.all())?
+        *violations += found.len()
+        reader.skip()
+    }
+    Ok(Some(out))
+}
+
+test "the example of the text module reads, verifies and prints as it is written" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    var violations: usize = 0
+    let back = rewritten(&kit, &ctx, EXAMPLE, &mut violations)
+    _ = ctx.finish()
+    let Some(text) = back? else { return Err(testing.fail("the reader refused the example")) }
+    defer text.deinit()
+    testing.expect_eq([]u8, EXAMPLE, &text)?
+    testing.expect_eq(usize, 0, violations)?
+}
+
+const ALL: []u8 = @embed_file("fixtures/text/all.lir")
+const REJECTS: []u8 = @embed_file("fixtures/verify/rejects.lir")
+const REFUSED: []u8 = @embed_file("fixtures/text/refused.txt")
+
+test "every instruction reads, verifies and prints as it is written" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    var violations: usize = 0
+    let back = rewritten(&kit, &ctx, ALL, &mut violations)
+    let reason = ctx.finish()
+    let Some(text) = back? else { return Err(testing.fail("the reader refused the fixture")) }
+    defer text.deinit()
+    expect reason is None
+    testing.expect_eq([]u8, ALL, &text)?
+    testing.expect_eq(usize, 0, violations)?
+}
+
+const REJECT_MARK = "// reject: "
+
+// Where `needle` first stands in `hay`.
+fn find(hay: []u8, needle: []u8) ?usize {
+    var at: usize = 0
+    while at + needle.len <= hay.len {
+        if mem.starts_with(u8, hay.slice(at, hay.len) ?? "", needle) { return Some(at) }
+        at += 1
+    }
+    None
+}
+
+// Reads the functions of `text`, each after a `// reject: Rule` line; how many there are, and
+// the number (from 1) of the first one the verifier did not refuse first for the rule named.
+fn unrejected(kit: &Kit, ctx: &Ctx, text: []u8) Stop!(usize, usize) {
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
+    var functions: usize = 0
+    var wrong: usize = 0
+    loop {
+        let mark = find(reader.text.slice(reader.at, text.len) ?? "", REJECT_MARK) ?? break
+        reader.at += mark + REJECT_MARK.len
+        let name_from = reader.at
+        while reader.at < text.len and text[reader.at] != b'\n' { reader.at += 1 }
+        let name = text.slice(name_from, reader.at) ?? ""
+        reader.skip()
+        let read = reader.read_function()?
+        let Some(f) = read else {
+            return Err(ctx.bug("test: a function of the fixture is refused"))
+        }
+        defer f.deinit()
+        defer let found = verify(ctx, &f, Capabilities.all())?
+        functions += 1
+        let Some(first) = found.first() else {
+            if wrong == 0 { wrong = functions }
+            continue
+        }
+        let Ok(spelled) = fmt("{:?}", first.rule).to_string(ctx.alloc()) else {
+            return Err(ctx.bug("test: a rule's name cannot be written"))
+        }
+        defer spelled.deinit()
+        let spelling: []u8 = &spelled
+        // `{:?}` writes the rule as `Rule.Name`, with or without its module before it.
+        let before = spelling.len.saturating_sub(name.len + 1)
+        let dotted = spelling.len == name.len or *(spelling.get(before) ?? &b' ') == b'.'
+        let named = dotted and mem.ends_with(u8, spelling, name)
+        if not named and wrong == 0 { wrong = functions }
+    }
+    Ok((functions, wrong))
+}
+
+test "the verifier refuses each broken function for its rule" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let counts = unrejected(&kit, &ctx, REJECTS)
+    let reason = ctx.finish()
+    expect reason is None
+    let (functions, first_wrong) = counts?
+    testing.expect_eq(usize, 0, first_wrong)?
+    testing.expect_eq(usize, 35, functions)?
+}
+
+const CASE_END = "====\n"
+const WHAT_MARK = "what: "
+
+// Reads the cases of `text`: a `what:` line, then a text the reader must refuse for that
+// reason.  How many cases there are, and how many were read or refused for another reason.
+fn misrefused(kit: &Kit, ctx: &Ctx, text: []u8) Stop!(usize, usize) {
+    var cases: usize = 0
+    var wrong: usize = 0
+    var from: usize = 0
+    while from < text.len {
+        let rest = text.slice(from, text.len) ?? ""
+        let len = find(rest, CASE_END) ?? rest.len
+        let case = rest.slice(0, len) ?? ""
+        from += len + CASE_END.len
+        let line = find(case, "\n") ?? case.len
+        let what = case.slice(WHAT_MARK.len, line) ?? ""
+        var reader = Reader.init(ctx, &kit.pool, &kit.decls, case.slice(line, case.len) ?? "")
+        cases += 1
+        reader.skip()
+        while not reader.at_end() {
+            let read = reader.read_function()?
+            let Some(f) = read else { break }
+            f.deinit()
+            reader.skip()
+        }
+        if reader.failure() is Some(failure) and failure.what == what { continue }
+        wrong += 1
+    }
+    Ok((cases, wrong))
+}
+
+test "a text outside the grammar is refused with the reason" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let counts = misrefused(&kit, &ctx, REFUSED)
+    let reason = ctx.finish()
+    expect reason is None
+    let (cases, wrong) = counts?
+    testing.expect_eq(usize, 0, wrong)?
+    testing.expect_eq(usize, 37, cases)?
+}
+
+// Reads `text` as functions, verifies and prints what it reads: nothing may fail but the
+// compiler's own environment.
+fn digest(kit: &Kit, ctx: &Ctx, text: []u8) Stop!void {
+    var violations: usize = 0
+    let back = rewritten(kit, ctx, text, &mut violations)?
+    if back is Some(written) { written.deinit() }
+    Ok()
+}
+
+fuzz "any bytes are read or refused, and what is read verifies and prints" (raw: []u8) {
+    defer let kit = Kit.init(heap.page())?
+    let ctx = kit.ctx()
+    let done = digest(&kit, &ctx, raw)
+    let reason = ctx.finish()
+    expect done is Ok(_) and reason is None
+}
+
+fuzz "the fixture with a byte changed, a line dropped and its end cut off" (
+    at: u32,
+    byte: u8,
+    line: u16,
+    keep: u32,
+) {
+    let alloc = heap.page()
+    defer var text = List(u8).init(alloc)
+    var number: u32 = 0
+    let dropped = (line as u32) % 200
+    for row in str.lines(ALL) {
+        if number != dropped {
+            text.extend_from_slice(row)?
+            text.push(b'\n')?
+        }
+        number += 1
+    }
+    if text.get_mut((at as usize) % ALL.len) is Some(changed) { *changed = byte }
+    text.truncate((keep as usize) % (2 * ALL.len))
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let done = digest(&kit, &ctx, &text)
+    let reason = ctx.finish()
+    expect done is Ok(_) and reason is None
+}

@@ -99,8 +99,9 @@ may not change) stay in force.
 ```
 
 - **Load** reads the project: packages, source roots, the module graph.  Nothing after it touches the file system.
-- **Lex and parse** each file into flat token and node arrays (about 5 and 17 bytes each).  The parser recovers at
-  item and statement boundaries and always produces a tree.  Comments and spacing are the source bytes between
+- **Lex and parse** each file into flat token and node arrays (5 bytes a token; 13 bytes a node plus its run of
+  children, about 19 on average).  The parser recovers at item and statement boundaries and always produces a tree,
+  which it returns allocated to outlive the job; its problems go into the job's diagnostic buffer.  Comments and spacing are the source bytes between
   tokens; the formatter reads tokens, tree and bytes.
 - **Index** records, per file, what is syntactically evident: lexical scopes, the declarations a module contains,
   its imports.  It runs no code and resolves nothing across modules.

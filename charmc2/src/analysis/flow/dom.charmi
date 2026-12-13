@@ -1,0 +1,229 @@
+// analysis.flow.dom: dominators of the reachable blocks.
+//
+// Exports (`import analysis.flow.dom.Dominators`): `Dominators`.
+//
+// Block `a` dominates `b` when every path from the entry to `b` passes through `a`; every block
+// dominates itself.  The immediate dominators come from the Semi-NCA algorithm over the
+// depth-first pre-order of `Graph`: semidominators by evaluating predecessors over a forest with
+// path compression (an explicit stack, no recursion), then each block's immediate dominator as
+// the nearest ancestor of its search-tree parent whose number is at most its semidominator.
+// `dominates` is a test of pre- and post-order numbers of the dominator tree, numbered by one
+// more search.  Unreachable blocks have no dominator and dominate nothing.
+//
+// Cost: O(E log B) for the semidominators; the ancestor walk is O(B * h) for a dominator tree of
+// height h, which is small in practice.
+
+import analysis.flow.graph.Graph
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.ids.BlockId
+
+/// The dominator tree of one function's reachable blocks.
+pub const Dominators = linear struct {
+    // Per pre-order number: the pre-order number of the immediate dominator (the entry's is 0).
+    idom: List(u32),
+    // Per pre-order number: the numbers of its interval in the dominator tree's own pre-order.
+    enter: List(u32),
+    leave: List(u32),
+
+    /// The dominators of the reachable blocks of `graph`.
+    pub fn build(ctx: &Ctx, graph: &Graph) Stop!Dominators {
+        let alloc = ctx.alloc()
+        var doms = Dominators {
+            idom: List(u32).init(alloc),
+            enter: List(u32).init(alloc),
+            leave: List(u32).init(alloc),
+        }
+        errdefer doms.deinit()
+        doms.solve(ctx, graph)?
+        doms.number(ctx)?
+        Ok(doms)
+    }
+
+    /// Frees the tree.
+    pub fn deinit(self: Dominators) void {
+        let Dominators { idom, enter, leave } = self
+        idom.deinit()
+        enter.deinit()
+        leave.deinit()
+    }
+
+    /// The immediate dominator of `block`; `None` for the entry and for an unreachable block.
+    pub fn idom(self: &Dominators, graph: &Graph, block: BlockId) ?BlockId {
+        let number = graph.pre_index(block) ?? return None
+        if number == 0 { return None }
+        graph.at_pre(*(self.idom.get(number as usize) ?? return None))
+    }
+
+    /// True when every path from the entry to `b` passes through `a`.  False when either is
+    /// unreachable.
+    pub fn dominates(self: &Dominators, graph: &Graph, a: BlockId, b: BlockId) bool {
+        let x = graph.pre_index(a) ?? return false
+        let y = graph.pre_index(b) ?? return false
+        let x_in = *(self.enter.get(x as usize) ?? return false)
+        let x_out = *(self.leave.get(x as usize) ?? return false)
+        let y_in = *(self.enter.get(y as usize) ?? return false)
+        x_in <= y_in and y_in <= x_out
+    }
+
+    // Semi-NCA over pre-order numbers.
+    fn solve(self: &mut Dominators, ctx: &Ctx, graph: &Graph) Stop!void {
+        let alloc = ctx.alloc()
+        let count = graph.reachable_count()
+        var forest = Forest {
+            semi: List(u32).init(alloc),
+            label: List(u32).init(alloc),
+            ancestor: List(u32).init(alloc),
+            path: List(u32).init(alloc),
+        }
+        defer forest.deinit()
+        for number in 0..count {
+            forest.semi.push(number)?
+            forest.label.push(number)?
+            forest.ancestor.push(graph.tree_parent(number))?
+            self.idom.push(graph.tree_parent(number))?
+        }
+        var index = count
+        while index > 1 {
+            index -= 1
+            ctx.check()?
+            let block = graph.at_pre(index) ?? return Err(ctx.bug("flow: a lost block"))
+            var semi = forest.get_semi(index)
+            for pred in graph.preds(block) {
+                let from = graph.pre_index(pred) ?? continue
+                let least = forest.eval(from, index)?
+                semi = semi.min(forest.get_semi(least))
+            }
+            if forest.semi.get_mut(index as usize) is Some(slot) { *slot = semi }
+        }
+        for number in 1..count {
+            let semi = forest.get_semi(number)
+            var dom = self.get_idom(number)
+            while dom > semi { dom = self.get_idom(dom) }
+            if self.idom.get_mut(number as usize) is Some(slot) { *slot = dom }
+        }
+        Ok()
+    }
+
+    fn get_idom(self: &Dominators, number: u32) u32 {
+        *(self.idom.get(number as usize) ?? return 0)
+    }
+
+    // Numbers the dominator tree: a block's interval holds the intervals of the blocks it dominates.
+    fn number(self: &mut Dominators, ctx: &Ctx) Stop!void {
+        let alloc = ctx.alloc()
+        let count = self.idom.len()
+        // The children of each node, flat, by counting.
+        defer var first = List(u32).init(alloc)
+        defer var children = List(u32).init(alloc)
+        for _ in 0..count + 1 { first.push(0)? }
+        for number in 1..count {
+            let parent = self.get_idom(number.truncate(u32)) as usize
+            if first.get_mut(parent + 1) is Some(n) { *n += 1 }
+        }
+        for index in 1..count + 1 {
+            let before = *(first.get(index - 1) ?? return Err(ctx.bug("flow: dominator count")))
+            if first.get_mut(index) is Some(n) { *n += before }
+        }
+        defer var fill = List(u32).init(alloc)
+        for index in 0..count {
+            fill.push(*(first.get(index) ?? return Err(ctx.bug("flow: dominator count"))))?
+            children.push(0)?
+            self.enter.push(0)?
+            self.leave.push(0)?
+        }
+        for number in 1..count {
+            let parent = self.get_idom(number.truncate(u32)) as usize
+            let at = fill.get_mut(parent) ?? return Err(ctx.bug("flow: dominator count"))
+            if children.get_mut(*at as usize) is Some(slot) { *slot = number.truncate(u32) }
+            *at += 1
+        }
+        if count == 0 { return Ok() }
+        self.walk(ctx, &first, &children)
+    }
+
+    // A pre-order walk of the dominator tree with an explicit stack: each node and its next child.
+    fn walk(self: &mut Dominators, ctx: &Ctx, first: &List(u32), children: &List(u32)) Stop!void {
+        defer var stack = List((u32, u32)).init(ctx.alloc())
+        var clock: u32 = 0
+        self.set_enter(0, clock)
+        stack.push((0, *(first.get(0) ?? return Ok())))?
+        while stack.last() is Some(top) {
+            let (node, next) = *top
+            let end = *(first.get(node as usize + 1) ?? return Err(ctx.bug("flow: dominator walk")))
+            if next < end {
+                if stack.last_mut() is Some(slot) { slot.1 = next + 1 }
+                let child = *(children.get(next as usize)
+                    ?? return Err(ctx.bug("flow: dominator walk")))
+                clock += 1
+                self.set_enter(child, clock)
+                stack.push((child, *(first.get(child as usize) ?? &0)))?
+            } else {
+                _ = stack.pop()
+                if self.leave.get_mut(node as usize) is Some(slot) { *slot = clock }
+            }
+        }
+        Ok()
+    }
+
+    fn set_enter(self: &mut Dominators, node: u32, clock: u32) void {
+        if self.enter.get_mut(node as usize) is Some(slot) { *slot = clock }
+    }
+}
+
+// The forest of Semi-NCA, over pre-order numbers.  A node numbered above the one being processed
+// is linked to its search-tree parent; `label` holds the node of least semidominator on the
+// compressed path above it.
+const Forest = linear struct {
+    semi: List(u32),
+    label: List(u32),
+    ancestor: List(u32),
+    // The path being compressed.
+    path: List(u32),
+
+    fn deinit(self: Forest) void {
+        let Forest { semi, label, ancestor, path } = self
+        semi.deinit()
+        label.deinit()
+        ancestor.deinit()
+        path.deinit()
+    }
+
+    fn get_semi(self: &Forest, node: u32) u32 { *(self.semi.get(node as usize) ?? return 0) }
+    fn get_label(self: &Forest, node: u32) u32 { *(self.label.get(node as usize) ?? return node) }
+    fn get_ancestor(self: &Forest, node: u32) u32 {
+        *(self.ancestor.get(node as usize) ?? return 0)
+    }
+
+    // The node of least semidominator on the forest path from `node` up to (not including) its
+    // root, or `node` itself when it is a root.  Nodes above `processing` are linked.
+    fn eval(self: &mut Forest, node: u32, processing: u32) Stop!u32 {
+        if node <= processing { return Ok(node) }
+        self.compress(node, processing)?
+        Ok(self.get_label(node))
+    }
+
+    // Points every node on the path from `node` at its root's child, keeping the least label.
+    fn compress(self: &mut Forest, node: u32, processing: u32) Stop!void {
+        self.path.clear()
+        var at = node
+        while self.get_ancestor(at) > processing {
+            self.path.push(at)?
+            at = self.get_ancestor(at)
+        }
+        // `at` is the last linked node; its ancestor is the root.  Update from the top down.
+        var index = self.path.len()
+        while index > 0 {
+            index -= 1
+            let below = *(self.path.get(index) ?? continue)
+            let above = self.get_ancestor(below)
+            if self.get_semi(self.get_label(above)) < self.get_semi(self.get_label(below)) {
+                let better = self.get_label(above)
+                if self.label.get_mut(below as usize) is Some(slot) { *slot = better }
+            }
+            let root_side = self.get_ancestor(above)
+            if self.ancestor.get_mut(below as usize) is Some(slot) { *slot = root_side }
+        }
+        Ok()
+    }
+}

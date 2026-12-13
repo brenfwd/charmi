@@ -1,17 +1,26 @@
 // diag.diagnostic: a diagnostic as a value, and the builder that makes one.
 //
 // Exports, each imported by name (`import diag.diagnostic.Diagnostic`): `Diagnostic`, `Placed`,
-// `Diag`, `Label`, `Edit`, `Fix`, `Safety`, `Pos`, `Offsets`, `Builder`, `message_of`.
+// `Diag`, `Label`, `Edit`, `Fix`, `Safety`, `Pos`, `Offsets`, `LineAt`, `Builder`, `message_of`.
 //
 // A diagnostic is built where the problem is found, with positions that may be relative to the
 // declaration being checked (`Pos.Rel`), so that a cached diagnostic of an unchanged function
 // stays valid when lines are added above it.  Merging it into the session (`diag.sink`) turns every
 // position into an absolute span: a `Placed`.  All text and slices of a `Diagnostic` live in the
 // memory of the job that built it, and in the sink's memory once placed.
+//
+// A text (the message, a label, a note, the help) may name the line of a position: `Builder.line`
+// records the position (`LineAt`: in the diagnostic's own declaration, in another declaration by
+// its key, or in a file) and gives back a mark to write into the text.  The mark stays symbolic
+// while the diagnostic is built, kept and merged (`diag.lines`), so a cached diagnostic never names
+// a stale line; the renderers write the line number in its place.
 
+import base.hash.Fingerprint
 import diag.codes.Code
 import diag.keep.keep_text
+import diag.lines.mark
 import diag.severity.Severity
+import source.files.FileId
 import source.span.Span
 import std.str.format.FormatError
 
@@ -32,6 +41,16 @@ pub const Pos = enum {
 
     /// A relative position: `lo..hi` counted from the declaration's first byte.
     pub fn rel(lo: u32, hi: u32) Pos { Pos.Rel(Offsets { lo, hi }) }
+}
+
+/// A position whose line a text names.
+pub const LineAt = enum {
+    /// in the diagnostic's own declaration, this many bytes after its first byte
+    Own(u32),
+    /// in the declaration with this key, this many bytes after its first byte
+    Decl(Fingerprint, u32),
+    /// in a file, at this offset
+    Abs(FileId, u32),
 }
 
 /// How sure an applied fix is to keep the program's meaning.
@@ -82,8 +101,9 @@ pub fn Fix(comptime P: type) type {
     }
 }
 
-/// A diagnostic whose positions are of type `P`: `Pos` while it is being built, `Span` once placed.
-pub fn Diag(comptime P: type) type {
+/// A diagnostic whose positions are of type `P` and whose line references are of type `L`: `Pos`
+/// and `LineAt` while it is being built, `Span` and `Span` once placed.
+pub fn Diag(comptime P: type, comptime L: type) type {
     return struct {
         /// what went wrong
         pub code: Code,
@@ -93,8 +113,10 @@ pub fn Diag(comptime P: type) type {
         pub rule: ?[]u8,
         /// the header text
         pub message: []u8,
-        /// the span the header points at
-        pub primary: Label(P),
+        /// the span the header points at; `None` for a problem with no place in any file (a
+        /// manifest entry that is missing altogether): the rendering has no location line and no
+        /// excerpt, and the diagnostic sorts before every located one
+        pub primary: ?Label(P),
         /// further spans, each with its own remark
         pub labels: []Label(P),
         /// lines that start with `note:`
@@ -103,14 +125,16 @@ pub fn Diag(comptime P: type) type {
         pub help: ?[]u8,
         /// ways to remove the problem
         pub fixes: []Fix(P),
+        /// the positions whose lines the texts name, by the number in their marks
+        pub lines: []L,
     }
 }
 
 /// A diagnostic as it is built.
-pub const Diagnostic = Diag(Pos)
+pub const Diagnostic = Diag(Pos, LineAt)
 
 /// A diagnostic in the session, every position absolute.
-pub const Placed = Diag(Span)
+pub const Placed = Diag(Span, Span)
 
 /// Where the text of a message could not be built.
 const MESSAGE_LOST: []u8 = "(message could not be built)"
@@ -146,12 +170,13 @@ pub const Builder = linear struct {
     alloc: Allocator,
     code: Code,
     message: []u8,
-    primary: Label(Pos),
+    primary: ?Label(Pos),
     rule: ?[]u8,
     help: ?[]u8,
     labels: List(Label(Pos)),
     notes: List([]u8),
     fixes: List(Fix(Pos)),
+    lines: List(LineAt),
 
     /// A diagnostic with `message` as its header and `text` under `at`.  `alloc` is the job's
     /// memory.
@@ -160,12 +185,30 @@ pub const Builder = linear struct {
             alloc,
             code,
             message: kept(alloc, message),
-            primary: Label(Pos) { at, text: kept(alloc, text) },
+            primary: Some(Label(Pos) { at, text: kept(alloc, text) }),
             rule: None,
             help: None,
             labels: List(Label(Pos)).init(alloc),
             notes: List([]u8).init(alloc),
             fixes: List(Fix(Pos)).init(alloc),
+            lines: List(LineAt).init(alloc),
+        }
+    }
+
+    /// A diagnostic with no position: `message` is its whole header, and the rendering has no
+    /// location line and no excerpt.  Notes and help may be added.
+    pub fn bare(alloc: Allocator, code: Code, message: []u8) Builder {
+        Builder {
+            alloc,
+            code,
+            message: kept(alloc, message),
+            primary: None,
+            rule: None,
+            help: None,
+            labels: List(Label(Pos)).init(alloc),
+            notes: List([]u8).init(alloc),
+            fixes: List(Fix(Pos)).init(alloc),
+            lines: List(LineAt).init(alloc),
         }
     }
 
@@ -205,9 +248,19 @@ pub const Builder = linear struct {
         self.fix(title, safety, &[Edit(Pos) { at, replacement }])
     }
 
+    /// The mark to write into a text where the line of `at` goes: `fmt("on line {}", b.line(at))`.
+    /// Past the 255th position of one diagnostic the mark is `?`.
+    pub fn line(self: &mut Builder, at: LineAt) []u8 {
+        let number = self.lines.len()
+        let text = mark(self.alloc, number) ?? return "?"
+        if self.lines.push(at) is Err(_) { return "?" }
+        text
+    }
+
     /// The finished diagnostic; its slices are in the builder's memory.
     pub fn finish(self: Builder) Diagnostic {
-        let Builder { alloc: _, code, message, primary, rule, help, labels, notes, fixes } = self
+        let Builder { alloc: _, code, message, primary, rule, help, labels, notes, fixes, lines } =
+            self
         Diagnostic {
             code,
             severity: code.default_severity(),
@@ -218,6 +271,7 @@ pub const Builder = linear struct {
             notes: notes.leak(),
             help,
             fixes: fixes.leak(),
+            lines: lines.leak(),
         }
     }
 }

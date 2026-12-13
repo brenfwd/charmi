@@ -7,8 +7,10 @@
 // `Calc(n) * 2` (`.Proof`); `Trail(n)` is the list of what formula `n` read, a result that points
 // into session memory.  The world counts how often each compute function ran for each key.
 
+import base.ctx.Ctx
 import base.hash.Fingerprint
 import base.hash.Hasher
+import base.slots.Slots
 import base.stop.Stop
 import base.symbols.Symbols
 import diag.buf.Buf
@@ -23,8 +25,6 @@ import sema.query.db.Db
 import sema.query.decl.Limits
 import sema.query.decl.Store
 import sema.query.engine.Engine
-import sema.query.slots.Slots
-import std.mem
 import std.str.fmt
 import std.sync.Atomic
 import std.testing
@@ -49,7 +49,9 @@ pub const Ref = enum {
 
 /// One formula: the sum of what it reads, times `scale`, modulo `modulo` when that is not 0.
 pub const Formula = struct {
-    pub reads: []Ref,
+    /// What it reads: `count` references from `first` on in the world's list.
+    pub first: u32,
+    pub count: u32,
     pub scale: u64 = 1,
     pub modulo: u64 = 0,
     /// Reports a warning when the value is odd.
@@ -66,6 +68,7 @@ const COUNTED: u32 = 1 << 16
 pub const World = linear struct {
     pub mut inputs: List(u64),
     pub mut formulas: List(Formula),
+    refs: List(Ref),
     leaf_runs: Slots(Atomic(u32)),
     calc_runs: Slots(Atomic(u32)),
     recoveries: Atomic(u32),
@@ -84,6 +87,7 @@ pub const World = linear struct {
         World {
             inputs: List(u64).init(alloc),
             formulas: List(Formula).init(alloc),
+            refs: List(Ref).init(alloc),
             leaf_runs: Slots(Atomic(u32)).init(),
             calc_runs: Slots(Atomic(u32)).init(),
             recoveries: Atomic(u32).init(0),
@@ -100,6 +104,7 @@ pub const World = linear struct {
         let World {
             inputs,
             formulas,
+            refs,
             leaf_runs,
             calc_runs,
             recoveries,
@@ -112,6 +117,7 @@ pub const World = linear struct {
         } = self
         inputs.deinit()
         formulas.deinit()
+        refs.deinit()
         leaf_runs.deinit()
         calc_runs.deinit()
         recoveries.deinit()
@@ -120,14 +126,37 @@ pub const World = linear struct {
     }
 
     fn counted(runs: &Slots(Atomic(u32)), n: u32) u32 {
-        // SAFETY: the slot is an atomic of this world.
-        if runs.peek(n % COUNTED) is Some(slot) { unsafe { (*slot).load(.Relaxed) } } else { 0 }
+        if runs.peek(n % COUNTED) is Some(slot) { slot.load(.Relaxed) } else { 0 }
     }
 
     fn count(runs: &Slots(Atomic(u32)), n: u32) Stop!void {
-        let slot = runs.at(n % COUNTED)?
-        // SAFETY: the slot is an atomic of this world.
-        unsafe { _ = (*slot).fetch_add(1, .Relaxed) }
+        _ = runs.at(n % COUNTED)?.fetch_add(1, .Relaxed)
+        Ok()
+    }
+
+    /// What formula `n` reads.
+    pub fn reads(self: &World, n: u32) []Ref {
+        let Some(formula) = self.formulas.get(n as usize) else { return &[] }
+        let first = formula.first as usize
+        self.refs.as_slice().slice(first, first + (formula.count as usize)) ?? &[]
+    }
+
+    /// Appends a formula that reads `reads`.
+    pub fn append(self: &mut World, reads: []Ref) Stop!void {
+        let first = self.refs.len().truncate(u32)
+        self.refs.extend_from_slice(reads)?
+        self.formulas.push(Formula { first, count: reads.len.truncate(u32) })?
+        Ok()
+    }
+
+    /// Makes formula `n` read `reads` instead of what it read.
+    pub fn set_reads(self: &mut World, n: u32, reads: []Ref) Stop!void {
+        let first = self.refs.len().truncate(u32)
+        self.refs.extend_from_slice(reads)?
+        if self.formulas.get_mut(n as usize) is Some(formula) {
+            formula.first = first
+            formula.count = reads.len.truncate(u32)
+        }
         Ok()
     }
 
@@ -190,11 +219,13 @@ pub const Leaf = struct {
         _ = world
         fingerprint_of(*result)
     }
-    pub fn save_key(world: &World, key: &Id, out: &mut List(u8)) Stop!void {
+    pub fn save_key(world: &World, ctx: &Ctx, key: &Id, out: &mut List(u8)) Stop!void {
         _ = world
+        _ = ctx
         save_id(key, out)
     }
-    pub fn load_key(world: &World, bytes: []u8) Stop!?Id {
+    pub fn load_key(world: &World, ctx: &Ctx, bytes: []u8) Stop!?Id {
+        _ = ctx
         let Some(id) = load_id(bytes) else { return Ok(None) }
         // An input that was removed names nothing.
         Ok(if (id.n as usize) < world.inputs.len() { Some(id) } else { None })
@@ -226,11 +257,13 @@ pub const Calc = struct {
         _ = world
         fingerprint_of(*result)
     }
-    pub fn save_key(world: &World, key: &Id, out: &mut List(u8)) Stop!void {
+    pub fn save_key(world: &World, ctx: &Ctx, key: &Id, out: &mut List(u8)) Stop!void {
         _ = world
+        _ = ctx
         save_id(key, out)
     }
-    pub fn load_key(world: &World, bytes: []u8) Stop!?Id {
+    pub fn load_key(world: &World, ctx: &Ctx, bytes: []u8) Stop!?Id {
+        _ = ctx
         let Some(id) = load_id(bytes) else { return Ok(None) }
         Ok(if (id.n as usize) < world.formulas.len() { Some(id) } else { None })
     }
@@ -260,13 +293,15 @@ pub const Calc = struct {
         }
         Ok(ON_CYCLE)
     }
-    pub fn save(world: &World, result: &u64, out: &mut List(u8)) Stop!void {
+    pub fn save(world: &World, ctx: &Ctx, result: &u64, out: &mut List(u8)) Stop!void {
         _ = world
+        _ = ctx
         out.extend_from_slice(&number_bytes(*result))?
         Ok()
     }
-    pub fn load(db: &Db(World), bytes: []u8) Stop!u64 {
+    pub fn load(db: &Db(World), ctx: &Ctx, bytes: []u8) Stop!u64 {
         _ = db
+        _ = ctx
         number_of(bytes).ok_or(Stop.Bug)
     }
 }
@@ -283,7 +318,7 @@ pub fn calc(db: &Db(World), key: &Id) Stop!u64 {
     }
     let Some(formula) = world.formulas.get(key.n as usize) else { return Err(.Bug) }
     var sum: u64 = 0
-    for (at, read) in formula.reads.enumerate() {
+    for (at, read) in world.reads(key.n).enumerate() {
         if world.cancel.load(.Relaxed) { _ = world.gets_after_cancel.fetch_add(1, .Relaxed) }
         sum +%= match read {
             .Leaf(n) => *db.get(Leaf, Id { n })?,
@@ -317,11 +352,13 @@ pub const Rule = struct {
         _ = world
         *result
     }
-    pub fn save_key(world: &World, key: &Id, out: &mut List(u8)) Stop!void {
+    pub fn save_key(world: &World, ctx: &Ctx, key: &Id, out: &mut List(u8)) Stop!void {
         _ = world
+        _ = ctx
         save_id(key, out)
     }
-    pub fn load_key(world: &World, bytes: []u8) Stop!?Id {
+    pub fn load_key(world: &World, ctx: &Ctx, bytes: []u8) Stop!?Id {
+        _ = ctx
         let Some(id) = load_id(bytes) else { return Ok(None) }
         Ok(if (id.n as usize) < world.formulas.len() { Some(id) } else { None })
     }
@@ -339,8 +376,9 @@ pub fn rule(db: &Db(World), key: &Id) Stop!Fingerprint {
     hasher.update_u64(formula.scale)
     hasher.update_u64(formula.modulo)
     hasher.update_bool(formula.warns)
-    hasher.update_u64(formula.reads.len as u64)
-    for read in formula.reads {
+    let reads = db.host().reads(key.n)
+    hasher.update_u64(reads.len as u64)
+    for read in reads {
         match read {
             .Leaf(n) => {
                 hasher.update_u8(0)
@@ -368,12 +406,14 @@ pub const Twice = struct {
         _ = world
         fingerprint_of(*result)
     }
-    pub fn save_key(world: &World, key: &Id, out: &mut List(u8)) Stop!void {
+    pub fn save_key(world: &World, ctx: &Ctx, key: &Id, out: &mut List(u8)) Stop!void {
         _ = world
+        _ = ctx
         save_id(key, out)
     }
-    pub fn load_key(world: &World, bytes: []u8) Stop!?Id {
+    pub fn load_key(world: &World, ctx: &Ctx, bytes: []u8) Stop!?Id {
         _ = world
+        _ = ctx
         Ok(load_id(bytes))
     }
     pub fn recover(db: &Db(World), key: &Id, cycle: &Cycle) Stop!u64 {
@@ -405,12 +445,14 @@ pub const Trail = struct {
         for value in *result { hasher.update_u64(value) }
         hasher.finish()
     }
-    pub fn save_key(world: &World, key: &Id, out: &mut List(u8)) Stop!void {
+    pub fn save_key(world: &World, ctx: &Ctx, key: &Id, out: &mut List(u8)) Stop!void {
         _ = world
+        _ = ctx
         save_id(key, out)
     }
-    pub fn load_key(world: &World, bytes: []u8) Stop!?Id {
+    pub fn load_key(world: &World, ctx: &Ctx, bytes: []u8) Stop!?Id {
         _ = world
+        _ = ctx
         Ok(load_id(bytes))
     }
     pub fn recover(db: &Db(World), key: &Id, cycle: &Cycle) Stop![]u64 {
@@ -425,7 +467,7 @@ pub fn trail(db: &Db(World), key: &Id) Stop![]u64 {
     let Some(formula) = db.host().formulas.get(key.n as usize) else { return Err(.Bug) }
     var values = List(u64).init(db.keep())
     errdefer values.deinit()
-    for read in formula.reads {
+    for read in db.host().reads(key.n) {
         values.push(
             match read {
                 .Leaf(n) => *db.get(Leaf, Id { n })?,
@@ -463,7 +505,14 @@ pub const Session = linear struct {
     }
 
     pub fn pool(self: &Session, alloc: Allocator, threads: u32) Stop!Pool {
-        Pool.init(alloc, Config.for_threads(threads), &self.symbols, &self.cancel, &self.clock, None)
+        Pool.init(
+            alloc,
+            Config.for_threads(threads),
+            &self.symbols,
+            &self.cancel,
+            &self.clock,
+            None,
+        )
     }
 
     pub fn deinit(self: Session) void {
@@ -481,23 +530,10 @@ pub fn chain_world(alloc: Allocator, cancel: &Atomic(bool), inputs: u32, formula
     errdefer world.deinit()
     for i in 0..inputs { world.inputs.push((i as u64) + 1)? }
     for k in 0..formulas {
-        var reads = List(Ref).init(alloc)
-        errdefer reads.deinit()
-        if k > 0 { reads.push(Ref.Calc(k - 1))? }
-        reads.push(Ref.Leaf(k % inputs.max(1)))?
-        world.formulas.push(Formula { reads: reads.leak() })?
+        let leaf = Ref.Leaf(k % inputs.max(1))
+        if k > 0 { world.append(&[Ref.Calc(k - 1), leaf])? } else { world.append(&[leaf])? }
     }
     Ok(world)
-}
-
-/// Frees the read lists `chain_world` and the tests leaked into `alloc`.
-pub fn free_reads(alloc: Allocator, world: &World) void {
-    for formula in world.formulas.as_slice() {
-        // SAFETY: each read list is the storage a `List(Ref)` of `alloc` gave up with `leak`.
-        if formula.reads.len > 0 {
-            unsafe { alloc.free(Ref, @bit_cast(*mut Ref, formula.reads.ptr), formula.reads.len) }
-        }
-    }
 }
 
 // The value formula `k` of a `chain_world` has: the sum of the inputs the chain read.
@@ -512,7 +548,6 @@ test "a result is computed once, however often it is asked for" (alloc: Allocato
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
     defer var world = chain_world(alloc, &session.cancel, 4, 50)?
-    defer free_reads(alloc, &world)
     defer var engine = toy_engine(Limits {})?
     let got = pool.run(u64, fn |&engine, &world| (job) Stop!u64 {
         let db = Db(World).init(&engine, &world, job)?
@@ -532,13 +567,7 @@ test "a result is computed once, however often it is asked for" (alloc: Allocato
 }
 
 /// Appends a formula that reads `reads`.
-pub fn add_formula(alloc: Allocator, world: &mut World, reads: []Ref) Stop!void {
-    var own = List(Ref).init(alloc)
-    errdefer own.deinit()
-    own.extend_from_slice(reads)?
-    world.formulas.push(Formula { reads: own.leak() })?
-    Ok()
-}
+pub fn add_formula(world: &mut World, reads: []Ref) Stop!void { world.append(reads) }
 
 /// The value of formula `n`, asked by a job of `pool`.
 pub fn value_of(pool: &mut Pool, engine: &Engine(World), world: &World, n: u32) Stop!u64 {
@@ -572,10 +601,9 @@ test "the reads of a result are recorded once each, in the order of the first as
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
     defer var world = World.init(alloc, &session.cancel)
-    defer free_reads(alloc, &world)
     for input in [10u64, 20, 30] { world.inputs.push(input)? }
-    add_formula(alloc, &mut world, &[Ref.Leaf(0), Ref.Leaf(1), Ref.Leaf(0)])?
-    add_formula(alloc, &mut world, &[Ref.Calc(0), Ref.Leaf(2), Ref.Calc(0), Ref.Leaf(1)])?
+    add_formula(&mut world, &[Ref.Leaf(0), Ref.Leaf(1), Ref.Leaf(0)])?
+    add_formula(&mut world, &[Ref.Calc(0), Ref.Leaf(2), Ref.Calc(0), Ref.Leaf(1)])?
     defer var engine = toy_engine(Limits {})?
     pool.run(void, fn |&engine, &world| (job) Stop!void {
         let db = Db(World).init(&engine, &world, job)?
@@ -608,16 +636,16 @@ pub fn cycle_world(alloc: Allocator, cancel: &Atomic(bool)) Stop!World {
     var world = World.init(alloc, cancel)
     errdefer world.deinit()
     world.inputs.push(7)?
-    add_formula(alloc, &mut world, &[Ref.Calc(1)])?
-    add_formula(alloc, &mut world, &[Ref.Calc(2)])?
-    add_formula(alloc, &mut world, &[Ref.Calc(0), Ref.Leaf(0)])?
-    add_formula(alloc, &mut world, &[Ref.Calc(1), Ref.Leaf(0)])?
-    add_formula(alloc, &mut world, &[Ref.Calc(4)])?
-    add_formula(alloc, &mut world, &[Ref.Leaf(0)])?
+    add_formula(&mut world, &[Ref.Calc(1)])?
+    add_formula(&mut world, &[Ref.Calc(2)])?
+    add_formula(&mut world, &[Ref.Calc(0), Ref.Leaf(0)])?
+    add_formula(&mut world, &[Ref.Calc(1), Ref.Leaf(0)])?
+    add_formula(&mut world, &[Ref.Calc(4)])?
+    add_formula(&mut world, &[Ref.Leaf(0)])?
     Ok(world)
 }
 
-test "every member of a cycle gets its recovery, whichever is asked first, and the chain is the same" (
+test "every member of a cycle gets its recovery, whichever is asked first; one chain for all" (
     alloc: Allocator,
 ) {
     defer let session = Session.init()?
@@ -625,7 +653,6 @@ test "every member of a cycle gets its recovery, whichever is asked first, and t
     defer var first_message = List(u8).init(alloc)
     for entry in 0u32..4 {
         defer var world = cycle_world(alloc, &session.cancel)?
-        defer free_reads(alloc, &world)
         defer var engine = toy_engine(Limits {})?
         let asked = value_of(&mut pool, &engine, &world, entry)?
         testing.expect_eq(if entry == 3 { ON_CYCLE + 7 } else { ON_CYCLE }, asked)?
@@ -651,7 +678,6 @@ test "a query that asks for itself is a cycle of one" (alloc: Allocator) {
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
     defer var world = cycle_world(alloc, &session.cancel)?
-    defer free_reads(alloc, &world)
     defer var engine = toy_engine(Limits {})?
     testing.expect_eq(ON_CYCLE, value_of(&mut pool, &engine, &world, 4)?)?
     testing.expect_eq(1u32, world.recovered())?
@@ -664,7 +690,6 @@ test "diagnostics are stored with their result and handed out once" (alloc: Allo
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
     defer var world = chain_world(alloc, &session.cancel, 2, 6)?
-    defer free_reads(alloc, &world)
     for formula in world.formulas.iter_mut() { formula.warns = true }
     defer var engine = toy_engine(Limits {})?
     // Values 1, 3, 4, 6, 7, 9: four odd ones.
@@ -686,7 +711,6 @@ test "a result that points into session memory outlives the job that made it" (a
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
     defer var world = chain_world(alloc, &session.cancel, 3, 4)?
-    defer free_reads(alloc, &world)
     defer var engine = toy_engine(Limits {})?
     pool.run(void, fn |&engine, &world| (job) Stop!void {
         let db = Db(World).init(&engine, &world, job)?
@@ -746,9 +770,9 @@ pub fn cutoff_world(alloc: Allocator, cancel: &Atomic(bool)) Stop!World {
     errdefer world.deinit()
     world.inputs.push(3)?
     world.inputs.push(100)?
-    add_formula(alloc, &mut world, &[Ref.Leaf(0)])?
-    add_formula(alloc, &mut world, &[Ref.Calc(0), Ref.Leaf(1)])?
-    add_formula(alloc, &mut world, &[Ref.Calc(1)])?
+    add_formula(&mut world, &[Ref.Leaf(0)])?
+    add_formula(&mut world, &[Ref.Calc(0), Ref.Leaf(1)])?
+    add_formula(&mut world, &[Ref.Calc(1)])?
     if world.formulas.get_mut(0) is Some(first) { first.modulo = 10 }
     Ok(world)
 }
@@ -763,7 +787,6 @@ test "the next generation of an unchanged program runs its inputs and nothing el
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
     defer var world = chain_world(alloc, &session.cancel, 4, 50)?
-    defer free_reads(alloc, &world)
     defer var first = toy_engine(Limits {})?
     let before = value_of(&mut pool, &first, &world, 49)?
     testing.expect_eq(2u64 *% before, twice_of(&mut pool, &first, &world, 49)?)?
@@ -786,7 +809,6 @@ test "an input that changes recomputes its readers; an equal result stops the wa
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
     defer var world = cutoff_world(alloc, &session.cancel)?
-    defer free_reads(alloc, &world)
     defer var first = toy_engine(Limits {})?
     testing.expect_eq(103u64, value_of(&mut pool, &first, &world, 2)?)?
     // 3 -> 13: formula 0 is computed again and is 3 again, so formulas 1 and 2 are not.
@@ -814,19 +836,16 @@ test "an input that changes recomputes its readers; an equal result stops the wa
     testing.expect_eq(104u64, value_of(&mut pool, &third, &world, 2)?)?
 }
 
-test "a formula that changes what it reads is computed again, and what it no longer reads is not asked" (
+test "a formula that changes what it reads is computed again; what it dropped is not asked" (
     alloc: Allocator,
 ) {
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
     defer var world = cutoff_world(alloc, &session.cancel)?
-    defer free_reads(alloc, &world)
     defer var first = toy_engine(Limits {})?
     testing.expect_eq(103u64, value_of(&mut pool, &first, &world, 2)?)?
     // Formula 1 now reads only input 1.
-    if world.formulas.get_mut(1) is Some(formula) {
-        formula.reads = formula.reads.slice(1, 2) ?? &[]
-    }
+    world.set_reads(1, &[Ref.Leaf(1)])?
     set_input(&mut world, 0, 4)
     defer var second = first.next()?
     testing.expect_eq(100u64, value_of(&mut pool, &second, &world, 2)?)?
@@ -834,18 +853,12 @@ test "a formula that changes what it reads is computed again, and what it no lon
     testing.expect_eq(1u32, world.calc_runs_of(0))?
     testing.expect_eq(2u32, world.calc_runs_of(1))?
     testing.expect_eq(2u32, world.calc_runs_of(2))?
-    if world.formulas.get_mut(1) is Some(formula) {
-        // Give the whole list back to `free_reads`.
-        // SAFETY: the list was cut by one at its front: the block starts one element before.
-        formula.reads = unsafe { mem.from_raw_parts(Ref, formula.reads.ptr.sub(1), 2) }
-    }
 }
 
 test "validating does not bring a value into memory; asking for it later does" (alloc: Allocator) {
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
     defer var world = chain_world(alloc, &session.cancel, 2, 10)?
-    defer free_reads(alloc, &world)
     defer var first = toy_engine(Limits {})?
     let before = twice_of(&mut pool, &first, &world, 9)?
     defer let bytes_first = saved_of(alloc, &mut pool, &first, &world)?
@@ -866,7 +879,6 @@ test "a recovery reads what is not on its cycle, and may not ask for a member" (
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
     defer var world = cycle_world(alloc, &session.cancel)?
-    defer free_reads(alloc, &world)
     defer var engine = toy_engine(Limits {})?
     pool.run(void, fn |&engine, &world| (job) Stop!void {
         let db = Db(World).init(&engine, &world, job)?

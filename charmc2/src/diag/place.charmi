@@ -1,13 +1,16 @@
 // diag.place: makes a built diagnostic absolute and copies it out of the job's memory.
 //
-// Exports, each imported by name (`import diag.place.place`): `place`, `Anchor`.
+// Exports, each imported by name (`import diag.place.place`): `place`, `Anchor`, `Locator`,
+// `NoDecls`, `OneDecl`.
 //
 // Merging a buffer into the session does two things to each diagnostic: every relative position
 // becomes a position in a file (the declaration's current file and first byte plus the offset),
 // and every slice is copied into the session's memory, so nothing the session holds points into a
-// job's arena.
+// job's arena.  A line reference to another declaration is placed through the session's
+// `Locator`, which says where any declaration is now.
 
 import base.ctx.Scratch
+import base.hash.Fingerprint
 import base.stop.Stop
 import base.store.Store
 import diag.diagnostic.Builder
@@ -15,6 +18,7 @@ import diag.diagnostic.Diagnostic
 import diag.diagnostic.Edit
 import diag.diagnostic.Fix
 import diag.diagnostic.Label
+import diag.diagnostic.LineAt
 import diag.diagnostic.Placed
 import diag.diagnostic.Pos
 import diag.diagnostic.Safety
@@ -32,12 +36,41 @@ pub const Anchor = struct {
     pub start: u32,
 }
 
+/// Where the session's declarations are now, by key.
+pub const Locator = interface {
+    /// The current anchor of the declaration with key `decl`; `None` for one the session does
+    /// not know.
+    fn anchor(self: &Self, decl: Fingerprint) ?Anchor
+}
+
+/// A locator that knows no declaration.
+pub const NoDecls = struct {
+    /// The locator.
+    pub fn init() NoDecls { NoDecls {} }
+
+    /// Always `None`.
+    pub fn anchor(self: &NoDecls, decl: Fingerprint) ?Anchor { None }
+}
+
+/// A locator that knows one declaration.
+pub const OneDecl = struct {
+    pub key: Fingerprint,
+    pub at: Anchor,
+
+    /// `at` for `key`, `None` for any other.
+    pub fn anchor(self: &OneDecl, decl: Fingerprint) ?Anchor {
+        if decl.eql(&self.key) { Some(self.at) } else { None }
+    }
+}
+
 /// `d` with absolute positions and its own copy of every text, in `alloc`, with `severity`.
-/// A relative position without an anchor is an internal error (`Bug`).
+/// `anchor` is where the diagnostic's own declaration is; `decls` places line references to the
+/// others.  A relative position without an anchor is an internal error (`Bug`).
 pub fn place(
     alloc: Allocator,
     @noescape d: &Diagnostic,
     anchor: ?Anchor,
+    decls: dyn &Locator,
     severity: Severity,
 ) Stop!Placed {
     let rule = match d.rule {
@@ -53,12 +86,33 @@ pub fn place(
         severity,
         rule,
         message: keep_text(alloc, d.message)?,
-        primary: place_label(alloc, &d.primary, anchor)?,
+        primary: place_primary(alloc, &d.primary, anchor)?,
         labels: place_labels(alloc, d.labels, anchor)?,
         notes: place_notes(alloc, d.notes)?,
         help,
         fixes: place_fixes(alloc, d.fixes, anchor)?,
+        lines: place_lines(alloc, d.lines, anchor, decls)?,
     })
+}
+
+fn place_lines(
+    alloc: Allocator,
+    @noescape lines: []LineAt,
+    anchor: ?Anchor,
+    decls: dyn &Locator,
+) Stop![]Span {
+    var out = List(Span).init_capacity(alloc, lines.len)?
+    errdefer out.deinit()
+    for line in lines {
+        let (at, offset) = match line {
+            .Own(offset) => (anchor ?? return Err(.Bug), offset),
+            .Decl(key, offset) => (decls.anchor(key) ?? return Err(.Bug), offset),
+            .Abs(file, offset) => (Anchor { file, start: 0 }, offset),
+        }
+        let lo = at.start.checked_add(offset) ?? return Err(.Bug)
+        out.push(Span { file: at.file, lo, hi: lo })?
+    }
+    Ok(out.leak())
 }
 
 fn span_of(pos: &Pos, anchor: ?Anchor) Stop!Span {
@@ -70,6 +124,15 @@ fn span_of(pos: &Pos, anchor: ?Anchor) Stop!Span {
             let hi = at.start.checked_add(offsets.hi) ?? return Err(.Bug)
             Ok(Span { file: at.file, lo, hi })
         },
+    }
+}
+
+fn place_primary(alloc: Allocator, @noescape primary: &?Label(Pos), anchor: ?Anchor) Stop!?Label(
+    Span,
+) {
+    match *primary {
+        Some(label) => Ok(Some(place_label(alloc, &label, anchor)?)),
+        None => Ok(None),
     }
 }
 
@@ -131,7 +194,8 @@ test "placing takes the space of its texts and lists, and no more" (backing: All
     let d = b.finish()
     defer let store = Store.init()
     let anchor = Anchor { file: FileId.MIN, start: 10 }
-    let placed = place(store.allocator(), &d, Some(anchor), Severity.Error)?
+    let nowhere = NoDecls.init()
+    let placed = place(store.allocator(), &d, Some(anchor), dyn Locator(&nowhere), Severity.Error)?
     expect placed.labels.len == 2 and placed.notes.len == 2 and placed.fixes.len == 1
     let texts: usize = 4 + 16 + 4 + 4 + 10 + 6 + 8 + 10 + 3
     let lists = 2 * Label(Span).size + 2 * ([]u8).size + Fix(Span).size + Edit(Span).size
