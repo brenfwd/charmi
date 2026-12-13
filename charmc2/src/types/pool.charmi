@@ -166,7 +166,7 @@ pub const Pool = linear struct {
     pub fn intern_type(self: &Pool, ctx: &Ctx, decls: &Decls, key: TypeKey) Stop!TypeId {
         if key is .Units(units) { return self.intern_units(ctx, decls, &units) }
         self.check_type(ctx, &key)?
-        self.intern_checked(decls, &key)
+        self.intern_checked(Some(decls), &key)
     }
 
     // The id of the product of units `written`, or of the type it comes to: the factors of one
@@ -203,7 +203,10 @@ pub const Pool = linear struct {
         let kept = factors.as_slice()
         if kept.len == 0 { return Ok(written.number) }
         if kept.len == 1 and kept[0].power == 1 { return Ok(kept[0].unit) }
-        self.intern_checked(decls, &.Units(UnitsKey { number: written.number, factors: kept }))
+        self.intern_checked(
+            Some(decls),
+            &.Units(UnitsKey { number: written.number, factors: kept }),
+        )
     }
 
     fn is_distinct(self: &Pool, ty: TypeId) bool {
@@ -211,13 +214,11 @@ pub const Pool = linear struct {
     }
 
     // Interns a key that is a type in its one stored form.
-    fn intern_checked(self: &Pool, decls: &Decls, key: &TypeKey) Stop!TypeId {
+    // `decls` is None for a key that names no declaration.
+    fn intern_checked(self: &Pool, decls: ?&Decls, key: &TypeKey) Stop!TypeId {
         let entry = self.settle(&encode_type(key))?
-        let hash = entry.hash()
-        if self.types.find(hash, fn |entry| (have) { have.entry == entry }) is Some(id) {
-            return Ok(id)
-        }
-        self.keep(TypeId, &self.types, entry, hash, self.hash_type(Some(decls), key))
+        if find_entry(TypeId, &self.types, entry) is Some(id) { return Ok(id) }
+        keep(TypeId, &self.types, entry, self.hash_type(decls, key))
     }
 
     /// What the type `id` is.  Its runs are the pool's and live as long as it.
@@ -251,11 +252,8 @@ pub const Pool = linear struct {
     fn intern_stored(self: &Pool, decls: &Decls, key: &ValueKey) Stop!ValueId {
         var wide = [0u64, 0]
         let entry = self.settle(&encode_value(key, &mut wide))?
-        let hash = entry.hash()
-        if self.values.find(hash, fn |entry| (have) { have.entry == entry }) is Some(id) {
-            return Ok(id)
-        }
-        self.keep(ValueId, &self.values, entry, hash, self.hash_value(decls, key))
+        if find_entry(ValueId, &self.values, entry) is Some(id) { return Ok(id) }
+        keep(ValueId, &self.values, entry, self.hash_value(decls, key))
     }
 
     /// What the value `id` is.  Its runs are the pool's and live as long as it.
@@ -285,15 +283,12 @@ pub const Pool = linear struct {
     pub fn intern_instance(self: &Pool, decls: &Decls, key: InstanceKey) Stop!InstanceId {
         let raw = Raw.with_run(INSTANCE_TAG, 0, key.template.raw(), .Values(key.args))
         let entry = self.settle(&raw)?
-        let hash = entry.hash()
-        if self.instances.find(hash, fn |entry| (have) { have.entry == entry }) is Some(id) {
-            return Ok(id)
-        }
+        if find_entry(InstanceId, &self.instances, entry) is Some(id) { return Ok(id) }
         var h = Hasher.init()
         h.update_u8(HASH_OF_INSTANCE)
         h.update_fingerprint(decls.fingerprint(key.template))
         self.feed_values(&mut h, key.args)
-        self.keep(InstanceId, &self.instances, entry, hash, h.finish())
+        keep(InstanceId, &self.instances, entry, h.finish())
     }
 
     /// The template and the arguments of the instance `id`.
@@ -348,30 +343,7 @@ pub const Pool = linear struct {
     }
 
     // Interns a key that needs no check and names no declaration.
-    fn intern_plain(self: &Pool, key: TypeKey) Stop!TypeId {
-        let entry = self.settle(&encode_type(&key))?
-        let hash = entry.hash()
-        if self.types.find(hash, fn |entry| (have) { have.entry == entry }) is Some(id) {
-            return Ok(id)
-        }
-        self.keep(TypeId, &self.types, entry, hash, self.hash_type(None, &key))
-    }
-
-    // Stores `entry` under a new id unless another worker did so first.
-    fn keep(
-        self: &Pool,
-        comptime Id: type,
-        table: &AppendTable(Slot, Id),
-        entry: Entry,
-        hash: u64,
-        fingerprint: Fingerprint,
-    ) Stop!Id {
-        table.intern_with(
-            hash,
-            fn |entry| (have) { have.entry == entry },
-            fn |entry, fingerprint| () Stop!Slot { Ok(Slot { entry, fingerprint }) },
-        )
-    }
+    fn intern_plain(self: &Pool, key: TypeKey) Stop!TypeId { self.intern_checked(None, &key) }
 
     // The entry of `raw`, with the id of its run in `b` when it has one.
     fn settle(self: &Pool, raw: &Raw) Stop!Entry {
@@ -731,6 +703,26 @@ pub const Pool = linear struct {
     }
 }
 
+// The id `table` holds `entry` under, if it holds it.
+fn find_entry(comptime Id: type, table: &AppendTable(Slot, Id), entry: Entry) ?Id {
+    table.find(entry.hash(), fn |entry| (have) { have.entry == entry })
+}
+
+// Stores `entry`, with the content hash `fingerprint`, under a new id unless another worker did so
+// first.
+fn keep(
+    comptime Id: type,
+    table: &AppendTable(Slot, Id),
+    entry: Entry,
+    fingerprint: Fingerprint,
+) Stop!Id {
+    table.intern_with(
+        entry.hash(),
+        fn |entry| (have) { have.entry == entry },
+        fn |entry, fingerprint| () Stop!Slot { Ok(Slot { entry, fingerprint }) },
+    )
+}
+
 // `key`, or the `Zst` of its type when `key` is an aggregate or a byte string without parts: a
 // type without parts has one value, so it has one key.  (The empty slice needs the pool:
 // `Pool.empty_slice`.)
@@ -823,7 +815,7 @@ test "the primitive types are there from the start, with the ids of their consta
 // in the order of the kinds.
 const SAMPLES: usize = 17
 
-fn sample_type(kit: &Kit, ctx: &Ctx, which: usize) Stop!TypeId {
+pub(test) fn sample_type(kit: &Kit, ctx: &Ctx, which: usize) Stop!TypeId {
     let pool = &kit.pool
     let decls = &kit.decls
     let list = decls.parse_path("std.collections::List", &kit.symbols)? ?? return Err(.Bug)
@@ -880,8 +872,8 @@ fn sample_type(kit: &Kit, ctx: &Ctx, which: usize) Stop!TypeId {
     }
 }
 
-// Interns the samples starting at `first` and going round; the ids by sample.
-fn intern_samples(kit: &Kit, ctx: &Ctx, first: usize) Stop![SAMPLES]TypeId {
+/// Interns the samples starting at `first` and going round; the ids by sample.
+pub(test) fn intern_samples(kit: &Kit, ctx: &Ctx, first: usize) Stop![SAMPLES]TypeId {
     var ids = [BOOL] ** SAMPLES
     for step in 0..SAMPLES {
         let which = (first + step) % SAMPLES
@@ -960,9 +952,9 @@ test "the stable hashes of two pools filled in different orders are equal; the i
     )?
 }
 
-// The values of the value tests: integers at the edges of the stored forms, and one of each
-// other kind.
-fn sample_values(kit: &Kit, ctx: &Ctx) Stop![12]ValueId {
+/// The values of the value tests: integers at the edges of the stored forms, and one of each
+/// other kind.
+pub(test) fn sample_values(kit: &Kit, ctx: &Ctx) Stop![12]ValueId {
     let pool = &kit.pool
     let decls = &kit.decls
     let main = decls.parse_path("app.main::main", &kit.symbols)? ?? return Err(.Bug)
@@ -1066,9 +1058,9 @@ test "a type without parts has one value: empty aggregates and byte strings are 
     expect kit.pool.type_of(ids[2]) == kit.pool.array_of(U8, 0)?
 }
 
-// Slices of the string "abcdef": two spellings of its middle, another part, and three empty
-// slices at different places.  The ids, then the string's id.
-fn sample_slices(kit: &Kit, ctx: &Ctx) Stop![7]ValueId {
+/// Slices of the string "abcdef": two spellings of its middle, another part, and three empty
+/// slices at different places.  The ids, then the string's id.
+pub(test) fn sample_slices(kit: &Kit, ctx: &Ctx) Stop![7]ValueId {
     let pool = &kit.pool
     let decls = &kit.decls
     let ty = pool.slice_of(U8, false)?
