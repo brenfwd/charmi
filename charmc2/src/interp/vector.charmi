@@ -1,0 +1,532 @@
+// interp.vector: vectors, lane by lane (3.6).
+//
+// Exports, each imported by name (`import interp.vector.operate`): `operate`, `intrinsic`,
+// `lifted`.
+//
+// A numeric vector is its lanes in order, each in the target's layout of its scalar; a mask
+// (`Vector(N, bool)`) is bit-packed, lane i in bit `i % 8` of byte `i / 8` (10.4).  Every lane is
+// computed with the scalar rules of `interp.arith` and `interp.ops`, so a vector operation
+// fails exactly where the same operation on one of its lanes would, with that lane's operands.
+// All the lanes are read before any is written, so a result may overwrite an operand.
+//
+//   operate          the operators and conversions of `cir.inst` on vectors (`VecCode`)
+//   intrinsic        the `vec.*` operations, `x86.pshufb` and `aarch64.tbl1`:
+//       vec.lane, vec.with_lane    `Trap.Index` unless the index is below the lane count
+//       vec.shuffle      an index below N picks a lane of the first operand, from N on one of
+//                        the second
+//       vec.count        the set lanes;  vec.to_bits  lane i in bit i
+//       vec.reduce_*     in lane order: integer `add` and `mul` wrap, `min` and `max` compare
+//                        by the lane's sign; float `add` and `mul` round at each step
+//       vec.load, vec.store    N elements through the pointer, checked as any access is
+//       x86.pshufb       lane i: 0 when bit 7 of `b[i]` is set, else `a[b[i] & 15]`
+//       aarch64.tbl1     lane i: `t[idx[i]]` when `idx[i] < 16`, else 0
+//   lifted           the float, bit, `int.*` and `int.checked_*` operations on a vector:
+//                    each lane as the scalar operation; `int.checked_*` is `None` when any
+//                    lane fails
+
+import base.ctx.Ctx
+import cir.inst.CastKind
+import interp.arith
+import interp.code.IntrinsicCode
+import interp.code.Part
+import interp.code.VecCode
+import interp.exec.Machine
+import interp.exec.Reg
+import interp.ops
+import interp.repr.Env
+import interp.repr.Scalar
+import interp.trap.Arith
+import interp.trap.ArithOp
+import interp.trap.Bounds
+import interp.trap.Fit
+import interp.trap.Halt
+import types.key.NONE_CASE
+import types.key.SOME_CASE
+import types.key.TypeId
+
+/// The most lanes a vector has (3.6).
+const MAX_LANES: usize = 64
+
+const U32: Scalar = Scalar { kind: .Uint, bytes: 4 }
+
+// A vector, or the elements of an array, in the arena: where, the lanes' scalar, how many.
+const Lanes = struct {
+    at: u64,
+    lane: Scalar,
+    count: u32,
+    // A vector's mask is bit-packed; an array of `bool` is one byte per element.
+    packed: bool,
+}
+
+// The values of the lanes of a result, before they are written.
+const Values = struct {
+    bits: [MAX_LANES]u128,
+    count: u32,
+
+    fn init(count: u32) Values { Values { bits: [0u128] ** MAX_LANES, count } }
+
+    fn set(self: &mut Values, index: u32, value: u128) void {
+        if self.bits.get_mut(index as usize) is Some(slot) { *slot = value }
+    }
+
+    fn get(self: &Values, index: u32) u128 { *(self.bits.get(index as usize) ?? &0) }
+}
+
+// The lanes' scalar, the lane count and the size of the vector type `ty`.
+fn shape_of(m: &mut Machine, ctx: &Ctx, env: Env, ty: TypeId) Halt!(Scalar, u32, u64) {
+    let repr = m.image.reprs.get(ctx, env, ty)?
+    let .Vector(lane, count) = repr.shape else {
+        return Err(.Stopped(ctx.bug("interp: a vector operation on a value of no vector type")))
+    }
+    Ok((lane, count, repr.size))
+}
+
+// The vector operand `part`.
+fn lanes_of(m: &mut Machine, ctx: &Ctx, env: Env, part: &Part) Halt!Lanes {
+    let (lane, count, size) = shape_of(m, ctx, env, part.ty)?
+    let at = m.bytes_of(part.arg, size)?
+    Ok(Lanes { at, lane, count, packed: true })
+}
+
+// The value of lane `index`.
+fn get(m: &mut Machine, v: &Lanes, index: u32) Halt!u128 {
+    if v.packed and v.lane.kind == .Bool {
+        let byte = m.image.memory.load(v.at + (index / 8) as u64, 1)
+        if not byte.set { return Err(m.uninit(1)) }
+        return Ok(byte.bits.shr_wrapping((index % 8) as u128) & 1)
+    }
+    let bytes = v.lane.bytes as u64
+    let loaded = m.image.memory.load(v.at + (index as u64) * bytes, bytes)
+    if not loaded.set { return Err(m.uninit(bytes)) }
+    if v.lane.kind == .Bool and loaded.bits > 1 { return Err(m.fail(.Invalid)) }
+    Ok(arith.wrap(v.lane, loaded.bits))
+}
+
+// Writes `values` as lanes of `lane` at the arena offset `at`.
+fn store(m: &mut Machine, at: u64, lane: Scalar, packed: bool, values: &Values) void {
+    if packed and lane.kind == .Bool {
+        for byte in 0..((values.count + 7) / 8) {
+            var bits: u128 = 0
+            for bit in 0..8u32 {
+                let index = byte * 8 + bit
+                if index < values.count and values.get(index) != 0 {
+                    bits |= (1u128).shl_wrapping(bit as u128)
+                }
+            }
+            m.image.memory.store(at + byte as u64, 1, bits)
+        }
+        return
+    }
+    let bytes = lane.bytes as u64
+    for index in 0..values.count {
+        m.image.memory.store(at + (index as u64) * bytes, bytes, values.get(index))
+    }
+}
+
+// Writes the vector `values` of type `ty` to the place `dst`.
+fn give_vector(
+    m: &mut Machine,
+    ctx: &Ctx,
+    env: Env,
+    dst: u32,
+    ty: TypeId,
+    values: &Values,
+) Halt!void {
+    let (lane, _, size) = shape_of(m, ctx, env, ty)?
+    let to = m.locate(dst, size, true)?
+    store(m, to, lane, true, values)
+    Ok()
+}
+
+// Leaves a `move`d vector operand unwritten.
+fn consume(m: &mut Machine, part: &Part, v: &Lanes) void {
+    if part.arg.moved { m.image.memory.mark(v.at, part.size, false) }
+}
+
+// ---- operators and conversions
+
+/// Executes the vector operator or conversion `v`.
+pub fn operate(m: &mut Machine, ctx: &Ctx, env: Env, v: &VecCode) Halt!void {
+    let a = lanes_of(m, ctx, env, &v.lhs)?
+    var b: ?Lanes = None
+    var amount: u128 = 0
+    if v.op is .Binary(_) {
+        if v.rhs.scalar.is_some() {
+            amount = m.read(v.rhs.arg, v.rhs.scalar)?.bits
+        } else {
+            b = Some(lanes_of(m, ctx, env, &v.rhs)?)
+        }
+    }
+    let (out_lane, _, _) = shape_of(m, ctx, env, v.ty)?
+    var out = Values.init(a.count)
+    for index in 0..a.count {
+        let x = get(m, &a, index)?
+        let y = if b is Some(right) { get(m, &right, index)? } else { amount }
+        out.set(index, lane_op(m, ctx, v, a.lane, out_lane, x, y)?)
+    }
+    consume(m, &v.lhs, &a)
+    if b is Some(right) { consume(m, &v.rhs, &right) }
+    give_vector(m, ctx, env, v.dst, v.ty, &out)
+}
+
+// One lane of `v`: `x` and `y` are the lane's operands.
+fn lane_op(
+    m: &mut Machine,
+    ctx: &Ctx,
+    v: &VecCode,
+    lane: Scalar,
+    out: Scalar,
+    x: u128,
+    y: u128,
+) Halt!u128 {
+    let failed = match v.op {
+        .Unary(op) => match arith.unary(op, lane, x) {
+            Ok(bits) => return Ok(bits),
+            Err(e) => (e, Some(ArithOp.Neg)),
+        },
+        .Binary(op) => match arith.binary(op, lane, x, y) {
+            Ok(bits) => return Ok(bits),
+            Err(e) => (e, ArithOp.from(op)),
+        },
+        .Cast(kind) => return cast_lane(m, ctx, v.ty, kind, lane, out, x),
+    }
+    let (why, shown) = failed
+    let Some(op) = shown else {
+        return Err(.Stopped(ctx.bug("interp: a vector operator that cannot fail failed")))
+    }
+    let values = Arith { op, ty: v.lhs.ty, signed: lane.kind == .Sint, lhs: x, rhs: y }
+    match why {
+        .Overflow => Err(m.fail(.Overflow(values))),
+        .DivisorZero => Err(m.fail(.DivisorZero(values))),
+        .DivisionOverflow => Err(m.fail(.DivisionOverflow(values))),
+        .ShiftAmount => Err(m.fail(.ShiftAmount(values))),
+        .Kind => Err(.Stopped(ctx.bug("interp: a vector operator on lanes it does not apply to"))),
+    }
+}
+
+// One lane of a conversion to the vector type `ty`, as the scalar conversion.
+fn cast_lane(
+    m: &mut Machine,
+    ctx: &Ctx,
+    ty: TypeId,
+    kind: CastKind,
+    from: Scalar,
+    to: Scalar,
+    x: u128,
+) Halt!u128 {
+    match kind {
+        .IntWiden => {
+            if from.kind == .Sint and to.kind == .Uint and x.bit_cast(i128) < 0 {
+                let fit = Fit { ty, signed: true, value: x, min: 0, max: arith.max_of(to) }
+                return Err(m.fail(.RangeFit(fit)))
+            }
+            Ok(x)
+        },
+        .IntTruncate => Ok(arith.wrap(to, x)),
+        .IntToFloat => Ok(arith.int_to_float(from, to, x)),
+        .FloatToInt => Ok(arith.float_to_int(from, to, x)),
+        .FloatWiden | .FloatNarrow => Ok(arith.of_f64(to, arith.to_f64(from, x))),
+        .Distinct |
+            .FromRange |
+            .ToRange |
+            .BoolToInt |
+            .EnumToInt |
+            .BitCast |
+            .PtrToInt |
+            .IntToPtr |
+            .RefToRaw |
+            .PtrToPtr |
+            .MutToShared |
+            .FnToPtr |
+            .SliceToPtr |
+            .ArrayToSlice => Err(
+            .Stopped(ctx.bug("interp: a conversion that applies to no vector")),
+        ),
+    }
+}
+
+// ---- the operations of `vec.*`
+
+fn operand(m: &Machine, v: &IntrinsicCode, index: u32) Part { m.part(v.first + index) }
+
+fn scalar_arg(m: &mut Machine, v: &IntrinsicCode, index: u32) Halt!u128 {
+    let part = operand(m, v, index)
+    Ok(m.read(part.arg, part.scalar)?.bits)
+}
+
+fn vector_arg(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode, index: u32) Halt!Lanes {
+    lanes_of(m, ctx, env, &operand(m, v, index))
+}
+
+// Writes a scalar result.
+fn give(m: &mut Machine, v: &IntrinsicCode, bits: u128) Halt!void {
+    let Some(dst) = v.dst else { return Ok() }
+    m.write(dst, v.scalar, Reg { bits: arith.wrap(v.scalar, bits), prov: 0, set: true })
+}
+
+// Writes a vector result.
+fn give_lanes(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode, values: &Values) Halt!void {
+    let Some(dst) = v.dst else { return Ok() }
+    give_vector(m, ctx, env, dst.at, v.ty, values)
+}
+
+// All the lanes of `a`.
+fn read_all(m: &mut Machine, a: &Lanes) Halt!Values {
+    var out = Values.init(a.count)
+    for index in 0..a.count { out.set(index, get(m, a, index)?) }
+    Ok(out)
+}
+
+/// Performs the vector operation `v` (`vec.*`, `x86.pshufb`, `aarch64.tbl1`).
+pub fn intrinsic(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
+    match v.op {
+        .VecSplat => {
+            let x = scalar_arg(m, v, 0)?
+            let (_, count, _) = shape_of(m, ctx, env, v.ty)?
+            var out = Values.init(count)
+            for index in 0..count { out.set(index, x) }
+            give_lanes(m, ctx, env, v, &out)
+        },
+        .VecFromArray => {
+            let (lane, count, _) = shape_of(m, ctx, env, v.ty)?
+            let part = operand(m, v, 0)
+            let elements = Lanes {
+                at: m.bytes_of(part.arg, part.size)?,
+                lane,
+                count,
+                packed: false
+            }
+            let out = read_all(m, &elements)?
+            give_lanes(m, ctx, env, v, &out)
+        },
+        .VecToArray => {
+            let a = vector_arg(m, ctx, env, v, 0)?
+            let out = read_all(m, &a)?
+            let Some(dst) = v.dst else { return Ok() }
+            let to = m.locate(dst.at, (a.lane.bytes as u64) * (a.count as u64), true)?
+            store(m, to, a.lane, false, &out)
+            Ok()
+        },
+        .VecLane | .VecWithLane => one_lane(m, ctx, env, v),
+        .VecSelect => select(m, ctx, env, v),
+        .VecAll | .VecAny | .VecCount | .VecToBits => mask_fact(m, ctx, env, v),
+        .VecShuffle => shuffle(m, ctx, env, v),
+        .VecLoad | .VecStore => through_pointer(m, ctx, env, v),
+        .X86Pshufb | .Aarch64Tbl1 => table_lookup(m, ctx, env, v),
+        _ => reduce(m, ctx, env, v),
+    }
+}
+
+// `vec.lane` and `vec.with_lane`.
+fn one_lane(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
+    let a = vector_arg(m, ctx, env, v, 0)?
+    let index = scalar_arg(m, v, 1)?
+    if index >= a.count as u128 {
+        let bounds = Bounds { index: index.truncate(u64), len: a.count as u64 }
+        return Err(m.fail(.Index(bounds)))
+    }
+    if v.op == .VecLane { return give(m, v, get(m, &a, index.truncate(u32))?) }
+    var out = read_all(m, &a)?
+    out.set(index.truncate(u32), scalar_arg(m, v, 2)?)
+    give_lanes(m, ctx, env, v, &out)
+}
+
+// `vec.select(mask, a, b)`.
+fn select(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
+    let mask = vector_arg(m, ctx, env, v, 0)?
+    let a = vector_arg(m, ctx, env, v, 1)?
+    let b = vector_arg(m, ctx, env, v, 2)?
+    var out = Values.init(a.count)
+    for index in 0..a.count {
+        let from = if get(m, &mask, index)? != 0 { &a } else { &b }
+        out.set(index, get(m, from, index)?)
+    }
+    give_lanes(m, ctx, env, v, &out)
+}
+
+// `vec.all`, `vec.any`, `vec.count` and `vec.to_bits` of a mask.
+fn mask_fact(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
+    let mask = vector_arg(m, ctx, env, v, 0)?
+    var set: u32 = 0
+    var bits: u128 = 0
+    for index in 0..mask.count {
+        if get(m, &mask, index)? != 0 {
+            set += 1
+            bits |= (1u128).shl_wrapping(index as u128)
+        }
+    }
+    give(
+        m,
+        v,
+        match v.op {
+            .VecAll => if set == mask.count { 1 } else { 0 },
+            .VecAny => if set > 0 { 1 } else { 0 },
+            .VecCount => set as u128,
+            _ => bits,
+        },
+    )
+}
+
+// `vec.shuffle(a, b, indices)`.
+fn shuffle(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
+    let a = vector_arg(m, ctx, env, v, 0)?
+    let b = vector_arg(m, ctx, env, v, 1)?
+    let (_, count, _) = shape_of(m, ctx, env, v.ty)?
+    let part = operand(m, v, 2)
+    let picks = Lanes { at: m.bytes_of(part.arg, part.size)?, lane: U32, count, packed: false }
+    var out = Values.init(count)
+    for index in 0..count {
+        let pick = get(m, &picks, index)?.truncate(u32)
+        let lane = if pick < a.count { get(m, &a, pick)? } else { get(m, &b, pick - a.count)? }
+        out.set(index, lane)
+    }
+    give_lanes(m, ctx, env, v, &out)
+}
+
+// `vec.load(p)` and `vec.store(p, v)`: the elements at the pointer, checked as an access.
+fn through_pointer(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
+    let pointer = operand(m, v, 0)
+    let p = m.read(pointer.arg, pointer.scalar)?
+    let storing = v.op == .VecStore
+    let ty = if storing { operand(m, v, 1).ty } else { v.ty }
+    let (lane, count, _) = shape_of(m, ctx, env, ty)?
+    let len = (lane.bytes as u64) * (count as u64)
+    let at = m.resolve(p.bits.truncate(u64), p.prov, len, storing)?
+    let elements = Lanes { at, lane, count, packed: false }
+    if not storing { return give_lanes(m, ctx, env, v, &read_all(m, &elements)?) }
+    let values = read_all(m, &vector_arg(m, ctx, env, v, 1)?)?
+    store(m, at, lane, false, &values)
+    Ok()
+}
+
+// `x86.pshufb(a, b)` and `aarch64.tbl1(t, idx)`.
+fn table_lookup(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
+    let table = vector_arg(m, ctx, env, v, 0)?
+    let picks = vector_arg(m, ctx, env, v, 1)?
+    var out = Values.init(picks.count)
+    for index in 0..picks.count {
+        let pick = get(m, &picks, index)?
+        let found = if v.op == .X86Pshufb {
+            if pick & 0x80 != 0 { 0 } else { get(m, &table, (pick & 15).truncate(u32))? }
+        } else {
+            if pick < 16 { get(m, &table, pick.truncate(u32))? } else { 0 }
+        }
+        out.set(index, found)
+    }
+    give_lanes(m, ctx, env, v, &out)
+}
+
+// The `vec.reduce_*` operations, in lane order.
+fn reduce(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
+    let a = vector_arg(m, ctx, env, v, 0)?
+    var total = get(m, &a, 0)?
+    for index in 1..a.count {
+        let x = get(m, &a, index)?
+        total = match v.op {
+            .VecReduceAddWrapping => arith.binary(.AddWrap, a.lane, total, x).ok() ?? 0,
+            .VecReduceMulWrapping => arith.binary(.MulWrap, a.lane, total, x).ok() ?? 0,
+            .VecReduceMin => if arith.compare(.Le, a.lane, total, x) { total } else { x },
+            .VecReduceMax => if arith.compare(.Ge, a.lane, total, x) { total } else { x },
+            .VecReduceAnd => total & x,
+            .VecReduceOr => total | x,
+            .VecReduceXor => total ^ x,
+            .VecReduceAdd => arith.binary(.Add, a.lane, total, x).ok() ?? 0,
+            .VecReduceMul => arith.binary(.Mul, a.lane, total, x).ok() ?? 0,
+            .VecReduceMinimum => ops.float_op(.FloatMinimum, a.lane, total, x, 0),
+            .VecReduceMaximum => ops.float_op(.FloatMaximum, a.lane, total, x, 0),
+            _ => return Err(.Stopped(ctx.bug("interp: an operation that is no vector reduction"))),
+        }
+    }
+    give(m, v, total)
+}
+
+// ---- scalar operations lifted to lanes
+
+/// Performs the float, bit or integer operation `v` whose first operand is a vector, lane by
+/// lane.
+pub fn lifted(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
+    let a = vector_arg(m, ctx, env, v, 0)?
+    var b: ?Lanes = None
+    var c: ?Lanes = None
+    if v.len > 1 { b = Some(vector_arg(m, ctx, env, v, 1)?) }
+    if v.len > 2 { c = Some(vector_arg(m, ctx, env, v, 2)?) }
+    var out = Values.init(a.count)
+    var failed = false
+    for index in 0..a.count {
+        let x = get(m, &a, index)?
+        let y = if b is Some(lanes) { get(m, &lanes, index)? } else { 0 }
+        let z = if c is Some(lanes) { get(m, &lanes, index)? } else { 0 }
+        let result = match v.op {
+            .IntCheckedAdd | .IntCheckedSub | .IntCheckedMul | .IntCheckedDiv | .IntCheckedRem => {
+                arith.binary(ops.checked_op(v.op), a.lane, x, y).ok()
+            },
+            .MathCountOnes |
+                .MathLeadingZeros |
+                .MathTrailingZeros |
+                .MathByteSwap |
+                .MathReverseBits => Some(ops.bits_op(v.op, a.lane, x)),
+            .IntSaturatingAdd |
+                .IntSaturatingSub |
+                .IntSaturatingMul |
+                .IntMin |
+                .IntMax |
+                .IntAddUnchecked |
+                .IntSubUnchecked |
+                .IntMulUnchecked => match ops.int_op(v.op, a.lane, x, y) {
+                Ok(bits) => Some(bits),
+                Err(_) => return Err(m.fail(.Overflow(Arith {
+                    op: unchecked_op(v),
+                    ty: operand(m, v, 0).ty,
+                    signed: a.lane.kind == .Sint,
+                    lhs: x,
+                    rhs: y,
+                }))),
+            },
+            _ => Some(ops.float_op(v.op, a.lane, x, y, z)),
+        }
+        if result is Some(bits) { out.set(index, bits) } else { failed = true }
+    }
+    if is_checked(v) { return give_checked(m, ctx, env, v, &a, &out, failed) }
+    give_lanes(m, ctx, env, v, &out)
+}
+
+fn is_checked(v: &IntrinsicCode) bool {
+    match v.op {
+        .IntCheckedAdd | .IntCheckedSub | .IntCheckedMul | .IntCheckedDiv | .IntCheckedRem => true,
+        _ => false,
+    }
+}
+
+fn unchecked_op(v: &IntrinsicCode) ArithOp {
+    match v.op {
+        .IntAddUnchecked => .Add,
+        .IntSubUnchecked => .Sub,
+        _ => .Mul,
+    }
+}
+
+// Writes the `?V` of an `int.checked_*` on vectors: `None` when any lane failed.
+fn give_checked(
+    m: &mut Machine,
+    ctx: &Ctx,
+    env: Env,
+    v: &IntrinsicCode,
+    a: &Lanes,
+    out: &Values,
+    failed: bool,
+) Halt!void {
+    let Some(dst) = v.dst else { return Ok() }
+    let repr = m.image.reprs.get(ctx, env, v.ty)?
+    let .Tagged(tag) = repr.shape else {
+        return Err(.Stopped(ctx.bug("interp: a checked operation whose result is no option")))
+    }
+    let at = m.locate(dst.at, repr.size, true)?
+    m.image.memory.mark(at, repr.size, false)
+    if failed {
+        m.image.memory.store(at, tag.bytes as u64, NONE_CASE as u128)
+        return Ok()
+    }
+    m.image.memory.store(at, tag.bytes as u64, SOME_CASE as u128)
+    store(m, at + tag.payload, a.lane, true, out)
+    Ok()
+}

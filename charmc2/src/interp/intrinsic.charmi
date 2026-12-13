@@ -41,10 +41,10 @@
 //   bench.keep_addr, thread.set_stack_low, crypto.secure_zero (zeroes), heap.c_max_align (16)
 //                       (`Mode.Reference`) as 10.1 says
 //
-// The vector operations are not implemented yet.
+// The vector operations are in `interp.vector`; the operations above on a vector apply lane by
+// lane.
 
 import base.ctx.Ctx
-import cir.inst.BinaryOp
 import cir.inst.IntrinsicOp
 import interp.arith
 import interp.code.IntrinsicCode
@@ -54,13 +54,14 @@ import interp.exec.Machine
 import interp.exec.Reg
 import interp.memory.BASE
 import interp.memory.Ptr
+import interp.ops
 import interp.repr.Env
 import interp.repr.Scalar
 import interp.trap.Arith
 import interp.trap.ArithOp
 import interp.trap.Halt
 import interp.trap.Lengths
-import std.math.float
+import interp.vector
 import types.key.NONE_CASE
 import types.key.SOME_CASE
 import types.key.TypeId
@@ -105,6 +106,9 @@ const CRC32C: u64 = 0x82F6_3B78
 const CRC32: u64 = 0xEDB8_8320
 
 fn operand(m: &Machine, v: &IntrinsicCode, index: u32) Part { m.part(v.first + index) }
+
+// True when the first operand is a vector: the operation applies lane by lane.
+fn on_vector(m: &Machine, v: &IntrinsicCode) bool { not operand(m, v, 0).scalar.is_some() }
 
 fn value(m: &mut Machine, v: &IntrinsicCode, index: u32) Halt!Val {
     let part = operand(m, v, index)
@@ -177,7 +181,11 @@ pub fn perform(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!voi
             .FloatAbs |
             .FloatCopysign |
             .FloatMinimum |
-            .FloatMaximum => floats(m, v),
+            .FloatMaximum => if on_vector(m, v) {
+            vector.lifted(m, ctx, env, v)
+        } else {
+            floats(m, v)
+        },
         .HintLikely | .HintUnlikely | .MathValueBarrier => {
             let a = value(m, v, 0)?
             let Some(dst) = v.dst else { return Ok() }
@@ -188,7 +196,9 @@ pub fn perform(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!voi
             .MathLeadingZeros |
             .MathTrailingZeros |
             .MathByteSwap |
-            .MathReverseBits => {
+            .MathReverseBits => if on_vector(m, v) {
+            vector.lifted(m, ctx, env, v)
+        } else {
             bits_of(m, v)
         },
         .MemUninit => uninit_value(m, ctx, env, v),
@@ -203,7 +213,7 @@ pub fn perform(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!voi
         .X86Crc32c => crc(m, v, CRC32C),
         .Aarch64Crc32 => crc(m, v, CRC32),
         .IntCheckedAdd | .IntCheckedSub | .IntCheckedMul | .IntCheckedDiv | .IntCheckedRem => {
-            checked(m, ctx, env, v)
+            if on_vector(m, v) { vector.lifted(m, ctx, env, v) } else { checked(m, ctx, env, v) }
         },
         .IntSaturatingAdd |
             .IntSaturatingSub |
@@ -212,7 +222,11 @@ pub fn perform(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!voi
             .IntMax |
             .IntAddUnchecked |
             .IntSubUnchecked |
-            .IntMulUnchecked => integers(m, v),
+            .IntMulUnchecked => if on_vector(m, v) {
+            vector.lifted(m, ctx, env, v)
+        } else {
+            integers(m, v)
+        },
         .PtrAdd | .PtrSub => {
             let p = value(m, v, 0)?
             let n = value(m, v, 1)?.bits.truncate(u64)
@@ -265,7 +279,7 @@ pub fn perform(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!voi
             .VecReduceMinimum |
             .VecReduceMaximum |
             .VecLoad |
-            .VecStore => Err(.Stopped(ctx.unimplemented("vector intrinsics in the interpreter"))),
+            .VecStore => vector.intrinsic(m, ctx, env, v),
     }
 }
 
@@ -334,73 +348,13 @@ fn floats(m: &mut Machine, v: &IntrinsicCode) Halt!void {
     var c: u128 = 0
     if v.len > 1 { b = value(m, v, 1)?.bits }
     if v.len > 2 { c = value(m, v, 2)?.bits }
-    if v.scalar.kind == .F32 {
-        let x = a.truncate(u32).bit_cast(f32)
-        let y = b.truncate(u32).bit_cast(f32)
-        let z = c.truncate(u32).bit_cast(f32)
-        let result = match v.op {
-            .FloatSqrt => float.sqrt_f32(x),
-            .FloatFma => float.fma_f32(x, y, z),
-            .FloatFloor => float.floor_f32(x),
-            .FloatCeil => float.ceil_f32(x),
-            .FloatTrunc => float.trunc_f32(x),
-            .FloatRound => float.round_f32(x),
-            .FloatRoundEven => float.round_even_f32(x),
-            .FloatAbs => float.abs_f32(x),
-            .FloatCopysign => float.copysign_f32(x, y),
-            .FloatMinimum => float.minimum_f32(x, y),
-            _ => float.maximum_f32(x, y),
-        }
-        return give(m, v, result.bit_cast(u32) as u128)
-    }
-    let x = a.truncate(u64).bit_cast(f64)
-    let y = b.truncate(u64).bit_cast(f64)
-    let z = c.truncate(u64).bit_cast(f64)
-    let result = match v.op {
-        .FloatSqrt => float.sqrt(x),
-        .FloatFma => float.fma(x, y, z),
-        .FloatFloor => float.floor(x),
-        .FloatCeil => float.ceil(x),
-        .FloatTrunc => float.trunc(x),
-        .FloatRound => float.round(x),
-        .FloatRoundEven => float.round_even(x),
-        .FloatAbs => float.abs(x),
-        .FloatCopysign => float.copysign(x, y),
-        .FloatMinimum => float.minimum(x, y),
-        _ => float.maximum(x, y),
-    }
-    give(m, v, result.bit_cast(u64) as u128)
+    give(m, v, ops.float_op(v.op, v.scalar, a, b, c))
 }
 
-// The bit operations of `math`, in the width of the operand.
+// The bit counts, the byte swap and the bit reversal.
 fn bits_of(m: &mut Machine, v: &IntrinsicCode) Halt!void {
-    let part = operand(m, v, 0)
-    let width = part.scalar.bits()
-    let unsigned = Scalar { kind: .Uint, bytes: part.scalar.bytes }
-    let x = arith.wrap(unsigned, value(m, v, 0)?.bits)
-    var count: u32 = 0
-    var reversed: u128 = 0
-    var swapped: u128 = 0
-    var leading = width
-    var trailing = width
-    for bit in 0..width {
-        if x.shr_wrapping(bit as u128) & 1 == 0 { continue }
-        count += 1
-        reversed |= (1u128).shl_wrapping((width - 1 - bit) as u128)
-        leading = width - 1 - bit
-        if trailing == width { trailing = bit }
-    }
-    for byte in 0..(width / 8) {
-        let part_bits = x.shr_wrapping((byte * 8) as u128) & 0xFF
-        swapped |= part_bits.shl_wrapping((width - 8 - byte * 8) as u128)
-    }
-    match v.op {
-        .MathCountOnes => give(m, v, count as u128),
-        .MathLeadingZeros => give(m, v, leading as u128),
-        .MathTrailingZeros => give(m, v, trailing as u128),
-        .MathByteSwap => give(m, v, swapped),
-        _ => give(m, v, reversed),
-    }
+    let scalar = operand(m, v, 0).scalar
+    give(m, v, ops.bits_op(v.op, scalar, value(m, v, 0)?.bits))
 }
 
 fn uninit_value(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
@@ -487,14 +441,7 @@ fn checked(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
     let scalar = operand(m, v, 0).scalar
     let a = value(m, v, 0)?.bits
     let b = value(m, v, 1)?.bits
-    let op: BinaryOp = match v.op {
-        .IntCheckedAdd => .Add,
-        .IntCheckedSub => .Sub,
-        .IntCheckedMul => .Mul,
-        .IntCheckedDiv => .Div,
-        _ => .Rem,
-    }
-    let result = arith.binary(op, scalar, a, b).ok()
+    let result = arith.binary(ops.checked_op(v.op), scalar, a, b).ok()
     let Some(dst) = v.dst else { return Ok() }
     let repr = m.image.reprs.get(ctx, env, v.ty)?
     let .Tagged(tag) = repr.shape else {
@@ -513,53 +460,23 @@ fn checked(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
 
 fn integers(m: &mut Machine, v: &IntrinsicCode) Halt!void {
     let part = operand(m, v, 0)
-    let scalar = part.scalar
     let a = value(m, v, 0)?.bits
     let b = value(m, v, 1)?.bits
-    let signed = scalar.kind == .Sint
-    let negative = fn |signed| (bits: u128) bool { signed and bits.bit_cast(i128) < 0 }
-    match v.op {
-        .IntMin => give(m, v, if arith.compare(.Le, scalar, a, b) { a } else { b }),
-        .IntMax => give(m, v, if arith.compare(.Ge, scalar, a, b) { a } else { b }),
-        .IntSaturatingAdd => give(m, v, arith.binary(.Add, scalar, a, b).ok() ?? if negative(b) {
-                arith.min_of(scalar)
-            } else {
-                arith.max_of(scalar)
-            }),
-        .IntSaturatingSub => give(
-            m,
-            v,
-            arith.binary(.Sub, scalar, a, b).ok() ?? if signed and not negative(b) or not signed {
-                arith.min_of(scalar)
-            } else {
-                arith.max_of(scalar)
-            },
-        ),
-        .IntSaturatingMul => give(
-            m,
-            v,
-            arith.binary(.Mul, scalar, a, b).ok() ?? if negative(a) != negative(b) {
-                arith.min_of(scalar)
-            } else {
-                arith.max_of(scalar)
-            },
-        ),
-        _ => {
-            let (op, shown): (BinaryOp, ArithOp) = match v.op {
-                .IntAddUnchecked => (.Add, .Add),
-                .IntSubUnchecked => (.Sub, .Sub),
-                _ => (.Mul, .Mul),
-            }
-            match arith.binary(op, scalar, a, b) {
-                Ok(bits) => give(m, v, bits),
-                Err(_) => Err(m.fail(.Overflow(Arith {
-                    op: shown,
-                    ty: part.ty,
-                    signed,
-                    lhs: a,
-                    rhs: b
-                }))),
-            }
+    match ops.int_op(v.op, part.scalar, a, b) {
+        Ok(bits) => give(m, v, bits),
+        Err(_) => {
+            let signed = part.scalar.kind == .Sint
+            let op = unchecked_op(v.op)
+            Err(m.fail(.Overflow(Arith { op, ty: part.ty, signed, lhs: a, rhs: b })))
         },
+    }
+}
+
+// The operator an `int.*_unchecked` operation reports when it overflows.
+fn unchecked_op(op: IntrinsicOp) ArithOp {
+    match op {
+        .IntAddUnchecked => .Add,
+        .IntSubUnchecked => .Sub,
+        _ => .Mul,
     }
 }

@@ -74,6 +74,8 @@ import interp.code.UnaryCode
 import interp.code.UpcastOp
 import interp.code.Val
 import interp.code.VariantStep
+import interp.code.VecCode
+import interp.code.VecOp
 import interp.code.ViewConstOp
 import interp.code.ViewOp
 import interp.constant
@@ -481,7 +483,9 @@ fn decode_inst(ctx: &Ctx, d: &mut Decoder, image: &mut Image, id: InstId) Halt!O
         .Slice(v) => decode_slice(ctx, d, image, &v),
         .Unary(v) => {
             let arg = operand(ctx, d, image, &v.arg)?
-            if not (arg.repr.shape is .Scalar) { return Err(vectors(ctx, d)) }
+            if not (arg.repr.shape is .Scalar) {
+                return vector_op(ctx, d, image, .Unary(v.op), v.dst, &arg, None)
+            }
             let target = dst(ctx, d, image, v.dst)?
             Ok(.Unary(UnaryCode {
                 op: v.op,
@@ -494,7 +498,9 @@ fn decode_inst(ctx: &Ctx, d: &mut Decoder, image: &mut Image, id: InstId) Halt!O
         .Binary(v) => {
             let lhs = operand(ctx, d, image, &v.lhs)?
             let rhs = operand(ctx, d, image, &v.rhs)?
-            if not (lhs.repr.shape is .Scalar) { return Err(vectors(ctx, d)) }
+            if not (lhs.repr.shape is .Scalar) {
+                return vector_op(ctx, d, image, .Binary(v.op), v.dst, &lhs, Some(&rhs))
+            }
             Ok(.Binary(BinaryCode {
                 op: v.op,
                 scalar: lhs.repr.scalar,
@@ -606,8 +612,26 @@ fn table_word(mode: DynMode, word: u64) u64 {
     }
 }
 
-fn vectors(ctx: &Ctx, d: &Decoder) Halt {
-    .Stopped(ctx.unimplemented("vector operators in the interpreter"))
+// An operator or a conversion on vectors, kept in `Image.vectors`.
+fn vector_op(
+    ctx: &Ctx,
+    d: &mut Decoder,
+    image: &mut Image,
+    op: VecOp,
+    target: PlaceId,
+    lhs: &Operated,
+    rhs: ?&Operated,
+) Halt!Op {
+    let code = VecCode {
+        op,
+        dst: place(ctx, d, image, target)?,
+        lhs: part(lhs, 0),
+        rhs: if rhs is Some(found) { part(found, 0) } else { part(lhs, 0) },
+        ty: place_type(ctx, d, target)?,
+    }
+    let index = image.vectors.len().truncate(u32)
+    image.vectors.push(code)?
+    Ok(.Vector(index))
 }
 
 // `target = source`, by what the value is.
@@ -666,24 +690,25 @@ fn decode_cast(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Cast) Halt!Op 
             return Ok(.Copy(CopyOp { dst: to, src: arg.arg, scalar: target.scalar }))
         },
         .BitCast => if not (target.shape is .Scalar) { return copy(ctx, d, image, v.dst, &arg) },
+        .IntWiden | .IntTruncate | .IntToFloat | .FloatToInt | .FloatWiden | .FloatNarrow => {
+            if arg.repr.shape is .Vector(_, _) {
+                return vector_op(ctx, d, image, .Cast(v.kind), v.dst, &arg, None)
+            }
+        },
         .ToRange => { aux = range_bounds(ctx, d, image, ty)? },
         // A `@repr(c)` enum holds its number already.
         .EnumToInt => if not (arg.repr.shape is .Discriminant) {
             aux = enum_numbers(ctx, d, image, arg.ty)?
         },
         .ArrayToSlice => { aux = array_len(ctx, d, image, arg.ty)? },
-        .IntWiden |
-            .IntTruncate |
-            .BoolToInt |
-            .IntToFloat |
-            .FloatToInt |
-            .FloatWiden |
-            .FloatNarrow |
-            .PtrToInt |
-            .IntToPtr => {},
+        .BoolToInt | .PtrToInt | .IntToPtr => {},
     }
-    // An enum without payloads is read as its tag, a `@repr(c)` enum as its discriminant.
+    // An enum without payloads is read as its tag, a `@repr(c)` enum as its discriminant, a
+    // vector bit cast to a scalar as an unsigned integer of its size.
     var source = scalar_of(&arg.repr)
+    if v.kind == .BitCast and arg.repr.shape is .Vector(_, _) {
+        source = Scalar { kind: .Uint, bytes: arg.repr.size.truncate(u8) }
+    }
     if v.kind == .EnumToInt {
         if arg.repr.shape is .Tagged(tag) { source = Scalar { kind: .Uint, bytes: tag.bytes } }
         if arg.repr.shape is .Discriminant { source = arg.repr.scalar }

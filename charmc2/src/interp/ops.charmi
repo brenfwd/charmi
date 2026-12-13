@@ -1,0 +1,146 @@
+// interp.ops: the built-in operations of one scalar as functions of its bits, shared by the
+// scalar intrinsics (`interp.intrinsic`) and the lanes of a vector (`interp.vector`).
+//
+// Exports, each imported by name (`import interp.ops.float_op`): `float_op`, `bits_op`,
+// `int_op`, `checked_op`.
+//
+// Every value is in the stored form of `interp.arith`.  The semantics at the edges are stated
+// in `interp.intrinsic`.
+
+import cir.inst.BinaryOp
+import cir.inst.IntrinsicOp
+import interp.arith
+import interp.arith.Failed
+import interp.repr.Scalar
+import std.math.float
+import std.testing
+
+/// `float.sqrt` .. `float.maximum` of `a` (and `b`, `c` where the operation takes them), at the
+/// width of `scalar`, each rounded once.
+pub fn float_op(op: IntrinsicOp, scalar: Scalar, a: u128, b: u128, c: u128) u128 {
+    if scalar.kind == .F32 {
+        let x = a.truncate(u32).bit_cast(f32)
+        let y = b.truncate(u32).bit_cast(f32)
+        let z = c.truncate(u32).bit_cast(f32)
+        let result = match op {
+            .FloatSqrt => float.sqrt_f32(x),
+            .FloatFma => float.fma_f32(x, y, z),
+            .FloatFloor => float.floor_f32(x),
+            .FloatCeil => float.ceil_f32(x),
+            .FloatTrunc => float.trunc_f32(x),
+            .FloatRound => float.round_f32(x),
+            .FloatRoundEven => float.round_even_f32(x),
+            .FloatAbs => float.abs_f32(x),
+            .FloatCopysign => float.copysign_f32(x, y),
+            .FloatMinimum => float.minimum_f32(x, y),
+            _ => float.maximum_f32(x, y),
+        }
+        return result.bit_cast(u32) as u128
+    }
+    let x = a.truncate(u64).bit_cast(f64)
+    let y = b.truncate(u64).bit_cast(f64)
+    let z = c.truncate(u64).bit_cast(f64)
+    let result = match op {
+        .FloatSqrt => float.sqrt(x),
+        .FloatFma => float.fma(x, y, z),
+        .FloatFloor => float.floor(x),
+        .FloatCeil => float.ceil(x),
+        .FloatTrunc => float.trunc(x),
+        .FloatRound => float.round(x),
+        .FloatRoundEven => float.round_even(x),
+        .FloatAbs => float.abs(x),
+        .FloatCopysign => float.copysign(x, y),
+        .FloatMinimum => float.minimum(x, y),
+        _ => float.maximum(x, y),
+    }
+    result.bit_cast(u64) as u128
+}
+
+/// `math.count_ones`, `leading_zeros`, `trailing_zeros`, `byte_swap` and `reverse_bits` of `a`,
+/// counted in the width of `scalar`: 0 gives the width for the two zero counts.
+pub fn bits_op(op: IntrinsicOp, scalar: Scalar, a: u128) u128 {
+    let width = scalar.bits()
+    let x = arith.wrap(Scalar { kind: .Uint, bytes: scalar.bytes }, a)
+    var count: u32 = 0
+    var reversed: u128 = 0
+    var swapped: u128 = 0
+    var leading = width
+    var trailing = width
+    for bit in 0..width {
+        if x.shr_wrapping(bit as u128) & 1 == 0 { continue }
+        count += 1
+        reversed |= (1u128).shl_wrapping((width - 1 - bit) as u128)
+        leading = width - 1 - bit
+        if trailing == width { trailing = bit }
+    }
+    for byte in 0..(width / 8) {
+        let part_bits = x.shr_wrapping((byte * 8) as u128) & 0xFF
+        swapped |= part_bits.shl_wrapping((width - 8 - byte * 8) as u128)
+    }
+    match op {
+        .MathCountOnes => count as u128,
+        .MathLeadingZeros => leading as u128,
+        .MathTrailingZeros => trailing as u128,
+        .MathByteSwap => arith.wrap(scalar, swapped),
+        _ => arith.wrap(scalar, reversed),
+    }
+}
+
+/// `int.min`, `int.max`, the `int.saturating_*` and the `int.*_unchecked` operations of `a`
+/// and `b`; `Failed.Overflow` when an unchecked one's exact result does not fit.
+pub fn int_op(op: IntrinsicOp, scalar: Scalar, a: u128, b: u128) Failed!u128 {
+    let signed = scalar.kind == .Sint
+    let negative = fn |signed| (bits: u128) bool { signed and bits.bit_cast(i128) < 0 }
+    let low = arith.min_of(scalar)
+    let high = arith.max_of(scalar)
+    match op {
+        .IntMin => Ok(if arith.compare(.Le, scalar, a, b) { a } else { b }),
+        .IntMax => Ok(if arith.compare(.Ge, scalar, a, b) { a } else { b }),
+        .IntSaturatingAdd => Ok(
+            arith.binary(.Add, scalar, a, b).ok() ?? if negative(b) { low } else { high },
+        ),
+        .IntSaturatingSub => Ok(
+            arith.binary(.Sub, scalar, a, b).ok() ?? if signed and not negative(b) or not signed {
+                low
+            } else {
+                high
+            },
+        ),
+        .IntSaturatingMul => Ok(
+            arith.binary(.Mul, scalar, a, b).ok()
+                ?? if negative(a) != negative(b) { low } else { high },
+        ),
+        .IntAddUnchecked => arith.binary(.Add, scalar, a, b),
+        .IntSubUnchecked => arith.binary(.Sub, scalar, a, b),
+        _ => arith.binary(.Mul, scalar, a, b),
+    }
+}
+
+/// The operator of an `int.checked_*` operation.
+pub fn checked_op(op: IntrinsicOp) BinaryOp {
+    match op {
+        .IntCheckedAdd => .Add,
+        .IntCheckedSub => .Sub,
+        .IntCheckedMul => .Mul,
+        .IntCheckedDiv => .Div,
+        _ => .Rem,
+    }
+}
+
+test "the bit operations count in the operand's width" {
+    let u8s = Scalar { kind: .Uint, bytes: 1 }
+    let u16s = Scalar { kind: .Uint, bytes: 2 }
+    testing.expect_eq(8u128, bits_op(.MathLeadingZeros, u8s, 0))?
+    testing.expect_eq(3u128, bits_op(.MathCountOnes, u8s, 0b1011_0000))?
+    testing.expect_eq(0x3412u128, bits_op(.MathByteSwap, u16s, 0x1234))?
+    testing.expect_eq(0x80u128, bits_op(.MathReverseBits, u8s, 1))?
+}
+
+test "saturating operations clamp to the type's bounds" {
+    let i8s = Scalar { kind: .Sint, bytes: 1 }
+    let minus = fn (n: i128) u128 { n.bit_cast(u128) }
+    testing.expect_eq(127u128, int_op(.IntSaturatingAdd, i8s, 100, 100).ok() ?? 0)?
+    testing.expect_eq(minus(-128), int_op(.IntSaturatingSub, i8s, minus(-100), 100).ok() ?? 0)?
+    testing.expect_eq(minus(-128), int_op(.IntSaturatingMul, i8s, minus(-100), 2).ok() ?? 0)?
+    expect int_op(.IntAddUnchecked, i8s, 100, 100) is Err(Failed.Overflow)
+}
