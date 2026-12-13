@@ -30,6 +30,7 @@ import backend.llvm.lower.session.Level
 import backend.llvm.lower.session.Options
 import backend.llvm.lower.session.Session
 import backend.llvm.lower.shapes.Shapes
+import backend.llvm.lower.views.vtable_symbol
 import backend.native.compile.compile
 import backend.obj.builder.ObjectBuilder
 import backend.obj.builder.Place
@@ -61,12 +62,26 @@ import targets.features.Features
 import targets.target.Target
 import types.classify.Types as ClassifyTypes
 import types.key.FnRef
+import types.key.TypeId
 import types.key.ValueId
 import types.layout.Layouts
 import types.mangle.Mangler
 
+// The size of a word of a method table: a pointer of x86-64.
+const TABLE_WORD: usize = 8
+
 // The alignment of the code section's functions.
 const CODE_ALIGN: u64 = 16
+
+/// A method table to define: the functions of the methods, the frozen values of the constants and
+/// the interfaces embedded, in the layout of `backend.abi.vtable`.  Its memory is the caller's.
+pub const TableDef = struct {
+    pub iface: TypeId,
+    pub concrete: TypeId,
+    pub methods: []FnRef,
+    pub consts: []ValueId,
+    pub embeds: []TypeId,
+}
 
 /// The ELF object of `functions`, each a global symbol, for x86-64 Linux, in `out`.  `types` is
 /// what the functions were lowered against; `store` holds what the layouts keep.
@@ -76,15 +91,25 @@ pub fn program_object(
     types: &Types,
     store: &Store,
     functions: []&Function,
+    tables: []TableDef,
     out: Allocator,
 ) Stop!List(u8) {
     let alloc = ctx.alloc()
     let mangler = Mangler.init(ctx, host.pool, host.decls)
     defer var names = Names.init(alloc)
     defer var frozen = List(ValueId).init(alloc)
-    name_program(ctx, host, &mangler, types, functions, &mut names, &mut frozen)?
     let target = Target.init(.X86_64Linux)
     let layouts = Layouts.init(ClassifyTypes.init(types.pool, types.facts), &target, store)
+    defer var positions = Positions.init(alloc)
+    let session = Session {
+        target: &target,
+        types,
+        layouts: &layouts,
+        positions: &positions,
+        options: Options { level: Level.O0, debug: false },
+    }
+    name_program(ctx, host, &mangler, types, functions, &mut names, &mut frozen)?
+    name_tables(ctx, &session, tables, &mut names)?
     let env = Env { types, layouts: &layouts, names: &names }
     var obj = ObjectBuilder.init(alloc)
     defer obj.deinit()
@@ -98,7 +123,8 @@ pub fn program_object(
         let machine = X86.init(Features.empty())
         add_function(ctx, &mut obj, &mut symbols, &mut pending, &machine, &routine)?
     }
-    let shared = Shared { mangler: &mangler, target: &target, types, layouts: &layouts }
+    let shared = Shared { mangler: &mangler, session: &session, types, layouts: &layouts }
+    add_tables(ctx, &shared, tables, &mut frozen, &mut obj, &mut symbols, &mut pending)?
     add_frozen(ctx, &shared, &mut frozen, &mut obj, &mut symbols, &mut pending)?
     resolve(ctx, &mut obj, &mut symbols, pending.as_slice())?
     write_object(ctx, out, &obj, &target)
@@ -157,9 +183,8 @@ fn name_program(
             match symbol {
                 .Function(callee) => name_callee(ctx, host, callee, names)?,
                 .Frozen(value) => name_frozen(ctx, mangler, value, names, frozen)?,
-                .VTable(_, _) => {
-                    return Err(ctx.unimplemented("method tables in the native back end"))
-                },
+                // The tables are named from the program's list (`name_tables`).
+                .VTable(_, _) => {},
             }
         }
     }
@@ -281,7 +306,7 @@ fn add_function(
 // What defining the frozen objects reads.
 const Shared = struct {
     mangler: &Mangler,
-    target: &Target,
+    session: &Session,
     types: &Types,
     layouts: &Layouts,
 }
@@ -301,23 +326,90 @@ fn add_frozen(
     symbols: &mut Map(Sym, ObjSymbol),
     pending: &mut List(Pending),
 ) Stop!void {
-    defer var positions = Positions.init(ctx.alloc())
-    let session = Session {
-        target: shared.target,
-        types: shared.types,
-        layouts: shared.layouts,
-        positions: &positions,
-        options: Options { level: Level.O0, debug: false },
-    }
+    let session = shared.session
     defer var shapes = Shapes.init(ctx.alloc())
     var next: usize = 0
     while next < frozen.len() {
         let value = *(frozen.get(next) ?? break)
         next += 1
-        let object = Frozen { value, session: &session }
+        let object = Frozen { value, session }
         define_frozen(ctx, shared, &object, &mut shapes, frozen, obj, symbols, pending)?
     }
     Ok()
+}
+
+// Names every method table, from its interface and type.
+fn name_tables(ctx: &Ctx, session: &Session, tables: []TableDef, names: &mut Names) Stop!void {
+    for table in tables {
+        let name = table_name(ctx, session, table.iface, table.concrete)?
+        names.add_table(table.iface, table.concrete, name)?
+    }
+    Ok()
+}
+
+// The symbol of the table of `concrete` seen through `iface`.
+fn table_name(ctx: &Ctx, session: &Session, iface: TypeId, concrete: TypeId) Stop!Sym {
+    var text = List(u8).init(ctx.alloc())
+    defer text.deinit()
+    vtable_symbol(session, iface, concrete, &mut text)?
+    ctx.symbols.intern(text.as_slice())
+}
+
+// Defines every table as a word array in the relocation-read-only data: relocations to the functions
+// of its methods, the frozen objects of its constants (queued in `frozen`) and the tables embedded.
+fn add_tables(
+    ctx: &Ctx,
+    shared: &Shared,
+    tables: []TableDef,
+    frozen: &mut List(ValueId),
+    obj: &mut ObjectBuilder,
+    symbols: &mut Map(Sym, ObjSymbol),
+    pending: &mut List(Pending),
+) Stop!void {
+    for table in tables {
+        let words = table.methods.len + table.consts.len + table.embeds.len
+        defer var zeros = List(u8).init(ctx.alloc())
+        for _ in 0..words * TABLE_WORD { zeros.push(0)? }
+        let base = obj.append(ctx, .Relro, zeros.as_slice(), TABLE_WORD as u64)?
+        let name = table_name(ctx, shared.session, table.iface, table.concrete)?
+        let id = obj.add_symbol(ctx, SymbolDef {
+            name: ctx.symbols.text(name),
+            place: Some(Place { section: .Relro, offset: base }),
+            size: zeros.len() as u64,
+            binding: .Local,
+            kind: .Object,
+        })?
+        _ = symbols.insert(name, id)?
+        var word: u64 = 0
+        for method in table.methods {
+            let target = function_symbol(ctx, shared.mangler, method)?
+            table_word(pending, base, &mut word, target)?
+        }
+        for constant in table.consts {
+            if not queued(frozen.as_slice(), constant) { frozen.push(constant)? }
+            table_word(pending, base, &mut word, frozen_name(ctx, shared.mangler, constant)?)?
+        }
+        for embedded in table.embeds {
+            let target = table_name(ctx, shared.session, embedded, table.concrete)?
+            table_word(pending, base, &mut word, target)?
+        }
+    }
+    Ok()
+}
+
+// The symbol of the function `target`, as `name_own` names it.
+fn function_symbol(ctx: &Ctx, mangler: &Mangler, target: FnRef) Stop!Sym {
+    var text = List(u8).init(ctx.alloc())
+    defer text.deinit()
+    mangler.write_fn(&mut text, target)?
+    ctx.symbols.intern(text.as_slice())
+}
+
+// Records the relocation of the next word of the table at `base` to `name`.
+fn table_word(pending: &mut List(Pending), base: u64, word: &mut u64, name: Sym) Stop!void {
+    let at = base + *word * TABLE_WORD as u64
+    *word += 1
+    pending.push(Pending { section: .Relro, at, kind: .Abs64, name, addend: 0, hidden: false })
 }
 
 // Encodes the object and appends it to the data section its addresses decide, with a local

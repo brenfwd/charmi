@@ -15,6 +15,7 @@ import cir.func.Function
 import cir.program.Symbol
 import cir.program.needs
 import cir.types.Types
+import driver.build.object.TableDef
 import driver.build.object.fn_target
 import driver.build.object.program_object
 import driver.build.wire.pool_facts
@@ -29,9 +30,16 @@ import sema.queries.body.Body
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
 import sema.queries.key.Item
+import sema.queries.key.TypeKey
+import sema.queries.satisfies.Pair as Query
+import sema.queries.satisfies.Satisfies
 import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
 import std.collections.Set
+import types.key.FnRef
+import types.key.TypeId
+import types.key.ValueId
 
 /// What compiling a program gives.
 pub const Outcome = linear struct {
@@ -60,14 +68,14 @@ pub const Outcome = linear struct {
 /// the driver's).
 pub fn compile(@noescape session: &mut Session, pool: &mut Pool, alloc: Allocator) Stop!Outcome {
     let module = session.entry_module() ?? return Err(.Unimplemented)
-    var items = List(Item).init(alloc)
-    defer items.deinit()
-    let main = find_and_reach(session, pool, module, &mut items)?
+    var reached = Reached.init(alloc)
+    defer reached.deinit()
+    let main = find_and_reach(session, pool, module, &mut reached)?
     let report = session.report(pool)?
     let Some(main) = main else { return Ok(Outcome { report, object: None }) }
     if report.failed() { return Ok(Outcome { report, object: None }) }
     var object = List(u8).init(alloc)
-    if emit(session, pool, main, items.as_slice(), &mut object) is Err(stop) {
+    if emit(session, pool, main, &reached, &mut object) is Err(stop) {
         object.deinit()
         report.deinit()
         return Err(stop)
@@ -80,15 +88,15 @@ fn find_and_reach(
     @noescape session: &Session,
     pool: &mut Pool,
     module: DeclId,
-    items: &mut List(Item),
+    reached: &mut Reached,
 ) Stop!?Main {
     let engine = session.engine()
     let host = session.host()
-    pool.run(?Main, fn |engine, &host, module, items| (job: &Job) Stop!?Main {
+    pool.run(?Main, fn |engine, &host, module, reached| (job: &Job) Stop!?Main {
         let db = Db(Host).init(engine, &host, job)?
         defer db.finish()
         let found = find_main(&db, module)?
-        if found is Some(main) { reachable(&db, main, items)? }
+        if found is Some(main) { reachable(&db, main, reached)? }
         Ok(found)
     })
 }
@@ -98,20 +106,88 @@ fn emit(
     @noescape session: &Session,
     pool: &mut Pool,
     main: Main,
-    items: []Item,
+    reached: &Reached,
     out: &mut List(u8),
 ) Stop!void {
     let engine = session.engine()
     let host = session.host()
-    pool.run(void, fn |engine, &host, main, items, out| (job: &Job) Stop!void {
+    pool.run(void, fn |engine, &host, main, reached, out| (job: &Job) Stop!void {
         let db = Db(Host).init(engine, &host, job)?
         defer db.finish()
-        object_of(&db, main, items, out)
+        object_of(&db, main, reached, out)
     })
 }
 
+// The words of one table in the lists of `Reached`.
+const Words = struct {
+    start: usize,
+    end: usize,
+
+    // The words of `all` this range names; none for a range outside it.
+    fn of(self: &Words, comptime T: type, all: []T) []T {
+        if self.start <= self.end and self.end <= all.len { all[self.start..self.end] } else { &[] }
+    }
+}
+
+// A method table of `Reached`: its words are ranges of the lists.
+const TableSpan = struct {
+    iface: TypeId,
+    concrete: TypeId,
+    methods: Words,
+    consts: Words,
+    embeds: Words,
+}
+
+// What a program's code reaches: the functions with code, in discovery order, `main` first, and
+// the method tables of its `dyn` views.
+const Reached = struct {
+    items: List(Item),
+    tables: List(TableSpan),
+    methods: List(FnRef),
+    consts: List(ValueId),
+    embeds: List(TypeId),
+
+    fn init(alloc: Allocator) Reached {
+        Reached {
+            items: List(Item).init(alloc),
+            tables: List(TableSpan).init(alloc),
+            methods: List(FnRef).init(alloc),
+            consts: List(ValueId).init(alloc),
+            embeds: List(TypeId).init(alloc),
+        }
+    }
+
+    // The tables as `TableDef`s over the lists, which must not grow afterwards.
+    fn defs(self: &Reached, alloc: Allocator) Stop!List(TableDef) {
+        var out = List(TableDef).init(alloc)
+        for span in self.tables.as_slice() {
+            let made = TableDef {
+                iface: span.iface,
+                concrete: span.concrete,
+                methods: span.methods.of(FnRef, self.methods.as_slice()),
+                consts: span.consts.of(ValueId, self.consts.as_slice()),
+                embeds: span.embeds.of(TypeId, self.embeds.as_slice()),
+            }
+            if out.push(made) is Err(stop) {
+                out.deinit()
+                return Err(stop)
+            }
+        }
+        Ok(out)
+    }
+
+    fn deinit(self: Reached) void {
+        let Reached { items, tables, methods, consts, embeds } = self
+        items.deinit()
+        tables.deinit()
+        methods.deinit()
+        consts.deinit()
+        embeds.deinit()
+    }
+}
+
 // The functions `main` reaches, in discovery order, `main` first.
-fn reachable(db: &Db(Host), main: Main, out: &mut List(Item)) Stop!void {
+fn reachable(db: &Db(Host), main: Main, out: &mut Reached) Stop!void {
     var seen = Set(Item).init(db.ctx().alloc())
     defer seen.deinit()
     defer let facts = pool_facts(db, db.ctx().alloc())?
@@ -119,15 +195,85 @@ fn reachable(db: &Db(Host), main: Main, out: &mut List(Item)) Stop!void {
     let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
     let first = Item.Decl(main.decl)
     _ = seen.insert(first)?
-    out.push(first)?
+    out.items.push(first)?
     var next: usize = 0
-    while next < out.len() {
-        let item = *(out.get(next) ?? break)
-        next += 1
-        let code = db.get(Body, item)?
-        for function in code.functions { enqueue_callees(db, &types, function, &mut seen, out)? }
+    var next_table: usize = 0
+    var wanted = List(Pair).init(db.ctx().alloc())
+    defer wanted.deinit()
+    loop {
+        if next < out.items.len() {
+            let item = *(out.items.get(next) ?? break)
+            next += 1
+            let code = db.get(Body, item)?
+            for function in code.functions {
+                enqueue_callees(db, &types, function, &mut seen, out, &mut wanted)?
+            }
+        } else if next_table < wanted.len() {
+            let pair = *(wanted.get(next_table) ?? break)
+            next_table += 1
+            add_table(db, pair, &mut seen, out, &mut wanted)?
+        } else {
+            break
+        }
     }
     Ok()
+}
+
+// A method table wanted: (interface, type behind the view).
+const Pair = struct {
+    iface: TypeId,
+    concrete: TypeId,
+}
+
+// Adds `pair` to the tables wanted unless it is there.
+fn want(wanted: &mut List(Pair), pair: Pair) Stop!void {
+    for each in wanted.as_slice() {
+        if each.iface == pair.iface and each.concrete == pair.concrete { return Ok() }
+    }
+    wanted.push(pair)?
+    Ok()
+}
+
+// Records the table of `pair`: the functions that fill its methods join the reached items, its
+// constants and embedded interfaces are words of it (`backend.abi.vtable`).
+fn add_table(
+    db: &Db(Host),
+    pair: Pair,
+    seen: &mut Set(Item),
+    out: &mut Reached,
+    wanted: &mut List(Pair),
+) Stop!void {
+    let fillers = match *db.get(Satisfies, Query { ty: pair.concrete, iface: pair.iface })? {
+        .Yes(fillers) => fillers,
+        .No(_, _) => return Err(db.ctx().bug("compile: a view of a type that does not satisfy")),
+    }
+    let (methods, consts) = (out.methods.len(), out.consts.len())
+    // The fillers are in view order, so each kind is in the order of its slots.
+    for filler in fillers {
+        match filler {
+            .Fn(item) => {
+                out.methods.push(item.as_fn())?
+                if seen.insert(item)? { out.items.push(item)? }
+            },
+            .Const(value) => out.consts.push(value)?,
+            .Default(_) => return Err(db.ctx().unimplemented("default methods in method tables")),
+        }
+    }
+    let embeds = out.embeds.len()
+    let decl = db.get(TypeOfDecl, TypeKey.from(pair.iface))?
+    if decl.shape is .Interface(shape) {
+        for inner in shape.embeds {
+            out.embeds.push(inner)?
+            want(wanted, Pair { iface: inner, concrete: pair.concrete })?
+        }
+    }
+    out.tables.push(TableSpan {
+        iface: pair.iface,
+        concrete: pair.concrete,
+        methods: Words { start: methods, end: out.methods.len() },
+        consts: Words { start: consts, end: out.consts.len() },
+        embeds: Words { start: embeds, end: out.embeds.len() },
+    })
 }
 
 // Adds the functions with code that `function` refers to (`cir.program.needs`).
@@ -136,7 +282,8 @@ fn enqueue_callees(
     types: &Types,
     function: &Function,
     seen: &mut Set(Item),
-    out: &mut List(Item),
+    out: &mut Reached,
+    wanted: &mut List(Pair),
 ) Stop!void {
     var needed = List(Symbol).init(db.ctx().alloc())
     defer needed.deinit()
@@ -145,7 +292,10 @@ fn enqueue_callees(
         let callee = match symbol {
             .Function(callee) => callee,
             .Frozen(_) => continue,
-            .VTable(_, _) => return Err(db.ctx().unimplemented("method tables")),
+            .VTable(iface, concrete) => {
+                want(wanted, Pair { iface, concrete })?
+                continue
+            },
         }
         let item = match fn_target(db.host(), callee) {
             .Decl(decl) => {
@@ -154,13 +304,13 @@ fn enqueue_callees(
             },
             .Instance(instance) => Item.Instance(instance),
         }
-        if seen.insert(item)? { out.push(item)? }
+        if seen.insert(item)? { out.items.push(item)? }
     }
     Ok()
 }
 
 // The object of `items` and the C entry for `main`.
-fn object_of(db: &Db(Host), main: Main, items: []Item, out: &mut List(u8)) Stop!void {
+fn object_of(db: &Db(Host), main: Main, reached: &Reached, out: &mut List(u8)) Stop!void {
     let host = db.host()
     let ctx = db.ctx()
     defer let facts = pool_facts(db, ctx.alloc())?
@@ -169,17 +319,19 @@ fn object_of(db: &Db(Host), main: Main, items: []Item, out: &mut List(u8)) Stop!
     defer entry.deinit()
     var functions = List(&Function).init(ctx.alloc())
     defer functions.deinit()
-    for item in items {
+    for item in reached.items.as_slice() {
         let code = db.get(Body, item)?
         for function in code.functions { functions.push(function)? }
     }
     functions.push(&entry)?
+    defer var tables = reached.defs(ctx.alloc())?
     defer let bytes = program_object(
         ctx,
         host,
         &types,
         host.layouts,
         functions.as_slice(),
+        tables.as_slice(),
         ctx.alloc(),
     )?
     out.extend_from_slice(bytes.as_slice())
