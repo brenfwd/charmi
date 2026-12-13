@@ -26,7 +26,7 @@ executed here.  There is one semantics; this interpreter and the back ends must 
 
 Compile-time code needs things only the compiler can give: the value of a `type`, reflection over a type's
 members, creating a type, instantiating a generic function it calls, the tokens of a quoted fragment.  The
-interpreter takes them from a `Host` interface that `sema/comptime` implements and fixtures fake.  The
+interpreter takes them from a `Host` interface that `sema/consteval` implements and fixtures fake.  The
 interpreter never calls into `sema/` directly.
 
 ## Results

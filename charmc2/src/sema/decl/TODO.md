@@ -1,6 +1,6 @@
 # sema/decl/: declarations
 
-Layer 5.  Depends on: layers 0-4, `sema/query`, `sema/resolve`, `sema/tyexpr`, `sema/comptime` (through
+Layer 5.  Depends on: layers 0-4, `sema/query`, `sema/resolve`, `sema/tyexpr`, `sema/consteval` (through
 queries).  Milestone 1 (functions, structs, enums, constants), 3 (the rest).
 Specification: chapter 3 for type declarations, 7 for modules, attributes and visibility; inventory sections 2-4
 and 13.
@@ -12,7 +12,7 @@ The queries are declared in `sema/queries` (key, result, codec, recovery); this 
 
 - `module_items(module)` (`sema.decl.items`): the declarations of a module from its `module_index`: named items,
   unnamed items (tests, benches, fuzz blocks) and imports.  Items made by a module-level `comptime` block or
-  macro call are produced by evaluating them through `expansion` and `const_value`; until `sema/comptime` exists
+  macro call are produced by evaluating them through `expansion` and `const_value`; until `sema/consteval` exists
   such a module stops with `Unimplemented`.
 - `signature(function)` (`sema.decl.sig`): parameters (names, types, by-value or reference, compile-time
   parameters, `@noescape` / `@escapes`), result type (including an inferred error set marker), the calling
@@ -27,7 +27,7 @@ The queries are declared in `sema/queries` (key, result, codec, recovery); this 
 - Attributes are not a query: `sema.decl.attrs.check_attrs` / `check_runs` check one place against the table of
   `sema.builtin.attributes` (where each may stand, its arguments, the package that may use it, the start-up
   module's intrinsics) and report into the buffer of the query that reads the place.  An argument that needs
-  evaluating (`@send(T.send)`) is `Unimplemented` until `sema/comptime` exists.
+  evaluating (`@send(T.send)`) is `Unimplemented` until `sema/consteval` exists.
 
 ## Notes
 

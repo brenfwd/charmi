@@ -1,0 +1,194 @@
+// sema.consteval.reach: the CIR a compile-time evaluation can run.
+//
+// Exports, each imported by name (`import sema.consteval.reach.Reach`): `Reach`, `declaration_of`.
+//
+// The interpreter asks its host for the body of each function it calls (`interp.host.Host.callee`)
+// and for the facts of every nominal type a body mentions.  Both are answered from a closed set
+// made before the run: the roots the evaluation starts from (code the caller holds), then each
+// function their code names (`cir.program.needs`: direct calls, function constants, closures), asked
+// for through `body` so that what the evaluation reads is recorded on the query that asked, and the
+// facts of every type the pool holds by then.  It is the reachable-set walk of rustc's mono
+// collector and of the driver's whole-program build, over compile-time roots.  A function only an
+// indirect call of a value computed during the run could name is not in the set: `QueryHost.callee`
+// stops as not implemented for it (the deferred-call rule of 6.1).
+//
+// The set stores where each function is (a root, or an item's code and a position in it), never a
+// reference into what a query returned: `function` asks `body` again, which the engine answers
+// from its memo.
+//
+// Deferred groups (4.6) are decided `Run` here: the decisions of `analysis/linearity` are above
+// this layer, so a function that moves a value its own `defer` names is not run correctly yet.
+
+import base.decl.DeclId
+import base.stop.Stop
+import cir.func.Function
+import cir.program.Symbol
+import cir.program.needs
+import cir.side.Decision
+import cir.side.Defers
+import cir.types.Types
+import sema.queries.body.Body
+import sema.queries.body.Code
+import sema.queries.facts.Covered
+import sema.queries.facts.cover_pool
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.key.Item
+import sema.queries.signature.Signature
+import sema.query.db.Db
+import types.facts.Table
+import types.key.FnRef
+import types.key.ValueId
+
+// Where the CIR of one function is.
+const Place = enum {
+    /// The caller's own function, by position in `Reach.roots`.
+    Root(usize),
+    /// Function number `.1` of the code of the item.
+    Code(Item, usize),
+}
+
+/// The functions an evaluation may call and the facts of the types they mention.
+pub const Reach = linear struct {
+    alloc: Allocator,
+    roots: []Function,
+    places: List(Place),
+    defers: List(Defers),
+    names: Map(ValueId, usize),
+    facts: Table,
+    covered: Covered,
+    /// A function the evaluation needs has no code because its own check failed (its
+    /// diagnostics are its own): the evaluation must not run.
+    pub failed: bool,
+
+    /// An empty set over the functions `roots`; its tables are allocated from `alloc`.
+    pub fn init(alloc: Allocator, roots: []Function) Reach {
+        Reach {
+            alloc,
+            roots,
+            places: List(Place).init(alloc),
+            defers: List(Defers).init(alloc),
+            names: Map(ValueId, usize).init(alloc),
+            facts: Table.init(alloc),
+            covered: Covered.NONE,
+            failed: false,
+        }
+    }
+
+    /// Frees the set.
+    pub fn deinit(self: Reach) void {
+        let Reach { alloc: _, roots: _, places, defers, names, facts, covered: _, failed: _ } = self
+        places.deinit()
+        defers.drain_into(fn (decisions) { decisions.deinit() })
+        names.deinit()
+        facts.deinit()
+    }
+
+    /// The position of the function `name` in the set.
+    pub fn find(self: &Reach, name: ValueId) ?usize {
+        let at = self.names.get(&name)?
+        Some(*at)
+    }
+
+    /// The decisions of the function at `at`.
+    pub fn decisions(self: &Reach, at: usize) ?&Defers { self.defers.get(at) }
+
+    /// The function at `at`: a root, or one of an item's code, which `body` answers again.
+    pub fn function(self: &Reach, db: &Db(Host), at: usize) Stop!?&Function {
+        let Some(place) = self.places.get(at) else { return Ok(None) }
+        match *place {
+            .Root(index) => Ok(self.roots.get(index)),
+            .Code(item, index) => Ok(chosen(db.get(Body, item)?).get(index)),
+        }
+    }
+
+    /// The types the pool holds: what the interpreter reads.  Valid once `close` ran.
+    pub fn types(self: &Reach, db: &Db(Host)) Types {
+        let host = db.host()
+        Types { pool: host.pool, decls: host.decls, facts: &self.facts }
+    }
+
+    /// Adds the roots and every function they name, and those, and so on.
+    pub fn close(self: &mut Reach, db: &Db(Host)) Stop!void {
+        for index in 0..self.roots.len {
+            let name = self.roots.get(index) ?? break
+            self.register(name.name, .Root(index), name)?
+        }
+        var next: usize = 0
+        while next < self.places.len() {
+            let function = self.function(db, next)? ?? break
+            next += 1
+            self.covered = cover_pool(db, &mut self.facts, self.covered, db.ctx().alloc())?
+            defer var wanted = List(Symbol).init(db.ctx().alloc())
+            needs(db.ctx(), function, &self.types(db), &mut wanted)?
+            for symbol in wanted.as_slice() {
+                match symbol {
+                    .Function(name) => self.reach(db, name)?,
+                    .Frozen(_) => {},
+                    .VTable(_, _) => return Err(db.ctx().unimplemented("views at compile time")),
+                }
+            }
+        }
+        self.covered = cover_pool(db, &mut self.facts, self.covered, db.ctx().alloc())?
+        Ok()
+    }
+
+    // Records that `function`, named `name`, is at `place`; a name already there is kept once.
+    fn register(self: &mut Reach, name: ValueId, place: Place, function: &Function) Stop!void {
+        if self.names.contains(&name) { return Ok() }
+        let decisions = Defers.init(self.alloc, function, Decision.Run)?
+        let at = self.places.len()
+        if self.defers.try_push(decisions) is Err((_, back)) {
+            back.deinit()
+            return Err(Stop.OutOfMemory)
+        }
+        self.places.push(place)?
+        _ = self.names.insert(name, at)?
+        Ok()
+    }
+
+    // Adds the code of the function `name` when it has some the queries make.
+    fn reach(self: &mut Reach, db: &Db(Host), name: ValueId) Stop!void {
+        if self.names.contains(&name) { return Ok() }
+        let .Fn(made) = db.host().pool.value_key(name) else {
+            return Err(db.ctx().bug("consteval: a function reference that is not one"))
+        }
+        let item = match made.target {
+            .Decl(decl) => {
+                if not db.get(Signature, DeclKey.from(decl))?.has_body { return Ok() }
+                Item.Decl(decl)
+            },
+            .Instance(instance) => Item.Instance(instance),
+        }
+        let code = db.get(Body, item)?
+        if code.failed {
+            self.failed = true
+            return Ok()
+        }
+        let functions = chosen(code)
+        for index in 0..functions.len {
+            let function = functions.get(index) ?? break
+            self.register(function.name, .Code(item, index), function)?
+        }
+        Ok()
+    }
+}
+
+// The functions of `code` the interpreter runs: its own set when it has one.
+fn chosen(code: &Code) []Function {
+    if code.interpreted.len > 0 { code.interpreted } else { code.functions }
+}
+
+/// The declaration a function reference names, for positions: a function, or the template of an
+/// instance.
+pub fn declaration_of(db: &Db(Host), name: ValueId) Stop!?DeclId {
+    let .Fn(made) = db.host().pool.value_key(name) else { return Ok(None) }
+    Ok(
+        Some(
+            match made.target {
+                FnRef.Decl(decl) => decl,
+                FnRef.Instance(instance) => db.host().pool.instance_key(instance).template,
+            },
+        ),
+    )
+}

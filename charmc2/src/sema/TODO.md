@@ -128,7 +128,7 @@ compiler's own sources on 16 cores: elaboration under 1.5 s.
 - `visible` has no destructuring rule for linear types yet (`TypeDecl.destructure` exists now); the
   pattern checker of `sema/body` asks it.
 - `member` of a type on the type (`T.size`, `T.fields`): no reflection-member table exists in
-  `sema/builtin`; until `sema/comptime` adds one these are `none missing`.
+  `sema/builtin`; until `sema/consteval` adds one these are `none missing`.
 - `member` of a variant has no visibility of its own (`pub(test)` variants): `TypeDecl` has none.
 - The well-formedness rules of chapter 3 that need the type's facts (what may be an array element,
   an option payload, a compile-time-only type at run time) are the checker's, with `types.facts`.
