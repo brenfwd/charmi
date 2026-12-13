@@ -11,7 +11,7 @@ import sys
 
 from xcli.charmi_lang import CHARMI_DECL
 from xcli.common import ROOT, Entry, entries_of, git, pick_compiler, read_lines, resolve
-from xcore import text as xtext
+from xcore import clean_room, text as xtext
 from xcore.nav import definition_hits, definition_pattern
 
 REQUEST_SECONDS = 300  # an analysis of a file that imports the compiler is 10-60 s; a hung one is stopped
@@ -55,8 +55,18 @@ def main(cmd: str, argv: list[str]) -> int:
     """`./x hover|def|sig|check ARGS`."""
     if cmd == "check":
         return check_files(argv)
+    if clean_room.active(xtext.ROOT):
+        clean_room_guard(cmd, argv)
+        if cmd == "sig":  # a name search by the language server covers the whole tree
+            return describe_definitions(argv[0], argv[1:]) if argv else 2
     code = run_code([VERBS[cmd], *argv])
     return NOT_CHECKED if code == NO_ANSWER else code
+
+
+def clean_room_guard(cmd: str, argv: list[str]) -> None:
+    """In a clean room `hover` and `def` refuse a target FILE inside a forbidden path (`sig` names no file)."""
+    if cmd != "sig" and argv:
+        clean_room.guard_file(argv[0].partition(":")[0], xtext.ROOT)
 
 
 # --- what `find` and `sym --sigs` print for a definition (the core calls these through the Charmi language) ---
@@ -121,7 +131,8 @@ def describe_definitions(name: str, paths: list[str]) -> int:
     if not hits:
         print(f"no definition of `{name}` under {' '.join(paths) or EVERY_SOURCE}")
         return 1
-    if any(path.endswith(".charmi") for path, _, _ in hits) and pick_compiler(top)[0]:
+    if (any(path.endswith(".charmi") for path, _, _ in hits) and not clean_room.active(top)
+            and pick_compiler(top)[0]):
         return run_code(["doc", name], top)
     for path, line, text in hits[:MAX_DEFINITIONS]:
         print(describe(top, os.path.join(top, path), line, name))

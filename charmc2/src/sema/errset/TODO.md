@@ -40,3 +40,9 @@ a separate query that cannot be cyclic, `error_sources(function)`, gives one fun
 and the callees whose sets flow into it; `recover` walks the strongly connected component over that query
 itself (the cycle the engine names is one simple cycle, not the whole component) and returns the least set.
 Every member computes the same component, so the results agree whatever the entry point.
+
+## Corrected: there is no `error_sources` query
+
+A function's direct error sources and the callees whose sets flow in are part of `checked(function)` (see
+`sema/TODO.md`): the body is checked once, and both `error_set` and `body` read that result.  `error_set`'s
+`recover` walks the strongly connected component over `checked`.

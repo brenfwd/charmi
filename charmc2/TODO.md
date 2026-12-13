@@ -23,6 +23,8 @@ check, test and lint.  `charmc2/tests/layers.tsv` is the table of allowed import
   own environment (out of memory, cancelled, an internal inconsistency, a construct not implemented yet).  The
   shared set is `base.Stop`, a one-byte error enum; the reason for a `Bug` or `Unimplemented` is recorded in the
   job's context (`ctx.bug(what)`, `ctx.unimplemented(what)`), not carried in the result.
+  `base.stop.fatal_bug` ends the process instead only where memory safety rests on the
+  invariant: a table or function handed an id it did not issue, in any directory.
 - Cancellation: every loop over a program-sized collection calls `ctx.check()?` (a relaxed atomic load) at least
   once per declaration or per basic block.
 - `unsafe` (a block or an `unsafe fn`) appears only in the foundations: `base/` and `jobs/`, plus the
@@ -48,7 +50,11 @@ that reports it; if a corpus case turns out to pin the old behaviour, move the i
   (compile-time code may create and consume linear values; its result may not be one).
 - A `select` evaluated at compile time is reported at the `select` keyword, not inside the standard library.
 - An unknown key in any table of `charmi.toml`, `[package.dist.hooks]` included, is a diagnostic.
+- A manifest error inside an inline table (a target, a profile, a generate step written inline) points at the
+  entry; the installed compiler prints some of these with no location.
 - A `closed()` arm alone in a `select` is accepted (the table's summary is corrected to match).
+- The unchecked integer methods that section 7.1 names (`add_unchecked` and its siblings, `get_unchecked`) exist
+  (the installed compiler refuses or lacks them).
 - An atomic ordering that is not valid for the operation is a compile error at the call, not a back-end failure.
 - Reading a `mem.uninit` value at compile time is the uninitialized-read diagnostic, not 0.
 - `gen_write` and `gen_read` outside a generator, and `c_layout` of a type that does not fit the target, are
@@ -63,6 +69,9 @@ on both until then)
 - Report `;`, `&&` and `||` with the foreign-syntax code and a help that names the Charmi form, instead of the
   unexpected-token code.
 
+- The dedicated codes the table has for a std-only annotation, an intrinsic whose signature does not match and
+  a compile-time-only item used at run time replace the general codes the installed compiler reports for them
+  (the builtin tables record both).
 - `docs/tooling.md`'s examples of symbol names take the shape `types.mangle` writes (the package is always
   written; no braces around a closure's segment).
 - Candidates for better spellings of types and values in messages are listed at the top of

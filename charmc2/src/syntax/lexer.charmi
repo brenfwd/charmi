@@ -1,0 +1,1083 @@
+// syntax.lexer: bytes to tokens, one token at a time.
+//
+// Exports, each imported by name (`import syntax.lexer.scan`): `scan`, `scan_group`,
+// `scan_code_group`, `escaped_brace`, `token_end`, `Lexed`, `Fault`, `GroupEnd`, `GroupTokens`,
+// `GroupToken`, `Comment`, `Comments`.
+//
+// The lexer keeps no state: `scan(bytes, from, after_dot)` skips the spacing and comments at
+// `from` and returns the token after them, so the parser asks for tokens as it needs them and can
+// go back.  There are two modes.  Ordinary code is `scan`.  The raw brace group of a macro
+// argument (section 6.4 of the specification) is `scan_group`: from a `{` to its matching `}` as
+// one token; `GroupTokens` yields the tokens inside it with that section's rules.
+//
+// What the lexer decides alone, in ordinary code:
+//
+// - A `.` makes a float only with a digit on each side.  After a `.` token (`after_dot`), digits
+//   are a tuple index (`Index`), never a float: `t.1.0`.
+// - A string ends on its line; a hex byte string may span lines; `\\` to the end of the line is
+//   one `RawLine`, and consecutive ones make a multiline string in the parser.
+// - `µ` and `μ` may start a name (a unit symbol); the parser refuses such a name outside a unit.
+// - A malformed literal is still one token (`Invalid` when it has no end), with a `Fault`.
+
+import diag.codes.Code
+import std.testing
+import syntax.token.TokenKind
+import syntax.token.keyword
+
+/// What is wrong with a token: becomes a problem when the token is read as code.
+pub const Fault = struct {
+    /// The problem's code.
+    pub code: Code,
+    /// First byte of the place.
+    pub lo: u32,
+    /// One past its last byte.
+    pub hi: u32,
+    /// The message.
+    pub message: []u8,
+    /// The help line; empty when there is none.
+    pub help: []u8,
+    /// A piece of the source the message quotes after its text, when `quoted_hi` is above `quoted_lo`.
+    pub quoted_lo: u32,
+    /// One past the last quoted byte.
+    pub quoted_hi: u32,
+    /// What the message says after the quoted piece.
+    pub tail: []u8,
+}
+
+/// One scanned token: `[start, end)` are its bytes.
+pub const Lexed = struct {
+    /// The token's kind.
+    pub kind: TokenKind,
+    /// Its first byte.
+    pub start: u32,
+    /// One past its last byte.
+    pub end: u32,
+    /// True when a line break stands between `from` and the token.
+    pub line_start: bool,
+    /// The first thing wrong with the token or with the comments before it.
+    pub fault: ?Fault,
+}
+
+/// Where a raw brace group ends.
+pub const GroupEnd = struct {
+    /// One past the closing `}`, or the end of the file.
+    pub end: u32,
+    /// False when the file ended first.
+    pub closed: bool,
+}
+
+fn at(bytes: []u8, i: usize) u8 { if i < bytes.len { bytes[i] } else { 0 } }
+
+fn is_digit(c: u8) bool { c >= b'0' and c <= b'9' }
+
+fn is_ident_start(c: u8) bool {
+    (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or c == b'_'
+}
+
+fn is_ident_part(c: u8) bool { is_ident_start(c) or is_digit(c) }
+
+fn is_hex(c: u8) bool { is_digit(c) or (c >= b'a' and c <= b'f') or (c >= b'A' and c <= b'F') }
+
+fn is_space(c: u8) bool { c == b' ' or c == b'\t' or c == b'\r' or c == b'\n' }
+
+fn is_continuation(c: u8) bool { c >= 0x80 and c <= 0xBF }
+
+fn narrow(i: usize) u32 { i.truncate(u32) }
+
+fn token(kind: TokenKind, start: usize, end: usize) Lexed {
+    Lexed { kind, start: narrow(start), end: narrow(end), line_start: false, fault: None }
+}
+
+fn faulty(kind: TokenKind, start: usize, end: usize, fault: Fault) Lexed {
+    Lexed { kind, start: narrow(start), end: narrow(end), line_start: false, fault: Some(fault) }
+}
+
+fn fault_at(code: Code, lo: usize, hi: usize, message: []u8, help: []u8) Fault {
+    Fault {
+        code,
+        lo: narrow(lo),
+        hi: narrow(hi),
+        message,
+        help,
+        quoted_lo: 0,
+        quoted_hi: 0,
+        tail: ""
+    }
+}
+
+// A fault whose message quotes the bytes `[lo, hi)` it points at: `message`, the bytes in
+// backticks, `tail`.
+fn fault_quoting(code: Code, lo: usize, hi: usize, message: []u8, tail: []u8) Fault {
+    Fault {
+        code,
+        lo: narrow(lo),
+        hi: narrow(hi),
+        message,
+        help: "",
+        quoted_lo: narrow(lo),
+        quoted_hi: narrow(hi),
+        tail
+    }
+}
+
+// True when `second` may follow the lead byte `lead` of a three- or four-byte sequence: the
+// ranges that exclude overlong forms, surrogates and code points past U+10FFFF.
+fn is_second_byte(lead: u8, second: u8) bool {
+    let low: u8 = if lead == 0xE0 { 0xA0 } else if lead == 0xF0 { 0x90 } else { 0x80 }
+    let high: u8 = if lead == 0xED { 0x9F } else if lead == 0xF4 { 0x8F } else { 0xBF }
+    second >= low and second <= high
+}
+
+// The length of the UTF-8 sequence at `i`; 0 when the bytes there are not one.
+fn utf8_len(bytes: []u8, i: usize) usize {
+    let lead = at(bytes, i)
+    let second = at(bytes, i + 1)
+    if lead < 0x80 { return 1 }
+    if lead < 0xC2 or lead > 0xF4 { return 0 }
+    if lead <= 0xDF { return if is_continuation(second) { 2 } else { 0 } }
+    if not is_second_byte(lead, second) or not is_continuation(at(bytes, i + 2)) { return 0 }
+    if lead <= 0xEF { return 3 }
+    if is_continuation(at(bytes, i + 3)) { 4 } else { 0 }
+}
+
+fn bad_utf8(i: usize) Fault { fault_at(.InvalidCharacter, i, i + 1, "invalid UTF-8", "") }
+
+// The end of the line that holds `from` (the offset of its `\n`, or the end of the file), and the
+// first invalid UTF-8 sequence on the way.
+const LineRest = struct {
+    end: usize,
+    fault: ?Fault,
+}
+
+fn line_rest(bytes: []u8, from: usize) LineRest {
+    var i = from
+    var fault: ?Fault = None
+    while i < bytes.len {
+        let c = bytes[i]
+        if c == b'\n' { break }
+        if c < 0x80 {
+            i += 1
+        } else {
+            let n = utf8_len(bytes, i)
+            if n == 0 and fault is None { fault = Some(bad_utf8(i)) }
+            i += if n == 0 { 1 } else { n }
+        }
+    }
+    LineRest { end: i, fault }
+}
+
+const Gap = struct {
+    end: usize,
+    line_break: bool,
+    fault: ?Fault,
+}
+
+// Skips spacing and comments.  In a raw group a `//` is a comment only after a space.
+fn skip_gap(bytes: []u8, from: usize, in_group: bool) Gap {
+    var i = from
+    var line_break = false
+    var fault: ?Fault = None
+    while i < bytes.len {
+        let c = bytes[i]
+        if c == b' ' or c == b'\t' or c == b'\r' {
+            i += 1
+        } else if c == b'\n' {
+            line_break = true
+            i += 1
+        } else if c == b'/' and at(bytes, i + 1) == b'/' {
+            if in_group and not (i > 0 and is_space(at(bytes, i - 1))) { break }
+            let rest = line_rest(bytes, i + 2)
+            if fault is None { fault = rest.fault }
+            i = rest.end
+        } else {
+            break
+        }
+    }
+    Gap { end: i, line_break, fault }
+}
+
+/// The token after the spacing and comments at `from`.  `after_dot` says the token before it is a
+/// `.`, which makes digits a tuple index.  At the end of the file the token is `Eof`.
+pub fn scan(bytes: []u8, from: u32, after_dot: bool) Lexed {
+    let gap = skip_gap(bytes, from as usize, false)
+    var lexed = scan_token(bytes, gap.end, after_dot)
+    lexed.line_start = gap.line_break
+    if gap.fault is Some(fault) { lexed.fault = Some(fault) }
+    lexed
+}
+
+// The token that starts exactly at `start`.
+fn scan_token(bytes: []u8, start: usize, after_dot: bool) Lexed {
+    if start >= bytes.len { return token(.Eof, bytes.len, bytes.len) }
+    let c = bytes[start]
+    if is_ident_start(c) { return word(bytes, start) }
+    if is_digit(c) { return number(bytes, start, after_dot) }
+    if c >= 0x80 { return non_ascii(bytes, start) }
+    match c {
+        b'"' => string(bytes, start),
+        b'\'' => char_literal(bytes, start, start + 1, false),
+        b'@' => builtin(bytes, start),
+        b'\\' => backslash(bytes, start),
+        _ => punct(bytes, start),
+    }
+}
+
+fn ident_end(bytes: []u8, from: usize) usize {
+    var i = from
+    while i < bytes.len and is_ident_part(bytes[i]) { i += 1 }
+    i
+}
+
+fn word(bytes: []u8, start: usize) Lexed {
+    let first = at(bytes, start)
+    let second = at(bytes, start + 1)
+    if first == b'b' and second == b'\'' { return char_literal(bytes, start, start + 2, true) }
+    if first == b'x' and second == b'"' { return hex_string(bytes, start) }
+    let end = ident_end(bytes, start + 1)
+    token(keyword(bytes.slice(start, end) ?? ""), start, end)
+}
+
+fn builtin(bytes: []u8, start: usize) Lexed {
+    if not is_ident_start(at(bytes, start + 1)) {
+        let fault = fault_at(.InvalidCharacter, start, start + 1, "expected a name after `@`", "")
+        return faulty(.Invalid, start, start + 1, fault)
+    }
+    token(.Builtin, start, ident_end(bytes, start + 1))
+}
+
+fn backslash(bytes: []u8, start: usize) Lexed {
+    if at(bytes, start + 1) != b'\\' { return token(.Backslash, start, start + 1) }
+    let rest = line_rest(bytes, start + 2)
+    var end = rest.end
+    if end > start + 2 and at(bytes, end - 1) == b'\r' { end -= 1 }
+    var lexed = token(.RawLine, start, end)
+    lexed.fault = rest.fault
+    lexed
+}
+
+fn non_ascii(bytes: []u8, start: usize) Lexed {
+    let lead = at(bytes, start)
+    let second = at(bytes, start + 1)
+    let is_micro = (lead == 0xC2 and second == 0xB5) or (lead == 0xCE and second == 0xBC)
+    if is_micro { return token(.Ident, start, ident_end(bytes, start + 2)) }
+    let n = utf8_len(bytes, start)
+    if n == 0 { return faulty(.Invalid, start, start + 1, bad_utf8(start)) }
+    faulty(
+        .Invalid,
+        start,
+        start + n,
+        fault_quoting(.InvalidCharacter, start, start + n, "invalid character ", " in source"),
+    )
+}
+
+const ESCAPE_HELP: []u8 =
+    "the escapes are `\\n`, `\\t`, `\\r`, `\\0`, `\\\\`, `\\\"`, `\\'`, `\\{`, `\\}`, `\\xNN` and `\\u{XXXX}`"
+
+const Escape = struct {
+    end: usize,
+    fault: ?Fault,
+}
+
+fn bad_escape(lo: usize, hi: usize, message: []u8, help: []u8) Escape {
+    Escape { end: hi, fault: Some(fault_at(.InvalidEscape, lo, hi, message, help)) }
+}
+
+// The escape whose `\` is at `i`.  `wide` allows `\x80` to `\xff` (a byte literal).
+fn escape_at(bytes: []u8, i: usize, wide: bool) Escape {
+    let c = at(bytes, i + 1)
+    match c {
+        b'n' | b't' | b'r' | b'\\' | b'"' | b'\'' | b'0' | b'{' | b'}' => Escape {
+            end: i + 2,
+            fault: None
+        },
+        b'x' => hex_escape(bytes, i, wide),
+        b'u' => unicode_escape(bytes, i),
+        _ => {
+            let end = if i + 1 >= bytes.len or c == b'\n' { i + 1 } else { i + 2 }
+            bad_escape(i, end, "unknown escape sequence", ESCAPE_HELP)
+        },
+    }
+}
+
+fn hex_value(c: u8) u32 {
+    if is_digit(c) { return (c - b'0') as u32 }
+    if c >= b'a' and c <= b'f' { return (c - b'a') as u32 + 10 }
+    if c >= b'A' and c <= b'F' { return (c - b'A') as u32 + 10 }
+    0
+}
+
+fn hex_escape(bytes: []u8, i: usize, wide: bool) Escape {
+    let high = at(bytes, i + 2)
+    let low = at(bytes, i + 3)
+    if not (is_hex(high) and is_hex(low)) {
+        return bad_escape(i, i + 2, "`\\x` takes two hexadecimal digits", ESCAPE_HELP)
+    }
+    if hex_value(high) > 7 and not wide {
+        return bad_escape(
+            i,
+            i + 4,
+            "`\\x` above `\\x7f` is not one character",
+            "write it as `\\u{..}`",
+        )
+    }
+    Escape { end: i + 4, fault: None }
+}
+
+fn unicode_escape(bytes: []u8, i: usize) Escape {
+    if at(bytes, i + 2) != b'{' {
+        return bad_escape(i, i + 2, "`\\u` is written `\\u{XXXX}`", ESCAPE_HELP)
+    }
+    var j = i + 3
+    var value: u32 = 0
+    while j < bytes.len and is_hex(bytes[j]) and j < i + 9 {
+        value = value * 16 + hex_value(bytes[j])
+        j += 1
+    }
+    if j == i + 3 or at(bytes, j) != b'}' {
+        return bad_escape(i, j, "`\\u{..}` takes one to six hexadecimal digits", ESCAPE_HELP)
+    }
+    let is_scalar = value <= 0x10FFFF and not (value >= 0xD800 and value <= 0xDFFF)
+    if not is_scalar { return bad_escape(i, j + 1, "`\\u{..}` is not a Unicode scalar value", "") }
+    Escape { end: j + 1, fault: None }
+}
+
+fn string(bytes: []u8, start: usize) Lexed {
+    var i = start + 1
+    var fault: ?Fault = None
+    while i < bytes.len {
+        let c = bytes[i]
+        if c == b'"' {
+            var lexed = token(.Str, start, i + 1)
+            lexed.fault = fault
+            return lexed
+        }
+        if c == b'\n' { break }
+        if c == b'\\' {
+            let escape = escape_at(bytes, i, false)
+            if fault is None { fault = escape.fault }
+            i = escape.end
+        } else if c < 0x80 {
+            i += 1
+        } else {
+            let n = utf8_len(bytes, i)
+            if n == 0 and fault is None { fault = Some(bad_utf8(i)) }
+            i += if n == 0 { 1 } else { n }
+        }
+    }
+    let help =
+        "a string ends on the line it starts on; a multiline string is written with `\\\\` lines"
+    faulty(
+        .Str,
+        start,
+        i,
+        fault_at(.UnterminatedLiteral, start, i, "unterminated string literal", help),
+    )
+}
+
+// One past the closing quote of the character literal whose content starts at `body`, when the
+// content is exactly one character or escape.
+fn char_end(bytes: []u8, body: usize) ?usize {
+    let c = at(bytes, body)
+    if body >= bytes.len or c == b'\'' or c == b'\n' { return None }
+    var i = body
+    if c == b'\\' {
+        i = escape_at(bytes, body, true).end
+    } else {
+        let n = utf8_len(bytes, body)
+        if n == 0 { return None }
+        i += n
+    }
+    if at(bytes, i) == b'\'' { Some(i + 1) } else { None }
+}
+
+fn char_literal(bytes: []u8, start: usize, body: usize, is_byte: bool) Lexed {
+    let kind: TokenKind = if is_byte { .ByteChar } else { .Char }
+    if char_end(bytes, body) is Some(end) {
+        var lexed = token(kind, start, end)
+        if at(bytes, body) == b'\\' { lexed.fault = escape_at(bytes, body, is_byte).fault }
+        return lexed
+    }
+    var i = body
+    while i < bytes.len and bytes[i] != b'\n' and bytes[i] != b'\'' { i += 1 }
+    if at(bytes, i) == b'\'' and i > body {
+        let message = "character literal must contain exactly one character"
+        let help = "a string is written with double quotes"
+        return faulty(
+            kind,
+            start,
+            i + 1,
+            fault_at(.UnterminatedLiteral, start, i + 1, message, help),
+        )
+    }
+    // No closing quote on the line: the literal is the quote and the one character after it.
+    let first = utf8_len(bytes, body)
+    let one = if body >= bytes.len or at(bytes, body) == b'\n' {
+        0
+    } else if first == 0 {
+        1
+    } else {
+        first
+    }
+    let end = if at(bytes, body) == b'\'' { body + 1 } else { body + one }
+    faulty(
+        kind,
+        start,
+        end,
+        fault_at(.UnterminatedLiteral, start, end, "unterminated character literal", ""),
+    )
+}
+
+// The fault of the character at `i` of a hex string, which is no hex digit and no spacing.
+fn bad_hex_digit(bytes: []u8, i: usize) Fault {
+    let n = utf8_len(bytes, i)
+    fault_quoting(
+        .InvalidHexBytes,
+        i,
+        i + (if n == 0 { 1 } else { n }),
+        "invalid hex digit ",
+        " in a hex byte string",
+    )
+}
+
+// A hex byte string.  On its first line a character that is no hex digit or spacing is a fault
+// and the literal goes on; after its first line it holds only digits and spacing up to its `"`,
+// so a line of anything else means the quote is missing and the literal ends with its first line.
+fn hex_string(bytes: []u8, start: usize) Lexed {
+    let line_end = line_rest(bytes, start).end
+    var i = start + 2
+    var fault: ?Fault = None
+    var digits: usize = 0
+    while i < bytes.len {
+        let c = bytes[i]
+        let ends_byte = c == b'"' or is_space(c)
+        if ends_byte and digits % 2 == 1 and fault is None {
+            let message = "a byte of a hex byte string is two hexadecimal digits"
+            fault = Some(fault_at(.InvalidHexBytes, i - digits, i, message, ""))
+        }
+        if c == b'"' {
+            var lexed = token(.HexStr, start, i + 1)
+            lexed.fault = fault
+            return lexed
+        }
+        if not ends_byte and not is_hex(c) {
+            if i >= line_end { break }
+            if fault is None { fault = Some(bad_hex_digit(bytes, i)) }
+        }
+        digits = if is_hex(c) { digits + 1 } else { 0 }
+        i += 1
+    }
+    let help =
+        "close the literal with `\"`; after its first line it holds only hex digits and spacing"
+    faulty(
+        .HexStr,
+        start,
+        line_end,
+        fault_at(.UnterminatedLiteral, start, line_end, "unterminated hex byte string", help),
+    )
+}
+
+fn bad_number(start: usize, end: usize, message: []u8) Fault {
+    fault_at(.InvalidNumberLiteral, start, end, message, "")
+}
+
+fn is_int_suffix(text: []u8) bool {
+    match text {
+        "u8" |
+            "u16" |
+            "u32" |
+            "u64" |
+            "u128" |
+            "usize" |
+            "i8" |
+            "i16" |
+            "i32" |
+            "i64" |
+            "i128" |
+            "isize" => true,
+        _ => false,
+    }
+}
+
+fn is_float_suffix(text: []u8) bool { text == "f32" or text == "f64" }
+
+fn number(bytes: []u8, start: usize, after_dot: bool) Lexed {
+    if after_dot {
+        var i = start
+        while i < bytes.len and is_digit(bytes[i]) { i += 1 }
+        return token(.Index, start, i)
+    }
+    let marker = at(bytes, start + 1)
+    if at(bytes, start) == b'0' and (marker == b'x' or marker == b'b' or marker == b'o') {
+        return based_number(bytes, start, marker)
+    }
+    decimal_number(bytes, start)
+}
+
+fn is_base_digit(c: u8, marker: u8) bool {
+    match marker {
+        b'x' => is_hex(c),
+        b'b' => c == b'0' or c == b'1',
+        _ => c >= b'0' and c <= b'7',
+    }
+}
+
+fn based_number(bytes: []u8, start: usize, marker: u8) Lexed {
+    var i = start + 2
+    var digits: usize = 0
+    while i < bytes.len and (is_base_digit(bytes[i], marker) or bytes[i] == b'_') {
+        if bytes[i] != b'_' { digits += 1 }
+        i += 1
+    }
+    let end = ident_end(bytes, i)
+    var lexed = token(.Int, start, end)
+    if digits == 0 {
+        lexed.fault = Some(bad_number(start, end, "a number needs a digit after its base prefix"))
+    } else if end > i and not is_int_suffix(bytes.slice(i, end) ?? "") {
+        lexed.fault = Some(bad_number(start, end, "invalid digit or suffix in a number literal"))
+    }
+    lexed
+}
+
+fn digits_end(bytes: []u8, from: usize) usize {
+    var i = from
+    while i < bytes.len and (is_digit(bytes[i]) or bytes[i] == b'_') { i += 1 }
+    i
+}
+
+fn decimal_number(bytes: []u8, start: usize) Lexed {
+    var i = digits_end(bytes, start)
+    var is_float = false
+    if at(bytes, i) == b'.' and is_digit(at(bytes, i + 1)) {
+        is_float = true
+        i = digits_end(bytes, i + 1)
+    }
+    let mark = at(bytes, i)
+    if mark == b'e' or mark == b'E' {
+        let sign = at(bytes, i + 1)
+        let digit_at = if sign == b'+' or sign == b'-' { i + 2 } else { i + 1 }
+        if is_digit(at(bytes, digit_at)) {
+            is_float = true
+            i = digits_end(bytes, digit_at)
+        }
+    }
+    let end = ident_end(bytes, i)
+    let suffix = bytes.slice(i, end) ?? ""
+    if suffix.len == 0 { return token(if is_float { .Float } else { .Int }, start, end) }
+    if is_float_suffix(suffix) { return token(.Float, start, end) }
+    if is_int_suffix(suffix) and not is_float { return token(.Int, start, end) }
+    let kind: TokenKind = if is_float { .Float } else { .Int }
+    faulty(kind, start, end, bad_number(start, end, "invalid suffix in a number literal"))
+}
+
+fn two(bytes: []u8, start: usize, second: u8, long: TokenKind, short: TokenKind) Lexed {
+    if at(bytes, start + 1) == second {
+        token(long, start, start + 2)
+    } else {
+        token(short, start, start + 1)
+    }
+}
+
+// `+`, `-` or `*` with its wrapping and assignment forms.
+fn arithmetic(
+    bytes: []u8,
+    start: usize,
+    plain: TokenKind,
+    assign: TokenKind,
+    wrapping: TokenKind,
+    wrapping_assign: TokenKind,
+) Lexed {
+    let second = at(bytes, start + 1)
+    if second == b'=' { return token(assign, start, start + 2) }
+    if second != b'%' { return token(plain, start, start + 1) }
+    if at(bytes, start + 2) == b'=' { return token(wrapping_assign, start, start + 3) }
+    token(wrapping, start, start + 2)
+}
+
+fn shift(
+    bytes: []u8,
+    start: usize,
+    c: u8,
+    plain: TokenKind,
+    or_equal: TokenKind,
+    shifted: TokenKind,
+    assign: TokenKind,
+) Lexed {
+    let second = at(bytes, start + 1)
+    if second == b'=' { return token(or_equal, start, start + 2) }
+    if second != c { return token(plain, start, start + 1) }
+    if at(bytes, start + 2) == b'=' { return token(assign, start, start + 3) }
+    token(shifted, start, start + 2)
+}
+
+fn dots(bytes: []u8, start: usize) Lexed {
+    if at(bytes, start + 1) != b'.' { return token(.Dot, start, start + 1) }
+    let third = at(bytes, start + 2)
+    if third == b'.' { return token(.Ellipsis, start, start + 3) }
+    if third == b'=' { return token(.DotDotEq, start, start + 3) }
+    token(.DotDot, start, start + 2)
+}
+
+fn punct(bytes: []u8, start: usize) Lexed {
+    let c = at(bytes, start)
+    let second = at(bytes, start + 1)
+    let one = start + 1
+    match c {
+        b'(' => token(.LParen, start, one),
+        b')' => token(.RParen, start, one),
+        b'[' => token(.LBracket, start, one),
+        b']' => token(.RBracket, start, one),
+        b'{' => token(.LBrace, start, one),
+        b'}' => token(.RBrace, start, one),
+        b',' => token(.Comma, start, one),
+        b':' => token(.Colon, start, one),
+        b'~' => token(.Tilde, start, one),
+        b';' => token(.Semi, start, one),
+        b'$' => token(.Dollar, start, one),
+        b'.' => dots(bytes, start),
+        b'=' => if second == b'>' {
+            token(.FatArrow, start, start + 2)
+        } else {
+            two(bytes, start, b'=', .EqEq, .Eq)
+        },
+        b'-' => if second == b'>' {
+            token(.Arrow, start, start + 2)
+        } else {
+            arithmetic(bytes, start, .Minus, .MinusEq, .MinusPct, .MinusPctEq)
+        },
+        b'+' => arithmetic(bytes, start, .Plus, .PlusEq, .PlusPct, .PlusPctEq),
+        b'*' => if second == b'*' {
+            token(.StarStar, start, start + 2)
+        } else {
+            arithmetic(bytes, start, .Star, .StarEq, .StarPct, .StarPctEq)
+        },
+        b'/' => two(bytes, start, b'=', .SlashEq, .Slash),
+        b'%' => two(bytes, start, b'=', .PercentEq, .Percent),
+        b'^' => two(bytes, start, b'=', .CaretEq, .Caret),
+        b'!' => two(bytes, start, b'=', .BangEq, .Bang),
+        b'?' => two(bytes, start, b'?', .QuestionQuestion, .Question),
+        b'<' => shift(bytes, start, c, .Lt, .LtEq, .Shl, .ShlEq),
+        b'>' => shift(bytes, start, c, .Gt, .GtEq, .Shr, .ShrEq),
+        b'&' => if second == b'&' {
+            token(.AmpAmp, start, start + 2)
+        } else {
+            two(bytes, start, b'=', .AmpEq, .Amp)
+        },
+        b'|' => if second == b'|' {
+            token(.PipePipe, start, start + 2)
+        } else if second == b'>' {
+            token(.PipeGt, start, start + 2)
+        } else {
+            two(bytes, start, b'=', .PipeEq, .Pipe)
+        },
+        _ => faulty(
+            .Invalid,
+            start,
+            one,
+            fault_at(.InvalidCharacter, start, one, "invalid character", ""),
+        ),
+    }
+}
+
+/// One past the last byte of the token of kind `kind` that starts at `start`: the token is scanned
+/// again.
+pub fn token_end(bytes: []u8, kind: TokenKind, start: u32) u32 {
+    if kind.fixed_text() is Some(text) { return start + narrow(text.len) }
+    if kind == .Group { return scan_group(bytes, start).end }
+    if kind == .CodeGroup { return scan_code_group(bytes, start).end }
+    scan_token(bytes, start as usize, kind == .Index).end
+}
+
+/// A token inside a raw brace group, lexed with the rules of section 6.4.
+pub const GroupToken = struct {
+    /// The kind; `Invalid` is a single character that is no token of the language.
+    pub kind: TokenKind,
+    /// Its first byte (the `\` of an escaped brace).
+    pub lo: u32,
+    /// One past its last byte.
+    pub hi: u32,
+    /// True for `\{` and `\}`: a brace that does not nest.
+    pub escaped: bool,
+    /// True when a line break precedes the token.
+    pub line_start: bool,
+    /// What is wrong with the token if the group is read as code.
+    pub fault: ?Fault,
+}
+
+// The token of a group after the spacing at `from`; `Eof` at the end of the file.
+fn group_step(bytes: []u8, from: usize, after_dot: bool) GroupToken {
+    let gap = skip_gap(bytes, from, true)
+    let start = gap.end
+    let c = at(bytes, start)
+    if c == b'\\' and start < bytes.len {
+        let next = at(bytes, start + 1)
+        let kind: TokenKind = if next == b'{' {
+            .LBrace
+        } else if next == b'}' {
+            .RBrace
+        } else {
+            .Backslash
+        }
+        let len: usize = if next == b'{' or next == b'}' or next == b'\\' { 2 } else { 1 }
+        let escaped = kind != .Backslash
+        return GroupToken {
+            kind,
+            lo: narrow(start),
+            hi: narrow(start + len),
+            escaped,
+            line_start: gap.line_break,
+            fault: None,
+        }
+    }
+    var lexed = scan_token(bytes, start, after_dot)
+    let unterminated = if lexed.fault is Some(fault) {
+        fault.code == .UnterminatedLiteral
+    } else {
+        false
+    }
+    if lexed.kind == .Invalid or unterminated {
+        lexed.kind = .Invalid
+        let first = utf8_len(bytes, start)
+        let len: usize = if c == b'b' and at(bytes, start + 1) == b'\'' {
+            2
+        } else if first == 0 {
+            1
+        } else {
+            first
+        }
+        lexed.end = narrow(start + len)
+    }
+    GroupToken {
+        kind: lexed.kind,
+        lo: lexed.start,
+        hi: lexed.end,
+        escaped: false,
+        line_start: gap.line_break,
+        fault: lexed.fault,
+    }
+}
+
+/// The end of the raw brace group whose `{` is at `open`: braces nest, `\{` and `\}` do not, and
+/// braces inside strings, character literals and comments are not counted.
+pub fn scan_group(bytes: []u8, open: u32) GroupEnd {
+    var i = open as usize + 1
+    var depth: u32 = 1
+    var after_dot = false
+    while true {
+        let step = group_step(bytes, i, after_dot)
+        if step.kind == .Eof { return GroupEnd { end: narrow(bytes.len), closed: false } }
+        i = step.hi as usize
+        after_dot = step.kind == .Dot
+        if step.escaped { continue }
+        if step.kind == .LBrace {
+            depth += 1
+        } else if step.kind == .RBrace {
+            depth -= 1
+            if depth == 0 { return GroupEnd { end: step.hi, closed: true } }
+        }
+    }
+    GroupEnd { end: narrow(bytes.len), closed: false }
+}
+
+/// 1 when `lexed` is a `\\` right before a brace, which makes that brace text in a brace group
+/// over ordinary tokens; 0 otherwise.
+pub fn escaped_brace(bytes: []u8, lexed: Lexed) u32 {
+    let next = at(bytes, lexed.end as usize)
+    if lexed.kind == .Backslash and (next == b'{' or next == b'}') { 1 } else { 0 }
+}
+
+/// The end of the brace group over ordinary tokens whose `{` is at `open`: braces nest, and those
+/// inside strings, character literals and comments are not counted.
+pub fn scan_code_group(bytes: []u8, open: u32) GroupEnd {
+    var from = open + 1
+    var depth: u32 = 1
+    var after_dot = false
+    while true {
+        let lexed = scan(bytes, from, after_dot)
+        if lexed.kind == .Eof { break }
+        from = lexed.end + escaped_brace(bytes, lexed)
+        after_dot = lexed.kind == .Dot
+        if lexed.kind == .LBrace {
+            depth += 1
+        } else if lexed.kind == .RBrace {
+            depth -= 1
+            if depth == 0 { return GroupEnd { end: lexed.end, closed: true } }
+        }
+    }
+    GroupEnd { end: narrow(bytes.len), closed: false }
+}
+
+// The token of a code group after the spacing at `from`: an ordinary token, with a `\` and the
+// brace after it as one escaped brace.
+fn code_step(bytes: []u8, from: u32, after_dot: bool) GroupToken {
+    let lexed = scan(bytes, from, after_dot)
+    let escaped = escaped_brace(bytes, lexed) == 1
+    let kind: TokenKind = if not escaped {
+        lexed.kind
+    } else if at(bytes, lexed.end as usize) == b'{' {
+        .LBrace
+    } else {
+        .RBrace
+    }
+    GroupToken {
+        kind,
+        lo: lexed.start,
+        hi: lexed.end + (if escaped { 1 } else { 0 }),
+        escaped,
+        line_start: lexed.line_start,
+        fault: lexed.fault,
+    }
+}
+
+/// The tokens inside a brace group, braces excluded, in order: with the raw rules of section 6.4
+/// (`init`), or as ordinary tokens (`init_code`).  Either way `\{` and `\}` are braces marked
+/// `escaped`.
+pub const GroupTokens = struct {
+    bytes: []u8,
+    at: u32,
+    end: u32,
+    after_dot: bool,
+    raw: bool,
+
+    /// The tokens of the raw group between the `{` at `lo` and the `}` that ends at `hi`.
+    pub fn init(bytes: []u8, lo: u32, hi: u32) GroupTokens {
+        GroupTokens {
+            bytes,
+            at: lo + 1,
+            end: if hi > lo { hi - 1 } else { lo },
+            after_dot: false,
+            raw: true
+        }
+    }
+
+    /// The tokens of the group over ordinary tokens between the `{` at `lo` and the `}` that ends
+    /// at `hi`.
+    pub fn init_code(bytes: []u8, lo: u32, hi: u32) GroupTokens {
+        GroupTokens {
+            bytes,
+            at: lo + 1,
+            end: if hi > lo { hi - 1 } else { lo },
+            after_dot: false,
+            raw: false
+        }
+    }
+
+    /// The next token, or `None` at the closing brace.
+    pub fn next(self: &mut GroupTokens) ?GroupToken {
+        let step = if self.raw {
+            group_step(self.bytes, self.at as usize, self.after_dot)
+        } else {
+            code_step(self.bytes, self.at, self.after_dot)
+        }
+        if step.kind == .Eof or step.lo >= self.end { return None }
+        self.at = step.hi
+        self.after_dot = step.kind == .Dot
+        Some(step)
+    }
+}
+
+/// A comment between two tokens: `[lo, hi)` runs from its `//` to the end of its line.
+pub const Comment = struct {
+    /// The first `/`.
+    pub lo: u32,
+    /// The end of the line, exclusive.
+    pub hi: u32,
+    /// True for a `///` doc comment.
+    pub is_doc: bool,
+}
+
+/// The comments in a gap between tokens, in order.
+pub const Comments = struct {
+    bytes: []u8,
+    at: usize,
+    end: usize,
+
+    /// The comments of `bytes[lo .. hi)`, which must be the bytes between two tokens.
+    pub fn init(bytes: []u8, lo: u32, hi: u32) Comments {
+        Comments { bytes, at: lo as usize, end: hi as usize }
+    }
+
+    /// The next comment.
+    pub fn next(self: &mut Comments) ?Comment {
+        while self.at < self.end and is_space(at(self.bytes, self.at)) { self.at += 1 }
+        if self.at >= self.end { return None }
+        let lo = self.at
+        var hi = line_rest(self.bytes, lo).end
+        if hi > lo and at(self.bytes, hi - 1) == b'\r' { hi -= 1 }
+        self.at = if hi > lo { hi } else { lo + 1 }
+        let is_doc = at(self.bytes, lo + 2) == b'/' and at(self.bytes, lo + 3) != b'/'
+        Some(Comment { lo: narrow(lo), hi: narrow(hi), is_doc })
+    }
+}
+
+// The kinds of the tokens of `source`, `Eof` excluded; stops after 64.
+fn kinds_of(source: []u8, out: &mut List(TokenKind)) AllocError!void {
+    var from: u32 = 0
+    var after_dot = false
+    for _ in 0..64 {
+        let lexed = scan(source, from, after_dot)
+        if lexed.kind == .Eof { break }
+        out.push(lexed.kind)?
+        after_dot = lexed.kind == .Dot
+        from = lexed.end
+    }
+    Ok()
+}
+
+fn expect_kinds(alloc: Allocator, source: []u8, want: []TokenKind) !void {
+    defer var got = List(TokenKind).init(alloc)
+    kinds_of(source, &mut got)?
+    testing.expect_eq(want.len, got.len())?
+    for (i, kind) in want.enumerate() {
+        let have = got.get(i) ?? return Err(testing.fail("a token is missing"))
+        if *have != kind { return Err(testing.fail(source)) }
+    }
+}
+
+fn fault_code(source: []u8) ?Code {
+    var from: u32 = 0
+    for _ in 0..64 {
+        let lexed = scan(source, from, false)
+        if lexed.fault is Some(fault) { return Some(fault.code) }
+        if lexed.kind == .Eof { break }
+        from = lexed.end
+    }
+    None
+}
+
+test "names, keywords, builtins and the contextual words" (alloc: Allocator) {
+    expect_kinds(alloc, "fn is _x @type_of quote µs", &[
+        .KwFn,
+        .Ident,
+        .Ident,
+        .Builtin,
+        .KwQuote,
+        .Ident,
+    ])?
+}
+
+test "numbers: a dot needs a digit on each side; after a dot digits are an index" (
+    alloc: Allocator,
+) {
+    expect_kinds(alloc, "1.5 2e10 1E+3 3f32 0xff_u8 1_000u16", &[
+        .Float,
+        .Float,
+        .Float,
+        .Float,
+        .Int,
+        .Int,
+    ])?
+    expect_kinds(alloc, "1.foo 0..3 t.1.0 .5", &[
+        .Int,
+        .Dot,
+        .Ident,
+        .Int,
+        .DotDot,
+        .Int,
+        .Ident,
+        .Dot,
+        .Index,
+        .Dot,
+        .Index,
+        .Dot,
+        .Index,
+    ])?
+    expect fault_code("0x1p3") is Some(.InvalidNumberLiteral)
+    expect fault_code("0b102") is Some(.InvalidNumberLiteral)
+    expect fault_code("1.5u8") is Some(.InvalidNumberLiteral)
+    expect fault_code("12abc") is Some(.InvalidNumberLiteral)
+    expect fault_code("1__0 10_ 0x_ff 2.5_f32") is None
+}
+
+test "strings, characters and their faults" (alloc: Allocator) {
+    expect_kinds(alloc, "\"a\\n\\u{1F600}\" 'a' b'\\xff' '\\'' x\"de AD\n be\"", &[
+        .Str,
+        .Char,
+        .ByteChar,
+        .Char,
+        .HexStr,
+    ])?
+    expect fault_code("\"abc") is Some(.UnterminatedLiteral)
+    expect fault_code("'ab'") is Some(.UnterminatedLiteral)
+    expect fault_code("\"\\q\"") is Some(.InvalidEscape)
+    expect fault_code("\"\\x80\"") is Some(.InvalidEscape)
+    expect fault_code("x\"abc\"") is Some(.InvalidHexBytes)
+    expect fault_code("x\"zz\"") is Some(.InvalidHexBytes)
+    expect fault_code("let a = `") is Some(.InvalidCharacter)
+    expect fault_code("// caf\u{e9}\nlet s = \"\u{20ac}\"") is None
+    expect fault_code(x"2f 2f 20 ff 0a") is Some(.InvalidCharacter)
+}
+
+test "operators take the longest spelling" (alloc: Allocator) {
+    expect_kinds(alloc, "+%= -% ** *%= <<= >= |> || ?? ..= ... => -> !=", &[
+        .PlusPctEq,
+        .MinusPct,
+        .StarStar,
+        .StarPctEq,
+        .ShlEq,
+        .GtEq,
+        .PipeGt,
+        .PipePipe,
+        .QuestionQuestion,
+        .DotDotEq,
+        .Ellipsis,
+        .FatArrow,
+        .Arrow,
+        .BangEq,
+    ])?
+}
+
+test "raw string lines and the line-start bit" {
+    let source: []u8 = "let s =\n    \\\\one\n    \\\\two\nx"
+    let first = scan(source, 7, false)
+    expect first.kind == .RawLine and first.line_start
+    testing.expect_eq(
+        []u8,
+        "\\\\one",
+        source.slice(first.start as usize, first.end as usize) ?? "",
+    )?
+    let second = scan(source, first.end, false)
+    expect second.kind == .RawLine and second.line_start
+    expect not scan(source, 0, false).line_start
+}
+
+test "a token's end is found again from its kind and start" {
+    let source: []u8 = "foo.12.5 \"s\" += { a { b } \\} } x"
+    testing.expect_eq(3u32, token_end(source, .Ident, 0))?
+    testing.expect_eq(6u32, token_end(source, .Index, 4))?
+    testing.expect_eq(12u32, token_end(source, .Str, 9))?
+    testing.expect_eq(15u32, token_end(source, .PlusEq, 13))?
+    testing.expect_eq(30u32, token_end(source, .Group, 16))?
+}
+
+test "a raw group: nesting, escapes, strings, apostrophes and URLs" {
+    let closed: []u8 = "{ a { b } \"}\" '}' Don't \\} https://x.org/{id} // } \n }"
+    let whole = scan_group(closed, 0)
+    expect whole.closed
+    testing.expect_eq(narrow(closed.len), whole.end)?
+    let open: []u8 = "{ a { b }"
+    expect not scan_group(open, 0).closed
+
+    var tokens = GroupTokens.init("{ a \\} 'x 1.5 @# }", 0, 18)
+    let want: [_]TokenKind = [.Ident, .RBrace, .Invalid, .Ident, .Float, .Invalid, .Invalid, .Eof]
+    for kind in want {
+        if tokens.next() is Some(got) {
+            expect got.kind == kind
+            expect got.escaped == (kind == .RBrace)
+        } else {
+            expect kind == .Eof
+        }
+    }
+}
+
+test "comments of a gap" {
+    let source: []u8 = "a // one\n  /// doc\n  //// not doc\nb"
+    var comments = Comments.init(source, 1, 34)
+    let one = comments.next() ?? return Err(testing.fail("no comment"))
+    testing.expect_eq([]u8, "// one", source.slice(one.lo as usize, one.hi as usize) ?? "")?
+    expect not one.is_doc
+    let doc = comments.next() ?? return Err(testing.fail("no doc comment"))
+    expect doc.is_doc
+    let plain = comments.next() ?? return Err(testing.fail("no third comment"))
+    expect not plain.is_doc
+    expect comments.next() is None
+}

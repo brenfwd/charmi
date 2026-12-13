@@ -8,13 +8,16 @@
 // `notes.cir` attributes, spans and origins.  Each is in the form `print` writes, so reading and
 // printing one gives the file back byte for byte; `loose.cir` is written the way a person may
 // (comments, no annotations) and prints as `loose.printed.cir`; the `.bare.cir` files are fixtures
-// with their obligation annotations taken out, which print with them.  `broken.cir` holds functions
-// that each break one rule, in the order of `BROKEN`.
+// with their obligation annotations taken out, which print with them.  `variadic.cir` calls a
+// C-variadic function.  `broken.cir` holds functions that each break one rule, in the order of
+// `BROKEN_RULES`; `sizes.cir` ones that break a rule only with the target's layouts, in the order
+// of `SIZE_RULES`.
 
 import base.bitset.BitSet
 import base.ctx.Ctx
 import base.hash.Fingerprint
 import base.stop.Stop
+import base.store.Store
 import cir.check.Rule
 import cir.func.Function
 import cir.hash
@@ -39,8 +42,11 @@ import cir.verify.verify_program
 import std.heap
 import std.rand.Rng
 import std.testing
+import targets.target.Target
+import types.classify
 import types.facts.Nominals
 import types.kit.Kit
+import types.layout.Layouts
 import types.text.Defs
 
 const KINDS: []u8 = @embed_file("fixtures/kinds.cir")
@@ -53,11 +59,27 @@ const BROKEN: []u8 = @embed_file("fixtures/broken.cir")
 // The complete example of the doc comment of `cir.text`.
 const EXAMPLE: []u8 = @embed_file("fixtures/example.cir")
 const TWINS: []u8 = @embed_file("fixtures/twins.cir")
+const FACTS: []u8 = @embed_file("fixtures/facts.cir")
+// A `printf`-like call: the fixed operands, then promoted ones.
+const VARIADIC: []u8 = @embed_file("fixtures/variadic.cir")
+// Functions that are well formed for any use; with the target's layouts, each but the first
+// breaks `Rule.Size`.
+const SIZES: []u8 = @embed_file("fixtures/sizes.cir")
 const KINDS_BARE: []u8 = @embed_file("fixtures/kinds.bare.cir")
 const OBLIGATIONS_BARE: []u8 = @embed_file("fixtures/obligations.bare.cir")
 
 // The fixtures that are in the printed form.
-const CANONICAL: [_][]u8 = [KINDS, OBLIGATIONS, DEFERS, NOTES, LOOSE_PRINTED, EXAMPLE, TWINS]
+const CANONICAL: [_][]u8 = [
+    KINDS,
+    OBLIGATIONS,
+    DEFERS,
+    NOTES,
+    LOOSE_PRINTED,
+    EXAMPLE,
+    TWINS,
+    VARIADIC,
+    FACTS,
+]
 
 // The rule each function of `broken.cir` breaks, in the order of the file.
 const BROKEN_RULES: [_]Rule = [
@@ -84,11 +106,25 @@ const BROKEN_RULES: [_]Rule = [
     .Type,
     .Type,
     .Callee,
+    .Promotion,
+    .Promotion,
+    .Promotion,
+    .Type,
+    .Arity,
+    .Arity,
 ]
 
 const INST_KINDS: usize = Inst.variants.len
 const TERM_KINDS: usize = Terminator.variants.len
 const OBLIGATION_KINDS: usize = ObligationKind.variants.len
+
+// The rule each function of `sizes.cir` breaks for code generation.
+const SIZE_RULES: [_]?Rule = [None, Some(.Size), Some(.Size), Some(.Size), Some(.Size)]
+
+// The layouts of x86-64 Linux for a session whose nominal facts are `defs`.
+fn layouts_of(kit: &Kit, defs: &Defs, target: &Target, store: &Store) Layouts {
+    Layouts.init(classify.Types.init(&kit.pool, dyn Nominals(defs)), target, store)
+}
 
 // The types of a session whose nominal facts are `defs`.
 fn types_of(kit: &Kit, defs: &Defs) Types {
@@ -231,9 +267,18 @@ test "the fixtures hold every kind of instruction, terminator and obligation" (a
     testing.expect_eq(OBLIGATION_KINDS, obligations.len())?
 }
 
+// The number of a rule; 255 stands for none.
+fn rule_number(rule: ?Rule) u8 { if rule is Some(broken) { broken as u8 } else { 255 } }
+
 // The rule each function of `program` breaks first; `None` for one that breaks none.
-fn first_rules(ctx: &Ctx, program: &Program, types: &Types, out: &mut List(?Rule)) Stop!void {
-    defer var found = verify_program(ctx, program, types, .Any)?
+fn first_rules(
+    ctx: &Ctx,
+    program: &Program,
+    types: &Types,
+    mode: Mode,
+    out: &mut List(?Rule),
+) Stop!void {
+    defer var found = verify_program(ctx, program, types, mode)?
     for _ in 0..program.function_count() { out.push(None)? }
     for entry in found.as_slice() {
         let slot = out.get_mut(entry.function) ?? continue
@@ -249,19 +294,20 @@ test "the verifier names the rule each broken function breaks" (alloc: Allocator
     let program = &parsed.program
     let types = types_of(&kit, &parsed.defs)
     defer var rules = List(?Rule).init(alloc)
-    first_rules(&ctx, program, &types, &mut rules)?
+    first_rules(&ctx, program, &types, .Any, &mut rules)?
     testing.expect_eq(BROKEN_RULES.len, rules.len())?
     for (index, wanted) in BROKEN_RULES.enumerate() {
         let found = *(rules.get(index) ?? continue)
-        // The index says which function of the file it is; 255 stands for no rule.
-        let number: u8 = if found is Some(rule) { rule as u8 } else { 255 }
-        testing.expect_eq((index, wanted as u8), (index, number))?
+        // The index says which function of the file it is.
+        testing.expect_eq((index, wanted as u8), (index, rule_number(found)))?
     }
 }
 
 test "a call of a compile-time declaration is a violation only for code generation" (
     alloc: Allocator,
 ) {
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
     defer var kit = Kit.init(alloc)?
     let ctx = kit.ctx()
     defer _ = ctx.finish()
@@ -270,9 +316,34 @@ test "a call of a compile-time declaration is a violation only for code generati
     let types = types_of(&kit, &parsed.defs)
     let (any, _) = broken(&ctx, program, &types, .Any)?
     testing.expect_eq(0usize, any)?
-    let (count, first) = broken(&ctx, program, &types, .CodeGeneration)?
+    let layouts = layouts_of(&kit, &parsed.defs, &target, &store)
+    let (count, first) = broken(&ctx, program, &types, .CodeGeneration(&layouts))?
     testing.expect_eq(1usize, count)?
     expect first == Some((2usize, Rule.Callee))
+}
+
+test "with the target's layouts, a resizing bit cast and a local without a fitting layout are violations" (
+    alloc: Allocator,
+) {
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = read(&ctx, &kit, SIZES)?
+    let program = &parsed.program
+    let types = types_of(&kit, &parsed.defs)
+    let (any, _) = broken(&ctx, program, &types, .Any)?
+    testing.expect_eq(0usize, any)?
+    let layouts = layouts_of(&kit, &parsed.defs, &target, &store)
+    defer var rules = List(?Rule).init(alloc)
+    first_rules(&ctx, program, &types, .CodeGeneration(&layouts), &mut rules)?
+    testing.expect_eq(SIZE_RULES.len, rules.len())?
+    for (index, wanted) in SIZE_RULES.enumerate() {
+        let found = *(rules.get(index) ?? continue)
+        // The index says which function of the file it is.
+        testing.expect_eq((index, rule_number(wanted)), (index, rule_number(found)))?
+    }
 }
 
 // The number of instructions of every block of `function` that execute under `defers`.
@@ -370,6 +441,28 @@ fn prints(ctx: &Ctx, program: &Program, types: &Types, index: usize) Stop!(
     Ok((plain, debug, hash.merge_key(ctx, function, types)?))
 }
 
+test "fingerprints: a call's `unsafe` and `spawn` facts and the recursion bound are part of the code" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = read(&ctx, &kit, FACTS)?
+    let types = types_of(&kit, &parsed.defs)
+    // Functions 1 to 4 differ only in the facts of their one call; 0, 5 and 6 only in `recursive`.
+    var keys = List(Fingerprint).init(alloc)
+    defer keys.deinit()
+    for index in 0usize..7 {
+        let (_, _, key) = prints(&ctx, &parsed.program, &types, index)?
+        keys.push(key)?
+    }
+    for (index, key) in keys.as_slice().enumerate() {
+        for other in keys.as_slice().slice(index + 1, keys.len()) ?? &[] {
+            expect not key.eql(&other)
+        }
+    }
+}
+
 test "fingerprints: equal code under two names merges; a moved span changes only the debug one" (
     alloc: Allocator,
 ) {
@@ -449,6 +542,8 @@ fn edited(rng: &mut Rng, text: []u8, out: &mut List(u8)) AllocError!void {
 // Reads `text`; what was read is verified for code generation and printed.  True when nothing
 // stopped: the text was refused with a `SyntaxError`, or read, verified and printed.
 fn survives(alloc: Allocator, text: []u8) !bool {
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
     defer var kit = Kit.init(alloc)?
     let ctx = kit.ctx()
     defer _ = ctx.finish()
@@ -456,7 +551,8 @@ fn survives(alloc: Allocator, text: []u8) !bool {
         Ok(parsed) => {
             defer parsed.deinit()
             let types = types_of(&kit, &parsed.defs)
-            _ = broken(&ctx, &parsed.program, &types, .CodeGeneration)?
+            let layouts = layouts_of(&kit, &parsed.defs, &target, &store)
+            _ = broken(&ctx, &parsed.program, &types, .CodeGeneration(&layouts))?
             defer var out = List(u8).init(alloc)
             print(&ctx, &parsed.program, &types, &parsed.defs, &mut out)?
             Ok(true)
@@ -470,7 +566,7 @@ fuzz "no text stops the parser, and what it reads never stops the verifier or th
 ) {
     let alloc = heap.page()
     var rng = Rng.seeded(seed)
-    let fixtures: [_][]u8 = [KINDS, OBLIGATIONS, DEFERS, NOTES, BROKEN]
+    let fixtures: [_][]u8 = [KINDS, OBLIGATIONS, DEFERS, NOTES, BROKEN, SIZES, VARIADIC]
     let source = *(fixtures.get(rng.below(fixtures.len as u64).truncate(usize)) ?? &KINDS)
     defer var text = List(u8).init(alloc)
     defer var next = List(u8).init(alloc)

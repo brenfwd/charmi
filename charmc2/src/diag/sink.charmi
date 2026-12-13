@@ -25,6 +25,8 @@ import diag.codes.Code
 import diag.diagnostic.Diagnostic
 import diag.diagnostic.Placed
 import diag.order.Order
+import diag.order.Origin
+import diag.order.Ranked
 import diag.order.digest
 import diag.place.Anchor
 import diag.place.place
@@ -184,8 +186,12 @@ fn severity_under(levels: &LevelTable, d: &Diagnostic) ?Severity {
 const Entry = struct {
     diagnostic: Placed,
     key: Fingerprint,
+    origin: Origin,
+    seq: u32,
 
-    fn of(diagnostic: Placed) Entry { Entry { diagnostic, key: digest(&diagnostic, None) } }
+    fn of(diagnostic: Placed, origin: Origin, seq: u32) Entry {
+        Entry { diagnostic, key: digest(&diagnostic, None), origin, seq }
+    }
 
     /// The hash of the diagnostic.
     pub fn hash(self: &Entry) u64 { self.key.hash() }
@@ -249,7 +255,8 @@ pub const Sink = linear struct {
     /// declaration is now; it is needed when the buffer holds relative positions.  The sink copies
     /// what it keeps, so the job's memory may be freed right after.  Callable from any worker.
     pub fn merge(self: &Sink, @noescape buf: Buf, anchor: ?Anchor) Stop!void {
-        let result = self.merge_into(self.store.allocator(), buf.as_slice(), anchor)
+        let origin = origin_of(&buf)
+        let result = self.merge_into(self.store.allocator(), buf.as_slice(), anchor, origin)
         buf.deinit()
         result
     }
@@ -259,10 +266,12 @@ pub const Sink = linear struct {
         alloc: Allocator,
         @noescape diagnostics: []Diagnostic,
         anchor: ?Anchor,
+        origin: Origin,
     ) Stop!void {
-        for d in diagnostics {
+        for (at, d) in diagnostics.enumerate() {
             let severity = severity_under(&self.levels, &d) ?? continue
-            _ = self.items.intern(Entry.of(place(alloc, &d, anchor, severity)?))?
+            let placed = place(alloc, &d, anchor, severity)?
+            _ = self.items.intern(Entry.of(placed, origin, at.truncate(u32)))?
         }
         Ok()
     }
@@ -288,9 +297,29 @@ pub const Sink = linear struct {
 
 // Copies every diagnostic of `items` into `found`, in reporting order.
 fn gather(items: &AppendTable(Entry, DiagId), order: &Order, found: &mut List(Placed)) Stop!void {
-    for id in items.ids().iter() { found.push(items.get(id).diagnostic)? }
-    found.sort_with(fn |order| (a, b) { order.precedes(a, b) })?
+    var ids = List(DiagId).init(heap.page())
+    defer ids.deinit()
+    for id in items.ids().iter() { ids.push(id)? }
+    ids.sort_with(fn |order, items| (a, b) {
+        order.ranked_precedes(&ranked_of(items, *a), &ranked_of(items, *b))
+    })?
+    for id in ids.as_slice() { found.push(items.get(id).diagnostic)? }
     Ok()
+}
+
+// The diagnostic of `id` with what orders it.
+fn ranked_of(items: &AppendTable(Entry, DiagId), id: DiagId) Ranked {
+    let e = items.get(id)
+    Ranked { d: &e.diagnostic, origin: e.origin, seq: e.seq }
+}
+
+// The buffer a merged diagnostic is ordered by when it has no position.
+fn origin_of(buf: &Buf) Origin {
+    match (buf.source(), buf.key()) {
+        (Some(file), _) => Origin.File(file),
+        (None, Some(key)) => Origin.Decl(key),
+        (None, None) => Origin.Unknown,
+    }
 }
 
 // Cuts the sorted `items` after the `ERROR_LIMIT`th error; returns the numbers of errors and of

@@ -1,0 +1,415 @@
+// backend.obj.object: an object file as read back, in either format.
+//
+// Exports, each imported by name (`import backend.obj.object.ObjectFile`): `ObjectFile`,
+// `ReadSection`, `ReadSectionId`, `ReadSymbol`, `ReadSymbolId`, `ReadReloc`, `ReadTarget`,
+// `SectionShape`, `SymbolShape`.
+//
+// What `read_elf` and `read_macho` produce: every section with its name and bytes (those this
+// directory writes also with their `SectionKind`), the symbols and the relocations, with each
+// relocation's number in the format and, where the format's number is one this directory writes,
+// its `RelocKind`.  Objects that LLVM wrote have sections and relocations of other kinds; they
+// keep their names and numbers.  The format's own bookkeeping (string and symbol tables,
+// relocation sections, section symbols, the stack note, Mach-O load commands) is not listed.
+
+import backend.obj.builder.ObjectBuilder
+import backend.obj.builder.Place
+import backend.obj.builder.RelocAt
+import backend.obj.builder.RelocTo
+import backend.obj.builder.SymbolDef
+import backend.obj.builder.SymbolId
+import backend.obj.bytes.ReadError
+import backend.obj.kinds.Binding
+import backend.obj.kinds.RelocKind
+import backend.obj.kinds.SectionKind
+import backend.obj.kinds.SymbolKind
+import base.ctx.Ctx
+import base.stop.Stop
+import std.str.format.FormatError
+import targets.arch.Arch
+import targets.target.ObjectFormat
+
+/// A section of an `ObjectFile`.
+pub const ReadSectionId = distinct(.niche) u32
+
+/// A symbol of an `ObjectFile`.
+pub const ReadSymbolId = distinct(.niche) u32
+
+/// A section as read.
+pub const ReadSection = struct {
+    name_start: u32,
+    name_len: u32,
+    data_start: u64,
+    /// The kind, when the section is one this directory writes.
+    pub kind: ?SectionKind,
+    /// The alignment, a power of two.
+    pub align: u64,
+    /// The size in bytes.
+    pub size: u64,
+    /// True when the section has no bytes in the file.
+    pub zero_fill: bool,
+}
+
+/// A symbol as read.
+pub const ReadSymbol = struct {
+    name_start: u32,
+    name_len: u32,
+    /// The section that defines it; `None` when undefined.
+    pub section: ?ReadSectionId,
+    /// Its offset from the section's start.
+    pub offset: u64,
+    /// The size of what it names (0 in Mach-O, which records none).
+    pub size: u64,
+    /// Who sees it.
+    pub binding: Binding,
+    /// What it names.
+    pub kind: SymbolKind,
+}
+
+/// What a relocation as read refers to.
+pub const ReadTarget = enum {
+    /// A symbol.
+    Symbol(ReadSymbolId),
+    /// The start of a section.
+    Section(ReadSectionId),
+}
+
+/// A relocation as read.
+pub const ReadReloc = struct {
+    /// The section patched.
+    pub section: ReadSectionId,
+    /// The patched field's offset in it.
+    pub offset: u64,
+    /// The format's relocation type number.
+    pub raw: u32,
+    /// The kind, when the number is one this directory writes.
+    pub kind: ?RelocKind,
+    /// The target.
+    pub to: ReadTarget,
+    /// The addend: explicit in ELF, taken from the patched field (which then reads as zero) or
+    /// from a preceding addend record in Mach-O.
+    pub addend: i64,
+}
+
+/// An object file as read.  Linear: `deinit` frees it.
+pub const ObjectFile = linear struct {
+    /// The format it was read from.
+    pub format: ObjectFormat,
+    /// The architecture of its code.
+    pub arch: Arch,
+    /// True when it carries the ELF note that makes the stack not executable.
+    pub mut stack_note: bool,
+    names: List(u8),
+    data: List(u8),
+    sections: List(ReadSection),
+    symbols: List(ReadSymbol),
+    relocs: List(ReadReloc),
+
+    /// An empty object of `format` and `arch`, its tables in `alloc`.
+    pub(package) fn init(alloc: Allocator, format: ObjectFormat, arch: Arch) ObjectFile {
+        ObjectFile {
+            format,
+            arch,
+            stack_note: false,
+            names: List(u8).init(alloc),
+            data: List(u8).init(alloc),
+            sections: List(ReadSection).init(alloc),
+            symbols: List(ReadSymbol).init(alloc),
+            relocs: List(ReadReloc).init(alloc),
+        }
+    }
+
+    /// Frees the object.
+    pub fn deinit(self: ObjectFile) void {
+        let ObjectFile {
+            format: _,
+            arch: _,
+            stack_note: _,
+            names,
+            data,
+            sections,
+            symbols,
+            relocs,
+        } = self
+        names.deinit()
+        data.deinit()
+        sections.deinit()
+        symbols.deinit()
+        relocs.deinit()
+    }
+
+    // ---- reading ----
+
+    /// The sections in file order; `ReadSectionId` `i` is the `i`-th.
+    pub fn sections(self: &ObjectFile) []ReadSection { self.sections.as_slice() }
+
+    /// The section `id`.
+    pub fn section(self: &ObjectFile, id: ReadSectionId) ?ReadSection {
+        Some(*self.sections.get(id.raw() as usize)?)
+    }
+
+    /// The name of a section.
+    pub fn section_name(self: &ObjectFile, s: &ReadSection) []u8 {
+        self.name_at(s.name_start, s.name_len)
+    }
+
+    /// The bytes of a section (empty for a zero-fill one).
+    pub fn section_bytes(self: &ObjectFile, s: &ReadSection) []u8 {
+        if s.zero_fill { return "" }
+        let start = s.data_start as usize
+        self.data.as_slice().slice(start, start + s.size as usize) ?? ""
+    }
+
+    /// The first section named `name`.
+    pub fn find_section(self: &ObjectFile, name: []u8) ?ReadSectionId {
+        for (i, s) in self.sections.as_slice().enumerate() {
+            if self.section_name(&s) == name { return ReadSectionId.try_from(i.truncate(u32)) }
+        }
+        None
+    }
+
+    /// The symbols in file order; `ReadSymbolId` `i` is the `i`-th.
+    pub fn symbols(self: &ObjectFile) []ReadSymbol { self.symbols.as_slice() }
+
+    /// The symbol `id`.
+    pub fn symbol(self: &ObjectFile, id: ReadSymbolId) ?ReadSymbol {
+        Some(*self.symbols.get(id.raw() as usize)?)
+    }
+
+    /// The name of a symbol, without the format's decoration.
+    pub fn symbol_name(self: &ObjectFile, s: &ReadSymbol) []u8 {
+        self.name_at(s.name_start, s.name_len)
+    }
+
+    /// The relocations, grouped by section in section order, each group in file order.
+    pub fn relocs(self: &ObjectFile) []ReadReloc { self.relocs.as_slice() }
+
+    fn name_at(self: &ObjectFile, start: u32, len: u32) []u8 {
+        self.names.as_slice().slice(start as usize, start as usize + len as usize) ?? ""
+    }
+
+    // ---- building, for the readers ----
+
+    /// Appends a section; `bytes` is empty for a zero-fill one, whose size is `size`.
+    pub(package) fn add_section(
+        self: &mut ObjectFile,
+        name: []u8,
+        bytes: []u8,
+        s: SectionShape,
+    ) ReadError!ReadSectionId {
+        let id = ReadSectionId.try_from(u32.try_from(self.sections.len()) ?? return Err(.Truncated))
+            ?? return Err(.Truncated)
+        let (name_start, name_len) = self.keep_name(name)?
+        let data_start = self.data.len() as u64
+        self.data.extend_from_slice(bytes)?
+        self.sections.push(ReadSection {
+            name_start,
+            name_len,
+            data_start,
+            kind: s.kind,
+            align: s.align,
+            size: if s.zero_fill { s.size } else { bytes.len as u64 },
+            zero_fill: s.zero_fill,
+        })?
+        Ok(id)
+    }
+
+    /// The bytes of section `id`, to clear a field whose value was an addend.
+    pub(package) fn section_bytes_mut(self: &mut ObjectFile, id: ReadSectionId) ?[]mut u8 {
+        let s = *self.sections.get(id.raw() as usize)?
+        if s.zero_fill { return None }
+        let start = usize.try_from(s.data_start)?
+        let end = start.checked_add(usize.try_from(s.size)?)?
+        let all = self.data.as_mut_slice()
+        if start <= end and end <= all.len { Some(all[start..end]) } else { None }
+    }
+
+    /// Appends a symbol.
+    pub(package) fn add_symbol(
+        self: &mut ObjectFile,
+        name: []u8,
+        sym: SymbolShape,
+    ) ReadError!ReadSymbolId {
+        let id = ReadSymbolId.try_from(u32.try_from(self.symbols.len()) ?? return Err(.Truncated))
+            ?? return Err(.Truncated)
+        let (name_start, name_len) = self.keep_name(name)?
+        self.symbols.push(ReadSymbol {
+            name_start,
+            name_len,
+            section: sym.section,
+            offset: sym.offset,
+            size: sym.size,
+            binding: sym.binding,
+            kind: sym.kind,
+        })?
+        Ok(id)
+    }
+
+    /// Appends a relocation.
+    pub(package) fn add_reloc(self: &mut ObjectFile, r: ReadReloc) ReadError!void {
+        Ok(self.relocs.push(r)?)
+    }
+
+    fn keep_name(self: &mut ObjectFile, name: []u8) ReadError!(u32, u32) {
+        let start = u32.try_from(self.names.len()) ?? return Err(.Truncated)
+        let len = u32.try_from(name.len) ?? return Err(.Truncated)
+        self.names.extend_from_slice(name)?
+        Ok((start, len))
+    }
+
+    // ---- the listing ----
+
+    /// A text listing for tests and debugging: a line per section (`section NAME kind align
+    /// size`), per symbol (`symbol NAME binding kind section+offset size`) and per relocation
+    /// (`reloc SECTION+offset kind/raw target+addend`), in file order.
+    pub fn listing(self: &ObjectFile, alloc: Allocator) FormatError!List(u8) {
+        var out = List(u8).init(alloc)
+        errdefer out.deinit()
+        for s in self.sections.as_slice() {
+            let kind = if s.kind is Some(k) { k.text() } else { "-" }
+            fmt(
+                "section {} {} {} {}\n",
+                self.section_name(&s),
+                kind,
+                s.align,
+                s.size,
+            ).append_to_bytes(&mut out)?
+        }
+        for sym in self.symbols.as_slice() {
+            let place = if sym.section is Some(id) and self.section(id) is Some(s) {
+                self.section_name(&s)
+            } else {
+                "undefined"
+            }
+            fmt(
+                "symbol {} {} {} {}+{} {}\n",
+                self.symbol_name(&sym),
+                sym.binding.text(),
+                sym.kind.text(),
+                place,
+                sym.offset,
+                sym.size,
+            ).append_to_bytes(&mut out)?
+        }
+        for r in self.relocs.as_slice() {
+            let s = self.section(r.section) ?? continue
+            let kind = if r.kind is Some(k) { k.text() } else { "-" }
+            let target = match r.to {
+                .Symbol(id) => if self.symbol(id) is Some(sym) {
+                    self.symbol_name(&sym)
+                } else {
+                    "?"
+                },
+                .Section(id) => if self.section(id) is Some(t) {
+                    self.section_name(&t)
+                } else {
+                    "?"
+                },
+            }
+            fmt(
+                "reloc {}+{} {}/{} {}{:+}\n",
+                self.section_name(&s),
+                r.offset,
+                kind,
+                r.raw,
+                target,
+                r.addend,
+            ).append_to_bytes(&mut out)?
+        }
+        Ok(out)
+    }
+
+    // ---- back to a builder ----
+
+    /// The builder that writes this object again: every section must have a `SectionKind` and
+    /// every relocation a `RelocKind` (else a `Bug`).  For the tests and tools that compare a
+    /// written object with what was built.
+    pub fn to_builder(self: &ObjectFile, ctx: &Ctx, alloc: Allocator) Stop!ObjectBuilder {
+        var b = ObjectBuilder.init(alloc)
+        errdefer b.deinit()
+        for s in self.sections.as_slice() {
+            let kind = s.kind ?? return Err(ctx.bug("a section that has no kind"))
+            b.touch(ctx, kind, s.align)?
+            if s.zero_fill {
+                _ = b.reserve(ctx, kind, s.size, 1)?
+            } else {
+                _ = b.append(ctx, kind, self.section_bytes(&s), 1)?
+            }
+        }
+        defer var ids = List(SymbolId).init(ctx.alloc())
+        for sym in self.symbols.as_slice() { ids.push(self.rebuild_symbol(ctx, &mut b, &sym)?)? }
+        for r in self.relocs.as_slice() { self.rebuild_reloc(ctx, &mut b, &r, ids.as_slice())? }
+        Ok(b)
+    }
+
+    fn rebuild_symbol(
+        self: &ObjectFile,
+        ctx: &Ctx,
+        b: &mut ObjectBuilder,
+        sym: &ReadSymbol,
+    ) Stop!SymbolId {
+        let place = match sym.section {
+            Some(id) => Some(Place { section: self.kind_of(ctx, id)?, offset: sym.offset }),
+            None => None,
+        }
+        b.add_symbol(ctx, SymbolDef {
+            name: self.symbol_name(sym),
+            place,
+            size: sym.size,
+            binding: sym.binding,
+            kind: sym.kind,
+        })
+    }
+
+    fn rebuild_reloc(
+        self: &ObjectFile,
+        ctx: &Ctx,
+        b: &mut ObjectBuilder,
+        r: &ReadReloc,
+        ids: []SymbolId,
+    ) Stop!void {
+        let kind = r.kind ?? return Err(ctx.bug("a relocation that has no kind"))
+        let to = match r.to {
+            .Symbol(id) => RelocTo.Symbol(
+                *(ids.get(id.raw() as usize) ?? return Err(ctx.bug("a symbol index out of range"))),
+            ),
+            .Section(id) => RelocTo.Section(self.kind_of(ctx, id)?),
+        }
+        b.add_reloc(ctx, self.kind_of(ctx, r.section)?, RelocAt {
+            offset: r.offset,
+            kind,
+            to,
+            addend: r.addend
+        })
+    }
+
+    fn kind_of(self: &ObjectFile, ctx: &Ctx, id: ReadSectionId) Stop!SectionKind {
+        let s = self.section(id) ?? return Err(ctx.bug("a section index out of range"))
+        Ok(s.kind ?? return Err(ctx.bug("a section that has no kind")))
+    }
+}
+
+/// What a reader knows of a section besides its name and bytes.
+pub const SectionShape = struct {
+    /// Its kind, when this directory writes such sections.
+    pub kind: ?SectionKind,
+    /// Its alignment.
+    pub align: u64,
+    /// True for a zero-fill section.
+    pub zero_fill: bool,
+    /// The size of a zero-fill section.
+    pub size: u64 = 0,
+}
+
+/// What a reader knows of a symbol besides its name.
+pub const SymbolShape = struct {
+    /// The defining section.
+    pub section: ?ReadSectionId,
+    /// The offset in it.
+    pub offset: u64,
+    /// The size.
+    pub size: u64,
+    /// Who sees it.
+    pub binding: Binding,
+    /// What it names.
+    pub kind: SymbolKind,
+}

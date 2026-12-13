@@ -1,0 +1,199 @@
+// syntax.pattern: patterns.
+//
+// Exports, for the grammar modules of this directory: `pattern_body`.
+//
+// Patterns share node kinds with expressions where they are written alike: a name is `Name`, a
+// literal its literal, `-1` a `Neg`, `a.B` a `Field`, `.V` a `DotName`, `V(p, q)` a `Call`,
+// `(p, q)` a `Tuple`, `lo..hi` a `Range`.  Their own kinds are `VarPat`, `OrPat`, `StructPat`,
+// `FieldPat` and `Rest`.  Whether a name binds or names a constant is not decided here.
+//
+// In a `comptime match` on a type the arms are types, so a pattern may also be a type form that
+// starts with an operator or a bracket (`[]u8`, `?T`, `*T`).  In a head a struct pattern needs
+// parentheses, as a struct literal does.
+
+import syntax.decl.starts_type
+import syntax.list.delimited
+import syntax.parser.Halt
+import syntax.parser.Parser
+import syntax.token.Tok
+import syntax.tree.Node
+import syntax.tree.NodeKind
+
+/// A pattern: alternatives joined by `|`.  `None` when none starts at the cursor (reported).
+pub(package) fn pattern_body(p: &mut Parser) Halt!?Node {
+    var left = alternative(p)? ?? return Ok(None)
+    while p.at(.Pipe) {
+        let main = p.bump()?
+        let right = alternative(p)?
+        left = p.two(.OrPat, main, Some(left), right)?
+    }
+    Ok(Some(left))
+}
+
+// A single pattern or a range of two literals.
+fn alternative(p: &mut Parser) Halt!?Node {
+    var low: ?Node = None
+    if not (p.at(.DotDot) or p.at(.DotDotEq)) {
+        low = single(p)?
+        if low is None { return Ok(None) }
+    }
+    if not (p.at(.DotDot) or p.at(.DotDotEq)) { return Ok(low) }
+    let main = p.bump()?
+    let high = if starts_bound(p) { single(p)? } else { None }
+    check_bound(p, low)?
+    check_bound(p, high)?
+    if low is None or high is None {
+        p.problem(
+            .UnexpectedToken,
+            main,
+            main,
+            &["a range pattern has both bounds"],
+            "write `lo..hi` or `lo..=hi`",
+        )?
+    }
+    Ok(Some(p.two(.Range, main, low, high)?))
+}
+
+// The ends of a range pattern are integer or character literals.
+fn check_bound(p: &mut Parser, bound: ?Node) Halt!void {
+    let found = bound ?? return Ok()
+    match p.kind_of(found) {
+        .IntLit | .FloatLit | .CharLit | .ByteLit | .Neg => Ok(),
+        _ => {
+            let at = p.first_of(found)
+            let message = "the end of a range pattern must be an integer or character literal"
+            p.problem(
+                .UnexpectedToken,
+                at,
+                at,
+                &[message],
+                "compare with the constant in an `if` inside the arm",
+            )
+        },
+    }
+}
+
+fn starts_bound(p: &Parser) bool {
+    match p.peek() {
+        .Int | .Float | .Char | .ByteChar | .Minus | .Ident => not p.on_new_line(),
+        _ => false,
+    }
+}
+
+fn literal(p: &mut Parser, kind: NodeKind) Halt!?Node { Ok(Some(p.leaf(kind, p.bump()?)?)) }
+
+fn single(p: &mut Parser) Halt!?Node {
+    match p.peek() {
+        .Ident => named(p),
+        .Dot => {
+            let first = p.here()
+            let dot = p.bump()?
+            if p.at(.Ident) { _ = p.bump()? } else { p.unexpected("a variant name after `.`")? }
+            let variant = p.leaf_to_prev(.DotName, dot)?
+            Ok(Some(destructured(p, variant, first)?))
+        },
+        .KwVar => {
+            let main = p.bump()?
+            _ = p.expect(.Ident, "a name")?
+            Ok(Some(p.leaf_to_prev(.VarPat, main)?))
+        },
+        .Minus => {
+            let main = p.bump()?
+            let number = if p.at(.Int) {
+                literal(p, .IntLit)?
+            } else if p.at(.Float) {
+                literal(p, .FloatLit)?
+            } else {
+                None
+            }
+            if number is None { p.unexpected("a number")? }
+            Ok(Some(p.one(.Neg, main, number)?))
+        },
+        .Int => literal(p, .IntLit),
+        .Float => literal(p, .FloatLit),
+        .Str => literal(p, .StrLit),
+        .HexStr => literal(p, .HexLit),
+        .Char => literal(p, .CharLit),
+        .ByteChar => literal(p, .ByteLit),
+        .KwTrue | .KwFalse => literal(p, .BoolLit),
+        .KwNull => literal(p, .NullLit),
+        .LParen => Ok(Some(tuple(p)?)),
+        _ => other(p),
+    }
+}
+
+// A type form as the pattern of a `comptime match` on a type; anything else is no pattern.
+fn other(p: &mut Parser) Halt!?Node {
+    if starts_type(p.peek()) or p.at(.KwComptime) { return p.nested(.Unary) }
+    p.unexpected("a pattern")?
+    Ok(None)
+}
+
+// `_`, a name, or a path, with an optional payload or field list.
+fn named(p: &mut Parser) Halt!?Node {
+    let first = p.here()
+    if p.word_at(0, "_") { return Ok(Some(p.leaf(.Underscore, p.bump()?)?)) }
+    var path = p.leaf(.Name, p.bump()?)?
+    while p.at(.Dot) and p.kind_at(1) == .Ident {
+        _ = p.bump()?
+        let name = p.bump()?
+        path = p.one(.Field, name, Some(path))?
+    }
+    Ok(Some(destructured(p, path, first)?))
+}
+
+// The payload patterns `( .. )` or the field patterns `{ .. }` after the path `path`.
+fn destructured(p: &mut Parser, path: Node, first: Tok) Halt!Node {
+    if p.on_new_line() { return Ok(path) }
+    if p.at(.LParen) {
+        let open = p.bump()?
+        let base = p.base()
+        p.push(Some(path))?
+        _ = delimited(p, open, .RParen, .Pattern)?
+        return p.run(.Call, open, base, first)
+    }
+    if not p.at(.LBrace) or p.no_struct { return Ok(path) }
+    let open = p.bump()?
+    let base = p.base()
+    p.push(Some(path))?
+    let saved = p.no_struct
+    p.no_struct = false
+    while not p.at(.RBrace) and not p.at(.Eof) {
+        let before = p.here()
+        p.push(field_pattern(p)?)?
+        if p.here() == before { p.push(p.skip(.Element(.RBrace))?)? }
+        if p.eat(.Comma)? is None and not p.at(.RBrace) {
+            p.unexpected("`,` or `}`")?
+            if p.on_new_line() { break }
+        }
+    }
+    p.no_struct = saved
+    _ = p.expect_close(.RBrace, open)?
+    p.run(.StructPat, open, base, first)
+}
+
+// `[var] NAME [: PATTERN]`, or `..` for the fields not named.
+fn field_pattern(p: &mut Parser) Halt!?Node {
+    if p.at(.DotDot) { return Ok(Some(p.leaf(.Rest, p.bump()?)?)) }
+    let first = p.here()
+    if p.at(.KwVar) { _ = p.bump()? }
+    if not p.at(.Ident) {
+        p.unexpected("a field name")?
+        if p.here() == first { return Ok(None) }
+        return Ok(Some(p.one(.FieldPat, first, None)?))
+    }
+    _ = p.bump()?
+    let inner = if p.eat(.Colon)? is Some(_) { p.nested(.Pattern)? } else { None }
+    Ok(Some(p.one(.FieldPat, first, inner)?))
+}
+
+fn tuple(p: &mut Parser) Halt!Node {
+    let open = p.bump()?
+    let base = p.base()
+    let trailing_comma = delimited(p, open, .RParen, .Pattern)?
+    if p.pushed(base) == 1 and not trailing_comma {
+        let inner = p.pop()
+        return p.one(.Paren, open, inner)
+    }
+    p.run(.Tuple, open, base, open)
+}

@@ -1,0 +1,636 @@
+// backend.obj.builder: an object file under construction, independent of its format.
+//
+// Exports, each imported by name (`import backend.obj.builder.ObjectBuilder`): `ObjectBuilder`,
+// `SymbolId`, `Symbol`, `SymbolDef`, `SymbolDetail`, `Place`, `Reloc`, `RelocAt`, `RelocTo`.
+//
+// The encoders append code and data to sections, name places with symbols and record relocations;
+// `write_elf` and `write_macho` then lay the object out.  Names are the language's linker names
+// (`main`, not `_main`): a format's decoration is its writer's.  Symbols and relocations are kept
+// in the order they were added, which is the order the writers emit, so the same calls give the
+// same bytes.
+
+import backend.obj.kinds.Binding
+import backend.obj.kinds.RelocKind
+import backend.obj.kinds.SECTION_COUNT
+import backend.obj.kinds.SECTION_KINDS
+import backend.obj.kinds.SectionKind
+import backend.obj.kinds.SymbolKind
+import backend.obj.testctx.TestCtx
+import base.ctx.Ctx
+import base.stop.Stop
+import std.testing
+import std.testing.expect
+import targets.arch.Arch
+
+/// A symbol of one `ObjectBuilder`.
+pub const SymbolId = distinct(.niche) u32
+
+/// A position inside a section.
+pub const Place = struct {
+    /// The section.
+    pub section: SectionKind,
+    /// The byte offset from the section's start.
+    pub offset: u64,
+}
+
+/// What `ObjectBuilder.add_symbol` records.
+pub const SymbolDef = struct {
+    /// The linker name; copied.
+    pub name: []u8,
+    /// Where the symbol is defined; `None` for a symbol another object defines.
+    pub place: ?Place = None,
+    /// The size in bytes of what it names (0 when unknown).
+    pub size: u64 = 0,
+    /// Who sees it.
+    pub binding: Binding = .Global,
+    /// What it names.
+    pub kind: SymbolKind = .Untyped,
+}
+
+/// A recorded symbol.  Its name is `ObjectBuilder.name(id)`.
+pub const Symbol = struct {
+    name_start: u32,
+    name_len: u32,
+    /// Where it is defined; `None` when undefined.
+    pub place: ?Place,
+    /// The size in bytes of what it names.
+    pub size: u64,
+    /// Who sees it.
+    pub binding: Binding,
+    /// What it names.
+    pub kind: SymbolKind,
+}
+
+/// What a relocation refers to.
+pub const RelocTo = enum {
+    /// A symbol of the object.
+    Symbol(SymbolId),
+    /// The start of a section of the object.  In ELF, DWARF's references between its sections
+    /// are such relocations; in Mach-O they are the offsets themselves, with no relocation (its
+    /// linker leaves DWARF alone), and a section target is only for `Abs64` and `Abs32`.
+    Section(SectionKind),
+}
+
+/// A field to patch when the object is linked.  At most 32 bytes.
+pub const Reloc = struct {
+    /// The section patched.
+    pub section: SectionKind,
+    /// The patched field's offset in it.
+    pub offset: u64,
+    /// How the field is patched.
+    pub kind: RelocKind,
+    /// The target `S`.
+    pub to: RelocTo,
+    /// The addend `A`.
+    pub addend: i64,
+}
+
+/// An object file under construction: the sections used (at most one per `SectionKind`), symbols
+/// and relocations.  Linear: `deinit` frees it.
+pub const ObjectBuilder = linear struct {
+    // Per section kind: the bytes (none for a zero-fill kind), the size of a zero-fill kind, the
+    // alignment, and whether the section is part of the object.
+    contents: [SECTION_COUNT]List(u8),
+    zero_sizes: [SECTION_COUNT]u64,
+    aligns: [SECTION_COUNT]u64,
+    present: [SECTION_COUNT]bool,
+    symbols: List(Symbol),
+    names: List(u8),
+    relocs: List(Reloc),
+
+    /// An empty object whose tables grow in `alloc`.
+    pub fn init(alloc: Allocator) ObjectBuilder {
+        ObjectBuilder {
+            contents: empty_contents(alloc),
+            zero_sizes: [0u64] ** SECTION_COUNT,
+            aligns: [1u64] ** SECTION_COUNT,
+            present: [false] ** SECTION_COUNT,
+            symbols: List(Symbol).init(alloc),
+            names: List(u8).init(alloc),
+            relocs: List(Reloc).init(alloc),
+        }
+    }
+
+    /// Frees the object.
+    pub fn deinit(self: ObjectBuilder) void {
+        let ObjectBuilder {
+            contents,
+            zero_sizes: _,
+            aligns: _,
+            present: _,
+            symbols,
+            names,
+            relocs,
+        } = self
+        for bytes in contents { bytes.deinit() }
+        symbols.deinit()
+        names.deinit()
+        relocs.deinit()
+    }
+
+    // ---- sections ----
+
+    /// Makes section `kind` part of the object even while it is empty, aligned to at least
+    /// `align` (a power of two).
+    pub fn touch(self: &mut ObjectBuilder, ctx: &Ctx, kind: SectionKind, align: u64) Stop!void {
+        if align == 0 or align & (align - 1) != 0 {
+            return Err(ctx.bug("a section alignment that is not a power of two"))
+        }
+        let i = kind.index()
+        self.present[i] = true
+        if align > self.aligns[i] { self.aligns[i] = align }
+        Ok()
+    }
+
+    /// Appends `bytes` to section `kind` at the next multiple of `align` (zeros before them) and
+    /// returns their offset.  A zero-fill section takes only `reserve`.
+    pub fn append(
+        self: &mut ObjectBuilder,
+        ctx: &Ctx,
+        kind: SectionKind,
+        bytes: []u8,
+        align: u64,
+    ) Stop!u64 {
+        if kind.is_zero_fill() { return Err(ctx.bug("bytes appended to a zero-fill section")) }
+        let offset = self.pad(ctx, kind, align)?
+        self.contents[kind.index()].extend_from_slice(bytes)?
+        Ok(offset)
+    }
+
+    /// Reserves `size` zero bytes in section `kind` at the next multiple of `align` and returns
+    /// their offset.
+    pub fn reserve(
+        self: &mut ObjectBuilder,
+        ctx: &Ctx,
+        kind: SectionKind,
+        size: u64,
+        align: u64,
+    ) Stop!u64 {
+        let offset = self.pad(ctx, kind, align)?
+        let end = offset.checked_add(size) ?? return Err(ctx.bug("a section of 2^64 bytes or more"))
+        self.grow_to(kind, end)?
+        Ok(offset)
+    }
+
+    // Marks the section present, raises its alignment and pads it to a multiple of `align`.
+    fn pad(self: &mut ObjectBuilder, ctx: &Ctx, kind: SectionKind, align: u64) Stop!u64 {
+        self.touch(ctx, kind, align)?
+        let size = self.section_size(kind)
+        let rest = size & (align - 1)
+        let padding = if rest == 0 { 0 } else { align - rest }
+        let offset = size.checked_add(padding)
+            ?? return Err(ctx.bug("a section of 2^64 bytes or more"))
+        self.grow_to(kind, offset)?
+        Ok(offset)
+    }
+
+    // Extends section `kind` with zeros to `size` bytes.
+    fn grow_to(self: &mut ObjectBuilder, kind: SectionKind, size: u64) Stop!void {
+        let i = kind.index()
+        if kind.is_zero_fill() {
+            self.zero_sizes[i] = size
+            return Ok()
+        }
+        let want = usize.try_from(size) ?? return Err(.OutOfMemory)
+        let have = self.contents[i].len()
+        if want > have { self.contents[i].push_n(want - have, 0)? }
+        Ok()
+    }
+
+    /// The bytes of section `kind`, to patch in place (empty for a zero-fill section).
+    pub fn bytes_mut(self: &mut ObjectBuilder, kind: SectionKind) []mut u8 {
+        self.contents[kind.index()].as_mut_slice()
+    }
+
+    /// The bytes of section `kind` (empty for a zero-fill section).
+    pub fn bytes(self: &ObjectBuilder, kind: SectionKind) []u8 {
+        self.contents[kind.index()].as_slice()
+    }
+
+    /// True when section `kind` is part of the object.
+    pub fn has_section(self: &ObjectBuilder, kind: SectionKind) bool { self.present[kind.index()] }
+
+    /// The size of section `kind` in bytes.
+    pub fn section_size(self: &ObjectBuilder, kind: SectionKind) u64 {
+        let i = kind.index()
+        if kind.is_zero_fill() { self.zero_sizes[i] } else { self.contents[i].len() as u64 }
+    }
+
+    /// The alignment of section `kind`: the largest asked of it, at least 1.
+    pub fn section_align(self: &ObjectBuilder, kind: SectionKind) u64 { self.aligns[kind.index()] }
+
+    /// The number of sections in the object.
+    pub fn section_count(self: &ObjectBuilder) u32 {
+        var n: u32 = 0
+        for kind in SECTION_KINDS { if self.has_section(kind) { n += 1 } }
+        n
+    }
+
+    // ---- symbols ----
+
+    /// Records a symbol; a defined one must lie inside its section (its end at the latest).
+    pub fn add_symbol(self: &mut ObjectBuilder, ctx: &Ctx, def: SymbolDef) Stop!SymbolId {
+        let raw = u32.try_from(self.symbols.len()) ?? return Err(ctx.bug("more than 2^32 symbols"))
+        let id = SymbolId.try_from(raw) ?? return Err(ctx.bug("more than 2^32 symbols"))
+        let name_start = u32.try_from(self.names.len())
+            ?? return Err(ctx.bug("symbol names over 4 GiB"))
+        let name_len = u32.try_from(def.name.len) ?? return Err(ctx.bug("symbol names over 4 GiB"))
+        if def.name.len == 0 { return Err(ctx.bug("a symbol without a name")) }
+        if def.place is None and def.binding == .Local {
+            return Err(ctx.bug("an undefined local symbol"))
+        }
+        if def.place is Some(place) { self.check_place(ctx, place)? }
+        self.names.extend_from_slice(def.name)?
+        self.symbols.push(Symbol {
+            name_start,
+            name_len,
+            place: def.place,
+            size: def.size,
+            binding: def.binding,
+            kind: def.kind,
+        })?
+        Ok(id)
+    }
+
+    /// Defines a symbol recorded as undefined: the encoder met a call before the callee.
+    pub fn define(
+        self: &mut ObjectBuilder,
+        ctx: &Ctx,
+        id: SymbolId,
+        place: Place,
+        size: u64,
+    ) Stop!void {
+        self.check_place(ctx, place)?
+        let sym = self.symbols.get_mut(id.raw() as usize)
+            ?? return Err(ctx.bug("a symbol id of another object"))
+        if sym.place is Some(_) { return Err(ctx.bug("a symbol defined twice")) }
+        sym.place = Some(place)
+        sym.size = size
+        Ok()
+    }
+
+    fn check_place(self: &ObjectBuilder, ctx: &Ctx, place: Place) Stop!void {
+        if not self.has_section(place.section) or place.offset > self.section_size(place.section) {
+            return Err(ctx.bug("a symbol outside its section"))
+        }
+        Ok()
+    }
+
+    /// The symbols in the order they were added; `SymbolId` `i` is the `i`-th.
+    pub fn symbols(self: &ObjectBuilder) []Symbol { self.symbols.as_slice() }
+
+    /// The symbol `id`, `None` for an id of another object.
+    pub fn symbol(self: &ObjectBuilder, id: SymbolId) ?Symbol {
+        Some(*self.symbols.get(id.raw() as usize)?)
+    }
+
+    /// The name of symbol `sym`.
+    pub fn name(self: &ObjectBuilder, sym: &Symbol) []u8 {
+        let start = sym.name_start as usize
+        self.names.as_slice().slice(start, start + sym.name_len as usize) ?? ""
+    }
+
+    // ---- relocations ----
+
+    /// Records a relocation of the field at `offset` in section `section`.  The field must lie in
+    /// the section's bytes; a symbol target must be a symbol of this object.
+    pub fn add_reloc(
+        self: &mut ObjectBuilder,
+        ctx: &Ctx,
+        section: SectionKind,
+        reloc: RelocAt,
+    ) Stop!void {
+        if section.is_zero_fill() { return Err(ctx.bug("a relocation in a zero-fill section")) }
+        let end = reloc.offset.checked_add(reloc.kind.width())
+            ?? return Err(ctx.bug("a relocation outside its section"))
+        if end > self.section_size(section) {
+            return Err(ctx.bug("a relocation outside its section"))
+        }
+        match reloc.to {
+            .Symbol(id) => if self.symbol(id) is None {
+                return Err(ctx.bug("a symbol id of another object"))
+            },
+            .Section(kind) => if not self.has_section(kind) {
+                return Err(ctx.bug("a relocation to a missing section"))
+            },
+        }
+        self.relocs.push(Reloc {
+            section,
+            offset: reloc.offset,
+            kind: reloc.kind,
+            to: reloc.to,
+            addend: reloc.addend,
+        })?
+        Ok()
+    }
+
+    /// A bug unless every relocation fits `arch` and the bits it patches are zero, which is what
+    /// the writers assume.
+    pub fn check_relocs(self: &ObjectBuilder, ctx: &Ctx, arch: Arch) Stop!void {
+        for r in self.relocs.as_slice() {
+            if r.kind.arch() is Some(a) and a != arch {
+                return Err(ctx.bug("a relocation of another architecture"))
+            }
+            let field = self.field(&r) ?? return Err(ctx.bug("a relocation outside its section"))
+            if field & r.kind.field_mask() != 0 {
+                return Err(ctx.bug("a relocated field that is not zero"))
+            }
+        }
+        Ok()
+    }
+
+    /// The little-endian value of the field `r` patches; `None` outside the section.
+    pub fn field(self: &ObjectBuilder, r: &Reloc) ?u64 {
+        let start = usize.try_from(r.offset)?
+        let bytes = self.bytes(r.section).slice(start, start.checked_add(r.kind.width() as usize)?)?
+        var x: u64 = 0
+        for (i, b) in bytes.enumerate() { x |= (b as u64).shl_wrapping((i * 8).truncate(u32)) }
+        Some(x)
+    }
+
+    /// Every relocation in the order added.
+    pub fn relocs(self: &ObjectBuilder) []Reloc { self.relocs.as_slice() }
+
+    /// The number of relocations of section `kind`.
+    pub fn reloc_count(self: &ObjectBuilder, kind: SectionKind) u32 {
+        var n: u32 = 0
+        for r in self.relocs.as_slice() { if r.section == kind { n += 1 } }
+        n
+    }
+
+    // ---- comparison ----
+
+    /// True when `other` holds the same object: the same sections; the same local symbols in the
+    /// same order and the same other symbols, matched by name (a format may reorder them); and per
+    /// section the same relocations in the same order, their targets compared by what they name.
+    pub fn same_as(self: &ObjectBuilder, other: &ObjectBuilder, detail: SymbolDetail) bool {
+        for kind in SECTION_KINDS {
+            if self.has_section(kind) != other.has_section(kind) { return false }
+            if self.section_size(kind) != other.section_size(kind) { return false }
+            if self.section_align(kind) != other.section_align(kind) { return false }
+            if self.bytes(kind) != other.bytes(kind) { return false }
+        }
+        self.same_symbols(other, detail) and self.same_relocs(other, detail)
+    }
+
+    fn same_symbols(self: &ObjectBuilder, other: &ObjectBuilder, detail: SymbolDetail) bool {
+        if self.symbols.len() != other.symbols.len() { return false }
+        var theirs = other.locals()
+        for sym in self.symbols.as_slice() {
+            if sym.binding == .Local {
+                let next = theirs.next() ?? return false
+                if not same_symbol(self, &sym, other, &next, detail) { return false }
+            } else {
+                let found = other.global_named(self.name(&sym)) ?? return false
+                if not same_symbol(self, &sym, other, &found, detail) { return false }
+            }
+        }
+        theirs.next() is None
+    }
+
+    fn same_relocs(self: &ObjectBuilder, other: &ObjectBuilder, detail: SymbolDetail) bool {
+        for kind in SECTION_KINDS {
+            if self.reloc_count(kind) != other.reloc_count(kind) { return false }
+            var j: usize = 0
+            for a in self.relocs.as_slice() {
+                if a.section != kind { continue }
+                let b = next_in(other.relocs.as_slice(), kind, &mut j) ?? return false
+                if not same_reloc(self, &a, other, &b, detail) { return false }
+            }
+        }
+        true
+    }
+
+    // The local symbols in order.
+    fn locals(self: &ObjectBuilder) LocalIter {
+        LocalIter { symbols: self.symbols.as_slice(), next_index: 0 }
+    }
+
+    // The first symbol that is not local named `name`.
+    fn global_named(self: &ObjectBuilder, name: []u8) ?Symbol {
+        for sym in self.symbols.as_slice() {
+            if sym.binding != .Local and self.name(&sym) == name { return Some(sym) }
+        }
+        None
+    }
+}
+
+/// A relocation as `ObjectBuilder.add_reloc` takes it.
+pub const RelocAt = struct {
+    /// The patched field's offset in the section.
+    pub offset: u64,
+    /// How the field is patched.
+    pub kind: RelocKind,
+    /// The target `S`.
+    pub to: RelocTo,
+    /// The addend `A`.
+    pub addend: i64 = 0,
+}
+
+// The first relocation of section `kind` at or after `*from`; `*from` moves past it.
+fn next_in(relocs: []Reloc, kind: SectionKind, from: &mut usize) ?Reloc {
+    while *from < relocs.len {
+        let r = relocs[*from]
+        *from += 1
+        if r.section == kind { return Some(r) }
+    }
+    None
+}
+
+fn same_reloc(
+    ab: &ObjectBuilder,
+    a: &Reloc,
+    bb: &ObjectBuilder,
+    b: &Reloc,
+    detail: SymbolDetail,
+) bool {
+    if a.offset != b.offset or a.kind != b.kind or a.addend != b.addend { return false }
+    match (a.to, b.to) {
+        (.Section(x), .Section(y)) => x == y,
+        (.Symbol(x), .Symbol(y)) => {
+            let sx = ab.symbol(x) ?? return false
+            let sy = bb.symbol(y) ?? return false
+            same_symbol(ab, &sx, bb, &sy, detail)
+        },
+        (.Section(_), .Symbol(_)) | (.Symbol(_), .Section(_)) => false,
+    }
+}
+
+// The local symbols of a builder, in order.
+const LocalIter = struct {
+    symbols: []Symbol,
+    next_index: usize,
+
+    fn next(self: &mut LocalIter) ?Symbol {
+        while self.next_index < self.symbols.len {
+            let sym = self.symbols[self.next_index]
+            self.next_index += 1
+            if sym.binding == .Local { return Some(sym) }
+        }
+        None
+    }
+}
+
+/// How much of a symbol `ObjectBuilder.same_as` compares.
+pub const SymbolDetail = enum {
+    /// Everything.
+    Full,
+    /// Name, place and binding, and whether it is thread-local: what Mach-O records (it has no
+    /// symbol sizes and no function or object types).
+    MachO,
+}
+
+fn same_symbol(
+    ab: &ObjectBuilder,
+    a: &Symbol,
+    bb: &ObjectBuilder,
+    b: &Symbol,
+    detail: SymbolDetail,
+) bool {
+    if ab.name(a) != bb.name(b) or a.place != b.place or a.binding != b.binding { return false }
+    match detail {
+        .Full => a.size == b.size and a.kind == b.kind,
+        .MachO => (a.kind == .ThreadLocal) == (b.kind == .ThreadLocal),
+    }
+}
+
+fn empty_contents(alloc: Allocator) [SECTION_COUNT]List(u8) {
+    [
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+        List(u8).init(alloc),
+    ]
+}
+
+// ---- tests ----
+
+fn build_small(ctx: &Ctx, b: &mut ObjectBuilder) Stop!SymbolId {
+    let at = b.append(ctx, .Code, &[0x90u8, 0xc3], 16)?
+    let main = b.add_symbol(ctx, SymbolDef {
+        name: "main",
+        place: Some(Place { section: .Code, offset: at }),
+        size: 2,
+        kind: .Function,
+    })?
+    let puts = b.add_symbol(ctx, SymbolDef { name: "puts" })?
+    _ = b.append(ctx, .Code, &[0xe8u8, 0, 0, 0, 0], 1)?
+    b.add_reloc(ctx, .Code, RelocAt { offset: 3, kind: .X86Call32, to: .Symbol(puts), addend: -4 })?
+    _ = b.reserve(ctx, .Zero, 24, 8)?
+    Ok(main)
+}
+
+test "a builder keeps sections, symbols and relocations as added" (alloc: Allocator) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    defer var b = ObjectBuilder.init(alloc)
+    let main = build_small(&ctx, &mut b)
+    _ = ctx.finish()
+    let main = main?
+    expect b.section_size(.Code) == 7 and b.section_align(.Code) == 16
+    expect b.section_size(.Zero) == 24 and b.bytes(.Zero).len == 0
+    expect b.has_section(.Code) and b.has_section(.Zero) and not b.has_section(.Data)
+    expect b.section_count() == 2
+    let sym = b.symbol(main) ?? return Err(testing.fail("no symbol"))
+    expect b.name(&sym) == "main" and sym.kind == .Function
+    expect b.relocs().len == 1 and b.reloc_count(.Code) == 1
+}
+
+test "padding is zeros up to the alignment" (alloc: Allocator) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    defer var b = ObjectBuilder.init(alloc)
+    let first = b.append(&ctx, .Data, &[1u8], 1)
+    let second = b.append(&ctx, .Data, &[2u8], 8)
+    let zero_a = b.reserve(&ctx, .Zero, 3, 1)
+    let zero_b = b.reserve(&ctx, .Zero, 4, 4)
+    _ = ctx.finish()
+    expect first? == 0 and second? == 8 and zero_a? == 0 and zero_b? == 4
+    expect b.bytes(.Data) == &[1u8, 0, 0, 0, 0, 0, 0, 0, 2]
+    expect b.section_size(.Zero) == 8
+}
+
+test "misuse is a bug, not an object" (alloc: Allocator) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    defer var b = ObjectBuilder.init(alloc)
+    let odd = b.append(&ctx, .Data, &[1u8], 3)
+    let zero = b.append(&ctx, .Zero, &[1u8], 1)
+    let local = b.add_symbol(&ctx, SymbolDef { name: "x", binding: .Local })
+    let outside = b.add_symbol(&ctx, SymbolDef {
+        name: "y",
+        place: Some(Place { section: .Code, offset: 0 })
+    })
+    let reloc = b.add_reloc(&ctx, .Data, RelocAt { offset: 0, kind: .Abs64, to: .Section(.Data) })
+    let reason = ctx.finish()
+    expect odd is Err(Stop.Bug) and zero is Err(Stop.Bug) and local is Err(Stop.Bug)
+    expect outside is Err(Stop.Bug) and reloc is Err(Stop.Bug)
+    expect reason is Some(_)
+}
+
+test "a symbol met before its definition is defined later" (alloc: Allocator) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    defer var b = ObjectBuilder.init(alloc)
+    let made = later_definition(&ctx, &mut b)
+    _ = ctx.finish()
+    let id = made?
+    let sym = b.symbol(id) ?? return Err(testing.fail("no symbol"))
+    expect sym.place == Some(Place { section: .Code, offset: 4 }) and sym.size == 4
+}
+
+fn later_definition(ctx: &Ctx, b: &mut ObjectBuilder) Stop!SymbolId {
+    let f = b.add_symbol(ctx, SymbolDef { name: "f", kind: .Function })?
+    let at = b.append(ctx, .Code, &[0u8, 0, 0, 0, 1, 2, 3, 4], 4)?
+    b.define(ctx, f, Place { section: .Code, offset: at + 4 }, 4)?
+    Ok(f)
+}
+
+test "two builders made by the same calls are the same" (alloc: Allocator) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    defer var a = ObjectBuilder.init(alloc)
+    defer var b = ObjectBuilder.init(alloc)
+    let made_a = build_small(&ctx, &mut a)
+    let made_b = build_small(&ctx, &mut b)
+    let changed = b.append(&ctx, .Code, &[0u8], 1)
+    _ = ctx.finish()
+    _ = made_a?
+    _ = made_b?
+    _ = changed?
+    expect not a.same_as(&b, .Full)
+    expect a.same_as(&a, .Full)
+}
+
+test "a relocation record is at most 32 bytes" {
+    expect Reloc.size <= 32
+}
+
+test "relocated fields must be zero and of the target's architecture" (alloc: Allocator) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    defer var b = ObjectBuilder.init(alloc)
+    let made = build_small(&ctx, &mut b)
+    let fine = b.check_relocs(&ctx, .X86_64)
+    let wrong_arch = b.check_relocs(&ctx, .Aarch64)
+    let code = b.bytes_mut(.Code)
+    if code.len > 3 { code[3] = 1 }
+    let dirty = b.check_relocs(&ctx, .X86_64)
+    _ = ctx.finish()
+    _ = made?
+    expect fine is Ok(_) and wrong_arch is Err(Stop.Bug) and dirty is Err(Stop.Bug)
+}

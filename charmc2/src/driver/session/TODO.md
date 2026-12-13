@@ -38,3 +38,15 @@ Layer 8.  Depends on: every layer below, `jobs`, `driver/cache`.  Milestone 1.
   outputs.
 - A revision test: edit, update, check, repeated 100 times over a fixture project with random single-file
   edits, always equals a fresh session's report on the same files.
+
+## Rules the query engine and the pool hand to the session
+
+- The pool outlives every generation of the engine (parked futures are released with their generation).
+- When any job ends with a real stop (not `Abandoned`), the session is cancelled at once: members of a cycle
+  that are parked wait for the cycle to close and rely on cancellation to be released.
+- A stop of `Exhausted` is reported as a fatal error that names the limit and how to raise it; `Bug` and
+  `Unimplemented` as the conventions in `charmc2/TODO.md` say.
+- Each job gets its own `Db` (the engine's per-job handle); a compute function never hands its `get`s to jobs
+  it spawns.
+- After each revision the session asks `engine.wasteful()` and takes `next_compact()` instead of `next()` when
+  it says so.

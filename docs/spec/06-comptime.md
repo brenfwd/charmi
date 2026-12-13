@@ -192,6 +192,27 @@ So `f({ a + b })` with a normal parameter is still an ordinary block argument; o
 5. Unterminated group: error `M0002` pointing at the opening brace, with a note at end of file.
 6. Tokens that are not valid Charmi tokens (e.g. `<div>` is fine, but a stray `@#` is not) are lexed as `Token.Punct` single characters so DSLs can use them. An unterminated string or char (`Don't`, a lone `"`) is one `Punct` token of one byte (two for `b'`) plus an `S0003` that is kept like the other errors in a group: it is reported only when the group is read as code, so a DSL's apostrophes and quotes never end or break the group.
 
+**Two kinds of brace group.**  Each is one token.  A *raw group* is lexed with rules 1 to 6: a call argument that
+starts with `{`, and the braces directly after a call's `)` that are no struct literal.  A *code group* is ordinary
+tokens with braces matched, `\{` and `\}` as text: the body of `quote`, the braces after a name or a method path that
+are no struct literal (2, "Braces after an operand"), and a method macro's braces in a head.  In a code group the
+lexer's errors are reported at once (S0003, S0005, S0006), a `//` is always a comment, and the file ending inside it is
+S0002 at its `{`; in a raw group they are kept until the group is read as code, and the file ending inside it is M0002.
+In a `quote` body `(` and `[` must balance too (S0002 at the opener, S0001 at a stray closer).
+
+Observed (`tok` takes `Tokens`, `d.m` is a method macro, `P` is a struct):
+
+| Input | Result |
+| --- | --- |
+| `if d.m { x } == 0 { .. }`, `while d.m { x }? == 0 { .. }` | the macro call, then the body |
+| `if tok() { x } == 0 { .. }`, `if tok { x } == 0 { .. }` | `{ x }` is the body (S0001 at what follows) |
+| `if match s.kind { .. } { .. }` | read as the macro call `s.kind { .. }` (S0001): write `match (s.kind) { .. }` |
+| `tok { a: 1 b: 2 }`, `d.m { a: 1 + }`, `P { 1 }`, `tok { color: red; }`, `tok() { a b c }` | no syntax error: a brace group |
+| `P { a: 1 + }`, `P { a: 1; }`, `P { a: 1 b: 2 }` | S0001 at the bad token, once `P` is known to be no macro |
+| `tok { é }` | S0006 at once: a code group |
+| `tok { a: 1, 'x }` | S0003 at once: a code group |
+| `tok { see https://x.org/{id} \} done }` | the `//` is a comment: S0002 at the `{` |
+
 **Getting code out: splicing.** A call to a comptime function returning `Tokens` or `Ast(K)` in a position that expects code is expanded in place:
 
 - In expression position, the result is parsed as `Expr`; in statement position as `Stmt`(s); at module level as `Item`(s); in type position as `Type`.
@@ -237,5 +258,5 @@ const Handshake = packet {
 }
 ```
 
-**Implementation notes:** the lexer emits `Group` tokens only for brace groups in argument position (after `(` or `,` in a call, or directly after a call's `)`); everywhere else braces are parsed normally. The parser stores such arguments as `RawGroup(tokens, span)`; the checker converts them per the table above once the callee's signature is known. The comptime interpreter needs `Tokens`, `Ast`, and `quote` as built-in value kinds.
+**Implementation notes:** the lexer makes a raw group only for a brace group in argument position (after `(` or `,` in a call, or directly after a call's `)`) and a code group only where the paragraph above says; everywhere else braces are parsed normally. The parser stores either as one `RawGroup` node of one token, which says how it was lexed; the checker converts them per the table above once the callee's signature is known. The comptime interpreter needs `Tokens`, `Ast`, and `quote` as built-in value kinds.
 

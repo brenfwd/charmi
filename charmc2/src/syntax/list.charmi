@@ -1,0 +1,112 @@
+// syntax.list: comma-separated lists between delimiters.
+//
+// Exports, for the grammar modules of this directory: `Element`, `sequence`, `delimited`.
+//
+// Every list in parentheses, brackets or capture bars is parsed here: elements separated by
+// `,`, a trailing `,` allowed, line breaks insignificant.  A list that is not closed ends at a
+// line that goes on without a comma, so one missing `)` does not swallow the rest of the file.
+
+import syntax.braces.raw_group
+import syntax.control.capture
+import syntax.parser.Halt
+import syntax.parser.Parser
+import syntax.token.Tok
+import syntax.token.TokenKind
+import syntax.tree.Node
+import syntax.types.distinct_option
+
+/// What the elements of a list are.
+pub const Element = enum {
+    /// Expressions: a tuple, an array literal, payload types.
+    Expr,
+    /// Call arguments: an argument that starts with `{` is a raw brace group.
+    Arg,
+    /// Arguments of an attribute or a builtin: expressions and `name = value`.
+    AttrArg,
+    /// Parameters.
+    Param,
+    /// Patterns.
+    Pattern,
+    /// Captures of a closure.
+    Capture,
+    /// Options of a `distinct`.
+    DistinctOption,
+}
+
+fn element(p: &mut Parser, what: Element) Halt!?Node {
+    match what {
+        .Expr => p.nested(.Expr),
+        .Arg => {
+            if not p.at(.LBrace) { return p.nested(.Expr) }
+            let group = raw_group(p)?
+            if p.at(.Comma) or p.at(.RParen) { return Ok(Some(group)) }
+            p.plant(group)
+            p.nested(.Expr)
+        },
+        .AttrArg => {
+            if p.at(.KwPackage) {
+                let word = p.bump()?
+                return Ok(Some(p.leaf(.Name, word)?))
+            }
+            let value = p.nested(.Expr)?
+            if value is None or not p.at(.Eq) { return Ok(value) }
+            let main = p.bump()?
+            let given = p.nested(.Expr)?
+            Ok(Some(p.two(.Assign, main, value, given)?))
+        },
+        .Param => p.nested(.Param),
+        .Pattern => p.nested(.Pattern),
+        .Capture => capture(p),
+        .DistinctOption => distinct_option(p),
+    }
+}
+
+fn close_text(close: TokenKind) []u8 {
+    match close {
+        .RParen => "`,` or `)`",
+        .RBracket => "`,` or `]`",
+        .Pipe => "`,` or `|`",
+        _ => "`,`",
+    }
+}
+
+/// Parses elements up to `close`, which is left for the caller, and pushes them.  False when the
+/// list was reported as malformed: what follows a missing `,` is skipped up to the next `,`, the
+/// closing token or the end of the line.
+pub(package) fn sequence(p: &mut Parser, close: TokenKind, what: Element) Halt!bool {
+    while not p.at(close) and not p.at(.Eof) {
+        let before = p.here()
+        let node = element(p, what)?
+        if node is Some(_) { p.push(node)? }
+        if p.here() == before {
+            let junk = p.skip(.Element(close))?
+            if junk is None { return Ok(false) }
+            p.push(junk)?
+        }
+        if p.at(.Comma) {
+            _ = p.bump()?
+            continue
+        }
+        if p.at(close) or p.at(.Eof) { break }
+        p.unexpected(close_text(close))?
+        p.push(p.skip(.Element(close))?)?
+        if p.eat(.Comma)? is None { return Ok(false) }
+    }
+    Ok(true)
+}
+
+/// Parses the elements of the list opened by the token `open`, already taken, and its closing
+/// token.  Inside, a `{` after a name may open a struct literal again and line breaks mean
+/// nothing.  True when the last element is followed by a `,`.
+pub(package) fn delimited(p: &mut Parser, open: Tok, close: TokenKind, what: Element) Halt!bool {
+    let no_struct = p.no_struct
+    let lines_matter = p.lines_matter
+    p.no_struct = false
+    p.lines_matter = false
+    let well_formed = sequence(p, close, what)?
+    let trailing_comma = p.prev_kind() == .Comma
+    if well_formed or p.at(close) { _ = p.expect_close(close, open)? }
+    p.no_struct = no_struct
+    p.lines_matter = lines_matter
+    Ok(trailing_comma)
+}
