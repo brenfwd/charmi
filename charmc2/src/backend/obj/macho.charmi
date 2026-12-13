@@ -1,0 +1,919 @@
+// backend.obj.macho: the Mach-O relocatable object writer (64-bit, arm64).
+//
+// Exports, each imported by name (`import backend.obj.macho.write_macho`): `write_macho`.
+//
+// Layout, in file order: the header; one `LC_SEGMENT_64` holding every section, then
+// `LC_BUILD_VERSION`, `LC_SYMTAB` and `LC_DYSYMTAB`; the sections' bytes, each at its address from
+// the end of the load commands (zero-fill sections last, with no bytes); each section's
+// relocations; the symbol table; the string table.  Symbols: the local ones in the order added,
+// then the defined external ones and the undefined ones, each sorted by name.  Names get the
+// format's leading underscore.  A thread-local variable `x` becomes what the system's linker and
+// loader expect: its value under the local `_x$tlv$init` in `__thread_data` or `__thread_bss`,
+// and a three-word descriptor `_x` in `__thread_vars` (`__tlv_bootstrap`, 0, `_x$tlv$init`).
+// Nothing depends on the time, the host or a path.  The structures and numbers are those of
+// Apple's `<mach-o/loader.h>`, `<mach-o/nlist.h>`, `<mach-o/reloc.h>` and
+// `<mach-o/arm64/reloc.h>`, named beside each use.
+
+import backend.obj.builder.ObjectBuilder
+import backend.obj.builder.Reloc
+import backend.obj.builder.RelocTo
+import backend.obj.builder.Symbol
+import backend.obj.bytes.Out
+import backend.obj.bytes.align_up
+import backend.obj.kinds.RelocKind
+import backend.obj.kinds.SECTION_COUNT
+import backend.obj.kinds.SECTION_KINDS
+import backend.obj.kinds.SectionKind
+import base.ctx.Ctx
+import base.stop.Stop
+import targets.target.OsVersion
+import targets.target.Target
+
+// loader.h: the header and the load commands.
+pub(package) const MH_MAGIC_64: u32 = 0xfeed_facf
+pub(package) const CPU_TYPE_ARM64: u32 = 0x0100_000c
+pub(package) const MH_OBJECT: u32 = 1
+pub(package) const MH_SUBSECTIONS_VIA_SYMBOLS: u32 = 0x2000
+pub(package) const HEADER_SIZE: u64 = 32
+pub(package) const LC_SEGMENT_64: u32 = 0x19
+pub(package) const LC_SYMTAB: u32 = 0x2
+pub(package) const LC_DYSYMTAB: u32 = 0xb
+pub(package) const LC_BUILD_VERSION: u32 = 0x32
+pub(package) const SEGMENT_SIZE: u64 = 72
+pub(package) const SECTION_SIZE: u64 = 80
+const BUILD_VERSION_SIZE: u64 = 24
+const SYMTAB_SIZE: u64 = 24
+const DYSYMTAB_SIZE: u64 = 80
+const PLATFORM_MACOS: u32 = 1
+const VM_PROT_ALL: u32 = 7
+
+// loader.h: section types and attributes.
+pub(package) const S_ZEROFILL: u32 = 0x1
+pub(package) const S_COALESCED: u32 = 0xb
+pub(package) const S_THREAD_LOCAL_REGULAR: u32 = 0x11
+pub(package) const S_THREAD_LOCAL_ZEROFILL: u32 = 0x12
+pub(package) const S_THREAD_LOCAL_VARIABLES: u32 = 0x13
+pub(package) const SECTION_TYPE: u32 = 0xff
+const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000
+const S_ATTR_NO_TOC: u32 = 0x4000_0000
+const S_ATTR_STRIP_STATIC_SYMS: u32 = 0x2000_0000
+const S_ATTR_LIVE_SUPPORT: u32 = 0x0800_0000
+const S_ATTR_DEBUG: u32 = 0x0200_0000
+const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x400
+
+// nlist.h: `nlist_64` and its fields.
+pub(package) const NLIST_SIZE: u64 = 16
+pub(package) const N_EXT: u8 = 0x1
+pub(package) const N_SECT: u8 = 0xe
+pub(package) const N_TYPE: u8 = 0xe
+pub(package) const N_UNDF: u8 = 0x0
+pub(package) const N_WEAK_REF: u16 = 0x40
+pub(package) const N_WEAK_DEF: u16 = 0x80
+
+// reloc.h: `relocation_info`, and arm64/reloc.h: its types.
+pub(package) const RELOC_SIZE: u64 = 8
+pub(package) const ARM64_RELOC_UNSIGNED: u32 = 0
+pub(package) const ARM64_RELOC_BRANCH26: u32 = 2
+pub(package) const ARM64_RELOC_PAGE21: u32 = 3
+pub(package) const ARM64_RELOC_PAGEOFF12: u32 = 4
+pub(package) const ARM64_RELOC_GOT_LOAD_PAGE21: u32 = 5
+pub(package) const ARM64_RELOC_GOT_LOAD_PAGEOFF12: u32 = 6
+pub(package) const ARM64_RELOC_TLVP_LOAD_PAGE21: u32 = 8
+pub(package) const ARM64_RELOC_TLVP_LOAD_PAGEOFF12: u32 = 9
+pub(package) const ARM64_RELOC_ADDEND: u32 = 10
+
+/// The thread-local descriptors' section, which the writer makes.
+pub(package) const THREAD_VARS: ([]u8, []u8) = ("__DATA", "__thread_vars")
+/// The bytes of one descriptor: three pointers.
+pub(package) const DESCRIPTOR_SIZE: u64 = 24
+/// The suffix of the symbol of a thread-local variable's initial value.
+pub(package) const TLV_INIT: []u8 = "$tlv$init"
+/// The loader's entry point that every descriptor names first.
+pub(package) const TLV_BOOTSTRAP: []u8 = "__tlv_bootstrap"
+
+// How one relocation is encoded: its type, and the fields of `r_info`.
+pub(package) const MachReloc = struct {
+    pub typ: u32,
+    pub pcrel: bool,
+    // log2 of the field's bytes
+    pub length: u32,
+    // true when the addend goes into a preceding `ARM64_RELOC_ADDEND`
+    pub separate_addend: bool,
+    // false when only a zero addend is allowed
+    pub any_addend: bool,
+}
+
+/// The encoding of `kind` in an arm64 Mach-O object; `None` for a kind the format does not express
+/// (pc-relative data needs a pair of symbols; ELF's thread-local forms; x86-64's).
+pub(package) fn macho_reloc(kind: RelocKind) ?MachReloc {
+    match kind {
+        .Abs64 => Some(MachReloc {
+            typ: ARM64_RELOC_UNSIGNED,
+            pcrel: false,
+            length: 3,
+            separate_addend: false,
+            any_addend: true
+        }),
+        .Abs32 => Some(MachReloc {
+            typ: ARM64_RELOC_UNSIGNED,
+            pcrel: false,
+            length: 2,
+            separate_addend: false,
+            any_addend: true
+        }),
+        .A64Call26 | .A64Jump26 => Some(instruction(ARM64_RELOC_BRANCH26, true, true)),
+        .A64Page21 => Some(instruction(ARM64_RELOC_PAGE21, true, true)),
+        .A64AddLo12 | .A64Ldst8Lo12 | .A64Ldst16Lo12 | .A64Ldst32Lo12 => Some(
+            instruction(ARM64_RELOC_PAGEOFF12, false, true),
+        ),
+        .A64Ldst64Lo12 | .A64Ldst128Lo12 => Some(instruction(ARM64_RELOC_PAGEOFF12, false, true)),
+        .A64GotPage21 => Some(instruction(ARM64_RELOC_GOT_LOAD_PAGE21, true, false)),
+        .A64GotLo12 => Some(instruction(ARM64_RELOC_GOT_LOAD_PAGEOFF12, false, false)),
+        .A64TlvPage21 => Some(instruction(ARM64_RELOC_TLVP_LOAD_PAGE21, true, false)),
+        .A64TlvLo12 => Some(instruction(ARM64_RELOC_TLVP_LOAD_PAGEOFF12, false, false)),
+        .Pc32 | .A64TpOffHi12 | .A64TpOffLo12 => None,
+        .X86Call32 | .X86GotLoad32 | .X86TpOff32 | .X86Tlv32 => None,
+    }
+}
+
+fn instruction(typ: u32, pcrel: bool, any_addend: bool) MachReloc {
+    MachReloc { typ, pcrel, length: 2, separate_addend: any_addend, any_addend }
+}
+
+/// The `flags` of a builder section: its type and attributes.
+pub(package) fn section_flags(kind: SectionKind) u32 {
+    match kind {
+        .Code => S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS,
+        .ReadOnly | .Relro | .Data => 0,
+        .Zero => S_ZEROFILL,
+        .ThreadData => S_THREAD_LOCAL_REGULAR,
+        .ThreadZero => S_THREAD_LOCAL_ZEROFILL,
+        .EhFrame => S_COALESCED | S_ATTR_NO_TOC | S_ATTR_STRIP_STATIC_SYMS | S_ATTR_LIVE_SUPPORT,
+        .DebugAbbrev | .DebugInfo | .DebugLine | .DebugStr | .DebugLineStr => S_ATTR_DEBUG,
+        .DebugAranges |
+            .DebugRnglists |
+            .DebugLoclists |
+            .DebugStrOffsets |
+            .DebugAddr => S_ATTR_DEBUG,
+    }
+}
+
+/// `LC_BUILD_VERSION`'s encoding of a version: `xxxx.yy.zz` in nibbles.
+pub(package) fn encode_version(v: OsVersion) u32 {
+    (v.major as u32) << 16 | (v.minor as u32) << 8 | v.patch as u32
+}
+
+// ---- sections ----
+
+// A section of the written object.
+const Slot = enum {
+    Empty,
+    /// A section of the builder.
+    Kind(SectionKind),
+    /// The thread-local descriptors.
+    Vars,
+}
+
+// Where each section goes: its ordinal (1-based; 0 when absent) and address; a section with
+// bytes is at `data_start + address` in the file.
+const Sections = struct {
+    ordinal: [SECTION_COUNT]u32,
+    address: [SECTION_COUNT]u64,
+    // The descriptors' section, when there are thread-local definitions.
+    vars_ordinal: u32,
+    vars_address: u64,
+    vars_count: u64,
+    count: u32,
+    data_start: u64,
+    // The extent of the sections with bytes, and of all of them.
+    file_size: u64,
+    vm_size: u64,
+    // The sections in ordinal order: `by_ordinal[i]` has ordinal `i + 1`.
+    by_ordinal: [SECTION_COUNT + 1]Slot,
+
+    // The order of the sections: those with bytes in `SectionKind` order, the descriptors after
+    // the thread-local data, then the zero-fill ones.
+    fn plan(ctx: &Ctx, b: &ObjectBuilder, vars_count: u64) Stop!Sections {
+        var s = Sections {
+            ordinal: [0u32] ** SECTION_COUNT,
+            address: [0u64] ** SECTION_COUNT,
+            vars_ordinal: 0,
+            vars_address: 0,
+            vars_count,
+            count: 0,
+            data_start: 0,
+            file_size: 0,
+            vm_size: 0,
+            by_ordinal: [Slot.Empty] ** (SECTION_COUNT + 1),
+        }
+        var at: u64 = 0
+        for kind in SECTION_KINDS {
+            if not b.has_section(kind) or kind.is_zero_fill() { continue }
+            at = s.place(ctx, b, kind, at)?
+            if kind == .ThreadData { at = s.place_vars(ctx, at)? }
+        }
+        if s.vars_ordinal == 0 { at = s.place_vars(ctx, at)? }
+        s.file_size = at
+        for kind in SECTION_KINDS {
+            if b.has_section(kind) and kind.is_zero_fill() { at = s.place(ctx, b, kind, at)? }
+        }
+        s.vm_size = at
+        s.data_start = HEADER_SIZE + commands_size(s.count)
+        Ok(s)
+    }
+
+    fn place(
+        self: &mut Sections,
+        ctx: &Ctx,
+        b: &ObjectBuilder,
+        kind: SectionKind,
+        at: u64,
+    ) Stop!u64 {
+        let start = align_up(at, b.section_align(kind))
+            ?? return Err(ctx.bug("an object over 2^64 bytes"))
+        self.push(.Kind(kind))
+        self.ordinal[kind.index()] = self.count
+        self.address[kind.index()] = start
+        grown(ctx, start, b.section_size(kind))
+    }
+
+    fn place_vars(self: &mut Sections, ctx: &Ctx, at: u64) Stop!u64 {
+        if self.vars_count == 0 { return Ok(at) }
+        let start = align_up(at, 8) ?? return Err(ctx.bug("an object over 2^64 bytes"))
+        self.push(.Vars)
+        self.vars_ordinal = self.count
+        self.vars_address = start
+        grown(ctx, start, self.vars_count * DESCRIPTOR_SIZE)
+    }
+
+    fn push(self: &mut Sections, slot: Slot) {
+        if self.by_ordinal.get_mut(self.count as usize) is Some(at) { *at = slot }
+        self.count += 1
+    }
+
+    // The address of `offset` in section `kind`.
+    fn address_of(self: &Sections, kind: SectionKind, offset: u64) u64 {
+        self.address[kind.index()] + offset
+    }
+}
+
+fn grown(ctx: &Ctx, at: u64, size: u64) Stop!u64 {
+    Ok(at.checked_add(size) ?? return Err(ctx.bug("an object over 2^64 bytes")))
+}
+
+fn commands_size(sections: u32) u64 {
+    SEGMENT_SIZE + sections as u64 * SECTION_SIZE + BUILD_VERSION_SIZE + SYMTAB_SIZE + DYSYMTAB_SIZE
+}
+
+// ---- symbols ----
+
+// Which part of the symbol table a symbol goes to (`LC_DYSYMTAB`'s three ranges).
+const Group = enum { Local, Defined, Undefined }
+
+// One `nlist_64` to write.
+const Entry = struct {
+    name_start: u32,
+    name_len: u32,
+    group: Group,
+    n_type: u8,
+    n_sect: u8,
+    n_desc: u16,
+    value: u64,
+}
+
+// The symbol table: its entries in the order made, the order written, and the names.
+const SymbolTable = linear struct {
+    entries: List(Entry),
+    names: List(u8),
+    // Per builder symbol: its entry (the descriptor of a thread-local definition).
+    of_symbol: List(u32),
+    // Per descriptor: the entry of its initial value.
+    inits: List(u32),
+    bootstrap: ?u32,
+    // `order[i]` is the entry written `i`-th; `index[e]` is where entry `e` is written.
+    order: List(u32),
+    index: List(u32),
+    locals: u32,
+    defined: u32,
+    strtab_size: u64,
+
+    fn deinit(self: SymbolTable) void {
+        let SymbolTable {
+            entries,
+            names,
+            of_symbol,
+            inits,
+            bootstrap: _,
+            order,
+            index,
+            locals: _,
+            defined: _,
+            strtab_size: _,
+        } = self
+        entries.deinit()
+        names.deinit()
+        of_symbol.deinit()
+        inits.deinit()
+        order.deinit()
+        index.deinit()
+    }
+
+    fn name(self: &SymbolTable, e: &Entry) []u8 {
+        self.names
+            .as_slice()
+            .slice(e.name_start as usize, e.name_start as usize + e.name_len as usize)
+            ?? ""
+    }
+
+    // Appends an entry named `_` `name` `suffix`; its number.
+    fn add(self: &mut SymbolTable, ctx: &Ctx, name: []u8, suffix: []u8, e: Entry) Stop!u32 {
+        let number = u32.try_from(self.entries.len())
+            ?? return Err(ctx.bug("more than 2^32 symbols"))
+        let start = u32.try_from(self.names.len()) ?? return Err(ctx.bug("symbol names over 4 GiB"))
+        self.names.push(b'_')?
+        self.names.extend_from_slice(name)?
+        self.names.extend_from_slice(suffix)?
+        let len = u32.try_from(self.names.len() - start as usize)
+            ?? return Err(ctx.bug("symbol names over 4 GiB"))
+        self.entries.push(Entry {
+            name_start: start,
+            name_len: len,
+            group: e.group,
+            n_type: e.n_type,
+            n_sect: e.n_sect,
+            n_desc: e.n_desc,
+            value: e.value
+        })?
+        Ok(number)
+    }
+
+    // The index written for entry `e`.
+    fn index_of(self: &SymbolTable, e: u32) u32 { *(self.index.get(e as usize) ?? &0) }
+
+    // The index written for builder symbol `id`.
+    fn symbol_index(self: &SymbolTable, ctx: &Ctx, raw: u32) Stop!u32 {
+        let e = *(self.of_symbol.get(raw as usize)
+            ?? return Err(ctx.bug("a symbol id of another object")))
+        Ok(self.index_of(e))
+    }
+}
+
+fn symbol_table(ctx: &Ctx, b: &ObjectBuilder, s: &Sections) Stop!SymbolTable {
+    let alloc = ctx.alloc()
+    var t = SymbolTable {
+        entries: List(Entry).init(alloc),
+        names: List(u8).init(alloc),
+        of_symbol: List(u32).init(alloc),
+        inits: List(u32).init(alloc),
+        bootstrap: None,
+        order: List(u32).init(alloc),
+        index: List(u32).init(alloc),
+        locals: 0,
+        defined: 0,
+        strtab_size: 1,
+    }
+    errdefer t.deinit()
+    for sym in b.symbols() { t.of_symbol.push(add_symbol(ctx, &mut t, b, s, &sym)?)? }
+    if t.inits.len() > 0 {
+        let e = Entry {
+            name_start: 0,
+            name_len: 0,
+            group: .Undefined,
+            n_type: N_UNDF | N_EXT,
+            n_sect: 0,
+            n_desc: 0,
+            value: 0
+        }
+        t.bootstrap = Some(t.add(ctx, "_tlv_bootstrap", "", e)?)
+    }
+    order_symbols(ctx, &mut t)?
+    Ok(t)
+}
+
+// The entry of one builder symbol, and for a thread-local definition its initial value's.
+fn add_symbol(
+    ctx: &Ctx,
+    t: &mut SymbolTable,
+    b: &ObjectBuilder,
+    s: &Sections,
+    sym: &Symbol,
+) Stop!u32 {
+    let name = b.name(sym)
+    let external = sym.binding != .Local
+    let ext_bit = if external { N_EXT } else { 0 }
+    let group = if external { Group.Defined } else { Group.Local }
+    let place = sym.place ?? {
+        let desc = if sym.binding == .Weak { N_WEAK_REF } else { 0 }
+        let e = Entry {
+            name_start: 0,
+            name_len: 0,
+            group: .Undefined,
+            n_type: N_UNDF | N_EXT,
+            n_sect: 0,
+            n_desc: desc,
+            value: 0
+        }
+        return t.add(ctx, name, "", e)
+    }
+    let desc = if sym.binding == .Weak { N_WEAK_DEF } else { 0 }
+    let sect = u8.try_from(s.ordinal[place.section.index()])
+        ?? return Err(ctx.bug("more than 255 sections"))
+    let value = s.address_of(place.section, place.offset)
+    if sym.kind != .ThreadLocal {
+        return t.add(ctx, name, "", Entry {
+            name_start: 0,
+            name_len: 0,
+            group,
+            n_type: N_SECT | ext_bit,
+            n_sect: sect,
+            n_desc: desc,
+            value
+        })
+    }
+    let init = Entry {
+        name_start: 0,
+        name_len: 0,
+        group: .Local,
+        n_type: N_SECT,
+        n_sect: sect,
+        n_desc: 0,
+        value
+    }
+    t.inits.push(t.add(ctx, name, TLV_INIT, init)?)?
+    let vars = u8.try_from(s.vars_ordinal) ?? return Err(ctx.bug("more than 255 sections"))
+    let slot = (t.inits.len() - 1) as u64 * DESCRIPTOR_SIZE
+    t.add(ctx, name, "", Entry {
+        name_start: 0,
+        name_len: 0,
+        group,
+        n_type: N_SECT | ext_bit,
+        n_sect: vars,
+        n_desc: desc,
+        value: s.vars_address + slot
+    })
+}
+
+// The written order: locals as made, then defined and undefined external symbols by name.
+fn order_symbols(ctx: &Ctx, t: &mut SymbolTable) Stop!void {
+    for group in [Group.Local, .Defined, .Undefined] {
+        let first = t.order.len()
+        for (i, e) in t.entries.as_slice().enumerate() {
+            if e.group == group { t.order.push(i.truncate(u32))? }
+        }
+        let count = (t.order.len() - first).truncate(u32)
+        match group {
+            .Local => { t.locals = count },
+            .Defined => { t.defined = count },
+            .Undefined => {},
+        }
+        if group != .Local { sort_by_name(t, first)? }
+    }
+    t.index.push_n(t.entries.len(), 0)?
+    for (position, e) in t.order.as_slice().enumerate() {
+        let slot = t.index.get_mut(e as usize) ?? return Err(ctx.bug("a symbol entry out of range"))
+        *slot = position.truncate(u32)
+    }
+    for e in t.entries.as_slice() { t.strtab_size += e.name_len as u64 + 1 }
+    Ok()
+}
+
+// Sorts `t.order` from `first` on by the entries' names.
+fn sort_by_name(t: &mut SymbolTable, first: usize) Stop!void {
+    let names = t.names.as_slice()
+    let entries = t.entries.as_slice()
+    let order = t.order.as_mut_slice()
+    let tail = order.len - first
+    // Insertion sort: stable, in place, and the lists are short (one object's symbols).
+    for i in 1..tail {
+        var j = first + i
+        while j > first {
+            let a = entry_name(names, entries, order.get(j - 1))
+            let b = entry_name(names, entries, order.get(j))
+            if a <= b { break }
+            order.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    Ok()
+}
+
+fn entry_name(names: []u8, entries: []Entry, at: ?&u32) []u8 {
+    let e = entries.get(*(at ?? return "") as usize) ?? return ""
+    names.slice(e.name_start as usize, e.name_start as usize + e.name_len as usize) ?? ""
+}
+
+// ---- relocations and file layout ----
+
+// Where the relocations and tables go in the file.
+const Files = struct {
+    reloff: [SECTION_COUNT]u64,
+    nreloc: [SECTION_COUNT]u32,
+    vars_reloff: u64,
+    vars_nreloc: u32,
+    symoff: u64,
+    nsyms: u32,
+    stroff: u64,
+    strsize: u64,
+    total: u64,
+
+    fn plan(ctx: &Ctx, b: &ObjectBuilder, s: &Sections, t: &SymbolTable) Stop!Files {
+        var f = Files {
+            reloff: [0u64] ** SECTION_COUNT,
+            nreloc: [0u32] ** SECTION_COUNT,
+            vars_reloff: 0,
+            vars_nreloc: 0,
+            symoff: 0,
+            nsyms: 0,
+            stroff: 0,
+            strsize: 0,
+            total: 0,
+        }
+        var at = align_up(s.data_start + s.file_size, 8)
+            ?? return Err(ctx.bug("an object over 2^64 bytes"))
+        for slot in s.by_ordinal.slice(0, s.count as usize) ?? &[] {
+            match slot {
+                .Kind(kind) => {
+                    let count = record_count(b, kind)
+                    f.reloff[kind.index()] = if count > 0 { at } else { 0 }
+                    f.nreloc[kind.index()] = count
+                    at = grown(ctx, at, count as u64 * RELOC_SIZE)?
+                },
+                .Vars => {
+                    f.vars_nreloc = (s.vars_count * 2).truncate(u32)
+                    f.vars_reloff = at
+                    at = grown(ctx, at, f.vars_nreloc as u64 * RELOC_SIZE)?
+                },
+                .Empty => {},
+            }
+        }
+        f.symoff = align_up(at, 8) ?? return Err(ctx.bug("an object over 2^64 bytes"))
+        f.nsyms = u32.try_from(t.entries.len()) ?? return Err(ctx.bug("more than 2^32 symbols"))
+        f.stroff = grown(ctx, f.symoff, f.nsyms as u64 * NLIST_SIZE)?
+        f.strsize = align_up(t.strtab_size, 8) ?? return Err(ctx.bug("an object over 2^64 bytes"))
+        f.total = grown(ctx, f.stroff, f.strsize)?
+        Ok(f)
+    }
+}
+
+// The relocation records of section `kind`: one per relocation, two where an addend record
+// precedes it.
+fn record_count(b: &ObjectBuilder, kind: SectionKind) u32 {
+    var n: u32 = 0
+    for r in b.relocs() {
+        if r.section != kind { continue }
+        n += if needs_addend_record(&r) { 2 } else { 1 }
+    }
+    n
+}
+
+fn needs_addend_record(r: &Reloc) bool {
+    r.addend != 0 and (macho_reloc(r.kind) ?? return false).separate_addend
+}
+
+// A bug unless every relocation has an encoding here: a kind arm64 Mach-O expresses, a symbol
+// target where the encoding needs one, and an addend the encoding can carry.
+fn check_relocs(ctx: &Ctx, b: &ObjectBuilder) Stop!void {
+    for r in b.relocs() {
+        let m = macho_reloc(r.kind)
+            ?? return Err(ctx.bug("a relocation kind arm64 Mach-O cannot express"))
+        if r.to is RelocTo.Section(_) and m.typ != ARM64_RELOC_UNSIGNED {
+            return Err(ctx.bug("an arm64 Mach-O instruction relocation against a section"))
+        }
+        if not m.any_addend and r.addend != 0 {
+            return Err(ctx.bug("an addend on a GOT or TLV relocation"))
+        }
+        if m.separate_addend and (r.addend < -(1 << 23) or r.addend >= 1 << 23) {
+            return Err(ctx.bug("an addend outside 24 bits"))
+        }
+        if m.typ == ARM64_RELOC_UNSIGNED and m.length == 2 and r.addend < 0 {
+            return Err(ctx.bug("a negative 32-bit absolute addend"))
+        }
+    }
+    Ok()
+}
+
+/// `relocation_info.r_info`: the symbol or section number, then the flags and the type.
+pub(package) fn reloc_info(symbolnum: u32, pcrel: bool, length: u32, external: bool, typ: u32) u32 {
+    var info = symbolnum & 0x00ff_ffff | length << 25 | typ << 28
+    if pcrel { info |= 1 << 24 }
+    if external { info |= 1 << 27 }
+    info
+}
+
+// ---- writing ----
+
+/// Writes `b` as a Mach-O relocatable object for `target` (arm64 macOS), allocated once from
+/// `alloc` at its final size.  A relocation kind arm64 Mach-O cannot express, a relocated field
+/// that is not zero or a target of another format is a `Bug`.
+pub fn write_macho(ctx: &Ctx, alloc: Allocator, b: &ObjectBuilder, target: &Target) Stop!List(u8) {
+    if target.object_format() != .MachO or target.arch != .Aarch64 {
+        return Err(ctx.bug("an arm64 Mach-O object for another target"))
+    }
+    let version = target.min_os_version()
+        ?? return Err(ctx.bug("a macOS target without a minimum version"))
+    b.check_relocs(ctx, .Aarch64)?
+    check_relocs(ctx, b)?
+    var vars: u64 = 0
+    for sym in b.symbols() {
+        if sym.kind == .ThreadLocal and sym.place is Some(_) { vars += 1 }
+    }
+    let s = Sections.plan(ctx, b, vars)?
+    defer var t = symbol_table(ctx, b, &s)?
+    let f = Files.plan(ctx, b, &s, &t)?
+    var out = Out.init(alloc, f.total)?
+    let w = Writer { b, s: &s, t: &t, f: &f }
+    match w.write_all(ctx, &mut out, encode_version(version)) {
+        Ok(_) => out.finish(ctx),
+        Err(stop) => {
+            out.discard()
+            Err(stop)
+        },
+    }
+}
+
+// Everything the writing steps read.
+const Writer = struct {
+    b: &ObjectBuilder,
+    s: &Sections,
+    t: &SymbolTable,
+    f: &Files,
+
+    fn write_all(self: &Writer, ctx: &Ctx, out: &mut Out, minos: u32) Stop!void {
+        self.write_header(ctx, out)?
+        self.write_segment(ctx, out)?
+        // loader.h: `build_version_command` without tools
+        for field in [
+            LC_BUILD_VERSION,
+            BUILD_VERSION_SIZE.truncate(u32),
+            PLATFORM_MACOS,
+            minos,
+            0,
+            0,
+        ] {
+            out.put_u32(field)?
+        }
+        self.write_table_commands(ctx, out)?
+        self.write_contents(ctx, out)?
+        self.write_relocs(ctx, out)?
+        self.write_symbols(ctx, out)
+    }
+
+    // loader.h: `mach_header_64`.
+    fn write_header(self: &Writer, ctx: &Ctx, out: &mut Out) Stop!void {
+        let sizeofcmds = commands_size(self.s.count).truncate(u32)
+        for field in [
+            MH_MAGIC_64,
+            CPU_TYPE_ARM64,
+            0,
+            MH_OBJECT,
+            4,
+            sizeofcmds,
+            MH_SUBSECTIONS_VIA_SYMBOLS,
+            0,
+        ] {
+            out.put_u32(field)?
+        }
+        Ok()
+    }
+
+    // loader.h: `segment_command_64`, one unnamed segment, then a `section_64` per section.
+    fn write_segment(self: &Writer, ctx: &Ctx, out: &mut Out) Stop!void {
+        let s = self.s
+        out.put_u32(LC_SEGMENT_64)?
+        out.put_u32((SEGMENT_SIZE + s.count as u64 * SECTION_SIZE).truncate(u32))?
+        out.zeros(16)?  // segname
+        out.put_u64(0)?  // vmaddr
+        out.put_u64(s.vm_size)?
+        out.put_u64(s.data_start)?
+        out.put_u64(s.file_size)?
+        out.put_u32(VM_PROT_ALL)?  // maxprot
+        out.put_u32(VM_PROT_ALL)?  // initprot
+        out.put_u32(s.count)?
+        out.put_u32(0)?  // flags
+        for slot in s.by_ordinal.slice(0, s.count as usize) ?? &[] {
+            self.write_section_header(ctx, out, slot)?
+        }
+        Ok()
+    }
+
+    fn write_section_header(self: &Writer, ctx: &Ctx, out: &mut Out, slot: Slot) Stop!void {
+        let h = match slot {
+            .Kind(kind) => {
+                let i = kind.index()
+                let (segment, section) = kind.macho_name()
+                SectionHeader {
+                    segment,
+                    section,
+                    address: self.s.address[i],
+                    size: self.b.section_size(kind),
+                    zero_fill: kind.is_zero_fill(),
+                    align: self.b.section_align(kind),
+                    reloff: self.f.reloff[i],
+                    nreloc: self.f.nreloc[i],
+                    flags: section_flags(kind),
+                }
+            },
+            .Vars => SectionHeader {
+                segment: THREAD_VARS.0,
+                section: THREAD_VARS.1,
+                address: self.s.vars_address,
+                size: self.s.vars_count * DESCRIPTOR_SIZE,
+                zero_fill: false,
+                align: 8,
+                reloff: self.f.vars_reloff,
+                nreloc: self.f.vars_nreloc,
+                flags: S_THREAD_LOCAL_VARIABLES,
+            },
+            .Empty => return Err(ctx.bug("a gap in the section order")),
+        }
+        put_section_header(ctx, out, &h, self.s.data_start)
+    }
+
+    // loader.h: `symtab_command` and `dysymtab_command` (only the three symbol ranges).
+    fn write_table_commands(self: &Writer, ctx: &Ctx, out: &mut Out) Stop!void {
+        let f = self.f
+        let t = self.t
+        for field in [
+            LC_SYMTAB,
+            SYMTAB_SIZE.truncate(u32),
+            f.symoff.truncate(u32),
+            f.nsyms,
+            f.stroff.truncate(u32),
+            f.strsize.truncate(u32),
+        ] {
+            out.put_u32(field)?
+        }
+        let undefined = f.nsyms - t.locals - t.defined
+        for field in [
+            LC_DYSYMTAB,
+            DYSYMTAB_SIZE.truncate(u32),
+            0,
+            t.locals,
+            t.locals,
+            t.defined,
+            t.locals + t.defined,
+            undefined,
+        ] {
+            out.put_u32(field)?
+        }
+        out.zeros(DYSYMTAB_SIZE - 32)  // the tables an object does not have
+    }
+
+    fn write_contents(self: &Writer, ctx: &Ctx, out: &mut Out) Stop!void {
+        let s = self.s
+        for slot in s.by_ordinal.slice(0, s.count as usize) ?? &[] {
+            match slot {
+                .Kind(kind) => {
+                    if kind.is_zero_fill() { continue }
+                    let start = s.data_start + s.address[kind.index()]
+                    out.pad_to(ctx, start)?
+                    out.put_bytes(self.b.bytes(kind))?
+                    self.patch_addends(ctx, out, kind, start)?
+                },
+                .Vars => {
+                    out.pad_to(ctx, s.data_start + s.vars_address)?
+                    out.zeros(s.vars_count * DESCRIPTOR_SIZE)?
+                },
+                .Empty => {},
+            }
+        }
+        Ok()
+    }
+
+    // The addends of `ARM64_RELOC_UNSIGNED` are the patched fields' values; a section target
+    // adds the section's address.
+    fn patch_addends(
+        self: &Writer,
+        ctx: &Ctx,
+        out: &mut Out,
+        kind: SectionKind,
+        start: u64,
+    ) Stop!void {
+        for r in self.b.relocs() {
+            if r.section != kind or (macho_reloc(r.kind) ?? continue).typ != ARM64_RELOC_UNSIGNED {
+                continue
+            }
+            let base: i64 = match r.to {
+                .Symbol(_) => 0,
+                .Section(target) => self.s.address[target.index()].bit_cast(i64),
+            }
+            let value = (base +% r.addend).bit_cast(u64)
+            if r.kind.width() == 4 and value > u32.MAX as u64 {
+                return Err(ctx.bug("a 32-bit absolute value over 4 GiB"))
+            }
+            out.patch(ctx, start + r.offset, value, r.kind.width())?
+        }
+        Ok()
+    }
+
+    fn write_relocs(self: &Writer, ctx: &Ctx, out: &mut Out) Stop!void {
+        let s = self.s
+        for slot in s.by_ordinal.slice(0, s.count as usize) ?? &[] {
+            match slot {
+                .Kind(kind) => {
+                    if self.f.nreloc[kind.index()] == 0 { continue }
+                    out.pad_to(ctx, self.f.reloff[kind.index()])?
+                    for r in self.b.relocs() {
+                        if r.section == kind { self.write_reloc(ctx, out, &r)? }
+                    }
+                },
+                .Vars => self.write_descriptor_relocs(ctx, out)?,
+                .Empty => {},
+            }
+        }
+        Ok()
+    }
+
+    // reloc.h: `relocation_info`, an `ARM64_RELOC_ADDEND` first where the addend is separate.
+    fn write_reloc(self: &Writer, ctx: &Ctx, out: &mut Out, r: &Reloc) Stop!void {
+        let m = macho_reloc(r.kind)
+            ?? return Err(ctx.bug("a relocation kind arm64 Mach-O cannot express"))
+        let address = u32.try_from(r.offset) ?? return Err(ctx.bug("a relocation beyond 4 GiB"))
+        if needs_addend_record(r) {
+            out.put_u32(address)?
+            out.put_u32(reloc_info(r.addend.truncate(u32), false, 2, false, ARM64_RELOC_ADDEND))?
+        }
+        let (number, external) = match r.to {
+            .Symbol(id) => (self.t.symbol_index(ctx, id.raw())?, true),
+            .Section(kind) => (self.s.ordinal[kind.index()], false),
+        }
+        out.put_u32(address)?
+        out.put_u32(reloc_info(number, m.pcrel, m.length, external, m.typ))
+    }
+
+    // Each descriptor: `__tlv_bootstrap` in its first word, its initial value in its third.
+    fn write_descriptor_relocs(self: &Writer, ctx: &Ctx, out: &mut Out) Stop!void {
+        out.pad_to(ctx, self.f.vars_reloff)?
+        let bootstrap = self.t.index_of(
+            self.t.bootstrap ?? return Err(ctx.bug("descriptors without __tlv_bootstrap")),
+        )
+        for (k, init) in self.t.inits.as_slice().enumerate() {
+            let slot = (k as u64 * DESCRIPTOR_SIZE).truncate(u32)
+            out.put_u32(slot)?
+            out.put_u32(reloc_info(bootstrap, false, 3, true, ARM64_RELOC_UNSIGNED))?
+            out.put_u32(slot + 16)?
+            out.put_u32(reloc_info(self.t.index_of(init), false, 3, true, ARM64_RELOC_UNSIGNED))?
+        }
+        Ok()
+    }
+
+    // nlist.h: `nlist_64` in the written order, then the names in the same order.
+    fn write_symbols(self: &Writer, ctx: &Ctx, out: &mut Out) Stop!void {
+        let t = self.t
+        out.pad_to(ctx, self.f.symoff)?
+        var strx: u32 = 1
+        for e in t.order.as_slice() {
+            let entry = t.entries.get(e as usize)
+                ?? return Err(ctx.bug("a symbol entry out of range"))
+            out.put_u32(strx)?
+            out.put_u8(entry.n_type)?
+            out.put_u8(entry.n_sect)?
+            out.put_u16(entry.n_desc)?
+            out.put_u64(entry.value)?
+            strx += entry.name_len + 1
+        }
+        out.put_u8(0)?
+        for e in t.order.as_slice() {
+            let entry = t.entries.get(e as usize)
+                ?? return Err(ctx.bug("a symbol entry out of range"))
+            out.put_bytes(t.name(entry))?
+            out.put_u8(0)?
+        }
+        out.pad_to(ctx, self.f.stroff + self.f.strsize)
+    }
+}
+
+/// The logarithm of a power of two.
+pub(package) fn log2(x: u64) u32 {
+    var n: u32 = 0
+    while n < 63 and x.shr_wrapping(n) > 1 { n += 1 }
+    n
+}
+
+// What a `section_64` says.
+const SectionHeader = struct {
+    segment: []u8,
+    section: []u8,
+    address: u64,
+    size: u64,
+    zero_fill: bool,
+    align: u64,
+    reloff: u64,
+    nreloc: u32,
+    flags: u32,
+}
+
+// loader.h: `section_64`; the alignment is stored as its logarithm.
+fn put_section_header(ctx: &Ctx, out: &mut Out, h: &SectionHeader, data_start: u64) Stop!void {
+    out.put_fixed(ctx, h.section, 16)?
+    out.put_fixed(ctx, h.segment, 16)?
+    out.put_u64(h.address)?
+    out.put_u64(h.size)?
+    let offset = if h.zero_fill { 0 } else { data_start + h.address }
+    out.put_u32(u32.try_from(offset) ?? return Err(ctx.bug("a section beyond 4 GiB")))?
+    out.put_u32(log2(h.align))?
+    out.put_u32(u32.try_from(h.reloff) ?? return Err(ctx.bug("relocations beyond 4 GiB")))?
+    out.put_u32(h.nreloc)?
+    out.put_u32(h.flags)?
+    out.zeros(12)  // reserved1, reserved2, reserved3
+}

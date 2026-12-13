@@ -1,0 +1,468 @@
+// backend.obj.macho_read: the Mach-O relocatable object reader (64-bit, arm64).
+//
+// Exports, each imported by name (`import backend.obj.macho_read.read_macho`): `read_macho`.
+//
+// It validates as it reads, like `read_elf`: every load command, section, table and string is
+// checked against the file's size before it is used.  What `write_macho` adds for the format is
+// folded back: names lose their leading underscore; a thread-local variable's descriptor in
+// `__thread_vars` and its `$tlv$init` value become one thread-local symbol at the value's place;
+// the descriptors' section, their relocations and `__tlv_bootstrap` are not listed.  A section's
+// name is `SEGMENT,SECTION`.  Implicit addends are taken out of the patched fields, which then
+// read as zero, and an `ARM64_RELOC_ADDEND` record gives its addend to the relocation after it.
+// The structures are those of Apple's `<mach-o/loader.h>`, `<mach-o/nlist.h>`,
+// `<mach-o/reloc.h>` and `<mach-o/arm64/reloc.h>`.
+
+import backend.obj.bytes.Input
+import backend.obj.bytes.ReadError
+import backend.obj.kinds.Binding
+import backend.obj.kinds.RelocKind
+import backend.obj.kinds.SectionKind
+import backend.obj.kinds.SymbolKind
+import backend.obj.macho.ARM64_RELOC_ADDEND
+import backend.obj.macho.ARM64_RELOC_BRANCH26
+import backend.obj.macho.ARM64_RELOC_GOT_LOAD_PAGE21
+import backend.obj.macho.ARM64_RELOC_GOT_LOAD_PAGEOFF12
+import backend.obj.macho.ARM64_RELOC_PAGE21
+import backend.obj.macho.ARM64_RELOC_PAGEOFF12
+import backend.obj.macho.ARM64_RELOC_TLVP_LOAD_PAGE21
+import backend.obj.macho.ARM64_RELOC_TLVP_LOAD_PAGEOFF12
+import backend.obj.macho.ARM64_RELOC_UNSIGNED
+import backend.obj.macho.CPU_TYPE_ARM64
+import backend.obj.macho.HEADER_SIZE
+import backend.obj.macho.LC_SEGMENT_64
+import backend.obj.macho.LC_SYMTAB
+import backend.obj.macho.MH_MAGIC_64
+import backend.obj.macho.MH_OBJECT
+import backend.obj.macho.NLIST_SIZE
+import backend.obj.macho.N_EXT
+import backend.obj.macho.N_SECT
+import backend.obj.macho.N_TYPE
+import backend.obj.macho.N_UNDF
+import backend.obj.macho.N_WEAK_DEF
+import backend.obj.macho.N_WEAK_REF
+import backend.obj.macho.RELOC_SIZE
+import backend.obj.macho.SECTION_SIZE
+import backend.obj.macho.SECTION_TYPE
+import backend.obj.macho.SEGMENT_SIZE
+import backend.obj.macho.S_THREAD_LOCAL_VARIABLES
+import backend.obj.macho.S_THREAD_LOCAL_ZEROFILL
+import backend.obj.macho.S_ZEROFILL
+import backend.obj.macho.TLV_BOOTSTRAP
+import backend.obj.macho.TLV_INIT
+import backend.obj.object.ObjectFile
+import backend.obj.object.ReadReloc
+import backend.obj.object.ReadSectionId
+import backend.obj.object.ReadTarget
+import backend.obj.object.SectionShape
+import backend.obj.object.SymbolShape
+import std.mem
+
+// A section header, as read.
+const MachSection = struct {
+    segment: []u8,
+    section: []u8,
+    address: u64,
+    size: u64,
+    offset: u32,
+    align: u32,
+    reloff: u32,
+    nreloc: u32,
+    flags: u32,
+}
+
+// `LC_SYMTAB`'s fields.
+const Symtab = struct {
+    symoff: u64,
+    nsyms: u64,
+    stroff: u64,
+    strsize: u64,
+}
+
+// The state of one read.
+const MachReader = linear struct {
+    input: &Input,
+    headers: List(MachSection),
+    // Per section: its id in the object, `None` for the descriptors' section.
+    ids: List(?ReadSectionId),
+    // Per `nlist_64`: what a relocation against it targets.
+    targets: List(?ReadTarget),
+    symtab: ?Symtab,
+
+    fn deinit(self: MachReader) void {
+        let MachReader { input: _, headers, ids, targets, symtab: _ } = self
+        headers.deinit()
+        ids.deinit()
+        targets.deinit()
+    }
+
+    fn header(self: &MachReader, ordinal: u8) ReadError!MachSection {
+        if ordinal == 0 { return Err(.BadIndex) }
+        Ok(*(self.headers.get(ordinal as usize - 1) ?? return Err(.BadIndex)))
+    }
+
+    fn id(self: &MachReader, ordinal: u8) ReadError!?ReadSectionId {
+        if ordinal == 0 { return Err(.BadIndex) }
+        Ok(*(self.ids.get(ordinal as usize - 1) ?? return Err(.BadIndex)))
+    }
+}
+
+/// Reads an arm64 Mach-O relocatable object.  The result's tables are allocated in `alloc`.
+pub fn read_macho(alloc: Allocator, data: []u8) ReadError!ObjectFile {
+    let input = Input.init(data)
+    if input.u32_at(0).ok() != Some(MH_MAGIC_64) { return Err(.NotAnObject) }
+    if input.u32_at(4)? != CPU_TYPE_ARM64 or input.u32_at(12)? != MH_OBJECT {
+        return Err(.Unsupported)
+    }
+    var r = MachReader {
+        input: &input,
+        headers: List(MachSection).init(alloc),
+        ids: List(?ReadSectionId).init(alloc),
+        targets: List(?ReadTarget).init(alloc),
+        symtab: None,
+    }
+    defer r.deinit()
+    read_commands(&mut r, input.u32_at(16)?, input.u32_at(20)? as u64)?
+    var file = ObjectFile.init(alloc, .MachO, .Aarch64)
+    errdefer file.deinit()
+    list_sections(&mut r, &mut file, alloc)?
+    read_symbols(&mut r, &mut file, alloc)?
+    read_relocs(&r, &mut file)?
+    Ok(file)
+}
+
+// loader.h: the load commands after the header; only the segment and the symbol table matter.
+fn read_commands(r: &mut MachReader, ncmds: u32, sizeofcmds: u64) ReadError!void {
+    let input = r.input
+    let end = HEADER_SIZE.checked_add(sizeofcmds) ?? return Err(.Truncated)
+    _ = input.slice(HEADER_SIZE, sizeofcmds)?
+    var at = HEADER_SIZE
+    for _ in 0..ncmds {
+        let cmd = input.u32_at(at)?
+        let size = input.u32_at(at + 4)? as u64
+        if size < 8 or at + size > end { return Err(.Truncated) }
+        if cmd == LC_SEGMENT_64 { read_segment(r, at, size)? }
+        if cmd == LC_SYMTAB {
+            if r.symtab is Some(_) { return Err(.Unsupported) }
+            r.symtab = Some(Symtab {
+                symoff: input.u32_at(at + 8)? as u64,
+                nsyms: input.u32_at(at + 12)? as u64,
+                stroff: input.u32_at(at + 16)? as u64,
+                strsize: input.u32_at(at + 20)? as u64,
+            })
+        }
+        at += size
+    }
+    Ok()
+}
+
+// loader.h: `segment_command_64` and its `section_64`s.
+fn read_segment(r: &mut MachReader, at: u64, size: u64) ReadError!void {
+    let input = r.input
+    let nsects = input.u32_at(at + 64)? as u64
+    if SEGMENT_SIZE + nsects * SECTION_SIZE > size { return Err(.Truncated) }
+    for k in 0..nsects {
+        let h = at + SEGMENT_SIZE + k * SECTION_SIZE
+        r.headers.push(MachSection {
+            segment: fixed_name(input.slice(h + 16, 16)?),
+            section: fixed_name(input.slice(h, 16)?),
+            address: input.u64_at(h + 32)?,
+            size: input.u64_at(h + 40)?,
+            offset: input.u32_at(h + 48)?,
+            align: input.u32_at(h + 52)?,
+            reloff: input.u32_at(h + 56)?,
+            nreloc: input.u32_at(h + 60)?,
+            flags: input.u32_at(h + 64)?,
+        })?
+    }
+    Ok()
+}
+
+// A fixed-width name without its trailing zeros.
+fn fixed_name(field: []u8) []u8 {
+    let len = mem.index_of(u8, field, 0) ?? field.len
+    field.slice(0, len) ?? field
+}
+
+fn is_zero_fill(flags: u32) bool {
+    let typ = flags & SECTION_TYPE
+    typ == S_ZEROFILL or typ == S_THREAD_LOCAL_ZEROFILL
+}
+
+// Lists every section but the thread-local descriptors.
+fn list_sections(r: &mut MachReader, file: &mut ObjectFile, alloc: Allocator) ReadError!void {
+    var name = List(u8).init(alloc)
+    defer name.deinit()
+    for h in r.headers.as_slice() {
+        if h.flags & SECTION_TYPE == S_THREAD_LOCAL_VARIABLES {
+            r.ids.push(None)?
+            continue
+        }
+        if h.align > 63 { return Err(.BadAlignment) }
+        let zero_fill = is_zero_fill(h.flags)
+        let bytes = if zero_fill { "" } else { r.input.slice(h.offset as u64, h.size)? }
+        let segment = h.segment
+        let section = h.section
+        name.clear()
+        name.extend_from_slice(segment)?
+        name.push(b',')?
+        name.extend_from_slice(section)?
+        let shape = SectionShape {
+            kind: SectionKind.from_macho_name(segment, section),
+            align: 1u64.shl_wrapping(h.align),
+            zero_fill,
+            size: h.size,
+        }
+        r.ids.push(Some(file.add_section(name.as_slice(), bytes, shape)?))?
+    }
+    Ok()
+}
+
+// ---- symbols ----
+
+// An `nlist_64` as read (nlist.h).
+const RawSymbol = struct {
+    name: []u8,
+    n_type: u8,
+    n_sect: u8,
+    n_desc: u16,
+    value: u64,
+}
+
+// nlist.h: the debugger's entries, which have a bit of this mask set.
+const N_STAB: u8 = 0xe0
+
+fn read_symbols(r: &mut MachReader, file: &mut ObjectFile, alloc: Allocator) ReadError!void {
+    let st = r.symtab ?? return Ok()
+    let input = r.input
+    let size = st.nsyms.checked_mul(NLIST_SIZE) ?? return Err(.Truncated)
+    _ = input.slice(st.symoff, size)?
+    let strtab = input.slice(st.stroff, st.strsize)?
+    defer var raw = List(RawSymbol).init(alloc)
+    for k in 0..st.nsyms {
+        let at = st.symoff + k * NLIST_SIZE
+        raw.push(RawSymbol {
+            name: Input.name_in(strtab, input.u32_at(at)? as u64)?,
+            n_type: input.u8_at(at + 4)?,
+            n_sect: input.u8_at(at + 5)?,
+            n_desc: input.u16_at(at + 6)?,
+            value: input.u64_at(at + 8)?,
+        })?
+    }
+    let has_vars = mem.index_of(?ReadSectionId, r.ids.as_slice(), None) is Some(_)
+    for s in raw.as_slice() { r.targets.push(read_symbol(r, file, raw.as_slice(), &s, has_vars)?)? }
+    Ok()
+}
+
+// Adds one symbol to `file` unless the format made it; what a relocation against it targets.
+fn read_symbol(
+    r: &MachReader,
+    file: &mut ObjectFile,
+    all: []RawSymbol,
+    s: &RawSymbol,
+    has_vars: bool,
+) ReadError!?ReadTarget {
+    if s.n_type & N_STAB != 0 { return Ok(None) }
+    let external = s.n_type & N_EXT != 0
+    match s.n_type & N_TYPE {
+        N_UNDF => {
+            if has_vars and s.name == TLV_BOOTSTRAP { return Ok(None) }
+            if not external { return Err(.Unsupported) }
+            let binding = if s.n_desc & N_WEAK_REF != 0 { Binding.Weak } else { Binding.Global }
+            let shape = SymbolShape { section: None, offset: 0, size: 0, binding, kind: .Untyped }
+            Ok(Some(.Symbol(file.add_symbol(unprefixed(s.name), shape)?)))
+        },
+        N_SECT => {
+            let binding = if not external {
+                Binding.Local
+            } else if s.n_desc & N_WEAK_DEF != 0 {
+                Binding.Weak
+            } else {
+                Binding.Global
+            }
+            let (place, kind) = match r.id(s.n_sect)? {
+                Some(_) => {
+                    if not external and has_vars and mem.ends_with(s.name, TLV_INIT) {
+                        return Ok(None)
+                    }
+                    ((s.n_sect, s.value), SymbolKind.Untyped)
+                },
+                None => (
+                    tlv_init_of(all, s.name) ?? return Err(.BadRelocation),
+                    SymbolKind.ThreadLocal,
+                ),
+            }
+            let (ordinal, value) = place
+            let h = r.header(ordinal)?
+            if value < h.address or value - h.address > h.size { return Err(.BadIndex) }
+            let section = r.id(ordinal)?
+            let shape = SymbolShape { section, offset: value - h.address, size: 0, binding, kind }
+            Ok(Some(.Symbol(file.add_symbol(unprefixed(s.name), shape)?)))
+        },
+        _ => Err(.Unsupported),
+    }
+}
+
+// The section and address of the initial value of the descriptor named `name`.
+fn tlv_init_of(all: []RawSymbol, name: []u8) ?(u8, u64) {
+    for s in all {
+        if s.name.len == name.len + TLV_INIT.len and
+            mem.starts_with(s.name, name) and
+            mem.ends_with(s.name, TLV_INIT) {
+            return Some((s.n_sect, s.value))
+        }
+    }
+    None
+}
+
+// A name without the format's leading underscore.
+fn unprefixed(name: []u8) []u8 {
+    if mem.starts_with(name, "_") { name.slice(1, name.len) ?? name } else { name }
+}
+
+// ---- relocations ----
+
+// reloc.h: `relocation_info`'s fields.
+const Info = struct {
+    symbolnum: u32,
+    pcrel: bool,
+    length: u32,
+    external: bool,
+    typ: u32,
+
+    fn decode(info: u32) Info {
+        Info {
+            symbolnum: info & 0x00ff_ffff,
+            pcrel: info & (1 << 24) != 0,
+            length: (info >> 25) & 3,
+            external: info & (1 << 27) != 0,
+            typ: info >> 28,
+        }
+    }
+}
+
+const R_SCATTERED: u32 = 0x8000_0000
+
+fn read_relocs(r: &MachReader, file: &mut ObjectFile) ReadError!void {
+    for (i, h) in r.headers.as_slice().enumerate() {
+        let id = *(r.ids.get(i) ?? return Err(.BadIndex))
+        let section = id ?? continue
+        let records = r.input.slice(h.reloff as u64, h.nreloc as u64 * RELOC_SIZE)?
+        var pending: ?i64 = None
+        var at: u64 = 0
+        while at < records.len as u64 {
+            let address = r.input.u32_at(h.reloff as u64 + at)?
+            let info = Info.decode(r.input.u32_at(h.reloff as u64 + at + 4)?)
+            at += RELOC_SIZE
+            if address & R_SCATTERED != 0 { return Err(.Unsupported) }
+            if info.typ == ARM64_RELOC_ADDEND {
+                if pending is Some(_) { return Err(.BadRelocation) }
+                pending = Some(sign_extend_24(info.symbolnum))
+                continue
+            }
+            file.add_reloc(read_reloc(r, file, &h, section, address as u64, &info, pending)?)?
+            pending = None
+        }
+        if pending is Some(_) { return Err(.BadRelocation) }
+    }
+    Ok()
+}
+
+fn sign_extend_24(x: u32) i64 {
+    let v = (x & 0x00ff_ffff) as i64
+    if v >= 1 << 23 { v - (1 << 24) } else { v }
+}
+
+fn read_reloc(
+    r: &MachReader,
+    file: &mut ObjectFile,
+    h: &MachSection,
+    section: ReadSectionId,
+    offset: u64,
+    info: &Info,
+    pending: ?i64,
+) ReadError!ReadReloc {
+    let width = 1u64.shl_wrapping(info.length)
+    let end = offset.checked_add(width) ?? return Err(.BadIndex)
+    if end > h.size or is_zero_fill(h.flags) { return Err(.BadIndex) }
+    let field_at = h.offset as u64 + offset
+    let (to, base) = reloc_target(r, info)?
+    let kind = macho_kind_of(info, if width == 4 { r.input.u32_at(field_at)? } else { 0 })
+    if info.typ != ARM64_RELOC_UNSIGNED {
+        if pending is Some(_) and not takes_addend(info.typ) { return Err(.BadRelocation) }
+        return Ok(ReadReloc { section, offset, raw: info.typ, kind, to, addend: pending ?? 0 })
+    }
+    if pending is Some(_) { return Err(.BadRelocation) }
+    let field = if width == 8 {
+        r.input.u64_at(field_at)?.bit_cast(i64)
+    } else if width == 4 {
+        r.input.u32_at(field_at)? as i64
+    } else {
+        return Err(.BadRelocation)
+    }
+    clear_field(file, section, offset, width)
+    Ok(ReadReloc { section, offset, raw: info.typ, kind, to, addend: field -% base })
+}
+
+// The target, and the address an implicit addend counts from (a section's, for a section target).
+fn reloc_target(r: &MachReader, info: &Info) ReadError!(ReadTarget, i64) {
+    if info.external {
+        let target = *(r.targets.get(info.symbolnum as usize) ?? return Err(.BadIndex))
+        return Ok((target ?? return Err(.BadRelocation), 0))
+    }
+    let ordinal = u8.try_from(info.symbolnum) ?? return Err(.BadIndex)
+    let id = r.id(ordinal)? ?? return Err(.BadRelocation)
+    Ok((.Section(id), r.header(ordinal)?.address.bit_cast(i64)))
+}
+
+fn takes_addend(typ: u32) bool {
+    typ == ARM64_RELOC_BRANCH26 or typ == ARM64_RELOC_PAGE21 or typ == ARM64_RELOC_PAGEOFF12
+}
+
+// Zeroes the field an implicit addend was read from, so that the section reads as built.
+fn clear_field(file: &mut ObjectFile, section: ReadSectionId, offset: u64, width: u64) {
+    let bytes = file.section_bytes_mut(section) ?? return
+    for i in 0..width {
+        if bytes.get_mut((offset + i) as usize) is Some(b) { *b = 0 }
+    }
+}
+
+/// The kind of a relocation, decoding the instruction `word` where the type serves several
+/// (arm64/reloc.h; the instruction encodings of the Arm ARM C6.2).
+fn macho_kind_of(info: &Info, word: u32) ?RelocKind {
+    match info.typ {
+        ARM64_RELOC_UNSIGNED => match info.length {
+            3 => Some(.Abs64),
+            2 => Some(.Abs32),
+            _ => None,
+        },
+        // bl has bit 31 set, b does not
+        ARM64_RELOC_BRANCH26 => Some(
+            if word & 0x8000_0000 != 0 { RelocKind.A64Call26 } else { .A64Jump26 },
+        ),
+        ARM64_RELOC_PAGE21 => Some(.A64Page21),
+        ARM64_RELOC_PAGEOFF12 => lo12_kind(word),
+        ARM64_RELOC_GOT_LOAD_PAGE21 => Some(.A64GotPage21),
+        ARM64_RELOC_GOT_LOAD_PAGEOFF12 => Some(.A64GotLo12),
+        ARM64_RELOC_TLVP_LOAD_PAGE21 => Some(.A64TlvPage21),
+        ARM64_RELOC_TLVP_LOAD_PAGEOFF12 => Some(.A64TlvLo12),
+        _ => None,
+    }
+}
+
+// The low-12-bits kind of an `add` (immediate) or a load or store with an unsigned offset.
+fn lo12_kind(word: u32) ?RelocKind {
+    // add (immediate): bits 28-23 are 100010
+    if (word >> 23) & 0x3f == 0x22 { return Some(.A64AddLo12) }
+    // load/store (unsigned immediate): bits 29-27 are 111, bits 25-24 are 01
+    if (word >> 24) & 0x3b != 0x39 { return None }
+    let size = word >> 30
+    let vector = (word >> 26) & 1 == 1
+    let opc = (word >> 22) & 3
+    if vector and size == 0 and opc >= 2 { return Some(.A64Ldst128Lo12) }
+    match size {
+        0 => Some(.A64Ldst8Lo12),
+        1 => Some(.A64Ldst16Lo12),
+        2 => Some(.A64Ldst32Lo12),
+        _ => Some(.A64Ldst64Lo12),
+    }
+}
