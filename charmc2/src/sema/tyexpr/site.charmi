@@ -1,7 +1,7 @@
 // sema.tyexpr.site: where a type expression is written, and what it gives.
 //
 // Exports, each imported by name (`import sema.tyexpr.site.Site`): `Site`, `Typed`, `Deep`,
-// `NESTING`.
+// `NESTING`, `Out`, `Pending`, `flush`.
 //
 // A type expression is read in the item that writes it (`syntax`), in its module (names that are
 // not locals are `lookup`'s there), with the type `Self` and `@This()` stand for in a type's body,
@@ -19,9 +19,20 @@
 import base.decl.DeclId
 import base.stop.Stop
 import base.sym.Sym
+import diag.buf.Buf
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Pos
 import index.scope.ItemScopes
+import sema.queries.host.Host
 import sema.queries.items.ItemSyntax
 import sema.queries.key.Item
+import sema.queries.lookup.Meaning
+import sema.query.db.Db
+import sema.resolve.path.Stuck
+import sema.resolve.report.Scene
+import sema.resolve.report.report_not_a_type
+import sema.resolve.report.report_stuck
+import sema.resolve.report.report_unfound
 import types.key.TypeId
 
 /// Where a type expression is read.
@@ -57,3 +68,63 @@ pub const Deep = enum {
 /// How deeply type expressions nest at most (`?&[]?&T` is five): the walk recurses once per
 /// level, on the stack of the computation that reads the type.
 pub const NESTING: u32 = 32
+
+/// Where a walk's diagnostics wait until it returns.  A name's diagnostic asks the session (what
+/// is near it, which module exports it), so it is written after the walk, not inside its
+/// recursion: the stack of every computation that reads a type stays small.
+pub const Out = struct {
+    ready: Buf,
+    pending: List(Pending),
+
+    pub fn init(alloc: Allocator) Out {
+        Out { ready: Buf.for_file(alloc), pending: List(Pending).init(alloc) }
+    }
+
+    pub fn deinit(self: Out) void {
+        let Out { ready, pending } = self
+        ready.deinit()
+        pending.deinit()
+    }
+
+    /// Keeps a diagnostic made in the walk.
+    pub fn report(self: &mut Out, diagnostic: Diagnostic) void { self.ready.report(diagnostic) }
+
+    /// Keeps a name's diagnostic to write after the walk.
+    pub fn later(self: &mut Out, pending: Pending) Stop!void {
+        self.pending.push(pending)?
+        Ok()
+    }
+}
+
+/// A name's diagnostic, written by `sema.resolve.report` after the walk.  The slices are in the
+/// job's scratch memory.
+pub const Pending = enum {
+    /// `report_unfound`: the place, the name, what `lookup` said.
+    Unfound(Pos, Sym, Meaning),
+    /// `report_not_a_type`: the place, the meaning, the name as written.
+    NotAType(Pos, Meaning, []u8),
+    /// `report_stuck`: the place, the path, the segment it stopped at, why.
+    Stuck(Pos, []Sym, u32, Stuck),
+}
+
+/// Writes the diagnostics of a walk at `site` into `out`, in the order they were found.
+pub fn flush(db: &Db(Host), site: &Site, sink: &Out, out: &mut Buf) Stop!void {
+    for diagnostic in sink.ready.as_slice() { out.report(diagnostic) }
+    let scene = Scene { module: site.module, wanted: .Type, locals: &[], self_type: site.self_type }
+    for pending in sink.pending.as_slice() {
+        match pending {
+            .Unfound(at, name, meaning) => report_unfound(db, out, at, &scene, name, &meaning)?,
+            .NotAType(at, meaning, written) => report_not_a_type(db, out, at, &meaning, written)?,
+            .Stuck(at, names, stuck_at, stuck) => report_stuck(
+                db,
+                out,
+                at,
+                &scene,
+                names,
+                stuck_at,
+                &stuck,
+            )?,
+        }
+    }
+    Ok()
+}

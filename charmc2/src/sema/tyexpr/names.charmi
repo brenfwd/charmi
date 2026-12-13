@@ -13,7 +13,6 @@
 import base.decl.DeclId
 import base.stop.Stop
 import base.sym.Sym
-import diag.buf.Buf
 import diag.codes.Code
 import diag.diagnostic.message_of
 import index.scope.Local
@@ -26,13 +25,10 @@ import sema.queries.lookup.Named
 import sema.resolve.path.Reached
 import sema.resolve.path.follow
 import sema.resolve.path.path
-import sema.resolve.report.Scene
-import sema.resolve.report.report_not_a_type
-import sema.resolve.report.report_stuck
-import sema.resolve.report.report_unfound
 import sema.resolve.visible.UseSite
 import sema.tyexpr.declared.declared_type
 import sema.tyexpr.site.Deep
+import sema.tyexpr.site.Out
 import sema.tyexpr.site.Typed
 import sema.tyexpr.walk.Walk
 import std.str.fmt
@@ -93,7 +89,7 @@ const PRIMITIVE_NAMES: [_]([]u8, TypeId) = [
 ]
 
 /// The type a `Name` node stands for.
-pub fn name_type(w: &Walk, out: &mut Buf, node: Node) Deep!Typed {
+pub fn name_type(w: &Walk, out: &mut Out, node: Node) Deep!Typed {
     let syn = w.syn()
     let text = w.text(node)
     let host = w.db.host()
@@ -107,14 +103,14 @@ pub fn name_type(w: &Walk, out: &mut Buf, node: Node) Deep!Typed {
 }
 
 // The local the name at `node` is bound to, when the site knows the item's locals.
-fn bound_local(w: &Walk, out: &mut Buf, node: Node) ?LocalId {
+fn bound_local(w: &Walk, out: &mut Out, node: Node) ?LocalId {
     let uses = w.site.uses?
     let offset = w.syn().offset_in_item(node)?
     uses.binding(offset)?
 }
 
 // `Self` in a type's body.
-fn self_type(w: &Walk, out: &mut Buf, node: Node) Deep!Typed {
+fn self_type(w: &Walk, out: &mut Out, node: Node) Deep!Typed {
     if w.site.self_type is Some(ty) { return Ok(.Known(ty)) }
     w.report(
         out,
@@ -132,7 +128,7 @@ fn self_type(w: &Walk, out: &mut Buf, node: Node) Deep!Typed {
 // The type a meaning of a name stands for; a meaning that is no type is reported.
 fn meaning_type(
     w: &Walk,
-    out: &mut Buf,
+    out: &mut Out,
     node: Node,
     name: Sym,
     meaning: &Meaning,
@@ -141,12 +137,12 @@ fn meaning_type(
     match *meaning {
         .Decl(decl) => decl_type(w, out, node, decl, meaning, written),
         .Module(_) => {
-            report_not_a_type(w.db, out, w.pos(node), meaning, written)?
+            out.later(.NotAType(w.pos(node), *meaning, written))?
             Ok(.Known(ERROR))
         },
         .Builtin(row) => builtin_type(w, out, node, name, row.raw(), written),
         .None(_, _) => {
-            report_unfound(w.db, out, w.pos(node), &scene(w), name, meaning)?
+            out.later(.Unfound(w.pos(node), name, *meaning))?
             Ok(.Known(ERROR))
         },
     }
@@ -155,14 +151,14 @@ fn meaning_type(
 // The type a declaration stands for, or N0005.
 fn decl_type(
     w: &Walk,
-    out: &mut Buf,
+    out: &mut Out,
     node: Node,
     decl: DeclId,
     meaning: &Meaning,
     written: []u8,
 ) Deep!Typed {
     if declared_type(w.db, decl)? is Some(ty) { return Ok(.Known(ty)) }
-    report_not_a_type(w.db, out, w.pos(node), meaning, written)?
+    out.later(.NotAType(w.pos(node), *meaning, written))?
     Ok(.Known(ERROR))
 }
 
@@ -170,7 +166,7 @@ fn decl_type(
 // compiler reports it); `Vector` and `Range` alone are constructors that want their arguments.
 fn builtin_type(
     w: &Walk,
-    out: &mut Buf,
+    out: &mut Out,
     node: Node,
     name: Sym,
     raw: u32,
@@ -180,7 +176,7 @@ fn builtin_type(
     match row.table {
         .Variant => {
             let missing = Meaning.None(.Missing, &[])
-            report_unfound(w.db, out, w.pos(node), &scene(w), name, &missing)?
+            out.later(.Unfound(w.pos(node), name, missing))?
             Ok(.Known(ERROR))
         },
         .BuiltinType => {
@@ -205,7 +201,7 @@ fn builtin_type(
 }
 
 /// The type a dotted path (`a.b.C`, `Shape.Inner`, `T.Elem`) stands for.
-pub fn field_type(w: &Walk, out: &mut Buf, node: Node) Deep!Typed {
+pub fn field_type(w: &Walk, out: &mut Out, node: Node) Deep!Typed {
     let syn = w.syn()
     var names = List(Sym).init(w.db.ctx().alloc())
     defer names.deinit()
@@ -228,7 +224,7 @@ pub fn field_type(w: &Walk, out: &mut Buf, node: Node) Deep!Typed {
 // The type the path `names` (written at `nodes`, the first at `head`) stands for.
 fn path_type(
     w: &Walk,
-    out: &mut Buf,
+    out: &mut Out,
     node: Node,
     names: []Sym,
     nodes: []Node,
@@ -247,7 +243,7 @@ fn path_type(
 }
 
 // The type a local or `Self` at the head of a path stands for; `None` for a name `lookup` takes.
-fn head_type(w: &Walk, out: &mut Buf, head: Node) Deep!?Typed {
+fn head_type(w: &Walk, out: &mut Out, head: Node) Deep!?Typed {
     let syn = w.syn()
     let text = syn.token_text(syn.main_token(head))
     if bound_local(w, out, head) is Some(_) or text == "Self" {
@@ -261,7 +257,7 @@ fn head_type(w: &Walk, out: &mut Buf, head: Node) Deep!?Typed {
 // The end of a path as a type, or its diagnostic.
 fn reached_type(
     w: &Walk,
-    out: &mut Buf,
+    out: &mut Out,
     node: Node,
     names: []Sym,
     nodes: []Node,
@@ -297,7 +293,9 @@ fn reached_type(
         .Stuck(at, stuck) => {
             let place = *(nodes.get(at as usize) ?? &node)
             let pos = w.token_pos(w.syn().main_token(place))
-            report_stuck(w.db, out, pos, &scene(w), names, at, &stuck)?
+            out.later(
+                .Stuck(pos, List(Sym).from_slice(w.db.ctx().alloc(), names)?.leak(), at, stuck),
+            )?
             Ok(.Known(ERROR))
         },
     }
@@ -305,7 +303,7 @@ fn reached_type(
 
 // The type a local of the item stands for: a compile-time parameter's argument or type
 // parameter; any other local is no type.
-fn local_type(w: &Walk, out: &mut Buf, node: Node, id: LocalId) Deep!Typed {
+fn local_type(w: &Walk, out: &mut Out, node: Node, id: LocalId) Deep!Typed {
     let uses = w.site.uses ?? return Ok(.Known(ERROR))
     let local = uses.local(id)
     if local.kind != LocalKind.ComptimeParam {
@@ -335,7 +333,7 @@ fn local_type(w: &Walk, out: &mut Buf, node: Node, id: LocalId) Deep!Typed {
 // are the instance's, in order.
 fn argument_type(
     w: &Walk,
-    out: &mut Buf,
+    out: &mut Out,
     locals: []Local,
     local: &Local,
     instance: InstanceId,
@@ -352,7 +350,7 @@ fn argument_type(
 // The type parameter a compile-time parameter is inside its template's definition-time check.
 fn parameter_type(
     w: &Walk,
-    out: &mut Buf,
+    out: &mut Out,
     locals: []Local,
     local: &Local,
     template: DeclId,
@@ -379,9 +377,4 @@ fn position(locals: []Local, local: &Local, comptime_only: bool) usize {
         if counts { n += 1 }
     }
     n
-}
-
-// The scene of a name diagnostic in a type position.
-fn scene(w: &Walk) Scene {
-    Scene { module: w.site.module, wanted: .Type, locals: &[], self_type: w.site.self_type }
 }

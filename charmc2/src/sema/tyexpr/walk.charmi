@@ -35,8 +35,10 @@ import sema.tyexpr.names.field_type
 import sema.tyexpr.names.name_type
 import sema.tyexpr.site.Deep
 import sema.tyexpr.site.NESTING
+import sema.tyexpr.site.Out
 import sema.tyexpr.site.Site
 import sema.tyexpr.site.Typed
+import sema.tyexpr.site.flush
 import std.str.fmt
 import syntax.token.Tok
 import syntax.tree.Node
@@ -60,7 +62,12 @@ import types.key.VOID
 /// The type the expression `node` of `site` stands for; its problems are reported into `out`.
 pub fn type_of_syntax(db: &Db(Host), site: Site, node: Node, out: &mut Buf) Stop!Typed {
     let walk = Walk { db, site }
-    match walk.ty(out, node) {
+    var sink = Out.init(db.ctx().alloc())
+    let walked = walk.ty(&mut sink, node)
+    let flushed = flush(db, &site, &sink, out)
+    sink.deinit()
+    flushed?
+    match walked {
         Ok(typed) => Ok(typed),
         Err(.Stop(stop)) => Err(stop),
         Err(.StackExhausted) => Err(db.ctx().exhausted("a type expression nested too deeply")),
@@ -102,7 +109,7 @@ pub const Walk = struct {
     /// Reports a diagnostic of `code` at `node`.
     pub fn report(
         self: &Walk,
-        out: &mut Buf,
+        out: &mut Out,
         code: Code,
         node: Node,
         label: []u8,
@@ -116,7 +123,7 @@ pub const Walk = struct {
 
     /// The type of the expression `node`.
     @recursive(max_depth = NESTING)
-    pub fn ty(self: &Walk, out: &mut Buf, node: Node) Deep!Typed {
+    pub fn ty(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
         let syn = self.syn()
         match syn.kind(node) {
             .Name => name_type(self, out, node),
@@ -161,13 +168,13 @@ pub const Walk = struct {
     }
 
     // The type of child `i` of `node`; the error type when it is missing (the parser reported).
-    fn child(self: &Walk, out: &mut Buf, node: Node, i: u32) Deep!Typed {
+    fn child(self: &Walk, out: &mut Out, node: Node, i: u32) Deep!Typed {
         let Some(inner) = self.syn().child(node, i) else { return Ok(.Known(ERROR)) }
         self.ty(out, inner)
     }
 
     // `&T`, `&mut T`, `*T`, `*mut T`, `?T`.
-    fn wrap(self: &Walk, out: &mut Buf, node: Node, form: Wrapper) Deep!Typed {
+    fn wrap(self: &Walk, out: &mut Out, node: Node, form: Wrapper) Deep!Typed {
         let .Known(inner) = self.child(out, node, 0)? else { return Ok(.Generic) }
         if inner == ERROR { return Ok(.Known(ERROR)) }
         let pool = self.db.host().pool
@@ -184,7 +191,7 @@ pub const Walk = struct {
     }
 
     // `[]T`, `[]mut T`, `[N]T`.
-    fn sequence(self: &Walk, out: &mut Buf, node: Node) Deep!Typed {
+    fn sequence(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
         let Some(view) = ArrayTypeView.from(self.syn(), node) else { return Ok(.Known(ERROR)) }
         let Some(element) = view.element() else { return Ok(.Known(ERROR)) }
         let of = self.ty(out, element)?
@@ -210,7 +217,7 @@ pub const Walk = struct {
     }
 
     // `E!T`; `!T` here is T0907.
-    fn error_union(self: &Walk, out: &mut Buf, node: Node) Deep!Typed {
+    fn error_union(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
         let syn = self.syn()
         let ok = self.child(out, node, 1)?
         let Some(set) = syn.child(node, 0) else {
@@ -231,7 +238,7 @@ pub const Walk = struct {
     }
 
     // `(A, B, ..)`.
-    fn tuple(self: &Walk, out: &mut Buf, node: Node) Deep!Typed {
+    fn tuple(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
         let syn = self.syn()
         var elems = List(TypeId).init(self.db.ctx().alloc())
         defer elems.deinit()
@@ -263,7 +270,7 @@ pub const Walk = struct {
     }
 
     // `fn(P..) R`, `extern "c" fn(P.., ...) R`, with the `@noescape` promises.
-    fn fn_type(self: &Walk, out: &mut Buf, node: Node) Deep!Typed {
+    fn fn_type(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
         let syn = self.syn()
         let Some(view) = ClosureView.from(syn, node) else { return Ok(.Known(ERROR)) }
         var params = List(Param).init(self.db.ctx().alloc())
@@ -303,7 +310,7 @@ pub const Walk = struct {
     }
 
     // `dyn I`, `dyn &I`, `linear dyn I`: a view of an interface.
-    fn dyn_type(self: &Walk, out: &mut Buf, node: Node) Deep!Typed {
+    fn dyn_type(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
         let syn = self.syn()
         let Some(operand) = syn.child(node, 0) else { return Ok(.Known(ERROR)) }
         let is_linear = syn.token_kind(syn.main_token(node)) == .KwLinear
@@ -345,7 +352,7 @@ pub const Walk = struct {
     }
 
     // `@This()`; any other builtin is evaluated.
-    fn builtin_call(self: &Walk, out: &mut Buf, node: Node) Deep!Typed {
+    fn builtin_call(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
         let syn = self.syn()
         if syn.token_text(syn.main_token(node)) != "@This" { return self.evaluated(out, node) }
         match self.site.self_type {
@@ -367,7 +374,7 @@ pub const Walk = struct {
     }
 
     /// The type an expression that is no type by its syntax evaluates to.
-    pub fn evaluated(self: &Walk, out: &mut Buf, node: Node) Deep!Typed {
+    pub fn evaluated(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
         if self.site.generics.len > 0 and self.site.uses is None { return Ok(.Generic) }
         let Some(offset) = self.syn().offset_in_item(node) else { return Ok(.Known(ERROR)) }
         let key = ConstKey { item: self.site.env, slot: .Expr(offset) }

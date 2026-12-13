@@ -107,15 +107,31 @@ pub fn report_unfound(
 }
 
 // N0001 for a name nothing in scope has.
+//
+// The functions of the help ask the session, so they run on the stack of the query that reads
+// the name: each keeps the questions in a small frame and writes its text in a function of its
+// own that asks nothing.
 fn missing(db: &Db(Host), out: &mut Buf, at: Pos, scene: &Scene, name: Sym) Stop!void {
+    let help = missing_help(db, scene, name)?
+    write_missing(db, out, at, scene.wanted, name, help)
+}
+
+fn write_missing(
+    db: &Db(Host),
+    out: &mut Buf,
+    at: Pos,
+    wanted: Wanted,
+    name: Sym,
+    help: ?[]u8,
+) Stop!void {
     let alloc = db.ctx().alloc()
-    let text = db.host().symbols.text(name)
-    let what = if scene.wanted == .Type { "type" } else { "value" }
+    let what = if wanted == .Type { "type" } else { "value" }
     let message = message_of(
         alloc,
-        fmt("cannot find {} `{}` in this scope", what, text).to_string(alloc),
+        fmt("cannot find {} `{}` in this scope", what, db.host().symbols.text(name)).to_string(
+            alloc,
+        ),
     )
-    let help = missing_help(db, scene, name)?
     var b = Builder.init(alloc, Code.UnknownName, at, "not found", message)
     if help is Some(text) { b.help(text) }
     out.report(b.finish())
@@ -124,38 +140,35 @@ fn missing(db: &Db(Host), out: &mut Buf, at: Pos, scene: &Scene, name: Sym) Stop
 
 // The help of N0001, the first that applies.
 fn missing_help(db: &Db(Host), scene: &Scene, name: Sym) Stop!?[]u8 {
-    let alloc = db.ctx().alloc()
     let host = db.host()
     let text = host.symbols.text(name)
     if text == "std" { return Ok(Some(STD_HELP)) }
     if host.symbols.text(host.decls.segment(scene.module).name) == text {
-        return Ok(
-            Some(
-                message_of(
-                    alloc,
-                    fmt(
-                        "`{}` is this module: name its items without the path (`{}.item` is `item`)",
-                        text,
-                        text,
-                    ).to_string(alloc),
-                ),
-            ),
-        )
+        return Ok(Some(this_module_help(db, text)))
     }
     if foreign_name(text) is Some(ours) { return Ok(Some(ours)) }
     if enclosing_help(db, scene, name)? is Some(help) { return Ok(Some(help)) }
-    if nearest_in_scope(db, scene, name)? is Some(near) {
-        return Ok(
-            Some(
-                message_of(
-                    alloc,
-                    fmt("did you mean `{}`?", host.symbols.text(near)).to_string(alloc),
-                ),
-            ),
-        )
-    }
+    if nearest_in_scope(db, scene, name)? is Some(near) { return Ok(Some(did_you_mean(db, near))) }
     if std_help(db, scene.wanted, name)? is Some(help) { return Ok(Some(help)) }
     Ok(if scene.wanted == .Type { Some(TYPE_HELP) } else { None })
+}
+
+fn this_module_help(db: &Db(Host), text: []u8) []u8 {
+    let alloc = db.ctx().alloc()
+    message_of(
+        alloc,
+        fmt(
+            "`{}` is this module: name its items without the path (`{}.item` is `item`)",
+            text,
+            text,
+        ).to_string(alloc),
+    )
+}
+
+/// `did you mean `NAME`?`
+fn did_you_mean(db: &Db(Host), near: Sym) []u8 {
+    let alloc = db.ctx().alloc()
+    message_of(alloc, fmt("did you mean `{}`?", db.host().symbols.text(near)).to_string(alloc))
 }
 
 const STD_HELP: []u8 =
@@ -183,39 +196,27 @@ const FOREIGN: [_]([]u8, []u8) = [
 // A member or field of the enclosing type that the name means.
 fn enclosing_help(db: &Db(Host), scene: &Scene, name: Sym) Stop!?[]u8 {
     let Some(ty) = scene.self_type else { return Ok(None) }
+    let on_type = db.get(Member, MemberKey { ty, name, on_type: true })?
+    if not (on_type.found is .None(_)) { return Ok(Some(enclosing_text(db, name, true))) }
+    let on_value = db.get(Member, MemberKey { ty, name, on_type: false })?
+    if on_value.found is .Field(_) { return Ok(Some(enclosing_text(db, name, false))) }
+    Ok(None)
+}
+
+// The help for a member (`member`) or a field of the enclosing type named without its receiver.
+fn enclosing_text(db: &Db(Host), name: Sym, member: bool) []u8 {
     let alloc = db.ctx().alloc()
     let text = db.host().symbols.text(name)
-    let on_type = db.get(Member, MemberKey { ty, name, on_type: true })?
-    if not (on_type.found is .None(_)) {
-        return Ok(
-            Some(
-                message_of(
-                    alloc,
-                    fmt(
-                        "`{}` is a member of the enclosing type, and members are not in scope unqualified: write `Self.{}`",
-                        text,
-                        text,
-                    ).to_string(alloc),
-                ),
-            ),
-        )
+    let help = if member {
+        fmt(
+            "`{}` is a member of the enclosing type, and members are not in scope unqualified: write `Self.{}`",
+            text,
+            text,
+        ).to_string(alloc)
+    } else {
+        fmt("`{}` is a field of the enclosing type: write `self.{}`", text, text).to_string(alloc)
     }
-    let on_value = db.get(Member, MemberKey { ty, name, on_type: false })?
-    if on_value.found is .Field(_) {
-        return Ok(
-            Some(
-                message_of(
-                    alloc,
-                    fmt(
-                        "`{}` is a field of the enclosing type: write `self.{}`",
-                        text,
-                        text,
-                    ).to_string(alloc),
-                ),
-            ),
-        )
-    }
-    Ok(None)
+    message_of(alloc, help)
 }
 
 // The nearest spelling among the locals, the module's items, its imports and the prelude.
@@ -245,8 +246,7 @@ fn nearest_in_scope(db: &Db(Host), scene: &Scene, name: Sym) Stop!?Sym {
 // The import of a `std` item or module of the name, when exactly one has it.
 fn std_help(db: &Db(Host), wanted: Wanted, name: Sym) Stop!?[]u8 {
     let host = db.host()
-    let alloc = db.ctx().alloc()
-    var modules = List(ModuleId).init(alloc)
+    var modules = List(ModuleId).init(db.ctx().alloc())
     defer modules.deinit()
     host.graph.sorted(&mut modules)?
     var found: ?DeclId = None
@@ -254,9 +254,7 @@ fn std_help(db: &Db(Host), wanted: Wanted, name: Sym) Stop!?[]u8 {
     for id in modules.as_slice() {
         let module = host.graph.module(id).decl
         if not in_std(host, module) { continue }
-        if host.decls.segment(module).name == name {
-            return Ok(Some(std_module_help(db, module)?))
-        }
+        if host.decls.segment(module).name == name { return Ok(Some(std_module_help(db, module)?)) }
         let items = db.get(ModuleItems, DeclKey.from(module))?
         for named in items.names {
             if named.name == name and named.vis == .Pub {
@@ -267,21 +265,25 @@ fn std_help(db: &Db(Host), wanted: Wanted, name: Sym) Stop!?[]u8 {
     }
     let Some(decl) = found else { return Ok(None) }
     if count != 1 { return Ok(None) }
+    Ok(Some(std_item_help(db, wanted, name, decl)?))
+}
+
+fn std_item_help(db: &Db(Host), wanted: Wanted, name: Sym, decl: DeclId) Stop![]u8 {
+    let host = db.host()
+    let alloc = db.ctx().alloc()
     var path = List(u8).init(alloc)
     defer path.deinit()
     write_import(host, alloc, decl, &mut path)?
     let a_type = if wanted == .Type { "a type " } else { "" }
     Ok(
-        Some(
-            message_of(
-                alloc,
-                fmt(
-                    "`{}` is {}defined in the standard library: add `import {}` (spec 7.6)",
-                    host.symbols.text(name),
-                    a_type,
-                    path.as_slice(),
-                ).to_string(alloc),
-            ),
+        message_of(
+            alloc,
+            fmt(
+                "`{}` is {}defined in the standard library: add `import {}` (spec 7.6)",
+                host.symbols.text(name),
+                a_type,
+                path.as_slice(),
+            ).to_string(alloc),
         ),
     )
 }
@@ -534,31 +536,33 @@ pub fn report_stuck(
     stuck_at: u32,
     stuck: &Stuck,
 ) Stop!void {
-    let host = db.host()
-    let alloc = db.ctx().alloc()
     let Some(name) = names.get(stuck_at as usize) else { return Ok() }
     match *stuck {
         .Unfound(meaning) => report_unfound(db, out, at, scene, *name, &meaning),
         .Private(decl) => report_access(db, out, at, decl, .Private),
-        .NotInModule(module) => {
-            var where = List(u8).init(alloc)
-            defer where.deinit()
-            write_module(host, alloc, module, &mut where)?
-            let message = message_of(
-                alloc,
-                fmt(
-                    "cannot find `{}` in module `{}`",
-                    host.symbols.text(*name),
-                    where.as_slice(),
-                ).to_string(alloc),
-            )
-            var b = Builder.init(alloc, Code.UnknownName, at, "not found in this module", message)
-            b.help("check the spelling, and that the module declares it as `pub`")
-            out.report(b.finish())
-            Ok()
-        },
+        .NotInModule(module) => not_in_module(db, out, at, *name, module),
         .NotANamespace | .NoMember(_) => Err(db.ctx().unimplemented("a path through a value")),
     }
+}
+
+// N0001 for a name a module does not declare.  Apart from `report_stuck`, whose frame is on the
+// stack of every query that reads a path.
+fn not_in_module(db: &Db(Host), out: &mut Buf, at: Pos, name: Sym, module: DeclId) Stop!void {
+    let host = db.host()
+    let alloc = db.ctx().alloc()
+    var where = List(u8).init(alloc)
+    defer where.deinit()
+    write_module(host, alloc, module, &mut where)?
+    let message = message_of(
+        alloc,
+        fmt("cannot find `{}` in module `{}`", host.symbols.text(name), where.as_slice()).to_string(
+            alloc,
+        ),
+    )
+    var b = Builder.init(alloc, Code.UnknownName, at, "not found in this module", message)
+    b.help("check the spelling, and that the module declares it as `pub`")
+    out.report(b.finish())
+    Ok()
 }
 
 /// Reports a name in a type position whose meaning is no type: N0005, or N0007 for a module.
