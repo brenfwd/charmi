@@ -13,6 +13,7 @@ import project.manifest.*
 import project.reader.Item
 import project.reader.Reader
 import project.reader.Tab
+import project.refs
 import project.report.Range
 import project.report.Reporter
 import project.version
@@ -41,6 +42,15 @@ pub fn read_dependencies(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!Rows {
 
 fn read_dependency(r: &mut Reader, m: &mut Manifest, t: Tab, item: Item) Stop!?Dependency {
     let range = r.item_range(item)
+    if not refs.valid_dependency_key(r.item_name(item)) {
+        r.say_at(
+            range,
+            fmt(
+                "`{}` is not a package key: write an identifier that is not a keyword or `std`, with `_` for `-`",
+                r.item_name(item),
+            ),
+        )
+    }
     if item.kind == .Str {
         let s = r.item_str(t, item) ?? return Ok(None)
         return read_dependency_string(r, item, s, range)
@@ -141,33 +151,68 @@ fn check_toolchain(r: &mut Reader, d: Dependency) void {
 // `path`, or `git` with a pin: exactly one source.
 fn read_source(r: &mut Reader, dt: Tab, range: Range) Stop!?DepSource {
     let path = r.str(dt, "path")
-    let url = r.str(dt, "git")
-    if path.is_some() and url.is_some() {
+    let url = r.str_at(dt, "git")
+    let has_path = r.find(dt, "path").is_some()
+    let has_git = r.find(dt, "git").is_some()
+    if has_path and has_git {
         r.say_at(range, fmt("a dependency has `path` or `git`, not both"))
         return Ok(None)
     }
-    if path is Some(p) { return Ok(Some(.Path(p))) }
-    let u = url ?? {
+    if has_path { return Ok(path.map(DepSource.Path)) }
+    if not has_git {
         r.say_at(range, fmt("a dependency table needs `path` or `git`"))
         return Ok(None)
     }
-    let rev = r.str(dt, "rev")
-    let tag = r.str(dt, "tag")
-    let branch = r.str(dt, "branch")
-    let pinned = [rev.is_some(), tag.is_some(), branch.is_some()]
-    var pins: u32 = 0
-    for p in pinned { if p { pins += 1 } }
-    if pins > 1 { r.say_at(range, fmt("a git dependency has one of `rev`, `tag` and `branch`")) }
-    let reference = if rev is Some(x) {
+    let (u, at) = url ?? return Ok(None)
+    if not refs.valid_git_url(r.bytes(u)) {
+        r.say_at(at, fmt("`git` is not a repository URL: `{}`", r.bytes(u)))
+        return Ok(None)
+    }
+    read_git(r, dt, u, range)
+}
+
+// A git dependency: at most one of `rev`, `tag` and `branch`, each a valid name, and a pin or a version.
+fn read_git(r: &mut Reader, dt: Tab, url: toml.Text, range: Range) Stop!?DepSource {
+    let rev = r.str_at(dt, "rev")
+    let tag = r.str_at(dt, "tag")
+    let branch = r.str_at(dt, "branch")
+    let pins = [rev.is_some(), tag.is_some(), branch.is_some()]
+    var count: u32 = 0
+    for p in pins { if p { count += 1 } }
+    if count > 1 {
+        r.say_at(range, fmt("a git dependency has one of `rev`, `tag` and `branch`"))
+        return Ok(None)
+    }
+    if rev is Some((x, at)) and not refs.valid_rev(r.bytes(x)) {
+        r.say_at(at, fmt("`rev` is a commit hash of at least 4 hex digits, not `{}`", r.bytes(x)))
+        return Ok(None)
+    }
+    let named: ?([]u8, (toml.Text, Range)) = if tag is Some(t) {
+        Some(("tag", t))
+    } else if branch is Some(b) {
+        Some(("branch", b))
+    } else {
+        None
+    }
+    if named is Some((what, (x, at))) and not refs.valid_ref_name(r.bytes(x)) {
+        r.say_at(at, fmt("`{}` is not a valid ref name: `{}`", what, r.bytes(x)))
+        return Ok(None)
+    }
+    let reference = if rev is Some((x, _)) {
         GitRef.Rev(x)
-    } else if tag is Some(x) {
+    } else if tag is Some((x, _)) {
         GitRef.Tag(x)
-    } else if branch is Some(x) {
+    } else if branch is Some((x, _)) {
         GitRef.Branch(x)
     } else {
         GitRef.Free
     }
-    Ok(Some(.Git(Git { url: u, shorthand: false, reference, subdir: r.str(dt, "subdir") })))
+    let subdir = r.str(dt, "subdir")
+    if reference == .Free and r.find(dt, "version").is_none() {
+        r.say_at(range, fmt("a git dependency needs `rev`, `tag`, `branch` or `version`"))
+        return Ok(None)
+    }
+    Ok(Some(.Git(Git { url, shorthand: false, reference, subdir })))
 }
 
 // `version = "1.2"`: a caret requirement.
@@ -387,4 +432,20 @@ const FeatureNames = struct {
         }
         Ok()
     }
+}
+
+/// A name in both `[dependencies]` and `[dev-dependencies]` is `K0001`.
+pub fn check_dependency_tables(rep: &mut Reporter, m: &Manifest) Stop!void {
+    for d in m.dev_dependency_list() {
+        for other in m.dependency_list() {
+            if m.bytes(other.name) == m.bytes(d.name) {
+                rep.reportf(
+                    "K0001",
+                    d.range,
+                    fmt("`{}` is in both `dependencies` and `dev-dependencies`", m.bytes(d.name)),
+                )?
+            }
+        }
+    }
+    Ok()
 }
