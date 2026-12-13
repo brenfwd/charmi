@@ -99,7 +99,7 @@ CODE_METHODS = """\
 
     /// The code written as `text` (`T0001`), if there is one.
     pub fn from_text(text: []u8) ?Code {
-        for (i, row) in ROWS.iter().enumerate() {
+        for (i, row) in ROWS.enumerate() {
             if row.text == text { return Code.try_from(i.truncate(u16)) }
         }
         None
@@ -107,14 +107,14 @@ CODE_METHODS = """\
 
     /// The code with this kebab-case name, if there is one.
     pub fn from_name(name: []u8) ?Code {
-        for (i, row) in ROWS.iter().enumerate() {
+        for (i, row) in ROWS.enumerate() {
             if row.name == name { return Code.try_from(i.truncate(u16)) }
         }
         None
     }
 
     /// The code at position `index` of the table.
-    pub fn nth(index: usize) ?Code { Code.try_from(index.try_truncate(u16)?) }
+    pub fn nth(index: usize) ?Code { Code.try_from(u16.try_from(index)?) }
 
     fn row(self: &Code) &Row {
         let index = (*self) as u16

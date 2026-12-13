@@ -1,0 +1,317 @@
+// diag.suite: stage tests of the whole directory: golden renderings, determinism, relocation,
+// levels and the error limit.  Nothing here is part of the compiler.
+
+import base.ctx.Scratch
+import base.stop.Stop
+import diag.buf.Buf
+import diag.diagnostic.Builder
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Pos
+import diag.diagnostic.Safety
+import diag.human
+import diag.machine
+import diag.sink.Finished
+import diag.sink.Levels
+import diag.sink.Sink
+import source.anchor.Anchors
+import source.files.FileId
+import source.files.Files
+import source.span.Span
+import std.heap
+import std.mem
+import std.sync.Atomic
+import std.testing
+import std.thread
+
+// Line 2 has a tab and a two-byte letter; the last line has no newline.
+const MAIN_TEXT =
+    "fn main() void {\n\tlet x: i32 = \"h\u{e9}llo\"\n    let y = x + z\n    foo(1,\n        2)\n}"
+const OTHER_TEXT = "pub const A = 1 // \u{65e5}\u{672c}\n"
+
+const GOLDEN_HUMAN: []u8 = @embed_file("fixtures/human.txt")
+const GOLDEN_SHORT: []u8 = @embed_file("fixtures/short.txt")
+const GOLDEN_JSON: []u8 = @embed_file("fixtures/json.txt")
+const GOLDEN_EVENTS: []u8 = @embed_file("fixtures/json_events.txt")
+
+// The cases of the fixture; `case_diagnostic(.., CASES)` is a repeat of case 0.
+const CASES: usize = 8
+
+// The two files' ids, which the workers of the determinism test share.
+const Ids = struct {
+    main: FileId,
+    other: FileId,
+
+    // The span of the first `needle` in the main file.
+    fn span(self: &Ids, needle: []u8) Span {
+        let lo = mem.index_of_slice(u8, MAIN_TEXT, needle) ?? 0
+        Span { file: self.main, lo: lo.truncate(u32), hi: (lo + needle.len).truncate(u32) }
+    }
+
+    // `len` bytes from byte `from` of the first `context` in the main file.
+    fn part(self: &Ids, context: []u8, from: usize, len: usize) Span {
+        let lo = (mem.index_of_slice(u8, MAIN_TEXT, context) ?? 0) + from
+        Span { file: self.main, lo: lo.truncate(u32), hi: (lo + len).truncate(u32) }
+    }
+}
+
+// Two files: the main one and a second one that a label points into.
+const Project = linear struct {
+    files: Files,
+    main: FileId,
+    other: FileId,
+
+    fn init(alloc: Allocator) Stop!Project {
+        var files = Files.init(alloc, Anchors.init(alloc))
+        errdefer files.deinit()
+        let main = files.add("src/main.charmi", MAIN_TEXT)?
+        let other = files.add("src/other.charmi", OTHER_TEXT)?
+        Ok(Project { files, main, other })
+    }
+
+    fn deinit(self: Project) void {
+        let Project { files, main: _, other: _ } = self
+        files.deinit()
+    }
+
+    fn ids(self: &Project) Ids { Ids { main: self.main, other: self.other } }
+
+    fn rank(self: &Project) [2]FileId { [self.main, self.other] }
+}
+
+// One diagnostic of the fixture, built in `alloc`.
+fn case_diagnostic(alloc: Allocator, p: &Ids, which: usize) Diagnostic {
+    match which {
+        1 => tab_and_multibyte(alloc, p),
+        2 => two_labels(alloc, p),
+        3 => multi_line(alloc, p),
+        4 => end_of_file(alloc, p),
+        5 => warning(alloc, p),
+        6 => with_fixes(alloc, p),
+        7 => other_file(alloc, p),
+        _ => at_start(alloc, p),
+    }
+}
+
+fn at_start(alloc: Allocator, p: &Ids) Diagnostic {
+    let b = Builder.init(alloc, .UnexpectedToken, Pos.Abs(p.span("fn")), "here", "unexpected `fn`")
+    b.finish()
+}
+
+fn tab_and_multibyte(alloc: Allocator, p: &Ids) Diagnostic {
+    var b = Builder.init(
+        alloc,
+        .TypeMismatch,
+        Pos.Abs(p.span("\"h\u{e9}llo\"")),
+        "expected `i32`",
+        "mismatched types: expected `i32`, found a string literal (`Str`)",
+    )
+    b.note("the annotation is on the same line")
+    b.help("write an integer, or change the type to `Str`")
+    b.finish()
+}
+
+fn two_labels(alloc: Allocator, p: &Ids) Diagnostic {
+    var b = Builder.init(
+        alloc,
+        .UseWhileMutBorrowed,
+        Pos.Abs(p.part("x + z", 2, 1)),
+        "operand types differ",
+        "mismatched operand types for `+`",
+    )
+    b.label(Pos.Abs(p.part("x + z", 0, 1)), "this is `i32`")
+    b.label(Pos.Abs(p.part("x + z", 4, 1)), "this is unknown")
+    b.finish()
+}
+
+fn multi_line(alloc: Allocator, p: &Ids) Diagnostic {
+    var b = Builder.init(
+        alloc,
+        .WrongArgumentCount,
+        Pos.Abs(p.span("foo(1,\n        2)")),
+        "expected 1 argument",
+        "`foo` takes 1 argument but 2 were given",
+    )
+    b.help("remove the last argument")
+    b.finish()
+}
+
+fn end_of_file(alloc: Allocator, p: &Ids) Diagnostic {
+    let end = MAIN_TEXT.len.truncate(u32)
+    var b = Builder.init(
+        alloc,
+        .UnclosedDelimiter,
+        Pos.Abs(Span { file: p.main, lo: end, hi: end }),
+        "end of file reached here",
+        "unclosed delimiter `{`",
+    )
+    b.label(Pos.Abs(p.span("{")), "this delimiter is never closed")
+    b.finish()
+}
+
+fn warning(alloc: Allocator, p: &Ids) Diagnostic {
+    var b = Builder.init(
+        alloc,
+        .UnusedErrorResult,
+        Pos.Abs(p.span("foo(1,\n        2)")),
+        "this `E!T` is never used",
+        "the `MyErr!void` result of this expression is never used",
+    )
+    b.help("handle it with `?` or `match`, or discard it with `_ = e`")
+    b.finish()
+}
+
+fn with_fixes(alloc: Allocator, p: &Ids) Diagnostic {
+    var b = Builder.init(
+        alloc,
+        .UnknownName,
+        Pos.Abs(p.part("x + z", 4, 1)),
+        "",
+        "cannot find value `z` in this scope",
+    )
+    b.fix_replace(
+        "Replace `z` with `y`",
+        Safety.MachineApplicable,
+        Pos.Abs(p.part("x + z", 4, 1)),
+        "y",
+    )
+    b.fix_replace("Insert a `\"` here", Safety.MaybeIncorrect, Pos.Abs(p.span("{")), "{\"")
+    b.finish()
+}
+
+fn other_file(alloc: Allocator, p: &Ids) Diagnostic {
+    var b = Builder.init(
+        alloc,
+        .ValueNotReleased,
+        Pos.Abs(p.part("let y", 4, 1)),
+        "created here",
+        "linear value `y` is not consumed on this path",
+    )
+    let lo = 4u32
+    b.label(Pos.Abs(Span { file: p.other, lo, hi: lo + 5 }), "`const` is declared here")
+    let wide = 19u32
+    b.label(Pos.Abs(Span { file: p.other, lo: wide, hi: wide + 6 }), "two wide characters")
+    b.finish()
+}
+
+// All cases into one buffer, then case 0 once more: the sink must show it once.
+fn report_all(buf: &mut Buf, alloc: Allocator, p: &Ids) void {
+    for which in 0..=CASES { buf.report(case_diagnostic(alloc, p, which)) }
+}
+
+// The finished fixture merged from one buffer.
+fn finished_fixture(alloc: Allocator, p: &Project) Stop!Finished {
+    defer var scratch = Scratch.init(alloc)?
+    let sink = Sink.init(Levels.init())?
+    errdefer sink.deinit()
+    var buf = Buf.for_file(scratch.allocator())
+    report_all(&mut buf, scratch.allocator(), &p.ids())
+    sink.merge(buf, None)?
+    sink.finish(&p.files, &p.rank())
+}
+
+fn render_to_text(alloc: Allocator, p: &Project, finished: &Finished, kind: usize) Stop!List(u8) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    match kind {
+        0 => human.render(&mut out, finished, &p.files)?,
+        1 => machine.render_short(&mut out, finished, &p.files)?,
+        2 => machine.render_json(&mut out, finished, &p.files, true)?,
+        _ => {
+            machine.render_json(&mut out, finished, &p.files, false)?
+            machine.render_json_finished(&mut out, finished.failed(), human.exit_status(finished))?
+        },
+    }
+    Ok(out)
+}
+
+fn check_golden(alloc: Allocator, kind: usize, golden: []u8) !void {
+    defer let p = Project.init(alloc)?
+    defer let finished = finished_fixture(alloc, &p)?
+    defer let text = render_to_text(alloc, &p, &finished, kind)?
+    testing.expect_eq([]u8, golden, text.as_slice())?
+    Ok()
+}
+
+test "golden: human rendering" (alloc: Allocator) { check_golden(alloc, 0, GOLDEN_HUMAN)? }
+
+test "golden: short rendering" (alloc: Allocator) { check_golden(alloc, 1, GOLDEN_SHORT)? }
+
+test "golden: JSON rendering" (alloc: Allocator) { check_golden(alloc, 2, GOLDEN_JSON)? }
+
+test "golden: JSON event stream" (alloc: Allocator) { check_golden(alloc, 3, GOLDEN_EVENTS)? }
+
+// A deterministic permutation of the case numbers (0..=CASES), different for each `seed`.
+fn shuffled(alloc: Allocator, seed: u32) Stop!List(usize) {
+    var cases = List(usize).init(alloc)
+    errdefer cases.deinit()
+    for which in 0..=CASES { cases.push(which)? }
+    var state = seed
+    for at in 1..cases.len() {
+        state = state *% 1664525 +% 1013904223
+        _ = cases.swap(at, (state >> 8) as usize % (at + 1))
+    }
+    Ok(cases)
+}
+
+// One worker: its share of the cases, each in a buffer of its own merged into `sink`.
+fn run_worker(
+    sink: &Sink,
+    p: &Ids,
+    seed: u32,
+    worker: usize,
+    workers: usize,
+    failed: &Atomic(u32),
+) void {
+    if workers == 0 { return }
+    let cases = shuffled(heap.page(), seed) else |_| {
+        _ = failed.fetch_add(1, .Relaxed)
+        return
+    }
+    defer cases.deinit()
+    for (at, which) in cases.as_slice().enumerate() {
+        if at % workers != worker { continue }
+        let scratch = Scratch.init(heap.page()) else |_| {
+            _ = failed.fetch_add(1, .Relaxed)
+            continue
+        }
+        var buf = Buf.for_file(scratch.allocator())
+        buf.report(case_diagnostic(scratch.allocator(), p, which))
+        if sink.merge(buf, None) is Err(_) { _ = failed.fetch_add(1, .Relaxed) }
+        scratch.deinit()
+    }
+}
+
+// The fixture merged by `workers` threads, the cases dealt out in the order of `seed`.
+fn finished_by_workers(alloc: Allocator, p: &Project, workers: usize, seed: u32) !Finished {
+    let sink = Sink.init(Levels.init())?
+    defer let failed = Atomic(u32).init(0)
+    let ids = p.ids()
+    thread.scope(alloc, fn |&sink, &ids, &failed, workers, seed| (g) {
+        for worker in 0..workers {
+            g.spawn(fn |&sink, &ids, &failed, worker, workers, seed| () {
+                run_worker(&sink, &ids, seed, worker, workers, &failed)
+            })
+        }
+    })
+    let clean = failed.load(.Relaxed) == 0
+    if not clean {
+        sink.deinit()
+        return Err(testing.fail("a worker failed"))
+    }
+    Ok(sink.finish(&p.files, &p.rank())?)
+}
+
+test "the same bytes from 1 worker and from 8, in any order" (alloc: Allocator) {
+    defer let p = Project.init(alloc)?
+    for kind in 0usize..4 {
+        defer let baseline = finished_fixture(alloc, &p)?
+        defer let expected = render_to_text(alloc, &p, &baseline, kind)?
+        for seed in [1u32, 7, 99] {
+            for workers in [1usize, 8usize] {
+                defer let finished = finished_by_workers(alloc, &p, workers, seed)?
+                defer let text = render_to_text(alloc, &p, &finished, kind)?
+                testing.expect_eq([]u8, expected.as_slice(), text.as_slice())?
+            }
+        }
+    }
+}
