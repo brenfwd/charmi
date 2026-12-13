@@ -209,14 +209,20 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
 
 ## Part 3, body-place (M1).  Needs: part 1
 
-- `place.charmi`: places and `Access` (T0601, T0602, L0106, I0002 for a linear `a[i]`), field and tuple access,
-  index and slice (T0012), deref, `&`/`&mut`, raw addresses, `Len`.
-- `literal.charmi`: struct literals (T0404, N0102, defaults as parts), tuple and array literals with their joins,
-  `[x] ** N`, `&[]`, enum cases, `.V` shorthands.
-- `assign.charmi`: assignment, compound assignment (one evaluation of the place), `_ = e`.  An `Assign` node
-  carries the span of the whole statement, not of its right-hand side, so that B0001/B0002 on an assignment
-  point at it; a fixture shows it.
-- Acceptance: fixtures per place, literal and assignment form; the reject cases of those codes.
+- [x] `place.charmi` (with `access.charmi`, `words.charmi`): places and `Access` (T0601, T0602, L0106, I0002 for a
+  linear `a[i]`), field and tuple access, index and slice (a non-`usize` index is T0001 in the words of 05:36, as
+  the installed compiler reports it; T0012 is unused), deref, `&`/`&mut`, raw addresses (`raw_address`, for the
+  cast `&x as *T`), `Len` and `xs.ptr`.  Fixtures `places`, `place_rejects`.
+- [x] `literal.charmi`: struct literals (T0404, T0405, N0102, defaults as `Const` parts), tuple and array literals
+  with their joins, `&[]` (a frozen `Static` when shared and constant), enum cases `E.V`, `E.V(..)`, `.V`, `.V(..)`
+  (N0004, T0101, T0102, T0002).  `[x] ** N` is the operators' (an array value repeated).  Fixtures `aggregates`,
+  `aggregate_rejects`.
+- [x] `assign.charmi`: assignment, compound assignment (one evaluation of the place; T0006), `_ = e`, `_` as a value
+  (T0106).  The `Assign` node carries the statement's syntax: fixture `assign_span` (origins).  Fixtures
+  `assignments`, `assign_rejects`.  Compound assignment on a `distinct` type waits on the operator sets (part 2).
+- [ ] Acceptance: every fixture renders as the installed compiler words each diagnostic (probed); not covered by a
+  fixture: N0102 and the read-only field of another module's linear struct (`FieldInfo.write_vis`), because the
+  queries kit (`sema/queries/kit.charmi`) builds no import graph, so a fixture cannot import another module.
 
 ## Part 4, body-flow (M1).  Needs: part 1
 

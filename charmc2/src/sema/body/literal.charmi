@@ -1,0 +1,1043 @@
+// sema.body.literal: struct, tuple and array literals, `&[..]`, and the cases of an enum: `E.V`,
+// `.V`, `E.V(..)` and `.V(..)`.
+//
+// Exports, each imported by name (`import sema.body.literal.struct_literal`): `struct_literal`,
+// `tuple_literal`, `array_literal`, `array_ref`, `dot_value`, `type_member`, `case_call`,
+// `type_base`, `token_symbol`.
+//
+// Every literal is one `Aggregate`, its parts in the order they are evaluated: a struct literal's
+// fields in the order written (3, "Structs"), then the defaults of the fields left out, which are
+// constants (`const_value(struct, .Default(N))`); a tuple's and an array's elements in order; a
+// case's payload values.  A case without a payload is a `Const`.  The literals use the expected
+// type (an `Option` of it too: `?T` takes the `T` and wraps): a tuple's elements are checked against
+// an expected tuple of their number, an array's against the element type of an expected array or
+// slice.  Without one, a tuple's elements and an array's join (03:198): the first element's type,
+// a compile-time number adopting the integer or float type of a later one, `&[N]T` and `&[M]T`
+// giving `[]T`, and a `.V` taking the enum of its siblings; a number left compile-time takes its
+// default type.  `&[..]` borrows the literal: a frozen object (`Static`, 4.4) when every element is
+// a constant and the borrow is shared, else a value given storage.
+//
+// The rules: N0102 when another module may not see every field of the struct (whether written or
+// defaulted, 3 "Field defaults"), before anything else; T0404 for a field unknown, written twice
+// or left out without a default; T0405 for a type that is no struct; T0001 for an array literal
+// of another length than the one expected; T0002 for `[]` and `.V` without an expected type;
+// N0004 for a variant the enum lacks; T0101 for a case's payload given the wrong number of values
+// or not at all; T0102 for a case without a payload called.  The words are the installed
+// compiler's.  Its N0102 also labels the field in the other file: that label is left out, so that
+// a diagnostic of this item depends on no other file's text.
+
+import base.stop.Stop
+import base.sym.Sym
+import cir.inst.BorrowKind
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import index.entry.Vis
+import sema.body.access.use_site
+import sema.body.block.type_of
+import sema.body.block.with_default
+import sema.body.names.name_value
+import sema.body.words.Report
+import sema.body.words.copied
+import sema.body.words.token_pos
+import sema.body.words.type_text
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.member.MemberKey
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.resolve.near.Nearest
+import sema.resolve.report.REFLECTION_HELP
+import sema.resolve.visible.field_visible
+import sema.resolve.visible.module_of
+import sema.tt.ids.NodeId
+import sema.tt.node.Agg
+import sema.tt.node.Aggregate
+import sema.tt.node.Borrow
+import sema.tt.node.Const
+import sema.tt.node.Part
+import sema.tt.node.Static
+import sema.tyexpr.declared.declared_type
+import syntax.token.Tok
+import syntax.tree.Node
+import syntax.view.CallView
+import syntax.view.FieldView
+import syntax.view.NamedView
+import types.key.AggregateValue
+import types.key.COMPTIME_FLOAT
+import types.key.COMPTIME_INT
+import types.key.CaseValue
+import types.key.ERROR
+import types.key.F64
+import types.key.I32
+import types.key.TypeId
+import types.key.ValueId
+
+// A field of the struct a literal builds: what the literal needs to know of it.
+const FieldFact = struct {
+    name: Sym,
+    ty: TypeId,
+    vis: Vis,
+    has_default: bool,
+}
+
+// A written `name: value` of a struct literal.
+const Init = struct {
+    node: Node,
+    name: Tok,
+}
+
+/// The symbol the token `tok` of the current source spells.
+pub fn token_symbol(cx: &Cx, tok: Tok) Stop!Sym {
+    let text = cx.source().syntax.token_text(tok)
+    cx.ctx().symbols.intern(text)
+}
+
+/// The type that the base of the field expression `at` names, with the token of the name after
+/// it: `E` in `E.V`, a name that is no local and whose declaration is a type.  `None` for a field
+/// of a value.
+pub fn type_base(@noescape cx: &mut Cx, at: Node) Stop!?(TypeId, Tok) {
+    let syn = cx.source().syntax
+    let Some(view) = FieldView.from(syn, at) else { return Ok(None) }
+    let name = view.name()
+    let Some(base) = view.base() else { return Ok(None) }
+    if syn.kind(base) != .Name or cx.binding(base) is Some(_) { return Ok(None) }
+    let sym = token_symbol(cx, syn.main_token(base))?
+    let .Decl(decl) = cx.lookup(cx.module(), sym)? else { return Ok(None) }
+    let Some(ty) = declared_type(cx.db(), decl)? else { return Ok(None) }
+    Ok(Some((ty, name)))
+}
+
+// The type `want` asks for, its options taken off: what a literal is built as before `convert`
+// wraps it.
+fn wanted(cx: &Cx, want: Expect) ?TypeId {
+    var ty = want.ty?
+    while cx.pool().type_key(ty) is .Option(payload) { ty = payload }
+    Some(ty)
+}
+
+// ---- struct literals
+
+/// `T { name: value, .. }`, converted to `want`.
+pub fn struct_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let syn = cx.source().syntax
+    let Some(head) = syn.child(at, 0) else { return cx.error_node(at) }
+    defer var inits = List(Init).init(cx.scratch())
+    for each in syn.list(at) {
+        let Some(view) = NamedView.from(syn, each, .FieldInit) else { continue }
+        inits.push(Init { node: each, name: view.name() })?
+    }
+    let ty = type_of(cx, head)?
+    if ty == ERROR { return cx.error_node(at) }
+    defer var facts = List(FieldFact).init(cx.scratch())
+    if not struct_fields(cx, head, ty, &mut facts)? { return cx.error_node(at) }
+    if not constructible(cx, head, ty, facts.as_slice())? { return cx.error_node(at) }
+    defer var parts = List(Part).init(cx.scratch())
+    var ok = written_fields(cx, ty, inits.as_slice(), facts.as_slice(), &mut parts)?
+    if ok { ok = defaulted_fields(cx, at, ty, facts.as_slice(), &mut parts)? }
+    if not ok { return cx.error_node(at) }
+    let made = cx.node(ty, at, .Aggregate(Aggregate { kind: .Struct, parts: parts.as_slice() }))?
+    cx.convert(made, want)
+}
+
+// The fields of the struct `ty` into `facts`; T0405 at `head` for a type that is no struct.
+fn struct_fields(
+    @noescape cx: &mut Cx,
+    head: Node,
+    ty: TypeId,
+    facts: &mut List(FieldFact),
+) Stop!bool {
+    var is_struct = false
+    if cx.pool().type_key(ty) is .Nominal(nominal) { is_struct = nominal.kind == .Struct }
+    if not is_struct {
+        report_not_struct(cx, head, ty)?
+        return Ok(false)
+    }
+    cx.ensure_facts(ty)?
+    let decl = cx.db().get(TypeOfDecl, QueryType.from(ty))?
+    let .Struct(shape) = decl.shape else { return Ok(false) }
+    for (i, field) in shape.fields.enumerate() {
+        let info = decl.fields.get(i)
+        facts.push(FieldFact {
+            name: field.name,
+            ty: field.ty,
+            vis: if info is Some(found) { found.vis } else { .Private },
+            has_default: if info is Some(found) { found.has_default } else { false }
+        })?
+    }
+    Ok(true)
+}
+
+// T0405: a struct literal of a type that is no struct.
+fn report_not_struct(@noescape cx: &mut Cx, head: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let report = Report {
+        code: .NotAStruct,
+        at: cx.pos(head),
+        label: "not a struct",
+        message: message_of(alloc, fmt("`{}` is not a struct type", shown).to_string(alloc)),
+        help: Some("name a struct type before the braces, e.g. `Point { x: 1, y: 2 }`"),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// Whether this module may build the struct `ty`: it sees every field.  N0102 at `head` when not.
+fn constructible(@noescape cx: &mut Cx, head: Node, ty: TypeId, facts: []FieldFact) Stop!bool {
+    let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(true) }
+    let site = use_site(cx)
+    let host = cx.host()
+    let owner = module_of(host, nominal.decl)
+    var hidden: ?Sym = None
+    for fact in facts {
+        if field_visible(host, fact.vis, owner, &site) != .Allowed {
+            hidden = Some(fact.name)
+            break
+        }
+    }
+    let Some(name) = hidden else { return Ok(true) }
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let field = copied(alloc, cx.ctx().symbols.text(name))
+    let report = Report {
+        code: .PrivateField,
+        at: cx.pos(head),
+        label: "has private fields",
+        message: message_of(
+            alloc,
+            fmt(
+                "cannot construct `{}` outside its module: field `{}` is private",
+                shown,
+                field
+            ).to_string(alloc),
+        ),
+        help: Some(
+            message_of(
+                alloc,
+                fmt(
+                    "call a constructor function of `{}`, or declare every field `pub`",
+                    shown
+                ).to_string(alloc,),
+            )
+        ),
+    }
+    report.send(cx)
+    Ok(false)
+}
+
+// The written fields, checked against their types in the order written, as parts.  T0404 for an
+// unknown or repeated name (the value is still checked).
+fn written_fields(
+    @noescape cx: &mut Cx,
+    ty: TypeId,
+    inits: []Init,
+    facts: []FieldFact,
+    parts: &mut List(Part),
+) Stop!bool {
+    defer var seen = List(bool).init(cx.scratch())
+    seen.push_n(facts.len, false)?
+    var ok = true
+    for init in inits {
+        let name = token_symbol(cx, init.name)?
+        let index = field_index(facts, name)
+        var want = Expect.infer()
+        if index is Some(i) and facts.get(i) is Some(fact) {
+            want = Expect.init(fact.ty, Why.rule(.Field))
+        }
+        let value = init_value(cx, init.node, want)?
+        let Some(i) = index else {
+            report_unknown_field(cx, init.name, ty, facts)?
+            ok = false
+            continue
+        }
+        if seen.get(i) is Some(done) and *done {
+            report_repeated_field(cx, init.name)?
+            ok = false
+            continue
+        }
+        if seen.get_mut(i) is Some(slot) { *slot = true }
+        if cx.tree().ty(value) == ERROR { ok = false }
+        parts.push(Part { slot: i.truncate(u32), value })?
+    }
+    Ok(ok)
+}
+
+// The position of the field `name` among `facts`.
+fn field_index(facts: []FieldFact, name: Sym) ?usize {
+    for (i, fact) in facts.enumerate() { if fact.name == name { return Some(i) } }
+    None
+}
+
+// The value of `name: value`, or of `name` alone: the local of that name.
+fn init_value(@noescape cx: &mut Cx, init: Node, want: Expect) Stop!NodeId {
+    let syn = cx.source().syntax
+    match syn.child(init, 0) {
+        Some(value) => cx.value(value, want),
+        None => name_value(cx, init, want),
+    }
+}
+
+// T0404: a field the struct does not have, with the nearest one as the help.
+fn report_unknown_field(
+    @noescape cx: &mut Cx,
+    name_tok: Tok,
+    ty: TypeId,
+    facts: []FieldFact,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    var near = Nearest.init(name)
+    let symbols = cx.ctx().symbols
+    for fact in facts { near.offer(fact.name, symbols.text(fact.name)) }
+    let help: ?[]u8 = if near.found() is Some(found) {
+        Some(message_of(alloc, fmt("did you mean `{}`?", symbols.text(found)).to_string(alloc)))
+    } else {
+        None
+    }
+    let report = Report {
+        code: .StructLiteralFields,
+        at: token_pos(cx, name_tok),
+        label: "unknown field",
+        message: message_of(
+            alloc,
+            fmt("struct `{}` has no field named `{}`", shown, name).to_string(alloc),
+        ),
+        help,
+    }
+    report.send(cx)
+    Ok()
+}
+
+// T0404: a field written twice.
+fn report_repeated_field(@noescape cx: &mut Cx, name_tok: Tok) Stop!void {
+    let alloc = cx.scratch()
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    let report = Report {
+        code: .StructLiteralFields,
+        at: token_pos(cx, name_tok),
+        label: "duplicate field",
+        message: message_of(
+            alloc,
+            fmt("field `{}` is specified more than once", name).to_string(alloc)
+        ),
+        help: Some(
+            message_of(
+                alloc,
+                fmt("remove the repeated `{}: ...` and give the field one value", name).to_string(
+                    alloc
+                ),
+            )
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// The fields left out, in declaration order: each default as a `Const` part, or T0404 for those
+// without one.
+fn defaulted_fields(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    facts: []FieldFact,
+    parts: &mut List(Part),
+) Stop!bool {
+    let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(true) }
+    defer var written = List(bool).init(cx.scratch())
+    written.push_n(facts.len, false)?
+    for part in parts.as_slice() {
+        if written.get_mut(part.slot as usize) is Some(slot) { *slot = true }
+    }
+    defer var missing = List(usize).init(cx.scratch())
+    var ok = true
+    for (i, fact) in facts.enumerate() {
+        if written.get(i) is Some(done) and *done { continue }
+        if not fact.has_default {
+            missing.push(i)?
+            continue
+        }
+        let key = ConstKey { item: .Decl(nominal.decl), slot: .Default(i.truncate(u32)) }
+        let found = *cx.db().get(ConstValue, key)?
+        let Some(value) = found.value else {
+            cx.fail()
+            ok = false
+            continue
+        }
+        let made = cx.made(found.ty, .Const(Const { value, decl: None }))?
+        parts.push(Part { slot: i.truncate(u32), value: made })?
+    }
+    if missing.len() == 0 { return Ok(ok) }
+    report_missing_fields(cx, at, ty, facts, missing.as_slice())?
+    Ok(false)
+}
+
+// T0404: fields left out that have no default; the help shows the first.
+fn report_missing_fields(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    facts: []FieldFact,
+    missing: []usize,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    defer var names = List(u8).init(alloc)
+    for (n, i) in missing.enumerate() {
+        let Some(fact) = facts.get(i) else { continue }
+        if n > 0 { names.extend_from_slice(", ")? }
+        names.push(b'`')?
+        names.extend_from_slice(cx.ctx().symbols.text(fact.name))?
+        names.push(b'`')?
+    }
+    let Some(first_at) = missing.get(0) else { return Ok() }
+    let Some(found) = facts.get(*first_at) else { return Ok() }
+    let first = *found
+    let first_name = copied(alloc, cx.ctx().symbols.text(first.name))
+    let first_ty = type_text(cx, alloc, first.ty)?
+    let plural = if missing.len > 1 { "s" } else { "" }
+    let report = Report {
+        code: .StructLiteralFields,
+        at: cx.pos(at),
+        label: message_of(alloc, fmt("missing {}", names.as_slice()).to_string(alloc)),
+        message: message_of(
+            alloc,
+            fmt("missing field{} {} in literal of `{}`", plural, names.as_slice(), shown).to_string(
+                alloc,
+            ),
+        ),
+        help: Some(
+            message_of(
+                alloc,
+                fmt(
+                    "write `{}: <value>` in the literal, or give the field a default in the declaration of `{}`: `{}: {} = <value>`",
+                    first_name,
+                    shown,
+                    first_name,
+                    first_ty,
+                ).to_string(alloc),
+            )
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// ---- tuple literals
+
+/// `(a, b, ..)`, converted to `want`: the elements against an expected tuple of their number, else
+/// inferred and their compile-time numbers defaulted.
+pub fn tuple_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let syn = cx.source().syntax
+    defer var elements = List(Node).init(cx.scratch())
+    for each in syn.list(at) { elements.push(each)? }
+    defer var expected = List(TypeId).init(cx.scratch())
+    if wanted(cx, want) is Some(target) and cx.pool().type_key(target) is .Tuple(types) {
+        if types.len == elements.len() { expected.extend_from_slice(types)? }
+    }
+    defer var parts = List(Part).init(cx.scratch())
+    defer var types = List(TypeId).init(cx.scratch())
+    var failed = false
+    for (i, element) in elements.as_slice().enumerate() {
+        let value = if expected.get(i) is Some(ty) {
+            cx.value(element, Expect.init(*ty, Why.rule(.Elem)))?
+        } else {
+            with_default(cx, cx.value(element, Expect.infer())?)?
+        }
+        let ty = cx.tree().ty(value)
+        if ty == ERROR { failed = true }
+        types.push(ty)?
+        parts.push(Part { slot: i.truncate(u32), value })?
+    }
+    if failed { return cx.error_node(at) }
+    let host = cx.host()
+    let ty = host.pool.intern_type(cx.ctx(), host.decls, .Tuple(types.as_slice()))?
+    let made = cx.node(ty, at, .Aggregate(Aggregate { kind: .Tuple, parts: parts.as_slice() }))?
+    cx.convert(made, want)
+}
+
+// ---- array literals
+
+/// `[a, b, ..]`, converted to `want`: the elements against the element type of an expected array
+/// (of their number: T0001 otherwise) or slice; without one, joined.
+pub fn array_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let syn = cx.source().syntax
+    defer var elements = List(Node).init(cx.scratch())
+    for each in syn.list(at) { elements.push(each)? }
+    let count = elements.len()
+    let element_ty = match wanted(cx, want) {
+        Some(target) => match cx.pool().type_key(target) {
+            .Array(array) => {
+                if array.len != count as u64 { return report_length(cx, at, count, want) }
+                Some(array.of)
+            },
+            .Slice(slice) => Some(slice.of),
+            _ => None,
+        },
+        None => None,
+    }
+    defer var parts = List(Part).init(cx.scratch())
+    let Some(element) = elements_into(cx, at, elements.as_slice(), element_ty, &mut parts)? else {
+        return cx.error_node(at)
+    }
+    let ty = cx.pool().array_of(element, count as u64)?
+    let made = cx.node(ty, at, .Aggregate(Aggregate { kind: .Array, parts: parts.as_slice() }))?
+    cx.convert(made, want)
+}
+
+// The elements as parts, of `element` when it is given, else of their join; the element type, or
+// `None` when an element or the join failed.
+fn elements_into(
+    @noescape cx: &mut Cx,
+    at: Node,
+    elements: []Node,
+    element: ?TypeId,
+    parts: &mut List(Part),
+) Stop!?TypeId {
+    defer var checked = List(?NodeId).init(cx.scratch())
+    var join = element
+    if join is None {
+        for each in elements {
+            if is_shorthand(cx, each) {
+                checked.push(None)?
+                continue
+            }
+            let value = cx.value(each, Expect.infer())?
+            join = joined(cx, join, cx.tree().ty(value))?
+            checked.push(Some(value))?
+        }
+    }
+    if join is None and elements.len == 0 {
+        report_empty_array(cx, at)?
+        return Ok(None)
+    }
+    let goal = settled(join ?? ERROR)
+    var failed = goal == ERROR and join is Some(_)
+    for (i, each) in elements.enumerate() {
+        let want = Expect.init(goal, Why.rule(.Elem))
+        let done: ?NodeId = if checked.get(i) is Some(slot) { *slot } else { None }
+        let value = match done {
+            Some(node) => cx.convert(node, want)?,
+            None => cx.value(each, if join is None { Expect.infer() } else { want })?,
+        }
+        if cx.tree().ty(value) == ERROR { failed = true }
+        parts.push(Part { slot: i.truncate(u32), value })?
+    }
+    if failed or join is None { return Ok(None) }
+    Ok(Some(goal))
+}
+
+// True for `.V` and `.V(..)`, whose enum comes from their siblings.
+fn is_shorthand(cx: &Cx, at: Node) bool {
+    let syn = cx.source().syntax
+    match syn.kind(at) {
+        .DotName => true,
+        .Call => if syn.child(at, 0) is Some(callee) {
+            syn.kind(callee) == .DotName
+        } else {
+            false
+        },
+        _ => false,
+    }
+}
+
+// The join of the type so far and the next element's (03:198): equal types; a compile-time number
+// adopting a run-time one; `&[N]T` and `&[M]T` giving `[]T`.  Otherwise the type so far stays, and
+// the element's conversion reports the mismatch.
+fn joined(cx: &Cx, so_far: ?TypeId, next: TypeId) Stop!?TypeId {
+    let Some(ty) = so_far else { return Ok(Some(next)) }
+    if ty == next or ty == ERROR { return Ok(Some(ty)) }
+    if next == ERROR { return Ok(Some(ERROR)) }
+    let pool = cx.pool()
+    let (have, add) = (pool.type_key(ty), pool.type_key(next))
+    if ty == COMPTIME_INT and add is .Int(_) { return Ok(Some(next)) }
+    if ty == COMPTIME_FLOAT and add is .Float(_) { return Ok(Some(next)) }
+    if have is .Ref(a) and add is .Ref(b) {
+        if pool.type_key(a.to) is .Array(x) and pool.type_key(b.to) is .Array(y) and x.of == y.of {
+            return Ok(Some(pool.slice_of(x.of, false)?))
+        }
+    }
+    if have is .Slice(slice) and add is .Ref(r) and pool.type_key(r.to) is .Array(array) {
+        if array.of == slice.of { return Ok(Some(ty)) }
+    }
+    Ok(Some(ty))
+}
+
+// A compile-time number's default type; any other type as it is.
+fn settled(ty: TypeId) TypeId {
+    if ty == COMPTIME_INT { return I32 }
+    if ty == COMPTIME_FLOAT { return F64 }
+    ty
+}
+
+// T0002: an empty array literal with nothing to say its element type.
+fn report_empty_array(@noescape cx: &mut Cx, at: Node) Stop!void {
+    let report = Report {
+        code: .TypeNotInferred,
+        at: cx.pos(at),
+        label: "type unknown",
+        message: "cannot infer the element type of the empty array `[]`",
+        help: Some(
+            "write `&[]` where a `[]T` is expected, or give it a type: `let xs: []u32 = &[]`"
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// T0001: an array literal of `count` elements where an array of another length is expected.  The
+// help's example counts to the expected length (the installed compiler's words for a length of 3).
+fn report_length(@noescape cx: &mut Cx, at: Node, count: usize, want: Expect) Stop!NodeId {
+    let alloc = cx.scratch()
+    let Some(target) = wanted(cx, want) else { return cx.error_node(at) }
+    let .Array(array) = cx.pool().type_key(target) else { return cx.error_node(at) }
+    defer var example = List(u8).init(alloc)
+    for n in 1..array.len + 1 {
+        if n > 1 { example.extend_from_slice(", ")? }
+        example.extend_from_slice(message_of(alloc, fmt("{}", n).to_string(alloc)))?
+    }
+    let found = message_of(alloc, fmt("an array literal with {} elements", count).to_string(alloc))
+    let help = message_of(
+        alloc,
+        fmt(
+            "give the array exactly the expected number of elements, or change the length in the type: `let xs: [{}]u32 = [{}]`",
+            array.len,
+            example.as_slice(),
+        ).to_string(alloc),
+    )
+    cx.mismatch_with(at, .Text(found), want, Some(help))
+}
+
+/// `&[..]` and `&mut [..]` (`exclusive`; `at` is the borrow, `literal` the array), converted to
+/// `want`: the literal is checked against the array an expected slice or array reference implies.
+/// A shared borrow of constant elements borrows a frozen object; T0002 for `&[]` with nothing to
+/// say its element type.
+pub fn array_ref(
+    @noescape cx: &mut Cx,
+    at: Node,
+    literal: Node,
+    want: Expect,
+    exclusive: bool,
+) Stop!NodeId {
+    var count: usize = 0
+    for _ in cx.source().syntax.list(literal) { count += 1 }
+    var inner = Expect.infer()
+    if wanted(cx, want) is Some(target) {
+        match cx.pool().type_key(target) {
+            .Slice(slice) => {
+                inner = Expect.init(cx.pool().array_of(slice.of, count as u64)?, want.why)
+            },
+            .Ref(r) => {
+                if cx.pool().type_key(r.to) is .Array(_) { inner = Expect.init(r.to, want.why) }
+            },
+            _ => {},
+        }
+    }
+    if count == 0 and inner.ty is None {
+        report_empty_array(cx, at)?
+        return cx.error_node(at)
+    }
+    let array = cx.value(literal, inner)?
+    let ty = cx.tree().ty(array)
+    if ty == ERROR { return cx.error_node(at) }
+    let place = storage_of(cx, literal, array, exclusive)?
+    let kind = if exclusive { BorrowKind.Exclusive } else { BorrowKind.Shared }
+    let ref_ty = cx.pool().ref_to(ty, exclusive)?
+    let made = cx.node(ref_ty, at, .Borrow(Borrow { place, kind, implicit: false }))?
+    cx.convert(made, want)
+}
+
+// Where a borrowed array literal lives: a frozen object when the borrow is shared and every
+// element is a constant, else a value given storage.
+fn storage_of(@noescape cx: &mut Cx, at: Node, array: NodeId, exclusive: bool) Stop!NodeId {
+    let ty = cx.tree().ty(array)
+    if not exclusive {
+        if constant_aggregate(cx, array)? is Some(value) {
+            return cx.node(ty, at, .Static(Static { value, decl: None }))
+        }
+    }
+    cx.node(ty, at, .Temp(array))
+}
+
+// The frozen value of an array `Aggregate` whose parts are all constants; `None` otherwise.
+fn constant_aggregate(cx: &Cx, array: NodeId) Stop!?ValueId {
+    let .Aggregate(made) = cx.tree().node(array) else { return Ok(None) }
+    defer var elems = List(ValueId).init(cx.scratch())
+    for part in made.parts {
+        let .Const(constant) = cx.tree().node(part.value) else { return Ok(None) }
+        elems.push(constant.value)?
+    }
+    let host = cx.host()
+    let ty = cx.tree().ty(array)
+    let value = host.pool.intern_value(cx.ctx(), host.decls, .Aggregate(AggregateValue {
+        ty,
+        elems: elems.as_slice()
+    }))?
+    Ok(Some(value))
+}
+
+// ---- cases of an enum
+
+/// `.V`, converted to `want`, whose enum (through its options) says which variant it is; T0002
+/// without one.
+pub fn dot_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let Some(view) = NamedView.from(cx.source().syntax, at, .DotName) else {
+        return Err(cx.ctx().bug("body: a shorthand that is not one"))
+    }
+    let name = view.name()
+    if want.ty == Some(ERROR) { return cx.error_node(at) }
+    let Some(ty) = enum_of(cx, want) else {
+        report_unknown_enum(cx, at, name)?
+        return cx.error_node(at)
+    }
+    case_value(cx, at, ty, name, want, true)
+}
+
+/// `T.name` where `T` is the type `ty`: a variant without a payload, converted to `want`.
+pub fn type_member(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    name: Tok,
+    want: Expect,
+) Stop!NodeId {
+    case_value(cx, at, ty, name, want, false)
+}
+
+// The enum `want` asks for, through its options.
+fn enum_of(cx: &Cx, want: Expect) ?TypeId {
+    let ty = wanted(cx, want)?
+    let .Nominal(nominal) = cx.pool().type_key(ty) else { return None }
+    if nominal.kind == .Enum { Some(ty) } else { None }
+}
+
+// T0002: `.V` where no enum is expected.
+fn report_unknown_enum(@noescape cx: &mut Cx, at: Node, name_tok: Tok) Stop!void {
+    let alloc = cx.scratch()
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    let report = Report {
+        code: .TypeNotInferred,
+        at: cx.pos(at),
+        label: "type unknown",
+        message: message_of(
+            alloc,
+            fmt("cannot infer the enum type of `.{}`", name).to_string(alloc)
+        ),
+        help: Some(
+            message_of(
+                alloc,
+                fmt("write `Type.{}`, or use it where an enum value is expected", name).to_string(
+                    alloc
+                ),
+            )
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// A variant's index and payload type, or why there is none (reported).
+const Variant = struct {
+    index: u32,
+    payload: ?TypeId,
+}
+
+// The variant `name` of `ty`: `T.name` (`shorthand` false) or `.name`.  N0004 when it has none;
+// `None` then, and for an unknown type.
+fn variant_of(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    name_tok: Tok,
+    shorthand: bool,
+) Stop!?Variant {
+    let name = token_symbol(cx, name_tok)?
+    let found = cx.member(MemberKey { ty, name, on_type: true })?
+    match found.found {
+        .Variant(index) => Ok(Some(Variant { index, payload: found.ty })),
+        .None(.Unknown) => {
+            cx.fail()
+            Ok(None)
+        },
+        .None(_) => {
+            report_no_variant(cx, at, ty, name_tok, shorthand)?
+            Ok(None)
+        },
+        _ => Err(cx.unimplemented("an associated item named as a value")),
+    }
+}
+
+// The case `name` of `ty` without a payload; T0101 for a variant that takes one.
+fn case_value(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    name_tok: Tok,
+    want: Expect,
+    shorthand: bool,
+) Stop!NodeId {
+    let Some(variant) = variant_of(cx, at, ty, name_tok, shorthand)? else {
+        return cx.error_node(at)
+    }
+    if variant.payload is Some(payload) {
+        if wanted(cx, want) is Some(target) and cx.pool().type_key(target) is .Fn(_) {
+            return Err(cx.unimplemented("a variant named as a function value"))
+        }
+        let pos = if shorthand { cx.pos(at) } else { token_pos(cx, name_tok) }
+        report_payload_missing(cx, pos, ty, name_tok, payload)?
+        return cx.error_node(at)
+    }
+    let host = cx.host()
+    let value = host.pool.intern_value(cx.ctx(), host.decls, .Case(CaseValue {
+        ty,
+        index: variant.index,
+        payload: None
+    }))?
+    let made = cx.node(ty, at, .Const(Const { value, decl: None }))?
+    cx.convert(made, want)
+}
+
+// N0004: a variant or associated item the type does not have.
+fn report_no_variant(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    name_tok: Tok,
+    shorthand: bool,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    if not shorthand {
+        let report = Report {
+            code: .UnknownMember,
+            at: token_pos(cx, name_tok),
+            label: "not found",
+            message: message_of(
+                alloc,
+                fmt("no associated item named `{}` in `{}`", name, shown).to_string(alloc),
+            ),
+            help: Some(REFLECTION_HELP),
+        }
+        report.send(cx)
+        return Ok()
+    }
+    let near = nearest_variant(cx, alloc, ty, name)?
+    let help: ?[]u8 = if near.len > 0 {
+        Some(message_of(alloc, fmt("did you mean `.{}`?", near).to_string(alloc)))
+    } else {
+        None
+    }
+    let report = Report {
+        code: .UnknownMember,
+        at: cx.pos(at),
+        label: "unknown variant",
+        message: message_of(
+            alloc,
+            fmt("no variant named `{}` in `{}`", name, shown).to_string(alloc)
+        ),
+        help,
+    }
+    report.send(cx)
+    Ok()
+}
+
+// The name of the variant of `ty` nearest to `name`, in `alloc`; empty when none is near.
+fn nearest_variant(@noescape cx: &mut Cx, alloc: Allocator, ty: TypeId, name: []u8) Stop![]u8 {
+    cx.ensure_facts(ty)?
+    let shape = cx.types().facts.shape(cx.ctx(), ty)?
+    let .Enum(cases) = shape else { return Ok("") }
+    var near = Nearest.init(name)
+    let symbols = cx.ctx().symbols
+    for case in cases.cases { near.offer(case.name, symbols.text(case.name)) }
+    let Some(found) = near.found() else { return Ok("") }
+    Ok(copied(alloc, symbols.text(found)))
+}
+
+// The payload types of a variant: a tuple's elements for several, else the one type.
+fn payload_types(cx: &Cx, payload: TypeId, out: &mut List(TypeId)) Stop!void {
+    match cx.pool().type_key(payload) {
+        .Tuple(types) => out.extend_from_slice(types)?,
+        _ => out.push(payload)?,
+    }
+    Ok()
+}
+
+// T0101: a variant that takes a payload, named without one.
+fn report_payload_missing(
+    @noescape cx: &mut Cx,
+    pos: Pos,
+    ty: TypeId,
+    name_tok: Tok,
+    payload: TypeId,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    let payload_text = type_text(cx, alloc, payload)?
+    defer var types = List(TypeId).init(alloc)
+    payload_types(cx, payload, &mut types)?
+    defer var params = List(u8).init(alloc)
+    for (i, each) in types.as_slice().enumerate() {
+        if i > 0 { params.extend_from_slice(", ")? }
+        params.extend_from_slice(type_text(cx, alloc, each)?)?
+    }
+    let report = Report {
+        code: .WrongArgumentCount,
+        at: pos,
+        label: "payload missing",
+        message: message_of(
+            alloc,
+            fmt("`{}.{}` takes a payload of type `{}`", shown, name, payload_text).to_string(alloc),
+        ),
+        help: Some(
+            message_of(
+                alloc,
+                fmt(
+                    "write `{}.{}(..)`, or use it where a function `fn({}) {}` is expected",
+                    shown,
+                    name,
+                    params.as_slice(),
+                    shown,
+                ).to_string(alloc),
+            )
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// A call whose callee is a case, `.V(..)` or `T.V(..)`: the variant with its payload values,
+/// converted to `want`.  Any other call is not implemented here (the calls of `sema.body` own
+/// them, and call this for a case).
+pub fn case_call(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let syn = cx.source().syntax
+    let Some(view) = CallView.from(syn, at) else { return Err(cx.unimplemented("calls")) }
+    let Some(callee) = view.callee() else { return Err(cx.unimplemented("calls")) }
+    defer var args = List(Node).init(cx.scratch())
+    for each in view.args() { args.push(each)? }
+    let (ty, name_tok, shorthand) = if syn.kind(callee) == .DotName {
+        let Some(named) = NamedView.from(syn, callee, .DotName) else { return cx.error_node(at) }
+        let name = named.name()
+        if want.ty == Some(ERROR) { return cx.error_node(at) }
+        let Some(target) = enum_of(cx, want) else {
+            report_unknown_enum(cx, callee, name)?
+            return cx.error_node(at)
+        }
+        (target, name, true)
+    } else if type_base(cx, callee)? is Some((target, name)) {
+        (target, name, false)
+    } else {
+        return Err(cx.unimplemented("calls"))
+    }
+    let Some(variant) = variant_of(cx, callee, ty, name_tok, shorthand)? else {
+        return cx.error_node(at)
+    }
+    let made = payload_case(cx, at, callee, ty, name_tok, variant, args.as_slice())?
+    cx.convert(made, want)
+}
+
+// The case `variant` of `ty` built from `args`, its payload values (site `Payload`).
+fn payload_case(
+    @noescape cx: &mut Cx,
+    at: Node,
+    callee: Node,
+    ty: TypeId,
+    name_tok: Tok,
+    variant: Variant,
+    args: []Node,
+) Stop!NodeId {
+    let Some(payload) = variant.payload else {
+        report_unit_called(cx, callee, ty, name_tok)?
+        return cx.error_node(at)
+    }
+    defer var types = List(TypeId).init(cx.scratch())
+    payload_types(cx, payload, &mut types)?
+    if types.len() != args.len {
+        report_payload_count(cx, at, ty, name_tok, types.as_slice(), args.len)?
+        return cx.error_node(at)
+    }
+    defer var parts = List(Part).init(cx.scratch())
+    var failed = false
+    for (i, arg) in args.enumerate() {
+        let value = cx.value(arg, Expect.init(types[i], Why.rule(.Payload)))?
+        if cx.tree().ty(value) == ERROR { failed = true }
+        parts.push(Part { slot: i.truncate(u32), value })?
+    }
+    if failed { return cx.error_node(at) }
+    let kind = Agg.Case(variant.index)
+    cx.node(ty, at, .Aggregate(Aggregate { kind, parts: parts.as_slice() }))
+}
+
+// T0102: a variant without a payload called.
+fn report_unit_called(@noescape cx: &mut Cx, callee: Node, ty: TypeId, name_tok: Tok) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    let report = Report {
+        code: .NotCallable,
+        at: cx.pos(callee),
+        label: "unit variant",
+        message: message_of(
+            alloc,
+            fmt("`{}.{}` has no payload and cannot be called", shown, name).to_string(alloc),
+        ),
+        help: Some(
+            message_of(
+                alloc,
+                fmt("write `{}.{}` without parentheses", shown, name).to_string(alloc),
+            )
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// T0101: a case called with another number of payload values than its variant takes.
+fn report_payload_count(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    name_tok: Tok,
+    types: []TypeId,
+    given: usize,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    defer var listed = List(u8).init(alloc)
+    for (i, each) in types.enumerate() {
+        if i > 0 { listed.extend_from_slice("`, `")? }
+        listed.extend_from_slice(type_text(cx, alloc, each)?)?
+    }
+    let values = if given == 1 { "value was" } else { "values were" }
+    let one = types.len == 1
+    let takes = if one {
+        message_of(alloc, fmt("takes one payload of type `{}`", listed.as_slice()).to_string(alloc))
+    } else {
+        message_of(
+            alloc,
+            fmt("takes {} payloads of types `{}`", types.len, listed.as_slice()).to_string(alloc),
+        )
+    }
+    let help: []u8 = if one {
+        "pass exactly one value: `Variant(x)`"
+    } else {
+        message_of(alloc, fmt("pass exactly {} values", types.len).to_string(alloc))
+    }
+    let report = Report {
+        code: .WrongArgumentCount,
+        at: cx.pos(at),
+        label: "wrong payload",
+        message: message_of(
+            alloc,
+            fmt("`{}.{}` {}, but {} {} given", shown, name, takes, given, values).to_string(alloc),
+        ),
+        help: Some(help),
+    }
+    report.send(cx)
+    Ok()
+}

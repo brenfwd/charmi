@@ -1,0 +1,221 @@
+// sema.body.assign: assignments, `place = value`, `place op= value` and `_ = value`, and `_`
+// read as a value.
+//
+// Exports, each imported by name (`import sema.body.assign.assignment`): `assignment`,
+// `placeholder_value`.
+//
+// `place = value` asks for the place for a write (T0601 when it is immutable or no place at all,
+// `sema.body.access`), then checks the value against the place's type (site `Assign`).  The
+// `Assign` node carries the syntax of the whole statement, not of its right-hand side, so that a
+// diagnostic about the assignment itself (B0001, B0002) points at it.
+//
+// `place op= value` evaluates the place once (`AssignOp`).  The operator must be one of the
+// place's type (T0006, in the installed compiler's words): every one on an integer, `+ - * /` on a
+// float, none on `bool` and the other types without operators.  The value has the place's type,
+// except a shift's amount, which is any integer.  A `distinct` type's operator set and a unit's
+// scaling (`x *= k` keeps the unit only for a plain number `k`: T0001, T1102) are the operator
+// sets' of 3.6, owned by `sema.body`'s operators; until they land it is not implemented here.
+//
+// `_ = value` evaluates the value and drops it: the statement is the value itself, and nothing is
+// reported for dropping it (it is how an unused `E!T` is discarded on purpose).
+
+import base.stop.Stop
+import cir.inst.BinaryOp
+import diag.diagnostic.message_of
+import sema.body.block.with_default
+import sema.body.names.name_value
+import sema.body.words.Report
+import sema.body.words.token_pos
+import sema.body.words.type_text
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.tt.ids.NodeId
+import sema.tt.node.Assign
+import sema.tt.node.AssignOp
+import syntax.token.Tok
+import syntax.token.TokenKind
+import syntax.tree.Node
+import syntax.view.PairView
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.TypeId
+import types.key.VOID
+
+// What a compound assignment's operator is: the operation and how it is spelled.
+const Compound = struct {
+    op: BinaryOp,
+    text: []u8,
+}
+
+// What a type allows of the compound operators.
+const Class = enum {
+    /// Every operator: an integer.
+    Integer,
+    /// `+ - * /`: a float.
+    Float,
+    /// None.
+    Refused,
+}
+
+/// The assignment statement `at`.
+pub fn assignment(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+    let syn = cx.source().syntax
+    let Some(view) = PairView.from(syn, at, .Assign) else {
+        return Err(cx.ctx().bug("body: an assignment that is not one"))
+    }
+    let op_tok = view.op_token()
+    let op_kind = syn.token_kind(op_tok)
+    let (Some(target), Some(source)) = (view.left(), view.right()) else { return cx.error_node(at) }
+    if op_kind == .Eq and syn.kind(target) == .Underscore { return discarded(cx, source) }
+    let place = cx.place(target, .Write)?
+    if op_kind == .Eq { return plain(cx, at, place, source) }
+    let Some(compound) = compound_of(op_kind) else {
+        return Err(cx.ctx().bug("body: an assignment operator without its operation"))
+    }
+    compound_assignment(cx, at, op_tok, compound, place, source)
+}
+
+// `_ = value`.
+fn discarded(@noescape cx: &mut Cx, source: Node) Stop!NodeId {
+    let value = cx.value(source, Expect.infer())?
+    with_default(cx, value)
+}
+
+// `place = value`.
+fn plain(@noescape cx: &mut Cx, at: Node, place: NodeId, source: Node) Stop!NodeId {
+    let ty = cx.tree().ty(place)
+    let want = if ty == ERROR { Expect.infer() } else { Expect.init(ty, Why.rule(.Assign)) }
+    let value = cx.value(source, want)?
+    if ty == ERROR or cx.tree().ty(value) == ERROR { return cx.error_node(at) }
+    cx.node(VOID, at, .Assign(Assign { place, value }))
+}
+
+// `place op= value`.
+fn compound_assignment(
+    @noescape cx: &mut Cx,
+    at: Node,
+    op_tok: Tok,
+    compound: Compound,
+    place: NodeId,
+    source: Node,
+) Stop!NodeId {
+    let ty = cx.tree().ty(place)
+    if ty == ERROR {
+        _ = cx.value(source, Expect.infer())?
+        return cx.error_node(at)
+    }
+    let class = class_of(cx, ty)?
+    if not allows(class, compound.op) {
+        _ = cx.value(source, Expect.infer())?
+        report_operator(cx, op_tok, compound, ty, class)?
+        return cx.error_node(at)
+    }
+    let value = operand(cx, source, compound.op, ty)?
+    if cx.tree().ty(value) == ERROR { return cx.error_node(at) }
+    cx.node(VOID, at, .AssignOp(AssignOp { op: compound.op, place, value }))
+}
+
+// The right-hand side of `op=` on a place of type `ty`: of that type, or for a shift any integer
+// (a compile-time one takes the place's type).
+fn operand(@noescape cx: &mut Cx, source: Node, op: BinaryOp, ty: TypeId) Stop!NodeId {
+    let want = Expect.init(ty, Why.rule(.Operand))
+    if op != .Shl and op != .Shr { return cx.value(source, want) }
+    let amount = cx.value(source, Expect.infer())?
+    let have = cx.tree().ty(amount)
+    if have == COMPTIME_INT or not (cx.pool().type_key(have) is .Int(_)) {
+        return cx.convert(amount, want)
+    }
+    Ok(amount)
+}
+
+// The operation of a compound assignment operator.
+fn compound_of(kind: TokenKind) ?Compound {
+    let (op, text): (BinaryOp, []u8) = match kind {
+        .PlusEq => (.Add, "+"),
+        .MinusEq => (.Sub, "-"),
+        .StarEq => (.Mul, "*"),
+        .SlashEq => (.Div, "/"),
+        .PercentEq => (.Rem, "%"),
+        .AmpEq => (.BitAnd, "&"),
+        .PipeEq => (.BitOr, "|"),
+        .CaretEq => (.BitXor, "^"),
+        .ShlEq => (.Shl, "<<"),
+        .ShrEq => (.Shr, ">>"),
+        .PlusPctEq => (.AddWrap, "+%"),
+        .MinusPctEq => (.SubWrap, "-%"),
+        .StarPctEq => (.MulWrap, "*%"),
+        _ => return None,
+    }
+    Some(Compound { op, text })
+}
+
+// What `ty` allows of the compound operators; a `distinct` type is not implemented here.
+fn class_of(cx: &Cx, ty: TypeId) Stop!Class {
+    match cx.pool().type_key(ty) {
+        .Int(_) => Ok(.Integer),
+        .Float(_) => Ok(.Float),
+        .Nominal(nominal) => if nominal.kind == .Distinct {
+            Err(cx.unimplemented("compound assignment on a `distinct` type"))
+        } else {
+            Ok(.Refused)
+        },
+        _ => Ok(.Refused),
+    }
+}
+
+// Whether a type of `class` has the operation `op`.
+fn allows(class: Class, op: BinaryOp) bool {
+    match class {
+        .Integer => true,
+        .Float => op == .Add or op == .Sub or op == .Mul or op == .Div,
+        .Refused => false,
+    }
+}
+
+// T0006: a compound operator the place's type does not have.
+fn report_operator(
+    @noescape cx: &mut Cx,
+    op_tok: Tok,
+    compound: Compound,
+    ty: TypeId,
+    class: Class,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let (label, help): ([]u8, ?[]u8) = match class {
+        .Float => (
+            "not a float operator",
+            Some("floats support `+ - * /` and comparisons (IEEE 754)"),
+        ),
+        .Integer | .Refused => ("expected integer operands", None),
+    }
+    let report = Report {
+        code: .InvalidOperandTypes,
+        at: token_pos(cx, op_tok),
+        label,
+        message: message_of(
+            alloc,
+            fmt("operator `{}` cannot be applied to `{}`", compound.text, shown).to_string(alloc),
+        ),
+        help,
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// `_` read as a value: the value a pipeline binds it to, else T0106.
+pub fn placeholder_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    if cx.binding(at) is Some(_) { return name_value(cx, at, want) }
+    let report = Report {
+        code: .PlaceholderOutsidePipeline,
+        at: cx.pos(at),
+        label: "`_` is not a variable",
+        message: "`_` is not a value outside the right-hand side of a pipeline",
+        help: Some(
+            "`_` is the value of a pipeline in its right-hand side, as in `x |> f(_)` (spec 2 \"Pipelines\"); elsewhere it only discards a value (`_ = expr`) or matches anything in a pattern",
+        ),
+    }
+    report.send(cx)
+    cx.error_node(at)
+}

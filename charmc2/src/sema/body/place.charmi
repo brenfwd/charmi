@@ -1,0 +1,612 @@
+// sema.body.place: places, and what is done with one: read, borrowed, sliced, its address or its
+// length taken.
+//
+// Exports, each imported by name (`import sema.body.place.load`): `field_place`, `field_value`,
+// `index_place`, `index_value`, `deref_place`, `deref_value`, `borrow_value`, `borrow_of`,
+// `raw_address`, `through_derefs`, `load`, `temp`.
+//
+// A PLACE is checked base first: the base of a field, an element or a dereference is itself a
+// place, asked for `Read` (a value there is given storage, `Temp`), and the projection's node
+// follows it.  The mutability the use needs is checked once, on the whole place, by whoever asks
+// for it (`Cx.place` for a write; `borrow_of` for a mutable borrow), in `sema.body.access`.
+//
+//   x.f, t.0    `member` of the base's type answers the field and the dereferences before it,
+//               which become implicit `Deref` nodes (through a raw pointer only in `unsafe`); a
+//               field of another module's struct must be visible (N0102); `xs.len` is `Len` and
+//               `xs.ptr` the slice's pointer, values without storage.  `T.V` names a variant
+//               (`sema.body.literal`).
+//   a[i]        an element of an array or slice, through references; the index is a `usize`
+//               (T0001 with the installed compiler's words, 5.3 and 05:36); `a[lo..hi]` is a
+//               `SliceOf`, a `[]mut T` when the base is a `&mut` borrow written there
+//               (`(&mut b)[a..]`) or a `[]mut T`, a `[]T` otherwise, also through a `&mut`
+//               local (5.3).
+//   *p          what a reference or raw pointer points to; a raw pointer only in `unsafe` (F0001).
+//   &p, &mut p  a `Borrow`; `&mut` of an immutable place is T0602; a shared borrow of a constant
+//               or a literal borrows its frozen object (`Static`, 4.4).  `&[..]` is a literal's.
+//
+// A place used as a value is `load`ed: a `Copy` for a copyable type, else a `Move`, refused where
+// the program does not own the value (L0106, I0002).  For the calls of `sema.body`: a receiver
+// is `cx.place(x, access)`, then `through_derefs` for the `Deref` steps `member` gave, then
+// `borrow_of` (an `&Self` or `&mut Self` receiver, `Reserved` for a two-phase argument) or `load`
+// (a `Self` receiver).  The cast `&x as *T` is `raw_address` of `x`: an address, no loan.
+
+import base.stop.Stop
+import cir.inst.BorrowKind
+import diag.diagnostic.message_of
+import index.entry.Vis
+import sema.body.access.check_move
+import sema.body.access.field_home
+import sema.body.access.require_mutable
+import sema.body.access.require_unsafe
+import sema.body.access.use_site
+import sema.body.block.with_default
+import sema.body.convert.syntax_of
+import sema.body.literal.array_ref
+import sema.body.literal.token_symbol
+import sema.body.literal.type_base
+import sema.body.literal.type_member
+import sema.body.words.Report
+import sema.body.words.copied
+import sema.body.words.source_text
+import sema.body.words.token_pos
+import sema.body.words.type_text
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Access
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.queries.member.MemberKey
+import sema.queries.member.Step
+import sema.resolve.member.SLICE_LEN
+import sema.resolve.visible.field_visible
+import sema.resolve.visible.module_of
+import sema.tt.ids.NodeId
+import sema.tt.node.Borrow
+import sema.tt.node.Convert
+import sema.tt.node.Deref
+import sema.tt.node.Field
+import sema.tt.node.Index
+import sema.tt.node.Load
+import sema.tt.node.RawAddr
+import sema.tt.node.SliceOf
+import sema.tt.node.Static
+import syntax.token.Tok
+import syntax.tree.Node
+import syntax.view.FieldView
+import syntax.view.PairView
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.NEVER
+import types.key.TypeId
+import types.key.USIZE
+
+// What a field expression gives: storage, or a value that has none (`xs.len`, `xs.ptr`).
+const Projected = enum {
+    Place(NodeId),
+    Value(NodeId),
+}
+
+// What an index expression is reached through: the array or slice place, its element type, and
+// whether its elements may be changed through it (a `[]mut T`, or a `&mut` borrow written as the base).
+const Sequence = struct {
+    place: NodeId,
+    element: TypeId,
+    exclusive: bool,
+}
+
+/// `x.f`, `t.0`, `xs.len`, `T.V` read as a value, converted to `want`.
+pub fn field_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    if type_base(cx, at)? is Some((ty, name)) { return type_member(cx, at, ty, name, want) }
+    match field_of(cx, at)? {
+        .Place(place) => {
+            let read = load(cx, at, place)?
+            cx.convert(read, want)
+        },
+        .Value(value) => cx.convert(value, want),
+    }
+}
+
+/// `x.f`, `t.0` as a place; a value without storage (`xs.len`, `T.V`) is given some.
+pub fn field_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId {
+    _ = access
+    if type_base(cx, at)? is Some((ty, name)) {
+        let value = type_member(cx, at, ty, name, Expect.infer())?
+        return temp(cx, at, value)
+    }
+    match field_of(cx, at)? {
+        .Place(place) => Ok(place),
+        .Value(value) => temp(cx, at, value),
+    }
+}
+
+/// The value `value` given storage until the end of its statement (`Temp`); an `ERROR` value as it
+/// is.
+pub fn temp(@noescape cx: &mut Cx, at: Node, value: NodeId) Stop!NodeId {
+    let ty = cx.tree().ty(value)
+    if ty == ERROR { return Ok(value) }
+    cx.node(ty, at, .Temp(value))
+}
+
+// The field expression `at`: its base as a place, then the member its name selects.
+fn field_of(@noescape cx: &mut Cx, at: Node) Stop!Projected {
+    let syn = cx.source().syntax
+    let Some(view) = FieldView.from(syn, at) else {
+        return Err(cx.ctx().bug("body: a field expression that is not one"))
+    }
+    let name_tok = view.name()
+    let Some(base_at) = view.base() else { return Ok(.Value(cx.error_node(at)?)) }
+    let base = cx.place(base_at, .Read)?
+    let base_ty = cx.tree().ty(base)
+    if base_ty == ERROR { return Ok(.Value(cx.error_node(at)?)) }
+    let name = token_symbol(cx, name_tok)?
+    let found = cx.member(MemberKey { ty: base_ty, name, on_type: false })?
+    let derefs = leading_derefs(found.steps)
+    let ty = found.ty ?? ERROR
+    let vis = found.vis
+    match found.found {
+        .Field(index) => {
+            let owner = through_derefs(cx, base_at, base, derefs)?
+            field_node(cx, at, name_tok, owner, index, ty, vis)
+        },
+        .None(.Unknown) => Ok(.Value(cx.error_node(at)?)),
+        .None(_) => {
+            report_no_field(cx, at, name_tok, base_ty)?
+            Ok(.Value(cx.error_node(at)?))
+        },
+        _ => Err(cx.unimplemented("a method or an associated item named without a call")),
+    }
+}
+
+// The number of `Deref` steps before the first other one.
+fn leading_derefs(steps: []Step) u32 {
+    var count: u32 = 0
+    for step in steps {
+        if step != .Deref { break }
+        count += 1
+    }
+    count
+}
+
+/// `place` dereferenced `count` times, each an implicit `Deref` attributed to `at`: the steps
+/// `member` takes through references and raw pointers to the member's owner.  Through a raw
+/// pointer only in `unsafe` (F0001); the `Error` node then.
+pub fn through_derefs(@noescape cx: &mut Cx, at: Node, place: NodeId, count: u32) Stop!NodeId {
+    var made = place
+    for _ in 0..count {
+        let pointee = match cx.pool().type_key(cx.tree().ty(made)) {
+            .Ref(r) => r.to,
+            .Ptr(p) => {
+                if not require_unsafe(cx, at, RAW_DEREF)? { return cx.error_node(at) }
+                p.to
+            },
+            _ => return Err(cx.ctx().bug("body: a dereference step of no reference or pointer")),
+        }
+        made = cx.node(pointee, at, .Deref(Deref { base: made, implicit: true }))?
+    }
+    Ok(made)
+}
+
+// The header of F0001 for a raw pointer's dereference.
+const RAW_DEREF: []u8 = "dereference of a raw pointer requires an `unsafe` block or function"
+
+// Field `index` of `owner`, of type `ty`, declared `vis`; `len` and `ptr` of an array or slice.
+fn field_node(
+    @noescape cx: &mut Cx,
+    at: Node,
+    name_tok: Tok,
+    owner: NodeId,
+    index: u32,
+    ty: TypeId,
+    vis: Vis,
+) Stop!Projected {
+    let owner_ty = cx.tree().ty(owner)
+    match cx.pool().type_key(owner_ty) {
+        .Slice(_) | .Array(_) => return Ok(.Value(sequence_field(cx, at, owner, index, ty)?)),
+        .Nominal(nominal) => {
+            let site = use_site(cx)
+            let host = cx.host()
+            match field_visible(host, vis, module_of(host, nominal.decl), &site) {
+                .Allowed => {},
+                .Private => {
+                    report_private_field(cx, name_tok, owner_ty, index)?
+                    return Ok(.Value(cx.error_node(at)?))
+                },
+                .TestOnly => return Err(cx.unimplemented("a `pub(test)` field outside a test")),
+            }
+        },
+        _ => {},
+    }
+    Ok(.Place(cx.node(ty, at, .Field(Field { base: owner, index }))?))
+}
+
+// `xs.len` (a `Len`) or `xs.ptr` (the elements' address, a `*T`) of the array or slice `owner`.
+fn sequence_field(
+    @noescape cx: &mut Cx,
+    at: Node,
+    owner: NodeId,
+    index: u32,
+    ty: TypeId,
+) Stop!NodeId {
+    if index == SLICE_LEN { return cx.node(USIZE, at, .Len(owner)) }
+    let owner_ty = cx.tree().ty(owner)
+    let slice = match cx.pool().type_key(owner_ty) {
+        .Array(array) => {
+            let slice_ty = cx.pool().slice_of(array.of, false)?
+            cx.node(slice_ty, at, .SliceOf(SliceOf {
+                place: owner,
+                lo: None,
+                hi: None,
+                kind: .Shared,
+                inclusive: false
+            }))?
+        },
+        _ => load(cx, at, owner)?,
+    }
+    cx.node(ty, at, .Convert(Convert { conv: .Cast(.SliceToPtr), operand: slice, implicit: false }))
+}
+
+// N0003 for a struct, union or tuple without the field; T0007 for a type without fields.
+fn report_no_field(@noescape cx: &mut Cx, at: Node, name_tok: Tok, base_ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let level = pointee_of(cx, base_ty)
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    let shown = type_text(cx, alloc, level)?
+    let fielded = match cx.pool().type_key(level) {
+        .Tuple(elems) => Some(elems.len),
+        .Nominal(nominal) => if nominal.kind == .Struct or nominal.kind == .Union {
+            Some(0)
+        } else {
+            None
+        },
+        _ => None,
+    }
+    let Some(arity) = fielded else {
+        let report = Report {
+            code: .FieldOfFieldlessType,
+            at: cx.pos(at),
+            label: message_of(alloc, fmt("no field `{}`", name).to_string(alloc)),
+            message: message_of(alloc, fmt("type `{}` has no fields", shown).to_string(alloc)),
+        }
+        report.send(cx)
+        return Ok()
+    }
+    let is_tuple = cx.pool().type_key(level) is .Tuple(_)
+    let help: ?[]u8 = if is_tuple {
+        Some(
+            message_of(
+                alloc,
+                fmt("the fields of a {}-tuple are `.0` to `.{}`", arity, arity - 1).to_string(
+                    alloc,
+                ),
+            ),
+        )
+    } else {
+        None
+    }
+    let kind = if is_tuple { "tuple type" } else { "type" }
+    let report = Report {
+        code: .UnknownField,
+        at: token_pos(cx, name_tok),
+        label: "unknown field",
+        message: message_of(
+            alloc,
+            fmt("no field `{}` on {} `{}`", name, kind, shown).to_string(alloc)
+        ),
+        help,
+    }
+    report.send(cx)
+    Ok()
+}
+
+// `ty` with its references and raw pointers taken off.
+fn pointee_of(cx: &Cx, ty: TypeId) TypeId {
+    var level = ty
+    loop {
+        match cx.pool().type_key(level) {
+            .Ref(r) => { level = r.to },
+            .Ptr(p) => { level = p.to },
+            _ => return level,
+        }
+    }
+}
+
+// N0102: a field of another module's struct that this module may not read.
+fn report_private_field(@noescape cx: &mut Cx, name_tok: Tok, owner: TypeId, index: u32) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, owner)?
+    let (name, file) = field_home(cx, alloc, owner, index)?
+    let report = Report {
+        code: .PrivateField,
+        at: token_pos(cx, name_tok),
+        label: "private field",
+        message: message_of(
+            alloc,
+            fmt("field `{}` of `{}` is private", name, shown).to_string(alloc)
+        ),
+        help: Some(
+            message_of(
+                alloc,
+                fmt(
+                    "only code in `{}` can use it; declare it `pub {}: ...` there to read it from other modules",
+                    file,
+                    name,
+                ).to_string(alloc),
+            )
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// `a[i]` read as a value, and `a[lo..hi]`, converted to `want`.
+pub fn index_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let made = if is_slicing(cx, at) {
+        slice_value(cx, at)?
+    } else {
+        let place = element_place(cx, at)?
+        load(cx, at, place)?
+    }
+    cx.convert(made, want)
+}
+
+/// `a[i]` as a place; `a[lo..hi]` given storage.
+pub fn index_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId {
+    _ = access
+    if is_slicing(cx, at) {
+        let slice = slice_value(cx, at)?
+        return temp(cx, at, slice)
+    }
+    element_place(cx, at)
+}
+
+// True for `a[lo..hi]`.
+fn is_slicing(cx: &Cx, at: Node) bool {
+    let syn = cx.source().syntax
+    let Some(index) = syn.child(at, 1) else { return false }
+    syn.kind(index) == .Range
+}
+
+// The element `a[i]`.
+fn element_place(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+    let syn = cx.source().syntax
+    let (Some(base_at), Some(index_at)) = (syn.child(at, 0), syn.child(at, 1)) else {
+        return cx.error_node(at)
+    }
+    let base = cx.place(base_at, .Read)?
+    let index = index_operand(cx, index_at)?
+    let Some(sequence) = sequence_of(cx, at, base_at, base)? else { return cx.error_node(at) }
+    if cx.tree().ty(index) == ERROR { return cx.error_node(at) }
+    cx.node(sequence.element, at, .Index(Index { base: sequence.place, index }))
+}
+
+// `a[lo..hi]`, `a[lo..=hi]`, `a[lo..]`, `a[..hi]`: a borrow of the elements.
+fn slice_value(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+    let syn = cx.source().syntax
+    let (Some(base_at), Some(range_at)) = (syn.child(at, 0), syn.child(at, 1)) else {
+        return cx.error_node(at)
+    }
+    let Some(range) = PairView.from(syn, range_at, .Range) else { return cx.error_node(at) }
+    let (lo_at, hi_at, inclusive) = (range.left(), range.right(), range.is_inclusive())
+    let base = cx.place(base_at, .Read)?
+    let lo = if lo_at is Some(bound) { Some(index_operand(cx, bound)?) } else { None }
+    let hi = if hi_at is Some(bound) { Some(index_operand(cx, bound)?) } else { None }
+    let Some(sequence) = sequence_of(cx, at, base_at, base)? else { return cx.error_node(at) }
+    if fails(cx, lo) or fails(cx, hi) { return cx.error_node(at) }
+    let ty = cx.pool().slice_of(sequence.element, sequence.exclusive)?
+    let kind = if sequence.exclusive { BorrowKind.Exclusive } else { BorrowKind.Shared }
+    cx.node(ty, at, .SliceOf(SliceOf { place: sequence.place, lo, hi, kind, inclusive }))
+}
+
+// True for a bound whose check failed.
+fn fails(cx: &Cx, bound: ?NodeId) bool {
+    let Some(node) = bound else { return false }
+    cx.tree().ty(node) == ERROR
+}
+
+// The array or slice that `base` holds, through references: each an implicit `Deref`.  T0006 for
+// anything else; `None` after it or for `ERROR`.
+fn sequence_of(@noescape cx: &mut Cx, at: Node, base_at: Node, base: NodeId) Stop!?Sequence {
+    var place = base
+    var exclusive = false
+    loop {
+        let ty = cx.tree().ty(place)
+        match cx.pool().type_key(ty) {
+            .Array(array) => return Ok(Some(Sequence { place, element: array.of, exclusive })),
+            .Slice(slice) => {
+                return Ok(Some(Sequence { place, element: slice.of, exclusive: slice.mutable }))
+            },
+            .Ref(r) => {
+                exclusive = r.exclusive and is_mut_borrow(cx, base_at)
+                place = cx.node(r.to, base_at, .Deref(Deref { base: place, implicit: true }))?
+            },
+            .Error => return Ok(None),
+            _ => {
+                report_not_indexable(cx, at, cx.tree().ty(base))?
+                return Ok(None)
+            },
+        }
+    }
+}
+
+// True for `&mut x` written as the base of an index, in parentheses: `(&mut b)[a..]` slices to a
+// `[]mut T`, while an array reached through a `&mut` local slices to a `[]T` (5.3).
+fn is_mut_borrow(cx: &Cx, at: Node) bool {
+    let syn = cx.source().syntax
+    var node = at
+    while syn.kind(node) == .Paren {
+        let Some(inner) = syn.child(node, 0) else { return false }
+        node = inner
+    }
+    syn.kind(node) == .RefMut
+}
+
+// T0006: an index of a value that is no array or slice.
+fn report_not_indexable(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let report = Report {
+        code: .InvalidOperandTypes,
+        at: cx.pos(at),
+        label: "not an array or slice",
+        message: message_of(alloc, fmt("type `{}` cannot be indexed", shown).to_string(alloc)),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// An index or slice bound: a `usize`, which a compile-time integer and a range of `usize` convert
+// to; any other type is T0001 in the words of 5.3.
+fn index_operand(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+    let value = cx.value(at, Expect.infer())?
+    let have = cx.tree().ty(value)
+    if have == ERROR or have == USIZE { return Ok(value) }
+    var ranged = false
+    if cx.pool().type_key(have) is .Range(range) { ranged = range.of == USIZE }
+    if have == COMPTIME_INT or have == NEVER or ranged {
+        return cx.convert(value, Expect.init(USIZE, Why.rule(.Index)))
+    }
+    report_index_type(cx, at, have)?
+    cx.error_node(at)
+}
+
+// T0001: an index that is not a `usize`, with the help 05:36 asks for.
+fn report_index_type(@noescape cx: &mut Cx, at: Node, have: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, have)?
+    let text = source_text(cx, alloc, at)
+    let local = cx.source().syntax.kind(at) == .Name and cx.binding(at) is Some(.Local(_))
+    let help = if local {
+        message_of(
+            alloc,
+            fmt(
+                "`{}` is `{}`; declare it a `usize` (`{}: usize`), or convert the index: `{} as usize`",
+                text,
+                shown,
+                text,
+                text,
+            ).to_string(alloc),
+        )
+    } else {
+        message_of(alloc, fmt("convert it: `{} as usize`", text).to_string(alloc))
+    }
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(at),
+        label: "expected `usize`",
+        message: message_of(
+            alloc,
+            fmt("mismatched types: an index must be `usize`, found `{}`", shown).to_string(alloc),
+        ),
+        help: Some(help),
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// `*p` as a place: what the reference or raw pointer `p` holds points to.
+pub fn deref_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId {
+    _ = access
+    let Some(operand) = cx.source().syntax.child(at, 0) else { return cx.error_node(at) }
+    let holder = cx.place(operand, .Read)?
+    let ty = cx.tree().ty(holder)
+    let to = match cx.pool().type_key(ty) {
+        .Ref(r) => r.to,
+        .Ptr(p) => {
+            if not require_unsafe(cx, at, RAW_DEREF)? { return cx.error_node(at) }
+            p.to
+        },
+        .Error => return cx.error_node(at),
+        _ => {
+            report_not_pointer(cx, at, ty)?
+            return cx.error_node(at)
+        },
+    }
+    cx.node(to, at, .Deref(Deref { base: holder, implicit: false }))
+}
+
+/// `*p` read as a value, converted to `want`.
+pub fn deref_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let place = deref_place(cx, at, .Read)?
+    let read = load(cx, at, place)?
+    cx.convert(read, want)
+}
+
+// T0006: a dereference of a value that is no reference or pointer.
+fn report_not_pointer(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let report = Report {
+        code: .InvalidOperandTypes,
+        at: cx.pos(at),
+        label: "not a reference or pointer",
+        message: message_of(alloc, fmt("type `{}` cannot be dereferenced", shown).to_string(alloc)),
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// `&p` and `&mut p` (`exclusive`), converted to `want`; `&[..]` is an array literal's borrow.
+pub fn borrow_value(@noescape cx: &mut Cx, at: Node, want: Expect, exclusive: bool) Stop!NodeId {
+    let syn = cx.source().syntax
+    let Some(operand) = syn.child(at, 0) else { return cx.error_node(at) }
+    if syn.kind(operand) == .ArrayLit { return array_ref(cx, at, operand, want, exclusive) }
+    let place = cx.place(operand, .Read)?
+    if cx.tree().ty(place) == ERROR { return cx.error_node(at) }
+    let kind = if exclusive { BorrowKind.Exclusive } else { BorrowKind.Shared }
+    let made = borrow_of(cx, at, place, kind, false)?
+    cx.convert(made, want)
+}
+
+/// The borrow `kind` of `place`, attributed to `at`; `implicit` for one the program did not write
+/// (an auto-borrowed receiver).  A borrow other than `Shared` needs a mutable place (T0602 at `at`,
+/// then the `Error` node).  A shared borrow of a constant or a literal borrows its frozen object.
+pub fn borrow_of(
+    @noescape cx: &mut Cx,
+    at: Node,
+    place: NodeId,
+    kind: BorrowKind,
+    implicit: bool,
+) Stop!NodeId {
+    if cx.tree().ty(place) == ERROR { return Ok(place) }
+    let exclusive = kind != .Shared
+    if exclusive and not require_mutable(cx, at, place, .Borrow(kind))? { return cx.error_node(at) }
+    let target = if exclusive { place } else { frozen(cx, place)? }
+    let ref_ty = cx.pool().ref_to(cx.tree().ty(target), exclusive)?
+    cx.node(ref_ty, at, .Borrow(Borrow { place: target, kind, implicit }))
+}
+
+// The frozen object of a constant given storage (`Temp` of a `Const`: a named constant, a
+// literal), as a `Static`, a compile-time number in its default type; any other place as it is.
+fn frozen(@noescape cx: &mut Cx, place: NodeId) Stop!NodeId {
+    let .Temp(value) = cx.tree().node(place) else { return Ok(place) }
+    if not (cx.tree().node(value) is .Const(_)) { return Ok(place) }
+    let settled = with_default(cx, value)?
+    let .Const(constant) = cx.tree().node(settled) else { return Ok(place) }
+    let ty = cx.tree().ty(settled)
+    if ty == ERROR { return Ok(settled) }
+    let made = Static { value: constant.value, decl: constant.decl }
+    match syntax_of(cx, place) {
+        Some(at) => cx.node(ty, at, .Static(made)),
+        None => cx.made(ty, .Static(made)),
+    }
+}
+
+/// The address of the place `operand` as a `*T`, or a `*mut T` (`mutable`, which needs a mutable
+/// place: T0602 at `at`): the cast `&x as *T` / `&mut x as *mut T` (7.1), which takes no loan.
+pub fn raw_address(@noescape cx: &mut Cx, at: Node, operand: Node, mutable: bool) Stop!NodeId {
+    let place = cx.place(operand, .Read)?
+    let ty = cx.tree().ty(place)
+    if ty == ERROR { return Ok(place) }
+    if mutable and not require_mutable(cx, at, place, .Address(true))? { return cx.error_node(at) }
+    let ptr_ty = cx.pool().ptr_to(ty, mutable)?
+    cx.node(ptr_ty, at, .RawAddr(RawAddr { place, mutable }))
+}
+
+/// A read of `place`, attributed to `at`: a copy for a copyable type, else a move, which must be
+/// one the language allows (L0106, I0002; the `Error` node then).
+pub fn load(@noescape cx: &mut Cx, at: Node, place: NodeId) Stop!NodeId {
+    let ty = cx.tree().ty(place)
+    if ty == ERROR { return Ok(place) }
+    if cx.is_copyable(ty)? { return cx.node(ty, at, .Load(Load { place, mode: .Copy })) }
+    if not check_move(cx, at, place)? { return cx.error_node(at) }
+    cx.node(ty, at, .Load(Load { place, mode: .Move }))
+}

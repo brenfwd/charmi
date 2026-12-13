@@ -6,7 +6,9 @@
 //
 // - `signature`: a function's parameters and result as written, each type read here.
 // - `const_value`: an integer literal, a name of another constant, or a type expression read
-//   here; an instance of a type function is a struct of its template and its arguments.
+//   here, for a constant, a parameter's default or a struct field's default (an integer literal
+//   there has the field's type); an instance of a type function is a struct of its template and
+//   its arguments.
 // - `type_of_decl`: a struct's fields, an enum's variants and an interface's methods as written,
 //   read back through `types.text`'s definition form; the functions and constants of the body
 //   are the member table, a function whose first parameter is `self` a method.
@@ -51,6 +53,7 @@ import sema.tyexpr.walk.type_of_syntax
 import syntax.token.Tok
 import syntax.tree.Node
 import syntax.tree.Syntax
+import syntax.view.BodyView
 import syntax.view.ConstView
 import syntax.view.Decl
 import syntax.view.FnView
@@ -207,11 +210,19 @@ fn evaluated(db: &Db(Host), key: &ConstKey) Stop!Constant {
     let Some(found) = host.items.item(db.job(), decl)? else { return Err(.Bug) }
     let syn = found.syntax
     let core = Decl.from(syn, found.node).core
-    let node = match key.slot {
-        .Value => if ConstView.from(syn, core) is Some(view) { view.value() } else { None },
-        .Default(n) => default_node(syn, core, n),
-        .Expr(offset) => syn.node_in_item(found.item, offset),
-        _ => None,
+    let none_typed: ?Node = None
+    let (node, typed) = match key.slot {
+        .Value => if ConstView.from(syn, core) is Some(view) {
+            (view.value(), none_typed)
+        } else {
+            (None, none_typed)
+        },
+        .Default(n) => match field_default(syn, core, n) {
+            Some((value, ty)) => (Some(value), Some(ty)),
+            None => (default_node(syn, core, n), none_typed),
+        },
+        .Expr(offset) => (syn.node_in_item(found.item, offset), none_typed),
+        _ => (None, none_typed),
     }
     let Some(at) = node else { return Ok(Constant { ty: ERROR, value: None }) }
     let site = site_of(db, found, decl, key.item, &[])?
@@ -221,11 +232,16 @@ fn evaluated(db: &Db(Host), key: &ConstKey) Stop!Constant {
         let Some(n) = int_literal(syn.token_text(syn.main_token(at))) else {
             return Ok(Constant { ty: ERROR, value: None })
         }
+        // A field's default has the field's integer type; anything else stays `comptime_int`.
+        var ty = COMPTIME_INT
+        if typed is Some(written) and type_of_syntax(db, site, written, &mut buf)? is .Known(t) {
+            if host.pool.type_key(t) is .Int(_) { ty = t }
+        }
         let value = host.pool.intern_value(db.ctx(), host.decls, .Int(IntValue {
-            ty: COMPTIME_INT,
+            ty,
             bits: n as u128
         }))?
-        return Ok(Constant { ty: COMPTIME_INT, value: Some(value) })
+        return Ok(Constant { ty, value: Some(value) })
     }
     if syn.kind(at) == .Name and int_constant(db, &site, at)? is Some(constant) {
         return Ok(constant)
@@ -243,6 +259,19 @@ fn int_constant(db: &Db(Host), site: &Site, name: Node) Stop!?Constant {
     if declared_type(db, decl)? is Some(_) { return Ok(None) }
     let constant = *db.get(ConstValue, ConstKey.value_of(.Decl(decl)))?
     Ok(Some(constant))
+}
+
+// Field `n`'s default and type, when `core` declares a struct (its fields counted in order).
+fn field_default(syn: Syntax, core: Node, n: u32) ?(Node, Node) {
+    let body = BodyView.from(syn, (ConstView.from(syn, core)?).value()?)?
+    var i: u32 = 0
+    for each in body.members() {
+        let Some(field) = MemberView.from(syn, Decl.from(syn, each).core) else { continue }
+        let Some(ty) = field.ty() else { continue }
+        if i == n { return Some((field.value()?, ty)) }
+        i += 1
+    }
+    None
 }
 
 // Parameter `n`'s default.
@@ -357,8 +386,12 @@ const Reading = struct {
     fn add(self: &mut Reading, child: Node) Stop!void {
         let syn = self.site.syntax.syntax
         let core = Decl.from(syn, child).core
-        let vis = if Decl.from(syn, child).vis() is Some(_) { Vis.Pub } else { Vis.Private }
-        if MemberView.from(syn, core) is Some(m) { return self.add_data(&m, vis) }
+        let written = Decl.from(syn, child).vis()
+        let vis = if written is Some(_) { Vis.Pub } else { Vis.Private }
+        if MemberView.from(syn, core) is Some(m) {
+            let writable = if written is Some(v) { v.is_mut() } else { false }
+            return self.add_data(&m, vis, writable)
+        }
         if FnView.from(syn, core) is Some(f) { return self.add_fn(&f, vis) }
         if ConstView.from(syn, core) is Some(c) { return self.add_const(&c, vis) }
         Ok()
@@ -370,7 +403,7 @@ const Reading = struct {
         Ok(Some(self.db.host().symbols.intern(syn.token_text(tok))?))
     }
 
-    fn add_data(self: &mut Reading, m: &MemberView, vis: Vis) Stop!void {
+    fn add_data(self: &mut Reading, m: &MemberView, vis: Vis, writable: bool) Stop!void {
         let name = self.db.host().symbols.intern(m.syn.token_text(m.name()))?
         let member_ty = match m.ty() ?? first_payload(m) {
             Some(node) => Some(
@@ -380,7 +413,11 @@ const Reading = struct {
         }
         self.data.push((name, member_ty))?
         if m.ty() is Some(_) {
-            self.fields.push(FieldInfo { vis, has_default: m.value() is Some(_) })?
+            self.fields.push(FieldInfo {
+                vis,
+                write_vis: if writable { vis } else { .Private },
+                has_default: m.value() is Some(_)
+            })?
         }
         Ok()
     }

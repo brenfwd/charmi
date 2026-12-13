@@ -1,0 +1,576 @@
+// sema.body.access: whether a place may be used the way it is used: written or mutably borrowed
+// (T0601, T0602), or moved out of (L0106, I0002); and where `unsafe` operations are allowed.
+//
+// Exports, each imported by name (`import sema.body.access.require_mutable`): `require_mutable`,
+// `check_move`, `require_unsafe`, `use_site`.
+//
+// MUTABILITY.  A place is mutable when the walk from it to its root, through its fields, payloads
+// and array elements, meets: a `var` local (not a `let`, not a parameter); the elements of a
+// `[]mut T` (a `[]T` is a shared borrow, 5.3); what a `&mut T` or `*mut T` points to (not a `&T`
+// or a `*T`); a value given storage (`&mut f()`).  It never meets a constant (a `Temp` of a named
+// constant, a `Static`).  A field of another module's linear struct is read-only there unless its
+// `write_vis` lets the module write it (`pub mut`, 4.1, 7.6).  Writing a value given storage at the
+// root (`f() = 1`, `LIMIT = 2`, `xs.len = 3`) is an invalid left-hand side.  The precedent is
+// rustc's mutability check over a place's projections (`is_mutable` in borrowck); the wording is
+// the installed compiler's.
+//
+// MOVES.  A place whose type is not copyable is moved out of only where the program owns the
+// value: not through a dereference (L0106), not out of a slice's element (L0106: a slice borrows
+// its elements), not out of an array element chosen at run time (I0002, 4.1 rule 5; a constant
+// index moves that one element).  Whether the moved value is used again is
+// `analysis/linearity`'s.
+
+import base.stop.Stop
+import diag.codes.Code
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import sema.body.words.Report
+import sema.body.words.copied
+import sema.body.words.node_text
+import sema.body.words.type_text
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Access
+import sema.queries.key.DeclKey
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.resolve.visible.UseSite
+import sema.resolve.visible.field_visible
+import sema.resolve.visible.is_test_module
+import sema.resolve.visible.module_of
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.node.Field
+import std.ascii
+import syntax.tree.Node
+import types.key.ERROR
+import types.key.TypeId
+
+// Why a place may not be written or mutably borrowed.
+const Refusal = enum {
+    /// A `let` local or a parameter.
+    Binding(LocalId),
+    /// What a `&T` or `*T` points to: the `Deref` node.
+    Behind(NodeId),
+    /// An element of a `[]T`: the `Index` node.
+    SharedSlice(NodeId),
+    /// A constant or a part of one: the `Temp` or `Static` node.
+    Constant(NodeId),
+    /// A field of another module's linear struct that this module may not write: the `Field` node.
+    ReadOnlyField(NodeId),
+    /// A value given storage, written to.
+    NotAPlace(NodeId),
+}
+
+// The words of a refusal: the primary label, the help and a label at a declaration.
+const Refused = struct {
+    label: []u8,
+    help: []u8,
+    second: ?(Pos, []u8) = None,
+}
+
+// One step of the walk from a place to its root.
+const Walk = enum {
+    /// Go on with this node.
+    Next(NodeId),
+    /// The walk ends: the place is refused for this reason, or allowed.
+    Done(?Refusal),
+}
+
+/// Whether `place` may be used for `access`, which needs a mutable place.  When it may not, reports
+/// T0601 (a write) or T0602 (a mutable borrow or address) at `at`, and gives false.
+pub fn require_mutable(@noescape cx: &mut Cx, at: Node, place: NodeId, access: Access) Stop!bool {
+    if cx.tree().ty(place) == ERROR { return Ok(true) }
+    let Some(refusal) = refusal_of(cx, place, access)? else { return Ok(true) }
+    if refusal is .NotAPlace(node) {
+        report_not_a_place(cx, at, node)
+        return Ok(false)
+    }
+    report_refusal(cx, at, place, access, refusal)?
+    Ok(false)
+}
+
+// T0601 or T0602 for `refusal`.
+fn report_refusal(
+    @noescape cx: &mut Cx,
+    at: Node,
+    place: NodeId,
+    access: Access,
+    refusal: Refusal,
+) Stop!void {
+    let alloc = cx.scratch()
+    let written = access is .Write
+    let shown = node_text(cx, alloc, place)
+    let message = if written {
+        message_of(alloc, fmt("cannot assign to `{}`", shown).to_string(alloc))
+    } else {
+        message_of(alloc, fmt("cannot borrow `{}` as mutable", shown).to_string(alloc))
+    }
+    let why = refused(cx, alloc, refusal)?
+    let report = Report {
+        code: if written { Code.AssignToImmutable } else { Code.MutBorrowOfImmutable },
+        at: cx.pos(at),
+        label: why.label,
+        message,
+        help: Some(why.help),
+        second: why.second,
+    }
+    report.send(cx)
+    Ok()
+}
+
+// The first reason, walking from `place` to its root, that it may not be used for `access`.
+fn refusal_of(@noescape cx: &mut Cx, place: NodeId, access: Access) Stop!?Refusal {
+    var node = place
+    loop {
+        match step(cx, node, node == place and access is .Write)? {
+            .Next(next) => { node = next },
+            .Done(found) => return Ok(found),
+        }
+    }
+}
+
+// The step of the walk at `node`; `written_root` when `node` is the place written to.
+fn step(@noescape cx: &mut Cx, node: NodeId, written_root: bool) Stop!Walk {
+    match cx.tree().node(node) {
+        .Local(local) => {
+            let mutable = cx.tree().local(local).mutable
+            Ok(.Done(if mutable { None } else { Some(.Binding(local)) }))
+        },
+        .Field(field) => {
+            if read_only_field(cx, field)? { return Ok(.Done(Some(.ReadOnlyField(node)))) }
+            Ok(.Next(field.base))
+        },
+        .Payload(payload) => Ok(.Next(payload.base)),
+        .Index(index) => {
+            let .Slice(slice) = cx.pool().type_key(cx.tree().ty(index.base)) else {
+                return Ok(.Next(index.base))
+            }
+            Ok(.Done(if slice.mutable { None } else { Some(.SharedSlice(node)) }))
+        },
+        .Deref(deref) => {
+            let through = points_mutably(cx, cx.tree().ty(deref.base))
+            Ok(.Done(if through { None } else { Some(.Behind(node)) }))
+        },
+        .Temp(value) => {
+            if written_root { return Ok(.Done(Some(.NotAPlace(node)))) }
+            Ok(.Done(if names_constant(cx, value) { Some(.Constant(node)) } else { None }))
+        },
+        .Static(_) => Ok(.Done(Some(.Constant(node)))),
+        _ => Ok(.Done(None)),
+    }
+}
+
+// True for the `Const` node of a named constant.
+fn names_constant(cx: &Cx, value: NodeId) bool {
+    if cx.tree().node(value) is .Const(made) { return made.decl is Some(_) }
+    false
+}
+
+// True when what a value of `ty` points to may be changed through it: a `&mut T` or `*mut T`.
+fn points_mutably(cx: &Cx, ty: TypeId) bool {
+    match cx.pool().type_key(ty) {
+        .Ref(r) => r.exclusive,
+        .Ptr(p) => p.mutable,
+        _ => true,
+    }
+}
+
+// True for a field of a linear struct of another module that this module may not write.
+fn read_only_field(@noescape cx: &mut Cx, field: Field) Stop!bool {
+    let owner = cx.tree().ty(field.base)
+    let .Nominal(nominal) = cx.pool().type_key(owner) else { return Ok(false) }
+    if nominal.kind != .Struct { return Ok(false) }
+    let module = module_of(cx.host(), nominal.decl)
+    if module == cx.module() or not cx.is_linear(owner)? { return Ok(false) }
+    let decl = cx.db().get(TypeOfDecl, QueryType.from(owner))?
+    let Some(info) = decl.fields.get(field.index as usize) else { return Ok(false) }
+    let site = use_site(cx)
+    Ok(field_visible(cx.host(), info.write_vis, module, &site) != .Allowed)
+}
+
+/// Where the code being checked stands, for visibility: its module, and whether it is a test
+/// context (a test block, or a test module).
+pub fn use_site(cx: &Cx) UseSite {
+    let host = cx.host()
+    var in_test = is_test_module(host, cx.module())
+    if cx.item() is .Decl(decl) and host.decl_map.kind(decl) is Some(.Test) { in_test = true }
+    UseSite { module: cx.module(), test: in_test }
+}
+
+// The label, help and second label of a refusal other than `NotAPlace`.
+fn refused(@noescape cx: &mut Cx, alloc: Allocator, refusal: Refusal) Stop!Refused {
+    match refusal {
+        .Binding(local) => binding_refused(cx, alloc, local),
+        .Behind(deref) => behind_refused(cx, alloc, deref),
+        .SharedSlice(index) => slice_refused(cx, alloc, index),
+        .Constant(node) => Ok(constant_refused(cx, alloc, node)),
+        .ReadOnlyField(field) => field_refused(cx, alloc, field),
+        .NotAPlace(_) => Err(cx.ctx().bug("body: an invalid left-hand side refused twice")),
+    }
+}
+
+// A `let` local or a parameter.
+fn binding_refused(@noescape cx: &mut Cx, alloc: Allocator, local: LocalId) Stop!Refused {
+    let found = *cx.tree().local(local)
+    let name = if found.name is Some(sym) { copied(alloc, cx.ctx().symbols.text(sym)) } else { "_" }
+    if found.kind != .Param {
+        return Ok(Refused {
+            label: message_of(alloc, fmt("`{}` is not declared with `var`", name).to_string(alloc)),
+            help: message_of(alloc, fmt("declare `{}` with `var`", name).to_string(alloc)),
+        })
+    }
+    let shown = type_text(cx, alloc, found.ty)?
+    Ok(Refused {
+        label: message_of(
+            alloc,
+            fmt("`{}` is a parameter (parameters are immutable)", name).to_string(alloc),
+        ),
+        help: message_of(
+            alloc,
+            fmt(
+                "parameters cannot be `var`: bind a mutable copy (`var {} = {}`), or take the parameter as `&mut {}` to change the caller's value",
+                name,
+                name,
+                shown,
+            ).to_string(alloc),
+        ),
+    })
+}
+
+// What a `&T` or `*T` points to.
+fn behind_refused(@noescape cx: &mut Cx, alloc: Allocator, deref: NodeId) Stop!Refused {
+    let .Deref(made) = cx.tree().node(deref) else {
+        return Err(cx.ctx().bug("body: a refusal behind a node that is no dereference"))
+    }
+    let holder = node_text(cx, alloc, made.base)
+    let ty = cx.tree().ty(made.base)
+    let (writable, pointer) = match cx.pool().type_key(ty) {
+        .Ptr(p) => (cx.pool().ptr_to(p.to, true)?, true),
+        .Ref(r) => (cx.pool().ref_to(r.to, true)?, false),
+        _ => (ty, false),
+    }
+    let have = type_text(cx, alloc, ty)?
+    let need = type_text(cx, alloc, writable)?
+    let label = if pointer {
+        message_of(alloc, fmt("`*{}` is behind a `*` (const) pointer", holder).to_string(alloc))
+    } else {
+        message_of(alloc, fmt("`*{}` is behind a `&` reference", holder).to_string(alloc))
+    }
+    let help = message_of(
+        alloc,
+        fmt("`{}` has type `{}`; writing through it needs a `{}`", holder, have, need).to_string(
+            alloc,
+        ),
+    )
+    Ok(Refused { label, help })
+}
+
+// An element of a `[]T`; a slice local is labelled where it is declared.
+fn slice_refused(@noescape cx: &mut Cx, alloc: Allocator, index: NodeId) Stop!Refused {
+    let .Index(made) = cx.tree().node(index) else {
+        return Err(cx.ctx().bug("body: a slice refusal of a node that is no index"))
+    }
+    let holder = node_text(cx, alloc, made.base)
+    let ty = cx.tree().ty(made.base)
+    let .Slice(slice) = cx.pool().type_key(ty) else {
+        return Err(cx.ctx().bug("body: a slice refusal of an index into no slice"))
+    }
+    let shared = type_text(cx, alloc, ty)?
+    let unique = type_text(cx, alloc, cx.pool().slice_of(slice.of, true)?)?
+    let label = message_of(
+        alloc,
+        fmt(
+            "`{}` is an element of a slice `{}`, a shared borrow",
+            node_text(cx, alloc, index),
+            shared,
+        ).to_string(alloc),
+    )
+    var second: ?(Pos, []u8) = None
+    var is_param = false
+    if cx.tree().node(made.base) is .Local(local) {
+        is_param = cx.tree().local(local).kind == .Param
+        second = declared_label(cx, alloc, local, holder, is_param)
+    }
+    let fix = if is_param {
+        message_of(alloc, fmt("make it a `{}` parameter", unique).to_string(alloc))
+    } else {
+        message_of(
+            alloc,
+            fmt("make it a `{}` by slicing a mutable borrow, `(&mut a)[i..j]`", unique).to_string(
+                alloc,
+            ),
+        )
+    }
+    let help = message_of(
+        alloc,
+        fmt("`{}` is a shared slice `{}`; to write its elements {}", holder, shared, fix).to_string(
+            alloc,
+        ),
+    )
+    Ok(Refused { label, help, second })
+}
+
+// The label at the declaration of the slice local `local`.
+fn declared_label(cx: &Cx, alloc: Allocator, local: LocalId, holder: []u8, is_param: bool) ?(
+    Pos,
+    []u8,
+) {
+    let found = cx.tree().local(local)
+    let source = cx.source()
+    if found.source != source.id { return None }
+    let at = source.syntax.node_in_item(source.item, (found.syntax?).raw())?
+    let words = if is_param {
+        message_of(alloc, fmt("`{}` is a shared slice parameter", holder).to_string(alloc))
+    } else {
+        message_of(alloc, fmt("`{}` is declared a shared slice here", holder).to_string(alloc))
+    }
+    Some((cx.pos(at), words))
+}
+
+// A constant, or a part of one.
+fn constant_refused(cx: &Cx, alloc: Allocator, node: NodeId) Refused {
+    let named = if cx.tree().node(node) is .Temp(value) {
+        node_text(cx, alloc, value)
+    } else {
+        node_text(cx, alloc, node)
+    }
+    var lower = List(u8).init(alloc)
+    for byte in named { if lower.push(ascii.to_lower(byte)) is Err(_) { break } }
+    let refused = Refused {
+        label: message_of(
+            alloc,
+            fmt("`{}` is a constant (read-only static data)", named).to_string(alloc),
+        ),
+        help: message_of(
+            alloc,
+            fmt(
+                "a constant cannot be changed: copy it into a variable first (`var {} = {}`)",
+                lower.as_slice(),
+                named,
+            ).to_string(alloc),
+        ),
+    }
+    lower.deinit()
+    refused
+}
+
+// A field of another module's linear struct that is not `pub mut` for this module.
+fn field_refused(@noescape cx: &mut Cx, alloc: Allocator, field: NodeId) Stop!Refused {
+    let .Field(made) = cx.tree().node(field) else {
+        return Err(cx.ctx().bug("body: a field refusal of a node that is no field"))
+    }
+    let shown = node_text(cx, alloc, field)
+    let owner = cx.tree().ty(made.base)
+    let owner_text = type_text(cx, alloc, owner)?
+    let (name, file) = field_home(cx, alloc, owner, made.index)?
+    Ok(Refused {
+        label: message_of(
+            alloc,
+            fmt(
+                "`{}` is a field of the linear type `{}`, read-only outside its module",
+                shown,
+                owner_text,
+            ).to_string(alloc),
+        ),
+        help: message_of(
+            alloc,
+            fmt(
+                "declare it `pub mut {}` in `{}` to let other modules change it, or call one of `{}`'s `&mut self` methods",
+                name,
+                file,
+                owner_text,
+            ).to_string(alloc),
+        ),
+    })
+}
+
+/// The name of field `index` of the struct `owner`, and the path of the file that declares the
+/// struct, in `alloc`.
+pub fn field_home(@noescape cx: &mut Cx, alloc: Allocator, owner: TypeId, index: u32) Stop!(
+    []u8,
+    []u8,
+) {
+    cx.ensure_facts(owner)?
+    var name: []u8 = ""
+    if cx.types().facts.shape(cx.ctx(), owner)? is .Struct(s) {
+        if s.fields.get(index as usize) is Some(f) {
+            name = copied(alloc, cx.ctx().symbols.text(f.name))
+        }
+    }
+    let .Nominal(nominal) = cx.pool().type_key(owner) else { return Ok((name, "")) }
+    let host = cx.host()
+    let Some(found) = host.decl_map.find(nominal.decl) else { return Ok((name, "")) }
+    Ok((name, copied(alloc, host.files.path(found.file))))
+}
+
+// T0601: a value given storage written to.  `xs.len` gets a help of its own.
+fn report_not_a_place(@noescape cx: &mut Cx, at: Node, node: NodeId) void {
+    var reads_len = false
+    if cx.tree().node(node) is .Temp(value) { reads_len = cx.tree().node(value) is .Len(_) }
+    let help = if reads_len {
+        "`.len` reads the length (`len()`), it is not a field: change the length with the container's methods (`push`, `truncate`, `clear`)"
+    } else {
+        "only a variable, a field or an index (`xs[i]`) can be assigned to; to store through a computed place, take `let p = &mut xs[i]` and write `*p = ...`"
+    }
+    let report = Report {
+        code: .AssignToImmutable,
+        at: cx.pos(at),
+        label: "cannot assign to this expression",
+        message: "invalid left-hand side of assignment",
+        help: Some(help),
+    }
+    report.send(cx)
+}
+
+// Where a move out of a place is refused: the reference, slice or array it is reached through.
+const MoveOut = enum {
+    Behind(NodeId),
+    Slice(NodeId),
+    RunTimeIndex(NodeId),
+}
+
+/// Whether the value of `place`, which is not copyable, may be moved out of it: not through a
+/// dereference, out of a slice or out of an array element chosen at run time.  When it may not,
+/// reports L0106 or I0002 at `at` and gives false.
+pub fn check_move(@noescape cx: &mut Cx, at: Node, place: NodeId) Stop!bool {
+    let Some(out) = move_out(cx, place) else { return Ok(true) }
+    let alloc = cx.scratch()
+    let ty = cx.tree().ty(place)
+    let what = if cx.is_linear(ty)? {
+        "linear value"
+    } else if cx.pool().type_key(ty) is .Ref(r) and r.exclusive {
+        "`&mut` reference"
+    } else {
+        "value"
+    }
+    let shown = node_text(cx, alloc, place)
+    let type_name = type_text(cx, alloc, ty)?
+    let report = match out {
+        .Behind(_) => Report {
+            code: .CannotMoveOut,
+            at: cx.pos(at),
+            label: "moved out of a borrowed place",
+            message: message_of(
+                alloc,
+                fmt(
+                    "cannot move {} `{}` (type `{}`) out from behind a reference",
+                    what,
+                    shown,
+                    type_name
+                ).to_string(alloc),
+            ),
+            help: Some("a linear value can only be moved out of a local it owns"),
+        },
+        .Slice(holder) => slice_move(cx, alloc, at, what, shown, type_name, holder),
+        .RunTimeIndex(holder) => index_move(cx, alloc, at, type_name, holder),
+    }
+    report.send(cx)
+    Ok(false)
+}
+
+// What forbids moving out of `place`, walking to its root; `None` when nothing does.
+fn move_out(cx: &Cx, place: NodeId) ?MoveOut {
+    let tree = cx.tree()
+    var node = place
+    loop {
+        match tree.node(node) {
+            .Field(field) => { node = field.base },
+            .Payload(payload) => { node = payload.base },
+            .Index(index) => {
+                if cx.pool().type_key(tree.ty(index.base)) is .Slice(_) {
+                    return Some(.Slice(index.base))
+                }
+                if not (tree.node(index.index) is .Const(_)) {
+                    return Some(.RunTimeIndex(index.base))
+                }
+                node = index.base
+            },
+            .Deref(_) => return Some(.Behind(node)),
+            _ => return None,
+        }
+    }
+}
+
+// L0106: an element moved out of a slice.
+fn slice_move(
+    cx: &Cx,
+    alloc: Allocator,
+    at: Node,
+    what: []u8,
+    shown: []u8,
+    type_name: []u8,
+    holder: NodeId,
+) Report {
+    let base = node_text(cx, alloc, holder)
+    Report {
+        code: .CannotMoveOut,
+        at: cx.pos(at),
+        label: "moved out of a borrowed place",
+        message: message_of(
+            alloc,
+            fmt("cannot move {} `{}` (type `{}`) out of a slice", what, shown, type_name).to_string(
+                alloc,
+            ),
+        ),
+        help: Some(
+            message_of(
+                alloc,
+                fmt(
+                    "a slice `[]T` borrows its elements: borrow the element (`&{}[i]`) instead",
+                    base
+                ).to_string(alloc),
+            )
+        ),
+    }
+}
+
+// I0002: an array element chosen at run time moved out.
+fn index_move(cx: &Cx, alloc: Allocator, at: Node, type_name: []u8, holder: NodeId) Report {
+    let base = node_text(cx, alloc, holder)
+    Report {
+        code: .NotImplemented,
+        at: cx.pos(at),
+        label: "element moved out here",
+        message: message_of(
+            alloc,
+            fmt(
+                "cannot move `{}[_]` (type `{}`) out of an array element chosen at run time",
+                base,
+                type_name,
+            ).to_string(alloc),
+        ),
+        help: Some(
+            message_of(
+                alloc,
+                fmt(
+                    "use `mem.replace(&mut {}[i], replacement)` (or store `?{}` slots and call `{}.take(i)`); borrow it (`&{}[i]`), or take every element with `for x in {}`",
+                    base,
+                    type_name,
+                    base,
+                    base,
+                    base,
+                ).to_string(alloc),
+            )
+        ),
+    }
+}
+
+/// Whether the code being checked may do what only `unsafe` code may (7.1): it is inside an
+/// `unsafe` block or an `unsafe fn`.  When it may not, reports F0001 at `at` with `message`
+/// (`dereference of a raw pointer requires an `unsafe` block or function`) and gives false.
+pub fn require_unsafe(@noescape cx: &mut Cx, at: Node, message: []u8) Stop!bool {
+    if cx.body_frame()?.unsafe_depth > 0 { return Ok(true) }
+    if cx.item() is .Decl(decl) and cx.host().decl_map.kind(decl) is Some(.Fn) {
+        if cx.db().get(Signature, DeclKey.from(decl))?.is_unsafe { return Ok(true) }
+    }
+    let report = Report {
+        code: .UnsafeRequired,
+        at: cx.pos(at),
+        label: "requires `unsafe`",
+        message,
+        help: Some("wrap it in `unsafe { ... }`"),
+    }
+    report.send(cx)
+    Ok(false)
+}
