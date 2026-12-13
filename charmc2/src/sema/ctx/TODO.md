@@ -59,7 +59,7 @@ anything shared (a `dyn` is neither `Send` nor `Sync`).
 - `Cx`: linear; one per check of one item.  `Cx.init(parts: Parts) Stop!Cx` with `Parts` = the `&Db(Host)`, the
   item and its stable key, its `ItemSyntax` and `ItemScopes`, its module, `Mode`, the `dyn &Checker`, the
   `dyn &Evaluator`, the scratch and tree allocators, whether facts are recorded, `Types` and `Display` (the
-  caller builds them: ctx cannot make a `Nominals` or `Sites`).  `finish(self, main: tt.Body) Stop!Finished`
+  caller builds them: ctx cannot fill a facts `Table` or make `Sites`).  `finish(self, main: tt.Body) Stop!Finished`
   (`Finished { tree: ?Tree, buf: Buf, check: Check }`, `pub destructure`: `tree` is `None` when the check failed)
   and `abandon`.
 - `sema.ctx.expect`: `Expect { ty: ?TypeId, why: Why }`, `Expect.infer()`, `Expect.init(ty, why)`,

@@ -1,7 +1,7 @@
 // analysis.borrow.loans: the loans of one function, and how places overlap.
 //
 // Exports, each imported by name (`import analysis.borrow.loans.Loans`): `Loans`, `LoanId`,
-// `Loan`, `Source`, `Places`, `Step`.
+// `Loan`, `Borrowed`, `Source`, `Places`, `Step`.
 //
 // Loans are numbered per function: one per `Ref` and `Slice` instruction in instruction order,
 // then two per parameter that can carry a borrow (`Own(i)`, `Deep(i)`), then `MadeUp`.  The
@@ -17,6 +17,7 @@
 import analysis.borrow.shapes.Shapes
 import base.ctx.Ctx
 import base.stop.Stop
+import base.stop.fatal_bug
 import cir.func.Function
 import cir.ids.InstId
 import cir.ids.LocalId
@@ -31,10 +32,16 @@ import types.key.TypeId
 /// A loan of one function.
 pub const LoanId = distinct(.niche) u32
 
+/// The instruction that made a borrow, and the place it borrows.
+pub const Borrowed = struct {
+    pub inst: InstId,
+    pub place: PlaceId,
+}
+
 /// Where a loan comes from.
 pub const Source = enum {
     /// The `Ref` or `Slice` instruction that makes it.
-    Borrow(InstId),
+    Borrow(Borrowed),
     /// The borrows the value of parameter N holds.
     Own(u32),
     /// The borrows held by the memory parameter N refers to, at any depth.
@@ -46,11 +53,19 @@ pub const Source = enum {
 /// One loan.
 pub const Loan = struct {
     pub source: Source,
-    /// The borrowed place; `None` for a parameter's or a made-up loan.
-    pub place: ?PlaceId,
     pub kind: BorrowKind,
     /// A slice of a place whose type is a slice: the loan is of the elements it refers to.
     pub through: bool,
+
+    /// The instruction and the place of a borrow; `None` for a parameter's or a made-up loan.
+    pub fn borrowed(self: &Loan) ?Borrowed {
+        if self.source is .Borrow(borrowed) { Some(borrowed) } else { None }
+    }
+
+    /// The borrowed place; `None` for a parameter's or a made-up loan.
+    pub fn place(self: &Loan) ?PlaceId {
+        if self.source is .Borrow(borrowed) { Some(borrowed.place) } else { None }
+    }
 }
 
 /// How one step of a place reaches its memory.
@@ -228,24 +243,17 @@ pub const Loans = linear struct {
             }
             let own = loans.add(Loan {
                 source: .Own(index.truncate(u32)),
-                place: None,
                 kind: .Shared,
                 through: false
             })?
             _ = loans.add(Loan {
                 source: .Deep(index.truncate(u32)),
-                place: None,
                 kind: .Shared,
                 through: false
             })?
             loans.params.push(Some(own))?
         }
-        loans.made_up = loans.add(Loan {
-            source: .MadeUp,
-            place: None,
-            kind: .Shared,
-            through: false
-        })?
+        loans.made_up = loans.add(Loan { source: .MadeUp, kind: .Shared, through: false })?
         loans.index_locals(function)?
         Ok(loans)
     }
@@ -281,11 +289,10 @@ pub const Loans = linear struct {
     /// The number of loans.
     pub fn len(self: &Loans) usize { self.list.len() }
 
-    /// The loan `id`.
+    /// The loan `id`, which must be one of this function's.
     pub fn get(self: &Loans, id: LoanId) Loan {
         *(self.list.get(id.raw() as usize)
-            ?? self.list.get(self.made_up.raw() as usize)
-            ?? &MADE_UP)
+            ?? fatal_bug("borrow: a loan the function does not have"))
     }
 
     /// The loan made by the `Ref` or `Slice` instruction `id`.
@@ -314,12 +321,18 @@ pub const Loans = linear struct {
         }
     }
 
-    /// True for a loan of memory of the function's own frame: a borrow of a place that goes
-    /// through no pointer.
-    pub fn is_frame(self: &Loans, places: &Places, id: LoanId) bool {
+    /// The borrow of loan `id` when it is of memory of the function's own frame: a borrow of a
+    /// place that goes through no pointer.
+    pub fn frame_borrow(self: &Loans, places: &Places, id: LoanId) ?Borrowed {
         let loan = self.get(id)
-        let place = loan.place ?? return false
-        not loan.through and places.is_own(place)
+        let borrowed = loan.borrowed() ?? return None
+        if loan.through or not places.is_own(borrowed.place) { return None }
+        Some(borrowed)
+    }
+
+    /// True for a loan of memory of the function's own frame (`frame_borrow`).
+    pub fn is_frame(self: &Loans, places: &Places, id: LoanId) bool {
+        self.frame_borrow(places, id) is Some(_)
     }
 
     fn add_borrow(
@@ -331,15 +344,14 @@ pub const Loans = linear struct {
     ) Stop!void {
         let loan = match function.inst(id) {
             .Ref(v) => Loan {
-                source: .Borrow(id),
-                place: Some(v.of),
+                source: .Borrow(Borrowed { inst: id, place: v.of }),
                 kind: v.kind,
                 through: false
             },
             .Slice(v) => {
                 let ty = typing.place_type(ctx, function, types, v.of)?
                 let through = if ty is Some(found) { types.key(found) is .Slice(_) } else { false }
-                Loan { source: .Borrow(id), place: Some(v.of), kind: v.kind, through }
+                Loan { source: .Borrow(Borrowed { inst: id, place: v.of }), kind: v.kind, through }
             },
             _ => return Ok(),
         }
@@ -388,10 +400,8 @@ pub const Loans = linear struct {
 // `local_of` of a loan without a place.
 const NO_LOCAL: u32 = 0xFFFF_FFFF
 
-const MADE_UP: Loan = Loan { source: .MadeUp, place: None, kind: .Shared, through: false }
-
 /// The local a loan's place is of.
 pub fn loan_local(function: &Function, loan: &Loan) ?LocalId {
-    let place = loan.place ?? return None
+    let place = loan.place() ?? return None
     Some(function.place(place).local)
 }
