@@ -65,15 +65,16 @@ Left, each named `unimplemented` or a TODO (the owners are the later pieces):
   R` named by a later parameter's type).  In `.Duck` a call of a value of an unconstrained parameter type and every
   `comptime` region are unknown (`Cx.unknown_node`: no diagnostic, the check does not fail).  Only a `pub` duck-typed
   template is pre-checked (6.2); a private one is not.  Fixture `template_duck`.
-  Not definition-checked yet (the check is empty, `Code.Bodiless`): templates with a value parameter (`comptime N:
-  usize`, needs an opaque value), members of type functions (`List(T).push`: `Self` and the type function's parameters
-  are not parameters of a function template; needs generic types), results written as `comptime if` (`std.math.isqrt`),
+  Members of type functions are definition-checked: a `pub` member of a `pub` type function is the instance whose arguments
+  are the type function's parameters, then its own (`body/template.charmi` `function_chain`); `Self` is `applied_type`,
+  `T` binds as an argument (`bind_enclosing_params`).  Not definition-checked yet (the check is empty, `Code.Bodiless`): templates with a value parameter (`comptime N:
+  usize`, needs an opaque value), results written as `comptime if` (`std.math.isqrt`),
   and the rest of the duck-typed operations: members, operators and indexing of an unconstrained parameter's values
   still report (only calls are unknown); L0006 (`analysis/linearity` reads the tree through `sema/wire`).
   An instance whose arguments contain a parameter type is checked in `Mode.Template` (`has_parameter_argument`).
 - Parameters bounded by an interface, parameters typed by another parameter (`x: T` with `comptime x: T`), array
   lengths that are compile-time parameters (`[N]u8` needs `const_value(instance, .Expr)`, `comptime`), type functions
-  whose body is more than one type literal (`comptime`), generic methods, inferred error sets and `impl fn` results
+  whose body is more than one type literal (`comptime`), generic methods (a call of a member of a type function: the instance needs the receiver type's arguments), inferred error sets and `impl fn` results
   of instances, type constructors as inference sources (`xs: &mut List(T)`).
 - The instance diagnostics carry no "in the instance `f(T = u8)`, first instantiated at ..." notes yet.  Design
   decided by the design owner: the origin is a deterministic function of the call sites, e.g. the minimum

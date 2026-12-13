@@ -36,28 +36,17 @@ import types.key.TypeId
 import types.key.ValueId
 
 /// The instance of `decl` whose arguments are its own bounded type parameters, `None` when `decl`
-/// is no generic function or has a parameter that is not `comptime T: I`.
+/// is no generic function or has a parameter that is not `comptime T: I`.  A member of a type
+/// function has the type function's parameters first: `List(T).push` is checked as the instance
+/// `push(T)` of the parameter `T` of `List`.
 pub fn template_instance(db: &Db(Host), decl: DeclId) Stop!?InstanceId {
-    let sig = db.get(Signature, DeclKey.from(decl))?
-    if sig.failed { return Ok(None) }
     let host = db.host()
+    defer var chain = List(DeclId).init(db.ctx().alloc())
+    function_chain(db, decl, &mut chain)?
     var args = List(ValueId).init(db.ctx().alloc())
     defer args.deinit()
-    for (i, param) in sig.params.enumerate() {
-        if not param.is_comptime { continue }
-        let bound: ?TypeId = match param.ty {
-            Some(ty) => if ty == TYPE {
-                None
-            } else if is_interface(db, ty) {
-                Some(ty)
-            } else {
-                return Ok(None)
-            },
-            None => if is_closure_bound(db, decl, i)? { None } else { return Ok(None) },
-        }
-        let key = ParamKey { template: decl, index: i.truncate(u32), bound }
-        let ty = host.pool.intern_type(db.ctx(), host.decls, .Param(key))?
-        args.push(host.pool.intern_value(db.ctx(), host.decls, .Type(ty))?)?
+    for function in chain.as_slice() {
+        if not push_parameters(db, function, &mut args)? { return Ok(None) }
     }
     if args.len() == 0 { return Ok(None) }
     Ok(Some(host.pool.intern_instance(host.decls, InstanceKey {
@@ -66,10 +55,59 @@ pub fn template_instance(db: &Db(Host), decl: DeclId) Stop!?InstanceId {
             })?))
 }
 
+// Adds the parameter types of the compile-time parameters of `decl` to `args`; false when `decl`
+// has a parameter that is no type or whose signature failed.
+fn push_parameters(db: &Db(Host), decl: DeclId, args: &mut List(ValueId)) Stop!bool {
+    let sig = db.get(Signature, DeclKey.from(decl))?
+    if sig.failed { return Ok(false) }
+    let host = db.host()
+    for (i, param) in sig.params.enumerate() {
+        if not param.is_comptime { continue }
+        let bound: ?TypeId = match param.ty {
+            Some(ty) => if ty == TYPE {
+                None
+            } else if is_interface(db, ty) {
+                Some(ty)
+            } else {
+                return Ok(false)
+            },
+            None => if is_closure_bound(db, decl, i)? { None } else { return Ok(false) },
+        }
+        let key = ParamKey { template: decl, index: i.truncate(u32), bound }
+        let ty = host.pool.intern_type(db.ctx(), host.decls, .Param(key))?
+        args.push(host.pool.intern_value(db.ctx(), host.decls, .Type(ty))?)?
+    }
+    Ok(true)
+}
+
+// The functions whose parameters `decl` sees, outermost first: the type functions it is a member
+// of, then `decl`.
+fn function_chain(db: &Db(Host), decl: DeclId, out: &mut List(DeclId)) Stop!void {
+    let host = db.host()
+    var at = host.decls.parent(decl)
+    while at is Some(outer) {
+        if host.decl_map.kind(outer) == Some(.Fn) { out.push(outer)? }
+        at = host.decls.parent(outer)
+    }
+    out.reverse()
+    out.push(decl)?
+    Ok()
+}
+
 /// Whether the definition of `decl` is pre-checked (6.2): a bounded template always, a duck-typed
-/// one when it is `pub`.
+/// one when it and the type functions it is a member of are `pub`.
 pub fn is_prechecked(db: &Db(Host), decl: DeclId) Stop!bool {
     if template_kind(db, decl)? == .Bounded { return Ok(true) }
+    defer var chain = List(DeclId).init(db.ctx().alloc())
+    function_chain(db, decl, &mut chain)?
+    for function in chain.as_slice() {
+        if not is_public(db, function)? { return Ok(false) }
+    }
+    Ok(true)
+}
+
+// Whether `decl` is written `pub`.
+fn is_public(db: &Db(Host), decl: DeclId) Stop!bool {
     let found = db.host().item(db.job(), decl)?
         ?? return Err(db.ctx().bug("body: a template without syntax"))
     let written = Decl.from(found.syntax, found.node)
@@ -77,13 +115,18 @@ pub fn is_prechecked(db: &Db(Host), decl: DeclId) Stop!bool {
     Ok(vis.scope() == .Pub)
 }
 
-/// Whether `decl` has a `comptime T: type`, whose members the definition check cannot know.
+/// Whether `decl` has a `comptime T: type`, whose members the definition check cannot know; a
+/// member of a type function has the type function's parameters too.
 pub fn template_kind(db: &Db(Host), decl: DeclId) Stop!TemplateKind {
-    let sig = db.get(Signature, DeclKey.from(decl))?
-    for param in sig.params {
-        if not param.is_comptime { continue }
-        let Some(ty) = param.ty else { return Ok(.Duck) }
-        if ty == TYPE or not is_interface(db, ty) { return Ok(.Duck) }
+    defer var chain = List(DeclId).init(db.ctx().alloc())
+    function_chain(db, decl, &mut chain)?
+    for function in chain.as_slice() {
+        let sig = db.get(Signature, DeclKey.from(function))?
+        for param in sig.params {
+            if not param.is_comptime { continue }
+            let Some(ty) = param.ty else { return Ok(.Duck) }
+            if ty == TYPE or not is_interface(db, ty) { return Ok(.Duck) }
+        }
     }
     Ok(.Bounded)
 }
