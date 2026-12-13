@@ -10,6 +10,7 @@
 
 import base.ctx.StopReason
 import base.stop.Stop
+import driver.session.report.Report
 import driver.session.session.Session
 import jobs.pool.Pool
 import sema.queries.key.Item
@@ -17,7 +18,8 @@ import std.mem
 
 // One distinct reason and the roots that stop on it; the first of them is `names[from..to]`.
 const Group = struct {
-    stop: Stop,
+    /// `None` for a root that finished with an error diagnostic: `what` is the first one's code.
+    stop: ?Stop,
     what: []u8,
     count: usize,
     from: usize,
@@ -40,14 +42,7 @@ const Groups = struct {
     }
 
     // Counts the stop of `root` in its group, making the group when it is the first.
-    fn record(
-        self: &mut Groups,
-        session: &Session,
-        stop: Stop,
-        why: ?StopReason,
-        root: Item,
-    ) Stop!void {
-        let what = if why is Some(r) { r.what } else { "" }
+    fn record(self: &mut Groups, session: &Session, stop: ?Stop, what: []u8, root: Item) Stop!void {
         for at in 0..self.list.len() {
             let group = self.list.get_mut(at) ?? continue
             if group.stop == stop and group.what == what {
@@ -72,27 +67,73 @@ pub fn survey(
 ) Stop!u8 {
     defer var groups = Groups.init(alloc)
     var clean: usize = 0
+    // The session keeps the diagnostics of every root asked so far: a root's own are the new ones.
+    var seen: u32 = 0
     for root in roots {
         if only != "1" and not path_has(session, root, only, alloc)? { continue }
         let one = [root]
         match session.check(pool, &one) {
             Ok(report) => {
+                let errors = report.diagnostics.error_count()
+                let failed = errors > seen
+                let code = first_error_code(&report, seen, alloc)
+                if failed and only != "1" { say_report(env, session, &report, root, alloc) }
+                seen = errors
                 report.deinit()
-                clean += 1
+                if failed {
+                    let code = code?
+                    groups.record(session, None, code, root)?
+                } else {
+                    clean += 1
+                }
             },
             Err(stop) => {
                 let why = reason_of(stop, pool)
                 if only != "1" { say_stop(env, session, stop, why, root, alloc)? }
-                groups.record(session, stop, why, root)?
+                groups.record(session, Some(stop), if why is Some(r) { r.what } else { "" }, root)?
             },
         }
     }
     env.eprintln("survey: {} roots, {} clean, {} reasons", roots.len, clean, groups.list.len())
     for group in groups.list.as_slice() {
         let first = groups.names.as_slice().slice(group.from, group.to) ?? ""
-        env.eprintln("{} x {} {}: first {}", group.count, group.stop, group.what, first)
+        if group.stop is Some(stop) {
+            env.eprintln("{} x {} {}: first {}", group.count, stop, group.what, first)
+        } else {
+            env.eprintln("{} x error {}: first {}", group.count, group.what, first)
+        }
     }
     Ok(0)
+}
+
+// The code of the first error after the `seen` of earlier roots, in memory of `alloc` that the survey keeps.
+fn first_error_code(report: &Report, seen: u32, alloc: Allocator) Stop![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var skipped: u32 = 0
+    for d in report.diagnostics.as_slice() {
+        if d.severity != .Error { continue }
+        if skipped < seen {
+            skipped += 1
+            continue
+        }
+        out.extend_from_slice(d.code.text())?
+        return Ok(out.leak())
+    }
+    out.extend_from_slice("a lost diagnostic")?
+    Ok(out.leak())
+}
+
+// Prints one root that ends with errors: its path and the rendered diagnostics (nothing when
+// rendering runs out of memory).
+fn say_report(env: &Env, session: &Session, report: &Report, root: Item, alloc: Allocator) void {
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    if write_item(session, root, &mut text) is Err(_) { return }
+    env.eprintln("{}:", text.as_slice())
+    text.clear()
+    if session.render(report, &mut text) is Err(_) { return }
+    env.eprintln("{}", text.as_slice())
 }
 
 // The reason the last run left, when the stop is one that leaves one.

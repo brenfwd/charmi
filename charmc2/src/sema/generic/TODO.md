@@ -59,8 +59,18 @@ work-count test `sema/body/generic_test.charmi`:
 
 Left, each named `unimplemented` or a TODO (the owners are the later pieces):
 
-- Definition-time checks (`Mode.Template`, the linearity pre-check L0006, interface bounds T0302): `checked` of a
-  template stops as not implemented (`iface` piece).
+- Definition-time checks (6.2).  Done (`body/template.charmi`, `body/job.charmi`): `checked(template)` is the check of
+  the instance whose arguments are the template's own type parameters (`TypeKey.Param`), in `Mode.Template(.Bounded)`
+  when every parameter is `comptime T: I` and `.Duck` otherwise (`comptime T: type`, a closure bound `comptime F: fn(..)
+  R` named by a later parameter's type).  In `.Duck` a call of a value of an unconstrained parameter type and every
+  `comptime` region are unknown (`Cx.unknown_node`: no diagnostic, the check does not fail).  Only a `pub` duck-typed
+  template is pre-checked (6.2); a private one is not.  Fixture `template_duck`.
+  Not definition-checked yet (the check is empty, `Code.Bodiless`): templates with a value parameter (`comptime N:
+  usize`, needs an opaque value), members of type functions (`List(T).push`: `Self` and the type function's parameters
+  are not parameters of a function template; needs generic types), results written as `comptime if` (`std.math.isqrt`),
+  and the rest of the duck-typed operations: members, operators and indexing of an unconstrained parameter's values
+  still report (only calls are unknown); L0006 (`analysis/linearity` reads the tree through `sema/wire`).
+  An instance whose arguments contain a parameter type is checked in `Mode.Template` (`has_parameter_argument`).
 - Parameters bounded by an interface, parameters typed by another parameter (`x: T` with `comptime x: T`), array
   lengths that are compile-time parameters (`[N]u8` needs `const_value(instance, .Expr)`, `comptime`), type functions
   whose body is more than one type literal (`comptime`), generic methods, inferred error sets and `impl fn` results

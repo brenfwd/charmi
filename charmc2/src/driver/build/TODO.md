@@ -76,13 +76,24 @@ view has the `std` root after its own; the autoloaded modules of `sema.builtin.p
 and checks the program's own functions.  `CHARMC_SURVEY=1 charmc check FILE` (`driver/build/survey.charmi`)
 asks every function of every loaded package in its own run and prints the stops grouped by reason, with the
 first function of each; `CHARMC_SURVEY=TEXT` limits it to functions whose path contains TEXT and prints each.
-Last survey (2,547 functions of std; 766 check and lower clean), by owner module, most roots first:
+The survey counts a root as clean when it stops nowhere and adds no error diagnostic (the session keeps the
+diagnostics of earlier roots, so a root's own are the new ones; the first error's code is its group).  Run it against a
+std copy that declares `TargetArch` and `TargetOs` (the compiler's soft enums are not provided to `std/target.charmi`
+yet: every root that reaches it reports N0001).
+Last survey (2,550 functions of std; 1,580 clean; before the generic work 766 stopped-or-clean by the old count), by
+owner module, most roots first:
 
-- `sema/generic` + `sema/body` (body part 6): 943 "the definition-time check of this generic function" (first
-  `std.bench::keep`), 16 "generic functions" (`std.collections.small::check_inline_and_spill`).
+- `sema/generic` + `sema/body` (body part 6): the 943 "definition-time check of this generic function" are gone (a
+  duck-typed or closure-bound `pub` generic is checked; private ones are not pre-checked; 631 were members of type
+  functions and value-parameter templates, whose check is empty for now, see `sema/generic/TODO.md`); left: 39 "generic
+  methods" (`std.collections::List.retain`), 18 "generic functions" (a type function written as a parameter type,
+  `std.collections.small::check_inline_and_spill`), 2 "compile-time parameters typed by another parameter"
+  (`std.collections::dedup_by`: a call that infers a closure bound), 38 N0001 on members of type functions
+  (`std.collections::List.from_slice`: `T` of the type function is not in scope in the signature).
+- `sema/entry`: `main(env: &Env) !void` and T0501 for a non-`pub` `main` or `main() !void` (installed words: note "`main` must be `pub`" / "`main` without parameters must return `i32` or `void`, not `main.Error!void` (take `env: Env` to return `!void`)") are not done: T0501 needs a way to report from outside a query (the report merges only query buffers and the graph buffer), and the `Env` form needs the error text of rule 8 (a `format` method, variant docs: no docs query exists yet).
 - `sema/errset` + `sema/decl` (inferred sets, `!T`): done (`error_set`, the set's shape, `.InferredSet` bodies, `?`/`Err`/tail widening); the `main` of `examples/01_hello.charmi` now checks as far as `println` (method macros).  What is left is in `sema/errset/TODO.md`.
-- `sema/body` loops: 27 "for over arrays, slices and iterators" (`std.bench::config`; `examples/07_arrays_slices.charmi`).
-- `sema/body` calls: 47 "a built-in constructor of this name" (`std.collections::List.sort_by`), 13 "the
+- `sema/body` loops: done for arrays, slices, lists, iterators, `iter()` and `.enumerate()` (`sema/body/foreach.charmi`); left: drains (`next(self: Self)`), patterns beyond names and flat tuples, `for try`, `inline for`.
+- `sema/body` calls: type values written in a body are done (`typevalue.charmi`); 24 "the compile-time-only built-in types" now stop first (`std.collections::List.sort_by`: `Range(..)` constants, `sema/consteval`), 13 "the
   default of an associated constant" (`std.io::OpError.format`), 1 "an associated item named as a value"
   (`std.time.tzif::interval_at`), 10 "type declarations written as values" (`std.sync.cancel::Cancel.cancel`),
   2 "types written as values" (`std.heap.gpa::Gpa.allocator`).
