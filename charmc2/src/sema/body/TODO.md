@@ -277,9 +277,18 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
   (`or_dispose` with its release callee), arrays and slices, raw pointers; fixtures `builtins`,
   `builtin_rejects`; the rows with a closure argument (`map`, `ok_or_else`, `consume`, `map_err`,
   `or_else_back`: `closure_args.charmi`, fixtures `closure_builtins`, `closure_builtin_rejects`; `or_else_back`
-  has no fixture and its words are not probed).  Left: vector and mask rows, `BaseValue`, `Lane` and the vector ones; the `@builtin` calls of 13.1 (`BuiltinCall`
-  still stops as not implemented), the `Const` intrinsic rows and the `Host` ones (`Callee.Fn` of the host's
+  has no fixture and its words are not probed).  Left: vector and mask rows, `BaseValue`, `Lane` and the vector ones; the `Const` intrinsic rows and the `Host` ones (`Callee.Fn` of the host's
   function reference); `Callee.Intrinsic` for the std declarations that name an intrinsic.
+- [x] `builtin_calls.charmi` (+ `builtin_words`, `builtin_enums`, `builtin_memory`, `builtin_node`): `.BuiltinCall`
+  of `sema/builtin`'s rows: N0001 (unknown, removed), T0101 per row (wording probed), F0001, C0003 in run-time code,
+  `@in_comptime` (`Const true` in a region or constant, else a `Builtin` call), `@compile_error` (C0005) and
+  `@compile_warning` (C0006) reported where checked, `@field` (a place; N0003, T0007, C0003), `@tag_of`,
+  `@payload_of`, `@bit_cast` (T0402), `@comptime_alloc` / `_free` / `_slice`.  Fixtures `builtin_calls`,
+  `builtin_call_rejects` (body), `builtins` (wire).  Left, each a named stop: `@This`, `@type_of`, `@call`,
+  `@caller_span`, `@compile_error_at`, `@embed_file`, `@embed_dir`, `assert_free` (types and spans as values, named
+  arguments, files); a computed message, field name or variant number (needs compile-time values here); `@bit_cast` of
+  an untyped constant (T0002 rule); the C0005/B0101/T0109 `@thread_spawn` notes (generic calls); `sema/lower` has no
+  case for `Callee.Builtin`, and the interpreter's host does not answer it yet.
 - Waiting fixtures of parts 3 and 4: `defer f(x)`, `defer _ = f(x)`, `errdefer x.close()`, T0803 out of a
   deferred call, L0004 and L0206 of a deferred call's result (`defers`, `defer_rejects`); `flow_counter`.  A compile-time builtin the interpreter's `Host` recognizes
   (`@comptime_alloc`, `@comptime_free`, `@comptime_slice`, `@compile_error`, ..) and a `Host` intrinsic row are
