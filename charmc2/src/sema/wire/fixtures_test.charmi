@@ -1,0 +1,188 @@
+// sema.wire.fixtures_test: compile-time evaluation through the whole front end.
+//
+// Exports: nothing; this module holds tests.
+//
+// Every `fixtures/NAME.src` is one or more modules (`sema.decl.fixtures_test.split`).  Each
+// constant that is no type is evaluated through `const_value`, and each function is lowered
+// through `body` (its checks and the regions they run happen there).  The rendering is a line per
+// item, `const PATH = VALUE`, `const PATH: no value` or `fn PATH: ok` / `fn PATH: failed`, then a
+// blank line and the diagnostics sorted by place.  It is compared with `fixtures/NAME.expect`; a
+// mismatch prints the actual rendering.
+
+import base.decl.DeclId
+import base.stop.Stop
+import jobs.pool.Config
+import jobs.pool.Pool
+import sema.decl.fixtures_test.Dumped
+import sema.decl.fixtures_test.Place
+import sema.decl.fixtures_test.split
+import sema.decl.fixtures_test.write_diagnostics
+import sema.decl.layout.layout_of
+import sema.decl.sig.signature
+import sema.decl.typedecl.type_of_decl
+import sema.generic.instance.provide as provide_instance
+import sema.iface.provide.provide as provide_iface
+import sema.queries.body.Body
+import sema.queries.checked.Checked
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.kit_test.Parsed
+import sema.queries.kit_test.Session
+import sema.queries.kit_test.provide_inputs
+import sema.queries.layout_of.LayoutOf
+import sema.queries.module_items.ModuleItems
+import sema.queries.module_items.NamedItem
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.query.decl.Limits
+import sema.query.engine.Engine
+import sema.resolve.kit_test.indexed_items
+import sema.resolve.provide.provide as provide_resolve
+import sema.tyexpr.declared.declared_type
+import sema.wire.body.provide as provide_body
+import sema.wire.checked.checked
+import sema.wire.const_value.provide as provide_const_value
+import std.mem
+import std.testing
+import std.time
+import types.kit.Kit
+import types.text.Printer
+
+const FIXTURES = @embed_dir("fixtures")
+
+/// The rendering of the fixture `bytes`.
+pub fn render(alloc: Allocator, bytes: []u8) Stop!List(u8) {
+    defer var sources = split(alloc, bytes)?
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, sources.as_slice())?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    defer var engine = Engine(Host).init(Limits {})?
+    provide_inputs(&mut engine)?
+    engine.provide(ModuleItems, indexed_items)?
+    engine.provide(Signature, signature)?
+    engine.provide(TypeOfDecl, type_of_decl)?
+    engine.provide(LayoutOf, layout_of)?
+    provide_resolve(&mut engine)?
+    provide_const_value(&mut engine)?
+    provide_instance(&mut engine)?
+    provide_iface(&mut engine)?
+    engine.provide(Checked, checked)?
+    provide_body(&mut engine)?
+    defer var modules = List(DeclId).init(alloc)
+    for source in sources.as_slice() { modules.push(Session.decl(&base, source.module)?)? }
+    let wanted = modules.as_slice()
+    var dumped = Dumped.init()
+    defer let ended = run_job(alloc, &base, &engine, &host, &mut dumped, wanted)?
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    out.extend_from_slice(dumped.text())?
+    out.extend_from_slice(ended.as_slice())?
+    write_diagnostics(alloc, &engine, &parsed.files, dumped.held(), &mut out)?
+    Ok(out)
+}
+
+// Runs `evaluate_all` as the one job of a pool; why it stopped, when it did.
+fn run_job(
+    alloc: Allocator,
+    base: &Kit,
+    engine: &Engine(Host),
+    host: &Host,
+    into: &mut Dumped,
+    wanted: []DeclId,
+) Stop!List(u8) {
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(1),
+        &base.symbols,
+        &base.cancelled,
+        &clock,
+        None,
+    )?
+    let ran = pool.run(void, fn |engine, host, into, wanted| (job) Stop!void {
+        let db = Db(Host).init(engine, host, job)?
+        defer db.finish()
+        evaluate_all(&db, into, wanted)
+    })
+    if ran is Err(_) {
+        let reason = pool.reason()
+        let what = if reason is Some(found) { found.what } else { "no reason" }
+        var why = List(u8).init(alloc)
+        errdefer why.deinit()
+        why.extend_from_slice("\nstopped: ")?
+        why.extend_from_slice(what)?
+        why.push(b'\n')?
+        return Ok(why)
+    }
+    Ok(List(u8).init(alloc))
+}
+
+// Evaluates the constants and lowers the functions of `modules`, in the order they are written.
+fn evaluate_all(db: &Db(Host), into: &mut Dumped, modules: []DeclId) Stop!void {
+    defer var text = List(u8).init(db.ctx().alloc())
+    for module in modules {
+        let items = db.get(ModuleItems, DeclKey.from(module))?
+        for named in items.names { one(db, into, &mut text, &named)? }
+    }
+    into.keep(text.as_slice())
+}
+
+// One item's line, and the place its diagnostics have.
+fn one(db: &Db(Host), into: &mut Dumped, text: &mut List(u8), named: &NamedItem) Stop!void {
+    let host = db.host()
+    let decl = named.decl
+    match named.kind {
+        .Fn => text.extend_from_slice("fn ")?,
+        .Const => {
+            if declared_type(db, decl)? is Some(_) { return Ok() }
+            text.extend_from_slice("const ")?
+        },
+        _ => return Ok(),
+    }
+    host.decls.write_path(decl, host.symbols, text)?
+    if named.kind == .Fn {
+        let code = db.get(Body, .Decl(decl))?
+        text.extend_from_slice(if code.failed { ": failed" } else { ": ok" })?
+    } else {
+        let found = db.get(ConstValue, ConstKey.value_of(.Decl(decl)))?
+        match found.value {
+            Some(value) => {
+                text.extend_from_slice(" = ")?
+                Printer.init(db.ctx(), host.pool, host.decls).write_value(text, value)?
+            },
+            None => text.extend_from_slice(": no value")?,
+        }
+    }
+    text.push(b'\n')?
+    let Some(syntax) = host.item(db.job(), decl)? else { return Ok() }
+    let span = syntax.syntax.span(syntax.node)
+    into.place(Place { key: host.decls.fingerprint(decl), file: span.file, base: span.lo })
+}
+
+test "every wire fixture renders as its expectation" (env: &Env) {
+    let alloc = env.allocator()
+    var failed: usize = 0
+    var checked: usize = 0
+    for e in FIXTURES.entries() {
+        if not mem.ends_with(e.path, ".src") { continue }
+        let name = e.path.slice(0, e.path.len - 4) ?? continue
+        defer var want_path = List(u8).init(alloc)
+        want_path.extend_from_slice(name)?
+        want_path.extend_from_slice(".expect")?
+        let want = FIXTURES.get(want_path.as_slice()) ?? ""
+        let got = render(alloc, e.bytes)?
+        defer got.deinit()
+        checked += 1
+        if got.as_slice() != want {
+            failed += 1
+            env.eprintln("=== {}\n{}=== end", name, got.as_slice())
+        }
+    }
+    testing.expect_eq(0usize, failed)?
+    testing.expect(checked >= 1)?
+}
