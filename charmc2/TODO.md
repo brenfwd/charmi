@@ -25,6 +25,12 @@ check, test and lint.  `charmc2/tests/layers.tsv` is the table of allowed import
   job's context (`ctx.bug(what)`, `ctx.unimplemented(what)`), not carried in the result.
 - Cancellation: every loop over a program-sized collection calls `ctx.check()?` (a relaxed atomic load) at least
   once per declaration or per basic block.
+- `unsafe` (a block or an `unsafe fn`) appears only in the foundations: `base/` and `jobs/`, plus the
+  directories the design owner adds to `ALLOWED` in `charmc2/tests/foundations.py` (checked by `./x next lint`).
+  Session-wide memory that outlives a job is a `base.store.Store`.
+- No hand-written source file is longer than 1,500 lines (`charmc2/tests/sizes.py`); a long file is split
+  along its parts, each module with a doc comment that lists what it exports.  Generated files say so in
+  their first line.
 - Sizes: a record that exists once per token, node, type or instruction states its size in bytes in its doc
   comment, and a test asserts it.
 
