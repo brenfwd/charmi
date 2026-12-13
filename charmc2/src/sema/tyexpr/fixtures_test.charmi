@@ -1,0 +1,313 @@
+// sema.tyexpr.fixtures_test: every type form and every diagnostic of a type expression.
+//
+// Each `fixtures/*.src` is a `sema.resolve.kit` fixture; its questions:
+//
+//     type ITEM          the type ITEM writes: a `const`'s annotation (its value when it has
+//                        none), a function's result (its compile-time parameters are generic)
+//     declared ITEM      the type the declaration ITEM stands for, or `none`
+//     same ITEM ITEM     whether the two items write one type
+//
+// A type is rendered in `types.text`'s form, `generic` when it depends on a parameter; each
+// diagnostic is a line below its question (`sema.resolve.kit.render_diagnostics`).
+//
+// `signature` and `const_value` are stand-ins: a function's parameters are read as written, and
+// a constant is an integer literal, a name of another constant, or a type expression read here;
+// an instance of a type function is a struct of its template and its arguments.
+
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.Sym
+import diag.buf.Buf
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
+import sema.queries.const_value.Constant
+import sema.queries.host.Host
+import sema.queries.items.ItemSyntax
+import sema.queries.key.DeclKey
+import sema.queries.key.Item
+import sema.queries.lookup.Lookup
+import sema.queries.lookup.Named
+import sema.queries.signature.FnSig
+import sema.queries.signature.Param
+import sema.queries.signature.Signature
+import sema.query.db.Db
+import sema.query.engine.Engine
+import sema.resolve.kit.Outcome
+import sema.resolve.kit.Words
+import sema.resolve.kit.expect_path
+import sema.resolve.kit.in_session
+import sema.resolve.kit.render_diagnostics
+import sema.resolve.lookup.lookup
+import sema.resolve.visible.module_of
+import sema.tyexpr.calls.int_literal
+import sema.tyexpr.declared.declared_type
+import sema.tyexpr.site.Site
+import sema.tyexpr.site.Typed
+import sema.tyexpr.walk.type_of_syntax
+import std.mem
+import syntax.tree.Node
+import syntax.tree.Syntax
+import syntax.view.ConstView
+import syntax.view.Decl
+import syntax.view.FnView
+import syntax.view.ParamView
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.Escape
+import types.key.IntValue
+import types.key.NominalKey
+import types.key.TYPE
+import types.key.TypeId
+import types.key.ValueId
+import types.text.Printer
+
+const FIXTURES = @embed_dir("fixtures")
+
+// Registers `lookup` and the stand-ins.
+fn provide(engine: &mut Engine(Host)) Stop!void {
+    engine.provide(Lookup, lookup)?
+    engine.provide(Signature, written_signature)?
+    engine.provide(ConstValue, evaluated)
+}
+
+// Answers one question of a fixture.
+fn ask(db: &Db(Host), line: []u8, @noescape out: &mut List(u8)) Stop!void {
+    var words = Words.init(line)
+    let verb = words.next() ?? return Err(.Bug)
+    out.extend_from_slice(line)?
+    out.extend_from_slice(": ")?
+    var buf = Buf.for_file(db.ctx().alloc())
+    let asked = if verb == "type" {
+        ask_type(db, &mut words, out, &mut buf)
+    } else if verb == "declared" {
+        ask_declared(db, &mut words, out)
+    } else if verb == "same" {
+        ask_same(db, &mut words, out, &mut buf)
+    } else {
+        Err(.Bug)
+    }
+    let rendered = render_diagnostics(&buf, out)
+    buf.deinit()
+    match asked {
+        Err(.Bug) => out.extend_from_slice("bug\n")?,
+        Err(.Unimplemented) => out.extend_from_slice("unimplemented\n")?,
+        _ => asked?,
+    }
+    rendered
+}
+
+// `type ITEM`.
+fn ask_type(
+    db: &Db(Host),
+    words: &mut Words,
+    @noescape out: &mut List(u8),
+    buf: &mut Buf,
+) Stop!void {
+    let typed = written(db, item_named(db, words)?, buf)?
+    render_typed(db, typed, out)
+}
+
+// `declared ITEM`.
+fn ask_declared(db: &Db(Host), words: &mut Words, @noescape out: &mut List(u8)) Stop!void {
+    match declared_type(db, item_named(db, words)?)? {
+        Some(ty) => render_typed(db, .Known(ty), out),
+        None => {
+            out.extend_from_slice("none")?
+            Ok()
+        },
+    }
+}
+
+// `same ITEM ITEM`.
+fn ask_same(db: &Db(Host), words: &mut Words, out: &mut List(u8), buf: &mut Buf) Stop!void {
+    let first = known(written(db, item_named(db, words)?, buf)?)
+    let second = known(written(db, item_named(db, words)?, buf)?)
+    let same = if first is Some(a) { second == Some(a) and a != ERROR } else { false }
+    out.extend_from_slice(if same { "same" } else { "different" })?
+    Ok()
+}
+
+// The type of a typed result that is known.
+fn known(typed: Typed) ?TypeId {
+    match typed {
+        .Known(ty) => Some(ty),
+        .Generic => None,
+    }
+}
+
+fn item_named(db: &Db(Host), words: &mut Words) Stop!DeclId {
+    let host = db.host()
+    let path = words.next() ?? return Err(.Bug)
+    host.decls.parse_path(path, host.symbols)?.ok_or(Stop.Bug)
+}
+
+fn render_typed(db: &Db(Host), typed: Typed, @noescape out: &mut List(u8)) Stop!void {
+    match typed {
+        .Known(ty) => {
+            let host = db.host()
+            Printer.init(db.ctx(), host.pool, host.decls).write_type(out, ty)
+        },
+        .Generic => {
+            out.extend_from_slice("generic")?
+            Ok()
+        },
+    }
+}
+
+// The type item `decl` writes: a constant's annotation or value, a function's result.
+fn written(db: &Db(Host), decl: DeclId, buf: &mut Buf) Stop!Typed {
+    let Some(found) = db.host().items.item(db.job(), decl)? else { return Err(.Bug) }
+    let syn = found.syntax
+    let core = Decl.from(syn, found.node).core
+    var generics: []Sym = &[]
+    let node = if ConstView.from(syn, core) is Some(view) {
+        view.ty() ?? view.value() ?? return Err(.Bug)
+    } else if FnView.from(syn, core) is Some(view) {
+        generics = comptime_names(db, &view)?
+        view.result() ?? return Err(.Bug)
+    } else {
+        return Err(.Bug)
+    }
+    let site = site_of(db, found, decl, .Decl(decl), generics)
+    type_of_syntax(db, site, node, buf)
+}
+
+// The names of a function's compile-time parameters, in the job's scratch memory.
+fn comptime_names(db: &Db(Host), view: &FnView) Stop![]Sym {
+    var names = List(Sym).init(db.ctx().alloc())
+    errdefer names.deinit()
+    let Some(params) = view.params() else { return Ok(names.leak()) }
+    for each in params.iter() {
+        let Some(param) = ParamView.from(view.syn, each) else { continue }
+        if param.is_comptime() {
+            names.push(db.host().symbols.intern(view.syn.token_text(param.name()))?)?
+        }
+    }
+    Ok(names.leak())
+}
+
+fn site_of(db: &Db(Host), syntax: ItemSyntax, decl: DeclId, env: Item, generics: []Sym) Site {
+    Site { syntax, module: module_of(db.host(), decl), self_type: None, generics, env, uses: None }
+}
+
+// The stand-in `signature`: the parameters as written, a compile-time `type` one typed `type`.
+fn written_signature(db: &Db(Host), key: &DeclKey) Stop!FnSig {
+    let Some(found) = db.host().items.item(db.job(), key.id)? else { return Err(.Bug) }
+    let syn = found.syntax
+    let Some(view) = FnView.from(syn, Decl.from(syn, found.node).core) else { return Err(.Bug) }
+    let site = site_of(db, found, key.id, .Decl(key.id), comptime_names(db, &view)?)
+    var params = List(Param).init(db.keep())
+    errdefer params.deinit()
+    var buf = Buf.for_file(db.ctx().alloc())
+    defer buf.deinit()
+    if view.params() is Some(list) {
+        for each in list.iter() {
+            let Some(param) = ParamView.from(syn, each) else { continue }
+            let ty = match param.ty() {
+                Some(node) => if type_of_syntax(db, site, node, &mut buf)? is .Known(t) {
+                    Some(t)
+                } else {
+                    None
+                },
+                None => None,
+            }
+            params.push(Param {
+                name: Some(db.host().symbols.intern(syn.token_text(param.name()))?),
+                ty,
+                is_comptime: param.is_comptime(),
+                escape: Escape.May,
+                has_default: param.default() is Some(_),
+            })?
+        }
+    }
+    var sig = FnSig.failed(params.leak())
+    sig.result = Some(TYPE)
+    Ok(sig)
+}
+
+// The stand-in `const_value`.
+fn evaluated(db: &Db(Host), key: &ConstKey) Stop!Constant {
+    let host = db.host()
+    let none: ?[]ValueId = None
+    let (decl, instance_args) = match key.item {
+        .Decl(decl) => (decl, none),
+        .Instance(id) => {
+            let instance = host.pool.instance_key(id)
+            (instance.template, Some(instance.args))
+        },
+    }
+    if key.slot is .Value and instance_args is Some(args) {
+        let made = NominalKey { kind: .Struct, decl, args }
+        return type_value(db, .Known(host.pool.intern_type(db.ctx(), host.decls, .Nominal(made))?))
+    }
+    let Some(found) = host.items.item(db.job(), decl)? else { return Err(.Bug) }
+    let syn = found.syntax
+    let core = Decl.from(syn, found.node).core
+    let node = match key.slot {
+        .Value => if ConstView.from(syn, core) is Some(view) { view.value() } else { None },
+        .Default(n) => default_node(syn, core, n),
+        .Expr(offset) => syn.node_in_item(found.item, offset),
+        _ => None,
+    }
+    let Some(at) = node else { return Ok(Constant { ty: ERROR, value: None }) }
+    let site = site_of(db, found, decl, key.item, &[])
+    var buf = Buf.for_file(db.ctx().alloc())
+    defer buf.deinit()
+    if syn.kind(at) == .IntLit {
+        let Some(n) = int_literal(syn.token_text(syn.main_token(at))) else {
+            return Ok(Constant { ty: ERROR, value: None })
+        }
+        let value = host.pool.intern_value(db.ctx(), host.decls, .Int(IntValue {
+            ty: COMPTIME_INT,
+            bits: n as u128
+        }))?
+        return Ok(Constant { ty: COMPTIME_INT, value: Some(value) })
+    }
+    if syn.kind(at) == .Name and int_constant(db, &site, at)? is Some(constant) {
+        return Ok(constant)
+    }
+    type_value(db, type_of_syntax(db, site, at, &mut buf)?)
+}
+
+// The constant a name means when it names a constant whose value is no type.
+fn int_constant(db: &Db(Host), site: &Site, name: Node) Stop!?Constant {
+    let syn = site.syntax.syntax
+    let host = db.host()
+    let sym = host.symbols.intern(syn.token_text(syn.main_token(name)))?
+    let meaning = db.get(Lookup, Named { scope: site.module, name: sym })?
+    let .Decl(decl) = *meaning else { return Ok(None) }
+    if declared_type(db, decl)? is Some(_) { return Ok(None) }
+    let constant = *db.get(ConstValue, ConstKey.value_of(.Decl(decl)))?
+    Ok(Some(constant))
+}
+
+// Parameter `n`'s default.
+fn default_node(syn: Syntax, core: Node, n: u32) ?Node {
+    let view = FnView.from(syn, core)?
+    var i: u32 = 0
+    for each in (view.params()?).iter() {
+        if i == n { return (ParamView.from(syn, each)?).default() }
+        i += 1
+    }
+    None
+}
+
+// A type as a constant.
+fn type_value(db: &Db(Host), typed: Typed) Stop!Constant {
+    let .Known(ty) = typed else { return Ok(Constant { ty: TYPE, value: None }) }
+    if ty == ERROR { return Ok(Constant { ty: TYPE, value: None }) }
+    let host = db.host()
+    Ok(Constant { ty: TYPE, value: Some(host.pool.intern_value(db.ctx(), host.decls, .Type(ty))?) })
+}
+
+test "every type fixture renders as its expectation" (env: &Env) {
+    var outcome = Outcome.init()
+    for e in FIXTURES.entries() {
+        if not mem.ends_with(e.path, ".src") { continue }
+        let path = expect_path(env.allocator(), e.path)?
+        defer path.deinit()
+        let want = FIXTURES.get(path.as_slice()) ?? ""
+        outcome.compare(env, e.path, in_session(env.allocator(), e.bytes, provide, ask)?, want)
+    }
+    outcome.expect_passed(2)
+}
