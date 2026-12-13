@@ -17,6 +17,7 @@
 // does), shifts whose amount must be in `r2`, a fill that wants an extra register, and stack
 // arguments.  `backend.native.toyrun` links and runs its code.
 
+import backend.abi.place.POINTER_64
 import backend.lir.caps.Capabilities
 import backend.lir.function.Function
 import backend.lir.function.TrapSite
@@ -72,7 +73,15 @@ pub const LOAD_SIGNED: u8 = 0x10
 /// No register, in a register field (the highest number a `PReg` can have).
 pub const NO_REG: u8 = 0xFE
 /// The bytes from the frame pointer to `in`: the saved frame pointer and the return address.
-pub const IN_OFFSET: i64 = 16
+pub const IN_OFFSET: i64 = FRAME_RECORD as i64
+// The saved frame pointer and the return address.
+const FRAME_RECORD: i32 = 16
+// The stack pointer's alignment at a call.
+const STACK_ALIGN: u32 = 16
+// The offset of the 64-bit immediate in an instruction, where a relocation goes.
+const IMM_AT: u32 = 8
+// The callee-saved registers.
+const SAVED_COUNT: usize = 5
 /// The page a large frame probes by.
 const PAGE: u32 = 4096
 
@@ -149,11 +158,11 @@ pub const ToyOp = enum(u8) {
 }
 
 // The registers, as numbers.
-const INTS: [12]PReg = regs12(0)
+const INTS: [12]PReg = [r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7), r(8), r(9), r(10), r(11)]
 const FLOATS: [8]PReg = [r(16), r(17), r(18), r(19), r(20), r(21), r(22), r(23)]
 const INT_ARGS: [8]PReg = [r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7)]
 const FLOAT_ARGS: [4]PReg = [r(16), r(17), r(18), r(19)]
-const SAVED: [5]PReg = [r(9), r(10), r(11), r(22), r(23)]
+const SAVED: [SAVED_COUNT]PReg = [r(9), r(10), r(11), r(22), r(23)]
 /// The register of `Sret`.
 pub const SRET: u8 = 8
 /// The fixed registers of division and of a shift amount.
@@ -162,12 +171,6 @@ pub const DIV_HIGH: u8 = 1
 pub const SHIFT: u8 = 2
 
 fn r(n: u8) PReg { PReg.try_from(n) ?? PReg.MIN }
-
-fn regs12(first: u8) [12]PReg {
-    var out: [12]PReg = [PReg.MIN] ** 12
-    for i in 0usize..12 { out[i] = r(first + i.truncate(u8)) }
-    out
-}
 
 /// The registers of the toy convention.
 pub fn toy_regs() ConvRegs {
@@ -198,7 +201,7 @@ pub const Toy = struct {
     /// 16 bytes.
     pub fn stack_align(self: &Toy) u32 {
         _ = self
-        16
+        STACK_ALIGN
     }
 
     /// Division and shifts take fixed registers; two-operand arithmetic ties its result; fill
@@ -379,18 +382,18 @@ pub const Toy = struct {
     pub fn prologue(self: &Toy, sink: &mut Sink, frame: &Frame) Stop!u32 {
         _ = self
         write(sink, .Push, 0, 0, 0, [none(), r(FP), none(), none()], 0)?
-        sink.cfa(.DefCfa(SP as u16, 16))?
-        sink.cfa(.Saved(FP as u16, -16))?
+        sink.cfa(.DefCfa(SP as u16, FRAME_RECORD))?
+        sink.cfa(.Saved(FP as u16, -FRAME_RECORD))?
         write(sink, .Mov, 0, 0, 0, [r(FP), r(SP), none(), none()], 0)?
         sink.cfa(.CfaRegister(FP as u16))?
         var saved_bytes: u32 = 0
         let (regs, count) = saved_regs(frame)
         for reg in regs.slice(0, count) ?? &[] {
             write(sink, .Push, 0, 0, 0, [none(), reg, none(), none()], 0)?
-            saved_bytes += 8
-            sink.cfa(.Saved(reg.raw() as u16, -16 - saved_bytes.truncate(i32)))?
+            saved_bytes += POINTER_64
+            sink.cfa(.Saved(reg.raw() as u16, -FRAME_RECORD - saved_bytes.truncate(i32)))?
         }
-        let below = align16(saved_bytes) - saved_bytes + frame.body_bytes
+        let below = align_stack(saved_bytes) - saved_bytes + frame.body_bytes
         var left = below
         while left > PAGE {
             sp_add(sink, -(PAGE as i64))?
@@ -398,7 +401,7 @@ pub const Toy = struct {
             left -= PAGE
         }
         sp_add(sink, -(left as i64))?
-        if frame.align > 16 {
+        if frame.align > STACK_ALIGN {
             write(
                 sink,
                 .BinI,
@@ -409,14 +412,22 @@ pub const Toy = struct {
                 -(frame.align as i64),
             )?
         }
-        Ok(16 + saved_bytes + below)
+        Ok(FRAME_RECORD.bit_cast(u32) + saved_bytes + below)
     }
 
     /// Back to the saved registers, pop them and the frame pointer, return.
     pub fn epilogue(self: &Toy, sink: &mut Sink, frame: &Frame) Stop!void {
         _ = self
         let (regs, count) = saved_regs(frame)
-        write(sink, .Lea, 0, 0, 0, [r(SP), r(FP), none(), none()], -8 * count.truncate(i64))?
+        write(
+            sink,
+            .Lea,
+            0,
+            0,
+            0,
+            [r(SP), r(FP), none(), none()],
+            -(POINTER_64 as i64) * count.truncate(i64),
+        )?
         var at = count
         while at > 0 {
             at -= 1
@@ -433,11 +444,11 @@ pub const Toy = struct {
         _ = f
         let at = sink.offset()
         write(sink, .Li, 0, 0, 0, [r(0), none(), none(), none()], 0)?
-        sink.reloc(at + 8, .Abs64, .Symbol(site.message), 0)?
+        sink.reloc(at + IMM_AT, .Abs64, .Symbol(site.message), 0)?
         write(sink, .Li, 0, 0, 0, [r(1), none(), none(), none()], site.length as i64)?
         let call_at = sink.offset()
         write(sink, .Call, 0, 0, 0, [none(), none(), none(), none()], 0)?
-        sink.reloc(call_at + 8, .Abs64, .TrapRoutine, 0)
+        sink.reloc(call_at + IMM_AT, .Abs64, .TrapRoutine, 0)
     }
 
     /// Every branch keeps its distance from its own first byte in its immediate.
@@ -445,17 +456,17 @@ pub const Toy = struct {
         _ = self
         let distance = (target as i64) - (fixup.at as i64)
         let bits = distance.bit_cast(u64)
-        write_u32(code, fixup.at + 8, bits.truncate(u32)) and
-            write_u32(code, fixup.at + 12, (bits >> 32).truncate(u32))
+        write_u32(code, fixup.at + IMM_AT, bits.truncate(u32)) and
+            write_u32(code, fixup.at + IMM_AT + u32.size.truncate(u32), (bits >> 32).truncate(u32))
     }
 }
 
 // The callee-saved registers the frame saves, in the order they are pushed, and their number.
-fn saved_regs(frame: &Frame) ([5]PReg, usize) {
-    var regs: [5]PReg = [PReg.MIN] ** 5
+fn saved_regs(frame: &Frame) ([SAVED_COUNT]PReg, usize) {
+    var regs: [SAVED_COUNT]PReg = [PReg.MIN] ** SAVED_COUNT
     var count: usize = 0
     for reg in SAVED {
-        if frame.saved.has(reg) and count < 5 {
+        if frame.saved.has(reg) and count < SAVED_COUNT {
             regs[count] = reg
             count += 1
         }
@@ -463,7 +474,7 @@ fn saved_regs(frame: &Frame) ([5]PReg, usize) {
     (regs, count)
 }
 
-fn align16(value: u32) u32 { (value + 15) & ~15u32 }
+fn align_stack(value: u32) u32 { (value + STACK_ALIGN - 1) & ~(STACK_ALIGN - 1) }
 
 fn sp_add(sink: &mut Sink, amount: i64) Stop!void {
     if amount == 0 { return Ok() }
@@ -546,7 +557,7 @@ fn jump_to(e: &mut Emit, label: Label) Stop!void {
 fn load_symbol(e: &mut Emit, dst: PReg, symbol: SymbolId, addend: i64) Stop!void {
     let at = e.sink.offset()
     put(e, .Li, 0, 0, 0, [dst, none(), none(), none()], 0)?
-    e.sink.reloc(at + 8, .Abs64, .Symbol(symbol), addend)
+    e.sink.reloc(at + IMM_AT, .Abs64, .Symbol(symbol), addend)
 }
 
 // `d = a op b` on the two-operand machine: the allocator put `a` in `d` already.  Division
@@ -617,7 +628,7 @@ fn call(e: &mut Emit, f: &Function, ops: &mut Cursor, call: Call) Stop!void {
         (.Direct(symbol), _) => {
             let at = e.sink.offset()
             put(e, .Call, 0, 0, 0, [none(), none(), none(), none()], 0)?
-            e.sink.reloc(at + 8, .Abs64, .Symbol(symbol), 0)?
+            e.sink.reloc(at + IMM_AT, .Abs64, .Symbol(symbol), 0)?
         },
         (.Indirect(_), Some(reg)) => put(e, .CallR, 0, 0, 0, [none(), reg, none(), none()], 0)?,
         (.Indirect(_), None) => {},

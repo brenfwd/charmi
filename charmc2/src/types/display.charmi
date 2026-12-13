@@ -47,6 +47,7 @@ import base.store.Store
 import base.sym.Sym
 import std.mem
 import std.str
+import std.str.utf8
 import std.testing
 import targets.target.Target
 import types.classify.Types
@@ -56,14 +57,10 @@ import types.key.CaseValue
 import types.key.F32
 import types.key.Factor
 import types.key.FloatValue
-import types.key.FnKey
 import types.key.FnRef
 import types.key.IntValue
 import types.key.NominalKey
-import types.key.OK_CASE
 import types.key.ParamKey
-import types.key.RangeKey
-import types.key.SOME_CASE
 import types.key.SliceValue
 import types.key.TypeId
 import types.key.U8
@@ -73,14 +70,17 @@ import types.kit.Kit
 import types.layout.Layouts
 import types.pool.Pool
 import types.read.Reader
+import types.read.type_of_text
 import types.read_defs.read_defs
 import types.text.Defs
-import types.text.code_word
-import types.text.int_word
+import types.text.plan_payload
+import types.text.plan_structural
+import types.text.plan_values
 import types.text.power_size
 import types.text.push_limbs
 import types.text.push_number
 import types.text.view_word
+import types.text.wrapper_case_word
 
 /// Where a closure expression was written.
 pub const Site = struct {
@@ -269,6 +269,9 @@ const Piece = enum {
 }
 
 const HEX_DIGITS = "0123456789abcdef"
+const NIBBLE_BITS: u8 = 4
+const LOW_NIBBLE: u8 = 0x0f
+const DECIMAL = 10
 const FIRST_PRINTABLE: u8 = b' '
 const LAST_ASCII: u8 = 0x7f
 
@@ -285,8 +288,8 @@ fn push_chars(out: &mut List(u8), bytes: []u8) AllocError!void {
             _ => if byte >= FIRST_PRINTABLE and byte != LAST_ASCII {
                 out.push(byte)?
             } else {
-                let high = *(HEX_DIGITS.get((byte >> 4) as usize) ?? &b'0')
-                let low = *(HEX_DIGITS.get((byte & 0x0f) as usize) ?? &b'0')
+                let high = *(HEX_DIGITS.get((byte >> NIBBLE_BITS) as usize) ?? &b'0')
+                let low = *(HEX_DIGITS.get((byte & LOW_NIBBLE) as usize) ?? &b'0')
                 out.extend_from_slice(&[b'\\', b'x', high, low])?
             },
         }
@@ -390,60 +393,25 @@ pub const Display = struct {
     }
 
     fn plan_type(self: &Display, plan: &mut List(Piece), ty: TypeId) Stop!void {
-        match self.pool.type_key(ty) {
-            .Bool => plan.push(.Text("bool"))?,
-            .Void => plan.push(.Text("void"))?,
-            .Never => plan.push(.Text("never"))?,
-            .Type => plan.push(.Text("type"))?,
-            .ComptimeInt => plan.push(.Text("comptime_int"))?,
-            .ComptimeFloat => plan.push(.Text("comptime_float"))?,
-            .SelfType => plan.push(.Text("Self"))?,
+        let key = self.pool.type_key(ty)
+        if plan_structural(Piece, plan, &key)? { return Ok() }
+        match key {
             // Never shown: whoever would print it reports nothing (the failure was reported).
             .Error => plan.push(.Text("{error}"))?,
             .Param(param) => plan_param(plan, &param)?,
-            .Int(kind) => plan.push(.Text(int_word(kind)))?,
-            .Float(kind) => plan.push(.Text(if kind == .F32 { "f32" } else { "f64" }))?,
-            .Code(kind) => plan.push(.Text(code_word(kind)))?,
-            .Ref(reference) => plan.extend_from_slice(&[
-                .Text(if reference.exclusive { "&mut " } else { "&" }),
-                .Operand(reference.to),
-            ])?,
-            .Ptr(pointer) => plan.extend_from_slice(&[
-                .Text(if pointer.mutable { "*mut " } else { "*" }),
-                .Operand(pointer.to),
-            ])?,
-            .Slice(slice) => plan.extend_from_slice(&[
-                .Text(if slice.mutable { "[]mut " } else { "[]" }),
-                .Operand(slice.of),
-            ])?,
-            .Array(array) => plan.extend_from_slice(&[
-                .Text("["),
-                .Number(array.len),
-                .Text("]"),
-                .Operand(array.of),
-            ])?,
-            .Option(of) => plan.extend_from_slice(&[.Text("?"), .Operand(of)])?,
             .ErrorUnion(union_) => plan.extend_from_slice(&[
                 .Operand(union_.err),
                 .Text("!"),
                 .Operand(union_.ok),
             ])?,
-            .Tuple(elems) => plan_tuple_type(plan, elems)?,
-            .Fn(function) => plan_fn(plan, &function)?,
-            .Vector(vector) => plan.extend_from_slice(&[
-                .Text("Vector("),
-                .Number(vector.lanes as u64),
-                .Text(", "),
-                .Type(vector.of),
-                .Text(")"),
-            ])?,
-            .Range(range) => plan_range(plan, &range)?,
             .Dyn(view) => plan.extend_from_slice(&[
                 .Text(view_word(view.mode)),
                 .Type(view.iface),
             ])?,
             .Nominal(nominal) => self.plan_nominal(plan, ty, &nominal)?,
             .Units(units) => self.plan_units(plan, ty, &units)?,
+            // The others are planned by `plan_structural`.
+            _ => {},
         }
         Ok()
     }
@@ -483,7 +451,7 @@ pub const Display = struct {
             .Struct | .Enum | .Union | .Interface | .Opaque => .OfType,
         }
         plan.push(.Path(nominal.decl, names))?
-        if nominal.args.len > 0 { plan_values(plan, "(", nominal.args, ")")? }
+        if nominal.args.len > 0 { plan_values(Piece, plan, "(", nominal.args, ")")? }
         if nominal.kind != .ErrorSet { return Ok() }
         let .ErrorSet(names) = self.facts.shape(self.ctx, ty)? else {
             return Err(self.ctx.bug("types.display: an error set whose shape is another kind's"))
@@ -511,7 +479,7 @@ pub const Display = struct {
             .Instance(instance) => {
                 let key = self.pool.instance_key(instance)
                 plan.push(.Path(key.template, .All))?
-                plan_values(plan, "(", key.args, ")")?
+                plan_values(Piece, plan, "(", key.args, ")")?
             },
         }
         Ok()
@@ -687,9 +655,11 @@ pub const Display = struct {
             false
         }
         if is_unsigned {
-            out.extend_from_slice(str.fmt_int(u128, &mut buf, int.bits, 10, false))?
+            out.extend_from_slice(str.fmt_int(u128, &mut buf, int.bits, DECIMAL, false))?
         } else {
-            out.extend_from_slice(str.fmt_int(i128, &mut buf, int.bits.bit_cast(i128), 10, false))?
+            out.extend_from_slice(
+                str.fmt_int(i128, &mut buf, int.bits.bit_cast(i128), DECIMAL, false),
+            )?
         }
         Ok()
     }
@@ -708,7 +678,7 @@ pub const Display = struct {
         }
         let .Nominal(nominal) = key else {
             let close = if aggregate.elems.len == 1 { ",)" } else { ")" }
-            plan_values(plan, "(", aggregate.elems, close)?
+            plan_values(Piece, plan, "(", aggregate.elems, close)?
             return Ok(false)
         }
         plan.push(.Type(aggregate.ty))?
@@ -736,18 +706,11 @@ pub const Display = struct {
     // `Some(v)`, `None`, `Ok(v)`, `Err(e)`, or the name of a variant or an error with its
     // payload.
     fn plan_case(self: &Display, plan: &mut List(Piece), case: &CaseValue) Stop!void {
-        let key = self.pool.type_key(case.ty)
-        if key is .Option(_) {
-            plan.push(.Text(if case.index == SOME_CASE { "Some" } else { "None" }))?
-        } else if key is .ErrorUnion(_) {
-            plan.push(.Text(if case.index == OK_CASE { "Ok" } else { "Err" }))?
-        } else {
-            plan.push(.Name(self.case_name(case)?))?
+        match wrapper_case_word(&self.pool.type_key(case.ty), case.index) {
+            Some(word) => plan.push(.Text(word))?,
+            None => plan.push(.Name(self.case_name(case)?))?,
         }
-        if case.payload is Some(payload) {
-            plan.extend_from_slice(&[.Text("("), .Value(payload), .Text(")")])?
-        }
-        Ok()
+        Ok(plan_payload(Piece, plan, case)?)
     }
 
     // The name of the variant or the error that `case` is.
@@ -831,7 +794,7 @@ fn push_numbers(out: &mut List(u8), bytes: []u8) AllocError!void {
 // `[a, b]`: the first of `elems`, and `...` for the others.
 fn plan_elements(plan: &mut List(Piece), elems: []ValueId) AllocError!void {
     let shown = elems.slice(0, ELEMENTS_SHOWN) ?? elems
-    plan_values(plan, "[", shown, if shown.len < elems.len { ", ...]" } else { "]" })
+    plan_values(Piece, plan, "[", shown, if shown.len < elems.len { ", ...]" } else { "]" })
 }
 
 // Ends the value whose start is the last mark (after the mark of its name, for a struct):
@@ -846,7 +809,7 @@ fn end_value(out: &mut List(u8), marks: &mut List(usize), is_struct: bool) Alloc
     }
     var kept = start + VALUE_KEPT
     // A character of several bytes is kept whole or not at all.
-    while kept > start and out.get(kept) is Some(byte) and *byte & 0xc0 == 0x80 { kept -= 1 }
+    while kept > start and out.get(kept) is Some(byte) and utf8.is_continuation(*byte) { kept -= 1 }
     out.truncate(kept)
     out.extend_from_slice("...")
 }
@@ -873,18 +836,6 @@ fn plan_param(plan: &mut List(Piece), param: &ParamKey) AllocError!void {
         plan.extend_from_slice(&[.Text("("), .Type(iface), .Text(")")])?
     }
     Ok()
-}
-
-fn plan_range(plan: &mut List(Piece), range: &RangeKey) AllocError!void {
-    plan.extend_from_slice(&[
-        .Text("Range("),
-        .Type(range.of),
-        .Text(", "),
-        .Value(range.lo),
-        .Text(", "),
-        .Value(range.hi),
-        .Text(")"),
-    ])
 }
 
 // A factor of a product and the place of its unit among the declared units.
@@ -924,38 +875,6 @@ fn plan_side(
         plan.push(.Type(entry.factor.unit))?
         let size = power_size(entry.factor.power)
         if size != 1 { plan.extend_from_slice(&[.Text("^"), .Number(size)])? }
-    }
-    plan.push(.Text(close))
-}
-
-fn plan_tuple_type(plan: &mut List(Piece), elems: []TypeId) AllocError!void {
-    plan.push(.Text("("))?
-    for (index, elem) in elems.enumerate() {
-        if index > 0 { plan.push(.Text(", "))? }
-        plan.push(.Type(elem))?
-    }
-    plan.push(.Text(if elems.len == 1 { ",)" } else { ")" }))
-}
-
-fn plan_fn(plan: &mut List(Piece), function: &FnKey) AllocError!void {
-    plan.push(.Text(if function.conv == .C { "extern \"c\" fn(" } else { "fn(" }))?
-    for (index, param) in function.params.enumerate() {
-        if index > 0 { plan.push(.Text(", "))? }
-        if param.escape == .Never { plan.push(.Text("@noescape "))? }
-        plan.push(.Type(param.ty))?
-    }
-    if function.variadic {
-        plan.push(.Text(if function.params.len > 0 { ", ..." } else { "..." }))?
-    }
-    plan.extend_from_slice(&[.Text(") "), .Type(function.result)])
-}
-
-// `values` between `open` and `close`, separated by `, `.
-fn plan_values(plan: &mut List(Piece), open: []u8, values: []ValueId, close: []u8) AllocError!void {
-    plan.push(.Text(open))?
-    for (index, value) in values.enumerate() {
-        if index > 0 { plan.push(.Text(", "))? }
-        plan.push(.Value(value))?
     }
     plan.push(.Text(close))
 }
@@ -1000,18 +919,10 @@ fn parse_rank(text: []u8) ?([]u8, u64) {
     Some((text.slice(0, equals)?, str.parse_uint(text.slice(equals + 3, text.len)?, 10)?))
 }
 
-// The type that all of `text` spells in the text form.
-fn type_of(kit: &Kit, ctx: &Ctx, text: []u8) Stop!TypeId {
-    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
-    let ty = reader.read_type()? ?? return Err(ctx.bug("a fixture's type was refused"))
-    if reader.scan.at != text.len { return Err(ctx.bug("a fixture's type has text after it")) }
-    Ok(ty)
-}
-
 // The spelling of the type that `text` spells in the text form, in `out`.
 fn spell(kit: &Kit, display: &Display, ctx: &Ctx, text: []u8, out: &mut List(u8)) Stop!void {
     out.clear()
-    display.write_type(out, type_of(kit, ctx, text)?)
+    display.write_type(out, type_of_text(kit, ctx, text)?)
 }
 
 // Spells every shape of the fixture and collects in `wrong` those not spelled as it says.
@@ -1044,7 +955,7 @@ fn check_shapes(
         } else if mem.starts_with(u8, line, "name ") {
             let equals = mem.find_bytes(rest, " = ")
                 ?? return Err(ctx.bug("a fixture's name is not `TYPE = NAME`"))
-            let product = type_of(kit, ctx, rest.slice(0, equals) ?? "")?
+            let product = type_of_text(kit, ctx, rest.slice(0, equals) ?? "")?
             let name = rest.slice(equals + 3, rest.len) ?? ""
             let named: ProductName = if mem.find_bytes(name, " in ") is Some(_) {
                 .Written(name)
@@ -1089,12 +1000,64 @@ test "every shape of the fixture is spelled as the fixture says" (alloc: Allocat
     testing.expect_eq([]u8, "", &wrong)?
 }
 
-// The spelling of a value made by hand, in `out`.
-fn spell_bytes_and_test_type(kit: &Kit, ctx: &Ctx, facts: &Facts, out: &mut List(u8)) Stop!void {
+// What a spelling test writes with `display` in `out`.
+const SpellTest = fn(&Kit, &Display, &Ctx, &mut List(u8)) Stop!void
+
+// What a spelling test expects: the text written, or a `Bug` with its reason.
+const Spelled = enum {
+    Written([]u8),
+    Bug([]u8),
+}
+
+// Runs `write` with a display of the module `app` that knows no site and no definition, and
+// checks that it ends as `expected` says.
+fn expect_spelled(alloc: Allocator, write: SpellTest, expected: Spelled) !void {
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
+    defer let kit = Kit.init(alloc)?
+    defer var defs = Defs.init(alloc)
+    defer var out = List(u8).init(alloc)
+    let ctx = kit.ctx()
+    let written = with_app_display(&kit, &ctx, &defs, &target, &store, &mut out, write)
+    let reason = ctx.finish()
+    match expected {
+        .Written(text) => {
+            if reason is Some(why) { return Err(testing.failf("stopped: {}", why.what)) }
+            written?
+            testing.expect_eq([]u8, text, &out)?
+        },
+        .Bug(what) => {
+            if not (written is Err(.Bug)) { return Err(testing.fail("not a bug")) }
+            let Some(why) = reason else { return Err(testing.fail("no reason was recorded")) }
+            testing.expect_eq([]u8, what, why.what)?
+        },
+    }
+    Ok()
+}
+
+fn with_app_display(
+    kit: &Kit,
+    ctx: &Ctx,
+    defs: &Defs,
+    target: &Target,
+    store: &Store,
+    out: &mut List(u8),
+    write: SpellTest,
+) Stop!void {
     defer var sites = SiteTable.init(ctx.alloc())
-    let layouts = Layouts.init(Types.init(&kit.pool, facts.defs), facts.target, facts.store)
+    let layouts = Layouts.init(Types.init(&kit.pool, defs), target, store)
     let root = path_of(kit, ctx, "app")?
     let display = Display.init(ctx, &kit.decls, &layouts, &sites, root, None)
+    write(kit, &display, ctx, out)
+}
+
+// The spelling of a value made by hand, in `out`.
+fn spell_bytes_and_test_type(
+    kit: &Kit,
+    display: &Display,
+    ctx: &Ctx,
+    out: &mut List(u8),
+) Stop!void {
     var reader = Reader.init(ctx, &kit.pool, &kit.decls, "[3]u8\"abc\" app.main::test#3.Local")
     let bytes = reader.read_value()? ?? return Err(ctx.bug("a test's value was refused"))
     reader.scan.at += 1
@@ -1107,39 +1070,15 @@ fn spell_bytes_and_test_type(kit: &Kit, ctx: &Ctx, facts: &Facts, out: &mut List
 test "an array of bytes is its numbers; an item of a test is written after the test's number" (
     alloc: Allocator,
 ) {
-    let target = Target.init(.X86_64Linux)
-    defer let store = Store.init()
-    defer let kit = Kit.init(alloc)?
-    defer var defs = Defs.init(alloc)
-    defer var out = List(u8).init(alloc)
-    let facts = Facts { defs: &defs, target: &target, store: &store }
-    let ctx = kit.ctx()
-    let spelled = spell_bytes_and_test_type(&kit, &ctx, &facts, &mut out)
-    expect ctx.finish() is None
-    spelled?
-    testing.expect_eq([]u8, "[97, 98, 99] main.test#3.Local", &out)?
+    expect_spelled(alloc, spell_bytes_and_test_type, .Written("[97, 98, 99] main.test#3.Local"))?
 }
 
 // Spells a closure's type against sites that do not know it.
-fn spell_unknown_closure(kit: &Kit, ctx: &Ctx, facts: &Facts, out: &mut List(u8)) Stop!void {
-    defer var sites = SiteTable.init(ctx.alloc())
-    let layouts = Layouts.init(Types.init(&kit.pool, facts.defs), facts.target, facts.store)
-    let root = path_of(kit, ctx, "app")?
-    let display = Display.init(ctx, &kit.decls, &layouts, &sites, root, None)
-    spell(kit, &display, ctx, "closure app.main::run.closure#0", out)
+fn spell_unknown_closure(kit: &Kit, display: &Display, ctx: &Ctx, out: &mut List(u8)) Stop!void {
+    spell(kit, display, ctx, "closure app.main::run.closure#0", out)
 }
 
 test "a closure whose site nobody knows is a bug with its reason" (alloc: Allocator) {
-    let target = Target.init(.X86_64Linux)
-    defer let store = Store.init()
-    defer let kit = Kit.init(alloc)?
-    defer var defs = Defs.init(alloc)
-    defer var out = List(u8).init(alloc)
-    let facts = Facts { defs: &defs, target: &target, store: &store }
-    let ctx = kit.ctx()
-    let spelled = spell_unknown_closure(&kit, &ctx, &facts, &mut out)
-    let reason = ctx.finish()
-    expect spelled is Err(.Bug)
-    let Some(why) = reason else { return Err(testing.fail("no reason was recorded")) }
-    expect why.what == "display.SiteTable: a closure without a site"
+    let reason = "display.SiteTable: a closure without a site"
+    expect_spelled(alloc, spell_unknown_closure, .Bug(reason))?
 }

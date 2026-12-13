@@ -45,6 +45,29 @@ import backend.lir.inst.VReg
 import base.ctx.Ctx
 import base.stop.Stop
 
+// The bits of each half of a 64-bit register.
+const HALF_BITS: i32 = 32
+// An arithmetic shift right by this fills a 64-bit value with its sign bit.
+const SIGN_SHIFT: i32 = 63
+// 2^63: the first unsigned value an `i64` cannot hold.
+const I64_LIMIT_EXPONENT: u32 = 63
+// The masks of a population count: every other bit, every other pair, the low nibble of each
+// byte, and the low bit of each byte (whose product sums the bytes into the top one).
+const ALTERNATE_BITS: u64 = 0x5555_5555_5555_5555
+const ALTERNATE_PAIRS: u64 = 0x3333_3333_3333_3333
+const LOW_NIBBLES: u64 = 0x0F0F_0F0F_0F0F_0F0F
+const BYTE_ONES: u64 = 0x0101_0101_0101_0101
+const NIBBLE_BITS: i32 = 4
+// The masks of a byte swap: the low byte of each pair, the low pair of each four, the low half.
+const SWAP_MASKS: [3]u64 = [0x00FF_00FF_00FF_00FF, 0x0000_FFFF_0000_FFFF, 0xFFFF_FFFF_FFFF_FFFF]
+// IEEE 754 binary32 and binary64: the exponent bias, the fraction's bits and the sign bit.
+const F32_BIAS: u32 = 127
+const F32_FRACTION_BITS: u32 = 23
+const F32_SIGN: u64 = 0x8000_0000
+const F64_BIAS: u32 = 1023
+const F64_FRACTION_BITS: u32 = 52
+const F64_SIGN: u64 = 0x8000_0000_0000_0000
+
 /// An instruction that an expansion reads or writes: the cases of `Inst` that hold no slice, so
 /// that a list of them borrows nothing.
 pub const Piece = enum {
@@ -392,18 +415,19 @@ pub const Expander = struct {
     fn narrow_unary(self: &mut Expander, i: Unary) Stop!void {
         let bits = self.b.class_of(i.dst).bits().truncate(i32)
         let wide = self.widen(false, i.a)?
+        let wide_bits = self.b.class_of(wide).bits().truncate(i32)
         let result = match i.op {
             .Clz => {
                 let count = self.un(.Clz, wide)?
-                self.bin(.Sub, count, .Imm(32 - bits))?
+                self.bin(.Sub, count, .Imm(wide_bits - bits))?
             },
             .Ctz => {
-                let fenced = self.bin(.Or, wide, .Imm(if bits == 8 { 0x100 } else { 0x1_0000 }))?
+                let fenced = self.bin(.Or, wide, .Imm(1i32.shl_wrapping(bits.bit_cast(u32))))?
                 self.un(.Ctz, fenced)?
             },
             .Bswap => {
                 let swapped = self.un(.Bswap, wide)?
-                self.bin(.Shr, swapped, .Imm(16))?
+                self.bin(.Shr, swapped, .Imm(wide_bits - bits))?
             },
             .Move | .Not | .Neg | .Popcnt => self.un(i.op, wide)?,
         }
@@ -535,7 +559,7 @@ pub const Expander = struct {
             let back = self.conv(.Sext, .I64, i.dst)?
             self.trap_if(.Ne, product, .Reg(back), i.site)
         } else {
-            let high = self.bin(.Shr, product, .Imm(32))?
+            let high = self.bin(.Shr, product, .Imm(HALF_BITS))?
             self.trap_if(.Ne, high, .Imm(0), i.site)
         }
     }
@@ -550,13 +574,13 @@ pub const Expander = struct {
             return self.bin_to(i.dst, .Mul, i.a, .Reg(rb))
         }
         self.bin_to(i.dst, .Mul, i.a, .Reg(rb))?
-        let sign_a = self.bin(.Sar, i.a, .Imm(63))?
+        let sign_a = self.bin(.Sar, i.a, .Imm(SIGN_SHIFT))?
         let fix_a = self.bin(.And, sign_a, .Reg(rb))?
-        let sign_b = self.bin(.Sar, rb, .Imm(63))?
+        let sign_b = self.bin(.Sar, rb, .Imm(SIGN_SHIFT))?
         let fix_b = self.bin(.And, sign_b, .Reg(i.a))?
         let partial = self.bin(.Sub, high, .Reg(fix_a))?
         let signed_high = self.bin(.Sub, partial, .Reg(fix_b))?
-        let sign_d = self.bin(.Sar, i.dst, .Imm(63))?
+        let sign_d = self.bin(.Sar, i.dst, .Imm(SIGN_SHIFT))?
         self.trap_if(.Ne, signed_high, .Reg(sign_d), i.site)
     }
 
@@ -609,7 +633,7 @@ pub const Expander = struct {
             let wide = self.conv(.Ftosi, .I64, i.a)?
             return self.conv_to(i.dst, .Trunc, wide)
         }
-        let edge = self.fkonst(from, power_of_two(from, 63, false))?
+        let edge = self.fkonst(from, power_of_two(from, I64_LIMIT_EXPONENT, false))?
         let less = self.fbin(.Fsub, i.a, edge)?
         let y = self.sel(.Fge, i.a, .Reg(edge), less, i.a)?
         let t = self.conv(.Ftosi, .I64, y)?
@@ -641,28 +665,34 @@ pub const Expander = struct {
     // Popcnt: the bits counted in pairs, nibbles and bytes, and the bytes summed by a product.
     fn popcnt(self: &mut Expander, dst: VReg, a: VReg) Stop!void {
         let class = self.b.class_of(dst)
-        let fives = self.mask(class, 0x5555_5555_5555_5555)?
-        let threes = self.mask(class, 0x3333_3333_3333_3333)?
-        let ones_f = self.mask(class, 0x0F0F_0F0F_0F0F_0F0F)?
-        let ones = self.mask(class, 0x0101_0101_0101_0101)?
+        let fives = self.mask(class, ALTERNATE_BITS)?
+        let threes = self.mask(class, ALTERNATE_PAIRS)?
+        let ones_f = self.mask(class, LOW_NIBBLES)?
+        let ones = self.mask(class, BYTE_ONES)?
         let half = self.bin(.Shr, a, .Imm(1))?
         let pairs = self.bin(.And, half, fives)?
         let a1 = self.bin(.Sub, a, .Reg(pairs))?
-        let low2 = self.bin(.And, a1, threes)?
-        let high2 = self.bin(.Shr, a1, .Imm(2))?
-        let high2m = self.bin(.And, high2, threes)?
-        let a2 = self.bin(.Add, low2, .Reg(high2m))?
-        let a2s = self.bin(.Shr, a2, .Imm(4))?
+        let a2 = self.field_sums(a1, 2, threes)?
+        let a2s = self.bin(.Shr, a2, .Imm(NIBBLE_BITS))?
         let a2sum = self.bin(.Add, a2, .Reg(a2s))?
         let a3 = self.bin(.And, a2sum, ones_f)?
         let product = self.bin(.Mul, a3, ones)?
-        self.bin_to(dst, .Shr, product, .Imm(class.bits().truncate(i32) - 8))
+        self.bin_to(dst, .Shr, product, .Imm((class.bits() - u8.BITS).truncate(i32)))
+    }
+
+    // The sums of the adjacent fields of `width` bits of `value`, each in a field of twice that
+    // width: `(value & mask) + ((value >> width) & mask)`, `mask` the low field of each pair.
+    fn field_sums(self: &mut Expander, value: VReg, width: i32, mask: Operand) Stop!VReg {
+        let low = self.bin(.And, value, mask)?
+        let shifted = self.bin(.Shr, value, .Imm(width))?
+        let high = self.bin(.And, shifted, mask)?
+        self.bin(.Add, low, .Reg(high))
     }
 
     // A mask as an operand of `class`: an immediate at 32 bits, a constant register at 64.
     fn mask(self: &mut Expander, class: Class, pattern: u64) Stop!Operand {
         let bits = pattern & class.mask()
-        if class.bits() <= 32 { return Ok(.Imm(bits.truncate(u32).bit_cast(i32))) }
+        if class.bits() <= i32.BITS { return Ok(.Imm(bits.truncate(u32).bit_cast(i32))) }
         Ok(.Reg(self.konst(class, bits.bit_cast(i64))?))
     }
 
@@ -694,9 +724,8 @@ pub const Expander = struct {
     fn bswap(self: &mut Expander, i: Unary) Stop!void {
         let class = self.b.class_of(i.dst)
         var value = i.a
-        var width: i32 = 8
-        let patterns = [0x00FF_00FF_00FF_00FFu64, 0x0000_FFFF_0000_FFFF, 0xFFFF_FFFF_FFFF_FFFF]
-        for pattern in patterns {
+        var width = u8.BITS.truncate(i32)
+        for pattern in SWAP_MASKS {
             if width >= class.bits().truncate(i32) { break }
             let m = self.mask(class, pattern)?
             let down = self.bin(.Shr, value, .Imm(width))?
@@ -712,26 +741,29 @@ pub const Expander = struct {
     // Umulh: from the four products of the 32-bit halves.
     fn umulh(self: &mut Expander, dst: VReg, a: VReg, b: Operand) Stop!void {
         let rb = self.reg_of(b, .I64)?
-        let low = self.mask(.I64, 0xFFFF_FFFF)?
-        let al = self.bin(.And, a, low)?
-        let ah = self.bin(.Shr, a, .Imm(32))?
-        let bl = self.bin(.And, rb, low)?
-        let bh = self.bin(.Shr, rb, .Imm(32))?
+        let low = self.mask(.I64, u32.MAX as u64)?
+        let (al, ah) = self.halves(a, low)?
+        let (bl, bh) = self.halves(rb, low)?
         let ll = self.bin(.Mul, al, .Reg(bl))?
         let lh = self.bin(.Mul, al, .Reg(bh))?
         let hl = self.bin(.Mul, ah, .Reg(bl))?
         let hh = self.bin(.Mul, ah, .Reg(bh))?
-        let ll_high = self.bin(.Shr, ll, .Imm(32))?
-        let lh_low = self.bin(.And, lh, low)?
-        let hl_low = self.bin(.And, hl, low)?
+        let ll_high = self.bin(.Shr, ll, .Imm(HALF_BITS))?
+        let (lh_low, lh_high) = self.halves(lh, low)?
+        let (hl_low, hl_high) = self.halves(hl, low)?
         let m1 = self.bin(.Add, ll_high, .Reg(lh_low))?
         let m = self.bin(.Add, m1, .Reg(hl_low))?
-        let lh_high = self.bin(.Shr, lh, .Imm(32))?
-        let hl_high = self.bin(.Shr, hl, .Imm(32))?
-        let m_high = self.bin(.Shr, m, .Imm(32))?
+        let m_high = self.bin(.Shr, m, .Imm(HALF_BITS))?
         let d1 = self.bin(.Add, hh, .Reg(lh_high))?
         let d2 = self.bin(.Add, d1, .Reg(hl_high))?
         self.bin_to(dst, .Add, d2, .Reg(m_high))
+    }
+
+    // The low and the high 32-bit half of the 64-bit `value`; `low` masks the low half.
+    fn halves(self: &mut Expander, value: VReg, low: Operand) Stop!(VReg, VReg) {
+        let low_half = self.bin(.And, value, low)?
+        let high_half = self.bin(.Shr, value, .Imm(HALF_BITS))?
+        Ok((low_half, high_half))
     }
 
     // Carry: the sum or difference in two steps, and the carry from either.
@@ -807,9 +839,9 @@ fn lowest_of(class: Class) i64 {
 // The bits of the float of `class` that is 2^exponent, negated when `negative`.
 fn power_of_two(class: Class, exponent: u32, negative: bool) u64 {
     if class == .F32 {
-        let bits = ((127 + exponent) as u64) << 23
-        return if negative { bits | 0x8000_0000 } else { bits }
+        let bits = ((F32_BIAS + exponent) as u64) << F32_FRACTION_BITS
+        return if negative { bits | F32_SIGN } else { bits }
     }
-    let bits = ((1023 + exponent) as u64) << 52
-    if negative { bits | 0x8000_0000_0000_0000 } else { bits }
+    let bits = ((F64_BIAS + exponent) as u64) << F64_FRACTION_BITS
+    if negative { bits | F64_SIGN } else { bits }
 }

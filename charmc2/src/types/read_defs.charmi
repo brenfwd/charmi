@@ -25,6 +25,7 @@ import types.facts.Method
 import types.facts.Nominals
 import types.facts.Repr
 import types.facts.Scale
+import types.facts.Shape
 import types.facts.StructShape
 import types.key.FnKey
 import types.key.I64
@@ -37,7 +38,9 @@ import types.key.VOID
 import types.key.ValueId
 import types.kit.Kit
 import types.read.Reader
+import types.read.note_reject
 import types.read.parse_reject
+import types.read.type_of_text
 import types.scan.Fail
 import types.scan.Failure
 import types.text.Defs
@@ -145,40 +148,69 @@ fn attribute(reader: &mut Reader, marks: &mut Marks) Fail!?Repr {
     Ok(None)
 }
 
+// Defines `ty` as `shape` with `marks` unless an earlier item defined it: the first definition
+// stands.
+fn define_once(defs: &mut Defs, ty: TypeId, shape: Shape, marks: Marks) Fail!TypeId {
+    if not defs.has(ty) { defs.define(ty, shape, marks)? }
+    Ok(ty)
+}
+
 // The nominal type that the head of an item names, after the sort.
 fn defined_type(reader: &mut Reader, kind: NominalKind) Fail!TypeId {
     reader.scan.skip()
     reader.nominal(kind)
 }
 
-// `{ name: T, .. }` into `fields`.
-fn field_list(reader: &mut Reader, fields: &mut List(Field)) Fail!void {
-    reader.scan.expect_token("{", "expected `{`")?
-    if reader.scan.opens_empty("}") { return Ok() }
-    loop {
-        let name = reader.name()?
-        reader.scan.expect_token(":", "expected `:`")?
-        fields.push(Field { name, ty: reader.any_type()? })?
-        if reader.scan.ends_list("}")? { return Ok() }
+// The marks around a list, and the failure when its opening mark is missing.
+const Delimiters = struct {
+    open: []u8,
+    missing: []u8,
+    close: []u8,
+}
+
+const BRACES = Delimiters { open: "{", missing: "expected `{`", close: "}" }
+const BARS = Delimiters { open: "|", missing: "expected `|`", close: "|" }
+
+// A list between `marks`, each element read by `element`.
+fn read_list(
+    comptime T: type,
+    reader: &mut Reader,
+    marks: Delimiters,
+    element: fn(&mut Reader) Fail!T,
+) Fail!List(T) {
+    errdefer var items = List(T).init(reader.ctx.alloc())
+    if reader.scan.opens_list(marks.open, marks.missing, marks.close)? {
+        loop {
+            items.push(element(reader)?)?
+            if reader.scan.ends_list(marks.close)? { break }
+        }
     }
+    Ok(items)
+}
+
+// `name` and `: T` after it, the head of a field or of a capture.
+fn typed_name(reader: &mut Reader) Fail!(Sym, TypeId) {
+    let name = reader.name()?
+    reader.scan.expect_token(":", "expected `:`")?
+    Ok((name, reader.any_type()?))
+}
+
+// `name: T`.
+fn field(reader: &mut Reader) Fail!Field {
+    let (name, ty) = typed_name(reader)?
+    Ok(Field { name, ty })
 }
 
 fn struct_def(reader: &mut Reader, defs: &mut Defs, marks: Marks, repr: Repr) Fail!TypeId {
     let ty = defined_type(reader, .Struct)?
-    defer var fields = List(Field).init(reader.ctx.alloc())
-    field_list(reader, &mut fields)?
-    if not defs.has(ty) {
-        defs.define(ty, .Struct(StructShape { fields: fields.as_slice(), repr }), marks)?
-    }
-    Ok(ty)
+    defer var fields = read_list(Field, reader, BRACES, field)?
+    define_once(defs, ty, .Struct(StructShape { fields: fields.as_slice(), repr }), marks)
 }
 
 fn union_def(reader: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
     let ty = defined_type(reader, .Union)?
-    defer var members = List(Field).init(reader.ctx.alloc())
-    field_list(reader, &mut members)?
-    if not defs.has(ty) { defs.define(ty, .Union(members.as_slice()), marks)? }
-    Ok(ty)
+    defer var members = read_list(Field, reader, BRACES, field)?
+    define_once(defs, ty, .Union(members.as_slice()), marks)
 }
 
 // After `enum`, which stood at `at`: the tag, the head and the variants.
@@ -197,17 +229,9 @@ fn enum_def(
         reader.scan.expect_token(")", "expected `)`")?
     }
     let ty = defined_type(reader, .Enum)?
-    defer var cases = List(Case).init(reader.ctx.alloc())
-    reader.scan.expect_token("{", "expected `{`")?
-    if not reader.scan.opens_empty("}") {
-        loop {
-            cases.push(variant(reader)?)?
-            if reader.scan.ends_list("}")? { break }
-        }
-    }
+    defer var cases = read_list(Case, reader, BRACES, variant)?
     let shape = EnumShape { cases: cases.as_slice(), tag, repr_c: repr is Some(_) }
-    if not defs.has(ty) { defs.define(ty, .Enum(shape), marks)? }
-    Ok(ty)
+    define_once(defs, ty, .Enum(shape), marks)
 }
 
 // `Name`, `Name(T)`, either with `= number`.
@@ -230,22 +254,16 @@ fn variant(reader: &mut Reader) Fail!Case {
 
 fn error_def(reader: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
     let ty = defined_type(reader, .ErrorSet)?
-    defer var names = List(Sym).init(reader.ctx.alloc())
-    reader.scan.expect_token("{", "expected `{`")?
-    if not reader.scan.opens_empty("}") {
-        loop {
-            names.push(reader.name()?)?
-            if reader.scan.ends_list("}")? { break }
-        }
-    }
-    if not defs.has(ty) { defs.define(ty, .ErrorSet(names.as_slice()), marks)? }
-    Ok(ty)
+    defer var names = read_list(Sym, reader, BRACES, error_name)?
+    define_once(defs, ty, .ErrorSet(names.as_slice()), marks)
 }
+
+// The name of an error in an error set.
+fn error_name(reader: &mut Reader) Fail!Sym { reader.name() }
 
 fn opaque_def(reader: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
     let ty = defined_type(reader, .Opaque)?
-    if not defs.has(ty) { defs.define(ty, .Opaque, marks)? }
-    Ok(ty)
+    define_once(defs, ty, .Opaque, marks)
 }
 
 fn interface_def(reader: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
@@ -275,8 +293,7 @@ fn interface_def(reader: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId
         consts: consts.as_slice(),
         methods: methods.as_slice(),
     }
-    if not defs.has(ty) { defs.define(ty, .Interface(shape), marks)? }
-    Ok(ty)
+    define_once(defs, ty, .Interface(shape), marks)
 }
 
 // A constant or a method of an interface.
@@ -325,8 +342,7 @@ fn distinct_def(reader: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId 
     let ty = defined_type(reader, .Distinct)?
     reader.scan.expect_token("=", "expected `=`")?
     shape.base = reader.any_type()?
-    if not defs.has(ty) { defs.define(ty, .Distinct(shape), marks)? }
-    Ok(ty)
+    define_once(defs, ty, .Distinct(shape), marks)
 }
 
 // One option of a distinct type, into `shape`.
@@ -361,31 +377,27 @@ fn distinct_option(reader: &mut Reader, shape: &mut DistinctShape) Fail!void {
 
 fn closure_def(reader: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
     let ty = defined_type(reader, .Closure)?
-    defer var captures = List(Capture).init(reader.ctx.alloc())
-    reader.scan.expect_token("|", "expected `|`")?
-    if not reader.scan.opens_empty("|") {
-        loop {
-            let mode: CaptureMode = if reader.scan.take("&mut ") {
-                .RefMut
-            } else if reader.scan.take("&") {
-                .Ref
-            } else if reader.scan.take("var ") {
-                .Var
-            } else {
-                .Move
-            }
-            let name = reader.name()?
-            reader.scan.expect_token(":", "expected `:`")?
-            captures.push(Capture { name, ty: reader.any_type()?, mode })?
-            if reader.scan.ends_list("|")? { break }
-        }
-    }
+    defer var captures = read_list(Capture, reader, BARS, capture)?
     reader.scan.skip()
     let call = reader.any_type()?
     reader.scan.expect_token("=", "expected `=`")?
     let shape = ClosureShape { captures: captures.as_slice(), call, function: reader.any_value()? }
-    if not defs.has(ty) { defs.define(ty, .Closure(shape), marks)? }
-    Ok(ty)
+    define_once(defs, ty, .Closure(shape), marks)
+}
+
+// `[ var | & | &mut ] name: T`.
+fn capture(reader: &mut Reader) Fail!Capture {
+    let mode: CaptureMode = if reader.scan.take("&mut ") {
+        .RefMut
+    } else if reader.scan.take("&") {
+        .Ref
+    } else if reader.scan.take("var ") {
+        .Var
+    } else {
+        .Move
+    }
+    let (name, ty) = typed_name(reader)?
+    Ok(Capture { name, ty, mode })
 }
 
 const DEFS: []u8 = @embed_file("fixtures/text/defs.txt")
@@ -422,12 +434,6 @@ test "the definitions of the fixture write back as themselves, however loosely t
     }
 }
 
-// The type that `text` spells.
-fn type_of_text(kit: &Kit, ctx: &Ctx, text: []u8) Stop!TypeId {
-    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
-    Ok(reader.read_type()? ?? return Err(ctx.bug("a test's type was refused")))
-}
-
 // The value that `text` spells.
 fn value_of_text(kit: &Kit, ctx: &Ctx, text: []u8) Stop!ValueId {
     var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
@@ -437,8 +443,8 @@ fn value_of_text(kit: &Kit, ctx: &Ctx, text: []u8) Stop!ValueId {
 // The function of the closure `app.main::run.closure#0` of the fixture.
 const RUN_FUNCTION: []u8 = "fn app.main::run.closure#0: fn(&closure app.main::run.closure#0, u8) u8"
 
-// What the fixture's definitions say, through the view, about some of its structs and enums.
-fn struct_and_enum_facts_hold(kit: &Kit, ctx: &Ctx, facts: dyn &Nominals) Stop!bool {
+/// What the fixture's definitions say, through the view, about some of its structs and enums.
+pub(test) fn struct_and_enum_facts_hold(kit: &Kit, ctx: &Ctx, facts: dyn &Nominals) Stop!bool {
     let cell_type = type_of_text(kit, ctx, "app::Cell(app::Point)")?
     let .Struct(cell) = facts.shape(ctx, cell_type)? else { return Ok(false) }
     let cell_marks = facts.marks(ctx, cell_type)?
@@ -474,8 +480,8 @@ fn struct_and_enum_facts_hold(kit: &Kit, ctx: &Ctx, facts: dyn &Nominals) Stop!b
     )
 }
 
-// The same about an interface, a unit with a scale and a closure.
-fn other_facts_hold(kit: &Kit, ctx: &Ctx, facts: dyn &Nominals) Stop!bool {
+/// The same about an interface, a unit with a scale and a closure.
+pub(test) fn other_facts_hold(kit: &Kit, ctx: &Ctx, facts: dyn &Nominals) Stop!bool {
     let writer_type = type_of_text(kit, ctx, "interface std.io::Writer")?
     let .Interface(writer) = facts.shape(ctx, writer_type)? else { return Ok(false) }
     let stream_type = type_of_text(kit, ctx, "interface std.io::Stream")?
@@ -538,9 +544,7 @@ test "a definition outside the grammar is refused with its place and its reason,
         let ctx = kit.ctx()
         let refused = rewrite(&kit, &ctx, reject.text, &mut out)
         expect ctx.finish() is None
-        let failure = refused? ?? Failure { at: reject.text.len, what: "nothing: it was read" }
-        if failure.at == reject.at and failure.what == reject.what { continue }
-        fmt("\n|{}| {}: {}", reject.text, failure.at, failure.what).append_to_bytes(&mut wrong)?
+        note_reject(&mut wrong, &reject, refused?)?
     }
     testing.expect_eq([]u8, "", &wrong)?
 }
