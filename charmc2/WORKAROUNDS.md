@@ -33,9 +33,6 @@ A probe is a program (`.charmi`) or, where the limit needs the real types, a pat
 | test-type-satisfies | A type of a `*_test` module does not satisfy a production interface through a nested generic (T0301 "private to its module").  The probe is a patch of the real code. | test-type-satisfies | analysis/ranges/suite.charmi: kept its production name, its fixture helpers are `pub(test)` | `suite.charmi` is `suite_test.charmi` and `./x next check` accepts it. | |
 
 ## Ruled out
-- `ctx-beside-struct` (`backend.x86_64.isel.Lx`, `backend.native.alloc.BlockWalk` holding no `Ctx`): the cause was
-  `base.ctx.Ctx.bug` without `@noescape self`, fixed in base; a `Ctx` beside a `&mut` in a struct now compiles.
-
 - "the installed compiler" in comments across `charmc2/src` (messages, labels, layouts, spellings probed from it): behaviour
   the new compiler reproduces on purpose, listed in `charmc2/tests/differences.tsv`; not a limit of the installed compiler.
 - `sema/builtin/method_rows.charmi` edges quoting I0002 on integer methods: the table records what the installed compiler says.

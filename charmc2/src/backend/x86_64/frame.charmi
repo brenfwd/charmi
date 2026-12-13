@@ -34,7 +34,9 @@ import backend.x86_64.out.preg_of_gpr
 import backend.x86_64.out.xmm
 import backend.x86_64.registers.Gpr
 import backend.x86_64.registers.SysV
+import base.ctx.Ctx
 import base.stop.Stop
+import base.testctx.TestCtx
 import std.mem
 import std.testing.expect
 import targets.features.Feature
@@ -58,8 +60,8 @@ pub fn dwarf_reg(reg: Gpr) u16 { DWARF_NUMBERS[reg.num() as usize % DWARF_NUMBER
 
 /// Saves `rbp` and makes it the frame pointer, saves the callee-saved registers the body writes,
 /// and makes room for the body; the distance from the frame address down to the stack pointer.
-pub fn prologue(sink: &mut Sink, features: Features, frame: &Frame) Stop!u32 {
-    var out = Out { sink, features }
+pub fn prologue(ctx: &Ctx, sink: &mut Sink, features: Features, frame: &Frame) Stop!u32 {
+    var out = Out { sink, features, ctx }
     if features.has(.Ibt) { out.op0(.Endbr64, .B64)? }
     out.op1(.Push, .B64, .Gpr(SysV.FRAME))?
     out.sink.cfa(.DefCfa(dwarf_reg(SysV.STACK), FRAME_RECORD.bit_cast(i32)))?
@@ -110,8 +112,8 @@ fn probe_page(out: &mut Out) Stop!void {
 
 /// Restores the callee-saved registers and `rbp` and returns.  The trap stubs follow it, with
 /// the body's frame, so the unwind rules of the body are restored after the `ret`.
-pub fn epilogue(sink: &mut Sink, features: Features, frame: &Frame) Stop!void {
-    var out = Out { sink, features }
+pub fn epilogue(ctx: &Ctx, sink: &mut Sink, features: Features, frame: &Frame) Stop!void {
+    var out = Out { sink, features, ctx }
     out.sink.cfa(.Remember)?
     let count = saved_count(frame.saved)
     if count == 0 {
@@ -140,8 +142,8 @@ fn saved_count(saved: RegSet) u32 {
 }
 
 /// The message's address in `rdi`, its length in `esi`, and a call of the trap routine.
-pub fn trap_stub(sink: &mut Sink, features: Features, site: TrapSite) Stop!void {
-    var out = Out { sink, features }
+pub fn trap_stub(ctx: &Ctx, sink: &mut Sink, features: Features, site: TrapSite) Stop!void {
+    var out = Out { sink, features, ctx }
     let message = Mem.symbol(site.message, 0)
     out.op2(.Lea, .B64, .Gpr(.Rdi), .Mem(message))?
     out.op2(.Mov, .B32, .Gpr(.Rsi), .Imm(site.length as i64))?
@@ -149,15 +151,29 @@ pub fn trap_stub(sink: &mut Sink, features: Features, site: TrapSite) Stop!void 
 }
 
 /// `dst = src`, every bit of the register.
-pub fn move(sink: &mut Sink, features: Features, class: Class, dst: PReg, src: PReg) Stop!void {
-    var out = Out { sink, features }
+pub fn move(
+    ctx: &Ctx,
+    sink: &mut Sink,
+    features: Features,
+    class: Class,
+    dst: PReg,
+    src: PReg,
+) Stop!void {
+    var out = Out { sink, features, ctx }
     if class.is_int() { return out.op2(.Mov, .B64, .Gpr(gpr(dst)), .Gpr(gpr(src))) }
     out.op2(.Movaps, .B64, .Xmm(xmm(dst)), .Xmm(xmm(src)))
 }
 
 /// A store of `src` to the spill slot at `offset` from the stack pointer.
-pub fn spill(sink: &mut Sink, features: Features, class: Class, offset: i32, src: PReg) Stop!void {
-    var out = Out { sink, features }
+pub fn spill(
+    ctx: &Ctx,
+    sink: &mut Sink,
+    features: Features,
+    class: Class,
+    offset: i32,
+    src: PReg,
+) Stop!void {
+    var out = Out { sink, features, ctx }
     let slot = Mem.at(SysV.STACK, offset)
     match class {
         .F32 => out.op2(.Movss, .B64, .Mem(slot), .Xmm(xmm(src))),
@@ -167,8 +183,15 @@ pub fn spill(sink: &mut Sink, features: Features, class: Class, offset: i32, src
 }
 
 /// A load of `dst` from the spill slot at `offset` from the stack pointer.
-pub fn reload(sink: &mut Sink, features: Features, class: Class, dst: PReg, offset: i32) Stop!void {
-    var out = Out { sink, features }
+pub fn reload(
+    ctx: &Ctx,
+    sink: &mut Sink,
+    features: Features,
+    class: Class,
+    dst: PReg,
+    offset: i32,
+) Stop!void {
+    var out = Out { sink, features, ctx }
     let slot = Mem.at(SysV.STACK, offset)
     match class {
         .F32 => out.op2(.Movss, .B64, .Xmm(xmm(dst)), .Mem(slot)),
@@ -178,15 +201,16 @@ pub fn reload(sink: &mut Sink, features: Features, class: Class, dst: PReg, offs
 }
 
 // The bytes of the prologue of a body of `body_bytes` for `features`, and the frame size.
-fn prologue_of(alloc: Allocator, features: Features, body_bytes: u32) Stop!(List(u8), u32) {
-    prologue_aligned(alloc, features, body_bytes, SysV.STACK_ALIGN)
+fn prologue_of(ctx: &Ctx, features: Features, body_bytes: u32) Stop!(List(u8), u32) {
+    prologue_aligned(ctx, features, body_bytes, SysV.STACK_ALIGN)
 }
 
 // `prologue_of` for a body whose slots need `align` bytes of alignment.
-fn prologue_aligned(alloc: Allocator, features: Features, body_bytes: u32, align: u32) Stop!(
+fn prologue_aligned(ctx: &Ctx, features: Features, body_bytes: u32, align: u32) Stop!(
     List(u8),
     u32,
 ) {
+    let alloc = ctx.alloc()
     var sink = Sink.init(alloc)
     let frame = Frame {
         body_bytes,
@@ -196,7 +220,7 @@ fn prologue_aligned(alloc: Allocator, features: Features, body_bytes: u32, align
         conv: .Charmi,
     }
     defer sink.deinit()
-    let size = prologue(&mut sink, features, &frame)?
+    let size = prologue(ctx, &mut sink, features, &frame)?
     Ok((List(u8).from_slice(alloc, sink.code.as_slice())?, size))
 }
 
@@ -215,33 +239,59 @@ const PROBE: [5]u8 = [0x48, 0x83, 0x0c, 0x24, 0x00]
 const ENDBR64: [4]u8 = [0xf3, 0x0f, 0x1e, 0xfa]
 
 test "a function entry is marked for indirect branches only with ibt" (alloc: Allocator) {
-    let (marked, _) = prologue_of(alloc, Features.init(&[Feature.Ibt]), 64)?
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    let made = ibt_marks_entry(&ctx)
+    expect TestCtx.result(bool, ctx, made)?
+}
+
+fn ibt_marks_entry(ctx: &Ctx) Stop!bool {
+    let (marked, _) = prologue_of(ctx, Features.init(&[Feature.Ibt]), 64)?
     defer marked.deinit()
-    let (plain, _) = prologue_of(alloc, Features.empty(), 64)?
+    let (plain, _) = prologue_of(ctx, Features.empty(), 64)?
     defer plain.deinit()
-    expect mem.starts_with(u8, marked.as_slice(), &ENDBR64)
-    expect not mem.starts_with(u8, plain.as_slice(), &ENDBR64)
-    expect marked.len() == plain.len() + 4
+    Ok(
+        mem.starts_with(u8, marked.as_slice(), &ENDBR64) and
+            not mem.starts_with(u8, plain.as_slice(), &ENDBR64) and
+            marked.len() == plain.len() + 4,
+    )
 }
 
 test "a large frame is probed page by page, in a loop past the unrolled count" (alloc: Allocator) {
-    let (small, small_size) = prologue_of(alloc, Features.empty(), 3 * PAGE + 64)?
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    let made = probes_large_frames(&ctx)
+    expect TestCtx.result(bool, ctx, made)?
+}
+
+fn probes_large_frames(ctx: &Ctx) Stop!bool {
+    let (small, small_size) = prologue_of(ctx, Features.empty(), 3 * PAGE + 64)?
     defer small.deinit()
-    let (large, large_size) = prologue_of(alloc, Features.empty(), 40 * PAGE)?
+    let (large, large_size) = prologue_of(ctx, Features.empty(), 40 * PAGE)?
     defer large.deinit()
-    let (none, _) = prologue_of(alloc, Features.empty(), PAGE - 64)?
+    let (none, _) = prologue_of(ctx, Features.empty(), PAGE - 64)?
     defer none.deinit()
-    expect probes(small.as_slice()) == 3 and probes(large.as_slice()) == 1
-    expect probes(none.as_slice()) == 0
-    expect small_size == 16 + 8 + 8 + 3 * PAGE + 64 and large_size == 16 + 8 + 8 + 40 * PAGE
+    Ok(
+        probes(small.as_slice()) == 3 and
+            probes(large.as_slice()) == 1 and
+            probes(none.as_slice()) == 0 and
+            small_size == 16 + 8 + 8 + 3 * PAGE + 64 and
+            large_size == 16 + 8 + 8 + 40 * PAGE,
+    )
 }
 
 test "a realigned frame counts the bytes the rounding may take" (alloc: Allocator) {
-    let (plain, plain_size) = prologue_of(alloc, Features.empty(), 64)?
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    let made = realigned_frame_size(&ctx)
+    expect TestCtx.result(bool, ctx, made)?
+}
+
+fn realigned_frame_size(ctx: &Ctx) Stop!bool {
+    let (plain, plain_size) = prologue_of(ctx, Features.empty(), 64)?
     defer plain.deinit()
-    let (realigned, realigned_size) = prologue_aligned(alloc, Features.empty(), 64, 64)?
+    let (realigned, realigned_size) = prologue_aligned(ctx, Features.empty(), 64, 64)?
     defer realigned.deinit()
     // `and rsp, -64` moves a 16-aligned stack pointer down by up to 48 bytes.
-    expect realigned_size == plain_size + 48
-    expect realigned.len() > plain.len()
+    Ok(realigned_size == plain_size + 48 and realigned.len() > plain.len())
 }
