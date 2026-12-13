@@ -125,7 +125,10 @@ pub const Job = linear struct {
     }
 
     /// Spawns `f` as a job whose result any job may `wait` for, tagged `tag` (the query engine's
-    /// key, reported in a `Cycle`).  The pool's `run` waits for it even if nobody does.
+    /// key, reported in a `Cycle`).  The pool's `run` waits for it even if nobody does, and
+    /// dropping the future does not: what `f` borrows must outlive the job, so a caller whose
+    /// local `f` borrows waits for the future before that local ends (the compiler does not
+    /// check this yet).
     pub fn spawn_future(
         self: &Self,
         comptime T: type,
@@ -390,7 +393,7 @@ pub fn Future(comptime T: type) type {
             unsafe { core_at(self.core) }.settle(self.rec)
         }
 
-        /// Drops this hold on the result.
+        /// Drops this hold on the result; it does not wait for a `spawn_future` job.
         pub fn deinit(self: Self) void {
             let Self { core: _, rec, result: _ } = self
             // SAFETY: the future's reference, dropped once.
@@ -626,4 +629,35 @@ test "sized segments come in powers of two from one segment up" {
     testing.expect_eq(SEGMENT, size_class(SEGMENT))?
     testing.expect_eq(2 * SEGMENT, size_class(SEGMENT + 1))?
     testing.expect_eq(4 * SEGMENT, size_class(3 * SEGMENT))?
+}
+
+test "the owner of a cell that sees the cycle completes it, then waits for the job that borrows it" (
+    alloc: Allocator,
+) {
+    let (got, stats) = run_in(alloc, Config.for_threads(4), u64, fn (job) Stop!u64 {
+        defer let mine = job.future_for(u64, job.id(), 7)?
+        defer let x = job.spawn_future(u64, .Ordinary, 8, fn |&mine| (job) Stop!u64 {
+            match job.wait(u64, &mine) {
+                .Done(v) => Ok(*v + 100),
+                .Cycle(_) => Err(.Bug),
+                .Stopped(e) => Err(e),
+            }
+        })?
+        // A worker takes `x`, which sleeps on `mine`: this job's wait for `x` closes the cycle.
+        // SAFETY: the future holds its record.
+        while unsafe { record_at(mine.rec) }.sleepers.load(.SeqCst) == 0 { thread.yield_now() }
+        var code: u64 = 0
+        match job.wait(u64, &x) {
+            .Cycle(chain) => for t in chain { code = code * 10 + t },
+            .Done(_) | .Stopped(_) => return Err(.Bug),
+        }
+        mine.complete(0)
+        // `x` still sleeps on `mine`, which ends with this frame: wait until `x` has read it.
+        match job.wait(u64, &x) {
+            .Done(v) => Ok(code * 1000 + *v),
+            .Cycle(_) | .Stopped(_) => Err(.Bug),
+        }
+    })?
+    testing.expect_eq(87100u64, got)?
+    testing.expect_eq(1u64, stats.cycles)?
 }
