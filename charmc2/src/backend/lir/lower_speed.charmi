@@ -1,0 +1,117 @@
+// backend.lir.lower_speed: the bench of the lowering's speed.
+//
+// Exports: nothing; the module is its test and its bench.
+//
+// The program is `backend.lir.lower_gen`'s, 100,000 CIR instructions in 3,125 functions of
+// integer arithmetic, comparisons and branches; the bench lowers every function in a fresh job,
+// making its proofs and decisions in the measured loop too (so the number is conservative).
+//
+// Target: at least 2 million CIR instructions a second on one core (the contract), so 100,000 in
+// 50 ms.  Measured with `charmc bench src/backend/lir/lower_speed.charmi` in `charmc2/`
+// (information, not an assertion): see `backend/lir/TODO.md` or its successor in the commit that
+// records it.
+
+import backend.lir.lower.Env
+import backend.lir.lower.Names
+import backend.lir.lower.lower
+import backend.lir.lower_gen
+import backend.lir.lower_gen.Rng
+import backend.lir.lower_suite.answered
+import backend.lir.lower_suite.name_program
+import base.ctx.Ctx
+import base.store.Store
+import cir.parse.Parsed
+import cir.parse.parse
+import cir.program.Program
+import cir.side.Defers
+import cir.types.Types
+import std.bench
+import std.testing
+import targets.target.Target
+import types.classify
+import types.facts.Nominals
+import types.key.ValueId
+import types.kit.Kit
+import types.layout.Layouts
+
+// The functions of the sample: about 100,000 CIR instructions.
+const SAMPLE_FUNCTIONS: usize = 3_125
+
+// The sample's text.
+fn sample(alloc: Allocator) !List(u8) {
+    var rng = Rng { state: 0x2545_F491_4F6C_DD1D }
+    var text = List(u8).init(alloc)
+    if lower_gen.program(&mut rng, SAMPLE_FUNCTIONS, 0, &mut text) is Err(e) {
+        text.deinit()
+        return Err(e)
+    }
+    Ok(text)
+}
+
+// The CIR instructions of `parsed`.
+fn instructions(parsed: &Parsed) usize {
+    var count: usize = 0
+    for index in 0..parsed.program.function_count() {
+        let function = parsed.program.function(index) ?? break
+        for _ in function.insts().iter() { count += 1 }
+    }
+    count
+}
+
+test "the bench's sample has 100,000 CIR instructions" (alloc: Allocator) {
+    defer var text = sample(alloc)?
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = match parse(&ctx, &kit.pool, &kit.decls, text.as_slice()) {
+        Ok(parsed) => parsed,
+        Err(_) => return Err(error.Refused),
+    }
+    testing.expect_eq(usize, 100_000, instructions(&parsed))?
+}
+
+// Lowers every function of `program`: how many lowered.
+fn lower_all(alloc: Allocator, ctx: &Ctx, env: &Env, program: &Program) !usize {
+    var lowered: usize = 0
+    for index in 0..program.function_count() {
+        let function = program.function(index) ?? break
+        // As a program has them: an overflow traps, the rest is proven.
+        defer var proofs = answered(alloc, function, false)?
+        defer var defers = Defers.init(alloc, function, .Run)?
+        if lower(ctx, env, function, &proofs, &defers) is Ok(made) {
+            lowered += 1
+            made.deinit()
+        }
+    }
+    Ok(lowered)
+}
+
+bench "lowering 100,000 CIR instructions" (alloc: Allocator) {
+    defer var text = sample(alloc)?
+    defer var kit = Kit.init(alloc)?
+    let reading = kit.ctx()
+    let read = parse(&reading, &kit.pool, &kit.decls, text.as_slice())
+    _ = reading.finish()
+    defer var parsed = match read {
+        Ok(parsed) => parsed,
+        Err(_) => return Err(error.Refused),
+    }
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+    let layouts = Layouts.init(classify.Types.init(&kit.pool, types.facts), &target, &store)
+    let setup = kit.ctx()
+    defer _ = setup.finish()
+    defer var names = Names.init(alloc)
+    defer var frozen = List(ValueId).init(alloc)
+    name_program(&setup, &kit, &parsed.program, &types, &mut names, &mut frozen)?
+    let env = Env { types: &types, layouts: &layouts, names: &names }
+    var lowered: usize = 0
+    measure {
+        let ctx = kit.ctx()
+        let done = lower_all(alloc, &ctx, &env, &parsed.program)
+        _ = ctx.finish()
+        lowered += done?
+    }
+    _ = bench.keep(lowered)
+}

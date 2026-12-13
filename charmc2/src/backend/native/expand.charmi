@@ -1,0 +1,815 @@
+// backend.native.expand: the expansion of each optional group of LIR into instructions a target
+// without the group encodes, as section 6 of `backend.lir.inst` defines them.
+//
+// Exports, each imported by name (`import backend.native.expand.Expander`): `Expander`, `Piece`,
+// `needs`.
+//
+// An `Expander` writes into a list the instructions that stand for one instruction of a group.
+// It makes its new registers with the function's `Builder`, so that their classes are known, and
+// writes the final result into the register the original instruction defined: every later use
+// stays as it is.  An expansion may use instructions of later groups, never of its own or an
+// earlier one; `backend.native.legalize` applies the groups in order.
+
+import backend.abi.parts.CallInfo
+import backend.lir.builder.Builder
+import backend.lir.builder.PartClass
+import backend.lir.caps.Capabilities
+import backend.lir.caps.Capability
+import backend.lir.inst.Binary
+import backend.lir.inst.BinaryOp
+import backend.lir.inst.Carry
+import backend.lir.inst.Class
+import backend.lir.inst.CmpBranch
+import backend.lir.inst.CmpSet
+import backend.lir.inst.CmpTrap
+import backend.lir.inst.Cond
+import backend.lir.inst.Convert
+import backend.lir.inst.ConvertOp
+import backend.lir.inst.FConst
+import backend.lir.inst.FMA_F32
+import backend.lir.inst.FMA_F64
+import backend.lir.inst.FloatBinary
+import backend.lir.inst.FloatBinaryOp
+import backend.lir.inst.Fma
+import backend.lir.inst.IConst
+import backend.lir.inst.Inst
+import backend.lir.inst.Operand
+import backend.lir.inst.PartReg
+import backend.lir.inst.Select
+import backend.lir.inst.TrapArith
+import backend.lir.inst.TrapId
+import backend.lir.inst.TrapOp
+import backend.lir.inst.Unary
+import backend.lir.inst.UnaryOp
+import backend.lir.inst.VReg
+import base.ctx.Ctx
+import base.stop.Stop
+
+/// An instruction that an expansion reads or writes: the cases of `Inst` that hold no slice, so
+/// that a list of them borrows nothing.
+pub const Piece = enum {
+    IConst(IConst),
+    FConst(FConst),
+    Unary(Unary),
+    Convert(Convert),
+    Binary(Binary),
+    Carry(Carry),
+    TrapArith(TrapArith),
+    CmpTrap(CmpTrap),
+    FloatBinary(FloatBinary),
+    Fma(Fma),
+    CmpSet(CmpSet),
+    Select(Select),
+    CmpBranch(CmpBranch),
+
+    /// The piece that `inst` is, `None` for an instruction no group has.
+    pub fn from(inst: &Inst) ?Piece {
+        match *inst {
+            .IConst(i) => Some(.IConst(i)),
+            .FConst(i) => Some(.FConst(i)),
+            .Unary(i) => Some(.Unary(i)),
+            .Convert(i) => Some(.Convert(i)),
+            .Binary(i) => Some(.Binary(i)),
+            .Carry(i) => Some(.Carry(i)),
+            .TrapArith(i) => Some(.TrapArith(i)),
+            .CmpTrap(i) => Some(.CmpTrap(i)),
+            .FloatBinary(i) => Some(.FloatBinary(i)),
+            .Fma(i) => Some(.Fma(i)),
+            .CmpSet(i) => Some(.CmpSet(i)),
+            .Select(i) => Some(.Select(i)),
+            .CmpBranch(i) => Some(.CmpBranch(i)),
+            _ => None,
+        }
+    }
+
+    /// The instruction.
+    pub fn inst(self: &Piece) Inst {
+        match *self {
+            .IConst(i) => .IConst(i),
+            .FConst(i) => .FConst(i),
+            .Unary(i) => .Unary(i),
+            .Convert(i) => .Convert(i),
+            .Binary(i) => .Binary(i),
+            .Carry(i) => .Carry(i),
+            .TrapArith(i) => .TrapArith(i),
+            .CmpTrap(i) => .CmpTrap(i),
+            .FloatBinary(i) => .FloatBinary(i),
+            .Fma(i) => .Fma(i),
+            .CmpSet(i) => .CmpSet(i),
+            .Select(i) => .Select(i),
+            .CmpBranch(i) => .CmpBranch(i),
+        }
+    }
+}
+
+/// The optional groups `piece` belongs to, with the classes of `b`'s registers.  The same rule as
+/// `backend.lir.caps.needs`, for instructions not yet in a function.
+pub fn needs(b: &Builder, piece: &Piece) Capabilities {
+    let none = Capabilities.none()
+    match *piece {
+        .Unary(i) => match i.op {
+            .Move => none,
+            .Not | .Neg => narrow(b, i.dst, none),
+            .Clz | .Ctz => narrow(b, i.dst, none.with(.Count)),
+            .Popcnt => narrow(b, i.dst, none.with(.Popcnt)),
+            .Bswap => narrow(b, i.dst, none.with(.Bswap)),
+        },
+        .Binary(i) => {
+            let by_op = match i.op {
+                .Rotl | .Rotr => none.with(.Rotate),
+                .Umulh => none.with(.Umulh),
+                .Add | .Sub | .Mul | .Udiv | .Sdiv | .Urem | .Srem => none,
+                .And | .Or | .Xor | .Shl | .Shr | .Sar => none,
+            }
+            narrow(b, i.dst, by_op)
+        },
+        .Convert(i) => match i.op {
+            .Uitof | .Ftoui => none.with(.Unsigned),
+            .FtosiSat => none.with(.Saturate),
+            .FtouiSat => none.with(.Saturate).with(.Unsigned),
+            .Sext | .Zext | .Trunc | .Sitof | .Ftosi | .Fpromote | .Fdemote | .Bitcast => none,
+        },
+        .Carry(_) => none.with(.Carry),
+        .TrapArith(i) => narrow(b, i.dst, none.with(.Checked)),
+        .CmpTrap(i) => narrow(b, i.a, none),
+        .CmpSet(i) => narrow(b, i.a, none),
+        .Select(i) => narrow(b, i.a, none),
+        .CmpBranch(i) => narrow(b, i.a, none),
+        .FloatBinary(i) => match i.op {
+            .Fmin | .Fmax => none.with(.MinMax),
+            .Fadd | .Fsub | .Fmul | .Fdiv => none,
+        },
+        .Fma(_) => none.with(.Fma),
+        .IConst(_) | .FConst(_) => none,
+    }
+}
+
+fn narrow(b: &Builder, reg: VReg, groups: Capabilities) Capabilities {
+    if b.class_of(reg).is_narrow() { groups.with(.Narrow) } else { groups }
+}
+
+/// The function being rebuilt, and the instructions that stand for one instruction of it while
+/// its groups are expanded in turn.
+pub const Expander = struct {
+    /// The function being rebuilt.
+    pub mut b: Builder,
+    // The instructions so far, and those of the group being expanded.
+    pending: List(Piece),
+    out: List(Piece),
+
+    /// An expander that rebuilds into `b`.
+    pub fn init(alloc: Allocator, b: Builder) Expander {
+        Expander { b, pending: List(Piece).init(alloc), out: List(Piece).init(alloc) }
+    }
+
+    /// The builder, with the lists freed.
+    pub fn into_builder(self: Expander) Builder {
+        let Expander { b, pending, out } = self
+        pending.deinit()
+        out.deinit()
+        b
+    }
+
+    /// Emits the instructions that stand for `piece`: its expansion by each group in `order`
+    /// that `caps` lacks, `fma` last.
+    pub fn lower(
+        self: &mut Expander,
+        ctx: &Ctx,
+        caps: Capabilities,
+        order: []Capability,
+        piece: Piece,
+    ) Stop!void {
+        self.pending.clear()
+        self.pending.push(piece)?
+        for group in order {
+            if not caps.has(group) { self.expand_pending(ctx, group)? }
+        }
+        var at: usize = 0
+        while self.pending.get(at) is Some(item) {
+            let current = *item
+            at += 1
+            if current is .Fma(i) and not caps.has(.Fma) {
+                self.fma(ctx, i)?
+            } else {
+                self.b.emit(current.inst())?
+            }
+        }
+        Ok()
+    }
+
+    // Replaces each pending instruction of `group` by its expansion.
+    fn expand_pending(self: &mut Expander, ctx: &Ctx, group: Capability) Stop!void {
+        self.out.clear()
+        var at: usize = 0
+        while self.pending.get(at) is Some(item) {
+            let current = *item
+            at += 1
+            if needs(&self.b, &current).has(group) {
+                self.expand(ctx, group, current)?
+            } else {
+                self.keep(current)?
+            }
+        }
+        self.pending.clear()
+        self.pending.extend_from_slice(self.out.as_slice())?
+        Ok()
+    }
+
+    // The instructions that stand for `inst`, which belongs to `group` (`needs` said so: the
+    // kind of the instruction decides the expansion but for the groups that share a kind).
+    fn expand(self: &mut Expander, ctx: &Ctx, group: Capability, inst: Piece) Stop!void {
+        if group == .Narrow { return self.narrow(inst) }
+        match inst {
+            .TrapArith(i) => self.checked(i),
+            .Convert(i) => if group == .Saturate { self.saturate(i) } else { self.unsigned(i) },
+            .Unary(i) => match group {
+                .Count => self.count(i),
+                .Popcnt => self.popcnt(i.dst, i.a),
+                _ => self.bswap(i),
+            },
+            .Binary(i) => if group == .Rotate {
+                self.rotate(i)
+            } else {
+                self.umulh(i.dst, i.a, i.b)
+            },
+            .Carry(i) => self.carry(i),
+            .FloatBinary(i) => self.min_max(i),
+            .Fma(i) => self.fma(ctx, i),
+            .IConst(_) |
+                .FConst(_) |
+                .CmpTrap(_) |
+                .CmpSet(_) |
+                .Select(_) |
+                .CmpBranch(_) => self.keep(inst),
+        }
+    }
+
+    fn keep(self: &mut Expander, inst: Piece) Stop!void {
+        self.out.push(inst)?
+        Ok()
+    }
+
+    // The instruction builders: each makes its result register and appends.
+
+    fn konst(self: &mut Expander, class: Class, value: i64) Stop!VReg {
+        let dst = self.b.fresh(class)?
+        self.keep(.IConst(IConst { dst, value }))?
+        Ok(dst)
+    }
+
+    fn fkonst(self: &mut Expander, class: Class, bits: u64) Stop!VReg {
+        let dst = self.b.fresh(class)?
+        self.keep(.FConst(FConst { dst, bits }))?
+        Ok(dst)
+    }
+
+    fn bin(self: &mut Expander, op: BinaryOp, a: VReg, b: Operand) Stop!VReg {
+        let dst = self.b.fresh(self.b.class_of(a))?
+        self.keep(.Binary(Binary { op, dst, a, b }))?
+        Ok(dst)
+    }
+
+    fn bin_to(self: &mut Expander, dst: VReg, op: BinaryOp, a: VReg, b: Operand) Stop!void {
+        self.keep(.Binary(Binary { op, dst, a, b }))
+    }
+
+    fn un(self: &mut Expander, op: UnaryOp, a: VReg) Stop!VReg {
+        let dst = self.b.fresh(self.b.class_of(a))?
+        self.keep(.Unary(Unary { op, dst, a }))?
+        Ok(dst)
+    }
+
+    fn move_to(self: &mut Expander, dst: VReg, a: VReg) Stop!void {
+        self.keep(.Unary(Unary { op: .Move, dst, a }))
+    }
+
+    fn conv(self: &mut Expander, op: ConvertOp, class: Class, a: VReg) Stop!VReg {
+        let dst = self.b.fresh(class)?
+        self.keep(.Convert(Convert { op, dst, a }))?
+        Ok(dst)
+    }
+
+    fn conv_to(self: &mut Expander, dst: VReg, op: ConvertOp, a: VReg) Stop!void {
+        self.keep(.Convert(Convert { op, dst, a }))
+    }
+
+    fn cmp(self: &mut Expander, class: Class, cond: Cond, a: VReg, b: Operand) Stop!VReg {
+        let dst = self.b.fresh(class)?
+        self.keep(.CmpSet(CmpSet { cond, dst, a, b }))?
+        Ok(dst)
+    }
+
+    fn sel(
+        self: &mut Expander,
+        cond: Cond,
+        a: VReg,
+        b: Operand,
+        then: VReg,
+        otherwise: VReg,
+    ) Stop!VReg {
+        let dst = self.b.fresh(self.b.class_of(then))?
+        self.keep(.Select(Select { cond, dst, a, b, then, otherwise }))?
+        Ok(dst)
+    }
+
+    fn sel_to(
+        self: &mut Expander,
+        dst: VReg,
+        cond: Cond,
+        a: VReg,
+        b: Operand,
+        then: VReg,
+        otherwise: VReg,
+    ) Stop!void {
+        self.keep(.Select(Select { cond, dst, a, b, then, otherwise }))
+    }
+
+    fn trap_if(self: &mut Expander, cond: Cond, a: VReg, b: Operand, site: TrapId) Stop!void {
+        self.keep(.CmpTrap(CmpTrap { cond, a, b, site }))
+    }
+
+    fn fbin(self: &mut Expander, op: FloatBinaryOp, a: VReg, b: VReg) Stop!VReg {
+        let dst = self.b.fresh(self.b.class_of(a))?
+        self.keep(.FloatBinary(FloatBinary { op, dst, a, b }))?
+        Ok(dst)
+    }
+
+    // `operand` in a register of `class`: an immediate stands for its low bits of the class.
+    fn reg_of(self: &mut Expander, operand: Operand, class: Class) Stop!VReg {
+        match operand {
+            .Reg(v) => Ok(v),
+            .Imm(value) => self.konst(class, value as i64),
+        }
+    }
+
+    // Narrow: the operation at i32 between extensions of the operands and a truncation.
+
+    fn narrow(self: &mut Expander, inst: Piece) Stop!void {
+        match inst {
+            .Unary(i) => self.narrow_unary(i),
+            .Binary(i) => self.narrow_binary(i),
+            .TrapArith(i) => self.narrow_checked(i),
+            .CmpTrap(i) => {
+                let (a, b) = self.widen_pair(i.cond.is_signed(), i.a, i.b)?
+                self.trap_if(i.cond, a, .Reg(b), i.site)
+            },
+            .CmpSet(i) => {
+                let (a, b) = self.widen_pair(i.cond.is_signed(), i.a, i.b)?
+                self.keep(.CmpSet(CmpSet { cond: i.cond, dst: i.dst, a, b: .Reg(b) }))
+            },
+            .Select(i) => {
+                let (a, b) = self.widen_pair(i.cond.is_signed(), i.a, i.b)?
+                self.sel_to(i.dst, i.cond, a, .Reg(b), i.then, i.otherwise)
+            },
+            .CmpBranch(i) => {
+                let (a, b) = self.widen_pair(i.cond.is_signed(), i.a, i.b)?
+                self.keep(.CmpBranch(CmpBranch {
+                    cond: i.cond,
+                    a,
+                    b: .Reg(b),
+                    then: i.then,
+                    otherwise: i.otherwise
+                }))
+            },
+            _ => self.keep(inst),
+        }
+    }
+
+    // `a` extended to i32: signed or not.
+    fn widen(self: &mut Expander, signed: bool, a: VReg) Stop!VReg {
+        self.conv(if signed { .Sext } else { .Zext }, .I32, a)
+    }
+
+    // Both operands of a comparison or an operation at i32.
+    fn widen_pair(self: &mut Expander, signed: bool, a: VReg, b: Operand) Stop!(VReg, VReg) {
+        let class = self.b.class_of(a)
+        let wide_a = self.widen(signed, a)?
+        let narrow_b = self.reg_of(b, class)?
+        let wide_b = self.widen(signed, narrow_b)?
+        Ok((wide_a, wide_b))
+    }
+
+    fn narrow_unary(self: &mut Expander, i: Unary) Stop!void {
+        let bits = self.b.class_of(i.dst).bits().truncate(i32)
+        let wide = self.widen(false, i.a)?
+        let result = match i.op {
+            .Clz => {
+                let count = self.un(.Clz, wide)?
+                self.bin(.Sub, count, .Imm(32 - bits))?
+            },
+            .Ctz => {
+                let fenced = self.bin(.Or, wide, .Imm(if bits == 8 { 0x100 } else { 0x1_0000 }))?
+                self.un(.Ctz, fenced)?
+            },
+            .Bswap => {
+                let swapped = self.un(.Bswap, wide)?
+                self.bin(.Shr, swapped, .Imm(16))?
+            },
+            .Move | .Not | .Neg | .Popcnt => self.un(i.op, wide)?,
+        }
+        self.conv_to(i.dst, .Trunc, result)
+    }
+
+    fn narrow_binary(self: &mut Expander, i: Binary) Stop!void {
+        let signed = i.op == .Sdiv or i.op == .Srem or i.op == .Sar
+        let wide = self.widen(signed, i.a)?
+        let result = if i.op.is_shift() {
+            self.narrow_shift(i, wide)?
+        } else {
+            let (_, wide_b) = self.widen_pair(signed, i.a, i.b)?
+            self.bin(i.op, wide, .Reg(wide_b))?
+        }
+        self.conv_to(i.dst, .Trunc, result)
+    }
+
+    // A shift or rotate at i32: the amount reduced modulo the narrow width; a rotate is two shifts
+    // of the zero-extended value and an `or`.
+    fn narrow_shift(self: &mut Expander, i: Binary, wide: VReg) Stop!VReg {
+        let bits = self.b.class_of(i.a).bits().truncate(i32)
+        let amount = match i.b {
+            .Imm(value) => self.konst(.I32, (value & (bits - 1)) as i64)?,
+            .Reg(v) => {
+                let at_least_32 = if self.b.class_of(v).is_narrow() {
+                    self.widen(false, v)?
+                } else {
+                    v
+                }
+                self.bin(.And, at_least_32, .Imm(bits - 1))?
+            },
+        }
+        match i.op {
+            .Rotl | .Rotr => {
+                let amount_class = self.b.class_of(amount)
+                let width = self.konst(amount_class, bits as i64)?
+                let rest = self.bin(.Sub, width, .Reg(amount))?
+                let (first, second) = if i.op == .Rotl {
+                    (BinaryOp.Shl, BinaryOp.Shr)
+                } else {
+                    (BinaryOp.Shr, BinaryOp.Shl)
+                }
+                let one = self.bin(first, wide, .Reg(amount))?
+                let other = self.bin(second, wide, .Reg(rest))?
+                self.bin(.Or, one, .Reg(other))
+            },
+            _ => self.bin(i.op, wide, .Reg(amount)),
+        }
+    }
+
+    // A checked operation at i32, where nothing overflows, and a trap when the result does not
+    // fit the narrow class.
+    fn narrow_checked(self: &mut Expander, i: TrapArith) Stop!void {
+        let class = self.b.class_of(i.dst)
+        let wide_a = self.widen(i.signed, i.a)?
+        let wide = match i.b {
+            Some(b) => {
+                let (_, wide_b) = self.widen_pair(i.signed, i.a, b)?
+                self.bin(plain_op(i.op), wide_a, .Reg(wide_b))?
+            },
+            None => self.un(.Neg, wide_a)?,
+        }
+        self.conv_to(i.dst, .Trunc, wide)?
+        if i.signed {
+            let back = self.conv(.Sext, .I32, i.dst)?
+            self.trap_if(.Ne, wide, .Reg(back), i.site)
+        } else {
+            self.trap_if(.Ugt, wide, .Imm((class.mask()).truncate(i32)), i.site)
+        }
+    }
+
+    // Checked: the plain operation and a comparison that traps.
+
+    fn checked(self: &mut Expander, i: TrapArith) Stop!void {
+        let class = self.b.class_of(i.dst)
+        let b = i.b ?? Operand.Imm(0)
+        match (i.op, i.signed) {
+            (.Add, false) => {
+                self.bin_to(i.dst, .Add, i.a, b)?
+                self.trap_if(.Ult, i.dst, .Reg(i.a), i.site)
+            },
+            (.Sub, false) => {
+                self.trap_if(.Ult, i.a, b, i.site)?
+                self.bin_to(i.dst, .Sub, i.a, b)
+            },
+            (.Add, true) | (.Sub, true) => self.checked_signed(i, b),
+            (.Neg, true) => {
+                let lowest = self.konst(class, lowest_of(class))?
+                self.trap_if(.Eq, i.a, .Reg(lowest), i.site)?
+                self.keep(.Unary(Unary { op: .Neg, dst: i.dst, a: i.a }))
+            },
+            (.Neg, false) => {
+                self.trap_if(.Ne, i.a, .Imm(0), i.site)?
+                self.move_to(i.dst, i.a)
+            },
+            (.Mul, signed) => if class == .I32 {
+                self.checked_mul32(i, b, signed)
+            } else {
+                self.checked_mul64(i, b, signed)
+            },
+        }
+    }
+
+    // sadd: d = add a, b and a trap when (b < 0) differs from (d < a); ssub with (b > 0).
+    fn checked_signed(self: &mut Expander, i: TrapArith, b: Operand) Stop!void {
+        let class = self.b.class_of(i.dst)
+        let rb = self.reg_of(b, class)?
+        let (op, cond) = if i.op == .Add {
+            (BinaryOp.Add, Cond.Slt)
+        } else {
+            (BinaryOp.Sub, Cond.Sgt)
+        }
+        self.bin_to(i.dst, op, i.a, .Reg(rb))?
+        let sign = self.cmp(.I32, cond, rb, .Imm(0))?
+        let moved = self.cmp(.I32, .Slt, i.dst, .Reg(i.a))?
+        self.trap_if(.Ne, sign, .Reg(moved), i.site)
+    }
+
+    // The 64-bit product of the extended operands, and a trap when it does not fit 32 bits.
+    fn checked_mul32(self: &mut Expander, i: TrapArith, b: Operand, signed: bool) Stop!void {
+        let rb = self.reg_of(b, .I32)?
+        let ext = if signed { ConvertOp.Sext } else { ConvertOp.Zext }
+        let wide_a = self.conv(ext, .I64, i.a)?
+        let wide_b = self.conv(ext, .I64, rb)?
+        let product = self.bin(.Mul, wide_a, .Reg(wide_b))?
+        self.conv_to(i.dst, .Trunc, product)?
+        if signed {
+            let back = self.conv(.Sext, .I64, i.dst)?
+            self.trap_if(.Ne, product, .Reg(back), i.site)
+        } else {
+            let high = self.bin(.Shr, product, .Imm(32))?
+            self.trap_if(.Ne, high, .Imm(0), i.site)
+        }
+    }
+
+    // umul: the high half by `umulh` is 0; smul: the signed high half equals the sign of the
+    // low half.
+    fn checked_mul64(self: &mut Expander, i: TrapArith, b: Operand, signed: bool) Stop!void {
+        let rb = self.reg_of(b, .I64)?
+        let high = self.bin(.Umulh, i.a, .Reg(rb))?
+        if not signed {
+            self.trap_if(.Ne, high, .Imm(0), i.site)?
+            return self.bin_to(i.dst, .Mul, i.a, .Reg(rb))
+        }
+        self.bin_to(i.dst, .Mul, i.a, .Reg(rb))?
+        let sign_a = self.bin(.Sar, i.a, .Imm(63))?
+        let fix_a = self.bin(.And, sign_a, .Reg(rb))?
+        let sign_b = self.bin(.Sar, rb, .Imm(63))?
+        let fix_b = self.bin(.And, sign_b, .Reg(i.a))?
+        let partial = self.bin(.Sub, high, .Reg(fix_a))?
+        let signed_high = self.bin(.Sub, partial, .Reg(fix_b))?
+        let sign_d = self.bin(.Sar, i.dst, .Imm(63))?
+        self.trap_if(.Ne, signed_high, .Reg(sign_d), i.site)
+    }
+
+    // Saturate: the value clamped into the range as a float, converted, and the top fixed up.
+    fn saturate(self: &mut Expander, i: Convert) Stop!void {
+        let to = self.b.class_of(i.dst)
+        let from = self.b.class_of(i.a)
+        let signed = i.op == .FtosiSat
+        let bits = to.bits()
+        let (lo, hi) = if signed {
+            (power_of_two(from, bits - 1, true), power_of_two(from, bits - 1, false))
+        } else {
+            (0u64, power_of_two(from, bits, false))
+        }
+        let zero = self.fkonst(from, 0)?
+        let low = self.fkonst(from, lo)?
+        let high = self.fkonst(from, hi)?
+        let top = self.fkonst(from, hi - 1)?
+        let x0 = self.sel(.Fne, i.a, .Reg(i.a), zero, i.a)?
+        let x1 = self.sel(.Flt, x0, .Reg(low), low, x0)?
+        let x2 = self.sel(.Fge, x1, .Reg(high), top, x1)?
+        let converted = self.conv(if signed { .Ftosi } else { .Ftoui }, to, x2)?
+        let highest_value: i64 = if signed {
+            (to.mask() >> 1).bit_cast(i64)
+        } else {
+            to.mask().bit_cast(i64)
+        }
+        let highest = self.konst(to, highest_value)?
+        self.sel_to(i.dst, .Fge, x0, .Reg(high), highest, converted)
+    }
+
+    // Unsigned: through the signed conversions.
+    fn unsigned(self: &mut Expander, i: Convert) Stop!void {
+        let to = self.b.class_of(i.dst)
+        let from = self.b.class_of(i.a)
+        if i.op == .Uitof and from == .I32 {
+            let wide = self.conv(.Zext, .I64, i.a)?
+            return self.conv_to(i.dst, .Sitof, wide)
+        }
+        if i.op == .Uitof {
+            let half = self.bin(.Shr, i.a, .Imm(1))?
+            let odd = self.bin(.And, i.a, .Imm(1))?
+            let halved = self.bin(.Or, half, .Reg(odd))?
+            let small = self.sel(.Slt, i.a, .Imm(0), halved, i.a)?
+            let f = self.conv(.Sitof, to, small)?
+            let twice = self.fbin(.Fadd, f, f)?
+            return self.sel_to(i.dst, .Slt, i.a, .Imm(0), twice, f)
+        }
+        if to == .I32 {
+            let wide = self.conv(.Ftosi, .I64, i.a)?
+            return self.conv_to(i.dst, .Trunc, wide)
+        }
+        let edge = self.fkonst(from, power_of_two(from, 63, false))?
+        let less = self.fbin(.Fsub, i.a, edge)?
+        let y = self.sel(.Fge, i.a, .Reg(edge), less, i.a)?
+        let t = self.conv(.Ftosi, .I64, y)?
+        let lowest = self.konst(.I64, i64.MIN)?
+        let flipped = self.bin(.Xor, t, .Reg(lowest))?
+        self.sel_to(i.dst, .Fge, i.a, .Reg(edge), flipped, t)
+    }
+
+    // Count: ctz from the bits below the lowest one; clz from the bits below the highest one.
+    fn count(self: &mut Expander, i: Unary) Stop!void {
+        let class = self.b.class_of(i.dst)
+        if i.op == .Ctz {
+            let negated = self.un(.Neg, i.a)?
+            let lowest = self.bin(.And, i.a, .Reg(negated))?
+            let below = self.bin(.Sub, lowest, .Imm(1))?
+            return self.keep(.Unary(Unary { op: .Popcnt, dst: i.dst, a: below }))
+        }
+        var smeared = i.a
+        var shift: i32 = 1
+        while shift < class.bits().truncate(i32) {
+            let moved = self.bin(.Shr, smeared, .Imm(shift))?
+            smeared = self.bin(.Or, smeared, .Reg(moved))?
+            shift *= 2
+        }
+        let flipped = self.un(.Not, smeared)?
+        self.keep(.Unary(Unary { op: .Popcnt, dst: i.dst, a: flipped }))
+    }
+
+    // Popcnt: the bits counted in pairs, nibbles and bytes, and the bytes summed by a product.
+    fn popcnt(self: &mut Expander, dst: VReg, a: VReg) Stop!void {
+        let class = self.b.class_of(dst)
+        let fives = self.mask(class, 0x5555_5555_5555_5555)?
+        let threes = self.mask(class, 0x3333_3333_3333_3333)?
+        let ones_f = self.mask(class, 0x0F0F_0F0F_0F0F_0F0F)?
+        let ones = self.mask(class, 0x0101_0101_0101_0101)?
+        let half = self.bin(.Shr, a, .Imm(1))?
+        let pairs = self.bin(.And, half, fives)?
+        let a1 = self.bin(.Sub, a, .Reg(pairs))?
+        let low2 = self.bin(.And, a1, threes)?
+        let high2 = self.bin(.Shr, a1, .Imm(2))?
+        let high2m = self.bin(.And, high2, threes)?
+        let a2 = self.bin(.Add, low2, .Reg(high2m))?
+        let a2s = self.bin(.Shr, a2, .Imm(4))?
+        let a2sum = self.bin(.Add, a2, .Reg(a2s))?
+        let a3 = self.bin(.And, a2sum, ones_f)?
+        let product = self.bin(.Mul, a3, ones)?
+        self.bin_to(dst, .Shr, product, .Imm(class.bits().truncate(i32) - 8))
+    }
+
+    // A mask as an operand of `class`: an immediate at 32 bits, a constant register at 64.
+    fn mask(self: &mut Expander, class: Class, pattern: u64) Stop!Operand {
+        let bits = pattern & class.mask()
+        if class.bits() <= 32 { return Ok(.Imm(bits.truncate(u32).bit_cast(i32))) }
+        Ok(.Reg(self.konst(class, bits.bit_cast(i64))?))
+    }
+
+    // Rotate: two shifts, the second by the negated amount.
+    fn rotate(self: &mut Expander, i: Binary) Stop!void {
+        let back = match i.b {
+            .Imm(value) => Operand.Imm(0 -% value),
+            .Reg(v) => {
+                let amount = if self.b.class_of(v).is_narrow() {
+                    self.widen(false, v)?
+                } else {
+                    v
+                }
+                let negated = self.un(.Neg, amount)?
+                Operand.Reg(negated)
+            },
+        }
+        let (first, second) = if i.op == .Rotl {
+            (BinaryOp.Shl, BinaryOp.Shr)
+        } else {
+            (BinaryOp.Shr, BinaryOp.Shl)
+        }
+        let one = self.bin(first, i.a, i.b)?
+        let other = self.bin(second, i.a, back)?
+        self.bin_to(i.dst, .Or, one, .Reg(other))
+    }
+
+    // Bswap: the bytes of each pair exchanged, then the pairs of each four, then the halves.
+    fn bswap(self: &mut Expander, i: Unary) Stop!void {
+        let class = self.b.class_of(i.dst)
+        var value = i.a
+        var width: i32 = 8
+        let patterns = [0x00FF_00FF_00FF_00FFu64, 0x0000_FFFF_0000_FFFF, 0xFFFF_FFFF_FFFF_FFFF]
+        for pattern in patterns {
+            if width >= class.bits().truncate(i32) { break }
+            let m = self.mask(class, pattern)?
+            let down = self.bin(.Shr, value, .Imm(width))?
+            let down_m = self.bin(.And, down, m)?
+            let kept = self.bin(.And, value, m)?
+            let up = self.bin(.Shl, kept, .Imm(width))?
+            value = self.bin(.Or, down_m, .Reg(up))?
+            width *= 2
+        }
+        self.move_to(i.dst, value)
+    }
+
+    // Umulh: from the four products of the 32-bit halves.
+    fn umulh(self: &mut Expander, dst: VReg, a: VReg, b: Operand) Stop!void {
+        let rb = self.reg_of(b, .I64)?
+        let low = self.mask(.I64, 0xFFFF_FFFF)?
+        let al = self.bin(.And, a, low)?
+        let ah = self.bin(.Shr, a, .Imm(32))?
+        let bl = self.bin(.And, rb, low)?
+        let bh = self.bin(.Shr, rb, .Imm(32))?
+        let ll = self.bin(.Mul, al, .Reg(bl))?
+        let lh = self.bin(.Mul, al, .Reg(bh))?
+        let hl = self.bin(.Mul, ah, .Reg(bl))?
+        let hh = self.bin(.Mul, ah, .Reg(bh))?
+        let ll_high = self.bin(.Shr, ll, .Imm(32))?
+        let lh_low = self.bin(.And, lh, low)?
+        let hl_low = self.bin(.And, hl, low)?
+        let m1 = self.bin(.Add, ll_high, .Reg(lh_low))?
+        let m = self.bin(.Add, m1, .Reg(hl_low))?
+        let lh_high = self.bin(.Shr, lh, .Imm(32))?
+        let hl_high = self.bin(.Shr, hl, .Imm(32))?
+        let m_high = self.bin(.Shr, m, .Imm(32))?
+        let d1 = self.bin(.Add, hh, .Reg(lh_high))?
+        let d2 = self.bin(.Add, d1, .Reg(hl_high))?
+        self.bin_to(dst, .Add, d2, .Reg(m_high))
+    }
+
+    // Carry: the sum or difference in two steps, and the carry from either.
+    fn carry(self: &mut Expander, i: Carry) Stop!void {
+        let class = self.b.class_of(i.dst)
+        let wide_in = self.conv(.Zext, class, i.carry_in)?
+        let k = self.bin(.And, wide_in, .Imm(1))?
+        let adding = i.op == .AddCarry
+        let s = self.bin(if adding { .Add } else { .Sub }, i.a, .Reg(i.b))?
+        self.bin_to(i.dst, if adding { .Add } else { .Sub }, s, .Reg(k))?
+        let (first, second) = if adding {
+            (self.cmp(class, .Ult, s, .Reg(i.a))?, self.cmp(class, .Ult, i.dst, .Reg(s))?)
+        } else {
+            (self.cmp(class, .Ult, i.a, .Reg(i.b))?, self.cmp(class, .Ult, s, .Reg(k))?)
+        }
+        let either = self.bin(.Or, first, .Reg(second))?
+        self.conv_to(i.carry_out, .Trunc, either)
+    }
+
+    // MinMax: a comparison, the sign of equal zeros, and NaN.
+    fn min_max(self: &mut Expander, i: FloatBinary) Stop!void {
+        let class = self.b.class_of(i.dst)
+        let bits_class = if class == .F32 { Class.I32 } else { Class.I64 }
+        let (less, merge) = if i.op == .Fmin {
+            (Cond.Flt, BinaryOp.Or)
+        } else {
+            (Cond.Fgt, BinaryOp.And)
+        }
+        let picked = self.sel(less, i.a, .Reg(i.b), i.a, i.b)?
+        let a_bits = self.conv(.Bitcast, bits_class, i.a)?
+        let b_bits = self.conv(.Bitcast, bits_class, i.b)?
+        let merged_bits = self.bin(merge, a_bits, .Reg(b_bits))?
+        let merged = self.conv(.Bitcast, class, merged_bits)?
+        let equal = self.sel(.Feq, i.a, .Reg(i.b), merged, picked)?
+        self.sel_to(i.dst, .Fne, i.a, .Reg(i.a), i.a, equal)
+    }
+
+    // Fma: a call of the C library's `fma` or `fmaf`, emitted at once (nothing expands a call).
+    fn fma(self: &mut Expander, ctx: &Ctx, i: Fma) Stop!void {
+        let class = self.b.class_of(i.dst)
+        let name = ctx.symbols.intern(if class == .F32 { FMA_F32 } else { FMA_F64 })?
+        let symbol = self.b.symbol(name, .Foreign)?
+        let args = [
+            PartReg { part: .Float(0), reg: i.a },
+            PartReg { part: .Float(1), reg: i.b },
+            PartReg { part: .Float(2), reg: i.c },
+        ]
+        let results = [PartClass { part: .Float(0), class }]
+        let made = self.b.call(.Direct(symbol), CallInfo.plain(.C), &args, &results)?
+        let result = made.get(0) ?? return Err(ctx.bug("native: a call without its result"))
+        self.b.emit(.Unary(Unary { op: .Move, dst: i.dst, a: result }))
+    }
+}
+
+fn plain_op(op: TrapOp) BinaryOp {
+    match op {
+        .Add => .Add,
+        .Sub => .Sub,
+        .Mul => .Mul,
+        .Neg => .Sub,
+    }
+}
+
+fn lowest_of(class: Class) i64 {
+    match class {
+        .I8 => i8.MIN as i64,
+        .I16 => i16.MIN as i64,
+        .I32 | .F32 => i32.MIN as i64,
+        .I64 | .F64 => i64.MIN,
+    }
+}
+
+// The bits of the float of `class` that is 2^exponent, negated when `negative`.
+fn power_of_two(class: Class, exponent: u32, negative: bool) u64 {
+    if class == .F32 {
+        let bits = ((127 + exponent) as u64) << 23
+        return if negative { bits | 0x8000_0000 } else { bits }
+    }
+    let bits = ((1023 + exponent) as u64) << 52
+    if negative { bits | 0x8000_0000_0000_0000 } else { bits }
+}

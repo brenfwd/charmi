@@ -1,0 +1,428 @@
+// sema.tyexpr.calls: the types made by a call, and the numbers in a type.
+//
+// Exports, each imported by name (`import sema.tyexpr.calls.call_type`): `call_type`,
+// `length_of`, `Length`, `vector_problem`, `int_literal`.
+//
+// - `Vector(N, T)` (3.6): `N` a power of two from 2 to 64, `T` an integer of 8 to 64 bits
+//   (`usize` and `isize` too), `f32`, `f64` or `bool`, at most 512 bits in all (T1001).
+// - `Range(T, lo, hi)`: an integer type and two integer constants (T0010, T0011).
+// - A type function `F(args)`: its arguments, interned, with every left-out trailing argument
+//   given its default (`const_value(F, .Default(i))`), so `Service(Kv)` and
+//   `Service(Kv, PeerRole)` are one instance; the type is the instance's value
+//   (`const_value(instance, .Value)`), memoized by the query.  A wrong count is T0101.
+// - A length or a bound written as a literal is read here; any other is evaluated
+//   (`const_value(env, .Expr(node))`) and must be an integer known at compile time (T0011).
+//   `[_]T` is T0005: the length is counted only in the type of a `let`, `var` or `const` whose
+//   value is an array literal, which its checker reads itself.
+
+import base.decl.DeclId
+import base.sym.Sym
+import diag.codes.Code
+import diag.diagnostic.message_of
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
+import sema.queries.key.DeclKey
+import sema.queries.lookup.Lookup
+import sema.queries.lookup.Named
+import sema.queries.signature.Signature
+import sema.resolve.path.path
+import sema.resolve.visible.UseSite
+import sema.tyexpr.site.Deep
+import sema.tyexpr.site.Out
+import sema.tyexpr.site.Typed
+import sema.tyexpr.walk.Walk
+import std.str.fmt
+import syntax.tree.Node
+import syntax.view.CallView
+import syntax.view.FieldView
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.InstanceKey
+import types.key.IntValue
+import types.key.RangeKey
+import types.key.TYPE
+import types.key.TypeId
+import types.key.ValueId
+import types.key.VectorKey
+
+/// A length or bound of a type.
+pub const Length = enum {
+    Known(u64),
+    /// It depends on a compile-time parameter.
+    Generic,
+    /// It was wrong (reported).
+    Failed,
+}
+
+/// The type a call in a type position makes.
+pub fn call_type(w: &Walk, out: &mut Out, node: Node) Deep!Typed {
+    let syn = w.syn()
+    let Some(view) = CallView.from(syn, node) else { return Ok(.Known(ERROR)) }
+    let Some(callee) = view.callee() else { return w.evaluated(out, node) }
+    var args = List(Node).init(w.db.ctx().alloc())
+    defer args.deinit()
+    for arg in view.args() { args.push(arg)? }
+    if syn.kind(callee) == .Name {
+        let text = syn.token_text(syn.main_token(callee))
+        let is_builtin = (text == "Vector" or text == "Range") and is_builtin_name(w, out, callee)?
+        if is_builtin and text == "Vector" { return vector(w, out, node, args.as_slice()) }
+        if is_builtin and text == "Range" { return range(w, out, node, args.as_slice()) }
+    }
+    let Some(template) = callee_decl(w, out, callee)? else { return w.evaluated(out, node) }
+    instance(w, out, node, template, args.as_slice())
+}
+
+// Whether a name means the built-in constructor (no item or import of the module hides it).
+fn is_builtin_name(w: &Walk, out: &mut Out, name: Node) Deep!bool {
+    let syn = w.syn()
+    let sym = w.db.host().symbols.intern(syn.token_text(syn.main_token(name)))?
+    let meaning = w.db.get(Lookup, Named {
+        scope: w.site.module,
+        name: sym,
+    })?
+    Ok(meaning is .Builtin(_))
+}
+
+// The function a callee names (`F`, `m.F`), when a name or a path names one.
+fn callee_decl(w: &Walk, out: &mut Out, callee: Node) Deep!?DeclId {
+    let syn = w.syn()
+    var names = List(Sym).init(w.db.ctx().alloc())
+    defer names.deinit()
+    var at = callee
+    while FieldView.from(syn, at) is Some(field) {
+        names.push(w.db.host().symbols.intern(syn.token_text(field.name()))?)?
+        at = field.base() ?? return Ok(None)
+    }
+    if syn.kind(at) != .Name { return Ok(None) }
+    names.push(w.db.host().symbols.intern(syn.token_text(syn.main_token(at)))?)?
+    names.reverse()
+    let site = UseSite { module: w.site.module, test: false }
+    Ok(
+        match path(w.db, &site, names.as_slice())? {
+            .Meaning(.Decl(decl)) => Some(decl),
+            .Member(_, found) => if found.found is .Method(decl) { Some(decl) } else { None },
+            _ => None,
+        },
+    )
+}
+
+// `Vector(N, T)`.
+fn vector(w: &Walk, out: &mut Out, node: Node, args: []Node) Deep!Typed {
+    if args.len != 2 { return wrong_count(w, out, node, "Vector", 2, args.len) }
+    let lanes = length_of(w, out, args[0])?
+    let lane = w.ty(out, args[1])?
+    let (.Known(n), .Known(of)) = (lanes, lane) else {
+        return Ok(if lanes is .Failed { .Known(ERROR) } else { .Generic })
+    }
+    if of == ERROR { return Ok(.Known(ERROR)) }
+    if vector_problem(w, out, n, of) is Some(problem) {
+        let alloc = w.db.ctx().alloc()
+        let (at, reason) = match problem {
+            .Lanes => (
+                args[0],
+                fmt(
+                    "{} lanes are not allowed: the lane count is a power of two from 2 to 64",
+                    n,
+                ).to_string(alloc),
+            ),
+            .Lane => (
+                args[1],
+                fmt(
+                    "`{}` is not a lane type: lanes are integers of 8 to 64 bits, `f32`, `f64` or `bool`",
+                    w.text(args[1]),
+                ).to_string(alloc),
+            ),
+            .Size => (
+                node,
+                fmt("{} lanes of `{}` are more than 512 bits", n, w.text(args[1])).to_string(alloc),
+            ),
+        }
+        let message = message_of(
+            alloc,
+            fmt("invalid vector type `{}`: {}", w.text(node), message_of(alloc, reason)).to_string(
+                alloc,
+            ),
+        )
+        w.report(out, Code.InvalidVectorShape, at, "not a vector shape", message, Some(VECTOR_HELP))
+        return Ok(.Known(ERROR))
+    }
+    Ok(.Known(w.intern(.Vector(VectorKey { lanes: n.truncate(u8), of }))?))
+}
+
+const VECTOR_HELP: []u8 =
+    "lanes are integers of 8 to 64 bits (`usize` and `isize` too), `f32`, `f64` or `bool`; the lane count is a power of two from 2 to 64, and a vector holds at most 512 bits (spec 3.6)"
+
+/// What makes `Vector(n, of)` no vector type.
+pub const VectorProblem = enum {
+    Lanes,
+    Lane,
+    Size,
+}
+
+/// The first rule of 3.6 that `Vector(n, of)` breaks, if it breaks one.
+pub fn vector_problem(w: &Walk, out: &mut Out, n: u64, of: TypeId) ?VectorProblem {
+    if n < 2 or n > 64 or (n & (n - 1)) != 0 { return Some(.Lanes) }
+    let bits: u64 = match w.db.host().pool.type_key(of) {
+        .Int(kind) => if kind.bits() > 64 { return Some(.Lane) } else { kind.bits() as u64 },
+        .Float(kind) => if kind == .F32 { 32 } else { 64 },
+        .Bool => 1,
+        _ => return Some(.Lane),
+    }
+    if n * bits > 512 { return Some(.Size) }
+    None
+}
+
+// `Range(T, lo, hi)`.
+fn range(w: &Walk, out: &mut Out, node: Node, args: []Node) Deep!Typed {
+    if args.len != 3 { return wrong_count(w, out, node, "Range", 3, args.len) }
+    let base = w.ty(out, args[0])?
+    let lo = bound_of(w, out, args[1])?
+    let hi = bound_of(w, out, args[2])?
+    let .Known(of) = base else { return Ok(.Generic) }
+    if of == ERROR { return Ok(.Known(ERROR)) }
+    if not (w.db.host().pool.type_key(of) is .Int(_)) {
+        let alloc = w.db.ctx().alloc()
+        let message = message_of(
+            alloc,
+            fmt("`Range` needs an integer type, not `{}`", w.text(args[0])).to_string(alloc),
+        )
+        w.report(
+            out,
+            Code.IntegerTypeExpected,
+            args[0],
+            "not an integer type",
+            message,
+            Some("write `Range(u8, 0, 10)`"),
+        )
+        return Ok(.Known(ERROR))
+    }
+    let (Some(low), Some(high)) = (lo, hi) else { return Ok(.Known(ERROR)) }
+    Ok(.Known(w.intern(.Range(RangeKey { of, lo: low, hi: high }))?))
+}
+
+// A bound of a `Range`: a `comptime_int` value.
+fn bound_of(w: &Walk, out: &mut Out, node: Node) Deep!?ValueId {
+    let syn = w.syn()
+    let (negative, digits) = if syn.kind(node) == .Neg {
+        (true, syn.child(node, 0) ?? node)
+    } else {
+        (false, node)
+    }
+    let magnitude = match length_of(w, out, digits)? {
+        .Known(n) => n,
+        .Generic | .Failed => return Ok(None),
+    }
+    let bits: u128 = if negative { 0 -% (magnitude as u128) } else { magnitude as u128 }
+    let host = w.db.host()
+    Ok(Some(host.pool.intern_value(w.db.ctx(), host.decls, .Int(IntValue {
+                ty: COMPTIME_INT,
+                bits
+            }))?))
+}
+
+/// A length of an array or vector, or a bound's magnitude: a literal, else an evaluated integer.
+pub fn length_of(w: &Walk, out: &mut Out, node: Node) Deep!Length {
+    let syn = w.syn()
+    match syn.kind(node) {
+        .IntLit => match int_literal(syn.token_text(syn.main_token(node))) {
+            Some(n) => Ok(.Known(n)),
+            None => not_constant(w, out, node),
+        },
+        .Underscore => {
+            w.report(
+                out,
+                Code.ArrayLengthNotInferred,
+                node,
+                "no array literal to count here",
+                "`[_]` infers an array length only in the type of a `let`, `var` or `const`",
+                Some(INFER_HELP),
+            )
+            Ok(.Failed)
+        },
+        _ => evaluated_length(w, out, node),
+    }
+}
+
+const INFER_HELP: []u8 =
+    "write the length (`[3]u8`), or take a slice (`[]u8`) for a field or parameter of any length; `[_]` is only the outer array type of a `let`, `var` or `const` initialized with an array literal (`const T: [_]u8 = [1, 2, 3]`)"
+
+// A length that is no literal: its compile-time value.
+fn evaluated_length(w: &Walk, out: &mut Out, node: Node) Deep!Length {
+    if w.site.generics.len > 0 and w.site.uses is None { return Ok(.Generic) }
+    let Some(offset) = w.syn().offset_in_item(node) else { return Ok(.Failed) }
+    let constant = w.db.get(ConstValue, ConstKey { item: w.site.env, slot: .Expr(offset) })?
+    let Some(value) = constant.value else { return Ok(.Failed) }
+    match w.db.host().pool.value_key(value) {
+        .Int(int) => if int.bits >> 63 == 0 {
+            Ok(.Known(int.bits.truncate(u64)))
+        } else {
+            not_constant(w, out, node)
+        },
+        _ => not_constant(w, out, node),
+    }
+}
+
+fn not_constant(w: &Walk, out: &mut Out, node: Node) Deep!Length {
+    let alloc = w.db.ctx().alloc()
+    let message = message_of(
+        alloc,
+        fmt("`{}` is no integer known at compile time", w.text(node)).to_string(alloc),
+    )
+    w.report(
+        out,
+        Code.ConstantIntegerExpected,
+        node,
+        "not a constant integer",
+        message,
+        Some("write a number, or a `const` of an integer type"),
+    )
+    Ok(.Failed)
+}
+
+/// The value of an integer literal: decimal, `0x`, `0o` or `0b`, with `_` between digits and an
+/// integer type after them; `None` past 64 bits or for a malformed one (the lexer reported).
+pub fn int_literal(text: []u8) ?u64 {
+    var radix: u64 = 10
+    var at: usize = 0
+    if text.len > 2 and text.get(0) is Some(zero) and *zero == b'0' {
+        let Some(mark) = text.get(1) else { return None }
+        radix = match *mark {
+            b'x' => 16,
+            b'o' => 8,
+            b'b' => 2,
+            _ => 10,
+        }
+        if radix != 10 { at = 2 }
+    }
+    var n: u64 = 0
+    var any = false
+    while at < text.len {
+        let Some(byte) = text.get(at) else { break }
+        at += 1
+        if *byte == b'_' { continue }
+        let Some(digit) = digit_value(*byte) else { break }
+        if digit >= radix { return None }
+        n = (n.checked_mul(radix)?).checked_add(digit)?
+        any = true
+    }
+    if any { Some(n) } else { None }
+}
+
+fn digit_value(byte: u8) ?u64 {
+    if byte >= b'0' and byte <= b'9' { return Some((byte - b'0') as u64) }
+    if byte >= b'a' and byte <= b'f' { return Some((byte - b'a') as u64 + 10) }
+    if byte >= b'A' and byte <= b'F' { return Some((byte - b'A') as u64 + 10) }
+    None
+}
+
+// A call of the type function `template`: the instance's value.
+fn instance(w: &Walk, out: &mut Out, node: Node, template: DeclId, args: []Node) Deep!Typed {
+    let sig = w.db.get(Signature, DeclKey.from(template))?
+    if args.len > sig.params.len {
+        return wrong_count(w, out, node, w.text(node), sig.params.len, args.len)
+    }
+    var values = List(ValueId).init(w.db.ctx().alloc())
+    defer values.deinit()
+    for (i, param) in sig.params.enumerate() {
+        let value = match args.get(i) {
+            Some(arg) => argument(w, out, *arg, param.ty)?,
+            None => default_of(w, out, template, i, param.has_default)?,
+        }
+        match value {
+            Argument.Value(v) => values.push(v)?,
+            Argument.Generic => return Ok(.Generic),
+            Argument.Failed => return Ok(.Known(ERROR)),
+            Argument.Missing => return wrong_count(
+                w,
+                out,
+                node,
+                w.text(node),
+                sig.params.len,
+                args.len,
+            ),
+        }
+    }
+    let host = w.db.host()
+    let id = host.pool.intern_instance(host.decls, InstanceKey {
+        template,
+        args: values.as_slice()
+    })?
+    let constant = w.db.get(ConstValue, ConstKey { item: .Instance(id), slot: .Value })?
+    let Some(value) = constant.value else { return Ok(.Known(ERROR)) }
+    match host.pool.value_key(value) {
+        .Type(ty) => Ok(.Known(ty)),
+        _ => Ok(.Known(ERROR)),
+    }
+}
+
+// What one argument of a type function is.
+const Argument = enum {
+    Value(ValueId),
+    Generic,
+    Failed,
+    Missing,
+}
+
+// The value of an argument for a parameter of type `ty` (`None`: unknown until instantiation;
+// it is read as a type).
+fn argument(w: &Walk, out: &mut Out, node: Node, ty: ?TypeId) Deep!Argument {
+    let host = w.db.host()
+    let as_type = ty is None or ty == Some(TYPE)
+    if as_type {
+        return Ok(
+            match w.ty(out, node)? {
+                .Known(t) => if t == ERROR {
+                    .Failed
+                } else {
+                    .Value(host.pool.intern_value(w.db.ctx(), host.decls, .Type(t))?)
+                },
+                .Generic => .Generic,
+            },
+        )
+    }
+    let Some(offset) = w.syn().offset_in_item(node) else { return Ok(.Failed) }
+    let constant = w.db.get(ConstValue, ConstKey { item: w.site.env, slot: .Expr(offset) })?
+    Ok(
+        match constant.value {
+            Some(v) => .Value(v),
+            None => .Failed,
+        },
+    )
+}
+
+// The default of parameter `i` of `template`, when it has one.
+fn default_of(
+    w: &Walk,
+    out: &mut Out,
+    template: DeclId,
+    i: usize,
+    has_default: bool,
+) Deep!Argument {
+    if not has_default { return Ok(.Missing) }
+    let key = ConstKey { item: .Decl(template), slot: .Default(i.truncate(u32)) }
+    let constant = w.db.get(ConstValue, key)?
+    Ok(
+        match constant.value {
+            Some(v) => .Value(v),
+            None => .Failed,
+        },
+    )
+}
+
+// T0101 at the call.
+fn wrong_count(
+    w: &Walk,
+    out: &mut Out,
+    node: Node,
+    what: []u8,
+    want: usize,
+    given: usize,
+) Deep!Typed {
+    let alloc = w.db.ctx().alloc()
+    let message = message_of(
+        alloc,
+        fmt("`{}` takes {} arguments but {} were given", what, want, given).to_string(alloc),
+    )
+    w.report(out, Code.WrongArgumentCount, node, "wrong number of arguments", message, None)
+    Ok(.Known(ERROR))
+}

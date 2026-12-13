@@ -1,0 +1,165 @@
+// sema.ctx.frames: what a name of the body means, and the bodies and loops being checked.
+//
+// Exports, each imported by name (`import sema.ctx.frames.Binding`): `Binding`, `ResultForm`,
+// `BodyFrame`, `LoopKind`, `LoopFrame`, `Frames`.
+//
+// A check walks one declaration's code and, nested in it, the bodies of its closure literals and
+// its loops.  `Frames` keeps both stacks: a loop belongs to the body it was entered in, so a
+// `break` inside a closure never reaches a loop around the closure.
+
+import base.stop.Stop
+import sema.ctx.expect.Expect
+import sema.tt.ids.LabelId
+import sema.tt.ids.LocalId
+import std.testing
+import syntax.tree.Node
+import types.key.TypeId
+import types.key.ValueId
+
+/// What a local name of the item means where it is used.
+pub const Binding = enum {
+    /// A local of the tree.
+    Local(LocalId),
+    /// A compile-time value: a compile-time parameter of an instance, the variable of an unrolled
+    /// `inline for`, a block constant.
+    Const(ValueId),
+    /// The running closure's capture with this number.
+    Capture(u32),
+    /// The binding's check failed: its uses are `ERROR` and report nothing.
+    Failed,
+}
+
+/// The form of a body's result.
+pub const ResultForm = enum(u8) {
+    /// `T`, or `E!T` with a named set.
+    Plain,
+    /// `!T`: the error set is inferred from the body.
+    InferredSet,
+    /// `impl fn(..) R`: the body's closure type.
+    Impl,
+}
+
+/// The function whose code is being checked: the item's own body or a closure literal's.
+pub const BodyFrame = struct {
+    /// What the body's value and its `return`s must be.
+    pub result: Expect,
+    pub form: ResultForm,
+    /// The closure type, for a closure literal's body.
+    pub closure: ?TypeId,
+    /// `unsafe` blocks around the code being checked, in this body.
+    pub unsafe_depth: u32,
+    /// `defer` bodies around the code being checked, in this body (T0803).
+    pub defer_depth: u32,
+
+    /// A body with no `unsafe` or `defer` around it yet.
+    pub fn init(result: Expect, form: ResultForm, closure: ?TypeId) BodyFrame {
+        BodyFrame { result, form, closure, unsafe_depth: 0, defer_depth: 0 }
+    }
+}
+
+/// What kind of loop a frame is.
+pub const LoopKind = enum(u8) {
+    /// `loop`: the one loop with a value.
+    Loop,
+    While,
+    For,
+}
+
+/// A loop being checked.
+pub const LoopFrame = struct {
+    /// What its `break` and `continue` name.
+    pub label: LabelId,
+    pub kind: LoopKind,
+    /// The loop's syntax.
+    pub at: Node,
+    /// What a `break v` must give: the loop's own expected type, or none.
+    pub want: Expect,
+    /// The type the first `break v` gave when nothing was expected: later ones must agree.
+    pub break_ty: ?TypeId,
+    /// The checker is in the loop's condition (T0805).
+    pub in_condition: bool,
+    // The depth of the body frame the loop was entered in.
+    body: u32,
+}
+
+/// The body and loop stacks of one check.
+pub const Frames = linear struct {
+    bodies: List(BodyFrame),
+    loops: List(LoopFrame),
+
+    /// Empty stacks whose memory is `alloc`.
+    pub fn init(alloc: Allocator) Frames {
+        Frames { bodies: List(BodyFrame).init(alloc), loops: List(LoopFrame).init(alloc) }
+    }
+
+    /// Frees the stacks.
+    pub fn deinit(self: Frames) void {
+        let Frames { bodies, loops } = self
+        bodies.deinit()
+        loops.deinit()
+    }
+
+    /// Enters a body.
+    pub fn enter_body(self: &mut Frames, frame: BodyFrame) Stop!void {
+        Ok(self.bodies.push(frame)?)
+    }
+
+    /// Leaves the innermost body; its loops must have been left.
+    pub fn leave_body(self: &mut Frames) ?BodyFrame {
+        if self.loops.last() is Some(top) and top.body == self.depth() { return None }
+        self.bodies.pop()
+    }
+
+    /// The innermost body.
+    pub fn body(self: &mut Frames) ?&mut BodyFrame { self.bodies.last_mut() }
+
+    /// How many bodies are entered.
+    pub fn depth(self: &Frames) u32 { self.bodies.len().truncate(u32) }
+
+    /// Enters a loop of the innermost body.
+    pub fn enter_loop(
+        self: &mut Frames,
+        label: LabelId,
+        kind: LoopKind,
+        at: Node,
+        want: Expect,
+    ) Stop!void {
+        let frame = LoopFrame {
+            label,
+            kind,
+            at,
+            want,
+            break_ty: None,
+            in_condition: false,
+            body: self.depth(),
+        }
+        Ok(self.loops.push(frame)?)
+    }
+
+    /// Leaves the innermost loop.
+    pub fn leave_loop(self: &mut Frames) ?LoopFrame { self.loops.pop() }
+
+    /// The loop a `break` or `continue` here leaves: the innermost one of the innermost body.
+    pub fn innermost_loop(self: &mut Frames) ?&mut LoopFrame {
+        let depth = self.depth()
+        let top = self.loops.last_mut() ?? return None
+        if top.body == depth { Some(top) } else { None }
+    }
+}
+
+test "a loop belongs to the body it was entered in" (alloc: Allocator) {
+    var frames = Frames.init(alloc)
+    defer frames.deinit()
+    let outer = BodyFrame.init(Expect.infer(), .Plain, None)
+    frames.enter_body(outer)?
+    frames.enter_loop(LabelId.MIN, .While, Node.MIN, Expect.infer())?
+    expect frames.innermost_loop() is Some(_)
+    expect frames.leave_body() is None
+    frames.enter_body(BodyFrame.init(Expect.infer(), .InferredSet, None))?
+    expect frames.innermost_loop() is None
+    expect frames.leave_body() is Some(_)
+    let Some(found) = frames.innermost_loop() else { return Err(testing.fail("no loop")) }
+    expect found.kind == .While and found.break_ty is None
+    expect frames.leave_loop() is Some(_) and frames.leave_body() is Some(_)
+    testing.expect_eq(0u32, frames.depth())?
+}

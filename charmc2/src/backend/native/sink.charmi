@@ -1,0 +1,239 @@
+// backend.native.sink: the code buffer a machine writes into, with its labels, branch fix-ups,
+// relocations and unwind rows.
+//
+// Exports, each imported by name (`import backend.native.sink.Sink`): `Sink`, `Label`, `Fixup`,
+// `Reloc`, `RelocTarget`, `Unwind`, `UnwindRow`, `LineRow`, `write_u32`.
+//
+// Offsets are bytes from the start of the buffer.  A label names an offset that may not be known
+// yet: a branch to it records a `Fixup` (the place of the branch and a form number that only the
+// machine interprets), and `backend.native.compile` hands every fix-up back to `Machine.patch`
+// once all labels are bound.  A label bound already lets the encoder choose a short form for a
+// backward branch.  Relocations name symbols of the function (`backend.lir.inst.SymbolId`) or the
+// trap routine, with the object format's relocation kinds (`backend.obj.kinds.RelocKind`).
+// Unwind rows describe the frame for `backend/dwarf` in abstract terms: register numbers are the
+// DWARF numbers the machine gives.
+
+import backend.lir.inst.SymbolId
+import backend.obj.kinds.RelocKind
+import base.stop.Stop
+import std.testing
+import std.testing.expect
+
+/// A place in the code, bound once.  4 bytes.
+pub const Label = distinct(.niche) u32
+
+/// A branch whose target was not known when it was written.
+pub const Fixup = struct {
+    /// The offset of the first byte of the branch instruction.
+    pub at: u32,
+    pub label: Label,
+    /// The machine's number for the form of the branch.
+    pub form: u8,
+}
+
+/// What a relocation refers to.
+pub const RelocTarget = enum {
+    /// A symbol of the function's table.
+    Symbol(SymbolId),
+    /// The routine every trap stub calls (`backend.lir.inst.TRAP_ROUTINE`).
+    TrapRoutine,
+}
+
+/// A field of the code to patch when the object is linked.
+pub const Reloc = struct {
+    /// The offset of the field.
+    pub offset: u32,
+    pub kind: RelocKind,
+    pub to: RelocTarget,
+    pub addend: i64,
+}
+
+/// One change of the rule that finds the caller's frame, as DWARF call frame information says it.
+pub const Unwind = enum {
+    /// The canonical frame address is register `reg` (a DWARF number) plus the offset.
+    DefCfa(u16, i32),
+    /// The canonical frame address is the same register plus a new offset.
+    CfaOffset(i32),
+    /// The canonical frame address is a new register plus the same offset.
+    CfaRegister(u16),
+    /// Register `reg` is saved at this offset from the canonical frame address.
+    Saved(u16, i32),
+    /// Register `reg` has its value of the caller again.
+    Restored(u16),
+    /// Remember the rules here (before an epilogue that is not at the end).
+    Remember,
+    /// The rules remembered last apply again.
+    Restore,
+}
+
+/// An unwind change that holds from a code offset on.
+pub const UnwindRow = struct {
+    /// The offset of the first instruction the change applies to.
+    pub offset: u32,
+    pub change: Unwind,
+}
+
+/// The code offset at which the instructions of a source position marker start.
+pub const LineRow = struct {
+    pub offset: u32,
+    /// The number of the `pos` marker.
+    pub pos: u32,
+}
+
+/// The code of one function as it is written.
+pub const Sink = struct {
+    /// The bytes.
+    pub mut code: List(u8),
+    pub relocs: List(Reloc),
+    pub fixups: List(Fixup),
+    pub unwind: List(UnwindRow),
+    // The offset of each label; `None` while unbound.
+    labels: List(?u32),
+
+    /// An empty buffer whose lists grow in `alloc`.
+    pub fn init(alloc: Allocator) Sink {
+        Sink {
+            code: List(u8).init(alloc),
+            relocs: List(Reloc).init(alloc),
+            fixups: List(Fixup).init(alloc),
+            unwind: List(UnwindRow).init(alloc),
+            labels: List(?u32).init(alloc),
+        }
+    }
+
+    /// Frees the buffer.
+    pub fn deinit(self: Sink) void {
+        let Sink { code, relocs, fixups, unwind, labels } = self
+        code.deinit()
+        relocs.deinit()
+        fixups.deinit()
+        unwind.deinit()
+        labels.deinit()
+    }
+
+    /// Empties the buffer and forgets every label.
+    pub fn clear(self: &mut Sink) void {
+        self.code.clear()
+        self.relocs.clear()
+        self.fixups.clear()
+        self.unwind.clear()
+        self.labels.clear()
+    }
+
+    /// The offset of the next byte.
+    pub fn offset(self: &Sink) u32 { self.code.len().truncate(u32) }
+
+    /// Appends a byte.
+    pub fn put_u8(self: &mut Sink, byte: u8) Stop!void {
+        self.code.push(byte)?
+        Ok()
+    }
+
+    /// Appends the bytes of `bytes`.
+    pub fn put_bytes(self: &mut Sink, bytes: []u8) Stop!void {
+        self.code.extend_from_slice(bytes)?
+        Ok()
+    }
+
+    /// Appends a little-endian 16-bit number.
+    pub fn put_u16(self: &mut Sink, value: u16) Stop!void {
+        self.code.push_le(u16, value)?
+        Ok()
+    }
+
+    /// Appends a little-endian 32-bit number.
+    pub fn put_u32(self: &mut Sink, value: u32) Stop!void {
+        self.code.push_le(u32, value)?
+        Ok()
+    }
+
+    /// Appends a little-endian 64-bit number.
+    pub fn put_u64(self: &mut Sink, value: u64) Stop!void {
+        self.code.push_le(u64, value)?
+        Ok()
+    }
+
+    /// Overwrites the four bytes at `at` with a little-endian number; false past the end.
+    pub fn set_u32(self: &mut Sink, at: u32, value: u32) bool {
+        write_u32(self.code.as_mut_slice(), at, value)
+    }
+
+    /// A new label, not bound.
+    pub fn label(self: &mut Sink) Stop!Label {
+        let id = Label.try_from(self.labels.len().truncate(u32)) ?? return Err(.Exhausted)
+        self.labels.push(None)?
+        Ok(id)
+    }
+
+    /// Makes sure labels `0` to `count - 1` exist.
+    pub fn labels_up_to(self: &mut Sink, count: u32) Stop!void {
+        let have = self.labels.len()
+        if have < count as usize { self.labels.push_n(count as usize - have, None)? }
+        Ok()
+    }
+
+    /// Binds `label` to the current offset.
+    pub fn bind(self: &mut Sink, label: Label) void {
+        let here = self.offset()
+        if self.labels.get_mut(label.raw() as usize) is Some(at) { *at = Some(here) }
+    }
+
+    /// The offset of `label`, `None` while it is not bound.
+    pub fn bound(self: &Sink, label: Label) ?u32 { *(self.labels.get(label.raw() as usize)?) }
+
+    /// Records a branch of `form` at `at` to `label`.
+    pub fn fixup(self: &mut Sink, at: u32, label: Label, form: u8) Stop!void {
+        self.fixups.push(Fixup { at, label, form })?
+        Ok()
+    }
+
+    /// Records a relocation of the field at `offset`.
+    pub fn reloc(
+        self: &mut Sink,
+        offset: u32,
+        kind: RelocKind,
+        to: RelocTarget,
+        addend: i64,
+    ) Stop!void {
+        self.relocs.push(Reloc { offset, kind, to, addend })?
+        Ok()
+    }
+
+    /// Records an unwind change that holds from the current offset on.
+    pub fn cfa(self: &mut Sink, change: Unwind) Stop!void {
+        self.unwind.push(UnwindRow { offset: self.offset(), change })?
+        Ok()
+    }
+}
+
+/// Writes `value` little-endian at `at` of `code`; false when it does not fit.
+pub fn write_u32(code: []mut u8, at: u32, value: u32) bool {
+    let start = at as usize
+    if start + 4 > code.len { return false }
+    for i in 0usize..4 {
+        if code.get_mut(start + i) is Some(byte) {
+            *byte = (value >> (8 * i).truncate(u32)).truncate(u8)
+        }
+    }
+    true
+}
+
+test "labels are bound once and found again; fix-ups and relocations are kept in order" (
+    alloc: Allocator,
+) {
+    var sink = Sink.init(alloc)
+    defer sink.deinit()
+    let ahead = sink.label()?
+    sink.put_u8(0x90)?
+    sink.fixup(sink.offset(), ahead, 1)?
+    sink.put_u32(0)?
+    expect sink.bound(ahead) is None
+    sink.bind(ahead)
+    testing.expect_eq(?u32, Some(5), sink.bound(ahead))?
+    expect sink.set_u32(1, 0x0403_0201) and not sink.set_u32(3, 0)
+    testing.expect_eq([]u8, &[0x90, 0x01, 0x02, 0x03, 0x04], sink.code.as_slice())?
+    sink.reloc(1, .Pc32, .TrapRoutine, -4)?
+    expect sink.relocs.len() == 1 and sink.fixups.len() == 1
+    sink.labels_up_to(4)?
+    expect sink.bound(Label.try_from(3) ?? Label.MIN) is None
+}

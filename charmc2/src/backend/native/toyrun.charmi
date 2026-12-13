@@ -1,0 +1,819 @@
+// backend.native.toyrun: links the code of the toy machine and runs it, so that the tests can
+// compare every fixture run of `backend.lir.fixture` with what the compiled code does.
+//
+// Exports, each imported by name (`import backend.native.toyrun.ToyProgram`): `ToyProgram`,
+// `ToyEnd`, `RunCheck`, `check_fixture`.
+//
+// The machine of the run is laid out like `backend.lir.eval`'s: the first 4096 bytes are not
+// mapped, the stack follows, then the data objects in the order of the fixture.  Code and the
+// routines the program may call (the C library's `fma`, `fmaf`, `memcpy`, `memset`, and the trap
+// routine) have addresses outside memory.  The entry is called as by the toy convention, with
+// its stack arguments in the 1024 bytes above its frame and a return address that ends the run.
+// A run that expects a fault no machine can see (a parameter the caller did not pass) is
+// skipped and counted.
+
+import backend.abi.parts.Part
+import backend.lir.caps.Capabilities
+import backend.lir.fixture.Fixture
+import backend.lir.fixture.PartValue
+import backend.lir.fixture.Run
+import backend.lir.fixture.check
+import backend.lir.fixture.read_fixture
+import backend.lir.inst.BinaryOp
+import backend.lir.inst.CarryOp
+import backend.lir.inst.Class
+import backend.lir.inst.Cond
+import backend.lir.inst.ConvertOp
+import backend.lir.inst.FloatBinaryOp
+import backend.lir.inst.FloatUnaryOp
+import backend.lir.inst.RmwOp
+import backend.lir.inst.TrapOp
+import backend.lir.inst.UnaryOp
+import backend.lir.ops
+import backend.lir.ops.Fault
+import backend.lir.read.Failure
+import backend.native.compile.compile
+import backend.native.toy.CHECK_SIGNED
+import backend.native.toy.DIV_HIGH
+import backend.native.toy.DIV_LOW
+import backend.native.toy.FP
+import backend.native.toy.LOAD_SIGNED
+import backend.native.toy.NO_REG
+import backend.native.toy.SHIFT
+import backend.native.toy.SP
+import backend.native.toy.SRET
+import backend.native.toy.TOY_INST
+import backend.native.toy.Toy
+import backend.native.toy.ToyOp
+import backend.obj.testctx.TestCtx
+import base.ctx.Ctx
+import base.stop.Stop
+import base.sym.Sym
+import std.testing
+import std.testing.expect
+import types.kit.Kit
+
+const NULL_PAGE: u64 = 4096
+const STACK_BYTES: u64 = 1 << 18
+const ARG_AREA_BYTES: u64 = 1024
+const CODE_BASE: u64 = 0x4000_0000_0000_0000
+const HOST_BASE: u64 = 0x5000_0000_0000_0000
+const TRAP_ADDR: u64 = 0x5000_0000_0001_0000
+const EXIT_ADDR: u64 = 0x5000_0000_0002_0000
+const UNKNOWN_ADDR: u64 = 0x5000_0000_0003_0000
+/// What the toy machine writes in `r1` before a division reads its divisor.
+const EARLY_JUNK: u64 = 0xDEAD_BEEF_DEAD_BEEF
+/// The toy instructions a run may execute.
+const FUEL: u64 = 8_000_000
+/// The C library functions a fixture may call, at `HOST_BASE + 16 * index`.
+const HOSTS: [4][]u8 = ["fma", "fmaf", "memcpy", "memset"]
+
+/// How a run of the toy machine ended.
+pub const ToyEnd = enum {
+    Returned,
+    /// With the message.
+    Trapped(u64, u64),
+    Undefined(Fault),
+}
+
+/// The functions of a fixture compiled for one toy machine and linked, with their data.
+pub const ToyProgram = struct {
+    code: List(u8),
+    image: List(u8),
+    symbols: Map(Sym, u64),
+    /// The bytes of code of each function, in fixture order.
+    pub sizes: List(u32),
+
+    /// Frees the program.
+    pub fn deinit(self: ToyProgram) void {
+        let ToyProgram { code, image, symbols, sizes } = self
+        code.deinit()
+        image.deinit()
+        symbols.deinit()
+        sizes.deinit()
+    }
+
+    /// The address of a function, data object or routine.
+    pub fn address_of(self: &ToyProgram, name: Sym) ?u64 { *(self.symbols.get(&name)?) }
+}
+
+/// What the toy machine made of a fixture's runs.
+pub const RunCheck = struct {
+    pub runs: usize,
+    pub skipped: usize,
+    pub mismatches: usize,
+    /// The first run (from 1) that went wrong; 0 when none did.
+    pub first: u32,
+    /// How that run ended, and the value of `r0` then.
+    pub first_end: ?ToyEnd,
+    pub first_r0: u64,
+}
+
+/// Compiles every function of `fixture` for `Toy { caps }`, links, and makes every run.
+pub fn check_fixture(ctx: &Ctx, fixture: &Fixture, caps: Capabilities) Stop!RunCheck {
+    let program = link(ctx, fixture, caps)?
+    defer program.deinit()
+    var result = RunCheck {
+        runs: 0,
+        skipped: 0,
+        mismatches: 0,
+        first: 0,
+        first_end: None,
+        first_r0: 0
+    }
+    for (index, run) in fixture.runs().enumerate() {
+        ctx.check()?
+        result.runs += 1
+        if run.expected is .Undefined(.MissingPart) {
+            result.skipped += 1
+            continue
+        }
+        let (good, end, r0) = one_run(ctx, &program, fixture, &run)?
+        if not good {
+            result.mismatches += 1
+            if result.first == 0 {
+                result.first = index.truncate(u32) + 1
+                result.first_end = end
+                result.first_r0 = r0
+            }
+        }
+    }
+    Ok(result)
+}
+
+// Compiles and links the fixture's functions, and lays out its data.
+fn link(ctx: &Ctx, fixture: &Fixture, caps: Capabilities) Stop!ToyProgram {
+    let alloc = ctx.alloc()
+    let toy = Toy { caps }
+    var program = ToyProgram {
+        code: List(u8).init(alloc),
+        image: List(u8).init(alloc),
+        symbols: Map(Sym, u64).init(alloc),
+        sizes: List(u32).init(alloc),
+    }
+    errdefer program.deinit()
+    program.image.push_n((NULL_PAGE + STACK_BYTES) as usize, 0)?
+    for object in fixture.datas() {
+        while program.image.len() % (object.align.max(1) as usize) != 0 { program.image.push(0)? }
+        _ = program.symbols.insert(object.name, program.image.len() as u64)?
+        program.image.extend_from_slice(fixture.bytes_of(object.bytes))?
+    }
+    for (index, name) in HOSTS.enumerate() {
+        _ = program.symbols.insert(ctx.symbols.intern(name)?, HOST_BASE + 16 * index as u64)?
+    }
+    var relocs = List(Placed).init(alloc)
+    defer relocs.deinit()
+    for f in &fixture.functions {
+        let machine = compile(Toy, ctx, f, &toy)?
+        defer machine.deinit()
+        let base = program.code.len().truncate(u32)
+        program.sizes.push(machine.code.len().truncate(u32))?
+        program.code.extend_from_slice(machine.code.as_slice())?
+        _ = program.symbols.insert(f.name, CODE_BASE + base as u64)?
+        for reloc in machine.relocs.as_slice() {
+            let name = match reloc.to {
+                .Symbol(id) => {
+                    let symbol = machine.symbols.get(id.raw() as usize)
+                        ?? return Err(ctx.bug("toy: a relocation to a symbol the function lacks"))
+                    Some(symbol.name)
+                },
+                .TrapRoutine => None,
+            }
+            relocs.push(Placed { at: base + reloc.offset, name, addend: reloc.addend })?
+        }
+    }
+    for placed in relocs.as_slice() { relocate(&mut program, placed) }
+    Ok(program)
+}
+
+// A relocation of the linked code: where it is, the symbol (the trap routine when `None`) and
+// the addend.  Every relocation of the toy machine is `Abs64`.
+const Placed = struct {
+    at: u32,
+    name: ?Sym,
+    addend: i64,
+}
+
+// Writes the address of a relocation's target into the linked code.
+fn relocate(program: &mut ToyProgram, placed: Placed) {
+    let target = match placed.name {
+        Some(name) => program.address_of(name) ?? UNKNOWN_ADDR,
+        None => TRAP_ADDR,
+    }
+    let value = target +% placed.addend.bit_cast(u64)
+    let at = placed.at as usize
+    for place in 0usize..8 {
+        if program.code.get_mut(at + place) is Some(byte) {
+            *byte = (value >> (8 * place).truncate(u32)).truncate(u8)
+        }
+    }
+}
+
+// Makes one run; true when it ends as the fixture says, with how it ended and `r0`.
+fn one_run(ctx: &Ctx, program: &ToyProgram, fixture: &Fixture, run: &Run) Stop!(
+    bool,
+    ?ToyEnd,
+    u64,
+) {
+    var cpu = Cpu.init(ctx.alloc(), program)?
+    defer cpu.deinit()
+    let arg_area = NULL_PAGE + STACK_BYTES - ARG_AREA_BYTES
+    for arg in fixture.parts_of(run.args) {
+        let value = bits_of(program, arg) ?? return Ok((false, None, 0))
+        if not cpu.set_part(arg, value, arg_area) { return Ok((false, None, 0)) }
+    }
+    let entry = program.address_of(run.entry) ?? UNKNOWN_ADDR
+    let end = cpu.call(ctx, entry, arg_area)?
+    let r0 = cpu.regs[0]
+    if not ends_as_expected(&cpu, program, fixture, run, end, arg_area) {
+        return Ok((false, Some(end), r0))
+    }
+    let leaving = run.leaving ?? return Ok((true, Some(end), r0))
+    let want = fixture.bytes_of(leaving.bytes)
+    let at = program.address_of(leaving.name) ?? return Ok((false, Some(end), r0))
+    Ok((cpu.read(at, want.len as u64).ok() == Some(want), Some(end), r0))
+}
+
+fn bits_of(program: &ToyProgram, part: PartValue) ?u64 {
+    match part.value {
+        .Bits(bits) => Some(bits & part.class.mask()),
+        .Address(name, offset) => Some(program.address_of(name)? +% (offset as i64).bit_cast(u64)),
+    }
+}
+
+fn ends_as_expected(
+    cpu: &Cpu,
+    program: &ToyProgram,
+    fixture: &Fixture,
+    run: &Run,
+    end: ToyEnd,
+    arg_area: u64,
+) bool {
+    match run.expected {
+        .Returns(span) => {
+            if not (end is .Returned) { return false }
+            for want in fixture.parts_of(span) {
+                let got = cpu.get_part(want, arg_area) ?? return false
+                let wanted = bits_of(program, want) ?? return false
+                if got & want.class.mask() != wanted { return false }
+            }
+            true
+        },
+        .Traps(span) => match end {
+            .Trapped(at, len) => cpu.read(at, len).ok() == Some(fixture.bytes_of(span)),
+            .Returned | .Undefined(_) => false,
+        },
+        .Undefined(fault) => end == ToyEnd.Undefined(fault),
+    }
+}
+
+// The register of a part of the toy convention, whose arguments and results are in the same
+// registers.
+fn part_reg(part: Part) ?u8 {
+    match part {
+        .Int(k) => if k < 8 { Some(k) } else { None },
+        .Float(k) => if k < 4 { Some(16 + k) } else { None },
+        .Sret => Some(SRET),
+        .Stack(_) => None,
+    }
+}
+
+// The state of the toy machine during one run.
+const Cpu = struct {
+    mem: List(u8),
+    regs: [32]u64,
+    pc: u64,
+    code: []u8,
+    steps: u64,
+
+    fn init(alloc: Allocator, program: &ToyProgram) Stop!Cpu {
+        var mem = List(u8).init(alloc)
+        errdefer mem.deinit()
+        mem.extend_from_slice(program.image.as_slice())?
+        Ok(Cpu { mem, regs: [0] ** 32, pc: 0, code: program.code.as_slice(), steps: 0 })
+    }
+
+    fn deinit(self: Cpu) void {
+        let Cpu { mem, regs: _, pc: _, code: _, steps: _ } = self
+        mem.deinit()
+    }
+
+    fn set_part(self: &mut Cpu, arg: PartValue, value: u64, arg_area: u64) bool {
+        match arg.part {
+            .Stack(offset) => self.store(arg_area + offset as u64, arg.class.bytes(), value) is Ok(
+                _
+            ),
+            .Int(_) | .Float(_) | .Sret => {
+                let reg = part_reg(arg.part) ?? return false
+                self.regs[reg as usize & 31] = value
+                true
+            },
+        }
+    }
+
+    fn get_part(self: &Cpu, want: PartValue, arg_area: u64) ?u64 {
+        match want.part {
+            .Stack(offset) => self.load(arg_area + offset as u64, want.class.bytes()).ok(),
+            .Int(_) | .Float(_) | .Sret => Some(self.regs[part_reg(want.part)? as usize & 31]),
+        }
+    }
+
+    // Calls `entry` with the stack pointer below the argument area, until it returns.
+    fn call(self: &mut Cpu, ctx: &Ctx, entry: u64, arg_area: u64) Stop!ToyEnd {
+        self.regs[SP as usize] = arg_area
+        if self.push(EXIT_ADDR) is Err(fault) { return Ok(.Undefined(fault)) }
+        self.pc = entry
+        loop {
+            self.steps += 1
+            if self.steps > FUEL { return Ok(.Undefined(.StepLimit)) }
+            if self.steps % 4096 == 0 { ctx.check()? }
+            match self.step() {
+                Ok(None) => {},
+                Ok(Some(end)) => return Ok(end),
+                Err(fault) => return Ok(.Undefined(fault)),
+            }
+        }
+    }
+
+    // Executes what is at `pc`: an instruction or a routine.
+    fn step(self: &mut Cpu) Fault!?ToyEnd {
+        if self.pc >= CODE_BASE and self.pc - CODE_BASE < self.code.len as u64 {
+            self.execute()?
+            return Ok(None)
+        }
+        if self.pc == EXIT_ADDR { return Ok(Some(.Returned)) }
+        if self.pc == TRAP_ADDR { return Ok(Some(.Trapped(self.regs[0], self.regs[1]))) }
+        if self.pc == UNKNOWN_ADDR { return Err(.UnknownSymbol) }
+        if self.pc >= HOST_BASE and self.pc < HOST_BASE + 16 * HOSTS.len as u64 {
+            self.host(((self.pc - HOST_BASE) / 16).truncate(usize))?
+            self.pc = self.pop()?
+            return Ok(None)
+        }
+        Err(.BadCallee)
+    }
+
+    fn host(self: &mut Cpu, index: usize) Fault!void {
+        match index {
+            0 => { self.regs[16] = ops.fma(.F64, self.regs[16], self.regs[17], self.regs[18]) },
+            1 => { self.regs[16] = ops.fma(.F32, self.regs[16], self.regs[17], self.regs[18]) },
+            2 => self.copy_bytes(self.regs[0], self.regs[1], self.regs[2])?,
+            _ => self.fill_bytes(self.regs[0], self.regs[1].truncate(u8), self.regs[2])?,
+        }
+        Ok()
+    }
+
+    fn r(self: &Cpu, reg: u8) u64 { self.regs[reg as usize & 31] }
+
+    fn set(self: &mut Cpu, reg: u8, value: u64) { self.regs[reg as usize & 31] = value }
+
+    // One instruction of the toy machine.
+    // fmt-allow: too-long-fn one arm per toy operation
+    fn execute(self: &mut Cpu) Fault!void {
+        let at = (self.pc - CODE_BASE).truncate(usize)
+        let i = Decoded.read(self.code, at) ?? return Err(.Invalid)
+        let op = ToyOp.try_from(i.op) ?? return Err(.Invalid)
+        var next = self.pc + TOY_INST as u64
+        match op {
+            .Mov => self.set(i.d, self.r(i.a)),
+            .Li => self.set(i.d, i.imm.bit_cast(u64)),
+            .Un => self.set(i.d, ops.unary(unary_op(i.sub)?, class(i.cls)?, self.r(i.a))),
+            .Conv => self.set(
+                i.d,
+                ops.convert(convert_op(i.sub)?, class(i.cls2)?, class(i.cls)?, self.r(i.a))?,
+            ),
+            .Bin => self.binary(i)?,
+            .BinI => self.binary_imm(i)?,
+            .Carry => self.carry(i)?,
+            .Chk => { next = self.checked(i, next)? },
+            .FUn => self.set(
+                i.d,
+                ops.float_unary(float_unary_op(i.sub)?, class(i.cls)?, self.r(i.a)),
+            ),
+            .FBin => self.set(
+                i.d,
+                ops.float_binary(float_binary_op(i.sub)?, class(i.cls)?, self.r(i.a), self.r(i.b)),
+            ),
+            .Fma => self.set(i.d, ops.fma(class(i.cls)?, self.r(i.a), self.r(i.b), self.r(i.c))),
+            .CmpSet => self.set(i.d, if self.holds(i)? { 1 } else { 0 }),
+            .Select => self.set(
+                i.d,
+                if self.holds(i)? { self.r(i.c) } else { self.r(i.imm.truncate(u8)) },
+            ),
+            .Load => self.load_op(i)?,
+            .Store => self.store(self.address(i), class(i.cls2)?.bytes(), self.r(i.c))?,
+            .Lea => self.set(i.d, self.address(i)),
+            .Copy => self.copy_bytes(self.r(i.d), self.r(i.a), self.r(i.b))?,
+            .Fill => self.fill_bytes(self.r(i.d), self.r(i.a).truncate(u8), self.r(i.b))?,
+            .ALoad | .AStore | .ARmw | .ACas => self.atomic(op, i)?,
+            .Jmp => { next = self.pc +% i.imm.bit_cast(u64) },
+            .Br => if self.holds(i)? { next = self.pc +% i.imm.bit_cast(u64) },
+            .Switch => { next = self.switch_to(i)? },
+            .Ret => { next = self.pop()? },
+            .Call => {
+                self.push(next)?
+                next = i.imm.bit_cast(u64)
+            },
+            .CallR => {
+                self.push(next)?
+                next = self.r(i.a)
+            },
+            .Halt => return Err(.Unreachable),
+            .CtxSw => { next = self.ctx_switch(i, next)? },
+            .StackChk => self.set(i.d, if self.r(SP) < self.r(i.a) { 1 } else { 0 }),
+            .Push => self.push(self.r(i.a))?,
+            .Pop => {
+                let value = self.pop()?
+                self.set(i.d, value)
+            },
+        }
+        self.pc = next
+        Ok()
+    }
+
+    // Two-operand arithmetic; division reads `r0`, writes `r1` before it reads the divisor, and
+    // leaves the quotient in `r0` and the remainder in `r1`; a shift amount must be in `r2`.
+    fn binary(self: &mut Cpu, i: Decoded) Fault!void {
+        let op = binary_op(i.sub)?
+        let c = class(i.cls)?
+        match op {
+            .Udiv | .Sdiv | .Urem | .Srem => {
+                if i.d != DIV_LOW { return Err(.Invalid) }
+                self.set(DIV_HIGH, EARLY_JUNK)
+                let divisor = self.r(i.b)
+                let signed = op == .Sdiv or op == .Srem
+                let quotient = ops.binary(
+                    if signed { .Sdiv } else { .Udiv },
+                    c,
+                    self.r(DIV_LOW),
+                    divisor,
+                )?
+                let remainder = ops.binary(
+                    if signed { .Srem } else { .Urem },
+                    c,
+                    self.r(DIV_LOW),
+                    divisor,
+                )?
+                self.set(DIV_LOW, quotient)
+                self.set(DIV_HIGH, remainder)
+            },
+            .Shl | .Shr | .Sar | .Rotl | .Rotr => {
+                if i.b != SHIFT { return Err(.Invalid) }
+                self.set(i.d, ops.binary(op, c, self.r(i.d), self.r(i.b))?)
+            },
+            _ => self.set(i.d, ops.binary(op, c, self.r(i.d), self.r(i.b))?),
+        }
+        Ok()
+    }
+
+    fn binary_imm(self: &mut Cpu, i: Decoded) Fault!void {
+        let c = class(i.cls)?
+        let value = ops.binary(binary_op(i.sub)?, c, self.r(i.d), i.imm.bit_cast(u64) & c.mask())?
+        self.set(i.d, value)
+        if i.d == SP and value < NULL_PAGE { return Err(.StackOverflow) }
+        Ok()
+    }
+
+    fn carry(self: &mut Cpu, i: Decoded) Fault!void {
+        let op = CarryOp.try_from(i.sub) ?? return Err(.Invalid)
+        let (sum, out) = ops.carry(op, class(i.cls)?, self.r(i.a), self.r(i.b), self.r(i.c))
+        self.set(i.d, sum)
+        self.set(i.imm.truncate(u8), out)
+        Ok()
+    }
+
+    // A checked operation: its result, or the branch to the trap stub.
+    fn checked(self: &mut Cpu, i: Decoded, next: u64) Fault!u64 {
+        let op = TrapOp.try_from(i.sub & 0x0F) ?? return Err(.Invalid)
+        let b = if i.b == NO_REG { 0 } else { self.r(i.b) }
+        match ops.checked(op, i.sub & CHECK_SIGNED != 0, class(i.cls)?, self.r(i.a), b) {
+            Some(value) => {
+                self.set(i.d, value)
+                Ok(next)
+            },
+            None => Ok(self.pc +% i.imm.bit_cast(u64)),
+        }
+    }
+
+    fn holds(self: &Cpu, i: Decoded) Fault!bool {
+        let cond = Cond.try_from(i.sub) ?? return Err(.Invalid)
+        let c = class(i.cls)?
+        Ok(ops.compare(cond, c, self.r(i.a) & c.mask(), self.r(i.b) & c.mask()))
+    }
+
+    fn address(self: &Cpu, i: Decoded) u64 {
+        let index = if i.b == NO_REG { 0 } else { self.r(i.b) << (i.sub & 3) as u32 }
+        self.r(i.a) +% index +% i.imm.bit_cast(u64)
+    }
+
+    fn load_op(self: &mut Cpu, i: Decoded) Fault!void {
+        let mem = class(i.cls2 & 0x0F)?
+        let to = class(i.cls)?
+        let raw = self.load(self.address(i), mem.bytes())?
+        let value = if i.cls2 & LOAD_SIGNED != 0 and mem.bits() < 64 {
+            ops.convert(.Sext, mem, to, raw)?
+        } else {
+            raw
+        }
+        self.set(i.d, value & to.mask())
+        Ok()
+    }
+
+    fn atomic(self: &mut Cpu, op: ToyOp, i: Decoded) Fault!void {
+        let c = class(i.cls)?
+        let at = self.r(i.a)
+        if at & (c.bytes() as u64 - 1) != 0 { return Err(.Misaligned) }
+        match op {
+            .ALoad => self.set(i.d, self.load(at, c.bytes())?),
+            .AStore => self.store(at, c.bytes(), self.r(i.b))?,
+            .ARmw => {
+                let old = self.load(at, c.bytes())?
+                let rmw = RmwOp.try_from(i.sub) ?? return Err(.Invalid)
+                self.store(at, c.bytes(), ops.rmw(rmw, c, old, self.r(i.b) & c.mask()))?
+                self.set(i.d, old)
+            },
+            _ => {
+                let old = self.load(at, c.bytes())?
+                let equal = old == self.r(i.b) & c.mask()
+                if equal { self.store(at, c.bytes(), self.r(i.c))? }
+                self.set(i.d, old)
+                self.set(i.imm.truncate(u8), if equal { 1 } else { 0 })
+            },
+        }
+        Ok()
+    }
+
+    fn switch_to(self: &Cpu, i: Decoded) Fault!u64 {
+        let index = self.r(i.a) & class(i.cls)?.mask()
+        let count = i.imm.bit_cast(u64)
+        let slot = if index < count { index } else { count }
+        Ok(self.pc + TOY_INST as u64 * (1 + slot))
+    }
+
+    // Saves what a C callee keeps and the resume address on the running stack, then starts or
+    // resumes the context at `to`.
+    fn ctx_switch(self: &mut Cpu, i: Decoded, next: u64) Fault!u64 {
+        let from = self.r(i.a)
+        let to = self.r(i.b)
+        self.push(next)?
+        for reg in KEPT { self.push(self.r(reg))? }
+        self.store(from, 8, self.r(SP))?
+        let fresh = self.load(to + 8, 8)?
+        self.set(SP, self.load(to, 8)?)
+        if fresh != 0 {
+            self.store(to + 8, 8, 0)?
+            let run = self.load(to + 16, 8)?
+            self.set(0, self.load(to + 24, 8)?)
+            self.push(0)?
+            self.set(FP, 0)
+            return Ok(run)
+        }
+        var at = KEPT.len
+        while at > 0 {
+            at -= 1
+            let value = self.pop()?
+            self.set(KEPT[at], value)
+        }
+        self.pop()
+    }
+
+    fn push(self: &mut Cpu, value: u64) Fault!void {
+        let sp = self.r(SP) -% 8
+        if sp < NULL_PAGE { return Err(.StackOverflow) }
+        self.set(SP, sp)
+        self.store(sp, 8, value)
+    }
+
+    fn pop(self: &mut Cpu) Fault!u64 {
+        let sp = self.r(SP)
+        let value = self.load(sp, 8)?
+        self.set(SP, sp + 8)
+        Ok(value)
+    }
+
+    fn index(self: &Cpu, addr: u64, len: u64) Fault!usize {
+        let size = self.mem.len() as u64
+        if addr < NULL_PAGE or addr > size or len > size - addr { return Err(.OutOfBounds) }
+        Ok(addr.truncate(usize))
+    }
+
+    fn read(self: &Cpu, addr: u64, len: u64) Fault![]u8 {
+        let from = self.index(addr, len)?
+        self.mem.as_slice().slice(from, from + len.truncate(usize)).ok_or(Fault.OutOfBounds)
+    }
+
+    fn load(self: &Cpu, addr: u64, width: u32) Fault!u64 {
+        var value: u64 = 0
+        for (place, byte) in self.read(addr, width as u64)?.enumerate() {
+            if place < 8 { value |= (byte as u64).shl_wrapping(place.truncate(u32) * 8) }
+        }
+        Ok(value)
+    }
+
+    fn store(self: &mut Cpu, addr: u64, width: u32, value: u64) Fault!void {
+        let from = self.index(addr, width as u64)?
+        for place in 0..width.min(8) {
+            if self.mem.get_mut(from + place as usize) is Some(byte) {
+                *byte = value.shr_wrapping(place * 8).truncate(u8)
+            }
+        }
+        Ok()
+    }
+
+    fn copy_bytes(self: &mut Cpu, dst: u64, src: u64, len: u64) Fault!void {
+        let to = self.index(dst, len)?
+        let from = self.index(src, len)?
+        if dst == src { return Ok() }
+        if (dst < src and src - dst < len) or (src < dst and dst - src < len) {
+            return Err(.Overlap)
+        }
+        for place in 0..len.truncate(usize) {
+            let byte = *(self.mem.get(from + place) ?? &0)
+            if self.mem.get_mut(to + place) is Some(slot) { *slot = byte }
+        }
+        Ok()
+    }
+
+    fn fill_bytes(self: &mut Cpu, addr: u64, byte: u8, len: u64) Fault!void {
+        let from = self.index(addr, len)?
+        for place in 0..len.truncate(usize) {
+            if self.mem.get_mut(from + place) is Some(slot) { *slot = byte }
+        }
+        Ok()
+    }
+}
+
+// What a context switch saves: the toy convention's callee-saved registers and the frame
+// pointer.
+const KEPT: [6]u8 = [9, 10, 11, 22, 23, FP]
+
+// One instruction of the toy machine, read.
+const Decoded = struct {
+    op: u8,
+    sub: u8,
+    cls: u8,
+    cls2: u8,
+    d: u8,
+    a: u8,
+    b: u8,
+    c: u8,
+    imm: i64,
+
+    fn read(code: []u8, at: usize) ?Decoded {
+        let bytes = code.slice(at, at + TOY_INST as usize)?
+        var imm: u64 = 0
+        for place in 0usize..8 {
+            imm |= (*(bytes.get(8 + place)?) as u64) << (8 * place).truncate(u32)
+        }
+        Some(Decoded {
+            op: *(bytes.get(0)?),
+            sub: *(bytes.get(1)?),
+            cls: *(bytes.get(2)?),
+            cls2: *(bytes.get(3)?),
+            d: *(bytes.get(4)?),
+            a: *(bytes.get(5)?),
+            b: *(bytes.get(6)?),
+            c: *(bytes.get(7)?),
+            imm: imm.bit_cast(i64),
+        })
+    }
+}
+
+fn class(raw: u8) Fault!Class { Class.try_from(raw).ok_or(Fault.Invalid) }
+
+fn unary_op(raw: u8) Fault!UnaryOp { UnaryOp.try_from(raw).ok_or(Fault.Invalid) }
+
+fn convert_op(raw: u8) Fault!ConvertOp { ConvertOp.try_from(raw).ok_or(Fault.Invalid) }
+
+fn binary_op(raw: u8) Fault!BinaryOp { BinaryOp.try_from(raw).ok_or(Fault.Invalid) }
+
+fn float_unary_op(raw: u8) Fault!FloatUnaryOp { FloatUnaryOp.try_from(raw).ok_or(Fault.Invalid) }
+
+fn float_binary_op(raw: u8) Fault!FloatBinaryOp { FloatBinaryOp.try_from(raw).ok_or(Fault.Invalid) }
+
+const BASIC: []u8 = @embed_file("../lir/fixtures/eval/basic.lir")
+const EXPANSIONS: []u8 = @embed_file("../lir/fixtures/eval/expansions.lir")
+
+// Reads `text` and makes its runs on the toy machine with `caps`.
+fn toy_runs(kit: &Kit, ctx: &Ctx, text: []u8, caps: Capabilities) Stop!RunCheck {
+    var failure: ?Failure = None
+    let read = read_fixture(ctx, &kit.pool, &kit.decls, text, &mut failure)?
+    let Some(fixture) = read else { return Err(ctx.bug("test: the fixture is refused")) }
+    defer fixture.deinit()
+    check_fixture(ctx, &fixture, caps)
+}
+
+fn expect_clean(got: RunCheck, runs: usize, skipped: usize) testing.TestError!void {
+    testing.expect_eq(u32, 0, got.first)?
+    testing.expect_eq(u64, 0, end_code(got.first_end))?
+    testing.expect_eq(u64, 0, got.first_r0)?
+    testing.expect_eq(usize, 0, got.mismatches)?
+    testing.expect_eq(usize, runs, got.runs)?
+    testing.expect_eq(usize, skipped, got.skipped)?
+}
+
+test "the programs of the required instructions run on the toy machine as their fixture says" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let counted = toy_runs(&kit, &ctx, BASIC, Capabilities.all())
+    expect_clean(TestCtx.result(RunCheck, ctx, counted)?, 31, 1)?
+}
+
+test "the programs of the required instructions run on a toy machine without any optional group" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let counted = toy_runs(&kit, &ctx, BASIC, Capabilities.none())
+    expect_clean(TestCtx.result(RunCheck, ctx, counted)?, 31, 1)?
+}
+
+test "each optional instruction and its expansion run on a toy machine without any optional group" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let counted = toy_runs(&kit, &ctx, EXPANSIONS, Capabilities.none())
+    expect_clean(TestCtx.result(RunCheck, ctx, counted)?, 153, 0)?
+}
+
+test "each optional instruction and its expansion run on a toy machine that has every group" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let counted = toy_runs(&kit, &ctx, EXPANSIONS, Capabilities.all())
+    expect_clean(TestCtx.result(RunCheck, ctx, counted)?, 153, 0)?
+}
+
+// A number for how a run ended, for a test's message: 1 returned, 2 trapped, 100 and more a
+// fault by its position in `Fault`.
+fn end_code(end: ?ToyEnd) u64 {
+    match end {
+        None => 0,
+        Some(.Returned) => 1,
+        Some(.Trapped(_, _)) => 2,
+        Some(.Undefined(fault)) => 100 + fault as u64,
+    }
+}
+
+const STRESS: []u8 = @embed_file("fixtures/stress.lir")
+const TEXT_ALL: []u8 = @embed_file("../lir/fixtures/text/all.lir")
+const TEXT_EXAMPLE: []u8 = @embed_file("../lir/fixtures/text/example.lir")
+
+// Compiles every function of `text` for the toy machine with and without the optional groups;
+// the number of functions.
+fn compile_all(kit: &Kit, ctx: &Ctx, text: []u8) Stop!usize {
+    var failure: ?Failure = None
+    let read = read_fixture(ctx, &kit.pool, &kit.decls, text, &mut failure)?
+    let Some(fixture) = read else { return Err(ctx.bug("test: the fixture is refused")) }
+    defer fixture.deinit()
+    for f in &fixture.functions {
+        for caps in [Capabilities.all(), Capabilities.none()] {
+            let machine = compile(Toy, ctx, f, &Toy { caps })?
+            machine.deinit()
+        }
+    }
+    Ok(fixture.functions.len())
+}
+
+test "every function of the text fixtures compiles for the toy machine" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let all = compile_all(&kit, &ctx, TEXT_ALL)
+    let example = compile_all(&kit, &ctx, TEXT_EXAMPLE)
+    let reason = ctx.finish()
+    expect reason is None
+    expect all? > 0 and example? > 0
+}
+
+// What `backend.lir.eval` makes of the fixture: the number of runs that went wrong.
+fn eval_mismatches(kit: &Kit, ctx: &Ctx, text: []u8) Stop!usize {
+    var failure: ?Failure = None
+    let read = read_fixture(ctx, &kit.pool, &kit.decls, text, &mut failure)?
+    let Some(fixture) = read else { return Err(ctx.bug("test: the fixture is refused")) }
+    defer fixture.deinit()
+    defer let wrong = check(ctx, &fixture)?
+    Ok(wrong.len())
+}
+
+test "the stress fixture's runs hold in the interpreter" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let counted = eval_mismatches(&kit, &ctx, STRESS)
+    testing.expect_eq(usize, 0, TestCtx.result(usize, ctx, counted)?)?
+}
+
+test "the stress fixture runs on the toy machine with every group and with none" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let all = toy_runs(&kit, &ctx, STRESS, Capabilities.all())
+    let none = toy_runs(&kit, &ctx, STRESS, Capabilities.none())
+    let reason = ctx.finish()
+    expect reason is None
+    expect_clean(all?, 9, 0)?
+    expect_clean(none?, 9, 0)?
+}

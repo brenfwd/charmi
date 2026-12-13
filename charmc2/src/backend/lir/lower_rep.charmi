@@ -1,0 +1,131 @@
+// backend.lir.lower_rep: how a value of each type is held while a function is lowered.
+//
+// Exports, each imported by name (`import backend.lir.lower_rep.Reps`): `Rep`, `Info`, `Reps`,
+// `class_of_bytes`, `float_class`.  For the lowering's modules alone.
+//
+// A type whose layout is one machine value of at most 8 bytes is a register value (`Rep.Reg`):
+// `bool` (an `i8` holding 0 or 1), the integers up to 64 bits, the floats, pointers, references
+// and functions, an enum or error set without payloads (its tag), and an option whose `None` is a
+// niche of its payload (`?&T`, `?*T`), and a mask (a vector of `bool`: lane k is bit k).  A zero-sized type is nothing (`Rep.Zero`).  Every other
+// type (structs, tuples, arrays, slices, views, enums with payloads, 128-bit integers, vectors)
+// lives in memory (`Rep.Mem`) and is moved by copying its bytes.
+//
+// The answers are kept per type for the function being lowered, so that each type's layout is
+// computed once.
+
+import backend.lir.inst.Class
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.types.Types
+import targets.prim.Prim
+import types.key.IntKind
+import types.key.TypeId
+import types.layout.Layout
+import types.layout.Layouts
+
+/// How a value of a type is held.
+pub const Rep = enum {
+    /// Zero-sized: there is nothing to hold.
+    Zero,
+    /// One virtual register of that class.
+    Reg(Class),
+    /// Bytes in memory.
+    Mem,
+}
+
+/// What the lowering knows of one type.
+pub const Info = struct {
+    pub layout: Layout,
+    pub rep: Rep,
+    /// The integer kind of the type or of its base (`Range`, `distinct`).
+    pub int: ?IntKind,
+}
+
+/// The answers for the types of one function.  Linear: freed with `deinit`.
+pub const Reps = linear struct {
+    known: Map(TypeId, Info),
+
+    /// An empty table allocating from `alloc`.
+    pub fn init(alloc: Allocator) Reps { Reps { known: Map(TypeId, Info).init(alloc) } }
+
+    /// Frees the table.
+    pub fn deinit(self: Reps) void {
+        let Reps { known } = self
+        known.deinit()
+    }
+
+    /// What is known of `ty`.  A type without a layout that fits is a `Bug`: the verifier for code
+    /// generation refuses such a function before it is lowered.
+    pub fn info(
+        self: &mut Reps,
+        ctx: &Ctx,
+        types: &Types,
+        layouts: &Layouts,
+        ty: TypeId,
+    ) Stop!Info {
+        if self.known.get(&ty) is Some(found) { return Ok(*found) }
+        let layout = match layouts.layout(ctx, ty)? {
+            .Fits(layout) => layout,
+            .TooLarge(_) | .Endless => return Err(ctx.bug("lir.lower: a type without a layout")),
+        }
+        let found = Info { layout, rep: rep_of(&layout), int: types.int_kind(ctx, ty)? }
+        _ = self.known.insert(ty, found)?
+        Ok(found)
+    }
+}
+
+// The representation of a value of `layout`.
+fn rep_of(layout: &Layout) Rep {
+    if layout.size == 0 { return .Zero }
+    match layout.parts {
+        .Scalar(prim) => scalar_rep(prim),
+        .Tagged(_) | .Niched(_) => {
+            // One integer: a tag without payload, or a payload that holds its own `None`.
+            if class_of_bytes(layout.size) is Some(class) and layout.size == layout.align as u64 {
+                return .Reg(class)
+            }
+            Rep.Mem
+        },
+        // A mask: a bit per lane, in one integer.
+        .Vector(vector) => {
+            if vector.lane is .Bool and class_of_bytes(layout.size) is Some(class) {
+                return .Reg(class)
+            }
+            Rep.Mem
+        },
+        .Empty | .Fields(_) | .Array(_) => .Mem,
+    }
+}
+
+// The register of a primitive.
+fn scalar_rep(prim: Prim) Rep {
+    match prim {
+        .Bool | .I8 => .Reg(.I8),
+        .I16 => .Reg(.I16),
+        .I32 => .Reg(.I32),
+        .I64 | .Usize | .Ptr => .Reg(.I64),
+        .F32 => .Reg(.F32),
+        .F64 => .Reg(.F64),
+        .I128 => .Mem,
+    }
+}
+
+/// True for a signed integer kind; false for an unsigned one and for no integer at all.
+pub fn signed_kind(kind: ?IntKind) bool {
+    if kind is Some(found) { return found.signed() }
+    false
+}
+
+/// The integer class of exactly `bytes` bytes, when there is one.
+pub fn class_of_bytes(bytes: u64) ?Class {
+    match bytes {
+        1 => Some(.I8),
+        2 => Some(.I16),
+        4 => Some(.I32),
+        8 => Some(.I64),
+        _ => None,
+    }
+}
+
+/// The float class of `bytes` bytes: `f32` for 4, `f64` otherwise.
+pub fn float_class(bytes: u64) Class { if bytes == 4 { .F32 } else { .F64 } }

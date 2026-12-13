@@ -1,0 +1,274 @@
+// fmt.decls: the layouts of declarations, statements and bodies.
+//
+// Exports, each imported by name (`import fmt.decls.block`): `block`, `body`, `attr`, `vis`,
+// `fn_decl`, `binding`, `import_line`, `param`.
+//
+// - A block (`block`) is `{ statement }` on one line when the source has no line break right
+//   after its `{`, it holds at most one statement and no comment, and it fits; else one
+//   statement per line, an empty line kept between two where the source has one.  An empty
+//   block is `{}`.
+// - A type body (`body`) of fields or variants only is a comma list: on one line when it fits
+//   and the source has no line break after its `{`.  One with a function or a constant, or a
+//   comment, is one member per line, a comma after each field and variant.  An interface or an
+//   `extern` block is one member per line without commas, on one line when it has one member.
+// - An attribute goes on its own line above a declaration, a statement or a member function,
+//   and before a field, a variant or a parameter on the same line, the attributes and the
+//   member breaking onto one line each when they do not fit together.  Before a type it is
+//   inline.
+// - `=` (`binding`): the value starts on the line of the `=` when the first line of the value
+//   fits there; else, as a last resort, on the next line one level in.
+
+import fmt.build.Builder
+import fmt.build.Piece
+import fmt.build.spaced
+import fmt.doc.Break
+import fmt.doc.DocId
+import fmt.lists
+import fmt.lists.Bounds
+import fmt.lists.Style
+import fmt.literals
+import syntax.token.Tok
+import syntax.tree.Node
+
+/// A block of statements.
+pub fn block(b: &mut Builder, node: Node, pieces: []Piece, bounds: Bounds) AllocError!DocId {
+    block_in(b, node, pieces, bounds, true)
+}
+
+/// The block `node` laid out as one group, or, with `grouped` false, breaking with the group
+/// around it: a block of an `if` chain.
+pub fn block_of(b: &mut Builder, node: Node, grouped: bool) AllocError!DocId {
+    defer var pieces = b.pieces(node)?
+    let ps = pieces.as_slice()
+    let bounds = lists.bounds_of(b, node, ps) ?? {
+        let mark = b.mark()
+        b.spaced_run(ps)?
+        return b.take(mark)
+    }
+    block_in(b, node, ps, bounds, grouped)
+}
+
+fn block_in(
+    b: &mut Builder,
+    node: Node,
+    pieces: []Piece,
+    bounds: Bounds,
+    grouped: bool,
+) AllocError!DocId {
+    var elems = lists.elements(b, pieces, bounds)?
+    let open = b.piece_first(*(pieces.get(bounds.open) ?? &.Tok(b.first(node))))
+    var inline = elems.len() <= 1 and not opens_line(b, open) and not b.comments_in(node)
+    for e in elems.as_slice() {
+        if e.piece is .Kid(kid) and b.doc.spans_lines(b.doc_of(kid)) { inline = false }
+    }
+    for i in 0..elems.len() {
+        if elems.get_mut(i) is Some(e) { e.separated = false }
+    }
+    let style = Style { comma: .Never, padded: true, forced: not inline, blanks: true, grouped }
+    let id = lists.list_of(b, pieces, bounds, style, elems.as_slice())
+    elems.deinit()
+    id
+}
+
+/// True when a line break or a comment follows the token `open`.
+pub fn opens_line(b: &Builder, open: Tok) bool {
+    let next = b.next_tok(open)
+    b.starts_line(next) or b.has_comment(next)
+}
+
+/// The body of a struct, enum, union or interface, or an `extern` block, from its head to its
+/// `}`.
+pub fn body(b: &mut Builder, node: Node, pieces: []Piece, bounds: Bounds) AllocError!DocId {
+    var elems = lists.elements(b, pieces, bounds)?
+    let kind = b.kind(node)
+    let listed = kind == .StructType or kind == .EnumType or kind == .UnionType
+    var data_only = true
+    for i in 0..elems.len() {
+        let e = elems.get_mut(i) ?? break
+        let data = listed and is_data(b, e.piece)
+        e.separated = data
+        data_only = data_only and data
+    }
+    let open = b.piece_first(*(pieces.get(bounds.open) ?? &.Tok(b.first(node))))
+    let several = elems.len() > 1
+    let forced = opens_line(b, open) or
+        b.comments_in(node) or
+        (if listed { not data_only } else { several })
+    let style = Style { comma: .Add, padded: true, forced, blanks: true, grouped: true }
+    let list = lists.list_of(b, pieces, bounds, style, elems.as_slice())
+    elems.deinit()
+    let mark = b.mark()
+    b.spaced_run(pieces.slice(0, bounds.open) ?? &[])?
+    b.space()?
+    b.doc.push(list?)?
+    b.take(mark)
+}
+
+// True for a field or a variant, under its attributes and visibility.
+fn is_data(b: &Builder, piece: Piece) bool {
+    let node = if piece is .Kid(n) { n } else { return false }
+    let core = core_of(b, node)
+    b.kind(core) == .FieldDecl or b.kind(core) == .Variant
+}
+
+/// The declaration under the attributes and the visibility of `node`.
+pub fn core_of(b: &Builder, node: Node) Node {
+    var core = node
+    loop {
+        let inner = match b.kind(core) {
+            .Attr => b.syn.child(core, 1),
+            .Vis => b.syn.child(core, 0),
+            _ => None,
+        }
+        core = inner ?? break
+    }
+    core
+}
+
+/// `@name(args) target`.
+pub fn attr(b: &mut Builder, node: Node, pieces: []Piece) AllocError!DocId {
+    let target = b.syn.child(node, 1)
+    let mark = b.mark()
+    for p in pieces {
+        if p is .Kid(kid) and Some(kid) == target {
+            match attr_break(b, node) {
+                Some(kind) => b.line(kind)?,
+                None => b.space()?,
+            }
+        }
+        b.piece(p)?
+    }
+    let whole = b.take(mark)?
+    if b.parent(node) is Some(up) and b.kind(up) == .Attr { return Ok(whole) }
+    b.doc.group(whole)
+}
+
+// The line between an attribute and what it is on; `None` for a space that never breaks.
+fn attr_break(b: &Builder, node: Node) ?Break {
+    match b.kind(core_of(b, node)) {
+        .FieldDecl | .Variant | .Param | .Name | .Underscore => Some(.Space),
+        .Fn | .Family | .Const | .Test | .Bench | .Fuzz | .Comptime | .Import | .ExternBlock => {
+            Some(.Hard)
+        },
+        .Let | .Var | .Package | .Call | .BraceCall | .Attr => Some(.Hard),
+        _ => None,
+    }
+}
+
+/// `pub`, `pub(package)`, `pub(test)`, with `mut` or `destructure`, before what it is on.
+pub fn vis(b: &mut Builder, pieces: []Piece) AllocError!DocId {
+    let mark = b.mark()
+    var in_parens = false
+    for (i, p) in pieces.enumerate() {
+        let kind = b.tkind(b.piece_first(p))
+        if i > 0 and not in_parens and kind != .LParen { b.space()? }
+        if kind == .LParen { in_parens = true }
+        if kind == .RParen { in_parens = false }
+        b.piece(p)?
+    }
+    b.take(mark)
+}
+
+/// `[unsafe | extern "c"] fn name(params) result body`.
+pub fn fn_decl(b: &mut Builder, pieces: []Piece) AllocError!DocId {
+    let mark = b.mark()
+    for (i, p) in pieces.enumerate() {
+        if i > 0 and not b.is_kid(p, .Params) and not b.is_kid(p, .DistinctOptions) { b.space()? }
+        b.piece(p)?
+    }
+    b.take(mark)
+}
+
+/// `fn [name in set](params) result body`: the default spacing inside the brackets, none before
+/// the parameters, a space before what follows them.
+pub fn family(b: &mut Builder, pieces: []Piece) AllocError!DocId {
+    let mark = b.mark()
+    var after_params = false
+    for (i, p) in pieces.enumerate() {
+        if i > 0 {
+            let prev = b.tkind(b.piece_last(*(pieces.get(i - 1) ?? &p)))
+            let kind = b.tkind(b.piece_first(p))
+            if after_params or (spaced(prev, kind) and not b.is_kid(p, .Params)) { b.space()? }
+        }
+        if b.is_kid(p, .Params) { after_params = true }
+        b.piece(p)?
+    }
+    b.take(mark)
+}
+
+/// `import path [as name]`: no space inside the path.
+pub fn import_line(b: &mut Builder, pieces: []Piece) AllocError!DocId {
+    let mark = b.mark()
+    for (i, p) in pieces.enumerate() {
+        let kind = b.tkind(b.piece_first(p))
+        let prev = if i > 0 { b.tkind(b.piece_last(*(pieces.get(i - 1) ?? &p))) } else { kind }
+        if i > 0 and (kind == .KwAs or prev == .KwAs or prev == .KwImport) { b.space()? }
+        b.piece(p)?
+    }
+    b.take(mark)
+}
+
+/// A parameter: the default spacing, and a space between `:` and `..`.
+pub fn param(b: &mut Builder, pieces: []Piece) AllocError!DocId {
+    let mark = b.mark()
+    for (i, p) in pieces.enumerate() {
+        if i > 0 {
+            let prev = b.tkind(b.piece_last(*(pieces.get(i - 1) ?? &p)))
+            let kind = b.tkind(b.piece_first(p))
+            if prev == .Colon or spaced(prev, kind) and prev != .DotDot { b.space()? }
+        }
+        b.piece(p)?
+    }
+    b.take(mark)
+}
+
+/// A declaration or statement with `=`: `let`, `var`, `const`, an assignment, a field or
+/// parameter default.  The pieces before the value are spaced; the value follows `binding`'s
+/// rule.
+pub fn binding(b: &mut Builder, pieces: []Piece) AllocError!DocId {
+    let mark = b.mark()
+    var i: usize = 0
+    while i < pieces.len {
+        let p = *(pieces.get(i) ?? break)
+        let kind = b.tkind(b.piece_first(p))
+        if i > 0 and (kind.is_assign()) {
+            b.space()?
+            b.piece(p)?
+            i += 1
+            let value = *(pieces.get(i) ?? break)
+            rhs(b, value)?
+            i += 1
+            continue
+        }
+        if i > 0 {
+            let prev = b.tkind(b.piece_last(*(pieces.get(i - 1) ?? &p)))
+            if spaced(prev, kind) { b.space()? }
+        }
+        b.piece(p)?
+        i += 1
+    }
+    b.take(mark)
+}
+
+/// The value after `=`: on the same line when its first line fits there, else on the next one
+/// level in.
+pub fn rhs(b: &mut Builder, value: Piece) AllocError!void {
+    if value is .Kid(node) and b.kind(node) == .RawStrLit and literals.raw_line_count(b, node) > 1 {
+        let next = b.mark()
+        b.line(.Hard)?
+        b.piece(value)?
+        return b.indent_from(next)
+    }
+    let mark = b.mark()
+    b.space()?
+    b.piece(value)?
+    let same = b.take(mark)?
+    if b.holds_group(b.piece_first(value), b.piece_last(value)) { return b.doc.push(same) }
+    let next = b.mark()
+    b.line(.Hard)?
+    b.piece(value)?
+    let inner = b.take(next)?
+    let below = b.doc.indent(inner)?
+    let id = b.doc.choice(same, below)?
+    b.doc.push(id)
+}
