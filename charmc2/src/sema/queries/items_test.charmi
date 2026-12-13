@@ -4,13 +4,12 @@
 import base.decl.DeclId
 import base.stop.Stop
 import jobs.job.Job
-import jobs.pool.Config
-import jobs.pool.Pool
 import sema.queries.items.ItemSource
 import sema.queries.items.ItemSyntax
 import sema.queries.kit.Parsed
 import sema.queries.kit.Session
 import sema.queries.kit.Source
+import sema.queries.kit.pool_of
 import std.sync.Atomic
 import std.testing
 import std.time
@@ -18,6 +17,7 @@ import types.kit.Kit
 
 const SHAPES: []u8 =
     "pub const Point = struct {\n    x: i32,\n}\n\npub fn area(p: &Point) i32 { p.x }\n\nconst LIMIT: i32 = 4\n\ntest \"t\" {}\n"
+const SOURCES: [1]Source = [Source { module: "app.shapes", text: SHAPES }]
 
 // Declarations of `SHAPES`, one asked twice, and the name each one's syntax writes.
 const DECLS: [4][]u8 = [
@@ -54,21 +54,14 @@ fn decls_of(base: &Kit) Stop![4]DeclId {
 
 test "the items of one file read one tree; an evicted file is parsed again" (alloc: Allocator) {
     defer let base = Kit.init(alloc)?
-    defer let parsed = Parsed.init(alloc, &base, &[Source { module: "app.shapes", text: SHAPES }])?
+    defer let parsed = Parsed.init(alloc, &base, &SOURCES)?
     defer let session = Session.init(alloc, &base, &parsed)?
     defer var items = session.items(alloc, &base, &parsed)?
     testing.expect_eq(1u32, items.len())?
     let decls = decls_of(&base)?
     let module_decl = Session.decl(&base, "app.shapes")?
     defer let clock = time.manual_clock()
-    defer var pool = Pool.init(
-        alloc,
-        Config.for_threads(1),
-        &base.symbols,
-        &base.cancelled,
-        &clock,
-        None,
-    )?
+    defer var pool = pool_of(alloc, &base, &clock, 1)?
     let source = &items
     pool.run(void, fn |source, &decls, module_decl| (job) Stop!void {
         ask_all(source, &decls, job)?
@@ -84,48 +77,29 @@ test "the items of one file read one tree; an evicted file is parsed again" (all
     testing.expect_eq(1u32, items.len())?
 }
 
-test "a miss parses the file once and serves the items after it" (alloc: Allocator) {
-    defer let base = Kit.init(alloc)?
-    defer let parsed = Parsed.init(alloc, &base, &[Source { module: "app.shapes", text: SHAPES }])?
-    defer let session = Session.init(alloc, &base, &parsed)?
-    defer var items = ItemSource.init(alloc, &parsed.files, &session.decl_map)
-    testing.expect_eq(0u32, items.len())?
-    let decls = decls_of(&base)?
-    defer let clock = time.manual_clock()
-    defer var pool = Pool.init(
-        alloc,
-        Config.for_threads(1),
-        &base.symbols,
-        &base.cancelled,
-        &clock,
-        None,
-    )?
-    let source = &items
-    pool.run(void, fn |source, &decls| (job) Stop!void { ask_all(source, &decls, job) })?
-    testing.expect_eq(1u32, items.parses())?
-    testing.expect_eq(1u32, items.len())?
+// What `jobs` jobs that ask for every declaration of `DECLS` at once, on a pool of `threads`, leave.
+const Asked = struct {
+    /// Asks whose answer was missing or wrong.
+    wrong: u32,
+    /// Trees the source holds, and files it parsed.
+    trees: u32,
+    parses: u32,
 }
 
-test "two jobs that miss one file together read one tree" (alloc: Allocator) {
+fn ask_together(alloc: Allocator, threads: u32, jobs: u32) Stop!Asked {
     defer let base = Kit.init(alloc)?
-    defer let parsed = Parsed.init(alloc, &base, &[Source { module: "app.shapes", text: SHAPES }])?
+    defer let parsed = Parsed.init(alloc, &base, &SOURCES)?
     defer let session = Session.init(alloc, &base, &parsed)?
     defer var items = ItemSource.init(alloc, &parsed.files, &session.decl_map)
+    if items.len() != 0 { return Err(.Bug) }
     let decls = decls_of(&base)?
     defer let clock = time.manual_clock()
-    defer var pool = Pool.init(
-        alloc,
-        Config.for_threads(4),
-        &base.symbols,
-        &base.cancelled,
-        &clock,
-        None,
-    )?
+    defer var pool = pool_of(alloc, &base, &clock, threads)?
     let source = &items
     defer let wrong = Atomic(u32).init(0)
-    pool.run(void, fn |source, &wrong, &decls| (job) Stop!void {
-        job.scope(fn |source, &wrong, &decls| (s) Stop!void {
-            for _ in 0u32..4 {
+    pool.run(void, fn |source, &wrong, &decls, jobs| (job) Stop!void {
+        job.scope(fn |source, &wrong, &decls, jobs| (s) Stop!void {
+            for _ in 0u32..jobs {
                 s.spawn(fn |source, &wrong, &decls| (job) Stop!void {
                     // A tree freed by the loser of a race would read as garbage here.
                     if ask_all(source, &decls, job) is Err(_) { _ = wrong.fetch_add(1, .Relaxed) }
@@ -135,34 +109,25 @@ test "two jobs that miss one file together read one tree" (alloc: Allocator) {
             Ok()
         })
     })?
-    testing.expect_eq(0u32, wrong.load(.Relaxed))?
-    testing.expect_eq(1u32, items.len())?
-    testing.expect(items.parses() >= 1)?
+    Ok(Asked { wrong: wrong.load(.Relaxed), trees: items.len(), parses: items.parses() })
+}
+
+test "a miss parses the file once and serves the items after it" (alloc: Allocator) {
+    let asked = ask_together(alloc, 1, 1)?
+    testing.expect_eq(0u32, asked.wrong)?
+    testing.expect_eq(1u32, asked.parses)?
+    testing.expect_eq(1u32, asked.trees)?
+}
+
+test "two jobs that miss one file together read one tree" (alloc: Allocator) {
+    let asked = ask_together(alloc, 4, 4)?
+    testing.expect_eq(0u32, asked.wrong)?
+    testing.expect_eq(1u32, asked.trees)?
+    testing.expect(asked.parses >= 1)?
 }
 
 test "two misses of one file on a one-thread pool wait for nobody" (alloc: Allocator) {
-    defer let base = Kit.init(alloc)?
-    defer let parsed = Parsed.init(alloc, &base, &[Source { module: "app.shapes", text: SHAPES }])?
-    defer let session = Session.init(alloc, &base, &parsed)?
-    defer var items = ItemSource.init(alloc, &parsed.files, &session.decl_map)
-    let decls = decls_of(&base)?
-    defer let clock = time.manual_clock()
-    defer var pool = Pool.init(
-        alloc,
-        Config.for_threads(1),
-        &base.symbols,
-        &base.cancelled,
-        &clock,
-        None,
-    )?
-    let source = &items
-    pool.run(void, fn |source, &decls| (job) Stop!void {
-        job.scope(fn |source, &decls| (s) Stop!void {
-            for _ in 0u32..2 {
-                s.spawn(fn |source, &decls| (job) Stop!void { ask_all(source, &decls, job) })?
-            }
-            Ok()
-        })
-    })?
-    testing.expect_eq(1u32, items.len())?
+    let asked = ask_together(alloc, 1, 2)?
+    testing.expect_eq(0u32, asked.wrong)?
+    testing.expect_eq(1u32, asked.trees)?
 }
