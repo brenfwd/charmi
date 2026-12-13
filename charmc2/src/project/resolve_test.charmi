@@ -1,0 +1,365 @@
+// project.resolve_test: package graphs over a resolver made of text.
+//
+// The graph's own rules (one tag per repository, K0101 .. K0106, K0202), and the golden cases: the diagnostics of
+// `resolve` and `check_lock` rendered by `diag.human` against what the installed `charmi` printed.
+
+import base.stop.Stop
+import project.graph.*
+import project.kit.Kit
+import project.kit.render_bufs
+import project.load.Paths
+import project.lock.Lock
+import project.lockcheck.check_lock
+import project.parse.parse
+import project.report.Reporter
+import project.resolve.resolve
+import source.files.FileId
+import std.mem
+
+// A resolver over a list of packages given as text.
+const Fake = @satisfies(Resolver) struct {
+    packages: []Package,
+    file: FileId,
+    arena: Allocator,
+
+    pub fn tags(self: &Self, alloc: Allocator, url: []u8, out: &mut Paths) Stop!bool {
+        var any = false
+        for p in self.packages {
+            if p.kind == 1 and p.place == url {
+                any = true
+                if not out.contains(p.tag) { out.push(p.tag)? }
+            }
+        }
+        Ok(any)
+    }
+
+    pub fn git_manifest(
+        self: &Self,
+        alloc: Allocator,
+        url: []u8,
+        reference: []u8,
+        subdir: []u8,
+    ) Stop!?Found {
+        for p in self.packages {
+            if p.kind == 1 and p.place == url and p.tag == reference {
+                return self.make(alloc, p.text)
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn path_manifest(self: &Self, alloc: Allocator, dir: []u8) Stop!?Found {
+        for p in self.packages {
+            if p.kind == 0 and p.place == dir { return self.make(alloc, p.text) }
+        }
+        Ok(None)
+    }
+
+    pub fn toolchain_manifest(self: &Self, alloc: Allocator, name: []u8) Stop!?Found {
+        for p in self.packages {
+            if p.kind == 2 and p.place == name { return self.make(alloc, p.text) }
+        }
+        Ok(None)
+    }
+
+    fn make(self: &Self, alloc: Allocator, text: []u8) Stop!?Found {
+        var rep = Reporter.init(self.arena, self.file)
+        errdefer rep.deinit()
+        let manifest = parse(alloc, text, .Dependency, &mut rep)?
+        rep.deinit()
+        Ok(Some(Found { manifest, file: self.file }))
+    }
+}
+
+// A package of the fake resolver: a path (0), a git tag (1) or a toolchain package (2).
+const Package = struct {
+    kind: u8,
+    place: []u8,
+    tag: []u8,
+    text: []u8,
+}
+
+fn names(g: &PackageGraph) Stop!List(u8) {
+    var out = List(u8).init(g.pool.alloc)
+    errdefer out.deinit()
+    for n in g.list() {
+        out.extend_from_slice(g.bytes(n.name))?
+        match n.source {
+            .Git(p) => {
+                out.push(b'@')?
+                out.extend_from_slice(g.bytes(p.reference))?
+            },
+            _ => {},
+        }
+        out.push(b' ')?
+    }
+    Ok(out)
+}
+
+const APP: []u8 =
+    "[package]\nname = \"app\"\n[dependencies]\nutil = { path = \"../util\" }\nhttp = \"github.com/foo/http@v1.2\"\n"
+const UTIL: []u8 =
+    "[package]\nname = \"util\"\n[dependencies]\nhttp = \"github.com/foo/http@v1.0\"\n"
+const HTTP: []u8 = "[package]\nname = \"http\"\n"
+
+// The names of the packages of the graph built over `packages` for `/work/app`, then a `|`, then the codes
+// of its problems.
+fn outcome(alloc: Allocator, kit: &mut Kit, packages: []Package) Stop!List(u8) {
+    let file = kit.files.add("m", "")?
+    let fake = Fake { packages, file, arena: kit.allocator() }
+    var rep = Reporter.init(kit.allocator(), file)
+    errdefer rep.deinit()
+    let graph = resolve(alloc, &fake, "/work/app", "", &mut rep)?
+    let buf = rep.finish()
+    defer buf.deinit()
+    var out = match graph {
+        Some(g) => {
+            let listed = names(&g)
+            g.deinit()
+            listed?
+        },
+        None => List(u8).init(alloc),
+    }
+    errdefer out.deinit()
+    out.push(b'|')?
+    for d in buf.as_slice() {
+        out.extend_from_slice(d.code.text())?
+        out.push(b' ')?
+    }
+    Ok(out)
+}
+
+const URL: []u8 = "https://github.com/foo/http"
+
+fn tag_of(version: []u8) Package { Package { kind: 1, place: URL, tag: version, text: HTTP } }
+
+test "one tag per repository: the lowest that satisfies the highest requirement" (
+    alloc: Allocator,
+) {
+    var kit = Kit.init(alloc)?
+    defer kit.deinit()
+    let packages = [
+        Package { kind: 0, place: "/work/app", tag: "", text: APP },
+        Package { kind: 0, place: "/work/util", tag: "", text: UTIL },
+        tag_of("v1.0.0"),
+        tag_of("v1.2.0"),
+        tag_of("v1.5.0"),
+        tag_of("nightly"),
+    ]
+    let out = outcome(alloc, &mut kit, &packages)?
+    defer out.deinit()
+    testing.expect_eq([]u8, "app util http@v1.2.0 |", out.as_slice())?
+}
+
+test "two majors, no tag and a name that does not match are reported" (alloc: Allocator) {
+    var kit = Kit.init(alloc)?
+    defer kit.deinit()
+    let majors = [
+        Package {
+            kind: 0,
+            place: "/work/app",
+            tag: "",
+            text: "[package]\nname = \"app\"\n[dependencies]\nutil = { path = \"../util\" }\nhttp = \"github.com/foo/http@v2\"\n"
+        },
+        Package { kind: 0, place: "/work/util", tag: "", text: UTIL },
+        tag_of("v1.0.0"),
+        tag_of("v2.0.0"),
+    ]
+    let a = outcome(alloc, &mut kit, &majors)?
+    defer a.deinit()
+    testing.expect_eq([]u8, "app util http@v2.0.0 |K0102 ", a.as_slice())?
+    var other = Kit.init(alloc)?
+    defer other.deinit()
+    let missing = [
+        Package {
+            kind: 0,
+            place: "/work/app",
+            tag: "",
+            text: "[package]\nname = \"app\"\n[dependencies]\nhttp = \"github.com/foo/http@v3\"\nbad = { path = \"../bad\" }\n"
+        },
+        Package { kind: 0, place: "/work/bad", tag: "", text: "[package]\nname = \"other\"\n" },
+        tag_of("v1.0.0"),
+    ]
+    let b = outcome(alloc, &mut other, &missing)?
+    defer b.deinit()
+    testing.expect_eq([]u8, "app |K0101 K0103 ", b.as_slice())?
+}
+
+test "a cycle, the root's own name and a private host are K0101, K0101 and K0105" (
+    alloc: Allocator,
+) {
+    var kit = Kit.init(alloc)?
+    defer kit.deinit()
+    let packages = [
+        Package {
+            kind: 0,
+            place: "/work/app",
+            tag: "",
+            text: "[package]\nname = \"app\"\n[dependencies]\na = { path = \"../a\" }\nb = { path = \"../b\" }\napp = { path = \"../x\" }\n"
+        },
+        Package {
+            kind: 0,
+            place: "/work/a",
+            tag: "",
+            text: "[package]\nname = \"a\"\n[dependencies]\nb = { path = \"../b\" }\n"
+        },
+        Package {
+            kind: 0,
+            place: "/work/b",
+            tag: "",
+            text: "[package]\nname = \"b\"\n[dependencies]\na = { path = \"../a\" }\nlocal = { git = \"https://localhost/r\", tag = \"v1\" }\n"
+        },
+    ]
+    let out = outcome(alloc, &mut kit, &packages)?
+    defer out.deinit()
+    testing.expect_eq([]u8, "app a b |K0101 K0105 K0101 ", out.as_slice())?
+}
+
+const LOCK_OK: []u8 =
+    "version = 2\n\n[[package]]\nname = \"http\"\nsource = \"git+https://github.com/foo/http\"\ndependencies = []\ntag = \"v1.2.0\"\n\n[[package]]\nname = \"util\"\nsource = \"path+../util\"\ndependencies = [\"http\"]\n"
+const LOCK_OLD: []u8 =
+    "version = 2\n\n[[package]]\nname = \"http\"\nsource = \"git+https://github.com/foo/http\"\ndependencies = []\ntag = \"v1.0.0\"\n"
+
+test "a lock covers the graph it was made for, and a stale one is K0202" (alloc: Allocator) {
+    var kit = Kit.init(alloc)?
+    defer kit.deinit()
+    let file = kit.files.add("m", "")?
+    let packages = [
+        Package { kind: 0, place: "/work/app", tag: "", text: APP },
+        Package { kind: 0, place: "/work/util", tag: "", text: UTIL },
+        tag_of("v1.0.0"),
+        tag_of("v1.2.0"),
+    ]
+    let fake = Fake { packages: &packages, file, arena: kit.allocator() }
+    var rep = Reporter.init(kit.allocator(), file)
+    errdefer rep.deinit()
+    let graph = resolve(alloc, &fake, "/work/app", "", &mut rep)?
+        ?? return Err(testing.fail("no graph"))
+    defer graph.deinit()
+    var lock_kit = Kit.init(alloc)?
+    defer lock_kit.deinit()
+    let good = lock_kit.lock("charmi.lock", LOCK_OK)?
+    defer good.deinit()
+    testing.expect(check_lock(alloc, &graph, &good.lock, &mut rep)?)?
+    var old_kit = Kit.init(alloc)?
+    defer old_kit.deinit()
+    let old = old_kit.lock("old.lock", LOCK_OLD)?
+    defer old.deinit()
+    testing.expect(not check_lock(alloc, &graph, &old.lock, &mut rep)?)?
+    let buf = rep.finish()
+    defer buf.deinit()
+    testing.expect_eq(2usize, buf.len())?
+}
+
+const GOLDEN = @embed_dir("golden")
+const REPO: []u8 = "file:///tmp/golden/repo"
+
+// The expected text of a golden case: the file without its header line.
+fn golden_text(name: []u8) []u8 {
+    let text = GOLDEN.get(name) ?? ""
+    if not mem.starts_with(text, "# ") { return text }
+    let end = mem.index_of(u8, text, b'\n') ?? return ""
+    text.slice(end + 1, text.len) ?? ""
+}
+
+fn path_pkg(text: []u8, dir: []u8) Package { Package { kind: 0, place: dir, tag: "", text } }
+
+fn repo_tag(version: []u8) Package { Package { kind: 1, place: REPO, tag: version, text: HTTP } }
+
+// The rendering of the diagnostics of resolving the case's root manifest at `root`, then checking an empty lock.
+fn render_graph(alloc: Allocator, root: []u8, toml: []u8, others: []Package, lock: bool) Stop!List(
+    u8,
+) {
+    var kit = Kit.init(alloc)?
+    defer kit.deinit()
+    let file = kit.files.add("charmi.toml", toml)?
+    let arena = kit.allocator()
+    var packages = List(Package).init(arena)
+    defer packages.deinit()
+    packages.push(Package { kind: 0, place: root, tag: "", text: toml })?
+    packages.extend_from_slice(others)?
+    let fake = Fake { packages: packages.as_slice(), file, arena }
+    var rep = Reporter.init(arena, file)
+    let graph = match resolve(alloc, &fake, root, "file", &mut rep) {
+        Ok(g) => g,
+        Err(e) => {
+            rep.deinit()
+            return Err(e)
+        },
+    }
+    if graph is Some(g) {
+        if lock { check_empty_lock(arena, &g, &mut rep) }
+        g.deinit()
+    }
+    let buf = rep.finish()
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    render_bufs(arena, &kit.files, buf, None, &mut out)?
+    Ok(out)
+}
+
+// A lock with no package covers no git dependency.
+fn check_empty_lock(arena: Allocator, g: &PackageGraph, rep: &mut Reporter) void {
+    let lock = Lock.empty(arena)
+    let _ = check_lock(arena, g, &lock, rep)
+    lock.deinit()
+}
+
+fn expect_golden(env: &Env, name: []u8, root: []u8, others: []Package, lock: bool) Stop!bool {
+    let alloc = env.allocator()
+    var toml_name = List(u8).init(alloc)
+    defer toml_name.deinit()
+    toml_name.extend_from_slice("graph_")?
+    toml_name.extend_from_slice(name)?
+    var human_name = List(u8).init(alloc)
+    defer human_name.deinit()
+    human_name.extend_from_slice(toml_name.as_slice())?
+    human_name.extend_from_slice(".human")?
+    toml_name.extend_from_slice(".toml")?
+    let toml = GOLDEN.get(toml_name.as_slice()) ?? ""
+    let got = render_graph(alloc, root, toml, others, lock)?
+    defer got.deinit()
+    if got.as_slice() == golden_text(human_name.as_slice()) { return Ok(true) }
+    env.eprintln("=== graph_{}\n{}=== end", name, got.as_slice())
+    Ok(false)
+}
+
+test "the graph diagnostics render as the installed compiler printed them" (env: &Env) {
+    var ok = true
+    ok = expect_golden(env, "dep_not_found", "/tmp/golden/work/dep_not_found/p", &[], false)? and ok
+    ok = expect_golden(
+        env,
+        "dep_name_mismatch",
+        "/tmp/golden/work/dep_name_mismatch/p",
+        &[path_pkg("[package]\nname = \"other\"\n", "/tmp/golden/work/dep_name_mismatch/u")],
+        false,
+    )? and
+        ok
+    ok = expect_golden(
+        env,
+        "dep_root_name",
+        "/tmp/golden/work/dep_root_name/p",
+        &[path_pkg("[package]\nname = \"p\"\n", "/tmp/golden/work/dep_root_name/u")],
+        false,
+    )? and
+        ok
+    ok = expect_golden(
+        env,
+        "dep_dev_version",
+        "/tmp/golden/work2/dep_dev_version/p",
+        &[
+            path_pkg(
+                "[package]\nname = \"foo\"\nversion = \"1.0.0\"\n",
+                "/tmp/golden/work2/dep_dev_version/u",
+            )
+        ],
+        false,
+    )? and
+        ok
+    let tags = [repo_tag("v1.0.0"), repo_tag("v1.0.0-rc1"), repo_tag("v2.0.0")]
+    ok = expect_golden(env, "two_majors", "/tmp/golden/work3/two_majors/p", &tags, false)? and ok
+    ok = expect_golden(env, "no_tag", "/tmp/golden/work3/no_tag/p", &tags, false)? and ok
+    ok = expect_golden(env, "pre_mix", "/tmp/golden/work3/pre_mix/p", &tags, false)? and ok
+    ok = expect_golden(env, "lock_missing", "/tmp/golden/work3/lock_missing/p", &tags, true)? and ok
+    testing.expect(ok)?
+}

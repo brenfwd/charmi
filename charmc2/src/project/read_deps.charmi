@@ -42,22 +42,32 @@ pub fn read_dependencies(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!Rows {
 
 fn read_dependency(r: &mut Reader, m: &mut Manifest, t: Tab, item: Item) Stop!?Dependency {
     let range = r.item_range(item)
-    if not refs.valid_dependency_key(r.item_name(item)) {
-        r.say_at(
-            range,
-            fmt(
-                "`{}` is not a package key: write an identifier that is not a keyword or `std`, with `_` for `-`",
-                r.item_name(item),
-            ),
-        )
-    }
+    let pool = r.strings
+    let name = toml.bytes_of(pool, item.key)
+    check_key(r, name, range)
     if item.kind == .Str {
         let s = r.item_str(t, item) ?? return Ok(None)
-        return read_dependency_string(r, item, s, range)
+        return read_dependency_string(r, t.name, item, s, range)
+    }
+    if item.kind != .Table {
+        r.say_with(
+            range,
+            fmt(
+                "`{}.{}` in `charmi.toml` must be a table such as `{} = {{ path = \"../\" }}`",
+                t.name,
+                name,
+                name,
+            ),
+            "not a table",
+            fmt(
+                "a dependency is `{{ path = \"DIR\" }}` or `{{ git = \"URL\", rev = \"HASH\" }}` (spec 7.6)",
+            ),
+        )
+        return Ok(None)
     }
     let dt = r.item_table(t, item, "dependencies.NAME") ?? return Ok(None)
     let source = read_source(r, dt, t.name, item.key, range)? ?? return Ok(None)
-    let version = read_version(r, dt)
+    let version = read_version(r, dt, t.name, item.key, range)
     let d = Dependency {
         name: item.key,
         source,
@@ -67,14 +77,85 @@ fn read_dependency(r: &mut Reader, m: &mut Manifest, t: Tab, item: Item) Stop!?D
         default_features: fields.flag(r, dt, "default-features", true),
         range,
     }
-    r.finish(dt, "K0001", DEP_KEYS)
-    check_toolchain(r, d)
+    unknown_keys(r, dt, t.name, item.key, range)?
     Ok(Some(d))
 }
 
+// A dependency key is an identifier that is not `std`: `-` is written `_`.
+fn check_key(r: &mut Reader, name: []u8, range: Range) void {
+    if refs.valid_dependency_key(name) { return }
+    if name == "std" {
+        r.say_with(
+            range,
+            fmt("the dependency key `std` in `charmi.toml` is `std`, the standard library"),
+            "not a package name",
+            fmt("the key is the module path the dependency's modules start with, e.g. `http`"),
+        )
+    } else if mem.index_of(u8, name, b'-').is_some() {
+        r.say_with(
+            range,
+            fmt("the dependency key `{}` in `charmi.toml` has a `-`", name),
+            "not a package name",
+            fmt("write `{}`: the key is the dependency's name with `-` as `_`", underscored(name)),
+        )
+    } else {
+        r.say_with(
+            range,
+            fmt("the dependency key `{}` in `charmi.toml` is not an identifier", name),
+            "not a package name",
+            fmt("the key is the module path the dependency's modules start with, e.g. `http`"),
+        )
+    }
+}
+
+// `a-b` as `a_b`, for a help line.
+const Underscored = struct {
+    name: []u8,
+
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        for c in self.name { w.write_all(if c == b'-' { "_" } else { &[c] })? }
+        Ok()
+    }
+}
+
+fn underscored(name: []u8) Underscored { Underscored { name } }
+
+// Keys of a dependency table that nobody read.
+fn unknown_keys(r: &mut Reader, dt: Tab, owner: []u8, key: toml.Text, at: Range) Stop!void {
+    var entries = List(u32).init(r.alloc)
+    defer entries.deinit()
+    r.unread_entries(dt, &mut entries)?
+    let pool = r.strings
+    for e in &entries {
+        let unknown = toml.bytes_of(pool, r.entry_key(e))
+        r.say_with(
+            at,
+            fmt(
+                "unknown key `{}` in `{}.{}` of `charmi.toml`",
+                unknown,
+                owner,
+                toml.bytes_of(pool, key),
+            ),
+            "unknown dependency key",
+            fmt(
+                "a dependency takes `path`, `git` with one of `rev` / `tag` / `branch` and an optional `subdir`, `version`, `optional`, `features` and `default-features`",
+            ),
+        )
+    }
+    Ok()
+}
+
 // The string form: "toolchain", or "host/user/repo@vX".
-fn read_dependency_string(r: &mut Reader, item: Item, s: toml.Text, range: Range) Stop!?Dependency {
+fn read_dependency_string(
+    r: &mut Reader,
+    owner: []u8,
+    item: Item,
+    s: toml.Text,
+    range: Range,
+) Stop!?Dependency {
     let text = r.bytes(s)
+    let pool = r.strings
+    let name = toml.bytes_of(pool, item.key)
     if text == "toolchain" {
         let d = Dependency {
             name: item.key,
@@ -85,31 +166,41 @@ fn read_dependency_string(r: &mut Reader, item: Item, s: toml.Text, range: Range
             default_features: true,
             range
         }
-        check_toolchain(r, d)
+        check_toolchain(r, owner, d)
         return Ok(Some(d))
     }
-    let at = last_at(text) ?? {
-        r.say_at(
-            range,
-            fmt("dependency `{}` must name a version: `host/user/repo@v1.2`", r.item_name(item)),
-        )
-        return Ok(None)
+    let wanted = match last_at(text) {
+        Some(at) => version.parse_requirement(
+            subtext(s, at + 1, text.len),
+            text.slice(at + 1, text.len) ?? "",
+        ),
+        None => None,
+    }
+    let (at, req) = match (last_at(text), wanted) {
+        (Some(a), Some(w)) => (a, w),
+        _ => {
+            r.say_with(
+                range,
+                fmt(
+                    "the dependency `{}.{}` in `charmi.toml` has no `@vX.Y` requirement",
+                    owner,
+                    name,
+                ),
+                "not a requirement",
+                fmt(
+                    "write `\"github.com/user/repo@v1.4\"`: the repository and the lowest tag that works",
+                ),
+            )
+            return Ok(None)
+        },
     }
     let repo = text.slice(0, at) ?? ""
-    let req = text.slice(at + 1, text.len) ?? ""
-    let wanted = version.parse_requirement(subtext(s, at + 1, text.len), req) ?? {
-        r.say_at(
-            range,
-            fmt("`{}` is not a version requirement; write `vX`, `vX.Y` or `vX.Y.Z`", req),
-        )
-        return Ok(None)
-    }
     let url = subtext(s, 0, repo.len)
     let git = Git { url, shorthand: not has_scheme(repo), reference: .Free, subdir: None }
     Ok(Some(Dependency {
         name: item.key,
         source: .Git(git),
-        version: Some(wanted),
+        version: Some(req),
         optional: false,
         features: Rows.NONE,
         default_features: true,
@@ -118,7 +209,7 @@ fn read_dependency_string(r: &mut Reader, item: Item, s: toml.Text, range: Range
 }
 
 // A URL with a scheme, or `host:path`, is kept as written.
-fn has_scheme(repo: []u8) bool { mem.index_of(repo, b':').is_some() }
+fn has_scheme(repo: []u8) bool { mem.index_of(u8, repo, b':').is_some() }
 
 fn last_at(s: []u8) ?usize {
     var i = s.len
@@ -135,27 +226,40 @@ fn subtext(t: toml.Text, lo: usize, hi: usize) toml.Text {
 }
 
 // A dependency named "toolchain" must be a first-party package.
-fn check_toolchain(r: &mut Reader, d: Dependency) void {
+fn check_toolchain(r: &mut Reader, owner: []u8, d: Dependency) void {
     if d.source != .Toolchain { return }
     let name = r.bytes(d.name)
     for p in &FIRST_PARTY { if p == name { return } }
-    r.say_at(
+    r.say_with(
         d.range,
         fmt(
-            "`{}` is not a package the toolchain ships; the first-party packages are errors, image, linalg, pdf, wasm, web",
+            "the dependency `{}.{}` in `charmi.toml` asks the toolchain for `{}`, which is not a first-party package",
+            owner,
             name,
+            name,
+        ),
+        "not a first-party package",
+        fmt(
+            "the toolchain ships the packages `errors`, `image`, `linalg`, `pdf`, `wasm`, `web`; another package is a path or a git URL: `charmi add ../dir` or `charmi add host/user/repo`",
         ),
     )
 }
 
-// `path`, or `git` with a pin: exactly one source.
+// `path`, or `git` with exactly one ref: exactly one source.
 fn read_source(r: &mut Reader, dt: Tab, owner: []u8, key: toml.Text, range: Range) Stop!?DepSource {
+    let pool = r.strings
+    let name = toml.bytes_of(pool, key)
     let path = r.str(dt, "path")
     let url = r.str_at(dt, "git")
     let has_path = r.find(dt, "path").is_some()
     let has_git = r.find(dt, "git").is_some()
     if has_path and has_git {
-        r.say_at(range, fmt("a dependency has `path` or `git`, not both"))
+        r.say_with(
+            range,
+            fmt("`{}.{}` in `charmi.toml` has both `path` and `git`", owner, name),
+            "two sources",
+            fmt("a dependency has one source: remove one of them"),
+        )
         return Ok(None)
     }
     if has_path {
@@ -163,42 +267,73 @@ fn read_source(r: &mut Reader, dt: Tab, owner: []u8, key: toml.Text, range: Rang
         return Ok(path.map(DepSource.Path))
     }
     if not has_git {
-        r.say_at(range, fmt("a dependency table needs `path` or `git`"))
+        r.say_with(
+            range,
+            fmt("`{}.{}` in `charmi.toml` has neither `path` nor `git`", owner, name),
+            "no source",
+            fmt("write `{} = {{ path = \"../{}\" }}`", name, name),
+        )
         return Ok(None)
     }
     let (u, at) = url ?? return Ok(None)
     if not refs.valid_git_url(r.bytes(u)) {
-        r.say_at(at, fmt("`git` is not a repository URL: `{}`", r.bytes(u)))
+        r.say_with(
+            range,
+            fmt("`{}.{}.git` in `charmi.toml` {}", owner, name, refs.url_fault(r.bytes(u))),
+            "not a usable URL",
+            fmt("write e.g. `https://host/user/repo.git` or `file:///dir/repo.git`"),
+        )
         return Ok(None)
     }
-    read_git(r, dt, u, range)
+    read_git(r, dt, u, owner, key, range)
 }
 
-// A git dependency: at most one of `rev`, `tag` and `branch`, each a valid name, and a pin or a version.
-fn read_git(r: &mut Reader, dt: Tab, url: toml.Text, range: Range) Stop!?DepSource {
+// A git dependency: exactly one of `rev`, `tag` and `branch`, each a valid name.
+fn read_git(
+    r: &mut Reader,
+    dt: Tab,
+    url: toml.Text,
+    owner: []u8,
+    key: toml.Text,
+    range: Range,
+) Stop!?DepSource {
+    let pool = r.strings
+    let name = toml.bytes_of(pool, key)
     let rev = r.str_at(dt, "rev")
     let tag = r.str_at(dt, "tag")
     let branch = r.str_at(dt, "branch")
-    let pins = [rev.is_some(), tag.is_some(), branch.is_some()]
     var count: u32 = 0
-    for p in pins { if p { count += 1 } }
-    if count > 1 {
-        r.say_at(range, fmt("a git dependency has one of `rev`, `tag` and `branch`"))
+    for p in [rev.is_some(), tag.is_some(), branch.is_some()] { if p { count += 1 } }
+    if count != 1 {
+        r.say_with(
+            range,
+            fmt(
+                "`{}.{}` in `charmi.toml` must have exactly one of `rev`, `tag` and `branch`, found {}",
+                owner,
+                name,
+                count,
+            ),
+            "needs one ref",
+            fmt("write e.g. `rev = \"0123abc\"`, `tag = \"v1\"` or `branch = \"main\"`"),
+        )
         return Ok(None)
     }
-    if rev is Some((x, at)) and not refs.valid_rev(r.bytes(x)) {
-        r.say_at(at, fmt("`rev` is a commit hash of at least 4 hex digits, not `{}`", r.bytes(x)))
+    if rev is Some((x, _)) and not refs.valid_rev(r.bytes(x)) {
+        r.say_with(
+            range,
+            fmt(
+                "`{}.{}.rev` in `charmi.toml` must be 7 to 40 hex digits (a commit), found `{}`",
+                owner,
+                name,
+                r.bytes(x),
+            ),
+            "not a commit",
+            fmt("use `tag = \"v1\"` or `branch = \"main\"` to name a ref"),
+        )
         return Ok(None)
     }
-    let named: ?([]u8, (toml.Text, Range)) = if tag is Some(t) {
-        Some(("tag", t))
-    } else if branch is Some(b) {
-        Some(("branch", b))
-    } else {
-        None
-    }
-    if named is Some((what, (x, at))) and not refs.valid_ref_name(r.bytes(x)) {
-        r.say_at(at, fmt("`{}` is not a valid ref name: `{}`", what, r.bytes(x)))
+    if not ref_ok(r, tag, "tag", owner, name, range) or
+        not ref_ok(r, branch, "branch", owner, name, range) {
         return Ok(None)
     }
     let reference = if rev is Some((x, _)) {
@@ -211,11 +346,39 @@ fn read_git(r: &mut Reader, dt: Tab, url: toml.Text, range: Range) Stop!?DepSour
         GitRef.Free
     }
     let subdir = r.str(dt, "subdir")
-    if reference == .Free and r.find(dt, "version").is_none() {
-        r.say_at(range, fmt("a git dependency needs `rev`, `tag`, `branch` or `version`"))
-        return Ok(None)
-    }
     Ok(Some(.Git(Git { url, shorthand: false, reference, subdir })))
+}
+
+// A tag or branch name that git accepts; otherwise `K0001`.
+fn ref_ok(
+    r: &mut Reader,
+    ref: ?(toml.Text, Range),
+    what: []u8,
+    owner: []u8,
+    name: []u8,
+    at: Range,
+) bool {
+    let (x, _) = ref ?? return true
+    if refs.valid_ref_name(r.bytes(x)) { return true }
+    r.say_with(
+        at,
+        fmt(
+            "`{}.{}.{}` in `charmi.toml` {}: `{}`",
+            owner,
+            name,
+            what,
+            refs.ref_fault(r.bytes(x)),
+            r.bytes(x),
+        ),
+        if what == "tag" { "not a tag name" } else { "not a branch name" },
+        fmt(
+            "write the name of an existing {}, such as `{} = \"{}\"`",
+            what,
+            what,
+            if what == "tag" { "v1" } else { "main" },
+        ),
+    )
+    false
 }
 
 // `rev`, `tag` and `branch` pin a git ref and `subdir` picks a directory of a repository: none goes with `path`.
@@ -225,19 +388,22 @@ fn refuse_refs(r: &mut Reader, dt: Tab, owner: []u8, key: toml.Text, range: Rang
     if r.find(dt, "rev").is_some() or
         r.find(dt, "tag").is_some() or
         r.find(dt, "branch").is_some() {
-        r.say_at(
+        r.say_with(
             range,
             fmt(
                 "`{}.{}` in `charmi.toml` is a path dependency with `rev`, `tag` or `branch`",
                 owner,
                 name,
             ),
+            "a ref of a path",
+            fmt("remove the ref, or use `git`"),
         )
-        r.rep.add_help(fmt("remove the ref, or use `git`"))
     }
     if r.find(dt, "subdir").is_some() {
-        r.say_at(range, fmt("`{}.{}` in `charmi.toml` has `subdir` without `git`", owner, name))
-        r.rep.add_help(
+        r.say_with(
+            range,
+            fmt("`{}.{}` in `charmi.toml` has `subdir` without `git`", owner, name),
+            "`subdir` of no repository",
             fmt(
                 "`subdir` picks a directory of a `git` repository; for a local package, put the directory in `path`",
             ),
@@ -246,11 +412,22 @@ fn refuse_refs(r: &mut Reader, dt: Tab, owner: []u8, key: toml.Text, range: Rang
 }
 
 // `version = "1.2"`: a caret requirement.
-fn read_version(r: &mut Reader, dt: Tab) ?Requirement {
-    let (t, at) = r.str_at(dt, "version") ?? return None
+fn read_version(r: &mut Reader, dt: Tab, owner: []u8, key: toml.Text, at: Range) ?Requirement {
+    let (t, _) = r.str_at(dt, "version") ?? return None
     let req = version.parse_requirement(t, r.bytes(t))
     if req.is_none() {
-        r.say_at(at, fmt("`version` is `{}`; write `1`, `1.2` or `1.2.3`", r.bytes(t)))
+        let pool = r.strings
+        r.say_with(
+            at,
+            fmt(
+                "`{}.{}.version` in `charmi.toml` must be a version requirement such as `\"1.2\"`, found `{}`",
+                owner,
+                toml.bytes_of(pool, key),
+                r.bytes(t),
+            ),
+            "not a version requirement",
+            fmt("digits separated by dots, optionally after `^`"),
+        )
     }
     req
 }
@@ -262,16 +439,21 @@ pub fn read_patches(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
     r.items(t, &mut items)?
     let first = m.patch_rows.len().truncate(u32)
     for item in &items {
-        let pt = r.item_table(t, item, "patch.NAME") ?? continue
-        let path = r.str(pt, "path")
-        r.finish(pt, "K0001", "path")
-        match path {
-            Some(p) => m.patch_rows.push(Patch {
+        let found = read_dependency(r, m, t, item)? ?? continue
+        match found.source {
+            .Path(p) => m.patch_rows.push(Patch {
                 name: item.key,
                 path: p,
                 range: r.item_range(item)
             })?,
-            None => r.say_at(r.item_range(item), fmt("a `[patch]` entry is `{{ path = \"..\" }}`")),
+            _ => r.say_with(
+                r.item_range(item),
+                fmt(
+                    "a `[patch]` entry is `{{ path = \"..\" }}`: it replaces a dependency by a local directory",
+                ),
+                "not a path",
+                fmt("write `NAME = {{ path = \"../dir\" }}`"),
+            ),
         }
     }
     m.set_patches(Rows { first, len: m.patch_rows.len().truncate(u32) - first })
@@ -285,9 +467,14 @@ pub fn read_features(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
     let first = m.feature_rows.len().truncate(u32)
     for item in &items {
         if item.kind != .Array {
-            r.say_at(
-                r.item_range(item),
-                fmt("feature `{}` must be a list of names", r.item_name(item)),
+            let pool = r.strings
+            let _ = r.expect(
+                t,
+                toml.bytes_of(pool, item.key),
+                item.entry,
+                item.kind,
+                .Array,
+                "a list of strings",
             )
             continue
         }
@@ -332,13 +519,21 @@ pub fn read_options(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
                 value: v,
                 range: r.item_range(item)
             })?,
-            None => r.say_at(
-                r.item_range(item),
-                fmt(
-                    "option `{}` is a boolean, a whole number or a one-line string",
-                    r.item_name(item),
-                ),
-            ),
+            None => {
+                let pool = r.strings
+                r.say_with(
+                    r.item_range(item),
+                    fmt(
+                        "`{}.{}` in `charmi.toml` must be `true`/`false`, a whole number or a one-line string",
+                        t.name,
+                        toml.bytes_of(pool, item.key),
+                    ),
+                    "not a boolean, integer or string",
+                    fmt(
+                        "write e.g. `max_players = 20`, `verbose = false` or `motd = \"hello\"`; the default's type is the option's type",
+                    ),
+                )
+            },
         }
     }
     m.set_options(Rows { first, len: m.option_rows.len().truncate(u32) - first })
@@ -347,38 +542,120 @@ pub fn read_options(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
 /// Checks the features against the dependencies: an unknown feature, `dep:` of a dependency that is
 /// not optional, a feature that turns itself on (`K0002`); an optional dependency no feature names (`K0107`).
 pub fn check_features(alloc: Allocator, rep: &mut Problems, m: &Manifest) Stop!void {
-    let features = m.feature_list()
-    for f in features {
+    for f in m.feature_list() {
         for item in m.items_of(&f) {
             match item {
                 .Feature(name) => if feature_index(m, m.bytes(name)).is_none() {
-                    rep.reportf(
-                        "K0002",
-                        f.range,
-                        fmt(
-                            "feature `{}` turns on `{}`, which is not a feature",
-                            m.bytes(f.name),
-                            m.bytes(name),
-                        ),
-                    )
-                    rep.add_help(fmt("the features are: {}", FeatureNames { m }))
+                    unknown_feature(rep, m, &f, m.bytes(name))
                 },
-                .Dep(name) => if optional_dependency(m, m.bytes(name)).is_none() {
-                    rep.reportf(
-                        "K0002",
-                        f.range,
-                        fmt(
-                            "feature `{}` turns on `dep:{}`, which is not an optional dependency",
-                            m.bytes(f.name),
-                            m.bytes(name),
-                        ),
-                    )
-                },
+                .Dep(name) => dep_item(rep, m, &f, m.bytes(name)),
             }
         }
     }
     check_cycles(alloc, rep, m)?
     check_unused_optional(rep, m)
+}
+
+fn unknown_feature(rep: &mut Problems, m: &Manifest, f: &Feature, name: []u8) void {
+    rep.reportf(
+        "K0002",
+        f.range,
+        fmt(
+            "feature `{}` turns on `{}`, which `charmi.toml` does not declare",
+            m.bytes(f.name),
+            name,
+        ),
+    )
+    rep.add_label(fmt("unknown feature"))
+    match closest_feature(m, name) {
+        Some(c) => rep.add_help(fmt("did you mean `{}`?  features are: {}", c, FeatureNames { m })),
+        None => rep.add_help(fmt("features are: {}", FeatureNames { m })),
+    }
+}
+
+// `dep:NAME` names an optional dependency of the package.
+fn dep_item(rep: &mut Problems, m: &Manifest, f: &Feature, name: []u8) void {
+    if optional_dependency(m, name).is_some() { return }
+    if has_dependency(m, name) {
+        rep.reportf(
+            "K0002",
+            f.range,
+            fmt(
+                "feature `{}` names `dep:{}`, but `{}` is not an optional dependency",
+                m.bytes(f.name),
+                name,
+                name,
+            ),
+        )
+        rep.add_label(fmt("not optional"))
+        rep.add_help(
+            fmt(
+                "write `optional = true` in its entry: `{} = {{ ..., optional = true }}` (a dependency every build needs needs no feature)",
+                name,
+            ),
+        )
+    } else {
+        rep.reportf(
+            "K0002",
+            f.range,
+            fmt(
+                "feature `{}` names `dep:{}`, but `charmi.toml` has no dependency `{}`",
+                m.bytes(f.name),
+                name,
+                name,
+            ),
+        )
+        rep.add_label(fmt("no such dependency"))
+        rep.add_help(
+            fmt(
+                "add it under `[dependencies]` with `optional = true`: `{} = {{ path = \"...\", optional = true }}`",
+                name,
+            ),
+        )
+    }
+}
+
+fn has_dependency(m: &Manifest, name: []u8) bool {
+    for d in m.dependency_list() { if m.bytes(d.name) == name { return true } }
+    false
+}
+
+// The declared feature nearest to `name` when it is within one third of its length (and at least one) of it.
+fn closest_feature(m: &Manifest, name: []u8) ?[]u8 {
+    var best: ?[]u8 = None
+    var best_distance: usize = name.len / 3
+    if best_distance < 1 { best_distance = 1 }
+    for f in m.feature_list() {
+        let d = edit_distance(m.bytes(f.name), name)
+        if d <= best_distance and (best.is_none() or d < best_distance) {
+            best = Some(m.bytes(f.name))
+            best_distance = d
+        }
+    }
+    best
+}
+
+// The number of single-character edits between two names.
+fn edit_distance(a: []u8, b: []u8) usize {
+    if a.len == 0 { return b.len }
+    if b.len == 0 { return a.len }
+    // names are short: the quadratic table lives on the stack
+    var prev: [64]usize = [0usize] ** 64
+    var cur: [64]usize = [0usize] ** 64
+    if a.len >= 63 or b.len >= 63 { return if a == b { 0 } else { 63 } }
+    for j in 0..(b.len + 1) { prev[j] = j }
+    for i in 0..a.len {
+        cur[0] = i + 1
+        for j in 0..b.len {
+            let same = *(a.get(i) ?? &0) == *(b.get(j) ?? &1)
+            let sub = prev[j] + (if same { 0 } else { 1 })
+            let del = prev[j + 1] + 1
+            let ins = cur[j] + 1
+            cur[j + 1] = sub.min(del).min(ins)
+        }
+        prev = cur
+    }
+    prev[b.len]
 }
 
 // The position of the feature `name`.
@@ -392,27 +669,62 @@ fn optional_dependency(m: &Manifest, name: []u8) ?Dependency {
     None
 }
 
-// A feature that reaches itself through the features it turns on.
+// A feature that reaches itself through the features it turns on; each cycle is reported at its first feature.
 fn check_cycles(alloc: Allocator, rep: &mut Problems, m: &Manifest) Stop!void {
-    let features = m.feature_list()
-    for (start, f) in features.enumerate() {
-        if reaches_itself(alloc, m, start)? {
-            rep.reportf(
+    for (start, f) in m.feature_list().enumerate() {
+        let through = cycle_through(alloc, m, start)? ?? continue
+        if earlier_member(alloc, m, start)? { continue }
+        match through {
+            Some(c) => rep.reportf(
                 "K0002",
                 f.range,
-                fmt("feature `{}` turns itself on through other features", m.bytes(f.name)),
-            )
+                fmt("feature `{}` turns itself on through `{}`", m.bytes(f.name), m.bytes(c)),
+            ),
+            None => rep.reportf(
+                "K0002",
+                f.range,
+                fmt("feature `{}` turns itself on", m.bytes(f.name)),
+            ),
         }
+        rep.add_label(fmt("a cycle of features"))
+        rep.add_help(
+            fmt("a feature lists the features it needs; remove the entry that leads back to it"),
+        )
     }
+    Ok()
 }
 
-fn reaches_itself(alloc: Allocator, m: &Manifest, start: usize) Stop!bool {
+// Whether a feature before `start` is on a cycle with it.
+fn earlier_member(alloc: Allocator, m: &Manifest, start: usize) Stop!bool {
+    for k in 0..start {
+        if reaches(alloc, m, k, start)? and reaches(alloc, m, start, k)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// None: `start` is not on a cycle; Some(None): it lists itself; Some(Some(t)): the first feature it lists that leads back.
+fn cycle_through(alloc: Allocator, m: &Manifest, start: usize) Stop!?(?toml.Text) {
+    let f = m.feature_list().get(start) ?? return Ok(None)
+    for item in m.items_of(f) {
+        let child = match item {
+            .Feature(name) => name,
+            .Dep(_) => continue,
+        }
+        let j = feature_index(m, m.bytes(child)) ?? continue
+        if j == start { return Ok(Some(None)) }
+        if reaches(alloc, m, j, start)? { return Ok(Some(Some(child))) }
+    }
+    Ok(None)
+}
+
+// Whether feature `to` is reached from feature `from` through the features each turns on.
+fn reaches(alloc: Allocator, m: &Manifest, from: usize, to: usize) Stop!bool {
     var seen = List(bool).init(alloc)
     var work = List(usize).init(alloc)
     defer seen.deinit()
     defer work.deinit()
     for _ in m.feature_list() { seen.push(false)? }
-    work.push(start)?
+    work.push(from)?
     while work.pop() is Some(i) {
         let f = m.feature_list().get(i) ?? continue
         for item in m.items_of(f) {
@@ -420,7 +732,7 @@ fn reaches_itself(alloc: Allocator, m: &Manifest, start: usize) Stop!bool {
                 .Feature(name) => feature_index(m, m.bytes(name)) ?? continue,
                 .Dep(_) => continue,
             }
-            if next == start { return Ok(true) }
+            if next == to { return Ok(true) }
             if *(seen.get(next) ?? &true) { continue }
             if seen.get_mut(next) is Some(s) { *s = true }
             work.push(next)?
@@ -432,12 +744,20 @@ fn reaches_itself(alloc: Allocator, m: &Manifest, start: usize) Stop!bool {
 fn check_unused_optional(rep: &mut Problems, m: &Manifest) Stop!void {
     for d in m.dependency_list() {
         if d.optional and not names_dep(m, m.bytes(d.name)) {
+            let name = m.bytes(d.name)
             rep.reportf(
                 "K0107",
                 d.range,
-                fmt("optional dependency `{}` is turned on by no feature", m.bytes(d.name)),
+                fmt("the optional dependency `{}` is never built: no feature turns it on", name),
             )
-            rep.add_help(fmt("add `\"dep:{}\"` to a feature", m.bytes(d.name)))
+            rep.add_label(fmt("optional, but no `dep:` entry names it"))
+            rep.add_help(
+                fmt(
+                    "add a feature under `[features]`, e.g. `{} = [\"dep:{}\"]`, or drop `optional = true`",
+                    name,
+                    name,
+                ),
+            )
         }
     }
 }
@@ -456,23 +776,33 @@ const FeatureNames = struct {
     m: &Manifest,
 
     pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
-        for (i, f) in self.m.feature_list().enumerate() {
-            if i > 0 { w.write_all(", ")? }
+        var wrote = false
+        for f in self.m.feature_list() {
+            if self.m.bytes(f.name) == "default" { continue }
+            if wrote { w.write_all(", ")? }
+            wrote = true
             w.write_all(self.m.bytes(f.name))?
         }
         Ok()
     }
 }
 
-/// A name in both `[dependencies]` and `[dev-dependencies]` is `K0001`.
+/// A package in both `[dependencies]` and `[dev-dependencies]` is `K0101` at the second entry.
 pub fn check_dependency_tables(rep: &mut Problems, m: &Manifest) Stop!void {
     for d in m.dev_dependency_list() {
         for other in m.dependency_list() {
             if m.bytes(other.name) == m.bytes(d.name) {
                 rep.reportf(
-                    "K0001",
+                    "K0101",
                     d.range,
-                    fmt("`{}` is in both `dependencies` and `dev-dependencies`", m.bytes(d.name)),
+                    fmt(
+                        "the package `{}` is in both `[dependencies]` and `[dev-dependencies]`",
+                        m.bytes(d.name),
+                    ),
+                )
+                rep.add_label(fmt("second entry"))
+                rep.add_help(
+                    fmt("a `[dependencies]` entry is visible to `tests/` too: remove this one"),
                 )
             }
         }
