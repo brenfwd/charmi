@@ -1,0 +1,138 @@
+// backend.x86_64.start_test: the start-up's instructions (`trampoline`, `cpuid`, `xgetbv`, the
+// address of a `linker` symbol, the shared state words) run on the processor.
+//
+// Exports nothing.  `fixtures/start.lir` holds one probe per instruction and `fixtures/start.c`
+// the C side: `clang` compiles it, the probes become one object with the state words defined
+// weak and hidden (`harness.program_object`), and `ld.lld` links both with LLVM-libc as a
+// static position-independent executable whose entry is the trampoline `charmi_entry`.  The C
+// side applies the relocations before `_start` runs (what the start-up module does) and its
+// `main` compares every probe with the processor's own `cpuid` and `xgetbv`, with the ELF header
+// the kernel's auxiliary vector points past, and with the linker's `_DYNAMIC`; the executable's
+// exit status says which check failed.  The test is skipped where a tool is missing or the host
+// is not x86-64 Linux.
+
+import backend.abi.runtime.CPU_FEATURES
+import backend.abi.runtime.STACK_LOW
+import backend.lir.fixture.read_fixture
+import backend.lir.inst.Class
+import backend.lir.lower.Data
+import backend.lir.read.Failure
+import backend.obj.toolchain.StaticLibc
+import backend.obj.toolchain.find_libc
+import backend.obj.toolchain.find_tool
+import backend.x86_64.harness.program_object
+import backend.x86_64.machine.X86
+import base.ctx.Ctx
+import base.stop.Stop
+import base.testctx.TestCtx
+import std.fs.TempDir
+import std.process.Command
+import std.target
+import std.testing
+import targets.features.Features
+import types.kit.Kit
+
+const PROBES: []u8 = @embed_file("fixtures/start.lir")
+const C_SIDE: []u8 = @embed_file("fixtures/start.c")
+// The entry the trampoline is.
+const ENTRY: []u8 = "charmi_entry"
+
+// The object of the probes, with the state words they name.
+fn probes_object(kit: &Kit, ctx: &Ctx) Stop!List(u8) {
+    var failure: ?Failure = None
+    let read = read_fixture(ctx, &kit.pool, &kit.decls, PROBES, &mut failure)?
+    let Some(fixture) = read else { return Err(ctx.bug("test: the probes are refused")) }
+    defer fixture.deinit()
+    let word = Class.I64.bytes()
+    let states = [
+        Data {
+            name: ctx.symbols.intern(CPU_FEATURES)?,
+            size: word,
+            storage: .Process,
+            shared: true
+        },
+        Data { name: ctx.symbols.intern(STACK_LOW)?, size: word, storage: .Thread, shared: true },
+    ]
+    program_object(ctx, fixture.functions.as_slice(), &states, &X86.init(Features.empty()))
+}
+
+// Runs `argv`; fails the test with its standard error when it does not succeed.
+fn run_tool(env: &Env, alloc: Allocator, argv: [][]u8, what: []u8) !void {
+    defer let done = env.spawner().output(alloc, &Command.init(argv))?
+    if done.status.success() and done.stderr.len() == 0 { return Ok() }
+    env.eprintln("{} failed: {:?} {}", what, done.status, done.stderr.as_slice())
+    Err(testing.fail("a tool of the build failed"))
+}
+
+test "the start-up's instructions agree with the processor in a static-pie executable" (
+    env: &Env,
+    dir: TempDir,
+) {
+    if target.arch != .X86_64 { return testing.skip("not an x86-64 host") }
+    let alloc = env.allocator()
+    let lld = find_tool(env, alloc, "ld.lld", false)?
+        ?? return testing.skip("no ld.lld: set $CHARMI_LLVM_CONFIG")
+    defer lld.deinit()
+    let clang = find_tool(env, alloc, "clang", false)?
+        ?? return testing.skip("no clang: set $CHARMI_LLVM_CONFIG")
+    defer clang.deinit()
+    let lib = find_libc(env, alloc)?
+        ?? return testing.skip("no LLVM-libc for x86-64: set $CHARMI_LLVM_LIBC")
+    defer lib.deinit()
+    defer let c = StaticLibc.init(alloc, lib.as_slice())?
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let made = probes_object(&kit, &ctx)
+    defer let object = TestCtx.result(List(u8), ctx, made)?
+    defer let probes = dir.join(alloc, "probes.o")?
+    defer let source = dir.join(alloc, "start.c")?
+    defer let c_object = dir.join(alloc, "start.o")?
+    defer let exe = dir.join(alloc, "start.exe")?
+    env.fs().write_file(probes.as_slice(), object.as_slice())?
+    env.fs().write_file(source.as_slice(), C_SIDE)?
+    run_tool(
+        env,
+        alloc,
+        &[
+            clang.as_slice(),
+            "-c",
+            "-O1",
+            "-fPIE",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-o",
+            c_object.as_slice(),
+            source.as_slice(),
+        ],
+        "clang",
+    )?
+    run_tool(
+        env,
+        alloc,
+        &[
+            lld.as_slice(),
+            "-static",
+            "-pie",
+            "--no-dynamic-linker",
+            "-e",
+            ENTRY,
+            "-o",
+            exe.as_slice(),
+            c.crt1.as_slice(),
+            c.crti.as_slice(),
+            c_object.as_slice(),
+            probes.as_slice(),
+            c.libc.as_slice(),
+            c.libm.as_slice(),
+            c.builtins.as_slice(),
+            c.crtn.as_slice(),
+        ],
+        "ld.lld",
+    )?
+    defer let ran = env.spawner().output(alloc, &Command.init(&[exe.as_slice(), "one", "two"]))?
+    if not ran.status.success() {
+        env.eprintln("start.exe: {:?} (the bits of the failed checks)", ran.status)
+    }
+    testing.expect(ran.status.success())?
+}
