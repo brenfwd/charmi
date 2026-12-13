@@ -28,6 +28,7 @@ import cir.ids.LocalId
 import cir.ids.PlaceId
 import cir.inst.Aggregate
 import cir.inst.Call
+import cir.inst.Callee
 import cir.inst.Cast
 import cir.inst.Intrinsic
 import cir.inst.Operand
@@ -678,13 +679,13 @@ fn decode_cast(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Cast) Halt!Op 
     let target = image.reprs.get(ctx, d.env, ty)?
     var aux = NO_AUX
     match v.kind {
-        .Distinct | .FromRange | .RefToRaw | .PtrToPtr | .MutToShared | .FnToPtr => return copy(
-            ctx,
-            d,
-            image,
-            v.dst,
-            &arg,
-        ),
+        .Distinct |
+            .FromRange |
+            .RefToRaw |
+            .PtrToPtr |
+            .MutToShared |
+            .FnToPtr |
+            .DropPromise => return copy(ctx, d, image, v.dst, &arg),
         .SliceToPtr => {
             // The slice's first word is its pointer.
             let to = dst(ctx, d, image, v.dst)?
@@ -818,6 +819,37 @@ fn decode_aggregate(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Aggregate
 }
 
 fn decode_call(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Call) Halt!Op {
+    let Callee.Indirect(target) = v.callee else { return decode_plain_call(ctx, d, image, v) }
+    let Some(function) = closure_function(ctx, d, &target)? else {
+        return decode_plain_call(ctx, d, image, v)
+    }
+    // A call through a closure value runs the closure's function with the closure (or the
+    // reference to it) before the arguments.
+    defer var args = List(Operand).init(ctx.alloc())
+    args.push(target)?
+    for arg in v.args { args.push(arg)? }
+    let direct = Call {
+        dst: v.dst,
+        callee: .Direct(function),
+        args: args.as_slice(),
+        in_unsafe: v.in_unsafe,
+        spawn: v.spawn,
+    }
+    decode_plain_call(ctx, d, image, &direct)
+}
+
+// The function of the closure that the callee operand `target` holds or refers to, `None` when
+// it is a function value.
+fn closure_function(ctx: &Ctx, d: &Decoder, target: &Operand) Halt!?ValueId {
+    let ty = match *target {
+        .Copy(place) | .Move(place) => place_type(ctx, d, place)?,
+        .Const(value) => d.env.types.type_of(value),
+    }
+    let closure = d.env.types.closure_of(ctx, ty)? ?? return Ok(None)
+    Ok(Some(closure.function))
+}
+
+fn decode_plain_call(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Call) Halt!Op {
     let callee = match v.callee {
         .Direct(name) => CalleeCode.Direct(image.link(name)?),
         .Indirect(target) => CalleeCode.Indirect(operand(ctx, d, image, &target)?.arg),
