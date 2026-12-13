@@ -6,20 +6,52 @@
 //
 //     lookup MODULE NAME      what NAME means in MODULE: `decl PATH`, `module PATH`,
 //                             `builtin NAME`, or `none WHY PATH..`
+//     report value|type MODULE NAME
+//                             the meaning, and the diagnostic of NAME when it has none
+//     path MODULE A.B.C       where the path ends, or `stuck` and its diagnostic
+//     access ITEM MODULE [test]
+//                             whether MODULE (in a test context with `test`) may use ITEM, and
+//                             the diagnostic when it may not
+//
+// Each diagnostic is a line below its question: code, message, the primary label in brackets,
+// the other labels in braces, the help.
+//     report value|type MODULE NAME
+//                             the diagnostic of NAME when it has no meaning, one line per
+//                             diagnostic below the question: code, message, labels, help
+//     path MODULE A.B.C       where the path ends, or its diagnostic
+//     access ITEM MODULE [test]
+//                             whether MODULE (in a test context with `test`) may use ITEM, and
+//                             the diagnostic when it may not
 
+import base.decl.DeclId
 import base.stop.Stop
+import base.sym.Sym
+import diag.buf.Buf
+import diag.diagnostic.Pos
+import index.entry.Vis
 import sema.builtin.index.RowId
 import sema.builtin.prelude.BUILTIN_TYPES
 import sema.builtin.prelude.BUILTIN_VARIANTS
 import sema.queries.host.Host
+import sema.queries.key.DeclKey
 import sema.queries.lookup.Lookup
 import sema.queries.lookup.Meaning
 import sema.queries.lookup.Named
 import sema.queries.lookup.Unfound
+import sema.queries.module_items.ModuleItems
 import sema.query.db.Db
 import sema.query.engine.Engine
 import sema.resolve.kit.in_session
 import sema.resolve.lookup.lookup
+import sema.resolve.path.path
+import sema.resolve.report.Scene
+import sema.resolve.report.Wanted
+import sema.resolve.report.report_access
+import sema.resolve.report.report_stuck
+import sema.resolve.report.report_unfound
+import sema.resolve.visible.UseSite
+import sema.resolve.visible.module_of
+import sema.resolve.visible.visible
 import sema.tt.ids.BuiltinId
 import std.mem
 import std.testing
@@ -35,23 +67,146 @@ fn ask(db: &Db(Host), line: []u8, @noescape out: &mut List(u8)) Stop!void {
     let verb = words.next() ?? return Err(.Bug)
     out.extend_from_slice(line)?
     out.extend_from_slice(": ")?
-    if verb == "lookup" {
-        ask_lookup(db, &mut words, out)?
+    var buf = Buf.for_file(db.ctx().alloc())
+    let asked = if verb == "lookup" {
+        ask_lookup(db, &mut words, out)
+    } else if verb == "report" {
+        ask_report(db, &mut words, out, &mut buf)
+    } else if verb == "path" {
+        ask_path(db, &mut words, out, &mut buf)
+    } else if verb == "access" {
+        ask_access(db, &mut words, out, &mut buf)
     } else {
-        out.extend_from_slice("unknown question")?
+        Err(.Bug)
     }
-    out.push(b'\n')?
-    Ok()
+    let rendered = render_diagnostics(&buf, out)
+    buf.deinit()
+    asked?
+    rendered
 }
 
 // `lookup MODULE NAME`.
-fn ask_lookup(db: &Db(Host), words: &mut Words, out: &mut List(u8)) Stop!void {
+fn ask_lookup(db: &Db(Host), words: &mut Words, @noescape out: &mut List(u8)) Stop!void {
+    let (scope, name) = module_and_name(db, words)?
+    render_meaning(db.host(), db.get(Lookup, Named { scope, name })?, out)
+}
+
+// `report value|type MODULE NAME`.
+fn ask_report(
+    db: &Db(Host),
+    words: &mut Words,
+    @noescape out: &mut List(u8),
+    buf: &mut Buf,
+) Stop!void {
+    let wanted: Wanted = if words.next() is Some(word) and word == "type" { .Type } else { .Value }
+    let (scope, name) = module_and_name(db, words)?
+    let meaning = db.get(Lookup, Named { scope, name })?
+    render_meaning(db.host(), meaning, out)?
+    let scene = Scene { module: scope, wanted, locals: &[], self_type: None }
+    report_unfound(db, buf, Pos.rel(0, 0), &scene, name, meaning)
+}
+
+// `path MODULE A.B.C`.
+fn ask_path(
+    db: &Db(Host),
+    words: &mut Words,
+    @noescape out: &mut List(u8),
+    buf: &mut Buf,
+) Stop!void {
+    let host = db.host()
+    let scope = module_named(db, words)?
+    let written = words.next() ?? return Err(.Bug)
+    var names = List(Sym).init(db.ctx().alloc())
+    defer names.deinit()
+    var start: usize = 0
+    for (i, byte) in written.enumerate() {
+        if byte == b'.' {
+            names.push(host.symbols.intern(written.slice(start, i) ?? "")?)?
+            start = i + 1
+        }
+    }
+    names.push(host.symbols.intern(written.slice(start, written.len) ?? "")?)?
+    let site = UseSite { module: scope, test: false }
+    match path(db, &site, names.as_slice())? {
+        .Meaning(meaning) => render_meaning(host, &meaning, out),
+        .Member(_, _) => {
+            out.extend_from_slice("member")?
+            Ok()
+        },
+        .Stuck(at, stuck) => {
+            out.extend_from_slice("stuck")?
+            let scene = Scene { module: scope, wanted: .Value, locals: &[], self_type: None }
+            report_stuck(db, buf, Pos.rel(0, 0), &scene, names.as_slice(), at, &stuck)
+        },
+    }
+}
+
+// `access ITEM MODULE [test]`.
+fn ask_access(
+    db: &Db(Host),
+    words: &mut Words,
+    @noescape out: &mut List(u8),
+    buf: &mut Buf,
+) Stop!void {
+    let host = db.host()
+    let item_path = words.next() ?? return Err(.Bug)
+    let decl = host.decls.parse_path(item_path, host.symbols)? ?? return Err(.Bug)
+    let module = module_named(db, words)?
+    let test = if words.next() is Some(word) { word == "test" } else { false }
+    let site = UseSite { module, test }
+    let owner = module_of(host, decl)
+    let items = db.get(ModuleItems, DeclKey.from(owner))?
+    var vis = Vis.Private
+    for named in items.names { if named.decl == decl { vis = named.vis } }
+    let access = visible(host, vis, owner, &site)
+    out.extend_from_slice(
+        match access {
+            .Allowed => "allowed",
+            .Private => "private",
+            .TestOnly => "test-only",
+        },
+    )?
+    report_access(db, buf, Pos.rel(0, 0), decl, access)
+}
+
+fn module_named(db: &Db(Host), words: &mut Words) Stop!DeclId {
     let host = db.host()
     let module = words.next() ?? return Err(.Bug)
+    host.decls.parse_path(module, host.symbols)?.ok_or(Stop.Bug)
+}
+
+fn module_and_name(db: &Db(Host), words: &mut Words) Stop!(DeclId, Sym) {
+    let scope = module_named(db, words)?
     let name = words.next() ?? return Err(.Bug)
-    let scope = host.decls.parse_path(module, host.symbols)? ?? return Err(.Bug)
-    let key = Named { scope, name: host.symbols.intern(name)? }
-    render_meaning(host, db.get(Lookup, key)?, out)
+    Ok((scope, db.host().symbols.intern(name)?))
+}
+
+// The end of the question's line, then a line for each diagnostic of `buf`: code, message,
+// the primary label in brackets, the other labels in braces, the help.
+fn render_diagnostics(buf: &Buf, out: &mut List(u8)) Stop!void {
+    out.push(b'\n')?
+    for d in buf.as_slice() {
+        out.extend_from_slice("  ")?
+        out.extend_from_slice(d.code.text())?
+        out.push(b' ')?
+        out.extend_from_slice(d.message)?
+        if d.primary is Some(label) {
+            out.extend_from_slice(" [")?
+            out.extend_from_slice(label.text)?
+            out.push(b']')?
+        }
+        for label in d.labels {
+            out.extend_from_slice(" {")?
+            out.extend_from_slice(label.text)?
+            out.push(b'}')?
+        }
+        if d.help is Some(help) {
+            out.extend_from_slice(" help: ")?
+            out.extend_from_slice(help)?
+        }
+        out.push(b'\n')?
+    }
+    Ok()
 }
 
 fn render_meaning(host: &Host, meaning: &Meaning, out: &mut List(u8)) Stop!void {

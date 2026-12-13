@@ -1,0 +1,476 @@
+// sema.resolve.member: the `member` query, the one member lookup (`x.name`, `T.name`).
+//
+// Exports, each imported by name (`import sema.resolve.member.member`): `member`, `SLICE_PTR`,
+// `SLICE_LEN`.
+//
+// The receiver's type is looked at level by level: a level that has no member of the name and
+// is a reference `&T` or a raw pointer `*T` is stepped through (`Step.Deref`) to `T`, until a
+// level has the name or is no reference.  At one level, in order:
+//
+//   1. a field (`x.name` only): of a struct or union by declaration index, of a tuple by its
+//      number (`t.0`), `ptr` and `len` of a slice or array (`SLICE_PTR`, `SLICE_LEN`);
+//   2. a variant of an enum (`T.name` only), by index, its payload's type as the member's;
+//   3. a written member of a nominal type (`type_of_decl`'s member table, macros aside): a method
+//      (`self` first) on a value or the type, an associated function, constant or type on the
+//      type.  A method on a value records the borrow its receiver takes (`&Self`: `Borrow`,
+//      `&mut Self`: `BorrowMut`, `Self`: nothing), from `signature`;
+//   4. a member of an interface: through a view `dyn I` (any form), or of a type parameter
+//      bounded by `I` (`comptime T: I`), by its slot in view order: the embedded interfaces'
+//      members first (each interface once, depth first, in the order they are embedded), then
+//      the interface's own methods, then its own associated constants, each in declaration
+//      order.  A method's type is its signature with `Self` as the parameter's type for a type
+//      parameter, and as `SELF` through a view;
+//   5. a built-in method or associated function of the receiver's kind (`sema.builtin`'s method
+//      table): integers, floats, options, results and hand-backs, arrays and slices, raw
+//      pointers, vectors and masks, distinct and enum types;
+//   6. a method macro of a nominal type (`x.name` only).
+// A type parameter without a bound, and the error type, have no members to know: `Unknown`.
+// A concrete type sees only its own members: an interface's default method is reached through a
+// view, a bound, or `I.method(x)` (3.5).
+//
+// The member's type: a field's or variant payload's type, a method's `fn` type when every type
+// of its signature is known; `None` for an associated constant or type (its value is
+// `const_value`'s), a built-in (it depends on the call) and a macro.  Visibility is as written;
+// a variant, an interface member and a built-in are `Pub`.
+//
+// What it reads: `type_of_decl` of the receiver's nominal type and of interfaces, `signature`
+// of a method found on a value.  Never a body.
+
+import base.decl.DeclId
+import base.stop.Stop
+import base.stop.fatal_bug
+import base.sym.Sym
+import index.entry.Vis
+import sema.builtin.index.RowId
+import sema.builtin.method_rows.ROWS
+import sema.builtin.methods.Receiver
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.key.TypeKey
+import sema.queries.member.Found
+import sema.queries.member.MemberKey
+import sema.queries.member.Resolved
+import sema.queries.member.Step
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.FieldInfo
+import sema.queries.type_of_decl.MemberKind
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.tt.ids.BuiltinId
+import types.facts.Field
+import types.facts.Shape
+import types.key as tk
+import types.key.ERROR
+import types.key.FnKey
+import types.key.Param
+import types.key.SELF
+import types.key.TypeId
+import types.key.USIZE
+
+/// The field number of `xs.ptr` on a slice or an array.
+pub const SLICE_PTR: u32 = 0
+
+/// The field number of `xs.len` on a slice or an array.
+pub const SLICE_LEN: u32 = 1
+
+/// The member a name selects on a type: the compute function of `Member`.
+pub fn member(db: &Db(Host), key: &MemberKey) Stop!Resolved {
+    var steps = List(Step).init(db.ctx().alloc())
+    defer steps.deinit()
+    var ty = key.ty
+    loop {
+        let found = at_level(db, key, ty)?
+        if not (found.found is .None(.Missing)) or key.on_type {
+            return with_steps(db, found, steps.as_slice())
+        }
+        let Some(next) = pointee(db.host(), ty) else { return Ok(found) }
+        steps.push(.Deref)?
+        ty = next
+    }
+}
+
+// What a reference or raw pointer points to; `None` for any other type.
+fn pointee(host: &Host, ty: TypeId) ?TypeId {
+    match host.pool.type_key(ty) {
+        .Ref(r) => Some(r.to),
+        .Ptr(p) => Some(p.to),
+        _ => None,
+    }
+}
+
+// The member found at one level, with the steps taken before it put in front of its own.
+fn with_steps(db: &Db(Host), found: Resolved, before: []Step) Stop!Resolved {
+    if before.len == 0 { return Ok(found) }
+    var steps = List(Step).init(db.keep())
+    errdefer steps.deinit()
+    steps.extend_from_slice(before)?
+    steps.extend_from_slice(found.steps)?
+    Ok(Resolved { found: found.found, ty: found.ty, vis: found.vis, steps: steps.leak() })
+}
+
+// The member of the name at the level `ty`, steps 1 to 6.
+fn at_level(db: &Db(Host), key: &MemberKey, ty: TypeId) Stop!Resolved {
+    let host = db.host()
+    let text = host.symbols.text(key.name)
+    match host.pool.type_key(ty) {
+        .Error => Ok(Resolved.none(.Unknown)),
+        .Nominal(n) => nominal(db, key, ty),
+        .Param(p) => match p.bound {
+            Some(iface) => iface_member(db, key.name, iface, Some(ty)),
+            None => Ok(Resolved.none(.Unknown)),
+        },
+        .Dyn(view) => iface_member(db, key.name, view.iface, None),
+        .Tuple(elems) => Ok(tuple_field(elems, text, key.on_type)),
+        .Slice(_) | .Array(_) => sequence(db, key, ty, text),
+        _ => Ok(builtin(primitive_receivers(host, ty, key.on_type), key.on_type, text)),
+    }
+}
+
+// Step 1 on a tuple: `t.0`, `t.1`, ..
+fn tuple_field(elems: []TypeId, text: []u8, on_type: bool) Resolved {
+    if on_type { return Resolved.none(.Missing) }
+    let Some(at) = number_of(text) else { return Resolved.none(.Missing) }
+    let Some(elem) = elems.get(at as usize) else { return Resolved.none(.Missing) }
+    plain(.Field(at), Some(*elem), .Pub)
+}
+
+// The number a decimal name spells (`0`, `12`); `None` for any other name.
+fn number_of(text: []u8) ?u32 {
+    if text.len == 0 or text.len > 9 { return None }
+    if text.len > 1 and text.get(0) is Some(lead) and *lead == b'0' { return None }
+    var n: u32 = 0
+    for byte in text {
+        if byte < b'0' or byte > b'9' { return None }
+        n = n * 10 + (byte - b'0') as u32
+    }
+    Some(n)
+}
+
+// Steps 1 and 5 on a slice or array: `ptr`, `len`, then the built-in methods.
+fn sequence(db: &Db(Host), key: &MemberKey, ty: TypeId, text: []u8) Stop!Resolved {
+    let host = db.host()
+    if not key.on_type and text == "len" { return Ok(plain(.Field(SLICE_LEN), Some(USIZE), .Pub)) }
+    if not key.on_type and text == "ptr" {
+        let ptr = host.pool.ptr_to(element_of(host, ty), mutable_slice(host, ty))?
+        return Ok(plain(.Field(SLICE_PTR), Some(ptr), .Pub))
+    }
+    Ok(builtin(&[Receiver.Sequence], key.on_type, text))
+}
+
+fn element_of(host: &Host, ty: TypeId) TypeId {
+    match host.pool.type_key(ty) {
+        .Slice(s) => s.of,
+        .Array(a) => a.of,
+        _ => ERROR,
+    }
+}
+
+fn mutable_slice(host: &Host, ty: TypeId) bool {
+    match host.pool.type_key(ty) {
+        .Slice(s) => s.mutable,
+        _ => false,
+    }
+}
+
+// A member that took no step.
+fn plain(found: Found, ty: ?TypeId, vis: Vis) Resolved {
+    Resolved { found, ty, vis, steps: &[] }
+}
+
+// Steps 1, 2, 3, 5 and 6 on a nominal type.
+fn nominal(db: &Db(Host), key: &MemberKey, ty: TypeId) Stop!Resolved {
+    let decl = db.get(TypeOfDecl, TypeKey.from(ty))?
+    if data_member(&decl.shape, decl.fields, key) is Some(found) { return Ok(found) }
+    for row in decl.members {
+        if row.name != key.name or row.kind == .Macro { continue }
+        if written(db, key, ty, row.kind, row.decl, row.vis)? is Some(found) { return Ok(found) }
+    }
+    if key.on_type and decl.shape is .Interface(_) {
+        return iface_member(db, key.name, ty, None)
+    }
+    let found = builtin(
+        nominal_receivers(&decl.shape, key.on_type),
+        key.on_type,
+        db.host().symbols.text(key.name),
+    )
+    if not (found.found is .None(.Missing)) or key.on_type { return Ok(found) }
+    for row in decl.members {
+        if row.name == key.name and row.kind == .Macro {
+            return Ok(plain(.Macro(row.decl), None, row.vis))
+        }
+    }
+    Ok(found)
+}
+
+// Steps 1 and 2: a field on a value, a variant on the type.
+fn data_member(shape: &Shape, fields: []FieldInfo, key: &MemberKey) ?Resolved {
+    match *shape {
+        .Struct(s) => if key.on_type { None } else { field_named(s.fields, fields, key.name) },
+        .Union(members) => if key.on_type { None } else { field_named(members, fields, key.name) },
+        .Enum(e) => {
+            if not key.on_type { return None }
+            for (i, case) in e.cases.enumerate() {
+                if case.name == key.name {
+                    return Some(plain(.Variant(i.truncate(u32)), case.payload, .Pub))
+                }
+            }
+            None
+        },
+        .Interface(_) | .ErrorSet(_) | .Distinct(_) | .Closure(_) | .Opaque => None,
+    }
+}
+
+fn field_named(shape: []Field, infos: []FieldInfo, name: Sym) ?Resolved {
+    for (i, field) in shape.enumerate() {
+        if field.name != name { continue }
+        let vis = if infos.get(i) is Some(info) { info.vis } else { Vis.Private }
+        return Some(plain(.Field(i.truncate(u32)), Some(field.ty), vis))
+    }
+    None
+}
+
+// Step 3: a written member, when the receiver's form may use it.
+fn written(
+    db: &Db(Host),
+    key: &MemberKey,
+    ty: TypeId,
+    kind: MemberKind,
+    decl: DeclId,
+    vis: Vis,
+) Stop!?Resolved {
+    match kind {
+        .Method => {
+            if key.on_type { return Ok(Some(plain(.Method(decl), fn_type(db, decl)?, vis))) }
+            let steps = receiver_steps(db, decl, ty)?
+            Ok(Some(Resolved { found: .Method(decl), ty: fn_type(db, decl)?, vis, steps }))
+        },
+        .Function => Ok(
+            if key.on_type {
+                Some(plain(.Method(decl), fn_type(db, decl)?, vis))
+            } else {
+                None
+            },
+        ),
+        .Const | .Type => Ok(if key.on_type { Some(plain(.Assoc(decl), None, vis)) } else { None }),
+        .Macro => Ok(None),
+    }
+}
+
+// The borrow a method's receiver takes from a value of `ty`.
+fn receiver_steps(db: &Db(Host), decl: DeclId, ty: TypeId) Stop![]Step {
+    let sig = db.get(Signature, DeclKey.from(decl))?
+    let Some(first) = sig.params.get(0) else { return Ok(&[]) }
+    let Some(receiver) = first.ty else { return Ok(&[]) }
+    let step: Step = match db.host().pool.type_key(receiver) {
+        .Ref(r) => if r.exclusive { .BorrowMut } else { .Borrow },
+        _ => return Ok(&[]),
+    }
+    _ = ty
+    var steps = List(Step).init(db.keep())
+    errdefer steps.deinit()
+    steps.push(step)?
+    Ok(steps.leak())
+}
+
+// The `fn` type of a function, when every type of its signature is known.
+fn fn_type(db: &Db(Host), decl: DeclId) Stop!?TypeId {
+    let sig = db.get(Signature, DeclKey.from(decl))?
+    let Some(result) = sig.result else { return Ok(None) }
+    var params = List(Param).init(db.ctx().alloc())
+    defer params.deinit()
+    for param in sig.params {
+        let Some(ty) = param.ty else { return Ok(None) }
+        if param.is_comptime { return Ok(None) }
+        params.push(Param { ty, escape: param.escape })?
+    }
+    let fn_key = tk.TypeKey.Fn(FnKey {
+        params: params.as_slice(),
+        result,
+        conv: sig.conv,
+        variadic: sig.variadic,
+    })
+    let host = db.host()
+    Ok(Some(host.pool.intern_type(db.ctx(), host.decls, fn_key)?))
+}
+
+// Step 4: the member of an interface in view order; `self_type` replaces `Self` in a method's
+// type (a type parameter), `None` keeps `SELF` (a view).
+fn iface_member(db: &Db(Host), name: Sym, iface: TypeId, self_type: ?TypeId) Stop!Resolved {
+    var order = List(TypeId).init(db.ctx().alloc())
+    defer order.deinit()
+    view_order(db, iface, &mut order)?
+    var slot: u32 = 0
+    for each in order.as_slice() {
+        let decl = db.get(TypeOfDecl, TypeKey.from(each))?
+        let .Interface(shape) = decl.shape else { continue }
+        for method in shape.methods {
+            if method.name == name {
+                let ty = with_self(db, method.sig, self_type)?
+                return Ok(plain(.Slot(slot), Some(ty), .Pub))
+            }
+            slot += 1
+        }
+        for constant in shape.consts {
+            if constant.name == name {
+                let ty = with_self(db, constant.ty, self_type)?
+                return Ok(plain(.Slot(slot), Some(ty), .Pub))
+            }
+            slot += 1
+        }
+    }
+    Ok(Resolved.none(.Missing))
+}
+
+// The interfaces of a view of `iface`, embedded ones first, each once: a depth-first walk with
+// an explicit stack of (interface, how many of its embeds are done).
+fn view_order(db: &Db(Host), iface: TypeId, order: &mut List(TypeId)) Stop!void {
+    var stack = List((TypeId, usize)).init(db.ctx().alloc())
+    defer stack.deinit()
+    stack.push((iface, 0))?
+    while stack.pop() is Some(top) {
+        let (at, done) = top
+        let decl = db.get(TypeOfDecl, TypeKey.from(at))?
+        let embeds: []TypeId = if decl.shape is .Interface(shape) { shape.embeds } else { &[] }
+        if embeds.get(done) is Some(next) {
+            stack.push((at, done + 1))?
+            if not contains(order.as_slice(), *next) and not on_stack(stack.as_slice(), *next) {
+                stack.push((*next, 0))?
+            }
+        } else if not contains(order.as_slice(), at) {
+            order.push(at)?
+        }
+    }
+    Ok()
+}
+
+fn contains(types: []TypeId, ty: TypeId) bool {
+    for each in types { if each == ty { return true } }
+    false
+}
+
+fn on_stack(stack: [](TypeId, usize), ty: TypeId) bool {
+    for each in stack { if each.0 == ty { return true } }
+    false
+}
+
+// `ty` with `SELF` replaced by `self_type` in a `fn` type's parameters and result, through any
+// chain of references, pointers, slices, arrays and options around it.
+fn with_self(db: &Db(Host), ty: TypeId, self_type: ?TypeId) Stop!TypeId {
+    let Some(replacement) = self_type else { return Ok(ty) }
+    let host = db.host()
+    let .Fn(f) = host.pool.type_key(ty) else { return replace_in(db, ty, replacement) }
+    var params = List(Param).init(db.ctx().alloc())
+    defer params.deinit()
+    for param in f.params {
+        params.push(Param { ty: replace_in(db, param.ty, replacement)?, escape: param.escape })?
+    }
+    let result = replace_in(db, f.result, replacement)?
+    let fn_key = tk.TypeKey.Fn(FnKey {
+        params: params.as_slice(),
+        result,
+        conv: f.conv,
+        variadic: f.variadic,
+    })
+    host.pool.intern_type(db.ctx(), host.decls, fn_key)
+}
+
+// `ty` with a `SELF` at the end of its chain of one-part wrappers replaced.
+fn replace_in(db: &Db(Host), ty: TypeId, replacement: TypeId) Stop!TypeId {
+    let host = db.host()
+    var wrappers = List(TypeId).init(db.ctx().alloc())
+    defer wrappers.deinit()
+    var at = ty
+    while wrapped(host, at) is Some(inner) {
+        wrappers.push(at)?
+        at = inner
+    }
+    if at != SELF { return Ok(ty) }
+    var built = replacement
+    while wrappers.pop() is Some(outer) { built = rewrap(db, outer, built)? }
+    Ok(built)
+}
+
+// What a one-part type wraps.
+fn wrapped(host: &Host, ty: TypeId) ?TypeId {
+    match host.pool.type_key(ty) {
+        .Ref(r) => Some(r.to),
+        .Ptr(p) => Some(p.to),
+        .Slice(s) => Some(s.of),
+        .Array(a) => Some(a.of),
+        .Option(of) => Some(of),
+        _ => None,
+    }
+}
+
+// The wrapper `outer` around `inner` instead of what it wrapped.
+fn rewrap(db: &Db(Host), outer: TypeId, inner: TypeId) Stop!TypeId {
+    let pool = db.host().pool
+    match pool.type_key(outer) {
+        .Ref(r) => pool.ref_to(inner, r.exclusive),
+        .Ptr(p) => pool.ptr_to(inner, p.mutable),
+        .Slice(s) => pool.slice_of(inner, s.mutable),
+        .Array(a) => pool.array_of(inner, a.len),
+        .Option(_) => pool.option_of(inner),
+        _ => Ok(outer),
+    }
+}
+
+// The receivers of the built-in table a nominal type's values or the type itself have.
+fn nominal_receivers(shape: &Shape, on_type: bool) []Receiver {
+    match *shape {
+        .Distinct(d) => if on_type { &[Receiver.DistinctType] } else { &[Receiver.DistinctInt] },
+        .Enum(_) => if on_type { &[Receiver.EnumType] } else { &[] },
+        .Struct(_) | .Union(_) | .Interface(_) | .ErrorSet(_) | .Closure(_) | .Opaque => &[],
+    }
+}
+
+// The receivers of the built-in table a structural type's values or the type itself have.
+fn primitive_receivers(host: &Host, ty: TypeId, on_type: bool) []Receiver {
+    match host.pool.type_key(ty) {
+        .Int(_) | .Range(_) | .ComptimeInt => if on_type {
+            &[Receiver.IntType]
+        } else {
+            &[Receiver.Int]
+        },
+        .Float(_) | .ComptimeFloat => if on_type {
+            &[Receiver.FloatType]
+        } else {
+            &[Receiver.Float]
+        },
+        .Option(_) => &[Receiver.Option],
+        .ErrorUnion(e) => if host.pool.type_key(e.err) is .Tuple(_) {
+            &[Receiver.HandBack, Receiver.Result]
+        } else {
+            &[Receiver.Result]
+        },
+        .Ptr(_) => &[Receiver.Pointer],
+        .Vector(v) => if on_type { &[Receiver.VectorType] } else { vector_receiver(host, v.of) },
+        _ => &[],
+    }
+}
+
+fn vector_receiver(host: &Host, lane: TypeId) []Receiver {
+    match host.pool.type_key(lane) {
+        .Float(_) => &[Receiver.FloatVector],
+        .Bool => &[Receiver.Mask],
+        _ => &[Receiver.IntVector],
+    }
+}
+
+// Step 5: the first row of the built-in table named `text` for one of `receivers`.
+fn builtin(receivers: []Receiver, associated: bool, text: []u8) Resolved {
+    for receiver in receivers {
+        for (i, row) in ROWS.enumerate() {
+            if row.associated != associated or row.name != text { continue }
+            for have in row.receivers {
+                if have == receiver { return plain(.Builtin(method_id(i)), None, .Pub) }
+            }
+        }
+    }
+    Resolved.none(.Missing)
+}
+
+fn method_id(row: usize) BuiltinId {
+    let raw = RowId { table: .Method, row: row.truncate(u16) }.raw()
+    BuiltinId.try_from(raw) ?? fatal_bug("a row id is never the niche")
+}
