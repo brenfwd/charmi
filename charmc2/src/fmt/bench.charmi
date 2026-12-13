@@ -14,87 +14,106 @@
 // 303 ms, which puts this version near 190 ms (about 950k lines/s) unloaded.
 
 import base.ctx.Ctx
-import base.ctx.Scratch
 import base.stop.Stop
-import base.symbols.Symbols
+import base.testctx.TestCtx
 import diag.buf.Buf
 import fmt.format.Options
 import fmt.format.format
 import source.anchor.Anchors
+import source.files.FileId
 import source.files.Files
 import std.bench
-import std.sync.Atomic
 import syntax.parser.parse
 import syntax.testkit.Paths
 import syntax.testkit.walk
 
-// Adds every file of the standard library to `files`.
-fn load(env: &Env, files: &mut Files) !void {
-    let alloc = env.allocator()
-    defer var paths = Paths.init(alloc)
-    walk(env.fs(), alloc, &["../std"], &mut paths)?
-    var lines: usize = 0
-    for entry in &paths.entries {
-        if entry.is_dir { continue }
-        let file = files.add_owned(
-            paths.path(entry),
-            env.fs().read_file(alloc, paths.path(entry))?,
-        )?
-        for c in files.bytes(file) { if c == b'\n' { lines += 1 } }
+// The files of the standard library, and what a job context borrows to work on them.
+const Std = linear struct {
+    files: Files,
+    kit: TestCtx,
+
+    // Reads every file of the standard library; prints how many files and lines that is.
+    fn load(env: &Env) !Std {
+        let alloc = env.allocator()
+        var files = Files.init(alloc, Anchors.init(alloc))
+        errdefer files.deinit()
+        defer var paths = Paths.init(alloc)
+        walk(env.fs(), alloc, &["../std"], &mut paths)?
+        var lines: usize = 0
+        for entry in &paths.entries {
+            if entry.is_dir { continue }
+            let file = files.add_owned(
+                paths.path(entry),
+                env.fs().read_file(alloc, paths.path(entry))?,
+            )?
+            for c in files.bytes(file) { if c == b'\n' { lines += 1 } }
+        }
+        env.eprintln("std: {} files, {} lines", files.len(), lines)
+        let kit = TestCtx.init(alloc)?
+        Ok(Std { files, kit })
     }
-    env.eprintln("std: {} files, {} lines", files.len(), lines)
-    Ok()
+
+    fn deinit(self: Std) void {
+        let Std { files, kit } = self
+        kit.deinit()
+        files.deinit()
+    }
+
+    // Runs `pass` on every file, each in a job context of its own on a freshly reset scratch;
+    // the sum of what each file's pass returns.
+    fn each_file(self: &mut Std, alloc: Allocator, pass: Pass) Stop!usize {
+        var total: usize = 0
+        for file in self.files.ids().iter() {
+            self.kit.scratch.reset()
+            let ctx = self.kit.ctx()
+            var diagnostics = Buf.for_file(self.kit.scratch.allocator())
+            let counted = match pass {
+                .Format => format_one(&ctx, alloc, &self.files, file, &mut diagnostics),
+                .Parse => parse_one(&ctx, &self.files, file, &mut diagnostics),
+            }
+            diagnostics.deinit()
+            _ = ctx.finish()
+            total += counted?
+        }
+        Ok(total)
+    }
+}
+
+// What a benchmark does to each file.
+const Pass = enum { Format, Parse }
+
+// Formats `file`; 1 when that changes it.
+fn format_one(
+    ctx: &Ctx,
+    alloc: Allocator,
+    files: &Files,
+    file: FileId,
+    diagnostics: &mut Buf,
+) Stop!usize {
+    let formatted = format(ctx, alloc, files, file, Options {}, diagnostics)?
+    let changed: usize = if &formatted is .Changed(_) { 1 } else { 0 }
+    formatted.deinit()
+    Ok(changed)
+}
+
+// Parses `file` in the job's scratch; its number of tokens.
+fn parse_one(ctx: &Ctx, files: &Files, file: FileId, diagnostics: &mut Buf) Stop!usize {
+    let tree = parse(ctx, ctx.alloc(), files, file, diagnostics)?
+    let tokens = tree.token_count()
+    tree.deinit()
+    Ok(tokens as usize)
 }
 
 bench "format std" (env: &Env) {
-    let alloc = env.allocator()
-    defer var files = Files.init(alloc, Anchors.init(alloc))
-    load(env, &mut files)?
-    defer var scratch = Scratch.init(alloc)?
-    defer let symbols = Symbols.init()?
-    defer let cancelled = Atomic(bool).init(false)
+    defer var std = Std.load(env)?
     measure {
-        var changed: usize = 0
-        for file in files.ids().iter() {
-            let ctx = Ctx.init(&scratch, &symbols, &cancelled)
-            var diagnostics = Buf.for_file(scratch.allocator())
-            let result = format(&ctx, alloc, &files, file, Options {}, &mut diagnostics)
-            diagnostics.deinit()
-            _ = ctx.finish()
-            let formatted = result?
-            if &formatted is .Changed(_) { changed += 1 }
-            formatted.deinit()
-            scratch.reset()
-        }
-        _ = bench.keep(changed)
+        _ = bench.keep(std.each_file(env.allocator(), .Format)?)
     }
 }
 
 bench "parse std" (env: &Env) {
-    let alloc = env.allocator()
-    defer var files = Files.init(alloc, Anchors.init(alloc))
-    load(env, &mut files)?
-    defer var scratch = Scratch.init(alloc)?
-    defer let symbols = Symbols.init()?
-    defer let cancelled = Atomic(bool).init(false)
+    defer var std = Std.load(env)?
     measure {
-        var tokens: usize = 0
-        for file in files.ids().iter() {
-            let ctx = Ctx.init(&scratch, &symbols, &cancelled)
-            var diagnostics = Buf.for_file(scratch.allocator())
-            let counted: Stop!u32 = match parse(&ctx, ctx.alloc(), &files, file, &mut diagnostics) {
-                Ok(tree) => {
-                    let n = tree.token_count()
-                    tree.deinit()
-                    Ok(n)
-                },
-                Err(e) => Err(e),
-            }
-            diagnostics.deinit()
-            _ = ctx.finish()
-            tokens += counted? as usize
-            scratch.reset()
-        }
-        _ = bench.keep(tokens)
+        _ = bench.keep(std.each_file(env.allocator(), .Parse)?)
     }
 }
