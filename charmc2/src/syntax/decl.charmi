@@ -1,0 +1,378 @@
+// syntax.decl: items and members.
+//
+// Exports, for the grammar modules of this directory: `decl_body`, `param_body`, `package_line`,
+// `params`, `result_type`, `members`, `attr_args`, `const_decl`, `fn_decl`.
+//
+// A declaration is what stands at module level or in the braces of a type or an `extern` block:
+// `{attribute} [vis] (fn | const | import | extern | field | variant | ..)`.  An attribute and a
+// visibility each wrap what follows them (`Attr`, `Vis`), so `@a pub fn f` is
+// `Attr(Vis(Fn))`.  At module level anything else is parsed as an expression: a macro call or a
+// `comptime` block.
+
+import syntax.list.delimited
+import syntax.parser.Halt
+import syntax.parser.Parser
+import syntax.parser.Where
+import syntax.token.TokenKind
+import syntax.tree.Node
+import syntax.tree.NodeKind
+
+/// `package a.b`.
+pub(package) fn package_line(p: &mut Parser) Halt!Node {
+    let main = p.bump()?
+    dotted_path(p)?
+    p.leaf_to_prev(.Package, main)
+}
+
+// `IDENT { "." IDENT }` on the current line.
+fn dotted_path(p: &mut Parser) Halt!void {
+    if not p.at(.Ident) or p.on_new_line() { return p.unexpected("a name") }
+    _ = p.bump()?
+    while p.at(.Dot) and p.kind_at(1) == .Ident and not p.on_new_line() {
+        _ = p.bump()?
+        _ = p.bump()?
+    }
+    Ok()
+}
+
+fn is_relative_part(kind: TokenKind) bool {
+    kind == .Dot or kind == .DotDot or kind == .Slash or kind == .Ident
+}
+
+fn import_decl(p: &mut Parser) Halt!Node {
+    let main = p.bump()?
+    if p.at(.Dot) or p.at(.DotDot) {
+        while is_relative_part(p.peek()) and not p.on_new_line() { _ = p.bump()? }
+        return p.leaf_to_prev(.Import, main)
+    }
+    dotted_path(p)?
+    if p.at(.Dot) and p.kind_at(1) == .Star and not p.on_new_line() {
+        _ = p.bump()?
+        _ = p.bump()?
+    } else if p.at(.KwAs) {
+        _ = p.bump()?
+        _ = p.expect(.Ident, "a name")?
+    }
+    p.leaf_to_prev(.Import, main)
+}
+
+/// The arguments of an attribute, when a `(` follows on its line.
+pub(package) fn attr_args(p: &mut Parser) Halt!?Node {
+    if not p.at(.LParen) or p.on_new_line() { return Ok(None) }
+    let open = p.bump()?
+    let base = p.base()
+    _ = delimited(p, open, .RParen, .AttrArg)?
+    Ok(Some(p.run(.AttrArgs, open, base, open)?))
+}
+
+/// Takes the `.name` parts of a dotted attribute name, which are written without spaces.
+pub(package) fn dotted_attr_name(p: &mut Parser) Halt!void {
+    while p.at(.Dot) and p.adjacent_at(0) and p.kind_at(1) == .Ident and p.adjacent_at(1) {
+        _ = p.bump()?
+        _ = p.bump()?
+    }
+    Ok()
+}
+
+fn attribute(p: &mut Parser, place: Where) Halt!?Node {
+    let main = p.bump()?
+    dotted_attr_name(p)?
+    let args = attr_args(p)?
+    let target = p.nested(.Decl(place))?
+    if target is None {
+        p.problem(.UnexpectedToken, main, main, &["an attribute stands before a declaration"], "")?
+    }
+    Ok(Some(p.two(.Attr, main, args, target)?))
+}
+
+fn is_vis_scope(p: &Parser) bool {
+    p.at(.LParen) and
+        (p.kind_at(1) == .KwPackage or p.word_at(1, "test")) and
+        p.kind_at(2) == .RParen
+}
+
+/// Takes what may follow `pub`: `(package)` or `(test)`.
+pub(package) fn vis_scope(p: &mut Parser) Halt!void {
+    if not is_vis_scope(p) { return Ok() }
+    _ = p.bump()?
+    _ = p.bump()?
+    _ = p.bump()?
+    Ok()
+}
+
+fn visibility(p: &mut Parser, place: Where) Halt!?Node {
+    let main = p.bump()?
+    vis_scope(p)?
+    if p.at(.KwMut) { _ = p.bump()? }
+    let target = p.nested(.Decl(place))?
+    Ok(Some(p.one(.Vis, main, target)?))
+}
+
+/// A declaration at the cursor, with its attributes and visibility; `None` when there is none.
+pub(package) fn decl_body(p: &mut Parser, place: Where) Halt!?Node {
+    match p.peek() {
+        .Builtin => attribute(p, place),
+        .KwPub => visibility(p, place),
+        .KwFn => Ok(Some(fn_decl(p)?)),
+        .KwUnsafe => if p.kind_at(1) == .KwFn {
+            Ok(Some(fn_decl(p)?))
+        } else {
+            other(p, place)
+        },
+        .KwExtern => extern_decl(p, place),
+        .KwConst => Ok(Some(const_decl(p)?)),
+        .KwImport => Ok(Some(import_decl(p)?)),
+        .Ident => named(p, place),
+        _ => other(p, place),
+    }
+}
+
+// What is no declaration: an expression at module level, nothing elsewhere.
+fn other(p: &mut Parser, place: Where) Halt!?Node {
+    match place {
+        .Module => if starts_module_expr(p.peek()) { p.nested(.Expr) } else { Ok(None) },
+        .Interface => if p.at(.LParen) { p.nested(.Unary) } else { Ok(None) },
+        .Struct | .Enum | .Union | .Extern => Ok(None),
+    }
+}
+
+fn starts_module_expr(kind: TokenKind) bool { kind == .KwComptime or kind == .Ident }
+
+// A declaration that starts with a name: a field, a variant, a test, an embedded interface.
+fn named(p: &mut Parser, place: Where) Halt!?Node {
+    match place {
+        .Module => {
+            if p.kind_at(1) == .Str and test_kind(p) is Some(kind) {
+                return Ok(Some(test_decl(p, kind)?))
+            }
+            p.nested(.Expr)
+        },
+        .Struct | .Union => Ok(Some(field_decl(p)?)),
+        .Enum => Ok(Some(variant(p)?)),
+        .Interface => p.nested(.Unary),
+        .Extern => Ok(None),
+    }
+}
+
+fn test_kind(p: &Parser) ?NodeKind {
+    if p.word_at(0, "test") { return Some(.Test) }
+    if p.word_at(0, "bench") { return Some(.Bench) }
+    if p.word_at(0, "fuzz") { return Some(.Fuzz) }
+    None
+}
+
+fn test_decl(p: &mut Parser, kind: NodeKind) Halt!Node {
+    let main = p.bump()?
+    _ = p.bump()?
+    let base = p.base()
+    p.push(if p.at(.LParen) { Some(params(p)?) } else { None })?
+    p.push(p.nested(.Block)?)?
+    p.run(kind, main, base, main)
+}
+
+fn field_decl(p: &mut Parser) Halt!Node {
+    let main = p.bump()?
+    let base = p.base()
+    if p.eat(.Colon)? is Some(_) {
+        p.push(p.nested(.Expr)?)?
+    } else {
+        p.unexpected("`:` and the field's type")?
+        p.push(None)?
+    }
+    p.push(if p.eat(.Eq)? is Some(_) { p.nested(.Expr)? } else { None })?
+    p.run(.FieldDecl, main, base, main)
+}
+
+fn variant(p: &mut Parser) Halt!Node {
+    let main = p.bump()?
+    let base = p.base()
+    var payload: ?Node = None
+    if p.at(.LParen) and not p.on_new_line() {
+        let open = p.bump()?
+        let inner = p.base()
+        _ = delimited(p, open, .RParen, .Expr)?
+        payload = Some(p.run(.Payload, open, inner, open)?)
+    }
+    p.push(payload)?
+    p.push(if p.eat(.Eq)? is Some(_) { p.nested(.Expr)? } else { None })?
+    p.run(.Variant, main, base, main)
+}
+
+/// `const NAME [: type] [= value]`.
+pub(package) fn const_decl(p: &mut Parser) Halt!Node {
+    let main = p.bump()?
+    _ = p.expect(.Ident, "a name")?
+    let base = p.base()
+    p.push(if p.eat(.Colon)? is Some(_) { p.nested(.Expr)? } else { None })?
+    p.push(if p.eat(.Eq)? is Some(_) { p.nested(.Expr)? } else { None })?
+    p.run(.Const, main, base, main)
+}
+
+fn extern_decl(p: &mut Parser, place: Where) Halt!?Node {
+    if p.kind_at(1) != .Str { return other(p, place) }
+    if p.kind_at(2) == .KwFn or p.kind_at(2) == .KwUnsafe { return Ok(Some(fn_decl(p)?)) }
+    if p.kind_at(2) != .LBrace { return other(p, place) }
+    let main = p.bump()?
+    _ = p.bump()?
+    let open = p.bump()?
+    let base = p.base()
+    members(p, .Extern)?
+    _ = p.expect_close(.RBrace, open)?
+    Ok(Some(p.run(.ExternBlock, main, base, main)?))
+}
+
+fn member_text(place: Where) []u8 {
+    match place {
+        .Module => "an item",
+        .Struct => "a field, a function or a constant",
+        .Enum => "a variant, a function or a constant",
+        .Union => "a field",
+        .Interface => "a function, a constant or an interface",
+        .Extern => "a function declaration",
+    }
+}
+
+/// The declarations between the braces of a type or an `extern` block, up to the `}`.
+pub(package) fn members(p: &mut Parser, place: Where) Halt!void {
+    let no_struct = p.no_struct
+    let lines_matter = p.lines_matter
+    p.no_struct = false
+    p.lines_matter = true
+    while not p.at(.RBrace) and not p.at(.Eof) {
+        let before = p.here()
+        let node = p.nested(.Decl(place))?
+        if node is Some(_) { p.push(node)? }
+        if p.here() == before {
+            p.unexpected(member_text(place))?
+            p.push(p.skip(.Line)?)?
+        }
+        _ = p.eat(.Comma)?
+    }
+    p.no_struct = no_struct
+    p.lines_matter = lines_matter
+    Ok()
+}
+
+/// A function: `[extern "c"] [unsafe] fn NAME (params) [result] [body]`, or a method family.
+pub(package) fn fn_decl(p: &mut Parser) Halt!Node {
+    let first = p.here()
+    if p.at(.KwExtern) {
+        _ = p.bump()?
+        _ = p.eat(.Str)?
+    }
+    if p.at(.KwUnsafe) { _ = p.bump()? }
+    let main = p.bump()?
+    let base = p.base()
+    var kind: NodeKind = .Fn
+    if p.at(.LBracket) {
+        kind = .Family
+        p.push(family_set(p)?)?
+    } else {
+        _ = p.expect(.Ident, "a function name")?
+    }
+    if p.at(.LParen) {
+        p.push(Some(params(p)?))?
+    } else {
+        p.unexpected("`(`")?
+        p.push(None)?
+    }
+    p.push(result_type(p)?)?
+    p.push(if p.at(.LBrace) { p.nested(.Block)? } else { None })?
+    p.run(kind, main, base, first)
+}
+
+// `[ NAME in set ]` of a method family; the set expression.
+fn family_set(p: &mut Parser) Halt!?Node {
+    let open = p.bump()?
+    _ = p.expect(.Ident, "a name")?
+    _ = p.expect(.KwIn, "`in`")?
+    let set = p.nested(.Expr)?
+    _ = p.expect_close(.RBracket, open)?
+    Ok(set)
+}
+
+/// True when a token of this kind can start a type after a parameter list or a `]`.
+pub(package) fn starts_type(kind: TokenKind) bool {
+    match kind {
+        .Ident |
+            .Builtin |
+            .LParen |
+            .LBracket |
+            .Question |
+            .QuestionQuestion |
+            .Star |
+            .Amp |
+            .Bang => true,
+        .KwFn |
+            .KwStruct |
+            .KwEnum |
+            .KwUnion |
+            .KwInterface |
+            .KwDyn |
+            .KwLinear |
+            .KwExtern |
+            .KwType => true,
+        _ => false,
+    }
+}
+
+/// The result type after a parameter list, when one starts on the line.  A `{` after it opens
+/// the body, never a struct literal.
+pub(package) fn result_type(p: &mut Parser) Halt!?Node {
+    if p.at(.Arrow) {
+        p.problem_here(
+            .UnexpectedToken,
+            &["a result type is written without `->`"],
+            "write `fn f() T`",
+        )?
+        _ = p.bump()?
+    }
+    let starts = starts_type(p.peek()) or p.at(.Int) or p.at(.KwComptime)
+    if p.on_new_line() or not starts { return Ok(None) }
+    let saved = p.no_struct
+    p.no_struct = true
+    let result = p.nested(.Expr)?
+    p.no_struct = saved
+    Ok(result)
+}
+
+/// A parameter list; the cursor is at its `(`.
+pub(package) fn params(p: &mut Parser) Halt!Node {
+    let open = p.bump()?
+    let base = p.base()
+    _ = delimited(p, open, .RParen, .Param)?
+    p.run(.Params, open, base, open)
+}
+
+fn is_named_param(p: &Parser) bool {
+    (p.at(.KwComptime) and p.kind_at(1) == .Ident) or (p.at(.Ident) and p.kind_at(1) == .Colon)
+}
+
+/// One parameter: `[comptime] NAME [: [..] type] [= default]` after its attributes; in a function
+/// type or a closure also a bare type or name; `...` of a C variadic list is left as a token.
+pub(package) fn param_body(p: &mut Parser) Halt!?Node {
+    if p.at(.Ellipsis) {
+        _ = p.bump()?
+        return Ok(None)
+    }
+    if p.at(.Builtin) {
+        let main = p.bump()?
+        dotted_attr_name(p)?
+        let args = attr_args(p)?
+        let target = p.nested(.Param)?
+        return Ok(Some(p.two(.Attr, main, args, target)?))
+    }
+    if not is_named_param(p) { return p.nested(.Expr) }
+    let first = p.here()
+    if p.at(.KwComptime) { _ = p.bump()? }
+    let main = p.bump()?
+    let base = p.base()
+    var ty: ?Node = None
+    if p.eat(.Colon)? is Some(_) {
+        if p.at(.DotDot) { _ = p.bump()? }
+        ty = p.nested(.Expr)?
+    }
+    p.push(ty)?
+    p.push(if p.eat(.Eq)? is Some(_) { p.nested(.Expr)? } else { None })?
+    Ok(Some(p.run(.Param, main, base, first)?))
+}

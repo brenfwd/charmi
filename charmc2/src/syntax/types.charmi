@@ -1,0 +1,170 @@
+// syntax.types: the type forms that are not operators, and units.
+//
+// Exports, for the grammar modules of this directory: `type_body`, `dyn_type`, `distinct_type`,
+// `distinct_option`, `bracket`, `unit_body`.
+//
+// Types are expressions: `?T`, `*T`, `&T`, `E!T` are prefix and infix operators of
+// `syntax.expr`.  Here are the forms with a keyword or brackets of their own.
+//
+// `[ .. ]`.  Brackets that hold no element or one, with an operand after the `]` on its line,
+// are a slice or array type (`[]T`, `[]mut T`, `[N]T`, `[_]T`); any other brackets are an array
+// literal.  So `[x] ** n` and `[a, b]` are literals and `[4]u8` is a type.
+//
+// Units (after `in`): symbols, `1`, `*` and `/` read left to right, `^N` and `^-N`, parentheses.
+
+import syntax.decl.members
+import syntax.decl.starts_type
+import syntax.list.delimited
+import syntax.parser.Halt
+import syntax.parser.Parser
+import syntax.parser.Where
+import syntax.tree.Node
+import syntax.tree.NodeKind
+
+/// `[linear] struct { .. }`, `[linear] enum [(tag)] { .. }`, `union { .. }`, `interface { .. }`.
+pub(package) fn type_body(p: &mut Parser) Halt!Node {
+    let first = p.here()
+    if p.at(.KwLinear) { _ = p.bump()? }
+    let (kind, place): (NodeKind, Where) = match p.peek() {
+        .KwStruct => (.StructType, .Struct),
+        .KwEnum => (.EnumType, .Enum),
+        .KwUnion => (.UnionType, .Union),
+        .KwInterface => (.InterfaceType, .Interface),
+        _ => {
+            p.unexpected("`struct` or `enum`")?
+            return p.leaf_to_prev(.Error, first)
+        },
+    }
+    let main = p.bump()?
+    let base = p.base()
+    if kind == .EnumType { p.push(enum_tag(p)?)? }
+    if p.expect(.LBrace, "`{`")? is Some(open) {
+        members(p, place)?
+        _ = p.expect_close(.RBrace, open)?
+    }
+    p.run(kind, main, base, first)
+}
+
+// `(tag)` after `enum`.
+fn enum_tag(p: &mut Parser) Halt!?Node {
+    if not p.at(.LParen) { return Ok(None) }
+    let open = p.bump()?
+    let tag = p.nested(.Expr)?
+    _ = p.expect_close(.RParen, open)?
+    Ok(tag)
+}
+
+/// `[linear] dyn TYPE`.
+pub(package) fn dyn_type(p: &mut Parser) Halt!Node {
+    let first = p.bump()?
+    if p.at(.KwDyn) { _ = p.bump()? }
+    let target = p.nested(.Unary)?
+    p.one(.Dyn, first, target)
+}
+
+/// `distinct [(options)] TYPE`.
+pub(package) fn distinct_type(p: &mut Parser) Halt!Node {
+    let main = p.bump()?
+    var options: ?Node = None
+    if p.at(.LParen) {
+        let open = p.bump()?
+        let base = p.base()
+        _ = delimited(p, open, .RParen, .DistinctOption)?
+        options = Some(p.run(.DistinctOptions, open, base, open)?)
+    }
+    let target = p.nested(.Unary)?
+    p.two(.Distinct, main, options, target)
+}
+
+fn is_distinct_option(name: []u8) bool {
+    match name {
+        "additive" | "all" | "secret" | "niche" | "scale" => true,
+        _ => false,
+    }
+}
+
+/// An option of a `distinct`: `.NAME [= value]`.
+pub(package) fn distinct_option(p: &mut Parser) Halt!?Node {
+    if not p.at(.Dot) {
+        p.unexpected("an option such as `.additive`")?
+        return Ok(None)
+    }
+    let dot = p.bump()?
+    if p.at(.Ident) {
+        if not is_distinct_option(p.text_at(0)) {
+            let help = "the options are `.additive`, `.all`, `.secret`, `.niche` and `.scale`"
+            p.problem_here(
+                .InvalidDistinctOption,
+                &["unknown `distinct` option `", p.text_at(0), "`"],
+                help,
+            )?
+        }
+        _ = p.bump()?
+    } else {
+        p.unexpected("an option name")?
+    }
+    let value = if p.eat(.Eq)? is Some(_) { p.nested(.Expr)? } else { None }
+    Ok(Some(p.one(.DistinctOption, dot, value)?))
+}
+
+// True when the token after a `]` makes the brackets a type: an operand follows on the line.
+fn type_follows(p: &Parser, elements: usize) bool {
+    if elements > 1 or p.breaks() { return false }
+    if elements == 0 and p.at(.KwMut) { return true }
+    starts_type(p.peek()) and not p.word_at(0, "is")
+}
+
+/// `[ .. ]`: an array literal, or the slice or array type `[]T`, `[]mut T`, `[N]T`.
+pub(package) fn bracket(p: &mut Parser) Halt!Node {
+    let open = p.bump()?
+    let base = p.base()
+    _ = delimited(p, open, .RBracket, .Expr)?
+    let elements = p.pushed(base)
+    if not type_follows(p, elements) { return p.run(.ArrayLit, open, base, open) }
+    if elements == 0 {
+        if p.at(.KwMut) { _ = p.bump()? }
+        let element = p.nested(.Unary)?
+        return p.one(.SliceType, open, element)
+    }
+    p.push(p.nested(.Unary)?)?
+    p.run(.ArrayType, open, base, open)
+}
+
+fn bad_unit(p: &mut Parser) Halt!void {
+    let help = "a unit is made of symbols, `1`, `*`, `/`, `^N` and parentheses: `m/s^2`"
+    p.problem_here(.InvalidUnitSyntax, &["expected a unit, found ", p.found()], help)
+}
+
+// A symbol, `1` or a parenthesized unit, with an optional power.
+fn unit_term(p: &mut Parser) Halt!?Node {
+    var term: ?Node = None
+    if p.at(.Ident) {
+        term = Some(p.leaf(.Name, p.bump()?)?)
+    } else if p.at(.Int) {
+        term = Some(p.leaf(.IntLit, p.bump()?)?)
+    } else if p.at(.LParen) {
+        let open = p.bump()?
+        let inner = p.nested(.Unit)?
+        _ = p.expect_close(.RParen, open)?
+        term = Some(p.one(.Paren, open, inner)?)
+    } else {
+        bad_unit(p)?
+        return Ok(None)
+    }
+    if not p.at(.Caret) { return Ok(term) }
+    let main = p.bump()?
+    if p.at(.Minus) { _ = p.bump()? }
+    if p.at(.Int) { _ = p.bump()? } else { bad_unit(p)? }
+    Ok(Some(p.one(.UnitPow, main, term)?))
+}
+
+/// A unit: terms joined by `*` and `/`, read left to right.
+pub(package) fn unit_body(p: &mut Parser) Halt!?Node {
+    var left = unit_term(p)? ?? return Ok(None)
+    while (p.at(.Star) or p.at(.Slash)) and not p.on_new_line() {
+        let main = p.bump()?
+        let right = unit_term(p)?
+        left = p.two(.Binary, main, Some(left), right)?
+    }
+    Ok(Some(left))
+}

@@ -1,0 +1,224 @@
+// syntax.control: control flow and closures.
+//
+// Exports, for the grammar modules of this directory: `if_chain`, `match_expr`, `while_loop`,
+// `for_loop`, `select_expr`, `closure_or_fn_type`, `capture`, `jump`.
+//
+// A head (the condition of an `if` or `while`, the scrutinee of a `match`, the iterable of a
+// `for`) is an expression in which a `{` after a name opens the body, not a struct literal.
+//
+// `fn (` is a closure when a `{` follows its parameters and result type on the line, and a
+// function type otherwise; in a head it is always a type.  With a capture list it is a closure.
+
+import syntax.decl.params
+import syntax.decl.result_type
+import syntax.expr.starts_expr
+import syntax.list.delimited
+import syntax.parser.Halt
+import syntax.parser.Parser
+import syntax.tree.Node
+import syntax.tree.NodeKind
+
+fn head(p: &mut Parser) Halt!?Node {
+    let saved = p.no_struct
+    p.no_struct = true
+    let node = p.nested(.Expr)?
+    p.no_struct = saved
+    Ok(node)
+}
+
+/// `if c { } else if d { } else { }`: the links of the chain are parsed in a loop, then built from
+/// the last one outwards, each `If` holding the next as its `else`.
+pub(package) fn if_chain(p: &mut Parser) Halt!Node {
+    let ops = p.ops_len()
+    var tail: ?Node = None
+    while true {
+        p.push_op(p.bump()?, 0)?
+        p.push(head(p)?)?
+        p.push(p.nested(.Block)?)?
+        if p.eat(.KwElse)? is None { break }
+        if p.at(.KwIf) { continue }
+        tail = if p.at(.LBrace) { p.nested(.Block)? } else { p.nested(.Expr)? }
+        break
+    }
+    while p.top_op(ops) is Some(link) {
+        _ = p.pop_op()
+        let then = p.pop()
+        let condition = p.pop()
+        let base = p.base()
+        p.push(condition)?
+        p.push(then)?
+        p.push(tail)?
+        tail = Some(p.run(.If, link.tok, base, link.tok)?)
+    }
+    Ok(tail ?? p.leaf(.Error, p.prev())?)
+}
+
+/// `match scrutinee { PATTERN => body, .. }`.
+pub(package) fn match_expr(p: &mut Parser) Halt!Node {
+    let main = p.bump()?
+    let base = p.base()
+    p.push(head(p)?)?
+    if p.expect(.LBrace, "`{`")? is Some(open) {
+        let no_struct = p.no_struct
+        let lines_matter = p.lines_matter
+        p.no_struct = false
+        p.lines_matter = true
+        while not p.at(.RBrace) and not p.at(.Eof) { arm(p)? }
+        p.no_struct = no_struct
+        p.lines_matter = lines_matter
+        _ = p.expect_close(.RBrace, open)?
+    }
+    p.run(.Match, main, base, main)
+}
+
+fn arm(p: &mut Parser) Halt!void {
+    let before = p.here()
+    let pattern = p.nested(.Pattern)?
+    if p.at(.FatArrow) {
+        let arrow = p.bump()?
+        let body = p.nested(.Expr)?
+        p.push(Some(p.two(.Arm, arrow, pattern, body)?))?
+    } else {
+        if pattern is Some(_) { p.unexpected("`=>`")? }
+        p.push(pattern)?
+    }
+    if p.here() == before { p.push(p.skip(.Line)?)? }
+    _ = p.eat(.Comma)?
+    Ok()
+}
+
+/// `while condition { .. }`.
+pub(package) fn while_loop(p: &mut Parser) Halt!Node {
+    let main = p.bump()?
+    let condition = head(p)?
+    let body = p.nested(.Block)?
+    p.two(.While, main, condition, body)
+}
+
+/// `[inline] for [try] PATTERN in iterable { .. }`.
+pub(package) fn for_loop(p: &mut Parser) Halt!Node {
+    let first = p.here()
+    if p.at(.Ident) { _ = p.bump()? }
+    let main = p.bump()?
+    if p.at(.KwTry) { _ = p.bump()? }
+    let base = p.base()
+    p.push(p.nested(.Pattern)?)?
+    _ = p.expect(.KwIn, "`in`")?
+    p.push(head(p)?)?
+    p.push(p.nested(.Block)?)?
+    p.run(.For, main, base, first)
+}
+
+/// `select [biased] { arm, .. }`.
+pub(package) fn select_expr(p: &mut Parser) Halt!Node {
+    let main = p.bump()?
+    if p.at(.Ident) { _ = p.bump()? }
+    let base = p.base()
+    if p.expect(.LBrace, "`{`")? is Some(open) {
+        let no_struct = p.no_struct
+        let lines_matter = p.lines_matter
+        p.no_struct = false
+        p.lines_matter = true
+        while not p.at(.RBrace) and not p.at(.Eof) { select_arm(p)? }
+        p.no_struct = no_struct
+        p.lines_matter = lines_matter
+        _ = p.expect_close(.RBrace, open)?
+    }
+    p.run(.Select, main, base, main)
+}
+
+// `let PATTERN = operation => body`, `operation => body`, `else => body`.
+fn select_arm(p: &mut Parser) Halt!void {
+    let first = p.here()
+    let base = p.base()
+    if p.at(.KwElse) {
+        _ = p.bump()?
+        p.push(None)?
+        p.push(None)?
+    } else if p.at(.KwLet) {
+        _ = p.bump()?
+        p.push(p.nested(.Pattern)?)?
+        _ = p.expect(.Eq, "`=`")?
+        p.push(p.nested(.Expr)?)?
+    } else {
+        p.push(None)?
+        p.push(p.nested(.Expr)?)?
+    }
+    let arrow = p.expect(.FatArrow, "`=>`")?
+    p.push(if arrow is Some(_) { p.nested(.Expr)? } else { None })?
+    if p.here() == first { _ = p.skip(.Line)? }
+    let arm = p.run(.SelectArm, arrow ?? first, base, first)?
+    p.push(Some(arm))?
+    _ = p.eat(.Comma)?
+    Ok()
+}
+
+/// A capture of a closure: `NAME`, `var NAME`, `&NAME`, `&mut NAME`.
+pub(package) fn capture(p: &mut Parser) Halt!?Node {
+    let first = p.here()
+    if p.at(.KwVar) {
+        _ = p.bump()?
+    } else if p.at(.Amp) {
+        _ = p.bump()?
+        if p.at(.KwMut) { _ = p.bump()? }
+    }
+    if p.at(.Ident) {
+        _ = p.bump()?
+    } else {
+        p.unexpected("a captured name")?
+        if p.here() == first { return Ok(None) }
+    }
+    Ok(Some(p.leaf_to_prev(.Capture, first)?))
+}
+
+fn captures(p: &mut Parser) Halt!?Node {
+    if p.at(.PipePipe) {
+        let bars = p.bump()?
+        let base = p.base()
+        return Ok(Some(p.run(.Captures, bars, base, bars)?))
+    }
+    if not p.at(.Pipe) { return Ok(None) }
+    let open = p.bump()?
+    let base = p.base()
+    _ = delimited(p, open, .Pipe, .Capture)?
+    Ok(Some(p.run(.Captures, open, base, open)?))
+}
+
+/// `fn [|captures|] (params) [result] { body }`, or the function type `[extern "c"] fn(params)
+/// [result]`.
+pub(package) fn closure_or_fn_type(p: &mut Parser) Halt!Node {
+    let first = p.here()
+    if p.at(.KwExtern) {
+        _ = p.bump()?
+        _ = p.bump()?
+    }
+    let main = p.bump()?
+    let base = p.base()
+    let captured = captures(p)?
+    var list: ?Node = None
+    if p.at(.LParen) { list = Some(params(p)?) } else { p.unexpected("`(`")? }
+    let result = result_type(p)?
+    let has_body = p.at(.LBrace) and not p.on_new_line() and not p.no_struct
+    if captured is None and not has_body {
+        p.push(list)?
+        p.push(result)?
+        return p.run(.FnType, main, base, first)
+    }
+    p.push(captured)?
+    p.push(list)?
+    p.push(result)?
+    p.push(p.nested(.Block)?)?
+    p.run(.Closure, main, base, first)
+}
+
+/// `break [value]`, `return [value]`: the value starts on the keyword's line.
+pub(package) fn jump(p: &mut Parser, kind: NodeKind) Halt!Node {
+    let main = p.bump()?
+    let opens_body = p.at(.LBrace) and p.no_struct
+    let value = if starts_expr(p.peek()) and not p.breaks() and not opens_body {
+        p.nested(.Expr)?
+    } else {
+        None
+    }
+    p.one(kind, main, value)
+}

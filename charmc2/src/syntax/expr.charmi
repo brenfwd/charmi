@@ -1,0 +1,600 @@
+// syntax.expr: expressions.
+//
+// Exports, for the grammar modules of this directory: `expr_body`, `unary_body`, `starts_expr`.
+//
+// The levels, loosest first (the table of chapter 2):
+//
+//   expr     a range `a..b`, `a..=b`, either bound optional
+//   binary   `|>`, `??` (right), `or`, `and`, comparisons and `is` (no chaining), `|`, `^`, `&`,
+//            shifts, `+ - +% -%`, `* / % *% **`: one loop with a stack of pending operators
+//   cast     `x as T`
+//   unary    prefix operators, then `E!T`
+//   postfix  call, `.name`, `[i]`, `?`, `T { .. }`, a brace argument, `x in unit`
+//   primary  literals, names, parentheses, blocks, control flow, closures, type forms
+//
+// Lines.  An operator at the start of a line continues the expression, except `-`, `*`, `**`
+// and `&`, which start a new statement, as do `(` and `[`; a `.` always continues.  `is`, `?`,
+// `!` and `{` belong to the operand only on its line.
+//
+// Braces after an operand (section 6.4).  In the head of an `if`, `while`, `match` or `for` a
+// `{` opens the body, unless the braces are a macro's argument: they close on the head's line,
+// the head goes on after them (`?`, `.`, an operator, `is`, `as`, `{`) and its body opens on
+// that line.  Elsewhere, after a name, a path or a call, the braces are first read as a struct
+// literal with ordinary lexing; when that reading has a problem the parser goes back and takes
+// the braces as one raw group (`BraceCall`), keeping the problems for the stage that learns the
+// callee is no macro (`Parsed.stashed_problems`).  A call argument that starts with `{` and the
+// body of `quote` are always raw groups.
+
+import syntax.control.closure_or_fn_type
+import syntax.control.for_loop
+import syntax.control.if_chain
+import syntax.control.jump
+import syntax.control.match_expr
+import syntax.control.select_expr
+import syntax.control.while_loop
+import syntax.decl.dotted_attr_name
+import syntax.decl.starts_type
+import syntax.decl.vis_scope
+import syntax.lexer.scan
+import syntax.lexer.scan_group
+import syntax.list.delimited
+import syntax.parser.Halt
+import syntax.parser.Parser
+import syntax.token.Tok
+import syntax.token.TokenKind
+import syntax.tree.Node
+import syntax.tree.NodeKind
+import syntax.types.bracket
+import syntax.types.distinct_type
+import syntax.types.dyn_type
+import syntax.types.type_body
+
+// The binding power of the comparisons, which do not chain.
+const COMPARE: u8 = 5
+
+// The binding power of a binary operator; 0 for a token that is none.
+fn binary_power(kind: TokenKind) u8 {
+    match kind {
+        .PipeGt => 1,
+        .QuestionQuestion => 2,
+        .KwOr | .PipePipe => 3,
+        .KwAnd | .AmpAmp => 4,
+        .EqEq | .BangEq | .Lt | .LtEq | .Gt | .GtEq => COMPARE,
+        .Pipe => 6,
+        .Caret => 7,
+        .Amp => 8,
+        .Shl | .Shr => 9,
+        .Plus | .Minus | .PlusPct | .MinusPct => 10,
+        .Star | .Slash | .Percent | .StarPct | .StarStar => 11,
+        _ => 0,
+    }
+}
+
+fn is_range(kind: TokenKind) bool { kind == .DotDot or kind == .DotDotEq }
+
+// At the start of a line these begin a statement instead of continuing the one before.
+fn starts_line_statement(kind: TokenKind) bool {
+    kind == .Minus or kind == .Star or kind == .StarStar or kind == .Amp
+}
+
+/// True when a token of this kind can start an expression.
+pub(package) fn starts_expr(kind: TokenKind) bool {
+    match kind {
+        .Ident | .Builtin | .Int | .Float | .Str | .RawLine | .HexStr | .Char | .ByteChar => true,
+        .LParen |
+            .LBracket |
+            .LBrace |
+            .Dot |
+            .Minus |
+            .Tilde |
+            .Amp |
+            .AmpAmp |
+            .Star |
+            .StarStar => true,
+        .Question | .QuestionQuestion | .Bang | .DotDot | .DotDotEq => true,
+        .KwFn |
+            .KwStruct |
+            .KwEnum |
+            .KwUnion |
+            .KwInterface |
+            .KwType |
+            .KwIf |
+            .KwWhile |
+            .KwFor |
+            .KwLoop => true,
+        .KwBreak |
+            .KwContinue |
+            .KwReturn |
+            .KwMatch |
+            .KwComptime |
+            .KwExtern |
+            .KwUnsafe |
+            .KwLinear => true,
+        .KwDyn | .KwNot | .KwTrue | .KwFalse | .KwNull | .KwTry | .KwQuote | .KwPub => true,
+        _ => false,
+    }
+}
+
+fn starts_pattern(kind: TokenKind) bool {
+    match kind {
+        .Ident |
+            .Dot |
+            .Int |
+            .Float |
+            .Str |
+            .RawLine |
+            .HexStr |
+            .Char |
+            .ByteChar |
+            .Minus |
+            .LParen => true,
+        .KwVar | .KwTrue | .KwFalse | .KwNull => true,
+        _ => false,
+    }
+}
+
+/// An expression; `None` when none starts at the cursor (the problem is reported).
+pub(package) fn expr_body(p: &mut Parser) Halt!?Node {
+    var low: ?Node = None
+    if not is_range(p.peek()) or p.has_seed() {
+        low = binary_body(p)?
+        if low is None { return Ok(None) }
+    }
+    if not is_range(p.peek()) { return Ok(low) }
+    let main = p.bump()?
+    let high = if starts_expr(p.peek()) and not p.breaks() { binary_body(p)? } else { None }
+    let range = p.two(.Range, main, low, high)?
+    if is_range(p.peek()) {
+        p.problem_here(.UnexpectedToken, &["a range cannot be chained"], "")?
+    }
+    Ok(Some(range))
+}
+
+// Builds the pending operators whose power is at least `limit`; true when one of exactly that
+// power was built.
+fn reduce(p: &mut Parser, base: usize, limit: u8) Halt!bool {
+    var same = false
+    while p.top_op(base) is Some(op) and op.code >= limit {
+        _ = p.pop_op()
+        if op.code == limit { same = true }
+        let right = p.pop()
+        let left = p.pop()
+        p.push(Some(p.two(.Binary, op.tok, left, right)?))?
+    }
+    Ok(same)
+}
+
+fn is_test(p: &Parser) bool {
+    p.word_at(0, "is") and not p.breaks() and starts_pattern(p.kind_at(1))
+}
+
+fn chained_comparison(p: &mut Parser) Halt!void {
+    let help = "compare in two steps joined with `and`, or parenthesize one comparison"
+    p.problem_here(.ChainedComparison, &["comparison operators cannot be chained"], help)
+}
+
+// `operand is PATTERN`: the operand is on the stack and is replaced by the test.
+fn pattern_test(p: &mut Parser, ops: usize) Halt!void {
+    if reduce(p, ops, COMPARE)? { chained_comparison(p)? }
+    let main = p.bump()?
+    let pattern = p.nested(.Pattern)?
+    let operand = p.pop()
+    p.push(Some(p.two(.Is, main, operand, pattern)?))
+}
+
+fn foreign_operator(p: &mut Parser, kind: TokenKind) Halt!void {
+    if kind == .AmpAmp {
+        p.problem_here(.UnexpectedToken, &["`&&` is not part of the language"], "write `and`")?
+    } else if kind == .PipePipe {
+        p.problem_here(.UnexpectedToken, &["`||` is not part of the language"], "write `or`")?
+    }
+    Ok()
+}
+
+fn top_is_test(p: &Parser) bool {
+    if p.top() is Some(node) { p.kind_of(node) == .Is } else { false }
+}
+
+// Everything tighter than a range: operands joined by binary operators and `is`.
+fn binary_body(p: &mut Parser) Halt!?Node {
+    let ops = p.ops_len()
+    let first = cast_operand(p)? ?? return Ok(None)
+    p.push(Some(first))?
+    while true {
+        if is_test(p) {
+            pattern_test(p, ops)?
+            continue
+        }
+        let kind = p.peek()
+        let power = binary_power(kind)
+        if power == 0 or (p.breaks() and starts_line_statement(kind)) { break }
+        foreign_operator(p, kind)?
+        let chained = reduce(p, ops, if kind == .QuestionQuestion { power + 1 } else { power })?
+        if power == COMPARE and (chained or top_is_test(p)) { chained_comparison(p)? }
+        p.push_op(p.bump()?, power)?
+        p.push(cast_operand(p)?)?
+    }
+    _ = reduce(p, ops, 1)?
+    Ok(p.pop())
+}
+
+// A prefix-level operand and the `as` conversions after it.
+fn cast_operand(p: &mut Parser) Halt!?Node {
+    var node = unary_body(p)? ?? return Ok(None)
+    while p.at(.KwAs) {
+        let main = p.bump()?
+        let target = p.nested(.Unary)?
+        node = p.two(.As, main, Some(node), target)?
+    }
+    Ok(Some(node))
+}
+
+fn push_prefix(p: &mut Parser, kind: NodeKind, times: u32) Halt!void {
+    let tok = p.bump()?
+    for _ in 0..times { p.push_op(tok, kind as u8)? }
+    Ok()
+}
+
+// Takes the prefix operators at the cursor onto the operator stack.
+fn prefixes(p: &mut Parser) Halt!void {
+    while true {
+        match p.peek() {
+            .Minus => push_prefix(p, .Neg, 1)?,
+            .KwNot => push_prefix(p, .Not, 1)?,
+            .Tilde => push_prefix(p, .BitNot, 1)?,
+            .KwTry => push_prefix(p, .Try, 1)?,
+            .Question => push_prefix(p, .Opt, 1)?,
+            .QuestionQuestion => push_prefix(p, .Opt, 2)?,
+            .Bang => push_prefix(p, .ErrUnion, 1)?,
+            .StarStar => push_prefix(p, .Deref, 2)?,
+            .Star => {
+                let kind: NodeKind = if p.kind_at(1) == .KwMut { .PtrMut } else { .Deref }
+                push_prefix(p, kind, 1)?
+                if kind == .PtrMut { _ = p.bump()? }
+            },
+            .Amp => {
+                let kind: NodeKind = if p.kind_at(1) == .KwMut { .RefMut } else { .Ref }
+                push_prefix(p, kind, 1)?
+                if kind == .RefMut { _ = p.bump()? }
+            },
+            .AmpAmp => push_prefix(p, .Ref, 2)?,
+            _ => break,
+        }
+    }
+    Ok()
+}
+
+/// A prefix-level expression: prefix operators, an operand with its postfix parts, and `E!T`.
+/// `None` when none starts at the cursor (the problem is reported).
+pub(package) fn unary_body(p: &mut Parser) Halt!?Node {
+    let ops = p.ops_len()
+    if not p.has_seed() { prefixes(p)? }
+    var node = postfix(p)?
+    if node is Some(_) and p.at(.Bang) and not p.breaks() {
+        let main = p.bump()?
+        let value = p.nested(.Unary)?
+        node = Some(p.two(.ErrUnion, main, node, value)?)
+    }
+    while p.top_op(ops) is Some(op) {
+        _ = p.pop_op()
+        let kind = NodeKind.of_byte(op.code)
+        node = Some(
+            if kind == .ErrUnion {
+                p.two(kind, op.tok, None, node)?
+            } else {
+                p.one(kind, op.tok, node)?
+            },
+        )
+    }
+    Ok(node)
+}
+
+fn postfix(p: &mut Parser) Halt!?Node {
+    let seed = p.take_seed()
+    let first = if seed is Some(planted) { p.first_of(planted) } else { p.here() }
+    var node = if seed is Some(planted) { planted } else { primary(p)? ?? return Ok(None) }
+    while suffix(p, node, first)? is Some(next) { node = next }
+    Ok(Some(node))
+}
+
+// One postfix part after `node`, whose first token is `first`; `None` when none follows.
+fn suffix(p: &mut Parser, node: Node, first: Tok) Halt!?Node {
+    if p.at(.Dot) { return Ok(Some(member(p, node)?)) }
+    if p.breaks() { return Ok(None) }
+    match p.peek() {
+        .LParen => Ok(Some(call(p, node, first)?)),
+        .LBracket => Ok(Some(index(p, node, first)?)),
+        .Question => {
+            let main = p.bump()?
+            Ok(Some(p.one(.Propagate, main, Some(node))?))
+        },
+        .LBrace => braces(p, node, first),
+        .KwIn => {
+            let main = p.bump()?
+            let unit = p.nested(.Unit)?
+            Ok(Some(p.two(.InUnit, main, Some(node), unit)?))
+        },
+        _ => Ok(None),
+    }
+}
+
+fn member(p: &mut Parser, node: Node) Halt!Node {
+    let dot = p.bump()?
+    if p.at(.Ident) or p.at(.Index) or (p.peek().is_keyword() and p.adjacent_at(0)) {
+        let name = p.bump()?
+        return p.one(.Field, name, Some(node))
+    }
+    p.unexpected("a name after `.`")?
+    p.one(.Field, dot, Some(node))
+}
+
+fn call(p: &mut Parser, callee: Node, first: Tok) Halt!Node {
+    let open = p.bump()?
+    let base = p.base()
+    p.push(Some(callee))?
+    _ = delimited(p, open, .RParen, .Arg)?
+    p.run(.Call, open, base, first)
+}
+
+fn index(p: &mut Parser, target: Node, first: Tok) Halt!Node {
+    let open = p.bump()?
+    let base = p.base()
+    p.push(Some(target))?
+    let no_struct = p.no_struct
+    let lines_matter = p.lines_matter
+    p.no_struct = false
+    p.lines_matter = false
+    p.push(p.nested(.Expr)?)?
+    _ = p.expect_close(.RBracket, open)?
+    p.no_struct = no_struct
+    p.lines_matter = lines_matter
+    p.run(.Index, open, base, first)
+}
+
+// A `{` on the line of `node`: a struct literal, a brace argument, or the body of a head.
+fn braces(p: &mut Parser, node: Node, first: Tok) Halt!?Node {
+    let kind = p.kind_of(node)
+    if p.no_struct {
+        if kind != .Field or not group_continues_head(p) { return Ok(None) }
+        return Ok(Some(brace_call(p, node)?))
+    }
+    if kind != .Name and kind != .Field and kind != .Call and kind != .BuiltinCall {
+        return Ok(None)
+    }
+    Ok(Some(struct_or_group(p, node, first)?))
+}
+
+fn continues_head(kind: TokenKind, text: []u8) bool {
+    kind == .Question or
+        kind == .Dot or
+        kind == .KwAs or
+        kind == .LBrace or
+        binary_power(kind) > 0 or
+        (kind == .Ident and text == "is")
+}
+
+// True when the braces at the cursor are a macro's argument inside a head: they close, the head
+// goes on after them on that line, and its body opens on that line.
+fn group_continues_head(p: &Parser) bool {
+    let bytes = p.source()
+    let group = scan_group(bytes, p.start_of(p.here()))
+    if not group.closed { return false }
+    var next = scan(bytes, group.end, false)
+    let text = bytes.slice(next.start as usize, next.end as usize) ?? ""
+    if next.line_start or not continues_head(next.kind, text) { return false }
+    while next.kind != .Eof and not next.line_start {
+        if next.kind == .LBrace { return true }
+        next = scan(bytes, next.end, next.kind == .Dot)
+    }
+    false
+}
+
+// The braces at the cursor as one raw group: the argument of the call or path `callee`.
+fn brace_call(p: &mut Parser, callee: Node) Halt!Node {
+    let tok = p.bump_group()?
+    let group = p.leaf(.RawGroup, tok)?
+    p.two(.BraceCall, tok, Some(callee), Some(group))
+}
+
+// The field initializers of a struct literal up to its `}`; false at the first thing that is
+// not one.
+fn field_inits(p: &mut Parser) Halt!bool {
+    while not p.at(.RBrace) {
+        if not p.at(.Ident) { return Ok(false) }
+        let name = p.bump()?
+        var value: ?Node = None
+        if p.eat(.Colon)? is Some(_) {
+            value = p.nested(.Expr)?
+            if value is None { return Ok(false) }
+        }
+        p.push(Some(p.one(.FieldInit, name, value)?))?
+        if p.eat(.Comma)? is None and not p.at(.RBrace) { return Ok(false) }
+    }
+    Ok(true)
+}
+
+// The braces after `callee` read as a struct literal; when that reading has a problem, as a raw
+// group that keeps the problems.
+fn struct_or_group(p: &mut Parser, callee: Node, first: Tok) Halt!Node {
+    let mark = p.mark()
+    let brace = p.here()
+    let stack = p.base()
+    let ops = p.ops_len()
+    let problems = p.problem_count()
+    let open = p.bump()?
+    p.push(Some(callee))?
+    let saved = p.no_struct
+    p.no_struct = false
+    let shaped = field_inits(p)?
+    p.no_struct = saved
+    let clean = shaped and not p.problems_within(problems, p.start_of(brace), p.end_of(p.here()))
+    if clean {
+        _ = p.bump()?
+        return p.run(.StructLit, open, stack, first)
+    }
+    let kept = p.rewind_to(mark, brace, stack, ops)?
+    let call = brace_call(p, callee)?
+    p.stash_for(tree_child(p, call), kept)?
+    Ok(call)
+}
+
+// The raw group of the `BraceCall` just made: the node before it.
+fn tree_child(p: &Parser, call: Node) Node { Node.try_from(call.raw() - 1) ?? call }
+
+fn raw_string(p: &mut Parser) Halt!Node {
+    let main = p.bump()?
+    while p.at(.RawLine) { _ = p.bump()? }
+    p.leaf_to_prev(.RawStrLit, main)
+}
+
+fn paren(p: &mut Parser) Halt!Node {
+    let open = p.bump()?
+    let base = p.base()
+    let trailing_comma = delimited(p, open, .RParen, .Expr)?
+    if p.pushed(base) == 1 and not trailing_comma {
+        let inner = p.pop()
+        return p.one(.Paren, open, inner)
+    }
+    p.run(.Tuple, open, base, open)
+}
+
+fn dot_name(p: &mut Parser) Halt!Node {
+    let dot = p.bump()?
+    if p.at(.Ident) and not p.on_new_line() {
+        _ = p.bump()?
+    } else {
+        p.unexpected("a name after `.`")?
+    }
+    p.leaf_to_prev(.DotName, dot)
+}
+
+fn follows_attribute(p: &Parser) bool {
+    if p.on_new_line() { return false }
+    match p.peek() {
+        .KwStruct | .KwEnum | .KwUnion | .KwInterface | .KwLinear | .KwPub | .Builtin => true,
+        _ => false,
+    }
+}
+
+// `@name(args)`: a builtin call, or an attribute when a type form follows on the line.
+fn builtin(p: &mut Parser) Halt!Node {
+    let main = p.bump()?
+    dotted_attr_name(p)?
+    if not p.at(.LParen) or p.on_new_line() {
+        if not follows_attribute(p) { p.unexpected("`(`")? }
+        let target = if follows_attribute(p) { p.nested(.Unary)? } else { None }
+        return p.two(.Attr, main, None, target)
+    }
+    let base = p.base()
+    let open = p.bump()?
+    _ = delimited(p, open, .RParen, .AttrArg)?
+    if not follows_attribute(p) { return p.run(.BuiltinCall, main, base, main) }
+    let args = p.run(.AttrArgs, open, base, open)?
+    let target = p.nested(.Unary)?
+    p.two(.Attr, main, Some(args), target)
+}
+
+// `pub [destructure] TYPE`: the visibility of a type's fields for destructuring.
+fn vis_type(p: &mut Parser) Halt!Node {
+    let main = p.bump()?
+    vis_scope(p)?
+    if p.word_at(0, "destructure") { _ = p.bump()? }
+    let target = p.nested(.Unary)?
+    p.one(.Vis, main, target)
+}
+
+fn keyword_block(p: &mut Parser, kind: NodeKind) Halt!Node {
+    let main = p.bump()?
+    let inner = if kind == .Comptime { p.nested(.Expr)? } else { p.nested(.Block)? }
+    p.one(kind, main, inner)
+}
+
+fn quoted(p: &mut Parser) Halt!Node {
+    let main = p.bump()?
+    if not p.at(.LBrace) {
+        p.unexpected("`{`")?
+        return p.one(.Quote, main, None)
+    }
+    let tok = p.bump_group()?
+    let group = p.leaf(.RawGroup, tok)?
+    p.one(.Quote, main, Some(group))
+}
+
+// A name, or a form that starts with a contextual keyword.
+fn word(p: &mut Parser) Halt!?Node {
+    let next = p.kind_at(1)
+    if p.word_at(0, "_") { return Ok(Some(p.leaf(.Underscore, p.bump()?)?)) }
+    if p.word_at(0, "select") and
+        not p.no_struct and
+        (next == .LBrace or (p.word_at(1, "biased") and p.kind_at(2) == .LBrace)) {
+        return Ok(Some(select_expr(p)?))
+    }
+    if p.word_at(0, "inline") and next == .KwFor { return Ok(Some(for_loop(p)?)) }
+    if p.word_at(0, "impl") and next == .KwFn {
+        let main = p.bump()?
+        let target = p.nested(.Unary)?
+        return Ok(Some(p.one(.Impl, main, target)?))
+    }
+    if p.word_at(0, "distinct") and not p.line_start_at(1) {
+        let options = next == .LParen and p.kind_at(2) == .Dot
+        if options or (next != .LParen and next != .LBracket and starts_type(next)) {
+            return Ok(Some(distinct_type(p)?))
+        }
+    }
+    Ok(Some(p.leaf(.Name, p.bump()?)?))
+}
+
+fn literal(p: &mut Parser, kind: NodeKind) Halt!?Node { Ok(Some(p.leaf(kind, p.bump()?)?)) }
+
+// The innermost level: `None` when no expression starts at the cursor (the problem is reported).
+fn primary(p: &mut Parser) Halt!?Node {
+    match p.peek() {
+        .Ident => word(p),
+        .Int => literal(p, .IntLit),
+        .Float => literal(p, .FloatLit),
+        .Str => literal(p, .StrLit),
+        .HexStr => literal(p, .HexLit),
+        .Char => literal(p, .CharLit),
+        .ByteChar => literal(p, .ByteLit),
+        .KwTrue | .KwFalse => literal(p, .BoolLit),
+        .KwNull => literal(p, .NullLit),
+        .KwType => literal(p, .TypeType),
+        .KwContinue => literal(p, .Continue),
+        .RawLine => Ok(Some(raw_string(p)?)),
+        .Dot => Ok(Some(dot_name(p)?)),
+        .Builtin => Ok(Some(builtin(p)?)),
+        .LParen => Ok(Some(paren(p)?)),
+        .LBracket => Ok(Some(bracket(p)?)),
+        .LBrace => p.nested(.Block),
+        .KwUnsafe => Ok(Some(keyword_block(p, .Unsafe)?)),
+        .KwComptime => Ok(Some(keyword_block(p, .Comptime)?)),
+        .KwIf => Ok(Some(if_chain(p)?)),
+        .KwMatch => Ok(Some(match_expr(p)?)),
+        .KwWhile => Ok(Some(while_loop(p)?)),
+        .KwLoop => Ok(Some(keyword_block(p, .Loop)?)),
+        .KwFor => Ok(Some(for_loop(p)?)),
+        .KwFn => Ok(Some(closure_or_fn_type(p)?)),
+        .KwExtern => if p.kind_at(1) == .Str and p.kind_at(2) == .KwFn {
+            Ok(Some(closure_or_fn_type(p)?))
+        } else {
+            nothing(p)
+        },
+        .KwBreak => Ok(Some(jump(p, .Break)?)),
+        .KwReturn => Ok(Some(jump(p, .Return)?)),
+        .KwQuote => Ok(Some(quoted(p)?)),
+        .KwStruct | .KwEnum | .KwUnion | .KwInterface => Ok(Some(type_body(p)?)),
+        .KwLinear => if p.kind_at(1) == .KwDyn {
+            Ok(Some(dyn_type(p)?))
+        } else {
+            Ok(Some(type_body(p)?))
+        },
+        .KwDyn => Ok(Some(dyn_type(p)?)),
+        .KwPub => Ok(Some(vis_type(p)?)),
+        _ => nothing(p),
+    }
+}
+
+fn nothing(p: &mut Parser) Halt!?Node {
+    p.unexpected("an expression")?
+    Ok(None)
+}

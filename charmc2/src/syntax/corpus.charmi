@@ -1,0 +1,181 @@
+// syntax.corpus: the acceptance tests over the repository's own sources.
+//
+// Exports: nothing; this module holds tests only.
+//
+// The tests run from the package directory and reach the repository through `..`.
+
+import base.ctx.Ctx
+import base.ctx.Scratch
+import base.symbols.Symbols
+import source.anchor.Anchors
+import source.files.Files
+import std.fs.Fs
+import std.sync.Atomic
+import std.testing
+import syntax.parser.parse
+import syntax.tree.Syntax
+
+// The trees whose files must all parse without a problem.
+const ACCEPTED: [_][]u8 = ["../std", "../pkg", "../examples", "../tests/run"]
+
+const Entry = struct {
+    start: usize,
+    len: usize,
+    is_dir: bool,
+}
+
+// The directories and `.charmi` files found below some roots, as paths in one text store.
+const Paths = linear struct {
+    text: List(u8),
+    entries: List(Entry),
+
+    fn init(alloc: Allocator) Paths {
+        Paths { text: List(u8).init(alloc), entries: List(Entry).init(alloc) }
+    }
+
+    fn deinit(self: Paths) void {
+        let Paths { text, entries } = self
+        text.deinit()
+        entries.deinit()
+    }
+
+    fn add(self: &mut Paths, dir: []u8, name: []u8, is_dir: bool) AllocError!void {
+        let start = self.text.len()
+        self.text.extend_from_slice(dir)?
+        if dir.len > 0 { self.text.push(b'/')? }
+        self.text.extend_from_slice(name)?
+        self.entries.push(Entry { start, len: self.text.len() - start, is_dir })
+    }
+
+    fn path(self: &Paths, entry: Entry) []u8 {
+        self.text.as_slice().slice(entry.start, entry.start + entry.len) ?? ""
+    }
+}
+
+fn is_charmi(name: []u8) bool {
+    name.len > 7 and (name.slice(name.len - 7, name.len) ?? "") == ".charmi"
+}
+
+// Adds the sub-directories and `.charmi` files of `dir`.
+fn list_dir(fs: &Fs, dir: []u8, paths: &mut Paths) !void {
+    var listing = fs.read_dir(dir)?
+    loop {
+        let entry = match listing.next() {
+            Ok(Some(found)) => found,
+            Ok(None) => break,
+            Err(failed) => {
+                _ = listing.close()
+                return Err(failed)
+            },
+        }
+        let name = entry.name()
+        let is_dir = entry.kind() == .Dir and name != "." and name != ".."
+        if is_dir or (entry.kind() == .File and is_charmi(name)) {
+            if paths.add(dir, name, is_dir) is Err(failed) {
+                _ = listing.close()
+                return Err(failed)
+            }
+        }
+    }
+    listing.close()?
+}
+
+// Every `.charmi` file below `roots`.
+fn walk(fs: &Fs, alloc: Allocator, roots: [][]u8, paths: &mut Paths) !void {
+    for root in roots { paths.add("", root, true)? }
+    var next: usize = 0
+    while paths.entries.get(next) is Some(found) {
+        let entry = *found
+        next += 1
+        if not entry.is_dir { continue }
+        defer var dir = List(u8).from_slice(alloc, paths.path(entry))?
+        list_dir(fs, dir.as_slice(), paths)?
+    }
+}
+
+const Totals = struct {
+    files: usize,
+    bytes: usize,
+    tokens: usize,
+    nodes: usize,
+    memory: usize,
+    failed: usize,
+}
+
+// Parses the file at `path` and gives its reader to `check`, which returns false for a failure.
+fn with_file(
+    env: &Env,
+    path: []u8,
+    totals: &mut Totals,
+    comptime F: fn(&Env, []u8, Syntax, &Files) bool,
+    check: F,
+) !void {
+    let alloc = env.allocator()
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    let bytes = env.fs().read_file(alloc, path)?
+    let file = files.add_owned(path, bytes)?
+    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    let result = parse(&ctx, alloc, &files, file)
+    _ = ctx.finish()
+    let parsed = result?
+    defer parsed.deinit()
+    totals.files += 1
+    totals.bytes += files.bytes(file).len
+    totals.tokens += parsed.token_count() as usize
+    totals.nodes += parsed.node_count() as usize
+    totals.memory += parsed.memory()
+    if not check(env, path, Syntax.of(&parsed, &files), &files) { totals.failed += 1 }
+}
+
+fn for_each_file(
+    env: &Env,
+    roots: [][]u8,
+    comptime F: fn(&Env, []u8, Syntax, &Files) bool,
+    check: F,
+) !Totals {
+    let alloc = env.allocator()
+    defer var paths = Paths.init(alloc)
+    walk(env.fs(), alloc, roots, &mut paths)?
+    var totals = Totals { files: 0, bytes: 0, tokens: 0, nodes: 0, memory: 0, failed: 0 }
+    for entry in &paths.entries {
+        if entry.is_dir { continue }
+        with_file(env, paths.path(entry), &mut totals, F, check)?
+    }
+    Ok(totals)
+}
+
+// True when the file has no problem; prints the first one otherwise.
+fn no_problem(env: &Env, path: []u8, syn: Syntax, files: &Files) bool {
+    let problems = &syn.parsed.problems
+    let first = problems.as_slice().get(0) ?? return true
+    let place = files.line_col(syn.parsed.file, first.lo, .Chars)
+    env.eprintln(
+        "{}:{}:{}: {} {}",
+        path,
+        place.line,
+        place.col,
+        first.code.text(),
+        problems.message(first),
+    )
+    false
+}
+
+test "every file of std, pkg, examples and tests/run parses without a problem" (env: &Env) {
+    let totals = for_each_file(env, &ACCEPTED, fn (env, path, syn, files) {
+        no_problem(env, path, syn, files)
+    })?
+    env.eprintln(
+        "{} files, {} bytes, {} tokens, {} nodes, {} bytes of tokens and tree, {} failed",
+        totals.files,
+        totals.bytes,
+        totals.tokens,
+        totals.nodes,
+        totals.memory,
+        totals.failed,
+    )
+    expect totals.files > 1000
+    testing.expect_eq(0usize, totals.failed)?
+}
