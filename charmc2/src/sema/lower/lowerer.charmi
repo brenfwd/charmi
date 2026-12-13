@@ -33,6 +33,10 @@ import cir.inst.Projection
 import cir.inst.Terminator
 import cir.types.Types
 import diag.diagnostic.Diagnostic
+import sema.lower.group.Fresh
+import sema.lower.group.Recipe
+import sema.lower.group.Renaming
+import sema.lower.group.Source
 import sema.lower.input.Input
 import sema.lower.scope.Scopes
 import sema.tt.ids.BodyId
@@ -112,6 +116,12 @@ pub const Lowerer = linear struct {
     capturing: bool,
     captured: List(Captured),
     captured_spans: List(CapturedSpan),
+    // While a deferred group is captured: the temporaries made for it and how each place made
+    // for it was made, so that a later exit writes it again with temporaries of its own.
+    fresh: List(Fresh),
+    recipes: List(Recipe),
+    // The group of each `defer` statement, once lowered (by `DeferId`).
+    templates: List(?Template),
     // The CIR local of each tree local, once made.
     locals: List(?LocalId),
     // The place a pattern site's subject stands for.
@@ -156,6 +166,9 @@ pub const Lowerer = linear struct {
             capturing: false,
             captured: List(Captured).init(alloc),
             captured_spans: List(CapturedSpan).init(alloc),
+            fresh: List(Fresh).init(alloc),
+            recipes: List(Recipe).init(alloc),
+            templates: List(?Template).init(alloc),
             locals: List(?LocalId).init(alloc),
             aliases: List(?PlaceId).init(alloc),
             loops: List(?Frame).init(alloc),
@@ -228,6 +241,9 @@ pub const Lowerer = linear struct {
             capturing: _,
             captured,
             captured_spans,
+            fresh,
+            recipes,
+            templates,
             locals,
             aliases,
             loops,
@@ -242,6 +258,9 @@ pub const Lowerer = linear struct {
             temps,
             captured,
             captured_spans,
+            fresh,
+            recipes,
+            templates,
             locals,
             aliases,
             loops,
@@ -297,20 +316,79 @@ pub const Lowerer = linear struct {
         self.capturing = true
         self.captured.clear()
         self.captured_spans.clear()
+        self.fresh.clear()
+        self.recipes.clear()
         Ok()
     }
 
-    /// Writes the captured group: `deferred id, n` at `at`, then its `n` instructions.
+    /// Writes the captured group: `deferred id, n` at `at`, then its `n` instructions, and keeps
+    /// it for the later exits (`replay_group`).
     pub fn end_group(self: &mut Lowerer, id: DeferId, at: ?SpanId) Stop!void {
         self.capturing = false
         if not self.live() { return Ok() }
-        let len = self.captured.len().truncate(u32)
+        let alloc = self.ctx.alloc()
+        let template = Template {
+            insts: List(Captured).from_slice(alloc, self.captured.as_slice())?.leak(),
+            spans: List(CapturedSpan).from_slice(alloc, self.captured_spans.as_slice())?.leak(),
+            fresh: List(Fresh).from_slice(alloc, self.fresh.as_slice())?.leak(),
+            recipes: List(Recipe).from_slice(alloc, self.recipes.as_slice())?.leak(),
+        }
+        let index = id.raw() as usize
+        while self.templates.len() <= index { self.templates.push(None)? }
+        if self.templates.get_mut(index) is Some(slot) { *slot = Some(template) }
+        var same = Renaming.init(alloc)
+        let written = self.write_group(id, at, &template, &same)
+        same.deinit()
+        written
+    }
+
+    /// Writes the group of `defer` statement `id` again at the exit at `at`, with temporaries of
+    /// its own; false when the group was never lowered (`begin_group` lowers it then).
+    pub fn replay_group(self: &mut Lowerer, id: DeferId, at: ?SpanId) Stop!bool {
+        let template = *(self.templates.get(id.raw() as usize) ?? return Ok(false))
+            ?? return Ok(false)
+        var renaming = Renaming.init(self.ctx.alloc())
+        let written = self.rename_into(&template, &mut renaming)
+        let all = if written is Ok(_) {
+            self.write_group(id, at, &template, &renaming)
+        } else {
+            written
+        }
+        renaming.deinit()
+        all?
+        Ok(true)
+    }
+
+    // New temporaries for those of `template`, and its places made again over them.
+    fn rename_into(self: &mut Lowerer, template: &Template, renaming: &mut Renaming) Stop!void {
+        for made in template.fresh {
+            renaming.add_local(made.local, self.b.local(made.ty, None, true, made.span)?)?
+        }
+        for recipe in template.recipes {
+            let place = match recipe.from {
+                .Local(local) => self.b.place(renaming.local(local))?,
+                .Project(base, step) => self.b.project(renaming.place(base), renaming.step(step))?,
+            }
+            renaming.add_place(recipe.made, place)?
+        }
+        Ok()
+    }
+
+    // `deferred id, n` at `at`, then the `n` instructions of `template` renamed by `renaming`.
+    fn write_group(
+        self: &mut Lowerer,
+        id: DeferId,
+        at: ?SpanId,
+        template: &Template,
+        renaming: &Renaming,
+    ) Stop!void {
+        let len = template.insts.len.truncate(u32)
         _ = self.b.push(.Deferred(Deferred { defer_id: id, len }), at)?
         defer var ids = List(InstId).init(self.ctx.alloc())
-        for captured in self.captured.as_slice() {
-            ids.push(self.b.push(captured.inst, captured.span)?)?
+        for captured in template.insts {
+            ids.push(self.b.push(renaming.inst(captured.inst)?, captured.span)?)?
         }
-        for operand in self.captured_spans.as_slice() {
+        for operand in template.spans {
             let inst = *(ids.get(operand.inst as usize) ?? continue)
             self.b.operand_span(inst, operand.index, operand.span)?
         }
@@ -343,20 +421,38 @@ pub const Lowerer = linear struct {
     // ---- locals and places
 
     /// A temporary of type `ty`: storage for the whole function.
-    pub fn temp(self: &mut Lowerer, ty: TypeId) Stop!LocalId { self.b.local(ty, None, true, None) }
+    pub fn temp(self: &mut Lowerer, ty: TypeId) Stop!LocalId { self.fresh_local(ty, None) }
+
+    /// A local of type `ty` with no name, at `span`: a temporary, with storage for the whole
+    /// function unless a `StorageLive` gives it less.
+    pub fn fresh_local(self: &mut Lowerer, ty: TypeId, span: ?SpanId) Stop!LocalId {
+        let local = self.b.local(ty, None, true, span)?
+        if self.capturing { self.fresh.push(Fresh { local, ty, span })? }
+        Ok(local)
+    }
 
     /// A temporary of type `ty`, as a place.
     pub fn temp_place(self: &mut Lowerer, ty: TypeId) Stop!PlaceId {
         let local = self.temp(ty)?
-        self.b.place(local)
+        self.place_of(local)
     }
 
     /// The place of the CIR local `local`.
-    pub fn place_of(self: &mut Lowerer, local: LocalId) Stop!PlaceId { self.b.place(local) }
+    pub fn place_of(self: &mut Lowerer, local: LocalId) Stop!PlaceId {
+        let made = self.b.place(local)?
+        self.made_place(made, .Local(local))
+    }
 
     /// `base` followed by `step`.
     pub fn project(self: &mut Lowerer, base: PlaceId, step: Projection) Stop!PlaceId {
-        self.b.project(base, step)
+        let made = self.b.project(base, step)?
+        self.made_place(made, .Project(base, step))
+    }
+
+    // Records how place `made` was made while a group is captured.
+    fn made_place(self: &mut Lowerer, made: PlaceId, from: Source) Stop!PlaceId {
+        if self.capturing { self.recipes.push(Recipe { made, from })? }
+        Ok(made)
     }
 
     /// The CIR local of tree local `id`, made on first use.
@@ -537,6 +633,15 @@ const Captured = struct {
     span: ?SpanId,
 }
 
+// A deferred call's group as first lowered: what `replay_group` writes again at later exits.
+// The lists live as long as the job.
+const Template = struct {
+    insts: []Captured,
+    spans: []CapturedSpan,
+    fresh: []Fresh,
+    recipes: []Recipe,
+}
+
 // An operand span of a captured instruction, by the instruction's number in the group.
 const CapturedSpan = struct {
     inst: u32,
@@ -551,6 +656,9 @@ const Rest = linear struct {
     temps: List(LocalId),
     captured: List(Captured),
     captured_spans: List(CapturedSpan),
+    fresh: List(Fresh),
+    recipes: List(Recipe),
+    templates: List(?Template),
     locals: List(?LocalId),
     aliases: List(?PlaceId),
     loops: List(?Frame),
@@ -565,6 +673,9 @@ const Rest = linear struct {
             temps,
             captured,
             captured_spans,
+            fresh,
+            recipes,
+            templates,
             locals,
             aliases,
             loops,
@@ -577,6 +688,9 @@ const Rest = linear struct {
         temps.deinit()
         captured.deinit()
         captured_spans.deinit()
+        fresh.deinit()
+        recipes.deinit()
+        templates.deinit()
         locals.deinit()
         aliases.deinit()
         loops.deinit()
