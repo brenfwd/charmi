@@ -93,12 +93,14 @@
 //   Convert    conv, operand, implicit      a coercion or cast: `Cast(cir.inst.CastKind)`,
 //                                           `ToOption`, `ErrWiden`, `ResultWiden`, `MakeView`,
 //                                           `ViewUpcast`, `Never`, `DropPromise`
-//   Call       callee, args                 `Fn` (a function reference: a declaration, an instance,
+//   Call       callee, args, spawn          `Fn` (a function reference: a declaration, an instance,
 //                                           an `extern` function, a closure's function), `Value`
 //                                           (a node, evaluated first), `View` (an interface member
 //                                           through a view, the first argument), `Op` (an intrinsic
-//                                           of CIR), and in a template `Bound` and `Duck`.  The
-//                                           receiver is the first argument
+//                                           of CIR), `Intrinsic`, `Builtin` and `Inline` (rows of
+//                                           `sema/builtin`), and in a template `Bound` and `Duck`.
+//                                           The receiver is the first argument.  Whether a call is
+//                                           in an `unsafe` region is the `Block`s around it
 //   ViewConst  view, slot                   an associated constant read through a view
 //   BoundConst slot                         (template) an associated constant of a parameter's bound
 //   DuckMember base?, name                  (template) a member of an unconstrained parameter's type
@@ -203,6 +205,7 @@
 import base.decl.DeclId
 import base.id.Run
 import base.stop.Stop
+import base.stop.fatal_bug
 import base.sym.Sym
 import cir.inst.BinaryOp
 import cir.inst.BorrowKind
@@ -210,6 +213,9 @@ import cir.inst.CastKind
 import cir.inst.IntrinsicOp
 import cir.inst.Method
 import cir.inst.UnaryOp
+import sema.builtin.builtins.Builtin
+import sema.builtin.intrinsics.Intrinsic
+import sema.builtin.methods.Form
 import sema.tt.ids.BodyId
 import sema.tt.ids.DecId
 import sema.tt.ids.LabelId
@@ -402,6 +408,11 @@ const CALLEE_VIEW: u8 = 2
 const CALLEE_BOUND: u8 = 3
 const CALLEE_DUCK: u8 = 4
 const CALLEE_OP: u8 = 5
+const CALLEE_INTRINSIC: u8 = 6
+const CALLEE_BUILTIN: u8 = 7
+const CALLEE_INLINE: u8 = 8
+// The flag of a call that starts a thread, beside the callee's code.
+const SPAWN: u8 = 0x80
 
 // The codes of an aggregate kind.
 const AGG_STRUCT: u8 = 0
@@ -410,6 +421,8 @@ const AGG_ARRAY: u8 = 2
 const AGG_CASE: u8 = 3
 const AGG_UNION: u8 = 4
 const AGG_CLOSURE: u8 = 5
+
+const BAD_ROW: []u8 = "a call of a typed tree names a row the built-in tables do not have"
 
 // What a kind puts in a record besides its type and origin.
 const Slots = struct {
@@ -463,10 +476,10 @@ pub const Tree = linear struct {
     bodies: List(Body),
     sources: List(Source),
     refs: List(Ref),
-    pub(package) labels: u32,
-    pub(package) errors: u32,
-    pub(package) template_nodes: u32,
-    pub(package) in_comptime_nodes: u32,
+    pub(package) mut labels: u32,
+    pub(package) mut errors: u32,
+    pub(package) mut template_nodes: u32,
+    pub(package) mut in_comptime_nodes: u32,
 
     /// An empty tree whose arrays are in `alloc`.
     pub(package) fn init(alloc: Allocator) Tree {
@@ -547,7 +560,9 @@ pub const Tree = linear struct {
     pub fn has_in_comptime(self: &Tree) bool { self.in_comptime_nodes > 0 }
 
     /// Every node, in the order made: children before parents.
-    pub fn node_ids(self: &Tree) Run(NodeId) { Run(NodeId).init(NodeId.MIN, count(self.nodes.len())) }
+    pub fn node_ids(self: &Tree) Run(NodeId) {
+        Run(NodeId).init(NodeId.MIN, count(self.nodes.len()))
+    }
 
     /// Every pattern, in the order made.
     pub fn pat_ids(self: &Tree) Run(PatId) { Run(PatId).init(PatId.MIN, count(self.pats.len())) }
@@ -563,7 +578,9 @@ pub const Tree = linear struct {
     }
 
     /// Every body: `MAIN_BODY`, then the closures in the order their literals were checked.
-    pub fn body_ids(self: &Tree) Run(BodyId) { Run(BodyId).init(BodyId.MIN, count(self.bodies.len())) }
+    pub fn body_ids(self: &Tree) Run(BodyId) {
+        Run(BodyId).init(BodyId.MIN, count(self.bodies.len()))
+    }
 
     /// Every source: `OWN_SOURCE`, then the expansions in the order they were entered.
     pub fn source_count(self: &Tree) usize { self.sources.len() + 1 }
@@ -614,7 +631,9 @@ pub const Tree = linear struct {
     }
 
     /// Local `id`.
-    pub fn local(self: &Tree, id: LocalId) &Local { self.locals.get(id.raw() as usize) ?? &NO_LOCAL }
+    pub fn local(self: &Tree, id: LocalId) &Local {
+        self.locals.get(id.raw() as usize) ?? &NO_LOCAL
+    }
 
     /// Body `id`.
     pub fn body(self: &Tree, id: BodyId) &Body { self.bodies.get(id.raw() as usize) ?? &NO_BODY }
@@ -624,6 +643,15 @@ pub const Tree = linear struct {
         let number = id.raw() as usize
         if number == 0 { return None }
         self.sources.get(number - 1)
+    }
+
+    /// The body of the closure literal whose closure type is `ty`, when the literal is in this
+    /// tree.
+    pub fn closure_body(self: &Tree, ty: TypeId) ?BodyId {
+        for id in self.body_ids().iter() {
+            if self.body(id).closure == Some(ty) { return Some(id) }
+        }
+        None
     }
 
     /// What the checker recorded for syntax without a node, in the order recorded; empty unless
@@ -650,7 +678,7 @@ pub const Tree = linear struct {
 
     fn nodes_at(self: &Tree, at: u32) []NodeId {
         let first = self.word(at) as usize
-        self.node_lists.as_slice().slice(first, first + (self.word(at + 1) as usize)) ?? &[]
+        self.node_lists.as_slice().slice(first, first + (self.word(at +% 1) as usize)) ?? &[]
     }
 
     fn keep_pats(self: &mut Tree, pats: []PatId) Stop!u32 {
@@ -661,13 +689,18 @@ pub const Tree = linear struct {
 
     fn pats_at(self: &Tree, at: u32) []PatId {
         let first = self.word(at) as usize
-        self.pat_lists.as_slice().slice(first, first + (self.word(at + 1) as usize)) ?? &[]
+        self.pat_lists.as_slice().slice(first, first + (self.word(at +% 1) as usize)) ?? &[]
     }
 
     // ---- nodes: from parts to a record
 
     /// Appends the node `node`.  The builder has checked its parts.
-    pub(package) fn push_node(self: &mut Tree, ty: TypeId, origin: Origin, node: &Node) Stop!NodeId {
+    pub(package) fn push_node(
+        self: &mut Tree,
+        ty: TypeId,
+        origin: Origin,
+        node: &Node,
+    ) Stop!NodeId {
         let kind = node.kind()
         let packed = match kind.category() {
             .Place => self.encode_place(node)?,
@@ -708,7 +741,11 @@ pub const Tree = linear struct {
             match *node {
                 .Const(v) => slots(0, v.value.raw(), raw_decl(v.decl)),
                 .Load(v) => slots(v.mode as u8, v.place.raw(), NONE),
-                .Borrow(v) => slots((v.kind as u8) | flag(v.implicit, IMPLICIT), v.place.raw(), NONE),
+                .Borrow(v) => slots(
+                    (v.kind as u8) | flag(v.implicit, IMPLICIT),
+                    v.place.raw(),
+                    NONE,
+                ),
                 .RawAddr(v) => slots(flag(v.mutable, FLAG), v.place.raw(), NONE),
                 .SliceOf(v) => slots(
                     (v.kind as u8) | flag(v.inclusive, INCLUSIVE),
@@ -735,24 +772,47 @@ pub const Tree = linear struct {
     fn encode_control(self: &mut Tree, node: &Node) Stop!Slots {
         Ok(
             match *node {
-                .Block(v) => slots(flag(v.is_unsafe, FLAG), self.keep_nodes(v.stmts)?, raw_node(v.tail)),
-                .If(v) => slots(0, v.cond.raw(), self.keep(&[v.then.raw(), raw_node(v.otherwise)])?),
+                .Block(v) => slots(
+                    flag(v.is_unsafe, FLAG),
+                    self.keep_nodes(v.stmts)?,
+                    raw_node(v.tail),
+                ),
+                .If(v) => slots(
+                    0,
+                    v.cond.raw(),
+                    self.keep(&[v.then.raw(), raw_node(v.otherwise)])?,
+                ),
                 .Test(v) => slots(
                     0,
-                    self.keep(&[v.scrutinee.raw(), v.subject.raw(), v.pat.raw(), v.decision.raw()])?,
+                    self.keep(&[
+                        v.scrutinee.raw(),
+                        v.subject.raw(),
+                        v.pat.raw(),
+                        v.decision.raw(),
+                    ])?,
                     NONE,
                 ),
                 .Match(v) => self.encode_match(&v)?,
                 .Loop(v) => slots(0, v.label.raw(), v.body.raw()),
                 .ForRange(v) => slots(
                     flag(v.inclusive, INCLUSIVE),
-                    self.keep(&[v.label.raw(), v.counter.raw(), v.lo.raw(), v.hi.raw(), v.body.raw()])?,
+                    self.keep(&[
+                        v.label.raw(),
+                        v.counter.raw(),
+                        v.lo.raw(),
+                        v.hi.raw(),
+                        v.body.raw(),
+                    ])?,
                     NONE,
                 ),
                 .Break(v) => slots(0, v.label.raw(), raw_node(v.value)),
                 .Continue(label) => slots(0, label.raw(), NONE),
                 .Return(value) => slots(0, raw_node(value), NONE),
-                .Try(v) => slots(0, v.operand.raw(), self.keep(&[raw_local(v.failure), v.exit.raw()])?),
+                .Try(v) => slots(
+                    0,
+                    v.operand.raw(),
+                    self.keep(&[raw_local(v.failure), v.exit.raw()])?,
+                ),
                 .OrElse(v) => slots(0, v.operand.raw(), v.alt.raw()),
                 .InComptime | .Unavailable | .Error => slots(0, NONE, NONE),
                 _ => return Err(.Bug),
@@ -786,20 +846,18 @@ pub const Tree = linear struct {
 
     fn encode_call(self: &mut Tree, v: &Call) Stop!Slots {
         let args = self.keep_nodes(v.args)?
-        Ok(
-            match v.callee {
-                .Fn(target) => slots(CALLEE_FN, target.raw(), args),
-                .Value(callee) => slots(CALLEE_VALUE, callee.raw(), args),
-                .View(method) => slots(CALLEE_VIEW, self.keep(&[method.slot, method.sig.raw()])?, args),
-                .Bound(method) => slots(
-                    CALLEE_BOUND,
-                    self.keep(&[method.slot, method.sig.raw()])?,
-                    args,
-                ),
-                .Duck(name) => slots(CALLEE_DUCK, name.raw(), args),
-                .Op(op) => slots(CALLEE_OP, op as u32, args),
-            },
-        )
+        let (code, callee) = match v.callee {
+            .Fn(target) => (CALLEE_FN, target.raw()),
+            .Value(callee) => (CALLEE_VALUE, callee.raw()),
+            .View(method) => (CALLEE_VIEW, self.keep(&[method.slot, method.sig.raw()])?),
+            .Bound(method) => (CALLEE_BOUND, self.keep(&[method.slot, method.sig.raw()])?),
+            .Duck(name) => (CALLEE_DUCK, name.raw()),
+            .Op(op) => (CALLEE_OP, op as u32),
+            .Intrinsic(row) => (CALLEE_INTRINSIC, row as u32),
+            .Builtin(row) => (CALLEE_BUILTIN, row as u32),
+            .Inline(form) => (CALLEE_INLINE, form as u32),
+        }
+        Ok(slots(code | flag(v.spawn, SPAWN), callee, args))
     }
 
     fn encode_aggregate(self: &mut Tree, v: &Aggregate) Stop!Slots {
@@ -847,12 +905,15 @@ pub const Tree = linear struct {
         match kind {
             .Local => .Local(id_of(LocalId, rec.a)),
             .Capture => .Capture(rec.a),
-            .Static => .Static(Static { value: id_of(ValueId, rec.a), decl: DeclId.try_from(rec.b) }),
+            .Static => .Static(Static {
+                value: id_of(ValueId, rec.a),
+                decl: DeclId.try_from(rec.b)
+            }),
             .Field => .Field(Field { base: a, index: rec.b }),
             .Payload => .Payload(Payload {
                 base: a,
                 variant: self.word(rec.b),
-                index: self.word(rec.b + 1)
+                index: self.word(rec.b +% 1)
             }),
             .Index => .Index(Index { base: a, index: id_of(NodeId, rec.b) }),
             .Deref => .Deref(a),
@@ -876,7 +937,7 @@ pub const Tree = linear struct {
             .SliceOf => .SliceOf(SliceOf {
                 place: a,
                 lo: NodeId.try_from(self.word(rec.b)),
-                hi: NodeId.try_from(self.word(rec.b + 1)),
+                hi: NodeId.try_from(self.word(rec.b +% 1)),
                 kind: BorrowKind.try_from(rec.aux & ~INCLUSIVE) ?? .Shared,
                 inclusive: rec.aux & INCLUSIVE != 0,
             }),
@@ -911,22 +972,22 @@ pub const Tree = linear struct {
             .If => .If(If {
                 cond: a,
                 then: id_of(NodeId, self.word(rec.b)),
-                otherwise: NodeId.try_from(self.word(rec.b + 1)),
+                otherwise: NodeId.try_from(self.word(rec.b +% 1)),
             }),
             .Test => .Test(Test {
                 scrutinee: id_of(NodeId, self.word(rec.a)),
-                subject: id_of(LocalId, self.word(rec.a + 1)),
-                pat: id_of(PatId, self.word(rec.a + 2)),
-                decision: id_of(DecId, self.word(rec.a + 3)),
+                subject: id_of(LocalId, self.word(rec.a +% 1)),
+                pat: id_of(PatId, self.word(rec.a +% 2)),
+                decision: id_of(DecId, self.word(rec.a +% 3)),
             }),
             .Match => .Match(self.decode_match(rec)),
             .Loop => .Loop(Loop { label, body: id_of(NodeId, rec.b) }),
             .ForRange => .ForRange(ForRange {
                 label: id_of(LabelId, self.word(rec.a)),
-                counter: id_of(LocalId, self.word(rec.a + 1)),
-                lo: id_of(NodeId, self.word(rec.a + 2)),
-                hi: id_of(NodeId, self.word(rec.a + 3)),
-                body: id_of(NodeId, self.word(rec.a + 4)),
+                counter: id_of(LocalId, self.word(rec.a +% 1)),
+                lo: id_of(NodeId, self.word(rec.a +% 2)),
+                hi: id_of(NodeId, self.word(rec.a +% 3)),
+                body: id_of(NodeId, self.word(rec.a +% 4)),
                 inclusive: rec.aux != 0,
             }),
             .Break => .Break(Break { label, value: NodeId.try_from(rec.b) }),
@@ -935,7 +996,7 @@ pub const Tree = linear struct {
             .Try => .Try(Try {
                 operand: a,
                 failure: LocalId.try_from(self.word(rec.b)),
-                exit: id_of(NodeId, self.word(rec.b + 1)),
+                exit: id_of(NodeId, self.word(rec.b +% 1)),
             }),
             .OrElse => .OrElse(OrElse { operand: a, alt: id_of(NodeId, rec.b) }),
             .InComptime => .InComptime,
@@ -951,11 +1012,11 @@ pub const Tree = linear struct {
             .Let => .Let(Let { local: id_of(LocalId, rec.a), init: b }),
             .LetPat => .LetPat(LetPat {
                 scrutinee: id_of(NodeId, self.word(rec.a)),
-                subject: id_of(LocalId, self.word(rec.a + 1)),
-                pat: id_of(PatId, self.word(rec.a + 2)),
-                decision: id_of(DecId, self.word(rec.a + 3)),
-                otherwise: NodeId.try_from(self.word(rec.a + 4)),
-                other: LocalId.try_from(self.word(rec.a + 5)),
+                subject: id_of(LocalId, self.word(rec.a +% 1)),
+                pat: id_of(PatId, self.word(rec.a +% 2)),
+                decision: id_of(DecId, self.word(rec.a +% 3)),
+                otherwise: NodeId.try_from(self.word(rec.a +% 4)),
+                other: LocalId.try_from(self.word(rec.a +% 5)),
             }),
             .Assign => .Assign(Assign { place: a, value: b }),
             .AssignOp => .AssignOp(AssignOp {
@@ -969,21 +1030,25 @@ pub const Tree = linear struct {
     }
 
     fn decode_call(self: &Tree, rec: &Record) Call {
-        let method = Method { slot: self.word(rec.a), sig: id_of(TypeId, self.word(rec.a + 1)) }
-        let callee: Callee = match rec.aux {
+        let method = Method { slot: self.word(rec.a), sig: id_of(TypeId, self.word(rec.a +% 1)) }
+        let row = rec.a.truncate(u8)
+        let callee: Callee = match rec.aux & ~SPAWN {
             CALLEE_VALUE => .Value(id_of(NodeId, rec.a)),
             CALLEE_VIEW => .View(method),
             CALLEE_BOUND => .Bound(method),
             CALLEE_DUCK => .Duck(id_of(Sym, rec.a)),
-            CALLEE_OP => .Op(IntrinsicOp.try_from(rec.a.truncate(u8)) ?? .RtStackLeave),
+            CALLEE_OP => .Op(IntrinsicOp.try_from(row) ?? .RtStackLeave),
+            CALLEE_INTRINSIC => .Intrinsic(Intrinsic.try_from(row) ?? fatal_bug(BAD_ROW)),
+            CALLEE_BUILTIN => .Builtin(Builtin.try_from(row) ?? fatal_bug(BAD_ROW)),
+            CALLEE_INLINE => .Inline(Form.try_from(row) ?? fatal_bug(BAD_ROW)),
             _ => .Fn(id_of(ValueId, rec.a)),
         }
-        Call { callee, args: self.nodes_at(rec.b) }
+        Call { callee, args: self.nodes_at(rec.b), spawn: rec.aux & SPAWN != 0 }
     }
 
     fn decode_aggregate(self: &Tree, rec: &Record) Aggregate {
         let first = self.word(rec.b) as usize
-        let parts = self.parts.as_slice().slice(first, first + (self.word(rec.b + 1) as usize))
+        let parts = self.parts.as_slice().slice(first, first + (self.word(rec.b +% 1) as usize))
         let kind: Agg = match rec.aux {
             AGG_TUPLE => .Tuple,
             AGG_ARRAY => .Array,
@@ -996,12 +1061,12 @@ pub const Tree = linear struct {
     }
 
     fn decode_match(self: &Tree, rec: &Record) Match {
-        let first = self.word(rec.a + 3) as usize
-        let arms = self.arms.as_slice().slice(first, first + (self.word(rec.a + 4) as usize))
+        let first = self.word(rec.a +% 3) as usize
+        let arms = self.arms.as_slice().slice(first, first + (self.word(rec.a +% 4) as usize))
         Match {
             scrutinee: id_of(NodeId, self.word(rec.a)),
-            subject: id_of(LocalId, self.word(rec.a + 1)),
-            decision: id_of(DecId, self.word(rec.a + 2)),
+            subject: id_of(LocalId, self.word(rec.a +% 1)),
+            decision: id_of(DecId, self.word(rec.a +% 2)),
             arms: arms ?? &[],
         }
     }
@@ -1046,7 +1111,10 @@ pub const Tree = linear struct {
                 local: id_of(LocalId, rec.a),
                 mode: BindMode.try_from(rec.aux) ?? .Copy
             }),
-            .Value => .Value(ValuePat { value: id_of(ValueId, rec.a), decl: DeclId.try_from(rec.b) }),
+            .Value => .Value(ValuePat {
+                value: id_of(ValueId, rec.a),
+                decl: DeclId.try_from(rec.b)
+            }),
             .Bytes => .Bytes(id_of(ValueId, rec.a)),
             .Range => .Range(RangePat { lo: id_of(ValueId, rec.a), hi: id_of(ValueId, rec.b) }),
             .Case => .Case(CasePat { variant: rec.a, pats: self.pats_at(rec.b) }),
@@ -1096,22 +1164,22 @@ pub const Tree = linear struct {
 
     fn decode_decision(self: &Tree, rec: &Record) Decision {
         let first = self.word(rec.b) as usize
-        let end = first + (self.word(rec.b + 1) as usize)
+        let end = first + (self.word(rec.b +% 1) as usize)
         match DecKind.try_from(rec.kind) ?? .Fail {
             .Switch => .Switch(Switch {
                 place: id_of(NodeId, rec.a),
                 arms: self.case_arms.as_slice().slice(first, end) ?? &[],
-                default: DecId.try_from(self.word(rec.b + 2)),
+                default: DecId.try_from(self.word(rec.b +% 2)),
             }),
             .SwitchInt => .SwitchInt(SwitchInt {
                 place: id_of(NodeId, rec.a),
                 arms: self.int_arms.as_slice().slice(first, end) ?? &[],
-                default: id_of(DecId, self.word(rec.b + 2)),
+                default: id_of(DecId, self.word(rec.b +% 2)),
             }),
             .Guard => .Guard(Guard {
                 cond: id_of(NodeId, rec.a),
                 yes: id_of(DecId, self.word(rec.b)),
-                no: id_of(DecId, self.word(rec.b + 1)),
+                no: id_of(DecId, self.word(rec.b +% 1)),
             }),
             .Leaf => .Leaf(Leaf { arm: rec.a, lets: self.nodes_at(rec.b) }),
             .Fail => .Fail,
