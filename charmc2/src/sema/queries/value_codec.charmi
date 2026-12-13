@@ -1,0 +1,173 @@
+// sema.queries.value_codec: the fingerprint and the saved form of a query's result, from its type.
+//
+// Exports, each imported by name (`import sema.queries.value_codec.ValueCodec`): `ValueCodec`.
+//
+// `ValueCodec(R)` is to a `.Value` query's result what `PartCodec` is to a key: its `fingerprint`,
+// `save` and `load` for a result `R` that is a struct whose fields are each a part
+// `sema.queries.stable` knows (an id, a symbol, a flag, ..), an enum without payloads (its number,
+// one byte), an optional part, or a slice of those or of structs of those (its length, then its
+// elements).  Fields go in declaration order, so the fingerprint and the saved bytes are the ones
+// a hand-written codec of the same order gives.  A loaded slice is in the engine's memory
+// (`db.keep()`).
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.hash.Fingerprint
+import base.stop.Stop
+import base.sym.Sym
+import sema.queries.host.Host
+import sema.queries.key.Item
+import sema.queries.stable.Feed
+import sema.queries.stable.Loader
+import sema.queries.stable.Saver
+import sema.query.db.Db
+import std.meta.build.build
+import types.key.InstanceId
+import types.key.TypeId
+import types.key.ValueId
+
+/// The `fingerprint`, `save` and `load` of a result made of parts, field by field.
+pub fn ValueCodec(comptime R: type) type {
+    comptime assert_free(R)  // a query's result is free
+    return struct {
+        /// The fingerprint of `result`.
+        pub fn fingerprint(host: &Host, result: &R) Fingerprint {
+            var feed = Feed.init(host)
+            comptime for f in R.fields { feed_field(&mut feed, f.ty, @field(*result, f.name)) }
+            feed.finish()
+        }
+
+        /// Writes `result` as bytes that mean the same in every session.
+        pub fn save(host: &Host, ctx: &Ctx, result: &R, out: &mut List(u8)) Stop!void {
+            let saver = Saver.init(host, ctx)
+            comptime for f in R.fields { save_field(&saver, out, f.ty, @field(*result, f.name))? }
+            Ok()
+        }
+
+        /// Reads back what `save` wrote.
+        pub fn load(db: &Db(Host), ctx: &Ctx, bytes: []u8) Stop!R {
+            var loader = Loader.init(db.host(), ctx, bytes)
+            let result = build(R, fn (comptime f) {
+                load_field(&mut loader, ctx, db.keep(), f.ty)?
+            })
+            loader.finish()?
+            Ok(result)
+        }
+    }
+}
+
+// Whether `T` is one of the parts `stable` reads and writes by type.
+fn is_part(comptime T: type) bool {
+    comptime match T {
+        bool | Sym | DeclId | TypeId | ValueId | Item | InstanceId | Fingerprint => true,
+        _ => false,
+    }
+}
+
+// Whether `T` is an option `?P`.
+fn is_option(comptime T: type) bool {
+    T.kind_of == .Enum and T.variants.len == 2 and T.variants[0].name == "Some"
+}
+
+// The `P` of an option `?P`.
+fn option_payload(comptime T: type) type {
+    comptime for v in T.variants { comptime if v.name == "Some" { return v.payload } }
+    void
+}
+
+// A field into a fingerprint: a slice is its length, then its elements.
+fn feed_field(feed: &mut Feed, comptime T: type, x: T) void {
+    comptime if T.kind_of == .Slice {
+        feed.length(x.len)
+        for element in x { feed_element(feed, T.child, element) }
+    } else {
+        feed_element(feed, T, x)
+    }
+}
+
+// An element into a fingerprint: a struct that is not a part is its fields.
+fn feed_element(feed: &mut Feed, comptime T: type, x: T) void {
+    comptime if not is_part(T) and T.kind_of == .Struct {
+        comptime for f in T.fields { feed_scalar(feed, f.ty, @field(x, f.name)) }
+    } else {
+        feed_scalar(feed, T, x)
+    }
+}
+
+// A part, an optional part or an enum's number into a fingerprint.
+fn feed_scalar(feed: &mut Feed, comptime T: type, x: T) void {
+    comptime if is_part(T) {
+        feed.part(T, x)
+    } else if is_option(T) {
+        feed.opt(option_payload(T), x)
+    } else {
+        feed.byte(x as u8)
+    }
+}
+
+// Writes a field: a slice is its length, then its elements.
+fn save_field(saver: &Saver, out: &mut List(u8), comptime T: type, x: T) Stop!void {
+    comptime if T.kind_of == .Slice {
+        saver.length(out, x.len)?
+        for element in x { save_element(saver, out, T.child, element)? }
+        Ok()
+    } else {
+        save_element(saver, out, T, x)
+    }
+}
+
+// Writes an element: a struct that is not a part is its fields.
+fn save_element(saver: &Saver, out: &mut List(u8), comptime T: type, x: T) Stop!void {
+    comptime if not is_part(T) and T.kind_of == .Struct {
+        comptime for f in T.fields { save_scalar(saver, out, f.ty, @field(x, f.name))? }
+        Ok()
+    } else {
+        save_scalar(saver, out, T, x)
+    }
+}
+
+// Writes a part, an optional part or an enum's number.
+fn save_scalar(saver: &Saver, out: &mut List(u8), comptime T: type, x: T) Stop!void {
+    comptime if is_part(T) {
+        saver.part(out, T, x)
+    } else if is_option(T) {
+        saver.opt(out, option_payload(T), x)
+    } else {
+        saver.byte(out, x as u8)
+    }
+}
+
+// Reads a field `save_field` wrote; a slice in `keep`.
+fn load_field(loader: &mut Loader, ctx: &Ctx, keep: Allocator, comptime T: type) Stop!T {
+    comptime if T.kind_of == .Slice {
+        var elements = List(T.child).init(keep)
+        errdefer elements.deinit()
+        for _ in 0..loader.length()? { elements.push(load_element(loader, ctx, T.child)?)? }
+        Ok(elements.leak())
+    } else {
+        load_element(loader, ctx, T)
+    }
+}
+
+// Reads an element `save_element` wrote.
+fn load_element(loader: &mut Loader, ctx: &Ctx, comptime T: type) Stop!T {
+    comptime if not is_part(T) and T.kind_of == .Struct {
+        Ok(build(T, fn (comptime f) { load_scalar(loader, ctx, f.ty)? }))
+    } else {
+        load_scalar(loader, ctx, T)
+    }
+}
+
+// Reads a part, an optional part or an enum's number.
+fn load_scalar(loader: &mut Loader, ctx: &Ctx, comptime T: type) Stop!T {
+    comptime if is_part(T) {
+        loader.part(T)
+    } else if is_option(T) {
+        loader.opt(option_payload(T))
+    } else {
+        Ok(
+            T.try_from(loader.byte()?)
+                ?? return Err(ctx.bug("sema.queries.value_codec: a saved enum")),
+        )
+    }
+}

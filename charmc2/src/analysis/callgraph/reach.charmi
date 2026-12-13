@@ -30,6 +30,7 @@ import analysis.callgraph.nodes.FnId
 import analysis.callgraph.nodes.Nodes
 import base.ctx.Ctx
 import base.stop.Stop
+import cir.runs.grouped
 import std.testing
 import types.key.TypeId
 import types.key.ValueId
@@ -119,10 +120,7 @@ pub const Reach = linear struct {
 
     /// The edges of `id`, in the order of its calls; none when it is not reached.
     pub fn edges(self: &Reach, id: FnId) []Edge {
-        let index = id.raw() as usize
-        let first = *(self.edge_first.get(index) ?? return &[]) as usize
-        let end = *(self.edge_first.get(index + 1) ?? return &[]) as usize
-        self.edges.as_slice().slice(first, end) ?? &[]
+        grouped(Edge, self.edge_first.as_slice(), self.edges.as_slice(), id.raw() as usize)
     }
 
     /// Recomputes everything from `nodes`, starting from `roots`, or from every function when
@@ -372,16 +370,11 @@ const Walk = linear struct {
 
     // Marks calls through `ty` as happening; the functions this newly reaches.
     fn call_value(self: &mut Walk, ty: TypeId) Stop![]u32 {
-        self.newly.clear()
         let group = self.values.entry(ty, ValueGroup { called: false, first: None, last: None })?
         if group.called { return Ok(&[]) }
         group.called = true
-        var link = group.first
-        while self.link(link) is Some(entry) {
-            self.newly.push(entry.extra)?
-            link = entry.next
-        }
-        Ok(self.newly.as_slice())
+        let first = group.first
+        self.chain(first, fn (entry: &Link) u32 { entry.extra })
     }
 
     // The program's table of (iface, concrete).
@@ -399,36 +392,52 @@ const Walk = linear struct {
     // Links `table`, in use through the view `made`; the slots already called through its
     // interface, whose methods are reached now.
     fn add_table(self: &mut Walk, iface: TypeId, made: u32, table: u32) Stop![]u32 {
-        self.newly.clear()
-        if not first_time(&mut self.seen_tables, iface.raw(), table)? { return Ok(&[]) }
-        let group = *self.views.entry(iface, empty_view())?
+        let group = self.joined(.Table, iface, table)? ?? return Ok(&[])
         let at = self.append(group.last_table, made, table)?
         let kept = self.views.get_mut(&iface) ?? return Ok(&[])
         if kept.first_table is None { kept.first_table = Some(at) }
         kept.last_table = Some(at)
-        var link = kept.first_slot
-        while self.link(link) is Some(entry) {
-            self.newly.push(entry.item)?
-            link = entry.next
-        }
-        Ok(self.newly.as_slice())
+        let first_slot = kept.first_slot
+        self.chain(first_slot, fn (entry: &Link) u32 { entry.item })
     }
 
     // Marks member `slot` of `iface` as called; the tables whose method this newly reaches.
     fn call_slot(self: &mut Walk, iface: TypeId, slot: u32) Stop![]u32 {
-        self.newly.clear()
-        if not first_time(&mut self.seen_slots, iface.raw(), slot)? { return Ok(&[]) }
-        let group = *self.views.entry(iface, empty_view())?
+        let group = self.joined(.Slot, iface, slot)? ?? return Ok(&[])
         let at = self.append(None, slot, 0)?
         if self.links.get_mut(at as usize) is Some(added) { added.next = group.first_slot }
         if self.views.get_mut(&iface) is Some(kept) { kept.first_slot = Some(at) }
-        var link = group.first_table
+        self.chain(group.first_table, fn (entry: &Link) u32 { entry.extra })
+    }
+
+    // The view group of `iface` when `item` joins its `chained` members for the first time; `None`
+    // when it is there already.
+    fn joined(self: &mut Walk, chained: Chained, iface: TypeId, item: u32) Stop!?ViewGroup {
+        let seen = match chained {
+            .Table => &mut self.seen_tables,
+            .Slot => &mut self.seen_slots,
+        }
+        if not first_time(seen, iface.raw(), item)? { return Ok(None) }
+        Ok(Some(*self.views.entry(iface, empty_view())?))
+    }
+
+    // What `pick` reads from each link of the chain that starts at `first`, in `newly` (cleared
+    // first).
+    fn chain(self: &mut Walk, first: ?u32, comptime F: fn(&Link) u32, pick: F) Stop![]u32 {
+        self.newly.clear()
+        var link = first
         while self.link(link) is Some(entry) {
-            self.newly.push(entry.extra)?
+            self.newly.push(pick(&entry))?
             link = entry.next
         }
         Ok(self.newly.as_slice())
     }
+}
+
+// The members a view group chains: the tables in use through it, or the slots called through it.
+const Chained = enum {
+    Table,
+    Slot,
 }
 
 fn empty_view() ViewGroup { ViewGroup { first_table: None, last_table: None, first_slot: None } }

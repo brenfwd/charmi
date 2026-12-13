@@ -6,8 +6,8 @@ Two findings, both a table written by hand that the language can write:
    derived from the enum with `std.meta.variant` (`text_of`, `from_text`; `@variant.rename("word")` on a
    variant whose spelling an outside format fixes), so the table cannot drift from the enum.  Precedent: Zig's
    `@tagName` with `std.meta.stringToEnum`, serde's `rename_all`.
-2. A fixed array of (key, value) pairs searched by a linear loop (a `for` over it that compares and returns):
-   use `static_map` (`std.collections.map`), which is
+2. A fixed array of (key, value) pairs searched by a linear loop (a `for` over it that compares and returns a
+   value; a yes-or-no test is not a lookup): use `static_map` (`std.collections.map`), which is
    built at compile time, binary-searched when large, and refuses a repeated key.
 
 Both run over every `.charmi` file under charmc2/src and report `path:line: message`.  The tree has no finding;
@@ -30,6 +30,9 @@ STRING = r'"(?:[^"\\\n]|\\.)*"'
 ROW = re.compile(rf"(?<![\w)\]?!>])\(\s*(?:{VARIANT}\s*,\s*{STRING}|{STRING}\s*,\s*{VARIANT})\s*[,)]")
 # The name of a fixed array of tuples: `const T: [_](K, V) = [`, `let t: [3]([]u8, u8) = &[`.
 PAIR_TABLE = re.compile(r"\b(?:const|let)\s+(\w+)\s*:\s*\[[^\]\n]*\]\([^=\n]*=\s*&?\[")
+# A `return` of something but `true` or `false`: a lookup gives a value; a yes-or-no test of a range or of a
+# composite key is not a map.
+VALUE_RETURN = re.compile(r"\breturn\s+(?!true\b|false\b)")
 LOOP = re.compile(r"\bfor\b[^\n{]*\bin\s+&?(\w+)\b")
 LINE_COMMENT = re.compile(r"//[^\n]*")
 GAP = 3  # lines between two rows that still make one table
@@ -63,7 +66,7 @@ def searched_tables(lines: list[str]) -> list[int]:
         if not loop or loop.group(1) not in tables:
             continue
         body = " ".join(lines[i : i + BODY])
-        if "==" in body and ("return" in body or "Some(" in body):
+        if "==" in body and VALUE_RETURN.search(body):
             found.append(i + 1)
     return found
 
@@ -105,6 +108,10 @@ class Detectors(unittest.TestCase):
         self.assertEqual(searched_tables(text.split("\n")), [3])
         text = "let t: [2](u8, u8) = &[(1, 2), (3, 4)]\nfor (a, b) in t { if a == k { return b } }"
         self.assertEqual(searched_tables(text.split("\n")), [2])
+
+    def test_a_yes_or_no_test_is_not_a_lookup(self) -> None:
+        text = "let r: [2](u8, u8) = [(1, 2), (3, 4)]\nfor (a, b) in r { if x == a and y <= b { return true } }"
+        self.assertEqual(searched_tables(text.split("\n")), [])
 
     def test_a_loop_that_only_runs_each_case_is_not_a_search(self) -> None:
         text = 'let cases: [_]([]u8, u32) = [("a", 1), ("b", 2)]\nfor (text, n) in cases {\n    expect parse(text) == n\n}'

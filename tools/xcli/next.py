@@ -26,6 +26,7 @@ RESULTS = os.path.join(OUT_DIR, "corpus.json")
 CHECKS = ("layers.py", "clean.py", "foundations.py", "sizes.py", "tables.py")
 USAGE = "usage: ./x next check | build | test [DIR...] | corpus [-k PATTERN]... [-j N] | lint | fmt [--write]"
 
+ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
 TEST_BLOCK = re.compile(r'^\s*test\s+"', re.MULTILINE)
 CASE_LINE = re.compile(r"^(PASS|FAIL|TEST BUG|SKIP)\s+(\S.*)$")
 UNSUPPORTED = re.compile(r"^\s*charmc: not implemented:", re.MULTILINE)
@@ -52,14 +53,18 @@ def cmd_check(argv: list[str]) -> int:
     A test build of one file checks only that file's program, so it can miss errors the package shows.
     `test` does not build `bench` blocks, so `bench --list` (which builds them without running) runs beside it."""
     charmc = find_fast_charmc()
-    steps = [[charmc, "test", "--no-run", *argv], [charmc, "bench", "--list", *argv]]
-    jobs = [subprocess.Popen(step, cwd=PACKAGE, env=own_std_env(), stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True) for step in steps]
+    steps = {"test": [charmc, "test", "--no-run", *argv], "bench": [charmc, "bench", "--list", *argv]}
+    jobs = {name: subprocess.Popen(step, cwd=PACKAGE, env=own_std_env(), stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True) for name, step in steps.items()}
     status = 0
-    for job in jobs:  # the two builds run side by side; their output is printed one after the other
+    for name, job in jobs.items():  # the builds run side by side; their output is printed one after the other
         out, _ = job.communicate()
         sys.stdout.write(out)
-        status = status or job.returncode
+        # an error line fails the step even when the compiler exits 0 for it
+        step_status = job.returncode or (1 if ERROR_LINE.search(out) else 0)
+        if step_status:
+            print(f"x next check: the {name} step failed (exit {job.returncode})", file=sys.stderr)
+        status = status or step_status
     return status
 
 

@@ -46,9 +46,13 @@ import base.stop.Stop
 import base.store.Store
 import base.sym.Sym
 import cir.func.Function as CirFunction
-import cir.parse.parse
 import cir.program.Program
 import cir.side.Defers
+import cir.testkit.function_index
+import cir.testkit.index_from
+import cir.testkit.parse_fixture
+import cir.testkit.types_of
+import cir.testkit.values
 import cir.types.Types
 import cir.verify.Mode
 import cir.verify.verify_program
@@ -58,6 +62,7 @@ import interp.run.Request
 import interp.run.run as interp_run
 import interp.trap.Quotas
 import interp.trap.Trap
+import std.mem
 import std.meta.build.build_variant
 import std.testing
 import targets.target.Target
@@ -70,7 +75,6 @@ import types.key.TypeId
 import types.key.ValueId
 import types.kit.Kit
 import types.layout.Layouts
-import types.read.Reader
 import types.text.Printer
 
 // The size of the property test: generated functions, and runs of each.
@@ -144,15 +148,6 @@ const Line = struct {
 
 // -- reading the lines --------------------------------------------------------------------
 
-fn index_of(text: []u8, part: []u8, from: usize) ?usize {
-    var at = from
-    while at + part.len <= text.len {
-        if (text.slice(at, at + part.len) ?? return None) == part { return Some(at) }
-        at += 1
-    }
-    None
-}
-
 // `text` after `prefix`, when it begins with it.
 fn after(text: []u8, prefix: []u8) ?[]u8 {
     if text.len < prefix.len or (text.slice(0, prefix.len)?) != prefix { return None }
@@ -163,7 +158,7 @@ fn after(text: []u8, prefix: []u8) ?[]u8 {
 // `// check @f (args)` line expects what the interpreter gives.
 fn line_of(text: []u8, number: usize) ?Line {
     if after(text, "// check @") is Some(call) {
-        let open = index_of(call, " (", 0)?
+        let open = mem.index_of_slice(u8, call, " (")?
         let args = call.slice(open + 2, call.len)?
         return Some(Line {
             number,
@@ -174,45 +169,17 @@ fn line_of(text: []u8, number: usize) ?Line {
     }
     var body = after(text, "// run ") ?? after(text, "// reference ")?
     // `key=N` words: the interpreter's quotas.
-    while index_of(body, "@", 0)? > 0 {
-        body = body.slice((index_of(body, " ", 0)?) + 1, body.len)?
+    while mem.index_of_slice(u8, body, "@")? > 0 {
+        body = body.slice((mem.index_of_slice(u8, body, " ")?) + 1, body.len)?
     }
-    let open = index_of(body, " (", 0)?
-    let close = index_of(body, ") = ", open) ?? index_of(body, ") ! ", open)?
+    let open = mem.index_of_slice(u8, body, " (")?
+    let close = index_from(body, ") = ", open) ?? index_from(body, ") ! ", open)?
     Some(Line {
         number,
         function: body.slice(1, open)?,
         args: body.slice(open + 2, close)?,
         expected: body.slice(close + 2, body.len)?,
     })
-}
-
-// The values `text` lists, separated by commas; `false` for a text that does not read.
-fn values(ctx: &Ctx, kit: &Kit, text: []u8, out: &mut List(ValueId)) Stop!bool {
-    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
-    loop {
-        while reader.scan.at < text.len and *(text.get(reader.scan.at) ?? &0) == b' ' {
-            reader.scan.at += 1
-        }
-        if reader.scan.at >= text.len { return Ok(true) }
-        out.push(reader.read_value()? ?? return Ok(false))?
-        if reader.scan.at < text.len and *(text.get(reader.scan.at) ?? &0) == b',' {
-            reader.scan.at += 1
-        }
-    }
-}
-
-// The number of the function of `program` that `text` names.
-fn function_named(ctx: &Ctx, kit: &Kit, program: &Program, text: []u8) Stop!?usize {
-    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
-    let target = reader.read_fn_ref()? ?? return Ok(None)
-    for index in 0..program.function_count() {
-        let function = program.function(index) ?? break
-        if kit.pool.value_key(function.name) is .Fn(found) and found.target == target {
-            return Ok(Some(index))
-        }
-    }
-    Ok(None)
 }
 
 // -- the machine --------------------------------------------------------------------------
@@ -270,10 +237,32 @@ fn resolve(names: &Names, eval: &Eval, base: PointerBase, offset: u64) ?u64 {
     Some(start +% offset)
 }
 
+// A new scratch object, named as `scratch` names it, holding `value`: its address.
+fn scratch_value(
+    ctx: &Ctx,
+    m: &Machine,
+    eval: &mut Eval,
+    prefix: []u8,
+    number: usize,
+    value: ValueId,
+) !u64 {
+    let size = size_of(ctx, m.env.layouts, m.env.types.type_of(value))?
+    let object = scratch(ctx, eval, prefix, number, size)?
+    _ = write_value(ctx, m, eval, object, value)?
+    Ok(object)
+}
+
+// The pieces `value` is written as, in the job's memory.
+fn pieces_of(ctx: &Ctx, m: &Machine, value: ValueId) !List(Leaf) {
+    var pieces = List(Leaf).init(ctx.alloc())
+    errdefer pieces.deinit()
+    leaves(ctx, m.env.types, m.env.layouts, value, &mut pieces)?
+    Ok(pieces)
+}
+
 // Writes the pieces of `value` at `addr`; `false` when one holds an address the machine lacks.
 fn write_value(ctx: &Ctx, m: &Machine, eval: &mut Eval, addr: u64, value: ValueId) !bool {
-    defer var pieces = List(Leaf).init(ctx.alloc())
-    leaves(ctx, m.env.types, m.env.layouts, value, &mut pieces)?
+    defer var pieces = pieces_of(ctx, m, value)?
     for piece in pieces.as_slice() {
         let at = addr + piece.offset
         match piece.kind {
@@ -381,9 +370,7 @@ fn fill_table(ctx: &Ctx, m: &Machine, eval: &mut Eval, program: &Program, index:
         eval.mem.store(at + layout.method_offset(k.truncate(u32)), 8, target)?
     }
     for (k, value) in table.consts.enumerate() {
-        let size = size_of(ctx, m.env.layouts, m.env.types.type_of(value))?
-        let object = scratch(ctx, eval, "const.", index * 256 + k, size)?
-        _ = write_value(ctx, m, eval, object, value)?
+        let object = scratch_value(ctx, m, eval, "const.", index * 256 + k, value)?
         eval.mem.store(at + layout.const_offset(k.truncate(u32)), 8, object)?
     }
     if m.env.types.shape(ctx, table.iface)? is Some(.Interface(shape)) {
@@ -485,9 +472,7 @@ fn call(
     let shape = call_shape(ctx, m.env.types, m.env.layouts, fn_ty, &[])?
     eval.parts.clear()
     for (k, value) in args.enumerate() {
-        let size = size_of(ctx, m.env.layouts, m.env.types.type_of(value))?
-        let bytes = scratch(ctx, eval, "arg.", number * 64 + k, size)?
-        _ = write_value(ctx, m, eval, bytes, value)?
+        let bytes = scratch_value(ctx, m, eval, "arg.", number * 64 + k, value)?
         hand_over(eval, &shape, k, bytes)?
     }
     let .Fn(key) = m.env.types.key(fn_ty) else { return Err(error.Refused) }
@@ -549,8 +534,7 @@ fn put(eval: &mut Eval, part: Part, value: u64) !void {
 
 // True when the bytes at `out` hold `expected`, piece by piece.
 fn matches(ctx: &Ctx, m: &Machine, eval: &Eval, out: u64, expected: ValueId) !bool {
-    defer var pieces = List(Leaf).init(ctx.alloc())
-    leaves(ctx, m.env.types, m.env.layouts, expected, &mut pieces)?
+    defer var pieces = pieces_of(ctx, m, expected)?
     for piece in pieces.as_slice() {
         let at = out + piece.offset
         match piece.kind {
@@ -657,7 +641,7 @@ fn run_line(
         tally.other_trap += 1
         return Ok()
     }
-    let index = function_named(ctx, kit, program, line.function)?
+    let index = function_index(ctx, kit, program, line.function)?
         ?? return note(wrong, line, "names no function")
     if *(m.lowered.get(index) ?? &None) is None {
         tally.refused += 1
@@ -719,15 +703,12 @@ fn run_fixture(
 ) !void {
     defer var kit = Kit.init(alloc)?
     let reading = kit.ctx()
-    let read = parse(&reading, &kit.pool, &kit.decls, text)
+    let read = parse_fixture(&reading, &kit, text)
     _ = reading.finish()
-    defer var parsed = match read {
-        Ok(parsed) => parsed,
-        Err(_) => return Err(error.Refused),
-    }
+    defer var parsed = read?
     let target = Target.init(.X86_64Linux)
     defer let store = Store.init()
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
+    let types = types_of(&kit, &parsed.defs)
     let layouts = Layouts.init(classify.Types.init(&kit.pool, types.facts), &target, &store)
     // Before the job: a job's context may keep what it is handed until it ends.
     var functions = List(Function).init(alloc)
@@ -791,11 +772,8 @@ fn checks_of(alloc: Allocator, text: []u8, tally: &mut Tally, out: &mut List(u8)
     defer var kit = Kit.init(alloc)?
     let ctx = kit.ctx()
     defer _ = ctx.finish()
-    defer var parsed = match parse(&ctx, &kit.pool, &kit.decls, text) {
-        Ok(parsed) => parsed,
-        Err(_) => return Err(error.Refused),
-    }
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
+    defer var parsed = parse_fixture(&ctx, &kit, text)?
+    let types = types_of(&kit, &parsed.defs)
     // Written here and copied: what a printer writes to may not outlive the kit.
     defer var lines = List(u8).init(alloc)
     for index in 0..parsed.program.function_count() {
@@ -875,7 +853,7 @@ fn run_lines(
     var number: usize = 0
     var start: usize = 0
     while start < text.len {
-        let end = index_of(text, "\n", start) ?? text.len
+        let end = index_from(text, "\n", start) ?? text.len
         number += 1
         if line_of(text.slice(start, end) ?? "", number) is Some(line) {
             if run_line(ctx, kit, program, m, eval, &line, tally, wrong) is Err(e) {
@@ -933,18 +911,27 @@ fn lower_program(
     Ok()
 }
 
+// Fails the test unless no line went wrong and `tally` shows `counted`.
+fn expect_tally(alloc: Allocator, tally: &Tally, wrong: []u8, counted: []u8) !void {
+    testing.expect_eq([]u8, "", wrong)?
+    defer var shown = List(u8).init(alloc)
+    tally.show(&mut shown)?
+    testing.expect_eq([]u8, counted, shown.as_slice())?
+    Ok()
+}
+
 test "the run lines of the interpreter's fixtures give the same on the lowered code" (
     alloc: Allocator,
 ) {
     var tally = Tally.ZERO
     defer var wrong = List(u8).init(alloc)
     for (_, text) in &FIXTURES { run_fixture(alloc, text, text, &mut tally, &mut wrong)? }
-    testing.expect_eq([]u8, "", wrong.as_slice())?
-    defer var shown = List(u8).init(alloc)
-    tally.show(&mut shown)?
-    let counted =
-        "run 73; not run: other traps 25, refused functions 7, addresses 0, calls outside 2, functions unchecked 0"
-    testing.expect_eq([]u8, counted, shown.as_slice())?
+    expect_tally(
+        alloc,
+        &tally,
+        wrong.as_slice(),
+        "run 73; not run: other traps 25, refused functions 7, addresses 0, calls outside 2, functions unchecked 0",
+    )?
 }
 
 test "every function of every CIR fixture with integer and bool parameters agrees with the interpreter" (
@@ -964,15 +951,15 @@ test "every function of every CIR fixture with integer and bool parameters agree
             wrong.push(b'\n')?
         }
     }
-    testing.expect_eq([]u8, "", wrong.as_slice())?
-    defer var shown = List(u8).init(alloc)
-    tally.show(&mut shown)?
     // Not run: loops the step limits stop and failures only the interpreter checks; functions
     // code generation refuses; calls of declared functions only the interpreter's host answers;
     // functions whose parameters are not all integers or `bool`, or that read addresses.
-    let counted =
-        "run 282; not run: other traps 38, refused functions 96, addresses 0, calls outside 74, functions unchecked 129"
-    testing.expect_eq([]u8, counted, shown.as_slice())?
+    expect_tally(
+        alloc,
+        &tally,
+        wrong.as_slice(),
+        "run 282; not run: other traps 38, refused functions 96, addresses 0, calls outside 74, functions unchecked 129",
+    )?
 }
 
 test "generated programs give on the lowered code what the interpreter gives" (alloc: Allocator) {
@@ -982,10 +969,10 @@ test "generated programs give on the lowered code what the interpreter gives" (a
     var tally = Tally.ZERO
     defer var wrong = List(u8).init(alloc)
     run_fixture(alloc, text.as_slice(), text.as_slice(), &mut tally, &mut wrong)?
-    testing.expect_eq([]u8, "", wrong.as_slice())?
-    defer var shown = List(u8).init(alloc)
-    tally.show(&mut shown)?
-    let counted =
-        "run 320; not run: other traps 0, refused functions 0, addresses 0, calls outside 0, functions unchecked 0"
-    testing.expect_eq([]u8, counted, shown.as_slice())?
+    expect_tally(
+        alloc,
+        &tally,
+        wrong.as_slice(),
+        "run 320; not run: other traps 0, refused functions 0, addresses 0, calls outside 0, functions unchecked 0",
+    )?
 }
