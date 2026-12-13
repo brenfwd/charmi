@@ -1,0 +1,315 @@
+// cir.types: the questions CIR asks about types.
+//
+// Exports (`import cir.types.Types`): `Types`.
+//
+// CIR takes its ids, keys and interning from `types.key` and `types.pool`, the facts of nominal
+// types through `types.facts.Nominals`, the classes of types from `types.classify` and their text
+// from `types.text`.  `Types` puts the pool, the declarations and the callback together and asks them the questions
+// the rules of CIR are written in (the type of a field, of a payload value, the base of a `Range`
+// or `distinct` type, the members a view numbers), so that no other module of this directory
+// looks inside a shape.
+
+import base.ctx.Ctx
+import base.decl.Decls
+import base.stop.Stop
+import base.sym.Sym
+import std.testing
+import types.classify
+import types.facts.AssocConst
+import types.facts.Method
+import types.facts.Nominals
+import types.facts.Shape
+import types.key.ERR_CASE
+import types.key.F64
+import types.key.IntKind
+import types.key.NONE_CASE
+import types.key.OK_CASE
+import types.key.SOME_CASE
+import types.key.TypeId
+import types.key.TypeKey
+import types.key.U32
+import types.key.U8
+import types.key.VOID
+import types.key.ValueId
+import types.kit.Kit
+import types.pool.Pool
+import types.read.Reader
+import types.read_defs.read_defs
+import types.text.Defs
+
+const BUILTIN_CASES: u32 = 2
+// How many layers of `Range` and `distinct`, and how many nested embedded interfaces, are followed.
+const DEPTH_LIMIT: usize = 64
+
+/// The session's types as this directory sees them: the pool, the declarations its types and
+/// functions are named by, and the callback for the facts of nominal types.
+pub const Types = struct {
+    pub pool: &Pool,
+    pub decls: &Decls,
+    pub facts: dyn &Nominals,
+
+    // ---- questions about types
+
+    /// What `ty` is.
+    pub fn key(self: &Types, ty: TypeId) TypeKey { self.pool.type_key(ty) }
+
+    /// The type of the value `value`.
+    pub fn type_of(self: &Types, value: ValueId) TypeId { self.pool.type_of(value) }
+
+    /// The shape of `ty` when it is a nominal type.
+    pub fn shape(self: &Types, ctx: &Ctx, ty: TypeId) Stop!?Shape {
+        if not (self.key(ty) is .Nominal(_)) { return Ok(None) }
+        Ok(Some(self.facts.shape(ctx, ty)?))
+    }
+
+    /// `ty` without the `Range` and `distinct` layers around it: the type whose rules it takes.
+    pub fn base(self: &Types, ctx: &Ctx, ty: TypeId) Stop!TypeId {
+        var at = ty
+        for _ in 0..DEPTH_LIMIT {
+            if self.key(at) is .Range(range) {
+                at = range.of
+            } else if self.shape(ctx, at)? is Some(.Distinct(distinct)) {
+                at = distinct.base
+            } else {
+                return Ok(at)
+            }
+        }
+        Ok(at)
+    }
+
+    /// The integer kind of `ty` when its base is an integer type.
+    pub fn int_kind(self: &Types, ctx: &Ctx, ty: TypeId) Stop!?IntKind {
+        if self.key(self.base(ctx, ty)?) is .Int(kind) { return Ok(Some(kind)) }
+        Ok(None)
+    }
+
+    /// The type of field `index` of a struct, member `index` of a union, capture `index` of a
+    /// closure, or element `index` of a tuple.
+    pub fn field_type(self: &Types, ctx: &Ctx, ty: TypeId, index: u32) Stop!?TypeId {
+        if self.key(ty) is .Tuple(elems) {
+            let elem = elems.get(index as usize) ?? return Ok(None)
+            return Ok(Some(*elem))
+        }
+        let at = index as usize
+        let shape = self.shape(ctx, ty)? ?? return Ok(None)
+        match shape {
+            .Struct(found) => Ok(
+                if found.fields.get(at) is Some(field) { Some(field.ty) } else { None },
+            ),
+            .Union(members) => Ok(
+                if members.get(at) is Some(member) { Some(member.ty) } else { None },
+            ),
+            .Closure(found) => Ok(
+                if found.captures.get(at) is Some(capture) { Some(capture.ty) } else { None },
+            ),
+            .Enum(_) | .Interface(_) | .ErrorSet(_) | .Distinct(_) | .Opaque => Ok(None),
+        }
+    }
+
+    /// The number of fields, members, captures or elements `field_type` answers for.
+    pub fn field_count(self: &Types, ctx: &Ctx, ty: TypeId) Stop!?u32 {
+        if self.key(ty) is .Tuple(elems) { return Ok(Some(elems.len.truncate(u32))) }
+        let shape = self.shape(ctx, ty)? ?? return Ok(None)
+        match shape {
+            .Struct(found) => Ok(Some(found.fields.len.truncate(u32))),
+            .Union(members) => Ok(Some(members.len.truncate(u32))),
+            .Closure(found) => Ok(Some(found.captures.len.truncate(u32))),
+            .Enum(_) | .Interface(_) | .ErrorSet(_) | .Distinct(_) | .Opaque => Ok(None),
+        }
+    }
+
+    /// The name of field `index` of a struct, member of a union or capture of a closure.
+    pub fn field_name(self: &Types, ctx: &Ctx, ty: TypeId, index: u32) Stop!?Sym {
+        let at = index as usize
+        let shape = self.shape(ctx, ty)? ?? return Ok(None)
+        match shape {
+            .Struct(found) => Ok(
+                if found.fields.get(at) is Some(field) { Some(field.name) } else { None },
+            ),
+            .Union(members) => Ok(
+                if members.get(at) is Some(member) { Some(member.name) } else { None },
+            ),
+            .Closure(found) => Ok(
+                if found.captures.get(at) is Some(capture) { Some(capture.name) } else { None },
+            ),
+            .Enum(_) | .Interface(_) | .ErrorSet(_) | .Distinct(_) | .Opaque => Ok(None),
+        }
+    }
+
+    /// The index of the field, member or capture named `name`.
+    pub fn field_named(self: &Types, ctx: &Ctx, ty: TypeId, name: Sym) Stop!?u32 {
+        let count = self.field_count(ctx, ty)? ?? return Ok(None)
+        for index in 0..count {
+            if self.field_name(ctx, ty, index)? == Some(name) { return Ok(Some(index)) }
+        }
+        Ok(None)
+    }
+
+    /// The number of cases of an enum, an error set, `?T` (2) or `E!T` (2); `None` for other
+    /// types.
+    pub fn case_count(self: &Types, ctx: &Ctx, ty: TypeId) Stop!?u32 {
+        if self.key(ty) is .Option(_) or self.key(ty) is .ErrorUnion(_) {
+            return Ok(Some(BUILTIN_CASES))
+        }
+        let shape = self.shape(ctx, ty)? ?? return Ok(None)
+        match shape {
+            .Enum(found) => Ok(Some(found.cases.len.truncate(u32))),
+            .ErrorSet(names) => Ok(Some(names.len.truncate(u32))),
+            .Struct(_) | .Union(_) | .Interface(_) | .Distinct(_) | .Closure(_) | .Opaque => Ok(
+                None,
+            ),
+        }
+    }
+
+    /// The type of the payload of case `case`: `void` for a case without one, a tuple type for a
+    /// case with several values.  `None` when `ty` has no such case.
+    pub fn payload(self: &Types, ctx: &Ctx, ty: TypeId, case: u32) Stop!?TypeId {
+        if self.key(ty) is .Option(payload) {
+            if case == SOME_CASE { return Ok(Some(payload)) }
+            return Ok(if case == NONE_CASE { Some(VOID) } else { None })
+        }
+        if self.key(ty) is .ErrorUnion(sides) {
+            if case == OK_CASE { return Ok(Some(sides.ok)) }
+            return Ok(if case == ERR_CASE { Some(sides.err) } else { None })
+        }
+        let cases = self.case_count(ctx, ty)? ?? return Ok(None)
+        if case >= cases { return Ok(None) }
+        if self.shape(ctx, ty)? is Some(.Enum(shape)) and
+            shape.cases.get(case as usize) is Some(entry) {
+            return Ok(Some(entry.payload ?? VOID))
+        }
+        Ok(Some(VOID))
+    }
+
+    /// The number of payload values of case `case`: 0 without a payload, the element count of a
+    /// tuple payload, else 1.
+    pub fn payload_len(self: &Types, ctx: &Ctx, ty: TypeId, case: u32) Stop!?u32 {
+        let payload = self.payload(ctx, ty, case)? ?? return Ok(None)
+        if payload == VOID { return Ok(Some(0)) }
+        if self.key(payload) is .Tuple(elems) { return Ok(Some(elems.len.truncate(u32))) }
+        Ok(Some(1))
+    }
+
+    /// The type of payload value `index` of case `case`.
+    pub fn payload_type(self: &Types, ctx: &Ctx, ty: TypeId, case: u32, index: u32) Stop!?TypeId {
+        let payload = self.payload(ctx, ty, case)? ?? return Ok(None)
+        if payload == VOID { return Ok(None) }
+        if self.key(payload) is .Tuple(elems) {
+            let elem = elems.get(index as usize) ?? return Ok(None)
+            return Ok(Some(*elem))
+        }
+        Ok(if index == 0 { Some(payload) } else { None })
+    }
+
+    /// The methods and associated constants of the interface `iface` as its views number them:
+    /// those of the interfaces it embeds first, in the order embedded and each numbered the same
+    /// way, then its own in declaration order.
+    pub fn members(
+        self: &Types,
+        ctx: &Ctx,
+        iface: TypeId,
+        methods: &mut List(Method),
+        consts: &mut List(AssocConst),
+    ) Stop!void {
+        // The interfaces being numbered, each with the number of its embeds already entered.
+        defer var open = List((TypeId, usize)).init(ctx.alloc())
+        open.push((iface, 0))?
+        loop {
+            let (at, entered) = open.pop() ?? break
+            let Some(.Interface(shape)) = self.shape(ctx, at)? else { continue }
+            if shape.embeds.get(entered) is Some(embedded) and open.len() < DEPTH_LIMIT {
+                open.push((at, entered + 1))?
+                open.push((*embedded, 0))?
+                continue
+            }
+            for method in shape.methods { methods.push(method)? }
+            for constant in shape.consts { consts.push(constant)? }
+        }
+    }
+
+    /// True when the interface `outer` is `inner` or embeds it, directly or through an embedded
+    /// interface.
+    pub fn embeds(self: &Types, ctx: &Ctx, outer: TypeId, inner: TypeId) Stop!bool {
+        defer var open = List(TypeId).init(ctx.alloc())
+        open.push(outer)?
+        var steps: usize = 0
+        loop {
+            let at = open.pop() ?? return Ok(false)
+            if at == inner { return Ok(true) }
+            steps += 1
+            if steps > DEPTH_LIMIT * DEPTH_LIMIT { return Ok(false) }
+            if self.shape(ctx, at)? is Some(.Interface(shape)) {
+                for embedded in shape.embeds { open.push(embedded)? }
+            }
+        }
+    }
+
+    /// True when a value of `ty` must be consumed exactly once (3, 4.5).
+    pub fn is_linear(self: &Types, ctx: &Ctx, ty: TypeId) Stop!bool {
+        classify.Types.init(self.pool, self.facts).is_linear(ctx, ty)
+    }
+
+    /// True when a by-value use copies a value of `ty`: a free type that holds no `&mut`, no
+    /// `[]mut` and no mutable view (3, 4.5).
+    pub fn is_copyable(self: &Types, ctx: &Ctx, ty: TypeId) Stop!bool {
+        classify.Types.init(self.pool, self.facts).is_copyable(ctx, ty)
+    }
+}
+
+// The type `text` spells.
+fn type_of_text(kit: &Kit, ctx: &Ctx, text: []u8) Stop!TypeId {
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
+    Ok(reader.read_type()? ?? return Err(ctx.bug("a test's type was refused")))
+}
+
+const DEFINITIONS: [_][]u8 = [
+    "linear struct app::Fd { raw: i32 }",
+    "struct app::Pair { fd: app::Fd, n: u8 }",
+    "enum app::Shape { Dot, One(u8), Rect((u32, u32)) }",
+    "distinct app::Meters = f64",
+    "struct app::Cursor { at: &mut u8 }",
+    "interface app::Base { const WIDE: bool }",
+    "interface app::Sink: app::Base { fn put(&mut Self, []u8) void }",
+]
+
+// Reads the sample definitions into `defs`; how many there were.
+fn read_samples(kit: &Kit, ctx: &Ctx, defs: &mut Defs) Stop!usize {
+    var count: usize = 0
+    for text in DEFINITIONS {
+        var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
+        count += read_defs(&mut reader, defs)?
+            ?? return Err(ctx.bug("a test's definition was refused"))
+    }
+    Ok(count)
+}
+
+test "the questions of the rules are answered from the definitions of a text" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    defer var defs = Defs.init(alloc)
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    testing.expect_eq(7usize, read_samples(&kit, &ctx, &mut defs)?)?
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&defs) }
+    let pair = type_of_text(&kit, &ctx, "app::Pair")?
+    let shape = type_of_text(&kit, &ctx, "enum app::Shape")?
+    let cursor = type_of_text(&kit, &ctx, "app::Cursor")?
+    expect types.is_linear(&ctx, pair)? and not types.is_copyable(&ctx, pair)?
+    expect types.is_copyable(&ctx, shape)? and not types.is_linear(&ctx, shape)?
+    expect not types.is_copyable(&ctx, cursor)? and not types.is_linear(&ctx, cursor)?
+    testing.expect_eq(Some(3u32), types.case_count(&ctx, shape)?)?
+    testing.expect_eq(Some(0u32), types.payload_len(&ctx, shape, 0)?)?
+    testing.expect_eq(Some(1u32), types.payload_len(&ctx, shape, 1)?)?
+    testing.expect_eq(Some(2u32), types.payload_len(&ctx, shape, 2)?)?
+    testing.expect_eq(Some(U32), types.payload_type(&ctx, shape, 2, 1)?)?
+    testing.expect_eq(Some(U8), types.payload_type(&ctx, shape, 1, 0)?)?
+    testing.expect_eq(Some(1u32), types.field_named(&ctx, pair, ctx.symbols.intern("n")?)?)?
+    testing.expect_eq(F64, types.base(&ctx, type_of_text(&kit, &ctx, "distinct app::Meters")?)?)?
+    let sink = type_of_text(&kit, &ctx, "interface app::Sink")?
+    let base = type_of_text(&kit, &ctx, "interface app::Base")?
+    defer var methods = List(Method).init(alloc)
+    defer var consts = List(AssocConst).init(alloc)
+    types.members(&ctx, sink, &mut methods, &mut consts)?
+    testing.expect_eq(1usize, methods.len())?
+    testing.expect_eq(1usize, consts.len())?
+    expect types.embeds(&ctx, sink, base)? and not types.embeds(&ctx, base, sink)?
+}
