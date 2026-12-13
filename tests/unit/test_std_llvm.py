@@ -5,6 +5,8 @@ Always run (no LLVM needed):
 
 * std/llvm has no `test` blocks and no `@link` (so `charmc test std` never
   links LLVM); std/llvm/c.charmi is bindgen's output.
+* tools/gen_std_llvm.sh replaces its output only when every step succeeded
+  (bindgen and the patch run with stand-ins for `uv` and the compiler).
 
 Only with ``CHARMI_LLVM_STAGE=1`` (ci.sh's `llvm` stage; it needs the
 pinned LLVM 22.1 that tools/llvm_config.py finds):
@@ -196,6 +198,66 @@ def need_stage(t: unittest.TestCase) -> None:
     if not STAGE:
         t.skipTest("std.llvm's LLVM tests run with CHARMI_LLVM_STAGE=1 (ci.sh's `llvm` stage)")
 
+
+# Stand-ins for the tools gen_std_llvm.sh runs: `uv` answers the include query, names the compiler
+# `$FAKE_BINDGEN`, and runs the script's patch with this Python.
+FAKE_UV = """#!/bin/sh
+case "$*" in
+  *llvm_config.py*) echo /nonexistent ;;
+  *tests/compiler.py*) echo "$FAKE_BINDGEN" ;;
+  "run python - "*) shift 3; exec "$FAKE_PYTHON" - "$@" ;;
+  *) exit 2 ;;
+esac
+"""
+# A bindgen that writes part of its output, then fails.
+FAILING_BINDGEN = """#!/bin/sh
+echo 'partial output' > "$4"
+exit 1
+"""
+# A bindgen that writes the one declaration the script patches.
+GOOD_BINDGEN = """#!/bin/sh
+printf 'extern {\n    fn LLVMCreateMemoryBufferWithMemoryRangeCopy(\n        InputData: *i8,\n        BufferName: *i8,\n    ) void\n}\n' > "$4"
+"""
+
+
+class RegenAtomicTests(unittest.TestCase):
+    """The script writes its output only once bindgen and the patch have both succeeded."""
+
+    def run_script(self, bindgen: str) -> tuple[subprocess.CompletedProcess, str, list[str]]:
+        tmp = tempfile.mkdtemp(prefix="charmi-llvm-gen-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        bin_dir = os.path.join(tmp, "bin")
+        os.mkdir(bin_dir)
+        for name, text in (("uv", FAKE_UV), ("bindgen", bindgen)):
+            path = os.path.join(bin_dir, name)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.chmod(path, 0o755)
+        out_dir = os.path.join(tmp, "out")
+        os.mkdir(out_dir)
+        out = os.path.join(out_dir, "c.charmi")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("old bindings\n")
+        env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ.get("PATH", ""),
+                   FAKE_BINDGEN=os.path.join(bin_dir, "bindgen"), FAKE_PYTHON=sys.executable)
+        p = subprocess.run(["sh", os.path.join(ROOT, "tools", "gen_std_llvm.sh"), out], cwd=ROOT,
+                           env=env, capture_output=True, text=True, timeout=60)
+        with open(out, encoding="utf-8") as fh:
+            text = fh.read()
+        return p, text, sorted(os.listdir(out_dir))
+
+    def test_a_failed_bindgen_leaves_the_output_as_it_was(self) -> None:
+        p, text, files = self.run_script(FAILING_BINDGEN)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(text, "old bindings\n")
+        self.assertEqual(files, ["c.charmi"], "the temporary file is removed")
+
+    def test_a_successful_run_replaces_the_output_with_the_patched_bindings(self) -> None:
+        p, text, files = self.run_script(GOOD_BINDGEN)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("@noescape InputData: *i8", text)
+        self.assertIn("@noescape BufferName: *i8", text)
+        self.assertEqual(files, ["c.charmi"])
 
 # The bindings are generated for x86_64-unknown-linux-gnu, against the host's glibc headers: only an x86-64
 # Linux host has them (on macOS `inttypes.h` is not found).

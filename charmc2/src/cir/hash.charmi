@@ -45,47 +45,11 @@ const Scope = struct {
     positions: bool,
 }
 
-// The tags that separate the kinds of things hashed.
-const TAG_SELF: u8 = 0
-const TAG_COPY: u8 = 1
-const TAG_MOVE: u8 = 2
-const TAG_CONST: u8 = 3
-const TAG_NONE: u8 = 0
-const TAG_SOME: u8 = 1
-
-// The tag hashed first for each kind of projection, instruction, aggregate and terminator, so that
-// two kinds with the same fields hash apart.  The numbers are part of every stored hash.
-const StepTag = enum(u8) { Field = 0, Payload = 1, ConstIndex = 2, Index = 3, Deref = 4 }
-const InstTag = enum(u8) {
-    Assign = 0,
-    Ref = 1,
-    RawAddr = 2,
-    Slice = 3,
-    Unary = 4,
-    Binary = 5,
-    Cast = 6,
-    Aggregate = 7,
-    Repeat = 8,
-    Len = 9,
-    Discriminant = 10,
-    Call = 11,
-    MakeView = 12,
-    ViewUpcast = 13,
-    ViewConst = 14,
-    Intrinsic = 15,
-    StorageLive = 16,
-    StorageDead = 17,
-    Deferred = 18,
-}
-const AggregateTag = enum(u8) { Struct = 0, Tuple = 1, Array = 2, Case = 3, Union = 4, Closure = 5 }
-const TermTag = enum(u8) {
-    Goto = 0,
-    Branch = 1,
-    SwitchInt = 2,
-    SwitchCase = 3,
-    Return = 4,
-    Unreachable = 5,
-}
+// The markers that separate the alternatives where a fingerprint can hold one of several things:
+// the kinds of operand, the function itself, and the two cases of an option.  One enum, so no two
+// share a byte and a `None` never reads as a reference to the function itself.  The kinds of
+// instruction, projection and the other payload enums enter by `@tag_of`.
+const Tag = enum(u8) { Own, Copy, Move, Const, None, Some }
 
 /// The fingerprint of the function's content, positions and the names of locals left out.
 pub fn fingerprint(ctx: &Ctx, function: &Function, types: &Types) Stop!Fingerprint {
@@ -120,8 +84,7 @@ fn content(ctx: &Ctx, function: &Function, types: &Types, scope: Scope) Stop!Fin
         writer.term(&function.terminator(block))
         writer.span(function, function.term_span(block))
     }
-    let Writer { hasher, .. } = writer
-    Ok(hasher.finish())
+    Ok(writer.hasher.finish())
 }
 
 // The hasher and what it needs to name things stably.
@@ -139,19 +102,19 @@ const Writer = struct {
     // A constant; the function itself is a marker when its name is not part of the fingerprint.
     fn value(self: &mut Writer, value: ValueId) void {
         if value == self.own and not self.scope.name {
-            self.hasher.update_u8(TAG_SELF)
+            self.tag(.Own)
             return
         }
-        self.hasher.update_u8(TAG_CONST)
+        self.tag(.Const)
         self.hasher.update_fingerprint(self.types.pool.stable_hash(ValueId, value))
     }
 
     fn option(self: &mut Writer, raw: ?u32) void {
         if raw is Some(number) {
-            self.hasher.update_u8(TAG_SOME)
+            self.tag(.Some)
             self.hasher.update_u32(number)
         } else {
-            self.hasher.update_u8(TAG_NONE)
+            self.tag(.None)
         }
     }
 
@@ -159,11 +122,8 @@ const Writer = struct {
         let attrs = function.attrs
         self.hasher.update_bool(attrs.cold)
         self.hasher.update_bool(attrs.no_trap)
-        match attrs.recursion {
-            .None => self.hasher.update_u8(0),
-            .Bounded(depth) => self.pair(1, depth),
-            .Grow => self.hasher.update_u8(2),
-        }
+        self.kind(@tag_of(&attrs.recursion))
+        if attrs.recursion is .Bounded(depth) { self.hasher.update_u32(depth) }
         self.hasher.update_bool(attrs.unsafe_fn)
         self.option(attrs.stack_hint)
         self.hasher.update_u64(attrs.features.raw())
@@ -171,10 +131,10 @@ const Writer = struct {
         self.hasher.update_u8(attrs.inlining as u8)
         self.option(attrs.result_below)
         if attrs.export_name is Some(name) {
-            self.hasher.update_u8(TAG_SOME)
+            self.tag(.Some)
             self.hasher.update_sym(self.ctx.symbols, name)
         } else {
-            self.hasher.update_u8(TAG_NONE)
+            self.tag(.None)
         }
     }
 
@@ -188,10 +148,10 @@ const Writer = struct {
             self.hasher.update_bool(local.mutable)
             if not self.scope.positions { continue }
             if local.name is Some(name) {
-                self.hasher.update_u8(TAG_SOME)
+                self.tag(.Some)
                 self.hasher.update_sym(self.ctx.symbols, name)
             } else {
-                self.hasher.update_u8(TAG_NONE)
+                self.tag(.None)
             }
             self.span(function, local.span)
         }
@@ -209,17 +169,22 @@ const Writer = struct {
     }
 
     fn step(self: &mut Writer, step: &Projection) void {
+        self.kind(@tag_of(step))
         match *step {
-            .Field(index) => self.pair(StepTag.Field as u8, index),
+            .Field(index) | .ConstIndex(index) => self.hasher.update_u32(index),
             .Payload(variant, index) => {
-                self.pair(StepTag.Payload as u8, variant)
+                self.hasher.update_u32(variant)
                 self.hasher.update_u32(index)
             },
-            .ConstIndex(index) => self.pair(StepTag.ConstIndex as u8, index),
-            .Index(local) => self.pair(StepTag.Index as u8, local.raw()),
-            .Deref => self.hasher.update_u8(StepTag.Deref as u8),
+            .Index(local) => self.hasher.update_u32(local.raw()),
+            .Deref => {},
         }
     }
+
+    fn tag(self: &mut Writer, tag: Tag) void { self.hasher.update_u8(tag as u8) }
+
+    // The variant number of a payload enum, as `@tag_of` gives it.
+    fn kind(self: &mut Writer, tag: usize) void { self.hasher.update_u64(tag as u64) }
 
     // A tag and one number.
     fn pair(self: &mut Writer, tag: u8, number: u32) void {
@@ -229,8 +194,14 @@ const Writer = struct {
 
     fn operand(self: &mut Writer, operand: &Operand) void {
         match *operand {
-            .Copy(place) => self.pair(TAG_COPY, place.raw()),
-            .Move(place) => self.pair(TAG_MOVE, place.raw()),
+            .Copy(place) => {
+                self.tag(.Copy)
+                self.hasher.update_u32(place.raw())
+            },
+            .Move(place) => {
+                self.tag(.Move)
+                self.hasher.update_u32(place.raw())
+            },
             .Const(value) => self.value(value),
         }
     }
@@ -256,84 +227,82 @@ const Writer = struct {
         var at = id
         loop {
             let span = function.span(at ?? break)
-            self.hasher.update_u8(TAG_SOME)
+            self.tag(.Some)
             self.hasher.update_u32(span.lo)
             self.hasher.update_u32(span.hi)
             let frame = function.origin(span.origin ?? break)
             self.hasher.update_fingerprint(self.types.decls.fingerprint(frame.macro_decl))
             at = Some(frame.call_site)
         }
-        self.hasher.update_u8(TAG_NONE)
+        self.tag(.None)
     }
 
     // fmt-allow: too-long-fn one arm for each kind of instruction, each a few fields
     fn inst(self: &mut Writer, inst: &Inst) void {
+        self.kind(@tag_of(inst))
         match *inst {
             .Assign(v) => {
-                self.pair(InstTag.Assign as u8, v.dst.raw())
+                self.hasher.update_u32(v.dst.raw())
                 self.operand(&v.src)
             },
             .Ref(v) => {
-                self.pair(InstTag.Ref as u8, v.dst.raw())
+                self.hasher.update_u32(v.dst.raw())
                 self.pair(v.kind as u8, v.of.raw())
             },
             .RawAddr(v) => {
-                self.pair(InstTag.RawAddr as u8, v.dst.raw())
+                self.hasher.update_u32(v.dst.raw())
                 self.pair(if v.mutable { 1 } else { 0 }, v.of.raw())
             },
             .Slice(v) => {
-                self.pair(InstTag.Slice as u8, v.dst.raw())
+                self.hasher.update_u32(v.dst.raw())
                 self.pair(v.kind as u8, v.of.raw())
                 for bound in [v.lo, v.hi] {
                     if bound is Some(operand) {
                         self.operand(&operand)
                     } else {
-                        self.hasher.update_u8(TAG_NONE)
+                        self.tag(.None)
                     }
                 }
             },
             .Unary(v) => {
-                self.pair(InstTag.Unary as u8, v.dst.raw())
+                self.hasher.update_u32(v.dst.raw())
                 self.hasher.update_u8(v.op as u8)
                 self.operand(&v.arg)
             },
             .Binary(v) => {
-                self.pair(InstTag.Binary as u8, v.dst.raw())
+                self.hasher.update_u32(v.dst.raw())
                 self.hasher.update_u8(v.op as u8)
                 self.operand(&v.lhs)
                 self.operand(&v.rhs)
             },
             .Cast(v) => {
-                self.pair(InstTag.Cast as u8, v.dst.raw())
+                self.hasher.update_u32(v.dst.raw())
                 self.hasher.update_u8(v.kind as u8)
                 self.operand(&v.arg)
             },
             .Aggregate(v) => {
-                self.pair(InstTag.Aggregate as u8, v.dst.raw())
+                self.hasher.update_u32(v.dst.raw())
+                self.kind(@tag_of(&v.kind))
                 match v.kind {
-                    .Struct => self.hasher.update_u8(AggregateTag.Struct as u8),
-                    .Tuple => self.hasher.update_u8(AggregateTag.Tuple as u8),
-                    .Array => self.hasher.update_u8(AggregateTag.Array as u8),
-                    .Case(variant) => self.pair(AggregateTag.Case as u8, variant),
-                    .Union(field) => self.pair(AggregateTag.Union as u8, field),
-                    .Closure => self.hasher.update_u8(AggregateTag.Closure as u8),
+                    .Case(variant) => self.hasher.update_u32(variant),
+                    .Union(field) => self.hasher.update_u32(field),
+                    .Struct | .Tuple | .Array | .Closure => {},
                 }
                 self.operands(v.args)
             },
             .Repeat(v) => {
-                self.pair(InstTag.Repeat as u8, v.dst.raw())
+                self.hasher.update_u32(v.dst.raw())
                 self.operand(&v.arg)
             },
             .Len(v) => {
-                self.pair(InstTag.Len as u8, v.dst.raw())
+                self.hasher.update_u32(v.dst.raw())
                 self.hasher.update_u32(v.of.raw())
             },
             .Discriminant(v) => {
-                self.pair(InstTag.Discriminant as u8, v.dst.raw())
+                self.hasher.update_u32(v.dst.raw())
                 self.hasher.update_u32(v.of.raw())
             },
             .Call(v) => {
-                self.hasher.update_u8(InstTag.Call as u8)
                 self.option(if v.dst is Some(dst) { Some(dst.raw()) } else { None })
                 self.callee(&v.callee)
                 self.operands(v.args)
@@ -341,30 +310,29 @@ const Writer = struct {
                 self.spawn(v.spawn)
             },
             .MakeView(v) => {
-                self.pair(InstTag.MakeView as u8, v.dst.raw())
+                self.hasher.update_u32(v.dst.raw())
                 self.hasher.update_u8(v.mode as u8)
                 self.operand(&v.arg)
                 self.ty(v.concrete)
             },
             .ViewUpcast(v) => {
-                self.pair(InstTag.ViewUpcast as u8, v.dst.raw())
+                self.hasher.update_u32(v.dst.raw())
                 self.operand(&v.arg)
             },
             .ViewConst(v) => {
-                self.pair(InstTag.ViewConst as u8, v.dst.raw())
-                self.pair(0, v.view.raw())
+                self.hasher.update_u32(v.dst.raw())
+                self.hasher.update_u32(v.view.raw())
                 self.hasher.update_u32(v.slot)
             },
             .Intrinsic(v) => {
-                self.hasher.update_u8(InstTag.Intrinsic as u8)
                 self.option(if v.dst is Some(dst) { Some(dst.raw()) } else { None })
                 self.hasher.update_u8(v.op as u8)
                 self.operands(v.args)
             },
-            .StorageLive(local) => self.pair(InstTag.StorageLive as u8, local.raw()),
-            .StorageDead(local) => self.pair(InstTag.StorageDead as u8, local.raw()),
+            .StorageLive(local) => self.hasher.update_u32(local.raw()),
+            .StorageDead(local) => self.hasher.update_u32(local.raw()),
             .Deferred(v) => {
-                self.pair(InstTag.Deferred as u8, v.defer_id.raw())
+                self.hasher.update_u32(v.defer_id.raw())
                 self.hasher.update_u32(v.len)
             },
         }
@@ -372,48 +340,42 @@ const Writer = struct {
 
     fn spawn(self: &mut Writer, spawn: ?Spawn) void {
         let Some(started) = spawn else {
-            self.hasher.update_u8(TAG_NONE)
+            self.tag(.None)
             return
         }
-        self.hasher.update_u8(TAG_SOME)
+        self.tag(.Some)
         self.hasher.update_u8(started.kind as u8)
         if started.stack is Some(bytes) {
-            self.hasher.update_u8(TAG_SOME)
+            self.tag(.Some)
             self.hasher.update_u64(bytes)
         } else {
-            self.hasher.update_u8(TAG_NONE)
+            self.tag(.None)
         }
         self.value(started.body)
     }
 
     fn callee(self: &mut Writer, callee: &Callee) void {
+        self.kind(@tag_of(callee))
         match *callee {
-            .Direct(target) => {
-                self.hasher.update_u8(0)
-                self.value(target)
-            },
-            .Indirect(target) => {
-                self.hasher.update_u8(1)
-                self.operand(&target)
-            },
+            .Direct(target) => self.value(target),
+            .Indirect(target) => self.operand(&target),
             .Method(method) => {
-                self.pair(2, method.slot)
+                self.hasher.update_u32(method.slot)
                 self.ty(method.sig)
             },
         }
     }
 
     fn term(self: &mut Writer, term: &Terminator) void {
+        self.kind(@tag_of(term))
         match *term {
-            .Goto(target) => self.pair(TermTag.Goto as u8, target.raw()),
+            .Goto(target) => self.hasher.update_u32(target.raw()),
             .Branch(v) => {
-                self.hasher.update_u8(TermTag.Branch as u8)
                 self.operand(&v.cond)
                 self.hasher.update_u32(v.on_true.raw())
                 self.hasher.update_u32(v.on_false.raw())
             },
             .SwitchInt(v) => {
-                self.hasher.update_u8(TermTag.SwitchInt as u8)
                 self.operand(&v.value)
                 self.hasher.update_u64(v.arms.len as u64)
                 for arm in v.arms {
@@ -423,7 +385,7 @@ const Writer = struct {
                 self.hasher.update_u32(v.default.raw())
             },
             .SwitchCase(v) => {
-                self.pair(TermTag.SwitchCase as u8, v.of.raw())
+                self.hasher.update_u32(v.of.raw())
                 self.hasher.update_u64(v.arms.len as u64)
                 for arm in v.arms {
                     self.hasher.update_u32(arm.variant)
@@ -431,8 +393,7 @@ const Writer = struct {
                 }
                 self.option(if v.default is Some(target) { Some(target.raw()) } else { None })
             },
-            .Return => self.hasher.update_u8(TermTag.Return as u8),
-            .Unreachable => self.hasher.update_u8(TermTag.Unreachable as u8),
+            .Return | .Unreachable => {},
         }
     }
 }

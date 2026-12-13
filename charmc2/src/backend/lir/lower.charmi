@@ -1,7 +1,7 @@
 // backend.lir.lower: a function of CIR lowered to LIR.
 //
 // Exports, each imported by name (`import backend.lir.lower.lower`): `lower`, `Env`, `Names`,
-// `Named`, `Lowered`, `TrapRow`, `Data`.  `Lower`, `Home` and the walk are for the lowering's
+// `Named`, `Lowered`, `TrapRow`, `Data`, `Storage`.  `Lower`, `Home` and the walk are for the lowering's
 // other modules (`lower_mem`, `lower_ops`, `lower_call`, `lower_intrinsic`).
 //
 // One pass per function, in block order, over the instructions that execute
@@ -50,7 +50,7 @@
 //
 // Not implemented yet, reported as such: 128-bit division and shifts, the intrinsics whose
 // symbols the run-time contract has not named (`heap.*`, `fiber.tls_slot`, `sys.*`,
-// `valgrind.request`, `arch.cpu_has`, `bench.*`, the x86 and AArch64 ones), linear views, masks
+// `valgrind.request`, `arch.cpu_has`, `bench.*`, the x86 ones but `cpuid` and `xgetbv`, the AArch64 ones), linear views, masks
 // (vectors of `bool`).
 
 import backend.abi.parts.Conv
@@ -73,6 +73,7 @@ import backend.lir.lower_rep.Reps
 import backend.lir.lower_term
 import base.ctx.Ctx
 import base.stop.Stop
+import base.stop.fatal_bug
 import base.sym.Sym
 import cir.func.Function as CirFunction
 import cir.ids.BlockId as CirBlock
@@ -182,11 +183,25 @@ pub const TrapRow = struct {
     pub kind: TrapKind,
 }
 
-/// A data object the lowering made for the function: a thread-local word, zero at the start of
-/// each thread, of `size` bytes aligned to `size`.
+/// How long a data object the lowering names lives, and who shares it.
+pub const Storage = enum(u8) {
+    /// One per thread, zero at the start of each thread (local-exec in a static build).
+    Thread,
+    /// One per process, zero when it starts.
+    Process,
+}
+
+/// A data object the lowering made for the function: zero bytes, `size` of them, aligned to
+/// `size`.
 pub const Data = struct {
     pub name: Sym,
     pub size: u32,
+    pub storage: Storage,
+    /// A state of the program (specification 10.1 `rt`, like `heap.tls_stripe`): every function
+    /// that names it lists it, and the emitter of each object defines it hidden and weak (LLVM's
+    /// `linkonce_odr`), so the linker keeps one.  Otherwise it is the function's own, defined
+    /// once with it (an activation counter).
+    pub shared: bool,
 }
 
 /// A function lowered, with its trap sites and the data it defines.  Linear: freed with `deinit`.
@@ -318,12 +333,14 @@ pub const Lower = linear struct {
 
     /// Where `local` lives.
     pub fn home(self: &Lower, local: LocalId) Home {
-        *(self.homes.get(local.raw() as usize) ?? &Home.Nowhere)
+        *(self.homes.get(local.raw() as usize)
+            ?? fatal_bug("backend.lir.lower: `homes` was asked for an id it did not issue"))
     }
 
     /// The LIR block of the CIR block `block`.
     pub fn block_of(self: &Lower, block: CirBlock) BlockId {
-        *(self.blocks.get(block.raw() as usize) ?? &BlockId.MIN)
+        *(self.blocks.get(block.raw() as usize)
+            ?? fatal_bug("backend.lir.lower: no `BlockId` has this number"))
     }
 
     /// The register `local` holds now, in the block being filled.
@@ -416,8 +433,10 @@ fn body(l: &mut Lower, ctx: &Ctx, defers: &Defers) Stop!void {
         if block.raw() != 0 or entry_joins { l.b.begin(l.block_of(block))? }
         l.at = None
         var walk = executed(l.f, block, defers)
-        while walk.next() is Some(id) { instruction(l, ctx, id)? }
-        lower_term.terminator(l, ctx, block)?
+        // An instruction that ends the block itself (the start-up's `trampoline`) leaves the
+        // rest of the CIR block unlowered: nothing after it is reached.
+        while l.b.is_open() and walk.next() is Some(id) { instruction(l, ctx, id)? }
+        if l.b.is_open() { lower_term.terminator(l, ctx, block)? }
     }
     Ok()
 }

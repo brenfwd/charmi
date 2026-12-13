@@ -20,6 +20,7 @@ import types.facts.Marks
 import types.facts.Table
 import types.key.BOOL
 import types.key.COMPTIME_INT
+import types.key.DynMode
 import types.key.F32
 import types.key.F64
 import types.key.FloatKind
@@ -48,12 +49,12 @@ import types.layout.VectorParts
 import types.layout.Work
 import types.layout.offset_at
 import types.layout.tag_for
-import types.layout_kit.Definer
-import types.layout_kit.int
-import types.layout_kit.number
-import types.layout_kit.run_with_table
-import types.layout_kit.vector
-import types.layout_kit.view
+import types.layout_kit_test.Definer
+import types.layout_kit_test.int
+import types.layout_kit_test.number
+import types.layout_kit_test.run_with_table
+import types.layout_kit_test.vector
+import types.layout_kit_test.view
 
 /// The bytes of an eightbyte: the unit of eight bytes that System V and AAPCS64 split an aggregate
 /// into, the size of an integer register of a 64-bit target.
@@ -62,9 +63,6 @@ pub const EIGHTBYTE: u32 = 8
 pub const EIGHTBYTES: u64 = 2
 /// The members of a homogeneous float aggregate: at most four (AAPCS64, "HFA").
 pub const MAX_FLOAT_MEMBERS: u64 = 4
-// The parts of a linear `dyn` view that `place_words` gives offsets for: the object, the
-// allocator and the table.
-const LINEAR_VIEW_PARTS: usize = 3
 
 /// A value a machine register holds.
 pub const Scalar = enum {
@@ -153,9 +151,18 @@ pub const Aggregate = struct {
         Some(FloatMembers { kind, count: (self.size / bytes).truncate(u32) })
     }
 
+    /// Whether a vector is among its leaves.  The C conventions class such an aggregate by rules
+    /// of their own (System V: SSE and SSEUP; AAPCS64: short-vector aggregates) that
+    /// `eightbytes` and `float_members` do not apply, so a C call refuses it first.
+    pub fn has_vector(self: &Aggregate) bool {
+        let leaves = self.leaves ?? return false
+        for leaf in leaves { if leaf.kind is .Vector(_) { return true } }
+        false
+    }
+
     /// The classes of its two eightbytes when the System V AMD64 convention passes it in
     /// registers (ABI 3.2.3): at most 16 bytes and every scalar at its alignment.  `None` for an
-    /// aggregate of class MEMORY.
+    /// aggregate of class MEMORY.  Not for an aggregate that `has_vector`.
     pub fn eightbytes(self: &Aggregate) ?[2]Eightbyte {
         let leaves = self.leaves?
         if self.size > EIGHTBYTES * EIGHTBYTE as u64 { return None }
@@ -337,11 +344,9 @@ fn flatten(
             ?? return Err(ctx.bug("abi_class: a part that holds itself by value"))
         if draft.size == 0 { continue }
         if one_value(layouts, ctx, part.ty, &draft)? is Some(kind) {
-            insert_leaf(leaves, Leaf {
-                offset: part.offset,
-                bytes: draft.size.truncate(u32),
-                kind
-            })?
+            let bytes = u32.try_from(draft.size)
+                ?? return Err(ctx.bug("abi_class: a scalar of 4 GiB or more"))
+            insert_leaf(leaves, Leaf { offset: part.offset, bytes, kind })?
             continue
         }
         if push_parts(layouts, ctx, work, part, &draft, &mut todo, leaves)? { has_union = true }
@@ -380,7 +385,7 @@ fn push_parts(
             let length = part.offset + offset_at(offsets, 1)
             insert_leaf(leaves, word(layouts, length, .Int(.Usize)))?
         },
-        .Dyn(_) => view_leaves(layouts, part.offset, offsets, leaves)?,
+        .Dyn(view) => view_leaves(layouts, part.offset, view.mode, offsets, leaves)?,
         .Nominal(_) => match layouts.types.facts.shape(ctx, part.ty)? {
             .Struct(shape) => for (index, field) in shape.fields.enumerate() {
                 todo.push(Part {
@@ -424,12 +429,18 @@ fn word(layouts: &Layouts, offset: u32, scalar: Scalar) Leaf {
 
 // The words of a view at `base`: pointers, and for `linear dyn` the allocator between them,
 // which is a view (two pointers) and a depth byte (10.4, "std's own types").
-fn view_leaves(layouts: &Layouts, base: u32, offsets: []u128, leaves: &mut List(Leaf)) Stop!void {
+fn view_leaves(
+    layouts: &Layouts,
+    base: u32,
+    mode: DynMode,
+    offsets: []u128,
+    leaves: &mut List(Leaf),
+) Stop!void {
     let pointer = layouts.target.pointer_bytes()
     for index in 0..offsets.len {
         insert_leaf(leaves, word(layouts, base + offset_at(offsets, index), .Pointer))?
     }
-    if offsets.len == LINEAR_VIEW_PARTS {
+    if mode == .Linear {
         let allocator = base + offset_at(offsets, 1)
         insert_leaf(leaves, word(layouts, allocator + pointer, .Pointer))?
         insert_leaf(leaves, word(layouts, allocator + 2 * pointer, .Int(.U8)))?

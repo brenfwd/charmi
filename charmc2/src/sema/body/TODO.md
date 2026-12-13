@@ -229,9 +229,21 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
 
 ## Part 4, body-flow (M1).  Needs: part 1
 
-- `flow.charmi`: `if`/`else` (T0801, arm types, the joins), `loop`, `while` (T0805), `for` over ranges with the
-  counter rule (05:36), `break`/`continue` with values (T0802, T0812), `never` typing.
-- `defer.charmi`: `defer`/`errdefer` forms and `defer let` (T0803, T0806, L0201, L0205).
+- [x] `flow.charmi`: `if`/`else` (T0801, arm types, the joins), `loop`, `while` (T0805), `for` over ranges with
+  the counter rule (05:36), `break`/`continue` with values (T0802, T0812), `never` typing.  Fixtures `flow_if`,
+  `flow_loops`, `flow_rejects` (wording as the installed compiler's; its T0001 for `break v` in `while`/`for`
+  is T0812 here).  The `usize` branch of the counter rule was checked with indexing stubbed (`xs[i]`,
+  `xs[i + 1]`, `xs[2..i]` give `Range(usize, 0, 5)`; a body that binds `i` again, `i32`).
+- [x] `defers.charmi` (`defer` is a keyword): the forms, `defer let`, T0803 (through `sema/ctx`'s defer
+  frames: `Cx.enter_defer`, `innermost_defer`, `defer_left_by_jump`, which errset's `?` reads too), T0804,
+  T0806, L0201, L0205, L0206; `defer let` of `?T` (the `consume` row with `T`'s release) and with a
+  release method taking `&self` / `&mut self` (T0602 on a `let`).  Fixtures `defers`, `defer_rejects`.
+- [x] `convert`'s mismatch helps the installed compiler gives for a one-byte string literal where an
+  integer is expected and for a `for` counter over untyped bounds (shown as its integer type).
+  Fixture `flow_rejects`.  A `var` local is mutable in the tree (the index marks it by its kind).
+- [ ] Fixtures that need part 3 (`Index`): `flow_counter` (the `usize` counter and its help).  Part 5
+  (calls): the call forms `defer f(x)`, `defer _ = f(x)`, `errdefer x.close()`, T0803 out of a deferred call (its second
+  label), L0004 and L0206 of a deferred call's result.
 - Acceptance: fixtures per form and per defer rule; the reject cases of those codes.
 
 ## Part 5, body-call (M1).  Needs: parts 1 and 3, `sema/builtin`

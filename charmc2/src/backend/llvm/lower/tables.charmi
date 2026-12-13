@@ -1,0 +1,86 @@
+// backend.llvm.lower.tables: the program's data: its method tables (`backend.abi.vtable`).
+//
+// Exports, each imported by name (`import backend.llvm.lower.tables.program_data`):
+// `program_data`.
+//
+// Each table is a `linkonce_odr` constant named by `lower.views.vtable_symbol`: the functions of
+// its methods, the frozen objects of its constants, and the tables of the interfaces it embeds;
+// the frozen objects are defined beside it.
+
+import backend.llvm.ir.ids.ConstId
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.Value
+import backend.llvm.ir.module.GlobalKind
+import backend.llvm.ir.module.Module
+import backend.llvm.lower.session.Session
+import backend.llvm.lower.shapes.Shapes
+import backend.llvm.lower.sig.Sig
+import backend.llvm.lower.state.Lower
+import backend.llvm.lower.views.table_layout
+import backend.llvm.lower.views.vtable
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.program.Program
+import cir.program.VTable
+
+/// A module of the method tables of `program`.
+pub fn program_data(ctx: &Ctx, s: &Session, program: &Program) Stop!Module {
+    let alloc = ctx.alloc()
+    var m = Module.init(alloc)
+    let sig = match Sig.empty(ctx, &mut m, alloc) {
+        Ok(sig) => sig,
+        Err(e) => {
+            m.deinit()
+            return Err(e)
+        },
+    }
+    var l = Lower.init(ctx, m, Shapes.init(alloc), sig, List(u8).init(alloc))?
+    let made = tables(&mut l, ctx, s, program)
+    let (data, b) = l.into_parts()
+    b.abandon()
+    if made is Err(e) {
+        data.deinit()
+        return Err(e)
+    }
+    Ok(data)
+}
+
+// Every table of `program`, and the frozen objects of their constants.
+fn tables(l: &mut Lower, ctx: &Ctx, s: &Session, program: &Program) Stop!void {
+    for k in 0..program.vtable_count() {
+        let Some(table) = program.vtable(k) else { break }
+        table_global(l, ctx, s, &table)?
+    }
+    l.define_frozen(ctx, s)
+}
+
+// The table of one (interface, type) pair.
+fn table_global(l: &mut Lower, ctx: &Ctx, s: &Session, table: &VTable) Stop!void {
+    let shape = table_layout(ctx, s, table.iface)?
+    let ptr = l.m.ptr(ctx)?
+    defer var words = List(Value).init(ctx.alloc())
+    for f in table.methods { words.push(Value.Global(l.function(ctx, s, f)?))? }
+    for c in table.consts { words.push(Value.Global(l.frozen(ctx, s, c)?))? }
+    if s.types.shape(ctx, table.iface)? is Some(.Interface(i)) {
+        for inner in i.embeds {
+            words.push(Value.Global(vtable(l, ctx, s, inner, table.concrete)?))?
+        }
+    }
+    defer var types = List(Ty).init(ctx.alloc())
+    for _ in words.as_slice() { types.push(ptr)? }
+    let t = l.m.structure(ctx, false, types.as_slice())?
+    let init: ConstId = if words.len() == 0 {
+        l.m.zero(ctx, t)?
+    } else {
+        l.m.aggregate(ctx, t, words.as_slice())?
+    }
+    let g = vtable(l, ctx, s, table.iface, table.concrete)?
+    let info = l.m.global_mut(ctx, g)?
+    info.kind = GlobalKind.Variable(t)
+    info.linkage = .LinkOnceOdr
+    info.hidden = true
+    info.constant = true
+    info.align = shape.word
+    info.init = Some(init)
+    Ok()
+}

@@ -19,6 +19,8 @@ import std.io.IoError
 import std.io.Op
 import std.mem
 import std.sys
+import std.sys.linux
+import std.sys.macos
 import std.target
 import std.testing
 
@@ -326,7 +328,13 @@ pub(package) fn mkdir_mode(path: []u8, mode: u32) IoError!void {
 
 extern "c" {
     @stack_hint(16384)
+    fn geteuid() u32
+    @stack_hint(16384)
+    fn utimensat(dirfd: i32, path: *u8, times: *i64, flags: i32) i32
+    @stack_hint(16384)
     fn mkfifo(path: *u8, mode: u32) i32
+    @stack_hint(16384)
+    fn symlink(target: *u8, link: *u8) i32
 }
 
 /// `mkfifo(3)` with `mode` (before the umask), retried on EINTR; `Os(ENOSYS)` on a target without
@@ -356,6 +364,25 @@ pub(package) fn chmod_path(path: []u8, mode: u32) IoError!void {
     loop {
         // SAFETY: `p` is the NUL-terminated copy of `path` in `cbuf`.
         let r = unsafe { sys.change_mode(p, mode) }
+        if r < 0 {
+            let e = sys.errno()
+            if e == sys.EINTR { continue }
+            return Err(err(e))
+        }
+        return Ok()
+    }
+}
+
+/// `utimensat(2)`: sets the access and modification times of `path` (following symlinks) to `secs` and
+/// `nanos` (below 1e9), retried on EINTR; `Os(ENOSYS)` on a target without it.
+pub(package) fn set_times_path(path: []u8, secs: i64, nanos: u32) IoError!void {
+    var cbuf: [4096]u8 = [0u8] ** 4096
+    let p = with_cpath(path, &mut cbuf)?
+    let ns = nanos as i64
+    let times: [4]i64 = [secs, ns, secs, ns]
+    loop {
+        // SAFETY: `p` is the NUL-terminated copy of `path` in `cbuf`; `times` holds two `timespec`s.
+        let r = unsafe { set_times(p, times[..].ptr) }
         if r < 0 {
             let e = sys.errno()
             if e == sys.EINTR { continue }
@@ -430,6 +457,17 @@ pub(package) fn change_dir(path: []u8) IoError!void {
     let p = with_cpath(path, &mut cpath)?
     // SAFETY: `p` is NUL-terminated in `cpath`.
     if unsafe { sys.change_dir(p) } < 0 { return Err(err(sys.errno())) }
+    Ok()
+}
+
+/// `symlink(2)`: makes `link` a symbolic link whose target is the text `target`.
+pub(package) fn symlink_path(target: []u8, link: []u8) IoError!void {
+    var a: [4096]u8 = [0u8] ** 4096
+    var b: [4096]u8 = [0u8] ** 4096
+    let pa = with_cpath(target, &mut a)?
+    let pb = with_cpath(link, &mut b)?
+    // SAFETY: both are NUL-terminated copies in `a` and `b`.
+    if unsafe { symlink(pa, pb) } < 0 { return Err(err(sys.errno())) }
     Ok()
 }
 
@@ -523,4 +561,42 @@ test "with_cpath: NUL-terminated, too long, interior NUL" {
     )?
     let fits = long.slice(0, 4095) ?? return Err(testing.fail("slice"))
     testing.expect(with_cpath(fits, &mut buf).is_ok())?
+}
+
+/// `st_uid` of the `struct stat` in `sb`: the owning user id; `None` on a target without users (WASI,
+/// Windows).
+pub(package) fn stat_uid(sb: []u8) ?u32 {
+    let at = match target.os {
+        .Macos => macos.STAT_UID,
+        .Linux => linux.STAT_UID,
+        _ => return None,
+    }
+    Some(sys.get_u32(sb, at))
+}
+
+/// `utimensat(AT_FDCWD, path, times, 0)` (follows symlinks) where the target's C library has it; `times` is
+/// `[atime_sec, atime_nsec, mtime_sec, mtime_nsec]`.  0, or -1 with errno (`ENOSYS` on WASI, Windows).
+// SAFETY: `path` is a NUL-terminated string
+pub(package) unsafe fn set_times(path: *u8, times: *i64) i32 {
+    match target.os {
+        // SAFETY: the caller's guarantee, passed on.
+        .Macos => unsafe { utimensat(macos.AT_FDCWD, path, times, 0) },
+        // SAFETY: as above.
+        .Linux => unsafe { utimensat(linux.AT_FDCWD, path, times, 0) },
+        _ => {
+            sys.set_errno(sys.ENOSYS)
+            -1
+        },
+    }
+}
+
+/// The effective user id of this process; `None` on a target without users (WASI, Windows).
+pub(package) fn effective_uid() ?u32 {
+    match target.os {
+        // SAFETY: geteuid() has no preconditions and cannot fail.
+        .Macos => Some(unsafe { geteuid() }),
+        // SAFETY: as above.
+        .Linux => Some(unsafe { geteuid() }),
+        _ => None,
+    }
 }

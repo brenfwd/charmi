@@ -44,6 +44,7 @@ import backend.lir.inst.AtomicStore
 import backend.lir.inst.Binary
 import backend.lir.inst.BinaryOp
 import backend.lir.inst.BlockId
+import backend.lir.inst.CPUID_WORDS
 import backend.lir.inst.Call
 import backend.lir.inst.Callee
 import backend.lir.inst.Carry
@@ -56,6 +57,7 @@ import backend.lir.inst.Cond
 import backend.lir.inst.Convert
 import backend.lir.inst.ConvertOp
 import backend.lir.inst.Copy
+import backend.lir.inst.Cpuid
 import backend.lir.inst.CtxSwitch
 import backend.lir.inst.Ext
 import backend.lir.inst.FConst
@@ -83,15 +85,18 @@ import backend.lir.inst.Store
 import backend.lir.inst.Switch
 import backend.lir.inst.SymbolId
 import backend.lir.inst.TlsAddr
+import backend.lir.inst.Trampoline
 import backend.lir.inst.TrapArith
 import backend.lir.inst.TrapId
 import backend.lir.inst.TrapOp
 import backend.lir.inst.Unary
 import backend.lir.inst.UnaryOp
 import backend.lir.inst.VReg
+import backend.lir.inst.Xgetbv
 import base.ctx.Ctx
 import base.id.Run
 import base.stop.Stop
+import base.stop.fatal_bug
 import base.sym.Sym
 import std.testing
 import types.kit.Kit
@@ -266,6 +271,9 @@ pub const Builder = linear struct {
         add(self.ctx, BlockId, ?Run(InstId), &mut self.runs, None, "lir.Builder: too many blocks")
     }
 
+    /// True while a block is begun and not yet ended by a terminator.
+    pub fn is_open(self: &Builder) bool { self.open is Some(_) }
+
     /// Begins `block`: the instructions emitted from here on are its, up to its terminator.
     pub fn begin(self: &mut Builder, block: BlockId) Stop!void {
         if self.open is Some(_) {
@@ -291,7 +299,8 @@ pub const Builder = linear struct {
 
     /// The class of `reg`; `I64` for a register this builder did not make.
     pub fn class_of(self: &Builder, reg: VReg) Class {
-        *(self.classes.get(reg.raw() as usize) ?? &Class.I64)
+        *(self.classes.get(reg.raw() as usize)
+            ?? fatal_bug("backend.lir.builder: `classes` was asked for an id it did not issue"))
     }
 
     /// Appends `inst` to the block begun.  A terminator ends the block.
@@ -304,7 +313,8 @@ pub const Builder = linear struct {
         let record = self.encode(inst)?
         self.records.push(record)?
         if not inst.is_terminator() { return Ok() }
-        let first = InstId.try_from(self.open_from) ?? InstId.MIN
+        let first = InstId.try_from(self.open_from)
+            ?? fatal_bug("backend.lir.builder: no `InstId` has this number")
         let len = self.records.len().truncate(u32) - self.open_from
         if self.runs.get_mut(block.raw() as usize) is Some(run) {
             *run = Some(Run(InstId).init(first, len))
@@ -376,7 +386,8 @@ pub const Builder = linear struct {
         var in_order = true
         for (place, block) in self.order.as_slice().enumerate() {
             in_order = in_order and block.raw() as usize == place
-            let run = *(self.runs.get(block.raw() as usize) ?? &None)
+            let run = *(self.runs.get(block.raw() as usize)
+                ?? fatal_bug("backend.lir.builder: `runs` was asked for an id it did not issue"))
             blocks.push(run ?? Run(InstId).empty())?
         }
         if in_order { return Ok(blocks) }
@@ -384,15 +395,18 @@ pub const Builder = linear struct {
         for _ in self.order.as_slice() { place_of.push(BlockId.MIN)? }
         for (place, block) in self.order.as_slice().enumerate() {
             if place_of.get_mut(block.raw() as usize) is Some(slot) {
-                *slot = BlockId.try_from(place.truncate(u32)) ?? BlockId.MIN
+                *slot = BlockId.try_from(place.truncate(u32))
+                    ?? fatal_bug("backend.lir.builder: no `BlockId` has this number")
             }
         }
         for target in &mut self.targets {
-            *target = *(place_of.get(target.raw() as usize) ?? &BlockId.MIN)
+            *target = *(place_of.get(target.raw() as usize)
+                ?? fatal_bug("backend.lir.builder: no `BlockId` has this number"))
         }
         for record in &mut self.records {
             if record.op == .Jump {
-                record.a = (*(place_of.get(record.a as usize) ?? &BlockId.MIN)).raw()
+                record.a = (*(place_of.get(record.a as usize)
+                    ?? fatal_bug("backend.lir.builder: no `BlockId` has this number"))).raw()
             }
         }
         Ok(blocks)
@@ -655,6 +669,26 @@ pub const Builder = linear struct {
         self.defined(dst, .StackCheck(StackCheck { dst, limit }))
     }
 
+    /// `trampoline @prepare, @start`: the whole body of a program's entry.
+    pub fn trampoline(self: &mut Builder, prepare: SymbolId, start: SymbolId) Stop!void {
+        self.emit(.Trampoline(Trampoline { prepare, start }))
+    }
+
+    /// `d0, d1, d2, d3 = cpuid leaf, subleaf`: eax, ebx, ecx and edx, of class `i32`.
+    pub fn cpuid(self: &mut Builder, leaf: VReg, subleaf: VReg) Stop![CPUID_WORDS]VReg {
+        var dst = [VReg.MIN] ** CPUID_WORDS
+        for k in 0..CPUID_WORDS { dst[k] = self.fresh(.I32)? }
+        self.emit(.Cpuid(Cpuid { dst, leaf, subleaf }))?
+        Ok(dst)
+    }
+
+    /// `d = xgetbv index`, of class `i64`.
+    pub fn xgetbv(self: &mut Builder, index: VReg) Stop!VReg {
+        let dst = self.fresh(.I64)?
+        self.emit(.Xgetbv(Xgetbv { dst, index }))?
+        Ok(dst)
+    }
+
     /// `pos at`.
     pub fn pos(self: &mut Builder, at: u32) Stop!void { self.emit(.Pos(at)) }
 
@@ -698,6 +732,9 @@ pub const Builder = linear struct {
             .CtxSwitch(i) => Ok(plain(.CtxSwitch, 0, i.from.raw(), i.to.raw(), 0)),
             .Param(i) => Ok(encode_param(i)),
             .StackCheck(i) => Ok(plain(.StackCheck, 0, i.dst.raw(), i.limit.raw(), 0)),
+            .Trampoline(i) => Ok(plain(.Trampoline, 0, i.prepare.raw(), i.start.raw(), 0)),
+            .Cpuid(i) => self.encode_cpuid(i),
+            .Xgetbv(i) => Ok(plain(.Xgetbv, 0, i.dst.raw(), i.index.raw(), 0)),
             .Pos(at) => Ok(plain(.Pos, 0, at, 0, 0)),
         }
     }
@@ -710,6 +747,12 @@ pub const Builder = linear struct {
     fn encode_carry(self: &mut Builder, i: Carry) Stop!Record {
         let extra = [i.b.raw(), i.carry_in.raw(), i.carry_out.raw()]
         self.record_extra(.Carry, 0, i.op as u8, i.dst.raw(), i.a.raw(), extra)
+    }
+
+    fn encode_cpuid(self: &mut Builder, i: Cpuid) Stop!Record {
+        let at = self.extra.len().truncate(u32)
+        for word in i.dst { self.extra.push(word.raw())? }
+        Ok(plain(.Cpuid, 0, i.leaf.raw(), i.subleaf.raw(), at))
     }
 
     fn encode_fma(self: &mut Builder, i: Fma) Stop!Record {
@@ -913,13 +956,21 @@ fn pack_part(part: Part) (u32, u32) {
     }
 }
 
-fn v(n: u32) VReg { VReg.try_from(n) ?? VReg.MIN }
+fn v(n: u32) VReg {
+    VReg.try_from(n) ?? fatal_bug("backend.lir.builder: no `VReg` has this number")
+}
 
-fn b(n: u32) BlockId { BlockId.try_from(n) ?? BlockId.MIN }
+fn b(n: u32) BlockId {
+    BlockId.try_from(n) ?? fatal_bug("backend.lir.builder: no `BlockId` has this number")
+}
 
-fn t(n: u32) TrapId { TrapId.try_from(n) ?? TrapId.MIN }
+fn t(n: u32) TrapId {
+    TrapId.try_from(n) ?? fatal_bug("backend.lir.builder: no `TrapId` has this number")
+}
 
-fn y(n: u32) SymbolId { SymbolId.try_from(n) ?? SymbolId.MIN }
+fn y(n: u32) SymbolId {
+    SymbolId.try_from(n) ?? fatal_bug("backend.lir.builder: no `SymbolId` has this number")
+}
 
 const SAMPLE_PARTS: [3]PartReg = [
     PartReg { part: .Int(0), reg: v(1) },
@@ -939,8 +990,8 @@ const INDEXED: Addr = Addr {
 
 // One instruction of every case, and of every way a case stores its operands.
 // fmt-allow: too-long-fn a table
-fn samples() [48]Inst {
-    let slot1 = SlotId.try_from(1) ?? SlotId.MIN
+fn samples() [51]Inst {
+    let slot1 = SlotId.try_from(1) ?? fatal_bug("backend.lir.builder: no `SlotId` has this number")
     let call_info = CallInfo { conv: .Charmi, variadic: true, stack_bytes: 32 }
     [
         Inst.Param(Param { dst: v(0), part: .Int(3) }),
@@ -1029,10 +1080,13 @@ fn samples() [48]Inst {
         .Call(Call { callee: .Indirect(v(7)), info: CallInfo.plain(.C), args: &[], results: &[] }),
         .CtxSwitch(CtxSwitch { from: v(7), to: v(8) }),
         .StackCheck(StackCheck { dst: v(25), limit: v(7) }),
+        .Cpuid(Cpuid { dst: [v(26), v(27), v(28), v(29)], leaf: v(4), subleaf: v(5) }),
+        .Xgetbv(Xgetbv { dst: v(26), index: v(4) }),
         .CmpBranch(CmpBranch { cond: .Ult, a: v(4), b: .Imm(10), then: b(1), otherwise: b(2) }),
         .Switch(Switch { value: v(4), default: b(3), targets: &SAMPLE_TARGETS }),
         .Ret(&SAMPLE_PARTS),
         .Trap(t(1)),
+        .Trampoline(Trampoline { prepare: y(0), start: y(0) }),
     ]
 }
 
@@ -1066,7 +1120,7 @@ fn misread(ctx: &Ctx, name: Sym) Stop!usize {
             at += 1
         }
     }
-    if at != insts.len + 1 or f.block_ids().len != 5 or f.out_bytes != 32 { wrong += 1 }
+    if at != insts.len + 1 or f.block_ids().len != 6 or f.out_bytes != 32 { wrong += 1 }
     Ok(wrong)
 }
 
@@ -1141,4 +1195,36 @@ test "the builder refuses what costs nothing to check" (alloc: Allocator) {
     expect refused is Ok((true, true, true))
     let Some(why) = reason else { return Err(testing.fail("no reason was kept")) }
     expect why.stop == Stop.Bug
+}
+
+// A function whose one block is `unreachable`, with one trap site of a message of length 0.
+fn with_trap(ctx: &Ctx, name: Sym) Stop!Function {
+    var builder = Builder.init(ctx, name, .C, .I64)
+    if fill_trap(&mut builder, name) is Err(stop) {
+        builder.discard()
+        return Err(stop)
+    }
+    builder.finish()
+}
+
+fn fill_trap(builder: &mut Builder, name: Sym) Stop!void {
+    let message = builder.symbol(name, .Program)?
+    _ = builder.trap_site(message, 0)?
+    let block = builder.block()?
+    builder.begin(block)?
+    builder.unreachable()
+}
+
+test "a trap site's message length is set once its message is written" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let name = kit.sym("app.t")?
+    let ctx = kit.ctx()
+    let made = with_trap(&ctx, name)
+    _ = ctx.finish()
+    var f = made?
+    defer f.deinit()
+    let site = f.trap_ids().iter().next() ?? return Err(testing.fail("no trap site"))
+    expect (f.trap(site) ?? return Err(testing.fail("no site"))).length == 0
+    expect f.set_message_length(site, 42)
+    expect (f.trap(site) ?? return Err(testing.fail("no site"))).length == 42
 }

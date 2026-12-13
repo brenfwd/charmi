@@ -69,6 +69,8 @@ CLANG_COMPONENTS = ["all"]
 LLD_ARCHIVES = ("liblldELF.a", "liblldMachO.a", "liblldWasm.a", "liblldCommon.a")
 LLD_SHIM = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "charmc", "native",
                         "lld_shim.cpp")
+# std.llvm.lld's own shim (std/llvm/lld.cpp, the C function `charmi_std_lld_link`), compiled the same way.
+STD_LLD_SHIM = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "std", "llvm", "lld.cpp")
 LLD_SHIM_FLAGS = ["-x", "c++", "-std=c++17", "-O2", "-fno-exceptions", "-fno-rtti", "-ffunction-sections",
                   "-fdata-sections", "-fPIE", "-c"]
 
@@ -223,7 +225,7 @@ def link_words(config: str, mode: str) -> list[str]:
         raise RuntimeError(f"{config} is not tools/llvm_static_build.py's entry: Linux links are static against "
                            "LLVM-libc (run `make vendored`)")
     words += run_config(config, ["--link-static", "--ldflags"]).split()  # -L<libdir>: the entry is not on any path
-    words.append(lld_shim_object(config))
+    words += [lld_shim_object(config), lld_shim_object(config, STD_LLD_SHIM, "std-lld-shim-")]
     words += clang_words(config)
     words += run_config(config, ["--link-static", "--libs"] + COMPONENTS + CLANG_COMPONENTS).split()
     return words + llvm_libc_runtime_words(mode == "cc")
@@ -248,9 +250,10 @@ def lld_archives(libdir: str) -> list[str]:
     return archives
 
 
-def lld_shim_object(config: str) -> str:
-    """charmc/native/lld_shim.cpp compiled for the entry of ``config``, cached by its inputs: on Linux against
-    libc++ over LLVM-libc, on macOS against the entry's own libc++ headers (its archives' C++ runtime)."""
+def lld_shim_object(config: str, source: str = LLD_SHIM, prefix: str = "lld-shim-") -> str:
+    """An lld shim (charmc/native/lld_shim.cpp, or ``source``) compiled for the entry of ``config``, cached by its
+    inputs as ``<cache>/<prefix><arch>-<key>.o``: on Linux against libc++ over LLVM-libc, on macOS against the
+    entry's own libc++ headers (its archives' C++ runtime)."""
     build = tools_import("llvm_static_build")
     include = run_config(config, ["--includedir"])
     if sys.platform == "darwin":
@@ -265,8 +268,8 @@ def lld_shim_object(config: str) -> str:
         libcxx = host_libcxx(build, libc_dir)
         clang = build.ob.find_clang()
         flags = build.compile_flags(host_arch(), libc_dir, libcxx, build.ob.clang_resource_dir(clang), False).split()
-    return compile_cached(clang, flags + ["-I" + include] + LLD_SHIM_FLAGS, LLD_SHIM, config,
-                          os.path.join(build.cache_root(), "lld-shim-" + host_arch()))
+    return compile_cached(clang, flags + ["-I" + include] + LLD_SHIM_FLAGS, source, config,
+                          os.path.join(build.cache_root(), prefix + host_arch()))
 
 
 def compile_cached(clang: str, flags: list[str], source_path: str, salt: str, out_prefix: str) -> str:
@@ -435,7 +438,8 @@ def darwin_link_words(config: str, mode: str) -> list[str]:
     words: list[str] = []
     shared = ["--link-shared"] if mode == "dynamic" else ["--link-static"]
     words += run_config(config, ["--ldflags"]).split()
-    words += [lld_shim_object(config)] + darwin_clang_words(config) + lld_archives(run_config(config, ["--libdir"]))
+    words += [lld_shim_object(config), lld_shim_object(config, STD_LLD_SHIM, "std-lld-shim-")]
+    words += darwin_clang_words(config) + lld_archives(run_config(config, ["--libdir"]))
     words += run_config(config, shared + ["--libs"] + COMPONENTS + CLANG_COMPONENTS).split()
     if is_static_entry(config):  # tools/llvm_static_build.py's: no zlib, zstd or libxml2; its own static libc++
         return words + darwin_static_runtime_words(run_config(config, ["--libdir"]))

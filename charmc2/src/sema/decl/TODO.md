@@ -7,19 +7,27 @@ and 13.
 
 ## Owns the queries
 
-- `module_items(module)`: the declarations of a module.  Starts from `index.FileIndex`; items the index marked
-  deferred (inside a compile-time conditional, produced by an item-level macro) are produced here by evaluating
-  the condition or asking `expansion`, then indexing the result.  The answer is the module's name table.
-- `signature(function)`: parameters (names, types, by-value or reference, compile-time parameters and their
-  defaults, `@noescape` / `@escapes`), result type (including an inferred error set marker), attributes, the
-  calling convention, whether it is a macro (takes or returns code), whether it is `extern`.
-- `type_of_decl(declaration, arguments)`: for a struct, enum, interface, error set, distinct type or unit:
-  its `TypeId` and its contents (fields with types, visibility, defaults and annotations; cases with payloads;
-  methods and associated items; declared properties such as `linear`, `@repr`, `DISPOSABLE`, derived release,
-  section 4.9).  A type made by a type function is keyed by that function and its interned arguments, so
-  `List(u8)` written twice is one type.
-- `attributes(declaration)`: the compiler attributes and user annotations on it, validated (which attribute is
-  allowed where is a table here, from inventory section 13).
+The queries are declared in `sema/queries` (key, result, codec, recovery); this directory gives their computes
+(`sema.decl.provide.provide`).
+
+- `module_items(module)` (`sema.decl.items`): the declarations of a module from its `module_index`: named items,
+  unnamed items (tests, benches, fuzz blocks) and imports.  Items made by a module-level `comptime` block or
+  macro call are produced by evaluating them through `expansion` and `const_value`; until `sema/comptime` exists
+  such a module stops with `Unimplemented`.
+- `signature(function)` (`sema.decl.sig`): parameters (names, types, by-value or reference, compile-time
+  parameters, `@noescape` / `@escapes`), result type (including an inferred error set marker), the calling
+  convention, `extern`, variadic, `failed` when the head could not be read.  A derived `eql` or `deinit` gets the
+  signature the specification gives it (`derived_signature`).  Still `Unimplemented`: a method family.
+- `type_of_decl(type)` (`sema.decl.typedecl`): keyed by the `TypeId` (a type made by a type function is keyed by
+  that function and its interned arguments, so `List(u8)` written twice is one type).  The shape (fields, cases,
+  interface members, distinct and unit shapes), the marks (`linear`, `@repr`, `DISPOSABLE`, derived release,
+  section 4.9) and the member table.  Still `Unimplemented`: the parts of a type made by a type function, an
+  inferred error set, a closure's type, an associated constant's default, a unit's scale, a niche or
+  discriminant that needs evaluating.
+- Attributes are not a query: `sema.decl.attrs.check_attrs` / `check_runs` check one place against the table of
+  `sema.builtin.attributes` (where each may stand, its arguments, the package that may use it, the start-up
+  module's intrinsics) and report into the buffer of the query that reads the place.  An argument that needs
+  evaluating (`@send(T.send)`) is `Unimplemented` until `sema/comptime` exists.
 
 ## Notes
 

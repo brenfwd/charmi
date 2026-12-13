@@ -25,6 +25,7 @@ import backend.lir.inst.Base
 import backend.lir.inst.Binary
 import backend.lir.inst.BinaryOp
 import backend.lir.inst.BlockId
+import backend.lir.inst.CPUID_WORDS
 import backend.lir.inst.Call
 import backend.lir.inst.Callee
 import backend.lir.inst.Carry
@@ -37,6 +38,7 @@ import backend.lir.inst.Cond
 import backend.lir.inst.Convert
 import backend.lir.inst.ConvertOp
 import backend.lir.inst.Copy
+import backend.lir.inst.Cpuid
 import backend.lir.inst.CtxSwitch
 import backend.lir.inst.Ext
 import backend.lir.inst.FConst
@@ -65,13 +67,16 @@ import backend.lir.inst.Store
 import backend.lir.inst.Switch
 import backend.lir.inst.SymbolId
 import backend.lir.inst.TlsAddr
+import backend.lir.inst.Trampoline
 import backend.lir.inst.TrapArith
 import backend.lir.inst.TrapId
 import backend.lir.inst.TrapOp
 import backend.lir.inst.Unary
 import backend.lir.inst.UnaryOp
 import backend.lir.inst.VReg
+import backend.lir.inst.Xgetbv
 import base.id.Run
+import base.stop.fatal_bug
 import base.sym.Sym
 import std.testing.expect
 import types.key.TypeId
@@ -145,6 +150,9 @@ pub(package) const Op = enum(u8) {
     CtxSwitch,
     Param,
     StackCheck,
+    Trampoline,
+    Cpuid,
+    Xgetbv,
     Pos,
 }
 
@@ -251,7 +259,8 @@ pub const Function = linear struct {
 
     /// The instructions of `block`, the terminator last; empty for a block of another function.
     pub fn block(self: &Function, block: BlockId) Run(InstId) {
-        *(self.blocks.get(block.raw() as usize) ?? &Run(InstId).empty())
+        *(self.blocks.get(block.raw() as usize)
+            ?? fatal_bug("backend.lir.function: `blocks` was asked for an id it did not issue"))
     }
 
     /// The number of instructions.
@@ -262,7 +271,8 @@ pub const Function = linear struct {
 
     /// The class of `reg`; `I64` for a register of another function.
     pub fn class_of(self: &Function, reg: VReg) Class {
-        *(self.classes.get(reg.raw() as usize) ?? &Class.I64)
+        *(self.classes.get(reg.raw() as usize)
+            ?? fatal_bug("backend.lir.function: `classes` was asked for an id it did not issue"))
     }
 
     /// The slots: `for s in f.slot_ids().iter() { .. }`.
@@ -286,6 +296,15 @@ pub const Function = linear struct {
     /// The trap site `site`, `None` for a site of another function.
     pub fn trap(self: &Function, site: TrapId) ?TrapSite {
         Some(*(self.traps.get(site.raw() as usize)?))
+    }
+
+    /// Records that the message of `site` is `length` bytes: the lowering makes each site with a
+    /// length of 0, and what writes the message's bytes (`backend.lir.lower.TrapRow`) gives it its
+    /// length.  False for a site of another function.
+    pub fn set_message_length(self: &mut Function, site: TrapId, length: u32) bool {
+        let found = self.traps.get_mut(site.raw() as usize) ?? return false
+        found.length = length
+        true
     }
 
     /// The symbols the function names: `for y in f.symbol_ids().iter() { .. }`.
@@ -336,8 +355,21 @@ pub const Function = linear struct {
             .CtxSwitch => .CtxSwitch(CtxSwitch { from: vreg(r.a), to: vreg(r.b) }),
             .Param => .Param(Param { dst: vreg(r.a), part: unpack_part(r.b, r.c) }),
             .StackCheck => .StackCheck(StackCheck { dst: vreg(r.a), limit: vreg(r.b) }),
+            .Trampoline => .Trampoline(Trampoline {
+                prepare: symbol_id(r.a),
+                start: symbol_id(r.b)
+            }),
+            .Cpuid => .Cpuid(self.cpuid(r)),
+            .Xgetbv => .Xgetbv(Xgetbv { dst: vreg(r.a), index: vreg(r.b) }),
             .Pos => .Pos(r.a),
         }
+    }
+
+    // `cpuid`: the leaf and subleaf in slots `a` and `b`, the four results in `extra` at `c`.
+    fn cpuid(self: &Function, r: &Record) Cpuid {
+        var dst = [VReg.MIN] ** CPUID_WORDS
+        for k in 0..CPUID_WORDS { dst[k] = vreg(self.word(r.c, k.truncate(u32))) }
+        Cpuid { dst, leaf: vreg(r.a), subleaf: vreg(r.b) }
     }
 
     fn fma(self: &Function, r: &Record) Fma {
@@ -361,7 +393,8 @@ pub const Function = linear struct {
 
     // The branch target at `at`.
     fn target(self: &Function, at: u32) BlockId {
-        *(self.targets.get(at as usize) ?? &BlockId.MIN)
+        *(self.targets.get(at as usize)
+            ?? fatal_bug("backend.lir.function: no `BlockId` has this number"))
     }
 
     // The address of a `Load`, `Store` or `AddrOf` record: base in `flags` and slot `b`, and in
@@ -491,15 +524,25 @@ pub const Function = linear struct {
 // The decoders of one slot or byte.  A record is only ever written by `Builder.encode`, so the
 // fallback of each is never taken; it is there because a decoder is a total function.
 
-fn vreg(raw: u32) VReg { VReg.try_from(raw) ?? VReg.MIN }
+fn vreg(raw: u32) VReg {
+    VReg.try_from(raw) ?? fatal_bug("backend.lir.function: no `VReg` has this number")
+}
 
-fn block_id(raw: u32) BlockId { BlockId.try_from(raw) ?? BlockId.MIN }
+fn block_id(raw: u32) BlockId {
+    BlockId.try_from(raw) ?? fatal_bug("backend.lir.function: no `BlockId` has this number")
+}
 
-fn slot_id(raw: u32) SlotId { SlotId.try_from(raw) ?? SlotId.MIN }
+fn slot_id(raw: u32) SlotId {
+    SlotId.try_from(raw) ?? fatal_bug("backend.lir.function: no `SlotId` has this number")
+}
 
-fn symbol_id(raw: u32) SymbolId { SymbolId.try_from(raw) ?? SymbolId.MIN }
+fn symbol_id(raw: u32) SymbolId {
+    SymbolId.try_from(raw) ?? fatal_bug("backend.lir.function: no `SymbolId` has this number")
+}
 
-fn trap_id(raw: u32) TrapId { TrapId.try_from(raw) ?? TrapId.MIN }
+fn trap_id(raw: u32) TrapId {
+    TrapId.try_from(raw) ?? fatal_bug("backend.lir.function: no `TrapId` has this number")
+}
 
 fn wide(low: u32, high: u32) u64 { (low as u64) | ((high as u64) << 32) }
 

@@ -92,6 +92,15 @@ free
 - `build(P, fn (comptime f) { .. })` builds a struct field by field (or a tuple element by element), and
   `build_variant(v, ..)` (both in `std.meta.build`) builds the variant of a `variants` row: the generic code needs
   no macro.
+- `std.meta.variant` gives a payload-free enum its text with no table to keep in step: `text_of(Op, op)` is the
+  variant's name in snake_case and `from_text(Op, word)` reads it back as an `?Op`; `@variant.rename("sext")`
+  before a variant sets a word that an outside format fixes:
+
+  ```
+  const Op = enum { Add, BitNot, @variant.rename("sext") SignExtend }
+  variant.text_of(Op, Op.BitNot)        // "bit_not"
+  variant.from_text(Op, "sext")         // Some(Op.SignExtend)
+  ```
 - `@call(f, args)` calls `f` with the elements of a tuple; several tuples pass theirs in order, so
   `@call(impl, f.name, (auth,), args)` prepends `auth` to arguments of any number.
 - Reflection rows: `fields` (`name`, `ty`, `offset`, `doc`, `owner`, `is_pub`, `param_names`, `annotation(A)`),

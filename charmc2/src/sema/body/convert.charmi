@@ -9,6 +9,8 @@
 // gives for that pair of types.  The rows of this part, in order (every site):
 //
 //   `never`                      any            `Convert(Never)`
+//   a block of a compile-time    as its tail    the block again, its tail converted (an inferred
+//   number                                      `if` arm, `{ 1 }`: the literal is in the tail)
 //   `comptime_int`, char literal integer type   a folded `Const` (T0401 when it does not fit)
 //   `comptime_float`             `f32`, `f64`   a folded `Const` (T0401 when it does not fit)
 //   `&[N]T`, `&mut [N]T`         `[]T`          `Cast(ArrayToSlice)`; `&mut [N]T` to `[]mut T` too
@@ -24,6 +26,7 @@ import base.decl.DeclId
 import base.stop.Stop
 import cir.inst.CastKind
 import diag.diagnostic.message_of
+import sema.body.flow.counter_help
 import sema.body.numbers.F32_ROUNDS_TO_INFINITY
 import sema.body.numbers.Num
 import sema.body.numbers.fits
@@ -39,7 +42,9 @@ import sema.body.units.formula_help
 import sema.ctx.cx.Cx
 import sema.ctx.cx.Found
 import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
 import sema.tt.ids.NodeId
+import sema.tt.node.Block
 import sema.tt.node.Const
 import sema.tt.node.Conv
 import sema.tt.node.Convert
@@ -107,6 +112,9 @@ fn coerce(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: TypeId) Sto
 // The node the first row other than `T` to `?T` makes of `node` for `target`.
 fn row(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: TypeId) Stop!?NodeId {
     if have == NEVER { return Ok(Some(implicit(cx, target, .Never, node)?)) }
+    if have == COMPTIME_INT or have == COMPTIME_FLOAT {
+        if block_row(cx, node, target)? is Some(made) { return Ok(Some(made)) }
+    }
     let to = cx.pool().type_key(target)
     if have == COMPTIME_INT or is_char_literal(cx, node, have) {
         if to is .Int(kind) { return Ok(Some(fold_node(cx, node, kind)?)) }
@@ -192,6 +200,26 @@ fn report_niche(@noescape cx: &mut Cx, at: Node, niche: ValueId, ty: TypeId) Sto
     made.help(help.as_slice())
     cx.report(made.finish())
     Ok()
+}
+
+// A block whose value is a compile-time number, made again with its tail converted to `target`;
+// `None` for any other node.
+fn block_row(@noescape cx: &mut Cx, node: NodeId, target: TypeId) Stop!?NodeId {
+    defer var stmts = List(NodeId).init(cx.scratch())
+    let (tail, is_unsafe) = match cx.tree().node(node) {
+        .Block(block) => {
+            stmts.extend_from_slice(block.stmts)?
+            (block.tail ?? return Ok(None), block.is_unsafe)
+        },
+        _ => return Ok(None),
+    }
+    let converted = cx.convert(tail, Expect.init(target, Why.rule(.Tail)))?
+    let made = Block { stmts: stmts.as_slice(), tail: Some(converted), is_unsafe }
+    let ty = cx.tree().ty(converted)
+    match syntax_of(cx, node) {
+        Some(at) => Ok(Some(cx.node(ty, at, .Block(made))?)),
+        None => Ok(Some(cx.made(ty, .Block(made))?)),
+    }
 }
 
 /// The number a float value holds; a `Bug` for a value that is no float.
@@ -490,10 +518,16 @@ fn mismatch(@noescape cx: &mut Cx, node: NodeId, have: TypeId, want: Expect) Sto
     }
     let kind = cx.source().syntax.kind(at)
     let target = want.ty ?? return Ok(node)
+    // A `Range(T, a, b)` where another integer type is expected is shown as its `T`, as the
+    // installed compiler shows a `for` counter.
+    let shown = match (cx.pool().type_key(have), cx.pool().type_key(target)) {
+        (.Range(range), .Int(_)) => range.of,
+        _ => have,
+    }
     defer var help = List(u8).init(cx.scratch())
-    help_of(cx, at, kind, have, target, &mut help)?
+    help_of(cx, at, kind, shown, target, &mut help)?
     let line: ?[]u8 = if help.len() > 0 { Some(help.as_slice()) } else { None }
-    cx.mismatch_with(at, found_of(have, kind), want, line)
+    cx.mismatch_with(at, found_of(shown, kind), want, line)
 }
 
 // What was found: a type, or the words for a constant that has no run-time type yet.
@@ -532,10 +566,11 @@ fn help_of(
         let text = syn.token_text(syn.main_token(at))
         return push_text(alloc, out, fmt("write a float literal: `{}.0`", text).to_string(alloc))
     }
-    if kind == .StrLit and (target == U8 or target == U32) {
-        return single_char_help(cx, at, target == U8, out)
+    if kind == .StrLit and to is .Int(_) {
+        return single_char_help(cx, at, have, target == U8, out)
     }
     let (.Int(from), .Int(into)) = (pool.type_key(have), to) else { return Ok() }
+    if counter_help(cx, at, have, target, out)? { return Ok() }
     defer var shown = List(u8).init(alloc)
     cx.write_type(&mut shown, target)?
     let name = shown.as_slice()
@@ -590,12 +625,17 @@ fn distinct_help(
     Ok(true)
 }
 
-// For a string literal of one character where an integer is expected: write a character.
-fn single_char_help(cx: &Cx, at: Node, byte: bool, out: &mut List(u8)) Stop!void {
+// For a string literal of one byte (`&[1]u8`) where an integer is expected: write a character,
+// spelled as the string spells it (`"\n"` gives `'\n'`, where the installed compiler writes the
+// byte itself).
+fn single_char_help(cx: &Cx, at: Node, have: TypeId, byte: bool, out: &mut List(u8)) Stop!void {
+    let pool = cx.pool()
+    let .Ref(reference) = pool.type_key(have) else { return Ok() }
+    let .Array(array) = pool.type_key(reference.to) else { return Ok() }
+    if array.len != 1 { return Ok() }
     let syn = cx.source().syntax
     let text = syn.token_text(syn.main_token(at))
     let inner = text.slice(1, text.len - 1) ?? return Ok()
-    if inner.len != 1 { return Ok() }
     out.extend_from_slice("a character is written with single quotes: `")?
     if byte { out.push(b'b')? }
     out.push(b'\'')?

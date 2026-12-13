@@ -1,0 +1,156 @@
+// backend.llvm.bc.writer_test: LLVM reads the bitcode this directory writes.
+//
+// A module made with the builder, with every kind of record the writer has, is written, given to
+// the release pin's `opt` (verified and printed), and its text compared with
+// `fixtures/writer.ll`.  A mismatch prints the new text between marker lines, so a deliberate
+// change is a copy.
+
+import backend.llvm.bc.writer.Header
+import backend.llvm.bc.writer.write
+import backend.llvm.ir.body.Flags
+import backend.llvm.ir.builder.Builder
+import backend.llvm.ir.ids.GlobalId
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.Value
+import backend.llvm.ir.module.Attr
+import backend.llvm.ir.module.AttrIndex
+import backend.llvm.ir.module.GlobalKind
+import backend.llvm.ir.module.Module
+import backend.llvm.tools.Tools
+import backend.llvm.tools.run
+import base.ctx.Ctx
+import base.stop.Stop
+import std.fs.TempDir
+import std.testing
+import types.kit.Kit
+
+const EXPECTED: []u8 = @embed_file("fixtures/writer.ll")
+
+const HEADER: Header = Header {
+    triple: "x86_64-unknown-linux-llvm",
+    layout: "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+    source: "writer_test",
+}
+
+// `nounwind`, by LLVM's number.
+const NOUNWIND: u32 = 18
+
+// A module with a variable, a declaration, and a function that uses every kind of record.
+fn sample(ctx: &Ctx, m: &mut Module) Stop!void {
+    let i32 = m.int(ctx, 32)?
+    let i64 = m.int(ctx, 64)?
+    let ptr = m.ptr(ctx)?
+    let void = m.void(ctx)?
+    let counter = m.global(ctx, "counter", GlobalKind.Variable(i32))?
+    let seven = m.const_int(ctx, i32, 7)?
+    let c = m.global_mut(ctx, counter)?
+    c.linkage = .Internal
+    c.align = 4
+    c.init = Some(seven)
+    let text = m.bytes(ctx, "hi\n")?
+    let msg = m.global(ctx, "msg", GlobalKind.Variable(m.const_type(ctx, text)?))?
+    let at_msg = m.offset(ctx, msg, 1)?
+    let t = m.global_mut(ctx, msg)?
+    t.linkage = .Private
+    t.constant = true
+    t.unnamed = true
+    t.init = Some(text)
+    let pair_ty = m.structure(ctx, false, &[ptr, i64])?
+    let three = m.const_int(ctx, i64, 3)?
+    let pair = m.aggregate(ctx, pair_ty, &[Value.Const(at_msg), Value.Const(three)])?
+    let table = m.global(ctx, "table", GlobalKind.Variable(pair_ty))?
+    let tb = m.global_mut(ctx, table)?
+    tb.constant = true
+    tb.init = Some(pair)
+    let ext_ty = m.function(ctx, void, &[ptr], false)?
+    let ext = m.global(ctx, "ext", GlobalKind.Function(ext_ty))?
+    let fn_ty = m.function(ctx, i32, &[i32, i32], false)?
+    let add = m.global(ctx, "add", GlobalKind.Function(fn_ty))?
+    let nounwind = [Attr.Flag(NOUNWIND)]
+    let fp = m.text(ctx, "frame-pointer")?
+    let all = m.text(ctx, "all")?
+    let strings = [Attr.Text(fp, all)]
+    m.global_mut(ctx, add)?.attrs = m.attrs(ctx, &[
+        (AttrIndex.Function, &nounwind),
+        (AttrIndex.Function, &strings),
+    ])?
+    var b = Builder.init(ctx, m, fn_ty)?
+    if body(ctx, m, &mut b, (counter, ext, ext_ty, add, fn_ty)) is Err(e) {
+        b.abandon()
+        return Err(e)
+    }
+    let done = b.finish(ctx)?
+    m.define(ctx, add, done)
+}
+
+fn body(
+    ctx: &Ctx,
+    m: &mut Module,
+    b: &mut Builder,
+    names: (GlobalId, GlobalId, Ty, GlobalId, Ty),
+) Stop!void {
+    let (counter, ext, ext_ty, add, fn_ty) = names
+    let i32 = m.int(ctx, 32)?
+    let i64 = m.int(ctx, 64)?
+    let entry = b.label()?
+    let yes = b.label()?
+    let no = b.label()?
+    b.begin(ctx, entry)?
+    let slot = b.alloca(ctx, m, i32, 4)?
+    let sum = b.binary(ctx, m, .Add, Value.Arg(0), Value.Arg(1), Flags.NSW)?
+    b.store(ctx, slot, sum, 4, .NotAtomic)?
+    let back = b.load(ctx, i32, slot, 4, .NotAtomic)?
+    let g = b.load(ctx, i32, Value.Global(counter), 4, .Monotonic)?
+    let total = b.binary(ctx, m, .Add, back, g, Flags.NONE)?
+    _ = b.atomic_rmw(ctx, m, .Add, Value.Global(counter), total, .SeqCst, 4)?
+    let wide = b.cast(ctx, .ZExt, total, i64)?
+    let byte = b.offset(ctx, m, slot, 2, true)?
+    _ = b.call(ctx, m, ext_ty, Value.Global(ext), &[byte], None)?
+    let hundred = m.const_int(ctx, i64, 100)?
+    let small = b.cmp(ctx, m, .Ult, wide, Value.Const(hundred))?
+    b.cond_br(ctx, small, yes, no)?
+    b.begin(ctx, yes)?
+    b.ret(ctx, Some(total))?
+    b.begin(ctx, no)?
+    let one = m.const_int(ctx, i32, 1)?
+    let two = m.const_int(ctx, i32, 2)?
+    let r = b.call(ctx, m, fn_ty, Value.Global(add), &[Value.Const(one), Value.Const(two)], None)?
+    let three = m.const_int(ctx, i32, 3)?
+    b.switch(ctx, r, yes, &[(Value.Const(three), yes)])?
+    Ok()
+}
+
+fn sample_bitcode(ctx: &Ctx, alloc: Allocator) Stop!List(u8) {
+    defer var m = Module.init(alloc)
+    sample(ctx, &mut m)?
+    write(ctx, &m, &HEADER)
+}
+
+test "opt reads, verifies and prints the sample module as recorded" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    let tools = Tools.find(env, alloc)?
+        ?? return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG")
+    defer tools.deinit()
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let written = sample_bitcode(&ctx, alloc)
+    if ctx.finish() is Some(reason) { env.eprintln("the writer stopped: {}", reason.what) }
+    defer let bytes = written?
+    let path = dir.join(alloc, "sample.bc")?
+    defer path.deinit()
+    env.fs().write_file(path.as_slice(), bytes.as_slice())?
+    let r = run(env, alloc, &dir, &[
+        tools.opt.as_slice(),
+        "-S",
+        "-passes=verify",
+        "sample.bc",
+        "-o",
+        "-",
+    ])?
+    defer r.deinit()
+    if not r.ok or r.stdout.as_slice() != EXPECTED {
+        env.eprintln("=== writer.ll\n{}=== end\n{}", r.stdout.as_slice(), r.stderr.as_slice())
+    }
+    testing.expect(r.ok)?
+    testing.expect_eq([]u8, EXPECTED, r.stdout.as_slice())?
+}

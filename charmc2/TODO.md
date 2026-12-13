@@ -25,6 +25,10 @@ check, test and lint.  `charmc2/tests/layers.tsv` is the table of allowed import
   job's context (`ctx.bug(what)`, `ctx.unimplemented(what)`), not carried in the result.
   `base.stop.fatal_bug` ends the process instead only where memory safety rests on the
   invariant: a table or function handed an id it did not issue, in any directory.
+- A lookup that cannot miss never invents an answer when it does: a table indexed by an id it issued, or an id
+  made from a number known to be in range, ends in `?? fatal_bug("...")` (or `?? return Err(ctx.bug("..."))`
+  where a context is at hand), or is restructured so that it cannot miss; never `?? Id.MIN`, `?? &0`,
+  `?? &None`.  `charmc2/tests/fallbacks.py` (in `./x next lint`) checks it outside test code.
 - Cancellation: every loop over a program-sized collection calls `ctx.check()?` (a relaxed atomic load) at least
   once per declaration or per basic block.
 - `unsafe` (a block or an `unsafe fn`) appears only in the foundations: `base/` and `jobs/`, plus the

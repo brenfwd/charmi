@@ -1,0 +1,228 @@
+// backend.llvm.lower.views: `dyn` views: making them, upcasting them, reading their constants,
+// and the callee and receiver of a method called through one.
+//
+// Exports, each imported by name (`import backend.llvm.lower.views.make_view`): `make_view`,
+// `upcast`, `view_const`, `method`, `table_layout`, `vtable_symbol`, `Receiver`.
+//
+// A view is its data part (the referent's address, or for a linear view the box) and then the
+// address of its table (`backend.abi.vtable`).  A table is named by the stable hashes of its
+// interface and of the type behind the view, so every object that makes a view of the pair names
+// the same table; the program's data (`backend.llvm.shard`) defines it.
+
+import backend.abi.vtable.TableLayout
+import backend.llvm.ir.ids.GlobalId
+import backend.llvm.ir.ids.Value
+import backend.llvm.lower.place.address
+import backend.llvm.lower.place.operand
+import backend.llvm.lower.session.Session
+import backend.llvm.lower.state.In
+import backend.llvm.lower.state.Lower
+import backend.llvm.lower.state.Val
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.inst.MakeView
+import cir.inst.Method
+import cir.inst.Operand
+import cir.inst.ViewConst
+import cir.inst.ViewUpcast
+import cir.types.Members
+import cir.typing.operand_type
+import std.collections.List
+import types.key.DynMode
+import types.key.TypeId
+import types.layout.Layout
+
+// The prefix of a table's symbol.
+const VTABLE_PREFIX: []u8 = "charmi.vtable."
+
+/// Appends the symbol of the table of interface `iface` for type `concrete` to `out`.
+pub fn vtable_symbol(s: &Session, iface: TypeId, concrete: TypeId, out: &mut List(u8)) Stop!void {
+    out.extend_from_slice(VTABLE_PREFIX)?
+    out.extend_from_slice(&s.types.pool.stable_hash(TypeId, iface).to_hex())?
+    out.push(b'.')?
+    out.extend_from_slice(&s.types.pool.stable_hash(TypeId, concrete).to_hex())?
+    Ok()
+}
+
+/// The shape of the table of `iface`.
+pub fn table_layout(ctx: &Ctx, s: &Session, iface: TypeId) Stop!TableLayout {
+    defer var members = Members.init(ctx.alloc())
+    s.types.members(ctx, iface, &mut members)?
+    let embeds = if s.types.shape(ctx, iface)? is Some(.Interface(shape)) {
+        shape.embeds.len
+    } else {
+        0
+    }
+    Ok(TableLayout {
+        methods: members.methods().len.truncate(u32),
+        consts: members.consts().len.truncate(u32),
+        embeds: embeds.truncate(u32),
+        word: s.layouts.target.pointer_bytes(),
+    })
+}
+
+// The interface and mode of a view type.
+fn dyn_of(ctx: &Ctx, x: &In, ty: TypeId) Stop!(TypeId, DynMode) {
+    let .Dyn(d) = x.s.types.key(ty) else {
+        return Err(ctx.bug("llvm lower: a view of a type that is no view"))
+    }
+    Ok((d.iface, d.mode))
+}
+
+// The offset of the table's address in a view: its last word.
+fn table_offset(ctx: &Ctx, lay: &Layout) Stop!u64 {
+    let .Fields(f) = lay.parts else { return Err(ctx.bug("llvm lower: a view without its words")) }
+    Ok(
+        *(f.offsets.get(f.offsets.len - 1)
+            ?? return Err(ctx.bug("llvm lower: a view without its table"))),
+    )
+}
+
+/// The global of the table of (`iface`, `concrete`), declared.
+pub fn vtable(
+    l: &mut Lower,
+    ctx: &Ctx,
+    s: &Session,
+    iface: TypeId,
+    concrete: TypeId,
+) Stop!GlobalId {
+    defer var name = List(u8).init(ctx.alloc())
+    vtable_symbol(s, iface, concrete, &mut name)?
+    let ptr = l.m.ptr(ctx)?
+    l.m.global(ctx, name.as_slice(), .Variable(ptr))
+}
+
+/// `d` = a view of `a`, whose referent has type `concrete`.
+pub fn make_view(l: &mut Lower, ctx: &Ctx, x: &In, v: &MakeView) Stop!void {
+    let arg_ty = operand_type(ctx, x.f, x.s.types, &v.arg)?
+        ?? return Err(ctx.bug("llvm lower: an operand without a type"))
+    let data = operand(l, ctx, x, &v.arg)?
+    let (dst, ty) = address(l, ctx, x, v.dst)?
+    let (iface, _) = dyn_of(ctx, x, ty)?
+    l.store(ctx, x, arg_ty, dst, data)?
+    let lay = l.shapes.layout(ctx, x.s.layouts, ty)?
+    let at = l.offset(ctx, dst, table_offset(ctx, &lay)?)?
+    let table = vtable(l, ctx, x.s, iface, v.concrete)?
+    l.b.store(ctx, at, Value.Global(table), x.s.layouts.target.pointer_bytes(), .NotAtomic)
+}
+
+/// `d` = the view `a` as a view of an interface `a`'s interface embeds.
+pub fn upcast(l: &mut Lower, ctx: &Ctx, x: &In, v: &ViewUpcast) Stop!void {
+    let src_ty = operand_type(ctx, x.f, x.s.types, &v.arg)?
+        ?? return Err(ctx.bug("llvm lower: an operand without a type"))
+    let .Mem(src) = operand(l, ctx, x, &v.arg)? else {
+        return Err(ctx.bug("llvm lower: a view in a register"))
+    }
+    let (dst, dst_ty) = address(l, ctx, x, v.dst)?
+    let (from, _) = dyn_of(ctx, x, src_ty)?
+    let (to, _) = dyn_of(ctx, x, dst_ty)?
+    let src_lay = l.shapes.layout(ctx, x.s.layouts, src_ty)?
+    let dst_lay = l.shapes.layout(ctx, x.s.layouts, dst_ty)?
+    let src_table = table_offset(ctx, &src_lay)?
+    let dst_table = table_offset(ctx, &dst_lay)?
+    l.copy_bytes(ctx, dst, src, dst_table)?
+    let word = x.s.layouts.target.pointer_bytes()
+    let ptr = l.m.ptr(ctx)?
+    let at = l.offset(ctx, src, src_table)?
+    var table = l.b.load(ctx, ptr, at, word, .NotAtomic)?
+    defer var path = List((TypeId, u32)).init(ctx.alloc())
+    if not embed_path(ctx, x.s, from, to, &mut path)? {
+        return Err(ctx.bug("llvm lower: an upcast to an interface not embedded"))
+    }
+    for (iface, e) in path.as_slice() {
+        let shape = table_layout(ctx, x.s, iface)?
+        let word_at = l.offset(ctx, table, shape.embed_offset(e))?
+        table = l.b.load(ctx, ptr, word_at, word, .NotAtomic)?
+    }
+    let out = l.offset(ctx, dst, dst_table)?
+    l.b.store(ctx, out, table, word, .NotAtomic)
+}
+
+// The steps from `from` down to `to`: each interface and the index of the embed taken.  True
+// when `to` is reached.
+fn embed_path(
+    ctx: &Ctx,
+    s: &Session,
+    from: TypeId,
+    to: TypeId,
+    path: &mut List((TypeId, u32)),
+) Stop!bool {
+    // A depth-first walk: `path` holds each interface entered and the embed it is trying.
+    var at = from
+    var next: u32 = 0
+    loop {
+        if at == to { return Ok(true) }
+        let embedded = if s.types.shape(ctx, at)? is Some(.Interface(shape)) {
+            shape.embeds.get(next as usize)
+        } else {
+            None
+        }
+        match embedded {
+            Some(inner) => {
+                path.push((at, next))?
+                at = *inner
+                next = 0
+            },
+            None => {
+                let (back, tried) = path.pop() ?? return Ok(false)
+                at = back
+                next = tried + 1
+            },
+        }
+    }
+}
+
+/// `d` = the associated constant `slot` of the view's interface.
+pub fn view_const(l: &mut Lower, ctx: &Ctx, x: &In, v: &ViewConst) Stop!void {
+    let (view, view_ty) = address(l, ctx, x, v.view)?
+    let (iface, _) = dyn_of(ctx, x, view_ty)?
+    let lay = l.shapes.layout(ctx, x.s.layouts, view_ty)?
+    let word = x.s.layouts.target.pointer_bytes()
+    let ptr = l.m.ptr(ctx)?
+    let at = l.offset(ctx, view, table_offset(ctx, &lay)?)?
+    let table = l.b.load(ctx, ptr, at, word, .NotAtomic)?
+    let shape = table_layout(ctx, x.s, iface)?
+    let const_at = l.offset(ctx, table, shape.const_offset(v.slot))?
+    let value_at = l.b.load(ctx, ptr, const_at, word, .NotAtomic)?
+    let (dst, ty) = address(l, ctx, x, v.dst)?
+    let value = l.load(ctx, x, ty, value_at)?
+    l.store(ctx, x, ty, dst, value)
+}
+
+/// What a method call through a view passes and calls.
+pub const Receiver = struct {
+    /// The function in the table's slot.
+    pub callee: Value,
+    /// The function type the call is made with.
+    pub fn_type: TypeId,
+    /// The receiver argument: the referent's address, or the linear view, whose box is its
+    /// first bytes.
+    pub data: Val,
+}
+
+/// The callee and receiver of method `m` called with the view `view` as receiver.  A shared or
+/// exclusive view passes its referent's address, as the member's `&Self` or `&mut Self`; a
+/// linear view passes the box, at the start of the view, as the member's `Self`.
+pub fn method(l: &mut Lower, ctx: &Ctx, x: &In, m: &Method, view: &Operand) Stop!Receiver {
+    let view_ty = operand_type(ctx, x.f, x.s.types, view)?
+        ?? return Err(ctx.bug("llvm lower: an operand without a type"))
+    let .Mem(at) = operand(l, ctx, x, view)? else {
+        return Err(ctx.bug("llvm lower: a view in a register"))
+    }
+    let (iface, mode) = dyn_of(ctx, x, view_ty)?
+    let lay = l.shapes.layout(ctx, x.s.layouts, view_ty)?
+    let word = x.s.layouts.target.pointer_bytes()
+    let ptr = l.m.ptr(ctx)?
+    let table_at = l.offset(ctx, at, table_offset(ctx, &lay)?)?
+    let table = l.b.load(ctx, ptr, table_at, word, .NotAtomic)?
+    let shape = table_layout(ctx, x.s, iface)?
+    let slot_at = l.offset(ctx, table, shape.method_offset(m.slot))?
+    let callee = l.b.load(ctx, ptr, slot_at, word, .NotAtomic)?
+    if mode == .Linear { return Ok(Receiver { callee, fn_type: m.sig, data: .Mem(at) }) }
+    defer var members = Members.init(ctx.alloc())
+    x.s.types.members(ctx, iface, &mut members)?
+    let member = members.methods().get(m.slot as usize)
+        ?? return Err(ctx.bug("llvm lower: no such method"))
+    let referent = l.b.load(ctx, ptr, at, word, .NotAtomic)?
+    Ok(Receiver { callee, fn_type: member.sig, data: .Reg(referent) })
+}

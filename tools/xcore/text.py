@@ -56,6 +56,7 @@ class Entry:
 
 
 def read_lines(path: str) -> list[str]:
+    clean_room.guard_file(path, ROOT)
     with open(path, encoding="utf-8", errors="replace") as f:
         return f.read().split("\n")
 
@@ -83,7 +84,7 @@ def closest_files(path: str) -> list[str]:
     """Up to MAX_SUGGESTIONS tracked files whose path, then whose basename, is closest to `path`."""
     import difflib
 
-    tracked = git("ls-files", cwd=ROOT).split("\n")
+    tracked = clean_room.allowed(git("ls-files", cwd=ROOT).split("\n"), ROOT)
     by_name: dict[str, list[str]] = {}
     for f in tracked:
         by_name.setdefault(os.path.basename(f), []).append(f)

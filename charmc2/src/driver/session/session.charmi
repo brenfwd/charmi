@@ -1,0 +1,283 @@
+// driver.session.session: one compile, wired; and the long-lived form the daemon and the language
+// server keep.
+//
+// Exports, each imported by name (`import driver.session.session.Session`): `Session`, `Options`.
+//
+// LIFECYCLE.
+//
+//     defer let base = Base.init()?                       // symbols, paths, pool of types
+//     defer var pool = Pool.init(alloc, config, &base.symbols, &base.cancel, &clock, jobserver)?
+//     var session = Session.open(alloc, &base, &inputs, options, &mut pool, &loader, &cache)?
+//     let report = session.check(&mut pool, roots)?           // revision 0
+//     session.update(&mut pool, &loader, &["src/a.charmi"])?  // revision 1, after an edit
+//     let again = session.check(&mut pool, roots)?
+//     session.save(&mut pool, &cache)?                        // the table for the next process
+//     session.deinit()
+//
+// `open` makes the engine, registers the inputs' computes and the wiring's, loads the saved query
+// table when the cache has one for `Options.table` (the cold path), then loads the program
+// (`driver.session.program`).  A session is one revision at a time: `check` asks the roots' `body`
+// in parallel, one job and one `Db` per root; nothing is invalidated during it.
+//
+// AN EDIT, end to end (`update`): the program brings files, indexes, the module graph, the
+// declaration map and the item source to the state a fresh load has (only the changed files are
+// read, parsed and indexed again); the engine moves to its next generation (`Engine.next`, or
+// `next_compact` through a saved table when `wasteful` says the shared memory is mostly dead), which
+// reuses by reference every result whose reads are unchanged; the trees `checked` parked and
+// `body` did not take are freed.  An edit inside one function body changes only that function's
+// `item_body` input: its `checked` and `body` are computed again, everything else is validated
+// with one record read per node it reaches.  `update` takes the session by `&mut`, so no reader of
+// the old revision runs during it: a reader that should not be waited for is cancelled first
+// (`Base.cancel_all`).
+//
+// CANCELLATION AND STOPS.  One flag, `Base.cancel`, cleared when a run starts.  A root whose job
+// stops for real (anything but `Abandoned`, which the engine consumes) cancels the session at
+// once: members of a cycle that are parked wait for the cycle to close, and cancellation is what
+// releases them.  The roots are then asked again one after the other, and the run fails with the
+// first real stop of that pass (`Cancelled` only when nothing stopped for real), the same for any
+// schedule (`driver.session.roots`); and `reason` says why for `Bug`, `Unimplemented` and `Exhausted`; the
+// command line turns `Exhausted` into the fatal error that names the limit.  What was stored stays.
+
+import base.ctx.StopReason
+import base.decl.DeclId
+import base.hash.Fingerprint
+import base.stop.Stop
+import diag.buf.Buf
+import diag.human
+import diag.sink.Levels
+import diag.sink.Sink
+import driver.cache.cache.Cache
+import driver.cache.table.TableKey
+import driver.session.base.Base
+import driver.session.inputs.Inputs
+import driver.session.inputs.Wiring
+import driver.session.inputs.register_inputs
+import driver.session.program.Program
+import driver.session.report.Report
+import driver.session.report.decl_keys
+import driver.session.report.file_ranks
+import driver.session.report.merge_revision
+import driver.session.roots.run_roots
+import index.resolved.ModuleId
+import jobs.pool.Pool
+import sema.queries.host.Host
+import sema.queries.key.Item
+import sema.queries.pending.Pending
+import sema.query.db.Db
+import sema.query.decl.Limits
+import sema.query.engine.Engine
+import source.files.FileId
+import source.loader.Loader
+import std.mem
+
+/// How a session is made.
+pub const Options = struct {
+    /// Registers the queries' compute functions (`sema.wire.register`).
+    pub wiring: Wiring,
+    /// The engine's limits.
+    pub limits: Limits = Limits {},
+    /// What the saved query table in the cache depends on; `None` reads and writes none.
+    pub table: ?TableKey = None,
+}
+
+/// One compile session: a program and its query engine, one revision at a time.
+pub const Session = linear struct {
+    alloc: Allocator,
+    base: &Base,
+    program: Program,
+    pending: Pending,
+    engine: Engine(Host),
+    table: ?TableKey,
+    revision: u32,
+    /// Whether the engine started from a saved table.
+    pub loaded_table: bool,
+
+    /// A session of `inputs`, its program loaded through `loader` on `pool`.
+    pub fn open(
+        alloc: Allocator,
+        base: &Base,
+        inputs: &Inputs,
+        options: Options,
+        pool: &mut Pool,
+        loader: dyn &Loader,
+        cache: dyn &Cache,
+    ) Stop!Session {
+        var engine = Engine(Host).init(options.limits)?
+        errdefer engine.deinit()
+        register_inputs(&mut engine)?
+        let register = options.wiring.register
+        register(&mut engine)?
+        var loaded = false
+        if options.table is Some(key) {
+            if cache.get(alloc, .Queries, key.key()) is Some(bytes) { loaded = engine.load(bytes)? }
+        }
+        var session = Session {
+            alloc,
+            base,
+            program: Program.init(alloc, base, inputs),
+            pending: Pending.init(alloc),
+            engine,
+            table: options.table,
+            revision: 0,
+            loaded_table: loaded,
+        }
+        base.rearm()
+        if session.program.load(pool, loader) is Err(stop) {
+            session.deinit()
+            return Err(stop)
+        }
+        Ok(session)
+    }
+
+    /// Frees the session; the pool and the base stay the caller's.
+    pub fn deinit(self: Session) void {
+        let Session {
+            alloc: _,
+            base: _,
+            program,
+            pending,
+            engine,
+            table: _,
+            revision: _,
+            loaded_table: _,
+        } = self
+        engine.deinit()
+        pending.deinit()
+        program.deinit()
+    }
+
+    /// The host the queries of this revision read.
+    pub fn host(self: &Session) Host { self.program.host(&self.pending) }
+
+    /// Every function the loaded files declare, in module-graph order, then index order: the
+    /// roots of a check until `sema/entry` gives them.
+    pub fn functions(@noescape self: &Session, out: &mut List(Item)) Stop!void {
+        let graph = &self.program.graph
+        var order = List(ModuleId).init(self.alloc)
+        defer order.deinit()
+        graph.sorted(&mut order)?
+        out.clear()
+        for id in order.as_slice() {
+            let Some(source) = self.program.sources.get(graph.module(id).decl) else { continue }
+            for decl in source.ids.as_slice() {
+                if self.program.decl_map.kind(decl) is Some(.Fn) { out.push(.Decl(decl))? }
+            }
+        }
+        Ok()
+    }
+
+    /// Renders `report`'s diagnostics as the command line prints them (`diag.human`).
+    pub fn render(@noescape self: &Session, report: &Report, out: &mut List(u8)) Stop!void {
+        human.render(out, &report.diagnostics, &self.program.files)
+    }
+
+    /// The revision: 0 after `open`, one more after each `update`.
+    pub fn revision(self: &Session) u32 { self.revision }
+
+    /// Checks the roots: asks each one's `body`, in parallel, then gathers the revision's
+    /// diagnostics.  Fails with the first real stop of a root (see the module's comment).
+    pub fn check(@noescape self: &mut Session, pool: &mut Pool, roots: []Item) Stop!Report {
+        self.base.rearm()
+        let host = self.host()
+        run_roots(pool, &self.engine, &host, self.base, roots)?
+        self.report(pool)
+    }
+
+    /// Why the last run stopped with `Bug`, `Unimplemented` or `Exhausted`.
+    pub fn reason(pool: &Pool) ?StopReason { pool.reason() }
+
+    /// The diagnostics of this revision as they stand.
+    pub fn report(@noescape self: &mut Session, pool: &mut Pool) Stop!Report {
+        var graph_buf = Buf.for_file(self.alloc)
+        if self.program.graph_problems(&mut graph_buf) is Err(stop) {
+            graph_buf.deinit()
+            return Err(stop)
+        }
+        let host = self.host()
+        var by_key = Map(Fingerprint, DeclId).init(self.alloc)
+        defer by_key.deinit()
+        if decl_keys(self.alloc, &self.program.sources, &host, &mut by_key) is Err(stop) {
+            graph_buf.deinit()
+            return Err(stop)
+        }
+        let sink = match Sink.init(Levels.init()) {
+            Ok(sink) => sink,
+            Err(stop) => {
+                graph_buf.deinit()
+                return Err(stop)
+            },
+        }
+        let merged = merge_revision(
+            pool,
+            self.alloc,
+            &sink,
+            &host,
+            &self.engine,
+            &self.program.sources,
+            &by_key,
+            graph_buf,
+        )
+        var rank = List(FileId).init(self.alloc)
+        defer rank.deinit()
+        let ranked = file_ranks(self.alloc, &self.program.graph, &mut rank)
+        if merged is Err(stop) {
+            sink.deinit()
+            return Err(stop)
+        }
+        if ranked is Err(stop) {
+            sink.deinit()
+            return Err(stop)
+        }
+        let diagnostics = sink.finish(&self.program.files, rank.as_slice())?
+        Ok(Report { diagnostics, stats: self.engine.stats(), revision: self.revision })
+    }
+
+    /// The next revision, after the files `paths` changed behind `loader` (or were added or
+    /// removed).  No reader of the current revision may run (see the module's comment).
+    pub fn update(
+        self: &mut Session,
+        pool: &mut Pool,
+        loader: dyn &Loader,
+        paths: [][]u8,
+    ) Stop!void {
+        self.base.rearm()
+        self.program.edit(pool, loader, paths)?
+        let next = if self.engine.wasteful() {
+            let bytes = self.saved(pool)?
+            self.engine.next_compact(bytes)?
+        } else {
+            self.engine.next()?
+        }
+        mem.replace(Engine(Host), &mut self.engine, next).deinit()
+        self.pending.end_generation()
+        self.revision += 1
+        Ok()
+    }
+
+    /// Stores this revision's query table in `cache` for the next process, when the session has a
+    /// key for it.
+    pub fn save(@noescape self: &Session, pool: &mut Pool, cache: dyn &Cache) Stop!void {
+        let Some(key) = self.table else { return Ok() }
+        let bytes = self.saved(pool)?
+        defer bytes.deinit()
+        cache.put(.Queries, key.key(), bytes.as_slice())
+        key.record(cache)
+        Ok()
+    }
+
+    // The table of every result valid in this revision (`Db.save`).
+    fn saved(self: &Session, pool: &mut Pool) Stop!List(u8) {
+        let host = self.host()
+        let engine = &self.engine
+        let alloc = self.alloc
+        let host_ref = &host
+        pool.run(List(u8), fn |engine, host_ref, alloc| (job) Stop!List(u8) {
+            let db = Db(Host).init(engine, host_ref, job)?
+            defer db.finish()
+            var out = List(u8).init(alloc)
+            errdefer out.deinit()
+            db.save(&mut out)?
+            Ok(out)
+        })
+    }
+}

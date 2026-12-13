@@ -1,17 +1,25 @@
 // backend.lir.lower_wide: 128-bit integers.
 //
 // Exports, each imported by name (`import backend.lir.lower_wide.binary`): `unary`, `binary`,
-// `resize`; for the lowering alone.
+// `resize`, `to_range`; for the lowering alone.
 //
 // A 128-bit integer is two 64-bit words, the low one first (10.4, little-endian targets).  Sums
 // and differences chain `add_carry` and `sub_borrow`; a product is the low product, `umulh`, and
 // the two cross products; comparisons compare the high words, then the low ones unsigned;
 // shifts choose between the two cases of an amount below and above 64 with `select`; division
 // and remainder call the support library (`backend.abi.runtime`).
+//
+// Conversions with a 128-bit side: an integer is widened or truncated word by word, a widening's
+// `RangeFit` left to a trap checked on the words; `bool` is zero-extended; a float conversion calls the support
+// library (`__floattidf` and its family, `__fixdfti` and its family), and a conversion to an
+// integer then clamps and maps NaN to 0 with `select`s on the float, as LLVM expands
+// `fptosi.sat` around a library call (`TargetLowering::expandFP_TO_INT_SAT`).
 
 import backend.abi.runtime
+import backend.lir.inst.Addr
 import backend.lir.inst.BinaryOp
 import backend.lir.inst.CarryOp
+import backend.lir.inst.Class
 import backend.lir.inst.Cond
 import backend.lir.inst.SIGN_SPREAD
 import backend.lir.inst.VReg
@@ -21,6 +29,7 @@ import backend.lir.lower_call
 import backend.lir.lower_check
 import backend.lir.lower_checked
 import backend.lir.lower_mem
+import backend.lir.lower_mem.Val
 import backend.lir.lower_ops
 import backend.lir.lower_rep.signed_kind
 import base.ctx.Ctx
@@ -36,6 +45,7 @@ import cir.inst.Unary
 import types.key.Escape
 import types.key.Param
 import types.key.TypeId
+import types.key.ValueKey
 
 // The two words of a 128-bit integer.
 const Words = struct {
@@ -124,28 +134,182 @@ pub fn binary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Binary) Stop!void {
     store_words(l, ctx, v.dst, result)
 }
 
-/// `IntWiden` and `IntTruncate` where one side has 128 bits.
-pub fn resize(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
+/// A conversion between numbers or from `bool` where one side has 128 bits.
+pub fn cast(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
+    match v.kind {
+        .IntWiden | .IntTruncate => resize(l, ctx, v),
+        .BoolToInt => {
+            let flag = lower_mem.read_reg(l, ctx, &v.arg)?
+            let low = lower_ops.resize(l, flag, .I64, false)?
+            store_words(l, ctx, v.dst, Words { low, high: l.b.iconst(.I64, 0)? })
+        },
+        .IntToFloat => int_to_float(l, ctx, v),
+        .FloatToInt => float_to_int(l, ctx, v),
+        .EnumToInt => Err(ctx.unimplemented("lir.lower: an enum's number as a 128-bit integer")),
+        _ => Err(ctx.bug("lir.lower: a 128-bit conversion that is not between numbers")),
+    }
+}
+
+// `IntWiden` and `IntTruncate` where one side has 128 bits.
+fn resize(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
     let from_ty = lower_mem.operand_type(l, ctx, &v.arg)?
     let to_ty = lower_mem.place_type(l, ctx, v.dst)?
     let from = lower_mem.info(l, ctx, from_ty)?
     let to = lower_mem.info(l, ctx, to_ty)?
+    let signs = (signed_kind(from.int), signed_kind(to.int))
+    let fit = lower_check.traps_here(l, ctx, .RangeFit)?
     if to.rep is .Reg(class) {
+        // A truncation, which keeps the low bits.
         let low = words(l, ctx, &v.arg)?.low
         return lower_mem.write(l, ctx, v.dst, .Reg(lower_ops.resize(l, low, class, false)?))
     }
     if from.rep is .Mem {
-        let val = lower_mem.read(l, ctx, &v.arg)?
-        return lower_mem.write(l, ctx, v.dst, val)
+        // Both 128 bits: the same words, which fit unless the signs differ and the value is
+        // negative read with the signed one.
+        let a = words(l, ctx, &v.arg)?
+        if fit and signs.0 != signs.1 {
+            lower_check.check(l, ctx, .RangeFit, .Slt, a.high, .Imm(0))?
+        }
+        return store_words(l, ctx, v.dst, a)
     }
-    let signed = signed_kind(from.int)
     let value = lower_mem.read_reg(l, ctx, &v.arg)?
-    let low = lower_ops.resize(l, value, .I64, signed)?
-    let high = if signed { l.b.binary(.Sar, low, .Imm(SIGN_SPREAD))? } else { l.b.iconst(.I64, 0)? }
+    // Widened: only a negative value made unsigned does not fit.
+    if fit and signs.0 and not signs.1 {
+        lower_check.check(l, ctx, .RangeFit, .Slt, value, .Imm(0))?
+    }
+    let low = lower_ops.resize(l, value, .I64, signs.0)?
+    let high = if signs.0 {
+        l.b.binary(.Sar, low, .Imm(SIGN_SPREAD))?
+    } else {
+        l.b.iconst(.I64, 0)?
+    }
     store_words(l, ctx, v.dst, Words { low, high })
 }
 
+/// `ToRange` of a 128-bit integer: the value is copied, after the check that it lies in the
+/// `Range` type's `[lo, hi)` when the instruction left that to a trap.  A bound past the 128-bit
+/// type (`hi` of 2^128 for a `u128`) holds for every value and is not checked.
+pub fn to_range(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
+    let value = words(l, ctx, &v.arg)?
+    let to_ty = lower_mem.place_type(l, ctx, v.dst)?
+    if lower_check.traps_here(l, ctx, .RangeFit)? and l.env.types.key(to_ty) is .Range(range) {
+        let signed = signed_of(l, ctx, lower_mem.operand_type(l, ctx, &v.arg)?)?
+        if bound(l.env.types.pool.value_key(range.lo), signed) is Some(lo) {
+            let below = less(l, value, constant(l, lo)?, signed)?
+            lower_check.check(l, ctx, .RangeFit, .Ne, below, .Imm(0))?
+        }
+        if bound(l.env.types.pool.value_key(range.hi), signed) is Some(hi) {
+            let below = less(l, value, constant(l, hi)?, signed)?
+            lower_check.check(l, ctx, .RangeFit, .Eq, below, .Imm(0))?
+        }
+    }
+    store_words(l, ctx, v.dst, value)
+}
+
+// A 128-bit integer to a float, rounded to nearest by the support library.
+fn int_to_float(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
+    let from_ty = lower_mem.operand_type(l, ctx, &v.arg)?
+    let to_ty = lower_mem.place_type(l, ctx, v.dst)?
+    let signed = signed_of(l, ctx, from_ty)?
+    let class = lower_mem.reg_class(l, ctx, to_ty)?
+    let float: usize = if class == .F32 { 1 } else { 0 }
+    let name = (if signed { &runtime.I128_TO_FLOAT } else { &runtime.U128_TO_FLOAT })[float]
+    let at = lower_mem.temp(l, ctx, to_ty)?
+    let arg = lower_mem.read(l, ctx, &v.arg)?
+    support_call(l, ctx, name, from_ty, to_ty, arg, at)?
+    lower_mem.write(l, ctx, v.dst, .Reg(l.b.load(class, class, .Zero, at)?))
+}
+
+// A float to a 128-bit integer: rounded toward zero by the support library, then clamped to the
+// type's bounds, NaN giving 0.
+fn float_to_int(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
+    let from_ty = lower_mem.operand_type(l, ctx, &v.arg)?
+    let to_ty = lower_mem.place_type(l, ctx, v.dst)?
+    let signed = signed_of(l, ctx, to_ty)?
+    let a = lower_mem.read_reg(l, ctx, &v.arg)?
+    let class = l.b.class_of(a)
+    let float: usize = if class == .F32 { 1 } else { 0 }
+    let name = (if signed { &runtime.FLOAT_TO_I128 } else { &runtime.FLOAT_TO_U128 })[float]
+    let at = lower_mem.dest(l, ctx, v.dst)? ?? lower_mem.temp(l, ctx, to_ty)?
+    support_call(l, ctx, name, from_ty, to_ty, .Reg(a), at)?
+    let converted = Words {
+        low: l.b.load(.I64, .I64, .Zero, at)?,
+        high: l.b.load(.I64, .I64, .Zero, lower_mem.plus(l, at, 8)?)?,
+    }
+    // [lowest, highest]: [-2^127, 2^127 - 1] or [0, 2^128 - 1]; both 2^127 and 2^128 are floats.
+    let zero = l.b.iconst(.I64, 0)?
+    let ones = l.b.iconst(.I64, -1)?
+    let lowest = Words { low: zero, high: if signed { l.b.iconst(.I64, i64.MIN)? } else { zero } }
+    let highest = Words { low: ones, high: if signed { l.b.iconst(.I64, i64.MAX)? } else { ones } }
+    let below = l.b.fconst(class, if signed { power_of_two(class, 127, true) } else { 0 })?
+    let above = l.b.fconst(class, power_of_two(class, if signed { 127 } else { 128 }, false))?
+    let too_low = l.b.cmp_set(.I8, .Flt, a, .Reg(below))?
+    let too_high = l.b.cmp_set(.I8, .Fge, a, .Reg(above))?
+    let nan = l.b.cmp_set(.I8, .Fne, a, .Reg(a))?
+    var result = choose(l, too_low, lowest, converted)?
+    result = choose(l, too_high, highest, result)?
+    result = choose(l, nan, Words { low: zero, high: zero }, result)?
+    store_words(l, ctx, v.dst, result)
+}
+
+// The bits of the float of `class` that is 2^exponent, or -2^exponent; an exponent past the
+// class's largest finite power gives infinity.
+fn power_of_two(class: Class, exponent: u32, negative: bool) u64 {
+    // IEEE 754 binary32 and binary64: the exponent's bias, the fraction's bits, the exponent of
+    // infinity, the sign bit.
+    let (bias, fraction, infinity, sign) = if class == .F32 {
+        (127u64, 23u32, 0xFFu64, 1u64 << 31)
+    } else {
+        (1023u64, 52u32, 0x7FFu64, 1u64 << 63)
+    }
+    let biased = (bias + exponent as u64).min(infinity)
+    (if negative { sign } else { 0 }) | (biased << fraction)
+}
+
+// `when` (an `I8` flag) chooses `then` over `otherwise`, word by word.
+fn choose(l: &mut Lower, when: VReg, then: Words, otherwise: Words) Stop!Words {
+    Ok(Words {
+        low: l.b.select(.Ne, when, .Imm(0), then.low, otherwise.low)?,
+        high: l.b.select(.Ne, when, .Imm(0), then.high, otherwise.high)?,
+    })
+}
+
+// A call of the support library routine `name`, from `from_ty` to `to_ty`, by the C convention;
+// its result is written at `at`.
+fn support_call(
+    l: &mut Lower,
+    ctx: &Ctx,
+    name: []u8,
+    from_ty: TypeId,
+    to_ty: TypeId,
+    arg: Val,
+    at: Addr,
+) Stop!void {
+    let params = [Param { ty: from_ty, escape: Escape.May }]
+    let fn_ty = lower_call.c_fn_type(l, ctx, &params, to_ty)?
+    let named = Named { name: ctx.symbols.intern(name)?, linkage: .Foreign }
+    lower_call.call_values(l, ctx, named, fn_ty, &[arg], at)
+}
+
 // -- 128-bit integers ---------------------------------------------------------------------
+
+// A range bound as the bits a 128-bit integer compares with: a `comptime_int` past `i128` (a big
+// value) is one only for an unsigned type, below 2^128; `None` for a bound past the type, which
+// every value meets.
+fn bound(key: ValueKey, signed: bool) ?u128 {
+    match key {
+        .Int(int) => Some(int.bits),
+        .Big(big) => if signed { None } else { big.as_u128() },
+        _ => None,
+    }
+}
+
+// The words of the constant `bits`.
+fn constant(l: &mut Lower, bits: u128) Stop!Words {
+    let low = l.b.iconst(.I64, bits.truncate(u64).bit_cast(i64))?
+    let high = l.b.iconst(.I64, (bits >> 64).truncate(u64).bit_cast(i64))?
+    Ok(Words { low, high })
+}
 
 fn signed_of(l: &mut Lower, ctx: &Ctx, ty: TypeId) Stop!bool {
     Ok(signed_kind(lower_mem.info(l, ctx, ty)?.int))

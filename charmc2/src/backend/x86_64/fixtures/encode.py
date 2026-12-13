@@ -3,7 +3,7 @@
 
 Each row of encode.tsv is one instruction: its text (Intel syntax, as `llvm-mc` reads it), the bytes LLVM encodes it
 as, and the relocation the object gets for it.  The `test` blocks of backend/x86_64 read the text with
-`backend.x86_64.asm`, encode it with `backend.x86_64.encode`, and compare both cells.
+`backend.x86_64.asm_test`, encode it with `backend.x86_64.encode`, and compare both cells.
 
     python3 encode.py           compare the file with what llvm-mc does; exit 1 on a difference
     python3 encode.py --write   rewrite the bytes and relocation cells
@@ -38,7 +38,7 @@ RELOC_KINDS = {
     "R_X86_64_PLT32": "X86Call32",
     "R_X86_64_GOTPCREL": "X86GotLoad32",
     "R_X86_64_GOTPCRELX": "X86GotLoad32",
-    "R_X86_64_REX_GOTPCRELX": "X86GotLoad32",
+    "R_X86_64_REX_GOTPCRELX": "X86RexGotLoad32",
     "R_X86_64_TPOFF32": "X86TpOff32",
     "R_X86_64_64": "Abs64",
 }

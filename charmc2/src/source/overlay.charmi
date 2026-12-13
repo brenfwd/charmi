@@ -3,12 +3,17 @@
 // Exports, each imported by name (`import source.overlay.Overlay`): `Overlay`.
 //
 // A buffer shadows the file of the same path below it, or adds one; a path with no buffer is
-// answered by the loader below.  The language server keeps one overlay per workspace.
+// answered by the loader below.  A buffer is kept under its canonical path (the loader below's), the
+// path a compile reads it by, so a buffer opened through a symbolic link is still found.  The
+// language server keeps one overlay per workspace.
 
+import source.fsloader.FsLoader
 import source.loader.LoadError
 import source.loader.Loader
 import source.loader.Names
 import source.memloader.MemLoader
+import std.env.Env
+import std.fs.TempDir
 import std.testing
 
 /// Editor buffers over a loader `L`.
@@ -31,12 +36,23 @@ pub fn Overlay(comptime L: Loader) type {
         }
 
         /// Opens or changes the buffer of `path`; the bytes are copied.
-        pub fn put_buffer(self: &mut Self, path: []u8, bytes: []u8) AllocError!void {
-            self.buffers.put(path, bytes)
+        pub fn put_buffer(
+            self: &mut Self,
+            alloc: Allocator,
+            path: []u8,
+            bytes: []u8,
+        ) LoadError!void {
+            let key = self.below.canonical(alloc, path)?
+            defer key.deinit()
+            Ok(self.buffers.put(key.as_slice(), bytes)?)
         }
 
         /// Closes the buffer of `path`; false when none was open.
-        pub fn close_buffer(self: &mut Self, path: []u8) bool { self.buffers.remove(path) }
+        pub fn close_buffer(self: &mut Self, alloc: Allocator, path: []u8) LoadError!bool {
+            let key = self.below.canonical(alloc, path)?
+            defer key.deinit()
+            Ok(self.buffers.remove(key.as_slice()))
+        }
 
         /// The buffer of `path`, else the file below.
         pub fn read(self: &Self, alloc: Allocator, @noescape path: []u8) LoadError!List(u8) {
@@ -56,7 +72,7 @@ pub fn Overlay(comptime L: Loader) type {
             merge(alloc, mine, theirs)
         }
 
-        /// Resolved by the loader below: buffers are not links.
+        /// Resolved by the loader below: buffers are not links, and are kept by this path.
         pub fn canonical(self: &Self, alloc: Allocator, @noescape path: []u8) LoadError!List(u8) {
             self.below.canonical(alloc, path)
         }
@@ -98,8 +114,8 @@ test "a buffer shadows the file below and adds new ones" (alloc: Allocator) {
     defer disk.deinit()
     var overlay = Overlay(MemLoader).init(alloc, &disk)
     defer overlay.deinit()
-    overlay.put_buffer("/p/a", "buffer a")?
-    overlay.put_buffer("/p/c", "buffer c")?
+    overlay.put_buffer(alloc, "/p/a", "buffer a")?
+    overlay.put_buffer(alloc, "/p/c", "buffer c")?
     let a = overlay.read(alloc, "/p/a")?
     defer a.deinit()
     let b = overlay.read(alloc, "/p/b")?
@@ -118,9 +134,36 @@ test "closing a buffer shows the file below again" (alloc: Allocator) {
     defer disk.deinit()
     var overlay = Overlay(MemLoader).init(alloc, &disk)
     defer overlay.deinit()
-    overlay.put_buffer("/p/a", "buffer a")?
-    testing.expect(overlay.close_buffer("/p/a") and not overlay.close_buffer("/p/a"))?
+    overlay.put_buffer(alloc, "/p/a", "buffer a")?
+    testing.expect(
+        overlay.close_buffer(alloc, "/p/a")? and not overlay.close_buffer(alloc, "/p/a")?,
+    )?
     let a = overlay.read(alloc, "/p/a")?
     defer a.deinit()
     testing.expect_eq([]u8, "disk a", a.as_slice())?
+}
+
+test "a buffer opened through a link is read by its canonical path" (
+    env: &Env,
+    alloc: Allocator,
+    dir: TempDir,
+) {
+    let fs = env.fs()
+    let real = dir.join(alloc, "real")?
+    defer real.deinit()
+    fs.create_dir(real.as_slice())?
+    let link = dir.join(alloc, "l")?
+    defer link.deinit()
+    fs.symlink("real", link.as_slice())?
+    let disk = FsLoader.init(fs)
+    var overlay = Overlay(FsLoader).init(alloc, &disk)
+    defer overlay.deinit()
+    let opened = dir.join(alloc, "l/new.charmi")?
+    defer opened.deinit()
+    overlay.put_buffer(alloc, opened.as_slice(), "unsaved")?
+    let key = overlay.canonical(alloc, opened.as_slice())?
+    defer key.deinit()
+    let bytes = overlay.read(alloc, key.as_slice())?
+    defer bytes.deinit()
+    testing.expect_eq([]u8, "unsaved", bytes.as_slice())?
 }

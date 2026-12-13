@@ -1,7 +1,7 @@
 // sema.body.block: blocks, statements, `let` and `var`, `unsafe` blocks and `return`.
 //
 // Exports, each imported by name (`import sema.body.block.check_block`): `check_block`,
-// `unsafe_block`, `return_value`, `type_of`.
+// `unsafe_block`, `return_value`, `type_of`, `let_statement`, `with_default`, `report_discarded`.
 //
 // A block is a scope (`index` bound its names) and a list of statements; its last child, when
 // it is an expression, is its value (the tail), converted to what the block is expected to give.
@@ -10,8 +10,12 @@
 // with a statement that never finishes (of type `never`, or a `let` of such a value) diverges: its
 // type is `never` unless it has a tail.  A block that has no tail where a value is
 // expected is T0001 at its closing brace.  Statements are checked one by one, after a diverging
-// one too.  An expression statement's value is discarded: an `E!T` is T0905 (a warning) and a
-// linear value is L0004.
+// one too.  An expression statement's value is discarded: an `E!T` is T0905 (a warning), or
+// L0206 in a `defer` block, and a linear value is L0004.  An `if` statement is expected to give
+// `void`, so the last expressions of its arms are statements too (the installed compiler accepts
+// `if c { 1 }` there, and T0801 is for an `if` whose value is used).  `defer` and `errdefer` are
+// `sema.body.defer`'s; `defer let` makes two statements, the binding and its `Defer`.  A `return`
+// inside the code of a `defer` is T0803.
 //
 // `let` and `var` with a type check their initializer against it (site `Let`); without one the
 // initializer is inferred and a literal takes its default type (`i32`, `f64`).  A local whose
@@ -22,6 +26,9 @@ import diag.buf.Buf
 import diag.diagnostic
 import diag.diagnostic.Pos
 import sema.body.convert.push_text
+import sema.body.defers.defer_statement
+import sema.body.defers.report_dropped_error
+import sema.body.defers.report_jump_out
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
@@ -59,7 +66,7 @@ pub fn check_block(@noescape cx: &mut Cx, at: Node, want: Expect, is_unsafe: boo
             tail = Some(cx.value(child, want)?)
             break
         }
-        let made = statement(cx, child)?
+        let made = statement(cx, child, &mut stmts)?
         if never_ends(cx, made) { diverges = true }
         stmts.push(made)?
     }
@@ -87,6 +94,10 @@ pub fn unsafe_block(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
 /// `return` and `return value`: the value checked against the body's result (site `Return`);
 /// the node has the type `never`.
 pub fn return_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    if cx.innermost_defer() is Some(left) {
+        report_jump_out(cx, at, "return", left)?
+        return cx.error_node(at)
+    }
     let result = cx.body_frame()?.result
     let value = match cx.source().syntax.child(at, 0) {
         Some(written) => {
@@ -131,14 +142,15 @@ fn never_ends(cx: &Cx, made: NodeId) bool {
     tree.ty(value) == NEVER
 }
 
-// One statement of a block.
-fn statement(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+// One statement of a block; a statement that makes two pushes the first to `stmts`.
+fn statement(@noescape cx: &mut Cx, at: Node, stmts: &mut List(NodeId)) Stop!NodeId {
     match cx.source().syntax.kind(at) {
         .Let | .Var => let_statement(cx, at),
         .Const => Err(cx.unimplemented("constants in a block")),
         .Assign => Err(cx.unimplemented("assignments")),
-        .Defer | .Errdefer => Err(cx.unimplemented("defer and errdefer")),
+        .Defer | .Errdefer => defer_statement(cx, at, stmts),
         .Expect => Err(cx.unimplemented("expect")),
+        .If => cx.value(at, Expect.init(VOID, Why.rule(.Tail))),
         _ => {
             let made = with_default(cx, cx.value(at, Expect.infer())?)?
             discard(cx, at, made)?
@@ -151,7 +163,12 @@ fn statement(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
 fn discard(@noescape cx: &mut Cx, at: Node, made: NodeId) Stop!void {
     let ty = cx.tree().ty(made)
     if ty == ERROR or ty == VOID or ty == NEVER { return Ok() }
-    if cx.pool().type_key(ty) is .ErrorUnion(_) { return report_unused_result(cx, at, ty) }
+    if cx.pool().type_key(ty) is .ErrorUnion(_) {
+        if cx.innermost_defer() is Some(open) and open.form == .Block {
+            return report_dropped_error(cx, at, ty, .Block)
+        }
+        return report_unused_result(cx, at, ty)
+    }
     if cx.is_linear(ty)? { return report_discarded(cx, at) }
     Ok()
 }
@@ -174,8 +191,9 @@ fn report_unused_result(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
     Ok()
 }
 
-// L0004: a linear value in statement position, named by its text; a local's binding is labelled.
-fn report_discarded(@noescape cx: &mut Cx, at: Node) Stop!void {
+/// L0004: a linear value in statement position, named by its text; a local's binding is
+/// labelled.
+pub fn report_discarded(@noescape cx: &mut Cx, at: Node) Stop!void {
     let alloc = cx.scratch()
     let syn = cx.source().syntax
     let span = syn.span(at)
@@ -280,8 +298,8 @@ fn report_missing_value(@noescape cx: &mut Cx, at: Node, result: Expect) Stop!vo
     Ok()
 }
 
-// `let NAME [: T] = value` and `var NAME [: T] = value`.
-fn let_statement(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+/// `let NAME [: T] = value` and `var NAME [: T] = value`: the `Let` node.
+pub fn let_statement(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
     let syn = cx.source().syntax
     let Some(view) = LetView.from(syn, at) else {
         return Err(cx.ctx().bug("body: a let that is not one"))
@@ -291,6 +309,9 @@ fn let_statement(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
         return cx.error_node(at)
     }
     if syn.kind(pattern) != .Name { return Err(cx.unimplemented("patterns in let")) }
+    // The index marks a `var` statement's name by its kind, `Var`, not as `mutable` (which it
+    // keeps for `var` in a pattern).
+    let is_var = view.is_var()
     let want = match view.ty() {
         Some(written) => Expect.init(type_of(cx, written)?, Why.rule(.Let)),
         None => Expect { ty: None, why: Why.rule(.Let) },
@@ -308,14 +329,14 @@ fn let_statement(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
         syntax: origin.syntax,
         source: origin.source,
         kind: .Named,
-        mutable: declared.mutable,
+        mutable: declared.mutable or is_var,
     })?
     cx.bind(index_local, .Local(local))?
     cx.node(VOID, at, .Let(Let { local, init }))
 }
 
-// A compile-time number bound without a type takes its default type.
-fn with_default(@noescape cx: &mut Cx, init: NodeId) Stop!NodeId {
+/// A compile-time number bound without a type takes its default type.
+pub fn with_default(@noescape cx: &mut Cx, init: NodeId) Stop!NodeId {
     let ty = cx.tree().ty(init)
     if ty == COMPTIME_INT { return cx.convert(init, Expect.init(I32, Why.rule(.Let))) }
     if ty == COMPTIME_FLOAT { return cx.convert(init, Expect.init(F64, Why.rule(.Let))) }
@@ -327,7 +348,7 @@ fn with_default(@noescape cx: &mut Cx, init: NodeId) Stop!NodeId {
 pub fn type_of(@noescape cx: &mut Cx, at: Node) Stop!TypeId {
     let .Decl(decl) = cx.item() else { return Err(cx.unimplemented("types in an instance's body")) }
     let db = cx.db()
-    let Some(syntax) = db.host().items.item(db.job(), decl)? else {
+    let Some(syntax) = db.host().item(db.job(), decl)? else {
         return Err(cx.ctx().bug("body: an item without syntax"))
     }
     // TODO(workaround/scopes-copy-borrows-check): the scopes are read again from the module's

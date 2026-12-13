@@ -1,0 +1,110 @@
+// backend.llvm.lower.shapes: how a value of each type is held while one function is lowered.
+//
+// Exports, each imported by name (`import backend.llvm.lower.shapes.Shapes`): `Shapes`, `Form`.
+//
+// A value whose layout is one machine value (a scalar or a vector) is held in an LLVM value of
+// its register type: `i1` for `bool` (a byte in memory), `iN`, `float`, `double`, `ptr`,
+// `<N x T>` (`<N x i1>` for a mask, its lanes packed into bits in memory).  Every other value
+// lives in memory and is named by its address; a zero-sized one is nothing.  Layouts come from
+// `types.layout`, asked once per type.
+
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.module.Module
+import base.ctx.Ctx
+import base.stop.Stop
+import std.collections.Map
+import targets.prim.Prim
+import types.key.TypeId
+import types.layout.Layout
+import types.layout.Layouts
+
+/// How a value of a type is held.
+pub const Form = enum {
+    /// Zero-sized: nothing.
+    Empty,
+    /// In an LLVM value of this type.
+    Reg(Ty),
+    /// In memory.
+    Memory,
+}
+
+/// The layouts of the types one function uses, asked once each.
+pub const Shapes = linear struct {
+    known: Map(u32, Layout),
+
+    /// An empty cache.
+    pub fn init(alloc: Allocator) Shapes { Shapes { known: Map(u32, Layout).init(alloc) } }
+
+    /// Frees the cache.
+    pub fn deinit(self: Shapes) void {
+        let Shapes { known } = self
+        known.deinit()
+    }
+
+    /// The layout of `ty`.
+    pub fn layout(self: &mut Shapes, ctx: &Ctx, layouts: &Layouts, ty: TypeId) Stop!Layout {
+        if self.known.get(&ty.raw()) is Some(l) { return Ok(*l) }
+        let l = match layouts.layout(ctx, ty)? {
+            .Fits(l) => l,
+            .TooLarge(_) | .Endless => return Err(
+                ctx.bug("llvm lower: a type without a layout reached code generation"),
+            ),
+        }
+        _ = self.known.insert(ty.raw(), l)?
+        Ok(l)
+    }
+
+    /// How a value of `ty` is held.
+    pub fn form(
+        self: &mut Shapes,
+        ctx: &Ctx,
+        layouts: &Layouts,
+        m: &mut Module,
+        ty: TypeId,
+    ) Stop!Form {
+        let l = self.layout(ctx, layouts, ty)?
+        form_of(ctx, m, &l, layouts.target.pointer_bytes())
+    }
+}
+
+/// How a value of layout `l` is held.
+pub fn form_of(ctx: &Ctx, m: &mut Module, l: &Layout, pointer_bytes: u32) Stop!Form {
+    if l.size == 0 { return Ok(.Empty) }
+    match l.parts {
+        .Scalar(p) => Ok(.Reg(prim_type(ctx, m, p)?)),
+        .Vector(v) => {
+            let lane = if v.lane == .Bool { m.int(ctx, 1)? } else { prim_type(ctx, m, v.lane)? }
+            Ok(.Reg(m.vector(ctx, v.lanes, lane)?))
+        },
+        // An option of a pointer is the pointer, null for `None`.
+        .Niched(n) => if l.size == pointer_bytes as u64 and
+            n.bytes == pointer_bytes and
+            n.value == 0 {
+            Ok(.Reg(m.ptr(ctx)?))
+        } else {
+            Ok(.Memory)
+        },
+        .Empty | .Fields(_) | .Array(_) | .Tagged(_) => Ok(.Memory),
+    }
+}
+
+/// The register type of a primitive: `i1` for `bool`.
+pub fn prim_type(ctx: &Ctx, m: &mut Module, p: Prim) Stop!Ty {
+    match p {
+        .Bool => m.int(ctx, 1),
+        .I8 => m.int(ctx, 8),
+        .I16 => m.int(ctx, 16),
+        .I32 => m.int(ctx, 32),
+        .I64 | .Usize => m.int(ctx, 64),
+        .I128 => m.int(ctx, 128),
+        .F32 => m.float(ctx),
+        .F64 => m.double(ctx),
+        .Ptr => m.ptr(ctx),
+    }
+}
+
+/// The type of a primitive in memory: a byte for `bool`, else its register type.
+pub fn memory_type(ctx: &Ctx, m: &mut Module, p: Prim) Stop!Ty {
+    if p == .Bool { return m.int(ctx, 8) }
+    prim_type(ctx, m, p)
+}

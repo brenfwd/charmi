@@ -1,6 +1,6 @@
 // cir.check: the typing rules of the instructions and terminators.
 //
-// Exports, each imported by name (`import cir.check.Rule`): `Rule`, `inst`, `term`,
+// Exports, each imported by name (`import cir.check.Rule`): `Rule`, `Scratch`, `inst`, `term`,
 // `call_result`.
 //
 // The rules are the ones the doc comment of `cir.inst` states, one function per instruction kind.
@@ -21,6 +21,7 @@ import cir.inst.BinaryOp
 import cir.inst.Call
 import cir.inst.Callee
 import cir.inst.Cast
+import cir.inst.CastKind
 import cir.inst.Discriminant
 import cir.inst.Inst
 import cir.inst.Len
@@ -36,10 +37,9 @@ import cir.inst.Terminator
 import cir.inst.Unary
 import cir.inst.ViewConst
 import cir.inst.ViewUpcast
+import cir.types.Members
 import cir.types.Types
 import cir.typing
-import types.facts.AssocConst
-import types.facts.Method
 import types.key.BOOL
 import types.key.DynKey
 import types.key.F32
@@ -140,21 +140,64 @@ const Class = enum {
     Other,
 }
 
+/// The lists `inst` and `term` fill for each instruction, kept from one call to the next so a
+/// walk over a function allocates them once.
+pub const Scratch = linear struct {
+    places: List(PlaceId),
+    operands: List(Operand),
+    members: Members,
+
+    /// Empty lists that allocate from `alloc`.
+    pub fn init(alloc: Allocator) Scratch {
+        Scratch {
+            places: List(PlaceId).init(alloc),
+            operands: List(Operand).init(alloc),
+            members: Members.init(alloc),
+        }
+    }
+
+    /// Frees the lists.
+    pub fn deinit(self: Scratch) void {
+        let Scratch { places, operands, members } = self
+        places.deinit()
+        operands.deinit()
+        members.deinit()
+    }
+}
+
 /// The first typing rule `inst` breaks in `function`, `None` when it breaks none.
-pub fn inst(ctx: &Ctx, function: &Function, types: &Types, inst: &Inst) Stop!?Rule {
-    Rules { ctx, types }.inst_rule(function, inst)
+pub fn inst(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    inst: &Inst,
+    scratch: &mut Scratch,
+) Stop!?Rule {
+    Rules { ctx, types }.inst_rule(function, inst, scratch)
 }
 
 /// The first typing rule `term` breaks in `function`, `None` when it breaks none.
-pub fn term(ctx: &Ctx, function: &Function, types: &Types, term: &Terminator) Stop!?Rule {
-    Rules { ctx, types }.term_rule(function, term)
+pub fn term(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    term: &Terminator,
+    scratch: &mut Scratch,
+) Stop!?Rule {
+    Rules { ctx, types }.term_rule(function, term, scratch)
 }
 
 // The first rule a place of `item`, an instruction or a terminator, breaks.
-fn places_rule(comptime T: type, rules: &Rules, function: &Function, item: &T) Stop!?Rule {
-    defer var places = List(PlaceId).init(rules.ctx.alloc())
-    item.places(&mut places)?
-    for place in places.as_slice() {
+fn places_rule(
+    comptime T: type,
+    rules: &Rules,
+    function: &Function,
+    item: &T,
+    scratch: &mut Scratch,
+) Stop!?Rule {
+    scratch.places.clear()
+    item.places(&mut scratch.places)?
+    for place in scratch.places.as_slice() {
         if rules.place_rule(function, place)? is Some(rule) { return Ok(Some(rule)) }
     }
     Ok(None)
@@ -190,21 +233,26 @@ const Rules = struct {
     ctx: &Ctx,
     types: &Types,
 
-    fn inst_rule(self: &Rules, function: &Function, inst: &Inst) Stop!?Rule {
-        if places_rule(self, function, inst)? is Some(rule) { return Ok(Some(rule)) }
-        defer var operands = List(Operand).init(self.ctx.alloc())
-        inst.operands(&mut operands)?
-        for operand in operands.as_slice() {
+    fn inst_rule(self: &Rules, function: &Function, inst: &Inst, scratch: &mut Scratch) Stop!?Rule {
+        if places_rule(self, function, inst, scratch)? is Some(rule) { return Ok(Some(rule)) }
+        scratch.operands.clear()
+        inst.operands(&mut scratch.operands)?
+        for operand in scratch.operands.as_slice() {
             if not self.tag_fits(function, &operand)? { return Ok(Some(.OperandTag)) }
         }
         if inst.dst() is Some(dst) and not self.writable(function, dst)? {
             return Ok(Some(.NotWritable))
         }
-        self.kind(function, inst)
+        self.kind(function, inst, scratch)
     }
 
-    fn term_rule(self: &Rules, function: &Function, term: &Terminator) Stop!?Rule {
-        if places_rule(self, function, term)? is Some(rule) { return Ok(Some(rule)) }
+    fn term_rule(
+        self: &Rules,
+        function: &Function,
+        term: &Terminator,
+        scratch: &mut Scratch,
+    ) Stop!?Rule {
+        if places_rule(self, function, term, scratch)? is Some(rule) { return Ok(Some(rule)) }
         if term.operand() is Some(operand) and not self.tag_fits(function, &operand)? {
             return Ok(Some(.OperandTag))
         }
@@ -259,17 +307,20 @@ const Rules = struct {
         }
     }
 
-    // True when `place` can be written: the last reference, pointer or slice its path goes
-    // through, if any, is a mutable one.
+    // True when `place` can be written: every reference and slice its path goes through is a
+    // mutable one, back to the last raw pointer, which counts alone.  A raw pointer is copied out
+    // of whatever holds it, so a `*mut T` read through a `&` still writes; an exclusive reference
+    // or a `[]mut T` behind a shared one does not (rustc's `is_mutable` over a place's
+    // projections).
     fn writable(self: &Rules, function: &Function, place: PlaceId) Stop!bool {
         let view = function.place(place)
         var ty = function.local(view.local).ty
         var through_mutable = true
         for step in view.path {
             match self.types.key(ty) {
-                .Ref(reference) => { through_mutable = reference.exclusive },
+                .Ref(reference) => { through_mutable = through_mutable and reference.exclusive },
                 .Ptr(pointer) => { through_mutable = pointer.mutable },
-                .Slice(slice) => { through_mutable = slice.mutable },
+                .Slice(slice) => { through_mutable = through_mutable and slice.mutable },
                 // A step inside a value keeps what the path went through.
                 _ => {},
             }
@@ -309,7 +360,7 @@ const Rules = struct {
         Ok(true)
     }
 
-    fn kind(self: &Rules, function: &Function, inst: &Inst) Stop!?Rule {
+    fn kind(self: &Rules, function: &Function, inst: &Inst, scratch: &mut Scratch) Stop!?Rule {
         match *inst {
             .Assign(v) => Ok(verdict(self.assign(function, &v)?)),
             .Ref(v) => self.reference(function, &v),
@@ -322,10 +373,10 @@ const Rules = struct {
             .Repeat(v) => self.repeat(function, &v),
             .Len(v) => Ok(verdict(self.len(function, &v)?)),
             .Discriminant(v) => Ok(verdict(self.discriminant(function, &v)?)),
-            .Call(v) => self.call(function, &v),
+            .Call(v) => self.call(function, &v, &mut scratch.members),
             .MakeView(v) => Ok(verdict(self.make_view(function, &v)?)),
             .ViewUpcast(v) => Ok(verdict(self.upcast(function, &v)?)),
-            .ViewConst(v) => self.view_const(function, &v),
+            .ViewConst(v) => self.view_const(function, &v, &mut scratch.members),
             .Intrinsic(v) => Ok(verdict(builtin.fits(self.ctx, function, self.types, &v)?)),
             .StorageLive(_) | .StorageDead(_) | .Deferred(_) => Ok(None),
         }
@@ -379,13 +430,10 @@ const Rules = struct {
         let exclusive = v.kind == .Exclusive
         let of = self.place(function, v.of)? ?? return Ok(Some(.PlaceType))
         let dst = self.place(function, v.dst)? ?? return Ok(Some(.PlaceType))
-        // The elements of a `[]mut` are written through the slice itself, those of an array
-        // through whatever the place went through.
-        let through = if self.types.key(of) is .Slice(source) {
-            source.mutable
-        } else {
-            self.writable(function, v.of)?
-        }
+        // The elements of an array are written through whatever the place went through, those
+        // of a slice through that and the slice itself.
+        let through = self.writable(function, v.of)? and
+            (if self.types.key(of) is .Slice(source) { source.mutable } else { true })
         if exclusive and not through { return Ok(Some(.NotWritable)) }
         for bound in [v.lo, v.hi] {
             let operand = bound ?? continue
@@ -433,6 +481,7 @@ const Rules = struct {
 
     fn cast(self: &Rules, function: &Function, v: &Cast) Stop!bool {
         let (from, to) = self.arg_and_dst(function, &v.arg, v.dst)? ?? return Ok(false)
+        if lane_by_lane(v.kind) and self.lanes(from) != self.lanes(to) { return Ok(false) }
         match v.kind {
             .IntWiden => self.int_widens(from, to),
             .IntTruncate => Ok(
@@ -496,6 +545,13 @@ const Rules = struct {
     }
 
     fn lane_class(self: &Rules, ty: TypeId) Stop!Class { self.class(self.lane(ty)) }
+
+    // The lane count of a vector type, `None` for a scalar: a cast that works lane by lane keeps
+    // it.
+    fn lanes(self: &Rules, ty: TypeId) ?u8 {
+        if self.types.key(ty) is .Vector(vector) { return Some(vector.lanes) }
+        None
+    }
 
     // `IntWiden`: every value of `from` is a value of `to`, or `from` is signed and `to` an
     // unsigned type at least as wide (the range analysis rules out the negative values).
@@ -659,7 +715,7 @@ const Rules = struct {
         )
     }
 
-    fn call(self: &Rules, function: &Function, v: &Call) Stop!?Rule {
+    fn call(self: &Rules, function: &Function, v: &Call, members: &mut Members) Stop!?Rule {
         let signature = match self.signature(function, &v.callee)? {
             .Typed(ty) => ty,
             .Broken(rule) => return Ok(Some(rule)),
@@ -668,7 +724,7 @@ const Rules = struct {
             return Ok(Some(.Callee))
         }
         let TypeKey.Fn(key) = self.types.key(signature) else { return Ok(Some(.Callee)) }
-        if v.callee is .Method(method) and not self.is_member(&key, method.slot)? {
+        if v.callee is .Method(method) and not self.is_member(&key, method.slot, members)? {
             return Ok(Some(.Callee))
         }
         let fixed = key.params.len
@@ -730,13 +786,11 @@ const Rules = struct {
 
     // The receiver of a method called through a view is the view, and `slot` numbers a method
     // of the view's interface.
-    fn is_member(self: &Rules, key: &FnKey, slot: u32) Stop!bool {
+    fn is_member(self: &Rules, key: &FnKey, slot: u32, members: &mut Members) Stop!bool {
         let receiver = key.params.get(0) ?? return Ok(false)
         let view = self.view_of(receiver.ty) ?? return Ok(false)
-        defer var methods = List(Method).init(self.ctx.alloc())
-        defer var consts = List(AssocConst).init(self.ctx.alloc())
-        self.types.members(self.ctx, view.iface, &mut methods, &mut consts)?
-        Ok((slot as usize) < methods.len())
+        self.types.members(self.ctx, view.iface, members)?
+        Ok((slot as usize) < members.methods().len)
     }
 
     // The destination has the result's type; it is absent for `never`, and may be absent for a
@@ -786,13 +840,16 @@ const Rules = struct {
         Ok(from.mode == to.mode and self.types.embeds(self.ctx, from.iface, to.iface)?)
     }
 
-    fn view_const(self: &Rules, function: &Function, v: &ViewConst) Stop!?Rule {
+    fn view_const(
+        self: &Rules,
+        function: &Function,
+        v: &ViewConst,
+        members: &mut Members,
+    ) Stop!?Rule {
         let view = self.place(function, v.view)? ?? return Ok(Some(.PlaceType))
         let key = self.view_of(view) ?? return Ok(Some(.Type))
-        defer var methods = List(Method).init(self.ctx.alloc())
-        defer var consts = List(AssocConst).init(self.ctx.alloc())
-        self.types.members(self.ctx, key.iface, &mut methods, &mut consts)?
-        let constant = consts.get(v.slot as usize) ?? return Ok(Some(.Arity))
+        self.types.members(self.ctx, key.iface, members)?
+        let constant = members.consts().get(v.slot as usize) ?? return Ok(Some(.Arity))
         // A constant of type `Self` has the type behind the view, which the view hides.
         Ok(verdict(constant.ty == SELF or self.place(function, v.dst)? == Some(constant.ty)))
     }
@@ -820,6 +877,29 @@ const Rules = struct {
         }
         if v.default is None and (v.arms.len as u64) != (cases as u64) { return Ok(Some(.Switch)) }
         Ok(None)
+    }
+}
+
+// True for a conversion of numbers that applies to a vector lane by lane, so both sides are scalars
+// or both vectors of one lane count.
+fn lane_by_lane(kind: CastKind) bool {
+    match kind {
+        .IntWiden | .IntTruncate | .IntToFloat | .FloatToInt | .FloatWiden | .FloatNarrow => true,
+        .BoolToInt |
+            .EnumToInt |
+            .BitCast |
+            .ToRange |
+            .FromRange |
+            .Distinct |
+            .RefToRaw |
+            .PtrToPtr |
+            .PtrToInt |
+            .IntToPtr |
+            .MutToShared |
+            .ArrayToSlice |
+            .SliceToPtr |
+            .FnToPtr |
+            .DropPromise => false,
     }
 }
 
