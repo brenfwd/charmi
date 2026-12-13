@@ -62,6 +62,35 @@ fn add_text(strings: &mut Strings, s: []u8) AllocError!Text {
     Ok(Text { start: at, len: s.len.truncate(u32) })
 }
 
+/// A byte range of the text, `lo` to `hi` exclusive.
+pub const Span = struct {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+fn span_at(spans: &List(Span), i: u32) ?Span {
+    let s = *(spans.get(i as usize) ?? return None)
+    if s.lo == NONE { None } else { Some(s) }
+}
+
+// Sets slot `i` of `spans`, filling the slots before it with "none".
+fn put_span(spans: &mut List(Span), i: u32, s: Span) TomlError!void {
+    while spans.len() <= (i as usize) {
+        ie(spans.push(Span { lo: NONE, hi: NONE }))?
+    }
+    if spans.get_mut(i as usize) is Some(x) { *x = s }
+}
+
+fn set_node_span(doc: &mut Doc, n: u32, lo: usize, hi: usize) TomlError!void {
+    if not doc.spanned { return Ok() }
+    put_span(&mut doc.node_spans, n, Span { lo: lo.truncate(u32), hi: hi.truncate(u32) })
+}
+
+fn set_entry_span(doc: &mut Doc, e: u32, lo: usize, hi: usize) TomlError!void {
+    if not doc.spanned { return Ok() }
+    put_span(&mut doc.entry_spans, e, Span { lo: lo.truncate(u32), hi: hi.truncate(u32) })
+}
+
 /// What a value is.
 pub const Kind = enum { Str, Int, Float, Bool, Datetime, Date, Time, Array, Table }
 
@@ -113,6 +142,10 @@ pub const Doc = linear struct {
     keys: List(Text),
     /// The message of a decode error.
     pub err: List(u8),
+    // Byte ranges, kept only by a document made with `init_spanned`.
+    spanned: bool,
+    node_spans: List(Span),
+    entry_spans: List(Span),
 
     pub fn init(alloc: Allocator) Doc {
         Doc {
@@ -122,11 +155,34 @@ pub const Doc = linear struct {
             pending: List(Pending).init(alloc),
             keys: List(Text).init(alloc),
             err: List(u8).init(alloc),
+            spanned: false,
+            node_spans: List(Span).init(alloc),
+            entry_spans: List(Span).init(alloc),
         }
     }
 
+    /// An empty document that also records where each value, key and table
+    /// header is (`node_span`, `entry_span`); `loads` fills them.
+    pub fn init_spanned(alloc: Allocator) Doc {
+        var doc = Doc.init(alloc)
+        doc.spanned = true
+        doc
+    }
+
     pub fn deinit(self: Self) void {
-        let Doc { nodes, entries, flag_nodes, pending, keys, err } = self
+        let Doc {
+            nodes,
+            entries,
+            flag_nodes,
+            pending,
+            keys,
+            err,
+            spanned: _,
+            node_spans,
+            entry_spans,
+        } = self
+        node_spans.deinit()
+        entry_spans.deinit()
         nodes.deinit()
         entries.deinit()
         flag_nodes.deinit()
@@ -151,6 +207,15 @@ pub const Doc = linear struct {
             },
         }
     }
+
+    /// Where node `i` is in the text given to `loads`: a value's bytes, or a
+    /// table's header (`[a.b]`, `[[a]]`, an inline table's braces).  None for
+    /// the root, a table made implicitly, or a document not made spanned.
+    pub fn node_span(self: &Self, i: u32) ?Span { span_at(&self.node_spans, i) }
+
+    /// Where the key of entry `i` is (a dotted key whole: `a.b` for the entry
+    /// `b`); None for an array item, an implicit table, or an unspanned document.
+    pub fn entry_span(self: &Self, i: u32) ?Span { span_at(&self.entry_spans, i) }
 
     /// Entry `i`.
     pub fn entry(self: &Self, i: u32) ?Member {
@@ -429,26 +494,30 @@ fn get_or_create_nest(
 }
 
 // tomllib: _parser.NestedDict.append_nest_to_list
-fn append_nest_to_list(doc: &mut Doc, pool: &Strings, root: u32, key: []Text) TomlError!bool {
+// The new table at the end of the array of tables `key`; None when `key` names
+// something else.
+fn append_nest_to_list(doc: &mut Doc, pool: &Strings, root: u32, key: []Text) TomlError!?u32 {
     let n = key.len
-    if n == 0 { return Ok(false) }
-    let cont = get_or_create_nest(doc, pool, root, key.slice(0, n -% 1) ?? return Ok(false), true)?
-        ?? return Ok(false)
-    let last_key = *(key.get(n -% 1) ?? return Ok(false))
-    match lookup(doc, pool, cont, bytes_of(pool, last_key)) {
+    if n == 0 { return Ok(None) }
+    let cont = get_or_create_nest(doc, pool, root, key.slice(0, n -% 1) ?? return Ok(None), true)?
+        ?? return Ok(None)
+    let last_key = *(key.get(n -% 1) ?? return Ok(None))
+    let item = match lookup(doc, pool, cont, bytes_of(pool, last_key)) {
         Some(l) => {
-            if not is_kind(doc.node(l), Kind.Array) { return Ok(false) }
+            if not is_kind(doc.node(l), Kind.Array) { return Ok(None) }
             let t = new_node(doc, Kind.Table)?
             add_entry(doc, l, EMPTY, t)?
+            t
         },
         None => {
             let l = new_node(doc, Kind.Array)?
             let t = new_node(doc, Kind.Table)?
             add_entry(doc, l, EMPTY, t)?
             add_entry(doc, cont, last_key, l)?
+            t
         },
     }
-    Ok(true)
+    Ok(Some(item))
 }
 
 // -- flags --------------------------------------------------------------------
@@ -597,11 +666,14 @@ const St = struct {
 pub fn loads(doc: &mut Doc, pool: &mut Strings, text: []u8) TomlError!u32 {
     // "\r\n" -> "\n" (tomllib's own replace).
     var src = List(u8).init(pool.alloc)
+    var crs = List(u32).init(pool.alloc)
     var i: usize = 0
     var bad = false
     while i < text.len {
         let c = at(text, i) ?? 0
         if c == 13 and ch(text, i +% 1) == 10 {
+            // where the dropped CR was, in the text without them
+            if crs.push(src.len().truncate(u32)).is_err() { bad = true }
             i +%= 1
             continue
         }
@@ -614,7 +686,29 @@ pub fn loads(doc: &mut Doc, pool: &mut Strings, text: []u8) TomlError!u32 {
         loads_in(doc, pool, &src)
     }
     src.deinit()
+    if doc.spanned { shift_spans(doc, &crs) }
+    crs.deinit()
     r
+}
+
+// Maps the spans from the text without CR to the text given: each dropped CR
+// (`crs`, ascending) shifts what lies after it by one.
+fn shift_spans(doc: &mut Doc, crs: &List(u32)) void {
+    for s in &mut doc.node_spans { shift_span(s, crs) }
+    for s in &mut doc.entry_spans { shift_span(s, crs) }
+}
+
+fn shift_span(s: &mut Span, crs: &List(u32)) void {
+    if s.lo == NONE { return }
+    s.lo = s.lo + shift_at(crs, s.lo)
+    s.hi = s.hi + shift_at(crs, s.hi)
+}
+
+// The number of dropped CRs before position `v`.
+fn shift_at(crs: &List(u32), v: u32) u32 {
+    var n: u32 = 0
+    for c in crs { if c < v { n += 1 } }
+    n
 }
 
 fn loads_in(doc: &mut Doc, pool: &mut Strings, src: []u8) TomlError!u32 {
@@ -742,12 +836,12 @@ fn create_dict_rule(
         return Err(err_key(doc, pool, src, p, "Cannot declare ", k, " twice"))
     }
     flags_set(doc, pool, st.flags, k, EXPLICIT_NEST, false)?
-    if get_or_create_nest(doc, pool, st.root, k, true)?.is_none() {
-        return Err(suffixed_err(doc, src, p, "Cannot overwrite a value"))
-    }
+    let table = get_or_create_nest(doc, pool, st.root, k, true)?
+        ?? return Err(suffixed_err(doc, src, p, "Cannot overwrite a value"))
     if not starts_at(src, p, "]") {
         return Err(suffixed_err(doc, src, p, "Expected ']' at the end of a table declaration"))
     }
+    set_node_span(doc, table, pos, p +% 1)?
     Ok(p +% 1)
 }
 
@@ -768,12 +862,12 @@ fn create_list_rule(
     }
     flags_unset_all(doc, pool, st.flags, k)
     flags_set(doc, pool, st.flags, k, EXPLICIT_NEST, false)?
-    if not append_nest_to_list(doc, pool, st.root, k)? {
-        return Err(suffixed_err(doc, src, p, "Cannot overwrite a value"))
-    }
+    let item = append_nest_to_list(doc, pool, st.root, k)?
+        ?? return Err(suffixed_err(doc, src, p, "Cannot overwrite a value"))
     if not starts_at(src, p, "]]") {
         return Err(suffixed_err(doc, src, p, "Expected ']]' at the end of an array declaration"))
     }
+    set_node_span(doc, item, pos, p +% 2)?
     Ok(p +% 2)
 }
 
@@ -804,7 +898,7 @@ fn key_value_in(
     key: &mut List(Text),
     abs: &mut List(Text),
 ) TomlError!usize {
-    let (p, value) = parse_key_value_pair(doc, pool, src, pos, key)?
+    let (p, value, key_end) = parse_key_value_pair(doc, pool, src, pos, key)?
     let k = key.as_slice()
     let n = k.len
     // header + key[:i] for i in 1..len(key)
@@ -836,7 +930,9 @@ fn key_value_in(
         ie(abs.extend_from_slice(k))?
         flags_set(doc, pool, st.flags, &abs, FROZEN, true)?
     }
+    let e = doc.entries.len().truncate(u32)
     add_entry(doc, nest, stem, value)?
+    set_entry_span(doc, e, pos, key_end)?
     Ok(p)
 }
 
@@ -847,13 +943,16 @@ fn parse_key_value_pair(
     src: []u8,
     pos: usize,
     key: &mut List(Text),
-) TomlError!(usize, u32) {
+) TomlError!(usize, u32, usize) {
     var p = parse_key(doc, pool, src, pos, key)?
     if ch(src, p) != 61 {
         return Err(suffixed_err(doc, src, p, "Expected '=' after a key in a key/value pair"))
     }
+    var key_end = p
+    while key_end > pos and is_ws(at(src, key_end -% 1) ?? 0) { key_end -%= 1 }
     p = skip_chars(src, p +% 1, WS)
-    parse_value(doc, pool, src, p)
+    let (after, value) = parse_value_spanned(doc, pool, src, p)?
+    Ok((after, value, key_end))
 }
 
 // tomllib: _parser.parse_key
@@ -908,7 +1007,7 @@ fn parse_array(doc: &mut Doc, pool: &mut Strings, src: []u8, pos: usize) TomlErr
     var p = skip_comments_and_array_ws(doc, src, pos +% 1)?
     if starts_at(src, p, "]") { return Ok((p +% 1, arr)) }
     loop {
-        let (p1, val) = parse_value(doc, pool, src, p)?
+        let (p1, val) = parse_value_spanned(doc, pool, src, p)?
         add_entry(doc, arr, EMPTY, val)?
         p = skip_comments_and_array_ws(doc, src, p1)?
         let c = ch(src, p)
@@ -943,7 +1042,8 @@ fn inline_in(
     var p = skip_chars(src, pos +% 1, WS)
     if starts_at(src, p, "}") { return Ok((p +% 1, table)) }
     loop {
-        let (p1, value) = parse_key_value_pair(doc, pool, src, p, key)?
+        let key_start = p
+        let (p1, value, key_end) = parse_key_value_pair(doc, pool, src, p, key)?
         p = p1
         let k = key.as_slice()
         let n = k.len
@@ -961,7 +1061,9 @@ fn inline_in(
             m.deinit()
             return Err(e)
         }
+        let e = doc.entries.len().truncate(u32)
         add_entry(doc, nest, stem, value)?
+        set_entry_span(doc, e, key_start, key_end)?
         p = skip_chars(src, p, WS)
         let c = ch(src, p)
         if c == 125 { return Ok((p +% 1, table)) }
@@ -1188,6 +1290,17 @@ fn basic_str_in(
         }
         p +%= 1
     }
+}
+
+// A value and the bytes it occupies (recorded when the document keeps spans).
+@recursive(max_depth = 2000)
+fn parse_value_spanned(doc: &mut Doc, pool: &mut Strings, src: []u8, pos: usize) TomlError!(
+    usize,
+    u32,
+) {
+    let (p, n) = parse_value(doc, pool, src, pos)?
+    set_node_span(doc, n, pos, p)?
+    Ok((p, n))
 }
 
 // tomllib: _parser.parse_value
@@ -2093,4 +2206,52 @@ test "entries stops at a table header without `]`" {
     testing.expect(it.next().is_none())?
     let m = it.malformed() ?? return testing.expect(false)
     testing.expect(m.line == 1 and m.column == 5 and m.reason == "a table header needs `]`")?
+}
+
+fn span_text(text: []u8, s: ?Span) []u8 {
+    let r = s ?? return "<none>"
+    text.slice(r.lo as usize, r.hi as usize) ?? "<out>"
+}
+
+test "a spanned document knows where keys, values and headers are" (alloc: Allocator) {
+    let text = "name = \"a\"\n[dep]\nx.y = [1, 2]\nz = { k = true }\n[[bin]]\nn = 1\n"
+    var strings = Strings.init(alloc)
+    var doc = Doc.init_spanned(alloc)
+    defer strings.deinit()
+    defer doc.deinit()
+    let root = loads(&mut doc, &mut strings, text)?
+    let name = lookup(&doc, &strings, root, "name") ?? return Err(testing.fail("name"))
+    testing.expect_eq([]u8, "\"a\"", span_text(text, doc.node_span(name)))?
+    testing.expect_eq([]u8, "name", span_text(text, doc.entry_span(0)))?
+    let dep = lookup(&doc, &strings, root, "dep") ?? return Err(testing.fail("dep"))
+    testing.expect_eq([]u8, "[dep]", span_text(text, doc.node_span(dep)))?
+    let z = lookup(&doc, &strings, dep, "z") ?? return Err(testing.fail("z"))
+    testing.expect_eq([]u8, "{ k = true }", span_text(text, doc.node_span(z)))?
+    let k = lookup(&doc, &strings, z, "k") ?? return Err(testing.fail("k"))
+    testing.expect_eq([]u8, "true", span_text(text, doc.node_span(k)))?
+    let bin = lookup(&doc, &strings, root, "bin") ?? return Err(testing.fail("bin"))
+    let item = doc.entry(doc.node(bin).first) ?? return Err(testing.fail("item"))
+    testing.expect_eq([]u8, "[[bin]]", span_text(text, doc.node_span(item.val)))?
+}
+
+test "spans of a CRLF text are in the text as given" (alloc: Allocator) {
+    let text = "a = 1\r\n[t]\r\nb = \"x\"\r\n"
+    var strings = Strings.init(alloc)
+    var doc = Doc.init_spanned(alloc)
+    defer strings.deinit()
+    defer doc.deinit()
+    let root = loads(&mut doc, &mut strings, text)?
+    let t = lookup(&doc, &strings, root, "t") ?? return Err(testing.fail("t"))
+    testing.expect_eq([]u8, "[t]", span_text(text, doc.node_span(t)))?
+    let b = lookup(&doc, &strings, t, "b") ?? return Err(testing.fail("b"))
+    testing.expect_eq([]u8, "\"x\"", span_text(text, doc.node_span(b)))?
+}
+
+test "an unspanned document keeps no spans" (alloc: Allocator) {
+    var strings = Strings.init(alloc)
+    var doc = Doc.init(alloc)
+    defer strings.deinit()
+    defer doc.deinit()
+    let root = loads(&mut doc, &mut strings, "a = 1\n")?
+    testing.expect(doc.node_span(root).is_none() and doc.entry_span(0).is_none())?
 }

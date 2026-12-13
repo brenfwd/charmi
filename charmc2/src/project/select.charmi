@@ -1,0 +1,138 @@
+// project.select: minimal version selection for one repository.
+//
+// Exports: `Tag`, `SelectError`, `select`.
+//
+// Every requirer of a repository (the root and each chosen dependency) names the lowest tag that works, `vX`,
+// `vX.Y` or `vX.Y.Z` (at least that, of that major) or one pre-release exactly.  The choice is the lowest
+// tag that satisfies the highest requirement: it does not depend on the order the requirements come in, and
+// nothing newer is taken by itself.  Only tags `vX.Y.Z` and `vX.Y.Z-pre` count.
+
+import project.version.Requirement
+import project.version.Version
+import project.version.parse_requirement
+import project.version.parse_version
+import project.version.text_in
+import std.toml.Text
+
+/// A tag of the repository: its name as written (`v1.2.0`) and the version it spells.
+pub const Tag = struct {
+    pub name: Text,
+    pub version: Version,
+}
+
+/// Why no tag was chosen.
+pub const SelectError = enum {
+    /// requirements of two majors (`K0102`)
+    TwoMajors,
+    /// no tag satisfies them (`K0103`)
+    NoMatch,
+    /// one pre-release and another version asked for (`K0104`)
+    PreReleaseMix,
+}
+
+/// The index in `tags` of the tag the requirements choose.  The pre-release texts of the tags and requirements are
+/// runs of `pool`.
+pub fn select(reqs: []Requirement, tags: []Tag, pool: []u8) SelectError!usize {
+    let first = reqs.get(0) ?? return Err(.NoMatch)
+    if has_pre(reqs) { return exact(reqs, tags, pool) }
+    var floor = first.floor()
+    for r in reqs {
+        if r.major != first.major { return Err(.TwoMajors) }
+        let f = r.floor()
+        if f.compare(&floor, pool) > 0 { floor = f }
+    }
+    var best: ?usize = None
+    for (i, t) in tags.enumerate() {
+        if t.version.pre.is_some() or t.version.major != first.major { continue }
+        if t.version.compare(&floor, pool) < 0 { continue }
+        let lower = match best {
+            Some(b) => t.version.compare(&(tags.get(b) ?? return Err(.NoMatch)).version, pool) < 0,
+            None => true,
+        }
+        if lower { best = Some(i) }
+    }
+    best.ok_or(SelectError.NoMatch)
+}
+
+fn has_pre(reqs: []Requirement) bool {
+    for r in reqs { if r.pre.is_some() { return true } }
+    false
+}
+
+// A pre-release names exactly one tag: every requirement must name that same version.
+fn exact(reqs: []Requirement, tags: []Tag, pool: []u8) SelectError!usize {
+    let first = reqs.get(0) ?? return Err(.NoMatch)
+    let want = first.floor()
+    for r in reqs {
+        if r.pre.is_none() { return Err(.PreReleaseMix) }
+        let v = r.floor()
+        if v.compare(&want, pool) != 0 { return Err(.PreReleaseMix) }
+    }
+    for (i, t) in tags.enumerate() { if t.version.compare(&want, pool) == 0 { return Ok(i) } }
+    Err(.NoMatch)
+}
+
+/// The tags among `names` (strings of the pool, one per tag) that spell a version: others are ignored.  Each
+/// result keeps its name's text.
+pub fn tags_of(names: []Text, pool: []u8, out: &mut List(Tag)) AllocError!void {
+    for n in names {
+        if parse_version(n, text_in(pool, n)) is Some(v) { out.push(Tag { name: n, version: v })? }
+    }
+    Ok()
+}
+
+const POOL: []u8 = "v1.0.0v1.2.0v1.4.2v2.0.0v1.5.0-rcv1.0"
+
+fn tag(start: u32, len: u32) Tag {
+    let name = Text { start, len }
+    Tag {
+        name,
+        version: parse_version(name, text_in(POOL, name))
+            ?? Version { major: 0, minor: 0, patch: 0, pre: None }
+    }
+}
+
+fn req(s: []u8) Requirement {
+    parse_requirement(Text { start: 0, len: 0 }, s)
+        ?? Requirement { major: 0, minor: None, patch: None, pre: None }
+}
+
+fn picked(r: SelectError!usize) ?usize { r.ok() }
+
+fn failed(r: SelectError!usize) ?SelectError {
+    match r {
+        Ok(_) => None,
+        Err(e) => Some(e),
+    }
+}
+
+test "the lowest tag that satisfies the highest requirement is chosen" {
+    let tags = [tag(0, 6), tag(6, 6), tag(12, 6), tag(18, 6)]
+    testing.expect(picked(select(&[req("v1")], &tags, POOL)) == Some(0))?
+    testing.expect(picked(select(&[req("v1.1")], &tags, POOL)) == Some(1))?
+    testing.expect(picked(select(&[req("v1.2.1"), req("v1")], &tags, POOL)) == Some(2))?
+    testing.expect(picked(select(&[req("v1"), req("v1.2.1")], &tags, POOL)) == Some(2))?
+}
+
+test "two majors, no match and pre-release mixes are errors" {
+    let tags = [tag(0, 6), tag(18, 6), tag(24, 12)]
+    testing.expect(
+        failed(select(&[req("v1"), req("v2")], &tags, POOL)) == Some(SelectError.TwoMajors),
+    )?
+    testing.expect(failed(select(&[req("v1.9")], &tags, POOL)) == Some(SelectError.NoMatch))?
+    testing.expect(failed(select(&[req("v3")], &tags, POOL)) == Some(SelectError.NoMatch))?
+}
+
+fn pre_req() Requirement {
+    parse_requirement(Text { start: 24, len: 9 }, "v1.5.0-rc")
+        ?? Requirement { major: 0, minor: None, patch: None, pre: None }
+}
+
+test "a pre-release names exactly one tag" {
+    let tags = [tag(0, 6), tag(24, 9)]
+    testing.expect(picked(select(&[pre_req()], &tags, POOL)) == Some(1))?
+    testing.expect(
+        failed(select(&[pre_req(), req("v1")], &tags, POOL)) == Some(SelectError.PreReleaseMix),
+    )?
+    testing.expect(failed(select(&[pre_req()], &[tag(0, 6)], POOL)) == Some(SelectError.NoMatch))?
+}

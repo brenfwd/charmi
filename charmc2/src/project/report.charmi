@@ -1,0 +1,139 @@
+// project.report: where the package model's diagnostics go.
+//
+// Exports: `Reporter`.
+//
+// The directory's one seam with `diag`: a `Reporter` builds `diag.diagnostic.Diagnostic`s for the file being
+// read (a manifest, a lock) from a code spelled as in `charmc2/data/codes.tsv`, a byte range of that file and a
+// formatted message, and collects them in a `diag.buf.Buf` that the caller hands to the session.
+
+import base.stop.fatal_bug
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import project.problems.Problems
+import project.problems.Range
+import source.files.FileId
+import source.span.Span
+import std.mem
+
+/// The diagnostics of reading one file.  Linear: `finish` hands the buffer on.
+pub const Reporter = linear struct {
+    alloc: Allocator,
+    file: FileId,
+    buf: Buf,
+    // The diagnostic being built: `add_help` may still add to it.
+    pending: ?Builder,
+
+    /// An empty reporter for `file`; the diagnostics live in `alloc` (the job's memory).
+    pub fn init(alloc: Allocator, file: FileId) Reporter {
+        Reporter { alloc, file, buf: Buf.for_file(alloc), pending: None }
+    }
+
+    /// From now on the diagnostics are about `file`.
+    pub fn switch_file(self: &mut Reporter, file: FileId) {
+        self.flush()
+        self.file = file
+    }
+
+    /// Turns the problems a reader recorded into diagnostics, in order.
+    pub fn take(self: &mut Reporter, problems: Problems) void {
+        for p in &problems.list {
+            self.start(p.code, p.range, problems.message_of(&p))
+            if problems.help_of(&p) is Some(h) { self.add_help(fmt("{}", h)) }
+        }
+        problems.deinit()
+    }
+
+    /// Records a problem with a plain message.
+    pub fn report(
+        self: &mut Reporter,
+        @noescape code: []u8,
+        range: Range,
+        @noescape message: []u8,
+    ) void {
+        self.start(code, range, message)
+    }
+
+    /// Records a problem whose message is the formatted `message` (`fmt("..", args)`).
+    pub fn reportf(
+        self: &mut Reporter,
+        @noescape code: []u8,
+        range: Range,
+        comptime M: type,
+        @noescape message: M,
+    ) void {
+        let text = message_of(self.alloc, message.to_string(self.alloc))
+        self.start(code, range, text)
+    }
+
+    /// Gives the last problem reported its help line (formatted like a message).
+    pub fn add_help(self: &mut Reporter, comptime H: type, @noescape help: H) void {
+        let text = message_of(self.alloc, help.to_string(self.alloc))
+        let current = mem.replace(?Builder, &mut self.pending, None)
+        if current is Some(b) {
+            var builder = b
+            builder.help(text)
+            let none = mem.replace(?Builder, &mut self.pending, Some(builder))
+            self.emit(none)
+        }
+    }
+
+    /// The diagnostics so far, in report order.
+    pub fn items(self: &mut Reporter) []Diagnostic {
+        self.flush()
+        self.buf.as_slice()
+    }
+
+    /// The number of errors reported.
+    pub fn error_count(self: &mut Reporter) u32 {
+        self.flush()
+        self.buf.error_count()
+    }
+
+    /// The number of diagnostics with this code.
+    pub fn count_of(self: &mut Reporter, code: []u8) usize {
+        var n: usize = 0
+        for d in self.items() { if d.code.text() == code { n += 1 } }
+        n
+    }
+
+    /// Drops the reporter and what it holds.
+    pub fn deinit(self: Reporter) void { self.finish().deinit() }
+
+    /// Ends the reporter and returns its buffer.
+    pub fn finish(self: Reporter) Buf {
+        let Reporter { alloc: _, file: _, buf, pending } = self
+        var out = buf
+        if pending is Some(b) { out.report(b.finish()) }
+        out
+    }
+
+    fn start(
+        self: &mut Reporter,
+        @noescape code: []u8,
+        range: Range,
+        @noescape message: []u8,
+    ) void {
+        let c = Code.from_text(code) ?? fatal_bug("an unknown diagnostic code")
+        let at = Pos.Abs(Span.init(self.file, range.lo, range.hi))
+        let previous = mem.replace(
+            ?Builder,
+            &mut self.pending,
+            Some(Builder.init(self.alloc, c, at, "", message)),
+        )
+        self.emit(previous)
+    }
+
+    fn flush(self: &mut Reporter) void {
+        let previous = mem.replace(?Builder, &mut self.pending, None)
+        self.emit(previous)
+    }
+
+    // Moves a finished builder's diagnostic into the buffer.
+    fn emit(self: &mut Reporter, builder: ?Builder) void {
+        if builder is Some(b) { self.buf.report(b.finish()) }
+    }
+}
