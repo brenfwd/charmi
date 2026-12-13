@@ -1,0 +1,167 @@
+// interp.run: the interpreter over CIR: the entry point of an evaluation and its design.
+//
+// Exports, each imported by name (`import interp.run.run`): `run`, `Quotas`, `Outcome`, `Reads`.
+// The rest of the surface: `interp.host` (`Host`, `Callee`, `Body`, `MachineOp`, `Answer`,
+// `Site`, `Located`) and `interp.trap` (`Trap`, `Failure`).
+//
+// The interpreter is two things: the compile-time evaluator of the language (chapter 6), which
+// knows nothing of `sema/` and takes what only the compiler knows from a `Host`; and the reference
+// semantics of CIR, against which the low-level IR's evaluator and both back ends are tested.
+// Every instruction of `cir.inst` has one behaviour here, stated below where `cir.inst` leaves it
+// open.
+//
+// The machine
+// -----------
+//
+// One evaluation owns one address space: a byte arena with two shadows.
+//
+//   bytes      the memory, in the target's layout and byte order
+//   init       one flag per byte: written or not
+//   pointers   one entry per pointer-sized, pointer-aligned word: the provenance of the pointer
+//              stored there, or none
+//
+// A **block** is a range of the arena handed out by the evaluation's allocator: the frame of a
+// call, a block of the compile-time heap, a constant brought in from the pool.  Freed ranges are
+// kept in free lists by size and handed out again, so a loop that allocates and frees stays
+// bounded (6.1).  An **object** is what a pointer may reach: a heap block, a constant, one local
+// of a frame, the code of a function, a virtual table.  Each has a record: where it is, how many
+// bytes, whether it may be written, whether it is alive.  A record is named by an index and a
+// generation; freeing an object advances the generation, so a stale pointer never matches.
+//
+// A **pointer** is an address (an unsigned integer of the target's pointer size) and a
+// provenance: the object record it was made from, or none.  The address is a number of the
+// evaluation's own address space: it starts at 64 KiB, is aligned as the target requires, and
+// depends only on the order in which the program made its blocks.  `ptr_to_int` gives the
+// address; `int_to_ptr` gives a pointer without provenance, and so does a pointer whose bytes
+// were read or written piecemeal (a write that overlaps part of a stored pointer leaves the rest
+// as plain bytes).  A null pointer is address 0 without provenance.  Every access through a
+// pointer checks, in this order: it has provenance; the object is alive; the bytes accessed lie
+// inside the object; a write goes to writable memory.  A read of a scalar checks that all its
+// bytes are written.  Each failed check is a `Trap` of its own (`interp.trap`) and ends the
+// evaluation; nothing is read or written first.  Alignment is not checked.
+//
+// A **frame** is the function, the position in its code, and its locals in two forms.  A local
+// whose type is one machine value and whose address is never taken (`Local.register`) is a
+// **register**: 128 bits, a provenance and a written flag, in one array for the whole stack.  The
+// other locals are **memory locals** at fixed offsets of the frame's block, in the layout of
+// their types.  A memory local becomes an object the first time its address is taken; the object
+// dies at the local's `StorageDead` and at the frame's exit, which is how a pointer to a local
+// that is gone is caught.  A place that does not dereference is read and written directly, with
+// no check but the index obligations of its path.
+//
+// **Uninitialized values.**  Copying moves the written flags with the bytes: `Assign`, passing an
+// argument, returning, building an aggregate, `mem.copy` and `slice.copy_from` may all carry
+// bytes that were never written (padding, a `mem.uninit` value).  Every other use of a scalar
+// that is not fully written (an operator, a conversion, a branch, an index, a dereference, a
+// discriminant, freezing) is `Trap.Uninit`.  `move p` copies and then marks `p` unwritten, so a
+// use after a move is caught the same way.
+//
+// **Types without a target layout.**  `type`, `comptime_int`, `comptime_float` and the code
+// types (`Tokens`, `Ast(K)`) are held as a **handle**: the `ValueId` of the interned value, 4
+// bytes aligned to 4.  An aggregate that holds one by value is laid out here, never by
+// `types.layout`: fields in declaration order with C's padding, an enum as a tag and a payload
+// area, with no niche.  Every other type has exactly the target's layout, asked from the host.
+// Arithmetic on `comptime_int` reads the operands' values, computes exactly (128 bits where the
+// result fits, limbs beyond) and interns the result; no other integer type uses big numbers.
+//
+// What each instruction does
+// --------------------------
+//
+// Integers are computed at their declared width.  The checks below are made on every execution
+// whatever the function's `Proofs` say, so the interpreter never trusts an analysis: where an
+// obligation is `Proven` the check cannot fail, where it is `Traps` the failure is the run-time
+// trap, and at compile time each is C0004 (6.1).
+//
+//   Add Sub Mul Neg          the exact result does not fit the type: `Trap.Overflow`
+//   Div Rem                  divisor 0: `Trap.DivisorZero`; `MIN / -1`: `Trap.DivisionOverflow`;
+//                            division truncates toward zero, the remainder has the dividend's sign
+//   Shl Shr                  amount outside `0..bits`: `Trap.ShiftAmount`
+//   an index, `vec.lane`     outside `[0, len)`: `Trap.Index`
+//   Slice                    not `lo <= hi <= len`: `Trap.SliceBounds`
+//   slice.copy_from          lengths differ: `Trap.LenEq`
+//   IntWiden signed to unsigned, ToRange    outside the bounds: `Trap.RangeFit`
+//   a payload projection     the value holds another variant: `Trap.Variant`
+//   Discriminant, SwitchCase, a `bool` read    a tag or byte no value has: `Trap.Invalid`
+//   Unreachable              reached: `Trap.Unreachable`
+//   an indirect call         the pointer is no function, or one of another type: `Trap.Callee`
+//
+// `Discriminant` and `SwitchCase` give the variant's index (of a `@repr(c)` enum: the index of
+// the variant whose number is stored).  A view is two words, the pointer to the value and the
+// pointer to a table object; `linear dyn I` is the box pointer, the allocator and the table.  A
+// `Method` call reads the table, takes member N's function from the host's table of (interface,
+// type behind the view) and passes, in the receiver's position, the first bytes of the view: as
+// many as the function's first parameter has (a pointer for `&self` and `&mut self`, the box for
+// `self`).  A function value is a pointer whose object is the function.
+//
+// The intrinsics: `interp.intrinsic` states each one's result at the edges.  Those 10.1 marks
+// `C0003` are `Trap.RunTimeOnly`; the atomics are the plain read or write they describe; the
+// hints are the identity, `assume(false)` is `Trap.Assume`; `rt.stack_check` counts the live
+// activations of its function against the bound of its `@recursive` attribute.
+//
+// Calls
+// -----
+//
+// The callee of a `Direct` call is asked from the host once per evaluation (`Host.callee`):
+//
+//   Body        CIR with the decisions for its deferred groups: a new frame
+//   Machine     an operation on the evaluation's memory that the interpreter implements itself:
+//               `@comptime_alloc`, `@comptime_free`, `@comptime_slice`, and the four methods of
+//               the page allocator (10.3.4 rule 5)
+//   Answered    a body-less declaration only the host can answer (reflection, `std.meta`,
+//               `std.build`, `std.target`, `@compile_error`, a function it runs natively): the
+//               arguments are frozen, `Host.answer` gives the frozen result or a diagnostic
+//   Template    a generic function whose compile-time arguments the caller computed (6.1): those
+//               arguments are frozen, `Host.instance` gives the instance, and the call goes on
+//               with the other arguments
+//   Extern      an `extern` function: `Trap.Extern` (C0001)
+//
+// Results
+// -------
+//
+// Freezing turns the result local into a `ValueId`, by type: scalars as their values, a struct,
+// tuple, array, vector or closure as an `Aggregate` (bytes as `Bytes`, nothing as `Zst`), an
+// enum, option or error union as a `Case`, a function value as `Fn`.  A reference or a slice
+// makes the memory it reaches a frozen object: the bytes the reference's type (or the slice's
+// elements) cover, frozen by that type; two pointers into one object whose ranges nest share the
+// outer object and differ in offset, so what aliased keeps aliasing.  An empty slice is the
+// pool's one empty slice of its type.  What cannot be a result is a `Trap` at the evaluation's
+// root: an unwritten byte outside padding; a pointer without provenance or to an object that is
+// gone; a pointer into a frame (every frame is gone); a raw pointer; a non-empty `&mut` or
+// `[]mut` (the data becomes read-only); a view; a linear type (C0001); a reference that reaches
+// itself (a frozen object is named by its content); ranges of one object that overlap without
+// nesting.  A union is frozen as its bytes and may hold no pointer.
+//
+// Limits
+// ------
+//
+// Each is a count the program determines, never a measure of this implementation.
+//
+//   steps    one per instruction executed and one per terminator, whatever they cost.  There is
+//            no limit unless the caller gives one (6.1: only a generator has a step limit).
+//   depth    the number of frames; a call that would make one more than the limit is C0002.
+//   memory   the bytes of the live heap blocks, plus the footprint of every memory local that
+//            holds a value: from the first write to it until its `StorageDead` or its frame's
+//            exit.  A returned value is counted once: the callee's frame is released before the
+//            caller's destination is charged.  Registers are free.  The footprint of a type is
+//            its size, except that an array of zero-sized elements counts one byte per element,
+//            and so does a heap block of them.  Exceeding the limit is C0002 at the instruction
+//            that writes or allocates.
+//
+// Speed
+// -----
+//
+// A function is decoded once per evaluation, at its first call, into flat arrays: one fixed-size
+// record per instruction that executes (the groups decided `Skip` and the `Deferred` markers are
+// left out), with every local resolved to a register number or a frame offset, every place to a
+// root, a constant offset and its dynamic steps, every constant scalar to its bits, every type to
+// its class and width, and every jump to a position in the array.  Executing an instruction is
+// one `match` on its record; nothing is allocated.  A call pushes a frame record, extends the
+// register array, takes the frame's block from a free list and copies the arguments from the
+// caller's operands straight into the parameters.
+//
+// Diagnostics
+// -----------
+//
+// A failed evaluation is a `Failure`: the `Trap` with the values that explain it, and the call
+// stack as `Site`s (a function and a span of it), innermost first.  `interp.report` makes the
+// `Diagnostic` from it; the host turns each site into a position and the source text under it.
