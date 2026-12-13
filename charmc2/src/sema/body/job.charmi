@@ -1,0 +1,540 @@
+// sema.body.job: the `checked` query, the one check of an item's code.
+//
+// Exports, each imported by name (`import sema.body.job.check`): `check`, `provide`.
+//
+// THE JOB
+// -------
+//
+// `checked(item)`: take the item's syntax (`ItemSource`) and scopes, its signature (`signature`,
+// or `instance` for an instance), make a `Cx` (`Mode.Const` for a constant or a default,
+// `Mode.Template` when the item is a generic declaration, otherwise `Mode.Code`), bind the
+// parameters (a compile-time parameter of an instance binds `Const` of its argument; of a
+// template, its `TypeKey.Param`), check the body block against the result `Expect` (site
+// `Tail`), `finish`: park the tree in `Pending` unless the check failed, hand the buffer to
+// `db.report`, return the `Check`.  An instance of a template whose definition check failed
+// reports nothing of its own: it reads `checked(template)` and returns failed.  The check runs
+// on a job stack segment of `CHECK_STACK` (`Job.grow_stack_sized`).  `check` is the job function;
+// `sema/wire` registers `checked` with its own `Evaluator`, and `provide` here registers it, for
+// tests, with one that stops at a compile-time region.
+//
+// INFERENCE: BIDIRECTIONAL AND LOCAL
+// ----------------------------------
+//
+// `value(at, want)` dispatches on the syntax kind: one function per kind, exhaustive over
+// `syntax.tree.NodeKind`, the same in every mode (`sema.body.dispatch`).  Kinds that use the
+// expected type: integer, float and char literals; `&[]`, `&[..]`, array and tuple literals;
+// struct literals' fields; `.V` and `.V(..)`; `Ok`/`Err`/`Some`/`None`/`Ok()`; closures; `if`,
+// `match`, blocks and `loop` (into their arms, tails and `break` values); `null`; a variant named
+// as a function value.  Every other kind is inferred, then `convert(node, want)`.  There are no
+// inference variables.  An unsuffixed literal infers as `comptime_int` / `comptime_float` (a
+// folded `Const`); it gets a run-time type at a conversion (the expected type), at an operator
+// from the other operand, or at a binding without a type (`i32` / `f64`).  Arithmetic on two
+// compile-time numbers folds, then converts (T0401 when the folded value does not fit, at the
+// expression).
+//
+// Where the specification lets something later decide a type, the decision is local to one
+// construct and taken by a fixed second pass over its parts.  Checking order is free: evaluation
+// order is a node's child order, never the order nodes were made.
+//
+//   `for i in a..b`, literal bounds     `usize` if the body indexes with `i`, else `i32`; read off
+//                                       the syntax before checking (05:36)
+//   closure without a result type       its tail or first `return`; `!T` when the body uses `?`
+//   `match` arms only `Ok`/`Err`/`None`, the first arm's type from the first later arm that has
+//   no expected type                    one; all constructors: `E!T` from the `Ok` and `Err` arms
+//   `if`/`else` or `match` arms, no     `&[N]T` and `&[M]T` join to `[]T` (the only join)
+//   expected type
+//   array literal, no expected type     elements join as above; `.V` takes its enum from siblings
+//   `&[]` with no expected type         T0002
+//   `impl fn` result                    the first `return` or the tail's closure type
+//
+// COERCIONS
+// ---------
+//
+// One function, `convert(node, want)` (`sema.body.convert`): equal types give the node; `ERROR` on
+// either side gives the node and reports nothing; otherwise the first row of the coercion table
+// whose sites hold `want.why.site` makes one `Convert` node (`implicit`), or the owner named does;
+// no row: T0001 (`Cx.mismatch_with`, with the installed compiler's help for the pair of types).
+// `as` is not a coercion: it is the table of 03:194 (lossless only), T0402 otherwise.
+//
+// PLACES
+// ------
+//
+// `place(at, access)`: a local, field, index, dereference, a payload where tested, a static;
+// mutability from the binding and the path; a value asked as a place becomes `Temp`.  A place used
+// as a value is a `Load` whose `Use` is `Copy` for a copyable type and `Move` otherwise; a move the
+// language forbids (L0106; a linear `a[i]`, I0002) is reported here; whether a value is used after
+// a move is `analysis/linearity`'s.
+//
+// CALLS AND METHODS
+// -----------------
+//
+// The callee first: a function (`signature`), a generic (`generic/` infers the compile-time
+// arguments; the call names an instance), a function value or closure (`closure/`), a builtin
+// (`sema/builtin` rows), a macro (`macro/`'s expansion, checked in place).  Arguments are checked
+// in source order against the parameters (site `Arg`).  Evaluation order: the receiver, then the
+// arguments left to right; for an indirect call the callee value or view first.  A `&mut`
+// argument is `Borrow(Reserved)` (two-phase, 4.4).  A linear operand evaluated before one that may
+// leave early gets a hidden `Let` and a release `Defer` (4.6).  `x.name(args)`: when `x` names a
+// type, `member(T, name)` gives an associated item; otherwise `x` is checked as a place and
+// `member(type of x, name)` answers with its steps, applied as implicit `Deref`s and the receiver's
+// `Borrow` or `Load`.
+//
+// STATEMENTS AND CONTROL FLOW
+// ---------------------------
+//
+// A block is a scope (`sema.body.block`); a statement's value must be discardable (T0905, T0908
+// warnings; linear L0004; a variant alone T0108).  `let`/`var` with a type check the initializer
+// against it, without one infer it and default its literal.  Patterns go to `pattern/`.  `defer`
+// forms and their rules are checked here; what runs at each exit is lowering's.  `if` without
+// `else` is `void`; a diverging expression has type `never`; the statements after it are still
+// checked.  `while` is `Loop` of `If`; `for` is `ForRange`, or `Loop` over the iteration
+// protocol's calls; `break v` only in `loop`.
+//
+// TEMPLATES (6.2)
+// ---------------
+//
+// The definition check is the same walk in `Mode.Template`: each `comptime T: I` or `comptime T:
+// type` is its `TypeKey.Param`.  A construct whose operand is duck-typed is checked only for what
+// linearity needs.  The tree goes to `analysis/linearity` only (L0006), through `sema/wire`.
+//
+// HOW THE SIBLINGS PLUG IN
+// ------------------------
+//
+// `pattern/`, `errset/` and `closure/` are called at the syntax kinds they own with `&mut Cx`; they
+// build their nodes with `cx`, bind locals with `cx.bind`, and check sub-expressions with
+// `cx.value`, `cx.block` and `cx.place`, which come back here.  `generic/`, `iface/`, `macro/`,
+// `comptime/`, `resolve/`, `tyexpr/` and `decl/` are reached through their queries and plain
+// functions.
+//
+// DIAGNOSTICS AND RECOVERY
+// ------------------------
+//
+// A failed sub-expression is an `Error` node of type `ERROR`; a rule that meets `ERROR` reports
+// nothing and gives `ERROR`.  A local whose initializer failed has the type `ERROR`.  A failed
+// query result is used silently.  Statements recover one by one.  The type family always carries
+// both types; where the expected type came from is a label only where the installed compiler
+// places one (`From.Nowhere` for an annotated `let`, a `return` and a body's tail).  A construct
+// not implemented yet is `cx.unimplemented(what)`.  A function that reports builds its text in
+// lists of its own and reports from a `Stop!void` helper, so that nothing it hands the `Cx` is
+// borrowed from it.
+//
+// MEMORY
+// ------
+//
+// Frames, bindings, memos and temporary lists are in the check's `Scratch`, freed when the check
+// returns.  The tree is built over `Host.backing` and owns its lists; `park` keeps it.  The
+// `Check`'s slices are in `db.keep()`.
+//
+// WHAT AN EDIT INVALIDATES
+// ------------------------
+//
+// An edit inside a body changes only `item_body(f)`: `checked(f)` runs again (one check),
+// `error_set(f)` too when `f` infers its set, and `body(f)` lowers the new tree.  Callers stay
+// green: they read `signature` and `error_set`, never `checked` or `body`.  Positions are relative
+// to the item, so every other diagnostic stays valid.
+//
+// SPEED
+// -----
+//
+// 300,000 lines a second per core is the budget (`sema.body.bench` measures it).  Nothing is
+// allocated outside the scratch arena and the tree; no text is formatted unless a diagnostic is
+// reported.
+
+import base.decl.DeclId
+import base.id.Run
+import base.stop.Stop
+import sema.body.answers.DeclSites
+import sema.body.block.type_of
+import sema.body.dispatch.BodyChecker
+import sema.body.names.fn_type
+import sema.ctx.cx.CHECK_STACK
+import sema.ctx.cx.Checker
+import sema.ctx.cx.Cx
+import sema.ctx.cx.Ends
+import sema.ctx.cx.Evaluated
+import sema.ctx.cx.Evaluator
+import sema.ctx.cx.Finished
+import sema.ctx.cx.Parts
+import sema.ctx.cx.Spelling
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Mode
+import sema.ctx.expect.Why
+import sema.ctx.frames.BodyFrame
+import sema.decl.written.module_of
+import sema.queries.checked.Check
+import sema.queries.checked.Checked
+import sema.queries.error_set.ErrorMember
+import sema.queries.host.Host
+import sema.queries.items.ItemSyntax
+import sema.queries.key.DeclKey
+import sema.queries.key.Item
+import sema.queries.signature.Signature
+import sema.query.db.Db
+import sema.query.engine.Engine
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.tree.Body
+import sema.tt.tree.Local
+import sema.tt.tree.Tree
+import std.target as std_target
+import syntax.tree.Node
+import syntax.view.ConstView
+import syntax.view.Decl
+import syntax.view.FnView
+import syntax.view.TestView
+import targets.arch.Arch
+import targets.arch.Os
+import targets.target.Target
+import types.display.Sites
+import types.key.FnKey
+import types.key.FnValue
+import types.key.TypeId
+import types.key.VOID
+import types.key.ValueId
+
+/// Registers the compute of `checked` whose compile-time regions stop as not implemented: for the
+/// tests of this directory and its siblings.  A session registers `sema/wire`'s instead.
+pub fn provide(engine: &mut Engine(Host)) Stop!void { engine.provide(Checked, checked_for_tests) }
+
+fn checked_for_tests(db: &Db(Host), key: &Item) Stop!Check {
+    let regions = NoRegions {}
+    check(db, *key, dyn Evaluator(&regions))
+}
+
+// The evaluator of `provide`: a compile-time region is not implemented without `sema/wire`.
+const NoRegions = struct {
+    fn eval(self: &Self, @noescape cx: &mut Cx, tree: Tree) Stop!Evaluated {
+        _ = self
+        tree.deinit()
+        Err(cx.unimplemented("compile-time regions"))
+    }
+}
+
+/// The check of `item` with `evaluator` for its compile-time regions: the job function of
+/// `checked`.  It parks the tree in `Pending` unless the check failed and reports the
+/// diagnostics into the running computation.
+pub fn check(db: &Db(Host), item: Item, evaluator: dyn &Evaluator) Stop!Check {
+    // The check runs on a stack of its own, whose result holds no reference: it leaves its
+    // result here.
+    var result: ?Check = None
+    db
+        .job()
+        .grow_stack_sized(CHECK_STACK, void, fn |db, item, evaluator, &mut result| (job) Stop!void {
+            _ = job
+            result = Some(check_here(db, item, evaluator)?)
+            Ok()
+        })?
+    let Some(check) = result else { return Err(db.ctx().bug("body: a check left no result")) }
+    Ok(check)
+}
+
+// What kind of code an item's syntax holds.
+const Code = enum {
+    /// A function with a body: its `Fn` node, its result and its `fn` type.
+    Function(Node, TypeId, TypeId),
+    /// A constant: its `Const` node.
+    Constant(Node),
+    /// A test block: its `Test` node.
+    Test(Node),
+    /// A function without a body: nothing to check.
+    Bodiless,
+}
+
+// The check on the job's current stack.
+fn check_here(db: &Db(Host), item: Item, evaluator: dyn &Evaluator) Stop!Check {
+    let .Decl(decl) = item else { return Err(db.ctx().unimplemented("generic instances")) }
+    let host = db.host()
+    let syntax = host.item(db.job(), decl)?
+        ?? return Err(db.ctx().unimplemented("items without syntax"))
+    let code = code_of(db, decl, &syntax)?
+    if code is .Bodiless { return Ok(Check { raised: &[], callees: &[], failed: false }) }
+    check_in(db, Start { decl, syntax, code, evaluator })
+}
+
+// What one check of a declaration starts from.
+const Start = struct {
+    decl: DeclId,
+    syntax: ItemSyntax,
+    code: Code,
+    evaluator: dyn &Evaluator,
+}
+
+// The check that `start` describes, in the job's scratch memory: the tree is parked and the
+// diagnostics reported.  Everything the check borrows comes from `db`, so that what it leaves may
+// be kept in the session.
+fn check_in(db: &Db(Host), start: Start) Stop!Check {
+    let Start { decl, syntax, code, evaluator } = start
+    let host = db.host()
+    let module = module_of(host, decl)
+        ?? return Err(db.ctx().bug("body: an item outside every module"))
+    let index = host.modules.index_of(module)
+        ?? return Err(db.ctx().bug("body: a module without its index"))
+    let sites = DeclSites.init(db)
+    let target = target_of(db)?
+    let spelling = Spelling {
+        target: &target,
+        layouts: host.layouts,
+        sites: dyn Sites(&sites),
+        root: package_of(host, module),
+    }
+    let checker = BodyChecker.init()
+    var cx = Cx.init(Parts {
+        db,
+        item: .Decl(decl),
+        key: host.decls.fingerprint(decl),
+        syntax,
+        scopes: index.scopes(syntax.item),
+        module,
+        mode: if code is .Constant(_) { Mode.Const } else { Mode.Code },
+        checker: dyn Checker(&checker),
+        evaluator,
+        scratch: db.ctx().alloc(),
+        tree: host.backing,
+        facts: host.facts,
+        spelling,
+    })?
+    let main = walk(&mut cx, decl, code) else |stop| {
+        cx.abandon()
+        return Err(stop)
+    }
+    let finished = cx.finish(Ends.from(db), main)
+    cx.abandon()
+    let Finished { tree, buf, check } = finished?
+    if tree is Some(made) {
+        if host.pending.park(.Decl(decl), made) is Err(stop) {
+            buf.deinit()
+            return Err(stop)
+        }
+    }
+    db.report(buf)?
+    copy_check(db.keep(), &check)
+}
+
+// `check` copied into `keep`, value by value: the copy borrows nothing of the check.
+fn copy_check(keep: Allocator, @noescape check: &Check) Stop!Check {
+    var raised = List(ErrorMember).init(keep)
+    errdefer raised.deinit()
+    for member in check.raised {
+        raised.push(ErrorMember {
+            source: member.source,
+            variant: member.variant,
+            payload: member.payload
+        })?
+    }
+    var callees = List(Item).init(keep)
+    errdefer callees.deinit()
+    for callee in check.callees {
+        callees.push(
+            match callee {
+                .Decl(decl) => Item.Decl(decl),
+                .Instance(instance) => Item.Instance(instance),
+            },
+        )?
+    }
+    Ok(Check { raised: raised.leak(), callees: callees.leak(), failed: check.failed })
+}
+
+// The target of the session's settings; the one this compiler runs on when they name none.
+fn target_of(db: &Db(Host)) Stop!Target {
+    let settings = db.host().settings
+    let Some(name) = settings.target else { return host_target(db) }
+    let target = Target.parse(settings.bytes(name))
+        ?? return Err(db.ctx().bug("body: a target the settings did not check"))
+    Ok(target)
+}
+
+// The target this compiler runs on.
+fn host_target(db: &Db(Host)) Stop!Target {
+    let arch: Arch = if std_target.is_aarch64() {
+        .Aarch64
+    } else if std_target.is_wasm32() {
+        .Wasm32
+    } else {
+        .X86_64
+    }
+    let os: Os = if std_target.is_macos() {
+        .Macos
+    } else if std_target.is_wasi() {
+        .Wasi
+    } else {
+        .Linux
+    }
+    let target = Target.from_parts(arch, os)
+        ?? return Err(db.ctx().unimplemented("compiling on this host"))
+    Ok(target)
+}
+
+// The package a module belongs to: the first segment of its path.
+fn package_of(host: &Host, module: DeclId) DeclId {
+    var at = module
+    while host.decls.parent(at) is Some(outer) { at = outer }
+    at
+}
+
+// What `decl`'s syntax holds; what is not checked yet stops as not implemented.
+fn code_of(db: &Db(Host), decl: DeclId, syntax: &ItemSyntax) Stop!Code {
+    let kind = db.host().decl_map.kind(decl)
+        ?? return Err(db.ctx().bug("body: an item no file declares"))
+    let core = Decl.from(syntax.syntax, syntax.node).core
+    match kind {
+        .Fn => function_code(db, decl, core),
+        .Const => Ok(.Constant(core)),
+        .Test => Ok(.Test(core)),
+        .ExternFn => Ok(.Bodiless),
+        .Family | .Bench | .Fuzz | .Closure | .LocalConst | .TypeBody => {
+            Err(db.ctx().unimplemented("checking this kind of item"))
+        },
+    }
+}
+
+// A function's code: its result and `fn` type, when its head needs no compile-time argument.
+fn function_code(db: &Db(Host), decl: DeclId, core: Node) Stop!Code {
+    let sig = db.get(Signature, DeclKey.from(decl))?
+    if not sig.has_body { return Ok(.Bodiless) }
+    if sig.form != .Plain {
+        return Err(db.ctx().unimplemented("inferred error sets and `impl fn` results"))
+    }
+    let host = db.host()
+    let Some(ty) = fn_type(db.ctx(), host.decls, host.pool, sig)? else {
+        return Err(db.ctx().unimplemented("generic functions"))
+    }
+    let result = sig.result ?? return Err(db.ctx().unimplemented("generic functions"))
+    Ok(.Function(core, result, ty))
+}
+
+// Checks the item's code into the tree: its body, with its parameters bound.
+fn walk(@noescape cx: &mut Cx, decl: DeclId, code: Code) Stop!Body {
+    match code {
+        .Function(core, result, ty) => function_body(cx, decl, core, result, ty),
+        .Constant(core) => constant_body(cx, decl, core),
+        .Test(core) => test_body(cx, decl, core),
+        .Bodiless => Err(cx.ctx().bug("body: a function without a body is not checked")),
+    }
+}
+
+// A function: its parameters bound to locals of the tree, its body checked against its result.
+fn function_body(
+    @noescape cx: &mut Cx,
+    decl: DeclId,
+    core: Node,
+    result: TypeId,
+    ty: TypeId,
+) Stop!Body {
+    let syn = cx.source().syntax
+    let Some(view) = FnView.from(syn, core) else {
+        return Err(cx.ctx().bug("body: a function without its node"))
+    }
+    let Some(body) = view.body() else {
+        return Err(cx.ctx().bug("body: a function without its body"))
+    }
+    defer var params = List(Node).init(cx.scratch())
+    if view.params() is Some(written) { for param in written.iter() { params.push(param)? } }
+    let params = bind_params(cx, decl, params.as_slice())?
+    let root = body_root(cx, body, result)?
+    Ok(Body { name: function_value(cx, decl, ty)?, params, result, root, closure: None })
+}
+
+// Binds each parameter to a local of the tree, of the type its signature gives.
+fn bind_params(@noescape cx: &mut Cx, decl: DeclId, params: []Node) Stop!Run(LocalId) {
+    var first: ?LocalId = None
+    for (at, param) in params.enumerate() {
+        let ty = param_type(cx, decl, at)?
+        let Some(declared) = cx.declared(param) else {
+            return Err(cx.ctx().bug("body: a parameter the index did not declare"))
+        }
+        let name = cx.source().scopes.local(declared).name
+        let origin = cx.origin(param)
+        let local = cx.local(Local {
+            name: Some(name),
+            ty,
+            syntax: origin.syntax,
+            source: origin.source,
+            kind: .Param,
+            mutable: false,
+        })?
+        if first is None { first = Some(local) }
+        cx.bind(declared, .Local(local))?
+    }
+    let Some(start) = first else { return Ok(Run(LocalId).empty()) }
+    Ok(Run(LocalId).init(start, params.len.truncate(u32)))
+}
+
+// The type the signature of `decl` gives its parameter `at`.
+fn param_type(cx: &Cx, decl: DeclId, at: usize) Stop!TypeId {
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    let Some(param) = sig.params.get(at) else {
+        return Err(cx.ctx().bug("body: a parameter the signature does not have"))
+    }
+    param.ty.ok_or(cx.ctx().unimplemented("generic functions"))
+}
+
+// The body block checked against `result`, as the code of one function.
+fn body_root(@noescape cx: &mut Cx, body: Node, result: TypeId) Stop!NodeId {
+    let want = Expect.init(result, Why.rule(.Tail))
+    cx.enter_body(BodyFrame.init(want, .Plain, None))?
+    let root = cx.block(body, want)?
+    _ = cx.leave_body()?
+    Ok(root)
+}
+
+// The function reference `decl` defines, of type `ty`.
+fn function_value(cx: &Cx, decl: DeclId, ty: TypeId) Stop!ValueId {
+    let host = cx.host()
+    host.pool.intern_value(cx.ctx(), host.decls, .Fn(FnValue { ty, target: .Decl(decl) }))
+}
+
+// The reference of the nullary function a constant's initializer or a test runs as.
+fn nullary_value(cx: &Cx, decl: DeclId, result: TypeId) Stop!ValueId {
+    let host = cx.host()
+    let ty = host.pool.intern_type(cx.ctx(), host.decls, .Fn(FnKey {
+        params: &[],
+        result,
+        conv: .Charmi,
+        variadic: false
+    }))?
+    function_value(cx, decl, ty)
+}
+
+// A constant: its initializer, checked against its type when it has one, compile-time code.
+fn constant_body(@noescape cx: &mut Cx, decl: DeclId, core: Node) Stop!Body {
+    let syn = cx.source().syntax
+    let Some(view) = ConstView.from(syn, core) else {
+        return Err(cx.ctx().bug("body: a constant without its node"))
+    }
+    let Some(value) = view.value() else {
+        return Err(cx.ctx().bug("body: a constant without a value"))
+    }
+    let want = match view.ty() {
+        Some(written) => Expect.init(type_of(cx, written)?, Why.rule(.Let)),
+        None => Expect.infer(),
+    }
+    cx.enter_body(BodyFrame.init(want, .Plain, None))?
+    let root = cx.value(value, want)?
+    _ = cx.leave_body()?
+    let result = cx.tree().ty(root)
+    Ok(Body {
+        name: nullary_value(cx, decl, result)?,
+        params: Run(LocalId).empty(),
+        result,
+        root,
+        closure: None
+    })
+}
+
+// A test block without parameters: its body, of type `void`.
+fn test_body(@noescape cx: &mut Cx, decl: DeclId, core: Node) Stop!Body {
+    let syn = cx.source().syntax
+    let Some(view) = TestView.from(syn, core) else {
+        return Err(cx.ctx().bug("body: a test without its node"))
+    }
+    if view.params() is Some(_) { return Err(cx.unimplemented("test blocks with parameters")) }
+    let Some(body) = view.body() else { return Err(cx.ctx().bug("body: a test without its body")) }
+    let root = body_root(cx, body, VOID)?
+    Ok(Body {
+        name: nullary_value(cx, decl, VOID)?,
+        params: Run(LocalId).empty(),
+        result: VOID,
+        root,
+        closure: None
+    })
+}

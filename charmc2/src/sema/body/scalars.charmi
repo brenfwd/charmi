@@ -1,0 +1,410 @@
+// sema.body.scalars: integer, float, character, byte, bool, string and `null` literals.
+//
+// Exports, each imported by name (`import sema.body.scalars.int_literal`): `int_literal`,
+// `float_literal`, `char_literal`, `byte_literal`, `bool_literal`, `string_literal`,
+// `null_literal`.
+//
+// The literals that use the expected type (2.4, 3.5): an unsuffixed integer or float literal is a
+// `comptime_int` / `comptime_float` constant, folded at once into the integer or float type the
+// context expects (through its options: `?i32` folds into `i32`, then wraps), into `i32` / `f64`
+// where a binding without a type asks for a default (an `Expect` with no type at site `Let`), and
+// otherwise left compile-time for `convert`.  A character literal is a `u32` that any integer type
+// holding it takes.  A suffixed literal has its suffix's type.  A string literal is a reference to
+// its frozen bytes, `&[N]u8`.  `null` is the empty value of a nullable raw pointer `?*T`, so it
+// has a type only where one is expected.
+
+import base.stop.Stop
+import sema.body.convert.fold_float
+import sema.body.convert.fold_int
+import sema.body.convert.push_text
+import sema.body.convert.report_int_range
+import sema.body.numbers.Num
+import sema.body.numbers.fits
+import sema.body.numbers.read_float
+import sema.body.numbers.read_int
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.tt.ids.NodeId
+import sema.tt.node.Const
+import syntax.tree.Node
+import types.key.BOOL
+import types.key.BigValue
+import types.key.BytesValue
+import types.key.COMPTIME_FLOAT
+import types.key.COMPTIME_INT
+import types.key.CaseValue
+import types.key.ERROR
+import types.key.FloatKind
+import types.key.FloatValue
+import types.key.IntKind
+import types.key.IntValue
+import types.key.NONE_CASE
+import types.key.PointerValue
+import types.key.TypeId
+import types.key.U32
+import types.key.U8
+import types.key.ValueId
+import types.key.ValueKey
+import types.key.int_type
+
+/// An integer literal.
+pub fn int_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let text = token_text(cx, at)
+    defer var limbs = List(u64).init(cx.scratch())
+    let Some(read) = read_int(text, &mut limbs) else { return cx.error_node(at) }
+    let value = integer_constant(cx, &read.value)?
+    if read.suffix is Some(kind) { return suffixed(cx, at, value, &read.value, kind, want) }
+    if int_goal(cx, want) is Some(kind) {
+        let folded = fold_int(cx, at, value, kind, None, .Integer)?
+        return cx.convert(folded, want)
+    }
+    if defaults(want) { return fold_int(cx, at, value, .I32, None, .Integer) }
+    let made = cx.node(COMPTIME_INT, at, .Const(Const { value, decl: None }))?
+    cx.convert(made, want)
+}
+
+// A literal with a suffix has its suffix's type even when its value does not fit (T0401): the
+// installed compiler then reports a mismatch with the expected type as well.
+fn suffixed(
+    @noescape cx: &mut Cx,
+    at: Node,
+    value: ValueId,
+    num: &Num,
+    kind: IntKind,
+    want: Expect,
+) Stop!NodeId {
+    let ty = int_type(kind)
+    let made = if fits(num, kind) {
+        fold_int(cx, at, value, kind, None, .Integer)?
+    } else {
+        report_int_range(cx, at, value, kind, .Integer)?
+        let host = cx.host()
+        let wrapped = host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty, bits: 0 }))?
+        cx.node(ty, at, .Const(Const { value: wrapped, decl: None }))?
+    }
+    cx.convert(made, want)
+}
+
+// The `comptime_int` value of `num`.
+fn integer_constant(cx: &Cx, num: &Num) Stop!ValueId {
+    let host = cx.host()
+    if num.fits_i128() {
+        let key = ValueKey.Int(IntValue { ty: COMPTIME_INT, bits: num.bits() })
+        return host.pool.intern_value(cx.ctx(), host.decls, key)
+    }
+    let pair = [num.low.truncate(u64), (num.low >> 64).truncate(u64)]
+    let limbs = if num.is_wide() { num.limbs } else { pair.slice(0, pair.len) ?? &[] }
+    host.pool.intern_value(cx.ctx(), host.decls, .Big(BigValue { negative: num.negative, limbs }))
+}
+
+// True where a literal takes its default type: a binding without a type.
+fn defaults(want: Expect) bool { want.ty is None and want.why.site == .Let }
+
+// The integer type the context expects, through its options.
+fn int_goal(cx: &Cx, want: Expect) ?IntKind {
+    var ty = want.ty?
+    loop {
+        match cx.pool().type_key(ty) {
+            .Int(kind) => return Some(kind),
+            .Option(payload) => { ty = payload },
+            _ => return None,
+        }
+    }
+}
+
+// The float type the context expects, through its options.
+fn float_goal(cx: &Cx, want: Expect) ?FloatKind {
+    var ty = want.ty?
+    loop {
+        match cx.pool().type_key(ty) {
+            .Float(kind) => return Some(kind),
+            .Option(payload) => { ty = payload },
+            _ => return None,
+        }
+    }
+}
+
+/// A float literal.
+pub fn float_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let text = token_text(cx, at)
+    let Some((number, suffix)) = read_float(cx.scratch(), text) else { return cx.error_node(at) }
+    let goal = match suffix {
+        Some(narrow) => Some(if narrow { FloatKind.F32 } else { FloatKind.F64 }),
+        None => if defaults(want) { Some(FloatKind.F64) } else { float_goal(cx, want) },
+    }
+    if goal is Some(kind) {
+        let folded = fold_float(cx, at, number, kind, None)?
+        return cx.convert(folded, want)
+    }
+    let host = cx.host()
+    let key = ValueKey.Float(FloatValue { ty: COMPTIME_FLOAT, bits: number.bit_cast(u64) })
+    let value = host.pool.intern_value(cx.ctx(), host.decls, key)?
+    let made = cx.node(COMPTIME_FLOAT, at, .Const(Const { value, decl: None }))?
+    cx.convert(made, want)
+}
+
+/// A character literal: a `u32` that an expected integer type holding it takes (T0401).
+pub fn char_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let text = token_text(cx, at)
+    let Some(point) = char_value(text.slice(1, text.len - 1) ?? "") else {
+        return cx.error_node(at)
+    }
+    let value = int_value(cx, U32, point as u128)?
+    if int_goal(cx, want) is Some(kind) {
+        let folded = fold_int(cx, at, value, kind, None, .Char)?
+        return cx.convert(folded, want)
+    }
+    let made = cx.node(U32, at, .Const(Const { value, decl: None }))?
+    cx.convert(made, want)
+}
+
+/// A byte literal `b'a'`: a `u8`.
+pub fn byte_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let text = token_text(cx, at)
+    let Some(point) = char_value(text.slice(2, text.len - 1) ?? "") else {
+        return cx.error_node(at)
+    }
+    if point > 0xFF { return cx.error_node(at) }
+    let value = int_value(cx, U8, point as u128)?
+    let made = cx.node(U8, at, .Const(Const { value, decl: None }))?
+    cx.convert(made, want)
+}
+
+/// `true` or `false`.
+pub fn bool_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let host = cx.host()
+    let value = host.pool.intern_value(cx.ctx(), host.decls, .Bool(token_text(cx, at) == "true"))?
+    let made = cx.node(BOOL, at, .Const(Const { value, decl: None }))?
+    cx.convert(made, want)
+}
+
+/// A string literal (`"..."`, the `\\` lines of a multiline string, `x"..."`): a reference to its
+/// frozen bytes, `&[N]u8`.
+pub fn string_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    defer var bytes = List(u8).init(cx.scratch())
+    let syn = cx.source().syntax
+    let read = match syn.kind(at) {
+        .HexLit => hex_bytes(token_text(cx, at), &mut bytes),
+        .RawStrLit => raw_lines(cx, at, &mut bytes),
+        _ => unescape(inner_of(token_text(cx, at)), &mut bytes),
+    }
+    if not read? { return cx.error_node(at) }
+    let host = cx.host()
+    let ctx = cx.ctx()
+    let array = host.pool.array_of(U8, bytes.len() as u64)?
+    let frozen = host.pool.intern_value(ctx, host.decls, .Bytes(BytesValue {
+        ty: array,
+        bytes: bytes.as_slice()
+    }))?
+    let reference = host.pool.ref_to(array, false)?
+    let pointer = PointerValue { ty: reference, base: .Frozen(frozen), offset: 0 }
+    let value = host.pool.intern_value(ctx, host.decls, .Pointer(pointer))?
+    let made = cx.node(reference, at, .Const(Const { value, decl: None }))?
+    cx.convert(made, want)
+}
+
+/// `null`: where `?*T` is expected, its `None`; T0002 where nothing is, T0001 elsewhere.
+pub fn null_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    if want.ty is None {
+        report_null_unknown(cx, at)?
+        return cx.error_node(at)
+    }
+    let ty = want.ty ?? ERROR
+    if ty == ERROR { return cx.error_node(at) }
+    let pool = cx.pool()
+    if pool.type_key(ty) is .Option(payload) and pool.type_key(payload) is .Ptr(_) {
+        let host = cx.host()
+        let none = ValueKey.Case(CaseValue { ty, index: NONE_CASE, payload: None })
+        let value = host.pool.intern_value(cx.ctx(), host.decls, none)?
+        return cx.node(ty, at, .Const(Const { value, decl: None }))
+    }
+    defer var help = List(u8).init(cx.scratch())
+    null_help(cx, ty, &mut help)?
+    cx.mismatch_with(at, .Text("`null`"), want, Some(help.as_slice()))
+}
+
+// T0002: `null` where no type is expected.
+fn report_null_unknown(@noescape cx: &mut Cx, at: Node) Stop!void {
+    let built = cx.diag(.TypeNotInferred, at, "type unknown", "cannot infer the type of `null`")?
+    var made = built
+    made.help("give it a nullable pointer type: `let p: ?*u8 = null`")
+    cx.report(made.finish())
+    Ok()
+}
+
+// The help of T0001 for `null` where `ty` is expected.
+fn null_help(@noescape cx: &mut Cx, ty: TypeId, out: &mut List(u8)) Stop!void {
+    if not (cx.pool().type_key(ty) is .Ptr(_)) {
+        return Ok(out.extend_from_slice("`null` is the value of nullable raw pointer types `?*T`")?)
+    }
+    let alloc = cx.scratch()
+    defer var shown = List(u8).init(alloc)
+    cx.write_type(&mut shown, ty)?
+    let name = shown.as_slice()
+    push_text(
+        alloc,
+        out,
+        fmt("`{}` is never null; use `?{}` for a pointer that may be null", name, name).to_string(
+            alloc,
+        ),
+    )
+}
+
+// The interned integer `bits` of type `ty`.
+fn int_value(cx: &Cx, ty: TypeId, bits: u128) Stop!ValueId {
+    let host = cx.host()
+    host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty, bits }))
+}
+
+// The text of the literal's token.
+fn token_text(cx: &Cx, at: Node) []u8 {
+    let syn = cx.source().syntax
+    syn.token_text(syn.main_token(at))
+}
+
+// The text between a literal's quotes.
+fn inner_of(text: []u8) []u8 { text.slice(1, text.len - 1) ?? "" }
+
+// The code point a character literal's text between its quotes spells: one character or one
+// escape.
+fn char_value(text: []u8) ?u32 {
+    var at: usize = 0
+    let point = next_char(text, &mut at)?
+    if at != text.len { return None }
+    Some(point)
+}
+
+// The character or escape at `at`, which moves past it.
+fn next_char(text: []u8, at: &mut usize) ?u32 {
+    let first = *(text.get(*at) ?? return None)
+    if first != b'\\' { return decode_utf8(text, at) }
+    let kind = *(text.get(*at + 1) ?? return None)
+    *at += 2
+    match kind {
+        b'n' => Some(0x0A),
+        b't' => Some(0x09),
+        b'r' => Some(0x0D),
+        b'0' => Some(0),
+        b'\\' | b'\'' | b'"' | b'{' | b'}' => Some(kind as u32),
+        b'x' => {
+            let high = hex_digit(*(text.get(*at) ?? return None))?
+            let low = hex_digit(*(text.get(*at + 1) ?? return None))?
+            *at += 2
+            Some(high << 4 | low)
+        },
+        b'u' => unicode_escape(text, at),
+        _ => None,
+    }
+}
+
+// `\u{XXXX}` after its `\u`.
+fn unicode_escape(text: []u8, at: &mut usize) ?u32 {
+    if *(text.get(*at) ?? return None) != b'{' { return None }
+    *at += 1
+    var point: u32 = 0
+    var digits: u32 = 0
+    loop {
+        let c = *(text.get(*at) ?? return None)
+        *at += 1
+        if c == b'}' { break }
+        if digits == MAX_ESCAPE_DIGITS { return None }
+        point = point << 4 | hex_digit(c)?
+        digits += 1
+    }
+    if digits == 0 or point > MAX_CODE_POINT { return None }
+    Some(point)
+}
+
+// The hex digits a `\u{..}` escape may have, and the largest code point.
+const MAX_ESCAPE_DIGITS: u32 = 6
+const MAX_CODE_POINT: u32 = 0x10FFFF
+
+fn hex_digit(c: u8) ?u32 {
+    if c >= b'0' and c <= b'9' { return Some((c - b'0') as u32) }
+    if c >= b'a' and c <= b'f' { return Some((c - b'a' + 10) as u32) }
+    if c >= b'A' and c <= b'F' { return Some((c - b'A' + 10) as u32) }
+    None
+}
+
+// The UTF-8 character at `at`, which moves past it.
+fn decode_utf8(text: []u8, at: &mut usize) ?u32 {
+    let first = *(text.get(*at) ?? return None) as u32
+    let (len, lead) = if first < 0x80 {
+        (1usize, first)
+    } else if first >> 5 == 0b110 {
+        (2usize, first & 0x1F)
+    } else if first >> 4 == 0b1110 {
+        (3usize, first & 0x0F)
+    } else {
+        (4usize, first & 0x07)
+    }
+    var point = lead
+    for i in 1..len { point = point << 6 | (*(text.get(*at + i) ?? return None) as u32 & 0x3F) }
+    *at += len
+    Some(point)
+}
+
+// The bytes of a string literal's text between its quotes, its escapes read.
+fn unescape(text: []u8, out: &mut List(u8)) Stop!bool {
+    var at: usize = 0
+    while text.get(at) is Some(byte) {
+        if *byte != b'\\' {
+            out.push(*byte)?
+            at += 1
+            continue
+        }
+        let unicode = if text.get(at + 1) is Some(next) { *next == b'u' } else { false }
+        let Some(point) = next_char(text, &mut at) else { return Ok(false) }
+        if unicode { push_utf8(out, point)? } else { out.push(point.truncate(u8))? }
+    }
+    Ok(true)
+}
+
+// Appends the UTF-8 encoding of `point`.
+fn push_utf8(out: &mut List(u8), point: u32) Stop!void {
+    if point < 0x80 { return Ok(out.push(point.truncate(u8))?) }
+    if point < 0x800 {
+        out.push((0xC0 | point >> 6).truncate(u8))?
+    } else if point < 0x10000 {
+        out.push((0xE0 | point >> 12).truncate(u8))?
+        out.push((0x80 | point >> 6 & 0x3F).truncate(u8))?
+    } else {
+        out.push((0xF0 | point >> 18).truncate(u8))?
+        out.push((0x80 | point >> 12 & 0x3F).truncate(u8))?
+        out.push((0x80 | point >> 6 & 0x3F).truncate(u8))?
+    }
+    Ok(out.push((0x80 | point & 0x3F).truncate(u8))?)
+}
+
+// The bytes of `x"de ad"`: hex-digit pairs, blanks between them.
+fn hex_bytes(text: []u8, out: &mut List(u8)) Stop!bool {
+    let inner = text.slice(2, text.len - 1) ?? return Ok(false)
+    var high: ?u32 = None
+    for c in inner {
+        if c == b' ' or c == b'\t' or c == b'\n' or c == b'\r' {
+            if high is Some(_) { return Ok(false) }
+            continue
+        }
+        let digit = hex_digit(c) ?? return Ok(false)
+        if high is Some(first) {
+            out.push((first << 4 | digit).truncate(u8))?
+            high = None
+        } else {
+            high = Some(digit)
+        }
+    }
+    Ok(high is None)
+}
+
+// The bytes of a multiline string: the text after each line's `\\`, joined by newlines.
+fn raw_lines(cx: &Cx, at: Node, out: &mut List(u8)) Stop!bool {
+    let syn = cx.source().syntax
+    var first = true
+    for tok in syn.tokens(at).iter() {
+        let text = syn.token_text(tok)
+        if not first { out.push(b'\n')? }
+        first = false
+        out.extend_from_slice(text.slice(2, text.len) ?? "")?
+    }
+    Ok(true)
+}

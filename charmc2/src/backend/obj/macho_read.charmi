@@ -9,6 +9,8 @@
 // the descriptors' section, their relocations and `__tlv_bootstrap` are not listed.  A section's
 // name is `SEGMENT,SECTION`.  Implicit addends are taken out of the patched fields, which then
 // read as zero, and an `ARM64_RELOC_ADDEND` record gives its addend to the relocation after it.
+// An `ARM64_RELOC_SUBTRACTOR` and the `ARM64_RELOC_UNSIGNED` after it, the difference of two
+// addresses that clang writes in `__eh_frame`, are one relocation with a `minus`.
 // The structures are those of Apple's `<mach-o/loader.h>`, `<mach-o/nlist.h>`,
 // `<mach-o/reloc.h>` and `<mach-o/arm64/reloc.h>`.
 
@@ -25,6 +27,7 @@ import backend.obj.macho.ARM64_RELOC_GOT_LOAD_PAGE21
 import backend.obj.macho.ARM64_RELOC_GOT_LOAD_PAGEOFF12
 import backend.obj.macho.ARM64_RELOC_PAGE21
 import backend.obj.macho.ARM64_RELOC_PAGEOFF12
+import backend.obj.macho.ARM64_RELOC_SUBTRACTOR
 import backend.obj.macho.ARM64_RELOC_TLVP_LOAD_PAGE21
 import backend.obj.macho.ARM64_RELOC_TLVP_LOAD_PAGEOFF12
 import backend.obj.macho.ARM64_RELOC_UNSIGNED
@@ -368,24 +371,49 @@ const R_INFO_AT: u64 = 4
 const FIELD_32: u64 = 4
 const FIELD_64: u64 = 8
 
+// What a record leaves for the record after it: an `ARM64_RELOC_ADDEND`'s addend, or an
+// `ARM64_RELOC_SUBTRACTOR`'s subtrahend, which the `ARM64_RELOC_UNSIGNED` at the same field and of
+// the same length must follow (arm64/reloc.h).
+const Pending = enum {
+    Addend(i64),
+    Minus(Minus),
+}
+
+// The subtrahend of a pair: its target, the address its implicit addend counts from, and the
+// field it patches.
+const Minus = struct {
+    to: ReadTarget,
+    base: i64,
+    address: u32,
+    length: u32,
+}
+
 fn read_relocs(r: &MachReader, file: &mut ObjectFile) ReadError!void {
     for (i, h) in r.headers.as_slice().enumerate() {
         let id = *(r.ids.get(i) ?? return Err(.BadIndex))
         let section = id ?? continue
         let records = r.input.slice(h.reloff as u64, h.nreloc as u64 * RELOC_SIZE)?
-        var pending: ?i64 = None
+        var pending: ?Pending = None
         var at: u64 = 0
         while at < records.len as u64 {
             let address = r.input.u32_at(h.reloff as u64 + at)?
             let info = Info.decode(r.input.u32_at(h.reloff as u64 + at + R_INFO_AT)?)
             at += RELOC_SIZE
             if address & R_SCATTERED != 0 { return Err(.Unsupported) }
+            // A record that leaves something for the next one must not follow another.
+            let leaves = info.typ == ARM64_RELOC_ADDEND or info.typ == ARM64_RELOC_SUBTRACTOR
+            if leaves and pending is Some(_) { return Err(.BadRelocation) }
             if info.typ == ARM64_RELOC_ADDEND {
-                if pending is Some(_) { return Err(.BadRelocation) }
-                pending = Some(sign_extend_24(info.symbolnum))
+                pending = Some(.Addend(sign_extend_24(info.symbolnum)))
                 continue
             }
-            file.add_reloc(read_reloc(r, file, &h, section, address as u64, &info, pending)?)?
+            if info.typ == ARM64_RELOC_SUBTRACTOR {
+                let (to, base) = reloc_target(r, &info)?
+                pending = Some(.Minus(Minus { to, base, address, length: info.length }))
+                continue
+            }
+            let read = read_reloc(r, file, &h, section, address as u64, &info, pending)?
+            file.add_reloc(read)?
             pending = None
         }
         if pending is Some(_) { return Err(.BadRelocation) }
@@ -406,7 +434,7 @@ fn read_reloc(
     section: ReadSectionId,
     offset: u64,
     info: &Info,
-    pending: ?i64,
+    pending: ?Pending,
 ) ReadError!ReadReloc {
     let width = 1u64.shl_wrapping(info.length)
     let end = offset.checked_add(width) ?? return Err(.BadIndex)
@@ -415,10 +443,29 @@ fn read_reloc(
     let (to, base) = reloc_target(r, info)?
     let kind = macho_kind_of(info, if width == FIELD_32 { r.input.u32_at(field_at)? } else { 0 })
     if info.typ != ARM64_RELOC_UNSIGNED {
-        if pending is Some(_) and not takes_addend(info.typ) { return Err(.BadRelocation) }
-        return Ok(ReadReloc { section, offset, raw: info.typ, kind, to, addend: pending ?? 0 })
+        let addend = match pending {
+            None => 0,
+            Some(.Addend(addend)) => if takes_addend(info.typ) {
+                addend
+            } else {
+                return Err(.BadRelocation)
+            },
+            Some(.Minus(_)) => return Err(.BadRelocation),
+        }
+        return Ok(ReadReloc { section, offset, raw: info.typ, kind, to, addend })
     }
-    if pending is Some(_) { return Err(.BadRelocation) }
+    // The implicit addend of a pair counts from both targets' addresses: `to - minus + field`.
+    var minus: ?ReadTarget = None
+    var from = base
+    match pending {
+        None => {},
+        Some(.Addend(_)) => return Err(.BadRelocation),
+        Some(.Minus(m)) => {
+            if m.address as u64 != offset or m.length != info.length { return Err(.BadRelocation) }
+            minus = Some(m.to)
+            from = base -% m.base
+        },
+    }
     let field = if width == FIELD_64 {
         r.input.u64_at(field_at)?.bit_cast(i64)
     } else if width == FIELD_32 {
@@ -427,7 +474,7 @@ fn read_reloc(
         return Err(.BadRelocation)
     }
     clear_field(file, section, offset, width)
-    Ok(ReadReloc { section, offset, raw: info.typ, kind, to, addend: field -% base })
+    Ok(ReadReloc { section, offset, raw: info.typ, kind, to, addend: field -% from, minus })
 }
 
 // The target, and the address an implicit addend counts from (a section's, for a section target).

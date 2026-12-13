@@ -1,0 +1,301 @@
+// backend.x86_64.asm_test: instructions read from the Intel syntax, for tables of test cases.
+//
+// Exports, each imported by name (`import backend.x86_64.asm_test.parse`): `parse`, `ParseError`.
+//
+// The syntax is the one `llvm-mc` reads with `.intel_syntax noprefix`, for what the encoder's
+// forms take: `mov rax, qword ptr [rbx + rcx*8 - 16]`, `lock cmpxchg dword ptr [rdi], esi`,
+// `mov eax, dword ptr fs:[foo@TPOFF]`, `call qword ptr [rip + foo@GOTPCREL]`, `movabs rax,
+// offset foo + 8`, `call foo`.  Two spellings are the tables' own, because the Intel syntax has
+// no way to write a branch distance: `jne short D` and `jmp near D` (rel8 and rel32), where D is
+// the field's value, the distance from the end of the instruction.
+//
+// The operand size of the instruction is the size of its first operand that has one (a general
+// register, a memory operand's `ptr`), else 64 bits.  Symbols are named; `parse` numbers them by their
+// position in the list it is given.
+
+import backend.lir.inst.Scale
+import backend.lir.inst.SymbolId
+import backend.x86_64.encode.Base
+import backend.x86_64.encode.Disp
+import backend.x86_64.encode.Index
+import backend.x86_64.encode.Inst
+import backend.x86_64.encode.Mem
+import backend.x86_64.encode.Operand
+import backend.x86_64.forms.ALL_OPS
+import backend.x86_64.forms.Cc
+import backend.x86_64.forms.MAX_OPERANDS
+import backend.x86_64.forms.Op
+import backend.x86_64.registers.Gpr
+import backend.x86_64.registers.Size
+import backend.x86_64.registers.Xmm
+import std.mem
+import std.str
+import std.str.parse.parse_int
+import std.testing.expect
+
+/// Why a line does not read as an instruction.
+pub const ParseError = enum {
+    /// a mnemonic no form has
+    UnknownMnemonic,
+    /// an operand that is not a register, an immediate, an address, a distance or a symbol
+    BadOperand,
+    /// a symbol that is not in the list
+    UnknownSymbol,
+    /// more operands than an instruction has
+    TooManyOperands,
+}
+
+// An operand and the size its text says, if any (`eax`, `dword ptr`).
+const Parsed = struct {
+    operand: Operand,
+    size: ?Size,
+}
+
+/// The instruction `line` spells.  `symbols` names the symbols: `SymbolId` k is `symbols[k]`.
+pub fn parse(line: []u8, symbols: [][]u8) ParseError!Inst {
+    var rest = str.trim(line)
+    var lock = false
+    if strip_prefix(rest, "lock ") is Some(after) {
+        lock = true
+        rest = after
+    }
+    // `rep movsb` is one mnemonic.
+    let split = if mem.starts_with(u8, rest, "rep ") {
+        rest.len
+    } else {
+        mem.index_of(u8, rest, b' ') ?? rest.len
+    }
+    let mnemonic = rest.slice(0, split) ?? rest
+    var parsed: [MAX_OPERANDS]?Parsed = [None] ** MAX_OPERANDS
+    var count: usize = 0
+    if split < rest.len {
+        for text in str.split(rest.slice(split + 1, rest.len) ?? "", b',') {
+            let slot = parsed.get_mut(count) ?? return Err(.TooManyOperands)
+            *slot = Some(operand(str.trim(text), symbols)?)
+            count += 1
+        }
+    }
+    let (op, fixed) = operation(mnemonic, &parsed)?
+    var inst = Inst.of0(op, fixed ?? size_of(&parsed))
+    inst.lock = lock
+    for i in 0..MAX_OPERANDS {
+        let slot = inst.operands.get_mut(i) ?? continue
+        if *(parsed.get(i) ?? continue) is Some(p) { *slot = Some(p.operand) }
+    }
+    Ok(inst)
+}
+
+// The operation a mnemonic names, and the size it fixes, if it does.
+fn operation(mnemonic: []u8, parsed: &[MAX_OPERANDS]?Parsed) ParseError!(Op, ?Size) {
+    let second = *(parsed.get(1) ?? &None)
+    let source = if second is Some(p) { p.size } else { None }
+    match mnemonic {
+        "movzx" => return Ok((if source == Some(Size.B16) { Op.Movzx16 } else { Op.Movzx8 }, None)),
+        "movsx" => return Ok((if source == Some(Size.B16) { Op.Movsx16 } else { Op.Movsx8 }, None)),
+        "cwd" => return Ok((.Cqo, Some(.B16))),
+        "cdq" => return Ok((.Cqo, Some(.B32))),
+        "movd" => return Ok((.Movd, None)),
+        "rep movsb" => return Ok((.RepMovs, Some(.B8))),
+        "rep stosb" => return Ok((.RepStos, Some(.B8))),
+        _ => {},
+    }
+    for op in ALL_OPS {
+        let family = op is .Setcc(_) or op is .Cmovcc(_) or op is .Jcc(_)
+        if op.mnemonic() == mnemonic and not family { return Ok((op, None)) }
+    }
+    let Some(cc_op) = conditional(mnemonic) else { return Err(.UnknownMnemonic) }
+    Ok((cc_op, None))
+}
+
+// `jne`, `setae`, `cmovl`: the conditional operations.
+fn conditional(mnemonic: []u8) ?Op {
+    if strip_prefix(mnemonic, "cmov") is Some(cc) { return Some(.Cmovcc(Cc.from_name(cc)?)) }
+    if strip_prefix(mnemonic, "set") is Some(cc) { return Some(.Setcc(Cc.from_name(cc)?)) }
+    if strip_prefix(mnemonic, "j") is Some(cc) { return Some(.Jcc(Cc.from_name(cc)?)) }
+    None
+}
+
+// The size of the first operand that has one (a general register or a sized memory operand),
+// else 64 bits.  `shl word ptr [rbx], cl` is 16 bits: `cl` is the amount, not the operand size.
+fn size_of(parsed: &[MAX_OPERANDS]?Parsed) Size {
+    for p in parsed { if p is Some(x) and x.size is Some(s) { return s } }
+    Size.B64
+}
+
+// One operand.
+fn operand(text: []u8, symbols: [][]u8) ParseError!Parsed {
+    if strip_prefix(text, "short ") is Some(n) {
+        let distance = i8.try_from(number(n) ?? return Err(.BadOperand)) ?? return Err(.BadOperand)
+        return Ok(Parsed { operand: .Rel8(distance), size: None })
+    }
+    if strip_prefix(text, "near ") is Some(n) {
+        let distance = i32.try_from(number(n) ?? return Err(.BadOperand)) ?? return Err(.BadOperand)
+        return Ok(Parsed { operand: .Rel32(distance), size: None })
+    }
+    if mem.index_of(u8, text, b'[') is Some(_) { return memory(text, symbols) }
+    if Gpr.from_name(text) is Some((reg, size)) {
+        return Ok(Parsed { operand: .Gpr(reg), size: Some(size) })
+    }
+    if Xmm.from_name(text) is Some(reg) { return Ok(Parsed { operand: .Xmm(reg), size: None }) }
+    if number(text) is Some(value) { return Ok(Parsed { operand: .Imm(value), size: None }) }
+    let target = strip_prefix(text, "offset ") ?? text
+    let (name, addend) = symbol_and_addend(target)
+    Ok(Parsed { operand: .Symbol(symbol(name, symbols)?, addend), size: None })
+}
+
+// `NAME`, `NAME + 16`, `NAME - 4`.
+fn symbol_and_addend(text: []u8) ([]u8, i64) {
+    let Some(at) = mem.index_of(u8, text, b' ') else { return (text, 0) }
+    let name = text.slice(0, at) ?? text
+    let tail = str.trim(text.slice(at, text.len) ?? "")
+    let negative = mem.starts_with(u8, tail, "-")
+    let magnitude = number(str.trim(tail.slice(1, tail.len) ?? "")) ?? 0
+    (name, if negative { -magnitude } else { magnitude })
+}
+
+// `SIZE ptr fs:[terms]`, each part but the brackets optional.
+fn memory(text: []u8, symbols: [][]u8) ParseError!Parsed {
+    var rest = text
+    var size: ?Size = None
+    for (name, s) in PTR_SIZES {
+        if strip_prefix(rest, name) is Some(after) {
+            size = s
+            rest = after
+        }
+    }
+    var address = Mem { base: .Absolute }
+    if strip_prefix(rest, "fs:") is Some(after) {
+        address.fs = true
+        rest = after
+    }
+    let inner = strip_suffix(strip_prefix(rest, "[") ?? return Err(.BadOperand), "]")
+        ?? return Err(.BadOperand)
+    var terms = Terms { base: .Absolute, index: None, imm: 0, symbol: None }
+    var negative = false
+    for word in str.split(inner, b' ') {
+        match word {
+            "" => {},
+            "+" => { negative = false },
+            "-" => { negative = true },
+            _ => terms.add(word, negative, symbols)?,
+        }
+    }
+    address.base = terms.base
+    address.index = terms.index
+    address.disp = terms.disp()?
+    Ok(Parsed { operand: .Mem(address), size })
+}
+
+const PTR_SIZES: [5]([]u8, ?Size) = [
+    ("byte ptr ", Some(Size.B8)),
+    ("word ptr ", Some(Size.B16)),
+    ("dword ptr ", Some(Size.B32)),
+    ("qword ptr ", Some(Size.B64)),
+    ("xmmword ptr ", None),
+]
+
+// How a symbol in an address is reached.
+const Reach = enum { Direct, Got, TpOff }
+
+// The terms of an address as they are read.
+const Terms = struct {
+    base: Base,
+    index: ?Index,
+    imm: i64,
+    symbol: ?(SymbolId, Reach),
+
+    fn add(self: &mut Terms, word: []u8, negative: bool, symbols: [][]u8) ParseError!void {
+        if word == "rip" {
+            self.base = .Rip
+            return Ok()
+        }
+        if Gpr.from_name(word) is Some((reg, _)) {
+            if self.base is .Absolute {
+                self.base = .Reg(reg)
+            } else {
+                self.index = Some(Index { reg, scale: .X1 })
+            }
+            return Ok()
+        }
+        if mem.index_of(u8, word, b'*') is Some(star) {
+            let reg = Gpr.from_name(word.slice(0, star) ?? "") ?? return Err(.BadOperand)
+            let factor = number(word.slice(star + 1, word.len) ?? "") ?? return Err(.BadOperand)
+            let scale = Scale.of_factor(factor.bit_cast(u64)) ?? return Err(.BadOperand)
+            self.index = Some(Index { reg: reg.0, scale })
+            return Ok()
+        }
+        if number(word) is Some(value) {
+            self.imm += if negative { -value } else { value }
+            return Ok()
+        }
+        let (name, reach) = if strip_suffix(word, "@GOTPCREL") is Some(n) {
+            (n, Reach.Got)
+        } else if strip_suffix(word, "@TPOFF") is Some(n) {
+            (n, Reach.TpOff)
+        } else {
+            (word, Reach.Direct)
+        }
+        self.symbol = Some((symbol(name, symbols)?, reach))
+        Ok()
+    }
+
+    fn disp(self: &Terms) ParseError!Disp {
+        let imm = i32.try_from(self.imm) ?? return Err(.BadOperand)
+        let Some((sym, reach)) = self.symbol else { return Ok(.Imm(imm)) }
+        Ok(
+            match reach {
+                .Direct => .Symbol(sym, imm),
+                .Got => .Got(sym),
+                .TpOff => .TpOff(sym, imm),
+            },
+        )
+    }
+}
+
+// The id of the symbol `name`.
+fn symbol(name: []u8, symbols: [][]u8) ParseError!SymbolId {
+    for (n, known) in symbols.enumerate() {
+        if known == name {
+            return SymbolId.try_from(n.truncate(u32)).ok_or(ParseError.UnknownSymbol)
+        }
+    }
+    Err(.UnknownSymbol)
+}
+
+// A decimal or `0x` hexadecimal number, with an optional `-`.
+fn number(text: []u8) ?i64 {
+    let negative = mem.starts_with(u8, text, "-")
+    let digits = if negative { text.slice(1, text.len) ?? "" } else { text }
+    let magnitude = if strip_prefix(digits, "0x") is Some(hex) {
+        parse_int(hex, 16)?
+    } else if digits.len == 0 or digits[0] < b'0' or digits[0] > b'9' {
+        return None
+    } else {
+        parse_int(digits, 10)?
+    }
+    Some(if negative { -magnitude } else { magnitude })
+}
+
+fn strip_prefix(text: []u8, prefix: []u8) ?[]u8 {
+    if not mem.starts_with(u8, text, prefix) { return None }
+    text.slice(prefix.len, text.len)
+}
+
+fn strip_suffix(text: []u8, suffix: []u8) ?[]u8 {
+    if not mem.ends_with(u8, text, suffix) { return None }
+    text.slice(0, text.len - suffix.len)
+}
+
+test "a line reads as the instruction it spells" {
+    let names: [_][]u8 = ["foo"]
+    let add = parse("lock add qword ptr [r12 + rcx*8 - 16], rax", &names)?
+    expect add.op == Op.Add and add.size == Size.B64 and add.lock
+    expect add.operand(0) == Some(Operand.Mem(Mem.indexed(.R12, .Rcx, .X8, -16)))
+    let tls = parse("mov eax, dword ptr fs:[foo@TPOFF]", &names)?
+    expect tls.size == Size.B32 and tls.operand(1) is Some(.Mem(_))
+    expect parse("jne short -0x20", &names)?.operand(0) == Some(Operand.Rel8(-0x20))
+    expect parse("movzx eax, word ptr [rax]", &names)?.op == Op.Movzx16
+    expect parse("cvtsi2sd xmm0, qword ptr [rsp]", &names)?.size == Size.B64
+    expect parse("frob rax", &names) is Err(.UnknownMnemonic)
+    expect parse("call bar", &names) is Err(.UnknownSymbol)
+}

@@ -403,7 +403,7 @@ entry or any other word the dynamic relocations would patch.
 | `start.symbol_address` | `fn(comptime name: []u8) usize` | | C0003 | runtime/start.charmi |
 
 - `trampoline(prepare)` is the whole body of the function that contains it, which must be a module-level
-  `@export("charmi.entry")` function with no parameters and the result `never`, and must contain nothing else
+  `@export("charmi_entry")` function with no parameters and the result `never`, and must contain nothing else
   (`T0001` otherwise).  That function becomes the executable's entry: the back end emits no prologue for it.  On
   entry it keeps the stack pointer the kernel passed and the register the C start-up reads as its finalizer
   (`rdx` on x86-64, `x0` on aarch64), aligns the stack to 16 bytes, calls `prepare(sp)` with that stack
@@ -653,7 +653,7 @@ with the compiler: they change together.
     forms); no start-up is generated for it.
 11. **The start-up module.**  The start-up is Charmi source compiled with the program like any module: the
     compiler's `runtime/start.charmi`, which the driver adds to every program it links.  It defines the entry
-    `charmi.entry` of a static Linux executable (10.1 `start`), which applies the `RELATIVE` relocations (8.3)
+    `charmi_entry` of a static Linux executable (10.1 `start`), which applies the `RELATIVE` relocations (8.3)
     before the C library's `_start` runs, and it fills `rt.cpu_features` (rule 2 (b)).  User code cannot name it.
 
 #### 10.3.2 Test, bench and fuzz runners

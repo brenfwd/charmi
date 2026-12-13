@@ -313,7 +313,7 @@ fn atomic(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
             let value = lower_mem.read_reg(l, ctx, arg(ctx, v, 1)?)?
             let ty = lower_mem.operand_type(l, ctx, arg(ctx, v, 1)?)?
             let signed = signed_kind(lower_mem.info(l, ctx, ty)?.int)
-            l.b.atomic_rmw(rmw_op(v.op, signed), ptr, value, order(l, ctx, v, 2)?)?
+            l.b.atomic_rmw(rmw_op(ctx, v.op, signed)?, ptr, value, order(l, ctx, v, 2)?)?
         },
     }
     lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(result))
@@ -332,17 +332,20 @@ fn cmpxchg_orders(success: Order, failure: Order) (Order, Order) {
 }
 
 // The read-modify-write of an atomic operation.
-fn rmw_op(op: IntrinsicOp, signed: bool) RmwOp {
-    match op {
-        .AtomicAdd => .Add,
-        .AtomicSub => .Sub,
-        .AtomicAnd => .And,
-        .AtomicOr => .Or,
-        .AtomicXor => .Xor,
-        .AtomicMax => if signed { .Smax } else { .Umax },
-        .AtomicMin => if signed { .Smin } else { .Umin },
-        _ => .Xchg,
-    }
+fn rmw_op(ctx: &Ctx, op: IntrinsicOp, signed: bool) Stop!RmwOp {
+    Ok(
+        match op {
+            .AtomicAdd => .Add,
+            .AtomicSub => .Sub,
+            .AtomicAnd => .And,
+            .AtomicOr => .Or,
+            .AtomicXor => .Xor,
+            .AtomicMax => if signed { .Smax } else { .Umax },
+            .AtomicMin => if signed { .Smin } else { .Umin },
+            .AtomicSwap => .Xchg,
+            _ => return Err(ctx.bug("lir.lower: an intrinsic that is no atomic read-modify-write")),
+        },
+    )
 }
 
 // -- floats -------------------------------------------------------------------------------
@@ -393,7 +396,8 @@ fn libm(l: &mut Lower, ctx: &Ctx, op: IntrinsicOp, a: VReg, class: Class) Stop!V
         .FloatCeil => &runtime.CEIL,
         .FloatTrunc => &runtime.TRUNC,
         .FloatRound => &runtime.ROUND,
-        _ => &runtime.ROUND_EVEN,
+        .FloatRoundEven => &runtime.ROUND_EVEN,
+        _ => return Err(ctx.bug("lir.lower: an intrinsic that is no float method")),
     }
     let narrow = class == .F32
     let name = ctx.symbols.intern(names[if narrow { 1 } else { 0 }])?
@@ -412,18 +416,20 @@ fn bits(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
     let a = lower_mem.read_reg(l, ctx, arg(ctx, v, 0)?)?
     let out = dst(ctx, v)?
     let out_class = lower_mem.reg_class(l, ctx, lower_mem.place_type(l, ctx, out)?)?
-    lower_mem.write(l, ctx, out, .Reg(bits_kernel(l, v.op, a, out_class)?))
+    lower_mem.write(l, ctx, out, .Reg(bits_kernel(l, ctx, v.op, a, out_class)?))
 }
 
 /// The bit method or hint `op` of `a`, its result of `out_class`: of a scalar, or of one lane.
-pub fn bits_kernel(l: &mut Lower, op: IntrinsicOp, a: VReg, out_class: Class) Stop!VReg {
+pub fn bits_kernel(l: &mut Lower, ctx: &Ctx, op: IntrinsicOp, a: VReg, out_class: Class) Stop!VReg {
     match op {
         .MathCountOnes => lower_ops.resize(l, l.b.unary(.Popcnt, a)?, out_class, false),
         .MathLeadingZeros => lower_ops.resize(l, l.b.unary(.Clz, a)?, out_class, false),
         .MathTrailingZeros => lower_ops.resize(l, l.b.unary(.Ctz, a)?, out_class, false),
         .MathByteSwap => if l.b.class_of(a) == .I8 { Ok(a) } else { l.b.unary(.Bswap, a) },
         .MathReverseBits => reverse_bits(l, a),
-        _ => Ok(a),
+        // A barrier is the value itself: this back end moves no computation across it.
+        .MathValueBarrier | .HintLikely | .HintUnlikely => Ok(a),
+        _ => Err(ctx.bug("lir.lower: an intrinsic that is no bit method")),
     }
 }
 
@@ -440,7 +446,8 @@ fn reverse_bits(l: &mut Lower, a: VReg) Stop!VReg {
     let class = l.b.class_of(a)
     var x = if class == .I8 { a } else { l.b.unary(.Bswap, a)? }
     for (shift, mask) in BIT_SWAPS {
-        let m = l.b.iconst(class, mask.bit_cast(i64))?
+        // Cut to the class: an immediate of a narrow class is its own width (`verify`).
+        let m = l.b.iconst(class, lower_mem.cut(mask.bit_cast(i64), class))?
         let low = l.b.binary(.And, x, .Reg(m))?
         let low_up = l.b.binary(.Shl, low, .Imm(shift))?
         let high = l.b.binary(.Shr, x, .Imm(shift))?

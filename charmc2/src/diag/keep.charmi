@@ -1,6 +1,6 @@
 // diag.keep: copies of text in an allocator's memory.
 //
-// Exports, each imported by name (`import diag.keep.keep_text`): `keep_text`.
+// Exports, each imported by name (`import diag.keep.keep_text`): `keep_text`, `keep_diagnostic`.
 //
 // A job's diagnostics live in the job's arena and the session's in its own; moving one from the
 // first to the second copies every piece of text it holds.  The copy never borrows from the
@@ -8,6 +8,14 @@
 // through its allocator view, so a copy takes exactly the text's length (the view never frees).
 
 import base.ctx.Scratch
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Edit
+import diag.diagnostic.Fix
+import diag.diagnostic.Label
+import diag.diagnostic.LineAt
+import diag.diagnostic.Pos
 import std.testing.expect
 
 /// A copy of `text` in `alloc`'s memory.
@@ -18,6 +26,73 @@ pub fn keep_text(alloc: Allocator, @noescape text: []u8) AllocError![]u8 {
     Ok(copy.leak())
 }
 
+/// A copy of `d` whose texts and lists are all in `alloc`'s memory: a diagnostic built in a job's
+/// arena, kept past the job (`Buf.kept`).  Positions stay as they are.
+pub fn keep_diagnostic(alloc: Allocator, @noescape d: &Diagnostic) AllocError!Diagnostic {
+    Ok(Diagnostic {
+        code: d.code,
+        severity: d.severity,
+        rule: keep_optional(alloc, d.rule)?,
+        message: keep_text(alloc, d.message)?,
+        primary: match d.primary {
+            Some(label) => Some(keep_label(alloc, &label)?),
+            None => None,
+        },
+        labels: keep_labels(alloc, d.labels)?,
+        notes: keep_texts(alloc, d.notes)?,
+        help: keep_optional(alloc, d.help)?,
+        fixes: keep_fixes(alloc, d.fixes)?,
+        lines: keep_lines(alloc, d.lines)?,
+    })
+}
+
+fn keep_optional(alloc: Allocator, @noescape text: ?[]u8) AllocError!?[]u8 {
+    match text {
+        Some(t) => Ok(Some(keep_text(alloc, t)?)),
+        None => Ok(None),
+    }
+}
+
+fn keep_label(alloc: Allocator, @noescape label: &Label(Pos)) AllocError!Label(Pos) {
+    Ok(Label(Pos) { at: label.at, text: keep_text(alloc, label.text)? })
+}
+
+fn keep_labels(alloc: Allocator, @noescape labels: []Label(Pos)) AllocError![]Label(Pos) {
+    var out = List(Label(Pos)).init_capacity(alloc, labels.len)?
+    errdefer out.deinit()
+    for label in labels { out.push(keep_label(alloc, &label)?)? }
+    Ok(out.leak())
+}
+
+fn keep_texts(alloc: Allocator, @noescape texts: [][]u8) AllocError![][]u8 {
+    var out = List([]u8).init_capacity(alloc, texts.len)?
+    errdefer out.deinit()
+    for text in texts { out.push(keep_text(alloc, text)?)? }
+    Ok(out.leak())
+}
+
+fn keep_fixes(alloc: Allocator, @noescape fixes: []Fix(Pos)) AllocError![]Fix(Pos) {
+    var out = List(Fix(Pos)).init_capacity(alloc, fixes.len)?
+    errdefer out.deinit()
+    for fix in fixes {
+        var edits = List(Edit(Pos)).init_capacity(alloc, fix.edits.len)?
+        errdefer edits.deinit()
+        for edit in fix.edits {
+            edits.push(Edit(Pos) { at: edit.at, replacement: keep_text(alloc, edit.replacement)? })?
+        }
+        let title = keep_text(alloc, fix.title)?
+        out.push(Fix(Pos) { title, safety: fix.safety, edits: edits.leak() })?
+    }
+    Ok(out.leak())
+}
+
+fn keep_lines(alloc: Allocator, @noescape lines: []LineAt) AllocError![]LineAt {
+    var out = List(LineAt).init_capacity(alloc, lines.len)?
+    errdefer out.deinit()
+    out.extend_from_slice(lines)?
+    Ok(out.leak())
+}
+
 test "a copy is equal and elsewhere" (backing: Allocator) {
     defer var scratch = Scratch.init(backing)?
     let alloc = scratch.allocator()
@@ -25,4 +100,19 @@ test "a copy is equal and elsewhere" (backing: Allocator) {
     expect a == "hello"
     let none = keep_text(alloc, "")?
     expect none.len == 0
+}
+
+test "a kept diagnostic has every text in the new memory" (backing: Allocator) {
+    defer var job = Scratch.init(backing)?
+    defer var kept_in = Scratch.init(backing)?
+    var b = Builder.init(job.allocator(), Code.TypeNotInferred, Pos.rel(1, 2), "here", "a message")
+    b.note("a note")
+    b.help("a help")
+    let d = b.finish()
+    let kept = keep_diagnostic(kept_in.allocator(), &d)?
+    job.reset()
+    expect kept.message == "a message"
+    expect kept.notes.len == 1
+    expect kept.help is Some(_)
+    expect kept.primary is Some(_)
 }

@@ -1,0 +1,436 @@
+// The start-up module (specification 10.3.1 rule 11): Charmi code the driver adds to every
+// program it links, compiled by the program's back end like any module.  Its machine operations
+// are the intrinsics only this module may declare (10.1 `rt`, `start`, `x86.cpuid`,
+// `x86.xgetbv`); the rest is ordinary code over the C library.  The linker generates no code: as
+// Zig's `start.zig` and Rust's `std::rt`, the start-up is source.
+//
+// What it does, in order:
+//
+// 1. `entry` (`charmi_entry`, the ELF entry of a static position-independent executable, which
+//    `backend.link.plan` names with `-e`) hands the kernel's stack to `relocate`, which applies
+//    the executable's `RELATIVE` relocations (RELA and RELR), then jumps to LLVM-libc's `_start`
+//    (Zig's `std.os.linux.pie.relocate` is the precedent).  A fixed-address executable starts at
+//    `_start` and has nothing to relocate.
+// 2. The C `main` the compiler generates (10.3.1 rule 1) calls `start_up` before any Charmi code:
+//    the `PT_GNU_RELRO` segment made read-only, the CPU's features detected into
+//    `rt.cpu_features`, then the main thread started on a stack mapped here with a guard page
+//    below it (rule 3), whose status it returns.
+//
+// `relocate` runs before any relocation is applied, so it and everything it calls read no
+// global variable, no constant table that holds an address (a `match` over many integers may
+// become a jump table of addresses: it uses `if` chains), and call nothing through a pointer
+// the relocations would patch.  It reads only the stack, the ELF header and the dynamic section,
+// whose addresses `start.symbol_address` computes relative to the program counter.
+
+import std.target
+
+// ---- the intrinsics of the start-up (10.1) ----
+
+@intrinsic("start.trampoline")
+unsafe fn trampoline(prepare: extern "c" fn(*mut usize) void) never
+
+@intrinsic("start.symbol_address")
+fn symbol_address(comptime name: []u8) usize
+
+@intrinsic("rt.cpu_features")
+fn cpu_features() *mut u64
+
+@intrinsic("rt.stack_low")
+fn stack_low() *mut usize
+
+@intrinsic("x86.cpuid")
+fn cpuid(leaf: u32, subleaf: u32) [4]u32
+
+@intrinsic("x86.xgetbv")
+unsafe fn xgetbv(index: u32) u64
+
+// ---- the C library ----
+
+extern "c" {
+    fn getauxval(kind: u64) u64
+    fn mmap(addr: ?*mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) ?*mut u8
+    fn mprotect(addr: *mut u8, len: usize, prot: i32) i32
+    fn pthread_attr_init(attr: *mut u8) i32
+    fn pthread_attr_setstack(attr: *mut u8, stack: *mut u8, size: usize) i32
+    fn pthread_create(
+        tid: *mut u64,
+        attr: *u8,
+        start: extern "c" fn(?*mut u8) ?*mut u8,
+        arg: ?*mut u8,
+    ) i32
+    fn pthread_join(tid: u64, ret: ?*mut u8) i32
+    fn write(fd: i32, buf: *u8, n: usize) isize
+    fn _exit(status: i32) never
+}
+
+// ---- 1. the entry and the relocation of a static position-independent executable ----
+
+/// The executable's entry: `relocate`, then LLVM-libc's `_start` with the kernel's stack.
+@export("charmi_entry")
+pub fn entry() never {
+    // SAFETY: the whole body of the entry, as 10.1 requires.
+    unsafe { trampoline(relocate) }
+}
+
+// ELF (gABI 5.2): the dynamic tags read, and the relocation types applied.
+const DT_NULL: u64 = 0
+const DT_RELA: u64 = 7
+const DT_RELASZ: u64 = 8
+const DT_RELR: u64 = 36
+const DT_RELRSZ: u64 = 35
+const R_X86_64_RELATIVE: u64 = 8
+const R_AARCH64_RELATIVE: u64 = 1027
+const RELA_SIZE: usize = 24
+const DYN_SIZE: usize = 16
+const WORD: usize = 8
+// RELR: an odd entry is a bitmap of the 63 words after the last address.
+const RELR_BITMAP_WORDS: usize = 63
+
+// Where the dynamic section's relocation tables are, as offsets from the load address.
+const Tables = struct {
+    rela: usize,
+    rela_size: usize,
+    relr: usize,
+    relr_size: usize,
+}
+
+/// Applies the `RELATIVE` relocations; `sp` is the kernel's stack (unused: the auxiliary vector
+/// is not needed to find the tables).
+extern "c" fn relocate(sp: *mut usize) void {
+    _ = sp
+    let base = symbol_address("__ehdr_start")
+    let tables = dynamic_tables(symbol_address("_DYNAMIC"))
+    apply_rela(base, tables.rela, tables.rela_size)
+    apply_relr(base, tables.relr, tables.relr_size)
+}
+
+// The relocation tables the dynamic section at `dynamic` names.
+fn dynamic_tables(dynamic: usize) Tables {
+    var tables = Tables { rela: 0, rela_size: 0, relr: 0, relr_size: 0 }
+    var at = dynamic
+    while true {
+        let tag = word_at(at)
+        let value = word_at(at + WORD) as usize
+        if tag == DT_NULL { break }
+        if tag == DT_RELA { tables.rela = value }
+        if tag == DT_RELASZ { tables.rela_size = value }
+        if tag == DT_RELR { tables.relr = value }
+        if tag == DT_RELRSZ { tables.relr_size = value }
+        at += DYN_SIZE
+    }
+    tables
+}
+
+// RELA: each `RELATIVE` entry's word becomes the load address plus the addend.
+fn apply_rela(base: usize, table: usize, size: usize) {
+    var at = base + table
+    let end = at + size
+    while at < end {
+        let kind = word_at(at + WORD) & 0xffffffff
+        if kind == R_X86_64_RELATIVE or kind == R_AARCH64_RELATIVE {
+            put_word(base + word_at(at) as usize, base as u64 +% word_at(at + 2 * WORD))
+        }
+        at += RELA_SIZE
+    }
+}
+
+// RELR (the gABI's packed relative relocations): an even entry is the address of a word to
+// relocate, and the words after it are named by the odd bitmap entries that follow.
+fn apply_relr(base: usize, table: usize, size: usize) {
+    var at = base + table
+    let end = at + size
+    var next: usize = 0
+    while at < end {
+        let entry = word_at(at)
+        if entry & 1 == 0 {
+            let place = base + entry as usize
+            add_base(place, base)
+            next = place + WORD
+        } else {
+            var bits = entry >> 1
+            var place = next
+            while bits != 0 {
+                if bits & 1 != 0 { add_base(place, base) }
+                bits >>= 1
+                place += WORD
+            }
+            next += RELR_BITMAP_WORDS * WORD
+        }
+        at += WORD
+    }
+}
+
+fn add_base(place: usize, base: usize) { put_word(place, word_at(place) +% base as u64) }
+
+fn word_at(address: usize) u64 {
+    // SAFETY: `address` is inside the executable's image, which the kernel mapped.
+    unsafe { @bit_cast(*u64, address).read() }
+}
+
+fn put_word(address: usize, value: u64) {
+    // SAFETY: a relocated word of the image, writable until the RELRO segment is protected.
+    unsafe { @bit_cast(*mut u64, address).write(value) }
+}
+
+// ---- 2. the start-up the generated C `main` calls ----
+
+/// Runs `run(arg)` as the program's main thread, after the start-up of 10.3.1 rule 2: the
+/// RELRO segment made read-only, the CPU's features detected, a main stack of `main_stack` bytes
+/// mapped with a guard page below it.  The thread's status.
+pub fn start_up(main_stack: usize, run: extern "c" fn(?*mut u8) ?*mut u8, arg: ?*mut u8) i32 {
+    if not protect_relro() { cannot_start("the RELRO segment cannot be made read-only") }
+    detect_cpu_features()
+    run_on_main_stack(main_stack, run, arg) ?? cannot_start("no thread with the main stack")
+}
+
+// 10.3.1 rule 4: one line on descriptor 2, then status 71 (`EX_OSERR`), running no Charmi code.
+fn cannot_start(why: []u8) never {
+    let head = "charmi: cannot start: "
+    // SAFETY: plain writes of live byte slices.
+    unsafe {
+        _ = write(2, head.ptr, head.len)
+        _ = write(2, why.ptr, why.len)
+        _ = write(2, "\n".ptr, 1)
+        _exit(EX_OSERR)
+    }
+}
+
+const EX_OSERR: i32 = 71
+// <elf.h>, <sys/auxv.h>, <sys/mman.h>.
+const AT_PHDR: u64 = 3
+const AT_PHNUM: u64 = 5
+const AT_PAGESZ: u64 = 6
+const AT_HWCAP: u64 = 16
+const AT_HWCAP2: u64 = 26
+const PT_LOAD: u32 = 1
+const PT_GNU_RELRO: u32 = 0x6474e552
+const PHDR_SIZE: usize = 56
+const P_OFFSET: usize = 8
+const P_VADDR: usize = 16
+const P_MEMSZ: usize = 40
+const PROT_NONE: i32 = 0
+const PROT_READ: i32 = 1
+const PROT_WRITE: i32 = 2
+const MAP_PRIVATE: i32 = 0x02
+const MAP_ANONYMOUS: i32 = 0x20
+const MAP_STACK: i32 = 0x20000
+
+// Makes `PT_GNU_RELRO` read-only (there is no loader to do it); true when done or there is none.
+fn protect_relro() bool {
+    let phdrs = getauxval_of(AT_PHDR) as usize
+    let count = getauxval_of(AT_PHNUM) as usize
+    let page = getauxval_of(AT_PAGESZ) as usize
+    var bias: usize = 0
+    for i in 0..count {
+        let at = phdrs + i * PHDR_SIZE
+        if u32_at(at) == PT_LOAD and word_at(at + P_OFFSET) == 0 {
+            bias = symbol_address("__ehdr_start") -% word_at(at + P_VADDR) as usize
+        }
+    }
+    for i in 0..count {
+        let at = phdrs + i * PHDR_SIZE
+        if u32_at(at) != PT_GNU_RELRO { continue }
+        let start = (bias + word_at(at + P_VADDR) as usize) & ~(page - 1)
+        let end = bias + word_at(at + P_VADDR) as usize + word_at(at + P_MEMSZ) as usize
+        let len = (end - start + page - 1) & ~(page - 1)
+        // SAFETY: the segment is this executable's, mapped by the kernel.
+        return unsafe { mprotect(@bit_cast(*mut u8, start), len, PROT_READ) } == 0
+    }
+    true
+}
+
+fn getauxval_of(kind: u64) u64 {
+    // SAFETY: a read of the auxiliary vector the C library kept.
+    unsafe { getauxval(kind) }
+}
+
+fn u32_at(address: usize) u32 {
+    // SAFETY: a program header, inside the mapped image.
+    unsafe { @bit_cast(*u32, address).read() }
+}
+
+// Maps the main stack with a guard page below it and runs `run(arg)` on it; its status, or
+// `None` when no such thread can be started.
+fn run_on_main_stack(size: usize, run: extern "c" fn(?*mut u8) ?*mut u8, arg: ?*mut u8) ?i32 {
+    let page = getauxval_of(AT_PAGESZ) as usize
+    let mapped = size + MAIN_STACK_SLACK + page
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK
+    // SAFETY: a fresh anonymous mapping, then its lowest page made the guard.
+    let base = unsafe { mmap(None, mapped, PROT_READ | PROT_WRITE, flags, -1, 0) } ?? return None
+    if unsafe { mprotect(base, page, PROT_NONE) } != 0 { return None }
+    var attr: [PTHREAD_ATTR_WORDS]u64 = [0] ** PTHREAD_ATTR_WORDS
+    var tid: u64 = 0
+    // SAFETY: an address as an integer; nothing is read.
+    let stack = unsafe { @bit_cast(usize, base) } + page
+    // SAFETY: `attr` is a `pthread_attr_t`'s storage; the stack is the mapping above the guard.
+    unsafe {
+        let ap = @bit_cast(*mut u8, &mut attr as *mut [PTHREAD_ATTR_WORDS]u64)
+        if pthread_attr_init(ap) != 0 { return None }
+        if pthread_attr_setstack(ap, @bit_cast(*mut u8, stack), mapped - page) != 0 {
+            return None
+        }
+        // The main thread's `@recursive` limit is its stack's bottom (10.3.1 rule 3); the
+        // thread writes it again through `thread.set_stack_low` when it starts.
+        stack_low().write(stack)
+        if pthread_create(&mut tid as *mut u64, ap, run, arg) != 0 { return None }
+        var status: usize = 0
+        if pthread_join(tid, @bit_cast(*mut u8, &mut status as *mut usize)) != 0 { return None }
+        Some(status.truncate(i32))
+    }
+}
+
+// What the main stack has besides the main-stack size: the C library's thread record and the
+// start-up's frames (10.3.1 rule 3, "plus some slack").
+const MAIN_STACK_SLACK: usize = 131072
+// The words of a `pthread_attr_t` (64 bytes, as std.thread keeps one).
+const PTHREAD_ATTR_WORDS: usize = 8
+
+// ---- the CPU's features into `rt.cpu_features` (10.1 `rt`) ----
+
+// The bit of each feature in `rt.cpu_features`: its number in the compiler's feature table
+// (charmc's `targets.features.Feature`, in declaration order; `backend.link`'s tests check
+// these numbers against it).
+const SSE: u32 = 0
+const SSE2: u32 = 1
+const SSE3: u32 = 2
+const SSSE3: u32 = 3
+const SSE41: u32 = 4
+const SSE42: u32 = 5
+const AVX: u32 = 6
+const AVX2: u32 = 7
+const FMA: u32 = 8
+const F16C: u32 = 9
+const BMI1: u32 = 10
+const BMI2: u32 = 11
+const POPCNT: u32 = 12
+const LZCNT: u32 = 13
+const MOVBE: u32 = 14
+const AES: u32 = 15
+const PCLMUL: u32 = 16
+const SHA: u32 = 17
+const CRC32: u32 = 18
+const CX16: u32 = 19
+const AVX512F: u32 = 20
+const AVX512BW: u32 = 21
+const AVX512CD: u32 = 22
+const AVX512DQ: u32 = 23
+const AVX512VL: u32 = 24
+const IBT: u32 = 25
+const NEON: u32 = 26
+const CRC: u32 = 27
+const AES_A64: u32 = 28
+const SHA2: u32 = 29
+const SHA3: u32 = 30
+const LSE: u32 = 31
+const RCPC: u32 = 32
+const DOTPROD: u32 = 33
+const FP16: u32 = 34
+const RDM: u32 = 35
+const SVE: u32 = 36
+const SVE2: u32 = 37
+
+// x86-64: (feature, cpuid leaf, register: 0 eax .. 3 edx, bit).  AVX and what needs its state
+// also need the OS to save the YMM registers (`xgetbv(0)` bits 1 and 2), and AVX-512 the ZMM
+// state (bits 5 to 7); `CPUID_AVX_STATE` and `CPUID_ZMM_STATE` say which.
+const ECX: usize = 2
+const EDX: usize = 3
+const EBX: usize = 1
+const X86_LEAF1: [_](u32, usize, u32) = [
+    (SSE, EDX, 25),
+    (SSE2, EDX, 26),
+    (SSE3, ECX, 0),
+    (SSSE3, ECX, 9),
+    (SSE41, ECX, 19),
+    (SSE42, ECX, 20),
+    (CRC32, ECX, 20),
+    (POPCNT, ECX, 23),
+    (AES, ECX, 25),
+    (PCLMUL, ECX, 1),
+    (MOVBE, ECX, 22),
+    (CX16, ECX, 13),
+    (AVX, ECX, 28),
+    (FMA, ECX, 12),
+    (F16C, ECX, 29),
+]
+const X86_LEAF7: [_](u32, usize, u32) = [
+    (AVX2, EBX, 5),
+    (BMI1, EBX, 3),
+    (BMI2, EBX, 8),
+    (SHA, EBX, 29),
+    (AVX512F, EBX, 16),
+    (AVX512DQ, EBX, 17),
+    (AVX512CD, EBX, 28),
+    (AVX512BW, EBX, 30),
+    (AVX512VL, EBX, 31),
+    (IBT, EDX, 20),
+]
+const CPUID_OSXSAVE_BIT: u32 = 27
+const XCR0_YMM: u64 = 0b110
+const XCR0_ZMM: u64 = 0b1110_0000
+const LEAF_EXTENDED: u32 = 0x8000_0001
+const LZCNT_BIT: u32 = 5
+
+// aarch64 (Linux <asm/hwcap.h>): (feature, `AT_HWCAP` bit); SVE2 is `AT_HWCAP2` bit 1.
+const A64_HWCAP: [_](u32, u32) = [
+    (NEON, 1),
+    (AES_A64, 3),
+    (SHA2, 6),
+    (CRC, 7),
+    (LSE, 8),
+    (FP16, 10),
+    (RDM, 12),
+    (RCPC, 15),
+    (SHA3, 17),
+    (DOTPROD, 20),
+    (SVE, 22),
+]
+const HWCAP2_SVE2_BIT: u32 = 1
+
+// Fills `rt.cpu_features` once, before any thread runs.
+fn detect_cpu_features() {
+    let found = comptime if target.arch == .X86_64 { x86_features() } else { a64_features() }
+    // SAFETY: no other thread runs yet.
+    unsafe { cpu_features().write(found) }
+}
+
+fn x86_features() u64 {
+    var found: u64 = 0
+    let leaf1 = cpuid(1, 0)
+    let leaf7 = cpuid(7, 0)
+    let os_saves = has(leaf1[ECX], CPUID_OSXSAVE_BIT)
+    // SAFETY: `xgetbv` runs only when the OS reports OSXSAVE.
+    let xcr0 = if os_saves { unsafe { xgetbv(0) } } else { 0 }
+    let ymm = xcr0 & XCR0_YMM == XCR0_YMM
+    let zmm = ymm and xcr0 & XCR0_ZMM == XCR0_ZMM
+    for (feature, register, bit) in X86_LEAF1 {
+        if has(leaf1[register], bit) and (ymm or not needs_ymm(feature)) {
+            found |= bit_of(feature)
+        }
+    }
+    for (feature, register, bit) in X86_LEAF7 {
+        let state = if needs_zmm(feature) { zmm } else if needs_ymm(feature) { ymm } else { true }
+        if has(leaf7[register], bit) and state { found |= bit_of(feature) }
+    }
+    if has(cpuid(LEAF_EXTENDED, 0)[ECX], LZCNT_BIT) { found |= bit_of(LZCNT) }
+    found
+}
+
+fn needs_ymm(feature: u32) bool {
+    feature == AVX or feature == AVX2 or feature == FMA or feature == F16C
+}
+
+fn needs_zmm(feature: u32) bool { feature >= AVX512F and feature <= AVX512VL }
+
+fn a64_features() u64 {
+    var found: u64 = 0
+    let hwcap = getauxval_of(AT_HWCAP)
+    for (feature, bit) in A64_HWCAP {
+        if hwcap.shr_wrapping(bit) & 1 != 0 { found |= bit_of(feature) }
+    }
+    if getauxval_of(AT_HWCAP2).shr_wrapping(HWCAP2_SVE2_BIT) & 1 != 0 { found |= bit_of(SVE2) }
+    found
+}
+
+fn has(register: u32, bit: u32) bool { register.shr_wrapping(bit) & 1 != 0 }
+
+fn bit_of(feature: u32) u64 { 1u64.shl_wrapping(feature) }

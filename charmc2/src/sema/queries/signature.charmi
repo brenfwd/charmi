@@ -1,7 +1,8 @@
 // sema.queries.signature: what a function's head says.
 //
 // Exports, each imported by name (`import sema.queries.signature.Signature`): `Signature`,
-// `FnSig`, `Param`, `ResultForm`, `save_sig`, `load_sig`, `feed_sig`.
+// `FnSig` (with its `fn` type, `FnSig.fn_type`), `Param`, `ResultForm`, `save_sig`, `load_sig`,
+// `feed_sig`.
 //
 // A function's parameters (name, type, compile-time, the `@noescape` promise, whether it has a
 // default), its result (with the marks for an inferred error set and an `impl fn` result), its
@@ -11,7 +12,8 @@
 // `member`, `type_of_decl` and `const_value` (types written with constants), never a body: an
 // edit inside the function leaves it green, and its callers with it.  `.Value`: a type in the
 // head may run the interpreter.  The fingerprint is all of it by names and stable hashes.  On a
-// cycle (a parameter's type that needs this signature): every type is `ERROR`.
+// cycle (a parameter's type that needs this signature): `FnSig.failed`, its number of parameters
+// unknown.
 
 import base.ctx.Ctx
 import base.hash.Fingerprint
@@ -27,9 +29,12 @@ import sema.queries.stable.Saver
 import sema.query.cycle.Cycle
 import sema.query.db.Db
 import sema.query.decl.Info
+import std.testing.expect
 import types.key.CallConv
 import types.key.ERROR
 import types.key.Escape
+import types.key.FnKey
+import types.key.Param as FnParam
 import types.key.TypeId
 
 /// A parameter of a function.
@@ -68,12 +73,15 @@ pub const FnSig = struct {
     pub is_extern: bool,
     pub is_unsafe: bool,
     pub has_body: bool,
+    /// The head could not be read (a cycle through it): its parameters, even their number, are
+    /// not known, so a call of it is not checked against them.  Its own diagnostic was reported.
+    pub failed: bool,
 
-    /// The signature of a function whose head failed: every parameter's type is `ERROR`.
-    pub fn failed(params: []Param) FnSig {
+    /// A Charmi function with a body and no marks: what a plain `fn` head says.
+    pub fn plain(params: []Param, result: ?TypeId) FnSig {
         FnSig {
             params,
-            result: Some(ERROR),
+            result,
             form: .Plain,
             conv: .Charmi,
             variadic: false,
@@ -81,7 +89,35 @@ pub const FnSig = struct {
             is_extern: false,
             is_unsafe: false,
             has_body: true,
+            failed: false,
         }
+    }
+
+    /// The `fn` type of the function, `None` when a parameter or the result depends on a
+    /// compile-time parameter, or a parameter is one (such a function is no value).
+    pub fn fn_type(self: &FnSig, host: &Host, ctx: &Ctx) Stop!?TypeId {
+        let Some(result) = self.result else { return Ok(None) }
+        var params = List(FnParam).init(ctx.alloc())
+        defer params.deinit()
+        for param in self.params {
+            let Some(ty) = param.ty else { return Ok(None) }
+            if param.is_comptime { return Ok(None) }
+            params.push(FnParam { ty, escape: param.escape })?
+        }
+        let key = FnKey {
+            params: params.as_slice(),
+            result,
+            conv: self.conv,
+            variadic: self.variadic
+        }
+        Ok(Some(host.pool.intern_type(ctx, host.decls, .Fn(key))?))
+    }
+
+    /// The signature of a function whose head failed: the result is `ERROR`, `failed` is set.
+    pub fn failed(params: []Param) FnSig {
+        var sig = FnSig.plain(params, Some(ERROR))
+        sig.failed = true
+        sig
     }
 }
 
@@ -124,6 +160,7 @@ const MACRO: u8 = 2
 const EXTERN: u8 = 4
 const UNSAFE: u8 = 8
 const HAS_BODY: u8 = 16
+const FAILED: u8 = 32
 
 fn flags_of(sig: &FnSig) u8 {
     var bits: u8 = 0
@@ -132,6 +169,7 @@ fn flags_of(sig: &FnSig) u8 {
     if sig.is_extern { bits |= EXTERN }
     if sig.is_unsafe { bits |= UNSAFE }
     if sig.has_body { bits |= HAS_BODY }
+    if sig.failed { bits |= FAILED }
     bits
 }
 
@@ -193,5 +231,13 @@ pub fn load_sig(loader: &mut Loader, keep: Allocator) Stop!FnSig {
         is_extern: bits & EXTERN != 0,
         is_unsafe: bits & UNSAFE != 0,
         has_body: bits & HAS_BODY != 0,
+        failed: bits & FAILED != 0,
     })
+}
+
+test "a signature recovered from a cycle is failed, so its unknown arity is never checked" {
+    let recovered = FnSig.failed(&[])
+    expect recovered.failed and recovered.params.len == 0 and recovered.result == Some(ERROR)
+    expect not FnSig.plain(&[], Some(ERROR)).failed
+    expect flags_of(&recovered) & FAILED != 0
 }

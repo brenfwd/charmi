@@ -1,0 +1,144 @@
+// driver.session.report: what one check of a revision gives back, and how its diagnostics are
+// gathered.
+//
+// Exports, each imported by name (`import driver.session.report.Report`): `Report`,
+// `merge_revision`, `file_ranks`, `decl_keys`.
+//
+// The diagnostics of a revision come from three places: each loaded file's parse and index
+// problems (kept by the program until the file changes), the module graph's (made again for each
+// report), and every valid result of the query engine (`Engine.diagnostics`: a reused result
+// reports what it reported when it was computed).  They are merged into one `diag.sink.Sink`,
+// which puts them in reporting order with the files ranked in module-graph order; so the report
+// is the same for any thread count, whatever was reused, and in a fresh session or a long-lived
+// one at the same files.
+//
+// A diagnostic built inside a declaration holds positions relative to it (`Pos.Rel`).  The
+// session places them through `Places`, its `diag.place.Locator`: from the declaration's key
+// (`Decls.fingerprint` of its path) to its current file and the first byte of its outermost node
+// (`DeclRef.node`), read off the item's syntax.  Merging runs in a job, which is how the item
+// source reaches a tree.
+
+import base.decl.DeclId
+import base.hash.Fingerprint
+import base.stop.Stop
+import diag.buf.Buf
+import diag.place.DeclStart
+import diag.place.Locator
+import diag.sink.Finished
+import diag.sink.Sink
+import driver.session.sources.Sources
+import index.graph.ModuleGraph
+import index.resolved.ModuleId
+import jobs.job.Job
+import jobs.pool.Pool
+import sema.queries.host.Host
+import sema.query.decl.Stats
+import sema.query.engine.Engine
+import source.files.FileId
+
+/// One check of one revision.
+pub const Report = linear struct {
+    /// The diagnostics in reporting order, cut after the error limit.
+    pub diagnostics: Finished,
+    /// What the query engine computed, reused and loaded in this revision so far.
+    pub stats: Stats,
+    /// The revision: 0 for the first load, one more for each `update`.
+    pub revision: u32,
+
+    /// Frees the diagnostics.
+    pub fn deinit(self: Report) void {
+        let Report { diagnostics, stats: _, revision: _ } = self
+        diagnostics.deinit()
+    }
+
+    /// Whether the check found an error.
+    pub fn failed(self: &Report) bool { self.diagnostics.failed() }
+}
+
+// Where the session's declarations are now, by key.
+const Places = @satisfies(Locator) struct {
+    host: &Host,
+    job: &Job,
+    by_key: &Map(Fingerprint, DeclId),
+
+    // The anchor of the declaration whose key is `decl`.
+    pub fn anchor(self: &Places, decl: Fingerprint) ?DeclStart {
+        let id = *self.by_key.get(&decl)?
+        let found = self.host.decl_map.find(id)?
+        let Ok(Some(item)) = self.host.item(self.job, id) else { return None }
+        Some(DeclStart { file: found.file, start: item.syntax.span(item.node).lo })
+    }
+}
+
+/// The key of every declaration the loaded files declare, into `out`.
+pub fn decl_keys(
+    alloc: Allocator,
+    sources: &Sources,
+    host: &Host,
+    out: &mut Map(Fingerprint, DeclId),
+) Stop!void {
+    var modules = List(DeclId).init(alloc)
+    defer modules.deinit()
+    sources.modules(&mut modules)?
+    for module in modules.as_slice() {
+        let Some(source) = sources.get(module) else { continue }
+        for id in source.ids.as_slice() { _ = out.insert(host.decls.fingerprint(id), id)? }
+    }
+    Ok()
+}
+
+/// The loaded files in module-graph order, into `out`.
+pub fn file_ranks(alloc: Allocator, graph: &ModuleGraph, out: &mut List(FileId)) Stop!void {
+    var order = List(ModuleId).init(alloc)
+    defer order.deinit()
+    graph.sorted(&mut order)?
+    out.clear()
+    for id in order.as_slice() {
+        if graph.module(id).file is Some(file) { out.push(file)? }
+    }
+    Ok()
+}
+
+/// Merges into `sink`, in one job on `pool`: the graph's problems `graph_buf` (consumed), each
+/// source's problems, and every diagnostic of the engine's valid results.
+pub fn merge_revision(
+    pool: &mut Pool,
+    alloc: Allocator,
+    sink: &Sink,
+    host: &Host,
+    engine: &Engine(Host),
+    sources: &Sources,
+    by_key: &Map(Fingerprint, DeclId),
+    graph_buf: Buf,
+) Stop!void {
+    var modules = List(DeclId).init(alloc)
+    defer modules.deinit()
+    if sources.modules(&mut modules) is Err(stop) {
+        graph_buf.deinit()
+        return Err(stop)
+    }
+    let order = &modules
+    pool.run(void, fn |sink, host, engine, sources, by_key, var graph_buf, order, alloc| (
+        job: &Job,
+    ) Stop!void {
+        let places = Places { host, job, by_key }
+        sink.merge(graph_buf, dyn Locator(&places))?
+        for module in order.as_slice() {
+            let Some(source) = sources.get(module) else { continue }
+            sink.merge(copy_of(alloc, &source.problems), dyn Locator(&places))?
+        }
+        engine.diagnostics(alloc, fn |sink, &places| (buf: Buf) Stop!void {
+            sink.merge(buf, dyn Locator(&places))
+        })
+    })
+}
+
+// A buffer with the diagnostics of `buf`, which stays: the sink takes what it merges.
+fn copy_of(alloc: Allocator, buf: &Buf) Buf {
+    var copy = match buf.source() {
+        Some(file) => Buf.for_source(alloc, file),
+        None => Buf.for_file(alloc),
+    }
+    for d in buf.as_slice() { copy.report(d) }
+    copy
+}

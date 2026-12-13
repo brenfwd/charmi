@@ -17,6 +17,7 @@ import std.fs.File
 import std.fs.Fs
 import std.fs.TempDir
 import std.io.IoError
+import std.mem
 import std.testing
 
 // The most symbolic links `canonical` follows before it gives up.
@@ -66,66 +67,60 @@ pub const FsLoader = @satisfies(Loader) struct {
         Ok(found.sorted()?)
     }
 
-    /// `path` normalized, with the symbolic links of an absolute path followed.  A relative path
-    /// is only normalized: the working directory is not this loader's to know.
+    /// `path` with the symbolic links of an absolute path followed and `.`, `..` and repeated `/`
+    /// resolved, in that order, as POSIX `realpath` does: `link/..` is the directory above the
+    /// link's target, not the directory holding the link.  A relative path is only normalized: the
+    /// working directory is not this loader's to know.  A path that does not exist is resolved as
+    /// far as it goes.
     pub fn canonical(self: &FsLoader, alloc: Allocator, @noescape path: []u8) LoadError!List(u8) {
-        var current = normalize(alloc, path)?
-        if current.len() == 0 or current[0] != b'/' { return Ok(current) }
+        if path.len == 0 or path[0] != b'/' { return Ok(normalize(alloc, path)?) }
+        // `resolved` holds no link, no `.` and no `..`: each of its components is `/name`.
+        var resolved = List(u8).init(alloc)
+        errdefer resolved.deinit()
+        var pending = List(u8).init(alloc)
+        defer pending.deinit()
+        pending.extend_from_slice(path)?
+        var at: usize = 0
         var hops: u32 = 0
         loop {
-            let expanded = self.expand_first_link(alloc, current.as_slice())
-            match expanded {
-                Ok(Some(next)) => {
-                    current.deinit()
-                    current = next
-                },
-                Ok(None) => return Ok(current),
-                Err(e) => {
-                    current.deinit()
-                    return Err(e)
-                },
+            let Some((part, after)) = next_part(
+                pending.as_slice().slice(at, pending.len()) ?? "",
+            ) else { break }
+            let next_at = pending.len() - after.len
+            if part.len == 0 or part == "." {
+                at = next_at
+                continue
             }
-            hops += 1
-            if hops > MAX_LINK_HOPS {
-                current.deinit()
-                return Err(.Io)
+            if part == ".." {
+                resolved.truncate(mem.last_index_of(u8, resolved.as_slice(), b'/') ?? 0)
+                at = next_at
+                continue
             }
-        }
-    }
-
-    // `path` with its first symbolic link replaced by its target (and normalized); `None` when no
-    // component of it is a link.
-    fn expand_first_link(self: &FsLoader, alloc: Allocator, path: []u8) AllocError!?List(u8) {
-        var prefix = List(u8).init(alloc)
-        defer prefix.deinit()
-        var rest = path
-        loop {
-            let Some((part, after)) = next_part(rest) else { return Ok(None) }
-            rest = after
-            if part.len == 0 { continue }
-            let at = prefix.len()
-            prefix.push(b'/')?
-            prefix.extend_from_slice(part)?
-            let target = self.fs.read_link(alloc, prefix.as_slice()) else |_| { continue }
+            let mark = resolved.len()
+            resolved.push(b'/')?
+            resolved.extend_from_slice(part)?
+            let target = self.fs.read_link(alloc, resolved.as_slice()) else |_| {
+                at = next_at
+                continue
+            }
             defer target.deinit()
-            prefix.truncate(at)
-            return Ok(Some(joined(alloc, &prefix, target.as_slice(), after)?))
+            hops += 1
+            if hops > MAX_LINK_HOPS { return Err(.Io) }
+            // The link's target is walked in its place: from the root when absolute, else from the
+            // link's directory.
+            resolved.truncate(if mem.starts_with(target.as_slice(), "/") { 0 } else { mark })
+            var walked = List(u8).init(alloc)
+            errdefer walked.deinit()
+            walked.extend_from_slice(target.as_slice())?
+            walked.push(b'/')?
+            walked.extend_from_slice(pending.as_slice().slice(next_at, pending.len()) ?? "")?
+            pending.deinit()
+            pending = walked
+            at = 0
         }
+        if resolved.len() == 0 { resolved.push(b'/')? }
+        Ok(resolved)
     }
-}
-
-// `target` (made absolute under `directory` when it is relative), then `/` and `rest`, normalized.
-fn joined(alloc: Allocator, directory: &List(u8), target: []u8, rest: []u8) AllocError!List(u8) {
-    var raw = List(u8).init(alloc)
-    defer raw.deinit()
-    if target.len == 0 or target[0] != b'/' {
-        raw.extend_from_slice(directory.as_slice())?
-        raw.push(b'/')?
-    }
-    raw.extend_from_slice(target)?
-    raw.push(b'/')?
-    raw.extend_from_slice(rest)?
-    normalize(alloc, raw.as_slice())
 }
 
 // The loader's name for what the system said.
@@ -191,4 +186,29 @@ test "canonical normalizes paths that follow no link" (env: &Env, alloc: Allocat
     let relative = loader.canonical(alloc, "a/../b")?
     defer relative.deinit()
     testing.expect_eq([]u8, "b", relative.as_slice())?
+}
+
+test "a link is followed before the `..` after it, as realpath does" (
+    env: &Env,
+    alloc: Allocator,
+    dir: TempDir,
+) {
+    let fs = env.fs()
+    let loader = FsLoader.init(fs)
+    let sub = dir.join(alloc, "real/sub")?
+    defer sub.deinit()
+    fs.create_dir_all(sub.as_slice())?
+    let link = dir.join(alloc, "l")?
+    defer link.deinit()
+    fs.symlink("real/sub", link.as_slice())?
+    let through = dir.join(alloc, "l/../x")?
+    defer through.deinit()
+    let got = loader.canonical(alloc, through.as_slice())?
+    defer got.deinit()
+    let real = dir.join(alloc, "real")?
+    defer real.deinit()
+    var want = loader.canonical(alloc, real.as_slice())?
+    defer want.deinit()
+    want.extend_from_slice("/x")?
+    testing.expect_eq([]u8, want.as_slice(), got.as_slice())?
 }

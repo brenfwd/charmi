@@ -1,0 +1,77 @@
+// driver.session.roots: asking the roots of a check, in parallel.
+//
+// Exports, each imported by name (`import driver.session.roots.run_roots`): `run_roots`.
+//
+// One job per root, each with its own `Db` (a compute function never hands its `get`s to jobs it
+// spawns, so a root's job is where its reads are recorded).  A root asks its item's `body`, which
+// reads `checked` and `error_set` and lowers; whatever else the program needs is asked from there.
+// A job that stops for real cancels the session at once (see `driver.session.session`).  Then the
+// roots are asked again, one after the other in root order with nothing cancelled, and the run
+// fails with the first real stop of that pass: which roots stopped for real in parallel depends on
+// the schedule, the first in a serial pass does not.  The results the parallel pass finished are
+// reused, so the second pass computes what the cancel cut short, up to the stop.
+
+import base.stop.Stop
+import driver.session.base.Base
+import jobs.job.Job
+import jobs.pool.Pool
+import sema.queries.body.Body
+import sema.queries.host.Host
+import sema.queries.key.Item
+import sema.query.db.Db
+import sema.query.engine.Engine
+import std.sync.Atomic
+
+/// Asks every root's `body` on `pool`, one job each.  Fails with the first real stop in root
+/// order, else `Cancelled` when the session was cancelled.
+pub fn run_roots(
+    pool: &mut Pool,
+    @noescape engine: &Engine(Host),
+    @noescape host: &Host,
+    @noescape base: &Base,
+    roots: []Item,
+) Stop!void {
+    let stopped = Atomic(bool).init(false)
+    // The jobs share the flag, not the base (whose scratch memory is the session thread's).
+    let cancel = &base.cancel
+    let ran = pool.run(void, fn |engine, host, cancel, roots, &stopped| (job: &Job) Stop!void {
+        job.scope(fn |engine, host, cancel, roots, &stopped| (s) Stop!void {
+            for root in roots {
+                s.spawn(fn |engine, host, cancel, root, &stopped| (job: &Job) Stop!void {
+                    let asked = ask(engine, host, job, root)
+                    if asked is Err(stop) and is_real(stop) {
+                        stopped.store(true, .Release)
+                        cancel.store(true, .Release)
+                    }
+                    asked
+                })?
+            }
+            Ok()
+        })
+    })
+    let any_real = stopped.load(.Acquire)
+    stopped.deinit()
+    if not any_real { return ran }
+    // Which roots stopped for real depends on when the cancel reached the others: one that would
+    // stop with `Exhausted` may have been cancelled first.  Asked again one after the other, with
+    // no cancel, the roots stop at the first that stops for real, whatever the schedule was.
+    base.rearm()
+    let serial = pool.run(void, fn |engine, host, roots| (job: &Job) Stop!void {
+        for root in roots { ask(engine, host, job, root)? }
+        Ok()
+    })
+    // The session ends cancelled, as after the parallel pass's stop.
+    if serial is Err(stop) and is_real(stop) { base.cancel_all() }
+    serial
+}
+
+// A stop that is the run's own, not one caused by another job's (`Cancelled`, `Abandoned`).
+fn is_real(stop: Stop) bool { stop != .Cancelled and stop != .Abandoned }
+
+// Asks `root`'s body.
+fn ask(engine: &Engine(Host), host: &Host, job: &Job, root: Item) Stop!void {
+    let db = Db(Host).init(engine, host, job)?
+    defer db.finish()
+    _ = db.get(Body, root)?
+    Ok()
+}

@@ -1,0 +1,152 @@
+// backend.link.stack: the frame size of every function of the program's objects, for the
+// stack-bound check (specification 5.5, 8.1 step 8).
+//
+// Exports, each imported by name (`import backend.link.stack.frame_sizes`): `frame_sizes`,
+// `FrameSizes`.
+//
+// LLVM writes them into each ELF object as `.stack_sizes` (`-stack-size-section`, read by
+// `llvm-readobj --stack-sizes`): per function, its address as a relocated 64-bit word, then its
+// frame size as ULEB128.  The address's relocation names the function's symbol or its code
+// section plus an offset, which is resolved here to the function defined there.  The facts are
+// gathered from the objects before they are linked, sorted by name, so the result does not
+// depend on the objects' order.
+
+import backend.obj.bytes.ReadError
+import backend.obj.elf_read.read_elf
+import backend.obj.object.ObjectFile
+import backend.obj.object.ReadReloc
+import backend.obj.object.ReadTarget
+import std.mem.AllocError
+
+// The section LLVM writes the sizes into, and the size of the address before each size.
+const STACK_SIZES: []u8 = ".stack_sizes"
+const ADDRESS_BYTES: u64 = 8
+
+/// One function's frame.
+const Frame = struct {
+    name_start: usize,
+    name_end: usize,
+    bytes: u64,
+}
+
+/// The frame sizes of a program's functions, by symbol.  Linear: `deinit` frees them.
+pub const FrameSizes = linear struct {
+    names: List(u8),
+    frames: List(Frame),
+
+    /// No function.
+    pub fn init(alloc: Allocator) FrameSizes {
+        FrameSizes { names: List(u8).init(alloc), frames: List(Frame).init(alloc) }
+    }
+
+    /// Frees the table.
+    pub fn deinit(self: FrameSizes) void {
+        let FrameSizes { names, frames } = self
+        names.deinit()
+        frames.deinit()
+    }
+
+    /// The number of functions.
+    pub fn len(self: &FrameSizes) usize { self.frames.len() }
+
+    /// The frame size of the function `symbol`.
+    pub fn get(self: &FrameSizes, symbol: []u8) ?u64 {
+        for f in self.frames.as_slice() { if self.name_of(&f) == symbol { return Some(f.bytes) } }
+        None
+    }
+
+    /// The function and frame size at `index`, in name order.
+    pub fn at(self: &FrameSizes, index: usize) ?([]u8, u64) {
+        let f = self.frames.as_slice().get(index) ?? return None
+        Some((self.name_of(f), f.bytes))
+    }
+
+    fn name_of(self: &FrameSizes, f: &Frame) []u8 {
+        self.names.as_slice().slice(f.name_start, f.name_end) ?? ""
+    }
+
+    fn add(self: &mut FrameSizes, name: []u8, bytes: u64) AllocError!void {
+        let name_start = self.names.len()
+        self.names.extend_from_slice(name)?
+        self.frames.push(Frame { name_start, name_end: self.names.len(), bytes })?
+        Ok()
+    }
+
+    // Sorts the frames by name: insertion, as each object's functions arrive in order already.
+    fn sort(self: &mut FrameSizes) {
+        for i in 1..self.frames.len() {
+            var j = i
+            while j > 0 {
+                let Some(before_at) = self.frames.get(j - 1) else { return }
+                let Some(here_at) = self.frames.get(j) else { return }
+                let before = *before_at
+                let here = *here_at
+                if not (self.name_of(&here) < self.name_of(&before)) { break }
+                if self.frames.get_mut(j - 1) is Some(slot) { *slot = here }
+                if self.frames.get_mut(j) is Some(slot) { *slot = before }
+                j -= 1
+            }
+        }
+    }
+}
+
+/// The frame sizes in the ELF objects `objects`, in `alloc`.  An object that is not a readable
+/// ELF object is a `ReadError`.
+pub fn frame_sizes(alloc: Allocator, objects: [][]u8) ReadError!FrameSizes {
+    var sizes = FrameSizes.init(alloc)
+    errdefer sizes.deinit()
+    for bytes in objects {
+        let file = read_elf(alloc, bytes)?
+        defer file.deinit()
+        read_object(&file, &mut sizes)?
+    }
+    sizes.sort()
+    Ok(sizes)
+}
+
+// Adds the frames of one object's `.stack_sizes` sections.
+fn read_object(file: &ObjectFile, sizes: &mut FrameSizes) ReadError!void {
+    for r in file.relocs() {
+        let section = file.section(r.section) ?? continue
+        if file.name(section.name) != STACK_SIZES { continue }
+        let bytes = file.section_bytes(&section)
+        let bytes_at = r.offset + ADDRESS_BYTES
+        let frame = uleb128(bytes.slice(bytes_at as usize, bytes.len) ?? return Err(.Truncated))
+            ?? return Err(.Truncated)
+        let name = function_of(file, &r) ?? return Err(.BadRelocation)
+        sizes.add(name, frame)?
+    }
+    Ok()
+}
+
+// The function a `.stack_sizes` address relocation points at: its symbol, or the function
+// defined in its target section at the addend.
+fn function_of(file: &ObjectFile, r: &ReadReloc) ?[]u8 {
+    match r.to {
+        ReadTarget.Symbol(id) => Some(file.name((file.symbol(id) ?? return None).name)),
+        ReadTarget.Section(id) => {
+            for sym in file.symbols() {
+                if sym.section == Some(id) and
+                    i64.try_from(sym.offset) == Some(r.addend) and
+                    sym.kind == .Function {
+                    return Some(file.name(sym.name))
+                }
+            }
+            None
+        },
+    }
+}
+
+// The unsigned LEB128 number at the start of `bytes`; `None` when it does not end or exceeds
+// 64 bits.
+fn uleb128(bytes: []u8) ?u64 {
+    var value: u64 = 0
+    var shift: u32 = 0
+    for b in bytes {
+        if shift >= 64 { return None }
+        value |= ((b & 0x7f) as u64).shl_wrapping(shift)
+        if b & 0x80 == 0 { return Some(value) }
+        shift += 7
+    }
+    None
+}

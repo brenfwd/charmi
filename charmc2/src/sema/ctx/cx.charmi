@@ -2,7 +2,7 @@
 // call back into the checker.
 //
 // Exports, each imported by name (`import sema.ctx.cx.Cx`): `Cx`, `Parts`, `Finished`,
-// `Expansion`, `Checker`, `Evaluator`, `Evaluated`, `CHECK_STACK`, `STEPS_PER_SEGMENT`.
+// `Ends`, `Spelling`, `Expansion`, `Found`, `Checker`, `Evaluator`, `Evaluated`, `CHECK_STACK`, `STEPS_PER_SEGMENT`.
 //
 // One `Cx` per check of one item: linear, made by `sema/body`'s job, ended by `finish` or
 // `abandon`.  It owns the `tt` builder (the item's tree, and while one is checked the tree of a
@@ -36,6 +36,7 @@ import base.ctx.Ctx
 import base.decl.DeclId
 import base.hash.Fingerprint
 import base.stop.Stop
+import base.store.Store
 import base.sym.Sym
 import diag.buf.Buf
 import diag.codes.Code
@@ -60,12 +61,14 @@ import sema.queries.error_set.ErrorMember
 import sema.queries.host.Host
 import sema.queries.items.ItemSyntax
 import sema.queries.key.Item
+import sema.queries.key.TypeKey as QueryType
 import sema.queries.lookup.Lookup
 import sema.queries.lookup.Meaning
 import sema.queries.lookup.Named
 import sema.queries.member.Member
 import sema.queries.member.MemberKey
 import sema.queries.member.Resolved
+import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
 import sema.tt.build.Builder
 import sema.tt.ids.BodyId
@@ -89,15 +92,23 @@ import sema.tt.tree.Tree
 import syntax.tree.ItemId
 import syntax.tree.Node
 import syntax.tree.Syntax
+import targets.target.Target as Machine
 import types.classify.Types
 import types.display.Display
+import types.display.Sites
+import types.facts.Shape
+import types.facts.Table
 import types.key.ERROR
 import types.key.TypeId
+import types.key.TypeKey
 import types.key.ValueId
+import types.layout.Layouts
 import types.pool.Pool
 
-/// The bytes of the stack segment a check starts on (`Job.grow_stack_sized`).
-pub const CHECK_STACK: usize = 1024 * 1024
+/// The bytes of the stack segment a check starts on (`Job.grow_stack_sized`): `STEPS_PER_SEGMENT`
+/// steps of the checker and, below the deepest, a query's whole descent through the engine (its
+/// `NESTING` activations take a segment of the engine's, 1 MiB).
+pub const CHECK_STACK: usize = 2 * 1024 * 1024
 
 /// The nested steps of the checker on one stack segment before it continues on a fresh one:
 /// three quarters of `descend`'s bound, so that what a step adds outside the count stays within it.
@@ -154,9 +165,34 @@ pub const Parts = struct {
     pub tree: Allocator,
     /// Record what tools ask for (`refer`).
     pub facts: bool,
-    /// The questions about types, and their spelling in messages.
-    pub types: Types,
-    pub display: Display,
+    /// What the spelling of types in messages reads.
+    pub spelling: Spelling,
+}
+
+/// What the spelling of types in messages reads beyond the session.
+pub const Spelling = struct {
+    /// The target whose layouts the spelling of a value reads, and the store of their slices.
+    pub target: &Machine,
+    pub layouts: &Store,
+    /// Where closures are.
+    pub sites: dyn &Sites,
+    /// The package of the program, whose names messages write short.
+    pub root: DeclId,
+}
+
+/// Where what a check leaves is put (`Cx.finish`).
+pub const Ends = struct {
+    /// The tree's memory: `Host.backing`.
+    pub tree: Allocator,
+    /// The diagnostics' memory: the job's (`db.ctx().alloc()`).
+    pub notes: Allocator,
+    /// The memory of `checked`'s result: `db.keep()`.
+    pub keep: Allocator,
+
+    /// The memories of `db`.
+    pub fn from(db: &Db(Host)) Ends {
+        Ends { tree: db.host().backing, notes: db.ctx().alloc(), keep: db.keep() }
+    }
 }
 
 /// What a check leaves.
@@ -181,6 +217,79 @@ pub const Expansion = struct {
     pub module: DeclId,
     /// The number the checker knows the expansion's tree by.
     pub number: u32,
+}
+
+/// What a type-mismatch diagnostic says was found: a type, or words for something that has no
+/// type of its own yet (`integer constant`, `a string literal (`Str`)`, `` `null` ``).
+pub const Found = enum {
+    Type(TypeId),
+    Text([]u8),
+}
+
+// A copy of the diagnostics of `from` in `alloc`, which borrows nothing of `from`.
+fn copy_buf(@noescape from: &Buf, alloc: Allocator, key: Fingerprint) Buf {
+    var into = Buf.for_decl(alloc, key)
+    for made in from.as_slice() { into.report(copy_diagnostic(alloc, &made)) }
+    into
+}
+
+// A copy of `d` in `alloc`: every text is copied by the builder.
+fn copy_diagnostic(alloc: Allocator, @noescape d: &Diagnostic) Diagnostic {
+    var made = match d.primary {
+        Some(primary) => diagnostic.Builder.init(
+            alloc,
+            d.code,
+            primary.at,
+            primary.text,
+            d.message,
+        ),
+        None => diagnostic.Builder.bare(alloc, d.code, d.message),
+    }
+    for label in d.labels { made.label(label.at, label.text) }
+    for note in d.notes { made.note(note) }
+    if d.help is Some(help) { made.help(help) }
+    if d.rule is Some(rule) { made.rule(rule) }
+    for fix in d.fixes { made.fix(fix.title, fix.safety, fix.edits) }
+    for at in d.lines { _ = made.line(at) }
+    made.finish()
+}
+
+// The types a nominal type's shape holds directly: its fields', payloads' and base's.
+fn push_shape_types(pending: &mut List(TypeId), shape: &Shape) Stop!void {
+    match *shape {
+        .Struct(made) => { for field in made.fields { pending.push(field.ty)? } },
+        .Union(fields) => { for field in fields { pending.push(field.ty)? } },
+        .Enum(made) => {
+            for case in made.cases { if case.payload is Some(payload) { pending.push(payload)? } }
+        },
+        .Distinct(made) => pending.push(made.base)?,
+        .Interface(_) | .ErrorSet(_) | .Closure(_) | .Opaque => {},
+    }
+    Ok()
+}
+
+// The types a structural type's key names directly.
+fn push_key_types(pending: &mut List(TypeId), key: &TypeKey) Stop!void {
+    match *key {
+        .Ref(made) => pending.push(made.to)?,
+        .Ptr(made) => pending.push(made.to)?,
+        .Slice(made) => pending.push(made.of)?,
+        .Array(made) => pending.push(made.of)?,
+        .Vector(made) => pending.push(made.of)?,
+        .Range(made) => pending.push(made.of)?,
+        .Option(inner) => pending.push(inner)?,
+        .Tuple(parts) => { for part in parts { pending.push(part)? } },
+        .ErrorUnion(made) => {
+            pending.push(made.err)?
+            pending.push(made.ok)?
+        },
+        .Fn(made) => {
+            for param in made.params { pending.push(param.ty)? }
+            pending.push(made.result)?
+        },
+        _ => {},
+    }
+    Ok()
 }
 
 // One nested step of the checker.
@@ -224,8 +333,8 @@ pub const Cx = linear struct {
     evaluator: dyn &Evaluator,
     temp: Allocator,
     tree_memory: Allocator,
-    typing: Types,
-    spelling: Display,
+    nominal: Table,
+    spelling: Spelling,
     main: Builder,
     region: Builder,
     in_region: bool,
@@ -233,7 +342,11 @@ pub const Cx = linear struct {
     sources: Sources,
     frames: Frames,
     raised: List(ErrorMember),
+    // The members in `raised`, by error enum and variant: `raise` adds each once.
+    raised_keys: Set((TypeId, Sym)),
     callees: List(Item),
+    // The items in `callees`: `flows_from` adds each once.
+    callee_set: Set(Item),
     lookups: Map(Named, Meaning),
     members: Map(MemberKey, Resolved),
     evaluated: Map(RegionKey, Evaluated),
@@ -277,8 +390,8 @@ pub const Cx = linear struct {
             evaluator: parts.evaluator,
             temp: scratch,
             tree_memory: parts.tree,
-            typing: parts.types,
-            spelling: parts.display,
+            nominal: Table.init(scratch),
+            spelling: parts.spelling,
             main,
             region,
             in_region: false,
@@ -286,7 +399,9 @@ pub const Cx = linear struct {
             sources,
             frames: Frames.init(scratch),
             raised: List(ErrorMember).init(scratch),
+            raised_keys: Set((TypeId, Sym)).init(scratch),
             callees: List(Item).init(scratch),
+            callee_set: Set(Item).init(scratch),
             lookups: Map(Named, Meaning).init(scratch),
             members: Map(MemberKey, Resolved).init(scratch),
             evaluated: Map(RegionKey, Evaluated).init(scratch),
@@ -297,56 +412,53 @@ pub const Cx = linear struct {
     }
 
     /// Ends the check with `main` as the item's own body: the tree (unless the check failed),
-    /// the diagnostics and `checked`'s result.  A region still open is a bug.
-    pub fn finish(self: Cx, main: Body) Stop!Finished {
-        let regions_open = self.in_region()
+    /// the diagnostics and `checked`'s result; `abandon` then frees the check, whether this
+    /// succeeded or not.  A region still open is a bug.  What `finish` gives is made from its
+    /// arguments alone and borrows nothing of the check, so that the job may park the tree and
+    /// report the diagnostics after the check's memory is gone: the tree moves to `Ends.tree`
+    /// (`Host.backing`, where it was built), the diagnostics are copied into `Ends.notes` (the
+    /// job's memory), the result's lists into `Ends.keep` (`db.keep()`).
+    pub fn finish(@noescape self: &mut Cx, ends: Ends, main: Body) Stop!Finished {
+        if self.in_region { return Err(self.ctx().bug("ctx: a region left open")) }
+        let key = self.buf.key() ?? return Err(self.ctx().bug("ctx: diagnostics of no declaration"))
         let failed = self.failed()
-        let db = self.queries
-        let result = self.check_result(db, failed)
-        let (builder, buf) = self.release()
-        let check = match result {
-            Ok(made) => made,
+        let check = self.check_result(ends.keep, failed)?
+        let buf = copy_buf(&self.buf, ends.notes, key)
+        if failed { return Ok(Finished { tree: None, buf, check }) }
+        match self.main.finish_next(main, ends.tree) {
+            Ok(tree) => Ok(Finished { tree: Some(tree), buf, check }),
             Err(stop) => {
-                builder.abandon()
                 buf.deinit()
-                return Err(stop)
+                Err(stop)
             },
         }
-        if regions_open {
-            builder.abandon()
-            buf.deinit()
-            return Err(db.ctx().bug("ctx: a region left open"))
-        }
-        let tree: ?Tree = if failed {
-            builder.abandon()
-            None
-        } else {
-            match builder.finish(main) {
-                Ok(made) => Some(made),
-                Err(stop) => {
-                    buf.deinit()
-                    return Err(stop)
-                },
-            }
-        }
-        Ok(Finished { tree, buf, check })
     }
 
-    /// Gives the check up: nothing is kept.
+    /// Frees the check: after `finish`, or to give it up (nothing is kept).
     pub fn abandon(self: Cx) void {
         let (builder, buf) = self.release()
         builder.abandon()
         buf.deinit()
     }
 
-    // `checked`'s result, its slices in the engine's memory.
-    fn check_result(self: &Cx, db: &Db(Host), failed: bool) Stop!Check {
-        var raised = List(ErrorMember).init(db.keep())
+    // `checked`'s result, its slices in `keep`.
+    fn check_result(@noescape self: &Cx, keep: Allocator, failed: bool) Stop!Check {
+        var raised = List(ErrorMember).init(keep)
         errdefer raised.deinit()
-        raised.extend_from_slice(self.raised.as_slice())?
-        var callees = List(Item).init(db.keep())
+        for member in self.raised.as_slice() {
+            let ErrorMember { source, variant, payload } = member
+            raised.push(ErrorMember { source, variant, payload })?
+        }
+        var callees = List(Item).init(keep)
         errdefer callees.deinit()
-        callees.extend_from_slice(self.callees.as_slice())?
+        for callee in self.callees.as_slice() {
+            callees.push(
+                match callee {
+                    .Decl(decl) => Item.Decl(decl),
+                    .Instance(instance) => Item.Instance(instance),
+                },
+            )?
+        }
         Ok(Check { raised: raised.leak(), callees: callees.leak(), failed })
     }
 
@@ -360,7 +472,7 @@ pub const Cx = linear struct {
             evaluator: _,
             temp: _,
             tree_memory: _,
-            typing: _,
+            nominal,
             spelling: _,
             main,
             region,
@@ -369,7 +481,9 @@ pub const Cx = linear struct {
             sources,
             frames,
             raised,
+            raised_keys,
             callees,
+            callee_set,
             lookups,
             members,
             evaluated,
@@ -378,10 +492,13 @@ pub const Cx = linear struct {
             failure: _,
         } = self
         region.abandon()
+        nominal.deinit()
         sources.deinit()
         frames.deinit()
         raised.deinit()
+        raised_keys.deinit()
         callees.deinit()
+        callee_set.deinit()
         lookups.deinit()
         members.deinit()
         evaluated.deinit()
@@ -445,21 +562,30 @@ pub const Cx = linear struct {
     fn run(@noescape self: &mut Cx, step: Step) Stop!NodeId {
         self.ctx().check()?
         if self.on_segment >= STEPS_PER_SEGMENT { return self.run_on_fresh_stack(step) }
+        let first_on_segment = self.on_segment == 0
         self.on_segment += 1
         let outcome = self.descend(step)
         self.on_segment -= 1
         match outcome {
             Ok(made) => Ok(made),
             Err(.Stopped(stop)) => Err(stop),
-            Err(.StackExhausted) => Err(self.ctx().bug("ctx: a segment's steps outgrew its stack")),
+            // One step outgrew a whole segment: no fresh one would hold it either.  Otherwise the
+            // segment ran out before its step count did: go on on a fresh one, as the query
+            // engine does (`Db.demand`).
+            Err(.StackExhausted) => if first_on_segment {
+                Err(self.ctx().exhausted("stack of one check step (ctx.cx.CHECK_STACK)"))
+            } else {
+                self.run_on_fresh_stack(step)
+            },
         }
     }
 
-    // `run` on a fresh segment of the job, its count of steps started again.
+    // `run` on a fresh segment of the job, of the size a check starts on, its count of steps
+    // started again.
     fn run_on_fresh_stack(@noescape self: &mut Cx, step: Step) Stop!NodeId {
         let job = self.queries.job()
         let me = self
-        job.grow_stack(NodeId, fn |me, step| (job) Stop!NodeId {
+        job.grow_stack_sized(CHECK_STACK, NodeId, fn |me, step| (job) Stop!NodeId {
             _ = job
             let before = me.on_segment
             me.on_segment = 0
@@ -697,16 +823,14 @@ pub const Cx = linear struct {
 
     /// An error the item's own code raises; each is kept once.
     pub fn raise(self: &mut Cx, member: ErrorMember) Stop!void {
-        for known in self.raised.as_slice() {
-            if known.source == member.source and known.variant == member.variant { return Ok() }
-        }
+        if not self.raised_keys.insert((member.source, member.variant))? { return Ok() }
         Ok(self.raised.push(member)?)
     }
 
     /// A callee whose inferred error set flows into the item's; each is kept once, in the order
     /// first met.
     pub fn flows_from(self: &mut Cx, callee: Item) Stop!void {
-        for known in self.callees.as_slice() { if known.eql(&callee) { return Ok() } }
+        if not self.callee_set.insert(callee)? { return Ok() }
         Ok(self.callees.push(callee)?)
     }
 
@@ -742,19 +866,51 @@ pub const Cx = linear struct {
     /// Reports `diagnostic`.
     pub fn report(self: &mut Cx, made: Diagnostic) void { self.buf.report(made) }
 
+    /// Reports a copy of each diagnostic of `from`, which another stage wrote for this item
+    /// (positions relative to it): the copies are in the check's memory and borrow nothing.
+    pub fn report_all(self: &mut Cx, @noescape from: &Buf) void {
+        for made in from.as_slice() { self.buf.report(copy_diagnostic(self.temp, &made)) }
+    }
+
     /// T0001 at `at`: `have` where `want` is expected; the `Error` record that stands for `at`.
     pub fn mismatch(self: &mut Cx, at: Node, have: TypeId, want: Expect) Stop!NodeId {
+        self.mismatch_with(at, .Type(have), want, None)
+    }
+
+    /// T0001 at `at`: `have` where `want` is expected, with a help line; the `Error` record that
+    /// stands for `at`.  Nothing is reported when either side is `ERROR` or nothing is expected.
+    pub fn mismatch_with(
+        self: &mut Cx,
+        at: Node,
+        have: Found,
+        want: Expect,
+        help: ?[]u8,
+    ) Stop!NodeId {
         let expected = want.ty ?? return self.error_node(at)
-        if have == ERROR or expected == ERROR { return self.error_node(at) }
-        let shown = self.display(expected)?
-        let found = self.display(have)?
+        if have is .Type(ty) and ty == ERROR { return self.error_node(at) }
+        if expected == ERROR { return self.error_node(at) }
+        defer var expected_text = List(u8).init(self.temp)
+        self.write_type(&mut expected_text, expected)?
+        let shown = expected_text.as_slice()
+        defer var found_type = List(u8).init(self.temp)
+        let found = match have {
+            .Type(ty) => {
+                self.write_type(&mut found_type, ty)?
+                fmt("`{}`", found_type.as_slice()).to_string(self.temp)
+            },
+            .Text(words) => fmt("{}", words).to_string(self.temp),
+        }
+        let found_text = message_of(self.temp, found)
         let label = message_of(self.temp, fmt("expected `{}`", shown).to_string(self.temp))
         let message = message_of(
             self.temp,
-            fmt("mismatched types: expected `{}`, found `{}`", shown, found).to_string(self.temp),
+            fmt("mismatched types: expected `{}`, found {}", shown, found_text).to_string(
+                self.temp,
+            ),
         )
         var made = self.diag(.TypeMismatch, at, label, message)?
         self.explain_expectation(&mut made, want)
+        if help is Some(text) { made.help(text) }
         self.report(made.finish())
         self.error_node(at)
     }
@@ -791,24 +947,56 @@ pub const Cx = linear struct {
     // ---- types
 
     /// The session's intern pool.
-    pub fn pool(self: &Cx) &Pool { self.typing.pool }
+    pub fn pool(self: &Cx) &Pool { self.queries.host().pool }
 
-    /// The questions about types.
-    pub fn types(self: &Cx) &Types { &self.typing }
+    /// The questions about types, over the nominal facts ensured so far.
+    pub fn types(self: &Cx) Types { Types.init(self.queries.host().pool, &self.nominal) }
 
-    /// The spelling of `ty` in a message, in the check's memory.
-    pub fn display(self: &Cx, ty: TypeId) Stop![]u8 {
-        var out = List(u8).init(self.temp)
-        errdefer out.deinit()
-        self.spelling.write_type(&mut out, ty)?
-        Ok(out.leak())
+    /// Makes the facts of every nominal type in `ty` known to the check (`type_of_decl`), closed
+    /// over the types of their fields and payloads.  The readers of facts here (`is_copyable`,
+    /// `is_linear`, `write_type`) call it first; code that reads `types()` itself calls it for
+    /// each type it asks about.  A type is recorded before its fields are visited, so a type
+    /// that contains itself is visited once.
+    pub fn ensure_facts(@noescape self: &mut Cx, ty: TypeId) Stop!void {
+        defer var pending = List(TypeId).init(self.temp)
+        pending.push(ty)?
+        while pending.pop() is Some(next) {
+            let pool = self.queries.host().pool
+            match pool.type_key(next) {
+                .Nominal(_) => {
+                    if self.nominal.has(next) { continue }
+                    let parts = self.queries.get(TypeOfDecl, QueryType.from(next))?
+                    self.nominal.define(next, parts.shape, parts.marks)?
+                    push_shape_types(&mut pending, &parts.shape)?
+                },
+                key => push_key_types(&mut pending, &key)?,
+            }
+        }
+        Ok()
     }
 
-    /// Whether a by-value use of `ty` copies it.
-    pub fn is_copyable(self: &Cx, ty: TypeId) Stop!bool { self.typing.is_copyable(self.ctx(), ty) }
+    /// Appends the spelling of `ty` to `out`, its facts ensured first.
+    pub fn write_type(@noescape self: &mut Cx, @noescape out: &mut List(u8), ty: TypeId) Stop!void {
+        self.ensure_facts(ty)?
+        let host = self.queries.host()
+        let Spelling { target, layouts: kept, sites, root } = self.spelling
+        let layouts = Layouts.init(Types.init(host.pool, &self.nominal), target, kept)
+        let home = Some(self.module())
+        let display = Display.init(self.ctx(), host.decls, &layouts, sites, root, home)
+        display.write_type(out, ty)
+    }
 
-    /// Whether a value of `ty` must be consumed exactly once.
-    pub fn is_linear(self: &Cx, ty: TypeId) Stop!bool { self.typing.is_linear(self.ctx(), ty) }
+    /// Whether a by-value use of `ty` copies it; its facts ensured first.
+    pub fn is_copyable(@noescape self: &mut Cx, ty: TypeId) Stop!bool {
+        self.ensure_facts(ty)?
+        self.types().is_copyable(self.ctx(), ty)
+    }
+
+    /// Whether a value of `ty` must be consumed exactly once; its facts ensured first.
+    pub fn is_linear(@noescape self: &mut Cx, ty: TypeId) Stop!bool {
+        self.ensure_facts(ty)?
+        self.types().is_linear(self.ctx(), ty)
+    }
 
     /// True for the type of a failed check.
     pub fn is_error(self: &Cx, ty: TypeId) bool { ty == ERROR }

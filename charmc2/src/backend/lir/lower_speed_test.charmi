@@ -1,0 +1,140 @@
+// backend.lir.lower_speed_test: the bench of the lowering's speed.
+//
+// Exports: nothing; the module is its test and its bench.
+//
+// The program is `backend.lir.lower_gen_test`'s, 100,000 CIR instructions in 3,125 functions of
+// integer arithmetic, comparisons and branches; the bench lowers every function in a fresh job,
+// the proofs and decisions made beforehand (the analyses' work).
+//
+// Target: at least 2 million CIR instructions a second on one core (the contract), so 100,000 in
+// 50 ms.  Measured with `charmc bench src/backend/lir/lower_speed_test.charmi` in `charmc2/`
+// (information, not an assertion): see `backend/lir/TODO.md` or its successor in the commit that
+// records it.
+
+import backend.lir.lower.Env
+import backend.lir.lower.lower
+import backend.lir.lower_gen_test
+import backend.lir.lower_gen_test.Rng
+import backend.lir.lower_suite_test.Prepared
+import backend.lir.lower_suite_test.answered
+import base.ctx.Ctx
+import cir.func.Function as CirFunction
+import cir.parse.Parsed
+import cir.parse.parse
+import cir.program.Program
+import cir.side.Defers
+import cir.side.Proofs
+import std.bench
+import std.testing
+import types.kit.Kit
+
+// The functions of the sample: about 100,000 CIR instructions.
+const SAMPLE_FUNCTIONS: usize = 3_125
+
+// The seed of the sample's random sequence.
+const SAMPLE_SEED: u64 = 0x2545_F491_4F6C_DD1D
+
+// The sample's text.
+fn sample(alloc: Allocator) !List(u8) {
+    var rng = Rng { state: SAMPLE_SEED }
+    var text = List(u8).init(alloc)
+    if lower_gen_test.program(&mut rng, .Integers, SAMPLE_FUNCTIONS, 0, &mut text) is Err(e) {
+        text.deinit()
+        return Err(e)
+    }
+    Ok(text)
+}
+
+// The CIR instructions of `parsed`.
+fn instructions(parsed: &Parsed) usize {
+    var count: usize = 0
+    for index in 0..parsed.program.function_count() {
+        let function = parsed.program.function(index) ?? break
+        for _ in function.insts().iter() { count += 1 }
+    }
+    count
+}
+
+test "the bench's sample has 100,000 CIR instructions" (alloc: Allocator) {
+    defer var text = sample(alloc)?
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = match parse(&ctx, &kit.pool, &kit.decls, text.as_slice()) {
+        Ok(parsed) => parsed,
+        Err(_) => return Err(error.Refused),
+    }
+    testing.expect_eq(usize, 100_000, instructions(&parsed))?
+}
+
+// Lowers every function of `program`: how many lowered.
+fn lower_all(ctx: &Ctx, env: &Env, program: &Program, tables: &Tables) !usize {
+    var lowered: usize = 0
+    for index in 0..program.function_count() {
+        let function = program.function(index) ?? break
+        let proofs = tables.proofs.get(index) ?? break
+        let defers = tables.defers.get(index) ?? break
+        if lower(ctx, env, function, proofs, defers) is Ok(made) {
+            lowered += 1
+            made.deinit()
+        }
+    }
+    Ok(lowered)
+}
+
+// The answers and decisions of every function, made before the measurement: the analyses' work,
+// not the lowering's.  As a program has them: an overflow traps, the rest is proven.
+const Tables = linear struct {
+    proofs: List(Proofs),
+    defers: List(Defers),
+
+    fn of(alloc: Allocator, program: &Program) !Tables {
+        var tables = Tables { proofs: List(Proofs).init(alloc), defers: List(Defers).init(alloc) }
+        for index in 0..program.function_count() {
+            let function = program.function(index) ?? break
+            if tables.add(alloc, function) is Err(e) {
+                tables.deinit()
+                return Err(e)
+            }
+        }
+        Ok(tables)
+    }
+
+    fn add(self: &mut Tables, alloc: Allocator, function: &CirFunction) !void {
+        let proofs = answered(alloc, function, false)?
+        if self.proofs.try_push(proofs) is Err((_, back)) {
+            back.deinit()
+            return Err(error.OutOfMemory)
+        }
+        let defers = Defers.init(alloc, function, .Run)?
+        if self.defers.try_push(defers) is Err((_, back)) {
+            back.deinit()
+            return Err(error.OutOfMemory)
+        }
+        Ok()
+    }
+
+    fn deinit(self: Tables) void {
+        let Tables { proofs, defers } = self
+        proofs.drain_into(fn (one) { one.deinit() })
+        defers.drain_into(fn (one) { one.deinit() })
+    }
+}
+
+bench "lowering 100,000 CIR instructions" (alloc: Allocator) {
+    defer var text = sample(alloc)?
+    defer var kit = Kit.init(alloc)?
+    defer var prepared = Prepared.read(alloc, &kit, text.as_slice())? ?? return Err(error.Refused)
+    let types = prepared.types(&kit)
+    let layouts = prepared.layouts(&kit)
+    let env = prepared.env(&types, &layouts)
+    defer var tables = Tables.of(alloc, &prepared.parsed.program)?
+    var lowered: usize = 0
+    measure {
+        let ctx = kit.ctx()
+        let done = lower_all(&ctx, &env, &prepared.parsed.program, &tables)
+        _ = ctx.finish()
+        lowered += done?
+    }
+    _ = bench.keep(lowered)
+}

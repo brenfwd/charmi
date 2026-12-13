@@ -30,14 +30,11 @@
 // of the same value costs nothing.  Spill slots are 8 bytes, reused by each block.
 
 import backend.abi.parts.Part
-import backend.lir.caps.Capabilities
-import backend.lir.fixture.read_fixture
 import backend.lir.function.Function
 import backend.lir.inst.Class
 import backend.lir.inst.Inst
 import backend.lir.inst.InstId
 import backend.lir.inst.VReg
-import backend.lir.read.Failure
 import backend.native.emit.Emit
 import backend.native.machine.Bank
 import backend.native.machine.Constraints
@@ -50,15 +47,10 @@ import backend.native.machine.RegFile
 import backend.native.machine.RegSet
 import backend.native.machine.Use
 import backend.native.sink.LineRow
-import backend.native.toy.Toy
-import backend.native.toy.toy_regs
 import base.ctx.Ctx
 import base.id.Run
 import base.stop.Stop
-import base.testctx.TestCtx
-import std.testing
-import std.testing.expect
-import types.kit.Kit
+import base.stop.fatal_bug
 
 // A position, or a value's next use, that does not exist.
 const NONE: u32 = u32.MAX
@@ -123,10 +115,8 @@ const Operand = struct {
     next: u32,
 }
 
-// TODO(workaround/ctx-beside-struct): the job's `Ctx` is a separate parameter, not a field of `BlockWalk`.
 // The walk of pass 3 over one block: the machine, the code being written, the function, and the
-// instruction being allocated.  The job's `Ctx` is passed beside it: a `Ctx` read out of a struct
-// that also holds the `&mut Emit` would, for the borrow checker, keep that borrow alive.
+// instruction being allocated.  The job's `Ctx` is passed beside it.
 fn BlockWalk(comptime M: type) type {
     struct {
         m: &M,
@@ -1025,7 +1015,10 @@ const RegValues = struct {
 
     // The value of `r`.  Every register is checked below `MAX_REGS` where it enters the
     // allocator (`check_file`, `check_reg`), so none is outside the table.
-    fn get(self: &RegValues, r: PReg) ?VReg { *(self.values.get(r.raw() as usize) ?? &None) }
+    fn get(self: &RegValues, r: PReg) ?VReg {
+        *(self.values.get(r.raw() as usize)
+            ?? fatal_bug("backend.native.alloc: `values` was asked for an id it did not issue"))
+    }
 
     fn set(self: &mut RegValues, r: PReg, v: ?VReg) {
         if self.values.get_mut(r.raw() as usize) is Some(slot) { *slot = v }
@@ -1033,7 +1026,7 @@ const RegValues = struct {
 }
 
 // Refuses a register file that names a register beyond `MAX_REGS`.
-fn check_file(ctx: &Ctx, file: &RegFile) Stop!void {
+pub(package) fn check_file(ctx: &Ctx, file: &RegFile) Stop!void {
     check_regs(ctx, file.int_order)?
     check_regs(ctx, file.float_order)?
     for conv in [&file.c, &file.charmi] {
@@ -1121,87 +1114,4 @@ fn mark_line(e: &mut Emit, position: u32) Stop!void {
     }
     e.lines.push(LineRow { offset, pos: position })?
     Ok()
-}
-
-const ALLOC_FIXTURE: []u8 = @embed_file("fixtures/alloc.lir")
-
-// A function of the fixture by name, and the traffic it must cause.
-const Expected = struct {
-    name: []u8,
-    traffic: Traffic,
-}
-
-fn expected(name: []u8, moves: u32, spills: u32, reloads: u32) Expected {
-    Expected { name, traffic: Traffic { moves, spills, reloads } }
-}
-
-// What the allocator adds to the first function of `text` (on the toy machine) that differs
-// from its row of `rows`, with that row; `None` when every function is as expected.
-fn first_unexpected(kit: &Kit, ctx: &Ctx, text: []u8, rows: []Expected) Stop!?(Expected, Traffic) {
-    var failure: ?Failure = None
-    let read = read_fixture(ctx, &kit.pool, &kit.decls, text, &mut failure)?
-    let Some(fixture) = read else { return Err(ctx.bug("test: the fixture is refused")) }
-    defer fixture.deinit()
-    if fixture.functions.len() != rows.len {
-        return Err(ctx.bug("test: the fixture and the table have different functions"))
-    }
-    let toy = Toy { caps: Capabilities.all() }
-    for (index, f) in fixture.functions.as_slice().enumerate() {
-        var e = Emit.init(ctx.alloc())
-        defer e.deinit()
-        e.start(f.block_ids().len)?
-        var ra = RegAlloc.init(ctx.alloc(), toy.registers(), f, 0)
-        defer ra.deinit()
-        ra.prepare(ctx, f)?
-        _ = ra.function(Toy, &toy, ctx, &mut e, f)?
-        let row = rows[index]
-        if ra.traffic != row.traffic { return Ok(Some((row, ra.traffic))) }
-    }
-    Ok(None)
-}
-
-test "the allocator adds the copies, spills and reloads each small function needs" (
-    alloc: Allocator,
-) {
-    let rows: [_]Expected = [
-        expected("straight", 0, 0, 0),
-        expected("tied", 2, 0, 0),
-        expected("leaf", 0, 0, 0),
-        expected("across", 1, 0, 0),
-        expected("pressure", 14, 2, 2),
-        expected("divide", 3, 1, 1),
-    ]
-    defer let kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    let made = first_unexpected(&kit, &ctx, ALLOC_FIXTURE, &rows)
-    let reason = ctx.finish()
-    expect reason is None
-    if made? is Some((row, got)) {
-        return Err(
-            testing.failf(
-                "@{}: {} moves, {} spills, {} reloads; expected {}, {}, {}",
-                row.name,
-                got.moves,
-                got.spills,
-                got.reloads,
-                row.traffic.moves,
-                row.traffic.spills,
-                row.traffic.reloads,
-            ),
-        )
-    }
-}
-
-test "a register file with a register beyond the register sets is refused as a bug" (
-    alloc: Allocator,
-) {
-    defer var kit = TestCtx.init(alloc)?
-    let ctx = kit.ctx()
-    let beyond: [_]PReg = [PReg.try_from(64) ?? PReg.MIN]
-    let file = RegFile { int_order: &beyond, float_order: &[], c: toy_regs(), charmi: toy_regs() }
-    let checked = check_file(&ctx, &file)
-    let reason = ctx.finish()
-    expect checked is Err(.Bug)
-    let stopped = reason ?? return Err(testing.fail("no reason recorded"))
-    testing.expect_eq([]u8, "native: the machine names a register beyond `MAX_REGS`", stopped.what)?
 }
