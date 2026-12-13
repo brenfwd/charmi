@@ -1,0 +1,190 @@
+// backend.x86_64.isel: what the encoders of LIR instructions share: the state of one call of
+// `Machine.encode`, operand sizes, and conditions as the flags hold them.
+//
+// Exports, each imported by name (`import backend.x86_64.isel.Lx`): `Lx`, `Test`, `size_of`,
+// `wide`, `compare`, `jump_if`, `set_if`.
+//
+// A condition of LIR becomes a comparison (`cmp`, or `ucomiss`/`ucomisd` for floats) and a
+// `Test` of the flags it leaves.  An unordered float comparison sets ZF, PF and CF, so the
+// ordered conditions are the "above" ones: `flt a, b` compares `b` with `a` and tests `a`, which
+// is false for a NaN; `feq` needs ZF without PF and `fne` ZF clear or PF, two flags each.
+
+import backend.lir.function.Function
+import backend.lir.inst.Class
+import backend.lir.inst.Cond
+import backend.lir.inst.Operand
+import backend.lir.inst.VReg
+import backend.native.emit.Emit
+import backend.native.sink.Label
+import backend.x86_64.encode.Operand as X
+import backend.x86_64.forms.Cc
+import backend.x86_64.forms.Op
+import backend.x86_64.out.Out
+import backend.x86_64.out.SCRATCH
+import backend.x86_64.out.gpr
+import backend.x86_64.out.xmm
+import backend.x86_64.registers.Gpr
+import backend.x86_64.registers.Size
+import backend.x86_64.registers.Xmm
+import base.stop.Stop
+import std.testing.expect
+import targets.features.Features
+
+/// One call of `Machine.encode`: the function, where its operands are, and the CPU.  It holds no
+/// `Ctx`: what `encode` refuses as a bug it checks before it builds one (`lower.lower_inst`).
+pub const Lx = struct {
+    pub f: &Function,
+    pub e: &mut Emit,
+    pub features: Features,
+
+    /// Where the code goes.
+    pub fn out(self: &mut Lx) Out { Out { sink: &mut self.e.sink, features: self.features } }
+
+    /// The general-purpose register of use `k`.
+    pub fn reg(self: &Lx, k: usize) Gpr { gpr(self.e.use_reg(k)) }
+
+    /// The SSE register of use `k`.
+    pub fn freg(self: &Lx, k: usize) Xmm { xmm(self.e.use_reg(k)) }
+
+    /// The general-purpose register of result `k`.
+    pub fn def(self: &Lx, k: usize) Gpr { gpr(self.e.def_reg(k)) }
+
+    /// The SSE register of result `k`.
+    pub fn fdef(self: &Lx, k: usize) Xmm { xmm(self.e.def_reg(k)) }
+
+    /// The class of `v`.
+    pub fn class(self: &Lx, v: VReg) Class { self.f.class_of(v) }
+
+    /// The operand of use `k`, which is `operand`: its register, or the immediate.
+    pub fn operand(self: &Lx, k: usize, operand: Operand) X {
+        match operand {
+            .Reg(_) => .Gpr(self.reg(k)),
+            .Imm(value) => .Imm(value as i64),
+        }
+    }
+}
+
+/// The operand size of an integer of `class` (the float classes by their width).
+pub fn size_of(class: Class) Size {
+    match class {
+        .I8 => .B8,
+        .I16 => .B16,
+        .I32 | .F32 => .B32,
+        .I64 | .F64 => .B64,
+    }
+}
+
+/// The size at which arithmetic of `class` is done when its high bits do not matter: 32 bits for
+/// the narrow classes, whose forms are longer or missing.
+pub fn wide(class: Class) Size {
+    match class {
+        .I8 | .I16 | .I32 | .F32 => .B32,
+        .I64 | .F64 => .B64,
+    }
+}
+
+/// The flags that say a condition holds.
+pub const Test = enum {
+    /// One condition code.
+    Cc(Cc),
+    /// ZF set and PF clear: ordered and equal.
+    FloatEq,
+    /// ZF clear or PF set: unordered or different.
+    FloatNe,
+
+    /// The test that holds exactly when this one does not.
+    pub fn negated(self: &Test) Test {
+        match *self {
+            .Cc(cc) => .Cc(cc.negated()),
+            .FloatEq => .FloatNe,
+            .FloatNe => .FloatEq,
+        }
+    }
+}
+
+/// Compares use 0 (`a`) with use 1 or the immediate (`b`) as `cond` says; the test of the flags.
+pub fn compare(lx: &mut Lx, cond: Cond, a: VReg, b: Operand) Stop!Test {
+    if cond.is_float() {
+        let left = lx.freg(0)
+        let right = lx.freg(1)
+        let op: Op = if lx.class(a) == .F32 { .Ucomiss } else { .Ucomisd }
+        var out = lx.out()
+        let (first, second, test) = match cond {
+            .Feq => (left, right, Test.FloatEq),
+            .Fne => (left, right, Test.FloatNe),
+            .Flt => (right, left, Test.Cc(.A)),
+            .Fle => (right, left, Test.Cc(.Ae)),
+            .Fgt => (left, right, Test.Cc(.A)),
+            .Fge => (left, right, Test.Cc(.Ae)),
+            _ => return Err(.Bug),
+        }
+        out.op2(op, .B64, .Xmm(first), .Xmm(second))?
+        return Ok(test)
+    }
+    let size = size_of(lx.class(a))
+    let left = lx.reg(0)
+    let right = lx.operand(1, b)
+    var out = lx.out()
+    out.op2(.Cmp, size, .Gpr(left), right)?
+    Ok(.Cc(int_cc(cond)))
+}
+
+// The condition code of an integer condition after `cmp a, b`.
+fn int_cc(cond: Cond) Cc {
+    match cond {
+        .Eq => .E,
+        .Ne => .Ne,
+        .Slt => .L,
+        .Sle => .Le,
+        .Sgt => .G,
+        .Sge => .Ge,
+        .Ult => .B,
+        .Ule => .Be,
+        .Ugt => .A,
+        .Uge => .Ae,
+        .Feq | .Fne | .Flt | .Fle | .Fgt | .Fge => .E,
+    }
+}
+
+/// A jump to `label` when `test` holds.
+pub fn jump_if(out: &mut Out, test: Test, label: Label) Stop!void {
+    match test {
+        .Cc(cc) => out.jump(.Jcc(cc), label),
+        .FloatEq => {
+            let skip = out.sink.label()?
+            out.jump(.Jcc(.P), skip)?
+            out.jump(.Jcc(.E), label)?
+            out.sink.bind(skip)
+            Ok()
+        },
+        .FloatNe => {
+            out.jump(.Jcc(.P), label)?
+            out.jump(.Jcc(.Ne), label)
+        },
+    }
+}
+
+/// `d` = 1 when `test` holds, else 0, as a whole register.
+pub fn set_if(out: &mut Out, test: Test, d: Gpr) Stop!void {
+    match test {
+        .Cc(cc) => out.op1(.Setcc(cc), .B8, .Gpr(d))?,
+        .FloatEq => {
+            out.op1(.Setcc(.E), .B8, .Gpr(d))?
+            out.op1(.Setcc(.Np), .B8, .Gpr(SCRATCH))?
+            out.op2(.And, .B8, .Gpr(d), .Gpr(SCRATCH))?
+        },
+        .FloatNe => {
+            out.op1(.Setcc(.Ne), .B8, .Gpr(d))?
+            out.op1(.Setcc(.P), .B8, .Gpr(SCRATCH))?
+            out.op2(.Or, .B8, .Gpr(d), .Gpr(SCRATCH))?
+        },
+    }
+    out.op2(.Movzx8, .B32, .Gpr(d), .Gpr(d))
+}
+
+test "a negated test holds when the test does not" {
+    expect Test.Cc(.L).negated() == Test.Cc(.Ge)
+    expect Test.FloatEq.negated() == Test.FloatNe and Test.FloatNe.negated() == Test.FloatEq
+    expect size_of(.I16) == Size.B16 and wide(.I16) == Size.B32 and wide(.I64) == Size.B64
+    expect int_cc(.Ule) == Cc.Be and int_cc(.Sgt) == Cc.G
+}

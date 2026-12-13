@@ -1,0 +1,343 @@
+// backend.x86_64.lower_int: the code of LIR's integer instructions on x86-64.
+//
+// Exports, each imported by name (`import backend.x86_64.lower_int.binary`): `iconst`, `unary`,
+// `int_convert`, `binary`, `carry`, `cmp_set`, `select`, `cmp_trap`.
+//
+// The constraints of `backend.x86_64.constrain` hold when these run: a tied result is already in
+// the register of its first use, fixed operands are where the instruction wants them.  An integer
+// register of a narrow class has bits above its width that are not part of the value, so the
+// narrow classes are computed at 32 bits where only the low bits of the result matter (`add`,
+// `mul`, `shl`, ..) and extended first where the high bits would leak in (`shr`, `sar`,
+// division, `clz`).  The checked forms are in `backend.x86_64.lower_checked`.
+
+import backend.lir.inst.Binary
+import backend.lir.inst.BinaryOp
+import backend.lir.inst.Carry
+import backend.lir.inst.Class
+import backend.lir.inst.CmpSet
+import backend.lir.inst.CmpTrap
+import backend.lir.inst.Convert
+import backend.lir.inst.IConst
+import backend.lir.inst.Operand
+import backend.lir.inst.Select
+import backend.lir.inst.Unary
+import backend.x86_64.encode.Operand as X
+import backend.x86_64.forms.Op
+import backend.x86_64.isel.Lx
+import backend.x86_64.isel.compare
+import backend.x86_64.isel.jump_if
+import backend.x86_64.isel.set_if
+import backend.x86_64.isel.size_of
+import backend.x86_64.isel.wide
+import backend.x86_64.out.Out
+import backend.x86_64.out.SCRATCH
+import backend.x86_64.registers.Fixed
+import backend.x86_64.registers.Gpr
+import backend.x86_64.registers.Size
+import base.stop.Stop
+
+/// `d = iconst K`: the constant cut to the class's bits.
+pub fn iconst(lx: &mut Lx, i: IConst) Stop!void {
+    let class = lx.class(i.dst)
+    let d = lx.def(0)
+    let value = if class == .I64 {
+        i.value
+    } else {
+        (i.value.bit_cast(u64) & class.mask()).bit_cast(i64)
+    }
+    lx.out().load_const(d, value)
+}
+
+/// `move`, `not`, `neg`, `clz`, `ctz`, `popcnt`, `bswap`.
+pub fn unary(lx: &mut Lx, i: Unary) Stop!void {
+    let class = lx.class(i.dst)
+    let d = lx.def(0)
+    match i.op {
+        .Move => if class.is_int() {
+            let a = lx.reg(0)
+            if a != d { return lx.out().op2(.Mov, .B64, .Gpr(d), .Gpr(a)) }
+            Ok()
+        } else {
+            let (fa, fd) = (lx.freg(0), lx.fdef(0))
+            if fa != fd { return lx.out().op2(.Movaps, .B64, .Xmm(fd), .Xmm(fa)) }
+            Ok()
+        },
+        .Not => lx.out().op1(.Not, wide(class), .Gpr(d)),
+        .Neg => lx.out().op1(.Neg, wide(class), .Gpr(d)),
+        .Clz => {
+            let a = lx.reg(0)
+            leading_zeros(&mut lx.out(), class, d, a)
+        },
+        .Ctz => {
+            let a = lx.reg(0)
+            trailing_zeros(&mut lx.out(), class, d, a)
+        },
+        .Popcnt => {
+            let a = lx.reg(0)
+            var out = lx.out()
+            if class.is_narrow() {
+                extend(&mut out, class, false, d, a)?
+                return out.op2(.Popcnt, .B32, .Gpr(d), .Gpr(d))
+            }
+            out.op2(.Popcnt, size_of(class), .Gpr(d), .Gpr(a))
+        },
+        .Bswap => if class == .I16 {
+            lx.out().op2(.Rol, .B16, .Gpr(d), .Imm(8))
+        } else {
+            lx.out().op1(.Bswap, size_of(class), .Gpr(d))
+        },
+    }
+}
+
+// `d` = the leading zero bits of `a`: `lzcnt`, or `bsr` with the zero case by `cmov`.  A narrow
+// value is zero-extended and counted at 32 bits, less the bits it does not have.
+fn leading_zeros(out: &mut Out, class: Class, d: Gpr, a: Gpr) Stop!void {
+    let narrow = class.is_narrow()
+    let size = if narrow { Size.B32 } else { size_of(class) }
+    let bits = (size.bytes() * 8) as i64
+    let source = if narrow { d } else { a }
+    if narrow { extend(out, class, false, d, a)? }
+    if out.features.has(.Lzcnt) {
+        out.op2(.Lzcnt, size, .Gpr(d), .Gpr(source))?
+    } else {
+        out.op2(.Mov, .B32, .Gpr(SCRATCH), .Imm(2 * bits - 1))?
+        out.op2(.Bsr, size, .Gpr(d), .Gpr(source))?
+        out.op2(.Cmovcc(.E), size, .Gpr(d), .Gpr(SCRATCH))?
+        out.op2(.Xor, size, .Gpr(d), .Imm(bits - 1))?
+    }
+    if narrow { out.op2(.Sub, .B32, .Gpr(d), .Imm(32 - class.bits() as i64))? }
+    Ok()
+}
+
+// `d` = the trailing zero bits of `a`: `tzcnt`, or `bsf` with the zero case by `cmov`.  A narrow
+// value gets a one just above its bits, which stops the count there.
+fn trailing_zeros(out: &mut Out, class: Class, d: Gpr, a: Gpr) Stop!void {
+    let narrow = class.is_narrow()
+    let size = if narrow { Size.B32 } else { size_of(class) }
+    var source = a
+    if narrow {
+        out.op2(.Mov, .B32, .Gpr(SCRATCH), .Gpr(a))?
+        out.op2(.Or, .B32, .Gpr(SCRATCH), .Imm(if class == .I8 { 0x100 } else { 0x1_0000 }))?
+        source = SCRATCH
+    }
+    if out.features.has(.Bmi1) { return out.op2(.Tzcnt, size, .Gpr(d), .Gpr(source)) }
+    if narrow { return out.op2(.Bsf, size, .Gpr(d), .Gpr(source)) }
+    out.op2(.Bsf, size, .Gpr(d), .Gpr(source))?
+    out.op2(.Mov, .B32, .Gpr(SCRATCH), .Imm((size.bytes() * 8) as i64))?
+    out.op2(.Cmovcc(.E), size, .Gpr(d), .Gpr(SCRATCH))
+}
+
+/// `d` = `a` of `class` zero- or sign-extended: a narrow one to 32 bits, an `i32` to 64; an `i64`
+/// is copied.
+pub fn extend(out: &mut Out, class: Class, signed: bool, d: Gpr, a: Gpr) Stop!void {
+    let op: Op = match class {
+        .I8 => if signed { .Movsx8 } else { .Movzx8 },
+        .I16 => if signed { .Movsx16 } else { .Movzx16 },
+        .I32 => if signed { .Movsxd } else { .Mov },
+        .I64 | .F32 | .F64 => {
+            if d == a { return Ok() }
+            return out.op2(.Mov, .B64, .Gpr(d), .Gpr(a))
+        },
+    }
+    let size = if class == .I32 and signed { Size.B64 } else { Size.B32 }
+    out.op2(op, size, .Gpr(d), .Gpr(a))
+}
+
+/// `sext`, `zext`, `trunc` between integer classes.
+pub fn int_convert(lx: &mut Lx, i: Convert) Stop!void {
+    let (from, to) = (lx.class(i.a), lx.class(i.dst))
+    let (d, a) = (lx.def(0), lx.reg(0))
+    var out = lx.out()
+    match i.op {
+        .Sext => if to == .I64 {
+            match from {
+                .I8 => out.op2(.Movsx8, .B64, .Gpr(d), .Gpr(a)),
+                .I16 => out.op2(.Movsx16, .B64, .Gpr(d), .Gpr(a)),
+                _ => out.op2(.Movsxd, .B64, .Gpr(d), .Gpr(a)),
+            }
+        } else {
+            extend(&mut out, from, true, d, a)
+        },
+        .Zext => extend(&mut out, from, false, d, a),
+        .Trunc => if d != a { out.op2(.Mov, .B32, .Gpr(d), .Gpr(a)) } else { Ok() },
+        _ => Err(.Bug),
+    }
+}
+
+/// The integer operations of two operands.
+pub fn binary(lx: &mut Lx, i: Binary) Stop!void {
+    let class = lx.class(i.dst)
+    match i.op {
+        .Add => two_operand(lx, .Add, class, i.b),
+        .Sub => two_operand(lx, .Sub, class, i.b),
+        .And => two_operand(lx, .And, class, i.b),
+        .Or => two_operand(lx, .Or, class, i.b),
+        .Xor => two_operand(lx, .Xor, class, i.b),
+        .Mul => {
+            let (d, b) = (lx.def(0), lx.operand(1, i.b))
+            var out = lx.out()
+            if b is .Imm(_) { return out.op3(.Imul, wide(class), .Gpr(d), .Gpr(d), b) }
+            out.op2(.Imul, wide(class), .Gpr(d), b)
+        },
+        .Umulh => {
+            let b = lx.operand(1, i.b)
+            var out = lx.out()
+            out.op1(.Mul, .B64, in_reg(&mut out, b)?)
+        },
+        .Udiv | .Urem => divide(lx, class, false, i.b),
+        .Sdiv | .Srem => divide(lx, class, true, i.b),
+        .Shl | .Shr | .Sar | .Rotl | .Rotr => shift(lx, i.op, class, i.b),
+    }
+}
+
+// `op d, b` on the result, which holds the first operand.
+fn two_operand(lx: &mut Lx, op: Op, class: Class, b: Operand) Stop!void {
+    let (d, right) = (lx.def(0), lx.operand(1, b))
+    lx.out().op2(op, wide(class), .Gpr(d), right)
+}
+
+// An immediate operand in the scratch register; a register as it is.
+fn in_reg(out: &mut Out, operand: X) Stop!X {
+    if operand is .Imm(value) {
+        out.load_const(SCRATCH, value)?
+        return Ok(.Gpr(SCRATCH))
+    }
+    Ok(operand)
+}
+
+// Division of `rax` by `b`: the quotient in `rax`, the remainder in `rdx`.  A narrow division is
+// made at 32 bits of extended operands; the divisor goes through the scratch register.
+fn divide(lx: &mut Lx, class: Class, signed: bool, b: Operand) Stop!void {
+    let divisor = lx.operand(1, b)
+    var out = lx.out()
+    let size = wide(class)
+    var by = divisor
+    if class.is_narrow() {
+        extend(&mut out, class, signed, Fixed.ACCUMULATOR, Fixed.ACCUMULATOR)?
+        match divisor {
+            .Gpr(reg) => extend(&mut out, class, signed, SCRATCH, reg)?,
+            _ => out.load_const(SCRATCH, narrow_imm(divisor, class, signed))?,
+        }
+        by = .Gpr(SCRATCH)
+    } else {
+        by = in_reg(&mut out, if class == .I32 { low32(divisor) } else { divisor })?
+    }
+    if signed {
+        out.op0(.Cqo, size)?
+        return out.op1(.Idiv, size, by)
+    }
+    out.op2(.Xor, .B32, .Gpr(Fixed.HIGH), .Gpr(Fixed.HIGH))?
+    out.op1(.Div, size, by)
+}
+
+// An immediate as the value of its low 32 bits.
+fn low32(operand: X) X {
+    match operand {
+        .Imm(value) => .Imm((value.bit_cast(u64) & 0xFFFF_FFFF).bit_cast(i64)),
+        _ => operand,
+    }
+}
+
+/// The value of an immediate of `class`, its bits extended as `signed` says.
+pub fn narrow_imm(operand: X, class: Class, signed: bool) i64 {
+    let value = if operand is .Imm(v) { v } else { 0 }
+    let bits = value.bit_cast(u64) & class.mask()
+    if not signed { return bits.bit_cast(i64) }
+    match class {
+        .I8 => bits.truncate(u8).bit_cast(i8) as i64,
+        .I16 => bits.truncate(u16).bit_cast(i16) as i64,
+        .I32 | .F32 => bits.truncate(u32).bit_cast(i32) as i64,
+        .I64 | .F64 => bits.bit_cast(i64),
+    }
+}
+
+// Shifts and rotates.  The amount is taken modulo the class's bits: x86-64 does that itself at
+// 32 and 64 bits, and a rotate of 8 or 16 bits too; a narrow shift by `cl` masks `cl` and puts it
+// back.
+fn shift(lx: &mut Lx, op: BinaryOp, class: Class, b: Operand) Stop!void {
+    let d = lx.def(0)
+    let x86_op: Op = match op {
+        .Shl => .Shl,
+        .Shr => .Shr,
+        .Sar => .Sar,
+        .Rotl => .Rol,
+        .Rotr => .Ror,
+        _ => return Err(.Bug),
+    }
+    let rotate = op == .Rotl or op == .Rotr
+    let size = if rotate { size_of(class) } else { wide(class) }
+    let mask = (class.bits() - 1) as i64
+    var out = lx.out()
+    if b is .Imm(amount) {
+        if not rotate and class.is_narrow() { extend(&mut out, class, op == .Sar, d, d)? }
+        return out.op2(x86_op, size, .Gpr(d), .Imm(amount as i64 & mask))
+    }
+    if rotate or not class.is_narrow() { return out.op2(x86_op, size, .Gpr(d), .Gpr(Fixed.SHIFT)) }
+    let target = if d == Fixed.SHIFT { SCRATCH } else { d }
+    out.op2(.Mov, .B64, .Gpr(SCRATCH), .Gpr(Fixed.SHIFT))?
+    out.op2(.And, .B32, .Gpr(Fixed.SHIFT), .Imm(mask))?
+    extend(&mut out, class, op == .Sar, target, target)?
+    out.op2(x86_op, .B32, .Gpr(target), .Gpr(Fixed.SHIFT))?
+    if d == Fixed.SHIFT { return out.op2(.Mov, .B32, .Gpr(d), .Gpr(SCRATCH)) }
+    out.op2(.Mov, .B64, .Gpr(Fixed.SHIFT), .Gpr(SCRATCH))
+}
+
+/// `add_carry` and `sub_borrow`: the carry in goes into CF (`shr` of its low bit), `adc` or
+/// `sbb`, and CF comes out by `setc`.
+pub fn carry(lx: &mut Lx, i: Carry) Stop!void {
+    let size = size_of(lx.class(i.dst))
+    let (d, c, b, carry_in) = (lx.def(0), lx.def(1), lx.reg(1), lx.reg(2))
+    var out = lx.out()
+    out.op2(.Mov, .B32, .Gpr(SCRATCH), .Gpr(carry_in))?
+    out.op2(.Shr, .B32, .Gpr(SCRATCH), .Imm(1))?
+    let op: Op = if i.op == .AddCarry { .Adc } else { .Sbb }
+    out.op2(op, size, .Gpr(d), .Gpr(b))?
+    set_if(&mut out, .Cc(.B), c)
+}
+
+/// `d = cmp_set C a, b`.
+pub fn cmp_set(lx: &mut Lx, i: CmpSet) Stop!void {
+    let test = compare(lx, i.cond, i.a, i.b)?
+    let d = lx.def(0)
+    set_if(&mut lx.out(), test, d)
+}
+
+/// `d = select C a, b, x, y`: `y`, then `x` by a conditional move, or for floats and float
+/// conditions by a branch around a move.  The result is written early, so it is in no use's
+/// register.
+pub fn select(lx: &mut Lx, i: Select) Stop!void {
+    let first = if i.b is .Reg(_) { 2usize } else { 1 }
+    let class = lx.class(i.dst)
+    let integer = class.is_int()
+    if integer {
+        let (d, y) = (lx.def(0), lx.reg(first + 1))
+        lx.out().op2(.Mov, .B64, .Gpr(d), .Gpr(y))?
+    } else {
+        let (d, y) = (lx.fdef(0), lx.freg(first + 1))
+        lx.out().op2(.Movaps, .B64, .Xmm(d), .Xmm(y))?
+    }
+    let test = compare(lx, i.cond, i.a, i.b)?
+    if integer and test is .Cc(cc) {
+        let (d, x) = (lx.def(0), lx.reg(first))
+        return lx.out().op2(.Cmovcc(cc), wide(class), .Gpr(d), .Gpr(x))
+    }
+    let skip_to = lx.e.sink.label()?
+    var out = lx.out()
+    jump_if(&mut out, test.negated(), skip_to)?
+    if integer {
+        let (d, x) = (lx.def(0), lx.reg(first))
+        lx.out().op2(.Mov, .B64, .Gpr(d), .Gpr(x))?
+    } else {
+        let (d, x) = (lx.fdef(0), lx.freg(first))
+        lx.out().op2(.Movaps, .B64, .Xmm(d), .Xmm(x))?
+    }
+    lx.e.sink.bind(skip_to)
+    Ok()
+}
+
+/// `cmp_trap C a, b, SITE`: a jump to the site's stub when the condition holds.
+pub fn cmp_trap(lx: &mut Lx, i: CmpTrap) Stop!void {
+    let label = lx.e.trap_label(i.site)?
+    let test = compare(lx, i.cond, i.a, i.b)?
+    jump_if(&mut lx.out(), test, label)
+}
