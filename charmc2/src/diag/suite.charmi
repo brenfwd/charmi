@@ -2,20 +2,28 @@
 // levels and the error limit.  Nothing here is part of the compiler.
 
 import base.ctx.Scratch
+import base.hash.Fingerprint
 import base.stop.Stop
 import diag.buf.Buf
+import diag.codes.COUNT
+import diag.codes.Code
 import diag.diagnostic.Builder
 import diag.diagnostic.Diagnostic
 import diag.diagnostic.Pos
 import diag.diagnostic.Safety
 import diag.human
 import diag.machine
+import diag.place.Anchor
+import diag.severity.Severity
+import diag.sink.ERROR_LIMIT
 import diag.sink.Finished
+import diag.sink.Level
 import diag.sink.Levels
 import diag.sink.Sink
 import source.anchor.Anchors
 import source.files.FileId
 import source.files.Files
+import source.lines.ColUnit
 import source.span.Span
 import std.heap
 import std.mem
@@ -26,6 +34,9 @@ import std.thread
 // Line 2 has a tab and a two-byte letter; the last line has no newline.
 const MAIN_TEXT =
     "fn main() void {\n\tlet x: i32 = \"h\u{e9}llo\"\n    let y = x + z\n    foo(1,\n        2)\n}"
+// `MAIN_TEXT` ten lines further down.
+const MOVED_TEXT =
+    "\n\n\n\n\n\n\n\n\n\nfn main() void {\n\tlet x: i32 = \"h\u{e9}llo\"\n    let y = x + z\n    foo(1,\n        2)\n}"
 const OTHER_TEXT = "pub const A = 1 // \u{65e5}\u{672c}\n"
 
 const GOLDEN_HUMAN: []u8 = @embed_file("fixtures/human.txt")
@@ -314,4 +325,188 @@ test "the same bytes from 1 worker and from 8, in any order" (alloc: Allocator) 
             }
         }
     }
+}
+
+// Whether `found` is `code`.  (`expect_eq` cannot print a `Code`: its `name` method hides the
+// type's `name` property that the printer reads.)
+fn is_code(found: ?Code, code: Code) bool {
+    match found {
+        Some(c) => c.text() == code.text(),
+        None => false,
+    }
+}
+
+// The five tab-separated columns of a row of the table.
+fn row_columns(line: Str) ?[5]Str {
+    var it = line.split('\t')
+    let code = it.next()?
+    let name = it.next()?
+    let family = it.next()?
+    let severity = it.next()?
+    let summary = it.next()?
+    Some([code, name, family, severity, summary])
+}
+
+const CODES_TSV: []u8 = @embed_file("../../data/codes.tsv")
+
+test "the code enum is the table" {
+    var rows: usize = 0
+    for line in Str.from_utf8(CODES_TSV)?.lines() {
+        if line.starts_with("#") or line.len() == 0 { continue }
+        let columns = row_columns(line) ?? return Err(testing.fail("a row needs 5 columns"))
+        let code = Code.nth(rows) ?? return Err(testing.fail("more rows than codes"))
+        testing.expect_eq([]u8, columns[0].as_bytes(), code.text())?
+        testing.expect_eq([]u8, columns[1].as_bytes(), code.name())?
+        testing.expect_eq([]u8, columns[2].as_bytes(), code.family().text())?
+        let severity = if columns[3] == "error" { Severity.Error } else { Severity.Warning }
+        expect code.default_severity() == severity
+        testing.expect_eq([]u8, columns[4].as_bytes(), code.summary())?
+        expect is_code(Code.from_text(code.text()), code)
+        expect is_code(Code.from_name(code.name()), code)
+        rows += 1
+    }
+    expect rows == COUNT
+    expect Code.nth(COUNT) is None
+}
+
+// A buffer for a declaration (whose key is `KEY`) with one diagnostic at `x + z` relative to the
+// declaration's first byte, which is the first byte of the file.
+fn relative_buf(alloc: Allocator) Buf {
+    let seed = [7u8] ** 16
+    let key = Fingerprint.from_bytes(&seed)
+    var buf = Buf.for_decl(alloc, key)
+    let lo = (mem.index_of_slice(u8, MAIN_TEXT, "x + z") ?? 0).truncate(u32)
+    let b = Builder.init(alloc, .TypeMismatch, Pos.rel(lo, lo + 5), "here", "mismatched")
+    buf.report(b.finish())
+    buf
+}
+
+// The text the one diagnostic of `finished` points at, and its line.
+fn pointed_at(files: &Files, finished: &Finished) (usize, u32) {
+    let d = finished.as_slice().get(0) ?? return (0, 0)
+    let bytes = files.bytes(d.primary.at.file)
+    let text = bytes.slice(d.primary.at.lo as usize, d.primary.at.hi as usize) ?? ""
+    (text.len, files.line_col(d.primary.at.file, d.primary.at.lo, ColUnit.Chars).line)
+}
+
+test "a buffer made for a declaration points at the moved text" (backing: Allocator) {
+    defer var scratch = Scratch.init(backing)?
+    var files = Files.init(backing, Anchors.init(backing))
+    defer files.deinit()
+    let before = files.add("a.charmi", MAIN_TEXT)?
+    let moved = files.add("b.charmi", MOVED_TEXT)?
+    var lines = [0u32] ** 2
+    for (i, anchor) in [
+        Anchor { file: before, start: 0 },
+        Anchor { file: moved, start: 10 },
+    ].enumerate() {
+        let sink = Sink.init(Levels.init())?
+        errdefer sink.deinit()
+        sink.merge(relative_buf(scratch.allocator()), Some(anchor))?
+        defer let finished = sink.finish(&files, &[anchor.file])?
+        let (len, line) = pointed_at(&files, &finished)
+        expect len == 5
+        let d = finished.as_slice().get(0) ?? return Err(testing.fail("no diagnostic"))
+        let bytes = files.bytes(anchor.file)
+        expect bytes.slice(d.primary.at.lo as usize, d.primary.at.hi as usize) == Some("x + z")
+        lines[i] = line
+    }
+    expect lines[1] == lines[0] + 10
+}
+
+test "a relative position without an anchor is an internal error" (backing: Allocator) {
+    defer var scratch = Scratch.init(backing)?
+    let sink = Sink.init(Levels.init())?
+    defer sink.deinit()
+    expect sink.merge(relative_buf(scratch.allocator()), None) is Err(Stop.Bug)
+}
+
+// A diagnostic of `code` at the start of the main file, with the lint rule `rule` when given.
+fn lint_finding(alloc: Allocator, p: &Ids, code: Code, rule: ?[]u8) Diagnostic {
+    var b = Builder.init(alloc, code, Pos.Abs(p.span("fn")), "", "finding")
+    if rule is Some(name) { b.rule(name) }
+    b.finish()
+}
+
+test "levels: allow drops, forbid makes an error, warn a warning; by rule or by code" (
+    backing: Allocator,
+) {
+    defer var scratch = Scratch.init(backing)?
+    defer let p = Project.init(backing)?
+    var levels = Levels.init()
+    errdefer levels.deinit()
+    levels.set_code(.TypeMismatch, Level.Allow)?
+    levels.set_rule("needless-return", Level.Forbid)?
+    levels.set_rule("too-long-fn", Level.Allow)?
+    levels.set_rule("too-long-fn", Level.Warn)?
+    levels.set_code(.UnexpectedToken, Level.Warn)?
+    let sink = Sink.init(levels)?
+    errdefer sink.deinit()
+    var buf = Buf.for_file(scratch.allocator())
+    let alloc = scratch.allocator()
+    let ids = p.ids()
+    buf.report(lint_finding(alloc, &ids, .TypeMismatch, None))
+    buf.report(lint_finding(alloc, &ids, .FmtPluginLint, Some("needless-return")))
+    buf.report(lint_finding(alloc, &ids, .FmtPluginLint, Some("too-long-fn")))
+    buf.report(lint_finding(alloc, &ids, .FmtPluginLint, Some("quiet")))
+    buf.report(lint_finding(alloc, &ids, .UnexpectedToken, None))
+    sink.merge(buf, None)?
+    defer let finished = sink.finish(&p.files, &p.rank())?
+    // dropped: the allowed code; forbidden rule: an error; the others: warnings
+    expect finished.error_count() == 1
+    expect finished.warning_count() == 3
+    expect finished.as_slice().len == 4
+}
+
+test "the error limit counts errors only, and cuts after the 50th" (backing: Allocator) {
+    defer var scratch = Scratch.init(backing)?
+    defer let p = Project.init(backing)?
+    let sink = Sink.init(Levels.init())?
+    errdefer sink.deinit()
+    var buf = Buf.for_file(scratch.allocator())
+    let alloc = scratch.allocator()
+    for at in 0u32..60 {
+        let lo = at
+        let kind: Code = if at % 10 == 0 { .UnusedErrorResult } else { .TypeMismatch }
+        let b = Builder.init(alloc, kind, Pos.Abs(Span { file: p.main, lo, hi: lo + 1 }), "", "n")
+        buf.report(b.finish())
+    }
+    sink.merge(buf, None)?
+    defer let finished = sink.finish(&p.files, &p.rank())?
+    expect finished.error_count() as usize == ERROR_LIMIT
+    expect finished.warning_count() == 6
+    defer var out = List(u8).init(backing)
+    human.render_summary(&mut out, finished.error_count(), finished.warning_count())?
+    testing.expect_eq(
+        []u8,
+        "error: aborting due to 50 previous errors; 6 warnings emitted\n",
+        out.as_slice(),
+    )?
+}
+
+test "the summary line and the exit status" (alloc: Allocator) {
+    defer var out = List(u8).init(alloc)
+    human.render_summary(&mut out, 1, 0)?
+    human.render_summary(&mut out, 2, 1)?
+    human.render_summary(&mut out, 0, 1)?
+    human.render_summary(&mut out, 0, 3)?
+    human.render_summary(&mut out, 0, 0)?
+    testing.expect_eq(
+        []u8,
+        "error: aborting due to 1 previous error\nerror: aborting due to 2 previous errors; 1 warning emitted\nwarning: 1 warning emitted\nwarning: 3 warnings emitted\n",
+        out.as_slice(),
+    )?
+}
+
+test "a buffer counts its errors and lost reports; a dropped buffer frees" (backing: Allocator) {
+    defer var scratch = Scratch.init(backing)?
+    defer let p = Project.init(backing)?
+    let alloc = scratch.allocator()
+    let ids = p.ids()
+    defer var buf = Buf.for_file(alloc)
+    expect buf.key() is None
+    buf.report(case_diagnostic(alloc, &ids, 0))
+    buf.report(case_diagnostic(alloc, &ids, 5))
+    expect buf.len() == 2
+    expect buf.error_count() == 1
 }
