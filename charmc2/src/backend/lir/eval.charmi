@@ -1,0 +1,984 @@
+// backend.lir.eval: a reference interpreter of LIR.
+//
+// Exports, each imported by name (`import backend.lir.eval.Eval`): `Eval`, `Outcome`, `Memory`,
+// `Parts`, `HostFn`.
+//
+// It exists for tests: the lowering is checked against the CIR interpreter without any machine,
+// and each encoder is checked against it by running generated code.  It runs verified functions
+// (`backend.lir.verify`), every instruction, the optional groups included, with the meaning
+// `backend.lir.ops` gives them.  What section 7 of `backend.lir.inst` calls undefined stops the
+// run with the `Fault` that names it.
+//
+// The machine it is:
+// - Memory is one array of bytes and an address is an index into it, little-endian.  The first
+//   4096 bytes are not mapped; then comes the stack; then the data objects in the order they
+//   were defined.  A function, LIR or host, has an address outside the array.
+// - A frame takes its slots and its `out` area from the stack, below the `out` area of its
+//   caller, which is its `in`.  The bytes of a new frame are 0xAA.
+// - Register parts travel in `Parts`; a host function reads its arguments there and leaves its
+//   results there.
+// - A thread-local variable is a data object: there is one thread.  An atomic instruction is its
+//   plain meaning, and a weak compare-exchange never fails without cause.
+// - `ctx_switch` keeps one stack of frames per context.
+
+import backend.abi.parts.Part
+import backend.lir.function.Function
+import backend.lir.inst.Addr
+import backend.lir.inst.AtomicCmpXchg
+import backend.lir.inst.AtomicLoad
+import backend.lir.inst.AtomicRmw
+import backend.lir.inst.AtomicStore
+import backend.lir.inst.Binary
+import backend.lir.inst.BlockId
+import backend.lir.inst.Call
+import backend.lir.inst.Carry
+import backend.lir.inst.Class
+import backend.lir.inst.CmpBranch
+import backend.lir.inst.CmpTrap
+import backend.lir.inst.Cond
+import backend.lir.inst.Convert
+import backend.lir.inst.Copy
+import backend.lir.inst.CtxSwitch
+import backend.lir.inst.Fill
+import backend.lir.inst.FloatBinary
+import backend.lir.inst.FloatUnary
+import backend.lir.inst.Fma
+import backend.lir.inst.Inst
+import backend.lir.inst.InstId
+import backend.lir.inst.Load
+import backend.lir.inst.Operand
+import backend.lir.inst.Param
+import backend.lir.inst.PartReg
+import backend.lir.inst.Select
+import backend.lir.inst.Store
+import backend.lir.inst.Switch
+import backend.lir.inst.SymbolId
+import backend.lir.inst.TlsAddr
+import backend.lir.inst.TrapArith
+import backend.lir.inst.TrapId
+import backend.lir.inst.Unary
+import backend.lir.inst.VReg
+import backend.lir.ops
+import backend.lir.ops.Fault
+import base.ctx.Ctx
+import base.stop.Stop
+import base.sym.Sym
+import std.testing
+
+/// How a run ended.
+pub const Outcome = enum {
+    /// The entry function returned: its result parts are in `Eval.parts`, its stack results in
+    /// the argument area.
+    Returned,
+    /// A trap: `Eval.message()` is what the program would print.
+    Trapped,
+    /// The program did what LIR leaves undefined, or what this interpreter cannot follow.
+    Undefined(Fault),
+}
+
+/// The addresses below this are not mapped: a null address faults.
+const NULL_PAGE: u64 = 4096
+/// The bytes of the stack.
+const STACK_BYTES: u64 = 1 << 18
+/// The bytes above the entry function's frame: its stack argument area.
+const ARG_AREA_BYTES: u64 = 1024
+/// What a new frame's bytes hold.
+const FRAME_FILL: u8 = 0xAA
+/// The address of the first LIR function; each next one is `CODE_STEP` further.
+const FUNCTION_BASE: u64 = 0x4000_0000_0000_0000
+/// The address of the first host function.
+const HOST_BASE: u64 = 0x5000_0000_0000_0000
+const CODE_STEP: u64 = 16
+/// The parts of each kind a call can pass in registers.
+const REGISTER_PARTS: usize = 256
+
+/// The memory of a run.
+pub const Memory = linear struct {
+    bytes: List(u8),
+
+    fn init(alloc: Allocator) Stop!Memory {
+        var bytes = List(u8).init(alloc)
+        errdefer bytes.deinit()
+        bytes.reserve((NULL_PAGE + STACK_BYTES) as usize)?
+        for _ in 0..NULL_PAGE + STACK_BYTES { bytes.push(0)? }
+        Ok(Memory { bytes })
+    }
+
+    fn deinit(self: Memory) void {
+        let Memory { bytes } = self
+        bytes.deinit()
+    }
+
+    // Appends `bytes` at the next multiple of `align`; their address.
+    fn append(self: &mut Memory, bytes: []u8, align: u32) Stop!u64 {
+        let step = if align == 0 { 1usize } else { align as usize }
+        while self.bytes.len() % step != 0 { self.bytes.push(0)? }
+        let addr = self.bytes.len() as u64
+        self.bytes.extend_from_slice(bytes)?
+        Ok(addr)
+    }
+
+    // The index of `addr` when the `len` bytes from it are mapped.
+    fn index(self: &Memory, addr: u64, len: u64) Fault!usize {
+        let size = self.bytes.len() as u64
+        if addr < NULL_PAGE or addr > size or len > size - addr { return Err(.OutOfBounds) }
+        Ok(addr.truncate(usize))
+    }
+
+    /// The `len` bytes at `addr`.
+    pub fn read(self: &Memory, addr: u64, len: u64) Fault![]u8 {
+        let from = self.index(addr, len)?
+        self.bytes.as_slice().slice(from, from + len.truncate(usize)).ok_or(Fault.OutOfBounds)
+    }
+
+    /// The little-endian number in the `width` bytes (at most 8) at `addr`.
+    pub fn load(self: &Memory, addr: u64, width: u32) Fault!u64 {
+        var value: u64 = 0
+        for (place, byte) in self.read(addr, width as u64)?.enumerate() {
+            if place < 8 { value |= (byte as u64).shl_wrapping(place.truncate(u32) * 8) }
+        }
+        Ok(value)
+    }
+
+    /// Writes the low `width` bytes (at most 8) of `value` at `addr`, little-endian.
+    pub fn store(self: &mut Memory, addr: u64, width: u32, value: u64) Fault!void {
+        let from = self.index(addr, width as u64)?
+        for place in 0..width.min(8) {
+            if self.bytes.get_mut(from + place as usize) is Some(byte) {
+                *byte = value.shr_wrapping(place * 8).truncate(u8)
+            }
+        }
+        Ok()
+    }
+
+    /// Copies `len` bytes from `src` to `dst`: the same range, or two that do not overlap.
+    pub fn copy_bytes(self: &mut Memory, dst: u64, src: u64, len: u64) Fault!void {
+        let to = self.index(dst, len)?
+        let from = self.index(src, len)?
+        if dst == src { return Ok() }
+        if (dst < src and src - dst < len) or (src < dst and dst - src < len) {
+            return Err(.Overlap)
+        }
+        for place in 0..len.truncate(usize) {
+            let byte = *(self.bytes.get(from + place) ?? &0)
+            if self.bytes.get_mut(to + place) is Some(slot) { *slot = byte }
+        }
+        Ok()
+    }
+
+    /// Sets `len` bytes at `addr` to `byte`.
+    pub fn fill_bytes(self: &mut Memory, addr: u64, byte: u8, len: u64) Fault!void {
+        let from = self.index(addr, len)?
+        for place in 0..len.truncate(usize) {
+            if self.bytes.get_mut(from + place) is Some(slot) { *slot = byte }
+        }
+        Ok()
+    }
+}
+
+/// The register parts of a call in flight: what the caller passes, then what the callee returns.
+pub const Parts = struct {
+    ints: [REGISTER_PARTS]u64,
+    floats: [REGISTER_PARTS]u64,
+    sret: u64,
+    has_ints: [4]u64,
+    has_floats: [4]u64,
+    has_sret: bool,
+    /// The address of the stack argument area of the call: `stack OFF` is at `stack + OFF`.
+    pub stack: u64,
+
+    fn empty() Parts {
+        Parts {
+            ints: [0] ** REGISTER_PARTS,
+            floats: [0] ** REGISTER_PARTS,
+            sret: 0,
+            has_ints: [0] ** 4,
+            has_floats: [0] ** 4,
+            has_sret: false,
+            stack: 0,
+        }
+    }
+
+    /// Forgets every part.
+    pub fn clear(self: &mut Parts) void {
+        self.has_ints = [0] ** 4
+        self.has_floats = [0] ** 4
+        self.has_sret = false
+    }
+
+    /// Puts `value` in the register part `part`; a float as its bits.  A stack part is memory,
+    /// not this.
+    pub fn set(self: &mut Parts, part: Part, value: u64) void {
+        match part {
+            .Int(k) => {
+                self.ints[k as usize] = value
+                self.has_ints[(k >> 6) as usize] |= (1u64).shl_wrapping(k & 63)
+            },
+            .Float(k) => {
+                self.floats[k as usize] = value
+                self.has_floats[(k >> 6) as usize] |= (1u64).shl_wrapping(k & 63)
+            },
+            .Sret => {
+                self.sret = value
+                self.has_sret = true
+            },
+            .Stack(_) => {},
+        }
+    }
+
+    /// What the register part `part` holds, `None` when nothing was put there.
+    pub fn get(self: &Parts, part: Part) ?u64 {
+        match part {
+            .Int(k) => {
+                if self.has_ints[(k >> 6) as usize] & (1u64).shl_wrapping(k & 63) == 0 {
+                    return None
+                }
+                Some(self.ints[k as usize])
+            },
+            .Float(k) => {
+                if self.has_floats[(k >> 6) as usize] & (1u64).shl_wrapping(k & 63) == 0 {
+                    return None
+                }
+                Some(self.floats[k as usize])
+            },
+            .Sret => if self.has_sret { Some(self.sret) } else { None },
+            .Stack(_) => None,
+        }
+    }
+}
+
+/// A function the interpreter calls outside LIR: it reads its arguments from the parts and the
+/// memory, then clears the parts and sets its results; a fault stops the run.
+pub const HostFn = fn(&mut Memory, &mut Parts) ?Fault
+
+// What a symbol is.
+const Target = enum {
+    /// The function of that index in the program.
+    Function(u32),
+    /// The host function of that index.
+    Host(u32),
+    /// A data object at that address.
+    Data(u64),
+}
+
+// One activation.
+const Frame = struct {
+    // The index of the function in the program.
+    func: u32,
+    // The index of the instruction to execute next.
+    at: u32,
+    // Where the frame's registers and slot addresses begin in the stacks of its context.
+    reg_base: u32,
+    slot_base: u32,
+    // The addresses of the `in` area and of the `out` area, which is the lowest of the frame.
+    in_base: u64,
+    out_base: u64,
+}
+
+// The frames of one context: the entry's, or one a `ctx_switch` started.
+const Fiber = linear struct {
+    // The context it was saved in, while it does not run.
+    saved_in: ?u64,
+    // The lowest address its frames may reach.
+    low: u64,
+    frames: List(Frame),
+    regs: List(u64),
+    slot_addrs: List(u64),
+
+    /// A list of fibers frees them with itself.
+    pub const DISPOSABLE: bool = true
+
+    fn init(alloc: Allocator, low: u64) Fiber {
+        Fiber {
+            saved_in: None,
+            low,
+            frames: List(Frame).init(alloc),
+            regs: List(u64).init(alloc),
+            slot_addrs: List(u64).init(alloc),
+        }
+    }
+
+    /// Frees the frames.
+    pub fn deinit(self: Fiber) void {
+        let Fiber { saved_in: _, low: _, frames, regs, slot_addrs } = self
+        frames.deinit()
+        regs.deinit()
+        slot_addrs.deinit()
+    }
+}
+
+// Why the interpreter's loop ends.
+const Halt = enum {
+    Returned,
+    Trapped,
+    @from Undefined(Fault),
+    @from Stopped(Stop),
+    @from(AllocError) OutOfMemory,
+}
+
+// What an instruction does to the position of its frame.
+const Flow = enum {
+    Next,
+    Goto(BlockId),
+    // The instruction set the position itself, or another frame runs now.
+    Stay,
+}
+
+/// The interpreter: memory, the symbols of a program, and the state of a run.
+pub const Eval = linear struct {
+    alloc: Allocator,
+    /// The memory; a test reads results and writes arguments through it.
+    pub mem: Memory,
+    /// The register parts: the arguments before `run`, the results after it.
+    pub parts: Parts,
+    /// The instructions executed by the last `run`.
+    pub steps: u64,
+    targets: Map(Sym, Target),
+    hosts: List(HostFn),
+    fibers: List(Fiber),
+    current: usize,
+    // The address and length of the message of the trap that ended the run.
+    trapped: ?(u64, u32),
+
+    /// An interpreter with an empty program.
+    pub fn init(alloc: Allocator) Stop!Eval {
+        Ok(Eval {
+            alloc,
+            mem: Memory.init(alloc)?,
+            parts: Parts.empty(),
+            steps: 0,
+            targets: Map(Sym, Target).init(alloc),
+            hosts: List(HostFn).init(alloc),
+            fibers: List(Fiber).init(alloc),
+            current: 0,
+            trapped: None,
+        })
+    }
+
+    /// Frees the interpreter.
+    pub fn deinit(self: Eval) void {
+        let Eval {
+            alloc: _,
+            mem,
+            parts: _,
+            steps: _,
+            targets,
+            hosts,
+            fibers,
+            current: _,
+            trapped: _,
+        } = self
+        mem.deinit()
+        targets.deinit()
+        hosts.deinit()
+        fibers.deinit()
+    }
+
+    /// Defines the data object `name` as a copy of `bytes` at a multiple of `align`; its
+    /// address.  A thread-local variable is defined the same way.
+    pub fn define_data(self: &mut Eval, name: Sym, bytes: []u8, align: u32) Stop!u64 {
+        let addr = self.mem.append(bytes, align)?
+        _ = self.targets.insert(name, .Data(addr))?
+        Ok(addr)
+    }
+
+    /// Defines `name` as the host function `host`.
+    pub fn define_host(self: &mut Eval, name: Sym, host: HostFn) Stop!void {
+        let index = self.hosts.len().truncate(u32)
+        self.hosts.push(host)?
+        _ = self.targets.insert(name, .Host(index))?
+        Ok()
+    }
+
+    /// Defines every function of `functions` by its name.  `run` is given the same slice.
+    pub fn link(self: &mut Eval, functions: []Function) Stop!void {
+        for (index, f) in functions.enumerate() {
+            _ = self.targets.insert(f.name, .Function(index.truncate(u32)))?
+        }
+        Ok()
+    }
+
+    /// The address of the stack argument area of the entry function: a test writes the stack
+    /// arguments of a run there, and reads its stack results.  It is 1024 bytes.
+    pub fn arg_area(self: &Eval) u64 { NULL_PAGE + STACK_BYTES - ARG_AREA_BYTES }
+
+    /// The message of the trap that ended the last run; empty when it did not trap.
+    pub fn message(self: &Eval) []u8 {
+        let (addr, len) = self.trapped ?? return ""
+        self.mem.read(addr, len as u64).ok() ?? ""
+    }
+
+    /// Calls the function `entry` of `functions` with the arguments in `parts` and in the
+    /// argument area, and runs at most `fuel` instructions.
+    pub fn run(
+        self: &mut Eval,
+        ctx: &Ctx,
+        functions: []Function,
+        entry: Sym,
+        fuel: u64,
+    ) Stop!Outcome {
+        while self.fibers.pop() is Some(fiber) { fiber.deinit() }
+        self.fibers.push(Fiber.init(self.alloc, NULL_PAGE))?
+        self.current = 0
+        self.steps = 0
+        self.trapped = None
+        self.parts.stack = self.arg_area()
+        let started = self.start(functions, entry)
+        if started is Err(halt) { return outcome_of(halt) }
+        loop {
+            if self.steps >= fuel { return Ok(.Undefined(.StepLimit)) }
+            if self.steps % 1024 == 0 { ctx.check()? }
+            self.steps += 1
+            if self.step(functions) is Err(halt) { return outcome_of(halt) }
+        }
+    }
+
+    fn start(self: &mut Eval, functions: []Function, entry: Sym) Halt!void {
+        let target = *(self.targets.get(&entry) ?? return Err(.Undefined(.UnknownSymbol)))
+        let Target.Function(index) = target else { return Err(.Undefined(.BadCallee)) }
+        self.enter(functions, index, self.arg_area())
+    }
+
+    // -- frames -----------------------------------------------------------------------------
+
+    // The frame that runs.
+    fn frame(self: &Eval) Halt!Frame {
+        let fiber = self.fibers.get(self.current) ?? return Err(.Undefined(.Invalid))
+        Ok(*(fiber.frames.last() ?? return Err(.Undefined(.Invalid))))
+    }
+
+    // Sets the position of the frame that runs.
+    fn set_at(self: &mut Eval, at: u32) void {
+        if self.fibers.get_mut(self.current) is Some(fiber) and
+            fiber.frames.last_mut() is Some(top) {
+            top.at = at
+        }
+    }
+
+    fn get(self: &Eval, frame: &Frame, reg: VReg) u64 {
+        let fiber = self.fibers.get(self.current) ?? return 0
+        *(fiber.regs.get(frame.reg_base as usize + reg.raw() as usize) ?? &0)
+    }
+
+    // Defines `reg`, a register of `class`, as the low bits of `value`.
+    fn set(self: &mut Eval, frame: &Frame, reg: VReg, class: Class, value: u64) void {
+        let fiber = self.fibers.get_mut(self.current) ?? return
+        if fiber.regs.get_mut(frame.reg_base as usize + reg.raw() as usize) is Some(slot) {
+            *slot = value & class.mask()
+        }
+    }
+
+    // A register of `class`, or an immediate cut to it.
+    fn operand(self: &Eval, frame: &Frame, operand: Operand, class: Class) u64 {
+        match operand {
+            .Reg(reg) => self.get(frame, reg),
+            .Imm(value) => (value as i64).bit_cast(u64) & class.mask(),
+        }
+    }
+
+    // Makes the frame of the function `func`, whose `in` area is at `in_base`, the one that
+    // runs: its slots and `out` area below `in_base`, its registers, its first instruction.
+    fn enter(self: &mut Eval, functions: []Function, func: u32, in_base: u64) Halt!void {
+        let f = functions.get(func as usize) ?? return Err(.Undefined(.BadCallee))
+        let first = f.block(BlockId.MIN).get(0) ?? return Err(.Undefined(.Invalid))
+        let fiber = self.fibers.get_mut(self.current) ?? return Err(.Undefined(.Invalid))
+        let reg_base = fiber.regs.len().truncate(u32)
+        let slot_base = fiber.slot_addrs.len().truncate(u32)
+        var cursor = in_base
+        for id in f.slot_ids().iter() {
+            let slot = f.slot(id) ?? continue
+            let align = if slot.align == 0 { 1u64 } else { slot.align as u64 }
+            let below = cursor.checked_sub(slot.size as u64)
+                ?? return Err(.Undefined(.StackOverflow))
+            cursor = below - below % align
+            fiber.slot_addrs.push(cursor)?
+        }
+        let below = cursor.checked_sub(f.out_bytes as u64) ?? return Err(.Undefined(.StackOverflow))
+        let out_base = below - below % 16
+        if out_base < fiber.low { return Err(.Undefined(.StackOverflow)) }
+        for _ in 0..f.vreg_count() { fiber.regs.push(0)? }
+        fiber.frames.push(Frame { func, at: first.raw(), reg_base, slot_base, in_base, out_base })?
+        self.mem.fill_bytes(out_base, FRAME_FILL, in_base - out_base)?
+        Ok()
+    }
+
+    // Removes the frame that runs; true when its context has another below it.
+    fn leave(self: &mut Eval) bool {
+        let fiber = self.fibers.get_mut(self.current) ?? return false
+        let gone = fiber.frames.pop() ?? return false
+        fiber.regs.truncate(gone.reg_base as usize)
+        fiber.slot_addrs.truncate(gone.slot_base as usize)
+        not fiber.frames.is_empty()
+    }
+
+    // -- symbols and addresses --------------------------------------------------------------
+
+    fn target(self: &Eval, f: &Function, symbol: SymbolId) Halt!Target {
+        let named = f.symbol(symbol) ?? return Err(.Undefined(.Invalid))
+        Ok(*(self.targets.get(&named.name) ?? return Err(.Undefined(.UnknownSymbol))))
+    }
+
+    fn symbol_address(self: &Eval, f: &Function, symbol: SymbolId) Halt!u64 {
+        match self.target(f, symbol)? {
+            .Function(index) => Ok(FUNCTION_BASE + (index as u64) * CODE_STEP),
+            .Host(index) => Ok(HOST_BASE + (index as u64) * CODE_STEP),
+            .Data(addr) => Ok(addr),
+        }
+    }
+
+    fn address(self: &Eval, frame: &Frame, f: &Function, addr: Addr) Halt!u64 {
+        let base = match addr.base {
+            .Reg(reg) => self.get(frame, reg),
+            .Slot(slot) => self.slot_address(frame, slot.raw())?,
+            .Symbol(symbol) => self.symbol_address(f, symbol)?,
+            .In => frame.in_base,
+            .Out => frame.out_base,
+        }
+        let indexed = if addr.index is Some(index) {
+            base +% self.get(frame, index.reg) *% (index.scale.factor() as u64)
+        } else {
+            base
+        }
+        Ok((indexed +% (addr.disp as i64).bit_cast(u64)) & f.pointer.mask())
+    }
+
+    fn slot_address(self: &Eval, frame: &Frame, slot: u32) Halt!u64 {
+        let fiber = self.fibers.get(self.current) ?? return Err(.Undefined(.Invalid))
+        Ok(
+            *(fiber.slot_addrs.get(frame.slot_base as usize + slot as usize)
+                ?? return Err(.Undefined(.Invalid))),
+        )
+    }
+
+    // Notes the message of `site` and stops the run as a trap.
+    fn trap(self: &mut Eval, f: &Function, site: TrapId) Halt {
+        let found = f.trap(site) ?? return Halt.Undefined(.Invalid)
+        match self.symbol_address(f, found.message) {
+            Ok(addr) => {
+                self.trapped = Some((addr, found.length))
+                Halt.Trapped
+            },
+            Err(halt) => halt,
+        }
+    }
+
+    // -- one instruction --------------------------------------------------------------------
+
+    fn step(self: &mut Eval, functions: []Function) Halt!void {
+        let frame = self.frame()?
+        let f = functions.get(frame.func as usize) ?? return Err(.Undefined(.BadCallee))
+        if frame.at >= f.inst_count() { return Err(.Undefined(.Invalid)) }
+        let inst = f.inst(InstId.try_from(frame.at) ?? InstId.MIN)
+        match self.exec(functions, f, &frame, inst)? {
+            .Next => self.set_at(frame.at + 1),
+            .Goto(block) => {
+                let first = f.block(block).get(0) ?? return Err(.Undefined(.Invalid))
+                self.set_at(first.raw())
+            },
+            .Stay => {},
+        }
+        Ok()
+    }
+
+    fn exec(
+        self: &mut Eval,
+        functions: []Function,
+        f: &Function,
+        frame: &Frame,
+        inst: Inst,
+    ) Halt!Flow {
+        match inst {
+            .IConst(i) => self.define(f, frame, i.dst, i.value.bit_cast(u64)),
+            .FConst(i) => self.define(f, frame, i.dst, i.bits),
+            .AddrOf(i) => self.define(f, frame, i.dst, self.address(frame, f, i.addr)?),
+            .TlsAddr(i) => self.tls_addr(f, frame, i),
+            .Unary(i) => self.unary(f, frame, i),
+            .Convert(i) => self.convert(f, frame, i),
+            .Binary(i) => self.binary(f, frame, i),
+            .Carry(i) => self.carry(f, frame, i),
+            .TrapArith(i) => self.trap_arith(f, frame, i),
+            .CmpTrap(i) => self.cmp_trap(f, frame, i),
+            .FloatUnary(i) => self.float_unary(f, frame, i),
+            .FloatBinary(i) => self.float_binary(f, frame, i),
+            .Fma(i) => self.fma(f, frame, i),
+            .CmpSet(i) => self.define(
+                f,
+                frame,
+                i.dst,
+                flag(self.holds(f, frame, i.cond, i.a, i.b)),
+            ),
+            .Select(i) => self.select(f, frame, i),
+            .Load(i) => self.load(f, frame, i),
+            .Store(i) => self.store(f, frame, i),
+            .Copy(i) => self.copy(f, frame, i),
+            .Fill(i) => self.fill(f, frame, i),
+            .AtomicLoad(i) => self.atomic_load(f, frame, i),
+            .AtomicStore(i) => self.atomic_store(f, frame, i),
+            .AtomicRmw(i) => self.atomic_rmw(f, frame, i),
+            .AtomicCmpXchg(i) => self.cmpxchg(f, frame, i),
+            .Fence(_) | .Pos(_) => Ok(.Next),
+            .Jump(to) => Ok(.Goto(to)),
+            .CmpBranch(i) => Ok(
+                .Goto(if self.holds(f, frame, i.cond, i.a, i.b) { i.then } else { i.otherwise }),
+            ),
+            .Switch(i) => Ok(
+                .Goto(*(i.targets.get(self.get(frame, i.value).truncate(usize)) ?? &i.default)),
+            ),
+            .Ret(parts) => self.ret(functions, frame, parts),
+            .Trap(site) => Err(self.trap(f, site)),
+            .Unreachable => Err(.Undefined(.Unreachable)),
+            .Call(i) => self.call(functions, f, frame, i),
+            .CtxSwitch(i) => self.ctx_switch(functions, f, frame, i),
+            .Param(i) => self.param(f, frame, i),
+            .StackCheck(i) => self.define(
+                f,
+                frame,
+                i.dst,
+                flag(frame.out_base < self.get(frame, i.limit)),
+            ),
+        }
+    }
+
+    fn tls_addr(self: &mut Eval, f: &Function, frame: &Frame, i: TlsAddr) Halt!Flow {
+        let addr = self.symbol_address(f, i.symbol)? +% (i.addend as i64).bit_cast(u64)
+        self.define(f, frame, i.dst, addr)
+    }
+
+    fn unary(self: &mut Eval, f: &Function, frame: &Frame, i: Unary) Halt!Flow {
+        self.define(f, frame, i.dst, ops.unary(i.op, f.class_of(i.dst), self.get(frame, i.a)))
+    }
+
+    fn cmp_trap(self: &mut Eval, f: &Function, frame: &Frame, i: CmpTrap) Halt!Flow {
+        if self.holds(f, frame, i.cond, i.a, i.b) { return Err(self.trap(f, i.site)) }
+        Ok(.Next)
+    }
+
+    fn float_unary(self: &mut Eval, f: &Function, frame: &Frame, i: FloatUnary) Halt!Flow {
+        self.define(f, frame, i.dst, ops.float_unary(i.op, f.class_of(i.dst), self.get(frame, i.a)))
+    }
+
+    fn float_binary(self: &mut Eval, f: &Function, frame: &Frame, i: FloatBinary) Halt!Flow {
+        let value = ops.float_binary(
+            i.op,
+            f.class_of(i.dst),
+            self.get(frame, i.a),
+            self.get(frame, i.b),
+        )
+        self.define(f, frame, i.dst, value)
+    }
+
+    fn fma(self: &mut Eval, f: &Function, frame: &Frame, i: Fma) Halt!Flow {
+        let a = self.get(frame, i.a)
+        let value = ops.fma(f.class_of(i.dst), a, self.get(frame, i.b), self.get(frame, i.c))
+        self.define(f, frame, i.dst, value)
+    }
+
+    fn copy(self: &mut Eval, f: &Function, frame: &Frame, i: Copy) Halt!Flow {
+        let len = self.operand(frame, i.len, f.pointer)
+        self.mem.copy_bytes(self.get(frame, i.dst), self.get(frame, i.src), len)?
+        Ok(.Next)
+    }
+
+    fn fill(self: &mut Eval, f: &Function, frame: &Frame, i: Fill) Halt!Flow {
+        let byte = self.operand(frame, i.byte, .I8).truncate(u8)
+        self.mem.fill_bytes(self.get(frame, i.dst), byte, self.operand(frame, i.len, f.pointer))?
+        Ok(.Next)
+    }
+
+    fn atomic_load(self: &mut Eval, f: &Function, frame: &Frame, i: AtomicLoad) Halt!Flow {
+        let class = f.class_of(i.dst)
+        let value = self.mem.load(aligned(self.get(frame, i.ptr), class)?, class.bytes())?
+        self.define(f, frame, i.dst, value)
+    }
+
+    fn atomic_store(self: &mut Eval, f: &Function, frame: &Frame, i: AtomicStore) Halt!Flow {
+        let class = f.class_of(i.value)
+        let addr = aligned(self.get(frame, i.ptr), class)?
+        self.mem.store(addr, class.bytes(), self.get(frame, i.value))?
+        Ok(.Next)
+    }
+
+    // `dst = value`, and on to the next instruction.
+    fn define(self: &mut Eval, f: &Function, frame: &Frame, dst: VReg, value: u64) Halt!Flow {
+        self.set(frame, dst, f.class_of(dst), value)
+        Ok(.Next)
+    }
+
+    fn convert(self: &mut Eval, f: &Function, frame: &Frame, i: Convert) Halt!Flow {
+        let value = ops.convert(i.op, f.class_of(i.a), f.class_of(i.dst), self.get(frame, i.a))?
+        self.define(f, frame, i.dst, value)
+    }
+
+    fn binary(self: &mut Eval, f: &Function, frame: &Frame, i: Binary) Halt!Flow {
+        let class = f.class_of(i.dst)
+        let b = if i.op.is_shift() and i.b is .Reg(amount) {
+            self.get(frame, amount)
+        } else {
+            self.operand(frame, i.b, class)
+        }
+        self.define(f, frame, i.dst, ops.binary(i.op, class, self.get(frame, i.a), b)?)
+    }
+
+    fn carry(self: &mut Eval, f: &Function, frame: &Frame, i: Carry) Halt!Flow {
+        let class = f.class_of(i.dst)
+        let (value, out) = ops.carry(
+            i.op,
+            class,
+            self.get(frame, i.a),
+            self.get(frame, i.b),
+            self.get(frame, i.carry_in),
+        )
+        self.set(frame, i.carry_out, f.class_of(i.carry_out), out)
+        self.define(f, frame, i.dst, value)
+    }
+
+    fn trap_arith(self: &mut Eval, f: &Function, frame: &Frame, i: TrapArith) Halt!Flow {
+        let class = f.class_of(i.dst)
+        let b = self.operand(frame, i.b ?? .Imm(0), class)
+        let value = ops.checked(i.op, i.signed, class, self.get(frame, i.a), b)
+            ?? return Err(self.trap(f, i.site))
+        self.define(f, frame, i.dst, value)
+    }
+
+    // Whether `cond` holds of `a` and `b`.
+    fn holds(self: &Eval, f: &Function, frame: &Frame, cond: Cond, a: VReg, b: Operand) bool {
+        let class = f.class_of(a)
+        ops.compare(cond, class, self.get(frame, a), self.operand(frame, b, class))
+    }
+
+    fn select(self: &mut Eval, f: &Function, frame: &Frame, i: Select) Halt!Flow {
+        let chosen = if self.holds(f, frame, i.cond, i.a, i.b) { i.then } else { i.otherwise }
+        self.define(f, frame, i.dst, self.get(frame, chosen))
+    }
+
+    fn load(self: &mut Eval, f: &Function, frame: &Frame, i: Load) Halt!Flow {
+        let raw = self.mem.load(self.address(frame, f, i.addr)?, i.mem.bytes())?
+        let class = f.class_of(i.dst)
+        let value = if i.ext == .Sign and i.mem.is_int() {
+            ops.convert(.Sext, i.mem, class, raw)?
+        } else {
+            raw
+        }
+        self.define(f, frame, i.dst, value)
+    }
+
+    fn store(self: &mut Eval, f: &Function, frame: &Frame, i: Store) Halt!Flow {
+        let value = self.operand(frame, i.value, i.mem)
+        self.mem.store(self.address(frame, f, i.addr)?, i.mem.bytes(), value)?
+        Ok(.Next)
+    }
+
+    fn atomic_rmw(self: &mut Eval, f: &Function, frame: &Frame, i: AtomicRmw) Halt!Flow {
+        let class = f.class_of(i.dst)
+        let addr = aligned(self.get(frame, i.ptr), class)?
+        let old = self.mem.load(addr, class.bytes())?
+        self.mem.store(addr, class.bytes(), ops.rmw(i.op, class, old, self.get(frame, i.value)))?
+        self.define(f, frame, i.dst, old)
+    }
+
+    fn cmpxchg(self: &mut Eval, f: &Function, frame: &Frame, i: AtomicCmpXchg) Halt!Flow {
+        let class = f.class_of(i.dst)
+        let addr = aligned(self.get(frame, i.ptr), class)?
+        let old = self.mem.load(addr, class.bytes())?
+        let equal = old == self.get(frame, i.expected)
+        if equal { self.mem.store(addr, class.bytes(), self.get(frame, i.replacement))? }
+        self.set(frame, i.ok, f.class_of(i.ok), if equal { 1 } else { 0 })
+        self.define(f, frame, i.dst, old)
+    }
+
+    fn param(self: &mut Eval, f: &Function, frame: &Frame, i: Param) Halt!Flow {
+        let class = f.class_of(i.dst)
+        let value = match i.part {
+            .Stack(offset) => self.mem.load(frame.in_base +% offset as u64, class.bytes())?,
+            .Int(_) | .Float(_) | .Sret => self.parts.get(i.part)
+                ?? return Err(.Undefined(.MissingPart)),
+        }
+        self.define(f, frame, i.dst, value)
+    }
+
+    // -- calls ------------------------------------------------------------------------------
+
+    fn call(
+        self: &mut Eval,
+        functions: []Function,
+        f: &Function,
+        frame: &Frame,
+        i: Call,
+    ) Halt!Flow {
+        let target = match i.callee {
+            .Direct(symbol) => self.target(f, symbol)?,
+            .Indirect(reg) => code_at(self.get(frame, reg)) ?? return Err(.Undefined(.BadCallee)),
+        }
+        self.parts.clear()
+        self.parts.stack = frame.out_base
+        for arg in i.args {
+            let value = self.get(frame, arg.reg)
+            match arg.part {
+                .Stack(offset) => self.mem.store(
+                    frame.out_base +% offset as u64,
+                    f.class_of(arg.reg).bytes(),
+                    value,
+                )?,
+                .Int(_) | .Float(_) | .Sret => self.parts.set(arg.part, value),
+            }
+        }
+        match target {
+            .Function(index) => {
+                self.enter(functions, index, frame.out_base)?
+                Ok(.Stay)
+            },
+            .Host(index) => {
+                let host = *(self.hosts.get(index as usize) ?? return Err(.Undefined(.BadCallee)))
+                if host(&mut self.mem, &mut self.parts) is Some(fault) {
+                    return Err(.Undefined(fault))
+                }
+                self.results(f, frame, i.results)?
+                Ok(.Next)
+            },
+            .Data(_) => Err(.Undefined(.BadCallee)),
+        }
+    }
+
+    // Defines the result registers of the call at which `frame` stands from what its callee
+    // left in the parts and in the `out` area.
+    fn results(self: &mut Eval, f: &Function, frame: &Frame, results: []PartReg) Halt!void {
+        for result in results {
+            let class = f.class_of(result.reg)
+            let value = match result.part {
+                .Stack(offset) => self.mem.load(frame.out_base +% offset as u64, class.bytes())?,
+                .Int(_) | .Float(_) | .Sret => self.parts.get(result.part)
+                    ?? return Err(.Undefined(.MissingResult)),
+            }
+            self.set(frame, result.reg, class, value)
+        }
+        Ok()
+    }
+
+    fn ret(self: &mut Eval, functions: []Function, frame: &Frame, parts: []PartReg) Halt!Flow {
+        let f = functions.get(frame.func as usize) ?? return Err(.Undefined(.BadCallee))
+        self.parts.clear()
+        for part in parts {
+            let value = self.get(frame, part.reg)
+            match part.part {
+                .Stack(offset) => self.mem.store(
+                    frame.in_base +% offset as u64,
+                    f.class_of(part.reg).bytes(),
+                    value,
+                )?,
+                .Int(_) | .Float(_) | .Sret => self.parts.set(part.part, value),
+            }
+        }
+        if not self.leave() {
+            // The entry function returned; the function of a fresh context may not.
+            return Err(if self.current == 0 { Halt.Returned } else { Halt.Undefined(.BadContext) })
+        }
+        let caller = self.frame()?
+        let above = functions.get(caller.func as usize) ?? return Err(.Undefined(.BadCallee))
+        let Inst.Call(pending) = above.inst(InstId.try_from(caller.at) ?? InstId.MIN) else {
+            return Err(.Undefined(.Invalid))
+        }
+        self.results(above, &caller, pending.results)?
+        self.set_at(caller.at + 1)
+        Ok(.Stay)
+    }
+
+    // The switch of fibers: the running context is saved in `from`, and `to` runs, from its
+    // start when it is fresh.
+    fn ctx_switch(
+        self: &mut Eval,
+        functions: []Function,
+        f: &Function,
+        frame: &Frame,
+        i: CtxSwitch,
+    ) Halt!Flow {
+        let word = f.pointer.bytes()
+        let from = self.get(frame, i.from)
+        let to = self.get(frame, i.to)
+        self.mem.store(from, word, frame.out_base)?
+        self.set_at(frame.at + 1)
+        if self.fibers.get_mut(self.current) is Some(running) { running.saved_in = Some(from) }
+        let fresh = self.mem.load(to +% word as u64, word)?
+        if fresh == 0 {
+            for (index, fiber) in self.fibers.as_slice().enumerate() {
+                if fiber.saved_in == Some(to) { self.current = index }
+            }
+            let resumed = self.fibers.get_mut(self.current) ?? return Err(.Undefined(.Invalid))
+            if resumed.saved_in != Some(to) { return Err(.Undefined(.BadContext)) }
+            resumed.saved_in = None
+            return Ok(.Stay)
+        }
+        self.mem.store(to +% word as u64, word, 0)?
+        let top = self.mem.load(to, word)?
+        let run = self.mem.load(to +% 2 * word as u64, word)?
+        let arg = self.mem.load(to +% 3 * word as u64, word)?
+        let Some(Target.Function(index)) = code_at(run) else { return Err(.Undefined(.BadCallee)) }
+        self.fibers.push(Fiber.init(self.alloc, NULL_PAGE))?
+        self.current = self.fibers.len() - 1
+        self.parts.clear()
+        self.parts.set(.Int(0), arg)
+        self.parts.stack = top
+        self.enter(functions, index, top - top % 16)?
+        Ok(.Stay)
+    }
+}
+
+// The function whose address is `addr`.
+fn code_at(addr: u64) ?Target {
+    if addr % CODE_STEP != 0 { return None }
+    if addr >= HOST_BASE { return Some(.Host(u32.try_from((addr - HOST_BASE) / CODE_STEP)?)) }
+    if addr >= FUNCTION_BASE {
+        return Some(.Function(u32.try_from((addr - FUNCTION_BASE) / CODE_STEP)?))
+    }
+    None
+}
+
+// `addr` when it is a multiple of the width of `class`, as an atomic access wants.
+fn aligned(addr: u64, class: Class) Fault!u64 {
+    if addr & (class.bytes() as u64 - 1) != 0 { return Err(.Misaligned) }
+    Ok(addr)
+}
+
+// 1 for true, 0 for false: what a comparison defines.
+fn flag(holds: bool) u64 { if holds { 1 } else { 0 } }
+
+fn outcome_of(halt: Halt) Stop!Outcome {
+    match halt {
+        .Returned => Ok(.Returned),
+        .Trapped => Ok(.Trapped),
+        .Undefined(fault) => Ok(.Undefined(fault)),
+        .Stopped(stop) => Err(stop),
+        .OutOfMemory => Err(.OutOfMemory),
+    }
+}
+
+test "memory reads and writes little-endian numbers and refuses what is not mapped" (
+    alloc: Allocator,
+) {
+    var memory = Memory.init(alloc)?
+    defer memory.deinit()
+    let at = memory.append(x"01 02 03 04 05 06 07 08", 8)?
+    testing.expect_eq(u64, 0x0403_0201, memory.load(at, 4)?)?
+    memory.store(at + 1, 2, 0xBBAA)?
+    testing.expect_eq(u64, 0x0807_0605_04BB_AA01, memory.load(at, 8)?)?
+    memory.copy_bytes(at + 4, at, 4)?
+    testing.expect_eq(u64, 0x04BB_AA01_04BB_AA01, memory.load(at, 8)?)?
+    memory.fill_bytes(at, 0xFF, 3)?
+    testing.expect_eq(u64, 0x04FF_FFFF, memory.load(at, 4)?)?
+    expect memory.copy_bytes(at + 2, at, 4) is Err(.Overlap)
+    expect memory.load(0, 1) is Err(.OutOfBounds) and memory.load(at + 1, 8) is Err(.OutOfBounds)
+    expect memory.store(at + 8, 1, 0) is Err(.OutOfBounds) and
+        memory.load(u64.MAX, 8) is Err(.OutOfBounds)
+}
+
+test "parts remember what was put in them" {
+    var parts = Parts.empty()
+    parts.set(.Int(0), 7)
+    parts.set(.Float(255), 9)
+    parts.set(.Sret, 11)
+    expect parts.get(.Int(0)) == Some(7) and parts.get(.Float(255)) == Some(9)
+    expect parts.get(.Sret) == Some(11) and
+        parts.get(.Int(1)) is None and
+        parts.get(.Float(0)) is None
+    parts.clear()
+    expect parts.get(.Int(0)) is None and parts.get(.Sret) is None and parts.get(.Stack(0)) is None
+}
