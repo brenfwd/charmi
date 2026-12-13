@@ -3,7 +3,7 @@
 //
 // Exports, each imported by name (`import sema.body.place.load`): `field_place`, `field_value`,
 // `index_place`, `index_value`, `deref_place`, `deref_value`, `borrow_value`, `borrow_of`,
-// `raw_address`, `through_derefs`, `load`, `temp`.
+// `raw_address`, `through_derefs`, `load`, `temp`, `read_back`.
 //
 // A PLACE is checked base first: the base of a field, an element or a dereference is itself a
 // place, asked for `Read` (a value there is given storage, `Temp`), and the projection's node
@@ -35,13 +35,17 @@ import cir.inst.BorrowKind
 import diag.diagnostic.message_of
 import index.entry.Vis
 import sema.body.access.check_move
+import sema.body.access.declared_here
 import sema.body.access.field_home
+import sema.body.access.module_text
 import sema.body.access.require_mutable
 import sema.body.access.require_unsafe
+import sema.body.access.require_unsafe_at
 import sema.body.access.use_site
 import sema.body.block.with_default
 import sema.body.convert.syntax_of
 import sema.body.literal.array_ref
+import sema.body.literal.is_union
 import sema.body.literal.token_symbol
 import sema.body.literal.type_base
 import sema.body.literal.type_member
@@ -96,7 +100,7 @@ const Sequence = struct {
 /// `x.f`, `t.0`, `xs.len`, `T.V` read as a value, converted to `want`.
 pub fn field_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     if type_base(cx, at)? is Some((ty, name)) { return type_member(cx, at, ty, name, want) }
-    match field_of(cx, at)? {
+    match field_of(cx, at, .Read)? {
         .Place(place) => {
             let read = load(cx, at, place)?
             cx.convert(read, want)
@@ -107,12 +111,11 @@ pub fn field_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
 
 /// `x.f`, `t.0` as a place; a value without storage (`xs.len`, `T.V`) is given some.
 pub fn field_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId {
-    _ = access
     if type_base(cx, at)? is Some((ty, name)) {
         let value = type_member(cx, at, ty, name, Expect.infer())?
         return temp(cx, at, value)
     }
-    match field_of(cx, at)? {
+    match field_of(cx, at, access)? {
         .Place(place) => Ok(place),
         .Value(value) => temp(cx, at, value),
     }
@@ -126,8 +129,9 @@ pub fn temp(@noescape cx: &mut Cx, at: Node, value: NodeId) Stop!NodeId {
     cx.node(ty, at, .Temp(value))
 }
 
-// The field expression `at`: its base as a place, then the member its name selects.
-fn field_of(@noescape cx: &mut Cx, at: Node) Stop!Projected {
+// The field expression `at`, used for `access`: its base as a place, then the member its name
+// selects.
+fn field_of(@noescape cx: &mut Cx, at: Node, access: Access) Stop!Projected {
     let syn = cx.source().syntax
     let Some(view) = FieldView.from(syn, at) else {
         return Err(cx.ctx().bug("body: a field expression that is not one"))
@@ -145,7 +149,7 @@ fn field_of(@noescape cx: &mut Cx, at: Node) Stop!Projected {
     match found.found {
         .Field(index) => {
             let owner = through_derefs(cx, base_at, base, derefs)?
-            field_node(cx, at, name_tok, owner, index, ty, vis)
+            field_node(cx, at, Member { name_tok, index, ty, vis }, owner, access)
         },
         .None(.Unknown) => Ok(.Value(cx.error_node(at)?)),
         .None(_) => {
@@ -188,34 +192,78 @@ pub fn through_derefs(@noescape cx: &mut Cx, at: Node, place: NodeId, count: u32
 // The header of F0001 for a raw pointer's dereference.
 const RAW_DEREF: []u8 = "dereference of a raw pointer requires an `unsafe` block or function"
 
-// Field `index` of `owner`, of type `ty`, declared `vis`; `len` and `ptr` of an array or slice.
-fn field_node(
-    @noescape cx: &mut Cx,
-    at: Node,
+// The member a field expression names: its name, its field number, its type and its visibility.
+const Member = struct {
     name_tok: Tok,
-    owner: NodeId,
     index: u32,
     ty: TypeId,
     vis: Vis,
+}
+
+// The member `member` of `owner` used for `access`; `len` and `ptr` of an array or slice.  A union
+// member is written safely, but any other use reads it: `unsafe` only (F0001), as in Rust.
+fn field_node(
+    @noescape cx: &mut Cx,
+    at: Node,
+    member: Member,
+    owner: NodeId,
+    access: Access,
 ) Stop!Projected {
     let owner_ty = cx.tree().ty(owner)
+    let index = member.index
     match cx.pool().type_key(owner_ty) {
-        .Slice(_) | .Array(_) => return Ok(.Value(sequence_field(cx, at, owner, index, ty)?)),
+        .Slice(_) | .Array(_) => {
+            return Ok(.Value(sequence_field(cx, at, owner, index, member.ty)?))
+        },
         .Nominal(nominal) => {
             let site = use_site(cx)
             let host = cx.host()
-            match field_visible(host, vis, module_of(host, nominal.decl), &site) {
+            match field_visible(host, member.vis, module_of(host, nominal.decl), &site) {
                 .Allowed => {},
                 .Private => {
-                    report_private_field(cx, name_tok, owner_ty, index)?
+                    report_hidden_field(cx, member.name_tok, owner_ty, index, false)?
                     return Ok(.Value(cx.error_node(at)?))
                 },
-                .TestOnly => return Err(cx.unimplemented("a `pub(test)` field outside a test")),
+                .TestOnly => {
+                    report_hidden_field(cx, member.name_tok, owner_ty, index, true)?
+                    return Ok(.Value(cx.error_node(at)?))
+                },
+            }
+            if nominal.kind == .Union and not access_writes_only(access) {
+                if not union_read(cx, member.name_tok)? { return Ok(.Value(cx.error_node(at)?)) }
             }
         },
         _ => {},
     }
-    Ok(.Place(cx.node(ty, at, .Field(Field { base: owner, index }))?))
+    Ok(.Place(cx.node(member.ty, at, .Field(Field { base: owner, index }))?))
+}
+
+// F0001 at the member `name_tok` of a union read outside `unsafe`; false then.
+fn union_read(@noescape cx: &mut Cx, name_tok: Tok) Stop!bool {
+    let alloc = cx.scratch()
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    let message = message_of(
+        alloc,
+        fmt("reading the union member `{}` requires an `unsafe` block or function", name).to_string(
+            alloc,
+        ),
+    )
+    require_unsafe_at(cx, token_pos(cx, name_tok), message)
+}
+
+/// The place `place` of the expression `at`, taken for `Write`, is also read (a compound
+/// assignment): a union member is then read, `unsafe` only (F0001).  False after the report.
+pub fn read_back(@noescape cx: &mut Cx, at: Node, place: NodeId) Stop!bool {
+    let .Field(made) = cx.tree().node(place) else { return Ok(true) }
+    if not is_union(cx, cx.tree().ty(made.base)) { return Ok(true) }
+    let Some(view) = FieldView.from(cx.source().syntax, at) else { return Ok(true) }
+    union_read(cx, view.name())
+}
+
+// Whether `access` only stores into the place: `p = v`, never reading it.
+fn access_writes_only(access: Access) bool {
+    if access is .Write { return true }
+    false
 }
 
 // `xs.len` (a `Len`) or `xs.ptr` (the elements' address, a `*T`) of the array or slice `owner`.
@@ -309,29 +357,65 @@ fn pointee_of(cx: &Cx, ty: TypeId) TypeId {
     }
 }
 
-// N0102: a field of another module's struct that this module may not read.
-fn report_private_field(@noescape cx: &mut Cx, name_tok: Tok, owner: TypeId, index: u32) Stop!void {
+// N0102, or N0103 for a `pub(test)` field (`test_only`): a field of another module's struct that
+// this code may not read, with a second label at the field's declaration (another file).
+fn report_hidden_field(
+    @noescape cx: &mut Cx,
+    name_tok: Tok,
+    owner: TypeId,
+    index: u32,
+    test_only: bool,
+) Stop!void {
     let alloc = cx.scratch()
     let shown = type_text(cx, alloc, owner)?
     let (name, file) = field_home(cx, alloc, owner, index)?
-    let report = Report {
-        code: .PrivateField,
-        at: token_pos(cx, name_tok),
-        label: "private field",
-        message: message_of(
-            alloc,
-            fmt("field `{}` of `{}` is private", name, shown).to_string(alloc)
-        ),
-        help: Some(
-            message_of(
+    let second = declared_here(cx, alloc, owner, name)?
+    let report = if test_only {
+        let module = module_text(cx, alloc, owner)?
+        Report {
+            code: .TestOnly,
+            at: token_pos(cx, name_tok),
+            label: "test-only field",
+            message: message_of(
                 alloc,
                 fmt(
-                    "only code in `{}` can use it; declare it `pub {}: ...` there to read it from other modules",
-                    file,
+                    "field `{}` of `{}` is test-only (`pub(test)`) and cannot be used outside test code",
                     name,
+                    shown,
                 ).to_string(alloc),
-            )
-        ),
+            ),
+            help: Some(
+                message_of(
+                    alloc,
+                    fmt(
+                        "use it inside a `test` block, a `*_test.charmi` file, a `tests/` module or a `pub(test)` declaration, or change `pub(test)` to `pub` in `{}`",
+                        module,
+                    ).to_string(alloc),
+                )
+            ),
+            second,
+        }
+    } else {
+        Report {
+            code: .PrivateField,
+            at: token_pos(cx, name_tok),
+            label: "private field",
+            message: message_of(
+                alloc,
+                fmt("field `{}` of `{}` is private", name, shown).to_string(alloc)
+            ),
+            help: Some(
+                message_of(
+                    alloc,
+                    fmt(
+                        "only code in `{}` can use it; declare it `pub {}: ...` there to read it from other modules",
+                        file,
+                        name,
+                    ).to_string(alloc),
+                )
+            ),
+            second,
+        }
     }
     report.send(cx)
     Ok()

@@ -3,7 +3,7 @@
 //
 // Exports, each imported by name (`import sema.body.literal.struct_literal`): `struct_literal`,
 // `tuple_literal`, `array_literal`, `array_ref`, `dot_value`, `type_member`, `case_call`,
-// `type_base`, `token_symbol`.
+// `type_base`, `token_symbol`, `is_union`.
 //
 // Every literal is one `Aggregate`, its parts in the order they are evaluated: a struct literal's
 // fields in the order written (3, "Structs"), then the defaults of the fields left out, which are
@@ -134,6 +134,9 @@ pub fn struct_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId
     defer var facts = List(FieldFact).init(cx.scratch())
     if not struct_fields(cx, head, ty, &mut facts)? { return cx.error_node(at) }
     if not constructible(cx, head, ty, facts.as_slice())? { return cx.error_node(at) }
+    if is_union(cx, ty) {
+        return union_literal(cx, at, ty, inits.as_slice(), facts.as_slice(), want)
+    }
     defer var parts = List(Part).init(cx.scratch())
     var ok = written_fields(cx, ty, inits.as_slice(), facts.as_slice(), &mut parts)?
     if ok { ok = defaulted_fields(cx, at, ty, facts.as_slice(), &mut parts)? }
@@ -142,23 +145,29 @@ pub fn struct_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId
     cx.convert(made, want)
 }
 
-// The fields of the struct `ty` into `facts`; T0405 at `head` for a type that is no struct.
+// The fields of the struct or union `ty` into `facts`; T0405 at `head` for a type that is neither.
 fn struct_fields(
     @noescape cx: &mut Cx,
     head: Node,
     ty: TypeId,
     facts: &mut List(FieldFact),
 ) Stop!bool {
-    var is_struct = false
-    if cx.pool().type_key(ty) is .Nominal(nominal) { is_struct = nominal.kind == .Struct }
-    if not is_struct {
+    var has_fields = false
+    if cx.pool().type_key(ty) is .Nominal(nominal) {
+        has_fields = nominal.kind == .Struct or nominal.kind == .Union
+    }
+    if not has_fields {
         report_not_struct(cx, head, ty)?
         return Ok(false)
     }
     cx.ensure_facts(ty)?
     let decl = cx.db().get(TypeOfDecl, QueryType.from(ty))?
-    let .Struct(shape) = decl.shape else { return Ok(false) }
-    for (i, field) in shape.fields.enumerate() {
+    let fields = match decl.shape {
+        .Struct(shape) => shape.fields,
+        .Union(members) => members,
+        _ => return Ok(false),
+    }
+    for (i, field) in fields.enumerate() {
         let info = decl.fields.get(i)
         facts.push(FieldFact {
             name: field.name,
@@ -191,41 +200,194 @@ fn constructible(@noescape cx: &mut Cx, head: Node, ty: TypeId, facts: []FieldFa
     let site = use_site(cx)
     let host = cx.host()
     let owner = module_of(host, nominal.decl)
-    var hidden: ?Sym = None
     for fact in facts {
-        if field_visible(host, fact.vis, owner, &site) != .Allowed {
-            hidden = Some(fact.name)
-            break
+        match field_visible(host, fact.vis, owner, &site) {
+            .Allowed => {},
+            .Private => {
+                report_hidden_fields(cx, head, ty, fact.name, false)?
+                return Ok(false)
+            },
+            .TestOnly => {
+                report_hidden_fields(cx, head, ty, fact.name, true)?
+                return Ok(false)
+            },
         }
     }
-    let Some(name) = hidden else { return Ok(true) }
+    Ok(true)
+}
+
+// N0102 at `head`, or N0103 when the hidden field `name` is `pub(test)` (`test_only`).
+fn report_hidden_fields(
+    @noescape cx: &mut Cx,
+    head: Node,
+    ty: TypeId,
+    name: Sym,
+    test_only: bool,
+) Stop!void {
     let alloc = cx.scratch()
     let shown = type_text(cx, alloc, ty)?
     let field = copied(alloc, cx.ctx().symbols.text(name))
+    let report = if test_only {
+        Report {
+            code: .TestOnly,
+            at: cx.pos(head),
+            label: "has test-only fields",
+            message: message_of(
+                alloc,
+                fmt(
+                    "cannot construct `{}` outside test code: field `{}` is test-only (`pub(test)`)",
+                    shown,
+                    field,
+                ).to_string(alloc),
+            ),
+            help: Some(
+                message_of(
+                    alloc,
+                    fmt(
+                        "construct `{}` inside a `test` block, a `*_test.charmi` file, a `tests/` module or a `pub(test)` declaration, or call a constructor function of `{}`",
+                        shown,
+                        shown,
+                    ).to_string(alloc),
+                )
+            ),
+        }
+    } else {
+        Report {
+            code: .PrivateField,
+            at: cx.pos(head),
+            label: "has private fields",
+            message: message_of(
+                alloc,
+                fmt(
+                    "cannot construct `{}` outside its module: field `{}` is private",
+                    shown,
+                    field,
+                ).to_string(alloc),
+            ),
+            help: Some(
+                message_of(
+                    alloc,
+                    fmt(
+                        "call a constructor function of `{}`, or declare every field `pub`",
+                        shown,
+                    ).to_string(alloc),
+                )
+            ),
+        }
+    }
+    report.send(cx)
+}
+
+/// Whether `ty` is a union type.
+pub fn is_union(@noescape cx: &mut Cx, ty: TypeId) bool {
+    if cx.pool().type_key(ty) is .Nominal(nominal) { return nominal.kind == .Union }
+    false
+}
+
+// The union literal `at` of `ty`, members `facts`: exactly one member written (T0404 otherwise),
+// an `Aggregate` of kind `Union` with that member's one part.
+fn union_literal(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    inits: []Init,
+    facts: []FieldFact,
+    want: Expect,
+) Stop!NodeId {
+    if inits.len != 1 {
+        report_member_count(cx, at, ty, inits)?
+        return cx.error_node(at)
+    }
+    let Some(init) = inits.get(0) else { return cx.error_node(at) }
+    let Some(index) = field_index(facts, token_symbol(cx, init.name)?) else {
+        report_unknown_member(cx, init.name, ty)?
+        return cx.error_node(at)
+    }
+    let Some(fact) = facts.get(index) else { return cx.error_node(at) }
+    let value = init_value(cx, init.node, Expect.init(fact.ty, Why.rule(.Field)))?
+    if cx.tree().ty(value) == ERROR { return cx.error_node(at) }
+    defer var parts = List(Part).init(cx.scratch())
+    parts.push(Part { slot: index.truncate(u32), value })?
+    let made = cx.node(ty, at, .Aggregate(Aggregate { kind: .Union, parts: parts.as_slice() }))?
+    cx.convert(made, want)
+}
+
+// T0404: a union literal of no member (at the literal) or of several (at the second).
+fn report_member_count(@noescape cx: &mut Cx, at: Node, ty: TypeId, inits: []Init) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let report = if inits.get(1) is Some(second) {
+        Report {
+            code: .StructLiteralFields,
+            at: token_pos(cx, second.name),
+            label: "a second member",
+            message: message_of(
+                alloc,
+                fmt(
+                    "a literal of the union `{}` names {} members; a union holds one",
+                    shown,
+                    inits.len,
+                ).to_string(alloc),
+            ),
+            help: Some(
+                message_of(
+                    alloc,
+                    fmt(
+                        "every member of a union shares the same memory: name one member, e.g. `{} {{ member: value }}`",
+                        shown,
+                    ).to_string(alloc),
+                )
+            ),
+        }
+    } else {
+        Report {
+            code: .StructLiteralFields,
+            at: cx.pos(at),
+            label: "no member given",
+            message: message_of(
+                alloc,
+                fmt("a literal of the union `{}` must name one member", shown).to_string(alloc),
+            ),
+            help: Some(
+                message_of(
+                    alloc,
+                    fmt(
+                        "write `{} {{ member: value }}` with one member of `{}`",
+                        shown,
+                        shown
+                    ).to_string(alloc),
+                )
+            ),
+        }
+    }
+    report.send(cx)
+}
+
+// T0404: a union literal's member the union does not have.
+fn report_unknown_member(@noescape cx: &mut Cx, name_tok: Tok, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
     let report = Report {
-        code: .PrivateField,
-        at: cx.pos(head),
-        label: "has private fields",
+        code: .StructLiteralFields,
+        at: token_pos(cx, name_tok),
+        label: "unknown member",
         message: message_of(
             alloc,
-            fmt(
-                "cannot construct `{}` outside its module: field `{}` is private",
-                shown,
-                field
-            ).to_string(alloc),
+            fmt("union `{}` has no member named `{}`", shown, name).to_string(alloc),
         ),
         help: Some(
             message_of(
                 alloc,
                 fmt(
-                    "call a constructor function of `{}`, or declare every field `pub`",
+                    "name a member of the union `{}`, as in `{} {{ member: value }}`",
+                    shown,
                     shown
-                ).to_string(alloc,),
+                ).to_string(alloc),
             )
         ),
     }
     report.send(cx)
-    Ok(false)
 }
 
 // The written fields, checked against their types in the order written, as parts.  T0404 for an
