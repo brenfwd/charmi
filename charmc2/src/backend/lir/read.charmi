@@ -82,6 +82,7 @@ import backend.lir.verify.verify
 import base.ctx.Ctx
 import base.decl.Decls
 import base.stop.Stop
+import base.stop.fatal_bug
 import base.sym.Sym
 import base.text.push_unescaped
 import std.heap
@@ -255,7 +256,10 @@ pub const Reader = struct {
             next += 1
             self.byte_is(b':', "expected `:`")?
             self.eol()?
-            b.begin(BlockId.try_from(label) ?? BlockId.MIN)?
+            b.begin(
+                BlockId.try_from(label)
+                    ?? fatal_bug("backend.lir.read: no `BlockId` has this number"),
+            )?
             self.skip()
             var ended = false
             while not self.at_label() and not self.byte_at(b'}') {
@@ -398,7 +402,10 @@ pub const Reader = struct {
                 let reg = self.reg(scope)?
                 self.byte_is(b':', "expected `:` and the class of the register")?
                 let class = self.class()?
-                let declared = *(scope.classes.get(reg.raw() as usize) ?? &None)
+                let declared = *(scope.classes.get(reg.raw() as usize)
+                    ?? fatal_bug(
+                        "backend.lir.read: `classes` was asked for an id it did not issue",
+                    ))
                 if declared != Some(class) {
                     return Err(self.fail("a register defined with two classes"))
                 }
@@ -427,70 +434,82 @@ pub const Reader = struct {
     // The instruction named `word`, whose operands are at the position.  Its definitions are
     // `scope.defs`; `inst` checks that it wanted as many as there are.
     fn operation(self: &mut Reader, scope: &mut Scope, word: []u8, start: usize) ReadError!Inst {
-        let dst = *(scope.defs.first() ?? &VReg.MIN)
-        let second = *(scope.defs.get(1) ?? &VReg.MIN)
         if named_in(&UNARY_OPS, word) is Some(op) {
-            return Ok(.Unary(Unary { op, dst, a: self.reg(scope)? }))
+            return Ok(.Unary(Unary { op, dst: self.def(scope, 0)?, a: self.reg(scope)? }))
         }
         if named_in(&CONVERT_OPS, word) is Some(op) {
-            return Ok(.Convert(Convert { op, dst, a: self.reg(scope)? }))
+            return Ok(.Convert(Convert { op, dst: self.def(scope, 0)?, a: self.reg(scope)? }))
         }
         if named_in(&BINARY_OPS, word) is Some(op) {
             let a = self.reg(scope)?
-            return Ok(.Binary(Binary { op, dst, a, b: self.next_operand(scope)? }))
+            return Ok(.Binary(Binary {
+                op,
+                dst: self.def(scope, 0)?,
+                a,
+                b: self.next_operand(scope)?
+            }))
         }
         if named_in(&CARRY_OPS, word) is Some(op) {
             let a = self.reg(scope)?
             let b = self.next_reg(scope)?
             return Ok(.Carry(Carry {
                 op,
-                dst,
-                carry_out: second,
+                dst: self.def(scope, 0)?,
+                carry_out: self.def(scope, 1)?,
                 a,
                 b,
                 carry_in: self.next_reg(scope)?
             }))
         }
         if named_in(&FLOAT_UNARY_OPS, word) is Some(op) {
-            return Ok(.FloatUnary(FloatUnary { op, dst, a: self.reg(scope)? }))
+            return Ok(.FloatUnary(FloatUnary { op, dst: self.def(scope, 0)?, a: self.reg(scope)? }))
         }
         if named_in(&FLOAT_BINARY_OPS, word) is Some(op) {
             let a = self.reg(scope)?
-            return Ok(.FloatBinary(FloatBinary { op, dst, a, b: self.next_reg(scope)? }))
+            return Ok(.FloatBinary(FloatBinary {
+                op,
+                dst: self.def(scope, 0)?,
+                a,
+                b: self.next_reg(scope)?
+            }))
         }
         if word.len > 1 and named_in(&TRAP_OPS, word.slice(1, word.len) ?? word) is Some(op) {
             let sign = *(word.get(0) ?? &0)
-            if sign == b's' or sign == b'u' { return self.trap_arith(scope, op, sign == b's', dst) }
+            if sign == b's' or sign == b'u' {
+                return self.trap_arith(scope, op, sign == b's', self.def(scope, 0)?)
+            }
         }
-        self.keyword(scope, word, start, dst, second)
+        self.keyword(scope, word, start)
+    }
+
+    // Definition `index` that the text wrote before `=`.  An instruction that needs more than were
+    // written is refused (the count is checked again once the instruction is built).
+    fn def(self: &mut Reader, scope: &Scope, index: usize) ReadError!VReg {
+        let Some(reg) = scope.defs.get(index) else {
+            return Err(self.fail("the instruction defines another number of registers"))
+        }
+        Ok(*reg)
     }
 
     // The instructions that are not one of a table of operations.
-    fn keyword(
-        self: &mut Reader,
-        scope: &mut Scope,
-        word: []u8,
-        start: usize,
-        dst: VReg,
-        second: VReg,
-    ) ReadError!Inst {
+    fn keyword(self: &mut Reader, scope: &mut Scope, word: []u8, start: usize) ReadError!Inst {
         match word {
-            "iconst" => Ok(.IConst(IConst { dst, value: self.constant()? })),
-            "fconst" => Ok(.FConst(FConst { dst, bits: self.hex()? })),
-            "addr" => Ok(.AddrOf(AddrOf { dst, addr: self.addr(scope)? })),
-            "tls_addr" => self.tls_addr(scope, dst),
+            "iconst" => Ok(.IConst(IConst { dst: self.def(scope, 0)?, value: self.constant()? })),
+            "fconst" => Ok(.FConst(FConst { dst: self.def(scope, 0)?, bits: self.hex()? })),
+            "addr" => Ok(.AddrOf(AddrOf { dst: self.def(scope, 0)?, addr: self.addr(scope)? })),
+            "tls_addr" => self.tls_addr(scope, self.def(scope, 0)?),
             "cmp_trap" => self.cmp_trap(scope),
-            "fma" => self.fma(scope, dst),
-            "cmp_set" => self.cmp_set(scope, dst),
-            "select" => self.select(scope, dst),
-            "load" => self.load(scope, dst),
+            "fma" => self.fma(scope, self.def(scope, 0)?),
+            "cmp_set" => self.cmp_set(scope, self.def(scope, 0)?),
+            "select" => self.select(scope, self.def(scope, 0)?),
+            "load" => self.load(scope, self.def(scope, 0)?),
             "store" => self.store(scope),
             "copy" => self.copy(scope),
             "fill" => self.fill(scope),
-            "atomic_load" => self.atomic_load(scope, dst),
+            "atomic_load" => self.atomic_load(scope, self.def(scope, 0)?),
             "atomic_store" => self.atomic_store(scope),
-            "atomic_rmw" => self.atomic_rmw(scope, dst),
-            "atomic_cmpxchg" => self.cmpxchg(scope, dst, second),
+            "atomic_rmw" => self.atomic_rmw(scope, self.def(scope, 0)?),
+            "atomic_cmpxchg" => self.cmpxchg(scope, self.def(scope, 0)?, self.def(scope, 1)?),
             "fence" => Ok(.Fence(self.order()?)),
             "jump" => Ok(.Jump(self.label(scope)?)),
             "cmp_branch" => self.cmp_branch(scope),
@@ -500,8 +519,11 @@ pub const Reader = struct {
             "unreachable" => Ok(.Unreachable),
             "call" => self.call(scope),
             "ctx_switch" => self.ctx_switch(scope),
-            "param" => Ok(.Param(Param { dst, part: self.part()? })),
-            "stack_check" => Ok(.StackCheck(StackCheck { dst, limit: self.reg(scope)? })),
+            "param" => Ok(.Param(Param { dst: self.def(scope, 0)?, part: self.part()? })),
+            "stack_check" => Ok(.StackCheck(StackCheck {
+                dst: self.def(scope, 0)?,
+                limit: self.reg(scope)?
+            })),
             "pos" => Ok(.Pos(self.count("expected a position")?)),
             _ => {
                 self.at = start
@@ -559,7 +581,9 @@ pub const Reader = struct {
     // `load ADDR`, or `load s16 ADDR` for a memory class narrower than the register's.
     fn load(self: &mut Reader, scope: &mut Scope, dst: VReg) ReadError!Inst {
         if self.byte_at(b'[') {
-            let mem = *(scope.classes.get(dst.raw() as usize) ?? &None) ?? Class.I64
+            let mem = *(scope.classes.get(dst.raw() as usize)
+                ?? fatal_bug("backend.lir.read: `classes` was asked for an id it did not issue"))
+                ?? Class.I64
             return Ok(.Load(Load { dst, mem, ext: .Zero, addr: self.addr(scope)? }))
         }
         let ext: Ext = if self.byte_at(b's') { .Sign } else { .Zero }
@@ -1002,7 +1026,7 @@ pub const Reader = struct {
             self.at = start
             return Err(self.fail("a register without a definition"))
         }
-        Ok(VReg.try_from(number) ?? VReg.MIN)
+        Ok(VReg.try_from(number) ?? fatal_bug("backend.lir.read: no `VReg` has this number"))
     }
 
     // `, ` and a register.
@@ -1025,7 +1049,12 @@ pub const Reader = struct {
     fn label(self: &mut Reader, scope: &Scope) ReadError!BlockId {
         let start = self.at
         let number = self.id(b'b', "expected a block")?
-        if number < scope.blocks { return Ok(BlockId.try_from(number) ?? BlockId.MIN) }
+        if number < scope.blocks {
+            return Ok(
+                BlockId.try_from(number)
+                    ?? fatal_bug("backend.lir.read: no `BlockId` has this number"),
+            )
+        }
         self.at = start
         Err(self.fail("a block the function does not have"))
     }
@@ -1033,7 +1062,12 @@ pub const Reader = struct {
     fn slot(self: &mut Reader, scope: &Scope) ReadError!SlotId {
         let start = self.at
         let number = self.id(b's', "expected a slot")?
-        if number < scope.slots { return Ok(SlotId.try_from(number) ?? SlotId.MIN) }
+        if number < scope.slots {
+            return Ok(
+                SlotId.try_from(number)
+                    ?? fatal_bug("backend.lir.read: no `SlotId` has this number"),
+            )
+        }
         self.at = start
         Err(self.fail("a slot the function does not declare"))
     }
@@ -1041,7 +1075,12 @@ pub const Reader = struct {
     fn site(self: &mut Reader, scope: &Scope) ReadError!TrapId {
         let start = self.at
         let number = self.id(b't', "expected a trap site")?
-        if number < scope.traps { return Ok(TrapId.try_from(number) ?? TrapId.MIN) }
+        if number < scope.traps {
+            return Ok(
+                TrapId.try_from(number)
+                    ?? fatal_bug("backend.lir.read: no `TrapId` has this number"),
+            )
+        }
         self.at = start
         Err(self.fail("a trap site the function does not declare"))
     }

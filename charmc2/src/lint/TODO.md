@@ -36,7 +36,12 @@ compiler included; each lands only with every existing finding in the repository
   with identifiers and literals renamed, and blocks of 10 or more lines whose fingerprints overlap 80% or more;
   repetitive structure (single-expression match arms, literal table rows) is excluded by a syntactic rule.
   Help: extract the shared part.  `tools/` has the first version (`./x next lint`); this one replaces it.
-Add both to the documentation's rule tables with this lane.
+- `silent-fallback` (syntactic, decided 2026-12-13, `warn`): outside test code, `??` whose fallback invents a
+  typed id (`?? Id.MIN`, `?? &BlockId.MIN`) or gives a value for a lookup by an id's number
+  (`xs.get(id.raw() as usize) ?? &0`, `?? &None`).  Such a lookup cannot miss; when it does the compiler is
+  broken.  Help: `?? fatal_bug("...")`, `?? return Err(ctx.bug("..."))`, or a structure that cannot miss.
+  `charmc2/tests/fallbacks.py` has the first version (`./x next lint`); this one replaces it.
+Add them to the documentation's rule tables with this lane.
 
 ## Acceptance
 
