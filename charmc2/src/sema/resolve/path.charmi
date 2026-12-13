@@ -1,0 +1,147 @@
+// sema.resolve.path: a dotted path, segment by segment (`a.b.Item`, `Shape.Circle`, `T.Elem`).
+//
+// Exports, each imported by name (`import sema.resolve.path.path`): `path`, `follow`, `Reached`,
+// `Stuck`, `type_value`.
+//
+// The first segment is a name that is not a local: its meaning is `lookup`'s.  Each further
+// segment is taken from what the path has reached:
+//
+// - a module: its item of that name (`module_items`), which must be visible from the use site
+//   (a private item is `Stuck.Private`, one the module does not declare `Stuck.NotInModule`);
+// - a declaration whose value is a type (a type, an alias), or an associated type: the member
+//   of that type, asked on the type (`member` with `on_type`): a variant, an associated
+//   function, constant or type, a built-in associated function;
+// - anything else (a function, a constant that is not a type, a variant, a built-in): no
+//   segment may follow (`Stuck.NotANamespace`).
+//
+// A local at the head of a path (a compile-time parameter `T.Elem`) is the caller's: it asks
+// `follow` from the type the local stands for.  The type of a declaration is its compile-time
+// value (`const_value` of its initializer): no other query here evaluates anything.
+
+import base.decl.DeclId
+import base.decl.Segment
+import base.stop.Stop
+import base.sym.Sym
+import index.entry.EntryKind
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
+import sema.queries.host.Host
+import sema.queries.item_head.ItemHead
+import sema.queries.key.DeclKey
+import sema.queries.lookup.Lookup
+import sema.queries.lookup.Meaning
+import sema.queries.lookup.Named
+import sema.queries.member.Member
+import sema.queries.member.MemberKey
+import sema.queries.member.Resolved
+import sema.queries.module_items.ModuleItems
+import sema.query.db.Db
+import sema.resolve.lookup.is_module
+import sema.resolve.visible.UseSite
+import sema.resolve.visible.visible
+import types.key.TypeId
+
+/// Where a path ended.
+pub const Reached = enum {
+    /// Every segment was taken: what the last one is.
+    Meaning(Meaning),
+    /// A member of the type `on`, asked on the type.
+    Member(TypeId, Resolved),
+    /// A type the caller knows: the start of a path whose head is a local (`T.Elem`).
+    Type(TypeId),
+    /// Segment `at` could not be taken.
+    Stuck(u32, Stuck),
+}
+
+/// Why a segment could not be taken.
+pub const Stuck = enum {
+    /// The first segment has no meaning: `lookup`'s answer, for its diagnostic and help.
+    Unfound(Meaning),
+    /// The module (the payload) declares no item of the name.
+    NotInModule(DeclId),
+    /// The item (the payload) is private to its module, or to its package.
+    Private(DeclId),
+    /// What the previous segments reached has no members: a function, a value, a variant.
+    NotANamespace,
+    /// The type (the payload) has no member of the name, or none the path may name.
+    NoMember(TypeId),
+}
+
+/// The path `names` written in `from.module`.
+pub fn path(db: &Db(Host), from: &UseSite, names: []Sym) Stop!Reached {
+    let Some(head) = names.get(0) else { return Err(db.ctx().bug("an empty path")) }
+    let meaning = *db.get(Lookup, Named { scope: from.module, name: *head })?
+    if meaning is .None(_, _) { return Ok(.Stuck(0, .Unfound(meaning))) }
+    follow(db, from, .Meaning(meaning), names, 1)
+}
+
+/// The rest of a path from segment `first` on, the previous ones having reached `start`.
+pub fn follow(
+    db: &Db(Host),
+    from: &UseSite,
+    start: Reached,
+    names: []Sym,
+    first: usize,
+) Stop!Reached {
+    var reached = start
+    for i in first..names.len {
+        let Some(name) = names.get(i) else { break }
+        let at = i.truncate(u32)
+        reached = match reached {
+            .Meaning(.Module(module)) => in_module(db, from, module, *name, at)?,
+            .Meaning(.Decl(decl)) => of_decl(db, decl, *name, at)?,
+            .Member(_, found) => match found.found {
+                .Assoc(decl) => of_decl(db, decl, *name, at)?,
+                _ => .Stuck(at, .NotANamespace),
+            },
+            .Type(ty) => of_type(db, ty, *name, at)?,
+            .Meaning(_) => .Stuck(at, .NotANamespace),
+            .Stuck(_, _) => return Ok(reached),
+        }
+    }
+    Ok(reached)
+}
+
+// The item `name` of `module`, as `from` may see it.
+fn in_module(db: &Db(Host), from: &UseSite, module: DeclId, name: Sym, at: u32) Stop!Reached {
+    let items = db.get(ModuleItems, DeclKey.from(module))?
+    for named in items.names {
+        if named.name != name { continue }
+        if visible(db.host(), named.vis, module, from) == .Private {
+            return Ok(.Stuck(at, .Private(named.decl)))
+        }
+        return Ok(.Meaning(.Decl(named.decl)))
+    }
+    let host = db.host()
+    let child = host.decls.intern(host.symbols, Some(module), Segment.module(name))?
+    if is_module(db, child)? { return Ok(.Meaning(.Module(child))) }
+    Ok(.Stuck(at, .NotInModule(module)))
+}
+
+// The member `name` of the type a declaration stands for.
+fn of_decl(db: &Db(Host), decl: DeclId, name: Sym, at: u32) Stop!Reached {
+    let Some(ty) = type_value(db, decl)? else { return Ok(.Stuck(at, .NotANamespace)) }
+    of_type(db, ty, name, at)
+}
+
+// The member `name` of the type `ty`, asked on the type.
+fn of_type(db: &Db(Host), ty: TypeId, name: Sym, at: u32) Stop!Reached {
+    let found = *db.get(Member, MemberKey { ty, name, on_type: true })?
+    if found.found is .None(_) { return Ok(.Stuck(at, .NoMember(ty))) }
+    Ok(.Member(ty, found))
+}
+
+/// The type a declaration's value is; `None` when it is no constant whose value is a type (the
+/// head says what it is: a function is asked nothing).
+pub fn type_value(db: &Db(Host), decl: DeclId) Stop!?TypeId {
+    let head = db.get(ItemHead, DeclKey.from(decl))?
+    if head.kind is Some(kind) and kind != EntryKind.Const { return Ok(None) }
+    let constant = db.get(ConstValue, ConstKey.value_of(.Decl(decl)))?
+    let Some(value) = constant.value else { return Ok(None) }
+    Ok(
+        match db.host().pool.value_key(value) {
+            .Type(ty) => Some(ty),
+            _ => None,
+        },
+    )
+}

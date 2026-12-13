@@ -80,6 +80,8 @@ on both until then)
   (the builtin tables record both).
 - `docs/tooling.md`'s examples of symbol names take the shape `types.mangle` writes (the package is always
   written; no braces around a closure's segment).
+- Glob imports treat every built-in name the same way, one rule: today a glob-imported `Some`, `None`, `Ok` or
+  `Err` does not hide the built-in variant while a glob-imported `Vector` hides the built-in type (spec 7.3).
 - Candidates for better spellings of types and values in messages are listed at the top of
   `charmc2/src/types/fixtures/display/shapes.txt` (the inferred error set written out in full everywhere, a
   two-value payload shown as a tuple, byte arrays against byte slices, private fields shown, enum arguments
