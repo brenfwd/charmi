@@ -31,6 +31,7 @@ import sema.lower.inline_kit as kit
 import sema.lower.lowerer.Deep
 import sema.lower.lowerer.Dst
 import sema.lower.lowerer.Lowerer
+import sema.lower.order.Evaluated
 import sema.tt.ids.NodeId
 import types.key.NONE_CASE
 import types.key.SOME_CASE
@@ -43,8 +44,9 @@ const Sequence = struct {
     element: TypeId,
 }
 
-fn sequence(l: &mut Lowerer, args: []NodeId) Deep!Sequence {
-    var of = inline.place_of_operand(l, kit.arg(l, args, 0)?)?
+// The receiver, whose place `kit.arguments` gave as argument 0 of `evaluated`.
+fn sequence(l: &mut Lowerer, args: []NodeId, evaluated: []Evaluated) Deep!Sequence {
+    var of = kit.place_at(l, evaluated, 0)?
     var ty = inline.receiver_type(l, args)
     if l.types.key(ty) is .Ref(reference) {
         of = l.project(of, .Deref)?
@@ -63,8 +65,10 @@ const Index = struct {
     value: Operand,
 }
 
-fn index(l: &mut Lowerer, n: NodeId, node: NodeId) Deep!Index {
-    let local = expr.index_local(l, node)?
+// Index argument `i` of `args`, whose local `kit.arguments` gave in `evaluated`.
+fn index(l: &mut Lowerer, n: NodeId, args: []NodeId, evaluated: []Evaluated, i: usize) Deep!Index {
+    let node = kit.arg(l, args, i)?
+    let local = kit.index_at(l, evaluated, i)?
     let held = l.place_of(local)?
     if l.tree.ty(node) == USIZE { return Ok(Index { local, value: .Copy(held) }) }
     let plain = l.temp_place(USIZE)?
@@ -104,39 +108,40 @@ fn finish_option(l: &mut Lowerer, n: NodeId, at: PlaceId, fail: BlockId, join: B
     Ok(l.open(join)?)
 }
 
-fn option_payload(l: &Lowerer, ty: TypeId) Deep!TypeId {
-    let .Option(payload) = l.types.key(ty) else {
-        return Err(l.bug("lower: a sequence method whose result is no option"))
-    }
-    Ok(payload)
-}
-
-/// `xs.get(i)` (`mutable` false), `xs.get_mut(i)`.
-pub fn sequence_get(l: &mut Lowerer, n: NodeId, args: []NodeId, mutable: bool, dst: Dst) Deep!void {
-    let s = sequence(l, args)?
-    let i = index(l, n, kit.arg(l, args, 1)?)?
+/// `xs.get(i)` (a `Shared` borrow), `xs.get_mut(i)` (`Exclusive`).
+pub fn sequence_get(
+    l: &mut Lowerer,
+    n: NodeId,
+    args: []NodeId,
+    kind: BorrowKind,
+    dst: Dst,
+) Deep!void {
+    let evaluated = kit.arguments(l, args, &[.Place, .Index])?
+    let s = sequence(l, args, evaluated)?
+    let i = index(l, n, args, evaluated, 1)?
     let at = expr.dst_place(l, n, dst)?
     let (fail, join) = (l.block()?, l.block()?)
     require(l, n, .Lt, i.value, length(l, n, s.of)?, fail)?
     let element = l.project(s.of, .Index(i.local))?
-    let reference = l.temp_place(option_payload(l, l.tree.ty(n))?)?
-    let kind = if mutable { BorrowKind.Exclusive } else { BorrowKind.Shared }
+    let reference_type = kit.option_payload(l, l.tree.ty(n))?
+    let reference = l.temp_place(reference_type)?
     _ = l.push(.Ref(Ref { dst: reference, of: element, kind }), l.span(n)?)?
-    let shown = l.read(reference, option_payload(l, l.tree.ty(n))?)?
+    let shown = l.read(reference, reference_type)?
     kit.build_case(l, n, at, l.tree.ty(n), SOME_CASE, shown)?
     finish_option(l, n, at, fail, join)
 }
 
 /// `xs.slice(a, b)`.
 pub fn sequence_slice(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
-    let s = sequence(l, args)?
-    let from = kit.index_operands(l, kit.arg(l, args, 1)?)?
-    let to = kit.index_operands(l, kit.arg(l, args, 2)?)?
+    let evaluated = kit.arguments(l, args, &[.Place])?
+    let s = sequence(l, args, evaluated)?
+    let from = kit.index_operands(l, kit.arg(l, args, 1)?, kit.value_at(l, evaluated, 1)?)?
+    let to = kit.index_operands(l, kit.arg(l, args, 2)?, kit.value_at(l, evaluated, 2)?)?
     let at = expr.dst_place(l, n, dst)?
     let (fail, join) = (l.block()?, l.block()?)
     require(l, n, .Le, from.as_usize, to.as_usize, fail)?
     require(l, n, .Le, to.as_usize, length(l, n, s.of)?, fail)?
-    let part = l.temp_place(option_payload(l, l.tree.ty(n))?)?
+    let part = l.temp_place(kit.option_payload(l, l.tree.ty(n))?)?
     let cut = Slice {
         dst: part,
         of: s.of,
@@ -151,8 +156,9 @@ pub fn sequence_slice(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep
 
 /// `xs.take(i)`.
 pub fn sequence_take(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
-    let s = sequence(l, args)?
-    let i = index(l, n, kit.arg(l, args, 1)?)?
+    let evaluated = kit.arguments(l, args, &[.Place, .Index])?
+    let s = sequence(l, args, evaluated)?
+    let i = index(l, n, args, evaluated, 1)?
     let at = expr.dst_place(l, n, dst)?
     let (fail, join) = (l.block()?, l.block()?)
     require(l, n, .Lt, i.value, length(l, n, s.of)?, fail)?
@@ -165,9 +171,10 @@ pub fn sequence_take(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!
 
 /// `xs.swap(i, j)`.
 pub fn sequence_swap(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
-    let s = sequence(l, args)?
-    let i = index(l, n, kit.arg(l, args, 1)?)?
-    let j = index(l, n, kit.arg(l, args, 2)?)?
+    let evaluated = kit.arguments(l, args, &[.Place, .Index, .Index])?
+    let s = sequence(l, args, evaluated)?
+    let i = index(l, n, args, evaluated, 1)?
+    let j = index(l, n, args, evaluated, 2)?
     let at = expr.dst_place(l, n, dst)?
     let (fail, join, done) = (l.block()?, l.block()?, l.block()?)
     let len = length(l, n, s.of)?
