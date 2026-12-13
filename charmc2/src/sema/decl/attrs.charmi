@@ -1,0 +1,886 @@
+// sema.decl.attrs: the attributes written before declarations, fields, variants and parameters.
+//
+// Exports, each imported by name (`import sema.decl.attrs.Said`): `Said`, `AttrUse`, `Spot`,
+// `check_attrs`, `attributes`, `in_std`.
+//
+// Every `@name` is either one of the compiler's attributes (`sema.builtin.attributes`) or a user
+// annotation: a path to an annotation type (3.2).  `check_attrs` checks the attributes of one place against the table:
+// where each may stand (`Place`), the form of its arguments, and, for those the standard library
+// reserves, the package.  It reports into the caller's buffer, so a problem is reported by the
+// query that reads the place: `signature` for a function and its parameters, `type_of_decl` for a
+// type, its fields and variants, `module_items` for anything else at module level.  What the
+// attributes say (`Said`) is returned for the caller to record.
+//
+// The texts are the installed compiler's where it writes one.  Where it accepts what the table
+// refuses (`@link` before a function, `@cold(1)`, a default on a field of a linear struct), this
+// directory follows the table and the specification and writes the closest of the installed
+// texts.  An annotation's name is looked up among the module's own names and the names its
+// imports bind, until `lookup` exists.  An argument that needs evaluating (`@send(T.send)`, a
+// constant as `max_depth`) is `Unimplemented` for now: only literals are read.
+
+import base.decl.DeclId
+import base.decl.Segment
+import base.stop.Stop
+import base.sym.STD
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.message_of
+import index.entry.builtin_type_name
+import sema.builtin.attributes.Args
+import sema.builtin.attributes.Attribute
+import sema.builtin.attributes.Place
+import sema.builtin.attributes.find
+import sema.builtin.attributes.row
+import sema.decl.attr_texts.UNSUPPORTED_HELP
+import sema.decl.attr_texts.bare_help
+import sema.decl.attr_texts.misplaced
+import sema.decl.attr_texts.reserved_help
+import sema.decl.standin.declared_type
+import sema.decl.written.Written
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.module_index.ModuleIndex
+import sema.query.db.Db
+import source.span.Span
+import std.mem
+import std.str.fmt
+import std.str.format.FormatError
+import syntax.tree.Node
+import syntax.tree.NodeKind
+import syntax.tree.Syntax
+import syntax.view.AttrView
+import syntax.view.Attrs
+import syntax.view.ConstView
+import syntax.view.Decl
+import syntax.view.MemberView
+import syntax.view.PairView
+import types.facts.Declared
+import types.facts.Repr
+
+/// What the attributes of one place say.
+pub const Said = struct {
+    /// `@repr(c)`, `@repr(c, packed)`.
+    pub repr: Repr,
+    pub send: Declared,
+    pub sync: Declared,
+    /// `@release`.
+    pub release: bool,
+    /// `@linear(manual)`: no derived `deinit`.
+    pub manual: bool,
+    /// `@noescape`, `@escapes`.
+    pub noescape: bool,
+    pub escapes: bool,
+    /// The first `@noescape` or `@escapes` node, for the parameter's own checks.
+    pub promise: ?Node,
+
+    /// What a place without attributes says.
+    pub const NOTHING: Said = Said {
+        repr: .Auto,
+        send: .Computed,
+        sync: .Computed,
+        release: false,
+        manual: false,
+        noescape: false,
+        escapes: false,
+        promise: None,
+    }
+}
+
+/// One attribute as written.
+pub const AttrUse = struct {
+    /// The compiler's attribute; `None` for a user annotation.
+    pub attribute: ?Attribute,
+    /// The `Attr` node.
+    pub node: Node,
+}
+
+/// The place a run of attributes stands before.
+pub const Spot = struct {
+    pub place: Place,
+    /// The name of what they stand before (a parameter, a field, a variant, a type), for texts.
+    pub name: []u8,
+}
+
+// The compiler attributes a user annotation may not be named like, as the installed compiler
+// lists them.
+const OWN_ATTRIBUTES: []u8 =
+    "`@audited`, `@link`, `@result_below`, `@recursive`, `@cold`, `@no_trap`, `@release`, `@intrinsic`, `@target_features`, `@export`, `@thread_spawn`, `@thread_start`, `@stack_hint`, `@satisfies`, `@send`, `@sync`, `@not_send`, `@not_sync`, `@repr`, `@from`, `@doc`, `@annotation`, `@unit_symbol`, `@linear` and `@sealed`"
+
+/// Whether `decl` is a declaration of the standard library (package `std`).
+pub fn in_std(host: &Host, decl: DeclId) bool {
+    var at = decl
+    while host.decls.parent(at) is Some(parent) { at = parent }
+    host.decls.segment(at).name == STD
+}
+
+/// The attributes written on `decl` itself, outermost first, and those before the type expression
+/// a type-declaring constant binds; for tools.  The `Attr` nodes are of the declaration's file.
+pub fn attributes(db: &Db(Host), decl: DeclId, alloc: Allocator) Stop!List(AttrUse) {
+    var found = List(AttrUse).init(alloc)
+    errdefer found.deinit()
+    let Some(written) = Written.find(db.host(), db.ctx(), decl)? else { return Ok(found) }
+    let syn = written.syn()
+    var attrs = written.view.attrs()
+    while attrs.next() is Some(view) { found.push(use_of(&view))? }
+    if ConstView.from(syn, written.view.core) is Some(constant) {
+        if constant.value() is Some(value) {
+            var inner = Decl.from(syn, value).attrs()
+            while inner.next() is Some(view) { found.push(use_of(&view))? }
+        }
+    }
+    Ok(found)
+}
+
+fn use_of(view: &AttrView) AttrUse {
+    AttrUse { attribute: find(bare_name(view)), node: view.node }
+}
+
+// The attribute's name without its `@`.
+fn bare_name(view: &AttrView) []u8 {
+    let name = view.name()
+    name.slice(1, name.len) ?? ""
+}
+
+/// Checks the attributes `attrs`, written on `written` before the place `spot`; reports into
+/// `out` and returns what they say.
+pub fn check_attrs(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    attrs: Attrs,
+    spot: Spot,
+) Stop!Said {
+    var said = Said.NOTHING
+    var each = attrs
+    while each.next() is Some(view) {
+        match find(bare_name(&view)) {
+            Some(attribute) => check_one(db, written, out, &view, attribute, spot, &mut said)?,
+            None => check_annotation(db, written, out, &view, spot)?,
+        }
+    }
+    Ok(said)
+}
+
+// One of the compiler's attributes.
+fn check_one(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    view: &AttrView,
+    attribute: Attribute,
+    spot: Spot,
+    said: &mut Said,
+) Stop!void {
+    let r = row(attribute)
+    if not allowed(r.places, spot.place) {
+        return report_misplaced(db, written, out, view, attribute, spot)
+    }
+    if r.std_only and not in_std(db.host(), written.decl) {
+        return reserved(db, written, out, view, attribute)
+    }
+    check_args(db, written, out, view, attribute, r.args, spot, said)
+}
+
+fn allowed(places: []Place, place: Place) bool {
+    for each in places {
+        if each == place or each == .AnyItem and is_item(place) { return true }
+    }
+    false
+}
+
+// A place that is a declaration of its own, where `@doc` may stand.
+fn is_item(place: Place) bool {
+    match place {
+        .Fn |
+            .BodylessFn |
+            .ExternFn |
+            .ExternFnDefinition |
+            .ExternBlock |
+            .Struct |
+            .Enum |
+            .Union |
+            .Unit |
+            .AnyItem |
+            .InterfaceMember => true,
+        .Field | .Variant | .Param | .FnTypeParam | .InterfaceParam => false,
+    }
+}
+
+// Reports one diagnostic at the attribute.
+fn report(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    node: Node,
+    code: Code,
+    message: []u8,
+    label: []u8,
+    help: []u8,
+) void {
+    let alloc = db.ctx().alloc()
+    var b = Builder.init(alloc, code, written.at(node), label, message)
+    if help.len > 0 { b.help(help) }
+    out.report(b.finish())
+}
+
+// The text `fmt` makes, in the job's memory.
+fn text(db: &Db(Host), made: FormatError!String) []u8 {
+    message_of(db.ctx().alloc(), made)
+}
+
+// `attribute` where the table does not allow it.
+fn report_misplaced(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    view: &AttrView,
+    attribute: Attribute,
+    spot: Spot,
+) Stop!void {
+    let name = row(attribute).name
+    if spot.place == .Field or spot.place == .Variant {
+        let what = if spot.place == .Field { "a field" } else { "a variant" }
+        let message = text(
+            db,
+            fmt("`@{}` does not apply to {}", name, what).to_string(db.ctx().alloc()),
+        )
+        let help = text(
+            db,
+            fmt(
+                "{} takes only annotations: values of a library's annotation type such as `@json(name = \"x\")`",
+                what,
+            ).to_string(db.ctx().alloc()),
+        )
+        report(
+            db,
+            written,
+            out,
+            view.node,
+            .MalformedAnnotation,
+            message,
+            "a compiler attribute",
+            help,
+        )
+        return Ok()
+    }
+    if attribute == .Noescape or attribute == .Escapes {
+        return not_here(db, written, out, view, name)
+    }
+    if misplaced(attribute) is Some(words) {
+        report(db, written, out, view.node, words.code, words.message, words.label, words.help)
+        return Ok()
+    }
+    let message = text(
+        db,
+        fmt("attribute `@{}` is not supported yet", name).to_string(db.ctx().alloc()),
+    )
+    report(
+        db,
+        written,
+        out,
+        view.node,
+        .NotImplemented,
+        message,
+        "unsupported attribute",
+        UNSUPPORTED_HELP,
+    )
+    Ok()
+}
+
+// An annotation (or a parameter's attribute) before something that takes none.
+fn not_here(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    view: &AttrView,
+    name: []u8,
+) Stop!void {
+    let alloc = db.ctx().alloc()
+    let message = text(db, fmt("annotation `@{}` cannot go here", name).to_string(alloc))
+    let help = text(
+        db,
+        fmt(
+            "annotations go on struct fields and on `struct`, `enum` and `union` declarations (in a type function, on the `struct` it returns: `fn Pair(comptime T: type) type {{ @name struct {{ .. }} }}`); the compiler's own attributes are {}",
+            OWN_ATTRIBUTES,
+        ).to_string(alloc),
+    )
+    report(
+        db,
+        written,
+        out,
+        view.node,
+        .MalformedAnnotation,
+        message,
+        "not a field or a type declaration",
+        help,
+    )
+    Ok()
+}
+
+// A standard-library attribute outside `std`.
+fn reserved(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    view: &AttrView,
+    attribute: Attribute,
+) Stop!void {
+    let message = text(
+        db,
+        fmt("`@{}` is reserved for the standard library", row(attribute).name).to_string(
+            db.ctx().alloc(),
+        ),
+    )
+    report(
+        db,
+        written,
+        out,
+        view.node,
+        .NotImplemented,
+        message,
+        "not in the standard library",
+        reserved_help(attribute),
+    )
+    Ok()
+}
+
+// A user annotation: a name of an annotation type in scope, before a field, a variant or a type.
+fn check_annotation(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    view: &AttrView,
+    spot: Spot,
+) Stop!void {
+    let name = bare_name(view)
+    let first = if mem.index_of(u8, name, b'.') is Some(dot) {
+        name.slice(0, dot) ?? name
+    } else {
+        name
+    }
+    if not in_scope(db, written, first)? {
+        let alloc = db.ctx().alloc()
+        let message = text(db, fmt("cannot find type `{}` in this scope", name).to_string(alloc))
+        let help = text(
+            db,
+            fmt(
+                "`@{}` is neither a compiler attribute nor an annotation type in scope: name it through its module (`@json.field(..)` after `import std.json`) or declare `pub const {} = struct {{ .. }}`; the compiler's own attributes are {}",
+                name,
+                name,
+                OWN_ATTRIBUTES,
+            ).to_string(alloc),
+        )
+        var b = Builder.init(
+            alloc,
+            Code.UnknownName,
+            written.pos(name_span(written.syn(), view)),
+            "not found",
+            message,
+        )
+        b.help(help)
+        out.report(b.finish())
+        return Ok()
+    }
+    match spot.place {
+        .Field | .Variant | .Struct | .Enum | .Union => Ok(),
+        _ => not_here(db, written, out, view, name),
+    }
+}
+
+// The span of an attribute's name after its `@`.
+fn name_span(syn: Syntax, view: &AttrView) Span {
+    let main = syn.span(view.node)
+    let name = view.name()
+    Span.init(main.file, main.lo + 1, main.lo + name.len.truncate(u32))
+}
+
+// Whether `name` is declared at the top of the module of `written` or bound by one of its
+// imports.  It reads `module_index`, not `module_items`, so that `module_items` may check
+// attributes too.
+fn in_scope(db: &Db(Host), written: &Written, name: []u8) Stop!bool {
+    _ = db.get(ModuleIndex, DeclKey.from(written.module))?
+    let host = db.host()
+    let sym = host.symbols.intern(name)?
+    for entry in written.index.entries() {
+        if entry.parent is None and entry.segment.name == sym { return Ok(true) }
+    }
+    let Some(id) = host.graph.find(written.module) else { return Ok(false) }
+    for each in host.graph.imports_of(id) { if each.bound == Some(sym) { return Ok(true) } }
+    Ok(false)
+}
+
+// The arguments of an attribute in its place, and what it says.
+fn check_args(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    view: &AttrView,
+    attribute: Attribute,
+    form: Args,
+    spot: Spot,
+    said: &mut Said,
+) Stop!void {
+    let args = Arguments.of(written.syn(), view)
+    match form {
+        .None => if args.count > 0 { bare(db, written, out, view, attribute) },
+        .Manual => {
+            if args.count == 1 and args.word(0) == Some("manual") {
+                said.manual = true
+            } else {
+                malformed(
+                    db,
+                    written,
+                    out,
+                    view,
+                    attribute,
+                    "`@linear` takes one argument, `manual`",
+                )
+            }
+        },
+        .String | .ExportName => check_string(db, written, out, view, attribute, &args),
+        .Repr => check_repr(db, written, out, view, &args, spot, said),
+        .Integer => if args.count != 1 or args.kind(0) != Some(.IntLit) {
+            malformed(
+                db,
+                written,
+                out,
+                view,
+                attribute,
+                "`@stack_hint` takes one integer: the bytes of stack",
+            )
+        },
+        .Bool => return check_bool(db, view, attribute, &args, said),
+        .Interfaces => check_interfaces(db, written, out, view, &args)?,
+        .Recursion => check_recursive(db, written, out, view, &args),
+        .ParamName | .Spawn => {},
+        .OptionalScope => if args.count > 1 or args.count == 1 and args.word(0) != Some("package") {
+            malformed(
+                db,
+                written,
+                out,
+                view,
+                attribute,
+                "`@sealed` takes either no arguments or `package`",
+            )
+        },
+        .LiftSources => check_from(db, written, out, view, &args, spot),
+    }
+    match attribute {
+        .Release => { said.release = true },
+        .NotSend => {
+            said.send = .No
+            said.sync = .No
+        },
+        .NotSync => { said.sync = .No },
+        .Noescape | .Escapes => check_promise(db, written, out, view, attribute, &args, spot, said),
+        _ => {},
+    }
+    Ok()
+}
+
+// The arguments of one attribute.
+const Arguments = struct {
+    syn: Syntax,
+    nodes: [MAX_ARGS]Node,
+    count: usize,
+
+    fn of(syn: Syntax, view: &AttrView) Arguments {
+        var found = Arguments { syn, nodes: [view.node] ** MAX_ARGS, count: 0 }
+        let Some(list) = view.args() else { return found }
+        var each = list
+        while each.next() is Some(node) {
+            if found.count < MAX_ARGS { found.nodes[found.count] = node }
+            found.count += 1
+        }
+        found
+    }
+
+    fn get(self: &Arguments, i: usize) ?Node {
+        if i >= self.count or i >= MAX_ARGS { return None }
+        Some(self.nodes[i])
+    }
+
+    fn kind(self: &Arguments, i: usize) ?NodeKind { Some(self.syn.kind(self.get(i)?)) }
+
+    // The text of argument `i` when it is a bare name.
+    fn word(self: &Arguments, i: usize) ?[]u8 {
+        let node = self.get(i)?
+        if self.syn.kind(node) != .Name { return None }
+        Some(self.syn.token_text(self.syn.main_token(node)))
+    }
+}
+
+// The arguments an attribute's checks look at; more are counted, not kept.
+const MAX_ARGS: usize = 8
+
+// "`@x` takes no arguments".
+fn bare(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    view: &AttrView,
+    attribute: Attribute,
+) void {
+    let name = row(attribute).name
+    malformed(
+        db,
+        written,
+        out,
+        view,
+        attribute,
+        text(db, fmt("`@{}` takes no arguments", name).to_string(db.ctx().alloc())),
+    )
+}
+
+// A malformed use of `attribute`, with the label and help its kind writes.
+fn malformed(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    view: &AttrView,
+    attribute: Attribute,
+    message: []u8,
+) void {
+    let r = row(attribute)
+    let label = text(db, fmt("malformed `@{}`", r.name).to_string(db.ctx().alloc()))
+    report(db, written, out, view.node, r.misuse, message, label, bare_help(attribute))
+}
+
+// One string literal (`@doc`, `@audited`, `@link`, ..); `@export` may add `replace_libc`.
+fn check_string(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    view: &AttrView,
+    attribute: Attribute,
+    args: &Arguments,
+) void {
+    let extra = attribute == .Export and args.count == 2 and args.word(1) == Some("replace_libc")
+    let one = (args.count == 1 or extra) and args.kind(0) == Some(.StrLit)
+    match attribute {
+        .Audited => {
+            let empty = if args.get(0) is Some(node) {
+                written.syn().token_text(written.syn().main_token(node)) == "\"\""
+            } else {
+                true
+            }
+            if not one or empty {
+                report(
+                    db,
+                    written,
+                    out,
+                    view.node,
+                    .TypeMismatch,
+                    "`@audited` expects one non-empty string argument: the reason",
+                    "malformed `@audited`",
+                    "say what was checked, e.g. `@audited(\"the key never leaves the cipher\")`",
+                )
+            }
+        },
+        .Doc => if not one {
+            report(
+                db,
+                written,
+                out,
+                view.node,
+                .UnexpectedToken,
+                "`@doc` takes one string literal",
+                "not one string literal",
+                DOC_HELP,
+            )
+        },
+        _ => if not one {
+            let r = row(attribute)
+            malformed(
+                db,
+                written,
+                out,
+                view,
+                attribute,
+                text(db, fmt("`@{}` takes one string literal", r.name).to_string(db.ctx().alloc())),
+            )
+        },
+    }
+}
+
+const DOC_HELP: []u8 =
+    "write the text as one string, `@doc(\"Adds two numbers.\")` (no names or expressions: tools read it without evaluating), or as a `///` comment; a macro computes it and splices it as a literal: `let d = meta.lit(text)`, then `quote { @doc($d) pub fn .. }`; `@doc` is always the compiler's, so a user annotation needs another name"
+
+// `@repr(c)` or `@repr(c, packed)` on a struct or union; `@repr(c)` on an enum.
+fn check_repr(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    view: &AttrView,
+    args: &Arguments,
+    spot: Spot,
+    said: &mut Said,
+) void {
+    let c = args.word(0) == Some("c")
+    let packed = args.count == 2 and args.word(1) == Some("packed")
+    if spot.place == .Enum {
+        if c and args.count == 1 {
+            said.repr = .C
+            return
+        }
+        report(
+            db,
+            written,
+            out,
+            view.node,
+            .MalformedReprOrExport,
+            "malformed `@repr` on an enum: expected `@repr(c)`",
+            "unknown enum layout",
+            "`@repr(c) enum(i32) { A = 1, B = 2 }` stores each variant's number, as C does; an enum has no `packed` form",
+        )
+        return
+    }
+    if c and args.count == 1 {
+        said.repr = .C
+    } else if c and packed {
+        said.repr = .Packed
+    } else {
+        report(
+            db,
+            written,
+            out,
+            view.node,
+            .MalformedReprOrExport,
+            "malformed `@repr`: expected `@repr(c)` or `@repr(c, packed)`",
+            "unknown layout",
+            "`@repr(c)` lays the fields out in declaration order with C padding; `@repr(c, packed)` without padding, at alignment 1",
+        )
+    }
+}
+
+// `@send(b)`, `@sync(b)`: a literal `true` or `false`; anything else needs the interpreter.
+fn check_bool(
+    db: &Db(Host),
+    view: &AttrView,
+    attribute: Attribute,
+    args: &Arguments,
+    said: &mut Said,
+) Stop!void {
+    let Some(node) = args.get(0) else {
+        return Err(db.ctx().unimplemented("`@send` and `@sync` without an argument"))
+    }
+    if args.count != 1 or args.syn.kind(node) != .BoolLit {
+        return Err(db.ctx().unimplemented("an `@send` or `@sync` argument that needs evaluating"))
+    }
+    let said_yes: Declared = if args.syn.token_text(args.syn.main_token(node)) == "true" {
+        .Yes
+    } else {
+        .No
+    }
+    if attribute == .Send { said.send = said_yes } else { said.sync = said_yes }
+    _ = view
+    Ok()
+}
+
+// `@satisfies(I, ..)`: at least one argument, each an interface.  Only names of the module's own
+// types and the primitive types are known to be no interface until `lookup` exists.
+fn check_interfaces(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    view: &AttrView,
+    args: &Arguments,
+) Stop!void {
+    if args.count == 0 {
+        report(
+            db,
+            written,
+            out,
+            view.node,
+            .MalformedSatisfies,
+            "`@satisfies` needs at least one interface",
+            "no interface listed",
+            "list the interfaces the type satisfies: `@satisfies(io.Reader, io.Closer)` (spec 3.5)",
+        )
+        return Ok()
+    }
+    for i in 0..args.count {
+        let Some(name) = args.word(i) else { continue }
+        if is_interface(db, written, name)? { continue }
+        let Some(node) = args.get(i) else { continue }
+        let message = text(db, fmt("`{}` is not an interface", name).to_string(db.ctx().alloc()))
+        report(
+            db,
+            written,
+            out,
+            node,
+            .ExpectedType,
+            message,
+            "not an interface",
+            "`@satisfies(I1, I2, ..)` lists interfaces the type satisfies (spec 3.5)",
+        )
+    }
+    Ok()
+}
+
+// False for a name known to be no interface: a primitive type or a type the module declares
+// that is not an interface.
+fn is_interface(db: &Db(Host), written: &Written, name: []u8) Stop!bool {
+    let host = db.host()
+    let sym = host.symbols.intern(name)?
+    if builtin_type_name(host.symbols, sym) { return Ok(false) }
+    let decl = host.decls.intern(host.symbols, Some(written.module), Segment.item(sym))?
+    if not host.exists(decl) { return Ok(true) }
+    let Some(ty) = declared_type(db, decl)? else { return Ok(true) }
+    if host.pool.type_key(ty) is .Nominal(key) and key.kind == .Interface { return Ok(true) }
+    Ok(false)
+}
+
+// `@recursive(max_depth = N)` with N from 1 to `u32` max, or `@recursive(grow)`.
+fn check_recursive(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    view: &AttrView,
+    args: &Arguments,
+) void {
+    if args.count == 1 and args.word(0) == Some("grow") { return }
+    let syn = written.syn()
+    let Some(node) = args.get(0) else { return expects_depth(db, written, out, view) }
+    let pair = PairView.from(syn, node, .Assign)
+    let Some(assign) = pair else { return expects_depth(db, written, out, view) }
+    let named = if assign.left() is Some(left) {
+        syn.kind(left) == .Name and syn.token_text(syn.main_token(left)) == "max_depth"
+    } else {
+        false
+    }
+    let Some(value) = assign.right() else { return expects_depth(db, written, out, view) }
+    if args.count != 1 or not named or syn.kind(value) != .IntLit {
+        return expects_depth(db, written, out, view)
+    }
+    let digits = syn.token_text(syn.main_token(value))
+    let depth = parse_digits(digits)
+    if depth is Some(n) and n >= 1 and n <= MAX_DEPTH { return }
+    let message = text(
+        db,
+        fmt("`max_depth` must be between 1 and 4294967295, found {}", digits).to_string(
+            db.ctx().alloc(),
+        ),
+    )
+    report(
+        db,
+        written,
+        out,
+        value,
+        .InvalidRecursive,
+        message,
+        "out of range",
+        "use a depth from 1 to 4294967295: `@recursive(max_depth = 64)`",
+    )
+}
+
+const MAX_DEPTH: u64 = 4294967295
+
+fn expects_depth(db: &Db(Host), written: &Written, out: &mut Buf, view: &AttrView) void {
+    report(
+        db,
+        written,
+        out,
+        view.node,
+        .TypeMismatch,
+        "`@recursive` expects `max_depth = N`",
+        "expected `max_depth = N`",
+        "use `@recursive(max_depth = 64)` for a fixed-stack depth cap",
+    )
+}
+
+// The value of a decimal literal; `None` when it does not fit 64 bits.
+fn parse_digits(text: []u8) ?u64 {
+    var n: u64 = 0
+    for c in text {
+        if c == b'_' { continue }
+        if c < b'0' or c > b'9' { return None }
+        n = (n.checked_mul(10)?).checked_add((c - b'0') as u64)?
+    }
+    Some(n)
+}
+
+// `@from` without a source needs a variant with a payload.
+fn check_from(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    view: &AttrView,
+    args: &Arguments,
+    spot: Spot,
+) void {
+    if args.count > 0 { return }
+    let syn = written.syn()
+    let Some(target) = view.target() else { return }
+    let variant = Decl.from(syn, target).core
+    let Some(member) = MemberView.from(syn, variant) else { return }
+    if member.payload() is Some(_) { return }
+    let alloc = db.ctx().alloc()
+    let message = text(
+        db,
+        fmt("`@from` needs a source type here: `{}` has no payload", spot.name).to_string(alloc),
+    )
+    report(
+        db,
+        written,
+        out,
+        view.node,
+        .MalformedFrom,
+        message,
+        "no source",
+        "name the error type that lifts into this variant: `@from(AllocError)`",
+    )
+}
+
+// `@noescape` and `@escapes`: bare, and not both.
+fn check_promise(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    view: &AttrView,
+    attribute: Attribute,
+    args: &Arguments,
+    spot: Spot,
+    said: &mut Said,
+) void {
+    let alloc = db.ctx().alloc()
+    let name = row(attribute).name
+    if args.count > 0 {
+        let message = text(
+            db,
+            fmt("`@{}` on `{}` takes no arguments", name, spot.name).to_string(alloc),
+        )
+        let help = text(db, fmt("write it bare: `@{} name: T` (spec 4.4)", name).to_string(alloc))
+        report(
+            db,
+            written,
+            out,
+            view.node,
+            .MalformedNoescape,
+            message,
+            "misplaced parameter attribute",
+            help,
+        )
+        return
+    }
+    if said.noescape or said.escapes {
+        let message = text(
+            db,
+            fmt("`@{}` on `{}` contradicts the other attribute", name, spot.name).to_string(alloc),
+        )
+        report(
+            db,
+            written,
+            out,
+            view.node,
+            .MalformedNoescape,
+            message,
+            "misplaced parameter attribute",
+            "keep one: `@noescape` (the function does not keep the argument) or `@escapes` (it may) (spec 4.4)",
+        )
+        return
+    }
+    if attribute == .Noescape { said.noescape = true } else { said.escapes = true }
+    said.promise = Some(view.node)
+}
