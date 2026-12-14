@@ -342,6 +342,7 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "`impl fn` results": not handled yet (job); owner: `sema/body`.
 - "a `$` at the end of a quote": not handled yet (quoted); owner: `sema/body`.
 - "a `$` before this in a quote": not handled yet (quoted); owner: `sema/body`.
+- "a closure bound for a later run-time argument beside explicit type arguments": not handled yet (generic_call); owner: `sema/body`.
 - "a compile-time intrinsic with this result": not handled yet (host_call); owner: `sema/body`.
 - "a compile-time value that is no type, written as a type": not handled yet (block); owner: `sema/body`.
 - "a computed `@compile_warning` message": not handled yet (builtin_calls); owner: `sema/body`.  (A computed `@compile_error` message is deferred to the run.)
