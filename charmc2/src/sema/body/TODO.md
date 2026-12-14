@@ -390,7 +390,7 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "deferred calls with a computed result": not handled yet (generic_call); owner: `sema/body`.
 - "deferred calls with computed parameters": not handled yet (generic_call); owner: `sema/body`.
 - "deferred calls with parameters left to defaults": not handled yet (generic_call); owner: `sema/body`.
-- "embedded files and assert_free": not handled yet (builtin_calls); owner: `sema/body`.
+- "embedded files": not handled yet (builtin_calls); owner: `sema/body`.
 - "for try": not handled yet (flow); owner: `sema/body`.
 - "generic functions as values": not handled yet (names); owner: `sema/body`.
 - "inline for": not handled yet (flow); owner: `sema/body`.
@@ -402,7 +402,7 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "or_dispose of a linear part that is no named type": not handled yet (builtins); owner: `sema/body`.
 - "or_dispose of a linear part without a release method": not handled yet (builtins); owner: `sema/body`.
 - "test blocks with parameters": not handled yet (job); owner: `sema/body`.
-- "the file, line and column of a `Span`": not handled yet (place); owner: `sema/body`.
+- "the file of a `Span`": not handled yet (place); owner: `sema/body`.  The line and column of a `Span` read 0 (it is not placed in its file), so `expect` failures name no line.
 - "this built-in method's arguments": not handled yet (builtins); owner: `sema/body`.
 - "this built-in method's result": not handled yet (builtins); owner: `sema/body`.
 - "this kind of item as a value": not handled yet (names); owner: `sema/body`.
@@ -410,3 +410,5 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "this pattern in a `for` over a sequence or an iterator": not handled yet (foreach); owner: `sema/body`.
 - "units of measure": not handled yet (dispatch); owner: `sema/body`.
 - "variants and associated items on a value": not handled yet (method); owner: `sema/body`.
+- "a test with a parameter of no known type": not handled yet (job); owner: `sema/body`.
+- "`expect` without std.testing in the program": not handled yet (expect: N0001 at the keyword, specification 7.5); owner: `sema/body`.

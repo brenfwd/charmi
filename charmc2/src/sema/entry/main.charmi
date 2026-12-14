@@ -30,6 +30,8 @@ import sema.entry.boot.end_run
 import sema.entry.boot.fill_boot
 import sema.entry.start.Arguments
 import sema.entry.start.fill_env
+import sema.entry.tests.Tests
+import sema.entry.tests.fill_tests
 import sema.queries.entry.Entry
 import sema.queries.entry.MainFn
 import sema.queries.host.Host
@@ -75,6 +77,12 @@ pub fn find_main(db: &Db(Host), module: DeclId) Stop!?Main {
     Ok(Some(Main { found, ty }))
 }
 
+/// What a program's C entry runs: its `main`, or the table of its tests.
+pub const Program = enum {
+    Run(Main),
+    Tests(Tests),
+}
+
 /// The functions of a program's C entry.
 pub const CEntry = linear struct {
     /// `main(argc: i32, argv: usize, envp: usize) i32`, the symbol the C library's start calls.
@@ -104,28 +112,28 @@ pub const CEntry = linear struct {
 
 /// The C entry of `main`.  With `start_up` (the program has the start-up module, rule 11) `main`
 /// hands the program to the module's `start_up` as `run`; without, `main` is the program.
-pub fn c_main(db: &Db(Host), types: &Types, main: Main, start_up: bool) Stop!CEntry {
-    if start_up { booted_entry(db, types, main) } else { direct_entry(db, types, main) }
+pub fn c_main(db: &Db(Host), types: &Types, program: Program, start_up: bool) Stop!CEntry {
+    if start_up { booted_entry(db, types, program) } else { direct_entry(db, types, program) }
 }
 
 // The entry that is the program: `main` calls the program's `main`.
-fn direct_entry(db: &Db(Host), types: &Types, main: Main) Stop!CEntry {
+fn direct_entry(db: &Db(Host), types: &Types, program: Program) Stop!CEntry {
     let ctx = db.ctx()
     let host = db.host()
     let name = fn_value(ctx, host, ENTRY_NAME, entry_type(ctx, host)?)?
-    let direct = function_of(db, types, main, name, .Direct)?
+    let direct = function_of(db, types, program, name, .Direct)?
     Ok(CEntry { c_main: direct, run: None, run_decl: None })
 }
 
 // The entry that starts `run` on the main stack.
-fn booted_entry(db: &Db(Host), types: &Types, main: Main) Stop!CEntry {
+fn booted_entry(db: &Db(Host), types: &Types, program: Program) Stop!CEntry {
     let ctx = db.ctx()
     let host = db.host()
     let run_ty = run_type(ctx, host)?
     let run_name = fn_value(ctx, host, RUN_NAME, run_ty)?
     let boot_name = fn_value(ctx, host, ENTRY_NAME, entry_type(ctx, host)?)?
-    let run = function_of(db, types, main, run_name, .Thread)?
-    let boot = match function_of(db, types, main, boot_name, .Boot(run_name)) {
+    let run = function_of(db, types, program, run_name, .Thread)?
+    let boot = match function_of(db, types, program, boot_name, .Boot(run_name)) {
         Ok(function) => function,
         Err(stop) => {
             run.deinit()
@@ -146,7 +154,13 @@ const Role = enum {
 }
 
 // The C entry's `main` function, or `run`: the symbol is the C one for the entry only.
-fn function_of(db: &Db(Host), types: &Types, main: Main, name: ValueId, role: Role) Stop!Function {
+fn function_of(
+    db: &Db(Host),
+    types: &Types,
+    program: Program,
+    name: ValueId,
+    role: Role,
+) Stop!Function {
     let ctx = db.ctx()
     var attrs = Attrs.plain()
     attrs.conv = .C
@@ -157,9 +171,9 @@ fn function_of(db: &Db(Host), types: &Types, main: Main, name: ValueId, role: Ro
     if exported { attrs.export_name = Some(ctx.symbols.intern(ENTRY_NAME)?) }
     var b = Builder.init(ctx, name, attrs)
     let filled = match role {
-        .Direct => fill(db, types, &mut b, main),
+        .Direct => fill(db, types, &mut b, program),
         .Boot(run) => fill_boot(db, &mut b, run),
-        .Thread => fill_thread(db, types, &mut b, main),
+        .Thread => fill_thread(db, types, &mut b, program),
     }
     if filled is Err(stop) {
         b.abandon()
@@ -212,14 +226,14 @@ fn run_type(ctx: &Ctx, host: &Host) Stop!TypeId {
 }
 
 // `run`: the words, the program's body, the status as the result.
-fn fill_thread(db: &Db(Host), types: &Types, b: &mut Builder, main: Main) Stop!void {
+fn fill_thread(db: &Db(Host), types: &Types, b: &mut Builder, program: Program) Stop!void {
     let run = begin_run(db, b)?
-    fill_body(db, types, b, main, run.args)?
+    fill_body(db, types, b, program, run.args)?
     end_run(b, run)
 }
 
 // The entry's body: the call of `main`, and the status in the result.
-fn fill(db: &Db(Host), types: &Types, b: &mut Builder, main: Main) Stop!void {
+fn fill(db: &Db(Host), types: &Types, b: &mut Builder, program: Program) Stop!void {
     let argc = b.param(I32, None, false, None)?
     let argv = b.param(USIZE, None, false, None)?
     let envp = b.param(USIZE, None, false, None)?
@@ -227,11 +241,26 @@ fn fill(db: &Db(Host), types: &Types, b: &mut Builder, main: Main) Stop!void {
     let status = b.place(result)?
     let block = b.block()?
     b.switch_to(block)?
-    fill_body(db, types, b, main, Arguments { argc, argv, envp, status, exit: None })
+    fill_body(db, types, b, program, Arguments { argc, argv, envp, status, exit: None })
+}
+
+// The program's body: the call of `main` or the run of the asked test, and the status in
+// `args.status`.
+fn fill_body(
+    db: &Db(Host),
+    types: &Types,
+    b: &mut Builder,
+    program: Program,
+    args: Arguments,
+) Stop!void {
+    match program {
+        .Run(main) => fill_main(db, types, b, main, args),
+        .Tests(tests) => fill_tests(db, types, b, tests, args),
+    }
 }
 
 // The call of `main` (with an `Env` when it takes one) and the status in `args.status`.
-fn fill_body(db: &Db(Host), types: &Types, b: &mut Builder, main: Main, args: Arguments) Stop!void {
+fn fill_main(db: &Db(Host), types: &Types, b: &mut Builder, main: Main, args: Arguments) Stop!void {
     let ctx = db.ctx()
     let host = db.host()
     if main.found.takes != .Nothing {

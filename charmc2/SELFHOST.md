@@ -97,6 +97,27 @@ Real errors the survey raised on the compiler's own code (each is a checker gap,
 - `sema/body/literal.type_member`: `T.NAME` and `T.f` where the member is an associated constant or function now
   read as the declaration's value (were "an associated item named as a value"); fixture `sema/body/fixtures/assoc_consts`.
 
+## The `test` command (rw-ctest)
+
+`charmc test FILE|DIR` builds one test executable (`OUT.tests` table) and runs each test in its own process
+(`exe N`, verdict on fd 3, 120 s timeout).  Test parameters `Env`, `&Env` and `Allocator` work; `TempDir`
+fixtures do not (`sema/entry/TODO.md`).  Modules passing in full: 0 of the 17 files of `src/base`; only probes
+(an empty test, an `&Env` test, an `Allocator` test, `match target.os` folding) pass.  Blocking groups, in order:
+
+1. FIXED: linear `?` in a test body (`testing.expect(..)?`, `expect_eq`): the widening of a linear error
+   (`sema/lower/convert.charmi` `widen`, `result_widen`) now consumes its source shell and the test entry consumes
+   its outcome (`sema/entry/tests.charmi`).  `testing.expect(true)?` and `expect_eq(i32, 3, 3)?` tests pass.
+2. Base sweep after that (17 files, 0 pass): 11 stop on `expect_that`'s macro API (`Ast.to_tokens()`,
+   `Ast.as_binary()`, token splices `$op`; N0004 / M0004) (bitset, bytes, once, stop, store, symbols, sym, text,
+   typed and the two that print N0004 first); `T0003` closure without an expected `fn` type (counted, pile);
+   `T0001` `?` over `AllocError` into `Stop!` (ctx); `T0002` `.Bug` enum inference (decl); `T0401` `4294967295`
+   as `i32` (id); `T0007` `type` has no fields (slots); "a computed compile-time message" in `expect_eq` (hash);
+   an internal "a place or statement where a value must stand" (table).  Those are checker gaps (rw-survey).
+3. `TempDir` fixtures (36 tests in charmc2/src, `test_arguments`).
+
+A file with no `test` block reports "a file outside every source root" instead of "no tests" (`report_stop` when
+`build()` stops without a reason): fix with the reason of a zero-test table.
+
 ## Stage 1 (rw-stage1): building charmc2 with charmc2
 
 Commands (the stage-0 binary is `./x next build`'s `build/next/charmc`; `charmc2 build` takes only `-o`, no link words):
