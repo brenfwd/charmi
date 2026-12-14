@@ -1,4 +1,4 @@
-// sema.lower.equality: `==` and `!=` of arrays and slices (specification 3, Equality).
+// sema.lower.equality: `==` and `!=` of arrays, slices and options (specification 3, Equality).
 //
 // CIR has no instruction that compares sequences (`cir.inst`, `Binary`); the comparison is a loop
 // here, as in rustc's MIR building of `[T]: PartialEq`, one test per block so the range analysis
@@ -8,6 +8,10 @@
 //
 // Either operand may be a reference to the sequence (a string literal is one).  Elements are
 // numbers, `bool`s or floats; a sequence of anything else is not implemented yet.
+//
+// An option is compared by its cases (`Some(a) == Some(b)` iff `a == b`, `None == None`): CIR
+// `Binary` compares scalars only, and the bytes of a `None` are not defined.  Every test that finds
+// a difference branches to one `differ` block; payloads nest (`??u8`) and may be tuples.
 
 import cir.ids.BlockId
 import cir.ids.PlaceId
@@ -17,10 +21,13 @@ import cir.inst.Binary
 import cir.inst.BinaryOp
 import cir.inst.Len
 import cir.inst.Operand
+import cir.inst.Projection
 import sema.lower.inline_kit as kit
 import sema.lower.lowerer.Deep
 import sema.lower.lowerer.Lowerer
+import sema.lower.lowerer.NESTING
 import sema.tt.ids.NodeId
+import types.key.SOME_CASE
 import types.key.TypeId
 import types.key.USIZE
 
@@ -51,6 +58,85 @@ fn sequence_place(l: &mut Lowerer, n: NodeId, operand: Operand, ty: TypeId) Deep
         at = reference.to
     }
     Ok(place)
+}
+
+/// True when `ty` is an option, which `option_equal` compares.
+pub fn is_option(l: &Lowerer, ty: TypeId) bool { l.types.key(ty) is .Option(_) }
+
+/// `lhs == rhs` (or `!=` for `op`) of two options of one type, into `dst`.
+pub fn option_equal(
+    l: &mut Lowerer,
+    n: NodeId,
+    op: BinaryOp,
+    sides: (Operand, Operand),
+    ty: TypeId,
+    dst: PlaceId,
+) Deep!void {
+    let (a, b) = (sequence_place(l, n, sides.0, ty)?, sequence_place(l, n, sides.1, ty)?)
+    let (same, differ, done) = (l.block()?, l.block()?, l.block()?)
+    same_value(l, n, (a, b), ty, differ)?
+    l.goto(same, l.span(n)?)?
+    finish(l, dst, (same, differ, done), op == .Eq, l.span(n)?)
+}
+
+// Falls through when the values at `sides` of type `ty` are equal, else branches to `differ`.
+@recursive(max_depth = NESTING)
+fn same_value(
+    l: &mut Lowerer,
+    n: NodeId,
+    sides: (PlaceId, PlaceId),
+    ty: TypeId,
+    differ: BlockId,
+) Deep!void {
+    let (a, b) = sides
+    match l.types.key(ty) {
+        .Int(_) | .Bool | .Float(_) => {
+            let equal = kit.compare(l, n, .Eq, l.read(a, ty)?, l.read(b, ty)?)?
+            let next = l.block()?
+            kit.branch(l, n, equal, next, differ)?
+            Ok(l.open(next)?)
+        },
+        .Option(of) => same_option(l, n, sides, of, differ),
+        .Tuple(parts) => {
+            for (i, part) in parts.enumerate() {
+                let field = Projection.Field(i.truncate(u32))
+                same_value(l, n, (l.project(a, field)?, l.project(b, field)?), part, differ)?
+            }
+            Ok()
+        },
+        _ => Err(
+            l.unimplemented("lower: `==` of options of payloads that are not scalars or tuples"),
+        ),
+    }
+}
+
+// Options: both `None`, or both `Some` with equal payloads of type `of`.
+fn same_option(
+    l: &mut Lowerer,
+    n: NodeId,
+    sides: (PlaceId, PlaceId),
+    of: TypeId,
+    differ: BlockId,
+) Deep!void {
+    let (a, b) = sides
+    let (a_some, a_none, b_some, joined) = (l.block()?, l.block()?, l.block()?, l.block()?)
+    kit.switch_option(l, n, a, a_some, a_none)?
+    l.open(a_some)?
+    kit.switch_option(l, n, b, b_some, differ)?
+    l.open(b_some)?
+    // A tuple payload is one payload value per element (`cir.inst`, Places and projections).
+    let parts = match l.types.key(of) {
+        .Tuple(parts) => parts,
+        _ => &[of],
+    }
+    for (i, part) in parts.enumerate() {
+        let payload = Projection.Payload(SOME_CASE, i.truncate(u32))
+        same_value(l, n, (l.project(a, payload)?, l.project(b, payload)?), part, differ)?
+    }
+    l.goto(joined, l.span(n)?)?
+    l.open(a_none)?
+    kit.switch_option(l, n, b, differ, joined)?
+    Ok(l.open(joined)?)
 }
 
 /// `lhs == rhs` (or `!=` for `op`) of two sequences, into `dst`.
