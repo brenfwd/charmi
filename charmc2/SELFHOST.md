@@ -315,9 +315,11 @@ runs in the interpreter and reads its facts (`T.linear`, `T.satisfies`) from `Re
 not answered yet.  Computing it there (`.Computing`) may close the cycle `facts.cover` documents, so the fix needs a design choice (compute the shapes of the
 type arguments a run passes to an instance, in `QueryHost.instance`/`Reach.close`, with a cycle guard) and is left for `sema/consteval`'s owner.
 
-Known, not caused here: after an edit that changes a `const N: usize = comptime { E.variants.len }` input,
-`--verify-cache` dies with "a query's result changed although nothing it read did" (the installed repro: add a variant
-to `E`; the same with the base commit).  Next stop of the stage-1 build: "compile-time builtins and reflection"
+Checked (rw-warm): `--verify-cache` after an edit of a `const N: usize = comptime { E.variants.len }` input does not die in
+this tree (the dying repro is the installed compiler's, not charmc2's): `caching_test` covers `variants.len`, `fields.len`,
+a nested type, a function signature and body run at compile time, a field's doc read through reflection, and an `@from`
+lift target, each cold, edit, warm with `--verify-cache` (reflection reads go through `db.get` of `TypeOfDecl` and
+`LayoutOf`, so the head hash and facts of the type are recorded reads).  Next stop of the stage-1 build: "compile-time builtins and reflection"
 compiling `std.collections::List.deinit`: `mem.disposable` calls `text.name(T)`, and the three `@intrinsic("meta.*")`
 functions of `std.meta.text` (`concat`, `fmt`, `name`) have no evaluator (`sema/consteval/host.charmi` `answer`);
 owner: `sema/consteval` (`name` is the type printer's text; `fmt` needs the `{:spec}` forms of its doc comment).
