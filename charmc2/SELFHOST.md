@@ -118,6 +118,23 @@ fixtures do not (`sema/entry/TODO.md`).  Modules passing in full: 0 of the 17 fi
 A file with no `test` block reports "a file outside every source root" instead of "no tests" (`report_stop` when
 `build()` stops without a reason): fix with the reason of a zero-test table.
 
+Lowering and build groups fixed (rw-lowerq), each with a regression test:
+
+- "interp: a vector operation on a value of no vector type" on `?u32 ==`: lowering emitted one `Binary` over the
+  option's bytes (a `None`'s payload is undefined).  `sema/lower/equality.option_equal` compares by case, payloads
+  recursively (scalars, tuples, options); fixture `sema/wire/fixtures/option_equality`.  Other aggregates (structs,
+  enums with payloads) still lower to one `Binary`.
+- `facts.Table: a type that was not defined` for any closure literal in a build: `driver/build/compile.reachable`
+  built the facts once before checking bodies, and a closure type is made while its owner is checked; the table now
+  grows with the pool (`facts.grow_pool_facts`).  Test `compile_test` "a program with a closure literal compiles and runs".
+- `sema.decl.sig: the signature of a declaration that is no function`: `enqueue_callees` asked the signature of a
+  closure's function; a closure is lowered with its owner and is no item.
+- Link error `undefined symbol: fits` (`expect_eq([]u8, ..)` reaches `Buf.fits`): a call by name of a member of a type
+  function whose signature names no parameter (`Self.fits(n)`, `Blk(u8).fits(5)`) was a `Decl` callee, not the
+  instance of the type's arguments, so no code was emitted and the native back end named it as a C function.
+  `sema/body/callee.direct_call` takes the generic path for such members.  Test `compile_test` "a member of a type
+  function called by name runs".
+
 ## Stage 1 (rw-stage1): building charmc2 with charmc2
 
 Commands (the stage-0 binary is `./x next build`'s `build/next/charmc`; `charmc2 build` takes only `-o`, no link words):
