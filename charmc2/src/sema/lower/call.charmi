@@ -15,8 +15,10 @@
 //   Intrinsic as the row of `sema.builtin.intrinsics` says: its instruction, or `unreachable`
 //             after the arguments (a row folded to a constant or answered by the host never
 //             reaches lowering)
-//   Builtin   `@tag_of` is a `discriminant` (every other runtime builtin was written out by the
-//             checker; a compile-time one never reaches lowering)
+//   Builtin   `@tag_of` is a `discriminant`; `@comptime_alloc`, `@comptime_free` and
+//             `@comptime_slice` are calls of the interpreter's machine operations
+//             (`interp::comptime_alloc`.., declarations without a body that the host names); every
+//             other runtime builtin was written out by the checker
 //   Inline    `sema.lower.inline`
 //   Bound, Duck
 //             (template) an indirect call through a constant function value whose type is made
@@ -40,6 +42,7 @@ import cir.inst.IntrinsicOp
 import cir.inst.Operand
 import cir.inst.Spawn as CirSpawn
 import cir.inst.Terminator
+import sema.builtin.builtins.Builtin
 import sema.builtin.intrinsic_rows
 import sema.lower.expr
 import sema.lower.inline
@@ -89,13 +92,7 @@ pub fn call(l: &mut Lowerer, n: NodeId, c: Call, dst: Dst) Deep!void {
         },
         .Builtin(builtin) => {
             if builtin == .TagOf { return tag_of(l, n, c.args, dst) }
-            if builtin.row().comptime_only {
-                return Err(
-                    l.unimplemented(
-                        "lower: `@comptime_alloc`, `@comptime_free` and `@comptime_slice` as the interpreter's machine operations",
-                    ),
-                )
-            }
+            if machine_path(builtin) is Some(path) { return machine_call(l, n, c, path, dst) }
             Err(l.unimplemented("lower: this runtime builtin as a call"))
         },
         .Inline(row) => inline.inline(l, n, c.args, row, dst),
@@ -175,6 +172,37 @@ pub fn placeholder(l: &mut Lowerer, n: NodeId, bases: []NodeId, dst: Dst) Deep!v
     order.operands(l, bases, argument_naming(), &mut args)?
     let kept = l.keep_operands(args.as_slice())?
     emit(l, n, .Indirect(.Const(target)), kept, bases, None, dst)
+}
+
+// The path of the declaration standing for the interpreter's machine operation `builtin` is
+// (`sema.consteval.machine_ops`).
+fn machine_path(builtin: Builtin) ?[]u8 {
+    match builtin {
+        .ComptimeAlloc => Some("interp::comptime_alloc"),
+        .ComptimeFree => Some("interp::comptime_free"),
+        .ComptimeSlice => Some("interp::comptime_slice"),
+        _ => None,
+    }
+}
+
+// A call of the declaration at `path`, which has no body: the host answers it as a machine
+// operation.  Its function type is made from the operands' types and the call's own.
+fn machine_call(l: &mut Lowerer, n: NodeId, c: Call, path: []u8, dst: Dst) Deep!void {
+    let alloc = l.ctx.alloc()
+    defer var params = List(Param).init(alloc)
+    for arg in c.args { params.push(Param { ty: l.tree.ty(arg), escape: .May })? }
+    let key = FnKey {
+        params: params.as_slice(),
+        result: l.tree.ty(n),
+        conv: .Charmi,
+        variadic: false
+    }
+    let ty = l.types.pool.intern_type(l.ctx, l.types.decls, .Fn(key))?
+    let decl = l.types.decls.parse_path(path, l.ctx.symbols)?
+        ?? return Err(l.bug("lower: a malformed machine operation path"))
+    let value = FnValue { ty, target: .Decl(decl) }
+    let callee = l.types.pool.intern_value(l.ctx, l.types.decls, .Fn(value))?
+    direct(l, n, c, .Direct(callee), dst)
 }
 
 /// Where a call's result goes: `None` for a discarded result that need not be consumed, and
