@@ -14,6 +14,45 @@ uncommitted work of every local repository. Clone it: `git clone -b chowder-arch
 https://github.com/brenfwd/charmi-private`. Restore the memory by copying `claude-memory/-home-bforward-source-charmi/`
 into your environment's Claude Code memory directory. Never copy anything from that branch into this public repo.
 
+## Try this (each command run on `rewrite`, 2026-12-14)
+
+```
+export CHARMC=~/source/cp-next/build/bin/charmc CHARMI_STDLIB=$PWD/std CHARMI_LLVM_LIBC_CACHE=$HOME/.cache/charmc/llvm-libc
+C=build/next/charmc
+./x next build                                       # ok (/..../build/next/charmc), stage 0
+./x run -- $C run P.charmi                           # P = std-free `pub fn main() i32 { return 7 }`: exit status 7
+./x run -- $C run examples/01_hello.charmi           # Hello, Charmi!  (native, -O0)
+./x run -- $C run --backend llvm -O2 examples/01_hello.charmi   # Hello, Charmi!
+./x run -- $C run --release examples/01_hello.charmi            # Hello, Charmi!  (LLVM -O2)
+./x run -- $C build examples/01_hello.charmi -o /tmp/hello      # cold ~0.7 s; again (warm) ~0.35 s
+./x run -- $C build --explain-cache examples/01_hello.charmi -o /tmp/hello   # warm: `cache: build examples/01_hello.charmi: hit`; empty XDG_CACHE_HOME: `miss: new: nothing was stored for it before`
+./x run -- $C build --verify-cache examples/01_hello.charmi -o /tmp/hello    # recomputes, no output, exit 0
+./x run -- $C build --no-cache examples/01_hello.charmi -o /tmp/hello        # reads and writes no entry
+./x run -- $C build -g examples/01_hello.charmi -o /tmp/hellog
+./x run -- gdb -batch -ex 'break run_on_main_stack' -ex run -ex bt /tmp/hellog   # frames with file:line (/charmi-runtime/start.charmi:250)
+./x run -- lldb -b -o 'b main' -o run -o bt /tmp/hellog                          # frames main, do_start, _start
+./x run -- $C test T.charmi                          # T = `test "adds" { testing.expect_eq(i32, 2 + 2, 4)? }`: `test result: 1 passed; 0 failed; 0 skipped`
+./x run -- $C check examples/01_hello.charmi         # no output, exit 0
+./x next check | lint | test                         # lint: `OK`; check: whole-package test build; test: all `test` blocks
+./x next fmt; ./x preflight; python3 tools/doc_drift.py
+(cd charmc2 && CHARMI_STDLIB=$PWD/../std CHARMC_SURVEY=1 ../x run -- ../build/next/charmc check src/main.charmi)   # ~10 min; last stderr lines `survey: ROOTS roots, CLEAN clean, N reasons`
+```
+
+Notes: without `CHARMI_LLVM_LIBC_CACHE`, a private `XDG_CACHE_HOME` hides the LLVM-libc and every build says
+`no LLVM-libc for x86-64: set $CHARMI_LLVM_LIBC`; without `CHARMI_STDLIB`, `import std..` is N0201.  `perf stat`
+is installed but its events are unsupported here (no result).  `-g` is for the native back end.
+
+### Does not work yet
+
+- No stage-1 binary: `charmc2 build src/main.charmi` stops in sema (SELFHOST.md "Stage 1": `analysis.linearity.report`
+  "not implemented: a declaration where a value is expected"; a method with `self` plus an interface-bounded comptime
+  parameter gives "sema.queries.stable: a saved text form that does not read").
+- Survey (SELFHOST.md): about 34 reasons remain: module-level `comptime` blocks, struct-valued consts, string
+  patterns, `@from` lifts (`sema/errset/TODO.md`), embedded files / `assert_free`, views built from a value.
+- `charmc test`: `TempDir` fixtures do not work (`sema/entry/TODO.md`); the `src/base` files do not pass in full yet.
+- No `charmc fmt` command (formatting is `./x next fmt`); `charmc build` takes only `-o`, no link words (stage 1 note).
+- Every other area's gaps are in its `charmc2/src/DIR/TODO.md`.
+
 ## 0. How to resume cold (read this first; it supersedes sections 3-4 where they differ)
 
 The current plan, order and state of every area is **`charmc2/ROADMAP.md` on `origin/rewrite`** (the single index;
