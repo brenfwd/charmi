@@ -8,12 +8,22 @@ NOTE: `charmc check` finds `std` only through `CHARMI_STDLIB` (an unset one give
 about 4,800 fewer roots, and the "layout: the error type" stops follow those failed imports).  Survey with
 `CHARMI_STDLIB=$PWD/std` for the real picture (13,357 roots, 8,276 clean, 33 reasons at the time of the fixes below).
 
+Re-survey (rw-self3, `CHARMI_STDLIB=$PWD/std`): 13,510 roots, 11,839 clean, 34 reasons (from 13,505 / 11,843 / 32).
+Largest: 1,526 `layout: the error type has no layout` (first `driver.build.build::in_session`); the real stop is a
+module-level `const WIRING` of a struct holding `register`: checking `register`'s body (through `provide`) reaches
+`Engine.next` -> `Past(H).Generation(..)` (a type function call as a base: "associated items, variants and macros
+of a type value", sema/consteval) and the const evaluator turns the failed check into an ICE instead of a stop.
+Fixed here: an item import with an alias (`import a.B as C`) bound the item's own name (`sema/decl/items`), which
+made `Past`'s field type `SavedTable` unresolvable (T0002 "depends on itself"); `==`/`!=` of arrays and slices of
+numbers was read as a 128-bit compare of the slice words (`lir.lower: a memory operand of a type held otherwise`),
+now a loop in `sema/lower/equality`.  Sequences of non-numbers (6 roots, `Function.is_prefix`) are the next stop.
+
 ## Groups, largest first
 
 | Roots | Reason | Owner | Root cause found |
 |---|---|---|---|
 | 1,972 | compile-time integers wider than 128 bits | sema/body (callee) | FIXED: no number was wide.  `key_kind(K) != KEY_NONE` (std.collections.base) is a call returning `comptime_int`, left a `Call` node, and `constants` read it as a wide number.  `finish_call` now runs such a call as a region (a template check leaves it unknown).  Those roots now stop on the module-level `comptime` group. |
-| 1,718 | internal: a declaration where a value is expected | rw-fmt2 (the `fmt` macro) | The message now names the node kind: `Params`.  Cause: a probe of `fmt("{}.{}", v, w).append_to_bytes(out)` alone gives `internal compiler error Params`; the macro's expansion reaches `value` on a parameter list.  Not fixed here (macro territory). |
+| 1,718 | internal: a declaration where a value is expected | sema/body | FIXED earlier (no longer reproduces on `rewrite`).  The 1,5xx roots that then stopped on "layout: the error type has no layout" had three causes, all fixed: `import m.Item as Alias` bound the item's own name (`sema/decl/items.add_import`), so `Counted(SavedTable)` in `sema.query.gen.Past` failed (T0002) and every `Engine(Host)` user stopped; `T.BITS`/`T.signed`/`T.niche` of a distinct integer type; `T.view`/`T.copyable`/`T.send`/`T.sync` (`sema/body/reflect`).  Survey: 13,495 roots, 13,322 clean, 34 reasons (was 13,485 / 11,823). |
 | 1,650 | items made by a module-level `comptime` block or macro call | sema/decl (`items.module_items`) | Two blocks only: `sema/tt/tree.charmi:436` and `backend/native/machine.charmi:96` (assertions making no items).  Every module that imports them stops; also hides methods, so callers then report N0102 "field is private" for `function.blocks()`. |
 | 124 | an associated item named as a value | sema/body (`literal.type_member`) | Fixed for scalar consts (see below).  A struct-valued const (`Interval.EMPTY`) gives T0002 "depends on itself" (`const NONE: Span = Span { lo: 0 }` read from a fn): sema/wire/const_value + consteval. |
 | 34 | const_value: a default the declaration does not have | sema/wire/const_value | `default_of` for a default of a fn parameter or field in `backend.obj.builder::build_small`. |
