@@ -64,9 +64,12 @@ import sema.ctx.frames.LoopKind
 import sema.ctx.sources.SourceFrame
 import sema.ctx.sources.Sources
 import sema.queries.checked.Check
+import sema.queries.checked.ClosureCallee
+import sema.queries.checked.ClosureRaise
 import sema.queries.checked.Shapes
 import sema.queries.checked.no_tree
 import sema.queries.error_set.ErrorMember
+import sema.queries.facts.closure_set_cases
 import sema.queries.facts.ensure_check_facts
 import sema.queries.host.Host
 import sema.queries.items.ItemSyntax
@@ -396,6 +399,9 @@ pub const Cx = linear struct {
     callees: List(Item),
     // The items in `callees`: `flows_from` adds each once.
     callee_set: Set(Item),
+    // What the inferred sets of closures written `!T` take in: the body being checked fills its own.
+    closure_raised: List(ClosureRaise),
+    closure_callees: List(ClosureCallee),
     lookups: Map(Named, Meaning),
     members: Map(MemberKey, Resolved),
     evaluated: Map(RegionKey, Evaluated),
@@ -447,6 +453,8 @@ pub const Cx = linear struct {
             raised_keys: Set((TypeId, Sym)).init(scratch),
             callees: List(Item).init(scratch),
             callee_set: Set(Item).init(scratch),
+            closure_raised: List(ClosureRaise).init(scratch),
+            closure_callees: List(ClosureCallee).init(scratch),
             lookups: Map(Named, Meaning).init(scratch),
             members: Map(MemberKey, Resolved).init(scratch),
             evaluated: Map(RegionKey, Evaluated).init(scratch),
@@ -512,6 +520,12 @@ pub const Cx = linear struct {
             failed,
             closures,
             captures,
+            closure_raised: List(ClosureRaise)
+                .from_slice(keep, self.closure_raised.as_slice())?
+                .leak(),
+            closure_callees: List(ClosureCallee)
+                .from_slice(keep, self.closure_callees.as_slice())?
+                .leak(),
             tree: no_tree()
         })
     }
@@ -542,6 +556,8 @@ pub const Cx = linear struct {
             raised_keys,
             callees,
             callee_set,
+            closure_raised,
+            closure_callees,
             lookups,
             members,
             evaluated,
@@ -560,6 +576,8 @@ pub const Cx = linear struct {
         raised_keys.deinit()
         callees.deinit()
         callee_set.deinit()
+        closure_raised.deinit()
+        closure_callees.deinit()
         lookups.deinit()
         members.deinit()
         evaluated.deinit()
@@ -940,6 +958,27 @@ pub const Cx = linear struct {
         self.frames.enter_body(frame)
     }
 
+    /// Marks the closure body just entered as the one that fills the inferred set of `closure`.
+    pub fn infer_set_of(self: &mut Cx, closure: DeclId) Stop!void {
+        let frame = self.body_frame()?
+        frame.form = .InferredSet
+        frame.set_of = Some(closure)
+        Ok()
+    }
+
+    /// Defines the facts of the inferred set `set` of the closure literal `closure` from the errors
+    /// its body has taken in, which `ensure_facts` could only leave empty while the body was open.
+    pub fn settle_closure_set(self: &mut Cx, set: TypeId, closure: DeclId) Stop!void {
+        let cases = closure_set_cases(
+            self.queries,
+            closure,
+            self.closure_raised.as_slice(),
+            self.closure_callees.as_slice(),
+            self.temp,
+        )?
+        self.nominal.define(set, .ErrorSet(cases), Marks.PLAIN)
+    }
+
     /// Leaves the innermost body; a loop of it still open is a bug.
     pub fn leave_body(self: &mut Cx) Stop!BodyFrame {
         let left = self.frames.leave_body()
@@ -1062,27 +1101,67 @@ pub const Cx = linear struct {
 
     // ---- what `checked` returns
 
-    /// An error the item's own code raises; each is kept once.
+    /// Whether some member the running body's inferred set has taken in so far is a variant named `name`.
+    pub fn has_raised(self: &mut Cx, name: Sym) bool { self.named_members(name).0 > 0 }
+
     /// The one member the running body's inferred set has taken in so far that is a variant named
     /// `name`; `None` when no member or several have that name.
-    pub fn raised_named(self: &Cx, name: Sym) ?ErrorMember {
-        var found: ?ErrorMember = None
-        for member in self.raised.as_slice() {
-            if member.variant != name { continue }
-            if found is Some(_) { return None }
-            found = Some(member)
-        }
-        found
+    pub fn raised_named(self: &mut Cx, name: Sym) ?ErrorMember {
+        let (count, first) = self.named_members(name)
+        if count == 1 { first } else { None }
     }
 
+    // How many members of the running body's inferred set are variants named `name`, and the first.
+    fn named_members(self: &mut Cx, name: Sym) (usize, ?ErrorMember) {
+        var count: usize = 0
+        var first: ?ErrorMember = None
+        if self.set_owner() is Some(closure) {
+            for held in self.closure_raised.as_slice() {
+                if held.closure != closure or held.variant != name { continue }
+                count += 1
+                if first is None { first = Some(held.member()) }
+            }
+            return (count, first)
+        }
+        for member in self.raised.as_slice() {
+            if member.variant != name { continue }
+            count += 1
+            if first is None { first = Some(member) }
+        }
+        (count, first)
+    }
+
+    // The closure literal whose inferred set the running body fills; `None` for the item's own.
+    fn set_owner(self: &mut Cx) ?DeclId {
+        if self.frames.body() is Some(frame) { frame.set_of } else { None }
+    }
+
+    /// An error the running body's own code raises; each is kept once.
     pub fn raise(self: &mut Cx, member: ErrorMember) Stop!void {
+        if self.set_owner() is Some(closure) {
+            for held in self.closure_raised.as_slice() {
+                if held.closure == closure and
+                    held.source == member.source and
+                    held.variant == member.variant {
+                    return Ok()
+                }
+            }
+            let ErrorMember { source, variant, payload } = member
+            return Ok(self.closure_raised.push(ClosureRaise { closure, source, variant, payload })?)
+        }
         if not self.raised_keys.insert((member.source, member.variant))? { return Ok() }
         Ok(self.raised.push(member)?)
     }
 
-    /// A callee whose inferred error set flows into the item's; each is kept once, in the order
-    /// first met.
+    /// A callee whose inferred error set flows into the running body's; each is kept once, in the
+    /// order first met.
     pub fn flows_from(self: &mut Cx, callee: Item) Stop!void {
+        if self.set_owner() is Some(closure) {
+            for held in self.closure_callees.as_slice() {
+                if held.closure == closure and held.callee.eql(&callee) { return Ok() }
+            }
+            return Ok(self.closure_callees.push(ClosureCallee { closure, callee })?)
+        }
         if not self.callee_set.insert(callee)? { return Ok() }
         Ok(self.callees.push(callee)?)
     }

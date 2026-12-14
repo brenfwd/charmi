@@ -330,6 +330,7 @@ Part 1 first (it lands the dispatch every other part fills in).  Then parts 2, 3
 Each is a named gap a program can reach today; the row names its message, files and owning directory.
 `charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
 
+- "a bare variant argument before a closure bound beside explicit type arguments": not handled yet (generic_call); owner: `sema/body`.
 - "`comptime for` over `.enumerate()` with a pattern that is no pair": not handled yet (region); owner: `sema/body`.
 - "`comptime for` over a value that is not a constant array": not handled yet (region); owner: `sema/body`.
 - "`comptime for` with a one-name pair": not handled yet (region); owner: `sema/body`.

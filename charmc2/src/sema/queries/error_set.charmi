@@ -16,10 +16,12 @@
 // and of the sets of the callees outside the cycle (which `recover` may ask: they are not on it).
 
 import base.ctx.Ctx
+import base.decl.DeclId
 import base.hash.Fingerprint
 import base.stop.Stop
 import base.sym.Sym
 import sema.queries.checked.Checked
+import sema.queries.host.EXPANSION_WORD
 import sema.queries.host.Host
 import sema.queries.key.Item
 import sema.queries.key_codec.PartCodec
@@ -41,6 +43,67 @@ pub fn set_item(host: &Host, set: &NominalKey) Stop!Item {
         args: set.args
     })?
     Ok(Item.Instance(id))
+}
+
+// Whether `decl` is a closure literal's declaration, or a macro expansion's, below the item whose
+// code holds it.
+fn is_inside_code(host: &Host, decl: DeclId) bool {
+    let segment = host.decls.segment(decl)
+    if segment.kind != .Unnamed { return false }
+    let word = host.symbols.text(segment.name)
+    mem.eql(u8, word, CLOSURE_WORD) or mem.eql(u8, word, EXPANSION_WORD)
+}
+
+/// The item whose check holds the sources of the set of `key`: `key`, or for the set of a closure
+/// literal written `!T` the function (or its instance) the literal is in.
+pub fn check_item(host: &Host, key: Item) Stop!Item {
+    let decl = match key {
+        .Decl(decl) => decl,
+        .Instance(id) => host.pool.instance_key(id).template,
+    }
+    if not is_inside_code(host, decl) { return Ok(key) }
+    var owner = decl
+    while is_inside_code(host, owner) and host.decls.parent(owner) is Some(above) { owner = above }
+    match key {
+        .Decl(_) => Ok(Item.Decl(owner)),
+        .Instance(id) => {
+            let args = host.pool.instance_key(id).args
+            Ok(
+                Item.Instance(
+                    host.pool.intern_instance(host.decls, InstanceKey { template: owner, args })?,
+                ),
+            )
+        },
+    }
+}
+
+/// Appends what the set of `key` starts from: the errors its code raises into `raised`, the callees
+/// whose sets flow in into `callees`.
+pub fn own_sources(
+    db: &Db(Host),
+    key: &Item,
+    raised: &mut List(ErrorMember),
+    callees: &mut List(Item),
+) Stop!void {
+    let host = db.host()
+    let held = check_item(host, *key)?
+    let check = db.get(Checked, held)?
+    if held.eql(key) {
+        raised.extend_from_slice(check.raised)?
+        callees.extend_from_slice(check.callees)?
+        return Ok()
+    }
+    let closure = match *key {
+        .Decl(decl) => decl,
+        .Instance(id) => host.pool.instance_key(id).template,
+    }
+    for each in check.closure_raised {
+        if each.closure == closure { raised.push(each.member())? }
+    }
+    for each in check.closure_callees {
+        if each.closure == closure { callees.push(each.callee)? }
+    }
+    Ok()
 }
 
 /// One member of an error set.  12 bytes.
@@ -75,14 +138,14 @@ pub const ErrorSet = struct {
     pub fn recover(db: &Db(Host), key: &Item, cycle: &Cycle) Stop!Raised {
         _ = key
         defer var gathered = List(ErrorMember).init(db.ctx().alloc())
+        defer var callees = List(Item).init(db.ctx().alloc())
         for i in 0..cycle.len() {
             let Some(member) = cycle.key(ErrorSet, i) else { continue }
-            let check = db.get(Checked, *member)?
-            gathered.extend_from_slice(check.raised)?
-            for callee in check.callees {
-                if on_cycle(cycle, callee) { continue }
-                gathered.extend_from_slice(db.get(ErrorSet, callee)?.members)?
-            }
+            own_sources(db, member, &mut gathered, &mut callees)?
+        }
+        for callee in callees.as_slice() {
+            if on_cycle(cycle, callee) { continue }
+            gathered.extend_from_slice(db.get(ErrorSet, callee)?.members)?
         }
         Ok(Raised { members: sort_members(db.host(), db.keep(), gathered.as_slice())? })
     }
@@ -97,6 +160,8 @@ pub const ErrorSet = struct {
 }
 
 // A member with what it is sorted by.
+const CLOSURE_WORD = "closure"
+
 const Keyed = struct {
     source: Fingerprint,
     name: []u8,

@@ -633,7 +633,7 @@ fn check_args(
         },
         .Bool => return check_bool(db, written, out, view, attribute, spot, &args, said),
         .Interfaces => interface_args(db, written, out, view, spot, interfaces)?,
-        .Recursion => if check_recursive(db, written, out, view, &args) {
+        .Recursion => if check_recursive(db, written, out, view, &args, spot)? {
             said.recursive = Some(view.node)
         },
         .ParamName | .Spawn => {},
@@ -1043,35 +1043,38 @@ fn is_interface(db: &Db(Host), ty: TypeId) bool {
     false
 }
 
-// `@recursive(max_depth = N)` with N from 1 to `u32` max, or `@recursive(grow)`; false after
-// reporting any other form.
+// `@recursive(max_depth = N)` with N from 1 to `u32` max (a literal or a constant expression), or
+// `@recursive(grow)`; false after reporting any other form.
 fn check_recursive(
     db: &Db(Host),
     written: &Written,
     out: &mut Buf,
     view: &AttrView,
     args: &Arguments,
-) bool {
-    if args.count == 1 and args.word(0) == Some("grow") { return true }
+    spot: Spot,
+) Stop!bool {
+    if args.count == 1 and args.word(0) == Some("grow") { return Ok(true) }
     let syn = written.syn()
-    let Some(node) = args.get(0) else { return expects_depth(db, written, out, view) }
+    let Some(node) = args.get(0) else { return Ok(expects_depth(db, written, out, view)) }
     let pair = PairView.from(syn, node, .Assign)
-    let Some(assign) = pair else { return expects_depth(db, written, out, view) }
+    let Some(assign) = pair else { return Ok(expects_depth(db, written, out, view)) }
     let named = if assign.left() is Some(left) {
         syn.kind(left) == .Name and syn.token_text(syn.main_token(left)) == "max_depth"
     } else {
         false
     }
-    let Some(value) = assign.right() else { return expects_depth(db, written, out, view) }
-    if args.count != 1 or not named or syn.kind(value) != .IntLit {
-        return expects_depth(db, written, out, view)
+    let Some(value) = assign.right() else { return Ok(expects_depth(db, written, out, view)) }
+    if args.count != 1 or not named { return Ok(expects_depth(db, written, out, view)) }
+    let depth = match depth_of(db, syn, spot, value)? {
+        .Number(n) => n,
+        .Failed => return Ok(false),
+        .NotNumber => return Ok(expects_depth(db, written, out, view)),
     }
-    let digits = syn.token_text(syn.main_token(value))
-    let depth = int_value(digits)
-    if depth is Some(n) and n >= 1 and n <= MAX_DEPTH as u128 { return true }
+    if depth >= 1 and depth <= MAX_DEPTH as i128 { return Ok(true) }
+    let shown = node_text(db, written, value)
     let message = text(
         db,
-        fmt("`max_depth` must be between 1 and 4294967295, found {}", digits).to_string(
+        fmt("`max_depth` must be between 1 and 4294967295, found {}", shown).to_string(
             db.ctx().alloc(),
         ),
     )
@@ -1085,7 +1088,34 @@ fn check_recursive(
         "out of range",
         "use a depth from 1 to 4294967295: `@recursive(max_depth = 64)`",
     )
-    false
+    Ok(false)
+}
+
+// What the written depth of `@recursive` is.
+const Depth = enum {
+    /// A whole number (any size up to `i128`; larger saturates).
+    Number(i128),
+    /// A value that is no integer: the form is wrong.
+    NotNumber,
+    /// A constant expression whose evaluation failed (reported there).
+    Failed,
+}
+
+// The depth `value` writes: an integer literal, else the constant it names, evaluated in the item
+// the attribute is on.
+fn depth_of(db: &Db(Host), syn: Syntax, spot: Spot, value: Node) Stop!Depth {
+    if syn.kind(value) == .IntLit {
+        let digits = syn.token_text(syn.main_token(value))
+        let most = int_value(digits) ?? return Ok(.Number(i128.MAX))
+        return Ok(.Number(if most > i128.MAX as u128 { i128.MAX } else { most.truncate(i128) }))
+    }
+    let env = spot.env ?? return Err(db.ctx().bug("sema.decl.attrs: a depth without its item"))
+    let offset = syn.offset_in_item(value)
+        ?? return Err(db.ctx().bug("sema.decl.attrs: a depth outside its item"))
+    let found = db.get(ConstValue, ConstKey { item: env, slot: .Expr(offset) })?
+    let Some(id) = found.value else { return Ok(.Failed) }
+    let .Int(int) = db.host().pool.value_key(id) else { return Ok(.NotNumber) }
+    Ok(.Number(int.bits.truncate(i128)))
 }
 
 const MAX_DEPTH: u64 = 4294967295

@@ -7,9 +7,16 @@
 // is how both the body checker (`Cx.ensure_facts`) and a declaration's derived members fill one:
 // the way rustc's `tcx.adt_def` is asked on demand, here once per type into a job-local table.
 
+import base.decl.DeclId
 import base.stop.Stop
 import sema.queries.checked.Checked
+import sema.queries.checked.ClosureCallee
+import sema.queries.checked.ClosureRaise
+import sema.queries.error_set.ErrorMember
+import sema.queries.error_set.ErrorSet
+import sema.queries.error_set.check_item
 import sema.queries.error_set.set_item
+import sema.queries.error_set.sort_members
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
 import sema.queries.key.Item
@@ -17,6 +24,7 @@ import sema.queries.key.TypeKey as QueryType
 import sema.queries.signature.Signature
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
+import types.facts.Case
 import types.facts.Marks
 import types.facts.Shape
 import types.facts.Table
@@ -99,6 +107,33 @@ fn facts_of(
     Ok(left_out)
 }
 
+/// The cases of the inferred set of the closure literal `closure`, from what its body has taken in
+/// so far (`raised`, and the sets of `callees` that no running check depends on), in `temp`.  The
+/// set is read from the check being made, since the closure's own function is in that check.
+pub fn closure_set_cases(
+    db: &Db(Host),
+    closure: DeclId,
+    raised: []ClosureRaise,
+    callees: []ClosureCallee,
+    temp: Allocator,
+) Stop![]Case {
+    var gathered = List(ErrorMember).init(temp)
+    defer gathered.deinit()
+    for held in raised {
+        if held.closure == closure { gathered.push(held.member())? }
+    }
+    for held in callees {
+        if held.closure != closure or runs_check(db, held.callee, temp)? { continue }
+        gathered.extend_from_slice(db.get(ErrorSet, held.callee)?.members)?
+    }
+    var cases = List(Case).init(temp)
+    errdefer cases.deinit()
+    for member in sort_members(db.host(), temp, gathered.as_slice())? {
+        cases.push(Case { name: member.variant, payload: member.payload, number: None })?
+    }
+    Ok(cases.leak())
+}
+
 // Whether the set of the function `start` depends on a check that is running: `start`'s own or a
 // callee's, through the sets that flow into its.  Asking the set then would close a cycle through
 // that check.
@@ -107,7 +142,7 @@ fn runs_check(db: &Db(Host), start: Item, temp: Allocator) Stop!bool {
     seen.push(start)?
     var next: usize = 0
     while next < seen.len() {
-        let item = *(seen.get(next) ?? return Ok(true))
+        let item = check_item(db.host(), *(seen.get(next) ?? return Ok(true)))?
         next += 1
         if db.is_computing(Checked, item)? { return Ok(true) }
         for callee in db.get(Checked, item)?.callees {

@@ -956,3 +956,131 @@ test "a `&mut` field passed for a `&mut` parameter is reborrowed" (env: &Env, di
     testing.expect_eq([]u8, "", output.stderr.as_slice())?
     testing.expect(output.status == ExitStatus.Exited(3))?
 }
+
+// `Err(.Name)` where no variant of that name was raised yet adds a member of the inferred set.
+const FRESH_ERRORS: []u8 =
+    "fn f(n: i32) !i32 {\n    if n < 0 { return Err(.Failed) }\n    if n > 9 { return Err(error.TooBig) }\n    Ok(n)\n}\n\nfn code(n: i32) i32 {\n    match f(n) {\n        Ok(v) => v,\n        Err(_) => 100,\n    }\n}\n\npub fn main() i32 { code(3) + code(-1) + code(12) }\n"
+
+test "Err(.Name) with no variant of that name raised yet is a fresh member of the inferred set" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_source(env, &dir, FRESH_ERRORS)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(203))?
+}
+
+// A closure written `!T` has an inferred set of its own: `Err(.Name)`, `error.Name` and `?` fill it.
+const CLOSURE_SETS: []u8 =
+    "fn pick(n: i32) !i32 {\n    if n % 2 == 1 { return Err(.Odd) }\n    Ok(n)\n}\n\nfn code(n: i32) i32 {\n    let f = fn (v: i32) !i32 {\n        if v < 0 { return Err(.Negative) }\n        if v > 9 { return Err(error.Big) }\n        Ok(v)\n    }\n    match f(n) {\n        Ok(v) => v,\n        Err(_) => 10,\n    }\n}\n\nfn twice(n: i32) i32 {\n    let f = fn |n| () !i32 {\n        let v = pick(n)?\n        Ok(v * 2)\n    }\n    match f() {\n        Ok(v) => v,\n        Err(_) => 50,\n    }\n}\n\npub fn main() i32 { code(3) + code(-1) + code(12) + twice(4) + twice(5) }\n"
+
+test "a closure written !T infers its own error set" (env: &Env, dir: TempDir) {
+    let output = run_source(env, &dir, CLOSURE_SETS)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(81))?
+}
+
+// `@recursive(max_depth = ..)` takes an operator expression of constants.
+const RECURSIVE_COMPUTED: []u8 =
+    "const DEPTH: u32 = 4\n\n@recursive(max_depth = DEPTH * 2 + 1)\nfn walk(n: u32) !u32 {\n    if n == 0 { return Ok(0) }\n    let r = walk(n - 1)?\n    Ok(r + 1)\n}\n\npub fn main() i32 {\n    let _ = walk(3)\n    7\n}\n"
+
+test "an @recursive depth that is an operator expression of constants runs" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_source(env, &dir, RECURSIVE_COMPUTED)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(7))?
+}
+
+test "an @recursive depth that is a constant of another type is reported" (alloc: Allocator) {
+    defer var text = List(u8).init(alloc)
+    let source =
+        "const TEXT = \"x\"\n\n@recursive(max_depth = TEXT)\nfn walk(n: u32) !u32 { Ok(n) }\n\npub fn main() i32 {\n    let _ = walk(1)\n    0\n}\n"
+    let object = object_of(alloc, source, &mut text)?
+    if object is Some(bytes) { bytes.deinit() }
+    testing.expect(
+        mem.index_of_slice(u8, text.as_slice(), "`@recursive` expects `max_depth = N`") is Some(_),
+    )?
+}
+
+// `build_variant(v)` and `build_variant(v, payload)` make the enum value of a variant row.
+const BUILD_VARIANT: []u8 =
+    "import std.meta.build.build_variant\n\nconst E = enum { A, B(u32), C }\n\nfn make(word: []u8) ?E {\n    comptime for v in E.variants {\n        if word == v.name {\n            return comptime if v.has_payload { Some(build_variant(v, 5u32)) } else { Some(build_variant(v)) }\n        }\n    }\n    None\n}\n\npub fn main() i32 {\n    let b = make(\"B\") ?? E.C\n    let c = make(\"C\") ?? E.A\n    let n = match b { E.B(n) => n, _ => 0 }\n    let m = match c { E.C => 10u32, _ => 0 }\n    (n + m).truncate(i32)\n}\n"
+
+test "build_variant makes a value of the variant a row names" (env: &Env, dir: TempDir) {
+    let output = run_source(env, &dir, BUILD_VARIANT)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(15))?
+}
+
+// `Err(e)` where `E!T` is expected lifts `e` through the `@from` variant of `E`.
+const ERR_LIFT: []u8 =
+    "const Low = enum { Bad }\nconst High = enum {\n    @from Wrapped(Low),\n    Other,\n}\n\nfn f(b: bool) High!i32 {\n    if b { return Err(Low.Bad) }\n    Ok(1)\n}\n\npub fn main() i32 {\n    match f(true) {\n        Err(High.Wrapped(_)) => 7,\n        _ => 0,\n    }\n}\n"
+
+test "`Err(e)` where `E!T` is expected lifts `e` through the `@from` variant of `E`" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_source(env, &dir, ERR_LIFT)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(7))?
+}
+
+// A wrapping operator of untyped numbers wraps at the width it is given.
+const WRAPPING_LITERALS: []u8 =
+    "fn take(x: usize) usize { x }\n\npub fn main() i32 {\n    let a = take(0 -% 1)\n    let b: u8 = 0 -% 1\n    (a == usize.MAX and b == 255) as i32 + 6\n}\n"
+
+test "a wrapping operator of untyped numbers wraps at the width it is given" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_source(env, &dir, WRAPPING_LITERALS)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(7))?
+}
+
+// An untyped `if` argument takes the type its member parameter has.
+const IF_ARGUMENT: []u8 =
+    "import std.sync.Atomic\n\nfn flag() bool { true }\n\npub fn main() i32 {\n    let a = Atomic(u32).init(0)\n    defer a.deinit()\n    a.store(if flag() { 7 } else { 0 }, .SeqCst)\n    a.load(.SeqCst).truncate(i32)\n}\n"
+
+test "an untyped `if` argument takes the type its member parameter has" (env: &Env, dir: TempDir) {
+    let output = run_source(env, &dir, IF_ARGUMENT)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(7))?
+}
+
+// A struct whose linear field releases through `close` derives its release.
+const CLOSE_FIELD: []u8 =
+    "import std.fiber\nimport std.mem\n\nconst Holder = linear struct { s: ?fiber.Scheduler }\n\npub fn main() i32 {\n    if mem.disposable(Holder) { 7 } else { 0 }\n}\n"
+
+test "a struct whose linear field releases through `close` derives its release" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_source(env, &dir, CLOSE_FIELD)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(7))?
+}
+
+// A closure bound for a later run-time argument beside explicit type arguments.
+const BOUND_AFTER_ARGUMENT: []u8 =
+    "fn apply(comptime T: type, x: T, comptime F: fn(T) T, f: F) T { f(x) }\n\npub fn main() i32 { apply(i32, 20, fn (v) { v + 1 }) }\n"
+
+test "a closure bound for a later run-time argument beside explicit type arguments runs" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_source(env, &dir, BOUND_AFTER_ARGUMENT)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(21))?
+}

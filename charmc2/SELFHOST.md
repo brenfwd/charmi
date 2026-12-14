@@ -440,3 +440,31 @@ Other directories (`charmc test --no-cache charmc2/src/DIR`, one at a time), wha
 6. `cir`: a closure literal with a written inferred set `fn (..) !void { .. }` is T0907 ("written only as the result of a function"); `expect` in such a closure body is then C0003.
 7. `analysis`: "a file outside every source root" (the directory has files that are no test); probe per file.
 8. A file with no `test` block prints nothing (`charmc test base/testctx.charmi`): exit 0, no "0 passed" line.
+
+### rw-sw9a
+
+Fixed, each with a test: `Err(.Name)` / `Err(error.Name)` with no variant of that name raised yet is a fresh member of the inferred set (`types.key.NAMED_ERROR_SOURCE` is its source; `Conv.ErrName(name)`; fixture `body/named_errors`, `compile_test`); a closure bound for a later run-time argument beside explicit type arguments (`generic_call.bound_closure` checks the earlier run-time arguments first; `compile_test`); `@recursive(max_depth = CONST)` reads the named constant (`attrs.depth_of`, fixture `decl/recursive_depth`; an operator expression is "not implemented: an `@recursive` depth that is computed", because it is checked in the function's own context and cycles through its signature; a non-integer constant also cycles, a next stop).
+
+Not done: item 6 (a closure literal with a written `!void`): needs an inferred set per closure (a nominal set keyed by the closure's declaration, its members from the closure body's `raised`/`flows_from` kept in `Check`, `error_set` for a closure item, lowering input), and `error.Name` as a free expression (only inside `Err(..)` now).
+
+Stops now (`charmc test --no-cache charmc2/src/DIR`):
+- `source`: 8 errors: P0001 range proofs (rw-sw9b's summaries), L0101/L0004 at `fsloader:102` (`read_link` result consumed in a `match` on a temporary).
+- `jobs`: 6 errors: `job.charmi:392` `AllocError` where `Stop` is wanted (`?` conversion), `queues.charmi:102` private `len` of a `List` through a `Mutex` guard, `slots.charmi:254` `u32` vs `i32` literal, C0005 `push` in `std/collections.charmi:283`, `InitError.Io` payload (`std/fiber.charmi:811`), `-1` as `usize` (`std/time.charmi:214`).
+- `cir`: 28 errors: T0907 for `fn (..) !void` closures, `error.Name` outside `Err(..)`, C0003 `expect` in those closures.
+
+### rw-sw10
+
+Fixed, each with a test (`compile_test`, fixture `body/closure_sets`):
+
+- A closure literal written `!T` has an inferred error set of its own: a nominal `ErrorSet` keyed by the closure's declaration (`identity.closure_result`), its members and callees kept per closure in `Check.closure_raised` / `closure_callees` (`Cx.raise` / `flows_from` route by the running body's `BodyFrame.set_of`), served by the `error_set` query for a closure item (`error_set.check_item` maps it to the holding function's check, `own_sources`), and defined into the check's facts when the body ends (`Cx.settle_closure_set`).  `error.Name` and `Err(.Name)` in the closure body fill it; `?` of a callee's set flows in.  `error.Name` as a free expression (outside `Err(..)`) is still open.
+- `@recursive(max_depth = DEPTH * 2 + 1)`: an attribute argument is checked without binding the function's parameters (`body/job.expression_in`), so no cycle through the signature; a non-integer constant is the T0001 of the form.  The `decl` fixture harness stands in for `const_value`, so both forms are tested through `compile_test`.
+- `std.meta.build.build_variant(v)` / `(v, payload)` (`body/build_variant`), a wrapping operator of untyped numbers wraps at the expected width (`0 -% 1` as `usize`), an untyped `if` argument takes the type of a member of a type function's argument (`a.store(if c { 1 } else { 0 }, ..)`, `generic_call.enclosing_type`), `Err(e)` lifts `e` through the `@from` variant of the expected `E` (`construct.lifted`), a linear field releasing through an `@release close` counts for the derived release (spec 4.9 rule 3; `Scheduler`), and `jobs/queues.charmi` read the private `List.len`.
+- (c) A bare variant before a closure bound: not done (still the named stub in `generic_call.check_before_closure`).
+
+Stops now (`charmc test --no-cache charmc2/src/DIR`):
+
+| dir | stop |
+|---|---|
+| `cir` | not implemented: embedded files (`@embed_dir`, rw-sw9b); the `build_variant` errors are gone |
+| `jobs` | one error: `map_err(InitError.Io)` (`std/fiber.charmi:811`): a variant with a payload named without a call is a function (spec 5.1); needs a derived function per variant |
+| `source` | P0001 range proofs (rw-sw9b); L0101 and L0004 at `fsloader:102`: `let x = r else \|_\| {..}` on a linear `E!T` temporary, `lower/pattern` destructures the subject on the failing path before the `else` block binds it (`write_decision` `.Fail`, `otherwise_block`), and the hidden `held` local of `site.else_part` is never consumed |
