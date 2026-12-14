@@ -178,6 +178,23 @@ N0001 on `TargetOs`:
   (`self.write_all(..)`, `body/method.default_sibling_call`) make it (`body/generic_call.default_call`); a `dyn` method
   table slot is filled by the same instance (`driver/build/compile.default_instance`).  `dyn I(value)` builds a view
   (`body/view.view_value`).  Open: `W.method(x)` on a type-valued parameter or local is N0004 "no method on type `type`".
-- Open (blocks `examples/01_hello.charmi`): the `Checked` of the instance of `std.str.format::Formatted.write_to` is
-  `failed` with no diagnostic (`wire/body.lower_item` gives no function; `object.name_callee` then stops "the native
-  back end for a generic instance").  A plain `charmc check` of the program is clean.  Find the silent `cx.fail()`.
+- Done: the silent `failed` of `Formatted.write_to` was a constant of a type function's type (`const SHAPE = parsed(F).0`
+  read as `Self.SHAPE`): it was checked as a plain declaration, where the function's parameters are unbound, and
+  its report was lost.  `Self.N` on a type a type function made is now the instance `(N, the type's arguments)`
+  (`body/names.constant_item`; `body/job.check_here` checks it as a constant, `constant_body` binds the enclosing
+  parameters; `wire/body.head_of`).  A constant that is a type body keeps its plain declaration.  Found by marking each silent
+  `error_node` with its position (probe, removed): `cx.fail()` itself is by design silent when the failure's owner
+  reported it (an instance's signature, a default); the lost report here was the unbound parameter's.
+- Done: `@field(x, name)` with a name computed at compile time (`A.fields[i].name`, `body/builtin_calls.field_of`
+  via `region.leaf_value`); a field of a constant struct or tuple is a constant (`body/place.folded_field`: `sl.spec`
+  for a `comptime for` variable); a variant pattern written through a module path (`utf8.Piece.Valid(v)`,
+  `sema/pattern/check.names_in_module`); `cir/program.constants` counts a slice constant's frozen object; a stop in the
+  object phase names the function (`Findings.lowering`, `compile.name_lowering`).
+- Open: a type function's argument is not converted to the parameter's type (`Box(5)` for `comptime K: usize` is
+  an `i32`: `tyexpr/calls.argument` reads `.Expr(offset)` with no target type); write `5usize` until a typed slot exists.
+- Open: `io.println(out, "Hello")` (the `Writer.println` macro) stops in `main`'s lowering "an operand without a
+  type": the tail `f()` of a `!void` function where `f` returns `io.IoError!void` (inferred error set fed by
+  a call; `fn h() !void { f()? }` stops "facts.Table: a type that was not defined" in the native back end).
+  `env.println("Hello")` builds and prints.  `println("a {}", 1)`: the argument is checked against `Range(u32, 2, 37)`
+  at `std/str/format.charmi:1314` (T0001, an integer constant for a ranged `u32`).  `W.method(x)` on a type-valued
+  parameter (N0004) is not on this path and is still open.
