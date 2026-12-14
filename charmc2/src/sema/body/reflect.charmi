@@ -15,15 +15,20 @@ import base.stop.Stop
 import sema.body.block.type_of
 import sema.body.literal.token_symbol
 import sema.body.reflect_rows.Typed
+import sema.body.reflect_rows.empty_text
 import sema.body.reflect_rows.fields_of
 import sema.body.reflect_rows.kind_of
 import sema.body.reflect_rows.name_of
+import sema.body.reflect_rows.no_rows
 import sema.body.reflect_rows.variants_of
+import sema.body.scalars.plain_string
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.queries.key.TypeKey as QueryType
 import sema.queries.layout_of.LayoutOf
 import sema.queries.member.MemberKey
+import sema.queries.satisfies.Pair
+import sema.queries.satisfies.Satisfies
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.tt.ids.NodeId
 import sema.tt.node.Const
@@ -41,6 +46,7 @@ import types.key.FloatKind
 import types.key.FloatValue
 import types.key.IntKind
 import types.key.IntValue
+import types.key.TYPE
 import types.key.TypeId
 import types.key.USIZE
 import types.key.ValueId
@@ -59,12 +65,72 @@ pub fn reflect_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!?NodeId
     let member = cx.source().syntax.token_text(name)
     // A type parameter's layout and integer limits are known per instance: the definition check treats
     // them as opaque (6.2).
-    if is_per_instance(member) and cx.pool().type_key(ty) is .Param(_) {
+    if (is_per_instance(member) or
+        member == "child" or
+        member == "fields" or
+        member == "variants") and
+        cx.pool().type_key(ty) is .Param(_) {
         return Ok(Some(cx.unknown_node(at)?))
     }
     let Some(value) = member_value(cx, ty, member)? else { return Ok(None) }
     let made = cx.node(value.ty, at, .Const(Const { value: value.value, decl: None }))?
     Ok(Some(cx.convert(made, want)?))
+}
+
+/// `T.has("name")` and `T.satisfies(I)` at `at`, converted to `want`, when `T` is a type known now
+/// and no associated item of it has that name; `None` otherwise.  `has` is true when `T` declares an
+/// associated item or method of that name, `satisfies` when it fills the interface `I`.
+pub fn reflect_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    callee: Node,
+    args: []Node,
+    want: Expect,
+) Stop!?NodeId {
+    let (base, name) = {
+        let Some(view) = FieldView.from(cx.source().syntax, callee) else { return Ok(None) }
+        (view.base() ?? return Ok(None), view.name())
+    }
+    let which = cx.source().syntax.token_text(name)
+    if args.len != 1 or (which != "has" and which != "satisfies") { return Ok(None) }
+    let only = *(args.get(0) ?? return Ok(None))
+    let Some(ty) = known_type(cx, base)? else { return Ok(None) }
+    if has_associated(cx, ty, name)? { return Ok(None) }
+    if cx.pool().type_key(ty) is .Param(_) {
+        check_loosely_one(cx, only, which == "satisfies")?
+        return Ok(Some(cx.unknown_node(at)?))
+    }
+    let held = if which == "has" { declares(cx, ty, only)? } else { fills(cx, ty, only)? }
+    let Some(answer) = held else { return Ok(None) }
+    let value = flag(cx, answer)?
+    let made = cx.node(value.ty, at, .Const(Const { value: value.value, decl: None }))?
+    Ok(Some(cx.convert(made, want)?))
+}
+
+// The argument of a call on a type parameter, which the definition check does not decide: a type
+// is read (its problems are reported), a string is left alone.
+fn check_loosely_one(@noescape cx: &mut Cx, arg: Node, is_type: bool) Stop!void {
+    if is_type { _ = type_of(cx, arg)? }
+    Ok()
+}
+
+// Whether `ty` declares the associated item or method named by the string literal `arg`; `None`
+// when the argument is no plain string literal.
+fn declares(@noescape cx: &mut Cx, ty: TypeId, arg: Node) Stop!?bool {
+    if cx.source().syntax.kind(arg) != .StrLit { return Ok(None) }
+    defer var text = List(u8).init(cx.scratch())
+    if not plain_string(cx, arg, &mut text)? { return Ok(None) }
+    if not (cx.pool().type_key(ty) is .Nominal(_)) { return Ok(Some(false)) }
+    let name = cx.ctx().symbols.intern(text.as_slice())?
+    let found = cx.member(MemberKey { ty, name, on_type: true })?
+    Ok(Some(not (found.found is .None(_))))
+}
+
+// Whether `ty` satisfies the interface the type expression `arg` names.
+fn fills(@noescape cx: &mut Cx, ty: TypeId, arg: Node) Stop!?bool {
+    let iface = type_of(cx, arg)?
+    if iface == ERROR { return Ok(None) }
+    Ok(Some(*cx.db().get(Satisfies, Pair { ty, iface })? is .Yes(_)))
 }
 
 // The type the expression `base` stands for, known now: a primitive's name, a declared type's, a
@@ -170,8 +236,18 @@ fn is_per_instance(name: []u8) bool {
 fn member_value(@noescape cx: &mut Cx, ty: TypeId, name: []u8) Stop!?Typed {
     if name == "name" { return Ok(Some(name_of(cx, ty)?)) }
     if name == "kind_of" { return kind_of(cx, ty) }
-    if name == "fields" { return fields_of(cx, ty) }
-    if name == "variants" { return variants_of(cx, ty) }
+    if name == "fields" {
+        return if fields_of(cx, ty)? is Some(rows) { Ok(Some(rows)) } else { no_rows(cx, "Field") }
+    }
+    if name == "variants" {
+        return if variants_of(cx, ty)? is Some(rows) {
+            Ok(Some(rows))
+        } else {
+            no_rows(cx, "Variant")
+        }
+    }
+    if name == "child" { return child_of(cx, ty) }
+    if name == "unit" { return unit_of(cx, ty) }
     if name == "linear" { return Ok(Some(flag(cx, cx.is_linear(ty)?)?)) }
     if name == "size" or name == "align" {
         let Sized.Fits(layout) = *cx.db().get(LayoutOf, QueryType.from(ty))? else {
@@ -223,6 +299,29 @@ fn float_member(@noescape cx: &mut Cx, ty: TypeId, kind: FloatKind, name: []u8) 
         ty,
         value: host.pool.intern_value(cx.ctx(), host.decls, .Float(FloatValue { ty, bits }))?
     }))
+}
+
+// `T.child`: the element of an array, slice or vector, the target of a reference or pointer.
+fn child_of(@noescape cx: &mut Cx, ty: TypeId) Stop!?Typed {
+    let element = match cx.pool().type_key(ty) {
+        .Array(key) => key.of,
+        .Slice(key) => key.of,
+        .Vector(key) => key.of,
+        .Ref(key) => key.to,
+        .Ptr(key) => key.to,
+        _ => return Ok(None),
+    }
+    let host = cx.host()
+    Ok(Some(Typed {
+        ty: TYPE,
+        value: host.pool.intern_value(cx.ctx(), host.decls, .Type(element))?
+    }))
+}
+
+// `T.unit`: "" for a type that is no unit of measure.  A unit's own spelling is not answered yet.
+fn unit_of(@noescape cx: &mut Cx, ty: TypeId) Stop!?Typed {
+    if cx.pool().type_key(ty) is .Units(_) { return Ok(None) }
+    Ok(Some(empty_text(cx)?))
 }
 
 // `BITS`, `signed`, `MIN` and `MAX` of an integer type (untyped integers, 3.2).
