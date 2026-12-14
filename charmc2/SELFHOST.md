@@ -381,3 +381,20 @@ Still stopping, repros:
 - `symbols`: P0001 in `std.testing` `push_hex`.  Repro: the loop `while n < 32 and (x != 0 or n < width) { let d = (x % 16).truncate(u8)  if d < 16 { digits[n] = 1 }  n += 1  x = x / 16 }` followed by `while n > 0 { n -= 1  last = digits[n] }`; without the `if` in the first body the index is proven (`analysis/ranges` loses `n <= 32` at the exit when the body has a diamond).
 - Programs that use std print `cannot start: no thread with the main stack`: not reached this lane.
 
+
+### rw-sweep6
+
+Base sweep (`charmc test --no-cache charmc2/src/base/F.charmi`, `CHARMI_STDLIB=$PWD/std`), whole directory: pass `bitset bytes counted id kept once pile pin racekit stop store sym table text typed` (15; `kept`, `pin`, `racekit` have no test blocks).  Fail: `ctx`, `testctx` (L0002), `decl` (link: `blake2b_*`), `hash` and `slots` (link: `CompileError`), `symbols` (P0001).  Fixed, each with a test:
+
+- A compile-time expression of a type function's member read the type's arguments as unbound (`pub fn get(self: &Self) &[N]u8`: the instance's signature was silently `ERROR`, so `a.get()` typed as an error and `@type_of(*g)` then reported C0003): `body/job.bind_item_params` binds the enclosing type function's arguments for an instance (test `compile_test` "a method of a type function reads the type's arguments in an array length").  The `Dig(N)` repro of the last notes was this, plus a stale incremental `queries` cache of a same-named module (a file edited under one module name replays old query results: probe with a fresh file name or `--no-cache`).
+- A `match` statement in a `void` position takes `void` for its arms as an `if` does (`block.statement`): `match a { A => { c.f() }, _ => {} }` as the tail of a `void` function.
+- The "items without syntax" stop was the driver asking for the body of a host builtin (`builtin::CompileError`, a call left in the dead branch of a `comptime if`): `compile.enqueue_callees` skips what `builtin_ops.op_of` names.
+- Linking: `link_program` links `libcrypto.a` of the newest `awslc-*-x86_64-*` entry beside the C library in the cache (`toolchain.find_crypto_archive`), always (the linker takes only the members used).  `blake2b_*` (std.blake2_raw, `libblake2.a`) is not wired: `decl` stops there; `@link` names are not read yet (the driver passes `links: ["crypto"]` by itself).
+- A query that recomputes to another result now names the query in the ICE (`db.recompute`).
+
+Still stopping:
+
+- `CompileError` undefined (`hash`, `slots`; repro two `std.testing.expect_eq` instances, `u8` then `[]u8`): the first instance's `comptime if not T.linear and eq_kind(T) == 0 { @compile_error(..) }` guard decides wrongly for the second.  Standalone: `fn base(comptime T: type) comptime_int { comptime if T.kind_of == .Int { return 1 }  0 }`, `fn kind(comptime T: type) comptime_int { comptime if T.kind_of == .Slice { comptime if base(T.child) > 0 { return 3 }  return 7 }  base(T) }`, `fn guard(comptime T: type, x: T) u32 { comptime if kind(T) == 7 { @compile_error("seven") }  1 }`, `main` = `guard([]u8, "a")`: C0005 "seven" (`> 0` fails, `== 1` or `>= 1` passes: the result depends on the build, so look for an uninitialised read in region evaluation; the ICE "a query's result changed although nothing it read did" shows the same impurity).  Making `region_name` carry the item's instance did not change it.
+- `ctx`, `testctx`: L0002 unchanged (two calls of a `comptime`-parameter function with a linear `defer var`).
+- `symbols`: P0001 in `push_hex` (range analysis loses `n <= 32` when the loop body has an `if`) unchanged.
+- "cannot start: no thread with the main stack" not reproduced: programs using `std` print and run (`std.testing` tests pass).
