@@ -1,0 +1,112 @@
+// sema.body.reflect: the reflection members of a type known now (`u8.MAX`, `T.size`).
+//
+// Exports, each imported by name (`import sema.body.reflect.reflect_value`): `reflect_value`.
+//
+// `T.NAME` where `T` is a primitive type's name or a name bound to a type (a compile-time
+// parameter, a loop variable of `comptime for`) and NAME a member of spec 3.2: `MIN`, `MAX`, `BITS`
+// and `signed` of an integer type, `size` and `align` of a type with a layout, `linear`.  The member
+// is a constant of the checked code: reflection reads the pool and the layout, never run-time
+// state.  An associated item of a declared type wins over these members (3.2), so a name that
+// resolves to a declaration is the caller's (`sema.body.literal.type_member`); other members
+// (`fields`, `variants`, `kind_of`, ..) are not answered yet and fall through to the caller's N0004.
+
+import base.stop.Stop
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.queries.key.TypeKey
+import sema.queries.layout_of.LayoutOf
+import sema.tt.ids.NodeId
+import sema.tt.node.Const
+import sema.tyexpr.names.primitive
+import syntax.tree.Node
+import syntax.view.FieldView
+import types.key.BOOL
+import types.key.BigValue
+import types.key.COMPTIME_INT
+import types.key.IntKind
+import types.key.IntValue
+import types.key.TypeId
+import types.key.TypeKey as KeyKind
+import types.key.USIZE
+import types.key.ValueId
+import types.key.ValueKey
+import types.layout.Sized
+
+/// `T.member` at `at` converted to `want`, when `T` is a type known now and the member one of the
+/// above; `None` otherwise.
+pub fn reflect_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!?NodeId {
+    let Some(view) = FieldView.from(cx.source().syntax, at) else { return Ok(None) }
+    let Some(base) = view.base() else { return Ok(None) }
+    let Some(ty) = known_type(cx, base) else { return Ok(None) }
+    let member = cx.source().syntax.token_text(view.name())
+    let Some(value) = member_value(cx, ty, member)? else { return Ok(None) }
+    let made = cx.node(value.ty, at, .Const(Const { value: value.value, decl: None }))?
+    Ok(Some(cx.convert(made, want)?))
+}
+
+// A frozen value and its type.
+const Typed = struct {
+    ty: TypeId,
+    value: ValueId,
+}
+
+// The type the name `base` stands for: a primitive's name, or a name bound to a type constant.
+fn known_type(cx: &Cx, base: Node) ?TypeId {
+    if cx.source().syntax.kind(base) != .Name { return None }
+    if cx.binding(base) is Some(.Const(value)) {
+        let ValueKey.Type(ty) = cx.host().pool.value_key(value) else { return None }
+        return Some(ty)
+    }
+    if cx.binding(base) is Some(_) { return None }
+    primitive(cx.source().syntax.token_text(cx.source().syntax.main_token(base)))
+}
+
+// The constant the member `name` of `ty` is, or `None` when it is not one answered here.
+fn member_value(@noescape cx: &mut Cx, ty: TypeId, name: []u8) Stop!?Typed {
+    if name == "linear" { return Ok(Some(flag(cx, cx.is_linear(ty)?)?)) }
+    if name == "size" or name == "align" {
+        let Sized.Fits(layout) = *cx.db().get(LayoutOf, TypeKey.from(ty))? else { return Ok(None) }
+        let bytes = if name == "size" { layout.size as u128 } else { layout.align as u128 }
+        return Ok(Some(number(cx, USIZE, bytes)?))
+    }
+    let KeyKind.Int(kind) = cx.pool().type_key(ty) else { return Ok(None) }
+    int_member(cx, kind, name)
+}
+
+// `BITS`, `signed`, `MIN` and `MAX` of an integer type (untyped integers, 3.2).
+fn int_member(@noescape cx: &mut Cx, kind: IntKind, name: []u8) Stop!?Typed {
+    if name == "BITS" { return Ok(Some(number(cx, COMPTIME_INT, kind.bits() as u128)?)) }
+    if name == "signed" { return Ok(Some(flag(cx, kind.signed())?)) }
+    if name == "MAX" or name == "MIN" { return Ok(Some(limit(cx, kind, name == "MAX")?)) }
+    Ok(None)
+}
+
+// The largest or smallest value of an integer type, as a `comptime_int`.
+fn limit(@noescape cx: &mut Cx, kind: IntKind, largest: bool) Stop!Typed {
+    let bits = kind.bits()
+    if kind.signed() {
+        let half = (1 as u128).shl_wrapping(bits - 1)
+        return number(cx, COMPTIME_INT, if largest { half - 1 } else { (0 as u128) -% half })
+    }
+    if not largest { return number(cx, COMPTIME_INT, 0) }
+    if bits < u128.BITS { return number(cx, COMPTIME_INT, (1 as u128).shl_wrapping(bits) - 1) }
+    let host = cx.host()
+    let top = BigValue { negative: false, limbs: &[u64.MAX, u64.MAX] }
+    Ok(Typed {
+        ty: COMPTIME_INT,
+        value: host.pool.intern_value(cx.ctx(), host.decls, .Big(top))?
+    })
+}
+
+// A `bool` constant.
+fn flag(@noescape cx: &mut Cx, held: bool) Stop!Typed {
+    let host = cx.host()
+    Ok(Typed { ty: BOOL, value: host.pool.intern_value(cx.ctx(), host.decls, .Bool(held))? })
+}
+
+// An integer constant of type `ty`.
+fn number(@noescape cx: &mut Cx, ty: TypeId, bits: u128) Stop!Typed {
+    let host = cx.host()
+    let value = host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty, bits }))?
+    Ok(Typed { ty, value })
+}
