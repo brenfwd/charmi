@@ -37,17 +37,36 @@ import sema.consteval.target_facts.fact_of
 import sema.consteval.target_facts.feature_fact
 import sema.consteval.target_facts.feature_help
 import sema.queries.host.Host
+import sema.queries.instance.Instance
 import sema.queries.key.DeclKey
+import sema.queries.key.InstanceKey
 import sema.queries.key.TypeKey
 import sema.queries.layout_of.LayoutOf
+import sema.queries.signature.FnSig
 import sema.queries.signature.Signature
 import sema.query.db.Db
 import source.span.Span
 import std.str.fmt
 import types.key.FnRef
+import types.key.FnValue
+import types.key.InstanceKey as PoolInstanceKey
 import types.key.TypeId
 import types.key.ValueId
 import types.layout.Sized
+
+/// How the run asks to be made again with the function it just named (`Reach.want`).  The
+/// interpreter hands a host's stop back unchanged; `sema.consteval.eval` consumes it.
+pub const RESTART: Stop = Stop.Cancelled
+
+// The compile-time parameters of a function as the bits of its arguments' positions.
+fn template_mask(sig: &FnSig) u64 {
+    var mask: u64 = 0
+    if sig.is_macro { return mask }
+    for (i, param) in sig.params.enumerate() {
+        if param.is_comptime { mask |= 1u64.shl_wrapping(i as u64) }
+    }
+    mask
+}
 
 // The help of a `@compile_error` that gives none.
 const REACHED_HELP: []u8 =
@@ -86,6 +105,7 @@ pub const QueryHost = struct {
         let sig = self.db.get(Signature, DeclKey.from(decl))?
         if sig.is_extern { return Ok(.Extern) }
         if not sig.has_body { return Ok(.Answered) }
+        if template_mask(sig) != 0 { return Ok(.Template(template_mask(sig))) }
         Err(ctx.unimplemented("compile-time calls through values the code computes"))
     }
 
@@ -209,10 +229,29 @@ pub const QueryHost = struct {
         Ok(.Failed(made.finish()))
     }
 
-    /// Not answered yet.
+    /// The instance of the template `name` for `args`, the compile-time arguments the run computed
+    /// (a call the checker left to the interpreter, `sema.body.generic_call`).  The instance's code is
+    /// in the set the run started with, or the run stops with `RESTART` and runs again with it.
     pub fn instance(self: &QueryHost, ctx: &Ctx, name: ValueId, args: []ValueId) Stop!ValueId {
-        _ = (self, name, args)
-        Err(ctx.unimplemented("generic calls whose compile-time arguments the code computes"))
+        let host = self.db.host()
+        let .Fn(made) = host.pool.value_key(name) else {
+            return Err(ctx.bug("comptime: a template that is no function reference"))
+        }
+        let FnRef.Decl(template) = made.target else {
+            return Err(ctx.bug("comptime: a template that is an instance"))
+        }
+        let id = host.pool.intern_instance(host.decls, PoolInstanceKey { template, args })?
+        let found = self.db.get(Instance, InstanceKey.from(id))?
+        let ty = found.ty ?? return Err(ctx.unimplemented("a deferred call whose instance failed"))
+        let function = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
+            ty,
+            target: .Instance(id)
+        }))?
+        if self.reach.find(function) is None {
+            self.reach.want(function)
+            return Err(RESTART)
+        }
+        Ok(function)
     }
 
     /// The layout of `ty` on the session's target.

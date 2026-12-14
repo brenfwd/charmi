@@ -27,6 +27,7 @@ import interp.run.run
 import interp.trap.Quotas
 import sema.consteval.answers.Answers
 import sema.consteval.host.QueryHost
+import sema.consteval.host.RESTART
 import sema.consteval.reach.Reach
 import sema.queries.host.Host
 import sema.queries.target.session_target
@@ -180,8 +181,44 @@ fn run_reach(
     answers: ?dyn &Answers,
     reach: &mut Reach,
 ) Stop!Evaluation {
-    reach.close(db)?
-    if reach.failed { return Ok(.Failed(None)) }
+    loop {
+        reach.close(db)?
+        if reach.failed { return Ok(.Failed(None)) }
+        match attempt(db, home, entry, args, answers, reach)? {
+            .Done(evaluation) => return Ok(evaluation),
+            .Again => add_wanted(db, reach)?,
+        }
+    }
+}
+
+// How one run of the interpreter ended.
+const Attempt = enum {
+    /// Its outcome.
+    Done(Evaluation),
+    /// It asked for a function the set lacked (`QueryHost.wanted`): add it and run again.
+    Again,
+}
+
+// Adds the function the last run asked for.  An evaluation is a function of its code, so the run
+// that follows is the same one with the function in the set: it asks for one function at a time.
+fn add_wanted(db: &Db(Host), reach: &mut Reach) Stop!void {
+    let name = reach.take_wanted()
+        ?? return Err(db.ctx().bug("consteval: a run asked again for nothing"))
+    reach.include(db, name)?
+    if reach.find(name) is None and not reach.failed {
+        return Err(db.ctx().bug("consteval: a function asked for has no code"))
+    }
+    Ok()
+}
+
+fn attempt(
+    db: &Db(Host),
+    home: DeclId,
+    entry: ValueId,
+    args: []ValueId,
+    answers: ?dyn &Answers,
+    reach: &Reach,
+) Stop!Attempt {
     let target = session_target(db)?
     let types = reach.types(db)
     let host = QueryHost { db, reach, home, answers }
@@ -194,12 +231,16 @@ fn run_reach(
         target: &target,
         observe: &[],
     }
-    match run(db.ctx(), types, view, &request)? {
-        .Value(done) => Ok(.Value(done.value)),
-        .Failed(failure) => {
+    match run(db.ctx(), types, view, &request) {
+        Ok(.Value(done)) => Ok(.Done(.Value(done.value))),
+        Ok(.Failed(failure)) => {
             let word = target.pointer_bytes().truncate(u8)
             let env = Env { types, host: view, mode: Mode.CompileTime, word }
-            Ok(.Failed(Some(diagnostic(db.ctx(), env, &failure)?)))
+            Ok(.Done(.Failed(Some(diagnostic(db.ctx(), env, &failure)?))))
+        },
+        Err(stop) => {
+            if stop == RESTART and reach.has_wanted() { return Ok(.Again) }
+            Err(stop)
         },
     }
 }
