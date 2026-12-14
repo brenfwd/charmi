@@ -24,7 +24,7 @@
 // A method call passes the receiver (checked, converted to the method's `self`) and skips that
 // parameter; the arguments of a type function the callee is a member of come first in the instance's.
 // Not here yet, each named by `unimplemented`: a member called by name, a parameter bounded by an
-// interface, a parameter whose type is another parameter's value, inferred error sets, and the
+// interface, inferred error sets, and the
 // type of an argument read through a type constructor (`xs: &mut List(T)`).
 
 import base.decl.DeclId
@@ -39,6 +39,7 @@ import sema.body.callee.count_report
 import sema.body.callee.finish_call
 import sema.body.callee.function_label
 import sema.body.macro_body.in_macro_body
+import sema.body.template.is_closure_bound
 import sema.body.unsatisfied.require_satisfies
 import sema.body.words.Report
 import sema.body.words.copied
@@ -51,6 +52,7 @@ import sema.ctx.expect.Why
 import sema.generic.infer.Source
 import sema.generic.infer.TypeParams
 import sema.generic.infer.infer_types
+import sema.generic.instance.comptime_param_type
 import sema.queries.const_value.ConstKey
 import sema.queries.const_value.ConstValue
 import sema.queries.instance.Instance
@@ -87,6 +89,8 @@ const Kind = enum {
     Bounded(TypeId),
     /// A compile-time parameter of another type (a number, a `bool`).
     Value(TypeId),
+    /// `comptime n: T`: a value whose type is the argument of an earlier parameter.
+    Dependent,
     /// A run-time parameter.
     Runtime,
 }
@@ -142,7 +146,7 @@ pub fn generic_call(
     let skip: usize = if receiver is Some(_) { 1 } else { 0 }
     let params = sig.params.slice(skip, sig.params.len) ?? &[]
     defer var kinds = List(Kind).init(cx.scratch())
-    classify(cx, params, &mut kinds)?
+    classify(cx, decl, skip, params, &mut kinds)?
     let shown = function_label(cx, cx.scratch(), decl)?
     let site = Site {
         at,
@@ -218,14 +222,26 @@ fn enclosing_arguments(
 }
 
 // The kind of every parameter; what the call does not support yet stops as not implemented.
-fn classify(@noescape cx: &mut Cx, params: []Param, out: &mut List(Kind)) Stop!void {
-    for param in params {
+fn classify(
+    @noescape cx: &mut Cx,
+    decl: DeclId,
+    skip: usize,
+    params: []Param,
+    out: &mut List(Kind),
+) Stop!void {
+    for (i, param) in params.enumerate() {
         if not param.is_comptime {
             out.push(.Runtime)?
             continue
         }
+        // `comptime F: fn(T) R, f: F`: `F` is the type of the closure given for `f`.
+        if is_closure_bound(cx.db(), decl, i + skip)? {
+            out.push(.Type)?
+            continue
+        }
         let Some(ty) = param.ty else {
-            return Err(cx.unimplemented("compile-time parameters typed by another parameter"))
+            out.push(.Dependent)?
+            continue
         }
         if ty == TYPE {
             out.push(.Type)?
@@ -283,7 +299,7 @@ fn explicit(@noescape cx: &mut Cx, site: &Site, plan: &mut Planned) Stop!bool {
             .Runtime => if written is Some(arg) { plan.runtime.push(*arg)? },
             _ => {
                 let given = match written {
-                    Some(arg) => argument_value(cx, site, i, kind, *arg, later)?,
+                    Some(arg) => argument_value(cx, site, i, kind, *arg, later, plan)?,
                     None => match default_value(cx, site, i)? {
                         Some(v) => Given.Known(v),
                         None => Given.Failed,
@@ -315,6 +331,7 @@ fn argument_value(
     kind: Kind,
     arg: Node,
     later: bool,
+    plan: &Planned,
 ) Stop!Given {
     let host = cx.host()
     match kind {
@@ -330,20 +347,29 @@ fn argument_value(
             if require_satisfies(cx, cx.pos(arg), ty, iface, label)? { return Ok(.Failed) }
             Ok(.Known(host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?))
         },
-        .Value(ty) => {
-            let node = cx.value(arg, Expect.init(ty, Why.rule(.Arg)))?
-            if cx.tree().ty(node) == ERROR { return Ok(.Failed) }
-            if cx.tree().node(node) is .Const(c) { return Ok(.Known(c.value)) }
-            if frozen_slice(cx, node)? is Some(slice) { return Ok(.Known(slice)) }
-            if later { return Ok(.Later) }
-            if in_macro_body(cx)? {
-                return Err(cx.unimplemented("compile-time functions called with a macro's values"))
-            }
-            report_not_comptime(cx, arg)?
-            Ok(.Failed)
+        .Value(ty) => value_argument(cx, arg, ty, later),
+        .Dependent => {
+            let at = i + site.skip
+            let ty = comptime_param_type(cx.db(), site.decl, plan.values.as_slice(), at)?
+            if ty == ERROR { return Ok(.Failed) }
+            value_argument(cx, arg, ty, later)
         },
         .Runtime => Err(cx.ctx().bug("sema.body.generic_call: a run-time parameter's value")),
     }
+}
+
+// The compile-time value of `arg` as a `ty`.
+fn value_argument(@noescape cx: &mut Cx, arg: Node, ty: TypeId, later: bool) Stop!Given {
+    let node = cx.value(arg, Expect.init(ty, Why.rule(.Arg)))?
+    if cx.tree().ty(node) == ERROR { return Ok(.Failed) }
+    if cx.tree().node(node) is .Const(c) { return Ok(.Known(c.value)) }
+    if frozen_slice(cx, node)? is Some(slice) { return Ok(.Known(slice)) }
+    if later { return Ok(.Later) }
+    if in_macro_body(cx)? {
+        return Err(cx.unimplemented("compile-time functions called with a macro's values"))
+    }
+    report_not_comptime(cx, arg)?
+    Ok(.Failed)
 }
 
 // The slice value of `node` when it is a frozen array's reference widened to a slice (a string
@@ -518,7 +544,7 @@ fn read_types(
             at += 1
             match kind {
                 .Type | .Bounded(_) => names.push(Some(syn.token_text(param.name())))?,
-                .Value(_) => names.push(None)?,
+                .Value(_) | .Dependent => names.push(None)?,
                 .Runtime => written.push(param.ty())?,
             }
         }
