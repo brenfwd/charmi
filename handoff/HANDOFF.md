@@ -14,6 +14,29 @@ uncommitted work of every local repository. Clone it: `git clone -b chowder-arch
 https://github.com/brenfwd/charmi-private`. Restore the memory by copying `claude-memory/-home-bforward-source-charmi/`
 into your environment's Claude Code memory directory. Never copy anything from that branch into this public repo.
 
+## 0. How to resume cold (read this first; it supersedes sections 3-4 where they differ)
+
+The current plan, order and state of every area is **`charmc2/ROADMAP.md` on `origin/rewrite`** (the single index;
+per-area contracts are the `TODO.md` files it names).  Sections 3 and 4 below are the state at 2026-12-13 12:00Z and
+are stale: `rewrite` has since landed the body checker, the LLVM back end in the driver, cache lanes 1-2 and most of
+the stage-1 fixes.
+
+- Build and check: `export CHARMC=~/source/cp-next/build/bin/charmc`; `./x next check`, `./x next build`,
+  `./x next test [DIR...]`, `./x next lint`, `./x next fmt`, `./x preflight`, `python3 tools/doc_drift.py`.
+  Self-survey and stage-1 commands: top and "Stage 1" sections of `charmc2/SELFHOST.md`.
+- Lane process: `git worktree add -b rw-X ../rw-X origin/rewrite`, `touch .clean-room`, commit, push the branch only
+  (`git push origin HEAD:rw-X`).
+- Gate (git, no queue): `./x next check`; then in parallel `lint`, `fmt`, `preflight`, `doc_drift` and
+  `CHARMI_NO_CACHE=1 ./x next test`; then the WARM stage: driver and backend tests with the cache on in a private
+  `XDG_CACHE_HOME`, and `examples/01_hello.charmi` built and run cold, warm and with `--verify-cache` (equal output
+  and status); then fast-forward `git push origin HEAD:rewrite`.
+- Standing rules unchanged: clean room, `./x` only, no ratchets/baselines/allowlists, no `Claude-Session:` trailer,
+  commits end `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`, terse reports, workaround markers with
+  rows and probes, P0202 (a fiber stack is 2 MiB: no deep recursion in safe code), and `std`/`charmc2` must compile
+  with the installed compiler.  Never merge this branch into `rewrite`.
+- In progress at 2026-12-14: `rw-dwarf` (DWARF line tables, CFI, compile unit), `rw-stage1c` (stage-1 test fix,
+  not landed).  Next: stage-1 build, then the order in ROADMAP.md.
+
 ## 1. What you are
 
 You coordinate the clean-room re-implementation of the Charmi compiler in `charmc2/` on branch `rewrite`. You own
