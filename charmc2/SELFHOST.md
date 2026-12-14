@@ -257,3 +257,20 @@ one method of `Reporter` makes the import check clean (the check is lazy), so th
 Minimal repro of a neighbouring ICE (a method with a receiver and an interface-bounded comptime parameter): `const Env = interface { fn name(self: &Self) u8 }`,
 `const S = struct { a: u8, pub fn warn(self: &S, comptime E: Env) u8 { 1 } }`, `pub fn main() void {}` gives "internal error: sema.queries.stable: a saved text form that does not read"
 (without `self`, or with `comptime E: type`, it is clean).  `Reporter.consumers/leak/join_help/disagree` have exactly this shape, so this is the likely cause of the stop above.
+
+rw-sweep2 (base sweep, `charmc test --no-cache` per file; a stale compile cache replays old ICEs after a rebuild): now pass `stop`, `text`,
+`bitset`, `bytes`.  Fixed, each with a regression test: raw-pointer `read`/`write` of a linear value (`analysis/flow/paths.behind_raw`,
+fixture `through_raw` in linearity `rules.cir`; counted's L0106/L0003), a conditional operand beside an integer or float takes its
+type (`n + (if c { 0 } else { 1 })`, `body/ops.operands_of`, fixture `conditional_operands`), a string literal or tuple under `&` takes
+the wanted pointee (`&Some("abc")` as `&?[]u8`, fixture `borrow_context`), visibility judged at the token's module in a struct
+literal and a field read (an `expect` argument building a private struct; `macro_site_test`), a member of a type function with no
+comptime head parameter is checked as the template instance so `Self` resolves (`body/job.is_member_of_type_function`), and
+`Boxed(T).VALUE_AT` (a member of a type a call made; `place.type_value_member`).  Per file now: counted, once, pile? (see below),
+ctx, store, symbols, hash, slots stop.  Open: counted/once (thread tests: `thread.scope`/`run_workers` tests give "undefined symbol
+`test`" (the test body dropped without a diagnostic) or, run, a binary that cannot start "no thread with the main stack"; results flip
+between runs: the query-memo race of rw-qstable); pile `expect rewritten == REWRITTEN` where `rewritten` is the result of
+`F.result` of a closure (`@type_of(*expect_l)` run as a region: C0003); ctx/store/symbols/hash `facts.Table`; decl `==` of
+sequences of non-numbers (origin/rewrite had no structural `==` yet); id "associated items of a type value" (`Run.get`); sym "a frozen
+object the names table does not have"; table "closure: a literal the file's index does not declare"; typed `T.decls` (the `decls`
+reflection member: `std.mem.has_close`).
+
