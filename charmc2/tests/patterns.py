@@ -15,6 +15,9 @@
   value is present, and the call records its reason in the job, which then ends as failed.  Write
   `value ?? return Err(ctx.bug(..))`.
 
+- checked-fallback: `checked_*(..) ?? 0`, `T.try_from(..) ?? 0`: an overflow, a divide by zero or an out-of-range value
+  becomes a made-up number.  Return the error (`?? return Err(ctx.bug(..))`) or let the language trap.
+
 Each rule is precise enough that every hit is a real fix: there is no baseline and no allowlist.
 `charmc2/src/lint/TODO.md` has the matching `charmi lint` rules.
 
@@ -29,6 +32,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCES = os.path.join(os.path.dirname(HERE), "src")
+STD = os.path.join(os.path.dirname(os.path.dirname(HERE)), "std")
 
 TEST_START = re.compile(r'^test\s+"')
 VACUOUS = re.compile(r"\breturn\s+Ok\(\)")
@@ -39,6 +43,7 @@ ARM = re.compile(r"^\s*[.\w|( ]+=>")
 SIZE_TRUNCATE = re.compile(r"(?<![\w.])([a-z_]\w*(?:\.[a-z_]\w*)*)\.truncate\(u(?:8|16|32)\)")
 SIZE_NAME = re.compile(r"^(?:size|align|\w+_size|\w+_align)$")
 EAGER_OK_OR = re.compile(r"\.ok_or\([^;]*\.(?:bug|unimplemented|exhausted)\(")
+CHECKED_FALLBACK = re.compile(r"(?:\bchecked_\w+|\btry_from)\([^;]*\)\s*\?\?\s*(?!return\b|break\b|continue\b)\S")
 PRIMITIVES = {"u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64"}
 
 
@@ -116,11 +121,16 @@ def eager_ok_or(lines: list[str]) -> list[int]:
     return [number for number, line in enumerate(lines, 1) if EAGER_OK_OR.search(line.split("//", 1)[0])]
 
 
+def checked_fallbacks(lines: list[str]) -> list[int]:
+    """The line numbers of a checked or fallible conversion whose failure is replaced by a value."""
+    return [number for number, line in enumerate(lines, 1) if CHECKED_FALLBACK.search(line.split("//", 1)[0])]
+
 RULES = {
     "vacuous-test": vacuous_tests,
     "typed-variant-names": typed_variant_names,
     "size-truncate": size_truncates,
     "eager-ok-or": eager_ok_or,
+    "checked-fallback": checked_fallbacks,
 }
 
 
@@ -143,7 +153,7 @@ def findings(root: str) -> list[str]:
 
 class RealTree(unittest.TestCase):
     def test_no_source_has_a_pattern(self) -> None:
-        self.assertEqual(findings(SOURCES), [])
+        self.assertEqual(findings(SOURCES) + findings(STD), [])
 
 
 class Detection(unittest.TestCase):
@@ -210,6 +220,15 @@ class Detection(unittest.TestCase):
         ]
         self.assertEqual(eager_ok_or(text), [1, 5])
 
+    def test_checked_fallback(self) -> None:
+        text = [
+            "    let q = a.checked_div(b) ?? 0",
+            "    let n = i128.try_from(x) ?? 0",
+            "    let m = u32.try_from(x) ?? return Err(ctx.bug(\"m\"))",
+            "    let k = map.get(i) ?? 0",
+            "    // a.checked_add(b) ?? 0",
+        ]
+        self.assertEqual(checked_fallbacks(text), [1, 2])
 
 if __name__ == "__main__":
     unittest.main()
