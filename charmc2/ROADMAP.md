@@ -1,0 +1,214 @@
+# charmc2 roadmap: the single index
+
+Read `PLAN.md` first (design), then this file (what is left and in what order).  Per-area contracts are the `TODO.md`
+files named below; this file only orders them.  State was read from `origin/rewrite` tip `199d951f30` (2026-12-14);
+`./x next test` there is about 962 tests (coordinator count; a local run of this lane, taken while other jobs ran, showed 837 `ok` before it was stopped and one failure, `driver.build.backend_test` "examples/01_hello.charmi agrees on both back ends", not investigated: re-run it alone first).  Re-read `git log --oneline origin/rewrite` before trusting a sha.
+
+## How to resume cold
+
+Setup (once per machine):
+
+```
+export CHARMC=~/source/cp-next/build/bin/charmc     # the installed compiler: bootstrap and oracle (a black box)
+git fetch origin && git worktree add -b rw-X ../rw-X origin/rewrite && cd ../rw-X && touch .clean-room
+```
+
+Build and check (everything through `./x`; never run a compiler by hand):
+
+| Need | Command |
+|---|---|
+| whole-package test build, runs nothing (~10 s cold); before every commit | `./x next check` |
+| build charmc2 with the installed compiler (stage 0) -> `build/next/charmc` | `./x next build` |
+| the `test` blocks of some directories, or all (~1 min) | `./x next test [DIR...]` |
+| corpus with charmc2 | `./x next corpus [-k PATTERN]` |
+| dependency table, clean room, workaround rows, patterns | `./x next lint` |
+| formatting, preflight, doc drift | `./x next fmt`, `./x preflight`, `python3 tools/doc_drift.py` (prints nothing) |
+| self-survey: roots charmc2 cannot check in its own sources (~10 min) | the one command at the top of `SELFHOST.md` |
+| stage 1: charmc2 builds charmc2 | the two lines under "Stage 1" in `SELFHOST.md` |
+
+The lane process:
+
+1. One worktree and branch per lane (`rw-X`), from `origin/rewrite`; commit as you go, each message ending exactly
+   `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`; push only your branch: `git push origin HEAD:rw-X`.
+2. The gate before landing on `rewrite` (the coordinator, or the lane when told to), on the tip merged with
+   `origin/rewrite`:
+   a. `./x next check`;
+   b. in parallel: `./x next lint`, `./x next fmt`, `./x preflight`, `python3 tools/doc_drift.py`, and
+      `CHARMI_NO_CACHE=1 ./x next test` (uncached: a cached pass proves nothing);
+   c. the WARM stage: the `driver` and `backend` tests with the cache on, in a private `XDG_CACHE_HOME`
+      (`XDG_CACHE_HOME=$(mktemp -d) ./x next test charmc2/src/driver charmc2/src/backend`), then `examples/01_hello.charmi`
+      built and run with `build/next/charmc` cold (empty cache), warm (same cache), and with `--verify-cache`: the
+      three outputs and statuses are equal;
+   d. fast-forward only: `git push origin HEAD:rewrite`.
+3. A sweep (a dedup, a rename, a lint's fixes) touches only directories no running lane owns.
+4. Never wait in the foreground: start long runs in the background and end the turn.
+
+Standing rules (full text: `handoff/COMMON.md` in branch `coord-handoff`, never merged into `rewrite`; `CLAUDE.md`):
+
+- Clean room: never open, search, list or count `charmc/src`, `charmc/tests`, `charmc/testdata`, `docs/internals`;
+  give every `./x find|grep|uses|map|sym` explicit paths.  The installed compiler is observed as a black box only.
+- `./x` for everything that compiles or runs Charmi (8 GB cap).  No ratchets, baselines, allowlists or "new code
+  only" modes: a new lint lands with zero findings.  Every bad pattern becomes a lint (`lint/TODO.md` row).
+- Every design names its precedent; a workaround is `// TODO(workaround/<id>)` + a `WORKAROUNDS.md` row + a refused
+  probe in `charmc2/tests/workarounds/`.  Use std before writing a helper.  Bugs are fixed on discovery with a test.
+- No `Claude-Session:` trailer.  Terse reports.  Python through `uv`.
+- P0202: a fiber stack is 2 MiB; deep recursion in safe code is refused, so walk with work lists, `@recursive`
+  with a bound, or `job.grow_stack`.
+- `std/` and `charmc2/` must compile with the installed compiler (the oracle); a feature it lacks is reported and
+  marked as a workaround, not silently avoided.
+
+## Order of the whole plan
+
+```
+A  self-host: stage 1 -> test sweep -> stage 2 == stage 3 -> oracle/golden compare   (area 1)
+   needs: area 7 (sema gaps), area 5 (the `test` command)
+B  features that do not block A, in any order:  cache lane 3 (2), DWARF (4), cross/shards (5), tools (6)
+C  cutover (area 3): rename charmc2 -> compiler, retire charmc/, one `charmi` binary
+   needs: A complete; milestone 8 of PLAN.md (full CI passes with the new compiler alone)
+D  workaround and stub removal (7) runs throughout; the last rows go when the installed compiler is retired
+```
+
+## 1. Self-host and stage-1 cutover
+
+Order: (1) stage-1 build: `charmc2 build src/main.charmi -o /tmp/stage1` (stage 0 = `build/next/charmc`);
+(2) the stage-1 binary's `test` sweep over `charmc2/src` (needs area 5's `test` command); (3) stage 2: stage 1
+builds charmc2 again; stage 2 equals stage 3 byte for byte (the fixed point), with either back end building the
+other (PLAN.md milestone 8); (4) oracle and golden comparisons: the corpus (`./x next corpus`) against the
+installed compiler's verdicts, `./x golden` hashes, `differences.tsv` for deliberate changes; (5) only then
+retire `charmc/` (area 3).
+
+Dependencies: area 7 (every stop in the self-survey is a stage-1 stop), the LLVM and native back ends agreeing.
+
+Precedent: rustc's stage0/1/2 bootstrap and its stage-2 == stage-3 compare (`x.py --stage`, the `-Zbuild-std`
+reproducibility tests); Go's `bootstrap.bash` then `go tool dist` three-stage compare; Zig's stage3 == stage4 check.
+
+Verify: stage 1 builds; `stage1 test` passes everything `./x next test` passes; `cmp stage2 stage3`; the corpus
+counts do not fall.
+
+State: tip of stage-1 work is `rw-stage1`/`rw-stage1b` `8091967e2c` (merged into `rewrite`).  The self-survey on
+5b298192a0 was 13,524 roots, 13,390 clean, 34 reasons (SELFHOST.md).  Stage 1 does not build yet: the first stop
+was "for over a drain" (fixed by `64dd5b266c`, which `rewrite` now has); `rw-stage1c` (`1ab1bfacac`, 5 commits
+ahead, not landed) fixes `stable_test`.  The next stop is not recorded.
+
+First step: `./x next build`, then the stage-1 command from `SELFHOST.md`; record the first stop with a one-line
+repro in `SELFHOST.md`, fix it in its owning directory, repeat.
+
+## 2. Cache lane 3
+
+Contract: `driver/cache/TODO.md` (section "Lane 3"), `PLAN-LANE1.md` (byte forms, all done), spec 8.7.
+Order: (a) function and code entries wired in `driver/build` (key = `cir.fingerprint` + used summaries + settings;
+code key adds tables, target, back end, options); (b) `--explain-cache` (`TableKey.explain` and `Observed` exist);
+(c) `charmc cache` (dir, stats, clean); (d) memoize the compiler identity by the executable's stat (today
+`caching.charmi` hashes the executable per command); (e) shard and build entries, test verdicts (with area 5);
+(f) remote store (local file store, then HTTP; verify each entry against its hash); (g) edit-suite budgets on the
+compiler's own sources (no edit < 0.2 s; comment edit re-analyzes nothing; one-body edit < 1 s).
+
+Precedent: rustc's incremental compilation (query dep-graph, red-green marking, `-Zincremental-verify-ich`, which
+is our `--verify-cache`); salsa's durability and backdating; Cranelift's `cranelift-codegen` incremental cache keyed
+by function content; Go's `GOCACHE` action IDs (content-hashed, relocatable); Bazel/sccache for the remote store
+(entry verified by hash).  Granularity is chosen by measurement: an entry kind stays only if a hit beats recompute.
+
+Verify: `./x next test charmc2/src/driver/cache charmc2/src/driver/build` (caching tests use the cache whatever
+`CHARMI_NO_CACHE` says since `4014f151d8`); the corpus cold vs warm identical; the cache directory copied to another
+path and checkout hits; corruption (truncated, bit-flipped, wrong key) ignored and replaced; `--verify-cache` on the
+corpus once in CI.
+
+State: lane 1 (byte forms) and lane 2 (query table, `--verify-cache`, `--no-cache`, executable hash in blocks)
+landed (`a6482f0245`, `9e1faabae9`, `3d3448b604`, `4014f151d8` on `rewrite`).  Lane 3 not started: no producer or
+consumer of `Function`, `Code`, `Shard`, `Build`, `TestVerdict` in `driver/build`.
+
+First step: wire `function.encode`/`decode` around the analyses in `driver/build/analyze.charmi`, with a
+cold/warm equality test; then `Code`.
+
+## 3. Rename and retire: `charmc2/` -> `compiler/`, `charmc/` gone, one `charmi` binary
+
+Decided: no alias, no compatibility (project rule: no backward compatibility before 1.0).  The binary is `charmi`
+(`cli/TODO.md`: today `charmc` and `charmi` are one program selected by name; after the cutover only `charmi`).
+
+Cutover ORDER (each step lands alone and leaves the trunk green):
+1. Area 1 complete (stage 2 == stage 3, corpus and goldens agree), and milestone 8 of PLAN.md.
+2. Installed compiler replaced by stage 3 (the seed/bootstrap chain then builds `compiler/` from itself; the
+   workaround rows and probes are deleted together, area 7).
+3. Rename `charmc2/` to `compiler/` in one commit: `charmc2/charmi.toml`, `tests/layers.tsv`, `./x next` commands
+   (rename to `./x build|check|test`), `tools/`, `ci.sh`, docs.  Clean-room rules end here.
+4. Delete `charmc/` (and the old goldens/tests it alone used) in the next commit; move `charmc/explain` texts only
+   if not already in `compiler/explain`.
+5. Rename the binary to `charmi` everywhere (docs, install, `tools/`); no `charmc` alias or wrapper.
+6. Changelog entry with an inline one-off `charmi code fix --rule - <<'EOF' ... EOF` for each downstream app
+   (fridgie, agentio) covering any user-visible rename; nothing checked in.
+
+Precedent: rustc and Go moved from C/bootstrap implementations by freezing the old one as the seed, never aliasing;
+Zig deleted its C++ stage1 only after stage3 == stage4.  Verify: `git grep -n charmc2` and `charmc/` references are
+empty; `./ci.sh` green; `tests/unit/test_trunk_const.py`.
+
+State: not started (needs area 1).  First step: list every textual reference to `charmc2` and `charmc/` outside those
+trees (`./x grep` with explicit paths: `tools`, `docs`, `tests`, `ci.sh`) into a checklist.
+
+## 4. DWARF 5: line tables, CFI, `-g` on native and LLVM
+
+Contract: `backend/dwarf/TODO.md` (line tables, call frame information, functions, variables, types, paths with
+`--debug-prefix-map`, zero cost when off).  Order: `.eh_frame` and line table, compile unit and subprograms
+(in progress), then variables and locations, then types; `-g` flag in `driver/build` for both back ends (the LLVM
+path stops "debug information (-g)" today); unwinding across mixed native and LLVM objects.
+
+State: **in progress** (agent `rw-dwarf`): `origin/rw-dwarf` `ead31256af` ("`.eh_frame`, line table, compile unit and
+subprogram entries, path anchoring and mapping"), 1 commit ahead of `rewrite`.  Do not start overlapping work; take
+variables/types after it lands.
+
+Precedent: Cranelift `cranelift-codegen::isa::unwind` and `gimli` write (frame table, line program); LLVM `DIBuilder`
+for the LLVM path; Go `cmd/internal/dwarf`; DWARF 5 spec section 6.2 (line program), 6.4 (CFI).
+Verify: the vendored LLVM DWARF verifier accepts fixture objects; the scripted-debugger acceptance in the contract;
+the unwinding test over a deep call chain.  First step (after rw-dwarf): `-g` parsed in `driver/build/settings`.
+
+## 5. `test` and package commands, `--target` and cross builds, parallel LLVM shards
+
+- `test` (`driver/test/TODO.md`): not in the CLI yet.  Order: select + build the test executable (`sema/entry`
+  gives the test table) + run + the text format the corpus expects; then JSON events; then `--affected` and
+  verdict caching (area 2e); then doc tests, `bench`, `fuzz`; then `charmc corpus`.  Precedent: rustc libtest
+  harness; Go `go test` result caching (keyed by inputs); Zig `zig test`.  Verify: `tests/test` suite with the new
+  binary; the std tests under both back ends.  First step: a `test` command in `cli/run.charmi` taking the build
+  flags, running a one-test fixture.
+- Packages (`driver/pkg/TODO.md`): fetch, lock, verify, vendor.  Not started.  Precedent: Cargo lock + content
+  hashes; Go modules `go.sum`.  Verify: local-git suites, tamper/moved-tag/offline failures.
+- Targets (`driver/build/TODO.md` "LLVM back end in the driver"): both back ends are x86-64 Linux; `--target`,
+  `--cpu`, `--target-features`, `--emit-llvm` and cross links are not parsed.  Precedent: Zig `zig cc -target`;
+  `CHARMI_LINKER` options in the contract.  Verify: cross-build the corpus's portable subset per target.
+- Shards: one shard per program today; wire stable-hash shards, `available_externally` imports
+  (`Shard.push_import`) and parallel LLVM jobs.  Precedent: rustc codegen units (CGUs) with ThinLTO; Cranelift
+  parallel function compile.  Blocked by workaround `llvm-lower-keeps-args` for the analyses/lowering split.
+
+State: `--release/--profile/-O/--backend` landed (`aa416f8835`); back ends agree on `01_hello` at -O0/-O2.
+
+## 6. `charmi code` (fix, doc, fmt) and the language server
+
+Contracts: `code/TODO.md` (one verb table, CLI/MCP/daemon front ends, write verbs as transactions with `undo`),
+`lsp/TODO.md` (adapter over `api/`; no analysis of its own), `doc/TODO.md`, `api/TODO.md` (the queries both use),
+`lint/TODO.md` (rules with fixes).  Order: `api/` queries -> `fmt` and `lint` (the fix engine) -> `code` verbs
+(`fix` first: downstream migrations in area 3 depend on it) -> `doc` -> daemon -> `lsp` (native, then WebAssembly).
+Precedent: rust-analyzer (one analysis database, LSP as a thin adapter), `rustfix`/`cargo fix`, Go `gopls`,
+Swift SourceKit-LSP; rustdoc for doc tests.
+Verify: the matrix test (every read verb in process, via daemon, via MCP gives identical records); the language-server
+suites; latency budgets in the contracts.  State: these directories hold only `TODO.md` (nothing implemented, except
+that `lint` rules exist in the interim as `charmc2/tests/*.py`).  First step: `api/` first query (`find`) over a
+session, then `code fix` applying one lint's edits as a transaction.
+
+## 7. Workarounds, stubs and remaining sema gaps
+
+- Workarounds: `WORKAROUNDS.md` has 19 rows (each a limit of the installed compiler, a marker, a probe).  They go
+  when the installed compiler is replaced (area 3 step 2): delete rows, markers and probes together; before that, a
+  row whose probe starts compiling is removed at once (`./x next lint` says so).  `llvm-lower-keeps-args` and the
+  `@noescape` rows are the ones that shape live APIs.
+- Stubs: every `ctx.unimplemented("what")` needs a "Deliberate stubs" row in a `TODO.md` of its directory or an ancestor
+  (`unimplemented-stub`, first version in `charmc2/tests/patterns.py`, a `lint/TODO.md` row for the real rule).
+  Rows live in `sema/*/TODO.md`, `backend/abi/TODO.md`, `interp/TODO.md`, `driver/build/TODO.md` (e.g. "a function
+  value in a frozen object", "the native back end for a generic instance").  Goal: zero rows; each removal deletes
+  the row in the same commit.
+- Sema gaps named by `SELFHOST.md` (each a stage-1 stop; reproduce small, fix in the owner directory):
+  `@from` lifts (T0001 `?` of `AllocError` into `Stop`; owner `sema/errset`); closure lowering; interp vector op on
+  `?u32`; the macro API (`sema/macro/TODO.md`); `TempDir` fixtures (`std.fs.TempDir` in `driver/build/build_test.charmi`
+  tests); embedded files / `assert_free` (`@embed_file` through the session); struct-valued associated consts;
+  L0106 in a template bounded by a type-function interface.  For the vector-op, closure-lowering and `TempDir`
+  items no repro is recorded in the tree: the first step is to write one into `SELFHOST.md`.
+- Precedent: rustc's `-Zunstable`-free self-compile discipline (the compiler must pass its own checks); Zig's
+  stage2 "TODO"-free self-hosting milestone.
+Verify: `./x next lint` (workaround and stub verdicts), the self-survey's reason count falls to 0.

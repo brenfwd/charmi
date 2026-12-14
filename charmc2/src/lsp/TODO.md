@@ -37,3 +37,8 @@ session, converted to the protocol's shapes.
 - The editor extension's test suite with the WebAssembly build.
 - A latency test on the compiler's own sources: completion and hover under 50 ms warm; diagnostics for a
   one-line edit under 1 s.
+
+## State (see `charmc2/ROADMAP.md` area 6)
+
+Nothing implemented; it follows `code/` (shared daemon and transaction code).  First step: transport, document
+overlay and `initialize` generated from the method table, with diagnostics as the first feature.

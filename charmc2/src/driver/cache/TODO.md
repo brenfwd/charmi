@@ -65,3 +65,13 @@ long-lived session a file's tree and index are kept by content key.  `index/` re
 - The compiler identity (`driver.build.caching`) hashes the executable on every command; memoize it by the
   executable's stat as spec 8.7 says, once the edit-suite budget (under 0.2 s for no edit) is measured.
 - Remote cache, size limit tests through the driver, the edit suite with budgets on the compiler's sources.
+
+### Lane 3 order and state (see `charmc2/ROADMAP.md` area 2)
+
+1. `Function` entries around the analyses (`driver/build/analyze.charmi`); cold/warm equality test.  2. `Code` entries
+(key adds tables, target, back end, options).  3. `--explain-cache`.  4. `charmc cache` (dir, stats, clean).
+5. Memoize the compiler identity by the executable's stat.  6. `Shard`, `Build`, `TestVerdict` entries (the last
+with `driver/test`).  7. Remote store: a local file store first, then HTTP; a wrong body is refused by its hash.
+8. The edit suite with budgets.  Precedent: rustc incremental (red-green, `-Zincremental-verify-ich` = `--verify-cache`),
+salsa backdating, Go `GOCACHE`.  State: the byte forms and the query-table wiring are on `rewrite` (`4014f151d8`); the entries below are not started.
+Verify: `./x next test charmc2/src/driver/cache charmc2/src/driver/build`, the warm stage of the gate.

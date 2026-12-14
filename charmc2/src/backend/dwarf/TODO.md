@@ -28,3 +28,10 @@ information are needed from milestone 1 for stack traces in tools; variables and
   on a line, print a local, a struct field and a slice element, step out, and get a backtrace through three
   frames.  The same script runs against an LLVM-built binary of the same program.
 - Unwinding test: a sampling of return addresses during a deep call chain unwinds to `main` in every frame.
+
+## State (see `charmc2/ROADMAP.md` area 4)
+
+In progress by the lane `rw-dwarf` (`origin/rw-dwarf`): `.eh_frame`, the line table, the compile unit and subprogram
+entries, path anchoring and `--debug-prefix-map`.  Not started: variables and locations, types, `-g` in
+`driver/build` for both back ends (the LLVM path stops "debug information (-g)"), mixed native/LLVM unwinding.
+Precedent: Cranelift's unwind info and `gimli`, LLVM `DIBuilder`, Go `cmd/internal/dwarf`.
