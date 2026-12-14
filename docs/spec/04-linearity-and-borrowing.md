@@ -186,7 +186,7 @@ A struct **derives** `deinit` when
 1. it declares no release of its own: no `deinit`, no `DISPOSABLE`, and no other method `fn name(self: Self)` that
    returns `void` or `E!T` or is marked `@release` (a `close` that can fail keeps the type's own rule);
 2. it has at least one linear field (a `linear struct` of free fields is a token, consumed by destructuring);
-3. every linear field releases without a decision: its type has `deinit(self: Self) void`, or is `?P` or `[N]P` of
+3. every linear field releases without a decision: its type has a release returning `void` (`deinit(self: Self) void`, or an `@release` `close`), or is `?P` or `[N]P` of
    such a type, or is a generic parameter (checked again for each instance); and
 4. it is not marked `@linear(manual)`.
 
