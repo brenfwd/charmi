@@ -150,8 +150,7 @@ fixtures do not (`sema/entry/TODO.md`).  Modules passing in full: 0 of the 17 fi
    but no body; id, ctx, decl, hash, symbols, table); `?` of `AllocError` into `Stop!`/`EscapeError!` (`@from` lift: bytes,
    pile, slots, stop, text); `T0003` closures (counted, pile); "sig: a declaration that is no function" (once, store, typed);
    `facts.Table` (bitset); "lir.lower: a frozen object the names table does not have" (sym); `T0007` `type` has no fields
-   (slots); "a computed compile-time message" (hash).  `children`/`as_binary`/`as_call` of a statement or an item are still
-   stubs (`sema/macro/TODO.md`; the parser has no statement or item fragment).  Probe with `CHARMI_NO_CACHE=1`: a cache keyed by
+   (slots); "a computed compile-time message" (hash).  Probe with `CHARMI_NO_CACHE=1`: a cache keyed by
    file name replays an old ICE.
 3. `TempDir` fixtures (rw-ckgaps2): a parameter whose type declares `test_fixture(t: &mut testing.Context) !Self`
    is built after the `Env` parameters (`testing.fixture`), released by its `deinit` in reverse order, and a

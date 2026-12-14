@@ -26,11 +26,6 @@ check the result in place of the call.
 - Limits: expansion depth; the cases where macros are not expanded (the specification lists them).
 - `unsafe` inside expansions is attributed to the macro's definition, for the audit.
 
-## Deliberate stubs
-
-- "the parts of a statement or an item as code": `children`, `as_binary` and `as_call` of a statement or an item are not
-  read yet (nodes); owner: `sema/macro`.
-
 ## Invariants
 
 - An expansion is a pure function of the macro's code and the argument tokens.
