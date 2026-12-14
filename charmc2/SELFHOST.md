@@ -101,17 +101,16 @@ Real errors the survey raised on the compiler's own code (each is a checker gap,
 fixtures do not (`sema/entry/TODO.md`).  Modules passing in full: 0 of the 17 files of `src/base`; only probes
 (an empty test, an `&Env` test, an `Allocator` test, `match target.os` folding) pass.  Blocking groups, in order:
 
-1. Linear `?` in a test body: `testing.expect(true)?` is rejected by the analyses (L0004 "linear temporary of
-   type TestError is discarded" in the test, L0002 in the entry `charmi.start::run`), so every test that calls
-   an expectation fails.  The `Try` lowering (`sema/lower/pattern.charmi` `try_value`) destructures the operand on
-   both paths; the analysis does not accept it after the failure payload was moved out.  Affects all 13 base
-   files with `expect`/`testing.expect*` (counted, decl, hash, id, once, pile, slots, stop, store, symbols, sym,
-   table, typed) and every other module.
-2. `expect COND` (`sema/body/expect.charmi`) calls `std.testing.expect_that`, a macro over `Ast(.Expr)` that needs
-   `to_tokens()`, `as_binary()` and `quote` splices of tokens (`$op`, `$l`, `$r`): M0004 and N0004 today (macro
-   lane).  `Span` line and column read 0 (`sema/body/TODO.md`).
+1. FIXED: linear `?` in a test body (`testing.expect(..)?`, `expect_eq`): the widening of a linear error
+   (`sema/lower/convert.charmi` `widen`, `result_widen`) now consumes its source shell and the test entry consumes
+   its outcome (`sema/entry/tests.charmi`).  `testing.expect(true)?` and `expect_eq(i32, 3, 3)?` tests pass.
+2. Base sweep after that (17 files, 0 pass): 11 stop on `expect_that`'s macro API (`Ast.to_tokens()`,
+   `Ast.as_binary()`, token splices `$op`; N0004 / M0004) (bitset, bytes, once, stop, store, symbols, sym, text,
+   typed and the two that print N0004 first); `T0003` closure without an expected `fn` type (counted, pile);
+   `T0001` `?` over `AllocError` into `Stop!` (ctx); `T0002` `.Bug` enum inference (decl); `T0401` `4294967295`
+   as `i32` (id); `T0007` `type` has no fields (slots); "a computed compile-time message" in `expect_eq` (hash);
+   an internal "a place or statement where a value must stand" (table).  Those are checker gaps (rw-survey).
 3. `TempDir` fixtures (36 tests in charmc2/src, `test_arguments`).
-4. 4 base files (bitset, bytes, ctx, text) were blocked on parameters; now untested past group 1.
 
 A file with no `test` block reports "a file outside every source root" instead of "no tests" (`report_stop` when
 `build()` stops without a reason): fix with the reason of a zero-test table.
