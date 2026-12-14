@@ -174,6 +174,22 @@ fixtures do not (`sema/entry/TODO.md`).  Modules passing in full: 0 of the 17 fi
    `const` computed by one of the calls ends with "a query's result changed although nothing it read did"
    (`sema/query/db.recompute`; remove any one line and it passes).
 
+rw-sweep1: a call given for a `comptime` parameter (`widen(code(order))`, `sys.atomic_add(.., code(order))`) is run as a region
+(`sema/body/generic_call.compile_time_argument`; regression `compile_test` "a call given for a comptime parameter is evaluated
+at compile time"); that cleared the `code(order)` stops of `std.sync.Atomic`.  Base sweep after it, 17 files with tests: `stop`
+(2) and `text` (4) pass; kept, pin, racekit, testctx hold no test.  Stops now: counted "moved out of a borrowed place"; once
+"the native back end for a generic instance"; pile `not known at compile time`; bitset operand types differ; bytes `T0001`;
+ctx, hash, store, symbols `facts.Table: a type that was not defined` (`Symbols.deinit`, `racekit::run_workers`); decl `==`
+of sequences of non-numbers; id "associated items of a type value" (`Run.get`); sym "a frozen object the names table does not
+have"; table "closure: a literal the file's index does not declare"; typed "has private fields".  slots: `expect_eq` on a slice
+type beside a second `expect_eq` instance stops with "items without syntax" (the signature of the call `builtin::CompileError`,
+asked for by `driver/build/compile.enqueue_callees`): the deferred computed `@compile_error` of `expect_eq` is lowered, so its
+`comptime if` condition (`eq_kind(T) == 0`: recursive, nested `comptime if` returns) was evaluated as true.  Smallest program:
+`fn kind(comptime T: type) comptime_int { comptime if T.kind_of == .Slice { comptime if kind(T.child) > 0 { return 3 } return 0 } 1 }`,
+`fn g(comptime T: type) u32 { comptime if kind(T) == 0 { @compile_error("zero") } 5 }`, `test "u" { let v = g([]u32)` then
+`expect v == 5 }` reports "zero"; without the `expect` line it passes (query-order dependence, rw-qstable's area).  Run the sweep
+with `CHARMI_STDLIB=$PWD/std`: without it the installed std answers and every `expect_eq` stops with "items without syntax".
+
 A file with no `test` block reports "a file outside every source root" instead of "no tests" (`report_stop` when
 `build()` stops without a reason): fix with the reason of a zero-test table.
 
