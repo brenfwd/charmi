@@ -8,6 +8,16 @@ NOTE: `charmc check` finds `std` only through `CHARMI_STDLIB` (an unset one give
 about 4,800 fewer roots, and the "layout: the error type" stops follow those failed imports).  Survey with
 `CHARMI_STDLIB=$PWD/std` for the real picture (13,357 roots, 8,276 clean, 33 reasons at the time of the fixes below).
 
+Re-survey (rw-self3, `CHARMI_STDLIB=$PWD/std`): 13,510 roots, 11,839 clean, 34 reasons (from 13,505 / 11,843 / 32).
+Largest: 1,526 `layout: the error type has no layout` (first `driver.build.build::in_session`); the real stop is a
+module-level `const WIRING` of a struct holding `register`: checking `register`'s body (through `provide`) reaches
+`Engine.next` -> `Past(H).Generation(..)` (a type function call as a base: "associated items, variants and macros
+of a type value", sema/consteval) and the const evaluator turns the failed check into an ICE instead of a stop.
+Fixed here: an item import with an alias (`import a.B as C`) bound the item's own name (`sema/decl/items`), which
+made `Past`'s field type `SavedTable` unresolvable (T0002 "depends on itself"); `==`/`!=` of arrays and slices of
+numbers was read as a 128-bit compare of the slice words (`lir.lower: a memory operand of a type held otherwise`),
+now a loop in `sema/lower/equality`.  Sequences of non-numbers (6 roots, `Function.is_prefix`) are the next stop.
+
 ## Groups, largest first
 
 | Roots | Reason | Owner | Root cause found |
