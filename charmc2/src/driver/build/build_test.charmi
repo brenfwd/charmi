@@ -229,14 +229,92 @@ test "a bare variant beside an operand of an enum type is of that enum" (env: &E
 }
 
 // The build's facts fold in a `comptime if`: the target's features (x86-64 has `sse2`, aarch64 `neon`,
-// neither has the other's), and its architecture (`target.arch == ..` at compile time is not
-// interpreted yet: the interpreter reads a payload-free enum as no scalar).
+// neither has the other's), and its architecture.
 const BUILD_FACTS: []u8 =
     "import std.target\n\npub fn main() i32 {\n    let features: i32 = comptime if target.has_feature(\"sse2\") or target.has_feature(\"neon\") { 4 } else { 0 }\n    let other: i32 = comptime if target.has_feature(\"sse2\") and target.has_feature(\"neon\") { 8 } else { 0 }\n    let arch: i32 = comptime if target.is_x86_64() or target.is_aarch64() { 1 } else { 0 }\n    features + other + arch\n}\n"
 
 test "the target's facts fold in a comptime if" (env: &Env, dir: TempDir) {
     if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
     let status = built_status(env, &dir, "facts.charmi", BUILD_FACTS)?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    testing.expect(status == ExitStatus.Exited(5))?
+}
+
+// A `let` that destructures a linear struct consumes it, though every field is a wildcard.
+const LINEAR_WILDCARD: []u8 =
+    "pub const Token = pub destructure linear struct {\n    unused: u8,\n}\n\nfn retire(t: Token) void {\n    let Token { unused: _ } = t\n}\n\npub fn main() i32 {\n    retire(Token { unused: 0 })\n    6\n}\n"
+
+test "a let destructuring a linear struct with wildcard fields consumes it" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let status = built_status(env, &dir, "linear_wild.charmi", LINEAR_WILDCARD)?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    testing.expect(status == ExitStatus.Exited(6))?
+}
+
+// A real-std `main(env: &Env) !void` writing through `env.stdout()`: the program reaches std's
+// intrinsics with a `comptime T: type` parameter (`sys.atomic_load`), the extern functions of a
+// `pub(package) extern` block, the process-state objects and a destructuring `let` of a linear
+// token.
+const HELLO_STD: []u8 =
+    "pub fn main(env: &Env) !void {\n    env.stdout().write_all(\"Hello\\n\")?\n}\n"
+
+test "a real-std main writes Hello to standard output" (env: &Env, dir: TempDir) {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    let alloc = env.allocator()
+    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    libc.deinit()
+    let source = dir.join(alloc, "hello_std.charmi")?
+    defer source.deinit()
+    let out = dir.join(alloc, "hello-std-out")?
+    defer out.deinit()
+    env.fs().write_file(source.as_slice(), HELLO_STD)?
+    let built = Task {
+        mode: .Build,
+        file: source.as_slice(),
+        output: Some(out.as_slice()),
+        args: &[]
+    }
+    testing.expect_eq(0u8, execute(env, &built))?
+    let got = env.spawner().output(alloc, &Command.init(&[out.as_slice()]))?
+    defer got.deinit()
+    testing.expect(got.status == ExitStatus.Exited(0))?
+    testing.expect(mem.eql(u8, got.stdout.as_slice(), "Hello\n"))?
+}
+
+// A payload-free enum compares at compile time: `target.arch == .X86_64` is a tag comparison in
+// the interpreter.  The host of these tests is x86-64 (4) or aarch64 (2).
+const ARCH_COMPARE: []u8 =
+    "import std.target\n\npub fn main() i32 {\n    let x86: i32 = comptime if target.arch == .X86_64 { 4 } else { 0 }\n    let arm: i32 = comptime if target.arch != .Aarch64 { 0 } else { 2 }\n    x86 + arm\n}\n"
+
+test "a compile-time comparison of the target's architecture runs" (env: &Env, dir: TempDir) {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    let status = built_status(env, &dir, "arch.charmi", ARCH_COMPARE)?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    testing.expect(status == ExitStatus.Exited(4))?
+}
+
+// A variant written through a module name (`target.TargetArch.X86_64`) is a value.
+const MODULE_VARIANT: []u8 =
+    "import std.target\n\npub fn main() i32 {\n    let arch = target.TargetArch.Aarch64\n    if arch == target.TargetArch.X86_64 { 1 } else { 7 }\n}\n"
+
+test "a variant written through a module name is a value" (env: &Env, dir: TempDir) {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    let status = built_status(env, &dir, "module_variant.charmi", MODULE_VARIANT)?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    testing.expect(status == ExitStatus.Exited(7))?
+}
+
+// A module constant in a pattern is compared, not bound: both arms are reachable and `B` is 2.
+const CONSTANT_PATTERNS: []u8 =
+    "const A: u8 = 1\nconst B: u8 = 2\n\nfn pick(x: u8) i32 {\n    match x {\n        A => 10,\n        B => 20,\n        _ => 30,\n    }\n}\n\npub fn main() i32 {\n    pick(1) + pick(2) + pick(3) - 55\n}\n"
+
+test "a module constant in a match pattern is compared with the scrutinee" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let status = built_status(env, &dir, "constant_patterns.charmi", CONSTANT_PATTERNS)?
         ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
     testing.expect(status == ExitStatus.Exited(5))?
 }
