@@ -1,0 +1,218 @@
+// driver.build.caching_test: a second command on an unchanged program starts from the saved query
+// table, and the cache never changes a result: a cold run, a warm run and a verified run give the
+// same status and diagnostics (and, for `build`, the same executable); damaged entries are
+// refused and recomputed; an edit is seen through a warm table.
+
+import driver.build.build.Task
+import driver.build.build.execute_observed
+import driver.build.caching.Observed
+import driver.build.toolchain.find_libc
+import sema.query.decl.Stats
+import std.fs.TempDir
+import std.testing
+
+const CLEAN: []u8 =
+    "fn twice(n: i32) i32 { n * 2 }\n\nfn thrice(n: i32) i32 { n * 3 }\n\npub fn main() i32 {\n    twice(1) + thrice(1)\n}\n"
+const EDITED: []u8 =
+    "fn twice(n: i32) i32 { n * 2 }\n\nfn thrice(n: i32) i32 { n * 4 }\n\npub fn main() i32 {\n    twice(1) + thrice(1)\n}\n"
+const WRONG: []u8 = "fn twice(n: i32) i32 { n * 2 }\n\npub fn main() i32 {\n    \"text\"\n}\n"
+
+// One `check` of `file` with the cache in `cache`; the status and what the cache did.
+fn check_once(env: &Env, file: []u8, cache: []u8, verify: bool, seen: &mut Observed) u8 {
+    let task = Task {
+        mode: .Check,
+        file,
+        output: None,
+        args: &[],
+        cache_dir: Some(cache),
+        verify_cache: verify,
+    }
+    execute_observed(env, &task, seen)
+}
+
+// Whether two commands gave the same diagnostics.
+fn same_text(a: &Observed, b: &Observed) bool {
+    a.text_len == b.text_len and a.text_print.eql(&b.text_print)
+}
+
+// Writes `text` to `name` in `dir`.
+fn write_in(env: &Env, dir: &TempDir, name: []u8, text: []u8) !List(u8) {
+    let path = dir.join(env.allocator(), name)?
+    errdefer path.deinit()
+    env.fs().write_file(path.as_slice(), text)?
+    Ok(path)
+}
+
+test "a warm check reuses the saved table, and a cold, a warm and a verified run agree" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    for (named, source) in [("cache-clean", CLEAN), ("cache-wrong", WRONG)] {
+        defer let cache = dir.join(alloc, named)?
+        defer let file = write_in(env, &dir, "p.charmi", source)?
+        var cold = Observed.init()
+        var warm = Observed.init()
+        var checked = Observed.init()
+        let cold_status = check_once(env, file.as_slice(), cache.as_slice(), false, &mut cold)
+        let warm_status = check_once(env, file.as_slice(), cache.as_slice(), false, &mut warm)
+        let verified = check_once(env, file.as_slice(), cache.as_slice(), true, &mut checked)
+        testing.expect(not cold.loaded and warm.loaded and checked.loaded)?
+        testing.expect(cold_status == warm_status and cold_status == verified)?
+        testing.expect(same_text(&cold, &warm) and same_text(&cold, &checked))?
+        testing.expect(checked.verified and not warm.verified)?
+        let first = testing.expect_some(Stats, cold.stats)?
+        let second = testing.expect_some(Stats, warm.stats)?
+        testing.expect(second.reused > 0 and second.computed < first.computed)?
+    }
+}
+
+test "an edit is seen through a warm table and agrees with a fresh compile" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    defer let cache = dir.join(alloc, "cache")?
+    defer let file = write_in(env, &dir, "edit.charmi", CLEAN)?
+    var first = Observed.init()
+    _ = check_once(env, file.as_slice(), cache.as_slice(), false, &mut first)
+    env.fs().write_file(file.as_slice(), EDITED)?
+    var edited = Observed.init()
+    // The verifying run recomputes everything and fails the status if the warm answer was stale.
+    let status = check_once(env, file.as_slice(), cache.as_slice(), true, &mut edited)
+    testing.expect(status == 0 and edited.loaded and edited.verified)?
+    env.fs().write_file(file.as_slice(), WRONG)?
+    var broken = Observed.init()
+    let status = check_once(env, file.as_slice(), cache.as_slice(), true, &mut broken)
+    testing.expect(status == 1 and broken.verified and not same_text(&first, &broken))?
+}
+
+// Replaces every saved table below `cache` (`queries/XX/KEY`) with a damaged copy of itself: cut in
+// half, or with the middle byte flipped.  Returns how many it damaged.
+fn damage_tables(env: &Env, cache: []u8, flip: bool) !usize {
+    let alloc = env.allocator()
+    let hex = "0123456789abcdef"
+    var count: usize = 0
+    for hi in hex {
+        for lo in hex {
+            let fan = [hi, lo]
+            defer let fan_dir = join_path(alloc, &[cache, "/queries/", &fan])?
+            count += damage_dir(env, fan_dir.as_slice(), flip)?
+        }
+    }
+    Ok(count)
+}
+
+// Damages every file of `dir` (none when it is not there); how many.
+fn damage_dir(env: &Env, dir: []u8, flip: bool) !usize {
+    let Ok(listing) = env.fs().read_dir(dir) else { return Ok(0) }
+    var open = listing
+    var count: usize = 0
+    while open.next() is Ok(Some(entry)) {
+        let path = join_path(env.allocator(), &[dir, "/", entry.name()])
+        let Ok(named) = path else { break }
+        defer named.deinit()
+        if damage_file(env, named.as_slice(), flip).is_err() { break }
+        count += 1
+    }
+    _ = open.close()
+    Ok(count)
+}
+
+// The concatenation of `parts`.
+fn join_path(alloc: Allocator, parts: [][]u8) !List(u8) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    for part in parts { out.extend_from_slice(part)? }
+    Ok(out)
+}
+
+// Cuts the file in half, or flips the byte at its middle.
+fn damage_file(env: &Env, path: []u8, flip: bool) !void {
+    defer let bytes = env.fs().read_file(env.allocator(), path)?
+    defer var damaged = List(u8).init(env.allocator())
+    let keep = if flip { bytes.len() } else { bytes.len() / 2 }
+    for (at, b) in bytes.as_slice().enumerate() {
+        if at >= keep { break }
+        damaged.push(if flip and at == keep / 2 { b ^ 0xff } else { b })?
+    }
+    env.fs().write_file(path, damaged.as_slice())
+}
+
+test "damaged tables are refused and recomputed, never trusted" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    defer let cache = dir.join(alloc, "cache")?
+    defer let file = write_in(env, &dir, "damage.charmi", WRONG)?
+    var cold = Observed.init()
+    let status = check_once(env, file.as_slice(), cache.as_slice(), false, &mut cold)
+    for flip in [false, true] {
+        testing.expect(damage_tables(env, cache.as_slice(), flip)? > 0)?
+        var after = Observed.init()
+        testing.expect(
+            check_once(env, file.as_slice(), cache.as_slice(), true, &mut after) == status,
+        )?
+        testing.expect(not after.loaded and same_text(&cold, &after))?
+        // The run stored a whole table again.
+        var again = Observed.init()
+        _ = check_once(env, file.as_slice(), cache.as_slice(), false, &mut again)
+        testing.expect(again.loaded)?
+    }
+}
+
+test "a warm build writes the executable a cold build wrote" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    libc.deinit()
+    defer let cache = dir.join(alloc, "cache")?
+    defer let file = write_in(env, &dir, "prog.charmi", CLEAN)?
+    defer let cold_exe = dir.join(alloc, "cold")?
+    defer let warm_exe = dir.join(alloc, "warm")?
+    var cold = Observed.init()
+    var warm = Observed.init()
+    let outputs = [cold_exe.as_slice(), warm_exe.as_slice()]
+    var runs = [&mut cold, &mut warm]
+    for (at, out) in outputs.enumerate() {
+        let task = Task {
+            mode: .Build,
+            file: file.as_slice(),
+            output: Some(out),
+            args: &[],
+            cache_dir: Some(cache.as_slice()),
+            verify_cache: at == 1,
+        }
+        testing.expect(execute_observed(env, &task, runs[at]) == 0)?
+    }
+    testing.expect(warm.loaded and warm.verified and same_text(&cold, &warm))?
+    defer let first = env.fs().read_file(alloc, cold_exe.as_slice())?
+    defer let second = env.fs().read_file(alloc, warm_exe.as_slice())?
+    testing.expect(first.as_slice() == second.as_slice())?
+}
+
+const TYPES_A: []u8 =
+    "const E = enum {\n    A,\n    B,\n}\n\nconst S = struct {\n    x: i32,\n}\n\nfn pick(e: E) i32 {\n    match e {\n        .A => 1,\n        .B => 2,\n    }\n}\n\npub fn main() i32 {\n    let s = S { x: 3 }\n    pick(E.A) + s.x\n}\n"
+const TYPES_B: []u8 =
+    "const S = enum {\n    P,\n}\n\nconst T = struct {\n    y: i64,\n}\n\npub fn main() i32 {\n    let t = T { y: 1 }\n    if t.y == 1 and S.P == S.P { 0 } else { 1 }\n}\n"
+
+// One `check` of `file` with no cache: the reference answer.
+fn fresh_check(env: &Env, file: []u8, seen: &mut Observed) u8 {
+    let task = Task { mode: .Check, file, output: None, args: &[], no_cache: true }
+    execute_observed(env, &task, seen)
+}
+
+test "a table saved for another program of the same name is never reused wrongly" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    defer let cache = dir.join(alloc, "cache")?
+    let programs = [TYPES_A, CLEAN, TYPES_B, WRONG, TYPES_A]
+    for (at, source) in programs.enumerate() {
+        defer let file = write_in(env, &dir, "same.charmi", source)?
+        var reference = Observed.init()
+        var cached = Observed.init()
+        let want = fresh_check(env, file.as_slice(), &mut reference)
+        let got = check_once(env, file.as_slice(), cache.as_slice(), false, &mut cached)
+        testing.expect_msg(got == want and same_text(&reference, &cached), "cached run differs")?
+        _ = at
+    }
+}

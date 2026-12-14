@@ -1,0 +1,121 @@
+// driver.build.caching: the build cache as a command meets it (spec 8.7).
+//
+// Exports, each imported by name (`import driver.build.caching.open_store`): `open_store`,
+// `table_key`, `verifying`, `Observed`.
+//
+// WHERE.  `$XDG_CACHE_HOME/charmi`, else `$HOME/.cache/charmi`; a command that names a directory
+// (`Task.cache_dir`) uses that one.  `CHARMI_NO_CACHE` (anything but empty, `0`, `false`, `no`,
+// `off`) turns the cache off: no store is opened, so nothing is read or written.  `CHARMI_CACHE_MAX`
+// is the size limit (`project.fields.parse_size`; a value that is not a size is the default).
+//
+// KEYS.  The saved query table is keyed by the compiler's identity (the hash of the executable's
+// bytes, so a rebuilt compiler never reads a table of another build), the settings' fingerprint and
+// the root package's name; nothing in it is a path or a time (`driver.cache.table`).
+//
+// VERIFICATION.  `CHARMI_CACHE_VERIFY` (a test switch, off by default; same spelling as the others):
+// after a compile that started from a saved table, the command computes the whole compile again
+// with no table and fails (status 101, a line naming what differs) unless the diagnostics, the
+// status and the object are the bytes the cached compile gave.  The CI runs the corpus once with it.
+
+import base.hash.Fingerprint
+import base.hash.Hasher
+import driver.cache.store.DEFAULT_LIMIT
+import driver.cache.store.Store
+import driver.cache.table.TableKey
+import project.fields.parse_size
+import project.settings.Settings
+import sema.query.decl.Stats
+import std.process
+
+/// What a command saw of the cache, for tests and `--explain-cache` (lane 3).  Plain values, so a
+/// caller can keep it beside anything.
+pub const Observed = struct {
+    /// The session started from a saved table.
+    pub mut loaded: bool,
+    /// What the query engine computed, reused and loaded.
+    pub mut stats: ?Stats,
+    /// A verification ran and found the compile the same.
+    pub mut verified: bool,
+    /// The bytes of the diagnostics as printed, and their fingerprint.
+    pub mut text_len: usize,
+    pub mut text_print: Fingerprint,
+
+    /// Nothing seen yet.
+    pub fn init() Observed {
+        Observed {
+            loaded: false,
+            stats: None,
+            verified: false,
+            text_len: 0,
+            text_print: Fingerprint.from_bytes(&([0u8] ** 16)),
+        }
+    }
+
+    /// Records the printed diagnostics `text`.
+    pub fn record_text(self: &mut Observed, text: []u8) void {
+        var h = Hasher.init()
+        h.update_bytes(text)
+        self.text_len = text.len
+        self.text_print = h.finish()
+    }
+}
+
+/// Whether the variable `name` is set to something that means yes.
+pub fn switch_on(env: &Env, name: []u8) bool {
+    let v = env.vars().get(name) ?? return false
+    not (v == "" or v == "0" or v == "false" or v == "no" or v == "off")
+}
+
+/// Whether commands recompute every cached answer and compare (`CHARMI_CACHE_VERIFY`).
+pub fn verifying(env: &Env) bool { switch_on(env, "CHARMI_CACHE_VERIFY") }
+
+/// The local store, `None` when the cache is off or has no directory.  `dir` names the directory
+/// instead of the user's.
+pub fn open_store(env: &Env, dir: ?[]u8, alloc: Allocator) ?Store {
+    if switch_on(env, "CHARMI_NO_CACHE") { return None }
+    let path = cache_dir(env, dir, alloc)?
+    defer path.deinit()
+    let limit = parse_size(env.vars().get("CHARMI_CACHE_MAX") ?? "") ?? DEFAULT_LIMIT
+    Store.init(env.fs(), alloc, path.as_slice(), limit, process.id() as u64, env.clock()).ok()
+}
+
+// The directory of the cache: `dir`, else below `$XDG_CACHE_HOME` or `$HOME`.
+fn cache_dir(env: &Env, dir: ?[]u8, alloc: Allocator) ?List(u8) {
+    if dir is Some(given) { return joined(alloc, &[given]) }
+    let xdg = env.vars().get("XDG_CACHE_HOME") ?? ""
+    if xdg.len > 0 { return joined(alloc, &[xdg, "/charmi"]) }
+    let home = env.vars().get("HOME") ?? ""
+    if home.len == 0 { return None }
+    joined(alloc, &[home, "/.cache/charmi"])
+}
+
+// The concatenation of `parts`.
+fn joined(alloc: Allocator, parts: [][]u8) ?List(u8) {
+    var out = List(u8).init(alloc)
+    for part in parts {
+        if out.extend_from_slice(part) is Err(_) {
+            out.deinit()
+            return None
+        }
+    }
+    Some(out)
+}
+
+/// The key of the saved query table of the package `root` compiled with `settings`; `None` when
+/// the compiler cannot identify itself (then nothing is saved or loaded).
+pub fn table_key(env: &Env, settings: &Settings, root: []u8, alloc: Allocator) ?TableKey {
+    let compiler = compiler_identity(env, alloc)?
+    Some(TableKey { compiler, settings: settings.fingerprint().ok()?, root })
+}
+
+// The hash of the running executable's bytes.
+fn compiler_identity(env: &Env, alloc: Allocator) ?Fingerprint {
+    let exe = env.current_exe(alloc).ok()?
+    defer exe.deinit()
+    let bytes = env.fs().read_file(alloc, exe.as_slice()).ok()?
+    defer bytes.deinit()
+    var h = Hasher.init()
+    h.update_bytes("charmi.compiler")
+    h.update_bytes(bytes.as_slice())
+    Some(h.finish())
+}
