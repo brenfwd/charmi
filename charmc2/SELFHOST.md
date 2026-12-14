@@ -440,3 +440,14 @@ Other directories (`charmc test --no-cache charmc2/src/DIR`, one at a time), wha
 6. `cir`: a closure literal with a written inferred set `fn (..) !void { .. }` is T0907 ("written only as the result of a function"); `expect` in such a closure body is then C0003.
 7. `analysis`: "a file outside every source root" (the directory has files that are no test); probe per file.
 8. A file with no `test` block prints nothing (`charmc test base/testctx.charmi`): exit 0, no "0 passed" line.
+
+### rw-sw9a
+
+Fixed, each with a test: `Err(.Name)` / `Err(error.Name)` with no variant of that name raised yet is a fresh member of the inferred set (`types.key.NAMED_ERROR_SOURCE` is its source; `Conv.ErrName(name)`; fixture `body/named_errors`, `compile_test`); a closure bound for a later run-time argument beside explicit type arguments (`generic_call.bound_closure` checks the earlier run-time arguments first; `compile_test`); `@recursive(max_depth = CONST)` reads the named constant (`attrs.depth_of`, fixture `decl/recursive_depth`; an operator expression is "not implemented: an `@recursive` depth that is computed", because it is checked in the function's own context and cycles through its signature; a non-integer constant also cycles, a next stop).
+
+Not done: item 6 (a closure literal with a written `!void`): needs an inferred set per closure (a nominal set keyed by the closure's declaration, its members from the closure body's `raised`/`flows_from` kept in `Check`, `error_set` for a closure item, lowering input), and `error.Name` as a free expression (only inside `Err(..)` now).
+
+Stops now (`charmc test --no-cache charmc2/src/DIR`):
+- `source`: 8 errors: P0001 range proofs (rw-sw9b's summaries), L0101/L0004 at `fsloader:102` (`read_link` result consumed in a `match` on a temporary).
+- `jobs`: 6 errors: `job.charmi:392` `AllocError` where `Stop` is wanted (`?` conversion), `queues.charmi:102` private `len` of a `List` through a `Mutex` guard, `slots.charmi:254` `u32` vs `i32` literal, C0005 `push` in `std/collections.charmi:283`, `InitError.Io` payload (`std/fiber.charmi:811`), `-1` as `usize` (`std/time.charmi:214`).
+- `cir`: 28 errors: T0907 for `fn (..) !void` closures, `error.Name` outside `Err(..)`, C0003 `expect` in those closures.
