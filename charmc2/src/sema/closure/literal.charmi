@@ -17,6 +17,7 @@
 // Precedent: rustc's `check_expr_closure` takes the expected signature from the expectation the
 // same way; Swift types a closure body against the contextual function type.
 
+import base.decl.DeclId
 import base.id.Run
 import base.stop.Stop
 import cir.inst.BorrowKind
@@ -25,6 +26,7 @@ import diag.diagnostic.formatted_message
 import diag.diagnostic.message_of
 import sema.closure.identity.Receiver
 import sema.closure.identity.closure_decl
+import sema.closure.identity.closure_result
 import sema.closure.identity.closure_type
 import sema.closure.identity.define_closure
 import sema.closure.written.type_of
@@ -95,14 +97,17 @@ pub fn closure_against(@noescape cx: &mut Cx, at: Node, fn_type: ?TypeId) Stop!N
     let decl = closure_decl(cx, at)?
     let ty = closure_type(cx, decl)?
     let receiver = receiver_of(cx, stored.as_slice())?
-    let result = result_expect(cx, written.result, expected)?
+    let inferred = inferred_ok(cx, written.result)
+    let result = result_expect(cx, written.result, inferred, decl, expected)?
     cx.enter_closure_body(result, ty, locals.as_slice())?
+    if inferred is Some(_) { cx.infer_set_of(decl)? }
     bind_captures(cx, locals.as_slice())?
     defer var kinds = List(Param).init(cx.scratch())
     let run = bind_params(cx, params.as_slice(), expected, &mut kinds)?
     let checked = cx.block(written.body, result)?
     cx.leave_body()?
     let (root, result_ty) = settle_result(cx, checked, result)?
+    if inferred is Some(_) { settle_set(cx, decl, result_ty)? }
     if any_failed(kinds.as_slice()) { return cx.error_node(at) }
     let kind_list = kinds.as_slice()
     let function = define_closure(cx, ty, decl, stored.as_slice(), kind_list, result_ty, receiver)?
@@ -207,8 +212,26 @@ fn receiver_of(@noescape cx: &mut Cx, stored: []Capture) Stop!Receiver {
     Ok(if changes { Receiver.Exclusive } else { Receiver.Shared })
 }
 
+// The `T` of a written result `!T`: the closure has an inferred error set.
+fn inferred_ok(cx: &Cx, written: ?Node) ?Node {
+    let node = written ?? return None
+    let syn = cx.source().syntax
+    if syn.kind(node) != .ErrUnion or syn.child(node, 0) is Some(_) { return None }
+    syn.child(node, 1)
+}
+
 // What the body must give: the written result type, else the expected one, else nothing yet.
-fn result_expect(@noescape cx: &mut Cx, written: ?Node, expected: ?Expected) Stop!Expect {
+fn result_expect(
+    @noescape cx: &mut Cx,
+    written: ?Node,
+    inferred: ?Node,
+    decl: DeclId,
+    expected: ?Expected,
+) Stop!Expect {
+    if inferred is Some(ok_node) {
+        let ok = type_of(cx, ok_node)?
+        return Ok(Expect.init(closure_result(cx, decl, ok)?, Why.rule(.Tail)))
+    }
     if written is Some(node) { return Ok(Expect.init(type_of(cx, node)?, Why.rule(.Tail))) }
     match expected {
         // A `_` result (`comptime F: fn(u64) _`) is the closure's own, from its body.
@@ -381,6 +404,14 @@ fn report_untyped(@noescape cx: &mut Cx, tok: Tok) Stop!void {
         "write its type: `x: Type`; a closure's parameter types may be left out only where a `fn(..)` type is expected, e.g. an argument to `sort_with` or a `let` with a `fn` type; for a closure passed as `f: F`, a bound on `F` gives one: `comptime F: fn(A, B) R`",
     )
     cx.report(made.finish())
+    Ok()
+}
+
+// Defines the inferred error set in the type `result` of the closure literal `decl` as its body left it.
+fn settle_set(@noescape cx: &mut Cx, decl: DeclId, result: TypeId) Stop!void {
+    if cx.pool().type_key(result) is .ErrorUnion(sides) {
+        return cx.settle_closure_set(sides.err, decl)
+    }
     Ok()
 }
 
