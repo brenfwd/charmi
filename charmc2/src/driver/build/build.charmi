@@ -19,6 +19,9 @@ import base.ctx.Ctx
 import base.ctx.Scratch
 import base.ctx.StopReason
 import base.stop.Stop
+import driver.build.caching.Observed
+import driver.build.caching.open_store
+import driver.build.caching.table_key
 import driver.build.compile.Goal
 import driver.build.compile.compile
 import driver.build.link.link_program
@@ -37,6 +40,8 @@ import driver.build.table.table_text
 import driver.build.toolchain.find_libc
 import driver.build.wire.WIRING
 import driver.cache.cache.NullCache
+import driver.cache.store.Store
+import driver.cache.table.TableKey
 import driver.session.base.Base
 import driver.session.inputs.Inputs
 import driver.session.inputs.Start
@@ -54,6 +59,7 @@ import project.settings.Settings
 import sema.builtin.prelude.AUTOLOAD
 import sema.queries.host.Host
 import sema.queries.key.Item
+import sema.query.decl.Stats
 import sema.query.engine.Engine
 import sema.wire.register.register
 import source.fsloader.FsLoader
@@ -87,6 +93,13 @@ pub const Task = struct {
     /// `--leak-check[=all]`: the build checks for leaks, over the profile's and the manifest's
     /// choice.
     pub leak_check: ?LeakCheck = None,
+    /// The cache directory, instead of the user's (`$XDG_CACHE_HOME/charmi`); tests give a private one.
+    pub cache_dir: ?[]u8 = None,
+    /// Recompute what the saved table answered and fail on a difference (`--verify-cache`).
+    pub verify_cache: bool = false,
+    /// `--no-cache` (`Some(true)`): nothing is read or written; `Some(false)` uses the cache
+    /// whatever `CHARMI_NO_CACHE` says (tests); `None`: the environment decides.
+    pub no_cache: ?bool = None,
 }
 
 // The status of a command that is not implemented yet.
@@ -103,6 +116,14 @@ const RUN_DIR_PREFIX: []u8 = "/tmp/charmc-run-"
 /// Carries `task` out and returns the process's exit status; everything the user is told is
 /// printed to standard error.
 pub fn execute(env: &Env, task: &Task) u8 {
+    var seen = Observed.init()
+    execute_observed(env, task, &mut seen)
+}
+
+/// `execute`, and `seen` says what the cache did: whether the session started from a saved table,
+/// what the engine computed, reused and loaded, whether a verification ran, and the diagnostics
+/// printed.
+pub fn execute_observed(env: &Env, task: &Task, seen: &mut Observed) u8 {
     let alloc = env.allocator()
     let stem = stem_of(task.file)
     var manifest = List(u8).init(alloc)
@@ -121,7 +142,7 @@ pub fn execute(env: &Env, task: &Task) u8 {
         if path.extend_from_slice("./").is_err() { return INTERNAL_ERROR }
     }
     if path.extend_from_slice(task.file).is_err() { return INTERNAL_ERROR }
-    run_with_std(env, task, stem, path.as_slice(), &settings, alloc)
+    run_with_std(env, task, stem, path.as_slice(), &settings, alloc, seen)
 }
 
 // The standard library directory: `$CHARMI_STDLIB`, when set.
@@ -157,6 +178,7 @@ fn run_with_std(
     file: []u8,
     settings: &Settings,
     alloc: Allocator,
+    seen: &mut Observed,
 ) u8 {
     var own = [
         RootSpec {
@@ -212,7 +234,7 @@ fn run_with_std(
         testing: false,
         facts: false,
     }
-    run_inputs(env, task, &inputs, alloc)
+    run_inputs(env, task, &inputs, alloc, seen)
 }
 
 // The files the command starts from: `file`, or for `test` the `.charmi` files a directory holds.
@@ -239,7 +261,7 @@ fn manifest_text(stem: []u8, out: &mut List(u8)) Stop!void {
 }
 
 // Opens the session over `inputs` and runs the command; a stop becomes a line and a status.
-fn run_inputs(env: &Env, task: &Task, inputs: &Inputs, alloc: Allocator) u8 {
+fn run_inputs(env: &Env, task: &Task, inputs: &Inputs, alloc: Allocator, seen: &mut Observed) u8 {
     let Ok(base) = Base.init() else { return INTERNAL_ERROR }
     defer base.deinit()
     let threads = thread.available_parallelism().truncate(u32)
@@ -254,7 +276,7 @@ fn run_inputs(env: &Env, task: &Task, inputs: &Inputs, alloc: Allocator) u8 {
     let Ok(made_pool) = made else { return INTERNAL_ERROR }
     var pool = made_pool
     defer pool.deinit()
-    let status = in_session(env, task, inputs, &base, &mut pool, alloc)
+    let status = in_session(env, task, inputs, &base, &mut pool, alloc, seen)
     match status {
         Ok(code) => code,
         Err(stop) => report_stop(env, stop, Session.reason(&pool)),
@@ -276,6 +298,7 @@ fn report_stop(env: &Env, stop: Stop, reason: ?StopReason) u8 {
     INTERNAL_ERROR
 }
 
+// Opens the session over the cache and runs the command; `seen` gets what the cache did.
 fn in_session(
     env: &Env,
     task: &Task,
@@ -283,69 +306,181 @@ fn in_session(
     base: &Base,
     pool: &mut Pool,
     alloc: Allocator,
+    seen: &mut Observed,
 ) Stop!u8 {
     let disk = FsLoader.init(env.fs())
     let served = Served(FsLoader).init(&disk)
     let loader = Runtime(Served(FsLoader)).init(&served)
-    let cache = NullCache.init()
+    // A survey is a debugging aid over every loaded function: never cached.
+    let surveying = env.vars().get("CHARMC_SURVEY")
+    if surveying is None and open_store(env, task.cache_dir, task.no_cache, alloc) is Some(store) {
+        defer store.deinit()
+        let key = table_key(env, inputs.settings, stem_of(task.file), alloc)
+        return run_command(Store, env, task, inputs, base, pool, &loader, &store, key, alloc, seen)
+    }
+    let none = NullCache.init()
+    run_command(NullCache, env, task, inputs, base, pool, &loader, &none, None, alloc, seen)
+}
+
+// One command on a session that starts from the table `key` names in `cache`, and saves the table
+// it ends with.  With `--verify-cache` the compile is made again without the table and must
+// give the same result.
+fn run_command(
+    comptime C: type,
+    env: &Env,
+    task: &Task,
+    inputs: &Inputs,
+    base: &Base,
+    pool: &mut Pool,
+    loader: &Runtime(Served(FsLoader)),
+    cache: &C,
+    key: ?TableKey,
+    alloc: Allocator,
+    seen: &mut Observed,
+) Stop!u8 {
+    // The start-up module is in the program when its package is (`run_with_std`).
+    let start_up = inputs.packages.len > RUNTIME_PKG as usize
     var session = Session.open(
         alloc,
         base,
         inputs,
-        Options { wiring: WIRING },
+        Options { wiring: WIRING, table: key },
         pool,
-        &loader,
-        &cache,
+        loader,
+        cache,
     )?
     defer session.deinit()
-    match task.mode {
-        .Check => check(env, &mut session, pool, alloc),
-        .Build | .Run | .Test => {
-            // The start-up module is in the program when its package is (`run_with_std`).
-            let start_up = inputs.packages.len > RUNTIME_PKG as usize
-            build(env, task, base, &mut session, pool, start_up, alloc)
-        },
+    if env.vars().get("CHARMC_SURVEY") is Some(only) {
+        return survey_command(env, &mut session, pool, only, alloc)
     }
+    let made = produce(env, task, &mut session, pool, start_up, alloc)?
+    defer made.deinit()
+    // A table that cannot be stored costs the next compile its reuse, nothing more.
+    _ = session.save(pool, cache)
+    seen.loaded = session.loaded_table
+    seen.stats = Some(made.stats)
+    seen.record_text(made.text.as_slice())
+    if task.verify_cache and session.loaded_table {
+        let fresh = differs_when_fresh(env, task, inputs, base, pool, loader, &made, alloc)?
+        if fresh is Some(what) {
+            env.eprintln(
+                "charmc: cache verification failed: the {} differ from a fresh compile",
+                what,
+            )
+            return Ok(INTERNAL_ERROR)
+        }
+        seen.verified = true
+    }
+    deliver(env, task, base, &made, start_up, alloc)
 }
 
-// Checks every function; the diagnostics go to standard error.
-fn check(env: &Env, session: &mut Session, pool: &mut Pool, alloc: Allocator) Stop!u8 {
-    var roots = List(Item).init(alloc)
-    defer roots.deinit()
-    let surveying = env.vars().get("CHARMC_SURVEY")
-    // The program's own functions; a survey asks every function of every loaded package.
-    if surveying is Some(_) {
-        session.functions(&mut roots)?
-    } else {
-        session.package_functions(0, &mut roots)?
-    }
-    if surveying is Some(only) {
-        return survey(env, session, pool, roots.as_slice(), only, alloc)
-    }
-    session.check_entry(pool)?
-    defer let report = session.check(pool, roots.as_slice())?
-    print_report(env, session, &report, alloc)
-}
-
-// Prints the diagnostics of `report`; 1 when it holds an error, else 0.
-fn print_report(env: &Env, session: &Session, report: &Report, alloc: Allocator) Stop!u8 {
-    var text = List(u8).init(alloc)
-    defer text.deinit()
-    session.render(report, &mut text)?
-    if text.len() > 0 { env.eprint("{}", text.as_slice()) }
-    if report.failed() { Ok(FAILED) } else { Ok(0) }
-}
-
-// Compiles the program and, with no error, writes and (for `run`) starts the executable.
-fn build(
+// What a fresh compile (no saved table) gives that the cached one `made` did not, as a plural
+// noun for the message; `None` when they are the same.
+fn differs_when_fresh(
     env: &Env,
     task: &Task,
+    inputs: &Inputs,
     base: &Base,
+    pool: &mut Pool,
+    loader: &Runtime(Served(FsLoader)),
+    made: &Produced,
+    alloc: Allocator,
+) Stop!?[]u8 {
+    let none = NullCache.init()
+    let start_up = inputs.packages.len > RUNTIME_PKG as usize
+    var fresh = Session.open(alloc, base, inputs, Options { wiring: WIRING }, pool, loader, &none)?
+    defer fresh.deinit()
+    defer let again = produce(env, task, &mut fresh, pool, start_up, alloc)?
+    Ok(made.difference(&again))
+}
+
+// The debugging survey of every loaded function (`CHARMC_SURVEY`).
+fn survey_command(
+    env: &Env,
+    session: &mut Session,
+    pool: &mut Pool,
+    only: []u8,
+    alloc: Allocator,
+) Stop!u8 {
+    var roots = List(Item).init(alloc)
+    defer roots.deinit()
+    session.functions(&mut roots)?
+    survey(env, session, pool, roots.as_slice(), only, alloc)
+}
+
+// What a command computed, before anything is printed or written.
+const Produced = struct {
+    /// 0, or `FAILED` when the diagnostics hold an error.
+    status: u8,
+    /// The rendered diagnostics.
+    text: List(u8),
+    /// The program's object (`build` and `run`, when nothing failed).
+    object: ?List(u8),
+    stats: Stats,
+
+    fn new(failed: bool, stats: Stats, text: List(u8), object: ?List(u8)) Produced {
+        Produced { status: if failed { FAILED } else { 0 }, text, object, stats }
+    }
+
+    // Frees the text and the object.
+    fn deinit(self: Produced) void {
+        let Produced { status: _, text, object, stats: _ } = self
+        text.deinit()
+        if object is Some(bytes) { bytes.deinit() }
+    }
+
+    // The first of status, diagnostics and object in which `self` and `other` differ.
+    fn difference(self: &Produced, other: &Produced) ?[]u8 {
+        if self.status != other.status { return Some("statuses") }
+        if self.text.as_slice() != other.text.as_slice() { return Some("diagnostics") }
+        if self.object_bytes() != other.object_bytes() { return Some("objects") }
+        None
+    }
+
+    // The object's bytes, borrowed.
+    fn object_bytes(self: &Produced) ?[]u8 {
+        match &self.object {
+            Some(bytes) => Some(bytes.as_slice()),
+            None => None,
+        }
+    }
+}
+
+// Runs the stages `task.mode` asks for and gathers what they made.
+fn produce(
+    env: &Env,
+    task: &Task,
     session: &mut Session,
     pool: &mut Pool,
     start_up: bool,
     alloc: Allocator,
-) Stop!u8 {
+) Stop!Produced {
+    match task.mode {
+        .Check => produce_check(session, pool, alloc),
+        .Build | .Run | .Test => produce_build(env, task, session, pool, start_up, alloc),
+    }
+}
+
+// The diagnostics of every function of the program's own package.
+fn produce_check(session: &mut Session, pool: &mut Pool, alloc: Allocator) Stop!Produced {
+    var roots = List(Item).init(alloc)
+    defer roots.deinit()
+    session.package_functions(0, &mut roots)?
+    session.check_entry(pool)?
+    defer let report = session.check(pool, roots.as_slice())?
+    let text = rendered_text(session, &report, alloc)?
+    Ok(Produced.new(report.failed(), report.stats, text, None))
+}
+
+// Compiles the program: its diagnostics and, with no error, its object.
+fn produce_build(
+    env: &Env,
+    task: &Task,
+    session: &mut Session,
+    pool: &mut Pool,
+    start_up: bool,
+    alloc: Allocator,
+) Stop!Produced {
     var culprit = List(u8).init(alloc)
     defer culprit.deinit()
     let goal = if task.mode == .Test { Goal.Tests } else { Goal.Main }
@@ -354,15 +489,44 @@ fn build(
         env.eprintln("charmc: while compiling {}", culprit.as_slice())
     }
     let outcome = compiled?
-    let printed = print_report(env, session, &outcome.report, alloc)
+    let rendered = rendered_text(session, &outcome.report, alloc)
+    let failed = outcome.report.failed()
+    let stats = outcome.report.stats
     let object = outcome.into_object()
-    let Some(bytes) = object else { return printed }
-    defer bytes.deinit()
-    let status = printed?
-    if status != 0 { return Ok(status) }
-    let written = emit(env, task, base, bytes.as_slice(), start_up, alloc)?
-    if written != 0 or task.mode != .Test { return Ok(written) }
-    write_table(env, task, session, pool, alloc)
+    // A table that cannot be written is reported there and the test run finds no table.
+    if task.mode == .Test and object is Some(_) { _ = write_table(env, task, session, pool, alloc) }
+    match rendered {
+        Ok(text) => Ok(Produced.new(failed, stats, text, object)),
+        Err(stop) => {
+            if object is Some(bytes) { bytes.deinit() }
+            Err(stop)
+        },
+    }
+}
+
+// The rendering of `report`.
+fn rendered_text(session: &Session, report: &Report, alloc: Allocator) Stop!List(u8) {
+    var text = List(u8).init(alloc)
+    if session.render(report, &mut text) is Err(stop) {
+        text.deinit()
+        return Err(stop)
+    }
+    Ok(text)
+}
+
+// Prints the diagnostics and, for `build` and `run`, writes the executable (and starts it).
+fn deliver(
+    env: &Env,
+    task: &Task,
+    base: &Base,
+    made: &Produced,
+    start_up: bool,
+    alloc: Allocator,
+) Stop!u8 {
+    if made.text.len() > 0 { env.eprint("{}", made.text.as_slice()) }
+    let Some(bytes) = made.object_bytes() else { return Ok(made.status) }
+    if made.status != 0 { return Ok(made.status) }
+    emit(env, task, base, bytes, start_up, alloc)
 }
 
 // Writes the test table beside the test executable: `OUT.tests`.
