@@ -24,6 +24,10 @@ import driver.build.link.link_program
 import driver.build.paths.dir_of
 import driver.build.paths.name_of
 import driver.build.paths.stem_of
+import driver.build.runtime.MODULE as RUNTIME_MODULE
+import driver.build.runtime.PACKAGE as RUNTIME_PACKAGE
+import driver.build.runtime.ROOT as RUNTIME_ROOT
+import driver.build.runtime.Runtime
 import driver.build.settings.settings_of
 import driver.build.survey.survey
 import driver.build.toolchain.find_libc
@@ -76,6 +80,8 @@ const NOT_IMPLEMENTED: u8 = 70
 const INTERNAL_ERROR: u8 = 101
 // The status of a command that found errors in the program, or could not finish.
 const FAILED: u8 = 1
+// The start-up package's place in `Inputs.packages`: after the program's and `std`.
+const RUNTIME_PKG: u32 = 2
 // What `run` makes its directory of.
 const RUN_DIR_PREFIX: []u8 = "/tmp/charmc-run-"
 
@@ -152,11 +158,28 @@ fn run_with_std(
         std_roots[0].dir = dir
         if autoload_starts(&mut module_text, &mut modules).is_err() { return INTERNAL_ERROR }
     }
+    // The start-up module's package (specification 10.3.1 rule 11) sees `std`, so a program
+    // without a standard library has none and its C entry calls `main` directly.
+    var runtime_roots = [
+        RootSpec { kind: .Own, dir: RUNTIME_ROOT, mount: "", id: "" },
+        RootSpec { kind: .Std, dir: std_roots[0].dir, mount: "std", id: "" },
+    ]
     let packages = [
         PackageInput { name: stem, roots: &own, note: None, dev_dependencies: &[] },
         PackageInput { name: "std", roots: &std_roots, note: None, dev_dependencies: &[] },
+        PackageInput {
+            name: RUNTIME_PACKAGE,
+            roots: &runtime_roots,
+            note: None,
+            dev_dependencies: &[],
+        },
     ]
     let starts = [Start { pkg: 0, path: file }]
+    if std_dir is Some(_) {
+        if modules.push(Start { pkg: RUNTIME_PKG, path: RUNTIME_MODULE }).is_err() {
+            return INTERNAL_ERROR
+        }
+    }
     let inputs = Inputs {
         packages: if std_dir is Some(_) { &packages } else { packages.slice(0, 1) ?? &[] },
         files: &starts,
@@ -223,7 +246,8 @@ fn in_session(
     alloc: Allocator,
 ) Stop!u8 {
     let disk = FsLoader.init(env.fs())
-    let loader = Served(FsLoader).init(&disk)
+    let served = Served(FsLoader).init(&disk)
+    let loader = Runtime(Served(FsLoader)).init(&served)
     let cache = NullCache.init()
     var session = Session.open(
         alloc,
@@ -237,7 +261,11 @@ fn in_session(
     defer session.deinit()
     match task.mode {
         .Check => check(env, &mut session, pool, alloc),
-        .Build | .Run => build(env, task, base, &mut session, pool, alloc),
+        .Build | .Run => {
+            // The start-up module is in the program when its package is (`run_with_std`).
+            let start_up = inputs.packages.len > RUNTIME_PKG as usize
+            build(env, task, base, &mut session, pool, start_up, alloc)
+        },
     }
 }
 
@@ -276,16 +304,23 @@ fn build(
     base: &Base,
     session: &mut Session,
     pool: &mut Pool,
+    start_up: bool,
     alloc: Allocator,
 ) Stop!u8 {
-    let outcome = compile(session, pool, alloc)?
+    var culprit = List(u8).init(alloc)
+    defer culprit.deinit()
+    let compiled = compile(session, pool, start_up, alloc, &mut culprit)
+    if compiled is Err(_) and culprit.len() > 0 {
+        env.eprintln("charmc: while compiling {}", culprit.as_slice())
+    }
+    let outcome = compiled?
     let printed = print_report(env, session, &outcome.report, alloc)
     let object = outcome.into_object()
     let Some(bytes) = object else { return printed }
     defer bytes.deinit()
     let status = printed?
     if status != 0 { return Ok(status) }
-    emit(env, task, base, bytes.as_slice(), alloc)
+    emit(env, task, base, bytes.as_slice(), start_up, alloc)
 }
 
 // The directory and the name of the executable `task` writes.
@@ -295,7 +330,14 @@ const Place = struct {
 }
 
 // Links `object` and moves the executable into place; `run` starts it.
-fn emit(env: &Env, task: &Task, base: &Base, object: []u8, alloc: Allocator) Stop!u8 {
+fn emit(
+    env: &Env,
+    task: &Task,
+    base: &Base,
+    object: []u8,
+    start_up: bool,
+    alloc: Allocator,
+) Stop!u8 {
     let Ok(found) = find_libc(env, alloc) else { return Err(.Bug) }
     let Some(libc) = found else {
         env.eprintln("charmc: no LLVM-libc for x86-64: set $CHARMI_LLVM_LIBC")
@@ -312,7 +354,7 @@ fn emit(env: &Env, task: &Task, base: &Base, object: []u8, alloc: Allocator) Sto
     // The link's own context: a bug it meets is told here with its reason.
     defer let scratch = Scratch.init(alloc)?
     let ctx = Ctx.init(&scratch, &base.symbols, &base.cancel)
-    let linked = write_and_link(&ctx, env, place, libc.as_slice(), object, alloc)
+    let linked = write_and_link(&ctx, env, place, libc.as_slice(), object, start_up, alloc)
     let reason = ctx.finish()
     if linked is Err(_) and reason is Some(why) {
         env.eprintln("charmc: internal error: {}", why.what)
@@ -341,6 +383,7 @@ fn write_and_link(
     place: Place,
     libc: []u8,
     object: []u8,
+    start_up: bool,
     alloc: Allocator,
 ) Stop!u8 {
     let fs = env.fs()
@@ -368,6 +411,7 @@ fn write_and_link(
         env,
         alloc,
         libc,
+        start_up,
         place.dir,
         object_name.as_slice(),
         temporary.as_slice(),
