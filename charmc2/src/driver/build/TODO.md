@@ -135,12 +135,11 @@ N0001 on `TargetOs`:
 
 `charmc run` of `pub fn main(env: &Env) !void { env.stdout().write_all("Hello\n")? }` with `$CHARMI_STDLIB`:
 
-- Done: `heap.leak_checked` (std.heap `process_stats`), `build.profile` and `target.has_feature(name)` are answered by the
-  consteval host from the session's settings and target (`sema/consteval/build_facts`, `target_facts`); a call of a
-  `Const` intrinsic with a compile-time argument goes through `host_call` like the `Host` ones.  `build.feature`,
+- Done: `heap.leak_checked` (std.heap `process_stats`) and `build.profile` are answered by the consteval host from the
+  session's settings (`sema/consteval/build_facts`); a call of a `Const` intrinsic with a compile-time argument
+  (`target.has_feature`) goes through `host_call` like the `Host` ones.  `build.feature`,
   `package_name`, `program_name`, `package_version` and `option` still stop as "compile-time builtins and reflection": they
-  need the calling package's manifest (the answer depends on the caller, not on the session).  An unknown name in
-  `target.has_feature` stops as not implemented (the spec's T1007 is not reported yet).
+  need the calling package's manifest (the answer depends on the caller, not on the session).
 - Done: `[_]` in the type of a `let`, `var` or `const` counts the array literal (`closure/written.type_of_initialized`);
   `runtime/start.charmi` writes its tables with `[_]` and picks its CPU detection with `comptime if target.is_x86_64()`.
   The `a64_features` branch compiles for aarch64 (not run here).
