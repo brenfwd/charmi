@@ -19,22 +19,69 @@ import sema.tt.tree.Tree
 import std.mem
 import std.sync.Mutex
 import std.testing
+import types.facts.Capture
+import types.facts.ClosureShape
+import types.key.TypeId
+import types.key.ValueId
 import types.kit.Kit
 
-/// The trees checked and not yet lowered, by item.  Shared by the workers (`&Pending`).
+// A closure type's shape with its captures owned.
+const Closure = struct {
+    captures: List(Capture),
+    call: TypeId,
+    function: ValueId,
+}
+
+/// The trees checked and not yet lowered, by item, and the shapes of the closure types the checks in
+/// flight made.  Shared by the workers (`&Pending`).
 pub const Pending = linear struct {
     alloc: Allocator,
     trees: Mutex(Map(Item, Tree)),
+    closures: Mutex(Map(TypeId, Closure)),
 
     /// An empty table whose index is allocated from `alloc`.
     pub fn init(alloc: Allocator) Pending {
-        Pending { alloc, trees: Mutex(Map(Item, Tree)).init(Map(Item, Tree).init(alloc)) }
+        Pending {
+            alloc,
+            trees: Mutex(Map(Item, Tree)).init(Map(Item, Tree).init(alloc)),
+            closures: Mutex(Map(TypeId, Closure)).init(Map(TypeId, Closure).init(alloc))
+        }
     }
 
     /// Frees the table and every tree in it.
     pub fn deinit(self: Pending) void {
-        let Pending { alloc: _, trees } = self
+        let Pending { alloc: _, trees, closures } = self
         free_all(trees.into_inner())
+        free_closures(closures.into_inner())
+    }
+
+    /// Records the shape of the closure type `ty` while its owner is still being checked: a query
+    /// that needs the type before the check ends (`B.result` of a closure passed to a generic
+    /// function in the same body) reads it here, as rustc's `closure_sig` reads the typeck results of
+    /// the body in progress.  The captures are copied.
+    pub fn note_closure(self: &Pending, ty: TypeId, @noescape shape: &ClosureShape) Stop!void {
+        var held = List(Capture).init(self.alloc)
+        errdefer held.deinit()
+        held.extend_from_slice(shape.captures)?
+        var table = self.closures.lock()
+        defer table.unlock()
+        let entry = Closure { captures: held, call: shape.call, function: shape.function }
+        if table.get_mut().insert(ty, entry)? is Some(older) { release(older) }
+    }
+
+    /// The shape noted for the closure type `ty`, its captures copied into `keep`.
+    pub fn closure_shape(self: &Pending, ty: TypeId, keep: Allocator) Stop!?ClosureShape {
+        var table = self.closures.lock()
+        defer table.unlock()
+        let Some(found) = table.get_mut().get(&ty) else { return Ok(None) }
+        var captures = List(Capture).init(keep)
+        errdefer captures.deinit()
+        captures.extend_from_slice(found.captures.as_slice())?
+        Ok(Some(ClosureShape {
+            captures: captures.leak(),
+            call: found.call,
+            function: found.function
+        }))
     }
 
     /// Keeps the tree of `item` until `take` or the end of the generation; a tree parked
@@ -76,7 +123,28 @@ pub const Pending = linear struct {
         var held = self.trees.lock()
         defer held.unlock()
         free_all(mem.replace(Map(Item, Tree), held.get_mut(), Map(Item, Tree).init(self.alloc)))
+        var shapes = self.closures.lock()
+        defer shapes.unlock()
+        free_closures(
+            mem.replace(
+                Map(TypeId, Closure),
+                shapes.get_mut(),
+                Map(TypeId, Closure).init(self.alloc),
+            ),
+        )
     }
+}
+
+// Frees the captures of `closure`.
+fn release(closure: Closure) {
+    let Closure { captures, call: _, function: _ } = closure
+    captures.deinit()
+}
+
+// Frees `closures` and the captures in it.
+fn free_closures(closures: Map(TypeId, Closure)) void {
+    let rest = for (_, closure) in closures.drain() { release(closure) }
+    rest.free_empty()
 }
 
 // Frees `trees` and the trees in it.

@@ -113,7 +113,24 @@ fixtures do not (`sema/entry/TODO.md`).  Modules passing in full: 0 of the 17 fi
    `T0001` `?` over `AllocError` into `Stop!` (ctx); `T0002` `.Bug` enum inference (decl); `T0401` `4294967295`
    as `i32` (id); `T0007` `type` has no fields (slots); "a computed compile-time message" in `expect_eq` (hash);
    an internal "a place or statement where a value must stand" (table).  Those are checker gaps (rw-survey).
-3. `TempDir` fixtures (36 tests in charmc2/src, `test_arguments`).
+   Fixed in rw-ckgaps: `T0003` (a closure for `comptime F: fn(A) _`, also a bound that names the enclosing type's
+   `T`: `comptime_param_type`; `B.result` of a function or closure type; closure shapes are noted in
+   `Pending` while their owner is checked, so an instance signature reads them without the owner's `checked`:
+   no T0002 cycle); `T0401` (`let x = u32.MAX`, `Some(u32.MAX)`, a tuple element: the limit keeps its type
+   where nothing else decides one, `errset.shape.limit_type`); the computed `@compile_error` message (deferred to
+   the run).  Not reproduced as checker errors any more or still behind other stops: `T0001` `?` over `AllocError`
+   into `Stop!` (`@from` lifts are not implemented: `sema/errset/TODO.md` "Left"; needs `Case.from` in the type
+   facts, a lift node and its lowering), `T0002` `.Bug` (decl), `T0007` `T.ZERO_IS_EMPTY` (slots), the `tt` place
+   ICE (table): each is hidden behind the stops below until they are cleared.
+   Base sweep per file after that (21 files): 0 pass; 11 stop on the macro API (bitset, bytes, once, stop, store,
+   sym, text, typed, and counted, pile, symbols print it first); 6 stop on `interp: a vector operation on a value of
+   no vector type` (ctx, decl, hash, id, symbols, table): `==` of two `?u32` at compile time reaches the
+   interpreter as a `Binary` on a non-scalar (`T.niche == Some(u32.MAX)` in `is_id`); 2 on `facts.Table: a type that
+   was not defined` (counted, pile: any closure value reaches lowering without its shape in the table, also
+   `let f = fn |&k| (v: u32) u32 { v + k }` in a plain program); slots on `sema.decl.sig: the signature of a
+   declaration that is no function`; 3 files (kept, pin, racekit, testctx) hold no test.  Also seen:
+   `expect_eq([]u8, ..)` links with an undefined `fits`.
+3. `TempDir` fixtures (36 tests in charmc2/src, `test_arguments`): not started.
 
 A file with no `test` block reports "a file outside every source root" instead of "no tests" (`report_stop` when
 `build()` stops without a reason): fix with the reason of a zero-test table.
