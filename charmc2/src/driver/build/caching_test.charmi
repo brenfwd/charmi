@@ -607,3 +607,123 @@ test "a build entry follows the contents of the file, never its name" (env: &Env
     testing.expect(fixed.tally.hits_of(.Build) == 1 and again.tally.hits_of(.Build) == 1)?
     testing.expect(same_text(&broken, &again))?
 }
+
+// A program of `decls`, the constant `N` computed by the comptime expression `probe`, and a `main`
+// that is an error when `N` is 3.
+fn counting(env: &Env, decls: []u8, probe: []u8) !List(u8) {
+    join_path(
+        env.allocator(),
+        [
+            decls,
+            "\nconst N: usize = comptime { ",
+            probe,
+            " }\n\nfn sized(table: &[N]u8) void { _ = table }\n\npub fn main(env: &Env) void {\n    _ = env\n    comptime if N == 3 { @compile_error(\"three\") }\n}\n",
+        ][..],
+    )
+}
+
+// Checks `before` cold, then `after` through the warm table with `--verify-cache`: the verified run
+// must neither die nor disagree with a fresh compile (`status` is what `after` must give).
+fn warm_edit(env: &Env, dir: &TempDir, named: []u8, before: []u8, after: []u8, status: u8) !void {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    let alloc = env.allocator()
+    defer let cache = dir.join(alloc, named)?
+    defer let file = write_in(env, dir, "p.charmi", before)?
+    var cold = Observed.init()
+    testing.expect_eq(0u8, check_once(env, file.as_slice(), cache.as_slice(), false, &mut cold))?
+    env.fs().write_file(file.as_slice(), after)?
+    var edited = Observed.init()
+    let got = check_once(env, file.as_slice(), cache.as_slice(), true, &mut edited)
+    testing.expect_msg(got == status, "the verified edit gave another status than a fresh compile")?
+    testing.expect_msg(edited.loaded and edited.verified, "the edit was not verified from a table")?
+}
+
+// `warm_edit` of the declarations `before` to `after` under the probe `probe`; `after` has `N == 3`.
+fn counted_edit(
+    env: &Env,
+    dir: &TempDir,
+    named: []u8,
+    before: []u8,
+    after: []u8,
+    probe: []u8,
+) !void {
+    defer let first = counting(env, before, probe)?
+    defer let second = counting(env, after, probe)?
+    warm_edit(env, dir, named, first.as_slice(), second.as_slice(), 1)
+}
+
+test "a comptime constant over `variants.len` follows an added variant" (env: &Env, dir: TempDir) {
+    counted_edit(
+        env,
+        &dir,
+        "c-variants",
+        "const E = enum { A, B }",
+        "const E = enum { A, B, C }",
+        "E.variants.len",
+    )?
+}
+
+test "a comptime constant over `fields.len` follows an added field" (env: &Env, dir: TempDir) {
+    counted_edit(
+        env,
+        &dir,
+        "c-fields",
+        "const S = struct { a: u8, b: u8 }",
+        "const S = struct { a: u8, b: u8, c: u8 }",
+        "S.fields.len",
+    )?
+}
+
+test "a comptime constant over a nested type follows an edit of the inner type" (
+    env: &Env,
+    dir: TempDir,
+) {
+    counted_edit(
+        env,
+        &dir,
+        "c-nested",
+        "const E = enum { A, B }\nconst S = struct { e: E }",
+        "const E = enum { A, B, C }\nconst S = struct { e: E }",
+        "var n: usize = 0\n    comptime for f in S.fields { n += f.ty.variants.len }\n    n",
+    )?
+}
+
+test "a comptime call follows an edit of the signature and body it runs" (env: &Env, dir: TempDir) {
+    counted_edit(
+        env,
+        &dir,
+        "c-signature",
+        "fn pick(n: u8) u8 { 4 }",
+        "fn pick(n: u8) u16 { 3 }",
+        "pick(1) as usize",
+    )?
+}
+
+test "a comptime constant over a field's doc follows an edit of the comment" (
+    env: &Env,
+    dir: TempDir,
+) {
+    counted_edit(
+        env,
+        &dir,
+        "c-field-doc",
+        "const S = struct {\n    /// a\n    a: u8,\n}",
+        "const S = struct {\n    /// ab\n    a: u8,\n}",
+        "S.fields[0].doc.len + 1",
+    )?
+}
+
+test "a comptime constant follows an edit of an `@from` lift target" (env: &Env, dir: TempDir) {
+    let lifted =
+        "const High = enum { @from Wrapped(Low), Other }\nfn low() Low!u8 { Err(.Bad) }\nfn high() High!u8 { Ok(low()?) }\nconst Low = enum"
+    defer let first = join_path(env.allocator(), [lifted, " { Bad, Worse }"][..])?
+    defer let second = join_path(env.allocator(), [lifted, " { Bad }"][..])?
+    counted_edit(
+        env,
+        &dir,
+        "c-lift",
+        first.as_slice(),
+        second.as_slice(),
+        "Low.variants.len + High.variants.len",
+    )?
+}
