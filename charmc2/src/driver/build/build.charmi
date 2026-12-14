@@ -26,10 +26,15 @@ import driver.build.caching.Observed
 import driver.build.caching.open_store
 import driver.build.caching.table_key
 import driver.build.compile.compile
+import driver.build.replay.Replayed
+import driver.build.replay.build_entry
+import driver.build.replay.keep_build
+import driver.build.replay.replayed
 import driver.build.link.link_program
 import driver.build.paths.dir_of
 import driver.build.paths.name_of
 import driver.build.paths.stem_of
+import driver.build.reuse.Reuse
 import driver.build.runtime.MODULE as RUNTIME_MODULE
 import driver.build.runtime.PACKAGE as RUNTIME_PACKAGE
 import driver.build.runtime.ROOT as RUNTIME_ROOT
@@ -38,8 +43,10 @@ import driver.build.settings.settings_of
 import driver.build.survey.survey
 import driver.build.toolchain.find_libc
 import driver.build.wire.WIRING
+import driver.cache.cache.Cache
 import driver.cache.cache.NullCache
 import driver.cache.store.Store
+import base.hash.Hasher
 import driver.cache.table.TableKey
 import driver.session.base.Base
 import driver.session.inputs.Inputs
@@ -105,6 +112,11 @@ pub const Task = struct {
     pub cache_dir: ?[]u8 = None,
     /// Recompute what the saved table answered and fail on a difference (`--verify-cache`).
     pub verify_cache: bool = false,
+    /// Say, per cache entry, whether it hit and why it did not (`--explain-cache`), on standard
+    /// error.
+    pub explain_cache: bool = false,
+    /// A file the explanation goes to instead of standard error (tests read it).
+    pub explain_file: ?[]u8 = None,
     /// `--no-cache` (`Some(true)`): nothing is read or written; `Some(false)` uses the cache
     /// whatever `CHARMI_NO_CACHE` says (tests); `None`: the environment decides.
     pub no_cache: ?bool = None,
@@ -331,15 +343,30 @@ fn in_session(
     if surveying is None and open_store(env, task.cache_dir, task.no_cache, alloc) is Some(store) {
         defer store.deinit()
         let key = table_key(env, inputs.settings, stem_of(task.file), alloc)
-        return run_command(Store, env, task, inputs, base, pool, &loader, &store, key, alloc, seen)
+        let entries = Some(&store)
+        return run_command(
+            Store,
+            env,
+            task,
+            inputs,
+            base,
+            pool,
+            &loader,
+            &store,
+            entries,
+            key,
+            alloc,
+            seen,
+        )
     }
     let none = NullCache.init()
-    run_command(NullCache, env, task, inputs, base, pool, &loader, &none, None, alloc, seen)
+    run_command(NullCache, env, task, inputs, base, pool, &loader, &none, None, None, alloc, seen)
 }
 
 // One command on a session that starts from the table `key` names in `cache`, and saves the table
-// it ends with.  With `--verify-cache` the compile is made again without the table and must
-// give the same result.
+// it ends with.  `entries` is the same store for the function, shard and whole-compile entries
+// (`Reuse`).  With `--verify-cache` the compile is made again without any of it and must give the
+// same result.
 fn run_command(
     comptime C: type,
     env: &Env,
@@ -349,12 +376,15 @@ fn run_command(
     pool: &mut Pool,
     loader: &Runtime(Served(FsLoader)),
     cache: &C,
+    entries: ?&Store,
     key: ?TableKey,
     alloc: Allocator,
     seen: &mut Observed,
 ) Stop!u8 {
     // The start-up module is in the program when its package is (`run_with_std`).
     let start_up = inputs.packages.len > RUNTIME_PKG as usize
+    let reuse = Reuse.init(alloc, entries, key, task.verify_cache, task.explain_cache)
+    defer reuse.deinit()
     var session = Session.open(
         alloc,
         base,
@@ -368,22 +398,23 @@ fn run_command(
     if env.vars().get("CHARMC_SURVEY") is Some(only) {
         return survey_command(env, &mut session, pool, only, alloc)
     }
-    let made = produce(
-        env,
-        task,
-        &mut session,
-        pool,
-        start_up,
-        code_options(task, inputs.settings),
-        alloc,
-    )?
+    if task.explain_cache and key is Some(table) { explain_table(&reuse, &table, alloc, cache)? }
+    let code = code_options(task, inputs.settings)
+    let made = produce_cached(env, task, &mut session, pool, start_up, code, &reuse, alloc)?
     defer made.deinit()
-    // A table that cannot be stored costs the next compile its reuse, nothing more.
-    _ = session.save(pool, cache)
+    let replay = reuse.tally().hits_of(.Build) > 0
+    // A replay computed nothing: its table would replace a fuller one.  A table that cannot be
+    // stored costs the next compile its reuse, nothing more.
+    if not replay { _ = session.save(pool, cache) }
     seen.loaded = session.loaded_table
     seen.stats = Some(made.stats)
     seen.record_text(made.text.as_slice())
-    if task.verify_cache and session.loaded_table {
+    seen.tally = reuse.tally()
+    if task.verify_cache and (session.loaded_table or reuse.tally().any_hit()) {
+        var differing = List(u8).init(alloc)
+        defer differing.deinit()
+        reuse.copy_differing(&mut differing)?
+        if differing.len() > 0 { return Ok(report_entries(env, differing.as_slice())) }
         let fresh = differs_when_fresh(env, task, inputs, base, pool, loader, &made, alloc)?
         if fresh is Some(what) {
             env.eprintln(
@@ -394,7 +425,91 @@ fn run_command(
         }
         seen.verified = true
     }
+    if task.explain_cache { say_cache(env, task, &reuse, alloc)? }
     deliver(env, task, base, &made, start_up, alloc)
+}
+
+// Says which entries a verification found different from a recomputation (`lines`, one per entry);
+// the status of a failure.
+fn report_entries(env: &Env, lines: []u8) u8 {
+    env.eprintln("charmc: cache verification failed: these entries differ from a recomputation:")
+    env.eprint("{}", lines)
+    INTERNAL_ERROR
+}
+
+// Gives the `--explain-cache` lines to the file the task names, else standard error.
+fn say_cache(env: &Env, task: &Task, reuse: &Reuse, alloc: Allocator) Stop!void {
+    var lines = List(u8).init(alloc)
+    defer lines.deinit()
+    reuse.copy_said(&mut lines)?
+    if task.explain_file is Some(path) {
+        if env.fs().write_file(path, lines.as_slice()).is_err() {
+            env.eprintln("charmc: cannot write {}", path)
+        }
+    } else {
+        env.eprint("{}", lines.as_slice())
+    }
+    Ok()
+}
+
+// The `--explain-cache` line of the saved query table: whether the session can start from it.
+fn explain_table(reuse: &Reuse, key: &TableKey, alloc: Allocator, cache: dyn &Cache) Stop!void {
+    let found = key.explain(alloc, cache)
+    var verdict = List(u8).init(alloc)
+    defer verdict.deinit()
+    if found == .Hit {
+        verdict.extend_from_slice("hit")?
+    } else {
+        verdict.extend_from_slice("miss: ")?
+        verdict.extend_from_slice(found.text())?
+    }
+    reuse.say(.Queries, key.root, verdict.as_slice())
+}
+
+// What the command computes: replayed from the whole-compile entry when the compiler, the settings,
+// the command and every loaded file are the ones it was stored under, else computed and stored.
+fn produce_cached(
+    env: &Env,
+    task: &Task,
+    session: &mut Session,
+    pool: &mut Pool,
+    start_up: bool,
+    code: CodeOptions,
+    reuse: &Reuse,
+    alloc: Allocator,
+) Stop!Produced {
+    if not reuse.enabled() { return produce(env, task, session, pool, start_up, code, reuse, alloc) }
+    defer var name = List(u8).init(alloc)
+    name.extend_from_slice(stem_of(task.file))?
+    name.extend_from_slice(mode_word(task.mode))?
+    var command = Hasher.init()
+    command.update_u8(task.mode as u8)
+    command.update_u8(code.backend as u8)
+    command.update_u8(code.level as u8)
+    let host = session.host()
+    var entry = build_entry(reuse, &host, task.file, name.as_slice(), command.finish(), alloc)?
+    defer entry.deinit()
+    let builds = task.mode != .Check
+    if replayed(reuse, &entry, builds, alloc)? is Some(back) {
+        return Ok(Produced.from_replay(back))
+    }
+    reuse.miss(&entry)?
+    let made = produce(env, task, session, pool, start_up, code, reuse, alloc)?
+    let stored = keep_build(reuse, &entry, made.status, made.text.as_slice(), made.object_bytes())
+    if stored is Err(stop) {
+        made.deinit()
+        return Err(stop)
+    }
+    Ok(made)
+}
+
+// What a command's name in the cache says of its mode.
+fn mode_word(mode: Mode) []u8 {
+    match mode {
+        .Check => ":check",
+        .Build => ":build",
+        .Run => ":run",
+    }
 }
 
 // What a fresh compile (no saved table) gives that the cached one `made` did not, as a plural
@@ -413,6 +528,7 @@ fn differs_when_fresh(
     let start_up = inputs.packages.len > RUNTIME_PKG as usize
     var fresh = Session.open(alloc, base, inputs, Options { wiring: WIRING }, pool, loader, &none)?
     defer fresh.deinit()
+    defer let off = Reuse.off(alloc)
     defer let again = produce(
         env,
         task,
@@ -420,6 +536,7 @@ fn differs_when_fresh(
         pool,
         start_up,
         code_options(task, inputs.settings),
+        &off,
         alloc,
     )?
     Ok(made.difference(&again))
@@ -439,6 +556,18 @@ fn survey_command(
     survey(env, session, pool, roots.as_slice(), only, alloc)
 }
 
+// What the engine did in a command that replayed its result.
+const NOTHING_COMPUTED: Stats = Stats {
+    computed: 0,
+    reused: 0,
+    loaded: 0,
+    recovered: 0,
+    waits: 0,
+    cycles: 0,
+    across: 0,
+    kept: 0,
+}
+
 // What a command computed, before anything is printed or written.
 const Produced = struct {
     /// 0, or `FAILED` when the diagnostics hold an error.
@@ -451,6 +580,12 @@ const Produced = struct {
 
     fn new(failed: bool, stats: Stats, text: List(u8), object: ?List(u8)) Produced {
         Produced { status: if failed { FAILED } else { 0 }, text, object, stats }
+    }
+
+    // The result of a replayed compile: nothing was computed.
+    fn from_replay(back: Replayed) Produced {
+        let (status, text, object) = back.into_parts()
+        Produced { status, text, object, stats: NOTHING_COMPUTED }
     }
 
     // Frees the text and the object.
@@ -485,12 +620,13 @@ fn produce(
     pool: &mut Pool,
     start_up: bool,
     code: CodeOptions,
+    reuse: &Reuse,
     alloc: Allocator,
 ) Stop!Produced {
     if session.syntax_failed() { return produce_syntax_errors(session, pool, alloc) }
     match task.mode {
         .Check => produce_check(session, pool, alloc),
-        .Build | .Run => produce_build(env, session, pool, start_up, code, alloc),
+        .Build | .Run => produce_build(env, session, pool, start_up, code, reuse, alloc),
     }
 }
 
@@ -520,11 +656,12 @@ fn produce_build(
     pool: &mut Pool,
     start_up: bool,
     code: CodeOptions,
+    reuse: &Reuse,
     alloc: Allocator,
 ) Stop!Produced {
     var culprit = List(u8).init(alloc)
     defer culprit.deinit()
-    let compiled = compile(session, pool, start_up, code, alloc, &mut culprit)
+    let compiled = compile(session, pool, start_up, code, alloc, &mut culprit, reuse)
     if compiled is Err(_) and culprit.len() > 0 {
         env.eprintln("charmc: while compiling {}", culprit.as_slice())
     }
