@@ -1,5 +1,28 @@
 # Critical path to self-hosting
 
+## The self-survey (one command)
+
+```
+./x next build && (cd charmc2 && CHARMI_STDLIB=$PWD/../std CHARMC_SURVEY=1 ../x run -- ../build/next/charmc check src/main.charmi)
+```
+
+Takes about 10 minutes.  The last lines of standard error are `survey: ROOTS roots, CLEAN clean, N reasons`, then one
+line per reason: `COUNT x <stop kind> <reason>: first <root>` (or `x error CODE` for a root that finished with an
+error diagnostic).  Always build first (a stale `build/next/charmc` measures an older tip) and always set
+`CHARMI_STDLIB` (without it every `import std..` is N0201 and about 4,800 roots vanish).  The two earlier
+disagreeing measurements (13,322 of 13,495 clean, against 11,839 of 13,510 with a 1,526-root "layout: the error type
+has no layout" group) were of different trees: the 11,839 run was taken before the `import m.Item as Alias` fix of
+`sema/decl/items.add_import` and the reflection fixes named below; on this tip the layout group does not reproduce
+(it is not among the 34 reasons).  The survey is deterministic for a given binary and std.
+
+True numbers (tip 5b298192a0, built here, `CHARMI_STDLIB` set): 13,523 roots, 13,367 clean, 34 reasons.  After
+`sema/body/template.has_value_template` (a member of a type function with a value parameter, `SourcePrint.fingerprint`,
+is not walked: each instance is checked when made; fixture `template_value_param`): 13,524 roots, 13,390 clean, 34
+reasons; that stop fell from 26 to 4 roots (first `std.crypto::digest`, a different shape).  The layout/`WIRING`
+group is not real on this tip.  Still open, each a feature of its own: 15 `for` over a drain (needs a `loop` whose
+`break` carries the `Done` value, a `match` of the step enum, L0001 on early exit), 10 embedded files / `assert_free`
+(`@embed_file` needs the source directory read through the session), 3 "views at compile time".
+
 Measured with `CHARMC_SURVEY=1 charmc check src/main.charmi` in `charmc2/` (tip 3ded4da53f plus the fix below):
 13,335 roots (the compiler's 10,7xx functions plus the std it loads), 7,641 clean, 34 reasons.  A root counts
 once, under the first stop it meets; one cause often stops many roots, so the counts are weights, not distinct bugs.
@@ -70,3 +93,38 @@ Real errors the survey raised on the compiler's own code (each is a checker gap,
 
 - `sema/body/literal.type_member`: `T.NAME` and `T.f` where the member is an associated constant or function now
   read as the declaration's value (were "an associated item named as a value"); fixture `sema/body/fixtures/assoc_consts`.
+
+## Stage 1 (rw-stage1): building charmc2 with charmc2
+
+Commands (the stage-0 binary is `./x next build`'s `build/next/charmc`; `charmc2 build` takes only `-o`, no link words):
+
+```
+export CHARMC=~/source/cp-next/build/bin/charmc
+./x next build                                              # stage 0: build/next/charmc, by the installed compiler
+cd charmc2 && CHARMI_STDLIB=$PWD/../std ../x q -t 1500 -- ../build/next/charmc build src/main.charmi -o /tmp/stage1
+```
+
+Fixed on the way (each has a regression test in `driver/build/build_test.charmi`):
+
+- A name inside a macro's argument (`env.println("{}", CONST)`) resolved in the macro's module, not the call's: `sema/body/names.item_value` now asks `Cx.module_of(token)` (the hygiene mark).
+- `cli.run` and `main` use `process.exit` after `import std.process` (the checker refuses the `std.process.exit` spelling).
+- Views at compile time (`sema/consteval/tables`, `Reach.add_table`, `QueryHost.vtable`): the table of a view a compile-time function makes comes from the `satisfies` query; the methods join the reached set.  This is what evaluating `WIRING` needs.
+- A closure literal for a parameter typed by a closure bound (`comptime Op: fn(u64, u64) u64, op: Op`) takes the bound's parameter types (`generic_call.omitted_argument`, `template.closure_bound_of`).
+- A `_` closure parameter declares no name (`closure/literal.bind_params`).
+- A type written on a `let` pattern (`let (a, b): (u8, u8) = ..`) is the type of its value (`sema/pattern/site.typed_subject`).
+- A whole-pool cover (`facts.cover_pool`) leaves out a type whose shape is not answered before it asks the check of an inferred error set: `fn f(x: Map(u8, u8)) !Map(u8, u8)` closed a cycle through `Buf`.
+- An interface a type function returns (`fn Lat() type { return interface { .. } }`) is read through its written body (`decl/typedecl.interface_shape`): it was an ICE "an interface without a body".
+
+Stage-1 state (tip of `rw-stage1`): `charmc2 build src/main.charmi` no longer stops on `WIRING`, closures, the pool cover or generated interfaces; the
+first stop is now **"not implemented: for over a drain"** (`sema/body/foreach.next_item`, the survey lane's group): `for x in xs.drain() { .. } |> _.free_empty()`
+(the loop's value is the `Done` marker; the cursor is a linear `next(self)` iterator).  No stage-1 binary yet.  Probe a module's own stops with a one-line
+file `import a.b.Item` + `pub fn main() void {}` in `charmc2/src/` and `charmc2 check` (about 1.5 s); an unused import reports through an unimplemented span rendering
+(`the file, line and column of a Span`), which hides nothing else.
+
+Blocking groups found, with minimal repros:
+
+- "for over a drain" (above): `fn f(l: List(u8)) void { for x in l.drain() { _ = x } |> _.free_empty() }`.
+- L0106 in a template bounded by a type-function interface: `fn Lat() type { return interface { fn bottom(self: &mut Self) u8 } }` with
+  `fn gen(comptime P: Lat(), p: &mut P) u8 { p.bottom() }` reports "cannot move linear value `p` out from behind a reference"; the same with `const Lat = interface {..}` is clean.
+  `analysis/flow/solve` (`Problem(Fact)`) needs it.
+- `backend.lir.lower.push_decimal`, `toolchain.find_libc` and the rest of the survey list were clean on the way here; a further survey after "for over a drain" will name the next.
