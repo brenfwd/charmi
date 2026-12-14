@@ -479,10 +479,10 @@ whole-result and nested `@from` lifts.  `diag`, `source` (but P0001) and `jobs` 
 
 | dir | stop |
 |---|---|
-| `jobs` | `map_err(InitError.Io)` (`std/fiber.charmi:811`): a payload variant as a function value (also when the wanted type is a generic `F`, not `Fn`); needs a derived function per variant (`case_value`) |
+| `jobs` | front end clean (the variant function, `body/names.variant_function` + derived `variant` member, and B0003 through a pointer, `lower/walk.Rewrites`, are fixed); `charmc test` stops at "the native back end for a generic instance" |
 | `source` | P0001 range proofs (`anchor.charmi:155`, `memloader.charmi:130`; rw-sw11b) |
 | `cir` | `func.charmi:775` `(if a {1} else {0}) + (if b {1} else {0})` expects u32 found i32; `annotation` N0004 on `meta.Variant` (`inst.charmi:668`, `std/meta/variant.charmi:40`: meta annotation sugar, intrinsics not host-answered); C0005 `cir.types.classify.Visit` as a map key |
 | `types` | T0401 `0xFFFF_FFFF` as `?u128` args (`abi.charmi:502`, `layout.charmi:1062`); T0002 `&[None, None]` (`abi.charmi:503`); N0103 test-only `Want`/`Definer` built inside `pub(test)` fns; L0205 `defer var` of `Work`; B0003 argument copy then mutate (16); C0005 `Visit`; N0001 `ty` (`pool.charmi:1169`); C0003 `expect_r` |
 | free `error.Name` | not reproduced inside charmc2 (every use is `Err(error.X)`); the oracle gives T0002 without a context |
 | bare variant before a closure | the `generic_call.check_before_closure` stub is not hit by any charmc2 source so far |
-| `Str == "lit"` | the new compiler rejects it (T0006, `Str` declares `eql`) where the installed one accepts; `diag/suite` now writes `.as_bytes() == ..` |
+| `Str == "lit"` | fixed: `Str` is exempt from the own-`eql` rule (the oracle accepts it) and a literal beside a `Str` converts (`ops.str_peers`) |
