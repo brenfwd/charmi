@@ -438,3 +438,30 @@ Stops now (`charmc2 build src/main.charmi`, four errors, none an ICE):
 - T0002 "cannot infer the type of `None`" at `sema/query/kept.charmi:21,25`: `match d.rule { Some(name) => Some(keep_text(alloc, name)?), None => None }` (a `None` arm after a `Some(call()?)` arm without an expected type); `flow.awaits_other_arm` has the `if` form, `site.check_arms` needs the same for `None`/`Ok`/`Err`.
 - `charmc2 check` on a single file reports different errors from `build` (errors in `base/id.charmi`): do not compare the two.
 - No stage-1 binary yet; lowering, codegen and link are untried after the checker.
+
+Stops now: `charmc: while compiling main.driver.build.build::run_command` / `internal error: facts.Table: a type that was not defined` (type 1096 of the pool, found by printing the id in `Table.marks`; it is reached by `classify.nominal` as a part held by value of a nominal type, so a type `facts_of` did not close over; not reproduced on a small program yet: `run_command` is generic over `C`, takes `&Runtime(Served(FsLoader))`, `?&Store`, `?TableKey`, `&mut Pool`).  Next: print the type's text in `classify.nominal` on that error, find the holder, make `facts_of` / `fill_facts` define it, then continue to link.  No stage-1 binary yet.
+
+### rw-sweep8
+
+Base sweep (`charmc test --no-cache charmc2/src/base/F.charmi`, `CHARMI_STDLIB=$PWD/std`), whole directory: all 21 files pass (`kept`, `pin`, `racekit`, `testctx` hold no test).  `decl` and `hash` link now (`libblake2` through `@link`).
+
+Fixed, each with a test (`driver/build/compile_test` "forms the sweep of charmc2's own sources needs compile and run", "a `&mut` field passed for a `&mut` parameter is reborrowed", "a loop over linear elements lends them"):
+
+- A `&mut` field given for a `&mut` parameter is reborrowed, not moved out from behind its owner (`place.field_value`, `reborrows`): `push(self.s, buf)` in `std.str.format`.
+- `for r in &xs` / `for r in xs` over a sequence of elements that are not copyable lends each element (`foreach.element_item`): L0106 for `&self.roots` of linear `Root`.
+- A tuple holding a bare variant beside a typed one in an array literal (`[(K.A, 1u32), (.B(2), 2)]`), and tuples of string literals of different lengths join part by part (`literal.joined_tuple`, `needs_recheck`).
+- An `if` whose arm is a bare variant (`else { .Eof }`), an `if` as an index (`xs[if c { 1 } else { 0 }]`, `index_operand`).
+- A bare variant with a payload as an argument of a method of a type function (`list.push(.Token(spec))`) and a type parameter left out beside a bare variant argument (`run(1, .B(2), fn (..) ..)`, `generic_call.is_untyped`, `independent_type`).
+- A name given to a macro inside a closure (`fn |env, path| (..) { env.eprintln("{}", path) }`): `closure.uses.is_foreign_capture` took the expansion's name for another closure's capture.
+- `&&List(T)` where `[]T` is wanted (`convert.slice_of_owner`: `std.collections.List.binary_search`), `x ?? None` (`errset.or_else.check_alt`), a `List` indexed (`xs[i]` is `xs.as_slice()[i]`, `as_mut_slice()` where written: `place.list_sequence`; 5.3).
+
+Other directories (`charmc test --no-cache charmc2/src/DIR`, one at a time), what stops each now, smallest and most pervasive first:
+
+1. `Err(.Name)` with no variant of that name raised yet: a fresh member of an inferred error set (`error.Name`, `sema/errset/TODO.md` "Left": a shared sentinel source type in `types/`).  `source` (span), every `fn f() !T { .. return Err(.Failed) }`.  T0002 "cannot infer the enum type".
+2. "not implemented: embedded files" (`sema/body/builtin_calls.open`: `@embed_file`, `@embed_dir`): `diag` (explain), `types`, `project`.  Needs a file read by the session's loader, recorded in the input log, and a frozen byte object.
+3. Range analysis knows no callee summary (`driver/build/analyze.charmi`: `NoCallees`): P0001 for `for i in 0..xs.len() { xs[i] }` of a `List` (also `xs.as_slice()[i]`, a struct with `len()` and a slice accessor) and for `for (i, c) in text.enumerate() { bytes[i] = c }` (`targets/cpu`).  Needs summaries scheduled in call order.
+4. "not implemented: a closure bound for a later run-time argument beside explicit type arguments" (`generic_call.bound_closure`, `jobs`): the closure must be the first run-time argument.
+5. `@recursive(max_depth = CONST)` (`syntax/parser`): the attribute check reads an integer literal only (`sema/decl/attrs.check_recursive`).
+6. `cir`: a closure literal with a written inferred set `fn (..) !void { .. }` is T0907 ("written only as the result of a function"); `expect` in such a closure body is then C0003.
+7. `analysis`: "a file outside every source root" (the directory has files that are no test); probe per file.
+8. A file with no `test` block prints nothing (`charmc test base/testctx.charmi`): exit 0, no "0 passed" line.

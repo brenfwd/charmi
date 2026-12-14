@@ -37,6 +37,8 @@ import cir.inst.BorrowKind
 import diag.diagnostic.formatted_message
 import index.entry.Vis
 import sema.body.access.check_move
+import sema.body.foreach.called
+import sema.resolve.lookup.prelude_decl
 import sema.body.access.declared_here
 import sema.body.access.field_home
 import sema.body.access.module_text
@@ -134,11 +136,26 @@ pub fn field_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     if type_base(cx, at)? is Some((ty, name)) { return type_member(cx, at, ty, name, want) }
     match field_of(cx, at, .Read)? {
         .Place(place) => {
+            if reborrows(cx, place, want) {
+                let pointee = through_derefs(cx, at, place, 1)?
+                let borrow = borrow_of(cx, at, pointee, BorrowKind.Reserved, true)?
+                return cx.convert(borrow, want)
+            }
             let read = load(cx, at, place)?
             cx.convert(read, want)
         },
         .Value(value) => cx.convert(value, want),
     }
+}
+
+// Whether the field `place`, a `&mut`, is read where a `&mut` is wanted: it is reborrowed
+// (`push(self.s, b)`), not moved out from behind its owner (spec 4.4).
+fn reborrows(@noescape cx: &Cx, place: NodeId, want: Expect) bool {
+    let Some(target) = want.ty else { return false }
+    let held = cx.pool().type_key(cx.tree().ty(place))
+    let wanted = cx.pool().type_key(target)
+    if held is .Ref(h) and wanted is .Ref(w) { return h.exclusive and w.exclusive }
+    false
 }
 
 /// `x.f`, `t.0` as a place; a value without storage (`xs.len`, `T.V`) is given some.
@@ -555,7 +572,7 @@ pub fn index_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     let made = if is_slicing(cx, at) {
         slice_value(cx, at)?
     } else {
-        let place = element_place(cx, at)?
+        let place = element_place(cx, at, .Read)?
         load(cx, at, place)?
     }
     cx.convert(made, want)
@@ -563,12 +580,11 @@ pub fn index_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
 
 /// `a[i]` as a place; `a[lo..hi]` given storage.
 pub fn index_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId {
-    _ = access
     if is_slicing(cx, at) {
         let slice = slice_value(cx, at)?
         return temp(cx, at, slice)
     }
-    element_place(cx, at)
+    element_place(cx, at, access)
 }
 
 // True for `a[lo..hi]`.
@@ -579,14 +595,16 @@ fn is_slicing(cx: &Cx, at: Node) bool {
 }
 
 // The element `a[i]`.
-fn element_place(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+fn element_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId {
     let syn = cx.source().syntax
     let (Some(base_at), Some(index_at)) = (syn.child(at, 0), syn.child(at, 1)) else {
         return cx.error_node(at)
     }
     let base = cx.place(base_at, .Read)?
     let index = index_operand(cx, index_at)?
-    let Some(sequence) = sequence_of(cx, at, base_at, base)? else { return cx.error_node(at) }
+    let Some(sequence) = sequence_of(cx, at, base_at, base, access.needs_mut())? else {
+        return cx.error_node(at)
+    }
     if cx.tree().ty(index) == ERROR { return cx.error_node(at) }
     cx.node(sequence.element, at, .Index(Index { base: sequence.place, index }))
 }
@@ -602,7 +620,7 @@ fn slice_value(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
     let base = cx.place(base_at, .Read)?
     let lo = if lo_at is Some(bound) { Some(index_operand(cx, bound)?) } else { None }
     let hi = if hi_at is Some(bound) { Some(index_operand(cx, bound)?) } else { None }
-    let Some(sequence) = sequence_of(cx, at, base_at, base)? else { return cx.error_node(at) }
+    let Some(sequence) = sequence_of(cx, at, base_at, base, false)? else { return cx.error_node(at) }
     if fails(cx, lo) or fails(cx, hi) { return cx.error_node(at) }
     let ty = cx.pool().slice_of(sequence.element, sequence.exclusive)?
     let kind = if sequence.exclusive { BorrowKind.Exclusive } else { BorrowKind.Shared }
@@ -615,9 +633,16 @@ fn fails(cx: &Cx, bound: ?NodeId) bool {
     cx.tree().ty(node) == ERROR
 }
 
-// The array or slice that `base` holds, through references: each an implicit `Deref`.  T0006 for
-// anything else; `None` after it or for `ERROR`.
-fn sequence_of(@noescape cx: &mut Cx, at: Node, base_at: Node, base: NodeId) Stop!?Sequence {
+// The array or slice that `base` holds, through references: each an implicit `Deref`; a `List`
+// is its `as_slice()` (`as_mut_slice()` where `want_mut`: 5.3).  T0006 for anything else; `None`
+// after it or for `ERROR`.
+fn sequence_of(
+    @noescape cx: &mut Cx,
+    at: Node,
+    base_at: Node,
+    base: NodeId,
+    want_mut: bool,
+) Stop!?Sequence {
     var place = base
     var exclusive = false
     loop {
@@ -633,11 +658,30 @@ fn sequence_of(@noescape cx: &mut Cx, at: Node, base_at: Node, base: NodeId) Sto
             },
             .Error => return Ok(None),
             _ => {
+                if list_sequence(cx, base_at, place, want_mut)? is Some(sequence) {
+                    return Ok(Some(sequence))
+                }
                 report_not_indexable(cx, at, cx.tree().ty(base))?
                 return Ok(None)
             },
         }
     }
+}
+
+// The elements of the `List` held at `place`: its `as_slice()` (`as_mut_slice()` when written).
+fn list_sequence(
+    @noescape cx: &mut Cx,
+    at: Node,
+    place: NodeId,
+    want_mut: bool,
+) Stop!?Sequence {
+    let .Nominal(owner) = cx.pool().type_key(cx.tree().ty(place)) else { return Ok(None) }
+    if prelude_decl(cx.db(), "List")? != Some(owner.decl) { return Ok(None) }
+    let method = if want_mut { "as_mut_slice" } else { "as_slice" }
+    let Some(found) = called(cx, at, place, method)? else { return Ok(None) }
+    let .Slice(slice) = cx.pool().type_key(cx.tree().ty(found.call)) else { return Ok(None) }
+    let stored = temp(cx, at, found.call)?
+    Ok(Some(Sequence { place: stored, element: slice.of, exclusive: slice.mutable }))
 }
 
 // True for `&mut x` written as the base of an index, in parentheses: `(&mut b)[a..]` slices to a
@@ -669,6 +713,10 @@ fn report_not_indexable(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
 // An index or slice bound: a `usize`, which a compile-time integer and a range of `usize` convert
 // to; any other type is T0001 in the words of 5.3.
 pub fn index_operand(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+    // The arms of an `if` take the index type: `xs[if c { 1 } else { 0 }]`.
+    if cx.source().syntax.kind(at) == .If {
+        return cx.value(at, Expect.init(USIZE, Why.rule(.Index)))
+    }
     let value = cx.value(at, Expect.infer())?
     let have = cx.tree().ty(value)
     if have == ERROR or have == USIZE { return Ok(value) }

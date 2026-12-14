@@ -64,7 +64,9 @@ import sema.tt.node.Part
 import sema.tt.node.Static
 import sema.tyexpr.declared.declared_type
 import syntax.token.Tok
+import types.pool.Pool
 import syntax.tree.Node
+import syntax.tree.Syntax
 import syntax.view.CallView
 import syntax.view.FieldView
 import syntax.view.NamedView
@@ -662,7 +664,11 @@ fn elements_into(
         let want = Expect.init(goal, Why.rule(.Elem))
         let done: ?NodeId = if checked.get(i) is Some(slot) { *slot } else { None }
         let value = match done {
-            Some(node) => cx.convert(node, want)?,
+            Some(node) => if needs_recheck(cx, each, node, goal) {
+                cx.value(each, want)?
+            } else {
+                cx.convert(node, want)?
+            },
             None => cx.value(each, if join is None { Expect.infer() } else { want })?,
         }
         if cx.tree().ty(value) == ERROR { failed = true }
@@ -672,9 +678,28 @@ fn elements_into(
     Ok(Some(goal))
 }
 
-// True for `.V` and `.V(..)`, whose enum comes from their siblings.
+// Whether the tuple literal `each`, checked alone as `node`, is checked again against the joined
+// type `goal`: its parts convert one by one, which a finished tuple does not.
+fn needs_recheck(@noescape cx: &mut Cx, each: Node, node: NodeId, goal: TypeId) bool {
+    let ty = cx.tree().ty(node)
+    ty != ERROR and ty != goal and cx.source().syntax.kind(each) == .Tuple
+}
+
+// True for `.V` and `.V(..)`, whose enum comes from their siblings, and for a tuple holding one
+// (`(.I8, 1)` beside `(K.I8, 1u32)`), whose type does too.
 fn is_shorthand(cx: &Cx, at: Node) bool {
     let syn = cx.source().syntax
+    if syn.kind(at) == .Tuple {
+        for part in syn.list(at) {
+            if bare_variant(syn, part) { return true }
+        }
+        return false
+    }
+    bare_variant(syn, at)
+}
+
+// True for `.V` and `.V(..)`.
+fn bare_variant(syn: Syntax, at: Node) bool {
     match syn.kind(at) {
         .DotName => true,
         .Call => if syn.child(at, 0) is Some(callee) {
@@ -689,23 +714,39 @@ fn is_shorthand(cx: &Cx, at: Node) bool {
 // The join of the type so far and the next element's (03:198): equal types; a compile-time number
 // adopting a run-time one; `&[N]T` and `&[M]T` giving `[]T`.  Otherwise the type so far stays, and
 // the element's conversion reports the mismatch.
-fn joined(cx: &Cx, so_far: ?TypeId, next: TypeId) Stop!?TypeId {
+fn joined(@noescape cx: &mut Cx, so_far: ?TypeId, next: TypeId) Stop!?TypeId {
     let Some(ty) = so_far else { return Ok(Some(next)) }
     if ty == next or ty == ERROR { return Ok(Some(ty)) }
     if next == ERROR { return Ok(Some(ERROR)) }
-    let pool = cx.pool()
+    if joined_tuple(cx, ty, next)? is Some(tuple) { return Ok(Some(tuple)) }
+    Ok(Some(join_pair(cx.pool(), ty, next)?))
+}
+
+// Tuples of one length join part by part: `("ab", 1)` beside `("abc", 2)` is `([]u8, i32)`.
+fn joined_tuple(@noescape cx: &mut Cx, ty: TypeId, next: TypeId) Stop!?TypeId {
+    let (.Tuple(have), .Tuple(add)) = (cx.pool().type_key(ty), cx.pool().type_key(next)) else {
+        return Ok(None)
+    }
+    if have.len != add.len { return Ok(None) }
+    defer var parts = List(TypeId).init(cx.scratch())
+    for (i, part) in have.enumerate() { parts.push(join_pair(cx.pool(), part, add[i])?)? }
+    let host = cx.host()
+    Ok(Some(host.pool.intern_type(cx.ctx(), host.decls, .Tuple(parts.as_slice()))?))
+}
+
+// The join of two element types that are not tuples.
+fn join_pair(pool: &Pool, ty: TypeId, next: TypeId) Stop!TypeId {
+    if ty == next or ty == ERROR { return Ok(ty) }
+    if next == ERROR { return Ok(ERROR) }
     let (have, add) = (pool.type_key(ty), pool.type_key(next))
-    if ty == COMPTIME_INT and add is .Int(_) { return Ok(Some(next)) }
-    if ty == COMPTIME_FLOAT and add is .Float(_) { return Ok(Some(next)) }
+    if ty == COMPTIME_INT and add is .Int(_) { return Ok(next) }
+    if ty == COMPTIME_FLOAT and add is .Float(_) { return Ok(next) }
     if have is .Ref(a) and add is .Ref(b) {
         if pool.type_key(a.to) is .Array(x) and pool.type_key(b.to) is .Array(y) and x.of == y.of {
-            return Ok(Some(pool.slice_of(x.of, false)?))
+            return Ok(pool.slice_of(x.of, false)?)
         }
     }
-    if have is .Slice(slice) and add is .Ref(r) and pool.type_key(r.to) is .Array(array) {
-        if array.of == slice.of { return Ok(Some(ty)) }
-    }
-    Ok(Some(ty))
+    Ok(ty)
 }
 
 // A compile-time number's default type; any other type as it is.
