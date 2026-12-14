@@ -20,6 +20,9 @@ import diag.codes.Code
 import diag.diagnostic.Builder
 import diag.diagnostic.Pos
 import driver.build.analyze.Findings
+import driver.build.backend.CodeOptions
+import driver.build.llvm_object.llvm_analyses
+import driver.build.llvm_object.llvm_program_object
 import driver.build.object.TableDef
 import driver.build.object.fn_target
 import driver.build.object.program_object
@@ -27,6 +30,7 @@ import driver.session.report.Report
 import driver.session.session.Session
 import jobs.job.Job
 import jobs.pool.Pool
+import project.manifest.OptLevel
 import sema.entry.main.CEntry
 import sema.entry.main.Main
 import sema.entry.main.c_main
@@ -79,6 +83,7 @@ pub fn compile(
     @noescape session: &mut Session,
     pool: &mut Pool,
     start_up: bool,
+    code: CodeOptions,
     alloc: Allocator,
     culprit: &mut List(u8),
 ) Stop!Outcome {
@@ -101,7 +106,9 @@ pub fn compile(
     }
     if report.failed() { return Ok(Outcome { report, object: None }) }
     var object = List(u8).init(alloc)
-    if emit(session, pool, main, start_up, &reached, &mut findings, &mut object) is Err(stop) {
+    if emit(session, pool, main, start_up, code, &mut reached, &mut findings, &mut object) is Err(
+        stop
+    ) {
         object.deinit()
         report.deinit()
         name_lowering(session, &findings, culprit)?
@@ -195,18 +202,19 @@ fn emit(
     pool: &mut Pool,
     main: Main,
     start_up: bool,
-    reached: &Reached,
+    code: CodeOptions,
+    reached: &mut Reached,
     findings: &mut Findings,
     out: &mut List(u8),
 ) Stop!void {
     let engine = session.engine()
     let host = session.host()
-    pool.run(void, fn |engine, &host, main, start_up, reached, findings, out| (
+    pool.run(void, fn |engine, &host, main, start_up, code, reached, findings, out| (
         job: &Job,
     ) Stop!void {
         let db = Db(Host).init(engine, &host, job)?
         defer db.finish()
-        object_of(&db, main, start_up, reached, findings, out)
+        object_of(&db, main, start_up, code, reached, findings, out)
     })
 }
 
@@ -232,7 +240,7 @@ const TableSpan = struct {
 
 // What a program's code reaches: the functions with code, in discovery order, `main` first, and
 // the method tables of its `dyn` views.
-const Reached = struct {
+const Reached = linear struct {
     /// The item whose code the search asked for last.
     at: ?Item,
     items: List(Item),
@@ -240,6 +248,9 @@ const Reached = struct {
     methods: List(FnRef),
     consts: List(ValueId),
     embeds: List(TypeId),
+    // The C entry, kept here while the object is made: the object's functions borrow it, and the LLVM
+    // lowering keeps its arguments as far as the borrow summary can tell, so a local would not do.
+    entry: ?CEntry,
 
     fn init(alloc: Allocator) Reached {
         Reached {
@@ -249,6 +260,7 @@ const Reached = struct {
             methods: List(FnRef).init(alloc),
             consts: List(ValueId).init(alloc),
             embeds: List(TypeId).init(alloc),
+            entry: None,
         }
     }
 
@@ -272,7 +284,8 @@ const Reached = struct {
     }
 
     fn deinit(self: Reached) void {
-        let Reached { at: _, items, tables, methods, consts, embeds } = self
+        let Reached { at: _, items, tables, methods, consts, embeds, entry } = self
+        if entry is Some(made) { made.deinit() }
         items.deinit()
         tables.deinit()
         methods.deinit()
@@ -467,6 +480,35 @@ fn enqueue_callees(
 const ENTRY_POINT: []u8 = "charmi.start::entry"
 
 // The object of `items` and the C entry for `main`.
+// The object LLVM makes of `functions`: empty when the analyses reject one (their diagnostics are in
+// `findings`).
+fn llvm_bytes(
+    db: &Db(Host),
+    types: &Types,
+    functions: []&Function,
+    tables: []TableDef,
+    level: OptLevel,
+    findings: &mut Findings,
+) Stop!List(u8) {
+    let ctx = db.ctx()
+    defer var facts = llvm_analyses(db, types, functions, findings)?
+    if findings.items.len() > 0 { return Ok(List(u8).init(ctx.alloc())) }
+    var at: ?ValueId = None
+    let made = llvm_program_object(
+        db,
+        types,
+        db.host().layouts,
+        functions,
+        facts.as_slice(),
+        tables,
+        level,
+        &mut at,
+        ctx.alloc(),
+    )
+    findings.lowering = at
+    made
+}
+
 // The stack segment the object of a program is made on: the entry's functions and the back end's
 // frames are too deep for a job's own stack.
 const OBJECT_STACK: usize = 16 * 1024 * 1024
@@ -475,17 +517,24 @@ fn object_of(
     db: &Db(Host),
     main: Main,
     start_up: bool,
-    reached: &Reached,
+    code: CodeOptions,
+    reached: &mut Reached,
     findings: &mut Findings,
     out: &mut List(u8),
 ) Stop!void {
     db
         .job()
-        .grow_stack_sized(OBJECT_STACK, void, fn |db, main, start_up, reached, findings, out| (
-            job,
-        ) Stop!void {
+        .grow_stack_sized(OBJECT_STACK, void, fn |
+            db,
+            main,
+            start_up,
+            code,
+            reached,
+            findings,
+            out,
+        | (job) Stop!void {
             _ = job
-            emit_object(db, main, start_up, reached, findings, out)
+            emit_object(db, main, start_up, code, reached, findings, out)
         })
 }
 
@@ -494,7 +543,8 @@ fn emit_object(
     db: &Db(Host),
     main: Main,
     start_up: bool,
-    reached: &Reached,
+    code: CodeOptions,
+    reached: &mut Reached,
     findings: &mut Findings,
     out: &mut List(u8),
 ) Stop!void {
@@ -502,24 +552,33 @@ fn emit_object(
     let ctx = db.ctx()
     defer let facts = pool_facts(db, ctx.alloc())?
     let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
-    let entry = c_main(db, &types, main, start_up)?
-    defer entry.deinit()
+    if reached.entry is None { reached.entry = Some(c_main(db, &types, main, start_up)?) }
     var functions = List(&Function).init(ctx.alloc())
     defer functions.deinit()
     for item in reached.items.as_slice() {
-        let code = db.get(Body, item)?
-        for function in code.functions { functions.push(function)? }
+        let body = db.get(Body, item)?
+        for function in body.functions { functions.push(function)? }
     }
-    entry.parts(&mut functions)?
+    if &reached.entry is Some(entry) { entry.parts(&mut functions)? }
     defer var tables = reached.defs(ctx.alloc())?
-    defer let bytes = program_object(
-        db,
-        &types,
-        host.layouts,
-        functions.as_slice(),
-        tables.as_slice(),
-        findings,
-        ctx.alloc(),
-    )?
+    defer let bytes = match code.backend {
+        .Native => program_object(
+            db,
+            &types,
+            host.layouts,
+            functions.as_slice(),
+            tables.as_slice(),
+            findings,
+            ctx.alloc(),
+        )?,
+        .Llvm => llvm_bytes(
+            db,
+            &types,
+            functions.as_slice(),
+            tables.as_slice(),
+            code.level,
+            findings,
+        )?,
+    }
     out.extend_from_slice(bytes.as_slice())
 }

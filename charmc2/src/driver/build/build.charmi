@@ -19,6 +19,9 @@ import base.ctx.Ctx
 import base.ctx.Scratch
 import base.ctx.StopReason
 import base.stop.Stop
+import driver.build.backend.Backend
+import driver.build.backend.CodeOptions
+import driver.build.backend.choose
 import driver.build.compile.compile
 import driver.build.link.link_program
 import driver.build.paths.dir_of
@@ -46,6 +49,9 @@ import index.lookup.RootSpec
 import jobs.pool.Config
 import jobs.pool.Pool
 import project.manifest.LeakCheck
+import project.manifest.OptLevel
+import project.settings.NO_OVERRIDES
+import project.settings.Overrides
 import project.settings.Settings
 import sema.builtin.prelude.AUTOLOAD
 import sema.queries.host.Host
@@ -58,6 +64,7 @@ import std.process
 import std.process.Command
 import std.process.ExitStatus
 import std.thread
+import targets.target.Target
 
 /// What a command does with the program.
 pub const Mode = enum {
@@ -80,6 +87,14 @@ pub const Task = struct {
     /// `--leak-check[=all]`: the build checks for leaks, over the profile's and the manifest's
     /// choice.
     pub leak_check: ?LeakCheck = None,
+    /// `--release`: the release profile.
+    pub release: bool = false,
+    /// `--profile NAME`.
+    pub profile: ?[]u8 = None,
+    /// `-O0` .. `-Os`: the optimization level, over the profile's.
+    pub opt_level: ?OptLevel = None,
+    /// `--backend native|llvm`: the back end, over the profile's choice.
+    pub backend: ?Backend = None,
 }
 
 // The status of a command that is not implemented yet.
@@ -88,6 +103,8 @@ const NOT_IMPLEMENTED: u8 = 70
 const INTERNAL_ERROR: u8 = 101
 // The status of a command that found errors in the program, or could not finish.
 const FAILED: u8 = 1
+// The status of a flag combination the build refuses.
+const REFUSED: u8 = 2
 // The start-up package's place in `Inputs.packages`: after the program's and `std`.
 const RUNTIME_PKG: u32 = 2
 // What `run` makes its directory of.
@@ -101,12 +118,18 @@ pub fn execute(env: &Env, task: &Task) u8 {
     var manifest = List(u8).init(alloc)
     defer manifest.deinit()
     if manifest_text(stem, &mut manifest) is Err(_) { return INTERNAL_ERROR }
-    let made = settings_of(alloc, manifest.as_slice(), task.leak_check)
+    let made = settings_of(alloc, manifest.as_slice(), &overrides_of(task))
     let Ok(settings) = made else {
         env.eprintln("charmc: `{}` is not a name a package can have", stem)
         return FAILED
     }
     defer settings.deinit()
+    if task.mode != .Check {
+        if choose(&HOST, settings.opt_level, task.backend) is .Refused(why) {
+            env.eprintln("error: {}", why)
+            return REFUSED
+        }
+    }
     // A source root is a directory the file's path starts with: `hello.charmi` is `./hello.charmi`.
     var path = List(u8).init(alloc)
     defer path.deinit()
@@ -115,6 +138,29 @@ pub fn execute(env: &Env, task: &Task) u8 {
     }
     if path.extend_from_slice(task.file).is_err() { return INTERNAL_ERROR }
     run_with_std(env, task, stem, path.as_slice(), &settings, alloc)
+}
+
+// The target builds are made for: the host's.
+const HOST: Target = Target.init(.X86_64Linux)
+
+// The command line's overrides of the manifest's settings.
+fn overrides_of(task: &Task) Overrides {
+    var overrides = NO_OVERRIDES
+    overrides.leak_check = task.leak_check
+    overrides.release = task.release
+    overrides.profile = task.profile
+    overrides.opt_level = task.opt_level
+    overrides
+}
+
+// What the object path is asked for: the settings' level on the back end the profile and the flag
+// choose (`execute` has refused a choice that cannot be honoured).
+fn code_options(task: &Task, settings: &Settings) CodeOptions {
+    let backend = match choose(&HOST, settings.opt_level, task.backend) {
+        .Use(backend) => backend,
+        .Refused(_) => Backend.Llvm,
+    }
+    CodeOptions { backend, level: settings.opt_level }
 }
 
 // The standard library directory: `$CHARMI_STDLIB`, when set.
@@ -272,7 +318,8 @@ fn in_session(
         .Build | .Run => {
             // The start-up module is in the program when its package is (`run_with_std`).
             let start_up = inputs.packages.len > RUNTIME_PKG as usize
-            build(env, task, base, &mut session, pool, start_up, alloc)
+            let code = code_options(task, inputs.settings)
+            build(env, task, base, &mut session, pool, start_up, code, alloc)
         },
     }
 }
@@ -313,11 +360,12 @@ fn build(
     session: &mut Session,
     pool: &mut Pool,
     start_up: bool,
+    code: CodeOptions,
     alloc: Allocator,
 ) Stop!u8 {
     var culprit = List(u8).init(alloc)
     defer culprit.deinit()
-    let compiled = compile(session, pool, start_up, alloc, &mut culprit)
+    let compiled = compile(session, pool, start_up, code, alloc, &mut culprit)
     if compiled is Err(_) and culprit.len() > 0 {
         env.eprintln("charmc: while compiling {}", culprit.as_slice())
     }
