@@ -11,9 +11,10 @@
 import base.decl.DeclId
 import base.stop.Stop
 import diag.buf.Buf
+import index.scope.ItemScopes
 import index.scope.LocalId
 import sema.ctx.cx.Cx
-import sema.ctx.cx.copy_problems
+import sema.ctx.expect.Mode
 import sema.queries.host.Host
 import sema.queries.items.ItemSyntax
 import sema.queries.key.Item
@@ -21,9 +22,11 @@ import sema.query.db.Db
 import sema.tt.ids.OWN_SOURCE
 import sema.tyexpr.declared.member_self
 import sema.tyexpr.site.FixedLocal
+import sema.tyexpr.site.Leaf
 import sema.tyexpr.site.Site
 import sema.tyexpr.walk.Counted
-import sema.tyexpr.walk.type_of_counted
+import sema.tyexpr.walk.Walked
+import sema.tyexpr.walk.walk_type
 import syntax.tree.Node
 import types.key.ERROR
 import types.key.TypeId
@@ -36,6 +39,10 @@ pub fn code_decl(cx: &Cx) DeclId {
         .Instance(instance) => cx.host().pool.instance_key(instance).template,
     }
 }
+
+// What `Self` is in the current code: of the item's own module, not of the macro that wrote an
+// expansion.
+fn self_here(cx: &Cx) Stop!?TypeId { self_of(cx.db(), cx.item(), cx.item_module(), code_decl(cx)) }
 
 // What `Self` is in the code of `item` (written in `decl`, of `module`): the type whose body holds
 // the function.  The instance's arguments are copied, so that the answer borrows nothing.
@@ -79,46 +86,115 @@ fn fixed_locals(@noescape cx: &Cx, alloc: Allocator) Stop![]FixedLocal {
     Ok(found.leak())
 }
 
+// The most expressions of one type the body's checker evaluates (`Site.leaves`).
+const MAX_LEAVES: usize = 64
+
+// What one walk over a written type came to.
+const Read = enum {
+    Done(TypeId),
+    /// The value of this expression of the type is needed first.
+    Wants(Node),
+}
+
 fn read_type(@noescape cx: &mut Cx, at: Node, counted: ?Counted) Stop!TypeId {
-    let decl = code_decl(cx)
+    // Expressions of the type are evaluated by the checker, where the body's locals are known,
+    // except in code that is compile-time already or only a definition check.
+    let by_checker = cx.mode() == Mode.Code and not cx.in_region()
+    defer var leaves = List(Leaf).init(cx.db().ctx().alloc())
+    loop {
+        match read_once(cx, at, counted, by_checker, &leaves)? {
+            .Done(ty) => return Ok(ty),
+            .Wants(node) => evaluate_leaf(cx, node, &mut leaves)?,
+        }
+    }
+}
+
+// Evaluates the expression `node` of a written type and adds its value to `leaves`.
+fn evaluate_leaf(@noescape cx: &mut Cx, node: Node, leaves: &mut List(Leaf)) Stop!void {
+    let offset = cx.source().syntax.offset_in_item(node)
+        ?? return Err(cx.ctx().bug("body: a type's expression outside its item"))
+    if leaves.len() >= MAX_LEAVES {
+        return Err(cx.unimplemented("a type with more than 64 compile-time expressions"))
+    }
+    let value = cx.leaf(node)?
+    Ok(leaves.push(Leaf { at: offset, value })?)
+}
+
+// The syntax of the current source as a site reads it: the item's own, or the expansion's.
+fn source_syntax(cx: &Cx, decl: DeclId) Stop!ItemSyntax {
     let db = cx.db()
-    let Some(own) = db.host().item(db.job(), decl)? else {
-        return Err(cx.ctx().bug("body: an item without syntax"))
+    if cx.source().id == OWN_SOURCE {
+        return Ok(
+            db.host().item(db.job(), decl)?
+                ?? return Err(cx.ctx().bug("body: an item without syntax")),
+        )
     }
-    // An expansion's types are read in its own tree, with its locals and the macro's module; its
-    // diagnostics are placed at the call, so positions count from the type itself.
     let frame = cx.source()
-    let in_expansion = frame.id != OWN_SOURCE
-    let syntax = if in_expansion {
-        ItemSyntax { syntax: frame.syntax, item: frame.item, node: at }
-    } else {
-        own
+    let root = frame.syntax.tree.items().get(0)
+        ?? return Err(cx.ctx().bug("body: an expansion with no root"))
+    Ok(ItemSyntax { syntax: frame.syntax, item: frame.item, node: root.root })
+}
+
+// The locals, scopes and uses of the current source, in memory of `alloc`.
+// TODO(workaround/scopes-copy-borrows-check): an item's own are read again from the module's index,
+// an expansion's are copied; the natural `cx.source().scopes` is a copy the installed compiler
+// counts as a borrow of `cx`, which `type_of_counted` keeps in `problems` past `cx.report_all`.
+fn source_scopes(cx: &Cx, syntax: &ItemSyntax, alloc: Allocator) Stop!ItemScopes {
+    if cx.source().id == OWN_SOURCE {
+        let index = cx.host().modules.index_of(cx.module())
+            ?? return Err(cx.ctx().bug("body: a module without its index"))
+        return Ok(index.scopes(syntax.item))
     }
-    // TODO(workaround/scopes-copy-borrows-check): the scopes are read again from the module's
-    // index; the natural `cx.source().scopes` is a copy the installed compiler counts as a
-    // borrow of `cx`, which `type_of_syntax` keeps in `problems` past `cx.report_all`.
-    let index = db.host().modules.index_of(frame.module)
-        ?? return Err(cx.ctx().bug("body: a module without its index"))
-    let scopes = if in_expansion { frame.scopes } else { index.scopes(syntax.item) }
-    let module = frame.module
-    let self_type = self_of(db, cx.item(), cx.module(), decl)?
+    let frame = cx.source()
+    Ok(ItemScopes {
+        locals: copied(alloc, frame.scopes.locals)?,
+        scopes: copied(alloc, frame.scopes.scopes)?,
+        uses: copied(alloc, frame.scopes.uses)?
+    })
+}
+
+// A copy of `items` in `alloc`.
+fn copied(comptime T: type, alloc: Allocator, items: []T) Stop![]T {
+    var made = List(T).init(alloc)
+    errdefer made.deinit()
+    for item in items { made.push(item)? }
+    Ok(made.leak())
+}
+
+// One walk over the type written at `at`, with the expressions in `leaves` evaluated.
+fn read_once(
+    @noescape cx: &mut Cx,
+    at: Node,
+    counted: ?Counted,
+    by_checker: bool,
+    leaves: &List(Leaf),
+) Stop!Read {
+    let db = cx.db()
+    let syntax = source_syntax(cx, code_decl(cx))?
+    let scopes = source_scopes(cx, &syntax, db.ctx().alloc())?
     let site = Site {
         syntax,
-        module,
-        self_type,
+        module: cx.module(),
+        self_type: self_here(cx)?,
         generics: &[],
         env: cx.item(),
         uses: Some(&scopes),
         fixed: fixed_locals(cx, db.ctx().alloc())?
     }
-    var problems = Buf.for_decl(db.ctx().alloc(), db.host().decls.fingerprint(decl))
-    let typed: Stop!TypeId = match type_of_counted(db, site, at, counted, &mut problems) {
-        Ok(.Known(ty)) => Ok(ty),
-        Ok(.Generic) => Err(cx.unimplemented("types that name a compile-time parameter")),
-        Err(stop) => Err(stop),
-    }
-    let copied = copy_problems(cx.scratch(), &problems)
+    var problems = Buf.for_decl(db.ctx().alloc(), db.host().decls.fingerprint(code_decl(cx)))
+    let walked: Stop!Walked = walk_type(
+        db,
+        site,
+        at,
+        counted,
+        if by_checker { Some(leaves.as_slice()) } else { None },
+        &mut problems,
+    )
+    cx.report_all(&problems)
     problems.deinit()
-    cx.report_copies(copied?)
-    typed
+    match walked? {
+        .Done(.Known(ty)) => Ok(.Done(ty)),
+        .Done(.Generic) => Err(cx.unimplemented("types that name a compile-time parameter")),
+        .Wants(node) => Ok(.Wants(node)),
+    }
 }

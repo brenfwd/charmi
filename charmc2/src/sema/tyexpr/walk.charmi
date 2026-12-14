@@ -35,6 +35,7 @@ import sema.tyexpr.names.field_type
 import sema.tyexpr.names.name_type
 import sema.tyexpr.names.not_a_type_value
 import sema.tyexpr.site.Deep
+import sema.tyexpr.site.Leaf
 import sema.tyexpr.site.NESTING
 import sema.tyexpr.site.Out
 import sema.tyexpr.site.Site
@@ -62,9 +63,18 @@ import types.key.VOID
 import types.key.ValueId
 
 /// The type the expression `node` of `site` stands for; its problems are reported into `out`.
+/// A type written in a run-time body is read by `walk_type`.
 pub fn type_of_syntax(db: &Db(Host), site: Site, node: Node, out: &mut Buf) Stop!Typed {
-    let walk = Walk { db, site, counted: None }
-    walked(&walk, node, out)
+    let walk = Walk { db, site, counted: None, leaves: None }
+    only_typed(db, walked(&walk, node, out)?)
+}
+
+// The type of a walk of a site that evaluates every expression itself.
+fn only_typed(db: &Db(Host), walked: Walked) Stop!Typed {
+    match walked {
+        .Done(typed) => Ok(typed),
+        .Wants(_) => Err(db.ctx().bug("sema.tyexpr: a site without leaves wants an expression")),
+    }
 }
 
 /// `type_of_syntax` where the array type `counted.node` may write its length as `_`: the length is
@@ -76,20 +86,47 @@ pub fn type_of_counted(
     counted: ?Counted,
     out: &mut Buf,
 ) Stop!Typed {
-    let walk = Walk { db, site, counted }
+    let walk = Walk { db, site, counted, leaves: None }
+    only_typed(db, walked(&walk, node, out)?)
+}
+
+/// What a walk over the type of a body gives.
+pub const Walked = enum {
+    /// The type, its problems reported.
+    Done(Typed),
+    /// The walk needs the value of this expression of the type first (`Site.leaves`); nothing
+    /// was reported.
+    Wants(Node),
+}
+
+/// `type_of_counted` where `leaves` is `Some` for a type written in a run-time body: its expressions
+/// are evaluated by the body's checker, with its locals in scope (rustc's `typeck` likewise evaluates a type's constants
+/// where they are written).  `leaves` are the ones evaluated so far; the first other one stops the
+/// walk with `Wants`, and the caller walks again once it has evaluated it.
+pub fn walk_type(
+    db: &Db(Host),
+    site: Site,
+    node: Node,
+    counted: ?Counted,
+    leaves: ?[]Leaf,
+    out: &mut Buf,
+) Stop!Walked {
+    let walk = Walk { db, site, counted, leaves }
     walked(&walk, node, out)
 }
 
 // The type `walk` reads from `node`, its problems flushed into `out`.
-fn walked(walk: &Walk, node: Node, out: &mut Buf) Stop!Typed {
+fn walked(walk: &Walk, node: Node, out: &mut Buf) Stop!Walked {
     let db = walk.db
     var sink = Out.init(db.ctx().alloc())
     let reached = walk.ty(&mut sink, node)
-    let flushed = flush(db, &walk.site, &sink, out)
+    let wanted = sink.wants
+    let flushed: Stop!void = if wanted is None { flush(db, &walk.site, &sink, out) } else { Ok() }
     sink.deinit()
     flushed?
+    if wanted is Some(at) { return Ok(.Wants(at)) }
     match reached {
-        Ok(typed) => Ok(typed),
+        Ok(typed) => Ok(.Done(typed)),
         Err(.Stop(stop)) => Err(stop),
         Err(.StackExhausted) => Err(db.ctx().exhausted("a type expression nested too deeply")),
     }
@@ -107,6 +144,9 @@ pub const Walk = struct {
     pub site: Site,
     /// The one array type that may write `[_]`.
     pub counted: ?Counted,
+    /// For a type in a run-time body: the expressions the body's checker has evaluated so far
+    /// (`walk_type`).  `None` elsewhere, where an expression is `const_value(env, .Expr(offset))`.
+    pub leaves: ?[]Leaf,
 
     /// The item's syntax.
     pub fn syn(self: &Walk) Syntax { self.site.syntax.syntax }
@@ -131,7 +171,6 @@ pub const Walk = struct {
     pub fn text(self: &Walk, node: Node) []u8 {
         let syn = self.syn()
         let span = syn.span(node)
-        // The tree's own bytes: an expansion's text is not a file's.
         syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
     }
 
@@ -417,7 +456,7 @@ pub const Walk = struct {
 
     /// The type an expression that is no type by its syntax evaluates to.
     pub fn evaluated(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
-        let value = match self.constant(node)? {
+        let value = match self.constant(out, node)? {
             .Value(value) => value,
             .Generic => return Ok(.Generic),
             .Failed => return Ok(.Known(ERROR)),
@@ -441,10 +480,26 @@ pub const Walk = struct {
 
     /// The id of a structural type.
     /// The compile-time value of the expression `node` (`const_value` of it in the site's item).
-    pub fn constant(self: &Walk, node: Node) Stop!Constant {
+    /// In a body (`Site.leaves`) it is the value the body's checker gave, or `Failed` with the
+    /// expression asked for in `out`.
+    pub fn constant(self: &Walk, out: &mut Out, node: Node) Stop!Constant {
         if self.site.generics.len > 0 and self.site.uses is None { return Ok(.Generic) }
+        self.value_of(out, node)
+    }
+
+    /// `constant` for an expression that a head's compile-time parameters do not make generic.
+    pub fn value_of(self: &Walk, out: &mut Out, node: Node) Stop!Constant {
         let Some(offset) = self.syn().offset_in_item(node) else {
             return Err(self.db.ctx().bug("sema.tyexpr: a node outside its item"))
+        }
+        if self.leaves is Some(leaves) {
+            for leaf in leaves {
+                if leaf.at == offset {
+                    return Ok(if leaf.value is Some(value) { .Value(value) } else { .Failed })
+                }
+            }
+            out.want(node)
+            return Ok(.Failed)
         }
         let key = ConstKey { item: self.site.env, slot: .Expr(offset) }
         let constant = self.db.get(ConstValue, key)?
