@@ -15,6 +15,7 @@ import cir.func.Function
 import cir.program.Symbol
 import cir.program.needs
 import cir.types.Types
+import driver.build.analyze.Findings
 import driver.build.object.TableDef
 import driver.build.object.fn_target
 import driver.build.object.program_object
@@ -38,6 +39,7 @@ import sema.queries.signature.Signature
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
 import std.collections.Set
+import std.heap
 import types.key.FnRef
 import types.key.TypeId
 import types.key.ValueId
@@ -78,6 +80,8 @@ pub fn compile(
     let module = session.entry_module() ?? return Err(.Unimplemented)
     var reached = Reached.init(alloc)
     defer reached.deinit()
+    defer var texts = heap.Arena.init(alloc)?
+    defer var findings = Findings.init(texts.allocator())
     let found = find_and_reach(session, pool, module, start_up, &mut reached)
     if found is Err(_) { name_culprit(session, &reached, culprit)? }
     let main = found?
@@ -85,12 +89,17 @@ pub fn compile(
     let Some(main) = main else { return Ok(Outcome { report, object: None }) }
     if report.failed() { return Ok(Outcome { report, object: None }) }
     var object = List(u8).init(alloc)
-    if emit(session, pool, main, start_up, &reached, &mut object) is Err(stop) {
+    if emit(session, pool, main, start_up, &reached, &mut findings, &mut object) is Err(stop) {
         object.deinit()
         report.deinit()
         return Err(stop)
     }
-    Ok(Outcome { report, object: Some(object) })
+    if findings.items.len() == 0 { return Ok(Outcome { report, object: Some(object) }) }
+    // The analyses rejected a function: the report again, with their diagnostics.
+    object.deinit()
+    report.deinit()
+    let report = session.report_with(pool, &findings.items)?
+    Ok(Outcome { report, object: None })
 }
 
 // Writes the path of the item the search was at into `culprit`.
@@ -137,14 +146,17 @@ fn emit(
     main: Main,
     start_up: bool,
     reached: &Reached,
+    findings: &mut Findings,
     out: &mut List(u8),
 ) Stop!void {
     let engine = session.engine()
     let host = session.host()
-    pool.run(void, fn |engine, &host, main, start_up, reached, out| (job: &Job) Stop!void {
+    pool.run(void, fn |engine, &host, main, start_up, reached, findings, out| (
+        job: &Job,
+    ) Stop!void {
         let db = Db(Host).init(engine, &host, job)?
         defer db.finish()
-        object_of(&db, main, start_up, reached, out)
+        object_of(&db, main, start_up, reached, findings, out)
     })
 }
 
@@ -398,15 +410,16 @@ fn object_of(
     main: Main,
     start_up: bool,
     reached: &Reached,
+    findings: &mut Findings,
     out: &mut List(u8),
 ) Stop!void {
     db
         .job()
-        .grow_stack_sized(OBJECT_STACK, void, fn |db, main, start_up, reached, out| (
+        .grow_stack_sized(OBJECT_STACK, void, fn |db, main, start_up, reached, findings, out| (
             job,
         ) Stop!void {
             _ = job
-            emit_object(db, main, start_up, reached, out)
+            emit_object(db, main, start_up, reached, findings, out)
         })
 }
 
@@ -416,6 +429,7 @@ fn emit_object(
     main: Main,
     start_up: bool,
     reached: &Reached,
+    findings: &mut Findings,
     out: &mut List(u8),
 ) Stop!void {
     let host = db.host()
@@ -438,6 +452,7 @@ fn emit_object(
         host.layouts,
         functions.as_slice(),
         tables.as_slice(),
+        findings,
         ctx.alloc(),
     )?
     out.extend_from_slice(bytes.as_slice())

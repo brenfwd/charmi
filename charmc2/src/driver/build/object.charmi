@@ -44,6 +44,7 @@ import backend.obj.kinds.Visibility
 import backend.obj.write.write_object
 import backend.x86_64.machine.X86
 import base.ctx.Ctx
+import base.hash.Fingerprint
 import base.stop.Stop
 import base.stop.fatal_bug
 import base.store.Store
@@ -52,6 +53,8 @@ import cir.func.Function
 import cir.program.Symbol
 import cir.program.needs
 import cir.types.Types
+import diag.buf.Buf
+import driver.build.analyze.Findings
 import driver.build.analyze.analyzed
 import driver.build.places.record_place
 import driver.build.traps.define_messages
@@ -91,6 +94,7 @@ pub fn program_object(
     store: &Store,
     functions: []&Function,
     tables: []TableDef,
+    findings: &mut Findings,
     out: Allocator,
 ) Stop!List(u8) {
     let ctx = db.ctx()
@@ -122,12 +126,17 @@ pub fn program_object(
     let sites = add_functions(
         ctx,
         &env,
+        host,
         &positions,
         functions,
         &mut obj,
         &mut symbols,
         &mut pending,
+        findings,
     )?
+    // A function the analyses reject has no code: the program is not linked, its findings are
+    // the result.
+    if findings.items.len() > 0 { return Ok(List(u8).init(out)) }
     if sites > 0 {
         defer let routine = trap_routine(ctx)?
         let machine = X86.init(Features.empty())
@@ -144,16 +153,20 @@ pub fn program_object(
 fn add_functions(
     ctx: &Ctx,
     env: &Env,
+    host: &Host,
     positions: &Positions,
     functions: []&Function,
     obj: &mut ObjectBuilder,
     symbols: &mut Map(Sym, ObjSymbol),
     pending: &mut List(Pending),
+    findings: &mut Findings,
 ) Stop!usize {
     let machine = X86.init(Features.empty())
     var sites: usize = 0
     for function in functions {
-        let (made, rows, data) = lowered_function(ctx, env, function)?
+        let Some((made, rows, data)) = lowered_function(ctx, env, host, function, findings)? else {
+            continue
+        }
         var lir = made
         defer rows.deinit()
         defer data.deinit()
@@ -164,6 +177,15 @@ fn add_functions(
         sites += rows.len()
     }
     Ok(sites)
+}
+
+// The key of the declaration `function` was written in (a generic instance's is its template's).
+fn decl_key(host: &Host, function: &Function) Fingerprint {
+    let decl = match fn_target(host, function.name) {
+        .Decl(decl) => decl,
+        .Instance(instance) => host.pool.instance_key(instance).template,
+    }
+    host.decls.fingerprint(decl)
 }
 
 /// The target a function reference value names.
@@ -270,15 +292,24 @@ fn frozen_name(ctx: &Ctx, mangler: &Mangler, value: ValueId) Stop!Sym {
 }
 
 // `function` as LIR with its trap sites: the obligations the range analysis proves have none, and
-// the linearity analysis decides every deferred group.
-fn lowered_function(ctx: &Ctx, env: &Env, function: &Function) Stop!(
-    LirFunction,
-    List(TrapRow),
-    List(Data),
-) {
-    defer let facts = analyzed(ctx, function, env.types)?
+// the linearity analysis decides every deferred group.  A function the analyses reject gives its
+// diagnostics to `findings` and no code.
+fn lowered_function(
+    ctx: &Ctx,
+    env: &Env,
+    host: &Host,
+    function: &Function,
+    findings: &mut Findings,
+) Stop!?(LirFunction, List(TrapRow), List(Data)) {
+    var found = Buf.for_decl(ctx.alloc(), decl_key(host, function))
+    defer found.deinit()
+    defer let facts = analyzed(ctx, function, env.types, &mut found)?
+    if found.len() > 0 {
+        findings.record(decl_key(host, function), &found)?
+        return Ok(None)
+    }
     let made = lower(ctx, env, function, &facts.proofs, &facts.defers)?
-    Ok(made.into_parts())
+    Ok(Some(made.into_parts()))
 }
 
 // Defines the zero-filled objects a function's lowering made, each once: a process state in
