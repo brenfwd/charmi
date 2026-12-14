@@ -56,6 +56,7 @@ import cir.program.Symbol
 import cir.program.needs
 import cir.types.Types
 import diag.buf.Buf
+import driver.build.analyze.Analyzed
 import driver.build.analyze.Findings
 import driver.build.backend.Debug
 import driver.build.debug.DebugSink
@@ -66,10 +67,13 @@ import driver.build.operators.Operator
 import driver.build.operators.operator_of
 import driver.build.places.record_place
 import driver.build.reuse.Reuse
+import driver.build.summaries.Summaries
+import driver.build.summaries.callee_first
 import driver.build.traps.define_messages
 import driver.build.traps.trap_routine
 import sema.queries.host.Host
 import sema.query.db.Db
+import std.mem
 import targets.features.Features
 import targets.target.Target
 import types.classify.Types as ClassifyTypes
@@ -129,6 +133,11 @@ pub fn program_object(
     }
     name_tables(ctx, &session, tables, &mut names)?
     let env = Env { types, layouts: &layouts, names: &names }
+    var facts = analyze_program(db, types, functions, findings, reuse)?
+    defer release_facts(facts)
+    // A function the analyses reject has no code: the program is not linked, its findings are
+    // the result.
+    if findings.items.len() > 0 { return Ok(List(u8).init(out)) }
     var obj = ObjectBuilder.init(alloc)
     defer obj.deinit()
     defer var rules = List(PrefixRule).init(alloc)
@@ -148,12 +157,10 @@ pub fn program_object(
         &mut symbols,
         &mut pending,
         &mut sink,
+        &mut facts,
         findings,
         reuse,
     )?
-    // A function the analyses reject has no code: the program is not linked, its findings are
-    // the result.
-    if findings.items.len() > 0 { return Ok(List(u8).init(out)) }
     if sites > 0 { add_trap_routine(ctx, &mut obj, &mut symbols, &mut pending, &mut sink)? }
     let shared = Shared { mangler: &mangler, session: &session, types, layouts: &layouts }
     add_tables(ctx, &shared, tables, &mut frozen, &mut obj, &mut symbols, &mut pending)?
@@ -188,6 +195,7 @@ fn add_functions(
     symbols: &mut Map(Sym, ObjSymbol),
     pending: &mut List(Pending),
     sink: &mut DebugSink,
+    facts: &mut List(?Analyzed),
     findings: &mut Findings,
     reuse: &Reuse,
 ) Stop!usize {
@@ -195,21 +203,14 @@ fn add_functions(
     let host = db.host()
     let machine = X86.init(Features.empty())
     var sites: usize = 0
-    for function in functions {
+    for (at, function) in functions.enumerate() {
         defer var label = List(u8).init(ctx.alloc())
         path_of(host, function, &mut label)?
-        let Some((made, rows, data)) = lowered_function(
-            ctx,
-            env,
-            types,
-            host,
-            function,
-            label.as_slice(),
-            findings,
-            reuse,
-        )? else {
-            continue
+        let Some(slot) = facts.get_mut(at) else {
+            return Err(ctx.bug("object: a function without its analyses"))
         }
+        let Some(decided) = mem.replace(?Analyzed, slot, None) else { continue }
+        let (made, rows, data) = lowered_function(ctx, env, function, decided, findings)?
         var lir = made
         defer rows.deinit()
         defer data.deinit()
@@ -396,31 +397,107 @@ fn frozen_name(ctx: &Ctx, mangler: &Mangler, value: ValueId) Stop!Sym {
     ctx.symbols.intern(text.as_slice())
 }
 
-// `function` as LIR with its trap sites: the obligations the range analysis proves have none, and
-// the linearity analysis decides every deferred group.  A function the analyses reject gives its
-// diagnostics to `findings` and no code.
+// `function` as LIR with its trap sites, from the decisions of its analyses: the obligations the
+// range analysis proves have none, and the linearity analysis decided every deferred group.
 fn lowered_function(
     ctx: &Ctx,
     env: &Env,
-    types: &Types,
-    host: &Host,
     function: &Function,
-    label: []u8,
+    decided: Analyzed,
+    findings: &mut Findings,
+) Stop!(LirFunction, List(TrapRow), List(Data)) {
+    defer decided.deinit()
+    findings.lowering = Some(function.name)
+    let made = lower(ctx, env, function, &decided.proofs, &decided.defers)?
+    findings.lowering = None
+    Ok(made.into_parts())
+}
+
+/// The analyses of every function of `functions`: callee first, so that each sees the summaries of
+/// the functions it calls (`driver.build.summaries`), and listed in the order of `functions`.  A
+/// function the analyses reject has no entry; its diagnostics go to `findings`.
+pub fn analyze_program(
+    db: &Db(Host),
+    types: &Types,
+    functions: []&Function,
     findings: &mut Findings,
     reuse: &Reuse,
-) Stop!?(LirFunction, List(TrapRow), List(Data)) {
-    var found = Buf.for_decl(ctx.alloc(), decl_key(host, function))
-    defer found.deinit()
-    defer let facts = analyses(reuse, ctx, function, types, label, &mut found)?
-    if found.len() > 0 {
-        findings.lowering = Some(function.name)
-        findings.record(Some(decl_key(host, function)), &found)?
-        return Ok(None)
+) Stop!List(?Analyzed) {
+    let ctx = db.ctx()
+    var facts = List(?Analyzed).init(ctx.alloc())
+    for _ in functions {
+        let blank: ?Analyzed = None
+        if facts.push(blank) is Err(stop) {
+            release_facts(facts)
+            return Err(stop)
+        }
     }
-    findings.lowering = Some(function.name)
-    let made = lower(ctx, env, function, &facts.proofs, &facts.defers)?
-    findings.lowering = None
-    Ok(Some(made.into_parts()))
+    var summaries = Summaries.init(ctx.alloc())
+    defer summaries.deinit()
+    if analyze_in_order(db, types, functions, &mut facts, &mut summaries, findings, reuse) is Err(
+        stop
+    ) {
+        release_facts(facts)
+        return Err(stop)
+    }
+    Ok(facts)
+}
+
+// Analyzes each function after its callees, into its slot of `facts`.
+fn analyze_in_order(
+    db: &Db(Host),
+    types: &Types,
+    functions: []&Function,
+    facts: &mut List(?Analyzed),
+    summaries: &mut Summaries,
+    findings: &mut Findings,
+    reuse: &Reuse,
+) Stop!void {
+    let ctx = db.ctx()
+    let host = db.host()
+    var order = List(usize).init(ctx.alloc())
+    defer order.deinit()
+    callee_first(ctx, functions, &mut order)?
+    for at in order.as_slice() {
+        let Some(function) = functions.get(at) else {
+            return Err(ctx.bug("object: an order past the functions"))
+        }
+        var found = Buf.for_decl(ctx.alloc(), decl_key(host, *function))
+        defer found.deinit()
+        defer var label = List(u8).init(ctx.alloc())
+        path_of(host, *function, &mut label)?
+        findings.lowering = Some(function.name)
+        let decided = analyses(
+            reuse,
+            ctx,
+            *function,
+            types,
+            summaries,
+            label.as_slice(),
+            &mut found,
+        )?
+        findings.lowering = None
+        if found.len() > 0 {
+            decided.deinit()
+            findings.record(Some(decl_key(host, *function)), &found)?
+            continue
+        }
+        let Some(slot) = facts.get_mut(at) else {
+            decided.deinit()
+            return Err(ctx.bug("object: a function without its analyses slot"))
+        }
+        let old = mem.replace(?Analyzed, slot, Some(decided))
+        if old is Some(stale) { stale.deinit() }
+    }
+    Ok()
+}
+
+/// Frees the analyses `analyze_program` made and lowering has not taken.
+pub fn release_facts(facts: List(?Analyzed)) void {
+    let rest = for slot in facts.drain() {
+        if slot is Some(decided) { decided.deinit() }
+    }
+    rest.free_empty()
 }
 
 // The alignment of a zero-filled object of `size` bytes (its type's alignment is not recorded): the

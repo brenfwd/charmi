@@ -8,7 +8,8 @@
 // - Function: the proofs and decisions of one function's analyses (`driver.build.analyze`).  The key
 //   is the function's `cir.hash.fingerprint` and the digest of the types its locals reach, through
 //   their fields, payloads and pointees, with each one's stable hash, linearity and copyability:
-//   everything the analyses read besides the function (they know no callee yet: `NoCallees`).  Only
+//   everything the analyses read besides the function, and the digest of the summaries of the
+//   functions it calls (`driver.build.summaries`), which the entry also holds for its own callers.  Only
 //   a function without diagnostics is stored; one with errors is analyzed again, and reports them.
 // - Code: the machine code of one lowered function.  The key is the hash of the LIR's text (the
 //   lowering has already decided every layout, name and trap message in it), the back end and its
@@ -22,6 +23,7 @@
 // compares the encoded bytes).
 
 import analysis.borrow.summary.Summary
+import analysis.ranges.summary.RangeSummary
 import backend.lir.function.Function as LirFunction
 import backend.lir.function.Symbol
 import backend.lir.text.Printer
@@ -40,6 +42,8 @@ import driver.build.analyze.Analyzed
 import driver.build.analyze.analyzed
 import driver.build.reuse.Entry
 import driver.build.reuse.Reuse
+import driver.build.summaries.Summaries
+import driver.build.summaries.callee_digest
 import driver.cache.code.CodeEntry
 import driver.cache.code.decode as decode_code
 import driver.cache.code.encode as encode_code
@@ -71,21 +75,41 @@ pub fn analyses(
     ctx: &Ctx,
     function: &Function,
     types: &Types,
+    callees: &mut Summaries,
     @noescape label: []u8,
     found: &mut Buf,
 ) Stop!Analyzed {
-    if not reuse.enabled() { return analyzed(ctx, function, types, found) }
+    let decided = decided_analyses(reuse, ctx, function, types, callees, label, found)?
+    if callees.record(function.name, decided.ranges) is Err(stop) {
+        decided.deinit()
+        return Err(stop)
+    }
+    Ok(decided)
+}
+
+// `analyses` before the function's summary joins the table.
+fn decided_analyses(
+    reuse: &Reuse,
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    callees: &Summaries,
+    @noescape label: []u8,
+    found: &mut Buf,
+) Stop!Analyzed {
+    if not reuse.enabled() { return analyzed(ctx, function, types, callees, found) }
     let name = types.pool.stable_hash(ValueId, function.name).to_hex()
     var entry = reuse.entry(.Function, label, &name)?
     defer entry.deinit()
     entry.include("the function's code", fingerprint(ctx, function, types)?)?
     entry.include("the types it uses", type_environment(ctx, function, types)?)?
+    entry.include("the summaries of its callees", callee_digest(ctx, function, types, callees)?)?
     if reused_analyses(reuse, ctx, &entry)? is Some(cached) {
         if not reuse.verify { return Ok(cached) }
-        return verified_analyses(reuse, ctx, function, types, &entry, cached, found)
+        return verified_analyses(reuse, ctx, function, types, callees, &entry, cached, found)
     }
     reuse.miss(&entry)?
-    let decided = analyzed(ctx, function, types, found)?
+    let decided = analyzed(ctx, function, types, callees, found)?
     if found.len() > 0 { return Ok(decided) }
     let stored = keep_analyses(reuse, ctx, function, &entry, &decided)
     if stored is Err(stop) {
@@ -122,8 +146,14 @@ fn reused_analyses(reuse: &Reuse, ctx: &Ctx, entry: &Entry) Stop!?Analyzed {
         value.deinit()
         return Err(stop)
     }
-    let (proofs, defers) = value.into_decisions()
-    Ok(Some(Analyzed.from_parts(proofs, defers)))
+    let (proofs, defers, saved) = value.into_decisions()
+    defer saved.deinit()
+    let Some(ranges) = RangeSummary.load(saved.as_slice()) else {
+        proofs.deinit()
+        defers.deinit()
+        return Ok(None)
+    }
+    Ok(Some(Analyzed.from_parts(proofs, defers, ranges)))
 }
 
 // Verification of a hit: the analyses again, compared with what the entry gave; the fresh ones are
@@ -133,12 +163,13 @@ fn verified_analyses(
     ctx: &Ctx,
     function: &Function,
     types: &Types,
+    callees: &Summaries,
     entry: &Entry,
     cached: Analyzed,
     found: &mut Buf,
 ) Stop!Analyzed {
     defer cached.deinit()
-    let fresh = analyzed(ctx, function, types, found)?
+    let fresh = analyzed(ctx, function, types, callees, found)?
     let compared = compare_analyses(reuse, ctx, function, entry, &cached, &fresh, found)
     if compared is Err(stop) {
         fresh.deinit()
@@ -172,7 +203,18 @@ fn compare_analyses(
 fn encoded(ctx: &Ctx, function: &Function, decided: &Analyzed, out: &mut List(u8)) Stop!bool {
     let summary = Summary.init(ctx.alloc(), function.params().len as usize)?
     defer summary.deinit()
-    encode_parts(ctx.alloc(), &decided.proofs, &decided.defers, &summary, &[], out)
+    var ranges = List(u8).init(ctx.alloc())
+    defer ranges.deinit()
+    decided.ranges.save(&mut ranges)?
+    encode_parts(
+        ctx.alloc(),
+        &decided.proofs,
+        &decided.defers,
+        &summary,
+        ranges.as_slice(),
+        &[],
+        out,
+    )
 }
 
 // What the analyses read of the types `function`'s locals reach: each type's stable hash, linearity

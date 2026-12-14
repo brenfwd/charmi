@@ -393,7 +393,10 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "deferred calls with a computed result": not handled yet (generic_call); owner: `sema/body`.
 - "deferred calls with computed parameters": not handled yet (generic_call); owner: `sema/body`.
 - "deferred calls with parameters left to defaults": not handled yet (generic_call); owner: `sema/body`.
-- "embedded files": not handled yet (builtin_calls); owner: `sema/body`.
+- "embedded directories": `@embed_dir` needs the `std.embed.Dir` table built from a directory scan at load (builtin_calls); owner: `sema/body`.
+- "`@embed_file(fetch = ..)`": a fetched file is not handled yet (embedded); owner: `sema/body`.
+- "`@embed_file` in a macro expansion": the path would resolve against the macro's file (embedded); owner: `sema/body`.
+- "an `@embed_file` the load stage did not find": the load-stage scan sees literal paths only (embedscan); owner: `sema/body`.
 - "for try": not handled yet (flow); owner: `sema/body`.
 - "generic functions as values": not handled yet (names); owner: `sema/body`.
 - "inline for": not handled yet (flow); owner: `sema/body`.

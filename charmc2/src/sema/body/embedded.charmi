@@ -1,0 +1,271 @@
+// sema.body.embedded: `@embed_file("path")` (6.1).
+//
+// Exports, each imported by name (`import sema.body.embedded.embed_file`): `embed_file`.
+//
+// The load stage read the file (`source.embeds`, `driver.session.embedscan`); the check looks it up
+// by the path the call names, relative to the calling file's directory, and makes a constant
+// `&[N]u8` of its bytes, as a string literal does.  Reading the `embed_files` input first makes
+// whatever embeds depend on the file's bytes: an edit of the file recomputes it and nothing else.
+// The diagnostics are the installed compiler's (probed): `C0201` for a path that is not a plain
+// literal, is empty or absolute, names no regular file or leaves its package, with the named
+// option `missing = "help"` as the help of a missing file.
+//
+// Not here, each a named stop: `@embed_file(fetch = ..)` (a `[[build.fetch]]` input) and a call in
+// a macro's expansion (the load stage scans the files' own tokens).
+
+import base.stop.Stop
+import diag.diagnostic.formatted_message
+import sema.body.builtin_words.report_arity
+import sema.builtin.builtins.Builtin
+import sema.ctx.cx.Cx
+import sema.queries.embed_files.EmbedFiles
+import sema.queries.key.NoKey
+import sema.tt.ids.NodeId
+import sema.tt.node.Const
+import source.embeds.Failure
+import source.embeds.directory_of
+import source.embeds.is_relative
+import source.embeds.plain_literal
+import source.embeds.target
+import std.str.fmt
+import syntax.tree.Node
+import types.key.BytesValue
+import types.key.PointerValue
+import types.key.U8
+
+const OPTION_MISSING = "missing"
+const OPTION_FETCH = "fetch"
+
+// The options of a call, `name = value`.
+const Options = struct {
+    missing: ?Node,
+    fetch: bool,
+    unknown: bool,
+}
+
+/// `@embed_file(..)` at `at`, with the arguments `args`: a reference to the file's frozen bytes.
+pub fn embed_file(@noescape cx: &mut Cx, at: Node, args: []Node) Stop!NodeId {
+    defer var paths = List(Node).init(cx.scratch())
+    let written = read_options(cx, args, &mut paths)?
+    if written.fetch { return Err(cx.unimplemented("`@embed_file(fetch = ..)`")) }
+    if written.unknown or paths.len() != 1 {
+        report_arity(cx, at, Builtin.EmbedFile, args.len)
+        return cx.error_node(at)
+    }
+    let path_at = paths[0]
+    defer var text = List(u8).init(cx.scratch())
+    if not path_literal(cx, path_at, &mut text)? { return cx.error_node(at) }
+    let literal = text.as_slice()
+    if cx.source().macro_decl is Some(_) {
+        return Err(cx.unimplemented("`@embed_file` in a macro expansion"))
+    }
+    let host = cx.host()
+    let from = host.files.path(cx.source().syntax.tree.file)
+    let resolved = target(cx.scratch(), from, literal)?
+    defer resolved.deinit()
+    _ = cx.db().get(EmbedFiles, NoKey.ONE)?
+    let Some(found) = host.embeds.get(resolved.as_slice()) else {
+        return Err(cx.unimplemented("an `@embed_file` the load stage did not find"))
+    }
+    match found {
+        .Bytes(bytes) => bytes_reference(cx, at, bytes),
+        .Failed(failure) => {
+            refuse_file(cx, path_at, written.missing, literal, resolved.as_slice(), failure)?
+            cx.error_node(at)
+        },
+    }
+}
+
+// Sorts the arguments into `paths` and the options (`name = value`).
+fn read_options(@noescape cx: &Cx, args: []Node, paths: &mut List(Node)) Stop!Options {
+    let syn = cx.source().syntax
+    var written = Options { missing: None, fetch: false, unknown: false }
+    for arg in args {
+        if syn.kind(arg) != .Assign {
+            paths.push(arg)?
+            continue
+        }
+        let name = syn.child(arg, 0) ?? continue
+        let option = syn.token_text(syn.main_token(name))
+        if option == OPTION_MISSING {
+            written.missing = syn.child(arg, 1)
+        } else if option == OPTION_FETCH {
+            written.fetch = true
+        } else {
+            written.unknown = true
+        }
+    }
+    Ok(written)
+}
+
+// Appends the text of the string literal `arg` to `out`; false after the diagnostic of an argument
+// that is not a plain string literal.
+fn path_literal(@noescape cx: &mut Cx, arg: Node, out: &mut List(u8)) Stop!bool {
+    let syn = cx.source().syntax
+    if syn.kind(arg) != .StrLit {
+        report_not_literal(cx, arg)?
+        return Ok(false)
+    }
+    let Some(literal) = plain_literal(syn.token_text(syn.main_token(arg))) else {
+        refuse_escape(cx, arg)?
+        return Ok(false)
+    }
+    out.extend_from_slice(literal)?
+    Ok(true)
+}
+
+// C0201: the path is not a string literal.
+fn report_not_literal(@noescape cx: &mut Cx, arg: Node) Stop!void {
+    let syn = cx.source().syntax
+    let alloc = cx.scratch()
+    let found = if syn.kind(arg) == .Name {
+        formatted_message(alloc, fmt("the name `{}`", syn.token_text(syn.main_token(arg))))
+    } else {
+        "an expression"
+    }
+    let words = formatted_message(
+        alloc,
+        fmt("the `@embed_file` path must be a string literal, found {}", found),
+    )
+    var made = cx.diag(.EmbedFailed, arg, "cannot embed this file", words)?
+    made.note(
+        "the compiler reads the file while it checks the call, before any comptime code runs, so the path is written in the call (spec 6.1)",
+    )
+    made.help("write the path itself: `@embed_file(\"data/table.txt\")`")
+    cx.report(made.finish())
+    Ok()
+}
+
+// C0201 for a path written with an escape.
+fn refuse_escape(@noescape cx: &mut Cx, arg: Node) Stop!void {
+    var made = cx.diag(
+        .EmbedFailed,
+        arg,
+        "cannot embed this file",
+        "the `@embed_file` path has an escape",
+    )?
+    made.note(
+        "`@embed_file` paths are relative to the calling file's directory and are written without escapes",
+    )
+    made.help("write the path without `\\`")
+    cx.report(made.finish())
+    Ok()
+}
+
+// C0201 for an empty or an absolute path.
+fn refuse_form(@noescape cx: &mut Cx, arg: Node, literal: []u8, home: []u8) Stop!void {
+    let alloc = cx.scratch()
+    let words = if literal.len == 0 {
+        "the `@embed_file` path is empty"
+    } else {
+        formatted_message(
+            alloc,
+            fmt(
+                "the `@embed_file` path `{}` is absolute: it must be relative to the calling file's directory",
+                literal,
+            ),
+        )
+    }
+    var made = cx.diag(.EmbedFailed, arg, "cannot embed this file", words)?
+    made.note(
+        formatted_message(
+            alloc,
+            fmt(
+                "`@embed_file` paths are relative to the calling file's directory and must stay inside its package `{}`, the directory holding `charmi.toml`",
+                home,
+            ),
+        ),
+    )
+    cx.report(made.finish())
+    Ok()
+}
+
+// C0201: the file the call names has no bytes.
+fn refuse_file(
+    @noescape cx: &mut Cx,
+    arg: Node,
+    missing: ?Node,
+    literal: []u8,
+    resolved: []u8,
+    failure: Failure,
+) Stop!void {
+    let alloc = cx.scratch()
+    let from = cx.host().files.path(cx.source().syntax.tree.file)
+    let dir = directory_of(from)
+    let why = match failure.why {
+        .Missing => "no such file",
+        .IsDirectory => "it is a directory, not a regular file",
+        .Unreadable => "it cannot be read",
+        .Escapes => "",
+    }
+    if failure.why == .Escapes and not is_relative(literal) {
+        return refuse_form(cx, arg, literal, failure.home)
+    }
+    if failure.why == .Escapes {
+        let words = formatted_message(
+            alloc,
+            fmt("the `@embed_file` path `{}` leaves the package `{}`", literal, failure.home),
+        )
+        var made = cx.diag(.EmbedFailed, arg, "cannot embed this file", words)?
+        made.note(
+            formatted_message(
+                alloc,
+                fmt(
+                    "`{}` from `{}` is `{}`, outside the package `{}`; `..` may not leave it",
+                    literal,
+                    dir,
+                    resolved,
+                    failure.home,
+                ),
+            ),
+        )
+        cx.report(made.finish())
+        return Ok()
+    }
+    defer var help = List(u8).init(alloc)
+    let has_help = missing_help(cx, missing, &mut help)?
+    let words = formatted_message(alloc, fmt("cannot embed `{}`: {}", resolved, why))
+    var made = cx.diag(.EmbedFailed, arg, "cannot embed this file", words)?
+    if failure.why == .IsDirectory {
+        made.note("only regular files are embedded; the compiler never opens anything else")
+    }
+    made.note(
+        formatted_message(
+            alloc,
+            fmt(
+                "`{}` is relative to `{}`, the directory of `{}`; it names `{}`, inside the package `{}`",
+                literal,
+                dir,
+                from,
+                resolved,
+                failure.home,
+            ),
+        ),
+    )
+    if has_help { made.help(help.as_slice()) }
+    cx.report(made.finish())
+    Ok()
+}
+
+// Appends the text of the `missing = "help"` option to `out`; false when there is none or it is not a
+// plain string literal.
+fn missing_help(@noescape cx: &Cx, option: ?Node, out: &mut List(u8)) Stop!bool {
+    let syn = cx.source().syntax
+    let Some(value) = option else { return Ok(false) }
+    if syn.kind(value) != .StrLit { return Ok(false) }
+    let Some(text) = plain_literal(syn.token_text(syn.main_token(value))) else { return Ok(false) }
+    out.extend_from_slice(text)?
+    Ok(true)
+}
+
+// The constant `&[N]u8` of `bytes`, `N` their count.
+fn bytes_reference(@noescape cx: &mut Cx, at: Node, bytes: []u8) Stop!NodeId {
+    let host = cx.host()
+    let ctx = cx.ctx()
+    let array = host.pool.array_of(U8, bytes.len as u64)?
+    let frozen = host.pool.intern_value(ctx, host.decls, .Bytes(BytesValue { ty: array, bytes }))?
+    let reference = host.pool.ref_to(array, false)?
+    let pointer = PointerValue { ty: reference, base: .Frozen(frozen), offset: 0 }
+    let value = host.pool.intern_value(ctx, host.decls, .Pointer(pointer))?
+    cx.node(reference, at, .Const(Const { value, decl: None }))
+}
