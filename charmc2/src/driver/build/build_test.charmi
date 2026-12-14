@@ -192,3 +192,51 @@ test "with std, the program runs through the start-up module and returns its sta
     let status = env.spawner().status(alloc, &Command.init(&[out.as_slice()]))?
     testing.expect(status == ExitStatus.Exited(5))?
 }
+
+// Builds `source` as `name` in `dir` and runs it; `None` where LLVM-libc is missing.
+fn built_status(env: &Env, dir: &TempDir, name: []u8, source: []u8) !?ExitStatus {
+    let alloc = env.allocator()
+    let libc = find_libc(env, alloc)? ?? return Ok(None)
+    libc.deinit()
+    let file = dir.join(alloc, name)?
+    defer file.deinit()
+    let out = dir.join(alloc, "built-out")?
+    defer out.deinit()
+    env.fs().write_file(file.as_slice(), source)?
+    let task = Task { mode: .Build, file: file.as_slice(), output: Some(out.as_slice()), args: &[] }
+    testing.expect_eq(0u8, execute(env, &task))?
+    Ok(Some(env.spawner().status(alloc, &Command.init(&[out.as_slice()]))?))
+}
+
+// `[_]` counts the literal that initialises a `const`, a `let` and a `var`: 21 + 24 + 300 = 345.
+const INFERRED_LENGTHS: []u8 =
+    "const ROWS: [_](u32, u32, u32) = [(1, 2, 3), (4, 5, 6)]\nconst NUMS: [_]u32 = [7, 8, 9]\n\npub fn main() i32 {\n    let local: [_]u32 = [100, 200]\n    var sum: u32 = 0\n    for (a, b, c) in ROWS { sum += a + b + c }\n    for n in NUMS { sum += n }\n    for n in local { sum += n }\n    i32.try_from(sum % 256) ?? 0\n}\n"
+
+test "a [_] length is the count of the initialising array literal" (env: &Env, dir: TempDir) {
+    let status = built_status(env, &dir, "lengths.charmi", INFERRED_LENGTHS)?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    testing.expect(status == ExitStatus.Exited(89))?
+}
+
+// A bare `.Variant` takes the type of the other operand, on either side.
+const BARE_VARIANTS: []u8 =
+    "const Color = enum { Red, Green }\n\nfn pick() Color { .Green }\n\npub fn main() i32 {\n    let c = pick()\n    let right = if c == .Green { 1 } else { 0 }\n    let left = if .Red != c { 2 } else { 0 }\n    right + left\n}\n"
+
+test "a bare variant beside an operand of an enum type is of that enum" (env: &Env, dir: TempDir) {
+    let status = built_status(env, &dir, "variants.charmi", BARE_VARIANTS)?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    testing.expect(status == ExitStatus.Exited(3))?
+}
+
+// The build's facts fold in a `comptime if`: the target's features (x86-64 has `sse2`, aarch64 `neon`,
+// neither has the other's), and its architecture (`target.arch == ..` at compile time is not
+// interpreted yet: the interpreter reads a payload-free enum as no scalar).
+const BUILD_FACTS: []u8 =
+    "import std.target\n\npub fn main() i32 {\n    let features: i32 = comptime if target.has_feature(\"sse2\") or target.has_feature(\"neon\") { 4 } else { 0 }\n    let other: i32 = comptime if target.has_feature(\"sse2\") and target.has_feature(\"neon\") { 8 } else { 0 }\n    let arch: i32 = comptime if target.is_x86_64() or target.is_aarch64() { 1 } else { 0 }\n    features + other + arch\n}\n"
+
+test "the target's facts fold in a comptime if" (env: &Env, dir: TempDir) {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    let status = built_status(env, &dir, "facts.charmi", BUILD_FACTS)?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    testing.expect(status == ExitStatus.Exited(5))?
+}
