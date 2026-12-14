@@ -112,18 +112,18 @@ fixtures do not (`sema/entry/TODO.md`).  Modules passing in full: 0 of the 17 fi
    `node_ops`; the types are served in `std.meta` by `sema/builtin/meta_code.txt`), `comptime {}` inside a macro body, `@type_of(*x)`
    of a run-time reference, `&(3)` / `&Some(3)` / `&None` taking the wanted pointee type, function and `Type.member` names of an
    argument resolved at the call.  Base sweep after that (17 files; 0 files with M0004 or N0004; 0 pass, 4 have no tests):
-   what stops them now, by count: `cannot find type X` for a type named in an `expect` argument (id, slots, stop, sym: type
-   paths in an expansion are still looked up in the macro's module), `T0001` `?` into `Stop!`/`AllocError` (bytes, ctx, stop),
-   `T0003` closures (counted, pile), `T0401` `4294967295` (id, ctx), internal "sig: a declaration that is no function"
-   (once, store, symbols, typed), `facts.Table` (bitset), "lower: `==` of sequences of elements that are not numbers" (decl),
-   "a computed compile-time message" (hash), "closure: a literal the file's index does not declare" (table), `T0007` (slots),
-   `T1103` (sym), `&List(u8)` for `[]u8` (text).  A cache keyed by file name replays an old ICE for a file after the std changes:
-   probe under a new file name.  Earlier list: 11 stop on `expect_that`'s macro API (`Ast.to_tokens()`,
-   `Ast.as_binary()`, token splices `$op`; N0004 / M0004) (bitset, bytes, once, stop, store, symbols, sym, text,
-   typed and the two that print N0004 first); `T0003` closure without an expected `fn` type (counted, pile);
-   `T0001` `?` over `AllocError` into `Stop!` (ctx); `T0002` `.Bug` enum inference (decl); `T0401` `4294967295`
-   as `i32` (id); `T0007` `type` has no fields (slots); "a computed compile-time message" in `expect_eq` (hash);
-   an internal "a place or statement where a value must stand" (table).  Those are checker gaps (rw-survey).
+   then rw-macroq2 fixed: names of an argument's types in expansions (`Site.module` per token), `T.MAX`/`T.MIN` bind as `T` in an
+   untyped `let`, `Run(P).size` (members of a type function's result), a variant operand takes the other side's type
+   (`x == Some(5)`), `&List(T)`/`&String` to a slice, integer casts of constants fold (`i.truncate(u32)`), a `comptime for` that
+   returns ends its block (dead code after it is not checked), `D.from(..)` in unrolled compile-time code.  Base sweep now: 0 of
+   17 pass (4 have no tests); what stops them, by count: `==` of options/tuples/structs is miscompiled (lowering emits a raw
+   `Binary Eq`: native false, interp ICE "a vector operation on a value of no vector type"; the derived `eql` has a signature
+   but no body; id, ctx, decl, hash, symbols, table); `?` of `AllocError` into `Stop!`/`EscapeError!` (`@from` lift: bytes,
+   pile, slots, stop, text); `T0003` closures (counted, pile); "sig: a declaration that is no function" (once, store, typed);
+   `facts.Table` (bitset); "lir.lower: a frozen object the names table does not have" (sym); `T0007` `type` has no fields
+   (slots); "a computed compile-time message" (hash).  `children`/`as_binary`/`as_call` of a statement or an item are still
+   stubs (`sema/macro/TODO.md`; the parser has no statement or item fragment).  Probe with `CHARMI_NO_CACHE=1`: a cache keyed by
+   file name replays an old ICE.
 3. `TempDir` fixtures (36 tests in charmc2/src, `test_arguments`).
 
 A file with no `test` block reports "a file outside every source root" instead of "no tests" (`report_stop` when
