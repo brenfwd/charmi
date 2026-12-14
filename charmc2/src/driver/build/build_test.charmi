@@ -867,6 +867,55 @@ test "slice_mut views a range of a mutable slice" (env: &Env, dir: TempDir) {
     testing.expect_eq(0u8, check_status(env, &dir, "slice_mut.charmi", SLICE_MUT)?)?
 }
 
+// A struct literal given for a compile-time parameter of a struct type is a compile-time value.
+const STRUCT_ARGUMENT: []u8 =
+    "import std.process\n\nconst Info = struct { slot: u32 }\n\nfn Printed(comptime info: Info) type {\n    return struct { pub const INFO: Info = info }\n}\n\nconst Second = Printed(Info { slot: 2 })\n\npub fn main() void {\n    let _x: Second = Second {}\n    process.exit(Second.INFO.slot.truncate(u8))\n}\n"
+
+// A type function's `linear struct` is linear, its `@send` and `@sync` conditions are read, and an owning struct derives its release.
+const FUNCTION_LINEAR: []u8 =
+    "import std.collections.List\nimport std.heap\nimport std.process\n\nfn Cell(comptime T: type) type {\n    return linear struct { v: T }\n}\n\nconst Owner = linear struct { l: List(u8) }\n\ncomptime {\n    if not Cell(u8).linear { @compile_error(\"Cell is free\") }\n}\n\npub fn main() void {\n    comptime {\n        if not List(u8).send or not List(u8).sync { @compile_error(\"List is not Send and Sync\") }\n    }\n    let alloc = heap.page()\n    defer var owner = Owner { l: List(u8).init(alloc) }\n    process.exit(3)\n}\n"
+
+test "a type function's linear struct is linear and derives its release" (env: &Env, dir: TempDir) {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    let status = built_status(env, &dir, "linear.charmi", FUNCTION_LINEAR)?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    testing.expect(status == ExitStatus.Exited(3))?
+}
+
+// A shorthand `.Name` is checked against the instance's parameter, and `has` and `satisfies` answer
+// for a type constant reached through a compile-time parameter.
+const UNTYPED_ARGUMENTS: []u8 =
+    "import std.collections.List\nimport std.mem.Allocator\nimport std.heap\nimport std.process\n\nconst Step = enum(u8) { Deref, Borrow }\nconst Hashable = interface { fn hash(self: &Self) u64 }\nfn Id(comptime T: type) type {\n    return struct { x: T, pub fn hash(self: &Self) u64 { self.x as u64 } }\n}\n\nfn Query() type {\n    return struct { pub const Key = Id(u8) }\n}\n\nfn check(comptime Q: type) void {\n    comptime {\n        if not Q.Key.satisfies(Hashable) { @compile_error(\"no hash\") }\n    }\n}\n\nfn steps(alloc: Allocator, n: ?u32) !?u32 {\n    var list = List(Step).init(alloc)\n    defer list.deinit()\n    list.push(.Deref)?\n    let held = if n is Some(k) { Some(k) } else { None }\n    Ok(held)\n}\n\npub fn main() void {\n    check(Query())\n    _ = steps(heap.page(), None)\n    process.exit(4)\n}\n"
+
+test "a shorthand argument, an else None and a type constant's satisfies check" (
+    env: &Env,
+    dir: TempDir,
+) {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    let status = built_status(env, &dir, "untyped.charmi", UNTYPED_ARGUMENTS)?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    testing.expect(status == ExitStatus.Exited(4))?
+}
+
+// A closure bound left out beside written type arguments: `run(bytes, T, closure)` for
+// `comptime bytes, comptime T, comptime F: fn(&J) T, f: F`.
+const BOUND_LEFT_OUT: []u8 =
+    "import std.process\n\nconst J = struct { n: u32 }\n\nfn run(comptime bytes: usize, comptime T: type, comptime F: fn(&J) T, f: F, j: &J) T {\n    f(j)\n}\n\npub fn main() void {\n    let j = J { n: 1 }\n    let k: u32 = 4\n    let r = run(8, u32, fn |k| (job) u32 { job.n + k }, &j)\n    process.exit(r.truncate(u8))\n}\n"
+
+test "a closure bound is left out beside explicit type arguments" (env: &Env, dir: TempDir) {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    let status = built_status(env, &dir, "bound_out.charmi", BOUND_LEFT_OUT)?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    testing.expect(status == ExitStatus.Exited(5))?
+}
+
+test "a struct literal is a compile-time argument" (env: &Env, dir: TempDir) {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    let status = built_status(env, &dir, "struct_arg.charmi", STRUCT_ARGUMENT)?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    testing.expect(status == ExitStatus.Exited(2))?
+}
+
 // A documented enum printed with `{}`: the format check reads each variant's `///` text.
 const FMT_DOCUMENTED_ENUM: []u8 =
     "import std.process\n\nconst Mode = enum {\n    /// Reads.\n    Read,\n    /// Writes,\n    /// then flushes.\n    Write,\n    /// Nothing.\n    Plain,\n}\n\nconst Point = struct {\n    /// The column.\n    x: i32,\n    y: i32,\n}\n\nconst DOCS: usize = comptime { Mode.variants[1].doc.len * 100 + Point.fields[0].doc.len + Mode.variants[2].doc.len * 0 + Point.fields[1].doc.len }\n\npub fn main(env: &Env) void {\n    let shown: Mode = .Write\n    env.println(\"{}\", shown)\n    comptime if DOCS != 2111 { @compile_error(\"doc text\") }\n    process.exit(7)\n}\n"
@@ -891,4 +940,43 @@ test "a documented enum prints with {}, and variant and field docs reach reflect
     let status = built_status(env, &dir, "documented.charmi", FMT_DOCUMENTED_ENUM)?
         ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
     testing.expect(status == ExitStatus.Exited(7))?
+}
+
+// A derived release is a function: it destructures the struct and releases the linear fields, one of which exits.
+const DERIVED_RELEASE: []u8 =
+    "import std.process\n\nconst Inner = linear struct {\n    n: u8,\n\n    fn deinit(self: Inner) void {\n        let Inner { n } = self\n        process.exit(n)\n    }\n}\n\nconst Outer = linear struct { a: u8, inner: Inner }\n\npub fn main() void {\n    let outer = Outer { a: 1, inner: Inner { n: 5 } }\n    outer.deinit()\n    process.exit(9)\n}\n"
+
+test "a derived release destructures the struct and releases its linear fields" (
+    env: &Env,
+    dir: TempDir,
+) {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    let status = built_status(env, &dir, "derived.charmi", DERIVED_RELEASE)?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    testing.expect(status == ExitStatus.Exited(5))?
+}
+
+// `T.decls` rows carry the name, `is_method` and the `fn` type, whose `params` and `result` are read.
+const DECLS_ROWS: []u8 =
+    "import std.mem\nimport std.process\n\nconst A = struct {\n    pub fn close(self: A) void { _ = self }\n}\n\nconst B = struct {\n    pub fn close(self: &B) void { _ = self }\n}\n\nconst C = struct { x: u8 }\n\nfn Boxed(comptime T: type) type {\n    return linear struct {\n        v: T,\n\n        pub fn close(self: Self) void {\n            let Self { v: _ } = self\n        }\n    }\n}\n\npub fn main() void {\n    comptime {\n        if not mem.has_close(A) or not mem.has_close(Boxed(u8)) { @compile_error(\"A and Boxed have a close\") }\n        if mem.has_close(B) or mem.has_close(C) { @compile_error(\"only A has a close\") }\n    }\n    process.exit(7)\n}\n"
+
+test "T.decls lists a type's functions with their fn types" (env: &Env, dir: TempDir) {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    let status = built_status(env, &dir, "decls.charmi", DECLS_ROWS)?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    testing.expect(status == ExitStatus.Exited(7))?
+}
+
+// A type function's owning struct has a derived release too, and an option field of a linear type is released when `Some`.
+const DERIVED_FUNCTION_RELEASE: []u8 =
+    "import std.collections.List\nimport std.heap\nimport std.process\n\nfn Cell(comptime T: type) type {\n    return linear struct { v: T, n: ?List(u8) }\n}\n\nconst Pair = linear struct { a: Cell(List(u8)), b: List(u32) }\n\npub fn main() void {\n    let alloc = heap.page()\n    let p = Pair { a: Cell(List(u8)) { v: List(u8).init(alloc), n: None }, b: List(u32).init(alloc) }\n    p.deinit()\n    let c = Cell(List(u8)) { v: List(u8).init(alloc), n: Some(List(u8).init(alloc)) }\n    c.deinit()\n    process.exit(4)\n}\n"
+
+test "a derived release of a type function's struct is called with its fields released" (
+    env: &Env,
+    dir: TempDir,
+) {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    let status = built_status(env, &dir, "derived_function.charmi", DERIVED_FUNCTION_RELEASE)?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    testing.expect(status == ExitStatus.Exited(4))?
 }
