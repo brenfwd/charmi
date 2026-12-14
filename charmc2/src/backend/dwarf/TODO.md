@@ -28,3 +28,30 @@ information are needed from milestone 1 for stack traces in tools; variables and
   on a line, print a local, a struct field and a slice element, step out, and get a backtrace through three
   frames.  The same script runs against an LLVM-built binary of the same program.
 - Unwinding test: a sampling of return addresses during a deep call chain unwinds to `main` in every frame.
+
+## Status
+
+Written (`./x next test backend/dwarf`; `driver/build/debug_test` runs `llvm-dwarfdump --verify`, `readelf`
+and `gdb` on a linked program when they are installed):
+
+- `.eh_frame`: one CIE and an FDE per function from its unwind rows, always written for the native back end
+  (a debugger or profiler unwinds through every function); `.debug_frame` is not written (`.eh_frame` serves
+  gdb, lldb, libunwind and `perf --call-graph dwarf`).
+- With `-g`: `.debug_line` (v5: directory and file tables in `.debug_line_str`, a sequence per function, the
+  prologue attributed to the declaration line), `.debug_info` and `.debug_abbrev` (one compile unit, a
+  subprogram per function with names, range, declaration place and the CFA frame base), `.debug_str`,
+  `.debug_aranges`.
+- Paths are anchored to the build directory and rewritten by `--debug-prefix-map` (last matching rule), so
+  equal input gives equal bytes; ELF fields that point into another DWARF section are relocations, Mach-O's
+  are the offsets.
+
+Left:
+
+- Variables: `DW_TAG_variable` / `DW_TAG_formal_parameter` with a frame-offset location per named local
+  (`MachFunction.slots` already holds the offsets), lexical blocks, inlined-subroutine scopes for macro
+  expansions.
+- Types: base types, pointers and references, structs with members, enums as variant parts, options, slices,
+  arrays, tuples, function pointers.
+- A `.debug_frame` and compact-unwind (`__unwind_info`) for Mach-O, with arm64's CFI.
+- `is_stmt` / `prologue_end` flags in the line table, `DW_AT_ranges` for functions split into parts.
+- The `file`/`line` of a function from a macro expansion (its `Origin`) names the call site only.

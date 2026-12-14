@@ -21,6 +21,7 @@ import base.ctx.StopReason
 import base.stop.Stop
 import driver.build.backend.Backend
 import driver.build.backend.CodeOptions
+import driver.build.backend.Debug
 import driver.build.backend.choose
 import driver.build.caching.Observed
 import driver.build.caching.open_store
@@ -108,6 +109,10 @@ pub const Task = struct {
     /// `--no-cache` (`Some(true)`): nothing is read or written; `Some(false)` uses the cache
     /// whatever `CHARMI_NO_CACHE` says (tests); `None`: the environment decides.
     pub no_cache: ?bool = None,
+    /// `-g`: debug information (native back end).
+    pub debug: bool = false,
+    /// The `--debug-prefix-map` words, each `FROM=TO`.
+    pub debug_maps: [][]u8 = &[],
 }
 
 // The status of a command that is not implemented yet.
@@ -151,6 +156,14 @@ pub fn execute_observed(env: &Env, task: &Task, seen: &mut Observed) u8 {
             return REFUSED
         }
     }
+    if task.mode != .Check and task.debug {
+        if choose(&HOST, settings.opt_level, task.backend) is .Use(.Llvm) {
+            env.eprintln(
+                "charmc: not implemented: `-g` with the LLVM back end; use `--backend native` at -O0",
+            )
+            return NOT_IMPLEMENTED
+        }
+    }
     // A source root is a directory the file's path starts with: `hello.charmi` is `./hello.charmi`.
     var path = List(u8).init(alloc)
     defer path.deinit()
@@ -176,12 +189,27 @@ fn overrides_of(task: &Task) Overrides {
 
 // What the object path is asked for: the settings' level on the back end the profile and the flag
 // choose (`execute` has refused a choice that cannot be honoured).
-fn code_options(task: &Task, settings: &Settings) CodeOptions {
+fn code_options(task: &Task, settings: &Settings, comp_dir: []u8) CodeOptions {
     let backend = match choose(&HOST, settings.opt_level, task.backend) {
         .Use(backend) => backend,
         .Refused(_) => Backend.Llvm,
     }
-    CodeOptions { backend, level: settings.opt_level }
+    let debug = Debug {
+        on: task.debug,
+        comp_dir,
+        primary: task.file,
+        maps: task.debug_maps,
+    }
+    CodeOptions { backend, level: settings.opt_level, debug }
+}
+
+// The directory debug information anchors relative paths to: the working directory with `-g`;
+// empty without it, or when the system does not say.
+fn build_dir_of(env: &Env, task: &Task, alloc: Allocator) List(u8) {
+    if task.debug {
+        if env.current_dir(alloc) is Ok(dir) { return dir }
+    }
+    List(u8).init(alloc)
 }
 
 // The standard library directory: `$CHARMI_STDLIB`, when set.
@@ -355,6 +383,7 @@ fn run_command(
 ) Stop!u8 {
     // The start-up module is in the program when its package is (`run_with_std`).
     let start_up = inputs.packages.len > RUNTIME_PKG as usize
+    defer var comp_dir = build_dir_of(env, task, alloc)
     var session = Session.open(
         alloc,
         base,
@@ -374,7 +403,7 @@ fn run_command(
         &mut session,
         pool,
         start_up,
-        code_options(task, inputs.settings),
+        code_options(task, inputs.settings, comp_dir.as_slice()),
         alloc,
     )?
     defer made.deinit()
@@ -384,7 +413,17 @@ fn run_command(
     seen.stats = Some(made.stats)
     seen.record_text(made.text.as_slice())
     if task.verify_cache and session.loaded_table {
-        let fresh = differs_when_fresh(env, task, inputs, base, pool, loader, &made, alloc)?
+        let fresh = differs_when_fresh(
+            env,
+            task,
+            inputs,
+            base,
+            pool,
+            loader,
+            &made,
+            comp_dir.as_slice(),
+            alloc,
+        )?
         if fresh is Some(what) {
             env.eprintln(
                 "charmc: cache verification failed: the {} differ from a fresh compile",
@@ -407,6 +446,7 @@ fn differs_when_fresh(
     pool: &mut Pool,
     loader: &Runtime(Served(FsLoader)),
     made: &Produced,
+    comp_dir: []u8,
     alloc: Allocator,
 ) Stop!?[]u8 {
     let none = NullCache.init()
@@ -419,7 +459,7 @@ fn differs_when_fresh(
         &mut fresh,
         pool,
         start_up,
-        code_options(task, inputs.settings),
+        code_options(task, inputs.settings, comp_dir),
         alloc,
     )?
     Ok(made.difference(&again))
@@ -598,7 +638,16 @@ fn emit(
     // The link's own context: a bug it meets is told here with its reason.
     defer let scratch = Scratch.init(alloc)?
     let ctx = Ctx.init(&scratch, &base.symbols, &base.cancel)
-    let linked = write_and_link(&ctx, env, place, libc.as_slice(), object, start_up, alloc)
+    let linked = write_and_link(
+        &ctx,
+        env,
+        place,
+        libc.as_slice(),
+        object,
+        start_up,
+        task.debug,
+        alloc,
+    )
     let reason = ctx.finish()
     if linked is Err(_) and reason is Some(why) {
         env.eprintln("charmc: internal error: {}", why.what)
@@ -628,6 +677,7 @@ fn write_and_link(
     libc: []u8,
     object: []u8,
     start_up: bool,
+    debug: bool,
     alloc: Allocator,
 ) Stop!u8 {
     let fs = env.fs()
@@ -656,6 +706,7 @@ fn write_and_link(
         alloc,
         libc,
         start_up,
+        debug,
         place.dir,
         object_name.as_slice(),
         temporary.as_slice(),

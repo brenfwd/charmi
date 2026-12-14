@@ -1,0 +1,148 @@
+// driver.build.debug_test: a program built with `-g` by the real stages and linked, read by
+// independent tools.
+//
+// Exports nothing.  Every test links against LLVM-libc as `driver.build.toolchain` finds it and
+// skips without it; each external tool (`llvm-dwarfdump`, `readelf`, `gdb`, `lldb`) is optional
+// and its part is skipped when the tool is not installed.  The build directory is mapped with
+// `--debug-prefix-map`, so two builds in different directories are the same bytes.
+
+import backend.obj.toolchain_test.find_tool
+import driver.build.build.Task
+import driver.build.build.execute
+import driver.build.toolchain.find_libc
+import std.fs.TempDir
+import std.mem
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Output
+import std.testing
+
+// Three calls deep, each function on its own lines.
+const PROGRAM: []u8 =
+    "fn deepest() i32 {\n    let x = 7\n    x\n}\n\nfn middle() i32 {\n    let y = deepest()\n    y\n}\n\nfn outer() i32 {\n    let z = middle()\n    z\n}\n\npub fn main() i32 {\n    outer()\n}\n"
+const NO_LIBC: []u8 = "no LLVM-libc: set $CHARMI_LLVM_LIBC"
+
+// Builds `hello.charmi` of `dir` with `-g` into `dir/hello`; `FROM` of the map is the directory.
+// False when there is no LLVM-libc to link with.
+fn build(env: &Env, dir: &TempDir, debug: bool) !bool {
+    let alloc = env.allocator()
+    let Some(libc) = find_libc(env, alloc)? else { return Ok(false) }
+    libc.deinit()
+    let source = dir.join(alloc, "hello.charmi")?
+    defer source.deinit()
+    let exe = dir.join(alloc, "hello")?
+    defer exe.deinit()
+    let root = dir.join(alloc, "")?
+    defer root.deinit()
+    env.fs().write_file(source.as_slice(), PROGRAM)?
+    var map = List(u8).init(alloc)
+    defer map.deinit()
+    map.extend_from_slice(root.as_slice().slice(0, root.len() - 1) ?? "")?
+    map.extend_from_slice("=/src")?
+    let task = Task {
+        mode: .Build,
+        file: source.as_slice(),
+        output: Some(exe.as_slice()),
+        args: &[],
+        no_cache: Some(true),
+        debug,
+        debug_maps: &[map.as_slice()],
+    }
+    testing.expect_eq(u8, 0, execute(env, &task))?
+    Ok(true)
+}
+
+// Runs the tool `name` with `args`; `None` when it is not installed.
+fn tool(env: &Env, name: []u8, args: [][]u8) !?Output {
+    let alloc = env.allocator()
+    let Some(path) = find_tool(env, alloc, name, false)? else { return Ok(None) }
+    defer path.deinit()
+    var words = List([]u8).init(alloc)
+    defer words.deinit()
+    words.push(path.as_slice())?
+    for arg in args { words.push(arg)? }
+    Ok(Some(env.spawner().output(alloc, &Command.init(words.as_slice()))?))
+}
+
+test "llvm-dwarfdump verifies the debug information of a linked program" (env: &Env, dir: TempDir) {
+    if not build(env, &dir, true)? { return testing.skip(NO_LIBC) }
+    let exe = dir.join(env.allocator(), "hello")?
+    defer exe.deinit()
+    let output = tool(env, "llvm-dwarfdump", &["--verify", exe.as_slice()])?
+        ?? return testing.skip("no llvm-dwarfdump")
+    defer output.deinit()
+    testing.expect(output.status == ExitStatus.Exited(0))?
+    testing.expect(mem.index_of_slice(u8, output.stdout.as_slice(), "No errors.") is Some(_))?
+}
+
+test "readelf decodes the line table: the program's file and its lines" (env: &Env, dir: TempDir) {
+    if not build(env, &dir, true)? { return testing.skip(NO_LIBC) }
+    let exe = dir.join(env.allocator(), "hello")?
+    defer exe.deinit()
+    let output = tool(env, "readelf", &["--debug-dump=decodedline", exe.as_slice()])?
+        ?? return testing.skip("no readelf")
+    defer output.deinit()
+    testing.expect(output.status == ExitStatus.Exited(0))?
+    let text = output.stdout.as_slice()
+    testing.expect(mem.index_of_slice(u8, text, "hello.charmi") is Some(_))?
+    // `let x = 7` is line 2, `let z = middle()` line 12.
+    testing.expect(mem.index_of_slice(u8, text, "hello.charmi            2 ") is Some(_))?
+    testing.expect(mem.index_of_slice(u8, text, "hello.charmi           12 ") is Some(_))?
+}
+
+test "without -g the executable has no line table but still unwinds (frame information)" (
+    env: &Env,
+    dir: TempDir,
+) {
+    if not build(env, &dir, false)? { return testing.skip(NO_LIBC) }
+    let exe = dir.join(env.allocator(), "hello")?
+    defer exe.deinit()
+    let output = tool(env, "readelf", &["--sections", exe.as_slice()])?
+        ?? return testing.skip("no readelf")
+    defer output.deinit()
+    let text = output.stdout.as_slice()
+    testing.expect(mem.index_of_slice(u8, text, ".debug_line") is None)?
+    testing.expect(mem.index_of_slice(u8, text, ".eh_frame") is Some(_))?
+}
+
+test "gdb resolves a function and its lines, and unwinds three frames" (env: &Env, dir: TempDir) {
+    if not build(env, &dir, true)? { return testing.skip(NO_LIBC) }
+    let exe = dir.join(env.allocator(), "hello")?
+    defer exe.deinit()
+    let output = tool(env, "gdb", &[
+        "--batch",
+        "-ex",
+        "break deepest",
+        "-ex",
+        "run",
+        "-ex",
+        "bt",
+        exe.as_slice(),
+    ])?
+        ?? return testing.skip("no gdb")
+    defer output.deinit()
+    let text = output.stdout.as_slice()
+    if mem.index_of_slice(u8, output.stderr.as_slice(), "ptrace") is Some(_) {
+        return testing.skip("gdb may not trace processes here")
+    }
+    for frame in ["#0 ", "deepest", "#1 ", "middle", "#2 ", "outer", "#3 ", "main"] {
+        testing.expect(mem.index_of_slice(u8, text, frame) is Some(_))?
+    }
+}
+
+test "two builds in different directories are the same bytes" (env: &Env, first: TempDir) {
+    let second = TempDir.new(env)?
+    defer second.deinit()
+    if not build(env, &first, true)? { return testing.skip(NO_LIBC) }
+    _ = build(env, &second, true)?
+    let alloc = env.allocator()
+    let a = first.join(alloc, "hello")?
+    defer a.deinit()
+    let b = second.join(alloc, "hello")?
+    defer b.deinit()
+    let one = env.fs().read_file(alloc, a.as_slice())?
+    defer one.deinit()
+    let two = env.fs().read_file(alloc, b.as_slice())?
+    defer two.deinit()
+    testing.expect(one.as_slice() == two.as_slice())?
+}

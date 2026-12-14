@@ -12,6 +12,7 @@ import driver.build.backend.Backend
 import driver.build.backend.parse_backend
 import driver.build.build.Mode
 import driver.build.build.Task
+import driver.build.debug.parse_rule
 import project.manifest.LeakCheck
 import project.manifest.OptLevel
 import std.mem
@@ -49,8 +50,8 @@ pub const Fault = struct {
     pub word: []u8,
 }
 
-/// The command `words` (the program's name first) spell; the arguments of `run` are appended to
-/// `rest`, which the task borrows.
+/// The command `words` (the program's name first) spell; the task borrows `rest`: the words of
+/// each `--debug-prefix-map` first, then the arguments of `run`.
 pub fn parse(words: [][]u8, rest: &mut List([]u8)) Parsed {
     let command = words.get(1) ?? return Parsed.Help
     let mode = match *command {
@@ -63,6 +64,7 @@ pub fn parse(words: [][]u8, rest: &mut List([]u8)) Parsed {
     }
     var file: ?[]u8 = None
     var flags = Flags.init()
+    let first = rest.len()
     var i: usize = 2
     while i < words.len {
         let word = words[i]
@@ -71,7 +73,7 @@ pub fn parse(words: [][]u8, rest: &mut List([]u8)) Parsed {
             if mode != .Run { return fault(.UnknownOption, *command, word) }
             if take_rest(words, i, rest).is_err() { return fault(.MissingValue, *command, word) }
             i = words.len
-        } else if take_flag(&mut flags, mode, word, words, &mut i) == .Yes {
+        } else if take_flag(&mut flags, mode, word, words, &mut i, rest) == .Yes {
             if flags.fault is Some(kind) { return fault(kind, *command, word) }
         } else if word.len > 0 and word[0] == b'-' {
             return fault(.UnknownOption, *command, word)
@@ -86,7 +88,7 @@ pub fn parse(words: [][]u8, rest: &mut List([]u8)) Parsed {
         mode,
         file: path,
         output: flags.output,
-        args: rest.as_slice(),
+        args: rest.as_slice().slice(first + flags.maps, rest.len()) ?? &[],
         leak_check: flags.leak_check,
         release: flags.release,
         profile: flags.profile,
@@ -94,6 +96,8 @@ pub fn parse(words: [][]u8, rest: &mut List([]u8)) Parsed {
         backend: flags.backend,
         no_cache: flags.no_cache,
         verify_cache: flags.verify_cache,
+        debug: flags.debug,
+        debug_maps: rest.as_slice().slice(first, first + flags.maps) ?? &[],
     })
 }
 
@@ -113,6 +117,9 @@ const Flags = struct {
     profile: ?[]u8,
     opt_level: ?OptLevel,
     backend: ?Backend,
+    debug: bool,
+    // The number of `--debug-prefix-map` words pushed to `rest`.
+    maps: usize,
     // Set when a flag was given with a value it does not accept.
     fault: ?FaultKind,
 
@@ -126,6 +133,8 @@ const Flags = struct {
             profile: None,
             opt_level: None,
             backend: None,
+            debug: false,
+            maps: 0,
             fault: None,
         }
     }
@@ -147,10 +156,17 @@ fn level_of(word: []u8) ?OptLevel {
 }
 
 // Takes `word` (and the value after it, at `words[*i]`) when it is a flag of the command `mode`:
-// `-o OUT` (build), `--leak-check[=all]`, `--no-cache`, `--verify-cache`, and for build and run `--release`, `--profile NAME`,
+// `-o OUT` (build), `--leak-check[=all]`, `--no-cache`, `--verify-cache`, and for build and run `-g`, `--debug-prefix-map FROM=TO`, `--release`, `--profile NAME`,
 // `-O0` .. `-Os` and `--backend native|llvm` (also `--backend=native`).  A value that is missing
 // or not accepted sets `flags.fault`.
-fn take_flag(flags: &mut Flags, mode: Mode, word: []u8, words: [][]u8, i: &mut usize) Taken {
+fn take_flag(
+    flags: &mut Flags,
+    mode: Mode,
+    word: []u8,
+    words: [][]u8,
+    i: &mut usize,
+    rest: &mut List([]u8),
+) Taken {
     if word == "--leak-check" {
         flags.leak_check = Some(.On)
     } else if word == "--leak-check=all" {
@@ -172,12 +188,28 @@ fn take_flag(flags: &mut Flags, mode: Mode, word: []u8, words: [][]u8, i: &mut u
     } else if word == "--backend" {
         let text = value_after(flags, words, i)
         flags.backend = backend_named(flags, text)
+    } else if word == "-g" {
+        flags.debug = true
+    } else if word == "--debug-prefix-map" {
+        take_map(flags, value_after(flags, words, i), rest)
+    } else if mem.starts_with(word, "--debug-prefix-map=") {
+        take_map(flags, Some(word.slice("--debug-prefix-map=".len, word.len) ?? ""), rest)
     } else if mem.starts_with(word, "--backend=") {
         flags.backend = backend_named(flags, Some(word.slice("--backend=".len, word.len) ?? ""))
     } else {
         return Taken.No
     }
     Taken.Yes
+}
+
+// Keeps the `FROM=TO` word of `--debug-prefix-map`, or sets a bad-value fault.
+fn take_map(flags: &mut Flags, text: ?[]u8, rest: &mut List([]u8)) void {
+    let Some(word) = text else { return }
+    if parse_rule(word) is None or rest.push(word).is_err() {
+        flags.fault = Some(.BadValue)
+        return
+    }
+    flags.maps += 1
 }
 
 // The word after a flag, or a missing-value fault.
@@ -308,6 +340,37 @@ test "a back end that does not exist, or a flag without its value, is a fault" (
         ?? return Err(testing.fail("missing"))
     testing.expect(missing.kind == .MissingValue)?
     let check = fault_of(&["charmc", "check", "-O2", "a.charmi"], &mut rest)
+        ?? return Err(testing.fail("check"))
+    testing.expect(check.kind == .UnknownOption)?
+}
+
+test "-g and --debug-prefix-map are build flags; a map needs FROM=TO" (alloc: Allocator) {
+    var rest = List([]u8).init(alloc)
+    defer rest.deinit()
+    let plain = task_of(&["charmc", "build", "a.charmi"], &mut rest)
+        ?? return Err(testing.fail("plain"))
+    testing.expect(not plain.debug and plain.debug_maps.len == 0)?
+    let words = [
+        "charmc",
+        "run",
+        "-g",
+        "--debug-prefix-map=/a=/b",
+        "a.charmi",
+        "--debug-prefix-map",
+        "/c=/d",
+        "--",
+        "x",
+    ]
+    let task = task_of(&words, &mut rest) ?? return Err(testing.fail("maps"))
+    testing.expect(task.debug and task.debug_maps.len == 2)?
+    let first = task.debug_maps.get(0) ?? return Err(testing.fail("first"))
+    let second = task.debug_maps.get(1) ?? return Err(testing.fail("second"))
+    testing.expect(*first == "/a=/b" and *second == "/c=/d")?
+    testing.expect(task.args.len == 1 and task.args[0] == "x")?
+    let bad = fault_of(&["charmc", "build", "--debug-prefix-map=/a", "a.charmi"], &mut rest)
+        ?? return Err(testing.fail("bad"))
+    testing.expect(bad.kind == .BadValue)?
+    let check = fault_of(&["charmc", "check", "-g", "a.charmi"], &mut rest)
         ?? return Err(testing.fail("check"))
     testing.expect(check.kind == .UnknownOption)?
 }

@@ -1,0 +1,148 @@
+// driver.build.debug: what the native back end tells `backend.dwarf` about each function.
+//
+// Exports, each imported by name (`import driver.build.debug.DebugSink`): `DebugSink`,
+// `parse_rule`.
+//
+// The back end's own tables are turned into the debug builder's: the unwind rows of every
+// function into frame changes, and with `-g` the source positions of the function's line rows
+// (byte offsets from its declaration, `backend.abi.positions`) into lines and columns of its file.
+// A function with no place in the table (the generated entry, the trap routine) gets frame
+// information and a range only.
+
+import backend.abi.positions.Positions
+import backend.dwarf.builder.DebugBuilder
+import backend.dwarf.model.Config
+import backend.dwarf.model.FrameChange
+import backend.dwarf.model.FrameRow
+import backend.dwarf.model.FunctionDebug
+import backend.dwarf.model.LineRow
+import backend.dwarf.model.PrefixRule
+import backend.native.compile.MachFunction
+import backend.native.sink.Unwind
+import backend.obj.builder.ObjectBuilder
+import base.ctx.Ctx
+import base.stop.Stop
+import base.sym.Sym
+import driver.build.backend.Debug
+import std.mem
+import std.testing
+import targets.target.Target
+
+/// The producer string of the objects.
+const PRODUCER: []u8 = "charmc2 0.0.0"
+
+/// The rule a `--debug-prefix-map` word `FROM=TO` spells, split at its first `=`; `None` for a
+/// word without one or with an empty `FROM`.
+pub fn parse_rule(word: []u8) ?PrefixRule {
+    let at = mem.index_of(u8, word, b'=')?
+    if at == 0 { return None }
+    Some(PrefixRule { from: word.slice(0, at)?, to: word.slice(at + 1, word.len)? })
+}
+
+/// The debug builder of one object and the table of places it reads.
+pub const DebugSink = struct {
+    builder: DebugBuilder,
+    positions: &Positions,
+    on: bool,
+
+    /// A sink for `request`; `rules` (its maps, parsed) outlive it.
+    pub fn init(
+        alloc: Allocator,
+        request: &Debug,
+        rules: []PrefixRule,
+        positions: &Positions,
+    ) DebugSink {
+        let config = Config {
+            comp_dir: request.comp_dir,
+            primary: request.primary,
+            producer: PRODUCER,
+            prefix_map: rules,
+            debug: request.on,
+        }
+        DebugSink { builder: DebugBuilder.init(alloc, config), positions, on: request.on }
+    }
+
+    /// Frees the sink.
+    pub fn deinit(self: DebugSink) void {
+        let DebugSink { builder, positions: _, on: _ } = self
+        builder.deinit()
+    }
+
+    /// Notes the function whose symbol is `name`, shown as `shown` when it has a name of its own,
+    /// placed at `at` bytes into the code section.
+    pub fn note(
+        self: &mut DebugSink,
+        ctx: &Ctx,
+        name: Sym,
+        shown: ?Sym,
+        code: &MachFunction,
+        at: u64,
+    ) Stop!void {
+        var frame = List(FrameRow).init(ctx.alloc())
+        defer frame.deinit()
+        for row in code.unwind.as_slice() {
+            frame.push(FrameRow { offset: row.offset, change: frame_change(&row.change) })?
+        }
+        var f = FunctionDebug {
+            name: ctx.symbols.text(shown ?? name),
+            file: "",
+            line: 0,
+            col: 0,
+            code_at: at,
+            size: code.code.len() as u64,
+            lines: &[],
+            frame: frame.as_slice(),
+        }
+        var lines = List(LineRow).init(ctx.alloc())
+        defer lines.deinit()
+        if self.on { self.place(ctx, name, code, &mut f, &mut lines)? }
+        self.builder.record(&f)
+    }
+
+    // Fills `f`'s file, declaration and line rows from the places table, when it has the function.
+    fn place(
+        self: &DebugSink,
+        ctx: &Ctx,
+        name: Sym,
+        code: &MachFunction,
+        f: &mut FunctionDebug,
+        lines: &mut List(LineRow),
+    ) Stop!void {
+        let Some(decl) = self.positions.position(name, 0) else { return Ok() }
+        f.file = ctx.symbols.text(decl.file)
+        f.line = decl.line
+        f.col = decl.col
+        for row in code.lines.as_slice() {
+            let Some(at) = self.positions.position(name, row.pos) else { continue }
+            lines.push(LineRow { offset: row.offset, line: at.line, col: at.col })?
+        }
+        f.lines = lines.as_slice()
+        Ok()
+    }
+
+    /// Writes the sections into `obj`.
+    pub fn finish(self: &DebugSink, ctx: &Ctx, obj: &mut ObjectBuilder, target: &Target) Stop!void {
+        self.builder.finish(ctx, obj, target)
+    }
+}
+
+// The same change in the debug builder's words.
+fn frame_change(change: &Unwind) FrameChange {
+    match change {
+        .DefCfa(reg, offset) => FrameChange.DefCfa(*reg, *offset),
+        .CfaOffset(offset) => FrameChange.CfaOffset(*offset),
+        .CfaRegister(reg) => FrameChange.CfaRegister(*reg),
+        .Saved(reg, offset) => FrameChange.Saved(*reg, *offset),
+        .Restored(reg) => FrameChange.Restored(*reg),
+        .Remember => FrameChange.Remember,
+        .Restore => FrameChange.Restore,
+    }
+}
+
+test "a prefix map word splits at its first equals sign" {
+    let rule = parse_rule("/work/build=/src=x") ?? return Err(testing.fail("no rule"))
+    testing.expect(rule.from == "/work/build" and rule.to == "/src=x")?
+    let empty_to = parse_rule("/a=") ?? return Err(testing.fail("no rule"))
+    testing.expect(empty_to.from == "/a" and empty_to.to == "")?
+    testing.expect(parse_rule("/a") is None and parse_rule("=/b") is None)?
+}
