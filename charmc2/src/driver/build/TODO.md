@@ -169,3 +169,12 @@ N0001 on `TargetOs`:
   or the function (`build/analyze.charmi`): render them.
 - Open: `const ROWS: [_]T = [..]` used from a function of the body fixtures' harness reports "depends on itself" (the
   stand-in `const_value`; the driver builds it).
+- Done: a written type's expressions in region code (`@type_of(args)` as a type function's argument in a `fmt`
+  expansion) are checked in place (`body/region.leaf_value`), so `fmt(..)` and `println` with arguments type-check;
+  an expression check that stops no longer ends as "a region left open" (`body/job.expression_here`); a macro member
+  of an interface is no slot of a `dyn` view (`decl/typedecl`).
+- Open (blocks `examples/01_hello.charmi`): "default methods in method tables".  `dyn Writer` of `FdOut` needs the
+  interface's default methods (`write_all`, `write_u8`) as functions specialised to the concrete type
+  (`Filler.Default`): an instance of the default method with `Self` bound.  Neither the checker nor `Instance` makes
+  one yet (a plain `W.twice(&mut x)` is T0001 `expected &mut Self`).  Needs a design decision from the owner of
+  `sema/generic` / `sema/queries/instance`.
