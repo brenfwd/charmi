@@ -99,9 +99,11 @@ One pass per function, in block order, reading the CIR function with its `Proofs
   parallel jobs.
 - Done: the start-up intrinsics (`rt.*`, `start.*`, `x86.cpuid`, `x86.xgetbv`), as LIR's `trampoline`,
   `cpuid`, `xgetbv`, `linker` symbols and shared `Data` (`Lowered.data`).
-- Unimplemented until the runtime contract names the symbols: the intrinsics `bench.*`, `fiber.tls_slot`,
-  `heap.*`, `sys.*`, `valgrind.*`, `arch.cpu_has`, the other `x86.*`, `aarch64.*`; a trapping 128-bit product; a 128-bit
-  division or shift whose obligation a fixture leaves to a trap.
+- Done: the process and CPU intrinsics (`bench.*`, `sys.*`, `arch.cpu_has`, `x86.pshufb`, `x86.crc32c`,
+  `aarch64.tbl1`, `aarch64.crc32`): `lower_system`, `lower_machine`, `lower_vec` (`fixtures/lower/machine.cir`, its
+  run lines under `eval` agree with the interpreter).  `sys.c_layout` stores its constants at each use (LIR data
+  has no initial contents).
+- Unimplemented: a trapping 128-bit product; a 128-bit division or shift whose obligation a fixture leaves to a trap.
 
 ## Invariants
 

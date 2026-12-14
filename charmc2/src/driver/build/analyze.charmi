@@ -1,14 +1,15 @@
 // driver.build.analyze: the analyses of one function, for the object path.
 //
-// Exports, each imported by name (`import driver.build.analyze.analyzed`): `analyzed`, `Analyzed`.
+// Exports, each imported by name (`import driver.build.analyze.analyzed`): `analyzed`, `Analyzed`,
+// `Findings`.
 //
 // Linearity decides every deferred group and the range analysis answers every obligation
 // (`analysis.linearity.linearity.check`, `analysis.ranges.ranges.check`), each from the function's
 // own CIR: the summaries of other functions are not scheduled yet (`NoCallees`: every call is
 // unknown to the range analysis, which only loses precision), and the linearity environment knows
-// no function, so the notes of its messages are bare.  The diagnostics of both are not rendered
-// here: a function they report on stops the build as not implemented rather than compiling a
-// program the specification rejects.
+// no function, so the notes of its messages are bare.  The diagnostics of both go to the buffer
+// the caller passes (made for the function's declaration, so their positions are relative to it);
+// the caller renders them through the session's report and does not compile the function.
 
 import analysis.flow.flow.FnFlow
 import analysis.linearity.env.CallName
@@ -18,6 +19,7 @@ import analysis.linearity.report.Options
 import analysis.ranges.ranges.check as check_ranges
 import analysis.ranges.summary.NoCallees
 import base.ctx.Ctx
+import base.hash.Fingerprint
 import base.stop.Stop
 import cir.func.Function
 import cir.inst.Operand
@@ -25,6 +27,9 @@ import cir.side.Defers
 import cir.side.Proofs
 import cir.types.Types
 import diag.buf.Buf
+import diag.diagnostic.Diagnostic
+import diag.keep.keep_diagnostic
+import driver.session.report.Found
 import types.key.TypeId
 import types.key.ValueId
 
@@ -41,6 +46,32 @@ pub const Analyzed = linear struct {
     }
 }
 
+/// What the analyses rejected: the diagnostics of each function that has any.  Their texts live
+/// in `keep`, which outlives the job that analyzed them (an arena the caller frees).
+pub const Findings = struct {
+    pub items: List(Found),
+    pub keep: Allocator,
+
+    /// An empty list whose diagnostics live in `keep`.
+    pub fn init(keep: Allocator) Findings { Findings { items: List(Found).init(keep), keep } }
+
+    /// Keeps a copy of the diagnostics `found` holds, those of the declaration `key` (none: of no
+    /// declaration, with absolute positions).
+    pub fn record(self: &mut Findings, key: ?Fingerprint, found: &Buf) Stop!void {
+        var kept = List(Diagnostic).init(self.keep)
+        errdefer kept.deinit()
+        for d in found.as_slice() { kept.push(keep_diagnostic(self.keep, &d)?)? }
+        self.items.push(Found { key, diagnostics: kept })?
+        Ok()
+    }
+
+    /// Frees the list (the texts are the arena's).
+    pub fn deinit(self: Findings) void {
+        let Findings { items, keep: _ } = self
+        items.deinit()
+    }
+}
+
 // The linearity environment of a program whose functions the analysis cannot name.
 const NoFunctions = struct {
     pub fn consumers(self: &NoFunctions, ty: TypeId, out: &mut List(ValueId)) Stop!void { Ok() }
@@ -50,10 +81,15 @@ const NoFunctions = struct {
     pub fn none_after(self: &NoFunctions, callee: ValueId, args: []Operand) ?NoneAfter { None }
 }
 
-/// The proofs and the decisions of `function`, in `ctx`'s memory.
-pub fn analyzed(ctx: &Ctx, function: &Function, types: &Types) Stop!Analyzed {
+/// The proofs and the decisions of `function`, in `ctx`'s memory; what the analyses reject is
+/// reported into `diagnostics`.
+pub fn analyzed(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    diagnostics: &mut Buf,
+) Stop!Analyzed {
     defer var flow = FnFlow.build(ctx, function, types)?
-    defer var diagnostics = Buf.for_file(ctx.alloc())
     let decided = check_linearity(
         NoFunctions,
         ctx,
@@ -62,7 +98,7 @@ pub fn analyzed(ctx: &Ctx, function: &Function, types: &Types) Stop!Analyzed {
         types,
         &NoFunctions {},
         Options {},
-        &mut diagnostics,
+        diagnostics,
     )?
     let (defers, consumed) = decided.into_parts()
     consumed.deinit()
@@ -74,7 +110,7 @@ pub fn analyzed(ctx: &Ctx, function: &Function, types: &Types) Stop!Analyzed {
         types,
         &NoCallees.init(),
         ctx.alloc(),
-        &mut diagnostics,
+        diagnostics,
     )
     let checked = match checked {
         Ok(checked) => checked,
@@ -85,10 +121,5 @@ pub fn analyzed(ctx: &Ctx, function: &Function, types: &Types) Stop!Analyzed {
     }
     let (proofs, summary) = checked.into_parts()
     _ = summary
-    if diagnostics.len() > 0 {
-        proofs.deinit()
-        defers.deinit()
-        return Err(ctx.unimplemented("the diagnostics of the analyses in a build"))
-    }
     Ok(Analyzed { proofs, defers })
 }
