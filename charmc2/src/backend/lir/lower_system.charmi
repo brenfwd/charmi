@@ -1,7 +1,7 @@
 // backend.lir.lower_system: the intrinsics of 10.1 on the process, the thread and the C library
 // that the native back end lowers: `bench.state`, `heap.process_state`, `heap.c_state`,
-// `heap.tls_stripe`, `fiber.tls_slot`, `heap.c_free`, `heap.c_max_align`, `sys.errno_location`
-// and `valgrind.request`.
+// `heap.tls_stripe`, `fiber.tls_slot`, `heap.c_free`, `heap.c_max_align`, `sys.errno_location`,
+// `sys.spawn_addchdir`, `sys.c_layout`, `bench.keep_addr` and `valgrind.request`.
 //
 // Exports, each imported by name (`import backend.lir.lower_system.system`): `system`.
 //
@@ -12,6 +12,7 @@
 // system's on macOS.
 
 import backend.abi.runtime
+import backend.lir.inst.Addr
 import backend.lir.lower.Data
 import backend.lir.lower.Lower
 import backend.lir.lower.Named
@@ -26,6 +27,7 @@ import base.stop.Stop
 import cir.inst.Intrinsic
 import targets.arch.Os
 import types.key.Escape
+import types.key.I32
 import types.key.Param
 import types.key.USIZE
 import types.key.VOID
@@ -75,6 +77,9 @@ pub fn system(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
         // No supported C library declares `free_sized`: `free(p)`.
         .HeapCFree => c_free(l, ctx, v),
         .SysErrnoLocation => errno_location(l, ctx, v),
+        .SysSpawnAddchdir => spawn_addchdir(l, ctx, v),
+        .SysCLayout => c_layout(l, ctx, v),
+        .BenchKeepAddr => keep_addr(l, ctx, v),
         // Without `--valgrind` a request is the constant 0.
         .ValgrindRequest => lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(l.b.iconst(.I64, 0)?)),
         _ => Err(ctx.bug("lir.lower: an operation that is not on the process")),
@@ -88,6 +93,14 @@ fn state(l: &mut Lower, ctx: &Ctx, v: &Intrinsic, st: State) Stop!void {
     lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(at))
 }
 
+// `sys.c_layout`'s six words: the offsets in `struct stat` of `st_mode`, `st_size`, `st_mtim.tv_sec`
+// and `st_mtim.tv_nsec`, then `sizeof(pthread_mutex_t)` and `sizeof(pthread_cond_t)`, measured over
+// LLVM-libc's headers on Linux and the system's on macOS (the LLVM back end holds the same rows).
+const LINUX_C_LAYOUT: [6]u64 = [16, 48, 72, 80, 24, 24]
+const MACOS_C_LAYOUT: [6]u64 = [4, 96, 48, 56, 64, 48]
+const NO_C_LAYOUT: [6]u64 = [0, 0, 0, 0, 0, 0]
+const C_LAYOUT_WORDS: u32 = 6
+
 // `heap.c_free(p, size)`: the C library's `free(p)`.
 fn c_free(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
     let p = lower_mem.read_reg(l, ctx, arg(ctx, v, 0)?)?
@@ -96,6 +109,57 @@ fn c_free(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
     let named = Named { name: ctx.symbols.intern("free")?, linkage: .Foreign }
     _ = lower_call.call_named(l, ctx, named, fn_ty, &[p])?
     Ok()
+}
+
+// `sys.spawn_addchdir(fa, path)`: the C library's `posix_spawn_file_actions_addchdir`, `_np` on
+// macOS, and its result.
+fn spawn_addchdir(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let fa = lower_mem.read_reg(l, ctx, arg(ctx, v, 0)?)?
+    let path = lower_mem.read_reg(l, ctx, arg(ctx, v, 1)?)?
+    let name = if l.env.layouts.target.os == Os.Macos {
+        "posix_spawn_file_actions_addchdir_np"
+    } else {
+        "posix_spawn_file_actions_addchdir"
+    }
+    let params = [Param { ty: USIZE, escape: Escape.May }, Param { ty: USIZE, escape: Escape.May }]
+    let fn_ty = lower_call.c_fn_type(l, ctx, &params, I32)?
+    let named = Named { name: ctx.symbols.intern(name)?, linkage: .Foreign }
+    let status = lower_call.call_named(l, ctx, named, fn_ty, &[fa, path])?
+        ?? return Err(ctx.bug("lir.lower: a C call without a result"))
+    lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(status))
+}
+
+// `sys.c_layout()`: the address of the target's six words.  Data has no initial contents, so each
+// use stores the same constants into the zeroed process word first (an identical value, whichever
+// thread writes it last).  A target without a C library has no row: its words stay zero.
+fn c_layout(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let words = match l.env.layouts.target.os {
+        .Linux => &LINUX_C_LAYOUT,
+        .Macos => &MACOS_C_LAYOUT,
+        .Wasi => &NO_C_LAYOUT,
+    }
+    let sym = ctx.symbols.intern(runtime.C_LAYOUT)?
+    let size = WORD_BYTES * C_LAYOUT_WORDS
+    let at = data_address(l, Data { name: sym, size, storage: .Process, shared: true })?
+    for (k, word) in words.enumerate() {
+        let to = Addr.at(.Reg(at), (k.truncate(u32) * WORD_BYTES).truncate(i32))
+        l.b.store(.I64, to, .Imm(word.truncate(i32)))?
+    }
+    lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(at))
+}
+
+// `bench.keep_addr(p)`: `p` stored with sequentially consistent ordering into a word only this
+// operation writes; the store stays and `p` escapes.
+fn keep_addr(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let p = lower_mem.read_reg(l, ctx, arg(ctx, v, 0)?)?
+    let sym = ctx.symbols.intern(runtime.BENCH_SINK)?
+    let sink = data_address(l, Data {
+        name: sym,
+        size: WORD_BYTES,
+        storage: .Process,
+        shared: true
+    })?
+    l.b.atomic_store(sink, p, .SeqCst)
 }
 
 // `sys.errno_location()`: the address LLVM-libc's (or the system's) accessor returns.

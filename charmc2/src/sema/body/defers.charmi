@@ -47,7 +47,9 @@ import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
 import sema.ctx.frames.DeferForm
 import sema.ctx.frames.DeferFrame
+import sema.queries.instance.Instance
 import sema.queries.key.DeclKey
+import sema.queries.key.InstanceKey
 import sema.queries.key.TypeKey as QueryType
 import sema.queries.signature.Signature
 import sema.queries.type_of_decl.TypeOfDecl
@@ -66,8 +68,11 @@ import syntax.tree.Node
 import syntax.view.FnView
 import syntax.view.LetView
 import types.key.ERROR
+import types.key.FnValue
+import types.key.InstanceKey as PoolInstanceKey
 import types.key.TypeId
 import types.key.VOID
+import types.key.ValueId
 
 /// The `defer` or `errdefer` statement at `at`, the node that stands for it; for `defer let` the
 /// binding is pushed to `stmts` first.
@@ -190,23 +195,66 @@ pub fn release_call(
     local: LocalId,
     decl: DeclId,
 ) Stop!?NodeId {
-    let sig = cx.db().get(Signature, DeclKey.from(decl))?
-    let result = sig.result ?? ERROR
-    let receiver_ty = match sig.params.get(0) {
-        Some(first) => first.ty ?? return Err(cx.unimplemented("`defer let` of a generic type")),
-        None => return Err(cx.ctx().bug("body: a release method without a receiver")),
-    }
-    let Some((_, value)) = function_value(cx, decl)? else {
-        return Err(cx.unimplemented("`defer let` of a generic type"))
-    }
-    let Some(receiver) = receiver_of(cx, pattern, local, receiver_ty, decl)? else {
+    let held = cx.tree().local(local).ty
+    let target = release_target(cx, decl, held)?
+    let Some(receiver) = receiver_of(cx, pattern, local, target.receiver, decl)? else {
         return Ok(None)
     }
-    Ok(Some(cx.node(result, at, .Call(Call {
-                callee: .Fn(value),
+    Ok(Some(cx.node(target.result, at, .Call(Call {
+                callee: .Fn(target.value),
                 args: &[receiver],
                 spawn: None
             }))?))
+}
+
+// The release method as called on a value of `held`: the function itself, or for a member of a
+// type function the instance made from the arguments of `held` (`List(u8).deinit` is `deinit(u8)`).
+fn release_target(@noescape cx: &mut Cx, decl: DeclId, held: TypeId) Stop!Target {
+    let host = cx.host()
+    let up = host.decls.parent(decl)
+    if up is Some(owner) and host.decl_map.kind(owner) == Some(.Fn) {
+        let .Nominal(key) = cx.pool().type_key(held) else {
+            return Err(cx.ctx().bug("body: a release method of a type function on another type"))
+        }
+        if key.decl != owner {
+            return Err(cx.ctx().bug("body: a release method of a type function on another type"))
+        }
+        defer var args = List(ValueId).init(cx.scratch())
+        args.extend_from_slice(key.args)?
+        let id = host.pool.intern_instance(host.decls, PoolInstanceKey {
+            template: decl,
+            args: args.as_slice()
+        })?
+        let found = cx.db().get(Instance, InstanceKey.from(id))?
+        let ty = found.ty
+            ?? return Err(cx.unimplemented("`defer let` of a type whose release fails"))
+        let value = host.pool.intern_value(cx.ctx(), host.decls, .Fn(FnValue {
+            ty,
+            target: .Instance(id)
+        }))?
+        let first = found.sig.params.get(0)
+            ?? return Err(cx.ctx().bug("body: a release method without a receiver"))
+        let receiver = first.ty
+            ?? return Err(cx.ctx().bug("body: an instance without its receiver type"))
+        return Ok(Target { fn_ty: ty, value, receiver, result: found.sig.result ?? ERROR })
+    }
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    let first = sig.params.get(0)
+        ?? return Err(cx.ctx().bug("body: a release method without a receiver"))
+    let receiver = first.ty ?? return Err(cx.unimplemented("`defer let` of a generic method"))
+    let Some((fn_ty, value)) = function_value(cx, decl)? else {
+        return Err(cx.unimplemented("`defer let` of a generic method"))
+    }
+    Ok(Target { fn_ty, value, receiver, result: sig.result ?? ERROR })
+}
+
+// A release method ready to call.
+const Target = struct {
+    fn_ty: TypeId,
+    value: ValueId,
+    /// The type of its first parameter.
+    receiver: TypeId,
+    result: TypeId,
 }
 
 // The receiver of the release method `decl` whose first parameter has the type `receiver_ty`:
@@ -271,16 +319,20 @@ pub fn optional_release_call(
     local: LocalId,
     decl: DeclId,
 ) Stop!?NodeId {
-    let Some((fn_ty, value)) = function_value(cx, decl)? else {
-        return Err(cx.unimplemented("`defer let` of a generic type"))
+    let ty = cx.tree().local(local).ty
+    let .Option(payload) = cx.pool().type_key(ty) else {
+        return Err(cx.ctx().bug("body: an optional release of a type that is no option"))
     }
+    let target = release_target(cx, decl, payload)?
     let Some(row) = consume_row() else {
         return Err(cx.ctx().bug("body: no `consume` row for `?T`"))
     }
-    let ty = cx.tree().local(local).ty
     let place = cx.node(ty, pattern, .Local(local))?
     let opt = cx.node(ty, pattern, .Load(Load { place, mode: .Move }))?
-    let release = cx.node(fn_ty, pattern, .Const(Const { value, decl: Some(decl) }))?
+    let release = cx.node(target.fn_ty, pattern, .Const(Const {
+        value: target.value,
+        decl: Some(decl)
+    }))?
     Ok(Some(cx.node(VOID, at, .Call(Call {
                 callee: .Inline(row),
                 args: &[opt, release],

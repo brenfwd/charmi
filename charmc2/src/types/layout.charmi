@@ -221,6 +221,8 @@ pub(package) const Draft = struct {
 pub(package) const Work = struct {
     // The types measured so far.
     pub(package) done: Map(TypeId, Measure),
+    // How many drafts were made: one per type tried, again after each wait for a part.
+    pub(package) drafted: u64,
     // The types that waited for a part at least once.
     pub(package) expanded: Set(TypeId),
     // The parts the type being drafted needs and `done` lacks.
@@ -235,6 +237,7 @@ pub(package) const Work = struct {
     pub(package) fn init(alloc: Allocator) Work {
         Work {
             done: Map(TypeId, Measure).init(alloc),
+            drafted: 0,
             expanded: Set(TypeId).init(alloc),
             missing: List(TypeId).init(alloc),
             parts: List(Measure).init(alloc),
@@ -385,6 +388,38 @@ pub(package) fn tag_for(cases: usize) TypeId {
     }
 }
 
+/// The layouts a caller without a query engine asks for in turn (a back end lowering one function,
+/// a test): the measures of the types answered stay, so each type is drafted once however many
+/// types that hold it are asked for, as the `layout_of` query does.  Valid for one `Layouts` only
+/// (one pool, one target).
+pub const LayoutMemo = struct {
+    work: Work,
+
+    /// An empty memo.
+    pub fn init(alloc: Allocator) LayoutMemo { LayoutMemo { work: Work.init(alloc) } }
+
+    /// Frees the memo.
+    pub fn deinit(self: LayoutMemo) void {
+        let LayoutMemo { work } = self
+        let Work { done, drafted: _, expanded, missing, parts, offsets, order } = work
+        done.deinit()
+        expanded.deinit()
+        missing.deinit()
+        parts.deinit()
+        offsets.deinit()
+        order.deinit()
+    }
+
+    /// The layout of `ty`, as `Layouts.layout` answers it.
+    pub fn layout(self: &mut LayoutMemo, ctx: &Ctx, layouts: &Layouts, ty: TypeId) Stop!Sized {
+        self.work.expanded.clear()
+        layouts.sized(ctx, &mut self.work, ty)
+    }
+
+    /// The drafts made so far, for counting the work.
+    pub fn drafted(self: &LayoutMemo) u64 { self.work.drafted }
+}
+
 /// The layouts of a session's types on one target.  Nothing is kept between two questions except
 /// the slices of the answers, which live in `store`: the caller keeps the answers (they are query
 /// results in `sema/`).  One question drafts each type it reaches once (`Work.done`), so it is
@@ -392,7 +427,7 @@ pub(package) fn tag_for(cases: usize) TypeId {
 /// ones, n² in all.  rustc's `layout_of` avoids that by being a query that reads its fields'
 /// layouts through itself: that is `sema.queries.layout_of`, which asks for the answers of
 /// `parts_of(ty)` and hands them to `layout_given`, so each type is drafted once.  `layout` is for
-/// a caller without a query engine (a back end, the interpreter) and for one question.
+/// one question; a caller without a query engine that asks for many keeps a `LayoutMemo`.
 pub const Layouts = struct {
     pub types: Types,
     pub target: &Target,
@@ -436,7 +471,7 @@ pub const Layouts = struct {
     }
 
     // The answer for `ty` with `work.done` as it stands.
-    fn sized(self: &Layouts, ctx: &Ctx, work: &mut Work, ty: TypeId) Stop!Sized {
+    pub(package) fn sized(self: &Layouts, ctx: &Ctx, work: &mut Work, ty: TypeId) Stop!Sized {
         let Some(draft) = self.settle(ctx, work, ty)? else { return Ok(.Endless) }
         if draft.size > (MAX_BYTES as u128) { return Ok(.TooLarge(draft.size)) }
         Ok(.Fits(Layout {
@@ -481,6 +516,7 @@ pub const Layouts = struct {
                 continue
             }
             work.restart()
+            work.drafted += 1
             let draft = self.draft(ctx, work, top)?
             if work.missing.is_empty() {
                 _ = work.done.insert(top, draft.measure())?
@@ -1189,6 +1225,62 @@ test "a type larger than 2^61 - 1 bytes is too large, one that holds itself by v
     alloc: Allocator,
 ) {
     expect run_with_table(9, alloc, outcomes)? == [0u32, 1, 2, 4, 3, 3, 3, 3, 0]
+}
+
+// How many types the chain of the memo test nests.
+pub(test) const CHAIN: u32 = 40
+
+/// Asks for every type of a chain of `CHAIN` nested structs, the outermost first, through a
+/// `LayoutMemo`: the drafts that made, the drafts one more question for the outermost made, and
+/// 1 when the memo's answers equal `layout`'s.
+pub(test) fn memo_work(
+    kit: &Kit,
+    ctx: &Ctx,
+    table: &mut Table,
+    store: &Store,
+    targets: &[4]Target,
+) Stop![3]u32 {
+    var definer = Definer { kit, ctx, table }
+    defer var chain = List(TypeId).init(ctx.alloc())
+    defer var path = List(u8).init(ctx.alloc())
+    var inner = U32
+    for index in 0..CHAIN {
+        path.clear()
+        path.extend_from_slice("l.t::Link")?
+        path.push(b'a' + (index / 26).truncate(u8))?
+        path.push(b'a' + (index % 26).truncate(u8))?
+        inner = definer.structure(path.as_slice(), &[inner, U8])?
+        chain.push(inner)?
+    }
+    let layouts = Layouts.init(Types.init(&kit.pool, definer.table), &targets[0], store)
+    defer var memo = LayoutMemo.init(ctx.alloc())
+    var agree: u32 = 1
+    var index = chain.len()
+    while index > 0 {
+        index -= 1
+        let ty = chain.as_slice()[index]
+        let plain = layouts.layout(ctx, ty)?
+        let kept = memo.layout(ctx, &layouts, ty)?
+        match (plain, kept) {
+            (.Fits(a), .Fits(b)) => if a.size != b.size or a.align != b.align { agree = 0 },
+            _ => { agree = 0 },
+        }
+    }
+    let first = memo.drafted()
+    let outermost = *(chain.last() ?? return Err(ctx.bug("memo test: no chain")))
+    _ = memo.layout(ctx, &layouts, outermost)?
+    Ok([first.truncate(u32), (memo.drafted() - first).truncate(u32), agree])
+}
+
+test "layouts of the types of one big chain are drafted once each, not once per question" (
+    alloc: Allocator,
+) {
+    let got = run_with_table(3, alloc, memo_work)?
+    // Each type is tried twice (waiting for its part, then answering) and each later question
+    // is one draft; asking each of the n types afresh would cost n(n + 1).
+    expect got[0] <= 3 * CHAIN
+    expect got[1] == 1
+    expect got[2] == 1
 }
 
 // The reason `layout` gives for refusing `ty`.

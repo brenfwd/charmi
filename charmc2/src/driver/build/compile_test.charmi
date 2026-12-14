@@ -101,7 +101,7 @@ fn object_std(alloc: Allocator, source: []u8, modules: []StdFile, text: &mut Lis
     defer var paths = List(u8).init(alloc)
     defer var starts = List(Start).init(alloc)
     put_modules(&mut files, modules, &mut paths, &mut starts)?
-    defer let settings = settings_of(alloc, MANIFEST)?
+    defer let settings = settings_of(alloc, MANIFEST, None)?
     let inputs = Inputs {
         packages: if modules.len > 0 { &WITH_STD } else { &PACKAGES },
         files: starts.as_slice(),
@@ -150,6 +150,13 @@ fn object_std(alloc: Allocator, source: []u8, modules: []StdFile, text: &mut Lis
 // A program that overflows an `i32` at run time.
 const OVERFLOW: []u8 =
     "extern \"c\" {\n    fn getpid() i32\n}\n\npub fn main() i32 {\n    // SAFETY: getpid has no preconditions.\n    let pid = unsafe { getpid() }\n    pid + 2147483647\n}\n"
+
+// Programs that overflow through a negation and a compound assignment (the operator is where the
+// message points, and it names the operator as written).
+const NEGATE: []u8 =
+    "extern \"c\" {\n    fn getpid() i32\n}\n\nfn flip(a: i32) i32 {\n    -a\n}\n\npub fn main() i32 {\n    // SAFETY: getpid has no preconditions.\n    let pid = unsafe { getpid() }\n    flip(pid - pid - 2147483647 - 1)\n}\n"
+const COMPOUND: []u8 =
+    "extern \"c\" {\n    fn getpid() i32\n}\n\npub fn main() i32 {\n    // SAFETY: getpid has no preconditions.\n    let pid = unsafe { getpid() }\n    var n: i32 = 2147483647\n    n += pid\n    n\n}\n"
 
 // A program that does not type-check.
 const WRONG: []u8 = "pub fn main() i32 {\n    \"text\"\n}\n"
@@ -231,7 +238,7 @@ test "an overflow traps with its message on standard error and status 101" (
     testing.expect(output.status == ExitStatus.Exited(101))?
     testing.expect_eq(
         []u8,
-        "src/main.charmi:8:5: this operation overflows\n",
+        "src/main.charmi:8:9: arithmetic overflow in `+`\n",
         output.stderr.as_slice(),
     )?
 }
@@ -243,6 +250,58 @@ test "a program with an error gives its diagnostics and no object" (alloc: Alloc
     if object is Some(bytes) { bytes.deinit() }
     testing.expect(none)?
     testing.expect(mem.index_of_slice(u8, text.as_slice(), "src/main.charmi:2:5") is Some(_))?
+}
+
+// A linear value `main` never consumes: the linearity analysis rejects it, in the build.
+const LEAKED: []u8 =
+    "const Token = linear struct {\n    n: i32,\n}\n\npub fn main() i32 {\n    let t = Token { n: 1 }\n    0\n}\n"
+
+test "a trap points at its operator and names it as written: negation, compound assignment" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let negated = run_source(env, &dir, NEGATE)? ?? return testing.skip(NO_LIBC)
+    defer negated.deinit()
+    testing.expect_eq(
+        []u8,
+        "src/main.charmi:6:5: arithmetic overflow in `-`\n",
+        negated.stderr.as_slice(),
+    )?
+    let compound = run_source(env, &dir, COMPOUND)? ?? return testing.skip(NO_LIBC)
+    defer compound.deinit()
+    testing.expect_eq(
+        []u8,
+        "src/main.charmi:9:7: arithmetic overflow in `+=`\n",
+        compound.stderr.as_slice(),
+    )?
+}
+
+test "a diagnostic of the analyses is rendered with its code, message and place, and no object" (
+    alloc: Allocator,
+) {
+    defer var text = List(u8).init(alloc)
+    let object = object_of(alloc, LEAKED, &mut text)?
+    let none = object is None
+    if object is Some(bytes) { bytes.deinit() }
+    testing.expect(none)?
+    let shown = text.as_slice()
+    testing.expect(mem.index_of_slice(u8, shown, "error[L0001]") is Some(_))?
+    testing.expect(mem.index_of_slice(u8, shown, "linear value `t` is not consumed") is Some(_))?
+    testing.expect(mem.index_of_slice(u8, shown, "src/main.charmi:8:1") is Some(_))?
+}
+
+test "a program with no main reports T0501 and has no object" (alloc: Allocator) {
+    defer var text = List(u8).init(alloc)
+    let object = object_of(alloc, "fn f() i32 { 1 }\n", &mut text)?
+    let none = object is None
+    if object is Some(bytes) { bytes.deinit() }
+    testing.expect(none)?
+    let shown = text.as_slice()
+    testing.expect(
+        mem.index_of_slice(u8, shown, "error[T0501]: the entry module has no `main`") is Some(_),
+    )?
+    testing.expect(mem.index_of_slice(u8, shown, "src/main.charmi:1:1") is Some(_))?
+    testing.expect(mem.index_of_slice(u8, shown, "no `main` in this module") is Some(_))?
 }
 
 test "a program that matches an enum with payloads runs and exits with the sum" (
