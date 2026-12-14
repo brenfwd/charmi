@@ -19,9 +19,12 @@ True numbers (tip 5b298192a0, built here, `CHARMI_STDLIB` set): 13,523 roots, 13
 `sema/body/template.has_value_template` (a member of a type function with a value parameter, `SourcePrint.fingerprint`,
 is not walked: each instance is checked when made; fixture `template_value_param`): 13,524 roots, 13,390 clean, 34
 reasons; that stop fell from 26 to 4 roots (first `std.crypto::digest`, a different shape).  The layout/`WIRING`
-group is not real on this tip.  Still open, each a feature of its own: 15 `for` over a drain (needs a `loop` whose
-`break` carries the `Done` value, a `match` of the step enum, L0001 on early exit), 10 embedded files / `assert_free`
-(`@embed_file` needs the source directory read through the session), 3 "views at compile time".
+group is not real on this tip.  FIXED since: 15 `for` over a drain (`sema/body/foreach`: a `loop` whose `break` carries the `Done` value over a
+`match` of the step enum, `sema/pattern/drain`; fixtures `drain`, `drain_rejects`; L0001 on early exit comes from the
+linearity analysis for a linear drain, a non-linear drain is not diagnosed) and 3 "views at compile time"
+(`sema/consteval/views.table_of` answers `Host.vtable` and `Reach.close`; fixture `wire/views`).  Still open: 10
+embedded files / `assert_free` (`@embed_file` needs the source directory read through the session).  A re-run on a
+small root with `List.drain()` shows neither reason; the full survey was not repeated.
 
 Measured with `CHARMC_SURVEY=1 charmc check src/main.charmi` in `charmc2/` (tip 3ded4da53f plus the fix below):
 13,335 roots (the compiler's 10,7xx functions plus the std it loads), 7,641 clean, 34 reasons.  A root counts
@@ -56,7 +59,7 @@ now a loop in `sema/lower/equality`.  Sequences of non-numbers (6 roots, `Functi
 | 21 | layout: the error type has no layout | sema/consteval | follows a failed type. |
 | 16 | compile-time-only built-in types | sema/consteval (`Range(..)`) | `std.collections::List.sort_by`. |
 | 12 | ctx: a region left open | sema/body region | `std.crypto::digest`. |
-| 9+9 | `for` over a drain; embedded files and assert_free | sema/body foreach; sema/builtin | |
+| 9+9 | `for` over a drain (FIXED); embedded files and assert_free | sema/body foreach; sema/builtin | drain: see above |
 | 6 | views built from a value | sema/body view | rw-inst (body/view). |
 | 17 | error codes T0203, T0001, T0002, T0007, T0401 | see below | |
 | <=5 each | module called, pattern type on `let`, tt place, facts.Table undefined, interface without body, closure parameter, `Reader.say_list` module as value, SourcePrint.fingerprint comptime param, generic functions, inferred error sets of instances (2 here, 329+16 in std) | various | |

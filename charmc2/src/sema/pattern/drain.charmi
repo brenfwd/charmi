@@ -1,0 +1,179 @@
+// sema.pattern.drain: the `match` of a `for` over a drain (spec 5.3).
+//
+// Exports, each imported by name (`import sema.pattern.drain.drain_shape`): `Drain`, `DrainLocals`,
+// `drain_shape`, `step_match`.
+//
+// A drain is a value whose `next(self: Self)` returns an enum with the variants `Item(X, Self)` and
+// `Done(D)`.  The checker of `for` desugars each round into
+//
+//   match cursor.next() { Item(item, rest) => { <bind the pattern>; cursor = rest; <body> }, Done(done) => break done }
+//
+// The patterns here are made directly (the precedent is rustc's lowering of `for` into a `match` on
+// `Option::next`): hidden locals the caller made, so that the decision is the one every other
+// `match` gets.
+
+import base.stop.Stop
+import sema.ctx.cx.Cx
+import sema.pattern.check.case_named
+import sema.tt.ids.DecId
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.ids.PatId
+import sema.tt.node.Arm
+import sema.tt.node.Let
+import sema.tt.node.Load
+import sema.tt.node.Match
+import sema.tt.node.Payload
+import sema.tt.node.Use
+import sema.tt.pat.Bind
+import sema.tt.pat.BindMode
+import sema.tt.pat.CaseArm
+import sema.tt.pat.CasePat
+import sema.tt.pat.Decision
+import sema.tt.pat.Leaf
+import sema.tt.pat.Pat
+import sema.tt.pat.Switch
+import sema.tt.tree.Local
+import sema.tt.tree.LocalKind
+import syntax.tree.Node
+import types.key.TypeId
+import types.key.VOID
+
+// The position of each arm of the match.
+const ITEM_ARM: u32 = 0
+const DONE_ARM: u32 = 1
+
+/// The two variants of a drain's step type and the types they carry.
+pub const Drain = struct {
+    pub item_variant: u32,
+    pub done_variant: u32,
+    /// The `X` of `Item(X, Self)`.
+    pub item: TypeId,
+    /// The `Self` of `Item(X, Self)`: the rest of the drain.
+    pub rest: TypeId,
+    /// The `D` of `Done(D)`; `None` when the variant carries nothing or `void`.
+    pub done: ?TypeId,
+}
+
+/// The locals a round binds.
+pub const DrainLocals = struct {
+    pub item: LocalId,
+    pub rest: LocalId,
+    /// `None` when `Drain.done` is.
+    pub done: ?LocalId,
+}
+
+/// The shape of `step`, the result of `next` on a drain of type `cursor`; `None` when it is no
+/// `Item(X, Self)` / `Done(D)` enum.
+pub fn drain_shape(@noescape cx: &mut Cx, step: TypeId, cursor: TypeId) Stop!?Drain {
+    let item_name = cx.ctx().symbols.intern("Item")?
+    let done_name = cx.ctx().symbols.intern("Done")?
+    let Some(item) = case_named(cx, step, item_name)? else { return Ok(None) }
+    let Some(done) = case_named(cx, step, done_name)? else { return Ok(None) }
+    let Some(carried) = item.payload else { return Ok(None) }
+    let .Tuple(parts) = cx.pool().type_key(carried) else { return Ok(None) }
+    if parts.len != 2 or parts[1] != cursor { return Ok(None) }
+    let carries_done = match done.payload {
+        Some(ty) => ty != VOID,
+        None => false,
+    }
+    Ok(Some(Drain {
+        item_variant: item.index,
+        done_variant: done.index,
+        item: parts[0],
+        rest: cursor,
+        done: if carries_done { done.payload } else { None },
+    }))
+}
+
+// The pattern that binds `local` to a value of type `ty`.
+fn bind_of(@noescape cx: &mut Cx, at: Node, ty: TypeId, local: LocalId) Stop!PatId {
+    cx.pat(ty, at, Pat.Bind(Bind { local, mode: BindMode.Move }))
+}
+
+// `let local = <the payload value `index` of `variant`>` from the subject `place`.
+fn payload_let(
+    @noescape cx: &mut Cx,
+    at: Node,
+    place: NodeId,
+    variant: u32,
+    index: u32,
+    ty: TypeId,
+    local: LocalId,
+) Stop!NodeId {
+    let part = cx.node(ty, at, .Payload(Payload { base: place, variant, index }))?
+    let init = cx.node(ty, at, .Load(Load { place: part, mode: Use.Move }))?
+    cx.node(VOID, at, .Let(Let { local, init }))
+}
+
+// The decision of the two-armed match: a switch on the variant, each arm a leaf that binds its
+// names.  Made by hand, as `compile` would make it for these patterns; it is not on the stack of
+// the checker's recursion.
+fn step_decision(
+    @noescape cx: &mut Cx,
+    at: Node,
+    place: NodeId,
+    d: &Drain,
+    l: &DrainLocals,
+) Stop!DecId {
+    let item_lets = [
+        payload_let(cx, at, place, d.item_variant, 0, d.item, l.item)?,
+        payload_let(cx, at, place, d.item_variant, 1, d.rest, l.rest)?,
+    ]
+    let on_item = cx.decision(Decision.Leaf(Leaf { arm: ITEM_ARM, lets: &item_lets }))?
+    var on_done = cx.decision(Decision.Leaf(Leaf { arm: DONE_ARM, lets: &[] }))?
+    if d.done is Some(done_ty) and l.done is Some(local) {
+        let lets = [payload_let(cx, at, place, d.done_variant, 0, done_ty, local)?]
+        on_done = cx.decision(Decision.Leaf(Leaf { arm: DONE_ARM, lets: &lets }))?
+    }
+    let item_case = CaseArm { variant: d.item_variant, then: on_item }
+    let done_case = CaseArm { variant: d.done_variant, then: on_done }
+    let arms = if d.item_variant < d.done_variant {
+        [item_case, done_case]
+    } else {
+        [done_case, item_case]
+    }
+    cx.decision(Decision.Switch(Switch { place, arms: &arms, default: None }))
+}
+
+/// `match step { Item(item, rest) => on_item, Done(done) => on_done }` of type `void`, where
+/// `step` is the value of `next` and the bodies use the locals of `l`.
+pub fn step_match(
+    @noescape cx: &mut Cx,
+    at: Node,
+    step: NodeId,
+    d: &Drain,
+    l: &DrainLocals,
+    on_item: NodeId,
+    on_done: NodeId,
+) Stop!NodeId {
+    let ty = cx.tree().ty(step)
+    let origin = cx.origin(at)
+    let subject = cx.local(Local {
+        name: None,
+        ty,
+        syntax: origin.syntax,
+        source: origin.source,
+        kind: LocalKind.Subject,
+        mutable: false,
+    })?
+    let place = cx.node(ty, at, .Local(subject))?
+    let decision = step_decision(cx, at, place, d, l)?
+    defer var item_parts = List(PatId).init(cx.scratch())
+    item_parts.push(bind_of(cx, at, d.item, l.item)?)?
+    item_parts.push(bind_of(cx, at, d.rest, l.rest)?)?
+    defer var done_parts = List(PatId).init(cx.scratch())
+    if d.done is Some(done_ty) and l.done is Some(local) {
+        done_parts.push(bind_of(cx, at, done_ty, local)?)?
+    }
+    let item_pat = cx.pat(ty, at, Pat.Case(CasePat {
+        variant: d.item_variant,
+        pats: item_parts.as_slice()
+    }))?
+    let done_pat = cx.pat(ty, at, Pat.Case(CasePat {
+        variant: d.done_variant,
+        pats: done_parts.as_slice()
+    }))?
+    let arms = [Arm { pat: item_pat, body: on_item }, Arm { pat: done_pat, body: on_done }]
+    cx.node(VOID, at, .Match(Match { scrutinee: step, subject, decision, arms: &arms }))
+}

@@ -103,4 +103,3 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "compile-time builtins and reflection": not handled yet (host); owner: `sema/consteval`.
 - "compile-time calls of generic instances made at run time": not handled yet (host); owner: `sema/consteval`.
 - "compile-time calls through values the code computes": not handled yet (host); owner: `sema/consteval`.
-- "views at compile time": not handled yet (host, reach); owner: `sema/consteval`.
