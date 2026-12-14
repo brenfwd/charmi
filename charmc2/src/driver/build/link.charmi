@@ -1,6 +1,6 @@
 // driver.build.link: the executable of a program's object.
 //
-// Exports, each imported by name (`import driver.build.link.link_program`): `link_program`.
+// Exports, each imported by name (`import driver.build.link.link_program`): `link_program`, `find_vendored`.
 //
 // With the start-up module (`driver.build.runtime`, in the program's object), a static
 // position-independent executable that starts at the module's `charmi_entry`, which applies the
@@ -21,8 +21,10 @@ import base.ctx.Ctx
 import base.stop.Stop
 import diag.buf.Buf
 import driver.build.toolchain.cache_of
-import driver.build.toolchain.find_crypto_archive
+import driver.build.toolchain.find_archives
+import driver.build.toolchain.vendor_of
 import sema.entry.boot.MAIN_STACK
+import std.heap
 import targets.target.Target
 
 // What an unwinder needs of the executable: the index it finds the call frame information through
@@ -32,14 +34,48 @@ import targets.target.Target
 // modules).
 const UNWIND_ARGS: [3][]u8 = ["--eh-frame-hdr", "-z", "separate-code"]
 
-/// Links `object` (a file name in `build_dir`) with the C library of `libc` into the executable
-/// `output` of `build_dir`: position independent when `start_up` says the object holds the
-/// start-up module, and keeping the object's debug information when `debug` says.  True when written; otherwise the diagnostics are in `out`.
+// Adds to `out` each vendored library of `links` once, with the archives of the entry the pinned
+// version built (their paths in `alloc`, an arena); a name the cache has no entry for is left out
+// (the link then reports it).
+pub fn find_vendored(
+    ctx: &Ctx,
+    env: &Env,
+    alloc: Allocator,
+    libc: []u8,
+    links: [][]u8,
+    out: &mut List(Vendored),
+) Stop!void {
+    for (i, name) in links.enumerate() {
+        let vendor = vendor_of(name) ?? continue
+        if named_before(links, i) { continue }
+        let rels = find_archives(env, alloc, libc, vendor).ok()
+            ?? return Err(ctx.exhausted("memory"))
+        if rels.len == 0 { continue }
+        var paths = List(Path).init(alloc)
+        errdefer paths.deinit()
+        for rel in rels { paths.push(Path { root: .Deps, rel })? }
+        out.push(Vendored { name, archives: paths.leak() })?
+    }
+    Ok()
+}
+
+// True when `names[index]` is also at an earlier index.
+fn named_before(names: [][]u8, index: usize) bool {
+    let name = names.get(index) ?? return false
+    for earlier in names.slice(0, index) ?? &[] { if earlier == *name { return true } }
+    false
+}
+
+/// Links `object` (a file name in `build_dir`) with the C library of `libc` and the vendored libraries
+/// `links` names (the `@link` of the program's modules) into the executable `output` of `build_dir`:
+/// position independent when `start_up` says the object holds the start-up module, and keeping the
+/// object's debug information when `debug` says.  True when written; otherwise the diagnostics are in `out`.
 pub fn link_program(
     ctx: &Ctx,
     env: &Env,
     alloc: Allocator,
     libc: []u8,
+    links: [][]u8,
     start_up: bool,
     debug: bool,
     build_dir: []u8,
@@ -47,13 +83,9 @@ pub fn link_program(
     output: []u8,
     out: &mut List(Reported),
 ) Stop!bool {
-    // The vendored crypto library, when the cache has it: the linker takes only the members a
-    // program names, so a program that never calls aws-lc links none of it.
-    let crypto = find_crypto_archive(env, alloc, libc).ok() ?? return Err(ctx.exhausted("memory"))
-    defer crypto.deinit()
-    let found = crypto.len() > 0
-    let archives = [Path { root: .Deps, rel: crypto.as_slice() }]
-    let vendored = [Vendored { name: "crypto", archives: &archives }]
+    defer var arena = heap.Arena.init(alloc)?
+    defer var vendored = List(Vendored).init(alloc)
+    find_vendored(ctx, env, arena.allocator(), libc, links, &mut vendored)?
     let req = Request {
         target: Target.init(.X86_64Linux),
         pie: start_up,
@@ -62,8 +94,8 @@ pub fn link_program(
         main_stack: MAIN_STACK,
         objects: &[Path { root: .Build, rel: object }],
         runtime: None,
-        links: if found { &["crypto"] } else { &[] },
-        vendored: if found { &vendored } else { &[] },
+        links,
+        vendored: vendored.as_slice(),
         link_args: &UNWIND_ARGS,
         output: Path { root: .Build, rel: output },
     }

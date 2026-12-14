@@ -11,8 +11,10 @@ import base.testctx.TestCtx
 import driver.build.backend.Backend
 import driver.build.backend.CodeOptions
 import driver.build.compile.Goal
+import driver.build.compile.Outcome
 import driver.build.compile.compile
 import driver.build.link.link_program
+import driver.build.links.link_names
 import driver.build.reuse.Reuse
 import driver.build.settings.settings_of
 import driver.build.toolchain.find_libc
@@ -31,6 +33,7 @@ import project.manifest.OptLevel
 import project.settings.NO_OVERRIDES
 import source.memloader.MemLoader
 import std.fs.TempDir
+import std.heap
 import std.mem
 import std.process.Command
 import std.process.ExitStatus
@@ -71,7 +74,14 @@ fn object_of(alloc: Allocator, source: []u8, text: &mut List(u8)) Stop!?List(u8)
 // needs one (a `quote` is made of its functions).
 fn object_with(alloc: Allocator, source: []u8, meta: ?[]u8, text: &mut List(u8)) Stop!?List(u8) {
     let own = [StdFile { module: "meta", text: meta ?? "" }]
-    object_std(alloc, source, own.slice(0, if meta is Some(_) { 1 } else { 0 }) ?? &[], text)
+    defer var links = List(u8).init(alloc)
+    object_std(
+        alloc,
+        source,
+        own.slice(0, if meta is Some(_) { 1 } else { 0 }) ?? &[],
+        text,
+        &mut links,
+    )
 }
 
 // Puts each of `modules` into `files` and names it as a start file of the `std` package.  The
@@ -100,10 +110,14 @@ fn put_modules(
 }
 
 // The object of `source` with the `std` modules `modules`, each one a start file of the `std`
-// package.
-fn object_std(alloc: Allocator, source: []u8, modules: []StdFile, text: &mut List(u8)) Stop!?List(
-    u8,
-) {
+// package.  `links` gets each library the program's modules name, one per line.
+fn object_std(
+    alloc: Allocator,
+    source: []u8,
+    modules: []StdFile,
+    text: &mut List(u8),
+    links: &mut List(u8),
+) Stop!?List(u8) {
     defer var files = MemLoader.init(alloc)
     files.put("src/main.charmi", source)?
     defer var paths = List(u8).init(alloc)
@@ -158,11 +172,41 @@ fn object_std(alloc: Allocator, source: []u8, modules: []StdFile, text: &mut Lis
             return Ok(None)
         },
     }
-    if session.render(&outcome.report, text) is Err(stop) {
+    finish(&session, &mut pool, alloc, outcome, text, links)
+}
+
+// The object of `outcome`, its diagnostics in `text` and the libraries its program names in `links`.
+fn finish(
+    session: &Session,
+    pool: &mut Pool,
+    alloc: Allocator,
+    outcome: Outcome,
+    text: &mut List(u8),
+    links: &mut List(u8),
+) Stop!?List(u8) {
+    let told = session.render(&outcome.report, text)
+    if told is Err(stop) {
+        outcome.deinit()
+        return Err(stop)
+    }
+    let listed = list_links(session, pool, alloc, links)
+    if listed is Err(stop) {
         outcome.deinit()
         return Err(stop)
     }
     Ok(outcome.into_object())
+}
+
+// Writes the libraries the loaded program's modules name into `out`, one per line.
+fn list_links(session: &Session, pool: &mut Pool, alloc: Allocator, out: &mut List(u8)) Stop!void {
+    defer var texts = heap.Arena.init(alloc)?
+    defer var names = List([]u8).init(alloc)
+    link_names(session, pool, texts.allocator(), &mut names)?
+    for name in names.as_slice() {
+        out.extend_from_slice(name)?
+        out.push(b'\n')?
+    }
+    Ok()
 }
 
 // A program that overflows an `i32` at run time.
@@ -196,7 +240,8 @@ fn run_std(env: &Env, dir: &TempDir, source: []u8, modules: []StdFile) !?Output 
     let Some(libc) = find_libc(env, alloc)? else { return Ok(None) }
     defer libc.deinit()
     defer var text = List(u8).init(alloc)
-    let object = object_std(alloc, source, modules, &mut text)?
+    defer var links = List(u8).init(alloc)
+    let object = object_std(alloc, source, modules, &mut text, &mut links)?
         ?? return Err(testing.fail(text.as_slice()))
     defer object.deinit()
     let build = dir.join(alloc, "")?
@@ -213,6 +258,7 @@ fn run_std(env: &Env, dir: &TempDir, source: []u8, modules: []StdFile) !?Output 
         env,
         alloc,
         libc.as_slice(),
+        &[],
         false,
         false,
         build.as_slice(),
@@ -566,6 +612,54 @@ test "a method of a type function reads the type's arguments in an array length"
     testing.expect(output.status == ExitStatus.Exited(9))?
 }
 
+// A `match` as the last statement of a `void` function takes `void` for its arms, as an `if` does: the arm's call has a value.
+const MATCH_VOID: []u8 =
+    "fn bump(x: i32) i32 { x + 1 }\n\nfn run(x: i32) void {\n    match x {\n        1 => { bump(x) },\n        _ => {},\n    }\n}\n\npub fn main() i32 {\n    run(1)\n    5\n}\n"
+
+test "a match in void position takes void arms" (env: &Env, dir: TempDir) {
+    let output = run_source(env, &dir, MATCH_VOID)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(5))?
+}
+
+// A call of the host's `@compile_error` left in the dead branch of a `comptime if` has no code to compile.
+const DEAD_COMPILE_ERROR: []u8 =
+    "fn guard(comptime T: type, x: T) T {\n    comptime if T.size > 4 { @compile_error(\"wider than 4 bytes\") }\n    x\n}\n\npub fn main() i32 {\n    guard(i32, 6)\n}\n"
+
+test "a compile error in a dead comptime branch compiles no code" (env: &Env, dir: TempDir) {
+    let output = run_source(env, &dir, DEAD_COMPILE_ERROR)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(6))?
+}
+
+// A `std` module whose `extern` block names `crypto`; the program never calls it.
+const LINK_STUB: [1]StdFile = [
+    StdFile {
+        module: "crypto_stub",
+        text: "@link(\"crypto\")\npub extern \"c\" {\n    fn CRYPTO_library_init()\n}\n",
+    },
+]
+
+test "a module in the program names its library, a program without one names none" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    defer var text = List(u8).init(alloc)
+    defer var named = List(u8).init(alloc)
+    let object = object_std(alloc, "pub fn main() i32 { 3 }\n", &LINK_STUB, &mut text, &mut named)?
+        ?? return Err(testing.fail(text.as_slice()))
+    object.deinit()
+    testing.expect_eq([]u8, "crypto\n", named.as_slice())?
+    defer var plain = List(u8).init(alloc)
+    let hello = object_std(alloc, HELLO, &[], &mut text, &mut plain)?
+        ?? return Err(testing.fail(text.as_slice()))
+    hello.deinit()
+    testing.expect_eq([]u8, "", plain.as_slice())?
+}
+
 // A type declared in a block that names a type declared before it in the same block.
 const LOCAL_TYPES: []u8 =
     "pub fn main() i32 {\n    const Point = struct { x: i32, y: i32 }\n    const Shape = struct { p: Point }\n    let s = Shape { p: Point { x: 1, y: 4 } }\n    s.p.y\n}\n"
@@ -721,7 +815,8 @@ test "main(env: Env) owns the Env and finishes it itself" (env: &Env, dir: TempD
 
 // The rendering of the T0501 of `source` (against the stub `std.env`), or "" when it has none.
 fn refusal_of(alloc: Allocator, source: []u8, text: &mut List(u8)) Stop!bool {
-    let object = object_std(alloc, source, &STUB, text)?
+    defer var links = List(u8).init(alloc)
+    let object = object_std(alloc, source, &STUB, text, &mut links)?
     let refused = object is None
     if object is Some(bytes) { bytes.deinit() }
     Ok(refused)
