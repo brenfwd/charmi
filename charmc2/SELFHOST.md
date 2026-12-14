@@ -66,8 +66,8 @@ now a loop in `sema/lower/equality`.  Sequences of non-numbers (6 roots, `Functi
 
 Real errors the survey raised on the compiler's own code (each is a checker gap, not a source bug):
 
-- T0001 `?` of `AllocError` into `Stop` (`@from(AllocError) OutOfMemory`): `@from` lifts are not implemented.  Owner
-  sema/errset (rw-inst).  Appears in nearly every `Plan`/`Loops` function.
+- T0001 `?` of `AllocError` into `Stop` (`@from(AllocError) OutOfMemory`): done for `?` (`sema/errset/lift`); the
+  rest of the lifts is listed in `sema/errset/TODO.md`.
 - T0007 "type `type` has no fields" on `Id.signed`, `Id.niche`, `K.send`, `K.sync` in `base/id.charmi:18` and
   `base/table.charmi:72`: type reflection members.  Owner body/reflect* (rw-fmt2).  Every module using `Id`/`Table`
   re-reports it.
