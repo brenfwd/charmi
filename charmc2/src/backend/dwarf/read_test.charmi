@@ -1,0 +1,605 @@
+// backend.dwarf.read_test: a small reader of the sections this directory writes, for its tests.
+//
+// Exports, each imported by name (`import backend.dwarf.read_test.decode_lines`): `Cursor`,
+// `resolved`, `Decoded`, `LineRow`-like `Row`, `decode_lines`, `decode_frames`, `decode_info`,
+// `decode_ranges`.
+//
+// It reads DWARF 5 as the standard defines it (6.2 line programs, 7.5 entries, the `.eh_frame`
+// of the Linux Standard Base), independent of the writers' own tables, and only the forms and
+// instructions the writers use; anything else fails the test.  A section is first resolved: the
+// relocations of the object (`ObjectBuilder.relocs`) are applied against section starts of zero,
+// so an ELF object and a Mach-O one read alike.
+
+import backend.dwarf.model.FrameChange
+import backend.dwarf.model.FrameRow
+import backend.obj.builder.ObjectBuilder
+import backend.obj.kinds.SectionKind
+import std.testing
+
+/// A position in a byte string; a read past its end sets `failed` and gives 0.
+pub const Cursor = struct {
+    pub data: []u8,
+    pub at: usize,
+    pub failed: bool,
+
+    pub fn init(data: []u8) Cursor { Cursor { data, at: 0, failed: false } }
+
+    pub fn u8(self: &mut Cursor) u8 {
+        let byte = self.data.get(self.at)
+        self.at += 1
+        if byte is Some(b) { return *b }
+        self.failed = true
+        0
+    }
+
+    pub fn fixed(self: &mut Cursor, width: u32) u64 {
+        var value: u64 = 0
+        for i in 0..width { value |= (self.u8() as u64).shl_wrapping(i * 8) }
+        value
+    }
+
+    pub fn u16(self: &mut Cursor) u16 { self.fixed(2).truncate(u16) }
+
+    pub fn u32(self: &mut Cursor) u32 { self.fixed(4).truncate(u32) }
+
+    pub fn u64(self: &mut Cursor) u64 { self.fixed(8) }
+
+    pub fn uleb(self: &mut Cursor) u64 {
+        var value: u64 = 0
+        var shift: u32 = 0
+        while true {
+            let byte = self.u8()
+            value |= ((byte & 0x7f) as u64).shl_wrapping(shift)
+            shift += 7
+            if byte & 0x80 == 0 or self.failed { break }
+        }
+        value
+    }
+
+    pub fn sleb(self: &mut Cursor) i64 {
+        var value: i64 = 0
+        var shift: u32 = 0
+        var byte: u8 = 0x80
+        while byte & 0x80 != 0 and not self.failed {
+            byte = self.u8()
+            value |= ((byte & 0x7f) as i64).shl_wrapping(shift)
+            shift += 7
+        }
+        if shift < 64 and byte & 0x40 != 0 { value |= (-1i64).shl_wrapping(shift) }
+        value
+    }
+
+    pub fn done(self: &Cursor) bool { self.at >= self.data.len }
+}
+
+/// The text from `at` to the next zero byte of `section`.
+pub fn cstr_at(section: []u8, at: u64) []u8 {
+    let rest = section.slice(at as usize, section.len) ?? return ""
+    var end: usize = 0
+    while end < rest.len and rest[end] != 0 { end += 1 }
+    rest.slice(0, end) ?? ""
+}
+
+/// Section `kind` of `obj` into `out`, each field its relocations give increased by the addend
+/// (Abs32 and Abs64 against any section: its start is 0 here).
+pub fn resolved(obj: &ObjectBuilder, kind: SectionKind, out: &mut List(u8)) !void {
+    out.extend_from_slice(obj.bytes(kind))?
+    for r in obj.relocs() {
+        if r.section != kind { continue }
+        let width: usize = match r.kind {
+            .Abs64 => 8,
+            .Abs32 => 4,
+            _ => continue,
+        }
+        let at = r.offset as usize
+        var cursor = Cursor.init(out.as_slice().slice(at, at + width) ?? "")
+        let value = cursor.fixed(width.truncate(u32)) + r.addend.truncate(u64)
+        for i in 0..width {
+            if out.as_mut_slice().get_mut(at + i) is Some(slot) {
+                *slot = (value >> (i * 8).truncate(u32)).truncate(u8)
+            }
+        }
+    }
+    Ok()
+}
+
+/// A row of a decoded line table.
+pub const Row = struct {
+    pub addr: u64,
+    pub file: u32,
+    pub line: u32,
+    pub col: u32,
+    /// The row ends its sequence.
+    pub end: bool,
+}
+
+/// A decoded line table: its files as `DIR/NAME` and its rows.
+pub const Lines = struct {
+    pub text: List(u8),
+    pub spans: List((usize, usize)),
+    pub rows: List(Row),
+    pub version: u16,
+
+    /// An empty table.
+    pub fn init(alloc: Allocator) Lines {
+        Lines {
+            text: List(u8).init(alloc),
+            spans: List((usize, usize)).init(alloc),
+            rows: List(Row).init(alloc),
+            version: 0,
+        }
+    }
+
+    /// The path of file `number`.
+    pub fn path(self: &Lines, number: usize) []u8 {
+        let span = self.spans.get(number) ?? return ""
+        self.text.as_slice().slice(span.0, span.1) ?? ""
+    }
+
+    /// Frees the table.
+    pub fn deinit(self: Lines) void {
+        let Lines { text, spans, rows, version: _ } = self
+        text.deinit()
+        spans.deinit()
+        rows.deinit()
+    }
+}
+
+// The registers of the line state machine.
+const Machine = struct {
+    addr: u64,
+    file: u32,
+    line: i64,
+    col: u32,
+}
+
+fn row_of(m: &Machine, end: bool) Row {
+    Row { addr: m.addr, file: m.file, line: m.line.truncate(u32), col: m.col, end }
+}
+
+/// Decodes the line table `line` whose names are in `strs` (`.debug_line_str`).
+pub fn decode_lines(alloc: Allocator, line: []u8, strs: []u8, out: &mut Lines) !void {
+    var c = Cursor.init(line)
+    let length = c.u32() as usize
+    let end = c.at + length
+    out.version = c.u16()
+    _ = c.u8()
+    _ = c.u8()
+    let header_length = c.u32() as usize
+    let program = c.at + header_length
+    for _ in 0..3 { _ = c.u8() }
+    let base = c.u8().truncate(i8) as i64
+    let range = c.u8() as u64
+    let opcode_base = c.u8()
+    if range == 0 { return Err(testing.fail("a line range of 0")) }
+    for _ in 1..opcode_base as usize { _ = c.u8() }
+    var dirs = List([]u8).init(alloc)
+    defer dirs.deinit()
+    var dir_of = List(u64).init(alloc)
+    defer dir_of.deinit()
+    read_names(&mut c, strs, &mut dirs, &mut dir_of, false)?
+    var names = List([]u8).init(alloc)
+    defer names.deinit()
+    var file_dir = List(u64).init(alloc)
+    defer file_dir.deinit()
+    read_names(&mut c, strs, &mut names, &mut file_dir, true)?
+    join_paths(&dirs, &names, &file_dir, out)?
+    c.at = program
+    run_program(&mut c, end, base, range, opcode_base, &mut out.rows)?
+    if c.failed { return Err(testing.fail("the line table ends early")) }
+    Ok()
+}
+
+// Enters each file as `DIR/NAME`.
+fn join_paths(dirs: &List([]u8), names: &List([]u8), file_dir: &List(u64), out: &mut Lines) !void {
+    for (at, name) in names.as_slice().enumerate() {
+        let dir = dirs.get(*(file_dir.get(at) ?? &0) as usize) ?? &""
+        let start = out.text.len()
+        out.text.extend_from_slice(*dir)?
+        out.text.push(b'/')?
+        out.text.extend_from_slice(name)?
+        out.spans.push((start, out.text.len()))?
+    }
+    Ok()
+}
+
+// A directory or file table: one entry format with a path in `.debug_line_str` and, for files,
+// a directory index.
+fn read_names(
+    c: &mut Cursor,
+    strs: []u8,
+    out: &mut List([]u8),
+    dirs: &mut List(u64),
+    files: bool,
+) !void {
+    let formats = c.u8()
+    var has_dir = false
+    for _ in 0..formats as usize {
+        let content = c.uleb()
+        _ = c.uleb()
+        if content == 2 { has_dir = true }
+    }
+    let count = c.uleb()
+    for _ in 0..count as usize {
+        let offset = c.u32() as u64
+        out.push(cstr_at(strs, offset))?
+        if files and has_dir { dirs.push(c.uleb())? }
+    }
+    Ok()
+}
+
+// Runs the line program from the cursor to `end`.
+fn run_program(
+    c: &mut Cursor,
+    end: usize,
+    base: i64,
+    range: u64,
+    opcode_base: u8,
+    rows: &mut List(Row),
+) !void {
+    // A zero range is refused by the caller.
+    let range = if range == 0 { 1 } else { range }
+    var m = Machine { addr: 0, file: 1, line: 1, col: 0 }
+    while c.at < end and not c.failed {
+        let op = c.u8()
+        if op >= opcode_base {
+            let adjusted = (op - opcode_base) as u64
+            m.addr += adjusted / range
+            m.line += base + (adjusted % range).truncate(i64)
+            rows.push(row_of(&m, false))?
+        } else if op == 0 {
+            let _len = c.uleb()
+            let sub = c.u8()
+            if sub == 1 {
+                rows.push(row_of(&m, true))?
+                m = Machine { addr: 0, file: 1, line: 1, col: 0 }
+            } else if sub == 2 {
+                m.addr = c.u64()
+            } else {
+                return Err(testing.fail("an extended opcode the writer does not use"))
+            }
+        } else if op == 1 {
+            rows.push(row_of(&m, false))?
+        } else if op == 2 {
+            m.addr += c.uleb()
+        } else if op == 3 {
+            m.line += c.sleb()
+        } else if op == 4 {
+            m.file = c.uleb().truncate(u32)
+        } else if op == 5 {
+            m.col = c.uleb().truncate(u32)
+        } else {
+            return Err(testing.fail("a standard opcode the writer does not use"))
+        }
+    }
+    Ok()
+}
+
+/// A frame description entry: where the function starts (from its relocation), how far it
+/// reaches, and its changes of rule as a run of `Frames.rows`.
+pub const Fde = struct {
+    pub start: u64,
+    pub range: u32,
+    pub first: usize,
+    pub count: usize,
+}
+
+/// A decoded `.eh_frame`: what the common information entry says, then every entry's rows (the
+/// first `initial` are the CIE's).
+pub const Frames = struct {
+    pub version: u8,
+    pub augmentation: []u8,
+    pub code_align: u64,
+    pub data_align: i64,
+    pub return_column: u64,
+    pub pointer_encoding: u8,
+    pub initial: usize,
+    pub rows: List(FrameRow),
+    pub fdes: List(Fde),
+
+    /// An empty table.
+    pub fn init(alloc: Allocator) Frames {
+        Frames {
+            version: 0,
+            augmentation: "",
+            code_align: 0,
+            data_align: 0,
+            return_column: 0,
+            pointer_encoding: 0,
+            initial: 0,
+            rows: List(FrameRow).init(alloc),
+            fdes: List(Fde).init(alloc),
+        }
+    }
+
+    /// The rows of `fde`.
+    pub fn rows_of(self: &Frames, fde: &Fde) []FrameRow {
+        self.rows.as_slice().slice(fde.first, fde.first + fde.count) ?? &[]
+    }
+
+    /// Frees the lists.
+    pub fn deinit(self: Frames) void {
+        let Frames { rows, fdes, .. } = self
+        rows.deinit()
+        fdes.deinit()
+    }
+}
+
+// Decodes call frame instructions from `c` to `end` into rows; `initial` rows start at offset 0.
+fn run_frame(c: &mut Cursor, end: usize, data_align: i64, rows: &mut List(FrameRow)) !void {
+    var at: u32 = 0
+    while c.at < end and not c.failed {
+        let op = c.u8()
+        let high = op & 0xc0
+        let low = op & 0x3f
+        if high == 0x40 {
+            at += low as u32
+        } else if high == 0x80 {
+            let off = c.uleb().truncate(i64) * data_align
+            rows.push(FrameRow {
+                offset: at,
+                change: FrameChange.Saved(low as u16, off.truncate(i32))
+            })?
+        } else if high == 0xc0 {
+            rows.push(FrameRow { offset: at, change: FrameChange.Restored(low as u16) })?
+        } else if op >= 0x02 and op <= 0x04 {
+            at += advance_of(c, op)
+        } else if op != 0 {
+            rows.push(FrameRow { offset: at, change: frame_op(c, op, data_align)? })?
+        }
+    }
+    Ok()
+}
+
+// The location advance of `advance_loc1/2/4`.
+fn advance_of(c: &mut Cursor, op: u8) u32 {
+    match op {
+        0x02 => c.u8() as u32,
+        0x03 => c.u16() as u32,
+        _ => c.u32(),
+    }
+}
+
+// An instruction with its own opcode.
+fn frame_op(c: &mut Cursor, op: u8, data_align: i64) !FrameChange {
+    match op {
+        0x0c => {
+            let reg = c.uleb().truncate(u16)
+            Ok(FrameChange.DefCfa(reg, c.uleb().truncate(i32)))
+        },
+        0x05 => {
+            let reg = c.uleb().truncate(u16)
+            Ok(FrameChange.Saved(reg, (c.uleb().truncate(i64) * data_align).truncate(i32)))
+        },
+        0x06 => Ok(FrameChange.Restored(c.uleb().truncate(u16))),
+        0x0d => Ok(FrameChange.CfaRegister(c.uleb().truncate(u16))),
+        0x0e => Ok(FrameChange.CfaOffset(c.uleb().truncate(i32))),
+        0x0a => Ok(FrameChange.Remember),
+        0x0b => Ok(FrameChange.Restore),
+        _ => Err(testing.fail("a call frame instruction the writer does not use")),
+    }
+}
+
+/// Decodes the `.eh_frame` of `obj`: the FDE of a function starts at the addend of the
+/// relocation of its first field.
+pub fn decode_frames(obj: &ObjectBuilder, frames: &mut Frames) !void {
+    var c = Cursor.init(obj.bytes(.EhFrame))
+    while not c.done() {
+        let length = c.u32() as usize
+        if length == 0 { break }
+        let end = c.at + length
+        let id = c.u32()
+        if id == 0 {
+            read_cie(&mut c, end, frames)?
+        } else {
+            let field = c.at
+            _ = c.u32()
+            let range = c.u32()
+            _ = c.uleb()
+            let first = frames.rows.len()
+            run_frame(&mut c, end, frames.data_align, &mut frames.rows)?
+            let start = pc_relative(obj, field)
+            let count = frames.rows.len() - first
+            frames.fdes.push(Fde { start, range, first, count })?
+        }
+        c.at = end
+    }
+    if c.failed { return Err(testing.fail("the frame section ends early")) }
+    Ok()
+}
+
+// The start of the function whose FDE has its pointer at `field`: the addend of its relocation.
+fn pc_relative(obj: &ObjectBuilder, field: usize) u64 {
+    for r in obj.relocs() {
+        if r.section == .EhFrame and r.offset == field as u64 { return r.addend.truncate(u64) }
+    }
+    u64.MAX
+}
+
+fn read_cie(c: &mut Cursor, end: usize, frames: &mut Frames) !void {
+    frames.version = c.u8()
+    frames.augmentation = cstr_at(c.data, c.at as u64)
+    c.at += frames.augmentation.len + 1
+    frames.code_align = c.uleb()
+    frames.data_align = c.sleb()
+    frames.return_column = c.uleb()
+    _ = c.uleb()
+    frames.pointer_encoding = c.u8()
+    run_frame(c, end, frames.data_align, &mut frames.rows)?
+    frames.initial = frames.rows.len()
+}
+
+/// One entry of `.debug_info`: the attributes the writers use, 0 or empty when absent.
+pub const Die = struct {
+    pub tag: u64,
+    pub name: []u8,
+    pub linkage_name: []u8,
+    pub producer: []u8,
+    pub comp_dir: []u8,
+    pub low_pc: u64,
+    pub high_pc: u64,
+    pub stmt_list: u64,
+    pub language: u64,
+    pub decl_file: u64,
+    pub decl_line: u64,
+    pub decl_col: u64,
+    pub external: bool,
+    pub frame_base: u8,
+}
+
+/// A decoded unit.
+pub const Info = struct {
+    pub version: u16,
+    pub unit_type: u8,
+    pub address_size: u8,
+    pub dies: List(Die),
+
+    /// An empty unit.
+    pub fn init(alloc: Allocator) Info {
+        Info { version: 0, unit_type: 0, address_size: 0, dies: List(Die).init(alloc) }
+    }
+
+    /// Frees the entries.
+    pub fn deinit(self: Info) void {
+        let Info { dies, .. } = self
+        dies.deinit()
+    }
+}
+
+// A row of the abbreviation table: an attribute of abbreviation `code`.
+const Spec = struct {
+    code: u64,
+    tag: u64,
+    attribute: u64,
+    form: u64,
+}
+
+fn read_abbrevs(abbrev: []u8, specs: &mut List(Spec)) !void {
+    var c = Cursor.init(abbrev)
+    while not c.done() {
+        let code = c.uleb()
+        if code == 0 { break }
+        let tag = c.uleb()
+        _ = c.u8()
+        while true {
+            let attribute = c.uleb()
+            let form = c.uleb()
+            if attribute == 0 and form == 0 { break }
+            if c.failed { return Err(testing.fail("the abbreviations end early")) }
+            specs.push(Spec { code, tag, attribute, form })?
+        }
+    }
+    Ok()
+}
+
+// A decoded attribute value: a number, a string for a string form, or a byte for an expression.
+const Value = struct {
+    num: u64,
+    text: []u8,
+}
+
+fn read_form(c: &mut Cursor, form: u64, strs: []u8) !Value {
+    match form {
+        0x01 | 0x07 => Ok(Value { num: c.u64(), text: "" }),
+        0x05 => Ok(Value { num: c.u16() as u64, text: "" }),
+        0x0e => {
+            let at = c.u32() as u64
+            Ok(Value { num: at, text: cstr_at(strs, at) })
+        },
+        0x0f => Ok(Value { num: c.uleb(), text: "" }),
+        0x17 => Ok(Value { num: c.u32() as u64, text: "" }),
+        0x18 => {
+            let length = c.uleb()
+            let first = c.u8()
+            c.at += length as usize - 1
+            Ok(Value { num: first as u64, text: "" })
+        },
+        0x19 => Ok(Value { num: 1, text: "" }),
+        _ => Err(testing.fail("a form the writer does not use")),
+    }
+}
+
+// Sets the field of `die` that attribute `attribute` names.
+fn set_attribute(die: &mut Die, attribute: u64, v: Value) void {
+    match attribute {
+        0x03 => { die.name = v.text },
+        0x6e => { die.linkage_name = v.text },
+        0x25 => { die.producer = v.text },
+        0x1b => { die.comp_dir = v.text },
+        0x11 => { die.low_pc = v.num },
+        0x12 => { die.high_pc = v.num },
+        0x10 => { die.stmt_list = v.num },
+        0x13 => { die.language = v.num },
+        0x3a => { die.decl_file = v.num },
+        0x3b => { die.decl_line = v.num },
+        0x39 => { die.decl_col = v.num },
+        0x3f => { die.external = true },
+        0x40 => { die.frame_base = v.num.truncate(u8) },
+        _ => {},
+    }
+}
+
+/// Decodes the unit in `info` with the abbreviations `abbrev` and the strings `strs`.
+pub fn decode_info(alloc: Allocator, info: []u8, abbrev: []u8, strs: []u8, out: &mut Info) !void {
+    var specs = List(Spec).init(alloc)
+    defer specs.deinit()
+    read_abbrevs(abbrev, &mut specs)?
+    var c = Cursor.init(info)
+    let end = c.u32() as usize + 4
+    out.version = c.u16()
+    out.unit_type = c.u8()
+    out.address_size = c.u8()
+    _ = c.u32()
+    while c.at < end and not c.failed {
+        let code = c.uleb()
+        if code == 0 { continue }
+        var die = Die {
+            tag: 0,
+            name: "",
+            linkage_name: "",
+            producer: "",
+            comp_dir: "",
+            low_pc: 0,
+            high_pc: 0,
+            stmt_list: 0,
+            language: 0,
+            decl_file: 0,
+            decl_line: 0,
+            decl_col: 0,
+            external: false,
+            frame_base: 0,
+        }
+        for spec in specs.as_slice() {
+            if spec.code != code { continue }
+            die.tag = spec.tag
+            set_attribute(&mut die, spec.attribute, read_form(&mut c, spec.form, strs)?)
+        }
+        out.dies.push(die)?
+    }
+    if c.failed { return Err(testing.fail("the entries end early")) }
+    Ok()
+}
+
+/// The unit offset and the first range of `.debug_aranges`.
+pub const Ranges = struct {
+    pub version: u16,
+    pub info_offset: u32,
+    pub start: u64,
+    pub length: u64,
+    pub terminated: bool,
+}
+
+/// Decodes `.debug_aranges`.
+pub fn decode_ranges(bytes: []u8) Ranges {
+    var c = Cursor.init(bytes)
+    let end = c.u32() as usize + 4
+    let version = c.u16()
+    let info_offset = c.u32()
+    _ = c.u8()
+    _ = c.u8()
+    c.at = 16
+    let start = c.u64()
+    let length = c.u64()
+    let terminated = c.u64() == 0 and c.u64() == 0 and c.at == end
+    Ranges { version, info_offset, start, length, terminated }
+}
