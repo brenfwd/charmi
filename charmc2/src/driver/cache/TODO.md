@@ -56,3 +56,12 @@ Lexing, parsing and indexing are fast enough to redo (the parser reads more than
 one core; the index of a whole program is tens of milliseconds), so there is no per-file entry: a cold session
 parses and indexes every reachable file, in parallel, and reuse starts at the query table.  Inside a
 long-lived session a file's tree and index are kept by content key.  `index/` records the measured numbers.
+
+## Lane 3 (not done; lane 2 wired the query table only)
+
+- Entries of kind `Function`, `Code`, `Shard`, `Build`, `TestVerdict`: the byte forms exist (lane 1); no
+  producer or consumer is wired in `driver/build`.
+- `--explain-cache` (`TableKey.explain` and `Observed` are ready for it) and `charmc cache` (dir, stats, clean).
+- The compiler identity (`driver.build.caching`) hashes the executable on every command; memoize it by the
+  executable's stat as spec 8.7 says, once the edit-suite budget (under 0.2 s for no edit) is measured.
+- Remote cache, size limit tests through the driver, the edit suite with budgets on the compiler's sources.
