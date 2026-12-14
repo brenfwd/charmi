@@ -1,0 +1,309 @@
+// sema.consteval.meta_text: the `@intrinsic("meta.*")` strings of `std.meta.text`, answered for the interpreter.
+//
+// Exports, each imported by name (`import sema.consteval.meta_text.Namer`): `Namer`, `Outcome`.
+//
+// `concat(a, b)`, `fmt(f, args)` and `name(T)` run in the compiler (6.1 "Comptime strings"): the
+// interpreter has no code for them, and a text built here is frozen like any other.  `name` is the
+// spelling of `T.name` (`types.display`, written as seen from the declaration being evaluated);
+// `fmt` fills the placeholders of `sema.consteval.meta_format` from a tuple of values: a `[]u8` shows
+// as its bytes, an integer in the spec's radix, a `bool` as `true`/`false`, a `type` as its name and
+// a unit enum variant as `.Red`; a tuple type stands for its element types.  A fault in the call is
+// a `Refusal`, which the host reports as C0101 at the call (the literal's own span is not placed).
+// Precedent: rustc's `format_args!` (the format is parsed and checked where it is expanded) and
+// Zig's `std.fmt` (the same specifiers at compile time).
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.stop.Stop
+import sema.consteval.frozen.freeze_text
+import sema.consteval.meta_format.Piece
+import sema.consteval.meta_format.Refusal
+import sema.consteval.meta_format.Spec
+import sema.consteval.meta_format.count_mismatch
+import sema.consteval.meta_format.needs_integer
+import sema.consteval.meta_format.no_text
+import sema.consteval.meta_format.parse_format
+import sema.consteval.meta_format.write_padded
+import sema.decl.attrs.intrinsic_of
+import sema.decl.sites.DeclSites
+import sema.decl.written.module_of
+import sema.queries.facts.ensure_facts
+import sema.queries.host.Host
+import sema.queries.target.session_target
+import sema.query.db.Db
+import std.str
+import types.classify.Types
+import types.display.Display
+import types.display.Sites
+import types.facts.Table
+import types.key.TypeId
+import types.key.U8
+import types.key.VOID
+import types.key.ValueId
+import types.layout.Layouts
+
+/// What a call of one of the three functions came to.
+pub const Outcome = enum {
+    /// The frozen `[]u8` result.
+    Text(ValueId),
+    /// The call is wrong: C0101.
+    Refused(Refusal),
+}
+
+// A value the format shows: one of the tuple's values, or one of the types of a tuple type.
+const Item = enum { Value(ValueId), Type(TypeId) }
+
+// A value as `fmt` can write it.
+const Shown = enum {
+    // An integer: its sign, and its magnitude as a `u128`.
+    Number(bool, u128),
+    Words([]u8),
+    // A value of this type has no text.
+    Opaque(TypeId),
+}
+
+/// The strings of `std.meta.text` for one evaluation: the session and the declaration whose module the names are written from.
+pub const Namer = struct {
+    pub db: &Db(Host),
+    pub home: DeclId,
+
+    /// The answer of `decl` on `args` when it is `concat`, `fmt` or `name`, else `None`.
+    pub fn answer(self: &Namer, ctx: &Ctx, decl: DeclId, args: []ValueId) Stop!?Outcome {
+        let Some(which) = intrinsic_of(self.db, decl)? else { return Ok(None) }
+        match which {
+            .MetaConcat => Ok(Some(self.concat(ctx, args)?)),
+            .MetaName => Ok(Some(self.name(ctx, args)?)),
+            .MetaFmt => Ok(Some(self.format(ctx, args)?)),
+            _ => Ok(None),
+        }
+    }
+
+    fn arg(ctx: &Ctx, args: []ValueId, index: usize) Stop!ValueId {
+        let given = args.get(index)
+            ?? return Err(ctx.bug("comptime: a `std.meta.text` call without its arguments"))
+        Ok(*given)
+    }
+
+    fn concat(self: &Namer, ctx: &Ctx, args: []ValueId) Stop!Outcome {
+        defer var out = List(u8).init(ctx.alloc())
+        for index in 0usize..2 {
+            let part = self.text_bytes(Namer.arg(ctx, args, index)?)
+                ?? return Err(ctx.bug("comptime: `concat` of no text"))
+            out.extend_from_slice(part)?
+        }
+        self.frozen(ctx, out.as_slice())
+    }
+
+    fn name(self: &Namer, ctx: &Ctx, args: []ValueId) Stop!Outcome {
+        let .Type(ty) = self.db.host().pool.value_key(Namer.arg(ctx, args, 0)?) else {
+            return Err(ctx.bug("comptime: `name` of no type"))
+        }
+        self.frozen(ctx, self.type_text(ctx, ty)?)
+    }
+
+    fn frozen(self: &Namer, ctx: &Ctx, bytes: []u8) Stop!Outcome {
+        let host = self.db.host()
+        Ok(.Text(freeze_text(host.pool, host.decls, ctx, bytes)?))
+    }
+
+    // The bytes of a `[]u8`, a `&[N]u8` or a `[N]u8` value; `None` for any other value.
+    fn text_bytes(self: &Namer, value: ValueId) ?[]u8 {
+        let pool = self.db.host().pool
+        match pool.value_key(value) {
+            .Bytes(held) => Some(held.bytes),
+            .Zst(ty) => if pool.type_key(ty) is .Array(_) { Some("") } else { None },
+            .Pointer(pointer) => {
+                let .Frozen(object) = pointer.base else { return None }
+                if pointer.offset != 0 { return None }
+                match pool.value_key(object) {
+                    .Bytes(held) => Some(held.bytes),
+                    .Zst(_) => Some(""),
+                    _ => None,
+                }
+            },
+            .Slice(slice) => {
+                let .Slice(key) = pool.type_key(slice.ty) else { return None }
+                if key.of != U8 { return None }
+                if slice.len == 0 { return Some("") }
+                let .Frozen(object) = slice.base else { return None }
+                let .Bytes(held) = pool.value_key(object) else { return None }
+                let from = slice.offset as usize
+                held.bytes.slice(from, from + slice.len as usize)
+            },
+            _ => None,
+        }
+    }
+
+    // The facts of `ty` and the types it names: the evaluation's own table may not cover a type
+    // the code made.
+    fn facts_for(self: &Namer, ctx: &Ctx, ty: TypeId) Stop!Table {
+        var table = Table.init(ctx.alloc())
+        errdefer table.deinit()
+        ensure_facts(self.db, &mut table, ty, ctx.alloc())?
+        Ok(table)
+    }
+
+    // `item` spelled as a diagnostic spells it, from the module of `home`.
+    fn spell(self: &Namer, ctx: &Ctx, out: &mut List(u8), item: Item) Stop!void {
+        let host = self.db.host()
+        let target = session_target(self.db)?
+        let shown_type = match item {
+            .Type(ty) => ty,
+            .Value(value) => host.pool.type_of(value),
+        }
+        defer let facts = self.facts_for(ctx, shown_type)?
+        let layouts = Layouts.init(Types.init(host.pool, &facts), &target, host.layouts)
+        let sites = DeclSites.init(self.db)
+        let module = module_of(host, self.home)
+            ?? return Err(ctx.bug("comptime: a declaration outside every module"))
+        var root = module
+        while host.decls.parent(root) is Some(outer) { root = outer }
+        let display = Display.init(ctx, host.decls, &layouts, dyn Sites(&sites), root, Some(module))
+        match item {
+            .Type(ty) => display.write_type(out, ty),
+            .Value(value) => display.write_value(out, value),
+        }
+    }
+
+    fn type_text(self: &Namer, ctx: &Ctx, ty: TypeId) Stop![]u8 {
+        var out = List(u8).init(ctx.alloc())
+        errdefer out.deinit()
+        self.spell(ctx, &mut out, .Type(ty))?
+        Ok(out.leak())
+    }
+
+    fn format(self: &Namer, ctx: &Ctx, args: []ValueId) Stop!Outcome {
+        let layout = self.text_bytes(Namer.arg(ctx, args, 0)?)
+            ?? return Err(ctx.bug("comptime: `fmt` of no text"))
+        defer var pieces = List(Piece).init(ctx.alloc())
+        if parse_format(ctx, layout, &mut pieces)? is Some(refusal) { return Ok(.Refused(refusal)) }
+        defer var items = List(Item).init(ctx.alloc())
+        self.items_of(Namer.arg(ctx, args, 1)?, &mut items)?
+        var holes: usize = 0
+        for piece in pieces.as_slice() { if piece is .Hole(_) { holes += 1 } }
+        if holes != items.len() { return Ok(.Refused(count_mismatch(ctx, holes, items.len())?)) }
+        defer var out = List(u8).init(ctx.alloc())
+        var next: usize = 0
+        for piece in pieces.as_slice() {
+            match piece {
+                .Lit(text) => out.extend_from_slice(text)?,
+                .Hole(spec) => {
+                    let item = *(items.get(next)
+                        ?? return Err(ctx.bug("comptime: a missing value")))
+                    next += 1
+                    if self.write_hole(ctx, &spec, item, &mut out)? is Some(refusal) {
+                        return Ok(.Refused(refusal))
+                    }
+                },
+            }
+        }
+        self.frozen(ctx, out.as_slice())
+    }
+
+    // The values of the call's second argument: the elements of a tuple, the element types of a
+    // tuple type, no value for `{}`, else the one value.
+    fn items_of(self: &Namer, args: ValueId, out: &mut List(Item)) Stop!void {
+        let pool = self.db.host().pool
+        match pool.value_key(args) {
+            .Zst(ty) => if ty == VOID { Ok() } else { Ok(out.push(.Value(args))?) },
+            .Aggregate(made) => {
+                if pool.type_key(made.ty) is .Tuple(_) {
+                    for element in made.elems { out.push(.Value(element))? }
+                } else {
+                    out.push(.Value(args))?
+                }
+                Ok()
+            },
+            .Type(ty) => {
+                if pool.type_key(ty) is .Tuple(elements) {
+                    for element in elements { out.push(.Type(element))? }
+                } else {
+                    out.push(.Type(ty))?
+                }
+                Ok()
+            },
+            _ => Ok(out.push(.Value(args))?),
+        }
+    }
+
+    // `item` as one placeholder shows it.
+    fn write_hole(
+        self: &Namer,
+        ctx: &Ctx,
+        spec: &Spec,
+        item: Item,
+        out: &mut List(u8),
+    ) Stop!?Refusal {
+        match self.shown(ctx, item)? {
+            .Number(negative, magnitude) => {
+                var buf: [str.INT_BUF]u8 = [0] ** str.INT_BUF
+                let digits = str.fmt_int(u128, &mut buf, magnitude, spec.radix, spec.upper)
+                write_padded(out, spec, negative, digits, true)?
+            },
+            .Words(text) => {
+                if spec.numeric {
+                    return Ok(Some(needs_integer(ctx, spec, self.item_type(ctx, item)?)?))
+                }
+                write_padded(out, spec, false, text, false)?
+            },
+            .Opaque(ty) => {
+                if spec.numeric {
+                    return Ok(Some(needs_integer(ctx, spec, self.type_text(ctx, ty)?)?))
+                }
+                return Ok(Some(no_text(ctx, self.type_text(ctx, ty)?)?))
+            },
+        }
+        Ok(None)
+    }
+
+    fn item_type(self: &Namer, ctx: &Ctx, item: Item) Stop![]u8 {
+        let pool = self.db.host().pool
+        match item {
+            .Type(_) => Ok("type"),
+            .Value(value) => self.type_text(ctx, pool.type_of(value)),
+        }
+    }
+
+    fn shown(self: &Namer, ctx: &Ctx, item: Item) Stop!Shown {
+        let pool = self.db.host().pool
+        let .Value(value) = item else {
+            let .Type(ty) = item else { return Err(ctx.bug("comptime: an item of no kind")) }
+            return Ok(.Words(self.type_text(ctx, ty)?))
+        }
+        match pool.value_key(value) {
+            .Bool(held) => Ok(.Words(if held { "true" } else { "false" })),
+            .Type(ty) => Ok(.Words(self.type_text(ctx, ty)?)),
+            .Int(int) => Ok(self.number(int.ty, int.bits)),
+            .Case(case) => {
+                if case.payload is Some(_) or not (pool.type_key(case.ty) is .Nominal(_)) {
+                    return Ok(.Opaque(case.ty))
+                }
+                defer let facts = self.facts_for(ctx, case.ty)?
+                let .Enum(shape) = facts.shape(ctx, case.ty)? else {
+                    return Ok(.Opaque(case.ty))
+                }
+                let variant = shape.cases.get(case.index as usize)
+                    ?? return Err(ctx.bug("comptime: a case its enum does not have"))
+                var out = List(u8).init(ctx.alloc())
+                errdefer out.deinit()
+                out.push(b'.')?
+                out.extend_from_slice(ctx.symbols.text(variant.name))?
+                Ok(.Words(out.leak()))
+            },
+            _ => match self.text_bytes(value) {
+                Some(bytes) => Ok(.Words(bytes)),
+                None => Ok(.Opaque(pool.type_of(value))),
+            },
+        }
+    }
+
+    // An integer of type `ty` whose two's complement is `bits`, as sign and magnitude.
+    fn number(self: &Namer, ty: TypeId, bits: u128) Shown {
+        let signed = match self.db.host().pool.type_key(ty) {
+            .Int(kind) => kind.signed(),
+            _ => true,
+        }
+        if signed and bits.bit_cast(i128) < 0 { return Shown.Number(true, 0u128 -% bits) }
+        Shown.Number(false, bits)
+    }
+}

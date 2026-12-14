@@ -1,0 +1,338 @@
+// sema.consteval.meta_format: the format string of `std.meta.text.fmt`, parsed and written.
+//
+// Exports, each imported by name (`import sema.consteval.meta_format.parse_format`): `Refusal`,
+// `Spec`, `Piece`, `parse_format`, `write_padded`, `decimal`, `count_mismatch`, `needs_integer`,
+// `no_text`.
+//
+// A format is literal text, `{{`, `}}` and placeholders `{}` or `{:[[fill]<|>|^][+][0][width][x|X|b|o]}`.
+// The spec is the run-time `std.str.fmt`'s, for integers and text: the fill is one character, the
+// alignment defaults to the right for a number and the left otherwise, `0` pads with zeros after the
+// sign whatever the alignment, `width` counts characters (at most 255).  A fault is a `Refusal`, the
+// C0101 words of the installed compiler.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import std.mem
+import std.str
+
+/// The words of a C0101.
+pub const Refusal = struct {
+    pub message: []u8,
+    pub label: []u8,
+    pub help: []u8,
+}
+
+const WIDTH_LIMIT: usize = 255
+const SPEC_HELP: []u8 =
+    "a spec is `{:[[fill]<|>|^][+][0][width][x|X|b|o]}`, width at most 255, as run-time `fmt` writes it"
+const BRACE_HELP: []u8 =
+    "a placeholder is `{}` or `{:spec}` (the next value); write `{{` or `}}` for a brace"
+const COUNT_HELP: []u8 =
+    "pass one value per `{}`, several as a tuple: `text.fmt(\"{}.{}\", (a, b))`"
+const SHOWN_HELP: []u8 =
+    "`text.fmt` shows a `[]u8`, an integer, a `bool` or a `type` (its name); show other values with `std.str.fmt` at run time"
+const IN_CALL: []u8 = "in this call"
+const IN_FORMAT: []u8 = "in this format"
+const THIS_PLACEHOLDER: []u8 = "this placeholder"
+const NO_COMPTIME_TEXT: []u8 = "this value has no comptime text"
+const PREFIX: []u8 = "`std.meta.text.fmt`"
+const UTF8_CONTINUATION_MASK: u8 = 0xC0
+const UTF8_CONTINUATION: u8 = 0x80
+const UTF8_TWO_BYTES: u8 = 0xC0
+const UTF8_THREE_BYTES: u8 = 0xE0
+const UTF8_FOUR_BYTES: u8 = 0xF0
+const Radix = Range(u32, 2, 37)
+const DECIMAL: Radix = 10
+const HEX: Radix = 16
+const OCTAL: Radix = 8
+const BINARY: Radix = 2
+
+const Align = enum { Default, Left, Right, Center }
+
+/// One `{:spec}`: how its value is padded and written.
+pub const Spec = struct {
+    /// The placeholder as written, for messages.
+    pub source: []u8,
+    pub fill: []u8,
+    pub align: Align,
+    pub plus: bool,
+    pub zero: bool,
+    pub width: usize,
+    pub radix: Radix,
+    pub upper: bool,
+    /// `+`, `0` or a radix letter: only an integer takes it.
+    pub numeric: bool,
+}
+
+/// A piece of a format: text to copy, or a placeholder.
+pub const Piece = enum { Lit([]u8), Hole(Spec) }
+
+const SpecFault = enum { Unknown, Precision, Wide }
+
+const Parsed = enum { Spec(Spec), Fault(SpecFault) }
+
+// The length of the UTF-8 sequence a byte begins; 1 for any other byte.
+fn sequence_len(lead: u8) usize {
+    if lead >= UTF8_FOUR_BYTES { return 4 }
+    if lead >= UTF8_THREE_BYTES { return 3 }
+    if lead >= UTF8_TWO_BYTES { return 2 }
+    1
+}
+
+// The characters of `text`: the bytes that do not continue a sequence.
+fn char_count(text: []u8) usize {
+    var count: usize = 0
+    for byte in text {
+        if byte & UTF8_CONTINUATION_MASK != UTF8_CONTINUATION { count += 1 }
+    }
+    count
+}
+
+fn align_of(byte: u8) ?Align {
+    match byte {
+        b'<' => Some(.Left),
+        b'>' => Some(.Right),
+        b'^' => Some(.Center),
+        _ => None,
+    }
+}
+
+// `[[fill]<|>|^]` at the start of `spec`: the length of the fill, the bytes taken and the alignment.
+fn fill_and_align(spec: []u8) (usize, usize, Align) {
+    let lead = *(spec.get(0) ?? return (0, 0, .Default))
+    let first = sequence_len(lead)
+    if spec.get(first) is Some(second) and align_of(*second) is Some(align) {
+        return (first, first + 1, align)
+    }
+    if align_of(lead) is Some(align) { return (0, 1, align) }
+    (0, 0, .Default)
+}
+
+fn radix_of(letter: u8) ?(Radix, bool) {
+    match letter {
+        b'x' => Some((HEX, false)),
+        b'X' => Some((HEX, true)),
+        b'o' => Some((OCTAL, false)),
+        b'b' => Some((BINARY, false)),
+        _ => None,
+    }
+}
+
+fn takes(spec: []u8, at: usize, byte: u8) bool {
+    if spec.get(at) is Some(found) { *found == byte } else { false }
+}
+
+// The width digits from `at`: the width (more than the limit when it is) and the next position.
+fn width_from(spec: []u8, start: usize) (usize, usize) {
+    var width: usize = 0
+    var at = start
+    while spec.get(at) is Some(byte) and *byte >= b'0' and *byte <= b'9' {
+        width = width * 10 + (*byte - b'0') as usize
+        if width > WIDTH_LIMIT { width = WIDTH_LIMIT + 1 }
+        at += 1
+    }
+    (width, at)
+}
+
+// The spec between `:` and `}`; `placeholder` is the whole `{:spec}`.
+fn parse_spec(placeholder: []u8, spec: []u8) Parsed {
+    let (fill_len, taken, align) = fill_and_align(spec)
+    var at = taken
+    var made = Spec {
+        source: placeholder,
+        fill: if fill_len == 0 { " " } else { spec.slice(0, fill_len) ?? " " },
+        align,
+        plus: takes(spec, at, b'+'),
+        zero: false,
+        width: 0,
+        radix: DECIMAL,
+        upper: false,
+        numeric: false,
+    }
+    if made.plus { at += 1 }
+    made.zero = takes(spec, at, b'0')
+    if made.zero { at += 1 }
+    let (width, after) = width_from(spec, at)
+    if width > WIDTH_LIMIT { return .Fault(.Wide) }
+    made.width = width
+    let rest = spec.slice(after, spec.len) ?? ""
+    if rest.len > 0 {
+        let lead = *(rest.get(0) ?? return .Fault(.Unknown))
+        let radix = radix_of(lead)
+        if rest.len > 1 or radix is None {
+            return .Fault(if lead == b'.' { .Precision } else { .Unknown })
+        }
+        let (base, upper) = radix ?? return Parsed.Fault(.Unknown)
+        made.radix = base
+        made.upper = upper
+    }
+    made.numeric = made.plus or made.zero or made.radix != DECIMAL
+    Parsed.Spec(made)
+}
+
+fn refusal(ctx: &Ctx, label: []u8, help: []u8, parts: [][]u8) Stop!Refusal {
+    var message = List(u8).init(ctx.alloc())
+    errdefer message.deinit()
+    for part in parts { message.extend_from_slice(part)? }
+    Ok(Refusal { message: message.leak(), label, help })
+}
+
+fn fault_refusal(ctx: &Ctx, placeholder: []u8, fault: SpecFault) Stop!Refusal {
+    let why: []u8 = match fault {
+        .Unknown => "it is not a spec `text.fmt` knows",
+        .Precision => "`text.fmt` shows no fractions, so it has no precision",
+        .Wide => "the width is more than 255",
+    }
+    refusal(ctx, THIS_PLACEHOLDER, SPEC_HELP, &[
+        PREFIX,
+        ": the placeholder `",
+        placeholder,
+        "` cannot be used: ",
+        why,
+    ])
+}
+
+fn lone(ctx: &Ctx, brace: []u8) Stop!Refusal {
+    refusal(ctx, IN_FORMAT, BRACE_HELP, &[PREFIX, ": a lone `", brace, "` in the format"])
+}
+
+/// Splits `layout` into `pieces`; a fault in it is the refusal.
+pub fn parse_format(ctx: &Ctx, layout: []u8, pieces: &mut List(Piece)) Stop!?Refusal {
+    var at: usize = 0
+    var literal_from: usize = 0
+    while at < layout.len {
+        let byte = *(layout.get(at) ?? break)
+        let next = layout.get(at + 1)
+        if byte == b'}' {
+            if next is Some(second) and *second == b'}' {
+                pieces.push(.Lit(layout.slice(literal_from, at + 1) ?? ""))?
+                at += 2
+                literal_from = at
+                continue
+            }
+            return Ok(Some(lone(ctx, "}")?))
+        }
+        if byte != b'{' {
+            at += 1
+            continue
+        }
+        pieces.push(.Lit(layout.slice(literal_from, at) ?? ""))?
+        if next is Some(second) and *second == b'{' {
+            pieces.push(.Lit("{"))?
+            at += 2
+            literal_from = at
+            continue
+        }
+        let close = mem.index_of(u8, layout.slice(at, layout.len) ?? "", b'}')
+            ?? return Ok(Some(lone(ctx, "{")?))
+        let placeholder = layout.slice(at, at + close + 1) ?? ""
+        let inner = layout.slice(at + 1, at + close) ?? ""
+        if inner.len == 0 {
+            pieces.push(.Hole(blank(placeholder)))?
+        } else if takes(inner, 0, b':') {
+            match parse_spec(placeholder, inner.slice(1, inner.len) ?? "") {
+                .Spec(spec) => pieces.push(.Hole(spec))?,
+                .Fault(fault) => return Ok(Some(fault_refusal(ctx, placeholder, fault)?)),
+            }
+        } else {
+            return Ok(Some(lone(ctx, "{")?))
+        }
+        at += close + 1
+        literal_from = at
+    }
+    pieces.push(.Lit(layout.slice(literal_from, layout.len) ?? ""))?
+    Ok(None)
+}
+
+// `{}`: no padding, decimal.
+fn blank(placeholder: []u8) Spec {
+    Spec {
+        source: placeholder,
+        fill: " ",
+        align: .Default,
+        plus: false,
+        zero: false,
+        width: 0,
+        radix: DECIMAL,
+        upper: false,
+        numeric: false,
+    }
+}
+
+/// `body` after the sign, padded to the spec's width.  `number` says which side it defaults to.
+pub fn write_padded(
+    out: &mut List(u8),
+    spec: &Spec,
+    negative: bool,
+    body: []u8,
+    number: bool,
+) Stop!void {
+    let sign: []u8 = if negative { "-" } else if spec.plus { "+" } else { "" }
+    let used = char_count(sign) + char_count(body)
+    let pad = if spec.width > used { spec.width - used } else { 0 }
+    if spec.zero {
+        out.extend_from_slice(sign)?
+        out.push_n(pad, b'0')?
+        return Ok(out.extend_from_slice(body)?)
+    }
+    let side = match spec.align {
+        .Default => if number { Align.Right } else { Align.Left },
+        .Left | .Right | .Center => spec.align,
+    }
+    let before = match side {
+        .Right => pad,
+        .Center => pad / 2,
+        .Left | .Default => 0,
+    }
+    for _ in 0..before { out.extend_from_slice(spec.fill)? }
+    out.extend_from_slice(sign)?
+    out.extend_from_slice(body)?
+    for _ in 0..pad - before { out.extend_from_slice(spec.fill)? }
+    Ok()
+}
+
+/// `n` in decimal, in the context's memory.
+pub fn decimal(ctx: &Ctx, n: usize) Stop![]u8 {
+    var buf: [str.INT_BUF]u8 = [0] ** str.INT_BUF
+    let digits = str.fmt_int(usize, &mut buf, n, 10, false)
+    var kept = List(u8).init(ctx.alloc())
+    errdefer kept.deinit()
+    kept.extend_from_slice(digits)?
+    Ok(kept.leak())
+}
+
+fn plural(count: usize, one: []u8, many: []u8) []u8 { if count == 1 { one } else { many } }
+
+/// The format has `holes` placeholders and the call gave `given` values.
+pub fn count_mismatch(ctx: &Ctx, holes: usize, given: usize) Stop!Refusal {
+    refusal(ctx, IN_CALL, COUNT_HELP, &[
+        PREFIX,
+        ": the format has ",
+        decimal(ctx, holes)?,
+        plural(holes, " placeholder `{}` but ", " placeholders `{}` but "),
+        decimal(ctx, given)?,
+        plural(given, " value was given", " values were given"),
+    ])
+}
+
+/// A placeholder with `+`, `0` or a radix over a value that is no integer (of type `found`).
+pub fn needs_integer(ctx: &Ctx, spec: &Spec, found: []u8) Stop!Refusal {
+    refusal(ctx, THIS_PLACEHOLDER, SPEC_HELP, &[
+        PREFIX,
+        ": the placeholder `",
+        spec.source,
+        "` cannot be used: it needs an integer, found `",
+        found,
+        "`",
+    ])
+}
+
+/// A value of type `found` that `fmt` cannot show.
+pub fn no_text(ctx: &Ctx, found: []u8) Stop!Refusal {
+    refusal(ctx, NO_COMPTIME_TEXT, SHOWN_HELP, &[
+        PREFIX,
+        " cannot show a value of type `",
+        found,
+        "`",
+    ])
+}
