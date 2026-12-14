@@ -414,4 +414,27 @@ Stage 1 now passes the whole checker (no errors) and stops in lowering.  Fixed, 
 - Derived release (spec 4.9) is now a real function: `sema/body/derived.charmi` writes the text of `deinit` (destructure, `release_value` last to first), reads it as an item (`Opened.open_as`) and keeps it in `ItemSource` (`provide_derived`, `Derived`) under the member's declaration, so `Host.item`, the check, the lowering and `generic_call` find a syntax for it.  Its names are looked up in `std.meta` (the frame's module); a derived release also declares `DISPOSABLE` (`members.is_derived_disposable`).  `eql` still has no function (`==` is checked in place).  Tests "a derived release destructures ..." and "... of a type function's struct ...".
 - `F.params` (a tuple type) and `F.result` of a `fn` type: `reflect.fn_member`.  `T.decls` is the `rw-sweep5` one (`reflect_rows.decls_of`, `Decl` in `meta_rows.txt`); this lane's duplicate was dropped.
 
-Stops now: `charmc: while compiling main.driver.build.build::run_command` / `internal error: facts.Table: a type that was not defined` (type 1096 of the pool, found by printing the id in `Table.marks`; it is reached by `classify.nominal` as a part held by value of a nominal type, so a type `facts_of` did not close over; not reproduced on a small program yet: `run_command` is generic over `C`, takes `&Runtime(Served(FsLoader))`, `?&Store`, `?TableKey`, `&mut Pool`).  Next: print the type's text in `classify.nominal` on that error, find the holder, make `facts_of` / `fill_facts` define it, then continue to link.  No stage-1 binary yet.
+(The "passes the whole checker" claim above did not hold: an internal error in `T.decls` hid 17 errors.)
+
+### rw-s1b
+
+Debugging recipe: the driver names only the root item (`while compiling ...`).  To find the item or the call chain, make the error site `fatal_bug(text)` temporarily and run the stage-0 binary under `gdb -batch -ex 'break _exit' -ex run -ex bt --args ../build/next/charmc build src/main.charmi -o /tmp/s1`; build with `--no-cache` when a stop looks stale.
+
+Fixed, each with a regression test (fixtures `sema/body/fixtures/if_arms.src` or `driver/build/build_test`):
+
+- `T.decls` asked the signature of a constant (ICE "the signature of a declaration that is no function"): only functions have a row type and parameter names (`reflect_rows.decl_row`).  `reach` and the driver's `enqueue_callees` ask `signature.has_code` (a constant or test is code without a signature).
+- Arms typed from an earlier arm without an expected type: a `.Variant` or tuple literal in a later `match` arm takes the type of the first arm (`pattern/site.arm_expect`); `if` arms treat `.Variant` like `None`/`Ok` (`flow.awaits_other_arm`).
+- `for x in xs` over a slice of a linear type binds `&T` (`foreach.element_item`).
+- A call on a constant type value (`P.KeyCodec.save(..)`, `P` a type parameter): `method.type_valued_call`.
+- `@recursive(max_depth = NAME)` accepts a named constant unread (the depth is not read from it yet: P0202 and the prologue ignore it).
+- `&.V(call()?)` takes the enum from where the reference is wanted (`place.takes_context_type`); a tuple or variant argument holding a bare number (`stack.push((id, 0))`, `Some(0)`) is checked against the parameter (`generic_call.is_untyped`).
+- A plain `struct` (not marked `linear`) with a linear field derives its release (spec 4.9, `members.derives_release`): `defer var work = Work.init(..)`.
+- `facts_of` closes over the types of struct values among a type's arguments (`Cache(Limits { .. })`): `Display` spells them with their shape (the `facts.Table: a type that was not defined` of `meta_text`).
+- A repetition count `ROWS.len` inside compile-time code is folded to the array's length (`ops.folded_length`).
+
+Stops now (`charmc2 build src/main.charmi`, four errors, none an ICE):
+
+- C0004 "points to memory that is gone" for `pub const ROWS: [_]IntrinsicRow = [ IntrinsicRow { params: &[ct("name", .Bytes)], .. } ]` (`sema/builtin/intrinsic_rows.charmi:40`) and for a `comptime { var pairs ..; &pairs }` block result (`attributes.charmi:140`, `intrinsic_rows.charmi:30`): the installed compiler freezes a reference to a local of the evaluation's own scopes; `interp.memory` kills a local at its scope end (`exec.end_local`) before `interp.freeze.range_of` reads the result, which accepts only `Heap`, `Comptime`, `Constant` objects.  Fix: keep the entry frame's locals alive until the freeze (or promote `&[..]` temporaries of a constant to `Constant`).  Rewriting the block to return the array by value gets `&PAIRS` "is a run-time value" (a reference to a constant as a compile-time argument is not folded).
+- T0002 "cannot infer the type of `None`" at `sema/query/kept.charmi:21,25`: `match d.rule { Some(name) => Some(keep_text(alloc, name)?), None => None }` (a `None` arm after a `Some(call()?)` arm without an expected type); `flow.awaits_other_arm` has the `if` form, `site.check_arms` needs the same for `None`/`Ok`/`Err`.
+- `charmc2 check` on a single file reports different errors from `build` (errors in `base/id.charmi`): do not compare the two.
+- No stage-1 binary yet; lowering, codegen and link are untried after the checker.
