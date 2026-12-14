@@ -45,7 +45,7 @@ The lane process:
 
 Standing rules (full text: `handoff/COMMON.md` in branch `coord-handoff`, never merged into `rewrite`; `CLAUDE.md`):
 
-- Clean room: never open, search, list or count `charmc/src`, `charmc/tests`, `charmc/testdata`, `docs/internals`;
+- Clean room: never open, search, list or count the old compiler directory's sources and tests, or the internals docs (the list is in `.clean-room`);
   give every `./x find|grep|uses|map|sym` explicit paths.  The installed compiler is observed as a black box only.
 - `./x` for everything that compiles or runs Charmi (8 GB cap).  No ratchets, baselines, allowlists or "new code
   only" modes: a new lint lands with zero findings.  Every bad pattern becomes a lint (`lint/TODO.md` row).
@@ -212,3 +212,50 @@ session, then `code fix` applying one lint's edits as a transaction.
 - Precedent: rustc's `-Zunstable`-free self-compile discipline (the compiler must pass its own checks); Zig's
   stage2 "TODO"-free self-hosting milestone.
 Verify: `./x next lint` (workaround and stub verdicts), the self-survey's reason count falls to 0.
+
+## After the cutover (areas 8 to 10; each starts only when area 3 is done)
+
+### 8. Error-tolerant analysis (before the language server goes wide)
+
+Item isolation already exists: signatures and bodies are separate queries (`sema/query`, rust-analyzer's split), so
+an error in one body does not stop another item.  Constraint-based blame (SHErrLoc and similar) is skipped for now.
+
+Order, with sizes:
+1. Resilient LL parsing (moderate, items 1-4 together about 4-6 h): recovery sets from follow sets, and
+   indentation-guided brace recovery; the tree stays complete and every byte is in some node.  Precedent: matklad
+   "Resilient LL Parsing Tutorial"; tree-sitter's cost-based recovery; rust-analyzer's parser.  Dependency: `syntax/`.
+   Verify: `./x next test charmc2/src/syntax`; every corpus rejection case still gets its expected problems and a sound
+   tree (`syntax.corpus_test`), plus new fixtures with a missing brace or paren in the middle of a file whose later
+   items parse as the same tree as without the error.  First step: list the parser's recovery points in
+   `syntax/TODO.md`, then one fixture for an unclosed `{`.
+2. Poison type audit (moderate): every error flows through one error type that suppresses follow-on diagnostics.
+   Precedent: rustc `TyKind::Error` / `ErrorGuaranteed`.  Dependency: `sema/`.  Verify: fixtures with one error whose
+   uses produce no second diagnostic; a lint (no baseline) that no diagnostic site returns a plain value.  First step:
+   grep the checker for sites that report and then return a real type.
+3. Dummy-identifier completion (small, about 1 lane): completion inserts a placeholder identifier at the cursor so
+   the file parses, then asks for the scope there.  Precedent: IntelliJ's `IntellijIdeaRulezzz`, rust-analyzer
+   (`completion` inserts `intellijRulezz`).  Dependency: item 1, `api/`.  Verify: completion fixtures on broken code.
+4. Deferred errors in dev builds (moderate): a dev build turns a broken item into a run-time trap through the existing
+   trap machinery (`driver/build/traps`), the build still reporting the diagnostics.  Precedent: GHC
+   `-fdefer-type-errors`.  Dependency: item 2.  Verify: a fixture whose broken function is never called runs and exits
+   0 with the diagnostic printed; calling it traps naming the diagnostic.  Release profiles refuse.
+5. Marked holes (big, several lanes): sema is total: every failed check yields a typed tree with a marked hole, and
+   later stages accept holes.  Precedent: Hazel, "Total Type Error Localization and Recovery with Holes" (POPL 2024),
+   Lean's `sorry`, GHC typed holes.  Rolled out one checker directory at a time; enforced by a lint, no ratchet:
+   every diagnostic site returns a marked result, landing with zero findings per directory it covers.  Dependency:
+   items 2 and 4.  Verify: the same corpus, a property test that a tree with holes lowers or is refused by name.
+   First step: define the hole node in `sema/tt` and make one checker (literals) produce it.
+
+### 9. Tools order
+
+`charmi code` first (`code/TODO.md`), then the daemon (opt-in; its output exactly equals a one-shot run's, checked in
+CI by running the matrix test both ways), then the language server and an MCP server in parallel.  MCP is a thin
+adapter over the `charmi code` verbs (one verb table), the language server a thin adapter over `api/`.  Precedent:
+rust-analyzer, gopls (daemon mode), Go's `gopls` MCP.  Verify: the matrix test of area 6.
+
+### 10. Language server definition of done
+
+The language server is not done until the VS Code extension in `editors/vscode/` runs against it and its tests pass,
+landed with it or in the very next lane: binary name `charmi`, the advertised features, settings, the spawn path,
+the snapshot and regen tests (`./x regen`), the vsix build.  First step: list in the extension which server
+features, settings and the spawn command it assumes today (`editors/vscode/src`, `package.json`).

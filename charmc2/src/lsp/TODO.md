@@ -42,3 +42,10 @@ session, converted to the protocol's shapes.
 
 Nothing implemented; it follows `code/` (shared daemon and transaction code).  First step: transport, document
 overlay and `initialize` generated from the method table, with diagnostics as the first feature.
+
+## Definition of done (`charmc2/ROADMAP.md` area 10)
+
+The language server is done only when the VS Code extension in `editors/vscode/` uses it and its tests pass: binary
+name `charmi`, the features, settings, spawn path, snapshot and regen tests, the vsix build.  Same landing or the next lane.
+It follows the error-tolerant analysis of `ROADMAP.md` area 8 and the `charmi code` and daemon work (`code/TODO.md`).
+Dummy-identifier completion on broken code (IntelliJ, rust-analyzer) is its first completion feature.

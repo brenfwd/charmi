@@ -52,3 +52,8 @@ Nothing implemented.  Order: `api/` queries, `fmt` and `lint` (the fix engine), 
 (downstream migrations at the cutover are inline `charmi code fix` rules), `doc`, the daemon, MCP, then `lsp/`.
 Precedent: rust-analyzer, `cargo fix`, gopls.  First step: the verb table with `find` over a session, then `fix`
 applying one lint's edits as a transaction with `undo`.
+
+## Tools order (`charmc2/ROADMAP.md` area 9)
+
+`charmi code` first, then the daemon (opt-in; output exactly equal to a one-shot run, checked in CI), then the
+language server and an MCP server in parallel; MCP is a thin adapter over the verb table.
