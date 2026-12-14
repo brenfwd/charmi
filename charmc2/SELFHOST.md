@@ -4,6 +4,10 @@ Measured with `CHARMC_SURVEY=1 charmc check src/main.charmi` in `charmc2/` (tip 
 13,335 roots (the compiler's 10,7xx functions plus the std it loads), 7,641 clean, 34 reasons.  A root counts
 once, under the first stop it meets; one cause often stops many roots, so the counts are weights, not distinct bugs.
 
+NOTE: `charmc check` finds `std` only through `CHARMI_STDLIB` (an unset one gives N0201 for every `import std..` and
+about 4,800 fewer roots, and the "layout: the error type" stops follow those failed imports).  Survey with
+`CHARMI_STDLIB=$PWD/std` for the real picture (13,357 roots, 8,276 clean, 33 reasons at the time of the fixes below).
+
 ## Groups, largest first
 
 | Roots | Reason | Owner | Root cause found |
