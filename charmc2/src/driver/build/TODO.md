@@ -205,7 +205,6 @@ Each is a named gap a program can reach today; the row names its message, files 
 `charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
 
 - "a function value in a frozen object": not handled yet (object); owner: `driver/build`.
-- "the native back end for a generic instance": not handled yet (object); owner: `driver/build`.
 
 ## LLVM back end in the driver (what remains)
 
