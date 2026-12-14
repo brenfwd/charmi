@@ -36,6 +36,7 @@ import sema.ctx.expect.Expect
 import sema.queries.const_value.ConstKey
 import sema.queries.const_value.ConstValue
 import sema.queries.key.DeclKey
+import sema.queries.key.Item
 import sema.queries.lookup.Meaning
 import sema.queries.signature.FnSig
 import sema.queries.signature.Signature
@@ -48,11 +49,13 @@ import sema.tt.ids.NodeId
 import sema.tt.node.Const
 import sema.tt.node.Load
 import sema.tt.node.Use
+import sema.tyexpr.declared.written_type
 import sema.tyexpr.names.primitive
 import syntax.tree.Node
 import types.key.ERROR
 import types.key.FnKey
 import types.key.FnValue
+import types.key.InstanceKey
 import types.key.Param
 import types.key.TypeId
 import types.key.ValueId
@@ -124,7 +127,7 @@ fn item_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     if primitive(cx.host().symbols.text(name)) is Some(_) { return type_value(cx, at, want) }
     let module = cx.module()
     match cx.lookup(module, name)? {
-        .Decl(decl) => decl_value(cx, at, decl, want),
+        .Decl(decl) => decl_value(cx, at, decl, None, want),
         .Module(_) => Err(cx.unimplemented("a module named as a value")),
         .Builtin(id) => builtin_value(cx, at, id, want),
         .None(why, candidates) => {
@@ -142,8 +145,15 @@ fn name_of(cx: &Cx, at: Node) Stop!Sym {
     cx.ctx().symbols.intern(syn.token_text(tok))
 }
 
-// The declaration `decl` named as a value.
-pub fn decl_value(@noescape cx: &mut Cx, at: Node, decl: DeclId, want: Expect) Stop!NodeId {
+// The declaration `decl` named as a value; `owner` is the type it was named on (`Self.N`), whose type
+// function's arguments a constant inside that function reads.
+pub fn decl_value(
+    @noescape cx: &mut Cx,
+    at: Node,
+    decl: DeclId,
+    owner: ?TypeId,
+    want: Expect,
+) Stop!NodeId {
     let kind = cx.host().decl_map.kind(decl)
         ?? return Err(cx.unimplemented("an item no file declares, as a value"))
     let (ty, value) = match kind {
@@ -154,7 +164,7 @@ pub fn decl_value(@noescape cx: &mut Cx, at: Node, decl: DeclId, want: Expect) S
             constant
         },
         .Const => {
-            let Some(constant) = constant_value(cx, decl)? else { return cx.error_node(at) }
+            let Some(constant) = constant_value(cx, decl, owner)? else { return cx.error_node(at) }
             constant
         },
         .Family | .Test | .Bench | .Fuzz | .Comptime | .Closure | .LocalConst | .TypeBody => {
@@ -192,9 +202,24 @@ pub fn fn_type(ctx: &Ctx, decls: &Decls, pool: &Pool, sig: &FnSig) Stop!?TypeId 
     Ok(Some(pool.intern_type(ctx, decls, .Fn(key))?))
 }
 
+// What evaluates the constant `decl`: it alone, or, when it is written inside a type function and named
+// on a type that function made, the instance the type's arguments make (the constant reads them).  A
+// constant that is a type body is a nominal type of its own.
+fn constant_item(cx: &Cx, decl: DeclId, owner: ?TypeId) Stop!Item {
+    let host = cx.host()
+    let Some(ty) = owner else { return Ok(Item.Decl(decl)) }
+    let Some(up) = host.decls.parent(decl) else { return Ok(Item.Decl(decl)) }
+    if host.decl_map.kind(up) != Some(.Fn) { return Ok(Item.Decl(decl)) }
+    let .Nominal(key) = cx.pool().type_key(ty) else { return Ok(Item.Decl(decl)) }
+    if key.decl != up or written_type(cx.db(), decl)? is Some(_) { return Ok(Item.Decl(decl)) }
+    let made = InstanceKey { template: decl, args: key.args }
+    Ok(Item.Instance(host.pool.intern_instance(host.decls, made)?))
+}
+
 // The frozen value of the constant `decl`; `None` when its evaluation failed (it reported why).
-fn constant_value(cx: &Cx, decl: DeclId) Stop!?(TypeId, ValueId) {
-    let found = cx.db().get(ConstValue, ConstKey.value_of(.Decl(decl)))?
+fn constant_value(cx: &Cx, decl: DeclId, owner: ?TypeId) Stop!?(TypeId, ValueId) {
+    let item = constant_item(cx, decl, owner)?
+    let found = cx.db().get(ConstValue, ConstKey.value_of(item))?
     let Some(value) = found.value else { return Ok(None) }
     Ok(Some((found.ty, value)))
 }
