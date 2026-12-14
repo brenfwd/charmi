@@ -41,22 +41,28 @@ Left, in order (each is a named stop today):
    (`body/region.charmi`; the index walks its arms as type expressions, so they bind nothing), `comptime for` and
    `inline for` over a frozen array or slice (the pattern is one name or `_`; each round is checked with the name bound as
    a constant; `break` / `continue` inside are not supported); fixture `sema/wire/fixtures/typevalues.src`.  Left in
-   it: a tuple pattern (`comptime for (i, v) in xs.enumerate()`), a slice that does not start at its object, template-mode
-   regions.
+   it: a slice that does not start at its object, template-mode regions.  Done since: `comptime for (k, f) in
+   xs.enumerate()` (the pair pattern over `.enumerate()`, unrolled; fixture `reflection.src`).
 4. Host (`host.charmi`): `answer` done for `@compile_error` / `@compile_error_at` (C0005, `builtin_ops`: a call of
    a path of the package `builtin`, answered as a body-less function; a macro body's `@compile_error` fires when
    the run reaches it, not at check), `std.target` facts (`target_facts`: `arch`, `os`, `cpu`, `is_static`;
    `has_feature` now too: `target_facts.feature_fact`, T1007 for an unknown name, fixture `target_facts.src`),
    `code.span` / `code.to_text()` (`macro/meta`), `@type_of(x)` (checker).  Types as values are done: a primitive
-   type's name read as a value (`body/names.charmi`), `==` / `!=` on `type` (`body/equality.charmi`).  Left: reflection
-   (`T.fields`, `T.variants`, `kind_of`, `size`, ...: none of the members exists; `Field`, `Variant` and `TypeKind` are
-   prelude names with no declaration behind them, so they need compiler-declared types in the way `TargetArch` is
-   served, then rows frozen as aggregates for `comptime for` to walk), `@caller_span`, `@This` (the bodies' type sites
-   have no `Self` yet: `written.type_of` passes `self_type: None`), `@call`, `instance`, `vtable`, machine ops,
-   `@compile_error_at` outside a macro body (its first argument is a type, a row or a span: needs the declaration's
-   position; a region would take the same host call), `@compile_warning` at run time (`interp.host.Answer` has no
-   warning answer, and `message()` already reports it when the body is checked).  A type-valued constant is not printed
-   by the fixtures (`wire/fixtures_test.one` skips every constant with a declared type).
+   type's name read as a value (`body/names.charmi`), `==` / `!=` on `type` (`body/equality.charmi`).  Reflection:
+   `name`, `kind_of`, `fields`, `variants` of a type known at check time (`body/reflect.charmi`, `reflect_rows.charmi`:
+   a primitive's or declared type's name, a compile-time parameter, a loop variable, a written type `(?u8)`, `f.ty`,
+   `@This()`), with `TypeKind`, `Field` and `Variant` declared by the loader in `std.meta` (`sema/builtin/meta_types`,
+   `driver/session/served`) and named by the prelude; fixture `reflection.src`.  `@This()` as a value (`this_type.src`),
+   `@caller_span()` and `@compile_error_at(at, ..)` in any compile-time code (`error_at.src`; regions and constants run
+   with `std.meta`'s answers, `wire/meta_eval`).  Left: a `Span` is not placed, so a `@compile_error_at` and a
+   `@caller_span()` report at the call that reached them, and a field row, a type or a reference as `at` is the same;
+   `Wrap(u32).name` (a type function call as a base), `x.variants[0].payload.size` (a row read through an index),
+   `decls`, `has`, `satisfies`, `child`, `params`, `result`, `lanes`, `unit` and the float and distinct members;
+   the doc text of a row (`doc` is empty) and the N0004 wording for a member that does not apply (`u8.fields`);
+   `T.fields` in a definition check of a generic (template regions are skipped), `@call`, `instance`, `vtable`,
+   machine ops, `@compile_warning` at run time (`interp.host.Answer` has no warning answer, and `message()` already
+   reports it when the body is checked).  A type-valued constant is not printed by the fixtures
+   (`wire/fixtures_test.one` skips every constant with a declared type).
 5. B0003 of a region's lowering is dropped in `Regions.evaluate_tree` (probe `sema/wire/fixtures/lowering.src`: the
    one in the region is still reported once, by the item's own lowering); deferred groups run unconditionally
    (`Reach` doc); closures at compile time need `type_of_decl` of a closure.  The borrow analyses (B0001) are not run
