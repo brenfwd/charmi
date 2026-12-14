@@ -260,14 +260,31 @@ fn classify(
 
 // Whether the call writes the comptime arguments.
 fn is_explicit(@noescape cx: &mut Cx, site: &Site) Stop!bool {
-    var runtime: usize = 0
-    for kind in site.kinds { if kind is .Runtime { runtime += 1 } }
-    if site.args.len > runtime { return Ok(true) }
+    if site.args.len > written_count(site) { return Ok(true) }
     let Some(first) = site.args.get(0) else { return Ok(false) }
     if site.kinds.get(0) is Some(kind) and (*kind is .Type or *kind is .Bounded(_)) {
         return names_a_type(cx, *first)
     }
     Ok(false)
+}
+
+// The number of arguments the omitted form writes: those of the run-time parameters and of the compile-time
+// parameters that are values (the type parameters are the ones left out).
+fn written_count(site: &Site) usize {
+    var count: usize = 0
+    for kind in site.kinds { if kind is .Runtime or kind is .Value(_) { count += 1 } }
+    count
+}
+
+// The kind of the parameter the `n`th argument of the omitted form is for.
+fn written_kind(site: &Site, n: usize) ?Kind {
+    var seen: usize = 0
+    for kind in site.kinds {
+        if not (kind is .Runtime or kind is .Value(_)) { continue }
+        if seen == n { return Some(kind) }
+        seen += 1
+    }
+    None
 }
 
 // Whether the argument `node` is written as a type: a type constructor of the language, a name of
@@ -523,17 +540,21 @@ fn matched_help(@noescape cx: &mut Cx, alloc: Allocator, site: &Site, given: usi
 
 // The omitted form: the run-time arguments are checked first and give the type parameters.
 fn omitted(@noescape cx: &mut Cx, site: &Site, plan: &mut Planned) Stop!bool {
-    var runtime_count: usize = 0
-    for kind in site.kinds { if kind is .Runtime { runtime_count += 1 } }
-    if site.args.len > runtime_count or (site.args.len == 0 and runtime_count > 0) {
-        return missing(cx, site, 0)
-    }
+    let count = written_count(site)
+    if site.args.len > count or (site.args.len == 0 and count > 0) { return missing(cx, site, 0) }
+    let later = defers_values(cx, site, plan)?
+    defer var fixed = List(Given).init(site.alloc)
     defer var types = List(?TypeId).init(site.alloc)
     // An argument that takes its type from its parameter (`None`) is checked with the instance's
     // signature, after the arguments before it have named the type parameters; so are the ones
     // after it (a checked argument is always a prefix of the list).
     var postponed = false
-    for arg in site.args {
+    for (at, arg) in site.args.enumerate() {
+        if written_kind(site, at) is Some(.Value(ty)) {
+            fixed.push(value_argument(cx, arg, ty, later)?)?
+            continue
+        }
+        plan.runtime.push(arg)?
         if postponed or is_bare_none(cx, arg) {
             postponed = true
             types.push(None)?
@@ -545,10 +566,9 @@ fn omitted(@noescape cx: &mut Cx, site: &Site, plan: &mut Planned) Stop!bool {
         plan.checked.push(node)?
         types.push(if ty == COMPTIME_INT or ty == COMPTIME_FLOAT { None } else { Some(ty) })?
     }
-    plan.runtime.extend_from_slice(site.args)?
     defer var inferred = List(?TypeId).init(site.alloc)
     if not read_types(cx, site, types.as_slice(), &mut inferred)? { return Ok(false) }
-    plan_omitted(cx, site, inferred.as_slice(), plan)
+    plan_omitted(cx, site, inferred.as_slice(), fixed.as_slice(), plan)
 }
 
 // The `n`th argument, checked before its type parameter is known: a closure literal for a
@@ -767,12 +787,21 @@ fn plan_omitted(
     @noescape cx: &mut Cx,
     site: &Site,
     inferred: []?TypeId,
+    fixed: []Given,
     plan: &mut Planned,
 ) Stop!bool {
     let host = cx.host()
     var seen: usize = 0
+    var written: usize = 0
     for (i, kind) in site.kinds.enumerate() {
         if kind is .Runtime { continue }
+        // A value parameter takes the argument written for it.
+        if kind is .Value(_) and fixed.get(written) is Some(given) {
+            written += 1
+            seen += 1
+            if not plan.record(*given)? { return Ok(false) }
+            continue
+        }
         let ty = *(inferred.get(seen)
             ?? return Err(
                 cx
