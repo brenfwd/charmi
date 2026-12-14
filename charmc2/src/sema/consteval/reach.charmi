@@ -36,9 +36,11 @@ import sema.queries.facts.cover_pool
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
 import sema.queries.key.Item
+import sema.queries.signature.FnSig
 import sema.queries.signature.Signature
 import sema.query.db.Db
 import types.facts.Table
+import std.sync.Atomic
 import types.key.FnRef
 import types.key.ValueId
 
@@ -64,6 +66,9 @@ pub const Reach = linear struct {
     pub failed: bool,
     /// The functions the caller answers: they have no code in the set.
     answers: ?dyn &Answers,
+    /// The function a run named that the set lacks, as its number plus one (0: none), written
+    /// through `&` by the host while the interpreter runs.
+    wanted: Atomic(u32),
 
     /// An empty set over the functions `roots`; its tables are allocated from `alloc`.
     pub fn init(alloc: Allocator, roots: []Function) Reach {
@@ -77,6 +82,7 @@ pub const Reach = linear struct {
             covered: Covered.NONE,
             failed: false,
             answers: None,
+            wanted: Atomic(u32).init(0),
         }
     }
 
@@ -102,11 +108,28 @@ pub const Reach = linear struct {
             covered: _,
             failed: _,
             answers: _,
+            wanted,
         } = self
+        wanted.deinit()
         places.deinit()
         defers.drain_into(fn (decisions) { decisions.deinit() })
         names.deinit()
         facts.deinit()
+    }
+
+    /// Notes that the run named `name`, a function the set lacks: `include` it and run again.
+    pub fn want(self: &Reach, name: ValueId) void {
+        self.wanted.store(name.raw() + 1, .Relaxed)
+    }
+
+    /// Whether the last run named a function the set lacks.
+    pub fn has_wanted(self: &Reach) bool { self.wanted.load(.Relaxed) != 0 }
+
+    /// The function the last run named that the set lacks, once.
+    pub fn take_wanted(self: &Reach) ?ValueId {
+        let number = self.wanted.swap(0, .Relaxed)
+        if number == 0 { return None }
+        ValueId.try_from(number - 1)
     }
 
     /// The position of the function `name` in the set.
@@ -183,7 +206,8 @@ pub const Reach = linear struct {
                 if self.answers is Some(answers) and answers.answers(decl) { return Ok() }
                 let host = db.host()
                 if op_of(host.decls, host.symbols, decl)? is Some(_) { return Ok() }
-                if not db.get(Signature, DeclKey.from(decl))?.has_body { return Ok() }
+                let sig = db.get(Signature, DeclKey.from(decl))?
+                if not sig.has_body or is_template(sig) { return Ok() }
                 Item.Decl(decl)
             },
             .Instance(instance) => Item.Instance(instance),
@@ -200,6 +224,14 @@ pub const Reach = linear struct {
         }
         Ok()
     }
+}
+
+// Whether a call of the function names an instance the run makes (`Host.instance`): it has
+// compile-time parameters and is no macro, whose code arguments are its run's own.
+fn is_template(sig: &FnSig) bool {
+    if sig.is_macro { return false }
+    for param in sig.params { if param.is_comptime { return true } }
+    false
 }
 
 // The functions of `code` the interpreter runs: its own set when it has one.
