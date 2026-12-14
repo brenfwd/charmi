@@ -153,13 +153,20 @@ N0001 on `TargetOs`:
   `runtime/start.charmi` writes its tables with `[_]` and picks its CPU detection with `comptime if target.is_x86_64()`.
   The `a64_features` branch compiles for aarch64 (not run here).
 - Done: a bare `.Variant` beside an operand of an enum type takes its type (`c == .Green`), on either side (`body/ops`).
-- Stop now: `std.heap.gpa::platform_stats`: "an intrinsic call with this parameter" (`sema/body/host_call.charmi`
-  `op_call`): `sys.atomic_load(usize, p, order)` has a `comptime T: type` parameter, and `shape_type` knows no `Type`,
-  `OfT`, `PtrOfT` or `PtrMutOfT` shape.  Owner: `sema/body` (calls) and the lowering of `Callee.Intrinsic` with a type.
-- Known, not on the hello path: `target.arch == .X86_64` at compile time stops in the interpreter ("a vector operation on a
-  value of no vector type": `interp/decode.charmi` `.Binary` takes a `Tagged` payload-free enum, whose shape is no
-  `Scalar`, for a vector; CIR says `Eq` takes a payload-free enum).  `std.build.profile_of` matches a `u8` against module
-  constants (`RAW_DEBUG => ..`): the pattern binds the name (T0203 on the second arm; `sema/pattern`, constant-name
-  patterns).  `build.Profile.Debug` written through a module name is "a module or a type member named as a value".
-  `const ROWS: [_]T = [..]` used from a function of the body fixtures' harness reports "depends on itself" (the stand-in
-  `const_value`; the driver builds it).
+- Done: an intrinsic with a `comptime T: type` parameter (`sys.atomic_load(usize, p, order)`): `body/host_call.charmi`
+  `op_call` takes the type, makes the `OfT`, `PtrOfT`, `PtrMutOfT`, `SliceOfT` and `MutSliceOfT` shapes of it, drops it
+  from the operands and folds a compile-time number (the ordering) to its constant.  A `pub(package) extern "c" { .. }`
+  block gives its functions its visibility (`index/items`).  A `let` that destructures a linear struct or tuple
+  consumes it whatever its fields bind (`sema/lower/pattern`).  `lir/lower_system` lowers `bench.state`,
+  `heap.process_state`, `heap.c_state`, `heap.tls_stripe`, `fiber.tls_slot` (zeroed shared data), `heap.c_free`,
+  `heap.c_max_align`, `sys.errno_location` and `valgrind.request`.  The real-std `Hello` program builds and runs
+  (`build_test` "a real-std main writes Hello to standard output").
+- Done: `target.arch == .X86_64` at compile time (`interp/decode` compares the tag of a payload-free enum);
+  a module constant in a match pattern is compared (`sema/pattern/check` `constant_pattern`: an integer or `bool`
+  constant of the matched type); `build.Profile.Debug` written through a module name is a value (`body/modpath`).
+- Not lowered yet by the native back end (stop "an intrinsic whose run-time symbol is not named yet"): `sys.c_layout`,
+  `sys.spawn_addchdir`, `arch.cpu_has`, `bench.keep_addr` and the other `x86.*`, `aarch64.*` operations.
+- Open: the analyses' diagnostics of a function stop the build as one "not implemented" line without the diagnostic
+  or the function (`build/analyze.charmi`): render them.
+- Open: `const ROWS: [_]T = [..]` used from a function of the body fixtures' harness reports "depends on itself" (the
+  stand-in `const_value`; the driver builds it).

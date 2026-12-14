@@ -70,6 +70,106 @@ pub fn fold_ints(op: BinaryOp, a: i128, b: i128, kind: ?IntKind) Folded {
     }
 }
 
+/// What folding on sign and 128-bit magnitude gives: a `comptime_int` operand beyond `i128` (up to
+/// `u128.MAX`, as the literal of a `u128` bound), and a result that needs no more than 128 bits.
+pub const WideFolded = enum {
+    Value(Num),
+    Truth(bool),
+    /// Not defined at compile time (a zero divisor).
+    Runtime,
+    /// The result, or an operand of a bit operator, needs more than 128 bits.
+    TooWide,
+}
+
+/// `a op b` for two `comptime_int`s of at most 128 bits of magnitude (`Num.is_wide` is false).
+pub fn fold_wide(op: BinaryOp, a: &Num, b: &Num) WideFolded {
+    match op {
+        .Add | .AddWrap => add_signed(a, b.negative, b.low),
+        .Sub | .SubWrap => add_signed(a, not b.negative and b.low != 0, b.low),
+        .Mul | .MulWrap => match a.low.checked_mul(b.low) {
+            Some(m) => signed(a.negative != b.negative, m),
+            None => .TooWide,
+        },
+        .Div => if b.low == 0 { .Runtime } else { signed(a.negative != b.negative, a.low / b.low) },
+        .Rem => if b.low == 0 { .Runtime } else { signed(a.negative, a.low % b.low) },
+        .BitAnd | .BitOr | .BitXor => bits_of(op, a, b),
+        .Shl | .ShlMask => shift_wide(a, b, true),
+        .Shr | .ShrMask => shift_wide(a, b, false),
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => .Truth(compare_wide(op, a, b)),
+    }
+}
+
+// The number of sign `negative` and magnitude `low` (zero has no sign).
+fn signed(negative: bool, low: u128) WideFolded {
+    .Value(Num { negative: negative and low != 0, low, limbs: &[] })
+}
+
+// `a` plus the number of sign `negative` and magnitude `low`.
+fn add_signed(a: &Num, negative: bool, low: u128) WideFolded {
+    if a.negative == negative {
+        let Some(sum) = a.low.checked_add(low) else { return .TooWide }
+        return signed(negative, sum)
+    }
+    if a.low >= low { return signed(a.negative, a.low - low) }
+    signed(negative, low - a.low)
+}
+
+// A bit operator on two numbers that are not negative; a negative one is in two's complement
+// without bound, which needs more than the magnitude.
+fn bits_of(op: BinaryOp, a: &Num, b: &Num) WideFolded {
+    if a.negative or b.negative { return .TooWide }
+    let low = match op {
+        .BitAnd => a.low & b.low,
+        .BitOr => a.low | b.low,
+        _ => a.low ^ b.low,
+    }
+    signed(false, low)
+}
+
+// A shift of a `comptime_int`: a left shift is exact while it fits, a right shift rounds towards
+// negative infinity.
+fn shift_wide(a: &Num, b: &Num, left: bool) WideFolded {
+    if b.negative or b.low >= WORD_BITS as u128 {
+        if b.negative or left {
+            return if a.low == 0 and not b.negative { signed(false, 0) } else { .TooWide }
+        }
+        return if a.negative and a.low != 0 { signed(true, 1) } else { signed(false, 0) }
+    }
+    let amount = b.low.truncate(u32)
+    if left {
+        let moved = a.low.shl_wrapping(amount)
+        return if moved.shr_wrapping(amount) == a.low {
+            signed(a.negative, moved)
+        } else {
+            .TooWide
+        }
+    }
+    let kept = a.low.shr_wrapping(amount)
+    let dropped = a.low != kept.shl_wrapping(amount)
+    signed(a.negative, if a.negative and dropped { kept + 1 } else { kept })
+}
+
+// The comparison `op` of two numbers.
+fn compare_wide(op: BinaryOp, a: &Num, b: &Num) bool {
+    let order = if a.negative != b.negative {
+        if a.negative { -1 } else { 1 }
+    } else if a.low == b.low {
+        0
+    } else if (a.low < b.low) != a.negative {
+        -1
+    } else {
+        1
+    }
+    match op {
+        .Eq => order == 0,
+        .Ne => order != 0,
+        .Lt => order < 0,
+        .Le => order <= 0,
+        .Gt => order > 0,
+        _ => order >= 0,
+    }
+}
+
 fn exact(value: ?i128) Folded {
     match value {
         Some(v) => .Value(v),
@@ -174,6 +274,18 @@ test "integers fold exactly, sized ones wrap where the operator wraps" {
     expect fold_ints(.Lt, 1, 2, None) == Folded.Truth(true)
     testing.expect_eq(-6i128, not_int(5, None))?
     testing.expect_eq(250i128, not_int(5, Some(.U8)))?
+}
+
+test "numbers up to 128 bits of magnitude fold by sign and magnitude" {
+    let top = Num.small(340282366920938463463374607431768211455)
+    let one = Num.small(1)
+    expect fold_wide(.Add, &top, &one) == WideFolded.TooWide
+    expect fold_wide(.Sub, &top, &one) ==
+        WideFolded.Value(Num.small(340282366920938463463374607431768211454))
+    expect fold_wide(.Lt, &one, &top) == WideFolded.Truth(true)
+    expect fold_wide(.Shr, &top, &Num.small(127)) == WideFolded.Value(one)
+    expect fold_wide(.Shl, &one, &Num.small(128)) == WideFolded.TooWide
+    expect fold_wide(.Div, &top, &Num.small(0)) == WideFolded.Runtime
 }
 
 test "a literal's number is an i128 when it fits one" {
