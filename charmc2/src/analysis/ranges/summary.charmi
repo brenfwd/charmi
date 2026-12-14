@@ -27,6 +27,10 @@
 // A callee without a summary (an indirect call, a method of a view, a `declare`d function) is
 // `Unknown`, writes `All` through every argument, and may trap.
 
+import base.bytes
+import base.bytes.Cursor
+import base.stop.Stop
+import std.testing
 import types.key.ValueId
 
 // The order of the kinds of steps in `Step.key`.
@@ -64,6 +68,15 @@ pub const Step = enum {
             .Elem(n) => (StepOrder.Elem as u8, n, 0),
             .Deref => (StepOrder.Deref as u8, 0, 0),
         }
+    }
+
+    /// The step whose `key` is `(kind, first, second)`.
+    pub fn from_key(kind: u8, first: u32, second: u32) ?Step {
+        if kind == StepOrder.Len as u8 { return Some(.Len) }
+        if kind == StepOrder.Field as u8 { return Some(.Field(first)) }
+        if kind == StepOrder.Payload as u8 { return Some(.Payload(first, second)) }
+        if kind == StepOrder.Elem as u8 { return Some(.Elem(first)) }
+        if kind == StepOrder.Deref as u8 { Some(.Deref) } else { None }
     }
 
     /// True when `self` sorts before `other`.
@@ -176,12 +189,113 @@ pub const RangeSummary = struct {
     pub fn written(self: &RangeSummary) []ParamPath {
         self.paths.slice(0, self.count as usize) ?? &[]
     }
+
+    /// Appends the summary's bytes: a cache entry holds them (`load` reads them back).
+    pub fn save(self: &RangeSummary, out: &mut List(u8)) Stop!void {
+        match self.result {
+            .Unknown => out.push(RESULT_UNKNOWN)?,
+            .Field(place) => {
+                out.push(RESULT_FIELD)?
+                put_place(out, place)?
+            },
+            .LenOf(place) => {
+                out.push(RESULT_LEN_OF)?
+                put_place(out, place)?
+            },
+            .Below(index) => {
+                out.push(RESULT_BELOW)?
+                bytes.put_u32(out, index)?
+            },
+        }
+        out.push(if self.traps { 1 } else { 0 })?
+        bytes.put_u64(out, self.all)?
+        out.push(self.count)?
+        for place in self.written() { put_place(out, place)? }
+        Ok()
+    }
+
+    /// The summary `save` wrote; `None` when `input` is not exactly one.
+    pub fn load(input: []u8) ?RangeSummary {
+        var cursor = Cursor.init(input)
+        let result = match cursor.u8()? {
+            RESULT_UNKNOWN => Result.Unknown,
+            RESULT_FIELD => Result.Field(read_place(&mut cursor)?),
+            RESULT_LEN_OF => Result.LenOf(read_place(&mut cursor)?),
+            RESULT_BELOW => Result.Below(cursor.u32()?),
+            _ => return None,
+        }
+        var summary = RangeSummary.empty(result, cursor.u8()? == 1)
+        summary.all = cursor.u64()?
+        let count = cursor.u8()? as usize
+        if count > WRITE_PATHS { return None }
+        for _ in 0..count {
+            let place = read_place(&mut cursor)?
+            summary.write(place.index, place.path.steps())
+        }
+        if cursor.is_done() { Some(summary) } else { None }
+    }
+}
+
+// The tags of `Result` in a saved summary.
+const RESULT_UNKNOWN: u8 = 0
+const RESULT_FIELD: u8 = 1
+const RESULT_LEN_OF: u8 = 2
+const RESULT_BELOW: u8 = 3
+
+// Appends a place: the parameter, the step count and each step as its `key` triple.
+fn put_place(out: &mut List(u8), place: ParamPath) Stop!void {
+    bytes.put_u32(out, place.index)?
+    out.push(place.path.count)?
+    for step in place.path.steps() {
+        let (kind, first, second) = step.key()
+        out.push(kind)?
+        bytes.put_u32(out, first)?
+        bytes.put_u32(out, second)?
+    }
+    Ok()
+}
+
+// A place `put_place` wrote.
+fn read_place(cursor: &mut Cursor) ?ParamPath {
+    let index = cursor.u32()?
+    let count = cursor.u8()? as usize
+    if count > PATH_STEPS { return None }
+    var steps = [Step.Len] ** PATH_STEPS
+    for at in 0..count {
+        let kind = cursor.u8()?
+        let first = cursor.u32()?
+        let second = cursor.u32()?
+        *steps.get_mut(at)? = Step.from_key(kind, first, second)?
+    }
+    let (path, _) = Path.cut(steps.slice(0, count)?)
+    Some(ParamPath { index, path })
 }
 
 /// Where a function's analysis finds the summaries of the functions it calls.
 pub const Callees = interface {
     /// The summary of the function `callee`; `None` when there is none (a `declare`d function).
     fn summary(self: &Self, callee: ValueId) ?RangeSummary
+}
+
+test "a summary reads back what it saved, and no other bytes" (alloc: Allocator) {
+    let place = ParamPath { index: 1, path: Path.cut(&[Step.Deref, .Payload(2, 3)]).0 }
+    var summary = RangeSummary.empty(.LenOf(place), true)
+    summary.write(0, &[Step.Deref, .Elem(3), .Len])
+    summary.write(1, &[])
+    summary.write_all(2)
+    for each in [summary, RangeSummary.unknown(), RangeSummary.empty(.Below(4), false)] {
+        var saved = List(u8).init(alloc)
+        defer saved.deinit()
+        each.save(&mut saved)?
+        let back = RangeSummary.load(saved.as_slice()) ?? return Err(.Bug)
+        var again = List(u8).init(alloc)
+        defer again.deinit()
+        back.save(&mut again)?
+        testing.expect_eq([]u8, saved.as_slice(), again.as_slice())?
+        testing.expect(RangeSummary.load(saved.as_slice().slice(0, saved.len() - 1) ?? "") is None)?
+        saved.push(0)?
+        testing.expect(RangeSummary.load(saved.as_slice()) is None)?
+    }
 }
 
 /// Callees with no summary at all: every call is unknown.

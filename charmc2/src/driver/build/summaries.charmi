@@ -1,0 +1,195 @@
+// driver.build.summaries: the range summaries of a program's functions, and the order that makes
+// them: callees first.
+//
+// Exports, each imported by name (`import driver.build.summaries.Summaries`): `Summaries`,
+// `callee_first`, `callee_digest`.
+//
+// A caller's range analysis knows a call by its callee's `RangeSummary` (5.3: the result of
+// `xs.len()` is the length of `xs`, so `for i in 0..xs.len() { xs[i] }` is in range), so a function
+// is analyzed after the functions it calls.  `callee_first` is a depth-first post-order over the
+// direct calls, started from each function in the program's order: deterministic, and a call that
+// closes a cycle reaches a function whose summary is not made yet, which the analysis takes as
+// unknown (the sound answer; 5.3 "recursion").  `Summaries` is the table the analysis reads through
+// `analysis.ranges.summary.Callees`.  A function's cache entry is keyed by `callee_digest`, the
+// summaries it read, so a callee whose summary changes analyzes its callers again and one whose body
+// changes without changing its summary does not.  Precedent: rustc's per-function MIR queries read
+// each callee's summary query (inline cost, `fn_sig`) and are re-run only when it changes.
+
+import analysis.ranges.summary.RangeSummary
+import base.ctx.Ctx
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import base.testctx.TestCtx
+import cir.func.Function
+import cir.types.Types
+import std.collections.Map
+import std.testing
+import types.key.ValueId
+
+/// The summaries made so far, by function.
+pub const Summaries = linear struct {
+    made: Map(ValueId, RangeSummary),
+
+    /// No summary.
+    pub fn init(alloc: Allocator) Summaries {
+        Summaries { made: Map(ValueId, RangeSummary).init(alloc) }
+    }
+
+    /// Frees the table.
+    pub fn deinit(self: Summaries) void {
+        let Summaries { made } = self
+        made.deinit()
+    }
+
+    /// Records the summary of `function`.
+    pub fn record(self: &mut Summaries, function: ValueId, summary: RangeSummary) Stop!void {
+        _ = self.made.insert(function, summary)?
+        Ok()
+    }
+
+    /// The summary of `callee`; `None` while it is not made (a call that closes a cycle) or for a
+    /// function without a body (the `Callees` member).
+    pub fn summary(self: &Summaries, callee: ValueId) ?RangeSummary {
+        let found = self.made.get(&callee)?
+        Some(*found)
+    }
+}
+
+// The functions `function` calls directly, in the order of the calls.
+fn direct_callees(function: &Function, out: &mut List(ValueId)) Stop!void {
+    for id in function.insts().iter() {
+        let .Call(call) = function.inst(id) else { continue }
+        if call.callee is .Direct(target) { out.push(target)? }
+    }
+    Ok()
+}
+
+/// The indices of `functions` in an order that puts each function after the functions it calls
+/// (those a cycle lets it), appended to `out`.
+pub fn callee_first(ctx: &Ctx, functions: []&Function, out: &mut List(usize)) Stop!void {
+    let alloc = ctx.alloc()
+    var position = Map(ValueId, usize).init(alloc)
+    defer position.deinit()
+    for (at, function) in functions.enumerate() { _ = position.insert(function.name, at)? }
+    var calls = List(List(usize)).init(alloc)
+    defer calls.deinit()
+    for function in functions {
+        var named = List(ValueId).init(alloc)
+        defer named.deinit()
+        direct_callees(function, &mut named)?
+        var targets = List(usize).init(alloc)
+        errdefer targets.deinit()
+        for callee in named.as_slice() {
+            if position.get(&callee) is Some(at) { targets.push(*at)? }
+        }
+        calls.push(targets)?
+    }
+    let walked = walk(ctx, calls.as_slice(), out)
+    let rest = for targets in calls.drain() { targets.deinit() }
+    rest.free_empty()
+    walked
+}
+
+// One open function of the walk and the next of its calls to follow.
+const Open = struct {
+    at: usize,
+    next: usize,
+}
+
+// Appends the post-order of the call lists `calls` to `out`, an explicit stack for any depth.
+fn walk(ctx: &Ctx, calls: []List(usize), out: &mut List(usize)) Stop!void {
+    let alloc = ctx.alloc()
+    var seen = List(bool).init(alloc)
+    defer seen.deinit()
+    for _ in calls { seen.push(false)? }
+    var stack = List(Open).init(alloc)
+    defer stack.deinit()
+    for first in 0..calls.len {
+        if open(&mut seen, first) { stack.push(Open { at: first, next: 0 })? }
+        while stack.last_mut() is Some(frame) {
+            ctx.check()?
+            let (at, next) = (frame.at, frame.next)
+            frame.next += 1
+            let Some(list) = calls.get(at) else { break }
+            let Some(callee) = list.get(next) else {
+                out.push(at)?
+                _ = stack.pop()
+                continue
+            }
+            if open(&mut seen, *callee) { stack.push(Open { at: *callee, next: 0 })? }
+        }
+    }
+    Ok()
+}
+
+// Marks function `at` as met; false when it was.
+fn open(seen: &mut List(bool), at: usize) bool {
+    let Some(slot) = seen.get_mut(at) else { return false }
+    let fresh = not *slot
+    *slot = true
+    fresh
+}
+
+/// What the analysis of `function` reads of its callees: the stable name of each function it calls
+/// directly and the summary made for it so far, in the order of the calls.
+pub fn callee_digest(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    summaries: &Summaries,
+) Stop!Fingerprint {
+    var named = List(ValueId).init(ctx.alloc())
+    defer named.deinit()
+    direct_callees(function, &mut named)?
+    var h = Hasher.init()
+    h.update_bytes("charmi.callees")
+    var saved = List(u8).init(ctx.alloc())
+    defer saved.deinit()
+    for callee in named.as_slice() {
+        h.update_fingerprint(types.pool.stable_hash(ValueId, callee))
+        saved.clear()
+        match summaries.summary(callee) {
+            Some(summary) => {
+                summary.save(&mut saved)?
+                h.update_bytes(saved.as_slice())
+            },
+            None => h.update_bytes(""),
+        }
+    }
+    Ok(h.finish())
+}
+
+// The call lists of a program, one row each.
+fn call_lists(alloc: Allocator, rows: [][]usize) AllocError!List(List(usize)) {
+    var calls = List(List(usize)).init(alloc)
+    for row in rows {
+        let pushed = match List(usize).from_slice(alloc, row) {
+            Ok(list) => calls.push(list),
+            Err(failed) => Err(failed),
+        }
+        if pushed is Err(failed) {
+            free_lists(calls)
+            return Err(failed)
+        }
+    }
+    Ok(calls)
+}
+
+fn free_lists(calls: List(List(usize))) void {
+    let rest = for each in calls.drain() { each.deinit() }
+    rest.free_empty()
+}
+
+test "the walk puts each callee before its callers and breaks a cycle" (alloc: Allocator) {
+    // 0 calls 1 and 2, 1 calls 2, 2 calls 1 (a cycle), 3 calls 0 and itself.
+    let calls = call_lists(alloc, &[&[1usize, 2], &[2], &[1], &[0, 3]])?
+    defer free_lists(calls)
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    var order = List(usize).init(alloc)
+    defer order.deinit()
+    let walked = walk(&ctx, calls.as_slice(), &mut order)
+    TestCtx.done(ctx, walked)?
+    testing.expect(order.as_slice() == &[2usize, 1, 0, 3])?
+}
