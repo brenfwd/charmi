@@ -393,6 +393,6 @@ Base sweep (`charmc test --no-cache charmc2/src/base/F.charmi`, `CHARMI_STDLIB=$
 Still stopping:
 
 - `CompileError` undefined (`hash`, `slots`; repro two `std.testing.expect_eq` instances, `u8` then `[]u8`): the first instance's `comptime if not T.linear and eq_kind(T) == 0 { @compile_error(..) }` guard decides wrongly for the second.  Standalone: `fn base(comptime T: type) comptime_int { comptime if T.kind_of == .Int { return 1 }  0 }`, `fn kind(comptime T: type) comptime_int { comptime if T.kind_of == .Slice { comptime if base(T.child) > 0 { return 3 }  return 7 }  base(T) }`, `fn guard(comptime T: type, x: T) u32 { comptime if kind(T) == 7 { @compile_error("seven") }  1 }`, `main` = `guard([]u8, "a")`: C0005 "seven" (`> 0` fails, `== 1` or `>= 1` passes: the result depends on the build, so look for an uninitialised read in region evaluation; the ICE "a query's result changed although nothing it read did" shows the same impurity).  Making `region_name` carry the item's instance did not change it.
-- `ctx`, `testctx`: L0002 unchanged (two calls of a `comptime`-parameter function with a linear `defer var`).
-- `symbols`: P0001 in `push_hex` (range analysis loses `n <= 32` when the loop body has an `if`) unchanged.
+- `ctx`, `testctx`: L0002 (fixed in rw-sweep7).
+- `symbols`: P0001 in `push_hex` (fixed in rw-sweep7).
 - "cannot start: no thread with the main stack" not reproduced: programs using `std` print and run (`std.testing` tests pass).
