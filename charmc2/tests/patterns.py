@@ -32,6 +32,14 @@
 - enum-wildcard: a `_ =>` arm in a `match` over a declared enum that stands for at most four variants: a variant
   added later falls into the wildcard with no compile error.  List the remaining variants.  A wildcard over five
   or more is a deliberate "any other kind" (see `enum_wildcards`) and is not flagged.
+- forwarding-wrapper: a private top-level `fn a(x, y) T { b(x, y) }` whose whole body calls one other free function
+  with its own parameters, in order.  Call `b` (or give `b` the name `a`); a wrapper that only renames adds a
+  name to read and a hop to follow.  Public wrappers are not flagged (an API name may differ from its
+  implementation's), nor methods (they implement an interface) or functions with a `comptime` parameter.
+- restating-doc: a one-line `///` above a `fn` whose words (minus `the`, `a`, `of`, ...) are all words of the
+  function's name: `/// The body.` on `fn body`, `/// The type of `place`.` on `fn place_type`.  Say what the name does
+  not: the form it returns, when it is `None`, what a caller may rely on.  A doc that begins with a backtick
+  (a syntax form, ``jump to``) is not prose and is not flagged.
 
 Each rule is precise enough that every hit is a real fix: there is no baseline and no allowlist.
 `charmc2/src/lint/TODO.md` has the matching `charmi lint` rules.
@@ -74,6 +82,9 @@ ENUM_DECL = re.compile(r"\bconst\s+\w+\s*=\s*(?:linear\s+)?enum\b[^{;]*\{")
 WILDCARD_MAX = 4
 MIN_ARMS = 2
 WILDCARD_ARM = re.compile(r"^(\s*)_\s*=>")
+WRAPPER = re.compile(r"^fn\s+(\w+)\s*\(([^)]*)\)[^{=]*\{\s*(?:return\s+)?(\w+)\(([^()]*)\)\s*\}\s*$")
+FN_NAME = re.compile(r"^\s*(?:pub(?:\([a-z]+\))?\s+)?fn\s+(\w+)")
+DOC_STOP = frozenset("the a an of for to in is on and or with by from its this that it as at".split())
 PRIMITIVES = {"u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64"}
 
 
@@ -210,6 +221,38 @@ def checked_fallbacks(lines: list[str]) -> list[int]:
     """The line numbers of a checked or fallible conversion whose failure is replaced by a value."""
     return [number for number, line in enumerate(lines, 1) if CHECKED_FALLBACK.search(line.split("//", 1)[0])]
 
+def forwarding_wrappers(lines: list[str]) -> list[int]:
+    """The line numbers of a private top-level one-line function that only calls another with its parameters."""
+    found: list[int] = []
+    for number, line in enumerate(lines, 1):
+        hit = WRAPPER.match(line)
+        if not hit or "comptime" in hit.group(2) or hit.group(1) == hit.group(3):
+            continue
+        params = [p.split(":")[0].strip() for p in hit.group(2).split(",") if p.strip()]
+        args = [a.strip() for a in hit.group(4).split(",") if a.strip()]
+        if params and params == args:
+            found.append(number)
+    return found
+
+
+def restating_docs(lines: list[str]) -> list[int]:
+    """The line numbers of a `fn` whose one-line `///` only repeats the words of its name."""
+    found: list[int] = []
+    for number, line in enumerate(lines, 1):
+        hit = FN_NAME.match(line)
+        if not hit or number < 2 or not lines[number - 2].strip().startswith("///"):
+            continue
+        if number > 2 and lines[number - 3].strip().startswith("///"):
+            continue
+        doc = lines[number - 2].strip()[3:].strip()
+        if doc.startswith("`"):
+            continue
+        words = [w for w in re.findall(r"[a-z0-9]+", doc.replace("`", "").lower()) if w not in DOC_STOP]
+        if words and set(words) <= set(hit.group(1).lower().split("_")):
+            found.append(number)
+    return found
+
+
 @functools.cache
 def enum_variants() -> list[frozenset[str]]:
     """The variant-name set of every `enum` declared under the scanned roots (names are not unique, so a list)."""
@@ -288,6 +331,8 @@ RULES = {
     "byte-helper-copy": byte_helper_copies,
     "checked-fallback": checked_fallbacks,
     "enum-wildcard": enum_wildcards,
+    "forwarding-wrapper": forwarding_wrappers,
+    "restating-doc": restating_docs,
 }
 
 
@@ -446,6 +491,34 @@ class Detection(unittest.TestCase):
             "    // a.checked_add(b) ?? 0",
         ]
         self.assertEqual(checked_fallbacks(text), [1, 2])
+    def test_forwarding_wrapper(self) -> None:
+        text = [
+            "fn text(alloc: Allocator, built: Built) []u8 { message_of(alloc, built) }",
+            "pub fn text(alloc: Allocator, built: Built) []u8 { message_of(alloc, built) }",
+            "    fn check(self: &Self, p: Packet) bool { check_packet(self, p) }",
+            "fn swapped(a: u8, b: u8) u8 { f(b, a) }",
+            "fn same(a: u8) u8 { same(a) }",
+            "fn cmt(comptime T: type, a: T) T { g(T, a) }",
+            "fn pick(a: u8) u8 { Thing.make(a) }",
+        ]
+        self.assertEqual(forwarding_wrappers(text), [1])
+
+    def test_restating_doc(self) -> None:
+        text = [
+            "/// The body.",
+            "pub fn body(self: &View) ?Node {",
+            "/// The type of `place`.",
+            "fn place_type(p: PlaceId) TypeId {",
+            "/// The body block after the signature.",
+            "pub fn body(self: &View) ?Node {",
+            "/// `jump to`.",
+            "fn jump(to: Label) void {",
+            "/// The type of `place`.",
+            "/// None when the place is untyped.",
+            "fn place_type(p: PlaceId) TypeId {",
+        ]
+        self.assertEqual(restating_docs(text), [2, 4])
+
     def test_enum_wildcard(self) -> None:
         text = [
             "    match k {",
