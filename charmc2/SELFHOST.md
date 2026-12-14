@@ -265,13 +265,23 @@ the wanted pointee (`&Some("abc")` as `&?[]u8`, fixture `borrow_context`), visib
 literal and a field read (an `expect` argument building a private struct; `macro_site_test`), a member of a type function with no
 comptime head parameter is checked as the template instance so `Self` resolves (`body/job.is_member_of_type_function`), and
 `Boxed(T).VALUE_AT` (a member of a type a call made; `place.type_value_member`).  Per file now: counted, once, pile? (see below),
-ctx, store, symbols, hash, slots stop.  Open: counted/once (thread tests: `thread.scope`/`run_workers` tests give "undefined symbol
-`test`" (the test body dropped without a diagnostic) or, run, a binary that cannot start "no thread with the main stack"; results flip
-between runs: the query-memo race of rw-qstable); pile `expect rewritten == REWRITTEN` where `rewritten` is the result of
-`F.result` of a closure (`@type_of(*expect_l)` run as a region: C0003); ctx/store/symbols/hash `facts.Table`; decl `==` of
-sequences of non-numbers (origin/rewrite had no structural `==` yet); id "associated items of a type value" (`Run.get`); sym "a frozen
-object the names table does not have"; table "closure: a literal the file's index does not declare"; typed `T.decls` (the `decls`
-reflection member: `std.mem.has_close`).
+
+rw-sweep3: the "stale ICE" after a rebuild was a missing or wrong `CHARMI_STDLIB` (`./x run` and `./x q` differ in what they pass;
+a file importing `std` then stopped in lowering with "items without syntax", the import's N0201 never shown): a stop after a rejected
+input now shows that input's diagnostics (`compile.compile`, with `Pool.ending`/`restore` keeping the stop's reason across the
+report run, so a real ICE keeps its text).  Also fixed, each with a test: a `_` result in an expected closure bound
+(`comptime B: fn() _`) is inferred from the closure body (`closure.literal.result_expect`; an inline closure argument of
+`thread.scope` lowered nothing), `Step(u32).Item(n)` (a variant through a type function's call, `body.literal.case_call_on`), a
+closure type has no cases in patterns (`let (a, g) = (1, f)` was T0203, `pattern.deconstruct.nominal`).  Now the thread tests
+stop in lowering with `facts.Table: a type that was not defined` (counted/once/pile via `Group.spawn_sized`); the same ICE stops
+ctx/symbols at `AppendTable([]u8, Sym).init()` + `.deinit()` (a type-function struct with `Atomic(u32)`/`Mutex(u32)` fields and
+`Stop!Self`; the bare type, `Store`, and a hand-made struct of `Mutex`/`Atomic` are clean; bisected with a copy of `base/table.charmi`
+down to the type's `init`/`deinit` as called functions with all bodies trimmed: next, find which type `lir`/analysis asks the table
+for that `sema.wire.body.fill_facts` did not list, e.g. an instance's parameter or field type).  An unknown type name in that file
+also gave this ICE instead of N0001.  Other base files: pile `expect rewritten == REWRITTEN` (`@type_of(*expect_l)` as a region:
+C0003); decl `==` of sequences of non-numbers (`lower.equality.sequence_equal`); id/typed/hash/store errors in check (reflection
+`decls`, `Run.get` of a type value, constants as types); sym "a frozen object the names table does not have"; table "closure: a
+literal the file's index does not declare"; slots "items without syntax" in `std.testing.expect_eq`.
 
 ### rw-stage1e
 
