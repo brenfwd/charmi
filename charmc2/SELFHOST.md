@@ -19,9 +19,12 @@ True numbers (tip 5b298192a0, built here, `CHARMI_STDLIB` set): 13,523 roots, 13
 `sema/body/template.has_value_template` (a member of a type function with a value parameter, `SourcePrint.fingerprint`,
 is not walked: each instance is checked when made; fixture `template_value_param`): 13,524 roots, 13,390 clean, 34
 reasons; that stop fell from 26 to 4 roots (first `std.crypto::digest`, a different shape).  The layout/`WIRING`
-group is not real on this tip.  Still open, each a feature of its own: 15 `for` over a drain (needs a `loop` whose
-`break` carries the `Done` value, a `match` of the step enum, L0001 on early exit), 10 embedded files / `assert_free`
-(`@embed_file` needs the source directory read through the session), 3 "views at compile time".
+group is not real on this tip.  FIXED since: 15 `for` over a drain (`sema/body/foreach`: a `loop` whose `break` carries the `Done` value over a
+`match` of the step enum, `sema/pattern/drain`; fixtures `drain`, `drain_rejects`; L0001 on early exit comes from the
+linearity analysis for a linear drain, a non-linear drain is not diagnosed) and 3 "views at compile time"
+(`sema/consteval/views.table_of` answers `Host.vtable` and `Reach.close`; fixture `wire/views`).  Still open: 10
+embedded files / `assert_free` (`@embed_file` needs the source directory read through the session).  A re-run on a
+small root with `List.drain()` shows neither reason; the full survey was not repeated.
 
 Measured with `CHARMC_SURVEY=1 charmc check src/main.charmi` in `charmc2/` (tip 3ded4da53f plus the fix below):
 13,335 roots (the compiler's 10,7xx functions plus the std it loads), 7,641 clean, 34 reasons.  A root counts
@@ -56,7 +59,7 @@ now a loop in `sema/lower/equality`.  Sequences of non-numbers (6 roots, `Functi
 | 21 | layout: the error type has no layout | sema/consteval | follows a failed type. |
 | 16 | compile-time-only built-in types | sema/consteval (`Range(..)`) | `std.collections::List.sort_by`. |
 | 12 | ctx: a region left open | sema/body region | `std.crypto::digest`. |
-| 9+9 | `for` over a drain; embedded files and assert_free | sema/body foreach; sema/builtin | |
+| 9+9 | `for` over a drain (FIXED); embedded files and assert_free | sema/body foreach; sema/builtin | drain: see above |
 | 6 | views built from a value | sema/body view | rw-inst (body/view). |
 | 17 | error codes T0203, T0001, T0002, T0007, T0401 | see below | |
 | <=5 each | module called, pattern type on `let`, tt place, facts.Table undefined, interface without body, closure parameter, `Reader.say_list` module as value, SourcePrint.fingerprint comptime param, generic functions, inferred error sets of instances (2 here, 329+16 in std) | various | |
@@ -166,3 +169,16 @@ Blocking groups found, with minimal repros:
   `fn gen(comptime P: Lat(), p: &mut P) u8 { p.bottom() }` reports "cannot move linear value `p` out from behind a reference"; the same with `const Lat = interface {..}` is clean.
   `analysis/flow/solve` (`Problem(Fact)`) needs it.
 - `backend.lir.lower.push_decimal`, `toolchain.find_libc` and the rest of the survey list were clean on the way here; a further survey after "for over a drain" will name the next.
+
+### rw-stage1c (after "for over a drain" landed)
+
+Probe tooling (not checked in): a directory of symlinks to `charmc2/src/*` with a one-line `zprobe.charmi` (`import a.b.Item`), `charmc2 check zprobe.charmi` there (no
+`unused-import` lint, so no span-rendering stop hides the real one), walking each module's imports to the leaf that stops.
+
+First stop now: `driver.build.compile` -> `analysis.linearity.report` (leaf; also `defers`, `object` through it): **"not implemented: a declaration where a value is expected"**,
+whose node is a `Param` (found with a temporary per-kind message in `sema/body/dispatch.rare_value`).  It does not depend on the file's size or any one method; removing any
+one method of `Reporter` makes the import check clean (the check is lazy), so the trigger is something an import forces, not a single body.
+
+Minimal repro of a neighbouring ICE (a method with a receiver and an interface-bounded comptime parameter): `const Env = interface { fn name(self: &Self) u8 }`,
+`const S = struct { a: u8, pub fn warn(self: &S, comptime E: Env) u8 { 1 } }`, `pub fn main() void {}` gives "internal error: sema.queries.stable: a saved text form that does not read"
+(without `self`, or with `comptime E: type`, it is clean).  `Reporter.consumers/leak/join_help/disagree` have exactly this shape, so this is the likely cause of the stop above.

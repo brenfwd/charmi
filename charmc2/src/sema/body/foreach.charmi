@@ -16,8 +16,14 @@
 //   `.enumerate()`    the iterable's own form with a `usize` round number bound beside the item;
 //                     the pattern is `(i, x)`
 //
-// A pattern is a name, `_`, or a tuple of them over a tuple item.  A drain (`next(self: Self)`) and
-// any other pattern are not implemented yet.  A value that fits no form is T0001 with the
+//   a drain           a type with `next(self: Self) Step`, `Step` an enum `{ Item(X, Self), Done(D) }`:
+//                     a hidden `var` holds it and `loop { match it.next() { Item(x, rest) => { ..; it =
+//                     rest; body }, Done(d) => break d } }` runs the body; the `for` has the value `d`.
+//                     Leaving the loop early keeps the rest of the drain alive: L0001 when its type is
+//                     linear (a drain of a non-linear type is not diagnosed).
+//
+// A pattern is a name, `_`, or a tuple of them over a tuple item.  Any other pattern is not
+// implemented yet.  A value that fits no form is T0001 with the
 // installed compiler's words.
 
 import base.stop.Stop
@@ -35,11 +41,16 @@ import sema.ctx.cx.Cx
 import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
+import sema.pattern.drain.Drain
+import sema.pattern.drain.DrainLocals
+import sema.pattern.drain.drain_shape
+import sema.pattern.drain.step_match
 import sema.queries.member.MemberKey
 import sema.queries.member.Step
 import sema.tt.ids.LabelId
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
+import sema.tt.node.Assign
 import sema.tt.node.AssignOp
 import sema.tt.node.Block
 import sema.tt.node.Break
@@ -175,8 +186,22 @@ fn each(@noescape cx: &mut Cx, at: Node, p: &Parts) Stop!NodeId {
         _ => iterable(cx, at, p, place, &mut stmts)?,
     }
     if cx.tree().ty(looped) == ERROR { return Ok(looped) }
-    stmts.push(looped)?
-    cx.node(VOID, at, .Block(Block { stmts: stmts.as_slice(), tail: None, is_unsafe: false }))
+    around(cx, at, &mut stmts, looped)
+}
+
+// The block of `stmts` and the loop `looped`.  A drain's loop has the value of its `Done`, which
+// the block gives; every other loop is `void`.
+fn around(@noescape cx: &mut Cx, at: Node, stmts: &mut List(NodeId), looped: NodeId) Stop!NodeId {
+    let ty = cx.tree().ty(looped)
+    if ty == VOID {
+        stmts.push(looped)?
+        return cx.node(VOID, at, .Block(Block {
+            stmts: stmts.as_slice(),
+            tail: None,
+            is_unsafe: false
+        }))
+    }
+    cx.node(ty, at, .Block(Block { stmts: stmts.as_slice(), tail: Some(looped), is_unsafe: false }))
 }
 
 // The type under every reference of `ty` and how many references that is.
@@ -302,16 +327,20 @@ fn iterable(
     place: NodeId,
     stmts: &mut List(NodeId),
 ) Stop!NodeId {
+    if has_method(cx, cx.tree().ty(place), "next")? { return stepped(cx, at, p, place, stmts) }
+    viewed(cx, at, p, place, stmts)
+}
+
+// The loop over a list or a value with `iter()`, which has no `next` itself.
+fn viewed(
+    @noescape cx: &mut Cx,
+    at: Node,
+    p: &Parts,
+    place: NodeId,
+    stmts: &mut List(NodeId),
+) Stop!NodeId {
     let ty = cx.tree().ty(place)
     let exclusive = p.access is .Borrow(_)
-    if has_method(cx, ty, "next")? {
-        let cursor = if exclusive {
-            borrow_of(cx, p.source, place, BorrowKind.Exclusive, true)?
-        } else {
-            starting_value(cx, p.source, place)?
-        }
-        return iterator(cx, at, p, cursor, stmts)
-    }
     let slicer = if exclusive { "as_mut_slice" } else { "as_slice" }
     if called(cx, p.source, place, slicer)? is Some(found) {
         let slice = found.call
@@ -327,6 +356,31 @@ fn iterable(
         return iterator(cx, at, p, found.call, stmts)
     }
     not_iterable(cx, at, p, ty)
+}
+
+// The loop over a value with a `next`: an iterator (`next(self: &mut Self)`) or a drain.
+fn stepped(
+    @noescape cx: &mut Cx,
+    at: Node,
+    p: &Parts,
+    place: NodeId,
+    stmts: &mut List(NodeId),
+) Stop!NodeId {
+    let exclusive = p.access is .Borrow(_)
+    if exclusive {
+        let cursor = borrow_of(cx, p.source, place, BorrowKind.Exclusive, true)?
+        return iterator(cx, at, p, cursor, stmts)
+    }
+    let start = starting_value(cx, p.source, place)?
+    if consumes(cx, cx.tree().ty(place))? { return drain(cx, at, p, start, stmts) }
+    iterator(cx, at, p, start, stmts)
+}
+
+// Whether `next` of `ty` takes its receiver by value: the type is a drain.
+fn consumes(@noescape cx: &mut Cx, ty: TypeId) Stop!bool {
+    let sym = cx.ctx().symbols.intern("next")?
+    let found = cx.member(MemberKey { ty, name: sym, on_type: false, called: false })?
+    Ok(found.found is .Method(_) and leading_form(found.steps) != Some(Step.BorrowMut))
 }
 
 // The value a loop over the iterator at `place` starts from: a value given storage is the value
@@ -451,7 +505,6 @@ fn next_item(
     let Some(found) = called(cx, p.source, place, "next")? else {
         return not_iterable(cx, at, p, ty)
     }
-    if not found.exclusive { return Err(cx.unimplemented("for over a drain")) }
     let result = cx.tree().ty(found.call)
     let .Option(item_ty) = cx.pool().type_key(result) else { return not_iterable(cx, at, p, ty) }
     let leave = cx.made(NEVER, .Break(Break { label, value: None }))?
@@ -602,4 +655,79 @@ fn not_iterable(@noescape cx: &mut Cx, at: Node, p: &Parts, ty: TypeId) Stop!Nod
     }
     report.send(cx)
     cx.error_node(at)
+}
+
+// ---- drains
+
+// The loop over the drain value `init`, as the module comment describes; its value is the `Done`'s.
+fn drain(
+    @noescape cx: &mut Cx,
+    at: Node,
+    p: &Parts,
+    init: NodeId,
+    stmts: &mut List(NodeId),
+) Stop!NodeId {
+    let ty = cx.tree().ty(init)
+    if ty == ERROR { return Ok(init) }
+    let cursor = hidden(cx, at, ty, true)?
+    stmts.push(cx.made(VOID, .Let(Let { local: cursor, init }))?)?
+    let counter = hidden(cx, at, USIZE, true)?
+    if p.counted {
+        let zero = usize_node(cx, at, 0)?
+        stmts.push(cx.made(VOID, .Let(Let { local: counter, init: zero }))?)?
+    }
+    let cursor_place = cx.node(ty, at, .Local(cursor))?
+    let Some(found) = called(cx, p.source, cursor_place, "next")? else {
+        return not_iterable(cx, at, p, ty)
+    }
+    let step = cx.tree().ty(found.call)
+    let Some(shape) = drain_shape(cx, step, ty)? else { return not_iterable(cx, at, p, ty) }
+    let label = cx.enter_loop(.For, at, Expect.infer())?
+    let round = drain_round(cx, at, p, &shape, cursor, counter, label)
+    _ = cx.leave_loop()?
+    let (on_item, on_done, locals) = round?
+    let matched = step_match(cx, at, found.call, &shape, &locals, on_item, on_done)?
+    let inner = cx.made(VOID, .Block(Block { stmts: &[matched], tail: None, is_unsafe: false }))?
+    cx.node(shape.done ?? VOID, at, .Loop(Loop { label, body: inner }))
+}
+
+// The two arms of a drain's `match`: the round (binding, advancing the cursor, the body) and the
+// `break` that gives the `Done` value; and the locals the patterns bind.
+fn drain_round(
+    @noescape cx: &mut Cx,
+    at: Node,
+    p: &Parts,
+    shape: &Drain,
+    cursor: LocalId,
+    counter: LocalId,
+    label: LabelId,
+) Stop!(NodeId, NodeId, DrainLocals) {
+    let item = hidden(cx, at, shape.item, false)?
+    let rest = hidden(cx, at, shape.rest, false)?
+    var done: ?LocalId = None
+    if shape.done is Some(done_ty) { done = Some(hidden(cx, at, done_ty, false)?) }
+    defer var round = List(NodeId).init(cx.scratch())
+    var number: ?NodeId = None
+    if p.counted { number = Some(count_round(cx, at, counter, &mut round)?) }
+    let item_place = cx.node(shape.item, at, .Local(item))?
+    let item_value = load(cx, at, item_place)?
+    bind_round(cx, at, p, Round { item: item_value, item_ty: shape.item, number }, &mut round)?
+    let rest_place = cx.node(shape.rest, at, .Local(rest))?
+    let cursor_place = cx.node(shape.rest, at, .Local(cursor))?
+    let rest_value = load(cx, at, rest_place)?
+    round.push(cx.made(VOID, .Assign(Assign { place: cursor_place, value: rest_value }))?)?
+    let body = cx.block(p.body, Expect.init(VOID, Why.rule(.Tail)))?
+    round.push(body)?
+    let on_item = cx.made(VOID, .Block(Block {
+        stmts: round.as_slice(),
+        tail: None,
+        is_unsafe: false
+    }))?
+    var carried: ?NodeId = None
+    if done is Some(local) {
+        let place = cx.node(shape.done ?? VOID, at, .Local(local))?
+        carried = Some(load(cx, at, place)?)
+    }
+    let on_done = cx.made(NEVER, .Break(Break { label, value: carried }))?
+    Ok((on_item, on_done, DrainLocals { item, rest, done }))
 }

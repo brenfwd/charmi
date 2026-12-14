@@ -391,7 +391,6 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "deferred calls with computed parameters": not handled yet (generic_call); owner: `sema/body`.
 - "deferred calls with parameters left to defaults": not handled yet (generic_call); owner: `sema/body`.
 - "embedded files": not handled yet (builtin_calls); owner: `sema/body`.
-- "for over a drain": not handled yet (foreach); owner: `sema/body`.
 - "for try": not handled yet (flow); owner: `sema/body`.
 - "generic functions as values": not handled yet (names); owner: `sema/body`.
 - "inline for": not handled yet (flow); owner: `sema/body`.
