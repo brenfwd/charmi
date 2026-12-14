@@ -204,14 +204,65 @@ pub fn bit(local: LocalId) u64 { 1u64 << (local.raw() % u64.BITS) }
 // The local node `n` changes, when it is a mutable borrow, a mutable raw address or slice, or an
 // assignment of a place rooted at a local.
 fn changed(tree: &Tree, n: NodeId) ?LocalId {
+    let place = changed_place(tree, n) ?? return None
+    root_local(tree, place)
+}
+
+/// The place the node `n` changes: what a mutable borrow, a mutable raw address or slice, or an
+/// assignment names.
+pub fn changed_place(tree: &Tree, n: NodeId) ?NodeId {
     match tree.node(n) {
-        .Borrow(v) => if v.kind != .Shared { root_local(tree, v.place) } else { None },
-        .RawAddr(v) => if v.mutable { root_local(tree, v.place) } else { None },
-        .SliceOf(v) => if v.kind != .Shared { root_local(tree, v.place) } else { None },
-        .Assign(v) => root_local(tree, v.place),
-        .AssignOp(v) => root_local(tree, v.place),
+        .Borrow(v) => if v.kind != .Shared { Some(v.place) } else { None },
+        .RawAddr(v) => if v.mutable { Some(v.place) } else { None },
+        .SliceOf(v) => if v.kind != .Shared { Some(v.place) } else { None },
+        .Assign(v) => Some(v.place),
+        .AssignOp(v) => Some(v.place),
         _ => None,
     }
+}
+
+// One step from a local down a place, as a number: equal numbers are the same step; two steps that
+// are fields with different numbers are different parts of one value.
+fn step_of(tree: &Tree, n: NodeId) ?(u64, bool) {
+    match tree.node(n) {
+        .Field(v) => Some((((v.index as u64) << 2) | 1, true)),
+        .Payload(v) => Some((((v.variant as u64) << 2) | 3, false)),
+        .Index(_) => Some((0, false)),
+        .Deref(_) => Some((2, false)),
+        _ => None,
+    }
+}
+
+// The steps from the local of the place `n` down to `n`, leaf first.
+fn steps_of(tree: &Tree, n: NodeId, out: &mut List((u64, bool))) Stop!void {
+    var at = n
+    while step_of(tree, at) is Some(step) {
+        out.push(step)?
+        at = match tree.node(at) {
+            .Field(v) => v.base,
+            .Payload(v) => v.base,
+            .Index(v) => v.base,
+            .Deref(v) => v.base,
+            _ => return Ok(),
+        }
+    }
+    Ok()
+}
+
+/// Whether the places `a` and `b`, rooted at the same local, name different fields of one value, so
+/// that changing one cannot change what the other reads.
+pub fn disjoint(tree: &Tree, alloc: Allocator, a: NodeId, b: NodeId) Stop!bool {
+    defer var left = List((u64, bool)).init(alloc)
+    defer var right = List((u64, bool)).init(alloc)
+    steps_of(tree, a, &mut left)?
+    steps_of(tree, b, &mut right)?
+    let shared = if left.len() < right.len() { left.len() } else { right.len() }
+    for k in 0..shared {
+        let (x, x_field) = *(left.get(left.len() - 1 - k) ?? return Ok(false))
+        let (y, y_field) = *(right.get(right.len() - 1 - k) ?? return Ok(false))
+        if x != y { return Ok(x_field and y_field and (x & 3) == 1 and (y & 3) == 1) }
+    }
+    Ok(false)
 }
 
 fn push_some(out: &mut List(NodeId), n: ?NodeId) Stop!void {
