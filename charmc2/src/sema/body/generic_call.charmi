@@ -747,6 +747,102 @@ fn missing(@noescape cx: &mut Cx, site: &Site, number: usize) Stop!bool {
     Ok(false)
 }
 
+/// The interface whose default method `decl` is: such a method is called through an instance made for the
+/// type `Self` stands for (`default_call`).  `None` for any other function.
+pub fn default_method_of(@noescape cx: &mut Cx, decl: DeclId) Stop!?TypeId {
+    let host = cx.host()
+    let Some(owner) = host.decls.parent(decl) else { return Ok(None) }
+    if host.decl_map.kind(owner) != Some(.Const) { return Ok(None) }
+    let Some(iface) = declared_type(cx.db(), owner)? else { return Ok(None) }
+    let is_interface = match cx.pool().type_key(iface) {
+        .Nominal(key) => key.kind == .Interface,
+        _ => false,
+    }
+    if not is_interface { return Ok(None) }
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    Ok(if sig.has_body { Some(iface) } else { None })
+}
+
+/// The call `at` of the default method `decl` of `iface`, with `args`.  The instance is `decl` with the
+/// type `Self` is for as its one argument after the method's own (none are supported): the receiver's
+/// type, the type the method was named on, or the type behind the first argument (`Writer.twice(&mut s, 1)`).
+pub fn default_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    decl: DeclId,
+    iface: TypeId,
+    receiver: ?NodeId,
+    owner: ?TypeId,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    for param in sig.params {
+        if param.is_comptime {
+            return Err(cx.unimplemented("compile-time parameters of a default method"))
+        }
+    }
+    let skip: usize = if receiver is Some(_) { 1 } else { 0 }
+    let params = sig.params.slice(skip, sig.params.len) ?? &[]
+    defer var kinds = List(Kind).init(cx.scratch())
+    for _ in params { kinds.push(.Runtime)? }
+    let shown = function_label(cx, cx.scratch(), decl)?
+    let site = Site {
+        at,
+        decl,
+        params,
+        skip,
+        kinds: kinds.as_slice(),
+        receiver,
+        args,
+        shown,
+        alloc: cx.scratch()
+    }
+    defer var plan = Planned.init(site.alloc)
+    plan.runtime.extend_from_slice(args)?
+    let Some(made_for) = self_of_default(cx, &site, iface, owner, &mut plan)? else {
+        return cx.error_node(at)
+    }
+    let host = cx.host()
+    plan.values.push(host.pool.intern_value(cx.ctx(), host.decls, .Type(made_for))?)?
+    call_instance(cx, &site, &plan, want)
+}
+
+// The type a default method's instance is made for; `None` after a report.
+fn self_of_default(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    iface: TypeId,
+    owner: ?TypeId,
+    plan: &mut Planned,
+) Stop!?TypeId {
+    if site.receiver is Some(node) { return Ok(Some(pointee_level(cx, cx.tree().ty(node)))) }
+    if owner is Some(named) and named != iface { return Ok(Some(named)) }
+    let Some(first) = site.args.get(0) else {
+        return Err(cx.unimplemented("a default method called with no argument to take `Self` from"))
+    }
+    let node = argument(cx, *first, Expect.infer())?
+    let ty = cx.tree().ty(node)
+    if ty == ERROR {
+        check_loosely(cx, site.args.slice(1, site.args.len) ?? &[])?
+        return Ok(None)
+    }
+    plan.checked.push(node)?
+    let made_for = pointee_level(cx, ty)
+    let alloc = cx.scratch()
+    let label = message_of(
+        alloc,
+        fmt("`Self` is taken from this argument, `{}`", type_text(cx, alloc, made_for)?).to_string(
+            alloc,
+        ),
+    )
+    if require_satisfies(cx, cx.pos(*first), made_for, iface, label)? {
+        check_loosely(cx, site.args.slice(1, site.args.len) ?? &[])?
+        return Ok(None)
+    }
+    Ok(Some(made_for))
+}
+
 // The call of the instance `plan` names, its arguments checked against the instance's signature.
 fn call_instance(@noescape cx: &mut Cx, site: &Site, plan: &Planned, want: Expect) Stop!NodeId {
     let host = cx.host()

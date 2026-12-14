@@ -173,8 +173,11 @@ N0001 on `TargetOs`:
   expansion) are checked in place (`body/region.leaf_value`), so `fmt(..)` and `println` with arguments type-check;
   an expression check that stops no longer ends as "a region left open" (`body/job.expression_here`); a macro member
   of an interface is no slot of a `dyn` view (`decl/typedecl`).
-- Open (blocks `examples/01_hello.charmi`): "default methods in method tables".  `dyn Writer` of `FdOut` needs the
-  interface's default methods (`write_all`, `write_u8`) as functions specialised to the concrete type
-  (`Filler.Default`): an instance of the default method with `Self` bound.  Neither the checker nor `Instance` makes
-  one yet (a plain `W.twice(&mut x)` is T0001 `expected &mut Self`).  Needs a design decision from the owner of
-  `sema/generic` / `sema/queries/instance`.
+- Done: an interface's default method is an instance `(decl, [.., Self])`: `Self` is the argument after the method's own
+  compile-time ones (`tyexpr/declared.member_self`).  `Writer.twice(&mut s, 1)` and a call inside another default method
+  (`self.write_all(..)`, `body/method.default_sibling_call`) make it (`body/generic_call.default_call`); a `dyn` method
+  table slot is filled by the same instance (`driver/build/compile.default_instance`).  `dyn I(value)` builds a view
+  (`body/view.view_value`).  Open: `W.method(x)` on a type-valued parameter or local is N0004 "no method on type `type`".
+- Open (blocks `examples/01_hello.charmi`): the `Checked` of the instance of `std.str.format::Formatted.write_to` is
+  `failed` with no diagnostic (`wire/body.lower_item` gives no function; `object.name_callee` then stops "the native
+  back end for a generic instance").  A plain `charmc check` of the program is clean.  Find the silent `cx.fail()`.
