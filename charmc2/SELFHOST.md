@@ -70,3 +70,20 @@ Real errors the survey raised on the compiler's own code (each is a checker gap,
 
 - `sema/body/literal.type_member`: `T.NAME` and `T.f` where the member is an associated constant or function now
   read as the declaration's value (were "an associated item named as a value"); fixture `sema/body/fixtures/assoc_consts`.
+
+## Stage 1 (rw-stage1): building charmc2 with charmc2
+
+Commands (the stage-0 binary is `./x next build`'s `build/next/charmc`; `charmc2 build` takes only `-o`, no link words):
+
+```
+export CHARMC=~/source/cp-next/build/bin/charmc
+./x next build                                              # stage 0: build/next/charmc, by the installed compiler
+cd charmc2 && CHARMI_STDLIB=$PWD/../std ../x q -t 1500 -- ../build/next/charmc build src/main.charmi -o /tmp/stage1
+```
+
+Fixed on the way (each has a regression test in `driver/build/build_test.charmi`):
+
+- A name inside a macro's argument (`env.println("{}", CONST)`) resolved in the macro's module, not the call's: `sema/body/names.item_value` now asks `Cx.module_of(token)` (the hygiene mark).
+- `cli.run` and `main` use `process.exit` after `import std.process` (the checker refuses the `std.process.exit` spelling).
+- Views at compile time (`sema/consteval/tables`, `Reach.add_table`, `QueryHost.vtable`): the table of a view a compile-time function makes comes from the `satisfies` query; the methods join the reached set.  This is what evaluating `WIRING` needs.
+- A closure literal for a parameter typed by a closure bound (`comptime Op: fn(u64, u64) u64, op: Op`) takes the bound's parameter types (`generic_call.omitted_argument`, `template.closure_bound_of`).
