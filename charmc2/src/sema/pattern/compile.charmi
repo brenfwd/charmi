@@ -32,7 +32,9 @@ import sema.tt.ids.DecId
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
 import sema.tt.ids.PatId
+import sema.tt.node.Binary
 import sema.tt.node.Borrow
+import sema.tt.node.Const
 import sema.tt.node.Deref
 import sema.tt.node.Field
 import sema.tt.node.Let
@@ -65,6 +67,16 @@ pub fn compile(@noescape cx: &mut Cx, at: Node, subject: NodeId, arms: []PatId) 
     let result = made.run(cx, subject, arms)
     places.deinit()
     result
+}
+
+// What a bool or string test expects of the condition of `guard`: the `bool` it names, or whether
+// its string is `text`; `None` for any other test.
+fn expected(cx: &Cx, pat: PatId, text: ?ValueId) ?bool {
+    match cx.tree().pat(pat) {
+        .Value(v) => if cx.pool().value_key(v.value) is .Bool(held) { Some(held) } else { None },
+        .Bytes(other) => if text is Some(same) { Some(other == same) } else { None },
+        _ => None,
+    }
 }
 
 // One test still to make: the place and the pattern it must match.
@@ -295,10 +307,11 @@ const Compiler = struct {
         match cx.tree().pat(head.pat) {
             .Case(_) => self.switch(cx, rows, head.place),
             .Value(v) => match cx.pool().value_key(v.value) {
-                .Bool(_) => self.guard(cx, rows, head.place),
+                .Bool(_) => self.guard(cx, rows, head.place, None),
                 _ => self.switch_int(cx, rows, head.place),
             },
             .Range(_) => self.switch_int(cx, rows, head.place),
+            .Bytes(text) => self.guard(cx, rows, head.place, Some(text)),
             _ => Err(Deep.Stop(cx.unimplemented("this kind of pattern in a match"))),
         }
     }
@@ -407,24 +420,51 @@ const Compiler = struct {
         self.build(cx, kept.as_slice())
     }
 
-    // ---- booleans
+    // ---- booleans and strings
 
+    // One test with two outcomes: the `bool` at `place`, or, with `text`, whether the string at
+    // `place` equals it (a string has no finite set of cases to switch on).
     @recursive(max_depth = NESTING)
-    fn guard(self: &mut Compiler, @noescape cx: &mut Cx, rows: []Row, place: NodeId) Deep!DecId {
-        let yes = self.truth(cx, rows, place, true)?
-        let no = self.truth(cx, rows, place, false)?
-        let cond = cx.node(BOOL, self.at, .Load(Load { place, mode: .Copy }))?
-        Ok(cx.decision(Decision.Guard(Guard { cond, yes, no }))?)
-    }
-
-    // The decision of the rows that can be reached when the `bool` at `place` is `truth`.
-    @recursive(max_depth = NESTING)
-    fn truth(
+    fn guard(
         self: &mut Compiler,
         @noescape cx: &mut Cx,
         rows: []Row,
         place: NodeId,
-        truth: bool,
+        text: ?ValueId,
+    ) Deep!DecId {
+        let yes = self.holds(cx, rows, place, text, true)?
+        let no = self.holds(cx, rows, place, text, false)?
+        let cond = self.condition(cx, place, text)?
+        Ok(cx.decision(Decision.Guard(Guard { cond, yes, no }))?)
+    }
+
+    // The condition of `guard`: the `bool` itself, or `place == text`.
+    fn condition(
+        self: &Compiler,
+        @noescape cx: &mut Cx,
+        place: NodeId,
+        text: ?ValueId,
+    ) Stop!NodeId {
+        let ty = cx.tree().ty(place)
+        let held = cx.node(ty, self.at, .Load(Load { place, mode: .Copy }))?
+        let Some(value) = text else { return Ok(held) }
+        let written = cx.node(cx.pool().type_of(value), self.at, .Const(Const {
+            value,
+            decl: None
+        }))?
+        cx.node(BOOL, self.at, .Binary(Binary { op: .Eq, lhs: held, rhs: written }))
+    }
+
+    // The decision of the rows that can be reached when the condition of `guard` is `holds`.  A row
+    // that tests a string other than `text` stays, with its test, when the strings differ.
+    @recursive(max_depth = NESTING)
+    fn holds(
+        self: &mut Compiler,
+        @noescape cx: &mut Cx,
+        rows: []Row,
+        place: NodeId,
+        text: ?ValueId,
+        holds: bool,
     ) Deep!DecId {
         defer var kept = List(Row).init(self.alloc)
         for row in rows {
@@ -432,8 +472,10 @@ const Compiler = struct {
                 kept.push(row)?
                 continue
             }
-            let .Value(v) = cx.tree().pat(found.pat) else { continue }
-            if cx.pool().value_key(v.value) is .Bool(held) and held == truth {
+            if expected(cx, found.pat, text) != Some(holds) { continue }
+            if text is Some(_) and not holds {
+                kept.push(row)?
+            } else {
                 kept.push(self.row_with(cx, row, found.at, &[], None)?)?
             }
         }
