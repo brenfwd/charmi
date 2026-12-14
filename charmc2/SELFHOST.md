@@ -321,3 +321,20 @@ to `E`; the same with the base commit).  Next stop of the stage-1 build: "compil
 compiling `std.collections::List.deinit`: `mem.disposable` calls `text.name(T)`, and the three `@intrinsic("meta.*")`
 functions of `std.meta.text` (`concat`, `fmt`, `name`) have no evaluator (`sema/consteval/host.charmi` `answer`);
 owner: `sema/consteval` (`name` is the type printer's text; `fmt` needs the `{:spec}` forms of its doc comment).
+
+### rw-facts
+
+Fixed, each with a regression test:
+
+- `facts.Table: a type that was not defined` (`AppendTable(K, Id).deinit`, `Symbols.deinit`): `facts_of` now defines the types a nominal type was made for (`push_argument_types`), not only its fields.  Test `compile_test` "a type function given a type that none of its fields names compiles and runs".
+- An unknown type in a field gave T0002 "depends on itself" instead of N0001: the help of N0001 asked the members of the type being computed (`resolve/report.enclosing_help`).  Fixture `sema/decl/fixtures/types` (`Holds`).
+- `thread.spawn(alloc, 64 * 1024, fn ..)`: a type parameter left out beside written value parameters (`generic_call.omitted`, `written_kind`); fixture `generics` (`sized`).  `comptime S: fn(..) bool, s: &S` is a closure bound too (`template.is_bound_name`); fixture `generics` (`through_closure`).
+- `NodeId.MIN` / `NodeId.MAX` of a `distinct(.niche)` type (`reflect.distinct_limit`); fixture `reflect_members`.
+- `Box(T).show` as a function value linked to an undefined symbol: it is the member of the instance (`names.member_value`); test `compile_test` "a member of a type function named as a value runs".
+- std `hash/siphash`: `i as u32` of a `usize` loop variable (spec 5.3 makes `i` a `usize`) is `i.truncate(u32)`.
+
+Base sweep (`charmc test charmc2/src/base/F.charmi`, `CHARMI_STDLIB=$PWD/std`) after that, still stopping: ctx, symbols "associated items, variants and macros of a type value" in
+`AppendTable.probe`; store `cannot find type X` in `expect` arguments; counted, once, pile link `undefined symbol: run` (fixed above, to re-run) / `facts.Table` in `Group.spawn_sized`;
+table "closure: a literal the file's index does not declare"; typed `T.decls` (not answered: `reflect`); decl `==` of sequences of non-numbers; id `expect_l` C0003; sym
+"a frozen object the names table does not have"; hash `T.size` of `extern` structs; slots "items without syntax".  Stage 1 (`charmc2 build src/main.charmi`) no longer
+stops on the ICE: it reports about 50 checker errors (`Once` Send/Sync C0005, `[]mut u8` for `[]u8` T0001, private `Db.job` N0102, `T.linear` of a key type N0004, L0205 `defer var` of a `Table`).
