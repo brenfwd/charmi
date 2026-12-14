@@ -32,17 +32,17 @@ import base.stop.Stop
 import diag.diagnostic.formatted_message
 import sema.body.block.type_of
 import sema.body.callee.CallSite
+import sema.body.derived.syntax_of
 import sema.body.callee.Formal
 import sema.body.callee.argument
 import sema.body.callee.check_loosely
 import sema.body.callee.count_report
 import sema.body.callee.finish_call
 import sema.body.callee.function_label
-import sema.body.derived.syntax_of
 import sema.body.macro_body.in_macro_body
-import sema.body.place.variant_call
 import sema.body.region.run_region
 import sema.body.region.subject_of
+import sema.body.template.closure_bound_of
 import sema.body.template.closure_bound_of
 import sema.body.template.is_closure_bound
 import sema.body.unsatisfied.require_satisfies
@@ -471,7 +471,7 @@ fn value_argument(@noescape cx: &mut Cx, arg: Node, ty: TypeId, later: bool) Sto
     if cx.tree().ty(node) == ERROR { return Ok(.Failed) }
     if cx.tree().node(node) is .Const(c) { return Ok(.Known(c.value)) }
     if frozen_slice(cx, node)? is Some(slice) { return Ok(.Known(slice)) }
-    if later or cx.in_region() { return Ok(.Later) }
+    if later { return Ok(.Later) }
     if in_macro_body(cx)? {
         return Err(cx.unimplemented("compile-time functions called with a macro's values"))
     }
@@ -494,7 +494,8 @@ pub fn compile_time_argument(
 ) Stop!?ValueId {
     if cx.tree().node(node) is .Const(c) { return Ok(Some(c.value)) }
     if frozen_slice(cx, node)? is Some(slice) { return Ok(Some(slice)) }
-    if is_foldable_form(cx, node) and not cx.mode().is_template() {
+    if (cx.tree().node(node) is .Call(_) or cx.tree().node(node) is .Aggregate(_)) and
+        not cx.mode().is_template() {
         let found = run_region(cx, arg, arg, Expect.init(ty, Why.rule(.Arg)), subject_of(cx, arg))?
         return Ok(if found is Some(done) { Some(done.value) } else { None })
     }
@@ -520,15 +521,6 @@ pub fn frozen_slice(@noescape cx: &mut Cx, node: NodeId) Stop!?ValueId {
                 offset: pointer.offset,
                 len: array.len
             }))?))
-}
-
-// Whether the checked `node` is a form a region can fold: a call, a struct or tuple literal, a
-// `comptime { .. }` block, or a reference to a constant (`&TABLE`, possibly widened to a slice).
-fn is_foldable_form(@noescape cx: &mut Cx, node: NodeId) bool {
-    match cx.tree().node(node) {
-        .Call(_) | .Aggregate(_) | .Borrow(_) | .Convert(_) | .Block(_) => true,
-        _ => false,
-    }
 }
 
 // C0003: a compile-time parameter was given a run-time value.
@@ -642,7 +634,7 @@ fn omitted(@noescape cx: &mut Cx, site: &Site, plan: &mut Planned) Stop!bool {
         }
         plan.runtime.push(arg)?
         let known = independent_type(site, types.len())
-        if postponed or (is_untyped(cx, arg)? and known is None) {
+        if postponed or (is_untyped(cx, arg) and known is None) {
             postponed = true
             types.push(None)?
             continue
@@ -715,43 +707,18 @@ fn closure_bound_type(
     Ok(None)
 }
 
-// Whether `arg` has no type of its own: the built-in `None` written by name, a shorthand `.Name`, or a
-// tuple or variant that holds a bare number (`(id, 0)`, `Some(0)`), whose number takes its type from
-// the parameter.
-fn is_untyped(@noescape cx: &mut Cx, arg: Node) Stop!bool {
+// Whether `arg` has no type of its own: the built-in `None` written by name, or a shorthand `.Name`.
+fn is_untyped(@noescape cx: &mut Cx, arg: Node) bool {
     let syn = cx.source().syntax
-    if syn.kind(arg) == .DotName { return Ok(true) }
+    if syn.kind(arg) == .DotName { return true }
     if syn.kind(arg) == .Call and
         syn.child(arg, 0) is Some(callee) and
         syn.kind(callee) == .DotName {
-        return Ok(true)
+        return true
     }
-    if syn.kind(arg) == .Name {
-        return Ok(cx.binding(arg) is None and syn.token_text(syn.main_token(arg)) == "None")
-    }
-    holds_bare_number(cx, arg)
-}
-
-// Whether the tuple or variant call `at` holds an integer or float literal among its parts, at any depth.
-fn holds_bare_number(@noescape cx: &mut Cx, at: Node) Stop!bool {
-    let syn = cx.source().syntax
-    if syn.kind(at) != .Tuple and not (syn.kind(at) == .Call and variant_call(syn, at)) {
-        return Ok(false)
-    }
-    defer var pending = List(Node).init(cx.scratch())
-    pending.push(at)?
-    while pending.pop() is Some(node) {
-        match syn.kind(node) {
-            .IntLit | .FloatLit => return Ok(true),
-            .Neg | .Paren => pending.push(syn.child(node, 0) ?? continue)?,
-            .Tuple => for part in syn.list(node) { pending.push(part)? },
-            .Call => {
-                if variant_call(syn, node) { for part in syn.list(node) { pending.push(part)? } }
-            },
-            _ => {},
-        }
-    }
-    Ok(false)
+    syn.kind(arg) == .Name and
+        cx.binding(arg) is None and
+        syn.token_text(syn.main_token(arg)) == "None"
 }
 
 // The inference over the argument types into `out`; false after a report.
@@ -1132,7 +1099,7 @@ fn call_deferred(@noescape cx: &mut Cx, site: &Site, plan: &Planned, want: Expec
     }
     defer var formals = List(Formal).init(cx.scratch())
     defer var checked = List(NodeId).init(cx.scratch())
-    let function = deferred_function(cx, site, plan.values.as_slice(), sig, result, &mut formals)?
+    let function = deferred_function(cx, site, sig, result, &mut formals)?
     check_deferred_arguments(cx, site, &formals, &mut checked)?
     let call = CallSite {
         at: site.at,
@@ -1146,19 +1113,16 @@ fn call_deferred(@noescape cx: &mut Cx, site: &Site, plan: &Planned, want: Expec
 }
 
 // The function reference of the template itself, typed by all its parameters; its formals into `out`.
-// A parameter whose type depends on compile-time ones is typed by `known`, the values given before it.
 fn deferred_function(
     @noescape cx: &mut Cx,
     site: &Site,
-    known: []ValueId,
     sig: &FnSig,
     result: TypeId,
     out: &mut List(Formal),
 ) Stop!ValueId {
     defer var params = List(FnParam).init(cx.scratch())
     for (i, param) in site.params.enumerate() {
-        let ty = param.ty ?? comptime_param_type(cx.db(), site.decl, known, i + site.skip)?
-        if ty == ERROR { return Err(cx.unimplemented("deferred calls with computed parameters")) }
+        let ty = param.ty ?? return Err(cx.unimplemented("deferred calls with computed parameters"))
         params.push(FnParam { ty, escape: param.escape })?
         out.push(Formal {
             ty,
