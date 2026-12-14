@@ -26,16 +26,20 @@ import base.sym.Sym
 import cir.inst.Method
 import diag.diagnostic.Pos
 import diag.diagnostic.message_of
+import sema.body.block.type_of
 import sema.body.callee.CallSite
 import sema.body.callee.Formal
+import sema.body.callee.argument
 import sema.body.callee.check_loosely
 import sema.body.callee.finish_call
 import sema.body.callee.function_label
 import sema.body.convert.push_text
 import sema.body.convert.syntax_of
 import sema.body.method.Invocation
+import sema.body.method.adjusted
 import sema.body.place.load
 import sema.body.place.through_derefs
+import sema.body.typevalue.type_value
 import sema.body.unsatisfied.require_satisfies
 import sema.body.words.Report
 import sema.body.words.copied
@@ -44,6 +48,7 @@ import sema.body.words.token_pos
 import sema.body.words.type_text
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
 import sema.iface.slots.Slot
 import sema.iface.slots.ViewRule
 import sema.iface.slots.call_rule
@@ -52,6 +57,7 @@ import sema.queries.key.DeclKey
 import sema.queries.member.Step
 import sema.queries.signature.Param as Declared
 import sema.queries.signature.Signature
+import sema.resolve.member.with_self
 import sema.tt.ids.NodeId
 import sema.tt.node.Callee
 import sema.tt.node.Convert
@@ -107,6 +113,44 @@ pub fn make_view(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: Type
     Ok(Some(made))
 }
 
+/// The conversion `dyn I(value)` written at `at`: `value` (a reference, or a view of `I` already) as a
+/// view of `I`, `dyn I` for a `&mut` and `dyn &I` for a `&`.  A `dyn I` that is no conversion is a type.
+pub fn view_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let syn = cx.source().syntax
+    let Some(call) = syn.child(at, 0) else { return cx.error_node(at) }
+    if syn.kind(call) != .Call { return type_value(cx, at, want) }
+    let (Some(written), Some(value)) = (syn.child(call, 0), syn.child(call, 1)) else {
+        return cx.error_node(at)
+    }
+    let iface = type_of(cx, written)?
+    let node = argument(cx, value, Expect.infer())?
+    let have = cx.tree().ty(node)
+    if iface == ERROR or have == ERROR { return cx.error_node(at) }
+    let pool = cx.pool()
+    let made = match pool.type_key(have) {
+        .Dyn(held) => {
+            if held.iface != iface { return Err(cx.unimplemented("a view made from another view")) }
+            node
+        },
+        .Ref(source) => {
+            let mode = if source.exclusive { DynMode.Exclusive } else { DynMode.Shared }
+            let goal = pool.intern_type(cx.ctx(), cx.host().decls, .Dyn(DynKey { iface, mode }))?
+            match make_view(cx, node, have, goal)? {
+                Some(view) => view,
+                None => cx.convert(node, Expect.init(goal, Why.rule(.Default)))?,
+            }
+        },
+        _ => {
+            let goal = pool.intern_type(cx.ctx(), cx.host().decls, .Dyn(DynKey {
+                iface,
+                mode: .Exclusive
+            }))?
+            cx.convert(node, Expect.init(goal, Why.rule(.Default)))?
+        },
+    }
+    cx.convert(made, want)
+}
+
 // T0301 for the type behind the reference when it does not satisfy the view's interface.
 fn require_unsatisfied(@noescape cx: &mut Cx, at: Pos, concrete: TypeId, view: DynKey) Stop!bool {
     let alloc = cx.scratch()
@@ -130,10 +174,10 @@ pub fn view_call(
     steps: []Step,
     want: Expect,
 ) Stop!NodeId {
-    let owner = through_derefs(cx, call.base_at, call.base, steps.len.truncate(u32))?
+    let owner = through_derefs(cx, call.base_at, call.base, leading_derefs(steps))?
     let ty = cx.tree().ty(owner)
     let .Dyn(view) = cx.pool().type_key(ty) else {
-        return Err(cx.unimplemented("calls through the bound of a type parameter"))
+        return bound_call(cx, call, owner, number, want)
     }
     defer var slots = List(Slot).init(cx.scratch())
     slots_of(cx.db(), view.iface, &mut slots)?
@@ -149,6 +193,71 @@ pub fn view_call(
     }
     let receiver = view_receiver(cx, call, owner, slot, view.mode)?
     let sig = view_sig(cx, slot.sig, ty)?
+    slot_call(cx, call, slot, receiver, sig, false, want)
+}
+
+// How many dereferences `steps` starts with: the rest is the receiver's borrow.
+fn leading_derefs(steps: []Step) u32 {
+    var derefs: u32 = 0
+    for step in steps {
+        if step != .Deref { break }
+        derefs += 1
+    }
+    derefs
+}
+
+// `x.name(args)` with `x` of a type parameter bounded by an interface, in a template's check: the
+// member is the bound's slot `number`, the receiver is borrowed or loaded as the method takes it,
+// and the signature has the parameter for `Self`.  The call is `Callee.Bound`, which only a
+// template's tree holds (rustc checks a generic body against its where-clauses the same way).
+fn bound_call(
+    @noescape cx: &mut Cx,
+    call: &Invocation,
+    owner: NodeId,
+    number: u32,
+    want: Expect,
+) Stop!NodeId {
+    let ty = cx.tree().ty(owner)
+    let .Param(param) = cx.pool().type_key(ty) else {
+        return Err(
+            cx
+                .ctx()
+                .bug("body: a slot call on a type that is neither a view nor a bounded parameter"),
+        )
+    }
+    let bound = param.bound
+        ?? return Err(cx.ctx().bug("body: a slot of an unbounded type parameter"))
+    defer var slots = List(Slot).init(cx.scratch())
+    slots_of(cx.db(), bound, &mut slots)?
+    let Some(slot) = slots.as_slice().get(number as usize) else {
+        return Err(cx.ctx().bug("body: a slot number beyond the bound's members"))
+    }
+    if slot.kind == .Const { return Err(cx.unimplemented("calling an associated constant")) }
+    let name = cx.source().syntax.token_text(call.name)
+    let receiver = match slot.receiver {
+        .Shared => adjusted(cx, call.base_at, owner, .Borrow, name)?,
+        .Exclusive => adjusted(cx, call.base_at, owner, .BorrowMut, name)?,
+        .Value | .Absent => load(cx, call.base_at, owner)?,
+    }
+    if cx.tree().ty(receiver) == ERROR {
+        check_loosely(cx, call.args)?
+        return Ok(receiver)
+    }
+    let sig = with_self(cx.db(), slot.sig, Some(ty))?
+    slot_call(cx, call, slot, receiver, sig, true, want)
+}
+
+// The call of the interface member `slot` with `receiver` first and the signature `sig`: through a
+// view, or through a type parameter's bound (`bound`).
+fn slot_call(
+    @noescape cx: &mut Cx,
+    call: &Invocation,
+    slot: &Slot,
+    receiver: NodeId,
+    sig: TypeId,
+    bound: bool,
+    want: Expect,
+) Stop!NodeId {
     let .Fn(f) = cx.pool().type_key(sig) else {
         return Err(cx.ctx().bug("body: an interface method whose type is no function"))
     }
@@ -172,7 +281,8 @@ pub fn view_call(
             index: i.truncate(u32)
         })?
     }
-    let callee = Callee.View(Method { slot: slot.ordinal, sig })
+    let method = Method { slot: slot.ordinal, sig }
+    let callee = if bound { Callee.Bound(method) } else { Callee.View(method) }
     finish_call(cx, &site, formals.as_slice(), Some(receiver), callee, f.result, want)
 }
 

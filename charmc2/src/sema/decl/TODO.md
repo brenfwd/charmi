@@ -46,3 +46,16 @@ The queries are declared in `sema/queries` (key, result, codec, recovery); this 
 - The reject cases whose codes the inventory assigns to declarations.
 - A cycle test: a struct that contains itself by value, a constant defined by itself, two type functions that
   call each other, each reported once with the chain.
+
+## Deliberate stubs (`unimplemented(..)`)
+
+Each is a named gap a program can reach today; the row names its message, files and owning directory.
+`charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
+
+- "a niche literal of this form": not handled yet (distinct); owner: `sema/decl`.
+- "a niche that needs evaluating": not handled yet (distinct); owner: `sema/decl`.
+- "an `@send` or `@sync` condition that needs evaluating": not handled yet (attrs); owner: `sema/decl`.
+- "items made by a module-level macro call": not handled yet (items); owner: `sema/decl`.
+- "the layout of a type parameter in a generic's pre-check": not handled yet (layout); owner: `sema/decl`.
+- "the methods of a method family": not handled yet (members, sig); owner: `sema/decl`.
+- "the scale of a unit": not handled yet (distinct); owner: `sema/decl`.

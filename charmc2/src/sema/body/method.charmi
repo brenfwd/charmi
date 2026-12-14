@@ -39,6 +39,7 @@ import sema.body.callee.function_label
 import sema.body.callee.value_call
 import sema.body.code_ops.code_to_text
 import sema.body.code_ops.is_code
+import sema.body.generic_call.default_method_of
 import sema.body.literal.token_symbol
 import sema.body.macro_call.method_macro_call
 import sema.body.names.code_decl
@@ -47,12 +48,14 @@ import sema.body.operand.classify
 import sema.body.place.borrow_of
 import sema.body.place.load
 import sema.body.place.through_derefs
+import sema.body.reflect.reflect_call
 import sema.body.view.report_not_in_view
 import sema.body.view.view_call
 import sema.body.words.Report
 import sema.body.words.pointee_level
 import sema.body.words.token_pos
 import sema.body.words.type_text
+import sema.closure.written.self_here
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
@@ -101,6 +104,7 @@ pub fn method_call(
     if is_type_function_call(cx, base_at)? {
         return type_member_call(cx, at, callee, base_at, name_tok, args, want)
     }
+    if reflect_call(cx, at, callee, args, want)? is Some(reflected) { return Ok(reflected) }
     let base = cx.place(base_at, .Read)?
     let base_ty = cx.tree().ty(base)
     if base_ty == ERROR {
@@ -117,7 +121,7 @@ pub fn method_call(
         return cx.convert(code_to_text(cx, at, base_at, args)?, want)
     }
     let name = token_symbol(cx, call.name)?
-    let found = cx.member(MemberKey { ty: base_ty, name, on_type: false })?
+    let found = cx.member(MemberKey { ty: base_ty, name, on_type: false, called: true })?
     match found.found {
         .Method(decl) => declared_method(cx, &call, decl, found.steps, want),
         .Field(_) => value_call(cx, at, callee, args, want),
@@ -132,8 +136,11 @@ pub fn method_call(
             cx.error_node(at)
         },
         .None(_) => {
+            if default_sibling_call(cx, &call, base_ty, name, want)? is Some(made) {
+                return Ok(made)
+            }
             let level = pointee_level(cx, base_ty)
-            let on_type = cx.member(MemberKey { ty: level, name, on_type: true })?
+            let on_type = cx.member(MemberKey { ty: level, name, on_type: true, called: false })?
             if on_type.found is .Method(decl) {
                 report_not_a_method(cx, &call, decl)?
             } else {
@@ -143,6 +150,28 @@ pub fn method_call(
             cx.error_node(at)
         },
     }
+}
+
+// In an instance of a default method, `self.other(..)` names another default method of the interface,
+// which the concrete `Self` does not have on its own (spec 3.5): looked up as in the interface's own
+// check, where `Self` is not yet known.  `None` when the call is not that.
+fn default_sibling_call(
+    @noescape cx: &mut Cx,
+    call: &Invocation,
+    base_ty: TypeId,
+    name: Sym,
+    want: Expect,
+) Stop!?NodeId {
+    let decl = cx_decl(cx)?
+    let Some(iface) = default_method_of(cx, decl)? else { return Ok(None) }
+    let Some(made_for) = self_here(cx)? else { return Ok(None) }
+    if not (cx.pool().type_key(base_ty) is .Ref(_)) or pointee_level(cx, base_ty) != made_for {
+        return Ok(None)
+    }
+    let found = cx.member(MemberKey { ty: iface, name, on_type: true, called: false })?
+    let .Method(sibling) = found.found else { return Ok(None) }
+    if default_method_of(cx, sibling)? is None { return Ok(None) }
+    Ok(Some(declared_method(cx, call, sibling, &[], want)?))
 }
 
 // Whether `base` is a call of a type function, `Box(u8)`: a type written as a base, not a value.
@@ -199,7 +228,7 @@ fn type_member_call(
         return cx.error_node(at)
     }
     let name = token_symbol(cx, name_tok)?
-    let found = cx.member(MemberKey { ty: held, name, on_type: true })?
+    let found = cx.member(MemberKey { ty: held, name, on_type: true, called: false })?
     match found.found {
         .Method(decl) => direct_call(cx, at, decl, None, Some(held), args, want),
         .None(.Unknown) => {
@@ -265,7 +294,19 @@ pub fn receiver_node(
     let owner = through_derefs(cx, at, place, derefs)?
     if cx.tree().ty(owner) == ERROR { return Ok(owner) }
     let Some(form) = steps.get(derefs as usize) else { return load(cx, at, owner) }
-    match *form {
+    adjusted(cx, at, owner, *form, method)
+}
+
+/// The receiver `owner` (already dereferenced) of a method named `method` borrowed as `form` says:
+/// `Borrow`, `BorrowMut`; the `Error` node after a report.
+pub fn adjusted(
+    @noescape cx: &mut Cx,
+    at: Node,
+    owner: NodeId,
+    form: Step,
+    method: []u8,
+) Stop!NodeId {
+    match form {
         .Borrow => borrow_of(cx, at, owner, BorrowKind.Shared, true),
         .BorrowMut => {
             let access = Access.Borrow(BorrowKind.Reserved)
@@ -352,7 +393,7 @@ fn report_missing(@noescape cx: &mut Cx, call: &Invocation, level: TypeId, name:
     }
     let db = cx.db()
     var out = Buf.for_decl(db.ctx().alloc(), db.host().decls.fingerprint(cx_decl(cx)?))
-    let key = MemberKey { ty: level, name, on_type: false }
+    let key = MemberKey { ty: level, name, on_type: false, called: false }
     let reported = report_no_member(db, &mut out, token_pos(cx, call.name), &key, shown, .Method)
     cx.report_all(&out)
     out.deinit()

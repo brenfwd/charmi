@@ -16,6 +16,7 @@
 //   value is an array literal, which its checker reads itself.
 
 import base.decl.DeclId
+import base.stop.Stop
 import base.sym.Sym
 import diag.codes.Code
 import diag.diagnostic.message_of
@@ -36,10 +37,12 @@ import sema.tyexpr.walk.Walk
 import std.str.fmt
 import syntax.literal.int_value
 import syntax.tree.Node
+import syntax.tree.Syntax
 import syntax.view.CallView
 import types.key.COMPTIME_INT
 import types.key.ERROR
 import types.key.InstanceKey
+import types.key.IntKind
 import types.key.IntValue
 import types.key.RangeKey
 import types.key.TYPE
@@ -221,6 +224,8 @@ fn range(w: &Walk, out: &mut Out, node: Node, args: []Node) Deep!Typed {
     let hi = bound_of(w, out, args[2])?
     let .Known(of) = base else { return Ok(.Generic) }
     if of == ERROR { return Ok(.Known(ERROR)) }
+    // A type parameter's integer kind is the instances' to check (6.2): its range is unknown now.
+    if w.db.host().pool.type_key(of) is .Param(_) { return Ok(.Known(ERROR)) }
     if not (w.db.host().pool.type_key(of) is .Int(_)) {
         let alloc = w.db.ctx().alloc()
         let message = message_of(
@@ -396,11 +401,56 @@ fn argument(w: &Walk, out: &mut Out, node: Node, ty: ?TypeId) Deep!Argument {
     }
     Ok(
         match w.value_of(out, node)? {
-            .Value(v) => .Value(v),
+            .Value(v) => .Value(typed_literal(w, node, v, ty)?),
             .Generic => .Generic,
             .Failed => .Failed,
         },
     )
+}
+
+// The value of an integer literal argument `node` (`value`) as a value of the integer parameter type
+// `ty` when it fits: `Box(5)` for `comptime K: usize` is `Box(5usize)`, one instance.  Another
+// argument, or a literal that does not fit, stays as it is.
+fn typed_literal(w: &Walk, node: Node, value: ValueId, ty: ?TypeId) Stop!ValueId {
+    let host = w.db.host()
+    let Some(target) = ty else { return Ok(value) }
+    let .Int(kind) = host.pool.type_key(target) else { return Ok(value) }
+    let .Int(held) = host.pool.value_key(value) else { return Ok(value) }
+    if held.ty == target or not is_int_literal(&w.syn(), node) { return Ok(value) }
+    let negative = held.bits >> LAST_BIT == 1
+    let magnitude = if negative { 0 -% held.bits } else { held.bits }
+    let room = max_magnitude(kind, negative)
+    if magnitude > room or (negative and not kind.signed()) { return Ok(value) }
+    host.pool.intern_value(w.db.ctx(), host.decls, .Int(IntValue { ty: target, bits: held.bits }))
+}
+
+// Whether `node` is an integer literal, possibly negated.
+fn is_int_literal(syn: &Syntax, node: Node) bool {
+    match syn.kind(node) {
+        .IntLit => true,
+        .Neg => if syn.child(node, 0) is Some(inner) { syn.kind(inner) == .IntLit } else { false },
+        _ => false,
+    }
+}
+
+// The top bit of a 128-bit value: the sign of a `comptime_int` or signed one.
+const LAST_BIT: u32 = 127
+
+// The largest magnitude `kind` holds, of a negative value or a non-negative one.
+fn max_magnitude(kind: IntKind, negative: bool) u128 {
+    let top: u128 = match kind {
+        .I8 => 0x7f,
+        .I16 => 0x7fff,
+        .I32 => 0x7fff_ffff,
+        .I64 | .Isize => 0x7fff_ffff_ffff_ffff,
+        .I128 => 0x7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff,
+        .U8 => 0xff,
+        .U16 => 0xffff,
+        .U32 => 0xffff_ffff,
+        .U64 | .Usize => 0xffff_ffff_ffff_ffff,
+        .U128 => u128.MAX,
+    }
+    if negative and kind.signed() { top + 1 } else { top }
 }
 
 // The default of parameter `i` of `template`, when it has one.

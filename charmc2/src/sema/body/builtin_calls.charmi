@@ -13,8 +13,9 @@
 //   @compile_error(m)        C0005 where it is checked (also in a branch a plain `if` leaves out, as the
 //   @compile_warning(m)      installed compiler does); in a generic's definition check, a `Call`
 //                            (its instance reports).  The warning is C0006 and the call a `void` one.
-//                            In a macro's body `@compile_error` and `@compile_error_at(span, m)` are
-//                            calls the run answers (`sema.body.code_ops`): C0005 when reached
+//                            In a macro's body, a region or a constant, `@compile_error` and
+//                            `@compile_error_at(span, m)` are calls the run answers
+//                            (`sema.body.code_ops`): C0005 when reached
 //   @type_of(x)              the type of `x` (checked, not run) as a `type` constant
 //   @field(x, "n")           the field `n` of `x`: a place, as `x.n` (N0003, T0007, C0003)
 //   @tag_of(&e)              the variant number of `e`: a `usize` `Call`
@@ -54,6 +55,7 @@ import sema.body.place.Projected
 import sema.body.place.load
 import sema.body.place.named_field
 import sema.body.place.temp
+import sema.body.region.leaf_value
 import sema.body.runtime.is_runtime_local
 import sema.body.runtime.report_runtime_value
 import sema.body.scalars.plain_string
@@ -69,6 +71,7 @@ import sema.builtin.builtins.row as row_of
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
+import sema.ctx.expect.Mode
 import sema.tt.ids.NodeId
 import sema.tt.node.Const
 import syntax.tree.Node
@@ -79,6 +82,7 @@ import types.key.NEVER
 import types.key.TYPE
 import types.key.TypeId
 import types.key.VOID
+import types.key.ValueId
 
 // A call that passed the checks every builtin shares.
 const Opened = struct {
@@ -114,6 +118,16 @@ pub fn builtin_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeI
         .Place(place) => Ok(place),
         .Value(value) => temp(cx, at, value),
     }
+}
+
+// The bytes of a string value (a slice of frozen bytes); `None` when `value` is none.
+fn frozen_text(cx: &Cx, value: ValueId) ?[]u8 {
+    let pool = cx.pool()
+    let .Slice(slice) = pool.value_key(value) else { return None }
+    let .Frozen(object) = slice.base else { return None }
+    let .Bytes(held) = pool.value_key(object) else { return None }
+    let first = slice.offset as usize
+    held.bytes.slice(first, first + slice.len as usize)
 }
 
 // The builtin's name, its row, and the shared checks; `None` after the diagnostic.
@@ -231,10 +245,16 @@ fn in_comptime(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
     builtin_node(cx, at, BOOL, .InComptime, &[])
 }
 
+// Whether `@compile_error` is a call the run answers, reporting only when it is reached: in a macro's
+// body, a region and a constant, which the interpreter runs.
+fn answered_by_run(@noescape cx: &Cx) Stop!bool {
+    Ok(cx.in_region() or cx.mode() == Mode.Const or in_macro_body(cx)?)
+}
+
 // `@compile_error("m")` and `@compile_warning("m")`.
 fn message(@noescape cx: &mut Cx, at: Node, row: &BuiltinRow, args: []Node) Stop!NodeId {
     let arg = nth(cx, args, 0)?
-    if row.builtin == .CompileError and in_macro_body(cx)? { return deferred_error(cx, at, args) }
+    if row.builtin == .CompileError and answered_by_run(cx)? { return deferred_error(cx, at, args) }
     if cx.source().syntax.kind(arg) != .StrLit {
         return Err(cx.unimplemented("a computed compile-time message"))
     }
@@ -276,15 +296,21 @@ fn field_of(@noescape cx: &mut Cx, at: Node, args: []Node, access: Access) Stop!
     let named = nth(cx, args, 1)?
     let base = nth(cx, args, 0)?
     let tok = cx.source().syntax.main_token(named)
-    if cx.source().syntax.kind(named) != .StrLit {
+    defer var bytes = List(u8).init(cx.scratch())
+    if cx.source().syntax.kind(named) == .StrLit {
+        if not plain_string(cx, named, &mut bytes)? { return Ok(.Value(cx.error_node(at)?)) }
+    } else {
         if cx.local_of(named) is Some(_) {
             report_runtime_value(cx, named)?
             return Ok(.Value(cx.error_node(at)?))
         }
-        return Err(cx.unimplemented("a computed field name"))
+        // A name computed at compile time (`A.fields[i].name`).
+        let Some(value) = leaf_value(cx, named)? else { return Ok(.Value(cx.error_node(at)?)) }
+        let Some(written) = frozen_text(cx, value) else {
+            return Err(cx.unimplemented("a computed field name that is not a string"))
+        }
+        bytes.extend_from_slice(written)?
     }
-    defer var bytes = List(u8).init(cx.scratch())
-    if not plain_string(cx, named, &mut bytes)? { return Ok(.Value(cx.error_node(at)?)) }
     let text = copied(cx.scratch(), bytes.as_slice())
     let sym = cx.ctx().symbols.intern(text)?
     named_field(cx, at, base, FieldName { tok, text, sym }, access)

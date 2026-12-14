@@ -99,9 +99,11 @@ One pass per function, in block order, reading the CIR function with its `Proofs
   parallel jobs.
 - Done: the start-up intrinsics (`rt.*`, `start.*`, `x86.cpuid`, `x86.xgetbv`), as LIR's `trampoline`,
   `cpuid`, `xgetbv`, `linker` symbols and shared `Data` (`Lowered.data`).
-- Unimplemented until the runtime contract names the symbols: the intrinsics `bench.*`, `fiber.tls_slot`,
-  `heap.*`, `sys.*`, `valgrind.*`, `arch.cpu_has`, the other `x86.*`, `aarch64.*`; a trapping 128-bit product; a 128-bit
-  division or shift whose obligation a fixture leaves to a trap.
+- Done: the process and CPU intrinsics (`bench.*`, `sys.*`, `arch.cpu_has`, `x86.pshufb`, `x86.crc32c`,
+  `aarch64.tbl1`, `aarch64.crc32`): `lower_system`, `lower_machine`, `lower_vec` (`fixtures/lower/machine.cir`, its
+  run lines under `eval` agree with the interpreter).  `sys.c_layout` stores its constants at each use (LIR data
+  has no initial contents).
+- Unimplemented: a trapping 128-bit product; a 128-bit division or shift whose obligation a fixture leaves to a trap.
 
 ## Invariants
 
@@ -130,3 +132,13 @@ One pass per function, in block order, reading the CIR function with its `Proofs
   under a load of 8-16 on 16 vCPUs, minimum 41.6-53.8 ms (1.9-2.4 million a second).  The target, at least 2
   million CIR instructions per second on one core, is met by the best samples only; per-function setup (the
   type and call-shape caches are per function) is the first place to look.
+
+## Deliberate stubs (`unimplemented(..)`)
+
+Each is a named gap a program can reach today; the row names its message, files and owning directory.
+`charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
+
+- "lir.lower: a 128-bit division or shift checked by a trap": not handled yet (lower_wide); owner: `backend/lir`.
+- "lir.lower: a 128-bit product that traps": not handled yet (lower_wide); owner: `backend/lir`.
+- "lir.lower: an enum's number as a 128-bit integer": not handled yet (lower_wide); owner: `backend/lir`.
+- "the native back end for a target with 32-bit pointers": not handled yet (lower); owner: `backend/lir`.

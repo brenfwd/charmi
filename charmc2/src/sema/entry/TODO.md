@@ -34,3 +34,13 @@ Layer 5.  Depends on: layers 0-4, `sema/query`, `sema/decl`, `sema/errset`, `sem
 - Fixtures: each `main` form and each result behaviour, compared with the installed compiler's exit status
   and message; a test build's listing; an exported function called from C.
 - The run and test cases of the corpus that exercise entry behaviour; the `tests/test` suite at milestone 3.
+
+## Deliberate stubs (`unimplemented(..)`)
+
+Each is a named gap a program can reach today; the row names its message, files and owning directory.
+`charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
+
+- "a generic main": not handled yet (check, main); owner: `sema/entry`.
+- "a generic start-up function": not handled yet (boot, start); owner: `sema/entry`.
+- "a main without a body": not handled yet (main); owner: `sema/entry`.
+- "a start-up function the standard library lacks": not handled yet (start); owner: `sema/entry`.

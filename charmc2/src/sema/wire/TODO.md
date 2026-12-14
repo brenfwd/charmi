@@ -42,3 +42,10 @@ The one place that may import both the checker and lowering.  The directories be
   lowers, CIR passes `cir.verify`, the analyses report exactly the fixture's expected L/B/P diagnostics, and the
   run fixtures give the same result in `interp` as their expectation.
 - The run cases of the corpus that need no standard library, through the native back end (M1), with `entry/`.
+
+## Deliberate stubs (`unimplemented(..)`)
+
+Each is a named gap a program can reach today; the row names its message, files and owning directory.
+`charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
+
+- "attribute arguments": not handled yet (const_value); owner: `sema/wire`.
