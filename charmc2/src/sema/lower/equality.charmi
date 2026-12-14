@@ -1,0 +1,121 @@
+// sema.lower.equality: `==` and `!=` of arrays and slices (specification 3, Equality).
+//
+// CIR has no instruction that compares sequences (`cir.inst`, `Binary`); the comparison is a loop
+// here, as in rustc's MIR building of `[T]: PartialEq`, one test per block so the range analysis
+// proves each element access from the bound it follows:
+//
+//   lengths differ -> `not equal`;  i = 0;  while i < len { elements differ -> `not equal`; i += 1 }
+//
+// Either operand may be a reference to the sequence (a string literal is one).  Elements are
+// numbers, `bool`s or floats; a sequence of anything else is not implemented yet.
+
+import cir.ids.BlockId
+import cir.ids.PlaceId
+import cir.ids.SpanId
+import cir.inst.Assign
+import cir.inst.Binary
+import cir.inst.BinaryOp
+import cir.inst.Len
+import cir.inst.Operand
+import sema.lower.inline_kit as kit
+import sema.lower.lowerer.Deep
+import sema.lower.lowerer.Lowerer
+import sema.tt.ids.NodeId
+import types.key.TypeId
+import types.key.USIZE
+
+/// The element type when `ty`, or what it refers to, is an array or a slice.
+pub fn element_of(l: &Lowerer, ty: TypeId) ?TypeId {
+    var at = ty
+    while l.types.key(at) is .Ref(reference) { at = reference.to }
+    match l.types.key(at) {
+        .Array(array) => Some(array.of),
+        .Slice(slice) => Some(slice.of),
+        _ => None,
+    }
+}
+
+// The place of the sequence `operand` of type `ty`, behind the references, with the sequence type.
+fn sequence_place(l: &mut Lowerer, n: NodeId, operand: Operand, ty: TypeId) Deep!PlaceId {
+    var place = match operand {
+        .Copy(at) | .Move(at) => at,
+        .Const(_) => {
+            let held = l.temp_place(ty)?
+            _ = l.push(.Assign(Assign { dst: held, src: operand }), l.span(n)?)?
+            held
+        },
+    }
+    var at = ty
+    while l.types.key(at) is .Ref(reference) {
+        place = l.project(place, .Deref)?
+        at = reference.to
+    }
+    Ok(place)
+}
+
+/// `lhs == rhs` (or `!=` for `op`) of two sequences, into `dst`.
+pub fn sequence_equal(
+    l: &mut Lowerer,
+    n: NodeId,
+    op: BinaryOp,
+    sides: (Operand, Operand),
+    types: (TypeId, TypeId),
+    dst: PlaceId,
+) Deep!void {
+    let element = element_of(l, types.0) ?? return Err(l.bug("lower: an equality of no sequence"))
+    if not (l.types.key(element) is .Int(_) or
+        l.types.key(element) is .Bool or
+        l.types.key(element) is .Float(_)) {
+        return Err(l.unimplemented("lower: `==` of sequences of elements that are not numbers"))
+    }
+    let a = sequence_place(l, n, sides.0, types.0)?
+    let b = sequence_place(l, n, sides.1, types.1)?
+    let (head, body, step) = (l.block()?, l.block()?, l.block()?)
+    let (same, differ, done) = (l.block()?, l.block()?, l.block()?)
+    let (la, lb) = (length(l, n, a)?, length(l, n, b)?)
+    let counter = l.temp(USIZE)?
+    let at = l.place_of(counter)?
+    let span = l.span(n)?
+    kit.branch(l, n, kit.compare(l, n, .Eq, la, lb)?, head, differ)?
+    l.open(head)?
+    let zero = Operand.Const(l.int_value(USIZE, 0)?)
+    _ = l.push(.Assign(Assign { dst: at, src: zero }), span)?
+    let test = l.block()?
+    l.goto(test, span)?
+    l.open(test)?
+    kit.branch(l, n, kit.compare(l, n, .Lt, .Copy(at), la)?, body, same)?
+    l.open(body)?
+    let (x, y) = (l.project(a, .Index(counter))?, l.project(b, .Index(counter))?)
+    let equal = kit.compare(l, n, .Eq, l.read(x, element)?, l.read(y, element)?)?
+    kit.branch(l, n, equal, step, differ)?
+    l.open(step)?
+    let one = Operand.Const(l.int_value(USIZE, 1)?)
+    _ = l.push(.Binary(Binary { dst: at, op: .Add, lhs: .Copy(at), rhs: one }), span)?
+    l.goto(test, span)?
+    finish(l, dst, (same, differ, done), op == .Eq, span)
+}
+
+// The length of the sequence at `of`.
+fn length(l: &mut Lowerer, n: NodeId, of: PlaceId) Deep!Operand {
+    let at = l.temp_place(USIZE)?
+    _ = l.push(.Len(Len { dst: at, of }), l.span(n)?)?
+    Ok(Operand.Copy(at))
+}
+
+// Writes the answer in the blocks `same` and `differ` (`want_same`: `==`) and opens `done`.
+fn finish(
+    l: &mut Lowerer,
+    dst: PlaceId,
+    blocks: (BlockId, BlockId, BlockId),
+    want_same: bool,
+    span: ?SpanId,
+) Deep!void {
+    let (same, differ, done) = blocks
+    for (block, answer) in [(same, want_same), (differ, not want_same)] {
+        l.open(block)?
+        let value = Operand.Const(l.bool_value(answer)?)
+        _ = l.push(.Assign(Assign { dst, src: value }), span)?
+        l.goto(done, span)?
+    }
+    Ok(l.open(done)?)
+}

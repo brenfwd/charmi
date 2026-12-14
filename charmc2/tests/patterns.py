@@ -25,6 +25,10 @@
 - byte-helper-copy: a private `fn is_digit|is_alpha|is_alnum|is_space|is_hex|is_upper|is_lower|lower|upper|
   hex_digit|hex_val(c: u8)`: `std.ascii` has them (`ascii.is_digit`, `ascii.to_lower`, `ascii.hex_value`).
   Applies to `std/` too; `std/ascii.charmi` is where they live.
+- checked-fallback: `checked_*(..) ?? 0`, `T.try_from(..) ?? 0`: an overflow, a divide by zero or an out-of-range value
+  becomes a made-up number.  Return the error (`?? return Err(ctx.bug(..))`) or let the language trap.  Only a
+  numeric literal after `??` is flagged: a named bound (`?? u64.MAX`, `?? NEVER`) is a saturating conversion that
+  says what it does, a block or `return` handles the miss, and flagging those would rewrite sound code.
 
 Each rule is precise enough that every hit is a real fix: there is no baseline and no allowlist.
 `charmc2/src/lint/TODO.md` has the matching `charmi lint` rules.
@@ -60,6 +64,7 @@ BYTE_HELPER = re.compile(
     r"hex_digit|hex_val)\(\w+:\s*u8\)"
 )
 ASCII_HOME = "ascii.charmi"
+CHECKED_FALLBACK = re.compile(r"(?:\bchecked_\w+|\btry_from)\([^;]*\)\s*\?\?\s*-?\d")
 PRIMITIVES = {"u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64"}
 
 
@@ -192,6 +197,9 @@ def byte_helper_copies(lines: list[str]) -> list[int]:
     """The line numbers of a private one-byte ASCII helper that `std.ascii` already has."""
     return [number for number, line in enumerate(lines, 1) if BYTE_HELPER.match(line)]
 
+def checked_fallbacks(lines: list[str]) -> list[int]:
+    """The line numbers of a checked or fallible conversion whose failure is replaced by a value."""
+    return [number for number, line in enumerate(lines, 1) if CHECKED_FALLBACK.search(line.split("//", 1)[0])]
 
 RULES = {
     "vacuous-test": vacuous_tests,
@@ -201,6 +209,7 @@ RULES = {
     "unimplemented-stub": unimplemented_stubs,
     "get-fallback": get_fallbacks,
     "byte-helper-copy": byte_helper_copies,
+    "checked-fallback": checked_fallbacks,
 }
 
 
@@ -350,6 +359,15 @@ class Detection(unittest.TestCase):
         ]
         self.assertEqual(byte_helper_copies(text), [1, 2])
 
+    def test_checked_fallback(self) -> None:
+        text = [
+            "    let q = a.checked_div(b) ?? 0",
+            "    let n = i128.try_from(x) ?? 0",
+            "    let m = u32.try_from(x) ?? return Err(ctx.bug(\"m\"))",
+            "    let k = map.get(i) ?? 0",
+            "    // a.checked_add(b) ?? 0",
+        ]
+        self.assertEqual(checked_fallbacks(text), [1, 2])
 
 if __name__ == "__main__":
     unittest.main()
