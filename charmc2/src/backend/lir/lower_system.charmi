@@ -1,0 +1,109 @@
+// backend.lir.lower_system: the intrinsics of 10.1 on the process, the thread and the C library
+// that the native back end lowers: `bench.state`, `heap.process_state`, `heap.c_state`,
+// `heap.tls_stripe`, `fiber.tls_slot`, `heap.c_free`, `heap.c_max_align`, `sys.errno_location`
+// and `valgrind.request`.
+//
+// Exports, each imported by name (`import backend.lir.lower_system.system`): `system`.
+//
+// The state std keeps outside any declaration is a zeroed object (`Data`) that every function
+// naming it lists as shared: each object defines it hidden and weak and the linker keeps one
+// (`backend.abi.runtime`).  Precedent: the LLVM back end's `backend.llvm.lower.system`, which
+// defines the same objects `linkonce_odr`.  The C library's facts are LLVM-libc's on Linux and the
+// system's on macOS.
+
+import backend.abi.runtime
+import backend.lir.lower.Data
+import backend.lir.lower.Lower
+import backend.lir.lower.Named
+import backend.lir.lower.Storage
+import backend.lir.lower_call
+import backend.lir.lower_intrinsic.arg
+import backend.lir.lower_intrinsic.data_address
+import backend.lir.lower_intrinsic.dst
+import backend.lir.lower_mem
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.inst.Intrinsic
+import targets.arch.Os
+import types.key.Escape
+import types.key.Param
+import types.key.USIZE
+import types.key.VOID
+
+// The object behind one state operation: its name, size and storage.
+const State = struct {
+    name: []u8,
+    bytes: u32,
+    storage: Storage,
+}
+
+// The words of a thread-local state: one pointer-sized slot.
+const WORD_BYTES: u32 = 8
+
+/// Lowers the operation `v` on the process, the thread or the C library.
+pub fn system(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    match v.op {
+        .BenchState => state(l, ctx, v, State {
+            name: runtime.BENCH_STATE,
+            bytes: 1024,
+            storage: .Process
+        }),
+        .HeapProcessState => state(l, ctx, v, State {
+            name: runtime.HEAP_PROCESS_STATE,
+            bytes: 16384,
+            storage: .Process
+        }),
+        .HeapCState => state(l, ctx, v, State {
+            name: runtime.HEAP_C_STATE,
+            bytes: 4096,
+            storage: .Process
+        }),
+        .HeapTlsStripe => state(l, ctx, v, State {
+            name: runtime.HEAP_TLS_STRIPE,
+            bytes: WORD_BYTES,
+            storage: .Thread
+        }),
+        .FiberTlsSlot => state(l, ctx, v, State {
+            name: runtime.FIBER_TLS_SLOT,
+            bytes: WORD_BYTES,
+            storage: .Thread
+        }),
+        .HeapCMaxAlign => {
+            let align = l.env.layouts.target.malloc_align() as i64
+            lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(l.b.iconst(.I64, align)?))
+        },
+        // No supported C library declares `free_sized`: `free(p)`.
+        .HeapCFree => c_free(l, ctx, v),
+        .SysErrnoLocation => errno_location(l, ctx, v),
+        // Without `--valgrind` a request is the constant 0.
+        .ValgrindRequest => lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(l.b.iconst(.I64, 0)?)),
+        _ => Err(ctx.bug("lir.lower: an operation that is not on the process")),
+    }
+}
+
+// Gives the operation the address of the state object `st`.
+fn state(l: &mut Lower, ctx: &Ctx, v: &Intrinsic, st: State) Stop!void {
+    let sym = ctx.symbols.intern(st.name)?
+    let at = data_address(l, Data { name: sym, size: st.bytes, storage: st.storage, shared: true })?
+    lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(at))
+}
+
+// `heap.c_free(p, size)`: the C library's `free(p)`.
+fn c_free(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let p = lower_mem.read_reg(l, ctx, arg(ctx, v, 0)?)?
+    let params = [Param { ty: USIZE, escape: Escape.May }]
+    let fn_ty = lower_call.c_fn_type(l, ctx, &params, VOID)?
+    let named = Named { name: ctx.symbols.intern("free")?, linkage: .Foreign }
+    _ = lower_call.call_named(l, ctx, named, fn_ty, &[p])?
+    Ok()
+}
+
+// `sys.errno_location()`: the address LLVM-libc's (or the system's) accessor returns.
+fn errno_location(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let accessor = if l.env.layouts.target.os == Os.Macos { "__error" } else { "__llvm_libc_errno" }
+    let fn_ty = lower_call.c_fn_type(l, ctx, &[], USIZE)?
+    let named = Named { name: ctx.symbols.intern(accessor)?, linkage: .Foreign }
+    let at = lower_call.call_named(l, ctx, named, fn_ty, &[])?
+        ?? return Err(ctx.bug("lir.lower: a C call without a result"))
+    lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(at))
+}

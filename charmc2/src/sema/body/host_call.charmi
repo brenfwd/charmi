@@ -15,7 +15,9 @@ import base.decl.DeclId
 import base.stop.Stop
 import diag.codes.Code as DiagCode
 import diag.diagnostic.Builder
+import sema.body.block.type_of
 import sema.body.generic_call.frozen_slice
+import sema.body.generic_call.report_not_comptime
 import sema.builtin.intrinsic_rows.row as intrinsic_row
 import sema.builtin.intrinsics.Intrinsic
 import sema.builtin.intrinsics.IntrinsicRow
@@ -35,6 +37,7 @@ import types.key.Param
 import types.key.TypeId
 import types.key.U8
 import types.key.USIZE
+import types.key.ValueId
 
 /// The call `at` of the host-answered intrinsic `decl` of `row`, converted to `want`.
 pub fn host_call(
@@ -51,14 +54,14 @@ pub fn host_call(
     }
     defer var nodes = List(NodeId).init(cx.scratch())
     for (i, arg) in args.enumerate() {
-        let expect = match shape_type(cx, row.params[i].shape)? {
+        let expect = match shape_type(cx, row.params[i].shape, None)? {
             Some(ty) => Expect.init(ty, Why.rule(.Arg)),
             None => Expect.infer(),
         }
         let node = cx.value(arg, expect)?
         nodes.push(node)?
     }
-    let result = shape_type(cx, row.result)?
+    let result = shape_type(cx, row.result, None)?
         ?? return Err(cx.unimplemented("a compile-time intrinsic with this result"))
     let made = call_host(cx, at, decl, nodes.as_slice(), result)?
     cx.convert(made, want)
@@ -80,21 +83,31 @@ pub fn op_call(
         return cx.error_node(at)
     }
     defer var nodes = List(NodeId).init(cx.scratch())
+    var of: ?TypeId = None
     for (i, arg) in args.enumerate() {
-        let shape = row.params[i].shape
-        let ty = shape_type(cx, shape)?
+        let param = row.params[i]
+        if param.shape == .Type {
+            // `comptime T: type` names the type of the other shapes; it is no operand.
+            let named = type_of(cx, arg)?
+            if named == ERROR { return cx.error_node(at) }
+            of = Some(named)
+            continue
+        }
+        let ty = shape_type(cx, param.shape, of)?
             ?? return Err(cx.unimplemented("an intrinsic call with this parameter"))
         var node = cx.value(arg, Expect.init(ty, Why.rule(.Arg)))?
         if cx.tree().ty(node) == ERROR { return cx.error_node(at) }
-        if row.params[i].compile_time {
+        if param.compile_time {
             // The operation reads the value itself, not a run-time copy of it.
-            let value = frozen_slice(cx, node)?
-                ?? return Err(cx.unimplemented("a compile-time intrinsic argument that is no text"))
+            let Some(value) = compile_time_value(cx, node)? else {
+                report_not_comptime(cx, arg)?
+                return cx.error_node(at)
+            }
             node = cx.node(ty, arg, .Const(Const { value, decl: None }))?
         }
         nodes.push(node)?
     }
-    let result = shape_type(cx, row.result)?
+    let result = shape_type(cx, row.result, of)?
         ?? return Err(cx.unimplemented("an intrinsic call with this result"))
     let made = cx.node(result, at, .Call(Call {
         callee: .Intrinsic(intrinsic),
@@ -102,6 +115,13 @@ pub fn op_call(
         spawn: None
     }))?
     cx.convert(made, want)
+}
+
+// The value of the checked compile-time argument `node`: a constant (a number, a named constant)
+// or the text of a string literal; `None` for a run-time value.
+fn compile_time_value(@noescape cx: &mut Cx, node: NodeId) Stop!?ValueId {
+    if cx.tree().node(node) is .Const(c) { return Ok(Some(c.value)) }
+    frozen_slice(cx, node)
 }
 
 /// T0101 at `at`: an operation the compiler answers got the wrong number of arguments.
@@ -137,11 +157,22 @@ pub fn call_host(
     cx.node(result, at, .Call(Call { callee: .Fn(function), args, spawn: None }))
 }
 
-// The type a shape stands for in the code operations; `None` for `anytype` and the shapes no
-// code operation takes.
-fn shape_type(@noescape cx: &Cx, shape: Shape) Stop!?TypeId {
+// The type a shape stands for in the code operations, `of` being the type the call's `Type`
+// parameter named; `None` for `anytype` and the shapes no code operation takes.
+fn shape_type(@noescape cx: &Cx, shape: Shape, of: ?TypeId) Stop!?TypeId {
     let host = cx.host()
     let ctx = cx.ctx()
+    if of is Some(t) {
+        let pool = host.pool
+        match shape {
+            .OfT => return Ok(Some(t)),
+            .PtrOfT => return Ok(Some(pool.ptr_to(t, false)?)),
+            .PtrMutOfT => return Ok(Some(pool.ptr_to(t, true)?)),
+            .SliceOfT => return Ok(Some(pool.slice_of(t, false)?)),
+            .MutSliceOfT => return Ok(Some(pool.slice_of(t, true)?)),
+            _ => {},
+        }
+    }
     match shape {
         .Bytes => Ok(Some(host.pool.slice_of(U8, false)?)),
         .Tokens | .Token => Ok(Some(host.pool.intern_type(ctx, host.decls, .Code(.Tokens))?)),
