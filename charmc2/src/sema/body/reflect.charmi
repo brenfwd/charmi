@@ -87,20 +87,37 @@ pub fn reflect_call(
     args: []Node,
     want: Expect,
 ) Stop!?NodeId {
-    let (base, name) = {
-        let Some(view) = FieldView.from(cx.source().syntax, callee) else { return Ok(None) }
-        (view.base() ?? return Ok(None), view.name())
-    }
+    let Some(asked) = reflect_query(cx, callee, args)? else { return Ok(None) }
+    answer_query(cx, at, asked, want)
+}
+
+// What a reflection call asks: of the type `ty`, `has` (else `satisfies`) the argument `arg`.
+const Asked = struct { ty: TypeId, arg: Node, has: bool }
+
+// The question of `callee(args)` when it is `T.has("x")` or `T.satisfies(I)` on a type known now
+// that has no associated item of that name.
+fn reflect_query(@noescape cx: &mut Cx, callee: Node, args: []Node) Stop!?Asked {
+    let Some(view) = FieldView.from(cx.source().syntax, callee) else { return Ok(None) }
+    let Some(base) = view.base() else { return Ok(None) }
+    let name = view.name()
     let which = cx.source().syntax.token_text(name)
-    if args.len != 1 or (which != "has" and which != "satisfies") { return Ok(None) }
-    let only = *(args.get(0) ?? return Ok(None))
+    let has = which == "has"
+    if args.len != 1 or not (has or which == "satisfies") { return Ok(None) }
     let Some(ty) = known_type(cx, base)? else { return Ok(None) }
     if has_associated(cx, ty, name)? { return Ok(None) }
-    if cx.pool().type_key(ty) is .Param(_) {
-        check_loosely_one(cx, only, which == "satisfies")?
+    Ok(Some(Asked { ty, arg: args[0], has }))
+}
+
+fn answer_query(@noescape cx: &mut Cx, at: Node, asked: Asked, want: Expect) Stop!?NodeId {
+    if cx.pool().type_key(asked.ty) is .Param(_) {
+        check_loosely_one(cx, asked.arg, not asked.has)?
         return Ok(Some(cx.unknown_node(at)?))
     }
-    let held = if which == "has" { declares(cx, ty, only)? } else { fills(cx, ty, only)? }
+    let held = if asked.has {
+        declares(cx, asked.ty, asked.arg)?
+    } else {
+        fills(cx, asked.ty, asked.arg)?
+    }
     let Some(answer) = held else { return Ok(None) }
     let value = flag(cx, answer)?
     let made = cx.node(value.ty, at, .Const(Const { value: value.value, decl: None }))?
@@ -146,10 +163,33 @@ fn known_type(@noescape cx: &mut Cx, base: Node) Stop!?TypeId {
             Ok(if ty == ERROR { None } else { Some(ty) })
         },
         .Name => named_type(cx, at),
-        .Field => row_type(cx, at),
+        .Field => {
+            if row_type(cx, at)? is Some(ty) { return Ok(Some(ty)) }
+            children_type(cx, at)
+        },
         .BuiltinCall => this_type(cx, at),
         _ => Ok(None),
     }
+}
+
+// `T.child` (or `T.child.child`, ..) of a type `T` known now: the element type of the chain.
+fn children_type(@noescape cx: &mut Cx, at: Node) Stop!?TypeId {
+    var head = at
+    var depth: usize = 0
+    while cx.source().syntax.kind(head) == .Field {
+        let Some(view) = FieldView.from(cx.source().syntax, head) else { return Ok(None) }
+        if cx.source().syntax.token_text(view.name()) != "child" { return Ok(None) }
+        head = view.base() ?? return Ok(None)
+        depth += 1
+    }
+    if cx.source().syntax.kind(head) != .Name { return Ok(None) }
+    let Some(root) = named_type(cx, head)? else { return Ok(None) }
+    var ty = root
+    for _ in 0..depth {
+        let Some(next) = child_type(cx, ty) else { return Ok(None) }
+        ty = next
+    }
+    Ok(Some(ty))
 }
 
 // `@This()`: the type whose body holds the expression; `None` for any other builtin.
@@ -303,14 +343,7 @@ fn float_member(@noescape cx: &mut Cx, ty: TypeId, kind: FloatKind, name: []u8) 
 
 // `T.child`: the element of an array, slice or vector, the target of a reference or pointer.
 fn child_of(@noescape cx: &mut Cx, ty: TypeId) Stop!?Typed {
-    let element = match cx.pool().type_key(ty) {
-        .Array(key) => key.of,
-        .Slice(key) => key.of,
-        .Vector(key) => key.of,
-        .Ref(key) => key.to,
-        .Ptr(key) => key.to,
-        _ => return Ok(None),
-    }
+    let Some(element) = child_type(cx, ty) else { return Ok(None) }
     let host = cx.host()
     Ok(Some(Typed {
         ty: TYPE,
@@ -322,6 +355,18 @@ fn child_of(@noescape cx: &mut Cx, ty: TypeId) Stop!?Typed {
 fn unit_of(@noescape cx: &mut Cx, ty: TypeId) Stop!?Typed {
     if cx.pool().type_key(ty) is .Units(_) { return Ok(None) }
     Ok(Some(empty_text(cx)?))
+}
+
+// The element of an array, slice or vector, the target of a reference or pointer.
+fn child_type(cx: &Cx, ty: TypeId) ?TypeId {
+    match cx.pool().type_key(ty) {
+        .Array(key) => Some(key.of),
+        .Slice(key) => Some(key.of),
+        .Vector(key) => Some(key.of),
+        .Ref(key) => Some(key.to),
+        .Ptr(key) => Some(key.to),
+        _ => None,
+    }
 }
 
 // `BITS`, `signed`, `MIN` and `MAX` of an integer type (untyped integers, 3.2).
