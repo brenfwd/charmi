@@ -19,6 +19,7 @@ import base.ctx.Ctx
 import base.ctx.Scratch
 import base.ctx.StopReason
 import base.stop.Stop
+import driver.build.compile.Goal
 import driver.build.compile.compile
 import driver.build.link.link_program
 import driver.build.paths.dir_of
@@ -29,7 +30,10 @@ import driver.build.runtime.PACKAGE as RUNTIME_PACKAGE
 import driver.build.runtime.ROOT as RUNTIME_ROOT
 import driver.build.runtime.Runtime
 import driver.build.settings.settings_of
+import driver.build.starts.source_root
+import driver.build.starts.test_files
 import driver.build.survey.survey
+import driver.build.table.table_text
 import driver.build.toolchain.find_libc
 import driver.build.wire.WIRING
 import driver.cache.cache.NullCache
@@ -53,6 +57,7 @@ import sema.queries.key.Item
 import sema.query.engine.Engine
 import sema.wire.register.register
 import source.fsloader.FsLoader
+import std.heap
 import std.mem
 import std.process
 import std.process.Command
@@ -67,6 +72,8 @@ pub const Mode = enum {
     Build,
     /// Build into a directory of its own and start the executable.
     Run,
+    /// Build the test executable of a file or directory (`-o`), and write its table beside it.
+    Test,
 }
 
 /// One command on one file.
@@ -152,7 +159,12 @@ fn run_with_std(
     alloc: Allocator,
 ) u8 {
     var own = [
-        RootSpec { kind: .Own, dir: dir_of(file), mount: "", id: "" },
+        RootSpec {
+            kind: .Own,
+            dir: if task.mode == .Test { source_root(file) } else { dir_of(file) },
+            mount: "",
+            id: ""
+        },
         RootSpec { kind: .Std, dir: "", mount: "std", id: "" },
     ]
     var std_roots = [RootSpec { kind: .Std, dir: "", mount: "std", id: "" }]
@@ -182,7 +194,11 @@ fn run_with_std(
             dev_dependencies: &[],
         },
     ]
-    let starts = [Start { pkg: 0, path: file }]
+    defer var texts = heap.Arena.init(alloc).ok() ?? return INTERNAL_ERROR
+    defer var starts = List(Start).init(alloc)
+    if start_files(env, task, file, texts.allocator(), &mut starts).is_err() {
+        return INTERNAL_ERROR
+    }
     if std_dir is Some(_) {
         if modules.push(Start { pkg: RUNTIME_PKG, path: RUNTIME_MODULE }).is_err() {
             return INTERNAL_ERROR
@@ -190,13 +206,28 @@ fn run_with_std(
     }
     let inputs = Inputs {
         packages: if std_dir is Some(_) { &packages } else { packages.slice(0, 1) ?? &[] },
-        files: &starts,
+        files: starts.as_slice(),
         modules: modules.as_slice(),
         settings,
         testing: false,
         facts: false,
     }
     run_inputs(env, task, &inputs, alloc)
+}
+
+// The files the command starts from: `file`, or for `test` the `.charmi` files a directory holds.
+fn start_files(
+    env: &Env,
+    task: &Task,
+    file: []u8,
+    texts: Allocator,
+    out: &mut List(Start),
+) Stop!void {
+    if task.mode != .Test { return Ok(out.push(Start { pkg: 0, path: file })?) }
+    defer var names = List([]u8).init(texts)
+    test_files(env, texts, file, &mut names)?
+    for path in names.as_slice() { out.push(Start { pkg: 0, path })? }
+    Ok()
 }
 
 // The manifest of the one-file package named `stem`.
@@ -269,7 +300,7 @@ fn in_session(
     defer session.deinit()
     match task.mode {
         .Check => check(env, &mut session, pool, alloc),
-        .Build | .Run => {
+        .Build | .Run | .Test => {
             // The start-up module is in the program when its package is (`run_with_std`).
             let start_up = inputs.packages.len > RUNTIME_PKG as usize
             build(env, task, base, &mut session, pool, start_up, alloc)
@@ -317,7 +348,8 @@ fn build(
 ) Stop!u8 {
     var culprit = List(u8).init(alloc)
     defer culprit.deinit()
-    let compiled = compile(session, pool, start_up, alloc, &mut culprit)
+    let goal = if task.mode == .Test { Goal.Tests } else { Goal.Main }
+    let compiled = compile(session, pool, goal, start_up, alloc, &mut culprit)
     if compiled is Err(_) and culprit.len() > 0 {
         env.eprintln("charmc: while compiling {}", culprit.as_slice())
     }
@@ -328,8 +360,35 @@ fn build(
     defer bytes.deinit()
     let status = printed?
     if status != 0 { return Ok(status) }
-    emit(env, task, base, bytes.as_slice(), start_up, alloc)
+    let written = emit(env, task, base, bytes.as_slice(), start_up, alloc)?
+    if written != 0 or task.mode != .Test { return Ok(written) }
+    write_table(env, task, session, pool, alloc)
 }
+
+// Writes the test table beside the test executable: `OUT.tests`.
+fn write_table(
+    env: &Env,
+    task: &Task,
+    session: &Session,
+    pool: &mut Pool,
+    alloc: Allocator,
+) Stop!u8 {
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    table_text(session, pool, alloc, &mut text)?
+    var path = List(u8).init(alloc)
+    defer path.deinit()
+    path.extend_from_slice(task.output ?? stem_of(task.file))?
+    path.extend_from_slice(TABLE_SUFFIX)?
+    if env.fs().write_file(path.as_slice(), text.as_slice()).is_err() {
+        env.eprintln("charmc: cannot write {}", path.as_slice())
+        return Ok(FAILED)
+    }
+    Ok(0)
+}
+
+/// The suffix of the test table's file, after the executable's path.
+pub const TABLE_SUFFIX: []u8 = ".tests"
 
 // The directory and the name of the executable `task` writes.
 const Place = struct {
