@@ -1,0 +1,284 @@
+// sema.macro.nodes: what a code value reads as (6.4: `kind_of`, `children`, `as_binary`, `as_call`,
+// and the elements of `Tokens`).
+//
+// Exports, each imported by name (`import sema.macro.nodes.read`): `Part`, `Role`, `Child`,
+// `Node`, `read`, `Piece`, `pieces`, `UNARY`.
+//
+// Code is held as text (`sema.macro.code`).  `read` parses it as the form its type names, on the
+// parser's stack segment, and answers the byte ranges of the node's parts, so the caller slices the
+// code (runs and hygiene kept) instead of printing a tree.  `pieces` cuts `Tokens` into the tokens and
+// groups of its top level with the lexer alone.  Precedent: rustc's `TokenTree` for the tokens, and
+// the syntax tree reached through spans (a proc-macro's `Span::source_text`) for the nodes.
+
+import base.ctx.Ctx
+import base.once.Once
+import base.stop.Stop
+import diag.buf.Buf
+import jobs.job.Job
+import sema.macro.fragment.read_text
+import std.heap
+import std.testing.expect
+import syntax.lexer.scan
+import syntax.parser.Fragment
+import syntax.parser.PARSE_STACK
+import syntax.token.TokenKind
+import syntax.tree.Node as SyntaxNode
+import syntax.tree.NodeKind
+import syntax.tree.Syntax
+import syntax.view.PairView
+import types.key.CodeKind
+
+/// The `NodeKind` the prefix operations (`-x`, `not x`, `~x`, `&x`, `&mut x`, `*x`) are reported as:
+/// one past the last variant of the syntax's, where `sema.builtin.meta_types` serves it.
+pub const UNARY: usize = NodeKind.variants.len
+
+/// A range of the code's bytes.
+pub const Part = struct {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+/// The kind of position a child stands in: the order of the variants of `AstChild`.
+pub const Role = enum(u8) {
+    Expr,
+    Stmt,
+    Block,
+    Item,
+    Type,
+    Pattern,
+}
+
+/// A child of a node: where it is written and the position it stands in.
+pub const Child = struct {
+    pub part: Part,
+    pub role: Role,
+}
+
+/// A node as code reads it.
+pub const Node = struct {
+    /// The syntax's kind of the root.
+    pub syntax: NodeKind,
+    /// The index of its kind among the variants of the served `NodeKind`.
+    pub kind: usize,
+    /// The operator of a binary operation.
+    pub op: ?Part,
+    /// The present children, in source order.
+    pub children: []Child,
+}
+
+/// The node `text` reads as when it is a code value of the type `what`, in `alloc`.  `job` gives the
+/// parser a stack segment; without one the parse runs on the caller's stack.
+pub fn read(job: ?&Job, ctx: &Ctx, alloc: Allocator, text: []u8, what: CodeKind) Stop!Node {
+    let fragment = fragment_of(what)
+        ?? return Err(ctx.bug("meta: a node operation on code that has no syntax of its own"))
+    let Some(running) = job else { return read_here(ctx, alloc, text, fragment) }
+    var slot = Once(Node).init()
+    let ran = running.grow_stack_sized(PARSE_STACK, void, fn |&mut slot, alloc, text, fragment| (
+        job,
+    ) Stop!void {
+        let made = read_here(&job.ctx, alloc, text, fragment)?
+        if slot.set(made) is Some(_) { return Err(Stop.Bug) }
+        Ok()
+    })
+    let made = slot.into_inner()
+    if ran is Err(stop) { return Err(stop) }
+    Ok(made ?? return Err(Stop.Bug))
+}
+
+// The fragment a code type reads as; `None` for `Tokens` and the values that are no syntax.
+fn fragment_of(what: CodeKind) ?Fragment {
+    match what {
+        .Expr => Some(Fragment.Expr),
+        .Type => Some(Fragment.Type),
+        .Pattern => Some(Fragment.Pattern),
+        .Block => Some(Fragment.Block),
+        .Stmt => Some(Fragment.Stmt),
+        .Item => Some(Fragment.Item),
+        .Tokens | .Span | .EnumLiteral => None,
+    }
+}
+
+fn read_here(ctx: &Ctx, alloc: Allocator, text: []u8, fragment: Fragment) Stop!Node {
+    var problems = Buf.for_file(alloc)
+    defer problems.deinit()
+    let tree = read_text(ctx, alloc, text, fragment, &mut problems)?
+    defer tree.deinit()
+    let syn = Syntax { tree: &tree, bytes: text }
+    let Some(item) = tree.items().get(0) else {
+        return Ok(Node { syntax: .Error, kind: NodeKind.Error as usize, op: None, children: &[] })
+    }
+    node_of(&syn, declared(&syn, item.root), alloc)
+}
+
+// The declaration under the attributes and visibility written before it: `pub fn f` and
+// `@inline fn f` read as the `fn`.  An expression statement has no node of its own: it reads as
+// its expression.
+fn declared(syn: &Syntax, root: SyntaxNode) SyntaxNode {
+    var node = root
+    while true {
+        let target = match syn.kind(node) {
+            .Vis => syn.child(node, 0),
+            .Attr => syn.child(node, 1),
+            _ => None,
+        }
+        let Some(inner) = target else { break }
+        node = inner
+    }
+    node
+}
+
+// The node `root` and its children's ranges.
+fn node_of(syn: &Syntax, root: SyntaxNode, alloc: Allocator) Stop!Node {
+    let kind = syn.kind(root)
+    var children = List(Child).init(alloc)
+    errdefer children.deinit()
+    for slot in 0..syn.tree.slot_count(root) {
+        let Some(child) = syn.child(root, slot) else { continue }
+        let span = syn.span(child)
+        children.push(Child { part: Part { lo: span.lo, hi: span.hi }, role: role_of(kind, slot) })?
+    }
+    let op = match PairView.from(*syn, root, .Binary) {
+        Some(pair) => {
+            let span = syn.token_span(pair.op_token())
+            Some(Part { lo: span.lo, hi: span.hi })
+        },
+        None => None,
+    }
+    Ok(Node { syntax: kind, kind: served_kind(kind), op, children: children.leak() })
+}
+
+// The index of `kind` in the served `NodeKind`.
+fn served_kind(kind: NodeKind) usize {
+    match kind {
+        .Neg | .Not | .BitNot | .Ref | .RefMut | .Deref => UNARY,
+        _ => kind as usize,
+    }
+}
+
+// The position of the child in slot `slot` (fixed slots first, then the list, as the syntax
+// numbers them) of a `kind` node.  Only the statements and declarations that hold other forms are
+// told apart; every other child is an expression.
+fn role_of(kind: NodeKind, slot: u32) Role {
+    match kind {
+        .Let | .Var => match slot {
+            0 => .Pattern,
+            1 => .Type,
+            _ => .Expr,
+        },
+        .Const => if slot == 0 { Role.Type } else { Role.Expr },
+        .Param => if slot == 0 { Role.Type } else { Role.Expr },
+        .Fn => if slot == 2 { Role.Block } else { Role.Type },
+        .If => if slot == 1 { Role.Block } else { Role.Expr },
+        .While => if slot == 1 { Role.Block } else { Role.Expr },
+        .For => match slot {
+            0 => .Pattern,
+            2 => .Block,
+            _ => .Expr,
+        },
+        .Block => .Stmt,
+        .Vis => .Item,
+        .Attr => if slot == 1 { Role.Item } else { Role.Expr },
+        .ExternBlock | .StructType | .UnionType | .InterfaceType | .EnumType => .Item,
+        _ => .Expr,
+    }
+}
+
+/// A top-level element of `Tokens`: one token, or a group with the range inside its delimiters.
+pub const Piece = struct {
+    /// The whole token or group.
+    pub part: Part,
+    /// For a group, the delimiter's index in `Delim` (`Paren`, `Bracket`, `Brace`).
+    pub delim: ?usize,
+    /// For a group, what is between the delimiters.
+    pub inside: Part,
+}
+
+/// The top-level tokens and groups of `text`, in `alloc`.
+pub fn pieces(alloc: Allocator, text: []u8) Stop![]Piece {
+    var out = List(Piece).init(alloc)
+    errdefer out.deinit()
+    var from: u32 = 0
+    var after_dot = false
+    while true {
+        let lexed = scan(text, from, after_dot)
+        if lexed.kind == .Eof { break }
+        from = lexed.end
+        after_dot = lexed.kind == .Dot
+        if opener(lexed.kind) is Some(delim) {
+            let close = matching(text, lexed.end)
+            let whole = Part { lo: lexed.start, hi: close.hi }
+            out.push(Piece {
+                part: whole,
+                delim: Some(delim),
+                inside: Part { lo: lexed.end, hi: close.lo }
+            })?
+            from = close.hi
+            after_dot = false
+        } else {
+            out.push(Piece {
+                part: Part { lo: lexed.start, hi: lexed.end },
+                delim: None,
+                inside: Part { lo: 0, hi: 0 },
+            })?
+        }
+    }
+    Ok(out.leak())
+}
+
+// The index of the delimiter `kind` opens in `Delim`.
+fn opener(kind: TokenKind) ?usize {
+    match kind {
+        .LParen => Some(0),
+        .LBracket => Some(1),
+        .LBrace => Some(2),
+        _ => None,
+    }
+}
+
+// The closer that matches the opener ending at `from`: the closer's own range, or the end of
+// the text when it is missing.
+fn matching(text: []u8, from: u32) Part {
+    var at = from
+    var depth: u32 = 1
+    var after_dot = false
+    while true {
+        let lexed = scan(text, at, after_dot)
+        if lexed.kind == .Eof { break }
+        at = lexed.end
+        after_dot = lexed.kind == .Dot
+        if opener(lexed.kind) is Some(_) {
+            depth += 1
+        } else if closes(lexed.kind) {
+            depth -= 1
+            if depth == 0 { return Part { lo: lexed.start, hi: lexed.end } }
+        }
+    }
+    let end = text.len.truncate(u32)
+    Part { lo: end, hi: end }
+}
+
+fn closes(kind: TokenKind) bool {
+    kind == .RParen or kind == .RBracket or kind == .RBrace
+}
+
+test "the top level of tokens is its tokens and its groups" (alloc: Allocator) {
+    var arena = heap.Arena.init(alloc)?
+    defer arena.deinit()
+    let found = pieces(arena.allocator(), "f(a, [b]) + {c}")?
+    expect found.len == 4
+    let group = *(found.get(1) ?? return Err(.Bug))
+    expect (found.get(0) ?? return Err(.Bug)).delim is None
+    expect group.delim == Some(0)
+    expect group.part.lo == 1 and group.part.hi == 9
+    expect group.inside.lo == 2 and group.inside.hi == 8
+    expect (found.get(3) ?? return Err(.Bug)).delim == Some(2)
+}
+
+test "an unclosed group runs to the end of the text" (alloc: Allocator) {
+    var arena = heap.Arena.init(alloc)?
+    defer arena.deinit()
+    let found = pieces(arena.allocator(), "(a b")?
+    expect found.len == 1
+    let group = *(found.get(0) ?? return Err(.Bug))
+    expect group.part.hi == 4 and group.inside.hi == 4
+}

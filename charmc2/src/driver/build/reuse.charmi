@@ -1,0 +1,403 @@
+// driver.build.reuse: what a compile asks the cache for and what it learned, entry by entry.
+//
+// Exports, each imported by name (`import driver.build.reuse.Reuse`): `Reuse`, `Entry`, `Tally`.
+//
+// The cache holds six kinds of entry (`driver.cache.cache.Kind`); this module is what the stages of
+// a compile share when they use one (`driver.build.memo` for the per-function and per-shard kinds,
+// `driver.build.build` for the whole-compile kind).  Precedent: rustc's incremental cache and
+// Bazel's action cache both key an output by the hash of every input, and Bazel's
+// `--explain` names the input that changed; this does the same with a record per entry name.
+//
+// AN ENTRY.  `Reuse.entry` starts one: its kind, the user's `label` (a function's path, a file) and
+// its `name` (what stays the same across edits: the record's identity).  Its key is the hash of its
+// *parts*, each a text and a fingerprint of one input (`Entry.include`): the compiler's identity and the
+// settings come first, then whatever the stage reads.  No part holds an id, an address or a time.
+//
+// THE FLOW.  `find` asks the store; the caller decodes the bytes, then says `hit`, or `miss` after
+// computing the answer itself and `keep`s it.  A hit that does not decode is a miss.
+//
+// THE RECORD.  `keep` also files the parts of the key last stored under the entry's *name*, so that
+// the next miss can say why: the first part that differs from the record (`changed: the function's
+// code`), a part the record lacks (`new input`), no record (`new`), the same key but no whole entry
+// (`evicted`, or `corrupt` when a file is there that is not an entry).  Records are small and written
+// only when an entry is.
+//
+// VERIFICATION.  With `verify`, a stage that hit computes the answer again and `compare`s the two
+// byte strings; a difference is listed in `differing` for the command to fail on.
+//
+// EXPLAINING.  With `explain`, each `hit` and `miss` adds a line to `said`, in the order the stages
+// ask (deterministic: the stages walk the program in a fixed order):
+//
+//     cache: KIND LABEL: hit
+//     cache: KIND LABEL: miss: new: nothing was stored for it before
+//     cache: KIND LABEL: miss: changed: the function's code
+//     cache: KIND LABEL: miss: evicted: ...
+//
+// A disabled `Reuse` (no store, or a compiler that cannot name itself) finds and keeps nothing and
+// counts nothing.
+
+import base.bytes
+import base.bytes.Cursor
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import diag.codes.Family
+import diag.diagnostic.Placed
+import driver.cache.cache.Key
+import driver.cache.cache.Kind
+import driver.cache.store.Probe
+import driver.cache.store.Store
+import driver.cache.table.TableKey
+import std.sync.Mutex
+
+// The number of kinds of entry.
+const KINDS: usize = Kind.variants.len
+
+/// What the cache answered during one command: hits and misses per kind of entry, and the entries a
+/// verification found different from a recomputation.
+pub const Tally = struct {
+    pub mut hits: [KINDS]u32,
+    pub mut misses: [KINDS]u32,
+    pub mut differences: u32,
+
+    /// Nothing counted.
+    pub fn init() Tally { Tally { hits: [0u32] ** KINDS, misses: [0u32] ** KINDS, differences: 0 } }
+
+    /// The entries of `kind` that were found.
+    pub fn hits_of(self: &Tally, kind: Kind) u32 { self.hits[kind as usize] }
+
+    /// Whether any entry was found.
+    pub fn any_hit(self: &Tally) bool {
+        for count in self.hits { if count > 0 { return true } }
+        false
+    }
+
+    /// The entries of `kind` that were computed.
+    pub fn misses_of(self: &Tally, kind: Kind) u32 { self.misses[kind as usize] }
+}
+
+/// One entry being asked for: its kind, names and the parts of its key.
+pub const Entry = struct {
+    pub kind: Kind,
+    /// What the user is told it is.
+    pub label: []u8,
+    /// What identifies it across edits: its record's key.
+    pub name: []u8,
+    parts: List(u8),
+    count: u32,
+
+    /// Adds the input `what` with the fingerprint `print` to the key.
+    pub fn include(self: &mut Entry, what: []u8, print: Fingerprint) Stop!void {
+        bytes.put_blob(&mut self.parts, what)?
+        bytes.put_fingerprint(&mut self.parts, print)?
+        self.count += 1
+        Ok()
+    }
+
+    /// Frees the parts.
+    pub fn deinit(self: Entry) void {
+        let Entry { kind: _, label: _, name: _, parts, count: _ } = self
+        parts.deinit()
+    }
+
+    /// The key of the entry.
+    pub fn key(self: &Entry) Key {
+        var h = Hasher.init()
+        h.update_bytes("charmi.reuse")
+        h.update_u8(self.kind as u8)
+        h.update_u32(self.count)
+        h.update_bytes(self.parts.as_slice())
+        h.finish()
+    }
+
+    // Where the parts of the key last stored under the name are filed.
+    fn record_key(self: &Entry) Key {
+        var h = Hasher.init()
+        h.update_bytes("charmi.reuse.record")
+        h.update_u8(self.kind as u8)
+        h.update_bytes(self.name)
+        h.finish()
+    }
+}
+
+// What a command learns while it runs: counted and written under a lock, so the stages share one
+// `&Reuse` (a stage that keeps its arguments cannot store them into a shared reference).
+const Learned = struct {
+    tally: Tally,
+    said: List(u8),
+    differing: List(u8),
+
+    fn deinit(self: Learned) void {
+        let Learned { tally: _, said, differing } = self
+        said.deinit()
+        differing.deinit()
+    }
+}
+
+/// The cache as one compile uses it.  Shared by reference: what it counts and says is behind a lock.
+pub const Reuse = struct {
+    pub alloc: Allocator,
+    store: ?&Store,
+    key: ?TableKey,
+    /// Stages that hit compute the answer again and `compare` (`--verify-cache`).
+    pub verify: bool,
+    explain: bool,
+    learned: Mutex(Learned),
+
+    /// The cache `store` holds, keyed by the compiler and settings of `key`; `None` for either
+    /// disables it.
+    pub fn init(
+        alloc: Allocator,
+        store: ?&Store,
+        key: ?TableKey,
+        verify: bool,
+        explain: bool,
+    ) Reuse {
+        let learned = Learned {
+            tally: Tally.init(),
+            said: List(u8).init(alloc),
+            differing: List(u8).init(alloc),
+        }
+        Reuse { alloc, store, key, verify, explain, learned: Mutex(Learned).init(learned) }
+    }
+
+    /// A cache that is off.
+    pub fn off(alloc: Allocator) Reuse { Reuse.init(alloc, None, None, false, false) }
+
+    /// Frees the lines.
+    pub fn deinit(self: Reuse) void {
+        let Reuse { alloc: _, store: _, key: _, verify: _, explain: _, learned } = self
+        learned.into_inner().deinit()
+    }
+
+    /// Whether entries are found and kept.
+    pub fn enabled(self: &Reuse) bool { self.store is Some(_) and self.key is Some(_) }
+
+    /// What the cache answered so far.
+    pub fn tally(self: &Reuse) Tally {
+        var learned = self.learned.lock()
+        defer learned.unlock()
+        learned.get_mut().tally
+    }
+
+    /// Appends the `--explain-cache` lines so far to `out`.
+    pub fn copy_said(self: &Reuse, out: &mut List(u8)) Stop!void {
+        var learned = self.learned.lock()
+        defer learned.unlock()
+        out.extend_from_slice(learned.get_mut().said.as_slice())?
+        Ok()
+    }
+
+    /// Appends the entries a verification found different, one line each, to `out`.
+    pub fn copy_differing(self: &Reuse, out: &mut List(u8)) Stop!void {
+        var learned = self.learned.lock()
+        defer learned.unlock()
+        out.extend_from_slice(learned.get_mut().differing.as_slice())?
+        Ok()
+    }
+
+    /// Starts the entry of `kind` with the compiler and the settings as its first parts.
+    pub fn entry(self: &Reuse, kind: Kind, label: []u8, name: []u8) Stop!Entry {
+        var made = Entry { kind, label, name, parts: List(u8).init(self.alloc), count: 0 }
+        if self.include_base(&mut made) is Err(stop) {
+            made.deinit()
+            return Err(stop)
+        }
+        Ok(made)
+    }
+
+    // The compiler and the settings, the parts every entry starts with.
+    fn include_base(self: &Reuse, made: &mut Entry) Stop!void {
+        if self.key is Some(key) {
+            made.include("the compiler", key.compiler)?
+            made.include("the settings", key.settings)?
+        }
+        Ok()
+    }
+
+    /// The bytes stored under `entry`, in the compile's allocator; `None` for a miss.
+    pub fn find(self: &Reuse, @noescape entry: &Entry) ?List(u8) {
+        let store = self.store?
+        store.get(self.alloc, entry.kind, entry.key())
+    }
+
+    /// The entry was found and used.
+    pub fn hit(self: &Reuse, @noescape entry: &Entry) Stop!void {
+        self.count(entry.kind, true)
+        self.say(entry.kind, entry.label, "hit")
+    }
+
+    /// The entry is computed instead: counts it and, when asked, says why.
+    pub fn miss(self: &Reuse, @noescape entry: &Entry) Stop!void {
+        self.count(entry.kind, false)
+        if not self.explain { return Ok() }
+        var verdict = List(u8).init(self.alloc)
+        defer verdict.deinit()
+        verdict.extend_from_slice("miss: ")?
+        self.why(entry, &mut verdict)?
+        self.say(entry.kind, entry.label, verdict.as_slice())
+    }
+
+    /// The computed entry is not stored, and says why when asked.
+    pub fn refuse(self: &Reuse, @noescape entry: &Entry, why: []u8) Stop!void {
+        self.say(entry.kind, entry.label, why)
+    }
+
+    // Counts a hit or a miss of `kind`.
+    fn count(self: &Reuse, kind: Kind, found: bool) {
+        var learned = self.learned.lock()
+        defer learned.unlock()
+        let tally = &mut learned.get_mut().tally
+        if found { tally.hits[kind as usize] += 1 } else { tally.misses[kind as usize] += 1 }
+    }
+
+    /// Stores the computed `content` under `entry` and files its parts for the next explanation.
+    pub fn keep(self: &Reuse, @noescape entry: &Entry, @noescape content: []u8) Stop!void {
+        let store = self.store ?? return Ok()
+        store.put(entry.kind, entry.key(), content)
+        var record = List(u8).init(self.alloc)
+        defer record.deinit()
+        bytes.put_fingerprint(&mut record, entry.key())?
+        bytes.put_u32(&mut record, entry.count)?
+        record.extend_from_slice(entry.parts.as_slice())?
+        store.put(entry.kind, entry.record_key(), record.as_slice())
+        Ok()
+    }
+
+    /// Verification: `cached` is what the entry held, `fresh` what computing it again gave.
+    pub fn compare(
+        self: &Reuse,
+        @noescape entry: &Entry,
+        @noescape cached: []u8,
+        @noescape fresh: []u8,
+    ) Stop!void {
+        if cached == fresh { return Ok() }
+        var learned = self.learned.lock()
+        defer learned.unlock()
+        let state = learned.get_mut()
+        state.tally.differences += 1
+        state.differing.extend_from_slice(entry.kind.dir())?
+        state.differing.push(b' ')?
+        state.differing.extend_from_slice(entry.label)?
+        state.differing.push(b'\n')?
+        Ok()
+    }
+
+    /// Adds `cache: KIND LABEL: VERDICT` to the lines when explaining.
+    pub fn say(self: &Reuse, kind: Kind, @noescape label: []u8, @noescape verdict: []u8) Stop!void {
+        if not self.explain { return Ok() }
+        let words = ["cache: ", kind.dir(), " ", label, ": ", verdict, "\n"]
+        var learned = self.learned.lock()
+        defer learned.unlock()
+        for word in words { learned.get_mut().said.extend_from_slice(word)? }
+        Ok()
+    }
+
+    // Writes why `entry` was not found: against the record of what was stored under its name.
+    fn why(self: &Reuse, @noescape entry: &Entry, out: &mut List(u8)) Stop!void {
+        let store = self.store ?? return Ok()
+        let Some(old) = store.get(self.alloc, entry.kind, entry.record_key()) else {
+            return out.extend_from_slice(NEW)
+        }
+        defer old.deinit()
+        var cursor = Cursor.init(old.as_slice())
+        let Some(was) = cursor.fingerprint() else { return out.extend_from_slice(NEW) }
+        let Some(count) = cursor.u32() else { return out.extend_from_slice(NEW) }
+        if was.eql(&entry.key()) {
+            return out.extend_from_slice(gone(store.probe(entry.kind, entry.key())))
+        }
+        let Some(then) = parts_of(self.alloc, &mut cursor, count as usize)? else {
+            return out.extend_from_slice(NEW)
+        }
+        defer then.deinit()
+        var ours = Cursor.init(entry.parts.as_slice())
+        let Some(now) = parts_of(self.alloc, &mut ours, entry.count as usize)? else {
+            return out.extend_from_slice(NEW)
+        }
+        defer now.deinit()
+        first_difference(now.as_slice(), then.as_slice(), out)
+    }
+}
+
+const NEW: []u8 = "new: nothing was stored for it before"
+
+// Why an entry under a key that was stored is not there.
+fn gone(found: Probe) []u8 {
+    match found {
+        .Missing => "evicted: removed from the cache (size limit or a clean)",
+        .Damaged => "corrupt: the file is damaged, so it is computed and replaced",
+        .Hit => "refused: the entry did not decode, so it is computed and replaced",
+    }
+}
+
+// One input of a key, borrowed from its bytes.
+const Part = struct {
+    label: []u8,
+    print: Fingerprint,
+}
+
+// The `count` parts `cursor` reads; `None` when the bytes are damaged.
+fn parts_of(alloc: Allocator, cursor: &mut Cursor, count: usize) Stop!?List(Part) {
+    var list = List(Part).init(alloc)
+    errdefer list.deinit()
+    for _ in 0..count {
+        let Some(label) = cursor.blob() else {
+            list.deinit()
+            return Ok(None)
+        }
+        let Some(print) = cursor.fingerprint() else {
+            list.deinit()
+            return Ok(None)
+        }
+        list.push(Part { label, print })?
+    }
+    Ok(Some(list))
+}
+
+// Writes the first input of `now` that `then` lacks or has other, else the first `then` has and
+// `now` lacks.
+fn first_difference(now: []Part, then: []Part, out: &mut List(u8)) Stop!void {
+    for part in now {
+        match find_label(then, part.label) {
+            None => return say_input(out, "new input: ", part.label),
+            Some(was) => {
+                if not was.print.eql(&part.print) {
+                    return say_input(out, "changed: ", part.label)
+                }
+            },
+        }
+    }
+    for part in then {
+        if find_label(now, part.label) is None {
+            return say_input(out, "dropped input: ", part.label)
+        }
+    }
+    out.extend_from_slice("changed: an input the key hashes")
+}
+
+// The part named `label`.
+fn find_label(parts: []Part, label: []u8) ?Part {
+    for part in parts { if part.label == label { return Some(part) } }
+    None
+}
+
+// Writes `prefix` and the input's text.
+fn say_input(out: &mut List(u8), prefix: []u8, label: []u8) Stop!void {
+    out.extend_from_slice(prefix)?
+    out.extend_from_slice(label)
+}
+
+// Why a compile's result is not stored: a diagnostic of the internal family (an internal error, an
+// unimplemented feature, memory or an implementation limit) or one lost to memory says what this
+// compiler run could not do, not what the program is; the next run computes it again.
+pub fn refusal_of(found: []Placed, lost: u32) ?[]u8 {
+    if lost > 0 {
+        return Some("refused: diagnostics were lost, not stored")
+    }
+    for one in found {
+        if one.code.family() == Family.Internal {
+            return Some("refused: internal error, not stored")
+        }
+    }
+    None
+}

@@ -57,21 +57,24 @@ one core; the index of a whole program is tens of milliseconds), so there is no 
 parses and indexes every reachable file, in parallel, and reuse starts at the query table.  Inside a
 long-lived session a file's tree and index are kept by content key.  `index/` records the measured numbers.
 
-## Lane 3 (not done; lane 2 wired the query table only)
+## Lane 3 (done: the entries and `--explain-cache`; what remains is below)
 
-- Entries of kind `Function`, `Code`, `Shard`, `Build`, `TestVerdict`: the byte forms exist (lane 1); no
-  producer or consumer is wired in `driver/build`.
-- `--explain-cache` (`TableKey.explain` and `Observed` are ready for it) and `charmc cache` (dir, stats, clean).
-- The compiler identity (`driver.build.caching`) hashes the executable on every command; memoize it by the
-  executable's stat as spec 8.7 says, once the edit-suite budget (under 0.2 s for no edit) is measured.
-- Remote cache, size limit tests through the driver, the edit suite with budgets on the compiler's sources.
+- Wired in `driver/build` (`reuse`, `memo`, `replay`): `Function` (proofs and decisions, keyed by the function's
+  fingerprint and the digest of the types its locals reach), `Code` (keyed by the LIR text), `Shard` (the LLVM
+  object, keyed by its bitcode), `Build` (status, diagnostics and object, keyed by the compiler, settings, command
+  and every loaded file's path and hash).  A warm build replays; a one-body edit analyzes and compiles that one
+  function and relinks; `--verify-cache` compares every kind it used, then a whole fresh compile.
+- `--explain-cache` prints `cache: KIND NAME: hit` or `miss: WHY` per entry (spec 8.7; CLI help).
 
-### Lane 3 order and state (see `charmc2/ROADMAP.md` area 2)
+## Rows left
 
-1. `Function` entries around the analyses (`driver/build/analyze.charmi`); cold/warm equality test.  2. `Code` entries
-(key adds tables, target, back end, options).  3. `--explain-cache`.  4. `charmc cache` (dir, stats, clean).
-5. Memoize the compiler identity by the executable's stat.  6. `Shard`, `Build`, `TestVerdict` entries (the last
-with `driver/test`).  7. Remote store: a local file store first, then HTTP; a wrong body is refused by its hash.
-8. The edit suite with budgets.  Precedent: rustc incremental (red-green, `-Zincremental-verify-ich` = `--verify-cache`),
-salsa backdating, Go `GOCACHE`.  State: the byte forms and the query-table wiring are on `rewrite` (`4014f151d8`); the entries below are not started.
-Verify: `./x next test charmc2/src/driver/cache charmc2/src/driver/build`, the warm stage of the gate.
+| Row | What | Owner |
+|---|---|---|
+| remote store | `[cache] remote`, `CHARMI_REMOTE_CACHE`: read on a local miss, verified against the entry's hash, upload only with a flag; tests against a file store and a local HTTP server, including a wrong body | cache lane 4 |
+| `charmc cache` | `dir`, `stats` (limit, files and bytes per kind), `clean [--dry-run]`; `Store.usage` and `clear` exist | cache lane 4 |
+| compiler hash by stat | `driver.build.caching` hashes the whole executable on every command: memoize it by the executable's path, device, inode, size and times, once the no-edit budget (under 0.2 s) is measured | cache lane 4 |
+| `Function` summaries | the entry holds an empty summary and no diagnostics: store the borrow summary and the diagnostics of a function with errors once `driver/build` schedules summaries bottom-up | `driver/build` |
+| `Shard` frames | the entry holds the object only: add LLVM's frame sizes when the stack-bound check reads them; several shards when `driver/build` assigns them | `driver/build` |
+| test verdicts | `TestVerdict` has its byte form (lane 1) and no producer: needs the test runner | `driver/test` |
+| input log | the `Build` key hashes the files the session loaded; reads after the load (`@embed_file`, build steps, header probes) join it when `sema` and `driver/build` read through `source.inputlog` | `driver/build` |
+| edit-suite budgets | the budgets in Acceptance, measured on the compiler's own sources | cache lane 4 |

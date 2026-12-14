@@ -66,8 +66,8 @@ now a loop in `sema/lower/equality`.  Sequences of non-numbers (6 roots, `Functi
 
 Real errors the survey raised on the compiler's own code (each is a checker gap, not a source bug):
 
-- T0001 `?` of `AllocError` into `Stop` (`@from(AllocError) OutOfMemory`): `@from` lifts are not implemented.  Owner
-  sema/errset (rw-inst).  Appears in nearly every `Plan`/`Loops` function.
+- T0001 `?` of `AllocError` into `Stop` (`@from(AllocError) OutOfMemory`): done for `?` (`sema/errset/lift`); the
+  rest of the lifts is listed in `sema/errset/TODO.md`.
 - T0007 "type `type` has no fields" on `Id.signed`, `Id.niche`, `K.send`, `K.sync` in `base/id.charmi:18` and
   `base/table.charmi:72`: type reflection members.  Owner body/reflect* (rw-fmt2).  Every module using `Id`/`Table`
   re-reports it.
@@ -107,16 +107,91 @@ fixtures do not (`sema/entry/TODO.md`).  Modules passing in full: 0 of the 17 fi
 1. FIXED: linear `?` in a test body (`testing.expect(..)?`, `expect_eq`): the widening of a linear error
    (`sema/lower/convert.charmi` `widen`, `result_widen`) now consumes its source shell and the test entry consumes
    its outcome (`sema/entry/tests.charmi`).  `testing.expect(true)?` and `expect_eq(i32, 3, 3)?` tests pass.
-2. Base sweep after that (17 files, 0 pass): 11 stop on `expect_that`'s macro API (`Ast.to_tokens()`,
+2. FIXED (rw-macroq): `expect_that`'s macro API: `Ast.to_tokens()`, `kind_of`, `as_binary()`, `as_call()`, `children`, `for tt in
+   tokens` (`TokenTree`/`Group`/`Delim`), `Token.text`, `$op` of a `Token`, `text.concat` in a macro body (`sema/macro/nodes`,
+   `node_ops`; the types are served in `std.meta` by `sema/builtin/meta_code.txt`), `comptime {}` inside a macro body, `@type_of(*x)`
+   of a run-time reference, `&(3)` / `&Some(3)` / `&None` taking the wanted pointee type, function and `Type.member` names of an
+   argument resolved at the call.  Base sweep after that (17 files; 0 files with M0004 or N0004; 0 pass, 4 have no tests):
+   what stops them now, by count: `cannot find type X` for a type named in an `expect` argument (id, slots, stop, sym: type
+   paths in an expansion are still looked up in the macro's module), `T0001` `?` into `Stop!`/`AllocError` (bytes, ctx, stop),
+   `T0003` closures (counted, pile), `T0401` `4294967295` (id, ctx), internal "sig: a declaration that is no function"
+   (once, store, symbols, typed), `facts.Table` (bitset), "lower: `==` of sequences of elements that are not numbers" (decl),
+   "a computed compile-time message" (hash), "closure: a literal the file's index does not declare" (table), `T0007` (slots),
+   `T1103` (sym), `&List(u8)` for `[]u8` (text).  A cache keyed by file name replays an old ICE for a file after the std changes:
+   probe under a new file name.  Earlier list: 11 stop on `expect_that`'s macro API (`Ast.to_tokens()`,
    `Ast.as_binary()`, token splices `$op`; N0004 / M0004) (bitset, bytes, once, stop, store, symbols, sym, text,
    typed and the two that print N0004 first); `T0003` closure without an expected `fn` type (counted, pile);
    `T0001` `?` over `AllocError` into `Stop!` (ctx); `T0002` `.Bug` enum inference (decl); `T0401` `4294967295`
    as `i32` (id); `T0007` `type` has no fields (slots); "a computed compile-time message" in `expect_eq` (hash);
    an internal "a place or statement where a value must stand" (table).  Those are checker gaps (rw-survey).
-3. `TempDir` fixtures (36 tests in charmc2/src, `test_arguments`).
+   Fixed in rw-ckgaps: `T0003` (a closure for `comptime F: fn(A) _`, also a bound that names the enclosing type's
+   `T`: `comptime_param_type`; `B.result` of a function or closure type; closure shapes are noted in
+   `Pending` while their owner is checked, so an instance signature reads them without the owner's `checked`:
+   no T0002 cycle); `T0401` (`let x = u32.MAX`, `Some(u32.MAX)`, a tuple element: the limit keeps its type
+   where nothing else decides one, `errset.shape.limit_type`); the computed `@compile_error` message (deferred to
+   the run).  Not reproduced as checker errors any more or still behind other stops: `T0001` `?` over `AllocError`
+   into `Stop!` (`@from` lifts are not implemented: `sema/errset/TODO.md` "Left"; needs `Case.from` in the type
+   facts, a lift node and its lowering), `T0002` `.Bug` (decl), `T0007` `T.ZERO_IS_EMPTY` (slots), the `tt` place
+   ICE (table): each is hidden behind the stops below until they are cleared.
+   Base sweep per file after that (21 files): 0 pass; 11 stop on the macro API (bitset, bytes, once, stop, store,
+   sym, text, typed, and counted, pile, symbols print it first); 6 stop on `interp: a vector operation on a value of
+   no vector type` (ctx, decl, hash, id, symbols, table): `==` of two `?u32` at compile time reaches the
+   interpreter as a `Binary` on a non-scalar (`T.niche == Some(u32.MAX)` in `is_id`); 2 on `facts.Table: a type that
+   was not defined` (counted, pile: any closure value reaches lowering without its shape in the table, also
+   `let f = fn |&k| (v: u32) u32 { v + k }` in a plain program); slots on `sema.decl.sig: the signature of a
+   declaration that is no function`; 3 files (kept, pin, racekit, testctx) hold no test.  Also seen:
+   `expect_eq([]u8, ..)` links with an undefined `fits`.
+   then rw-macroq2 fixed: names of an argument's types in expansions (`Site.module` per token), `T.MAX`/`T.MIN` bind as `T` in an
+   untyped `let`, `Run(P).size` (members of a type function's result), a variant operand takes the other side's type
+   (`x == Some(5)`), `&List(T)`/`&String` to a slice, integer casts of constants fold (`i.truncate(u32)`), a `comptime for` that
+   returns ends its block (dead code after it is not checked), `D.from(..)` in unrolled compile-time code.  Base sweep now: 0 of
+   17 pass (4 have no tests); what stops them, by count: `==` of options/tuples/structs is miscompiled (lowering emits a raw
+   `Binary Eq`: native false, interp ICE "a vector operation on a value of no vector type"; the derived `eql` has a signature
+   but no body; id, ctx, decl, hash, symbols, table); `?` of `AllocError` into `Stop!`/`EscapeError!` (`@from` lift: bytes,
+   pile, slots, stop, text); `T0003` closures (counted, pile); "sig: a declaration that is no function" (once, store, typed);
+   `facts.Table` (bitset); "lir.lower: a frozen object the names table does not have" (sym); `T0007` `type` has no fields
+   (slots); "a computed compile-time message" (hash).  Probe with `CHARMI_NO_CACHE=1`: a cache keyed by
+   file name replays an old ICE.
+3. `TempDir` fixtures (rw-ckgaps2): a parameter whose type declares `test_fixture(t: &mut testing.Context) !Self`
+   is built after the `Env` parameters (`testing.fixture`), released by its `deinit` in reverse order, and a
+   failing fixture ends the test with its error (`sema/entry/tests.charmi`, `sema/decl/test_fixture.charmi`).
+   `test "dir" (dir: TempDir) { .. }` runs and removes its `/tmp/charmi-test-*` directory.  Fixed on the way
+   (each in `sema/body/fixtures/fixture_gaps` or the two programs in `driver/build/build_test.charmi`): a
+   `void` payload place (`Ok(v)` of `E!void` in a generic `match`), the length of a `const X: []u8` (`X[i & 15]`
+   proven), a slice's `.ptr` read no longer un-tracks the slice beside `get_mut` (`ranges.terms.mark_untracked`),
+   `slice_mut` (row), a widened linear result consumed on its error path, a type function's static member that names
+   its parameter (`Self.fits(n)`, now a generic call), `Some({})` (an empty raw group is the void value), an
+   integer into a `Range` of it (`ToRange`, proven by the range analysis, P0002), `Err(.Name)` in an inferred set
+   (the one variant of that name the body took in), `==` of options, error unions, tuples, structs and enums with
+   payloads (lowered part by part: the `vector operation` ICE and a wrong runtime answer), a method named like a
+   private field (`dir.path()`), `Err` arms on an inferred set.  Base sweep after that: still 0 of 21 files pass
+   (11 on the macro API; id: `NodeId.MAX` is no associated item; ctx `facts.Table: a type that was not defined`;
+   hash `items without syntax` in `expect_eq`; slots `sema.decl.sig: ... no function`; decl T0203 on the
+   `let (a, b) = x? ?? return Err(.Bug)` tuple patterns).  `driver/cache/store_test` stops first on `T.size` of an
+   `extern` struct (`b2.blake2b_state.size`), `0 -% 1` as an argument of a `comptime T: type` call and `for e in
+   found.entries.as_slice()` over linear elements (L0106).  Open: a program of 14 `if`s over `==` of options with a
+   `const` computed by one of the calls ends with "a query's result changed although nothing it read did"
+   (`sema/query/db.recompute`; remove any one line and it passes).
 
 A file with no `test` block reports "a file outside every source root" instead of "no tests" (`report_stop` when
 `build()` stops without a reason): fix with the reason of a zero-test table.
+
+Lowering and build groups fixed (rw-lowerq), each with a regression test:
+
+- "interp: a vector operation on a value of no vector type" on `?u32 ==`: lowering emitted one `Binary` over the
+  option's bytes (a `None`'s payload is undefined).  `sema/lower/equality.option_equal` compares by case, payloads
+  recursively (scalars, tuples, options); fixture `sema/wire/fixtures/option_equality`.  Other aggregates (structs,
+  enums with payloads) still lower to one `Binary`.
+- `facts.Table: a type that was not defined` for any closure literal in a build: `driver/build/compile.reachable`
+  built the facts once before checking bodies, and a closure type is made while its owner is checked; the table now
+  grows with the pool (`facts.grow_pool_facts`).  Test `compile_test` "a program with a closure literal compiles and runs".
+- `sema.decl.sig: the signature of a declaration that is no function`: `enqueue_callees` asked the signature of a
+  closure's function; a closure is lowered with its owner and is no item.
+- Link error `undefined symbol: fits` (`expect_eq([]u8, ..)` reaches `Buf.fits`): a call by name of a member of a type
+  function whose signature names no parameter (`Self.fits(n)`, `Blk(u8).fits(5)`) was a `Decl` callee, not the
+  instance of the type's arguments, so no code was emitted and the native back end named it as a C function.
+  `sema/body/callee.direct_call` takes the generic path for such members.  Test `compile_test` "a member of a type
+  function called by name runs".
 
 ## Stage 1 (rw-stage1): building charmc2 with charmc2
 

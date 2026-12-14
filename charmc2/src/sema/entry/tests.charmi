@@ -33,6 +33,7 @@ import cir.inst.SwitchCase
 import cir.inst.SwitchInt
 import cir.types.Types
 import sema.builtin.items.LangItem
+import sema.decl.test_fixture.fixture_of
 import sema.entry.start.Arguments
 import sema.entry.start.Writer
 import sema.entry.start.startup_of
@@ -40,8 +41,10 @@ import sema.queries.body.Body
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
 import sema.queries.key.Item
+import sema.queries.key.TypeKey as QueryType
 import sema.queries.signature.FnSig
 import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
 import types.key.ERR_CASE
 import types.key.FnValue
@@ -72,6 +75,7 @@ const RUNNER_ITEMS: [_]LangItem = [
     .TestingRunnerPass,
     .TestingRunnerFail,
     .TestingRunnerError,
+    .TestingContextInit,
     .HeapProcess,
 ]
 
@@ -79,7 +83,14 @@ const RUNNER_ITEMS: [_]LangItem = [
 /// error sets, and the runner functions' signatures intern `Env` and the rest.  The driver does it
 /// before it takes the type facts the entry is written against.
 pub fn prepare(db: &Db(Host), tests: Tests) Stop!void {
-    for decl in tests.decls { _ = db.get(Body, Item.Decl(decl))? }
+    for decl in tests.decls {
+        _ = db.get(Body, Item.Decl(decl))?
+        let sig = db.get(Signature, DeclKey.from(decl))?
+        for param in sig.params {
+            let Some(ty) = param.ty else { continue }
+            if fixture_of(db, ty)? is Some(make) { _ = db.get(Body, Item.Decl(make))? }
+        }
+    }
     for item in RUNNER_ITEMS { _ = startup_of(db, item)? }
     Ok()
 }
@@ -165,11 +176,26 @@ fn end_with(w: &mut Writer, code: u128) Stop!void {
     w.leave()
 }
 
+// A value built for a test and its type: a fixture, for the release when a later one fails, or the
+// fixtures' context.
+const Made = struct {
+    place: PlaceId,
+    ty: TypeId,
+}
+
+// The fixtures of the test `test`: the context made once, then each fixture built in parameter order.
+const Fixtures = struct {
+    test: DeclId,
+    env: PlaceId,
+    context: ?Made,
+}
+
 // The arguments of the test `decl`, in parameter order (10.3.2 rule 4): the `Env` (given by value
-// or lent) and the process allocator.  A parameter of another type is a fixture, not written yet.
+// or lent), the process allocator and the fixtures.  The body releases the fixtures it is given.
 // Whether the `Env` went into the test tells whether the entry still finishes it.
 fn test_arguments(
     w: &mut Writer,
+    decl: DeclId,
     sig: &FnSig,
     env: PlaceId,
     env_ty: TypeId,
@@ -180,6 +206,8 @@ fn test_arguments(
     let lent_ty = host.pool.ref_to(env_ty, false)?
     let process = w.startup(.HeapProcess)?
     var env_taken = false
+    var fixtures = Fixtures { test: decl, env, context: None }
+    defer var made = List(Made).init(ctx.alloc())
     for param in sig.params {
         let ty = param.ty
             ?? return Err(ctx.unimplemented("a test with a parameter of no known type"))
@@ -192,11 +220,89 @@ fn test_arguments(
             let alloc = temp(w, ty)?
             w.call(process.callee, Some(alloc), &[], false)?
             out.push(Operand.Move(alloc))?
+        } else if fixture_of(w.db, ty)? is Some(make) {
+            let value = fixture_argument(w, &mut fixtures, &mut made, make, ty)?
+            out.push(Operand.Move(value))?
         } else {
             return Err(ctx.unimplemented("a fixture parameter of a test"))
         }
     }
     Ok(env_taken)
+}
+
+// The fixture of type `ty` built by `make`: `value = make(&mut context)?`.  A failure releases the
+// fixtures built before, finishes the `Env` and records the error as the test's verdict.
+fn fixture_argument(
+    w: &mut Writer,
+    fixtures: &mut Fixtures,
+    made: &mut List(Made),
+    make: DeclId,
+    ty: TypeId,
+) Stop!PlaceId {
+    let host = w.db.host()
+    let ctx = w.db.ctx()
+    let context = fixture_context(w, fixtures)?
+    let sig = w.db.get(Signature, DeclKey.from(make))?
+    let fn_ty = sig.fn_type(host, ctx)?
+        ?? return Err(ctx.unimplemented("a fixture function of no known type"))
+    let result = sig.result ?? return Err(ctx.bug("tests: a fixture function without a result"))
+    let callee = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
+        ty: fn_ty,
+        target: .Decl(make)
+    }))?
+    let lent_ty = host.pool.ref_to(context.ty, true)?
+    let lent = temp(w, lent_ty)?
+    _ = w.b.push(.Ref(Ref { dst: lent, of: context.place, kind: .Exclusive }), None)?
+    let outcome = temp(w, result)?
+    w.call(callee, Some(outcome), &[Operand.Move(lent)], false)?
+    let ok = w.b.block()?
+    let err = w.b.block()?
+    let arms = [
+        CaseArm { variant: OK_CASE, target: ok },
+        CaseArm { variant: ERR_CASE, target: err },
+    ]
+    w.b.end(.SwitchCase(SwitchCase { of: outcome, arms: &arms, default: None }), None)?
+    w.b.switch_to(err)?
+    for built in made.as_slice() { release_fixture(w, built.place, built.ty)? }
+    finish_env(w, fixtures.env)?
+    let failure = w.b.project(outcome, .Payload(ERR_CASE, 0))?
+    report_error(w, result, outcome, failure)?
+    w.b.switch_to(ok)?
+    let value = temp(w, ty)?
+    let payload = w.b.project(outcome, .Payload(OK_CASE, 0))?
+    _ = w.b.push(.Assign(Assign { dst: value, src: .Move(payload) }), None)?
+    consume(w, outcome)?
+    made.push(Made { place: value, ty })?
+    Ok(value)
+}
+
+// The context of the test's fixtures: `Context.init(name)`, made before the first fixture.
+fn fixture_context(w: &mut Writer, fixtures: &mut Fixtures) Stop!Made {
+    if fixtures.context is Some(made) { return Ok(made) }
+    let init = w.startup(.TestingContextInit)?
+    let context = temp(w, init.result)?
+    let host = w.db.host()
+    let name = w.text(host.symbols.text(host.decls.segment(fixtures.test).name))?
+    w.call(init.callee, Some(context), &[Operand.Move(name)], false)?
+    let made = Made { place: context, ty: init.result }
+    fixtures.context = Some(made)
+    Ok(made)
+}
+
+// The release of a fixture that is not given to the test: its `deinit`.
+fn release_fixture(w: &mut Writer, place: PlaceId, ty: TypeId) Stop!void {
+    let host = w.db.host()
+    let ctx = w.db.ctx()
+    let parts = w.db.get(TypeOfDecl, QueryType.from(ty))?
+    let Some(release) = parts.release else { return Ok() }
+    let sig = w.db.get(Signature, DeclKey.from(release))?
+    let fn_ty = sig.fn_type(host, ctx)?
+        ?? return Err(ctx.unimplemented("a fixture whose release is generic"))
+    let callee = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
+        ty: fn_ty,
+        target: .Decl(release)
+    }))?
+    w.call(callee, None, &[Operand.Move(place)], false)
 }
 
 // The block of one test: the call, the finish of the `Env`, the verdict, the end.
@@ -213,7 +319,7 @@ fn run_test(w: &mut Writer, decl: DeclId, env: PlaceId, env_ty: TypeId) Stop!voi
     }))?
     var given = List(Operand).init(ctx.alloc())
     defer given.deinit()
-    let env_taken = test_arguments(w, sig, env, env_ty, &mut given)?
+    let env_taken = test_arguments(w, decl, sig, env, env_ty, &mut given)?
     let outcome = temp(w, result)?
     w.call(callee, Some(outcome), given.as_slice(), false)?
     if not env_taken { finish_env(w, env)? }

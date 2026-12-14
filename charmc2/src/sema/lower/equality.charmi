@@ -1,4 +1,5 @@
-// sema.lower.equality: `==` and `!=` of arrays and slices (specification 3, Equality).
+// sema.lower.equality: `==` and `!=` of arrays, slices and values made of parts (specification 3,
+// Equality).
 //
 // CIR has no instruction that compares sequences (`cir.inst`, `Binary`); the comparison is a loop
 // here, as in rustc's MIR building of `[T]: PartialEq`, one test per block so the range analysis
@@ -8,20 +9,30 @@
 //
 // Either operand may be a reference to the sequence (a string literal is one).  Elements are
 // numbers, `bool`s or floats; a sequence of anything else is not implemented yet.
+//
+// An option, an error union, a tuple, a struct and an enum with payloads compare part by part, in
+// declaration order (the derived `==`): the tags first, then the payloads of the common variant.
+// Each test is one block that leaves for `differ` at the first part that differs.
 
+import base.stop.Stop
 import cir.ids.BlockId
 import cir.ids.PlaceId
 import cir.ids.SpanId
 import cir.inst.Assign
 import cir.inst.Binary
 import cir.inst.BinaryOp
+import cir.inst.CaseArm
+import cir.inst.Discriminant
 import cir.inst.Len
 import cir.inst.Operand
+import cir.inst.SwitchCase
 import sema.lower.inline_kit as kit
 import sema.lower.lowerer.Deep
 import sema.lower.lowerer.Lowerer
 import sema.tt.ids.NodeId
+import types.key.BOOL
 import types.key.TypeId
+import types.key.U32
 import types.key.USIZE
 
 /// The element type when `ty`, or what it refers to, is an array or a slice.
@@ -118,4 +129,126 @@ fn finish(
         l.goto(done, span)?
     }
     Ok(l.open(done)?)
+}
+
+/// True when `==` of `ty` compares parts: an option, an error union, a tuple, a struct, or an enum
+/// with a payload.
+pub fn is_structural(l: &Lowerer, ty: TypeId) Deep!bool {
+    match l.types.key(ty) {
+        .Option(_) | .ErrorUnion(_) | .Tuple(_) => Ok(true),
+        .Nominal(nominal) => match nominal.kind {
+            .Struct => Ok(true),
+            .Enum | .ErrorSet => Ok(has_payload(l, ty)?),
+            _ => Ok(false),
+        },
+        _ => Ok(false),
+    }
+}
+
+// True when some case of the enum `ty` carries a value.
+fn has_payload(l: &Lowerer, ty: TypeId) Stop!bool {
+    let count = l.types.case_count(l.ctx, ty)? ?? return Ok(false)
+    for case in 0..count {
+        if (l.types.payload_len(l.ctx, ty, case)? ?? 0) > 0 { return Ok(true) }
+    }
+    Ok(false)
+}
+
+/// `lhs == rhs` (or `!=` for `op`) of two values of the type `ty` that `is_structural`, into `dst`.
+pub fn structural_equal(
+    l: &mut Lowerer,
+    n: NodeId,
+    op: BinaryOp,
+    sides: (Operand, Operand),
+    ty: TypeId,
+    dst: PlaceId,
+) Deep!void {
+    let a = sequence_place(l, n, sides.0, ty)?
+    let b = sequence_place(l, n, sides.1, ty)?
+    let (same, differ, done) = (l.block()?, l.block()?, l.block()?)
+    parts_equal(l, n, (a, b), ty, differ)?
+    let span = l.span(n)?
+    l.goto(same, span)?
+    finish(l, dst, (same, differ, done), op == .Eq, span)
+}
+
+// How deep parts nest in one compared value (a struct of a struct of ..).
+const PARTS_DEPTH: u32 = 32
+
+// Tests that the values at `places` are equal, in the open block; the block left open follows the
+// test, and `differ` is where the first difference goes.
+@recursive(max_depth = PARTS_DEPTH)
+fn parts_equal(
+    l: &mut Lowerer,
+    n: NodeId,
+    places: (PlaceId, PlaceId),
+    ty: TypeId,
+    differ: BlockId,
+) Deep!void {
+    let (a, b) = places
+    if element_of(l, ty) is Some(_) {
+        let equal = l.temp_place(BOOL)?
+        sequence_equal(l, n, .Eq, (.Copy(a), .Copy(b)), (ty, ty), equal)?
+        return continue_if(l, n, .Copy(equal), differ)
+    }
+    if l.types.case_count(l.ctx, ty)? is Some(count) {
+        return cases_equal(l, n, places, ty, count, differ)
+    }
+    if is_structural(l, ty)? and l.types.field_count(l.ctx, ty)? is Some(count) {
+        for index in 0..count {
+            let part = l.types.field_type(l.ctx, ty, index)? ?? continue
+            let (x, y) = (l.project(a, .Field(index))?, l.project(b, .Field(index))?)
+            parts_equal(l, n, (x, y), part, differ)?
+        }
+        return Ok()
+    }
+    let equal = kit.compare(l, n, .Eq, l.read(a, ty)?, l.read(b, ty)?)?
+    continue_if(l, n, equal, differ)
+}
+
+// Ends the open block with a branch to `differ` unless `equal`, and opens the block after it.
+fn continue_if(l: &mut Lowerer, n: NodeId, equal: Operand, differ: BlockId) Deep!void {
+    let next = l.block()?
+    kit.branch(l, n, equal, next, differ)?
+    Ok(l.open(next)?)
+}
+
+// The tags are equal, and the payloads of the variant they name.
+fn cases_equal(
+    l: &mut Lowerer,
+    n: NodeId,
+    places: (PlaceId, PlaceId),
+    ty: TypeId,
+    count: u32,
+    differ: BlockId,
+) Deep!void {
+    let (a, b) = places
+    let (tag_a, tag_b) = (tag_of(l, n, a)?, tag_of(l, n, b)?)
+    continue_if(l, n, kit.compare(l, n, .Eq, tag_a, tag_b)?, differ)?
+    let (span, join) = (l.span(n)?, l.block()?)
+    defer var arms = List(CaseArm).init(l.ctx.alloc())
+    for variant in 0..count { arms.push(CaseArm { variant, target: l.block()? })? }
+    l.end(
+        .SwitchCase(SwitchCase { of: a, arms: l.keep_arms(arms.as_slice())?, default: None }),
+        span,
+    )?
+    for arm in arms.as_slice() {
+        l.open(arm.target)?
+        let len = l.types.payload_len(l.ctx, ty, arm.variant)? ?? 0
+        for index in 0..len {
+            let part = l.types.payload_type(l.ctx, ty, arm.variant, index)? ?? continue
+            let x = l.project(a, .Payload(arm.variant, index))?
+            let y = l.project(b, .Payload(arm.variant, index))?
+            parts_equal(l, n, (x, y), part, differ)?
+        }
+        l.goto(join, span)?
+    }
+    Ok(l.open(join)?)
+}
+
+// The variant number of the enum at `of`.
+fn tag_of(l: &mut Lowerer, n: NodeId, of: PlaceId) Deep!Operand {
+    let at = l.temp_place(U32)?
+    _ = l.push(.Discriminant(Discriminant { dst: at, of }), l.span(n)?)?
+    Ok(Operand.Copy(at))
 }

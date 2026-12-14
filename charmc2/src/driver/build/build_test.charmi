@@ -689,6 +689,29 @@ test "a match on target.os lowers only the taken arm, so the other systems' symb
     testing.expect(status == ExitStatus.Exited(0))?
 }
 
+// An integer limit with nothing to adapt to keeps its type, and a closure given for a `fn(A) _` bound
+// takes the bound's parameter types, its result being the closure's own (`B.result`).
+const LIMITS_AND_BOUNDS: []u8 =
+    "fn apply(comptime B: fn(u32) _, body: B) B.result { body(2) }\n\nfn plain() u32 { apply(fn (v) { v + 1 }) }\n\nfn limits() ?u32 {\n    let top = u32.MAX\n    let low = i8.MIN\n    let pair = (1, u32.MAX)\n    Some(u32.MAX)\n}\n\npub fn main() i32 { 0 }\n"
+
+test "a limit keeps its integer type and a closure bound with an inferred result is accepted" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    let file = dir.join(alloc, "limits.charmi")?
+    defer file.deinit()
+    env.fs().write_file(file.as_slice(), LIMITS_AND_BOUNDS)?
+    let task = Task {
+        mode: .Check,
+        file: file.as_slice(),
+        output: None,
+        args: &[],
+        no_cache: Some(true)
+    }
+    testing.expect(execute(env, &task) == 0)?
+}
+
 // A method with a receiver and a parameter bounded by an interface whose members name `Self`.
 const METHOD_BOUND: []u8 =
     "const Env = interface {\n    fn name(self: &Self) u8\n}\nconst S = struct {\n    a: u8,\n    pub fn warn(self: &S, comptime E: Env) u8 { 1 }\n}\npub fn main() void {}\n"
@@ -698,6 +721,61 @@ test "a method with a receiver and an interface-bounded parameter checks" (
     dir: TempDir,
 ) {
     testing.expect_eq(0u8, check_status(env, &dir, "method_bound.charmi", METHOD_BOUND)?)?
+}
+
+// One program of the shapes the standard library's fixtures need to run: a constant slice indexed by
+// a masked value, a slice's pointer beside `get_mut`, a type function's static member that names its
+// parameter, a linear result passed on through an inferred error set, `Some({})`, an integer into a
+// `Range` field, and a `void` payload through a generic `match`.
+const FIXTURE_SHAPES: []u8 =
+    "const HEX: []u8 = \"0123456789abcdef\"\nconst Bad = enum { Bad }\nconst Held = linear struct {\n    n: u64,\n\n    fn take(self: Held) u64 {\n        let Held { n } = self\n        n\n    }\n}\nconst Level = struct { n: Range(u32, 0, 1000) }\n\nfn B(comptime T: type) type {\n    return struct {\n        n: usize,\n\n        fn fits(n: usize) bool { n < T.size * 4 }\n\n        fn grow(self: &mut Self, n: usize) bool {\n            self.n = n\n            Self.fits(n)\n        }\n    }\n}\n\nfn rewrap(comptime T: type, r: Bad!T) Bad!T {\n    match r {\n        Ok(v) => Ok(v),\n        Err(e) => Err(e),\n    }\n}\n\nfn make(n: u64) !Held {\n    if n > 5 { return Err(Bad.Bad) }\n    Ok(Held { n })\n}\n\nfn pass(n: u64) !Held {\n    let r = make(n)\n    r\n}\n\nfn digit(v: u64) u8 { HEX[(v & 15) as usize] }\n\nfn zero_after(path: []u8, buf: []mut u8) i32 {\n    if path.len >= buf.len { return 1 }\n    match buf.get_mut(path.len) {\n        Some(p) => { *p = 0 },\n        None => return 2,\n    }\n    let start = buf.ptr as *u8\n    if start != start { return 3 }\n    0\n}\n\nfn level(n: u32) ?Level {\n    if n < 1000 { return Some(Level { n: n }) }\n    None\n}\n\nfn nothing() ?void { Some({}) }\n\npub fn main() i32 {\n    var code: i32 = 0\n    var bytes: [8]u8 = [0u8] ** 8\n    if digit(11) != b'b' { code += 1 }\n    if zero_after(\"ab\", &mut bytes) != 0 { code += 2 }\n    var b = B(u32) { n: 0 }\n    if not b.grow(5) { code += 4 }\n    if level(5) is None { code += 8 }\n    if nothing() is None { code += 16 }\n    if rewrap(void, Ok()) is Err(_) { code += 32 }\n    match pass(3) {\n        Ok(h) => { if h.take() != 3 { code += 64 } },\n        Err(_) => { code += 128 },\n    }\n    code\n}\n"
+
+test "the shapes the standard library fixtures use build and run" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    libc.deinit()
+    let source = dir.join(alloc, "shapes.charmi")?
+    defer source.deinit()
+    env.fs().write_file(source.as_slice(), FIXTURE_SHAPES)?
+    testing.expect(
+        execute(
+            env,
+            &Task {
+                mode: .Run,
+                file: source.as_slice(),
+                output: None,
+                args: &[],
+                no_cache: Some(true)
+            },
+        ) ==
+            0,
+    )?
+}
+
+// `==` of an option, a struct, an enum with payloads, a tuple and an option of a slice, part by part.
+const PART_EQUALITY: []u8 =
+    "const P = struct { a: u32, b: ?u8 }\nconst E = enum { A, B(u32), C(u8, bool) }\nfn eq_opt(a: ?u32, b: ?u32) bool { a == b }\nfn ne_opt(a: ?u32, b: ?u32) bool { a != b }\nfn eq_p(a: P, b: P) bool { a == b }\nfn eq_e(a: E, b: E) bool { a == b }\nfn eq_t(a: (u32, ?u8), b: (u32, ?u8)) bool { a == b }\nfn eq_s(a: ?[]u8, b: ?[]u8) bool { a == b }\npub fn main() i32 {\n    var c: i32 = 0\n    if not eq_opt(Some(1), Some(1)) { c += 1 }\n    if eq_opt(Some(1), Some(2)) { c += 2 }\n    if eq_opt(Some(1), None) { c += 4 }\n    if not eq_opt(None, None) { c += 8 }\n    if not ne_opt(Some(1), None) { c += 16 }\n    if not eq_p(P { a: 1, b: Some(2) }, P { a: 1, b: Some(2) }) { c += 32 }\n    if eq_p(P { a: 1, b: Some(2) }, P { a: 1, b: None }) { c += 64 }\n    if not eq_e(E.C(1, true), E.C(1, true)) { c += 128 }\n    if eq_e(E.C(1, true), E.C(1, false)) { c += 256 }\n    if eq_e(E.B(1), E.A) { c += 512 }\n    if not eq_t((1, Some(2)), (1, Some(2))) { c += 1024 }\n    if not eq_s(Some(\"ab\"), Some(\"ab\")) { c += 2048 }\n    if eq_s(Some(\"ab\"), Some(\"ac\")) { c += 4096 }\n    c\n}\n"
+
+test "values made of parts compare part by part" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    libc.deinit()
+    let source = dir.join(alloc, "equality.charmi")?
+    defer source.deinit()
+    env.fs().write_file(source.as_slice(), PART_EQUALITY)?
+    testing.expect(
+        execute(
+            env,
+            &Task {
+                mode: .Run,
+                file: source.as_slice(),
+                output: None,
+                args: &[],
+                no_cache: Some(true)
+            },
+        ) ==
+            0,
+    )?
 }
 
 // A macro in a generic method writes types over its arguments (`@type_of(name)`); the checker

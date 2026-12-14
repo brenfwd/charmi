@@ -224,8 +224,12 @@ now precedes the attribute groups (`sret(T)`), an empty byte string is `zeroinit
   LLVM jobs are not wired (`Shard.push_import`).  Functions are lowered in discovery order, not sorted by symbol.
 - Trap messages: the LLVM path prints `PATH:LINE:COL: ` but not the operator of an overflow
   (``arithmetic overflow in `+` ``, `driver/build/operators`), which the native path has; stderr only.
-- Targets: both paths are x86-64 Linux; `--target`, `--cpu`, `--target-features`, `-g` (LLVM stops "debug
-  information (-g)"), `--emit-llvm` and cross links are not parsed.
+- Targets: both paths are x86-64 Linux; `--target`, `--cpu`, `--target-features`, `--emit-llvm` and cross links
+  are not parsed.
+- Debug information: `-g` and `--debug-prefix-map FROM=TO` (build and run) write line tables and functions
+  through `backend/dwarf` on the native path (`driver.build.debug`); the LLVM path says "not implemented: `-g`
+  with the LLVM back end" (status 70) until `backend/llvm` has its metadata (its TODO, "debug information").
+  Local variables and types: `backend/dwarf/TODO.md`.
 - `llvm_program_object` takes the analyses (`llvm_analyses`) separately: borrow summaries are per parameter and
   `lower_function` keeps its arguments as far as they can tell (`@noescape` on `x: &In` in `backend/llvm/lower`
   fails B0103), so lowering beside `Findings` is refused; the C entry lives in `Reached` for the same reason.

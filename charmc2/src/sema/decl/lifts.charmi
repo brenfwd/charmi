@@ -1,0 +1,274 @@
+// sema.decl.lifts: the `@from` sources of the variants of an error enum.
+//
+// Exports, each imported by name (`import sema.decl.lifts.Lifts`): `Lifts`.
+//
+// `@from Io(IoError)` takes the payload type as the source, `@from(AllocError) OutOfMemory` and
+// `@from(A, B) Internal` name them (spec 5.1).  A source is a type expression resolved where the
+// payload is, so a generic enum lifts its own instance's types.  Reported as the installed compiler
+// does: T0705 for a source that is not the payload type (a payload that is an enum may lift it
+// itself: a nested lift), T0904 for a source two variants lift.  Nested lifts, `@from(None)` and
+// T0705 for a linear source of a payload-free variant are not done yet: `sema/errset/TODO.md`.
+
+import base.stop.Stop
+import base.sym.Sym
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.message_of
+import index.entry.Member
+import sema.decl.parts.member_attrs
+import sema.decl.written.Written
+import sema.queries.host.Host
+import sema.query.db.Db
+import sema.tyexpr.site.Site
+import sema.tyexpr.walk.type_of_syntax
+import std.str.fmt
+import syntax.tree.Node
+import syntax.view.Attrs
+import syntax.view.MemberView
+import types.facts.Lift
+import types.key.ERROR
+import types.key.TypeId
+
+// Where a recorded source was written, and the variant it lifts into.
+const Mark = struct {
+    node: Node,
+    variant: Sym,
+}
+
+/// The sources collected over the variants of one enum, in declaration order.
+pub const Lifts = linear struct {
+    found: List(Lift),
+    // The mark of each entry of `found`.
+    marks: List(Mark),
+    // The variants read so far: the index of the next.
+    variants: u32,
+
+    /// An empty collection; the sources are kept in `keep`'s memory.
+    pub fn init(db: &Db(Host)) Lifts {
+        Lifts {
+            found: List(Lift).init(db.keep()),
+            marks: List(Mark).init(db.ctx().alloc()),
+            variants: 0,
+        }
+    }
+
+    /// Reads the sources of the next variant, `member` of the enum `written`, shown by `view` with
+    /// the payload `payload`; problems go to `out`.
+    pub fn read_variant(
+        self: &mut Lifts,
+        db: &Db(Host),
+        written: &Written,
+        site: &Site,
+        view: &MemberView,
+        member: &Member,
+        payload: ?TypeId,
+        out: &mut Buf,
+    ) Stop!void {
+        let reader = LiftReader {
+            db,
+            written,
+            payload_node: first_payload(view),
+            name: member.name,
+            index: self.variants,
+            payload,
+        }
+        self.variants += 1
+        reader.collect(site, member_attrs(written, member), self, out)
+    }
+
+    /// The sources, kept for the shape.
+    pub fn finish(self: Lifts) []Lift {
+        let Lifts { found, marks, variants: _ } = self
+        marks.deinit()
+        found.leak()
+    }
+
+    /// Releases what a failed enum was collecting.
+    pub fn deinit(self: Lifts) void {
+        let Lifts { found, marks, variants: _ } = self
+        marks.deinit()
+        found.deinit()
+    }
+}
+
+// The syntax of the first payload type of a variant.
+fn first_payload(view: &MemberView) ?Node {
+    var list = view.payload() ?? return None
+    list.next()
+}
+
+/// Reads the `@from` attributes of one variant of the enum `written`, whose types resolve at `site`.
+pub const LiftReader = struct {
+    pub db: &Db(Host),
+    pub written: &Written,
+    // The syntax of the payload type, when there is one.
+    pub payload_node: ?Node,
+    pub name: Sym,
+    pub index: u32,
+    pub payload: ?TypeId,
+
+    /// Adds the sources of the attributes `attrs` stand before the variant to `into`; problems go
+    /// to `out`.  A `@from` without types takes the payload type.
+    pub fn collect(
+        self: &LiftReader,
+        site: &Site,
+        attrs: Attrs,
+        into: &mut Lifts,
+        out: &mut Buf,
+    ) Stop!void {
+        var each = attrs
+        while each.next() is Some(attr) {
+            if attr.name() != "@from" { continue }
+            var listed = false
+            if attr.args() is Some(list) {
+                var args = list
+                while args.next() is Some(node) {
+                    listed = true
+                    if self.source_type(site, node, out)? is Some(source) {
+                        self.accept(source, node, into, out)?
+                    }
+                }
+            }
+            if not listed { self.accept_payload(attr.node, into, out)? }
+        }
+        Ok()
+    }
+
+    // The type written at `node` of `@from(..)`; `None` for `None` and after a reported error.
+    fn source_type(self: &LiftReader, site: &Site, node: Node, out: &mut Buf) Stop!?TypeId {
+        let syn = self.written.syn()
+        if syn.kind(node) == .Name and syn.token_text(syn.main_token(node)) == "None" {
+            return Ok(None)
+        }
+        let .Known(source) = type_of_syntax(self.db, *site, node, out)? else { return Ok(None) }
+        Ok(if source == ERROR { None } else { Some(source) })
+    }
+
+    // The bare `@from` lifts the payload type.
+    fn accept_payload(self: &LiftReader, attr: Node, into: &mut Lifts, out: &mut Buf) Stop!void {
+        let Some(own) = self.payload else { return Ok() }
+        self.record(own, self.payload_node ?? attr, into, out)
+    }
+
+    // Records `source`, written at `node`, when the variant can be made from it.
+    fn accept(
+        self: &LiftReader,
+        source: TypeId,
+        node: Node,
+        into: &mut Lifts,
+        out: &mut Buf,
+    ) Stop!void {
+        let Some(own) = self.payload else { return self.record(source, node, into, out) }
+        if own == source {
+            self.record(source, node, into, out)?
+        } else if not self.is_enum(own) {
+            self.not_the_payload(node, out)
+        }
+        Ok()
+    }
+
+    // Notes `source` as lifting into the variant, unless another variant has it (T0904).
+    fn record(
+        self: &LiftReader,
+        source: TypeId,
+        node: Node,
+        into: &mut Lifts,
+        out: &mut Buf,
+    ) Stop!void {
+        for (at, lift) in into.found.as_slice().enumerate() {
+            if lift.source != source { continue }
+            if lift.case != self.index {
+                let first = *(into.marks.get(at) ?? return Ok())
+                self.lifted_twice(first, node, out)
+            }
+            return Ok()
+        }
+        into.found.push(Lift { case: self.index, source })?
+        into.marks.push(Mark { node, variant: self.name })
+    }
+
+    fn variant_name(self: &LiftReader, name: Sym) []u8 { self.db.host().symbols.text(name) }
+
+    // Whether `ty` is an enum, which may lift the source itself (a nested lift, not recorded).
+    fn is_enum(self: &LiftReader, ty: TypeId) bool {
+        let .Nominal(key) = self.db.host().pool.type_key(ty) else { return false }
+        key.kind == .Enum
+    }
+
+    fn text_of(self: &LiftReader, node: Node) []u8 {
+        let span = self.written.syn().span(node)
+        self.db.host().files.bytes(span.file).slice(span.lo as usize, span.hi as usize) ?? ""
+    }
+
+    // T0705: the source written at `node` is not the payload type of the variant.
+    fn not_the_payload(self: &LiftReader, node: Node, out: &mut Buf) void {
+        let alloc = self.db.ctx().alloc()
+        let variant = self.variant_name(self.name)
+        let source = self.text_of(node)
+        let payload = self.text_of(self.payload_node ?? return)
+        let message = message_of(
+            alloc,
+            fmt(
+                "`@from({})` needs a variant without a payload or with payload `{}`; the payload of `{}` is `{}`",
+                source,
+                source,
+                variant,
+                payload,
+            ).to_string(alloc),
+        )
+        let help = message_of(
+            alloc,
+            fmt(
+                "write `@from` alone to lift `{}`, or add a variant `@from Q({})` for the other source, or mark a variant of `{}` with `@from({})` so `{}` lifts it through `{}`",
+                payload,
+                source,
+                payload,
+                source,
+                variant,
+                payload,
+            ).to_string(alloc),
+        )
+        self.report(.MalformedFrom, node, "not the payload type", message, help, out)
+    }
+
+    // T0904: the source written at `node` was lifted into `first.variant` already.
+    fn lifted_twice(self: &LiftReader, first: Mark, node: Node, out: &mut Buf) void {
+        let alloc = self.db.ctx().alloc()
+        let message = message_of(
+            alloc,
+            fmt(
+                "`{}` lifts into both `{}` and `{}`",
+                self.text_of(node),
+                self.variant_name(first.variant),
+                self.variant_name(self.name),
+            ).to_string(alloc),
+        )
+        var b = Builder.init(
+            alloc,
+            Code.DuplicateFromLift,
+            self.written.at(node),
+            "second `@from` for this type",
+            message,
+        )
+        b.label(self.written.at(first.node), "first lifted here")
+        b.help(
+            "a source type lifts into one variant only; remove one of the markers, or convert by hand with `.map_err(..)` where the other variant is meant",
+        )
+        out.report(b.finish())
+    }
+
+    fn report(
+        self: &LiftReader,
+        code: Code,
+        node: Node,
+        label: []u8,
+        message: []u8,
+        help: []u8,
+        out: &mut Buf,
+    ) void {
+        var b = Builder.init(self.db.ctx().alloc(), code, self.written.at(node), label, message)
+        b.help(help)
+        out.report(b.finish())
+    }
+}

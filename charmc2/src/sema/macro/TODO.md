@@ -61,6 +61,11 @@ syntactic evaluator (`eval`, `value`, `env`, `template`) is gone.  End-to-end te
 
 ## Left
 
+- **Statement macros bind no names in the caller's block.**  A statement-position expansion is read as a
+  block (`Wanted.Stmts`) and checked as one, so a `let` it writes stays inside it; `children`, `as_binary`
+  and `as_call` of `Ast(.Stmt)` / `Ast(.Item)` read (an expression statement is its expression; `pub` and
+  attributes are looked through).  Module-level item expansions wait for `module_items` (`sema/decl`).
+
 - **Names of the quote operations.**  The host recognises the three `std.meta` functions by path
   (`meta.HOST_FUNCTIONS`, the one table to change); they have `loop {}` bodies only so the installed
   compiler accepts `std/meta.charmi`.  Option (b): a `FnRef.Host(op)` variant of `types.key` (about 16

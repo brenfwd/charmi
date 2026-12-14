@@ -78,6 +78,14 @@ first version (`./x next lint`), which this replaces:
   or `std.bench` outside a test context) or that nothing imports, exports nothing and holds `test`,
   `bench` or `fuzz` blocks.  Help: rename it `NAME_test.charmi`, or make the machinery `pub(test)`.  The first
   version is `charmc2/tests/testonly.py` (`./x next lint`); this one replaces it.
+- `forwarding-wrapper` (syntactic; slop review 2026-12-14): a private top-level function whose whole body calls one
+  other free function with its own parameters in order (`fn text(a, b) []u8 { message_of(a, b) }`).  Help: call the
+  target, or give it the wrapper's name.  Not flagged: public functions (an API name may differ), methods, a
+  `comptime` parameter, a call through a path.  The first version is in `charmc2/tests/patterns.py`.
+- `restating-doc` (syntactic; slop review 2026-12-14): a one-line `///` above a `fn` whose words, minus `the`, `a`,
+  `of`, ..., are all words of the function's name (`/// The body.` on `body`).  Help: say what the name does not
+  (the form returned, when `None`, what a caller may rely on).  A doc starting with a backtick is a syntax form
+  and is not flagged.  The first version is in `charmc2/tests/patterns.py`.
 Add them to the documentation's rule tables with this lane.
 
 ## Acceptance

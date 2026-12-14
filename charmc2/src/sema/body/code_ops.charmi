@@ -1,9 +1,15 @@
 // sema.body.code_ops: code values' own operations and the errors a macro's run reports (6.4).
 //
 // Exports, each imported by name (`import sema.body.code_ops.code_to_text`): `is_code`,
-// `code_to_text`, `code_span`, `deferred_error`, `deferred_error_at`.
+// `code_to_text`, `code_method`, `code_field`, `token_trees`, `code_span`, `deferred_error`,
+// `deferred_error_at`.
 //
 //   code.to_text()                  the source text of `Tokens` or `Ast(K)`: a `[]u8`
+//   code.to_tokens()                the same code as `Tokens`
+//   ast.kind_of, ast.children       the `NodeKind` and the `[]AstChild` of an `Ast(K)`
+//   ast.as_binary(), ast.as_call()  a `?BinaryNode`, a `?CallNode`
+//   for tt in tokens                `token_trees`: the `[]TokenTree` of `Tokens`
+//   token.text                      the source text of a `Token`
 //   code.span                       where the code was written: a `Span`
 //   @compile_error(m)               in a macro's body: C0005 when the run reaches it, not when the
 //   @compile_error_at(at, m[, h])   body is checked (`sema.consteval.builtin_ops`)
@@ -15,15 +21,19 @@ import base.stop.Stop
 import sema.body.builtin_node.nth
 import sema.body.host_call.call_host
 import sema.body.host_call.report_arity
+import sema.body.reflect_rows.meta_type
 import sema.consteval.builtin_ops.HostBuiltin
 import sema.consteval.builtin_ops.decl_of
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
 import sema.tt.ids.NodeId
+import sema.tt.node.Const
 import syntax.tree.Node
 import types.key.CodeKind
+import types.key.ERROR
 import types.key.NEVER
+import types.key.TYPE
 import types.key.TypeId
 import types.key.TypeKey
 import types.key.U8
@@ -63,6 +73,52 @@ pub fn code_to_text(@noescape cx: &mut Cx, at: Node, base_at: Node, args: []Node
     op_call(cx, at, .CodeToText, &[base], text)
 }
 
+/// The call `at` of the method `name` of the code expression `base_at`, when code has such a method:
+/// `to_text`, `to_tokens`, `as_binary` and `as_call`.
+pub fn code_method(
+    @noescape cx: &mut Cx,
+    at: Node,
+    base_at: Node,
+    name: []u8,
+    args: []Node,
+) Stop!?NodeId {
+    let known = name == "to_text" or name == "to_tokens" or name == "as_binary" or name == "as_call"
+    if not known { return Ok(None) }
+    if args.len != 0 {
+        report_arity(cx, at)
+        return Ok(Some(cx.error_node(at)?))
+    }
+    let made = if name == "to_text" {
+        code_to_text(cx, at, base_at, args)?
+    } else if name == "to_tokens" {
+        let base = cx.value(base_at, Expect.infer())?
+        op_call(cx, at, .CodeToTokens, &[base], tokens_type(cx)?)?
+    } else if name == "as_binary" {
+        structured(cx, at, base_at, .CodeAsBinary, .Option, &["BinaryNode"])?
+    } else {
+        structured(cx, at, base_at, .CodeAsCall, .Option, &["CallNode"])?
+    }
+    Ok(Some(made))
+}
+
+/// The field `name` of the code expression `base_at`: `kind_of` and `children` of an `Ast(K)`, `text`
+/// of a `Token`; `None` for another name (`span` is `code_span`).
+pub fn code_field(@noescape cx: &mut Cx, at: Node, base_at: Node, name: []u8) Stop!?NodeId {
+    if name == "kind_of" {
+        return Ok(Some(structured(cx, at, base_at, .CodeKindOf, .Plain, &["NodeKind"])?))
+    }
+    if name == "children" {
+        return Ok(Some(structured(cx, at, base_at, .CodeChildren, .Slice, &["AstChild"])?))
+    }
+    if name == "text" { return Ok(Some(code_to_text(cx, at, base_at, &[])?)) }
+    Ok(None)
+}
+
+/// The `[]TokenTree` of the `Tokens` value `base`, written at `at`: what `for tt in tokens` iterates.
+pub fn token_trees(@noescape cx: &mut Cx, at: Node, base: NodeId) Stop!NodeId {
+    structured_of(cx, at, base, .CodeTrees, .Slice, &["TokenTree", "Group", "Delim"])
+}
+
 /// `code.span` of the code expression `base_at`.
 pub fn code_span(@noescape cx: &mut Cx, at: Node, base_at: Node) Stop!NodeId {
     let base = cx.value(base_at, Expect.infer())?
@@ -96,6 +152,66 @@ pub fn error_at_site(@noescape cx: &mut Cx, at: Node, args: []Node) Stop!NodeId 
 /// `@caller_span()`: the `Span` of the call of the comptime function being run.
 pub fn caller_span(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
     op_call(cx, at, .CallerSpan, &[], span_type(cx)?)
+}
+
+// What a structured answer is of the first type it names.
+const Wrap = enum {
+    /// The type itself.
+    Plain,
+    /// `?T`.
+    Option,
+    /// `[]T`.
+    Slice,
+}
+
+// The call of `op` on the code expression `base_at`, with the `std.meta` types `names` as arguments
+// after it (`sema.macro.node_ops`); the answer is of the first one, wrapped as `wrap` says.
+fn structured(
+    @noescape cx: &mut Cx,
+    at: Node,
+    base_at: Node,
+    op: HostBuiltin,
+    wrap: Wrap,
+    names: [][]u8,
+) Stop!NodeId {
+    let base = cx.value(base_at, Expect.infer())?
+    structured_of(cx, at, base, op, wrap, names)
+}
+
+// `structured` over the checked code `base`.
+fn structured_of(
+    @noescape cx: &mut Cx,
+    at: Node,
+    base: NodeId,
+    op: HostBuiltin,
+    wrap: Wrap,
+    names: [][]u8,
+) Stop!NodeId {
+    if cx.tree().ty(base) == ERROR { return cx.error_node(at) }
+    defer var nodes = List(NodeId).init(cx.scratch())
+    nodes.push(base)?
+    var first: ?TypeId = None
+    for name in names {
+        let ty = meta_type(cx, name)?
+            ?? return Err(cx.unimplemented("the operations of code in a build without `std.meta`"))
+        if first is None { first = Some(ty) }
+        let host = cx.host()
+        let value = host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?
+        nodes.push(cx.node(TYPE, at, .Const(Const { value, decl: None }))?)?
+    }
+    let of = first ?? return Err(cx.ctx().bug("code_ops: a structured answer of no type"))
+    let pool = cx.host().pool
+    let result = match wrap {
+        .Plain => of,
+        .Option => pool.option_of(of)?,
+        .Slice => pool.slice_of(of, false)?,
+    }
+    op_call(cx, at, op, nodes.as_slice(), result)
+}
+
+fn tokens_type(@noescape cx: &Cx) Stop!TypeId {
+    let host = cx.host()
+    host.pool.intern_type(cx.ctx(), host.decls, TypeKey.Code(.Tokens))
 }
 
 // Argument `i` as a `[]u8`.

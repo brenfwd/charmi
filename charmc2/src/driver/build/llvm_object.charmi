@@ -27,11 +27,17 @@ import cir.types.Types
 import diag.buf.Buf
 import driver.build.analyze.Analyzed
 import driver.build.analyze.Findings
-import driver.build.analyze.analyzed
+import driver.build.memo.analyses
+import driver.build.memo.check_shard
+import driver.build.memo.found_shard
+import driver.build.memo.kept_shard
+import driver.build.memo.shard_entry
 import driver.build.object.TableDef
 import driver.build.object.decl_key
 import driver.build.object.fn_target
+import driver.build.object.path_of
 import driver.build.places.record_place
+import driver.build.reuse.Reuse
 import project.manifest.OptLevel
 import sema.queries.host.Host
 import sema.query.db.Db
@@ -48,7 +54,7 @@ const TARGET: Target = Target.init(.X86_64Linux)
 
 /// The ELF object of `functions` (each a global symbol, with its analyses' decisions in `facts`,
 /// from `llvm_analyses`) and `tables`, for x86-64 Linux, compiled by LLVM at `level`, in `out`.
-/// `at` names the function being lowered, for a stop in it.
+/// `at` names the function being lowered, for a stop in it; `reuse` is where the shard's entry is.
 pub fn llvm_program_object(
     db: &Db(Host),
     types: &Types,
@@ -58,6 +64,7 @@ pub fn llvm_program_object(
     tables: []TableDef,
     level: OptLevel,
     at: &mut ?ValueId,
+    reuse: &Reuse,
     out: Allocator,
 ) Stop!List(u8) {
     let ctx = db.ctx()
@@ -76,7 +83,7 @@ pub fn llvm_program_object(
     defer var program = Program.init(ctx.alloc())
     add_tables(db, functions, tables, &mut program)?
     if program.vtable_count() > 0 { shard.add_program_data(ctx, &session, &program)? }
-    object_of(ctx, &session, &shard, out)
+    object_of(ctx, &session, &shard, level, reuse, out)
 }
 
 // LLVM's level for the build's.
@@ -111,14 +118,13 @@ fn place_functions(db: &Db(Host), functions: []&Function, positions: &mut Positi
 // TODO(workaround/llvm-lower-keeps-args): the analyses are a call apart from the lowering: with the
 // findings in the same call, the lowering's kept arguments would tie the functions to them.
 /// The analyses of every function, in order; what they reject goes to `findings`, and the object is
-/// made only when it has none.  The lowering takes no findings (borrow summaries are per
-/// parameter: lowering and findings in one function would tie the functions to the findings, which
-/// outlive them).
+/// made only when it has none.
 pub fn llvm_analyses(
     db: &Db(Host),
     types: &Types,
     functions: []&Function,
     findings: &mut Findings,
+    reuse: &Reuse,
 ) Stop!List(Analyzed) {
     let ctx = db.ctx()
     let host = db.host()
@@ -127,7 +133,9 @@ pub fn llvm_analyses(
     for function in functions {
         var found = Buf.for_decl(ctx.alloc(), decl_key(host, function))
         defer found.deinit()
-        let decided = analyzed(ctx, function, types, &mut found)?
+        defer var label = List(u8).init(ctx.alloc())
+        path_of(host, function, &mut label)?
+        let decided = analyses(reuse, ctx, function, types, label.as_slice(), &mut found)?
         if found.len() > 0 {
             decided.deinit()
             findings.record(Some(decl_key(host, function)), &found)?
@@ -183,11 +191,46 @@ fn function_named(db: &Db(Host), functions: []&Function, target: FnRef) Stop!Val
     Err(db.ctx().bug("llvm object: a method table names a function the program lacks"))
 }
 
-// The shard compiled to an object, copied into `out`.
-fn object_of(ctx: &Ctx, session: &Session, shard: &Shard, out: Allocator) Stop!List(u8) {
+// The shard compiled to an object, copied into `out`; from the cache when its entry is there.
+fn object_of(
+    ctx: &Ctx,
+    session: &Session,
+    shard: &Shard,
+    level: OptLevel,
+    reuse: &Reuse,
+    out: Allocator,
+) Stop!List(u8) {
     defer let bitcode = shard.write_bitcode(ctx, session, "program")?
+    var entry = shard_entry(reuse, bitcode.as_slice(), level as u8, SHARD)?
+    defer entry.deinit()
+    let Some(object) = found_shard(reuse, &entry, out)? else {
+        reuse.miss(&entry)?
+        let made = compiled(ctx, session, bitcode.as_slice(), out)?
+        let stored = kept_shard(reuse, &entry, made.as_slice())
+        if stored is Err(stop) {
+            made.deinit()
+            return Err(stop)
+        }
+        return Ok(made)
+    }
+    if not reuse.verify { return Ok(object) }
+    defer object.deinit()
+    let made = compiled(ctx, session, bitcode.as_slice(), out)?
+    let compared = check_shard(reuse, &entry, object.as_slice(), made.as_slice())
+    if compared is Err(stop) {
+        made.deinit()
+        return Err(stop)
+    }
+    Ok(made)
+}
+
+// The name of the one shard.
+const SHARD: []u8 = "program"
+
+// The object LLVM makes of `bitcode`, in `out`.
+fn compiled(ctx: &Ctx, session: &Session, bitcode: []u8, out: Allocator) Stop!List(u8) {
     defer var message = String.init(ctx.alloc())
-    defer let emitted = compile_shard(ctx, bitcode.as_slice(), session, &mut message)?
+    defer let emitted = compile_shard(ctx, bitcode, session, &mut message)?
     var object = List(u8).init(out)
     errdefer object.deinit()
     object.extend_from_slice(emitted.bytes.as_slice())?
