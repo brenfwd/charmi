@@ -74,7 +74,7 @@ Left, each named `unimplemented` or a TODO (the owners are the later pieces):
   An instance whose arguments contain a parameter type is checked in `Mode.Template` (`has_parameter_argument`).
 - Parameters bounded by an interface, parameters typed by another parameter (`x: T` with `comptime x: T`), array
   lengths that are compile-time parameters (`[N]u8` needs `const_value(instance, .Expr)`, `comptime`), type functions
-  whose body is more than one type literal (`comptime`), generic methods (a call of a member of a type function: the instance needs the receiver type's arguments), inferred error sets and `impl fn` results
+  whose body is more than one type literal (`comptime`), a member called by its bare name inside its type function, inferred error sets and `impl fn` results
   of instances, type constructors as inference sources (`xs: &mut List(T)`).
 - The instance diagnostics carry no "in the instance `f(T = u8)`, first instantiated at ..." notes yet.  Design
   decided by the design owner: the origin is a deterministic function of the call sites, e.g. the minimum

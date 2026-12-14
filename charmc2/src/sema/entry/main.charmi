@@ -9,13 +9,15 @@
 // `c_main` writes exactly that function.  A `main` with an `Env` or a result with an error set
 // needs the standard library's start-up functions (rules 7 to 9) and stops as not implemented.
 //
-// The start-up module (rule 11) is not part of this entry yet: the main thread runs on the stack
-// the kernel gave it, and the executable is a fixed-address one that starts at `_start`.
+// Without the start-up module (rule 11; a build without std) the main thread runs on the stack the
+// kernel gave it and the executable starts at `_start`.  With it, `main` calls
+// `charmi.start::start_up` with the program as the body `run(usize) usize` on an 8 MiB stack.
 
 import base.ctx.Ctx
 import base.decl.DeclId
 import base.decl.Segment
 import base.stop.Stop
+import base.stop.fatal_bug
 import cir.func.Attrs
 import cir.func.Builder
 import cir.func.Function
@@ -23,6 +25,9 @@ import cir.ids.PlaceId
 import cir.inst.Assign
 import cir.inst.Call
 import cir.types.Types
+import sema.entry.boot.begin_run
+import sema.entry.boot.end_run
+import sema.entry.boot.fill_boot
 import sema.entry.start.Arguments
 import sema.entry.start.fill_env
 import sema.queries.entry.Entry
@@ -45,6 +50,8 @@ pub const ENTRY_NAME: []u8 = "main"
 // The path the entry function is named by: the start-up module's package and module.
 const PACKAGE: []u8 = "charmi"
 const MODULE: []u8 = "start"
+// The name of the thread body `run` the start-up module runs on the main stack.
+const RUN_NAME: []u8 = "run"
 
 /// The `main` of a program.
 pub const Main = struct {
@@ -68,30 +75,113 @@ pub fn find_main(db: &Db(Host), module: DeclId) Stop!?Main {
     Ok(Some(Main { found, ty }))
 }
 
-/// The C entry `main(argc: i32, argv: usize, envp: usize) i32` that calls `main` and returns
-/// its status.
-pub fn c_main(db: &Db(Host), types: &Types, main: Main) Stop!Function {
+/// The functions of a program's C entry.
+pub const CEntry = linear struct {
+    /// `main(argc: i32, argv: usize, envp: usize) i32`, the symbol the C library's start calls.
+    pub c_main: Function,
+    /// With the start-up module, `run(arg: usize) usize`, the program on its main stack.
+    pub run: ?Function,
+    run_decl: ?DeclId,
+
+    /// Frees the functions.
+    pub fn deinit(self: CEntry) void {
+        let CEntry { c_main, run, run_decl: _ } = self
+        c_main.deinit()
+        if run is Some(function) { function.deinit() }
+    }
+
+    /// Appends the functions, `main` first.
+    pub fn parts(self: &CEntry, out: &mut List(&Function)) Stop!void {
+        out.push(&self.c_main)?
+        if &self.run is Some(function) { out.push(function)? }
+        Ok()
+    }
+
+    /// True when `decl` names a function the entry itself defines: it is no declaration of the
+    /// program and has no signature to ask for.
+    pub fn defines(self: &CEntry, decl: DeclId) bool { self.run_decl == Some(decl) }
+}
+
+/// The C entry of `main`.  With `start_up` (the program has the start-up module, rule 11) `main`
+/// hands the program to the module's `start_up` as `run`; without, `main` is the program.
+pub fn c_main(db: &Db(Host), types: &Types, main: Main, start_up: bool) Stop!CEntry {
+    if start_up { booted_entry(db, types, main) } else { direct_entry(db, types, main) }
+}
+
+// The entry that is the program: `main` calls the program's `main`.
+fn direct_entry(db: &Db(Host), types: &Types, main: Main) Stop!CEntry {
     let ctx = db.ctx()
     let host = db.host()
-    let name = entry_value(ctx, host)?
+    let name = fn_value(ctx, host, ENTRY_NAME, entry_type(ctx, host)?)?
+    let direct = function_of(db, types, main, name, .Direct)?
+    Ok(CEntry { c_main: direct, run: None, run_decl: None })
+}
+
+// The entry that starts `run` on the main stack.
+fn booted_entry(db: &Db(Host), types: &Types, main: Main) Stop!CEntry {
+    let ctx = db.ctx()
+    let host = db.host()
+    let run_ty = run_type(ctx, host)?
+    let run_name = fn_value(ctx, host, RUN_NAME, run_ty)?
+    let boot_name = fn_value(ctx, host, ENTRY_NAME, entry_type(ctx, host)?)?
+    let run = function_of(db, types, main, run_name, .Thread)?
+    let boot = match function_of(db, types, main, boot_name, .Boot(run_name)) {
+        Ok(function) => function,
+        Err(stop) => {
+            run.deinit()
+            return Err(stop)
+        },
+    }
+    Ok(CEntry { c_main: boot, run: Some(run), run_decl: Some(fn_decl(host, run_name)) })
+}
+
+// What a generated function does.
+const Role = enum {
+    /// The program itself, as the C entry.
+    Direct,
+    /// The C entry that starts `run` (the value) on the main stack.
+    Boot(ValueId),
+    /// The program as the start-up module's thread body.
+    Thread,
+}
+
+// The C entry's `main` function, or `run`: the symbol is the C one for the entry only.
+fn function_of(db: &Db(Host), types: &Types, main: Main, name: ValueId, role: Role) Stop!Function {
+    let ctx = db.ctx()
     var attrs = Attrs.plain()
     attrs.conv = .C
-    attrs.export_name = Some(ctx.symbols.intern(ENTRY_NAME)?)
+    let exported = match role {
+        .Thread => false,
+        _ => true,
+    }
+    if exported { attrs.export_name = Some(ctx.symbols.intern(ENTRY_NAME)?) }
     var b = Builder.init(ctx, name, attrs)
-    if fill(db, types, &mut b, main) is Err(stop) {
+    let filled = match role {
+        .Direct => fill(db, types, &mut b, main),
+        .Boot(run) => fill_boot(db, &mut b, run),
+        .Thread => fill_thread(db, types, &mut b, main),
+    }
+    if filled is Err(stop) {
         b.abandon()
         return Err(stop)
     }
     b.finish(types)
 }
 
-// The function reference the entry is named by: `charmi.start::main` of the entry's C type.
-fn entry_value(ctx: &Ctx, host: &Host) Stop!ValueId {
+// The decl of the function value `name`.
+fn fn_decl(host: &Host, name: ValueId) DeclId {
+    match host.pool.value_key(name) {
+        .Fn(FnValue { ty: _, target: .Decl(decl) }) => decl,
+        _ => fatal_bug("entry: a function that is no declaration"),
+    }
+}
+
+// The function reference of the entry's own function `item` of the start-up module, of type `ty`.
+fn fn_value(ctx: &Ctx, host: &Host, item: []u8, ty: TypeId) Stop!ValueId {
     let symbols = ctx.symbols
     let root = host.decls.intern(symbols, None, Segment.root(symbols.intern(PACKAGE)?))?
     let module = host.decls.intern(symbols, Some(root), Segment.module(symbols.intern(MODULE)?))?
-    let decl = host.decls.intern(symbols, Some(module), Segment.item(symbols.intern(ENTRY_NAME)?))?
-    let ty = entry_type(ctx, host)?
+    let decl = host.decls.intern(symbols, Some(module), Segment.item(symbols.intern(item)?))?
     host.pool.intern_value(ctx, host.decls, .Fn(FnValue { ty, target: .Decl(decl) }))
 }
 
@@ -110,20 +200,44 @@ fn entry_type(ctx: &Ctx, host: &Host) Stop!TypeId {
     }))
 }
 
+// `extern "c" fn(usize) usize`: what the start-up module runs on the main stack.
+fn run_type(ctx: &Ctx, host: &Host) Stop!TypeId {
+    let params = [Param { ty: USIZE, escape: .May }]
+    host.pool.intern_type(ctx, host.decls, .Fn(FnKey {
+        params: &params,
+        result: USIZE,
+        conv: .C,
+        variadic: false
+    }))
+}
+
+// `run`: the words, the program's body, the status as the result.
+fn fill_thread(db: &Db(Host), types: &Types, b: &mut Builder, main: Main) Stop!void {
+    let run = begin_run(db, b)?
+    fill_body(db, types, b, main, run.args)?
+    end_run(b, run)
+}
+
 // The entry's body: the call of `main`, and the status in the result.
 fn fill(db: &Db(Host), types: &Types, b: &mut Builder, main: Main) Stop!void {
-    let ctx = db.ctx()
-    let host = db.host()
     let argc = b.param(I32, None, false, None)?
     let argv = b.param(USIZE, None, false, None)?
     let envp = b.param(USIZE, None, false, None)?
     let result = b.result(I32)?
     let status = b.place(result)?
-    if main.found.takes != .Nothing {
-        return fill_env(db, types, b, main.found, main.ty, Arguments { argc, argv, envp, status })
-    }
     let block = b.block()?
     b.switch_to(block)?
+    fill_body(db, types, b, main, Arguments { argc, argv, envp, status, exit: None })
+}
+
+// The call of `main` (with an `Env` when it takes one) and the status in `args.status`.
+fn fill_body(db: &Db(Host), types: &Types, b: &mut Builder, main: Main, args: Arguments) Stop!void {
+    let ctx = db.ctx()
+    let host = db.host()
+    if main.found.takes != .Nothing {
+        return fill_env(db, types, b, main.found, main.ty, args)
+    }
+    let status = args.status
     let callee = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
         ty: main.ty,
         target: .Decl(main.decl())
@@ -137,5 +251,8 @@ fn fill(db: &Db(Host), types: &Types, b: &mut Builder, main: Main) Stop!void {
         let zero = host.pool.intern_value(ctx, host.decls, .Int(IntValue { ty: I32, bits: 0 }))?
         _ = b.push(.Assign(Assign { dst: status, src: .Const(zero) }), None)?
     }
-    b.end(.Return, None)
+    match args.exit {
+        Some(block) => b.end(.Goto(block), None),
+        None => b.end(.Return, None),
+    }
 }

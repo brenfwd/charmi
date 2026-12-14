@@ -21,7 +21,9 @@
 // The call names the instance: the callee is the `Fn` reference of `(template, arguments)`, whose
 // signature is the `instance` query's (`sema.generic.instance`); it passes only the run-time
 // arguments.  The count of a wrong call is T0101 against *all* parameters, comptime ones counted.
-// Not here yet, each named by `unimplemented`: generic methods, a parameter bounded by an
+// A method call passes the receiver (checked, converted to the method's `self`) and skips that
+// parameter; the arguments of a type function the callee is a member of come first in the instance's.
+// Not here yet, each named by `unimplemented`: a member called by name, a parameter bounded by an
 // interface, a parameter whose type is another parameter's value, inferred error sets, and the
 // type of an argument read through a type constructor (`xs: &mut List(T)`).
 
@@ -36,9 +38,11 @@ import sema.body.callee.check_loosely
 import sema.body.callee.count_report
 import sema.body.callee.finish_call
 import sema.body.callee.function_label
+import sema.body.macro_body.in_macro_body
 import sema.body.unsatisfied.require_satisfies
 import sema.body.words.Report
 import sema.body.words.copied
+import sema.body.words.pointee_level
 import sema.body.words.source_text
 import sema.body.words.type_text
 import sema.ctx.cx.Cx
@@ -52,7 +56,7 @@ import sema.queries.const_value.ConstValue
 import sema.queries.instance.Instance
 import sema.queries.key.DeclKey
 import sema.queries.key.InstanceKey
-import sema.queries.signature.FnSig
+import sema.queries.signature.Param
 import sema.queries.signature.Signature
 import sema.tt.ids.NodeId
 import sema.tyexpr.declared.declared_type
@@ -67,6 +71,7 @@ import types.key.COMPTIME_INT
 import types.key.ERROR
 import types.key.FnValue
 import types.key.InstanceKey as PoolInstanceKey
+import types.key.SliceValue
 import types.key.TYPE
 import types.key.TypeId
 import types.key.ValueId
@@ -113,16 +118,29 @@ pub fn generic_call(
     at: Node,
     decl: DeclId,
     receiver: ?NodeId,
+    owner: ?TypeId,
     args: []Node,
     want: Expect,
 ) Stop!NodeId {
-    if receiver is Some(_) { return Err(cx.unimplemented("generic methods")) }
     let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    let skip: usize = if receiver is Some(_) { 1 } else { 0 }
+    let params = sig.params.slice(skip, sig.params.len) ?? &[]
     defer var kinds = List(Kind).init(cx.scratch())
-    classify(cx, sig, &mut kinds)?
+    classify(cx, params, &mut kinds)?
     let shown = function_label(cx, cx.scratch(), decl)?
-    let site = Site { at, decl, sig, kinds: kinds.as_slice(), args, shown, alloc: cx.scratch() }
+    let site = Site {
+        at,
+        decl,
+        params,
+        skip,
+        kinds: kinds.as_slice(),
+        receiver,
+        args,
+        shown,
+        alloc: cx.scratch()
+    }
     defer var plan = Planned.init(site.alloc)
+    if not enclosing_arguments(cx, &site, receiver, owner, &mut plan)? { return cx.error_node(at) }
     let planned = if is_explicit(cx, &site)? {
         explicit(cx, &site, &mut plan)?
     } else {
@@ -136,17 +154,47 @@ pub fn generic_call(
 const Site = struct {
     at: Node,
     decl: DeclId,
-    sig: &FnSig,
+    /// The parameters after the receiver's: what the written arguments are matched to.
+    params: []Param,
+    /// The parameters before `params` in the declaration: 1 for a method call, else 0.
+    skip: usize,
     kinds: []Kind,
+    /// The receiver of a method call, checked and converted to `self`'s form.
+    receiver: ?NodeId,
     args: []Node,
     shown: []u8,
     /// The memory of the plan: the check's scratch, taken once so that no result borrows the `Cx`.
     alloc: Allocator,
 }
 
+// The arguments of the type function the callee is a member of, first in the instance's arguments
+// (`List(u8).push` is the instance `push(u8)`): the arguments of the type the member is called on,
+// the receiver's or `owner`.  A member named without a type (a helper called by name inside its
+// type function) is not implemented.
+fn enclosing_arguments(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    receiver: ?NodeId,
+    owner: ?TypeId,
+    plan: &mut Planned,
+) Stop!bool {
+    let host = cx.host()
+    let Some(up) = host.decls.parent(site.decl) else { return Ok(true) }
+    if host.decl_map.kind(up) != Some(.Fn) { return Ok(true) }
+    let held = if receiver is Some(node) { Some(cx.tree().ty(node)) } else { owner }
+    let Some(ty) = held else {
+        return Err(cx.unimplemented("members of a type function called by name"))
+    }
+    if cx.pool().type_key(pointee_level(cx, ty)) is .Nominal(key) and key.decl == up {
+        plan.values.extend_from_slice(key.args)?
+        return Ok(true)
+    }
+    Err(cx.ctx().bug("sema.body.generic_call: a member called on a type that is not its own"))
+}
+
 // The kind of every parameter; what the call does not support yet stops as not implemented.
-fn classify(@noescape cx: &mut Cx, sig: &FnSig, out: &mut List(Kind)) Stop!void {
-    for param in sig.params {
+fn classify(@noescape cx: &mut Cx, params: []Param, out: &mut List(Kind)) Stop!void {
+    for param in params {
         if not param.is_comptime {
             out.push(.Runtime)?
             continue
@@ -246,11 +294,35 @@ fn argument_value(
             let node = cx.value(arg, Expect.init(ty, Why.rule(.Arg)))?
             if cx.tree().ty(node) == ERROR { return Ok(None) }
             if cx.tree().node(node) is .Const(c) { return Ok(Some(c.value)) }
+            if frozen_slice(cx, node)? is Some(slice) { return Ok(Some(slice)) }
+            if in_macro_body(cx)? {
+                return Err(cx.unimplemented("compile-time functions called with a macro's values"))
+            }
             report_not_comptime(cx, arg)?
             Ok(None)
         },
         .Runtime => Err(cx.ctx().bug("sema.body.generic_call: a run-time parameter's value")),
     }
+}
+
+// The slice value of `node` when it is a frozen array's reference widened to a slice (a string
+// literal given for a `[]u8` parameter); `None` for any other node.
+pub fn frozen_slice(@noescape cx: &mut Cx, node: NodeId) Stop!?ValueId {
+    let .Convert(convert) = cx.tree().node(node) else { return Ok(None) }
+    if convert.conv != .Cast(.ArrayToSlice) { return Ok(None) }
+    let .Const(inner) = cx.tree().node(convert.operand) else { return Ok(None) }
+    let pool = cx.pool()
+    let .Pointer(pointer) = pool.value_key(inner.value) else { return Ok(None) }
+    let .Ref(reference) = pool.type_key(pointer.ty) else { return Ok(None) }
+    let .Array(array) = pool.type_key(reference.to) else { return Ok(None) }
+    let host = cx.host()
+    let slice_ty = pool.slice_of(array.of, false)?
+    Ok(Some(host.pool.intern_value(cx.ctx(), host.decls, .Slice(SliceValue {
+                ty: slice_ty,
+                base: pointer.base,
+                offset: pointer.offset,
+                len: array.len
+            }))?))
 }
 
 // C0003: a compile-time parameter was given a run-time value.
@@ -277,7 +349,7 @@ fn report_not_comptime(@noescape cx: &mut Cx, arg: Node) Stop!void {
 
 // The default of compile-time parameter `i`; `None` when it has none (the count was checked).
 fn default_value(@noescape cx: &mut Cx, site: &Site, i: usize) Stop!?ValueId {
-    let key = ConstKey { item: .Decl(site.decl), slot: .Default(i.truncate(u32)) }
+    let key = ConstKey { item: .Decl(site.decl), slot: .Default((i + site.skip).truncate(u32)) }
     let found = *cx.db().get(ConstValue, key)?
     if found.value is None { cx.fail() }
     Ok(found.value)
@@ -287,9 +359,9 @@ fn default_value(@noescape cx: &mut Cx, site: &Site, i: usize) Stop!?ValueId {
 // compile-time ones; true after the report.
 fn wrong_count(@noescape cx: &mut Cx, site: &Site) Stop!bool {
     let given = site.args.len
-    let all = site.sig.params.len
+    let all = site.params.len
     var needed: usize = 0
-    for (i, param) in site.sig.params.enumerate() { if not param.has_default { needed = i + 1 } }
+    for (i, param) in site.params.enumerate() { if not param.has_default { needed = i + 1 } }
     if given >= needed and given <= all { return Ok(false) }
     let alloc = cx.scratch()
     let help = matched_help(cx, alloc, site, given)?
@@ -325,7 +397,7 @@ fn matched_help(@noescape cx: &mut Cx, alloc: Allocator, site: &Site, given: usi
     out.extend_from_slice(
         "arguments are matched to parameters in order, comptime parameters first: ",
     )?
-    for (i, param) in site.sig.params.enumerate() {
+    for (i, param) in site.params.enumerate() {
         let Some(name) = param.name else { continue }
         if i >= given { break }
         if i > 0 { out.extend_from_slice(", ")? }
@@ -336,17 +408,17 @@ fn matched_help(@noescape cx: &mut Cx, alloc: Allocator, site: &Site, given: usi
             ),
         )?
     }
-    if given < site.sig.params.len {
-        let next = site.sig.params[given]
+    if given < site.params.len {
+        let next = site.params[given]
         let word = if next.name is Some(name) { cx.ctx().symbols.text(name) } else { "_" }
         out.extend_from_slice(
             message_of(alloc, fmt("; no argument for `{}`", word).to_string(alloc)),
         )?
-    } else if given > site.sig.params.len {
+    } else if given > site.params.len {
         out.extend_from_slice(
             message_of(
                 alloc,
-                fmt("; argument {} has no parameter: remove it", site.sig.params.len + 1).to_string(
+                fmt("; argument {} has no parameter: remove it", site.params.len + 1).to_string(
                     alloc,
                 ),
             ),
@@ -395,7 +467,10 @@ fn read_types(
     var at: usize = 0
     if view.params() is Some(list) {
         var each = list.iter()
+        var passed: usize = 0
         while each.next() is Some(node) {
+            passed += 1
+            if passed <= site.skip { continue }
             let Some(param) = ParamView.from(syn, Decl.from(syn, node).core) else { continue }
             let kind = *(site.kinds.get(at)
                 ?? return Err(cx.ctx().bug("sema.body.generic_call: a parameter without a kind")))
@@ -440,7 +515,7 @@ fn comptime_number(site: &Site, n: usize) usize {
 
 // The name of the template's parameter number `i`.
 fn param_name(@noescape cx: &mut Cx, site: &Site, i: usize) []u8 {
-    let Some(param) = site.sig.params.get(i) else { return "_" }
+    let Some(param) = site.params.get(i) else { return "_" }
     if param.name is Some(name) { copied(site.alloc, cx.ctx().symbols.text(name)) } else { "_" }
 }
 
@@ -554,7 +629,7 @@ fn plan_omitted(
             continue
         }
         var has_default = false
-        if site.sig.params.get(i) is Some(param) { has_default = param.has_default }
+        if site.params.get(i) is Some(param) { has_default = param.has_default }
         if not has_default { return missing(cx, site, i) }
         let Some(value) = default_value(cx, site, i)? else { return Ok(false) }
         plan.values.push(value)?
@@ -582,14 +657,7 @@ fn missing(@noescape cx: &mut Cx, site: &Site, number: usize) Stop!bool {
             number + 1,
         ).to_string(alloc),
     )
-    let report = count_report(
-        alloc,
-        &call,
-        site.sig.params.len,
-        site.args.len,
-        cx.pos(site.at),
-        help,
-    )
+    let report = count_report(alloc, &call, site.params.len, site.args.len, cx.pos(site.at), help)
     report.send(cx)
     check_loosely(cx, site.args)?
     Ok(false)
@@ -612,7 +680,7 @@ fn call_instance(@noescape cx: &mut Cx, site: &Site, plan: &Planned, want: Expec
         target: .Instance(id)
     }))?
     defer var formals = List(Formal).init(cx.scratch())
-    var next: usize = 0
+    var next: usize = site.skip
     for (i, kind) in site.kinds.enumerate() {
         if not (kind is .Runtime) { continue }
         let param = found.sig.params.get(next)
@@ -622,7 +690,7 @@ fn call_instance(@noescape cx: &mut Cx, site: &Site, plan: &Planned, want: Expec
             ty: param.ty ?? ERROR,
             name: param.name,
             has_default: param.has_default,
-            index: i.truncate(u32)
+            index: (i + site.skip).truncate(u32)
         })?
     }
     let call = CallSite {
@@ -633,7 +701,15 @@ fn call_instance(@noescape cx: &mut Cx, site: &Site, plan: &Planned, want: Expec
         variadic: found.sig.variadic,
         checked: plan.checked.as_slice()
     }
-    finish_call(cx, &call, formals.as_slice(), None, .Fn(function), found.sig.result ?? ERROR, want)
+    finish_call(
+        cx,
+        &call,
+        formals.as_slice(),
+        site.receiver,
+        .Fn(function),
+        found.sig.result ?? ERROR,
+        want,
+    )
 }
 
 // The label of T0301 for the explicit argument of the bounded parameter `i`.

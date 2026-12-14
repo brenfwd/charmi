@@ -22,6 +22,7 @@ import driver.session.report.Report
 import driver.session.session.Session
 import jobs.job.Job
 import jobs.pool.Pool
+import sema.entry.main.CEntry
 import sema.entry.main.Main
 import sema.entry.main.c_main
 import sema.entry.main.find_main
@@ -65,17 +66,26 @@ pub const Outcome = linear struct {
 
 /// Compiles the program `session` has loaded: its object is in `alloc`.  The diagnostics are
 /// in the report; a program without a `main` is a bug of the caller (the entry's diagnostic is
-/// the driver's).
-pub fn compile(@noescape session: &mut Session, pool: &mut Pool, alloc: Allocator) Stop!Outcome {
+/// the driver's).  When the search for the program's functions stops, `culprit` is the path of
+/// the function whose code it was asking for.
+pub fn compile(
+    @noescape session: &mut Session,
+    pool: &mut Pool,
+    start_up: bool,
+    alloc: Allocator,
+    culprit: &mut List(u8),
+) Stop!Outcome {
     let module = session.entry_module() ?? return Err(.Unimplemented)
     var reached = Reached.init(alloc)
     defer reached.deinit()
-    let main = find_and_reach(session, pool, module, &mut reached)?
+    let found = find_and_reach(session, pool, module, start_up, &mut reached)
+    if found is Err(_) { name_culprit(session, &reached, culprit)? }
+    let main = found?
     let report = session.report(pool)?
     let Some(main) = main else { return Ok(Outcome { report, object: None }) }
     if report.failed() { return Ok(Outcome { report, object: None }) }
     var object = List(u8).init(alloc)
-    if emit(session, pool, main, &reached, &mut object) is Err(stop) {
+    if emit(session, pool, main, start_up, &reached, &mut object) is Err(stop) {
         object.deinit()
         report.deinit()
         return Err(stop)
@@ -83,20 +93,39 @@ pub fn compile(@noescape session: &mut Session, pool: &mut Pool, alloc: Allocato
     Ok(Outcome { report, object: Some(object) })
 }
 
+// Writes the path of the item the search was at into `culprit`.
+fn name_culprit(@noescape session: &Session, reached: &Reached, culprit: &mut List(u8)) Stop!void {
+    let Some(item) = reached.at else { return Ok() }
+    let host = session.host()
+    let decl = match item {
+        .Decl(decl) => decl,
+        .Instance(instance) => host.pool.instance_key(instance).template,
+    }
+    host.decls.write_path(decl, host.symbols, culprit)?
+    Ok()
+}
+
 // The `main` of `module` and the items it reaches; their `body` results are computed.
 fn find_and_reach(
     @noescape session: &Session,
     pool: &mut Pool,
     module: DeclId,
+    start_up: bool,
     reached: &mut Reached,
 ) Stop!?Main {
     let engine = session.engine()
     let host = session.host()
-    pool.run(?Main, fn |engine, &host, module, reached| (job: &Job) Stop!?Main {
+    pool.run(?Main, fn |engine, &host, module, start_up, reached| (job: &Job) Stop!?Main {
         let db = Db(Host).init(engine, &host, job)?
         defer db.finish()
         let found = find_main(&db, module)?
-        if found is Some(main) { reachable(&db, main, reached)? }
+        if found is Some(main) {
+            job.grow_stack_sized(OBJECT_STACK, void, fn |&db, main, start_up, reached| (
+                _,
+            ) Stop!void {
+                reachable(&db, main, start_up, reached)
+            })?
+        }
         Ok(found)
     })
 }
@@ -106,15 +135,16 @@ fn emit(
     @noescape session: &Session,
     pool: &mut Pool,
     main: Main,
+    start_up: bool,
     reached: &Reached,
     out: &mut List(u8),
 ) Stop!void {
     let engine = session.engine()
     let host = session.host()
-    pool.run(void, fn |engine, &host, main, reached, out| (job: &Job) Stop!void {
+    pool.run(void, fn |engine, &host, main, start_up, reached, out| (job: &Job) Stop!void {
         let db = Db(Host).init(engine, &host, job)?
         defer db.finish()
-        object_of(&db, main, reached, out)
+        object_of(&db, main, start_up, reached, out)
     })
 }
 
@@ -141,6 +171,8 @@ const TableSpan = struct {
 // What a program's code reaches: the functions with code, in discovery order, `main` first, and
 // the method tables of its `dyn` views.
 const Reached = struct {
+    /// The item whose code the search asked for last.
+    at: ?Item,
     items: List(Item),
     tables: List(TableSpan),
     methods: List(FnRef),
@@ -149,6 +181,7 @@ const Reached = struct {
 
     fn init(alloc: Allocator) Reached {
         Reached {
+            at: None,
             items: List(Item).init(alloc),
             tables: List(TableSpan).init(alloc),
             methods: List(FnRef).init(alloc),
@@ -177,7 +210,7 @@ const Reached = struct {
     }
 
     fn deinit(self: Reached) void {
-        let Reached { items, tables, methods, consts, embeds } = self
+        let Reached { at: _, items, tables, methods, consts, embeds } = self
         items.deinit()
         tables.deinit()
         methods.deinit()
@@ -187,7 +220,7 @@ const Reached = struct {
 }
 
 // The functions `main` reaches, in discovery order, `main` first.
-fn reachable(db: &Db(Host), main: Main, out: &mut Reached) Stop!void {
+fn reachable(db: &Db(Host), main: Main, start_up: bool, out: &mut Reached) Stop!void {
     var seen = Set(Item).init(db.ctx().alloc())
     defer seen.deinit()
     defer let facts = pool_facts(db, db.ctx().alloc())?
@@ -198,19 +231,22 @@ fn reachable(db: &Db(Host), main: Main, out: &mut Reached) Stop!void {
     let first = Item.Decl(main.decl())
     _ = seen.insert(first)?
     out.items.push(first)?
-    // The entry's own calls (the start-up functions of `std`) are roots too.
-    let entry = c_main(db, &types, main)?
+    // The entry's own calls (the start-up functions of `std`) are roots too, and so is the
+    // start-up module's own entry point.
+    let entry = c_main(db, &types, main, start_up)?
     defer entry.deinit()
-    enqueue_callees(db, &types, &entry, &mut seen, out, &mut wanted)?
+    enqueue_entry(db, &types, &entry, &mut seen, out, &mut wanted)?
+    if start_up { root_item(db, ENTRY_POINT, &mut seen, out)? }
     var next: usize = 0
     var next_table: usize = 0
     loop {
         if next < out.items.len() {
             let item = *(out.items.get(next) ?? break)
             next += 1
+            out.at = Some(item)
             let code = db.get(Body, item)?
             for function in code.functions {
-                enqueue_callees(db, &types, function, &mut seen, out, &mut wanted)?
+                enqueue_callees(db, &types, &entry, function, &mut seen, out, &mut wanted)?
             }
         } else if next_table < wanted.len() {
             let pair = *(wanted.get(next_table) ?? break)
@@ -280,10 +316,40 @@ fn add_table(
     })
 }
 
-// Adds the functions with code that `function` refers to (`cir.program.needs`).
+// The functions with code the entry's functions refer to.
+fn enqueue_entry(
+    db: &Db(Host),
+    types: &Types,
+    entry: &CEntry,
+    seen: &mut Set(Item),
+    out: &mut Reached,
+    wanted: &mut List(Pair),
+) Stop!void {
+    var parts = List(&Function).init(db.ctx().alloc())
+    defer parts.deinit()
+    entry.parts(&mut parts)?
+    for part in parts.as_slice() {
+        enqueue_callees(db, types, entry, part, seen, out, wanted)?
+    }
+    Ok()
+}
+
+// Adds the start-up module's function at `path` to the reached items.
+fn root_item(db: &Db(Host), path: []u8, seen: &mut Set(Item), out: &mut Reached) Stop!void {
+    let host = db.host()
+    let decl = host.decls.parse_path(path, host.symbols)?
+        ?? return Err(db.ctx().bug("compile: the start-up module has no entry point"))
+    let item = Item.Decl(decl)
+    if seen.insert(item)? { out.items.push(item)? }
+    Ok()
+}
+
+// Adds the functions with code that `function` refers to (`cir.program.needs`); the entry's own
+// functions have none to add.
 fn enqueue_callees(
     db: &Db(Host),
     types: &Types,
+    entry: &CEntry,
     function: &Function,
     seen: &mut Set(Item),
     out: &mut Reached,
@@ -303,23 +369,60 @@ fn enqueue_callees(
         }
         let item = match fn_target(db.host(), callee) {
             .Decl(decl) => {
+                if entry.defines(decl) { continue }
                 if not db.get(Signature, DeclKey.from(decl))?.has_body { continue }
                 Item.Decl(decl)
             },
-            .Instance(instance) => Item.Instance(instance),
+            .Instance(instance) => {
+                // An intrinsic with compile-time parameters is a call of an operation, not code.
+                let template = db.host().pool.instance_key(instance).template
+                if not db.get(Signature, DeclKey.from(template))?.has_body { continue }
+                Item.Instance(instance)
+            },
         }
         if seen.insert(item)? { out.items.push(item)? }
     }
     Ok()
 }
 
+// The path of the start-up module's entry point (`@export("charmi_entry")`).
+const ENTRY_POINT: []u8 = "charmi.start::entry"
+
 // The object of `items` and the C entry for `main`.
-fn object_of(db: &Db(Host), main: Main, reached: &Reached, out: &mut List(u8)) Stop!void {
+// The stack segment the object of a program is made on: the entry's functions and the back end's
+// frames are too deep for a job's own stack.
+const OBJECT_STACK: usize = 16 * 1024 * 1024
+
+fn object_of(
+    db: &Db(Host),
+    main: Main,
+    start_up: bool,
+    reached: &Reached,
+    out: &mut List(u8),
+) Stop!void {
+    db
+        .job()
+        .grow_stack_sized(OBJECT_STACK, void, fn |db, main, start_up, reached, out| (
+            job,
+        ) Stop!void {
+            _ = job
+            emit_object(db, main, start_up, reached, out)
+        })
+}
+
+// `object_of` on its own stack segment.
+fn emit_object(
+    db: &Db(Host),
+    main: Main,
+    start_up: bool,
+    reached: &Reached,
+    out: &mut List(u8),
+) Stop!void {
     let host = db.host()
     let ctx = db.ctx()
     defer let facts = pool_facts(db, ctx.alloc())?
     let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
-    let entry = c_main(db, &types, main)?
+    let entry = c_main(db, &types, main, start_up)?
     defer entry.deinit()
     var functions = List(&Function).init(ctx.alloc())
     defer functions.deinit()
@@ -327,11 +430,10 @@ fn object_of(db: &Db(Host), main: Main, reached: &Reached, out: &mut List(u8)) S
         let code = db.get(Body, item)?
         for function in code.functions { functions.push(function)? }
     }
-    functions.push(&entry)?
+    entry.parts(&mut functions)?
     defer var tables = reached.defs(ctx.alloc())?
     defer let bytes = program_object(
-        ctx,
-        host,
+        db,
         &types,
         host.layouts,
         functions.as_slice(),

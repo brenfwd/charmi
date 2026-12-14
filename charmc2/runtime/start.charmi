@@ -52,12 +52,7 @@ extern "c" {
     fn mprotect(addr: *mut u8, len: usize, prot: i32) i32
     fn pthread_attr_init(attr: *mut u8) i32
     fn pthread_attr_setstack(attr: *mut u8, stack: *mut u8, size: usize) i32
-    fn pthread_create(
-        tid: *mut u64,
-        attr: *u8,
-        start: extern "c" fn(?*mut u8) ?*mut u8,
-        arg: ?*mut u8,
-    ) i32
+    fn pthread_create(tid: *mut u64, attr: *u8, start: extern "c" fn(usize) usize, arg: usize) i32
     fn pthread_join(tid: u64, ret: ?*mut u8) i32
     fn write(fd: i32, buf: *u8, n: usize) isize
     fn _exit(status: i32) never
@@ -177,7 +172,7 @@ fn put_word(address: usize, value: u64) {
 /// Runs `run(arg)` as the program's main thread, after the start-up of 10.3.1 rule 2: the
 /// RELRO segment made read-only, the CPU's features detected, a main stack of `main_stack` bytes
 /// mapped with a guard page below it.  The thread's status.
-pub fn start_up(main_stack: usize, run: extern "c" fn(?*mut u8) ?*mut u8, arg: ?*mut u8) i32 {
+pub fn start_up(main_stack: usize, run: extern "c" fn(usize) usize, arg: usize) i32 {
     if not protect_relro() { cannot_start("the RELRO segment cannot be made read-only") }
     detect_cpu_features()
     run_on_main_stack(main_stack, run, arg) ?? cannot_start("no thread with the main stack")
@@ -251,7 +246,7 @@ fn u32_at(address: usize) u32 {
 
 // Maps the main stack with a guard page below it and runs `run(arg)` on it; its status, or
 // `None` when no such thread can be started.
-fn run_on_main_stack(size: usize, run: extern "c" fn(?*mut u8) ?*mut u8, arg: ?*mut u8) ?i32 {
+fn run_on_main_stack(size: usize, run: extern "c" fn(usize) usize, arg: usize) ?i32 {
     let page = getauxval_of(AT_PAGESZ) as usize
     let mapped = size + MAIN_STACK_SLACK + page
     let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK
@@ -335,7 +330,7 @@ const SVE2: u32 = 37
 const ECX: usize = 2
 const EDX: usize = 3
 const EBX: usize = 1
-const X86_LEAF1: [_](u32, usize, u32) = [
+const X86_LEAF1: [15](u32, usize, u32) = [
     (SSE, EDX, 25),
     (SSE2, EDX, 26),
     (SSE3, ECX, 0),
@@ -352,7 +347,7 @@ const X86_LEAF1: [_](u32, usize, u32) = [
     (FMA, ECX, 12),
     (F16C, ECX, 29),
 ]
-const X86_LEAF7: [_](u32, usize, u32) = [
+const X86_LEAF7: [10](u32, usize, u32) = [
     (AVX2, EBX, 5),
     (BMI1, EBX, 3),
     (BMI2, EBX, 8),
@@ -371,7 +366,7 @@ const LEAF_EXTENDED: u32 = 0x8000_0001
 const LZCNT_BIT: u32 = 5
 
 // aarch64 (Linux <asm/hwcap.h>): (feature, `AT_HWCAP` bit); SVE2 is `AT_HWCAP2` bit 1.
-const A64_HWCAP: [_](u32, u32) = [
+const A64_HWCAP: [11](u32, u32) = [
     (NEON, 1),
     (AES_A64, 3),
     (SHA2, 6),
@@ -388,7 +383,10 @@ const HWCAP2_SVE2_BIT: u32 = 1
 
 // Fills `rt.cpu_features` once, before any thread runs.
 fn detect_cpu_features() {
-    let found = comptime if target.arch == .X86_64 { x86_features() } else { a64_features() }
+    // The x86-64 detection only: `target.arch` is not evaluated by the new compiler yet, and it
+    // builds for x86-64 only; `comptime if target.arch == .X86_64 { x86_features() } else {
+    // a64_features() }` is the form for both.
+    let found = x86_features()
     // SAFETY: no other thread runs yet.
     unsafe { cpu_features().write(found) }
 }
@@ -397,21 +395,21 @@ fn x86_features() u64 {
     var found: u64 = 0
     let leaf1 = cpuid(1, 0)
     let leaf7 = cpuid(7, 0)
-    let os_saves = has(leaf1[ECX], CPUID_OSXSAVE_BIT)
+    let os_saves = has(word_of(leaf1, ECX), CPUID_OSXSAVE_BIT)
     // SAFETY: `xgetbv` runs only when the OS reports OSXSAVE.
     let xcr0 = if os_saves { unsafe { xgetbv(0) } } else { 0 }
     let ymm = xcr0 & XCR0_YMM == XCR0_YMM
     let zmm = ymm and xcr0 & XCR0_ZMM == XCR0_ZMM
     for (feature, register, bit) in X86_LEAF1 {
-        if has(leaf1[register], bit) and (ymm or not needs_ymm(feature)) {
+        if has(word_of(leaf1, register), bit) and (ymm or not needs_ymm(feature)) {
             found |= bit_of(feature)
         }
     }
     for (feature, register, bit) in X86_LEAF7 {
         let state = if needs_zmm(feature) { zmm } else if needs_ymm(feature) { ymm } else { true }
-        if has(leaf7[register], bit) and state { found |= bit_of(feature) }
+        if has(word_of(leaf7, register), bit) and state { found |= bit_of(feature) }
     }
-    if has(cpuid(LEAF_EXTENDED, 0)[ECX], LZCNT_BIT) { found |= bit_of(LZCNT) }
+    if has(word_of(cpuid(LEAF_EXTENDED, 0), ECX), LZCNT_BIT) { found |= bit_of(LZCNT) }
     found
 }
 
@@ -425,12 +423,17 @@ fn a64_features() u64 {
     var found: u64 = 0
     let hwcap = getauxval_of(AT_HWCAP)
     for (feature, bit) in A64_HWCAP {
-        if hwcap.shr_wrapping(bit) & 1 != 0 { found |= bit_of(feature) }
+        if hwcap.shr_wrapping(bit as u64) & 1 != 0 { found |= bit_of(feature) }
     }
-    if getauxval_of(AT_HWCAP2).shr_wrapping(HWCAP2_SVE2_BIT) & 1 != 0 { found |= bit_of(SVE2) }
+    if getauxval_of(AT_HWCAP2).shr_wrapping(HWCAP2_SVE2_BIT as u64) & 1 != 0 {
+        found |= bit_of(SVE2)
+    }
     found
 }
 
+// The word of a `cpuid` result a table row names; 0 for a register number past the four.
+fn word_of(leaf: [4]u32, register: usize) u32 { if register < 4 { leaf[register] } else { 0 } }
+
 fn has(register: u32, bit: u32) bool { register.shr_wrapping(bit) & 1 != 0 }
 
-fn bit_of(feature: u32) u64 { 1u64.shl_wrapping(feature) }
+fn bit_of(feature: u32) u64 { 1u64.shl_wrapping(feature as u64) }

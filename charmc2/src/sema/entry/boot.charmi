@@ -1,0 +1,171 @@
+// sema.entry.boot: the C entry of a program that carries the start-up module.
+//
+// Exports, each imported by name (`import sema.entry.boot.fill_boot`): `fill_boot`, `begin_run`,
+// `end_run`, `Run`, `start_up_value`, `ARGUMENT_WORDS`, `MAIN_STACK`.
+//
+// Specification 10.3.1 rule 2 puts the program on a main stack the start-up module maps, so the
+// generated C `main(argc, argv, envp)` does only this:
+//
+//     words = [argc, argv, envp]                (three words on the C stack)
+//     status = charmi.start.start_up(MAIN_STACK, run, &words as usize)
+//
+// and `run(arg: usize) usize`, which `start_up` runs on the new stack (a thread, as C's
+// `void *(*)(void *)`), reads the words back and does what the entry did before the start-up
+// module existed (`sema.entry.main`, `sema.entry.start`), and returns its status as a word.  A
+// word is the argument and the result because the thread's start routine is a C function and its
+// values are `void *`: the integer form needs no pointer casts.
+
+import base.stop.Stop
+import cir.func.Builder
+import cir.ids.BlockId
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.Aggregate
+import cir.inst.Assign
+import cir.inst.Call
+import cir.inst.Cast
+import cir.inst.Operand
+import cir.inst.RawAddr
+import sema.entry.start.Arguments
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.signature.Signature
+import sema.query.db.Db
+import types.key.FnValue
+import types.key.I32
+import types.key.IntValue
+import types.key.TypeId
+import types.key.U32
+import types.key.USIZE
+import types.key.ValueId
+
+/// The default `--main-stack`: 8 MiB (`--main-stack` is the driver's setting).
+pub const MAIN_STACK: u64 = 8 * 1024 * 1024
+/// The words the C entry hands the thread: `argc`, `argv` and `envp`.
+pub const ARGUMENT_WORDS: u64 = 3
+// The index of each word.
+const ARGC_WORD: u32 = 0
+const ARGV_WORD: u32 = 1
+const ENVP_WORD: u32 = 2
+
+// The path of the start-up module's function that runs the program on its stack.
+const START_UP_PATH: []u8 = "charmi.start::start_up"
+
+/// The function value of the start-up module's `start_up`.
+pub fn start_up_value(db: &Db(Host)) Stop!ValueId {
+    let ctx = db.ctx()
+    let host = db.host()
+    let decl = host.decls.parse_path(START_UP_PATH, host.symbols)?
+        ?? return Err(ctx.bug("boot: the start-up module has no start_up"))
+    let sig = db.get(Signature, DeclKey.from(decl))?
+    let ty = sig.fn_type(host, ctx)? ?? return Err(ctx.unimplemented("a generic start-up function"))
+    host.pool.intern_value(ctx, host.decls, .Fn(FnValue { ty, target: .Decl(decl) }))
+}
+
+/// Fills `b` as the C `main`: it hands `run`'s value to `start_up` with the entry's words.
+pub fn fill_boot(db: &Db(Host), b: &mut Builder, run: ValueId) Stop!void {
+    let ctx = db.ctx()
+    let host = db.host()
+    let argc = b.param(I32, None, false, None)?
+    let argv = b.param(USIZE, None, false, None)?
+    let envp = b.param(USIZE, None, false, None)?
+    let result = b.result(I32)?
+    let status = b.place(result)?
+    let block = b.block()?
+    b.switch_to(block)?
+    let words_ty = host.pool.array_of(USIZE, ARGUMENT_WORDS)?
+    let words = temp(b, words_ty, true)?
+    let wide_argc = temp(b, USIZE, false)?
+    let argc_place = b.place(argc)?
+    widen(b, argc_place, wide_argc)?
+    let argv_place = b.place(argv)?
+    let envp_place = b.place(envp)?
+    let given = [Operand.Copy(wide_argc), Operand.Copy(argv_place), Operand.Copy(envp_place)]
+    _ = b.push(.Aggregate(Aggregate { dst: words, kind: .Array, args: &given }), None)?
+    let pointer = temp(b, host.pool.ptr_to(words_ty, true)?, false)?
+    _ = b.push(.RawAddr(RawAddr { dst: pointer, of: words, mutable: true }), None)?
+    let address = temp(b, USIZE, false)?
+    _ = b.push(.Cast(Cast { dst: address, kind: .PtrToInt, arg: .Copy(pointer) }), None)?
+    let stack = host.pool.intern_value(ctx, host.decls, .Int(IntValue {
+        ty: USIZE,
+        bits: MAIN_STACK as u128
+    }))?
+    let wanted = [Operand.Const(stack), Operand.Const(run), Operand.Copy(address)]
+    let callee = start_up_value(db)?
+    _ = b.push(.Call(Call {
+            dst: Some(status),
+            callee: .Direct(callee),
+            args: &wanted,
+            in_unsafe: false
+        }), None)?
+    b.end(.Return, None)
+}
+
+/// The frame of `run`: what the program's body is given, and where the status leaves.
+pub const Run = struct {
+    /// `argc`, `argv`, `envp` read from the words, the status place (an `i32`) and the exit block
+    /// the body ends in.
+    pub args: Arguments,
+    exit: BlockId,
+    out: PlaceId,
+}
+
+/// Declares `run(arg: usize) usize` in `b`, reads the entry's words from `arg` and leaves the
+/// builder at the start of the program's body, which ends in `args.exit` with the status written.
+pub fn begin_run(db: &Db(Host), b: &mut Builder) Stop!Run {
+    let host = db.host()
+    let arg = b.param(USIZE, None, false, None)?
+    let result = b.result(USIZE)?
+    let out = b.place(result)?
+    let block = b.block()?
+    b.switch_to(block)?
+    let words_ty = host.pool.array_of(USIZE, ARGUMENT_WORDS)?
+    let pointer = temp(b, host.pool.ptr_to(words_ty, false)?, false)?
+    let arg_place = b.place(arg)?
+    _ = b.push(.Cast(Cast { dst: pointer, kind: .IntToPtr, arg: .Copy(arg_place) }), None)?
+    let words = b.project(pointer, .Deref)?
+    let argc = b.local(I32, None, false, None)?
+    let argv = b.local(USIZE, None, false, None)?
+    let envp = b.local(USIZE, None, false, None)?
+    let first = b.project(words, .ConstIndex(ARGC_WORD))?
+    let argc_place = b.place(argc)?
+    _ = b.push(.Cast(Cast { dst: argc_place, kind: .IntTruncate, arg: .Copy(first) }), None)?
+    copy_word(b, words, ARGV_WORD, argv)?
+    copy_word(b, words, ENVP_WORD, envp)?
+    let status = temp(b, I32, true)?
+    let exit = b.block()?
+    let start = b.block()?
+    b.end(.Goto(start), None)?
+    b.switch_to(start)?
+    Ok(Run { args: Arguments { argc, argv, envp, status, exit: Some(exit) }, exit, out })
+}
+
+/// Ends `run`: its result is the status, widened.
+pub fn end_run(b: &mut Builder, run: Run) Stop!void {
+    b.switch_to(run.exit)?
+    widen(b, run.args.status, run.out)?
+    b.end(.Return, None)
+}
+
+// `to = from as usize` for an `i32`: its bits, zero-extended, as the C `int` crosses a `void *`
+// (the other side truncates).
+fn widen(b: &mut Builder, from: PlaceId, to: PlaceId) Stop!void {
+    let bits = temp(b, U32, false)?
+    _ = b.push(.Cast(Cast { dst: bits, kind: .BitCast, arg: .Copy(from) }), None)?
+    _ = b.push(.Cast(Cast { dst: to, kind: .IntWiden, arg: .Copy(bits) }), None)?
+    Ok()
+}
+
+// A fresh local's place.
+fn temp(b: &mut Builder, ty: TypeId, mutable: bool) Stop!PlaceId {
+    let local = b.local(ty, None, mutable, None)?
+    b.place(local)
+}
+
+// `local = words[index]`.
+fn copy_word(b: &mut Builder, words: PlaceId, index: u32, local: LocalId) Stop!void {
+    let from = b.project(words, .ConstIndex(index))?
+    let to = b.place(local)?
+    _ = b.push(.Assign(Assign { dst: to, src: .Copy(from) }), None)?
+    Ok()
+}
