@@ -96,3 +96,38 @@ Real errors the survey raised on the compiler's own code (each is a checker gap,
 
 - `sema/body/literal.type_member`: `T.NAME` and `T.f` where the member is an associated constant or function now
   read as the declaration's value (were "an associated item named as a value"); fixture `sema/body/fixtures/assoc_consts`.
+
+## Stage 1 (rw-stage1): building charmc2 with charmc2
+
+Commands (the stage-0 binary is `./x next build`'s `build/next/charmc`; `charmc2 build` takes only `-o`, no link words):
+
+```
+export CHARMC=~/source/cp-next/build/bin/charmc
+./x next build                                              # stage 0: build/next/charmc, by the installed compiler
+cd charmc2 && CHARMI_STDLIB=$PWD/../std ../x q -t 1500 -- ../build/next/charmc build src/main.charmi -o /tmp/stage1
+```
+
+Fixed on the way (each has a regression test in `driver/build/build_test.charmi`):
+
+- A name inside a macro's argument (`env.println("{}", CONST)`) resolved in the macro's module, not the call's: `sema/body/names.item_value` now asks `Cx.module_of(token)` (the hygiene mark).
+- `cli.run` and `main` use `process.exit` after `import std.process` (the checker refuses the `std.process.exit` spelling).
+- Views at compile time (`sema/consteval/tables`, `Reach.add_table`, `QueryHost.vtable`): the table of a view a compile-time function makes comes from the `satisfies` query; the methods join the reached set.  This is what evaluating `WIRING` needs.
+- A closure literal for a parameter typed by a closure bound (`comptime Op: fn(u64, u64) u64, op: Op`) takes the bound's parameter types (`generic_call.omitted_argument`, `template.closure_bound_of`).
+- A `_` closure parameter declares no name (`closure/literal.bind_params`).
+- A type written on a `let` pattern (`let (a, b): (u8, u8) = ..`) is the type of its value (`sema/pattern/site.typed_subject`).
+- A whole-pool cover (`facts.cover_pool`) leaves out a type whose shape is not answered before it asks the check of an inferred error set: `fn f(x: Map(u8, u8)) !Map(u8, u8)` closed a cycle through `Buf`.
+- An interface a type function returns (`fn Lat() type { return interface { .. } }`) is read through its written body (`decl/typedecl.interface_shape`): it was an ICE "an interface without a body".
+
+Stage-1 state (tip of `rw-stage1`): `charmc2 build src/main.charmi` no longer stops on `WIRING`, closures, the pool cover or generated interfaces; the
+first stop is now **"not implemented: for over a drain"** (`sema/body/foreach.next_item`, the survey lane's group): `for x in xs.drain() { .. } |> _.free_empty()`
+(the loop's value is the `Done` marker; the cursor is a linear `next(self)` iterator).  No stage-1 binary yet.  Probe a module's own stops with a one-line
+file `import a.b.Item` + `pub fn main() void {}` in `charmc2/src/` and `charmc2 check` (about 1.5 s); an unused import reports through an unimplemented span rendering
+(`the file, line and column of a Span`), which hides nothing else.
+
+Blocking groups found, with minimal repros:
+
+- "for over a drain" (above): `fn f(l: List(u8)) void { for x in l.drain() { _ = x } |> _.free_empty() }`.
+- L0106 in a template bounded by a type-function interface: `fn Lat() type { return interface { fn bottom(self: &mut Self) u8 } }` with
+  `fn gen(comptime P: Lat(), p: &mut P) u8 { p.bottom() }` reports "cannot move linear value `p` out from behind a reference"; the same with `const Lat = interface {..}` is clean.
+  `analysis/flow/solve` (`Problem(Fact)`) needs it.
+- `backend.lir.lower.push_decimal`, `toolchain.find_libc` and the rest of the survey list were clean on the way here; a further survey after "for over a drain" will name the next.

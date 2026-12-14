@@ -8,9 +8,13 @@
 // does not accept is a fault that names it; the faults and their statuses (2) are the installed
 // compiler's.
 
+import driver.build.backend.Backend
+import driver.build.backend.parse_backend
 import driver.build.build.Mode
 import driver.build.build.Task
 import project.manifest.LeakCheck
+import project.manifest.OptLevel
+import std.mem
 import std.testing
 
 /// What the command line asked for.
@@ -31,6 +35,8 @@ pub const FaultKind = enum {
     UnknownOption,
     MissingFile,
     MissingValue,
+    /// A flag's value that is not one it accepts (`--backend cranelift`).
+    BadValue,
     ExtraFile,
 }
 
@@ -56,32 +62,17 @@ pub fn parse(words: [][]u8, rest: &mut List([]u8)) Parsed {
         _ => return fault(.UnknownCommand, "", *command),
     }
     var file: ?[]u8 = None
-    var output: ?[]u8 = None
-    var leak_check: ?LeakCheck = None
-    var no_cache: ?bool = None
-    var verify_cache = false
+    var flags = Flags.init()
     var i: usize = 2
     while i < words.len {
         let word = words[i]
         i += 1
         if word == "--" {
             if mode != .Run { return fault(.UnknownOption, *command, word) }
-            while i < words.len {
-                if rest.push(words[i]).is_err() { return fault(.MissingValue, *command, word) }
-                i += 1
-            }
-        } else if word == "-o" and mode == .Build {
-            let value = words.get(i) ?? return fault(.MissingValue, *command, word)
-            output = Some(*value)
-            i += 1
-        } else if word == "--leak-check" {
-            leak_check = Some(.On)
-        } else if word == "--leak-check=all" {
-            leak_check = Some(.All)
-        } else if word == "--no-cache" {
-            no_cache = Some(true)
-        } else if word == "--verify-cache" {
-            verify_cache = true
+            if take_rest(words, i, rest).is_err() { return fault(.MissingValue, *command, word) }
+            i = words.len
+        } else if take_flag(&mut flags, mode, word, words, &mut i) == .Yes {
+            if flags.fault is Some(kind) { return fault(kind, *command, word) }
         } else if word.len > 0 and word[0] == b'-' {
             return fault(.UnknownOption, *command, word)
         } else if file is Some(_) {
@@ -94,12 +85,117 @@ pub fn parse(words: [][]u8, rest: &mut List([]u8)) Parsed {
     Parsed.Task(Task {
         mode,
         file: path,
-        output,
+        output: flags.output,
         args: rest.as_slice(),
-        leak_check,
-        no_cache,
-        verify_cache,
+        leak_check: flags.leak_check,
+        release: flags.release,
+        profile: flags.profile,
+        opt_level: flags.opt_level,
+        backend: flags.backend,
+        no_cache: flags.no_cache,
+        verify_cache: flags.verify_cache,
     })
+}
+
+// Appends the words from `from` on to `rest`: the program's arguments.
+fn take_rest(words: [][]u8, from: usize, rest: &mut List([]u8)) AllocError!void {
+    for word in words.slice(from, words.len) ?? &[] { rest.push(word)? }
+    Ok()
+}
+
+// The flags of a command besides its file.
+const Flags = struct {
+    output: ?[]u8,
+    leak_check: ?LeakCheck,
+    no_cache: ?bool,
+    verify_cache: bool,
+    release: bool,
+    profile: ?[]u8,
+    opt_level: ?OptLevel,
+    backend: ?Backend,
+    // Set when a flag was given with a value it does not accept.
+    fault: ?FaultKind,
+
+    fn init() Flags {
+        Flags {
+            output: None,
+            leak_check: None,
+            no_cache: None,
+            verify_cache: false,
+            release: false,
+            profile: None,
+            opt_level: None,
+            backend: None,
+            fault: None,
+        }
+    }
+}
+
+// Whether `word` was a build flag.
+const Taken = enum { No, Yes }
+
+// The optimization level a `-O` word names.
+fn level_of(word: []u8) ?OptLevel {
+    match word {
+        "-O0" => Some(.O0),
+        "-O1" => Some(.O1),
+        "-O2" => Some(.O2),
+        "-O3" => Some(.O3),
+        "-Os" => Some(.Os),
+        _ => None,
+    }
+}
+
+// Takes `word` (and the value after it, at `words[*i]`) when it is a flag of the command `mode`:
+// `-o OUT` (build), `--leak-check[=all]`, `--no-cache`, `--verify-cache`, and for build and run `--release`, `--profile NAME`,
+// `-O0` .. `-Os` and `--backend native|llvm` (also `--backend=native`).  A value that is missing
+// or not accepted sets `flags.fault`.
+fn take_flag(flags: &mut Flags, mode: Mode, word: []u8, words: [][]u8, i: &mut usize) Taken {
+    if word == "--leak-check" {
+        flags.leak_check = Some(.On)
+    } else if word == "--leak-check=all" {
+        flags.leak_check = Some(.All)
+    } else if word == "--no-cache" {
+        flags.no_cache = Some(true)
+    } else if word == "--verify-cache" {
+        flags.verify_cache = true
+    } else if mode == .Check {
+        return Taken.No
+    } else if word == "-o" and mode == .Build {
+        flags.output = value_after(flags, words, i)
+    } else if word == "--release" {
+        flags.release = true
+    } else if level_of(word) is Some(level) {
+        flags.opt_level = Some(level)
+    } else if word == "--profile" {
+        flags.profile = value_after(flags, words, i)
+    } else if word == "--backend" {
+        let text = value_after(flags, words, i)
+        flags.backend = backend_named(flags, text)
+    } else if mem.starts_with(word, "--backend=") {
+        flags.backend = backend_named(flags, Some(word.slice("--backend=".len, word.len) ?? ""))
+    } else {
+        return Taken.No
+    }
+    Taken.Yes
+}
+
+// The word after a flag, or a missing-value fault.
+fn value_after(flags: &mut Flags, words: [][]u8, i: &mut usize) ?[]u8 {
+    let Some(value) = words.get(*i) else {
+        flags.fault = Some(.MissingValue)
+        return None
+    }
+    *i += 1
+    Some(*value)
+}
+
+// The back end `text` names, or a bad-value fault.
+fn backend_named(flags: &mut Flags, text: ?[]u8) ?Backend {
+    let Some(name) = text else { return None }
+    let found = parse_backend(name)
+    if found is None { flags.fault = Some(.BadValue) }
+    found
 }
 
 fn fault(kind: FaultKind, command: []u8, word: []u8) Parsed {
@@ -176,4 +272,42 @@ test "help and version need no file" (alloc: Allocator) {
     testing.expect(parse(&["charmc"], &mut rest) is .Help)?
     testing.expect(parse(&["charmc", "version"], &mut rest) is .Version)?
     testing.expect(parse(&["charmc", "--help"], &mut rest) is .Help)?
+}
+
+test "--release, --profile, -O levels and --backend are the build's flags" (alloc: Allocator) {
+    var rest = List([]u8).init(alloc)
+    defer rest.deinit()
+    let plain = task_of(&["charmc", "build", "a.charmi"], &mut rest)
+        ?? return Err(testing.fail("plain"))
+    testing.expect(not plain.release and plain.profile is None)?
+    testing.expect(plain.opt_level is None and plain.backend is None)?
+    let release = task_of(&["charmc", "build", "--release", "a.charmi"], &mut rest)
+        ?? return Err(testing.fail("release"))
+    testing.expect(release.release)?
+    let named = task_of(&["charmc", "run", "--profile", "small", "-O3", "a.charmi"], &mut rest)
+        ?? return Err(testing.fail("named"))
+    testing.expect(named.profile == Some("small") and named.opt_level == Some(OptLevel.O3))?
+    let llvm = task_of(&["charmc", "build", "--backend", "llvm", "a.charmi"], &mut rest)
+        ?? return Err(testing.fail("llvm"))
+    testing.expect(llvm.backend == Some(Backend.Llvm))?
+    let native = task_of(&["charmc", "build", "a.charmi", "--backend=native"], &mut rest)
+        ?? return Err(testing.fail("native"))
+    testing.expect(native.backend == Some(Backend.Native))?
+}
+
+test "a back end that does not exist, or a flag without its value, is a fault" (alloc: Allocator) {
+    var rest = List([]u8).init(alloc)
+    defer rest.deinit()
+    let bad = fault_of(&["charmc", "build", "--backend", "cranelift", "a.charmi"], &mut rest)
+        ?? return Err(testing.fail("bad"))
+    testing.expect(bad.kind == .BadValue and bad.word == "--backend")?
+    let bad_eq = fault_of(&["charmc", "build", "--backend=x", "a.charmi"], &mut rest)
+        ?? return Err(testing.fail("bad_eq"))
+    testing.expect(bad_eq.kind == .BadValue)?
+    let missing = fault_of(&["charmc", "run", "a.charmi", "--profile"], &mut rest)
+        ?? return Err(testing.fail("missing"))
+    testing.expect(missing.kind == .MissingValue)?
+    let check = fault_of(&["charmc", "check", "-O2", "a.charmi"], &mut rest)
+        ?? return Err(testing.fail("check"))
+    testing.expect(check.kind == .UnknownOption)?
 }
