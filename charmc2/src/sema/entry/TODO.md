@@ -44,3 +44,5 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "a generic start-up function": not handled yet (boot, start); owner: `sema/entry`.
 - "a main without a body": not handled yet (main); owner: `sema/entry`.
 - "a start-up function the standard library lacks": not handled yet (start); owner: `sema/entry`.
+- "a test with a parameter of no known type": not handled yet (tests); owner: `sema/entry`.
+- "a fixture parameter of a test": not handled yet (tests: `TempDir` and other fixtures); owner: `sema/entry`.

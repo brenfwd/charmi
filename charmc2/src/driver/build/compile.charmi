@@ -35,8 +35,11 @@ import sema.consteval.tables.default_instance
 import sema.consteval.tables.fillers as table_fillers
 import sema.entry.main.CEntry
 import sema.entry.main.Main
+import sema.entry.main.Program
 import sema.entry.main.c_main
 import sema.entry.main.find_main
+import sema.entry.tests.Tests
+import sema.entry.tests.prepare
 import sema.queries.body.Body
 import sema.queries.facts.Covered
 import sema.queries.facts.grow_pool_facts
@@ -55,6 +58,14 @@ import types.facts.Table
 import types.key.FnRef
 import types.key.TypeId
 import types.key.ValueId
+
+/// What a compile makes the program of.
+pub const Goal = enum {
+    /// The entry module's `main`.
+    Main,
+    /// The `test` blocks of the files the build starts from.
+    Tests,
+}
 
 /// What compiling a program gives.
 pub const Outcome = linear struct {
@@ -84,6 +95,7 @@ pub const Outcome = linear struct {
 pub fn compile(
     @noescape session: &mut Session,
     pool: &mut Pool,
+    goal: Goal,
     start_up: bool,
     code: CodeOptions,
     alloc: Allocator,
@@ -91,16 +103,32 @@ pub fn compile(
 ) Stop!Outcome {
     let module = session.entry_module() ?? return Err(.Unimplemented)
     // A `main` that is none of the permitted forms, or missing, is the entry's T0501.
-    session.check_entry(pool)?
+    if goal == .Main { session.check_entry(pool)? }
     var reached = Reached.init(alloc)
     defer reached.deinit()
     defer var texts = heap.Arena.init(alloc)?
     defer var findings = Findings.init(texts.allocator())
-    let found = find_and_reach(session, pool, module, start_up, &mut reached)
-    if found is Err(_) { name_culprit(session, &reached, culprit)? }
-    let main = found?
+    defer var tests = List(DeclId).init(alloc)
+    if goal == .Tests { test_decls(session, alloc, &mut tests)? }
+    let found = find_and_reach(
+        session,
+        pool,
+        module,
+        goal,
+        tests.as_slice(),
+        start_up,
+        &mut reached,
+    )
+    if found is Err(_) {
+        name_culprit(session, &reached, culprit)?
+    }
+    let program = match found? {
+        .Missing => None,
+        .Main(main) => Some(Program.Run(main)),
+        .Tests => Some(Program.Tests(Tests { decls: tests.as_slice() })),
+    }
     let report = session.report(pool)?
-    let Some(main) = main else {
+    let Some(program) = program else {
         // An invalid `main` is already the entry query's T0501.
         if report.failed() { return Ok(Outcome { report, object: None }) }
         report.deinit()
@@ -108,9 +136,16 @@ pub fn compile(
     }
     if report.failed() { return Ok(Outcome { report, object: None }) }
     var object = List(u8).init(alloc)
-    if emit(session, pool, main, start_up, code, &mut reached, &mut findings, &mut object) is Err(
-        stop
-    ) {
+    if emit(
+        session,
+        pool,
+        program,
+        start_up,
+        code,
+        &mut reached,
+        &mut findings,
+        &mut object,
+    ) is Err(stop) {
         object.deinit()
         report.deinit()
         name_lowering(session, &findings, culprit)?
@@ -120,6 +155,7 @@ pub fn compile(
     // The analyses rejected a function: the report again, with their diagnostics.
     object.deinit()
     report.deinit()
+    name_lowering(session, &findings, culprit)?
     let report = session.report_with(pool, &findings.items)?
     Ok(Outcome { report, object: None })
 }
@@ -173,28 +209,63 @@ fn name_culprit(@noescape session: &Session, reached: &Reached, culprit: &mut Li
     Ok()
 }
 
-// The `main` of `module` and the items it reaches; their `body` results are computed.
+// The declarations of the start files' `test` blocks, in table order.
+fn test_decls(@noescape session: &Session, alloc: Allocator, out: &mut List(DeclId)) Stop!void {
+    var items = List(Item).init(alloc)
+    defer items.deinit()
+    session.start_tests(&mut items)?
+    for item in items.as_slice() {
+        if item is Item.Decl(decl) { out.push(decl)? }
+    }
+    Ok()
+}
+
+// What the search for the program's roots found.
+const Found = enum {
+    /// An entry module without a valid `main`.
+    Missing,
+    Main(Main),
+    /// The table of the tests of the start files.
+    Tests,
+}
+
+// The program: the `main` of `module` (or, for `Goal.Tests`, the table of those blocks) and the
+// items it reaches; their `body` results are computed.
 fn find_and_reach(
     @noescape session: &Session,
     pool: &mut Pool,
     module: DeclId,
+    goal: Goal,
+    tests: []DeclId,
     start_up: bool,
     reached: &mut Reached,
-) Stop!?Main {
+) Stop!Found {
     let engine = session.engine()
     let host = session.host()
-    pool.run(?Main, fn |engine, &host, module, start_up, reached| (job: &Job) Stop!?Main {
+    pool.run(Found, fn |engine, &host, module, goal, tests, start_up, reached| (
+        job: &Job,
+    ) Stop!Found {
         let db = Db(Host).init(engine, &host, job)?
         defer db.finish()
-        let found = find_main(&db, module)?
-        if found is Some(main) {
-            job.grow_stack_sized(OBJECT_STACK, void, fn |&db, main, start_up, reached| (
-                _,
-            ) Stop!void {
-                reachable(&db, main, start_up, reached)
-            })?
+        let program = if goal == .Tests {
+            Some(Program.Tests(Tests { decls: tests }))
+        } else if find_main(&db, module)? is Some(main) {
+            Some(Program.Run(main))
+        } else {
+            None
         }
-        Ok(found)
+        let Some(program) = program else { return Ok(Found.Missing) }
+        job.grow_stack_sized(OBJECT_STACK, void, fn |&db, program, start_up, reached| (
+            _,
+        ) Stop!void {
+            reachable(&db, program, start_up, reached)
+        })?
+        Ok(
+            match program {
+                .Run(main) => Found.Main(main),
+                .Tests(_) => Found.Tests,
+            },
+        )
     })
 }
 
@@ -202,7 +273,7 @@ fn find_and_reach(
 fn emit(
     @noescape session: &Session,
     pool: &mut Pool,
-    main: Main,
+    program: Program,
     start_up: bool,
     code: CodeOptions,
     reached: &mut Reached,
@@ -211,12 +282,12 @@ fn emit(
 ) Stop!void {
     let engine = session.engine()
     let host = session.host()
-    pool.run(void, fn |engine, &host, main, start_up, code, reached, findings, out| (
+    pool.run(void, fn |engine, &host, program, start_up, code, reached, findings, out| (
         job: &Job,
     ) Stop!void {
         let db = Db(Host).init(engine, &host, job)?
         defer db.finish()
-        object_of(&db, main, start_up, code, reached, findings, out)
+        object_of(&db, program, start_up, code, reached, findings, out)
     })
 }
 
@@ -297,23 +368,27 @@ const Reached = linear struct {
 }
 
 // The functions `main` reaches, in discovery order, `main` first.
-fn reachable(db: &Db(Host), main: Main, start_up: bool, out: &mut Reached) Stop!void {
+fn reachable(db: &Db(Host), program: Program, start_up: bool, out: &mut Reached) Stop!void {
     var seen = Set(Item).init(db.ctx().alloc())
     defer seen.deinit()
+    if program is .Tests(tests) { prepare(db, tests)? }
     defer var facts = Table.init(db.ctx().alloc())
     var covered = grow_pool_facts(db, &mut facts, Covered.NONE, db.ctx().alloc())?
     let host = db.host()
     var wanted = List(Pair).init(db.ctx().alloc())
     defer wanted.deinit()
-    let first = Item.Decl(main.decl())
-    _ = seen.insert(first)?
-    out.items.push(first)?
+    match program {
+        .Run(main) => root_decl(main.decl(), &mut seen, out)?,
+        .Tests(tests) => {
+            for decl in tests.decls { root_decl(decl, &mut seen, out)? }
+        },
+    }
     // The entry's own calls (the start-up functions of `std`) are roots too, and so is the
     // start-up module's own entry point.
     let entry = c_main(
         db,
         &Types { pool: host.pool, decls: host.decls, facts: &facts },
-        main,
+        program,
         start_up,
     )?
     defer entry.deinit()
@@ -427,6 +502,13 @@ fn enqueue_entry(
     Ok()
 }
 
+// Adds `decl` to the reached items.
+fn root_decl(decl: DeclId, seen: &mut Set(Item), out: &mut Reached) Stop!void {
+    let item = Item.Decl(decl)
+    if seen.insert(item)? { out.items.push(item)? }
+    Ok()
+}
+
 // Adds the start-up module's function at `path` to the reached items.
 fn root_item(db: &Db(Host), path: []u8, seen: &mut Set(Item), out: &mut Reached) Stop!void {
     let host = db.host()
@@ -524,7 +606,7 @@ const OBJECT_STACK: usize = 16 * 1024 * 1024
 
 fn object_of(
     db: &Db(Host),
-    main: Main,
+    program: Program,
     start_up: bool,
     code: CodeOptions,
     reached: &mut Reached,
@@ -535,7 +617,7 @@ fn object_of(
         .job()
         .grow_stack_sized(OBJECT_STACK, void, fn |
             db,
-            main,
+            program,
             start_up,
             code,
             reached,
@@ -543,14 +625,14 @@ fn object_of(
             out,
         | (job) Stop!void {
             _ = job
-            emit_object(db, main, start_up, code, reached, findings, out)
+            emit_object(db, program, start_up, code, reached, findings, out)
         })
 }
 
 // `object_of` on its own stack segment.
 fn emit_object(
     db: &Db(Host),
-    main: Main,
+    program: Program,
     start_up: bool,
     code: CodeOptions,
     reached: &mut Reached,
@@ -562,7 +644,7 @@ fn emit_object(
     defer let facts = pool_facts(db, ctx.alloc())?
     let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
     // TODO(workaround/llvm-lower-keeps-args): the entry is kept in `reached`, not a local.
-    if reached.entry is None { reached.entry = Some(c_main(db, &types, main, start_up)?) }
+    if reached.entry is None { reached.entry = Some(c_main(db, &types, program, start_up)?) }
     var functions = List(&Function).init(ctx.alloc())
     defer functions.deinit()
     for item in reached.items.as_slice() {

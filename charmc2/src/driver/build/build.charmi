@@ -25,6 +25,7 @@ import driver.build.backend.choose
 import driver.build.caching.Observed
 import driver.build.caching.open_store
 import driver.build.caching.table_key
+import driver.build.compile.Goal
 import driver.build.compile.compile
 import driver.build.link.link_program
 import driver.build.paths.dir_of
@@ -35,7 +36,10 @@ import driver.build.runtime.PACKAGE as RUNTIME_PACKAGE
 import driver.build.runtime.ROOT as RUNTIME_ROOT
 import driver.build.runtime.Runtime
 import driver.build.settings.settings_of
+import driver.build.starts.source_root
+import driver.build.starts.test_files
 import driver.build.survey.survey
+import driver.build.table.table_text
 import driver.build.toolchain.find_libc
 import driver.build.wire.WIRING
 import driver.cache.cache.NullCache
@@ -65,6 +69,7 @@ import sema.query.decl.Stats
 import sema.query.engine.Engine
 import sema.wire.register.register
 import source.fsloader.FsLoader
+import std.heap
 import std.mem
 import std.process
 import std.process.Command
@@ -80,6 +85,8 @@ pub const Mode = enum {
     Build,
     /// Build into a directory of its own and start the executable.
     Run,
+    /// Build the test executable of a file or directory (`-o`), and write its table beside it.
+    Test,
 }
 
 /// One command on one file.
@@ -220,7 +227,12 @@ fn run_with_std(
     seen: &mut Observed,
 ) u8 {
     var own = [
-        RootSpec { kind: .Own, dir: dir_of(file), mount: "", id: "" },
+        RootSpec {
+            kind: .Own,
+            dir: if task.mode == .Test { source_root(file) } else { dir_of(file) },
+            mount: "",
+            id: ""
+        },
         RootSpec { kind: .Std, dir: "", mount: "std", id: "" },
     ]
     var std_roots = [RootSpec { kind: .Std, dir: "", mount: "std", id: "" }]
@@ -250,7 +262,11 @@ fn run_with_std(
             dev_dependencies: &[],
         },
     ]
-    let starts = [Start { pkg: 0, path: file }]
+    defer var texts = heap.Arena.init(alloc).ok() ?? return INTERNAL_ERROR
+    defer var starts = List(Start).init(alloc)
+    if start_files(env, task, file, texts.allocator(), &mut starts).is_err() {
+        return INTERNAL_ERROR
+    }
     if std_dir is Some(_) {
         if modules.push(Start { pkg: RUNTIME_PKG, path: RUNTIME_MODULE }).is_err() {
             return INTERNAL_ERROR
@@ -258,13 +274,28 @@ fn run_with_std(
     }
     let inputs = Inputs {
         packages: if std_dir is Some(_) { &packages } else { packages.slice(0, 1) ?? &[] },
-        files: &starts,
+        files: starts.as_slice(),
         modules: modules.as_slice(),
         settings,
         testing: false,
         facts: false,
     }
     run_inputs(env, task, &inputs, alloc, seen)
+}
+
+// The files the command starts from: `file`, or for `test` the `.charmi` files a directory holds.
+fn start_files(
+    env: &Env,
+    task: &Task,
+    file: []u8,
+    texts: Allocator,
+    out: &mut List(Start),
+) Stop!void {
+    if task.mode != .Test { return Ok(out.push(Start { pkg: 0, path: file })?) }
+    defer var names = List([]u8).init(texts)
+    test_files(env, texts, file, &mut names)?
+    for path in names.as_slice() { out.push(Start { pkg: 0, path })? }
+    Ok()
 }
 
 // The manifest of the one-file package named `stem`.
@@ -490,7 +521,7 @@ fn produce(
     if session.syntax_failed() { return produce_syntax_errors(session, pool, alloc) }
     match task.mode {
         .Check => produce_check(session, pool, alloc),
-        .Build | .Run => produce_build(env, session, pool, start_up, code, alloc),
+        .Build | .Run | .Test => produce_build(env, task, session, pool, start_up, code, alloc),
     }
 }
 
@@ -516,6 +547,7 @@ fn produce_check(session: &mut Session, pool: &mut Pool, alloc: Allocator) Stop!
 // Compiles the program: its diagnostics and, with no error, its object.
 fn produce_build(
     env: &Env,
+    task: &Task,
     session: &mut Session,
     pool: &mut Pool,
     start_up: bool,
@@ -524,7 +556,8 @@ fn produce_build(
 ) Stop!Produced {
     var culprit = List(u8).init(alloc)
     defer culprit.deinit()
-    let compiled = compile(session, pool, start_up, code, alloc, &mut culprit)
+    let goal = if task.mode == .Test { Goal.Tests } else { Goal.Main }
+    let compiled = compile(session, pool, goal, start_up, code, alloc, &mut culprit)
     if compiled is Err(_) and culprit.len() > 0 {
         env.eprintln("charmc: while compiling {}", culprit.as_slice())
     }
@@ -533,6 +566,8 @@ fn produce_build(
     let failed = outcome.report.failed()
     let stats = outcome.report.stats
     let object = outcome.into_object()
+    // A table that cannot be written is reported there and the test run finds no table.
+    if task.mode == .Test and object is Some(_) { _ = write_table(env, task, session, pool, alloc) }
     match rendered {
         Ok(text) => Ok(Produced.new(failed, stats, text, object)),
         Err(stop) => {
@@ -566,6 +601,31 @@ fn deliver(
     if made.status != 0 { return Ok(made.status) }
     emit(env, task, base, bytes, start_up, alloc)
 }
+
+// Writes the test table beside the test executable: `OUT.tests`.
+fn write_table(
+    env: &Env,
+    task: &Task,
+    session: &Session,
+    pool: &mut Pool,
+    alloc: Allocator,
+) Stop!u8 {
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    table_text(session, pool, alloc, &mut text)?
+    var path = List(u8).init(alloc)
+    defer path.deinit()
+    path.extend_from_slice(task.output ?? stem_of(task.file))?
+    path.extend_from_slice(TABLE_SUFFIX)?
+    if env.fs().write_file(path.as_slice(), text.as_slice()).is_err() {
+        env.eprintln("charmc: cannot write {}", path.as_slice())
+        return Ok(FAILED)
+    }
+    Ok(0)
+}
+
+/// The suffix of the test table's file, after the executable's path.
+pub const TABLE_SUFFIX: []u8 = ".tests"
 
 // The directory and the name of the executable `task` writes.
 const Place = struct {
@@ -664,6 +724,7 @@ fn write_and_link(
     _ = fs.remove_file(object_path.as_slice())
     for r in reported.as_slice() {
         env.eprintln("error[{}]: {}", r.diagnostic.code.text(), r.diagnostic.message)
+        for note in r.diagnostic.notes { env.eprintln("  note: {}", note) }
     }
     if not linked? {
         _ = fs.remove_file(temporary_path.as_slice())

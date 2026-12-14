@@ -1,0 +1,277 @@
+// sema.entry.tests: the C entry of a test executable (specification 10.3.2).
+//
+// Exports, each imported by name (`import sema.entry.tests.fill_tests`): `Tests`, `fill_tests`.
+//
+// The entry is written in CIR over the standard library's runner functions (`sema.builtin.items`
+// `TestingRunner*`, all private to `std.testing`):
+//
+//     env = from_os(argc, argv, envp)
+//     switch runner_select(&env):            (the table index in the first argument)
+//         i => out = test_i()
+//              finish(env)
+//              Ok     => runner_pass()
+//              Err(e) => runner_fail("", f)  for `TestFailed(f)`, else runner_error("", "Variant")
+//         else => status = 2                 (no such test: the usage status)
+//     status = 0                             (the verdict is the record on descriptor 3)
+//
+// Each test is the function of its `test` block, of type `fn() E!void` with `E` the inferred
+// error set of its body (`sema.body.job.test_body`).  The tests are in table order.  A test with
+// parameters, the leak check of `--leak-check`, the `Format` text of a user error (rule 5) and
+// the `opt?` message (rule 6) are not written yet.
+
+import base.decl.DeclId
+import base.stop.Stop
+import cir.func.Builder
+import cir.ids.PlaceId
+import cir.inst.Assign
+import cir.inst.CaseArm
+import cir.inst.IntArm
+import cir.inst.Intrinsic
+import cir.inst.Operand
+import cir.inst.Ref
+import cir.inst.SwitchCase
+import cir.inst.SwitchInt
+import cir.types.Types
+import sema.builtin.items.LangItem
+import sema.entry.start.Arguments
+import sema.entry.start.Writer
+import sema.entry.start.startup_of
+import sema.queries.body.Body
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.key.Item
+import sema.queries.signature.FnSig
+import sema.queries.signature.Signature
+import sema.query.db.Db
+import types.key.ERR_CASE
+import types.key.FnValue
+import types.key.I32
+import types.key.IntValue
+import types.key.OK_CASE
+import types.key.TypeId
+import types.key.TypeKey
+import types.key.USIZE
+import types.key.ValueId
+
+// The status a test executable ends with when the table has no test of the asked index.
+const USAGE_STATUS: u128 = 2
+
+// The variant of `std.testing.TestError` that a failed expectation returns.
+const FAILED_VARIANT: []u8 = "TestFailed"
+
+/// The test table of a program: the `test` blocks, in the order of the table.
+pub const Tests = struct {
+    pub decls: []DeclId,
+}
+
+// The start-up functions the entry calls.
+const RUNNER_ITEMS: [_]LangItem = [
+    .EnvFromOs,
+    .EnvFinish,
+    .TestingRunnerSelect,
+    .TestingRunnerPass,
+    .TestingRunnerFail,
+    .TestingRunnerError,
+    .HeapProcess,
+]
+
+/// Makes the pool hold every type the entry mentions: asking for the tests' bodies defines their
+/// error sets, and the runner functions' signatures intern `Env` and the rest.  The driver does it
+/// before it takes the type facts the entry is written against.
+pub fn prepare(db: &Db(Host), tests: Tests) Stop!void {
+    for decl in tests.decls { _ = db.get(Body, Item.Decl(decl))? }
+    for item in RUNNER_ITEMS { _ = startup_of(db, item)? }
+    Ok()
+}
+
+/// Fills `b`, whose parameters and result are declared and whose current block is open, with the
+/// entry of the tests `tests`.
+pub fn fill_tests(
+    db: &Db(Host),
+    types: &Types,
+    b: &mut Builder,
+    tests: Tests,
+    args: Arguments,
+) Stop!void {
+    let ctx = db.ctx()
+    var w = Writer { db, types, b, status: args.status, exit: args.exit }
+    let from_os = w.startup(.EnvFromOs)?
+    let env = temp(&mut w, from_os.result)?
+    let argc = w.b.place(args.argc)?
+    let argv = w.b.place(args.argv)?
+    let envp = w.b.place(args.envp)?
+    let given = [Operand.Copy(argc), Operand.Copy(argv), Operand.Copy(envp)]
+    w.call(from_os.callee, Some(env), &given, true)?
+    let index = select(&mut w, env, from_os.result)?
+    var arms = List(IntArm).init(ctx.alloc())
+    defer arms.deinit()
+    let none = w.b.block()?
+    for at in 0..tests.decls.len {
+        arms.push(IntArm { value: int_value(&w, USIZE, at as u128)?, target: w.b.block()? })?
+    }
+    let jump = SwitchInt { value: Operand.Copy(index), arms: arms.as_slice(), default: none }
+    w.b.end(.SwitchInt(jump), None)?
+    w.b.switch_to(none)?
+    finish_env(&mut w, env)?
+    end_with(&mut w, USAGE_STATUS)?
+    for (at, decl) in tests.decls.enumerate() {
+        let arm = arms.get(at) ?? return Err(ctx.bug("tests: a missing arm"))
+        w.b.switch_to(arm.target)?
+        run_test(&mut w, decl, env, from_os.result)?
+    }
+    Ok()
+}
+
+// A fresh mutable local of `ty`.
+fn temp(w: &mut Writer, ty: TypeId) Stop!PlaceId {
+    let local = w.b.local(ty, None, true, None)?
+    w.b.place(local)
+}
+
+// The constant `bits` of the integer type `ty`.
+fn int_value(w: &Writer, ty: TypeId, bits: u128) Stop!ValueId {
+    let host = w.db.host()
+    host.pool.intern_value(w.db.ctx(), host.decls, .Int(IntValue { ty, bits }))
+}
+
+// `lent = &env`, of the type `&Env`.
+fn lend(w: &mut Writer, env: PlaceId, env_ty: TypeId) Stop!PlaceId {
+    let host = w.db.host()
+    let lent_ty = host.pool.ref_to(env_ty, false)?
+    let lent = temp(w, lent_ty)?
+    _ = w.b.push(.Ref(Ref { dst: lent, of: env, kind: .Shared }), None)?
+    Ok(lent)
+}
+
+// `index = runner_select(&env)`.
+fn select(w: &mut Writer, env: PlaceId, env_ty: TypeId) Stop!PlaceId {
+    let lent = lend(w, env, env_ty)?
+    let pick = w.startup(.TestingRunnerSelect)?
+    let index = temp(w, USIZE)?
+    w.call(pick.callee, Some(index), &[Operand.Copy(lent)], false)?
+    Ok(index)
+}
+
+// `finish(env)`: the `Env` is linear, every path of the entry consumes it.
+fn finish_env(w: &mut Writer, env: PlaceId) Stop!void {
+    let finish = w.startup(.EnvFinish)?
+    w.call(finish.callee, None, &[Operand.Move(env)], false)
+}
+
+// `status = code`, then the end of the entry.
+fn end_with(w: &mut Writer, code: u128) Stop!void {
+    let value = int_value(w, I32, code)?
+    _ = w.b.push(.Assign(Assign { dst: w.status, src: .Const(value) }), None)?
+    w.leave()
+}
+
+// The arguments of the test `decl`, in parameter order (10.3.2 rule 4): the `Env` (given by value
+// or lent) and the process allocator.  A parameter of another type is a fixture, not written yet.
+// Whether the `Env` went into the test tells whether the entry still finishes it.
+fn test_arguments(
+    w: &mut Writer,
+    sig: &FnSig,
+    env: PlaceId,
+    env_ty: TypeId,
+    out: &mut List(Operand),
+) Stop!bool {
+    let host = w.db.host()
+    let ctx = w.db.ctx()
+    let lent_ty = host.pool.ref_to(env_ty, false)?
+    let process = w.startup(.HeapProcess)?
+    var env_taken = false
+    for param in sig.params {
+        let ty = param.ty
+            ?? return Err(ctx.unimplemented("a test with a parameter of no known type"))
+        if ty == env_ty {
+            out.push(Operand.Move(env))?
+            env_taken = true
+        } else if ty == lent_ty {
+            out.push(Operand.Copy(lend(w, env, env_ty)?))?
+        } else if ty == process.result {
+            let alloc = temp(w, ty)?
+            w.call(process.callee, Some(alloc), &[], false)?
+            out.push(Operand.Move(alloc))?
+        } else {
+            return Err(ctx.unimplemented("a fixture parameter of a test"))
+        }
+    }
+    Ok(env_taken)
+}
+
+// The block of one test: the call, the finish of the `Env`, the verdict, the end.
+fn run_test(w: &mut Writer, decl: DeclId, env: PlaceId, env_ty: TypeId) Stop!void {
+    let host = w.db.host()
+    let ctx = w.db.ctx()
+    let sig = w.db.get(Signature, DeclKey.from(decl))?
+    let result = sig.result ?? return Err(ctx.bug("tests: a test without a result"))
+    let ty = sig.fn_type(host, ctx)?
+        ?? return Err(ctx.unimplemented("a test with a parameter of no known type"))
+    let callee = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
+        ty,
+        target: .Decl(decl)
+    }))?
+    var given = List(Operand).init(ctx.alloc())
+    defer given.deinit()
+    let env_taken = test_arguments(w, sig, env, env_ty, &mut given)?
+    let outcome = temp(w, result)?
+    w.call(callee, Some(outcome), given.as_slice(), false)?
+    if not env_taken { finish_env(w, env)? }
+    let ok = w.b.block()?
+    let err = w.b.block()?
+    let arms = [
+        CaseArm { variant: OK_CASE, target: ok },
+        CaseArm { variant: ERR_CASE, target: err },
+    ]
+    w.b.end(.SwitchCase(SwitchCase { of: outcome, arms: &arms, default: None }), None)?
+    w.b.switch_to(ok)?
+    let pass = w.startup(.TestingRunnerPass)?
+    w.call(pass.callee, None, &[], false)?
+    consume(w, outcome)?
+    end_with(w, 0)?
+    w.b.switch_to(err)?
+    let failure = w.b.project(outcome, .Payload(ERR_CASE, 0))?
+    report_error(w, result, outcome, failure)
+}
+
+// What is left of the linear `outcome` once its payload went to the verdict.
+fn consume(w: &mut Writer, outcome: PlaceId) Stop!void {
+    let args = [Operand.Move(outcome)]
+    let made = Intrinsic { dst: None, op: .PatternDestructure, args: &args }
+    _ = w.b.push(.Intrinsic(made), None)?
+    Ok()
+}
+
+// The record of the error `failure` of type `result`'s error side: `runner_fail` for a failed
+// expectation, `runner_error` with the variant's name for the others.
+fn report_error(w: &mut Writer, result: TypeId, outcome: PlaceId, failure: PlaceId) Stop!void {
+    let ctx = w.db.ctx()
+    let TypeKey.ErrorUnion(sides) = w.types.key(result) else {
+        return Err(ctx.bug("tests: a result that is no error union"))
+    }
+    let names = w.variant_names(sides.err)?
+    if names.len == 0 { return Ok(w.b.end(.Unreachable, None)?) }
+    var arms = List(CaseArm).init(ctx.alloc())
+    defer arms.deinit()
+    for at in 0..names.len {
+        arms.push(CaseArm { variant: at.truncate(u32), target: w.b.block()? })?
+    }
+    w.b.end(.SwitchCase(SwitchCase { of: failure, arms: arms.as_slice(), default: None }), None)?
+    let fail = w.startup(.TestingRunnerFail)?
+    let other = w.startup(.TestingRunnerError)?
+    for (at, name) in names.enumerate() {
+        let arm = arms.get(at) ?? return Err(ctx.bug("tests: a missing arm"))
+        w.b.switch_to(arm.target)?
+        let label = w.text(w.db.host().symbols.text(name))?
+        let nothing = w.text("")?
+        if w.db.host().symbols.text(name) == FAILED_VARIANT {
+            let payload = w.b.project(failure, .Payload(at.truncate(u32), 0))?
+            w.call(fail.callee, None, &[Operand.Move(nothing), Operand.Move(payload)], false)?
+        } else {
+            w.call(other.callee, None, &[Operand.Move(nothing), Operand.Move(label)], false)?
+        }
+        consume(w, outcome)?
+        end_with(w, 0)?
+    }
+    Ok()
+}
