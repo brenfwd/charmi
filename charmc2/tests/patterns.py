@@ -15,6 +15,8 @@
   value is present, and the call records its reason in the job, which then ends as failed.  Write
   `value ?? return Err(ctx.bug(..))`.
 
+- message-of-fmt: `message_of(alloc, fmt(..).to_string(alloc))`, which names the allocator twice and wraps every
+  diagnostic text.  Write `formatted_message(alloc, fmt(..))` (`diag.diagnostic`).
 - unimplemented-stub: a `ctx.unimplemented("what")` outside a test whose `what` text appears in no `TODO.md` of its
   directory or an ancestor below the scanned root.  A deliberate stub is legal, but it is named in the contract
   that owns it (what is missing and the slice that fills it); the check is that the row exists.  A stub whose
@@ -75,6 +77,7 @@ BYTE_HELPER = re.compile(
     r"hex_digit|hex_val)\(\w+:\s*u8\)"
 )
 ASCII_HOME = "ascii.charmi"
+MESSAGE_OF_FMT = re.compile(r"\bmessage_of\(\s*[^,()]+(?:\(\))?,\s*fmt\(")
 CHECKED_FALLBACK = re.compile(r"(?:\bchecked_\w+|\btry_from)\([^;]*\)\s*\?\?\s*-?\d")
 ENUM_ARM = re.compile(r"^\s*\.[A-Z]\w*")
 ARM_VARIANT = re.compile(r"(?:^|\|)\s*\.([A-Z]\w*)")
@@ -160,6 +163,12 @@ def size_truncates(lines: list[str]) -> list[int]:
 def eager_ok_or(lines: list[str]) -> list[int]:
     """The line numbers of an `ok_or` whose argument records a reason as it is evaluated."""
     return [number for number, line in enumerate(lines, 1) if EAGER_OK_OR.search(line.split("//", 1)[0])]
+
+
+def message_of_fmts(lines: list[str]) -> list[int]:
+    """The line numbers of a `message_of(alloc, fmt(` call, however it is wrapped."""
+    code = "\n".join(line.split("//", 1)[0] for line in lines)
+    return [code.count("\n", 0, hit.start()) + 1 for hit in MESSAGE_OF_FMT.finditer(code)]
 
 
 def squash(text: str) -> str:
@@ -330,6 +339,7 @@ RULES = {
     "get-fallback": get_fallbacks,
     "byte-helper-copy": byte_helper_copies,
     "checked-fallback": checked_fallbacks,
+    "message-of-fmt": message_of_fmts,
     "enum-wildcard": enum_wildcards,
     "forwarding-wrapper": forwarding_wrappers,
     "restating-doc": restating_docs,
@@ -481,6 +491,19 @@ class Detection(unittest.TestCase):
             "fn lowercase(c: u8) u8 {",
         ]
         self.assertEqual(byte_helper_copies(text), [1, 2])
+
+    def test_message_of_fmt(self) -> None:
+        text = [
+            "    let a = message_of(alloc, fmt(\"x {}\", n).to_string(alloc))",
+            "    let b = message_of(",
+            "        self.alloc(),",
+            "        fmt(\"y\").to_string(self.alloc()),",
+            "    )",
+            "    let c = formatted_message(alloc, fmt(\"z\"))",
+            "    let d = message_of(alloc, text.to_string(alloc))",
+            "    // message_of(alloc, fmt(\"w\").to_string(alloc))",
+        ]
+        self.assertEqual(message_of_fmts(text), [1, 2])
 
     def test_checked_fallback(self) -> None:
         text = [

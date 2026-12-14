@@ -82,6 +82,9 @@ first version (`./x next lint`), which this replaces:
   other free function with its own parameters in order (`fn text(a, b) []u8 { message_of(a, b) }`).  Help: call the
   target, or give it the wrapper's name.  Not flagged: public functions (an API name may differ), methods, a
   `comptime` parameter, a call through a path.  The first version is in `charmc2/tests/patterns.py`.
+- `message-of-fmt` (syntactic; slop review 2026-12-14): `message_of(ALLOC, fmt(..).to_string(ALLOC))`, the allocator named
+  twice around every diagnostic text.  Help: `formatted_message(ALLOC, fmt(..))`.  Fix: that rewrite.  The first
+  version is in `charmc2/tests/patterns.py`.
 - `restating-doc` (syntactic; slop review 2026-12-14): a one-line `///` above a `fn` whose words, minus `the`, `a`,
   `of`, ..., are all words of the function's name (`/// The body.` on `body`).  Help: say what the name does not
   (the form returned, when `None`, what a caller may rely on).  A doc starting with a backtick is a syntax form
