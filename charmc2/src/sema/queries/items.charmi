@@ -31,8 +31,11 @@ import base.decl.DeclId
 import base.once.Once
 import base.slots.Slots
 import base.stop.Stop
+import base.stop.fatal_bug
 import diag.buf.Buf
 import index.decls.DeclMap
+import index.file.FileIndex
+import index.scope.ItemScopes
 import jobs.job.Job
 import source.files.FileId
 import source.files.Files
@@ -64,6 +67,30 @@ const Held = linear struct {
     }
 }
 
+/// The function a derived member is written as: the text the compiler makes of it, its parse and
+/// its index.  Item 0 of the tree is the function.
+pub const Derived = linear struct {
+    pub tree: Tree,
+    pub index: FileIndex,
+    pub text: []u8,
+
+    /// Frees the tree and the index.
+    pub fn deinit(self: Derived) void {
+        let Derived { tree, index, text: _ } = self
+        tree.deinit()
+        index.deinit()
+    }
+
+    /// The syntax of the function.
+    pub fn syntax(self: &Derived) Syntax { Syntax { tree: &self.tree, bytes: self.text } }
+
+    /// The scopes of the function.
+    pub fn scopes(self: &Derived) ItemScopes {
+        let first = ItemId.try_from(0) ?? fatal_bug("a derived member has no item")
+        self.index.scopes(first)
+    }
+}
+
 /// The syntax of the session's declarations, by `DeclId`.
 pub const ItemSource = linear struct {
     alloc: Allocator,
@@ -75,6 +102,10 @@ pub const ItemSource = linear struct {
     made: Atomic(u32),
     held: Atomic(u32),
     parses: Atomic(u32),
+    /// The derived members' functions, by the number of their declaration.
+    derived: Slots(Once(Derived)),
+    /// One more than the highest number of a declaration in `derived`.
+    derived_top: Atomic(u32),
 
     /// A source with no tree yet; trees parsed on demand are made in `alloc`.
     pub fn init(alloc: Allocator) ItemSource {
@@ -85,13 +116,19 @@ pub const ItemSource = linear struct {
             made: Atomic(u32).init(0),
             held: Atomic(u32).init(0),
             parses: Atomic(u32).init(0),
+            derived: Slots(Once(Derived)).init(),
+            derived_top: Atomic(u32).init(0),
         }
     }
 
     /// Frees every tree.
     pub fn deinit(self: ItemSource) void {
-        let ItemSource { alloc: _, trees, places, made, held, parses } = self
+        let ItemSource { alloc: _, trees, places, made, held, parses, derived, derived_top } = self
         free_trees(trees, made.load(.Acquire))
+        derived.deinit_each(derived_top.load(.Acquire), fn (_, place) {
+            if place.into_inner() is Some(made) { made.deinit() }
+        })
+        derived_top.deinit()
         places.deinit()
         made.deinit()
         held.deinit()
@@ -114,12 +151,39 @@ pub const ItemSource = linear struct {
         decl_map: &DeclMap,
         decl: DeclId,
     ) Stop!?ItemSyntax {
-        let Some(found) = decl_map.find(decl) else { return Ok(None) }
+        let Some(found) = decl_map.find(decl) else { return Ok(self.derived_item(decl)) }
         let syntax = Syntax.from(self.tree_of(job, files, found.file)?, files)
         let Some(node) = syntax.node_in_item(found.item, found.node) else {
             return Err(job.ctx.bug("sema.queries.items: a declaration's node is not in its item"))
         }
         Ok(Some(ItemSyntax { syntax, item: found.item, node }))
+    }
+
+    /// Keeps `made`, the function of the derived member `decl`; one already kept stays (two jobs
+    /// may make it at once), `made` is freed.
+    pub fn provide_derived(self: &ItemSource, decl: DeclId, made: Derived) Stop!void {
+        let Ok(slot) = self.derived.at(decl.raw()) else {
+            made.deinit()
+            return Err(.OutOfMemory)
+        }
+        _ = self.derived_top.fetch_max(decl.raw() + 1, .AcqRel)
+        if slot.set(made) is Some(lost) { lost.deinit() }
+        Ok()
+    }
+
+    /// The function of the derived member `decl`, once `provide_derived` kept it.
+    pub fn derived_of(self: &ItemSource, decl: DeclId) ?&Derived {
+        let slot = self.derived.peek(decl.raw()) ?? return None
+        slot.get()
+    }
+
+    // The syntax of the derived member `decl`: its function.
+    fn derived_item(self: &ItemSource, decl: DeclId) ?ItemSyntax {
+        let made = self.derived_of(decl) ?? return None
+        let syntax = made.syntax()
+        let first = ItemId.try_from(0) ?? return None
+        let root = syntax.tree.items().get(0) ?? return None
+        Some(ItemSyntax { syntax, item: first, node: root.root })
     }
 
     /// The syntax of `file`: what a stage reads of a top-level item that declares nothing (an

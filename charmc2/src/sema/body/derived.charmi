@@ -1,0 +1,123 @@
+// sema.body.derived: the function the compiler writes for a derived member.
+//
+// Exports, each imported by name (`import sema.body.derived.derived_syntax`): `derived_syntax`,
+// `names_module`.
+//
+// A struct that owns resources and decides nothing in releasing them has a `deinit` no file writes
+// (4.9).  Its check reads the function the compiler writes in its place: the destructure and the
+// releases of the specification, as text, read as one item and kept in the `ItemSource` under the
+// member's declaration, so that the check, the lowering and the closures inside it find a syntax
+// for the member as they do for a written one.  The text names `release_value`, which is
+// `std.meta`'s: the check looks the names of the function up in that module (`names_module`), as
+// it looks up those of a macro's `quote` in the macro's module.
+
+import base.decl.DeclId
+import base.decl.Segment
+import base.stop.Stop
+import base.sym.Sym
+import diag.buf.Buf
+import index.entry.MemberKind
+import index.hygiene.Marks
+import sema.decl.written.Written
+import sema.macro.fragment.Opened
+import sema.queries.host.Host
+import sema.queries.items.Derived
+import sema.queries.items.ItemSyntax
+import sema.query.db.Db
+import syntax.parser.Fragment
+
+/// The names the derived `deinit` is written with.
+const RELEASE_VALUE: []u8 = "release_value"
+
+/// The module whose names the text of a derived member means: `std.meta`.
+pub fn names_module(db: &Db(Host)) Stop!DeclId {
+    let host = db.host()
+    let root = host.decls.intern(host.symbols, None, Segment.root(host.symbols.intern("std")?))?
+    Ok(host.decls.intern(host.symbols, Some(root), Segment.module(host.symbols.intern("meta")?))?)
+}
+
+/// The syntax of the derived member `decl`, made on first use; `None` for a member the compiler
+/// writes no function for yet (`eql`: `==` on a struct is checked in place).
+pub fn derived_syntax(db: &Db(Host), decl: DeclId) Stop!?ItemSyntax {
+    let host = db.host()
+    if host.items.derived_of(decl) is None {
+        if host.symbols.text(host.decls.segment(decl).name) != "deinit" { return Ok(None) }
+        let owner = host.decls.parent(decl)
+            ?? return Err(db.ctx().bug("a derived member without an owner"))
+        let text = deinit_text(db, owner)?
+        let made = open_function(db, text)?
+        host.items.provide_derived(decl, made)?
+    }
+    host.item(db.job(), decl)
+}
+
+// `pub fn deinit(self: Self) void { .. }`: every field bound, each one released last to first.
+fn deinit_text(db: &Db(Host), owner: DeclId) Stop![]u8 {
+    let host = db.host()
+    defer var names = field_names(db, owner)?
+    let alloc = db.ctx().alloc()
+    var text = List(u8).init(db.keep())
+    errdefer text.deinit()
+    text.extend_from_slice("pub fn deinit(self: Self) void {\n    let Self {")?
+    for (i, name) in names.as_slice().enumerate() {
+        if i > 0 { text.extend_from_slice(",")? }
+        text.extend_from_slice(" ")?
+        text.extend_from_slice(host.symbols.text(name))?
+        text.extend_from_slice(": ")?
+        local_name(&mut text, alloc, i)?
+    }
+    text.extend_from_slice(" } = self\n")?
+    var i = names.len()
+    while i > 0 {
+        i -= 1
+        text.extend_from_slice("    ")?
+        text.extend_from_slice(RELEASE_VALUE)?
+        text.extend_from_slice("(@type_of(")?
+        local_name(&mut text, alloc, i)?
+        text.extend_from_slice("), ")?
+        local_name(&mut text, alloc, i)?
+        text.extend_from_slice(")\n")?
+    }
+    text.extend_from_slice("}\n")?
+    Ok(text.leak())
+}
+
+// `f` and the number: the local a field is bound to.
+fn local_name(text: &mut List(u8), alloc: Allocator, number: usize) Stop!void {
+    text.extend_from_slice("f")?
+    defer var digits = fmt("{}", number).to_string(alloc) else |_| { return Err(Stop.OutOfMemory) }
+    text.extend_from_slice(digits.as_bytes())?
+    Ok()
+}
+
+// The names of the fields of the struct `owner` writes, in declaration order.
+fn field_names(db: &Db(Host), owner: DeclId) Stop!List(Sym) {
+    var names = List(Sym).init(db.ctx().alloc())
+    errdefer names.deinit()
+    let Some(written) = Written.find(db, owner)? else { return Ok(names) }
+    let Some((id, _)) = written.body() else { return Ok(names) }
+    for member in written.index.members() {
+        if member.body == id and member.kind == MemberKind.Field { names.push(member.name)? }
+    }
+    Ok(names)
+}
+
+// The function `text` writes, parsed and indexed.
+fn open_function(db: &Db(Host), text: []u8) Stop!Derived {
+    var problems = Buf.for_file(db.ctx().alloc())
+    defer problems.deinit()
+    let opened = Opened.open_as(
+        db.job(),
+        db.host().backing,
+        text,
+        Marks.user(),
+        Fragment.Item,
+        &mut problems,
+    )?
+    if opened.problems > 0 {
+        opened.deinit()
+        return Err(db.ctx().bug("a derived member's text is not syntax"))
+    }
+    let (tree, index, kept) = opened.into_parts()
+    Ok(Derived { tree, index, text: kept })
+}
