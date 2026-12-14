@@ -468,3 +468,25 @@ Stops now (`charmc test --no-cache charmc2/src/DIR`):
 | `cir` | not implemented: embedded files (`@embed_dir`, rw-sw9b); the `build_variant` errors are gone |
 | `jobs` | one error: `map_err(InitError.Io)` (`std/fiber.charmi:811`): a variant with a payload named without a call is a function (spec 5.1); needs a derived function per variant |
 | `source` | P0001 range proofs (rw-sw9b); L0101 and L0004 at `fsloader:102`: `let x = r else \|_\| {..}` on a linear `E!T` temporary, `lower/pattern` destructures the subject on the failing path before the `else` block binds it (`write_decision` `.Fail`, `otherwise_block`), and the hidden `held` local of `site.else_part` is never consumed |
+
+### rw-sw11b
+
+Done, each with a test:
+
+- `@embed_dir` per spec 6.1/10.2 (`source/glob`, `embedpath`, `embedwalk`, `embedtree`, `sema/body/embedded_dir`): include/exclude globs, `hidden`, symlinks followed inside the package (C0201 out or looping), sorted table with sha256, listing and contents in the Build cache key (`caching_test`: an edit of the directory is a miss).  `@embed_file` in a macro `quote` resolves against the macro's file; the scan (`driver/session/embedscan`) reads macro bodies.
+- Ranges: `ROW_MAX` 8 to 16 keeps the length chain of `for (i, c) in text.enumerate() { bytes[i] = c }` after `text.len` checks (P0001 at `targets/cpu.charmi:30`; `analysis/TODO.md`).
+- A `None` arm after a `Some` arm takes the first arm's type; `P { a, b: 2 }` shorthand inside macro args; `x ?? None` on `??T` with `?T` wanted; `std.embed` autoloads.
+
+Stops now (`charmc test --no-cache charmc2/src/DIR`, `CHARMI_STDLIB=$PWD/std`):
+
+| dir | stop |
+|---|---|
+| `targets` | 24 passed |
+| `project`, `diag` | 2 errors each; Str literal and `identity` (rw-sw11a), `manifest:651` `rows_of(&self.deps, ..)` "comptime T not inferred" (open) |
+| `source` | ICE `lower: a deferred call that branches` (open) |
+| `jobs` | `map_err(InitError.Io)` (rw-sw11a) |
+| `cir` | `row` arity (rw-sw11a) |
+| `syntax`, `index` | 1 and 7 errors: or-pattern `.Module(m) \| .ModuleGlob(m)` binding, `pub(test)` field, empty `[]`, AllocError vs Stop (open) |
+| `base` | 71 passed, 5 failed (open) |
+| `types` | 33 errors (open) |
+
