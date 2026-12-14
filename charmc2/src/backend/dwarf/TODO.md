@@ -29,9 +29,39 @@ information are needed from milestone 1 for stack traces in tools; variables and
   frames.  The same script runs against an LLVM-built binary of the same program.
 - Unwinding test: a sampling of return addresses during a deep call chain unwinds to `main` in every frame.
 
-## State (see `charmc2/ROADMAP.md` area 4)
+## Status
 
-In progress by the lane `rw-dwarf` (`origin/rw-dwarf`): `.eh_frame`, the line table, the compile unit and subprogram
-entries, path anchoring and `--debug-prefix-map`.  Not started: variables and locations, types, `-g` in
-`driver/build` for both back ends (the LLVM path stops "debug information (-g)"), mixed native/LLVM unwinding.
-Precedent: Cranelift's unwind info and `gimli`, LLVM `DIBuilder`, Go `cmd/internal/dwarf`.
+Written (`./x next test backend/dwarf`; `driver/build/debug_test` runs `llvm-dwarfdump --verify`, `readelf`
+and `gdb` on a linked program when they are installed):
+
+- `.eh_frame`: one CIE and an FDE per function from its unwind rows, always written for the native back end
+  (a debugger or profiler unwinds through every function); `.debug_frame` is not written (`.eh_frame` serves
+  gdb, lldb, libunwind and `perf --call-graph dwarf`).
+- With `-g`: `.debug_line` (v5: directory and file tables in `.debug_line_str`, a sequence per function, the
+  prologue attributed to the declaration line), `.debug_info` and `.debug_abbrev` (one compile unit, a
+  subprogram per function with names, range, declaration place and the CFA frame base), `.debug_str`,
+  `.debug_aranges`.
+- Paths are anchored to the build directory and rewritten by `--debug-prefix-map` (last matching rule), so
+  equal input gives equal bytes; ELF fields that point into another DWARF section are relocations, Mach-O's
+  are the offsets.
+
+- Unwinding in practice (`driver/build/link` passes `--eh-frame-hdr -z separate-code`): gdb and lldb give
+  `deepest <- middle <- outer <- main <- C main <- do_start <- _start` for a native `-g` build; `perf record
+  --call-graph dwarf` unwinds the same chain.  lld packs the file of a default link tighter than memory, and
+  perf's libdw then rejects the mappings as overlapping modules: `-z separate-code` keeps separate code
+  segments and pads the file like memory.  Frame-pointer unwinding (`--call-graph fp`) needs neither.
+- The compile unit's language is `DW_LANG_C99` (no registered code for Charmi; lldb reads the functions of a
+  unit only for a language it has a type system for).  Ask for a DWARF language code once the language is
+  public; no `DW_AT_linkage_name` is written (gdb would name the function by it, and `break NAME` would find
+  nothing).
+
+Left:
+
+- Variables: `DW_TAG_variable` / `DW_TAG_formal_parameter` with a frame-offset location per named local
+  (`MachFunction.slots` already holds the offsets), lexical blocks, inlined-subroutine scopes for macro
+  expansions.
+- Types: base types, pointers and references, structs with members, enums as variant parts, options, slices,
+  arrays, tuples, function pointers.
+- A `.debug_frame` and compact-unwind (`__unwind_info`) for Mach-O, with arm64's CFI.
+- `is_stmt` / `prologue_end` flags in the line table, `DW_AT_ranges` for functions split into parts.
+- The `file`/`line` of a function from a macro expansion (its `Origin`) names the call site only.

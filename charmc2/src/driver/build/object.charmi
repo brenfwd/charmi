@@ -16,6 +16,7 @@
 // addresses; the objects they point to follow.
 
 import backend.abi.positions.Positions
+import backend.dwarf.model.PrefixRule
 import backend.lir.function.Function as LirFunction
 import backend.lir.inst.TRAP_ROUTINE
 import backend.lir.lower.Data
@@ -56,6 +57,9 @@ import cir.program.needs
 import cir.types.Types
 import diag.buf.Buf
 import driver.build.analyze.Findings
+import driver.build.backend.Debug
+import driver.build.debug.DebugSink
+import driver.build.debug.parse_rule
 import driver.build.memo.analyses
 import driver.build.memo.machine_code
 import driver.build.operators.Operator
@@ -100,6 +104,7 @@ pub fn program_object(
     store: &Store,
     functions: []&Function,
     tables: []TableDef,
+    debug: &Debug,
     findings: &mut Findings,
     reuse: &Reuse,
     out: Allocator,
@@ -126,6 +131,9 @@ pub fn program_object(
     let env = Env { types, layouts: &layouts, names: &names }
     var obj = ObjectBuilder.init(alloc)
     defer obj.deinit()
+    defer var rules = List(PrefixRule).init(alloc)
+    for word in debug.maps { if parse_rule(word) is Some(rule) { rules.push(rule)? } }
+    defer var sink = DebugSink.init(alloc, debug, rules.as_slice(), &positions)
     var symbols = Map(Sym, ObjSymbol).init(alloc)
     defer symbols.deinit()
     var pending = List(Pending).init(alloc)
@@ -139,23 +147,34 @@ pub fn program_object(
         &mut obj,
         &mut symbols,
         &mut pending,
+        &mut sink,
         findings,
         reuse,
     )?
     // A function the analyses reject has no code: the program is not linked, its findings are
     // the result.
     if findings.items.len() > 0 { return Ok(List(u8).init(out)) }
-    if sites > 0 {
-        defer let routine = trap_routine(ctx)?
-        let machine = X86.init(Features.empty())
-        defer let code = compile(X86, ctx, &routine, &machine)?
-        add_function(ctx, &mut obj, &mut symbols, &mut pending, routine.name, &code)?
-    }
+    if sites > 0 { add_trap_routine(ctx, &mut obj, &mut symbols, &mut pending, &mut sink)? }
     let shared = Shared { mangler: &mangler, session: &session, types, layouts: &layouts }
     add_tables(ctx, &shared, tables, &mut frozen, &mut obj, &mut symbols, &mut pending)?
     add_frozen(ctx, &shared, &mut frozen, &mut obj, &mut symbols, &mut pending)?
     resolve(ctx, &mut obj, &mut symbols, pending.as_slice())?
+    sink.finish(ctx, &mut obj, &target)?
     write_object(ctx, out, &obj, &target)
+}
+
+// Adds the routine every trap site calls.
+fn add_trap_routine(
+    ctx: &Ctx,
+    obj: &mut ObjectBuilder,
+    symbols: &mut Map(Sym, ObjSymbol),
+    pending: &mut List(Pending),
+    sink: &mut DebugSink,
+) Stop!void {
+    defer let routine = trap_routine(ctx)?
+    let machine = X86.init(Features.empty())
+    defer let code = compile(X86, ctx, &routine, &machine)?
+    add_function(ctx, obj, symbols, pending, sink, routine.name, None, &code)
 }
 
 // Lowers and adds every function, with its trap messages; the number of trap sites.
@@ -168,6 +187,7 @@ fn add_functions(
     obj: &mut ObjectBuilder,
     symbols: &mut Map(Sym, ObjSymbol),
     pending: &mut List(Pending),
+    sink: &mut DebugSink,
     findings: &mut Findings,
     reuse: &Reuse,
 ) Stop!usize {
@@ -207,7 +227,8 @@ fn add_functions(
             operators.as_slice(),
         )?
         defer let code = machine_code(reuse, ctx, host, &machine, &lir, label.as_slice())?
-        add_function(ctx, obj, symbols, pending, lir.name, &code)?
+        let shown = shown_name(host, function)
+        add_function(ctx, obj, symbols, pending, sink, lir.name, shown, &code)?
         sites += rows.len()
     }
     Ok(sites)
@@ -263,6 +284,14 @@ pub fn path_of(host: &Host, function: &Function, out: &mut List(u8)) Stop!void {
 
 // The digits of an instance's hash a path names it by.
 const INSTANCE_HEX: usize = 8
+
+// The name a function is declared with, for debug information; none for an instance.
+fn shown_name(host: &Host, function: &Function) ?Sym {
+    match fn_target(host, function.name) {
+        .Decl(decl) => Some(host.decls.segment(decl).name),
+        .Instance(_) => None,
+    }
+}
 
 /// The target a function reference value names.
 pub fn fn_target(host: &Host, value: ValueId) FnRef {
@@ -453,7 +482,9 @@ fn add_function(
     obj: &mut ObjectBuilder,
     symbols: &mut Map(Sym, ObjSymbol),
     pending: &mut List(Pending),
+    sink: &mut DebugSink,
     own: Sym,
+    shown: ?Sym,
     code: &MachFunction,
 ) Stop!void {
     let base = obj.append(ctx, .Code, code.code.as_slice(), CODE_ALIGN)?
@@ -465,6 +496,7 @@ fn add_function(
         kind: .Function,
     })?
     _ = symbols.insert(own, id)?
+    sink.note(ctx, own, shown, code, base)?
     for r in code.relocs.as_slice() {
         let (name, hidden) = match r.to {
             .Symbol(symbol) => {
