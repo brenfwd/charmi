@@ -42,6 +42,7 @@ import sema.body.macro_body.in_macro_body
 import sema.body.region.run_region
 import sema.body.region.subject_of
 import sema.body.template.closure_bound_of
+import sema.body.template.closure_bound_of
 import sema.body.template.is_closure_bound
 import sema.body.unsatisfied.require_satisfies
 import sema.body.words.Report
@@ -166,7 +167,11 @@ pub fn generic_call(
     defer var plan = Planned.init(site.alloc)
     if not enclosing_arguments(cx, &site, receiver, owner, &mut plan)? { return cx.error_node(at) }
     let planned = if is_explicit(cx, &site)? {
-        explicit(cx, &site, &mut plan)?
+        if is_without_bounds(cx, &site)? {
+            explicit_without_bounds(cx, &site, &mut plan)?
+        } else {
+            explicit(cx, &site, &mut plan)?
+        }
     } else {
         omitted(cx, &site, &mut plan)?
     }
@@ -332,6 +337,86 @@ fn explicit(@noescape cx: &mut Cx, site: &Site, plan: &mut Planned) Stop!bool {
     }
     if failed { check_loosely(cx, plan.runtime.as_slice())? }
     Ok(not failed)
+}
+
+// Whether parameter `i` is a closure bound (`comptime F: fn(..) R` beside `f: F`): its type is the
+// closure written for `f`, so the explicit form leaves it out.
+fn is_bound_param(@noescape cx: &mut Cx, site: &Site, i: usize) Stop!bool {
+    let kind = site.kinds.get(i) ?? return Ok(false)
+    if not (*kind is .Type) { return Ok(false) }
+    is_closure_bound(cx.db(), site.decl, i + site.skip)
+}
+
+// Whether the written arguments are the explicit form without the closure bounds: one for every
+// parameter but those, and there are some (`grow(bytes, T, closure)` for `bytes, T, F, f`).
+fn is_without_bounds(@noescape cx: &mut Cx, site: &Site) Stop!bool {
+    var left_out: usize = 0
+    for i in 0..site.kinds.len { if is_bound_param(cx, site, i)? { left_out += 1 } }
+    Ok(left_out > 0 and site.args.len + left_out == site.params.len)
+}
+
+// The explicit form without the closure bounds.  The closure is checked first, against its bound
+// read with the arguments before it; its type is the bound parameter's value.  The closure must be
+// the first run-time argument: the checked arguments of a plan are a prefix of the list.
+fn explicit_without_bounds(@noescape cx: &mut Cx, site: &Site, plan: &mut Planned) Stop!bool {
+    let host = cx.host()
+    let later = defers_values(cx, site, plan)?
+    var failed = false
+    var written: usize = 0
+    for (i, kind) in site.kinds.enumerate() {
+        if is_bound_param(cx, site, i)? {
+            let node = bound_closure(cx, site, i, plan.values.as_slice())?
+            let ty = cx.tree().ty(node)
+            if ty == ERROR {
+                failed = true
+                continue
+            }
+            plan.checked.push(node)?
+            plan.values.push(host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?)?
+            continue
+        }
+        let arg = *(site.args.get(written) ?? return Ok(false))
+        written += 1
+        match kind {
+            .Runtime => plan.runtime.push(arg)?,
+            _ => {
+                let given = argument_value(cx, site, i, kind, arg, later, plan)?
+                if not plan.record(given)? { failed = true }
+            },
+        }
+    }
+    if failed { check_loosely(cx, plan.runtime.as_slice())? }
+    Ok(not failed)
+}
+
+// The closure written for the run-time parameter typed by the bound `bound`, checked against it.
+fn bound_closure(@noescape cx: &mut Cx, site: &Site, bound: usize, values: []ValueId) Stop!NodeId {
+    var runtime: usize = 0
+    var written: usize = 0
+    for (j, kind) in site.kinds.enumerate() {
+        if is_bound_param(cx, site, j)? { continue }
+        if kind is .Runtime {
+            if closure_bound_of(cx.db(), site.decl, j + site.skip)? == Some(bound + site.skip) {
+                let arg = *(site.args.get(written)
+                    ?? return Err(
+                        cx
+                            .ctx()
+                            .bug("sema.body.generic_call: a closure bound without its argument"),
+                    ))
+                if runtime != 0 {
+                    return Err(
+                        cx.unimplemented(
+                            "a closure bound for a later run-time argument beside explicit type arguments",
+                        ),
+                    )
+                }
+                return omitted_argument(cx, site, values, runtime, arg)
+            }
+            runtime += 1
+        }
+        written += 1
+    }
+    Err(cx.ctx().bug("sema.body.generic_call: a closure bound that types no parameter"))
 }
 
 // What a written argument gives a compile-time parameter.
