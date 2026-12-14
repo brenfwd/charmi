@@ -130,3 +130,28 @@ N0001 on `TargetOs`:
 - `driver/session` `run_roots`: the serial retry after a real stop re-asks every root; a lowering whose parked
   tree is gone now checks again (`sema/wire/body.charmi take_tree`), which may report the check's diagnostics a
   second time (not probed).
+
+## Hello through real std: stops, in the order met
+
+`charmc run` of `pub fn main(env: &Env) !void { env.stdout().write_all("Hello\n")? }` with `$CHARMI_STDLIB`:
+
+- Done: `heap.leak_checked` (std.heap `process_stats`), `build.profile` and `target.has_feature(name)` are answered by the
+  consteval host from the session's settings and target (`sema/consteval/build_facts`, `target_facts`); a call of a
+  `Const` intrinsic with a compile-time argument goes through `host_call` like the `Host` ones.  `build.feature`,
+  `package_name`, `program_name`, `package_version` and `option` still stop as "compile-time builtins and reflection": they
+  need the calling package's manifest (the answer depends on the caller, not on the session).  An unknown name in
+  `target.has_feature` stops as not implemented (the spec's T1007 is not reported yet).
+- Done: `[_]` in the type of a `let`, `var` or `const` counts the array literal (`closure/written.type_of_initialized`);
+  `runtime/start.charmi` writes its tables with `[_]` and picks its CPU detection with `comptime if target.is_x86_64()`.
+  The `a64_features` branch compiles for aarch64 (not run here).
+- Done: a bare `.Variant` beside an operand of an enum type takes its type (`c == .Green`), on either side (`body/ops`).
+- Stop now: `std.heap.gpa::platform_stats`: "an intrinsic call with this parameter" (`sema/body/host_call.charmi`
+  `op_call`): `sys.atomic_load(usize, p, order)` has a `comptime T: type` parameter, and `shape_type` knows no `Type`,
+  `OfT`, `PtrOfT` or `PtrMutOfT` shape.  Owner: `sema/body` (calls) and the lowering of `Callee.Intrinsic` with a type.
+- Known, not on the hello path: `target.arch == .X86_64` at compile time stops in the interpreter ("a vector operation on a
+  value of no vector type": `interp/decode.charmi` `.Binary` takes a `Tagged` payload-free enum, whose shape is no
+  `Scalar`, for a vector; CIR says `Eq` takes a payload-free enum).  `std.build.profile_of` matches a `u8` against module
+  constants (`RAW_DEBUG => ..`): the pattern binds the name (T0203 on the second arm; `sema/pattern`, constant-name
+  patterns).  `build.Profile.Debug` written through a module name is "a module or a type member named as a value".
+  `const ROWS: [_]T = [..]` used from a function of the body fixtures' harness reports "depends on itself" (the stand-in
+  `const_value`; the driver builds it).
