@@ -83,3 +83,15 @@ syntactic evaluator (`eval`, `value`, `env`, `template`) is gone.  End-to-end te
 - Stack: the interpreter's call-depth quota bounds a macro's recursion (`meta_test` recurses 20 deep).
 - The tree of an expansion lives in the check's scratch arena (`Opened.into_arena`, one `unsafe`): a
   checker's source frame outlives the call that made it.
+
+## Deliberate stubs (`unimplemented(..)`)
+
+Each is a named gap a program can reach today; the row names its message, files and owning directory.
+`charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
+
+- "a macro argument that is a list of code": not handled yet (expand); owner: `sema/macro`.
+- "a macro argument that is no code": not handled yet (expand); owner: `sema/macro`.
+- "a macro argument that is not a string literal": not handled yet (expand); owner: `sema/macro`.
+- "a macro that is generic": not handled yet (expand); owner: `sema/macro`.
+- "a macro that no file writes": not handled yet (expand); owner: `sema/macro`.
+- "a macro whose parameters need type arguments": not handled yet (expand); owner: `sema/macro`.

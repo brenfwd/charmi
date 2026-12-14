@@ -80,3 +80,13 @@ Left, each a named stop or missing form:
   rules, L0105 (analysis).
 - The note on a tail mismatch ("the closure's result type `T` comes from the expected type"), and the words of
   `or_else_back` with a wrong function (not probed).
+
+## Deliberate stubs (`unimplemented(..)`)
+
+Each is a named gap a program can reach today; the row names its message, files and owning directory.
+`charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
+
+- "a closure made in another function as a `fn` value": not handled yet (coerce); owner: `sema/closure`.
+- "a computed closure without captures as a `fn` value": not handled yet (coerce); owner: `sema/closure`.
+- "a type with more than 64 compile-time expressions": not handled yet (written); owner: `sema/closure`.
+- "types that name a compile-time parameter": not handled yet (written); owner: `sema/closure`.

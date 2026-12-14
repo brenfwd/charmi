@@ -69,6 +69,10 @@ first version (`./x next lint`), which this replaces:
 - `eager-ok-or` (syntactic): `.ok_or(ctx.bug(..))` / `.ok_or(ctx.unimplemented(..))`: the argument runs even when the
   value is present, recording a reason that ends the job as failed.  Help: `value ?? return Err(ctx.bug(..))`.
   The first version is in `charmc2/tests/patterns.py`.
+- `unimplemented-stub` (syntactic, with the `TODO.md` files of the directory and its ancestors): a
+  `ctx.unimplemented("what")` outside a test whose `what` text is in none of them.  A deliberate stub is legal when
+  its contract row names it.  Help: add the row (what is missing, owning slice), or implement the case.  The first
+  version is in `charmc2/tests/patterns.py`.
 - `test-only-module` (syntactic, across the files of a package; decided 2026-12-13): a module not named
   `*_test.charmi` (spec 7.6: a test module) that exports test machinery (a `pub fn` that uses `std.testing`
   or `std.bench` outside a test context) or that nothing imports, exports nothing and holds `test`,

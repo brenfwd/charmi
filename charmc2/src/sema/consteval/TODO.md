@@ -93,3 +93,14 @@ Left, in order (each is a named stop today):
 - Fixtures per item of inventory section 9.1-9.4 and 9.6, with expected values or diagnostics.
 - The reject and run cases of the compile-time family; the standard library's compile-time tables evaluate to
   the same bytes as with the installed compiler.
+
+## Deliberate stubs (`unimplemented(..)`)
+
+Each is a named gap a program can reach today; the row names its message, files and owning directory.
+`charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
+
+- "a deferred call whose instance failed": not handled yet (host); owner: `sema/consteval`.
+- "compile-time builtins and reflection": not handled yet (host); owner: `sema/consteval`.
+- "compile-time calls of generic instances made at run time": not handled yet (host); owner: `sema/consteval`.
+- "compile-time calls through values the code computes": not handled yet (host); owner: `sema/consteval`.
+- "views at compile time": not handled yet (host, reach); owner: `sema/consteval`.
