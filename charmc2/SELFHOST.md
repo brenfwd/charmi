@@ -1,0 +1,58 @@
+# Critical path to self-hosting
+
+Measured with `CHARMC_SURVEY=1 charmc check src/main.charmi` in `charmc2/` (tip 3ded4da53f plus the fix below):
+13,335 roots (the compiler's 10,7xx functions plus the std it loads), 7,641 clean, 34 reasons.  A root counts
+once, under the first stop it meets; one cause often stops many roots, so the counts are weights, not distinct bugs.
+
+## Groups, largest first
+
+| Roots | Reason | Owner | Root cause found |
+|---|---|---|---|
+| 1,972 | compile-time integers wider than 128 bits | sema/body (ops, fold) or what feeds it | Not located.  `FnFlow.build` stops through `Paths.build`; its body has no wide literal, so a callee's const or a std const folds to more than 128 bits.  Bisect `Paths.build` pieces next. |
+| 1,718 | internal: a declaration where a value is expected | sema/body dispatch (`rare_value` `_` arm) | First root `backend.link.plan::macho_words`; small probes of its lines (`.Value` args, `??` with `return`) are clean.  Suspect `fmt("{}.{}", ..)` (builtin macro: rw-fmt2).  Name the node kind in the message to see it. |
+| 1,650 | items made by a module-level `comptime` block or macro call | sema/decl (`items.module_items`) | Two blocks only: `sema/tt/tree.charmi:436` and `backend/native/machine.charmi:96` (assertions making no items).  Every module that imports them stops; also hides methods, so callers then report N0102 "field is private" for `function.blocks()`. |
+| 124 | an associated item named as a value | sema/body (`literal.type_member`) | Fixed for scalar consts (see below).  A struct-valued const (`Interval.EMPTY`) gives T0002 "depends on itself" (`const NONE: Span = Span { lo: 0 }` read from a fn): sema/wire/const_value + consteval. |
+| 34 | const_value: a default the declaration does not have | sema/wire/const_value | `default_of` for a default of a fn parameter or field in `backend.obj.builder::build_small`. |
+| 29 | a computed compile-time message | sema/body (`@compile_error` args) | `analysis.linearity.naming::Namer.consumer`. |
+| 25 | string patterns | sema/pattern | `cli.args::parse`. |
+| 22 | calls through the bound of a type parameter | sema/generic + body | `Namer.call`. |
+| 21 | layout: the error type has no layout | sema/consteval | follows a failed type. |
+| 16 | compile-time-only built-in types | sema/consteval (`Range(..)`) | `std.collections::List.sort_by`. |
+| 12 | ctx: a region left open | sema/body region | `std.crypto::digest`. |
+| 9+9 | `for` over a drain; embedded files and assert_free | sema/body foreach; sema/builtin | |
+| 6 | views built from a value | sema/body view | rw-inst (body/view). |
+| 17 | error codes T0203, T0001, T0002, T0007, T0401 | see below | |
+| <=5 each | module called, pattern type on `let`, tt place, facts.Table undefined, interface without body, closure parameter, `Reader.say_list` module as value, SourcePrint.fingerprint comptime param, generic functions, inferred error sets of instances (2 here, 329+16 in std) | various | |
+
+Real errors the survey raised on the compiler's own code (each is a checker gap, not a source bug):
+
+- T0001 `?` of `AllocError` into `Stop` (`@from(AllocError) OutOfMemory`): `@from` lifts are not implemented.  Owner
+  sema/errset (rw-inst).  Appears in nearly every `Plan`/`Loops` function.
+- T0007 "type `type` has no fields" on `Id.signed`, `Id.niche`, `K.send`, `K.sync` in `base/id.charmi:18` and
+  `base/table.charmi:72`: type reflection members.  Owner body/reflect* (rw-fmt2).  Every module using `Id`/`Table`
+  re-reports it.
+- T0401 `u32.MAX` as `i32` in the same line: follows the failed `Id.niche`.
+- T0007/T0203 in `analysis.flow.dom`/`access`, N0004 "no associated item MIN in PathId": follow the reflection
+  failure of `Id` (PathId is made from `Id`).
+
+## Overlaps with other lanes
+
+- rw-fmt2: T0007 reflection (`Id`, `Table`), the `fmt` macro stops, `std/str` inferred error sets.
+- rw-inst: `@from` lifts (T0001), views from values, `types KeyPath`.
+
+## Ordered plan
+
+1. Module-level `comptime` blocks (sema/decl + body region): run the block as a region, accept when it makes no items.
+   Size S-M.  Unblocks about 1,650 roots and the method-hiding N0102s.
+2. Locate and fix the 128-bit stop (bisect `Paths.build`); likely one constant.  Size S once found; 1,972 roots.
+3. Name the node kind in the "declaration where a value is expected" message, find the missing expression form.  Size S; 1,718.
+4. After rw-fmt2 and rw-inst land (reflection, `@from`): re-survey; expect the T0007/T0001 families to vanish.
+5. Struct-valued associated and module consts (consteval cycle).  Size M.
+6. `default_of` in const_value, computed `@compile_error` messages, string patterns, calls through type-parameter
+   bounds, drains.  Size S each, 10-35 roots each.
+7. Re-survey, then the lowering/emit stops (driver/build TODO), then build charmc2 with charmc2.
+
+## Fixed in this lane
+
+- `sema/body/literal.type_member`: `T.NAME` and `T.f` where the member is an associated constant or function now
+  read as the declaration's value (were "an associated item named as a value"); fixture `sema/body/fixtures/assoc_consts`.
