@@ -1,0 +1,301 @@
+// sema.body.reflect_rows: `T.name`, `T.kind_of`, `T.fields` and `T.variants` of a type known now.
+//
+// Exports, each imported by name (`import sema.body.reflect_rows.fields_of`): `Typed`, `name_of`,
+// `kind_of`, `fields_of`, `variants_of`.
+//
+// Each answer is a frozen value of the checked code (`sema.body.reflect`).  `name` is the type as
+// diagnostics write it.  `kind_of` is a case of `std.meta.TypeKind`, the compiler's own enum
+// (`sema.builtin.meta_types`): an option and an error union are `Enum`, a `distinct` type is the kind
+// of its base.  `fields` (structs, unions, tuples) and `variants` (enums, error sets, options, error
+// unions) are slices of `std.meta.Field` and `std.meta.Variant` rows, in declaration order; a field's
+// offset is the layout's, a union's members are all at 0, a tuple's names are its indexes.  The doc
+// text of a row is empty: declarations keep no doc text for the checker to read.  `Field` and
+// `Variant` are served by the loader, so a build without `std.meta` has none of these members.
+
+import base.stop.Stop
+import diag.diagnostic.message_of
+import sema.body.words.type_text
+import sema.builtin.meta_types.TypeKind
+import sema.consteval.frozen.freeze_text
+import sema.ctx.cx.Cx
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.layout_of.LayoutOf
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.resolve.lookup.prelude_decl
+import sema.tyexpr.declared.declared_type
+import types.facts.Case
+import types.key.AggregateValue
+import types.key.CaseValue
+import types.key.IntValue
+import types.key.NominalKind
+import types.key.SliceValue
+import types.key.TypeId
+import types.key.U8
+import types.key.USIZE
+import types.key.VOID
+import types.key.ValueId
+import types.layout.Parts
+import types.layout.Sized
+
+/// A frozen value and its type.
+pub const Typed = struct {
+    pub ty: TypeId,
+    pub value: ValueId,
+}
+
+/// The type as diagnostics write it, as a `[]u8`.
+pub fn name_of(@noescape cx: &mut Cx, ty: TypeId) Stop!Typed {
+    let text = type_text(cx, cx.scratch(), ty)?
+    let host = cx.host()
+    let value = freeze_text(host.pool, host.decls, cx.ctx(), text)?
+    Ok(Typed { ty: host.pool.slice_of(U8, false)?, value })
+}
+
+/// The `TypeKind` of `ty`; `None` for a type without one (an opaque parameter, an error).
+pub fn kind_of(@noescape cx: &mut Cx, ty: TypeId) Stop!?Typed {
+    let Some(kind) = kind_variant(cx, ty)? else { return Ok(None) }
+    let Some(kind_ty) = meta_type(cx, "TypeKind")? else { return Ok(None) }
+    let host = cx.host()
+    let value = host.pool.intern_value(cx.ctx(), host.decls, .Case(CaseValue {
+        ty: kind_ty,
+        index: kind as u32,
+        payload: None
+    }))?
+    Ok(Some(Typed { ty: kind_ty, value }))
+}
+
+// The `TypeKind` variant of `ty`: a `distinct` type or a product of units has its number type's.
+fn kind_variant(@noescape cx: &mut Cx, ty: TypeId) Stop!?TypeKind {
+    var at = ty
+    loop {
+        let Some(base) = number_of(cx, at)? else { break }
+        at = base
+    }
+    let kind: TypeKind = match cx.pool().type_key(at) {
+        .Bool => .Bool,
+        .Void => .Void,
+        .Never => .Never,
+        .Type => .Type,
+        .ComptimeInt => .ComptimeInt,
+        .ComptimeFloat => .ComptimeFloat,
+        .Int(_) => .Int,
+        .Float(_) => .Float,
+        .Code(_) => .Code,
+        .Ref(_) => .Ref,
+        .Ptr(_) => .Pointer,
+        .Slice(_) => .Slice,
+        .Array(_) => .Array,
+        .Tuple(_) => .Tuple,
+        .Option(_) | .ErrorUnion(_) => .Enum,
+        .Fn(_) => .Fn,
+        .Vector(_) => .Vector,
+        .Range(_) => .Range,
+        .Dyn(view) => if view.mode == .Linear { .LinearDyn } else { .Dyn },
+        .Nominal(nominal) => nominal_kind(nominal.kind),
+        .Units(_) | .SelfType | .Param(_) | .Error => return Ok(None),
+    }
+    Ok(Some(kind))
+}
+
+// The number type a `distinct` type or a product of units is over; `None` for any other type.
+fn number_of(@noescape cx: &mut Cx, ty: TypeId) Stop!?TypeId {
+    match cx.pool().type_key(ty) {
+        .Units(units) => Ok(Some(units.number)),
+        .Nominal(nominal) => {
+            if nominal.kind != .Distinct { return Ok(None) }
+            let decl = cx.db().get(TypeOfDecl, QueryType.from(ty))?
+            let .Distinct(shape) = decl.shape else { return Ok(None) }
+            Ok(Some(shape.base))
+        },
+        _ => Ok(None),
+    }
+}
+
+// The kind of a nominal type that is not `distinct`.
+fn nominal_kind(kind: NominalKind) TypeKind {
+    match kind {
+        .Struct | .Opaque | .Distinct => .Struct,
+        .Enum | .ErrorSet => .Enum,
+        .Union => .Union,
+        .Interface => .Interface,
+        .Closure => .Fn,
+    }
+}
+
+// The type `std.meta` declares under `name` (`Field`, `Variant`, `TypeKind`), when `std.meta` is part
+// of the build.
+fn meta_type(@noescape cx: &mut Cx, name: []u8) Stop!?TypeId {
+    let Some(decl) = prelude_decl(cx.db(), name)? else { return Ok(None) }
+    declared_type(cx.db(), decl)
+}
+
+/// `T.fields` of a struct, union or tuple: a `[]Field`; `None` for any other type.
+pub fn fields_of(@noescape cx: &mut Cx, ty: TypeId) Stop!?Typed {
+    let Some(row_ty) = meta_type(cx, "Field")? else { return Ok(None) }
+    defer var rows = List(ValueId).init(cx.scratch())
+    if cx.pool().type_key(ty) is .Tuple(parts) {
+        for (i, part) in parts.enumerate() {
+            let name = message_of(cx.scratch(), fmt("{}", i).to_string(cx.scratch()))
+            rows.push(field_row(cx, row_ty, ty, name, part, i, true)?)?
+        }
+        return Ok(Some(slice_of_rows(cx, row_ty, rows.as_slice())?))
+    }
+    let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(None) }
+    if nominal.kind != .Struct and nominal.kind != .Union { return Ok(None) }
+    cx.ensure_facts(ty)?
+    let decl = cx.db().get(TypeOfDecl, QueryType.from(ty))?
+    let fields = match decl.shape {
+        .Struct(shape) => shape.fields,
+        .Union(members) => members,
+        _ => return Ok(None),
+    }
+    for (i, field) in fields.enumerate() {
+        let name = cx.host().symbols.text(field.name)
+        let is_pub = if decl.fields.get(i) is Some(info) { info.vis != .Private } else { false }
+        rows.push(field_row(cx, row_ty, ty, name, field.ty, i, is_pub)?)?
+    }
+    Ok(Some(slice_of_rows(cx, row_ty, rows.as_slice())?))
+}
+
+// One `Field` row: `name`, `ty`, `offset`, `owner`, `doc`, `is_pub`.
+fn field_row(
+    @noescape cx: &mut Cx,
+    row_ty: TypeId,
+    owner: TypeId,
+    name: []u8,
+    ty: TypeId,
+    index: usize,
+    is_pub: bool,
+) Stop!ValueId {
+    let host = cx.host()
+    let offset = offset_of(cx, owner, index)?
+    let parts = [
+        freeze_text(host.pool, host.decls, cx.ctx(), name)?,
+        type_const(cx, ty)?,
+        number(cx, USIZE, offset)?,
+        type_const(cx, owner)?,
+        freeze_text(host.pool, host.decls, cx.ctx(), "")?,
+        flag(cx, is_pub)?,
+    ]
+    row(cx, row_ty, parts[..])
+}
+
+// The offset of field `index` of `owner`: the layout's; 0 for a union's member, and for a type
+// without a layout.
+fn offset_of(@noescape cx: &mut Cx, owner: TypeId, index: usize) Stop!u128 {
+    let Sized.Fits(layout) = *cx.db().get(LayoutOf, QueryType.from(owner))? else { return Ok(0) }
+    let Parts.Fields(placed) = layout.parts else { return Ok(0) }
+    Ok(*(placed.offsets.get(index) ?? &0) as u128)
+}
+
+/// `T.variants` of an enum, error set, option or error union: a `[]Variant`; `None` for any other
+/// type.
+pub fn variants_of(@noescape cx: &mut Cx, ty: TypeId) Stop!?Typed {
+    let Some(row_ty) = meta_type(cx, "Variant")? else { return Ok(None) }
+    defer var rows = List(ValueId).init(cx.scratch())
+    match cx.pool().type_key(ty) {
+        .Option(payload) => {
+            rows.push(variant_row(cx, row_ty, ty, "Some", Some(payload), 0)?)?
+            rows.push(variant_row(cx, row_ty, ty, "None", None, 1)?)?
+        },
+        .ErrorUnion(pair) => {
+            rows.push(variant_row(cx, row_ty, ty, "Ok", Some(pair.ok), 0)?)?
+            rows.push(variant_row(cx, row_ty, ty, "Err", Some(pair.err), 1)?)?
+        },
+        .Nominal(nominal) => {
+            if nominal.kind != .Enum and nominal.kind != .ErrorSet { return Ok(None) }
+            let decl = cx.db().get(TypeOfDecl, QueryType.from(ty))?
+            match decl.shape {
+                .Enum(shape) => {
+                    for (i, case) in shape.cases.enumerate() {
+                        rows.push(case_row(cx, row_ty, ty, &case, i)?)?
+                    }
+                },
+                .ErrorSet(names) => {
+                    for (i, name) in names.enumerate() {
+                        let text = cx.host().symbols.text(name)
+                        rows.push(variant_row(cx, row_ty, ty, text, None, i)?)?
+                    }
+                },
+                _ => return Ok(None),
+            }
+        },
+        _ => return Ok(None),
+    }
+    Ok(Some(slice_of_rows(cx, row_ty, rows.as_slice())?))
+}
+
+// The `Variant` row of an enum's case.
+fn case_row(
+    @noescape cx: &mut Cx,
+    row_ty: TypeId,
+    owner: TypeId,
+    case: &Case,
+    index: usize,
+) Stop!ValueId {
+    let name = cx.host().symbols.text(case.name)
+    variant_row(cx, row_ty, owner, name, case.payload, index)
+}
+
+// One `Variant` row: `name`, `payload`, `has_payload`, `tag`, `owner`, `doc`.
+fn variant_row(
+    @noescape cx: &mut Cx,
+    row_ty: TypeId,
+    owner: TypeId,
+    name: []u8,
+    payload: ?TypeId,
+    index: usize,
+) Stop!ValueId {
+    let host = cx.host()
+    let parts = [
+        freeze_text(host.pool, host.decls, cx.ctx(), name)?,
+        type_const(cx, payload ?? VOID)?,
+        flag(cx, payload is Some(_))?,
+        number(cx, USIZE, index as u128)?,
+        type_const(cx, owner)?,
+        freeze_text(host.pool, host.decls, cx.ctx(), "")?,
+    ]
+    row(cx, row_ty, parts[..])
+}
+
+// A struct value of type `ty` with these fields.
+fn row(@noescape cx: &mut Cx, ty: TypeId, parts: []ValueId) Stop!ValueId {
+    let host = cx.host()
+    host.pool.intern_value(cx.ctx(), host.decls, .Aggregate(AggregateValue { ty, elems: parts }))
+}
+
+// The slice `[]row_ty` of a frozen array of `rows`.
+fn slice_of_rows(@noescape cx: &mut Cx, row_ty: TypeId, rows: []ValueId) Stop!Typed {
+    let host = cx.host()
+    let array_ty = host.pool.array_of(row_ty, rows.len as u64)?
+    let array = host.pool.intern_value(cx.ctx(), host.decls, .Aggregate(AggregateValue {
+        ty: array_ty,
+        elems: rows
+    }))?
+    let slice_ty = host.pool.slice_of(row_ty, false)?
+    let value = host.pool.intern_value(cx.ctx(), host.decls, .Slice(SliceValue {
+        ty: slice_ty,
+        base: .Frozen(array),
+        offset: 0,
+        len: rows.len as u64
+    }))?
+    Ok(Typed { ty: slice_ty, value })
+}
+
+// A type as a value of `type`.
+fn type_const(@noescape cx: &mut Cx, ty: TypeId) Stop!ValueId {
+    let host = cx.host()
+    host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))
+}
+
+// An integer value of type `ty`.
+fn number(@noescape cx: &mut Cx, ty: TypeId, bits: u128) Stop!ValueId {
+    let host = cx.host()
+    host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty, bits }))
+}
+
+// A `bool` value.
+fn flag(@noescape cx: &mut Cx, held: bool) Stop!ValueId {
+    let host = cx.host()
+    host.pool.intern_value(cx.ctx(), host.decls, .Bool(held))
+}

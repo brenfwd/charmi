@@ -2,27 +2,41 @@
 //
 // Exports, each imported by name (`import sema.body.reflect.reflect_value`): `reflect_value`.
 //
-// `T.NAME` where `T` is a primitive type's name or a name bound to a type (a compile-time
-// parameter, a loop variable of `comptime for`) and NAME a member of spec 3.2: `MIN`, `MAX`, `BITS`
-// and `signed` of an integer type, `size` and `align` of a type with a layout, `linear`.  The member
-// is a constant of the checked code: reflection reads the pool and the layout, never run-time
-// state.  An associated item of a declared type wins over these members (3.2), so a name that
-// resolves to a declaration is the caller's (`sema.body.literal.type_member`); other members
-// (`fields`, `variants`, `kind_of`, ..) are not answered yet and fall through to the caller's N0004.
+// `T.NAME` where `T` is a type known now (a primitive's or declared type's name, a name bound to a
+// type: a compile-time parameter, a loop variable of `comptime for`, a type written out) and NAME a
+// member of spec 3.2: `MIN`, `MAX`, `BITS` and `signed` of an integer type, `size` and `align` of a
+// type with a layout, `linear`, `name`, `kind_of`, `fields` and `variants` (`sema.body.reflect_rows`).
+// The member is a constant of the checked code: reflection reads the pool and the layout, never
+// run-time state.  An associated item or variant of a declared type wins over these members (3.2):
+// it is the caller's (`sema.body.literal.type_member`).  The other members (`decls`, `has`, `child`,
+// ..) are not answered yet and fall through to the caller's N0004.
 
 import base.stop.Stop
+import sema.body.block.type_of
+import sema.body.literal.token_symbol
+import sema.body.reflect_rows.Typed
+import sema.body.reflect_rows.fields_of
+import sema.body.reflect_rows.kind_of
+import sema.body.reflect_rows.name_of
+import sema.body.reflect_rows.variants_of
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
-import sema.queries.key.TypeKey
+import sema.queries.key.TypeKey as QueryType
 import sema.queries.layout_of.LayoutOf
+import sema.queries.member.MemberKey
+import sema.queries.type_of_decl.TypeOfDecl
 import sema.tt.ids.NodeId
 import sema.tt.node.Const
+import sema.tyexpr.declared.declared_type
 import sema.tyexpr.names.primitive
+import syntax.token.Tok
 import syntax.tree.Node
 import syntax.view.FieldView
+import types.facts.Shape
 import types.key.BOOL
 import types.key.BigValue
 import types.key.COMPTIME_INT
+import types.key.ERROR
 import types.key.IntKind
 import types.key.IntValue
 import types.key.TypeId
@@ -35,37 +49,113 @@ import types.layout.Sized
 /// `T.member` at `at` converted to `want`, when `T` is a type known now and the member one of the
 /// above; `None` otherwise.
 pub fn reflect_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!?NodeId {
-    let Some(view) = FieldView.from(cx.source().syntax, at) else { return Ok(None) }
-    let Some(base) = view.base() else { return Ok(None) }
-    let Some(ty) = known_type(cx, base) else { return Ok(None) }
-    let member = cx.source().syntax.token_text(view.name())
+    let (base, name) = {
+        let Some(view) = FieldView.from(cx.source().syntax, at) else { return Ok(None) }
+        (view.base() ?? return Ok(None), view.name())
+    }
+    let Some(ty) = known_type(cx, base)? else { return Ok(None) }
+    if has_associated(cx, ty, name)? { return Ok(None) }
+    let member = cx.source().syntax.token_text(name)
     let Some(value) = member_value(cx, ty, member)? else { return Ok(None) }
     let made = cx.node(value.ty, at, .Const(Const { value: value.value, decl: None }))?
     Ok(Some(cx.convert(made, want)?))
 }
 
-// A frozen value and its type.
-const Typed = struct {
-    ty: TypeId,
-    value: ValueId,
+// The type the expression `base` stands for, known now: a primitive's name, a declared type's, a
+// name bound to a type constant, a type written out (`(?u8)`, `[]u8`), or a field of a row of a
+// `comptime for` that holds a type (`f.ty`, `v.payload`, `f.owner`).
+fn known_type(@noescape cx: &mut Cx, base: Node) Stop!?TypeId {
+    let syn = cx.source().syntax
+    var at = base
+    while syn.kind(at) == .Paren { at = syn.child(at, 0) ?? return Ok(None) }
+    match syn.kind(at) {
+        .TypeType | .ArrayType | .SliceType | .PtrMut | .Opt | .ErrUnion | .FnType => {
+            let ty = type_of(cx, at)?
+            Ok(if ty == ERROR { None } else { Some(ty) })
+        },
+        .Name => named_type(cx, at),
+        .Field => row_type(cx, at),
+        .BuiltinCall => this_type(cx, at),
+        _ => Ok(None),
+    }
 }
 
-// The type the name `base` stands for: a primitive's name, or a name bound to a type constant.
-fn known_type(cx: &Cx, base: Node) ?TypeId {
-    if cx.source().syntax.kind(base) != .Name { return None }
-    if cx.binding(base) is Some(.Const(value)) {
-        let ValueKey.Type(ty) = cx.host().pool.value_key(value) else { return None }
-        return Some(ty)
+// `@This()`: the type whose body holds the expression; `None` for any other builtin.
+fn this_type(@noescape cx: &mut Cx, at: Node) Stop!?TypeId {
+    let syn = cx.source().syntax
+    if syn.token_text(syn.main_token(at)) != "@This" { return Ok(None) }
+    let ty = type_of(cx, at)?
+    Ok(if ty == ERROR { None } else { Some(ty) })
+}
+
+// The type a name stands for.
+fn named_type(@noescape cx: &mut Cx, base: Node) Stop!?TypeId {
+    let syn = cx.source().syntax
+    if cx.binding(base) is Some(.Const(value)) { return Ok(type_in(cx, value)) }
+    if cx.binding(base) is Some(_) { return Ok(None) }
+    let text = syn.token_text(syn.main_token(base))
+    if primitive(text) is Some(ty) { return Ok(Some(ty)) }
+    if text == "Self" {
+        let ty = type_of(cx, base)?
+        return Ok(if ty == ERROR { None } else { Some(ty) })
     }
-    if cx.binding(base) is Some(_) { return None }
-    primitive(cx.source().syntax.token_text(cx.source().syntax.main_token(base)))
+    let sym = token_symbol(cx, syn.main_token(base))?
+    let .Decl(decl) = cx.lookup(cx.module(), sym)? else { return Ok(None) }
+    declared_type(cx.db(), decl)
+}
+
+// The type `value` is, when it is a type.
+fn type_in(cx: &Cx, value: ValueId) ?TypeId {
+    let ValueKey.Type(ty) = cx.host().pool.value_key(value) else { return None }
+    Some(ty)
+}
+
+// `row.field` where `row` is a name bound to a struct value and the field holds a type.
+fn row_type(@noescape cx: &mut Cx, at: Node) Stop!?TypeId {
+    let (base, name) = {
+        let view = FieldView.from(cx.source().syntax, at) ?? return Ok(None)
+        (view.base() ?? return Ok(None), view.name())
+    }
+    if cx.source().syntax.kind(base) != .Name { return Ok(None) }
+    let Some(.Const(row)) = cx.binding(base) else { return Ok(None) }
+    let ValueKey.Aggregate(held) = cx.host().pool.value_key(row) else { return Ok(None) }
+    cx.ensure_facts(held.ty)?
+    let decl = cx.db().get(TypeOfDecl, QueryType.from(held.ty))?
+    let Shape.Struct(shape) = decl.shape else { return Ok(None) }
+    let wanted = token_symbol(cx, name)?
+    for (i, field) in shape.fields.enumerate() {
+        if field.name != wanted { continue }
+        let element = *(held.elems.get(i) ?? return Ok(None))
+        return Ok(type_in(cx, element))
+    }
+    Ok(None)
+}
+
+// Whether `ty` has an associated item or variant named `name`: it wins over a reflection member (3.2).
+fn has_associated(@noescape cx: &mut Cx, ty: TypeId, name: Tok) Stop!bool {
+    if cx.pool().type_key(ty) is .Nominal(_) {
+        let found = cx.member(MemberKey { ty, name: token_symbol(cx, name)?, on_type: true })?
+        return Ok(
+            match found.found {
+                .None(_) => false,
+                _ => true,
+            },
+        )
+    }
+    Ok(false)
 }
 
 // The constant the member `name` of `ty` is, or `None` when it is not one answered here.
 fn member_value(@noescape cx: &mut Cx, ty: TypeId, name: []u8) Stop!?Typed {
+    if name == "name" { return Ok(Some(name_of(cx, ty)?)) }
+    if name == "kind_of" { return kind_of(cx, ty) }
+    if name == "fields" { return fields_of(cx, ty) }
+    if name == "variants" { return variants_of(cx, ty) }
     if name == "linear" { return Ok(Some(flag(cx, cx.is_linear(ty)?)?)) }
     if name == "size" or name == "align" {
-        let Sized.Fits(layout) = *cx.db().get(LayoutOf, TypeKey.from(ty))? else { return Ok(None) }
+        let Sized.Fits(layout) = *cx.db().get(LayoutOf, QueryType.from(ty))? else {
+            return Ok(None)
+        }
         let bytes = if name == "size" { layout.size as u128 } else { layout.align as u128 }
         return Ok(Some(number(cx, USIZE, bytes)?))
     }
