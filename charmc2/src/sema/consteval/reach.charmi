@@ -23,6 +23,7 @@ import base.decl.DeclId
 import base.stop.Stop
 import cir.func.Function
 import cir.program.Symbol
+import cir.program.VTable
 import cir.program.needs
 import cir.side.Decision
 import cir.side.Defers
@@ -30,6 +31,9 @@ import cir.types.Types
 import sema.consteval.answers.Answers
 import sema.consteval.builtin_ops.op_of
 import sema.consteval.machine_ops.op_of as machine_op_of
+import sema.consteval.tables.ViewTable
+import sema.consteval.tables.default_instance
+import sema.consteval.tables.fillers
 import sema.queries.body.Body
 import sema.queries.body.Code
 import sema.queries.facts.Covered
@@ -43,6 +47,7 @@ import sema.query.db.Db
 import std.sync.Atomic
 import types.facts.Table
 import types.key.FnRef
+import types.key.TypeId
 import types.key.ValueId
 
 // Where the CIR of one function is.
@@ -60,6 +65,8 @@ pub const Reach = linear struct {
     places: List(Place),
     defers: List(Defers),
     names: Map(ValueId, usize),
+    /// The method tables of the views the functions make, by (interface, type).
+    tables: List(ViewTable),
     facts: Table,
     covered: Covered,
     /// A function the evaluation needs has no code because its own check failed (its
@@ -79,6 +86,7 @@ pub const Reach = linear struct {
             places: List(Place).init(alloc),
             defers: List(Defers).init(alloc),
             names: Map(ValueId, usize).init(alloc),
+            tables: List(ViewTable).init(alloc),
             facts: Table.init(alloc),
             covered: Covered.NONE,
             failed: false,
@@ -105,6 +113,7 @@ pub const Reach = linear struct {
             places,
             defers,
             names,
+            tables,
             facts,
             covered: _,
             failed: _,
@@ -115,6 +124,7 @@ pub const Reach = linear struct {
         places.deinit()
         defers.drain_into(fn (decisions) { decisions.deinit() })
         names.deinit()
+        tables.drain_into(fn (table) { table.deinit() })
         facts.deinit()
     }
 
@@ -174,7 +184,7 @@ pub const Reach = linear struct {
                 match symbol {
                     .Function(name) => self.reach(db, name)?,
                     .Frozen(_) => {},
-                    .VTable(_, _) => return Err(db.ctx().unimplemented("views at compile time")),
+                    .VTable(iface, concrete) => self.add_table(db, iface, concrete)?,
                 }
             }
         }
@@ -214,17 +224,83 @@ pub const Reach = linear struct {
             },
             .Instance(instance) => Item.Instance(instance),
         }
+        _ = self.add_item(db, item)?
+        Ok()
+    }
+
+    // Adds the code of `item`; the name of its own function, `None` when its check failed.
+    fn add_item(self: &mut Reach, db: &Db(Host), item: Item) Stop!?ValueId {
         let code = db.get(Body, item)?
         if code.failed {
             self.failed = true
-            return Ok()
+            return Ok(None)
         }
         let functions = chosen(code)
         for index in 0..functions.len {
             let function = functions.get(index) ?? break
             self.register(function.name, .Code(item, index), function)?
         }
+        let first = functions.get(0) ?? return Ok(None)
+        Ok(Some(first.name))
+    }
+
+    // Makes the table of the view (`iface`, `concrete`): the code of its methods joins the set.
+    fn add_table(self: &mut Reach, db: &Db(Host), iface: TypeId, concrete: TypeId) Stop!void {
+        for table in self.tables.as_slice() {
+            if table.iface == iface and table.concrete == concrete { return Ok() }
+        }
+        var made = ViewTable {
+            iface,
+            concrete,
+            methods: List(ValueId).init(self.alloc),
+            consts: List(ValueId).init(self.alloc),
+        }
+        let done = self.fill_table(db, &mut made)
+        if done is Err(_) {
+            made.deinit()
+            return done
+        }
+        if self.tables.try_push(made) is Err((_, back)) {
+            back.deinit()
+            return Err(Stop.OutOfMemory)
+        }
         Ok()
+    }
+
+    // The slots of `made`, filled in the order of the interface's members.
+    fn fill_table(self: &mut Reach, db: &Db(Host), made: &mut ViewTable) Stop!void {
+        for filler in fillers(db, made.iface, made.concrete)? {
+            match filler {
+                .Fn(item) => self.add_method(db, item, made)?,
+                .Default(decl) => {
+                    self.add_method(db, default_instance(db, decl, made.concrete)?, made)?
+                },
+                .Const(value) => made.consts.push(value)?,
+            }
+        }
+        Ok()
+    }
+
+    fn add_method(self: &mut Reach, db: &Db(Host), item: Item, made: &mut ViewTable) Stop!void {
+        // A method whose check failed has no function: the run is refused (`failed`).
+        if self.add_item(db, item)? is Some(name) { made.methods.push(name)? }
+        Ok()
+    }
+
+    /// The table of the view (`iface`, `concrete`) the set made, when one of its functions makes
+    /// such a view.
+    pub fn table(self: &Reach, iface: TypeId, concrete: TypeId) ?VTable {
+        for found in self.tables.as_slice() {
+            if found.iface == iface and found.concrete == concrete {
+                return Some(VTable {
+                    iface,
+                    concrete,
+                    methods: found.methods.as_slice(),
+                    consts: found.consts.as_slice(),
+                })
+            }
+        }
+        None
     }
 }
 
