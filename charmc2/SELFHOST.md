@@ -241,3 +241,12 @@ one method of `Reporter` makes the import check clean (the check is lazy), so th
 Minimal repro of a neighbouring ICE (a method with a receiver and an interface-bounded comptime parameter): `const Env = interface { fn name(self: &Self) u8 }`,
 `const S = struct { a: u8, pub fn warn(self: &S, comptime E: Env) u8 { 1 } }`, `pub fn main() void {}` gives "internal error: sema.queries.stable: a saved text form that does not read"
 (without `self`, or with `comptime E: type`, it is clean).  `Reporter.consumers/leak/join_help/disagree` have exactly this shape, so this is the likely cause of the stop above.
+
+### rw-stage1e
+
+`charmc2 build src/main.charmi` now checks the whole program (no check errors) and stops in lowering
+`main.driver.build.build::report_stop` with "not implemented: a computed compile-time message".  Cause:
+`fmt` of an enum argument (`{}` of `Stop`) asks `format.check` for each variant's `///` doc, and the
+checker's `Variant.doc` / `Field.doc` rows are empty (`sema/body/reflect_rows.charmi`), so `check` is false and
+the `@compile_error(why(F, A))` branch is entered.  Next: give `Case` a doc (enum_shape, error_set_decl,
+stable save/load, fingerprint) and fill the rows.
