@@ -32,25 +32,24 @@ import cir.inst.SwitchCase
 import cir.inst.SwitchInt
 import cir.types.Types
 import sema.builtin.items.LangItem
-import sema.decl.sig.inferred
 import sema.entry.start.Arguments
 import sema.entry.start.Writer
 import sema.entry.start.startup_of
 import sema.queries.body.Body
 import sema.queries.host.Host
+import sema.queries.key.DeclKey
 import sema.queries.key.Item
+import sema.queries.signature.FnSig
+import sema.queries.signature.Signature
 import sema.query.db.Db
 import types.key.ERR_CASE
-import types.key.FnKey
 import types.key.FnValue
 import types.key.I32
 import types.key.IntValue
 import types.key.OK_CASE
-import types.key.RefKey
 import types.key.TypeId
 import types.key.TypeKey
 import types.key.USIZE
-import types.key.VOID
 import types.key.ValueId
 
 // The status a test executable ends with when the table has no test of the asked index.
@@ -72,6 +71,7 @@ const RUNNER_ITEMS: [_]LangItem = [
     .TestingRunnerPass,
     .TestingRunnerFail,
     .TestingRunnerError,
+    .HeapProcess,
 ]
 
 /// Makes the pool hold every type the entry mentions: asking for the tests' bodies defines their
@@ -116,7 +116,7 @@ pub fn fill_tests(
     for (at, decl) in tests.decls.enumerate() {
         let arm = arms.get(at) ?? return Err(ctx.bug("tests: a missing arm"))
         w.b.switch_to(arm.target)?
-        run_test(&mut w, decl, env)?
+        run_test(&mut w, decl, env, from_os.result)?
     }
     Ok()
 }
@@ -133,15 +133,18 @@ fn int_value(w: &Writer, ty: TypeId, bits: u128) Stop!ValueId {
     host.pool.intern_value(w.db.ctx(), host.decls, .Int(IntValue { ty, bits }))
 }
 
-// `index = runner_select(&env)`.
-fn select(w: &mut Writer, env: PlaceId, env_ty: TypeId) Stop!PlaceId {
+// `lent = &env`, of the type `&Env`.
+fn lend(w: &mut Writer, env: PlaceId, env_ty: TypeId) Stop!PlaceId {
     let host = w.db.host()
-    let lent_ty = host.pool.intern_type(w.db.ctx(), host.decls, .Ref(RefKey {
-        to: env_ty,
-        exclusive: false
-    }))?
+    let lent_ty = host.pool.ref_to(env_ty, false)?
     let lent = temp(w, lent_ty)?
     _ = w.b.push(.Ref(Ref { dst: lent, of: env, kind: .Shared }), None)?
+    Ok(lent)
+}
+
+// `index = runner_select(&env)`.
+fn select(w: &mut Writer, env: PlaceId, env_ty: TypeId) Stop!PlaceId {
+    let lent = lend(w, env, env_ty)?
     let pick = w.startup(.TestingRunnerSelect)?
     let index = temp(w, USIZE)?
     w.call(pick.callee, Some(index), &[Operand.Copy(lent)], false)?
@@ -161,24 +164,58 @@ fn end_with(w: &mut Writer, code: u128) Stop!void {
     w.leave()
 }
 
-// The block of one test: the call, the finish of the `Env`, the verdict, the end.
-fn run_test(w: &mut Writer, decl: DeclId, env: PlaceId) Stop!void {
+// The arguments of the test `decl`, in parameter order (10.3.2 rule 4): the `Env` (given by value
+// or lent) and the process allocator.  A parameter of another type is a fixture, not written yet.
+// Whether the `Env` went into the test tells whether the entry still finishes it.
+fn test_arguments(
+    w: &mut Writer,
+    sig: &FnSig,
+    env: PlaceId,
+    env_ty: TypeId,
+    out: &mut List(Operand),
+) Stop!bool {
     let host = w.db.host()
     let ctx = w.db.ctx()
-    let result = inferred(w.db, decl, &[], VOID)?
-    let ty = host.pool.intern_type(ctx, host.decls, .Fn(FnKey {
-        params: &[],
-        result,
-        conv: .Charmi,
-        variadic: false
-    }))?
+    let lent_ty = host.pool.ref_to(env_ty, false)?
+    let process = w.startup(.HeapProcess)?
+    var env_taken = false
+    for param in sig.params {
+        let ty = param.ty
+            ?? return Err(ctx.unimplemented("a test with a parameter of no known type"))
+        if ty == env_ty {
+            out.push(Operand.Move(env))?
+            env_taken = true
+        } else if ty == lent_ty {
+            out.push(Operand.Copy(lend(w, env, env_ty)?))?
+        } else if ty == process.result {
+            let alloc = temp(w, ty)?
+            w.call(process.callee, Some(alloc), &[], false)?
+            out.push(Operand.Move(alloc))?
+        } else {
+            return Err(ctx.unimplemented("a fixture parameter of a test"))
+        }
+    }
+    Ok(env_taken)
+}
+
+// The block of one test: the call, the finish of the `Env`, the verdict, the end.
+fn run_test(w: &mut Writer, decl: DeclId, env: PlaceId, env_ty: TypeId) Stop!void {
+    let host = w.db.host()
+    let ctx = w.db.ctx()
+    let sig = w.db.get(Signature, DeclKey.from(decl))?
+    let result = sig.result ?? return Err(ctx.bug("tests: a test without a result"))
+    let ty = sig.fn_type(host, ctx)?
+        ?? return Err(ctx.unimplemented("a test with a parameter of no known type"))
     let callee = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
         ty,
         target: .Decl(decl)
     }))?
+    var given = List(Operand).init(ctx.alloc())
+    defer given.deinit()
+    let env_taken = test_arguments(w, sig, env, env_ty, &mut given)?
     let outcome = temp(w, result)?
-    w.call(callee, Some(outcome), &[], false)?
-    finish_env(w, env)?
+    w.call(callee, Some(outcome), given.as_slice(), false)?
+    if not env_taken { finish_env(w, env)? }
     let ok = w.b.block()?
     let err = w.b.block()?
     let arms = [

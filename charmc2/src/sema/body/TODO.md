@@ -411,3 +411,4 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "this pattern in a `for` over a sequence or an iterator": not handled yet (foreach); owner: `sema/body`.
 - "units of measure": not handled yet (dispatch); owner: `sema/body`.
 - "variants and associated items on a value": not handled yet (method); owner: `sema/body`.
+- "a test with a parameter of no known type": not handled yet (job); owner: `sema/body`.
