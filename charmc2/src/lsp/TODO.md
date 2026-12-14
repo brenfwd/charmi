@@ -11,7 +11,9 @@ session, converted to the protocol's shapes.
 - **Transport**: JSON-RPC over standard input and output; the message loop; request cancellation mapped to
   session cancellation; ordering guarantees (a request sees the document versions that preceded it).
 - **Documents**: open, change (incremental edits), close; unsaved text goes into the session through
-  `source`'s overlay loader, so the compiler sees what the editor shows.
+  `source`'s overlay loader, so the compiler sees what the editor shows.  The loader a session over the file
+  system opens with is wrapped in `driver.session.served.Served` (it declares `std.target`'s and `std.meta`'s
+  compiler-provided types), as `charmc check` does.
 - **Features**: each method in `docs/lsp.md` is a small function: convert positions (UTF-16 columns, through
   `source/`), call `api/`, convert the records.  A table lists method, `api/` call and the capability
   advertised; `initialize` is generated from it.
