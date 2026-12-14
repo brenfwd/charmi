@@ -31,21 +31,31 @@ import base.stop.Stop
 import base.symbols.Symbols
 import index.hygiene.Mark
 import index.hygiene.USER
+import jobs.job.Job
 import sema.consteval.builtin_ops.path_of
 import sema.consteval.frozen.freeze_text
 import sema.consteval.frozen.text_of
 import sema.macro.code.Code
 import sema.macro.code.CodeBuilder
+import sema.macro.node_ops.Env
+import sema.macro.node_ops.as_binary
+import sema.macro.node_ops.as_call
+import sema.macro.node_ops.children
+import sema.macro.node_ops.kind_of
+import sema.macro.node_ops.to_tokens
+import sema.macro.node_ops.trees
 import sema.macro.splice.push_bool_literal
 import sema.macro.splice.push_int_literal
 import sema.macro.splice.push_operand
 import sema.macro.splice.push_str_literal
+import sema.macro.values.freeze
+import sema.macro.values.span_at
+import sema.macro.values.span_of
+import sema.macro.values.thaw
 import std.sync.Atomic
 import types.key.AggregateValue
-import types.key.BytesValue
 import types.key.CodeKind
 import types.key.SliceValue
-import types.key.TypeKey
 import types.key.ValueId
 import types.key.ValueKey
 import types.pool.Pool
@@ -65,6 +75,25 @@ pub const MetaOp = enum(u8) {
     ToText,
     /// `@caller_span()`
     CallerSpan,
+    /// `std.meta.text.concat(a, b)`: the bytes of `a` then of `b`.
+    TextConcat,
+    /// `ast.to_tokens()`
+    ToTokens,
+    /// `ast.kind_of`, `as_binary()`, `as_call()`, `children` and the trees of `Tokens`: the
+    /// nodes of the code (`sema.macro.nodes`), made into values of the types the call passes.
+    KindOf,
+    AsBinary,
+    AsCall,
+    Children,
+    Trees,
+
+    /// Whether the operation reads the code as a syntax tree or as tokens (`sema.macro.node_ops`).
+    pub fn is_node_operation(self: MetaOp) bool {
+        match self {
+            .KindOf | .AsBinary | .AsCall | .Children | .Trees | .ToTokens => true,
+            _ => false,
+        }
+    }
 }
 
 /// The functions of `std.meta` the host answers by path, and the operation each is.  The one table to
@@ -80,6 +109,13 @@ const HOST_FUNCTIONS: [_]HostFunction = [
     HostFunction { path: path_of(.CodeSpan), op: .Span },
     HostFunction { path: path_of(.CodeToText), op: .ToText },
     HostFunction { path: path_of(.CallerSpan), op: .CallerSpan },
+    HostFunction { path: "std.meta.text::concat", op: .TextConcat },
+    HostFunction { path: path_of(.CodeToTokens), op: .ToTokens },
+    HostFunction { path: path_of(.CodeKindOf), op: .KindOf },
+    HostFunction { path: path_of(.CodeAsBinary), op: .AsBinary },
+    HostFunction { path: path_of(.CodeAsCall), op: .AsCall },
+    HostFunction { path: path_of(.CodeChildren), op: .Children },
+    HostFunction { path: path_of(.CodeTrees), op: .Trees },
 ]
 
 const HostFunction = struct {
@@ -134,26 +170,56 @@ pub const MetaHost = struct {
     pub decls: &Decls,
     /// The context of what the macro's `quote`s write; `gensym` names count up from it.
     pub own: Mark,
+    /// The job the run is part of: the node operations read code on a stack segment through it.
+    pub job: ?&Job,
     /// How many names `gensym` made in this run.
     gensyms: Atomic(u32),
 
     /// The operations over `pool`, for a macro whose quotes are written by `own`.
-    pub fn init(pool: &Pool, decls: &Decls, own: Mark) MetaHost {
-        MetaHost { pool, decls, own, gensyms: Atomic(u32).init(0) }
+    pub fn init(pool: &Pool, decls: &Decls, own: Mark, job: ?&Job) MetaHost {
+        MetaHost { pool, decls, own, job, gensyms: Atomic(u32).init(0) }
+    }
+
+    // `std.meta.text.concat(a, b)` of two `[]u8` values.
+    fn text_concat(self: &MetaHost, ctx: &Ctx, args: []ValueId) Stop!ValueId {
+        let a = *(args.get(0) ?? return Err(ctx.bug("meta: a concat of none")))
+        let b = *(args.get(1) ?? return Err(ctx.bug("meta: a concat of one")))
+        var joined = List(u8).init(ctx.alloc())
+        errdefer joined.deinit()
+        joined.extend_from_slice(self.text_of(ctx, a)?)?
+        joined.extend_from_slice(self.text_of(ctx, b)?)?
+        self.freeze_text(ctx, joined.leak())
+    }
+
+    // The operations of `sema.macro.node_ops` over this run's pool.
+    fn node_operation(self: &MetaHost, ctx: &Ctx, op: MetaOp, args: []ValueId) Stop!ValueId {
+        let env = Env { pool: self.pool, decls: self.decls, own: self.own, job: self.job }
+        match op {
+            .ToTokens => to_tokens(&env, ctx, args),
+            .KindOf => kind_of(&env, ctx, args),
+            .AsBinary => as_binary(&env, ctx, args),
+            .AsCall => as_call(&env, ctx, args),
+            .Children => children(&env, ctx, args),
+            _ => trees(&env, ctx, args),
+        }
     }
 
     /// Ends the run.
     pub fn deinit(self: MetaHost) void {
-        let MetaHost { pool: _, decls: _, own: _, gensyms } = self
+        let MetaHost { pool: _, decls: _, own: _, job: _, gensyms } = self
         _ = gensyms.into_inner()
     }
 
     /// The result of `op` on the frozen `args`.
     pub fn perform(self: &MetaHost, ctx: &Ctx, op: MetaOp, args: []ValueId) Stop!ValueId {
-        if op == .CallerSpan { return self.span_at(ctx, 0, 0) }
+        if op == .CallerSpan { return span_at(self.pool, self.decls, ctx, self.own, 0, 0) }
         let first = *(args.get(0) ?? return Err(ctx.bug("meta: an operation without arguments")))
-        if op == .Span { return self.span_of(ctx, first) }
+        if op == .Span {
+            return span_of(self.pool, self.decls, ctx, self.own, &self.thaw(ctx, first)?)
+        }
+        if op.is_node_operation() { return self.node_operation(ctx, op, args) }
         if op == .ToText { return self.freeze_text(ctx, self.thaw(ctx, first)?.text) }
+        if op == .TextConcat { return self.text_concat(ctx, args) }
         var b = CodeBuilder.init(ctx.alloc())
         errdefer b.deinit()
         let kind = match op {
@@ -194,18 +260,23 @@ pub const MetaHost = struct {
                 self.push_literal(ctx, &mut b, first)?
                 CodeKind.Tokens
             },
-            .Span | .ToText | .CallerSpan => return Err(
-                ctx.bug("meta: an operation answered before"),
-            ),
+            .Span |
+                .ToText |
+                .CallerSpan |
+                .ToTokens |
+                .TextConcat |
+                .KindOf |
+                .AsBinary |
+                .AsCall |
+                .Children |
+                .Trees => return Err(ctx.bug("meta: an operation answered before")),
         }
         self.freeze(ctx, &b.finish(false), kind)
     }
 
     /// The code value `code` of the type `kind`, as a frozen value.
     pub fn freeze(self: &MetaHost, ctx: &Ctx, code: &Code, kind: CodeKind) Stop!ValueId {
-        let ty = self.pool.intern_type(ctx, self.decls, .Code(kind))?
-        let bytes = code.encode(ctx.alloc())?
-        self.pool.intern_value(ctx, self.decls, .Code(BytesValue { ty, bytes }))
+        freeze(self.pool, self.decls, ctx, code, kind)
     }
 
     /// The `[]u8` value of `bytes`: a macro's literal argument.
@@ -229,39 +300,7 @@ pub const MetaHost = struct {
     }
 
     /// The code a frozen code value holds, in the job's memory.
-    pub fn thaw(self: &MetaHost, ctx: &Ctx, id: ValueId) Stop!Code {
-        let .Code(held) = self.pool.value_key(id) else {
-            return Err(ctx.bug("meta: an argument that is no code value"))
-        }
-        let expr = self.pool.type_key(held.ty) == TypeKey.Code(.Expr)
-        let made = Code.decode(held.bytes, expr, ctx.alloc())?
-        Ok(made ?? return Err(ctx.bug("meta: a code value that is no code")))
-    }
-
-    // `code.span`: the bytes of the call's text the code's first byte and last byte stand at, as a
-    // frozen `Span`.  Code a macro wrote itself (a `quote`) is at the macro's own offsets.
-    fn span_of(self: &MetaHost, ctx: &Ctx, code: ValueId) Stop!ValueId {
-        let made = self.thaw(ctx, code)?
-        let lo = match made.segs.get(0) {
-            Some(seg) => seg.at,
-            None => 0,
-        }
-        self.span_at(ctx, lo, lo + made.text.len.truncate(u32))
-    }
-
-    // The frozen `Span` of the bytes `lo` to `hi`.  `@caller_span()` is at 0 to 0: spans are not
-    // placed in the call's source yet, so a diagnostic of it is reported at the call that reached it.
-    fn span_at(self: &MetaHost, ctx: &Ctx, lo: u32, hi: u32) Stop!ValueId {
-        // The value's text is the two offsets, as little-endian words.
-        defer var words = List(u8).init(ctx.alloc())
-        for offset in [lo, hi] {
-            for shift in [0u32, 8, 16, 24] { words.push((offset >> shift).truncate(u8))? }
-        }
-        var b = CodeBuilder.init(ctx.alloc())
-        errdefer b.deinit()
-        b.push_text(words.as_slice(), self.own, false, 0)?
-        self.freeze(ctx, &b.finish(false), .Span)
-    }
+    pub fn thaw(self: &MetaHost, ctx: &Ctx, id: ValueId) Stop!Code { thaw(self.pool, ctx, id) }
 
     // `meta.lit(value)`: the literal of a string, an integer or a bool.
     fn push_literal(self: &MetaHost, ctx: &Ctx, b: &mut CodeBuilder, value: ValueId) Stop!void {

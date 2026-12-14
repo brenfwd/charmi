@@ -336,6 +336,7 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "`comptime for` with a pattern that is no name": not handled yet (region); owner: `sema/body`.
 - "`comptime for` with an empty pair": not handled yet (region); owner: `sema/body`.
 - "`comptime for` with more than a pair": not handled yet (region); owner: `sema/body`.
+- "the operations of code in a build without `std.meta`": the served `std.meta` types are absent (code_ops); owner: `sema/body`.
 - "`defer let` of a generic method": not handled yet (defers); owner: `sema/body`.
 - "`defer let` of a type whose release fails": not handled yet (defers); owner: `sema/body`.
 - "`impl fn` results": not handled yet (job); owner: `sema/body`.

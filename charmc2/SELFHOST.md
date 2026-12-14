@@ -107,7 +107,18 @@ fixtures do not (`sema/entry/TODO.md`).  Modules passing in full: 0 of the 17 fi
 1. FIXED: linear `?` in a test body (`testing.expect(..)?`, `expect_eq`): the widening of a linear error
    (`sema/lower/convert.charmi` `widen`, `result_widen`) now consumes its source shell and the test entry consumes
    its outcome (`sema/entry/tests.charmi`).  `testing.expect(true)?` and `expect_eq(i32, 3, 3)?` tests pass.
-2. Base sweep after that (17 files, 0 pass): 11 stop on `expect_that`'s macro API (`Ast.to_tokens()`,
+2. FIXED (rw-macroq): `expect_that`'s macro API: `Ast.to_tokens()`, `kind_of`, `as_binary()`, `as_call()`, `children`, `for tt in
+   tokens` (`TokenTree`/`Group`/`Delim`), `Token.text`, `$op` of a `Token`, `text.concat` in a macro body (`sema/macro/nodes`,
+   `node_ops`; the types are served in `std.meta` by `sema/builtin/meta_code.txt`), `comptime {}` inside a macro body, `@type_of(*x)`
+   of a run-time reference, `&(3)` / `&Some(3)` / `&None` taking the wanted pointee type, function and `Type.member` names of an
+   argument resolved at the call.  Base sweep after that (17 files; 0 files with M0004 or N0004; 0 pass, 4 have no tests):
+   what stops them now, by count: `cannot find type X` for a type named in an `expect` argument (id, slots, stop, sym: type
+   paths in an expansion are still looked up in the macro's module), `T0001` `?` into `Stop!`/`AllocError` (bytes, ctx, stop),
+   `T0003` closures (counted, pile), `T0401` `4294967295` (id, ctx), internal "sig: a declaration that is no function"
+   (once, store, symbols, typed), `facts.Table` (bitset), "lower: `==` of sequences of elements that are not numbers" (decl),
+   "a computed compile-time message" (hash), "closure: a literal the file's index does not declare" (table), `T0007` (slots),
+   `T1103` (sym), `&List(u8)` for `[]u8` (text).  A cache keyed by file name replays an old ICE for a file after the std changes:
+   probe under a new file name.  Earlier list: 11 stop on `expect_that`'s macro API (`Ast.to_tokens()`,
    `Ast.as_binary()`, token splices `$op`; N0004 / M0004) (bitset, bytes, once, stop, store, symbols, sym, text,
    typed and the two that print N0004 first); `T0003` closure without an expected `fn` type (counted, pile);
    `T0001` `?` over `AllocError` into `Stop!` (ctx); `T0002` `.Bug` enum inference (decl); `T0401` `4294967295`
