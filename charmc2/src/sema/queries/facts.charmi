@@ -27,14 +27,16 @@ import types.key.ValueId
 /// fields and payloads.  A type is recorded before its fields are visited, so a type that contains
 /// itself is visited once.  `temp` holds the work list.
 pub fn ensure_facts(db: &Db(Host), table: &mut Table, ty: TypeId, temp: Allocator) Stop!void {
-    facts_of(db, table, ty, temp, .Whole)
+    _ = facts_of(db, table, ty, temp, .Whole)?
+    Ok()
 }
 
 /// `ensure_facts` for a check: the inferred error set that depends on a check that is running (its
 /// function's own, or one that asked for it) has no members yet, so its shape is the empty set's (naming its
 /// variants is T0903).
 pub fn ensure_check_facts(db: &Db(Host), table: &mut Table, ty: TypeId, temp: Allocator) Stop!void {
-    facts_of(db, table, ty, temp, .Checking)
+    _ = facts_of(db, table, ty, temp, .Checking)?
+    Ok()
 }
 
 // What `facts_of` leaves out.
@@ -48,6 +50,11 @@ const Reading = enum {
     Computing,
     /// An inferred error set whose computation would ask for a running check has no members yet.
     Checking,
+    /// As `Computing`, and a type whose shape is not answered yet is left out: computing it from
+    /// inside the evaluation of a constant its fields name would close a cycle (`const A =
+    /// mem.Allocator` and a type with a field of type `A` in the pool).  Code that runs uses only
+    /// types its check already answered.
+    Answered,
 }
 
 // `ensure_facts`, as `reading` says.
@@ -57,7 +64,8 @@ fn facts_of(
     ty: TypeId,
     temp: Allocator,
     reading: Reading,
-) Stop!void {
+) Stop!bool {
+    var left_out = false
     defer var pending = List(TypeId).init(temp)
     pending.push(ty)?
     while pending.pop() is Some(next) {
@@ -73,6 +81,10 @@ fn facts_of(
                 if reading == .Computing and db.is_computing(TypeOfDecl, QueryType.from(next))? {
                     continue
                 }
+                if reading == .Answered and not db.is_done(TypeOfDecl, QueryType.from(next))? {
+                    left_out = true
+                    continue
+                }
                 let parts = db.get(TypeOfDecl, QueryType.from(next))?
                 table.define(next, parts.shape, parts.marks)?
                 push_shape_types(&mut pending, &parts.shape)?
@@ -80,7 +92,7 @@ fn facts_of(
             key => push_key_types(&mut pending, &key)?,
         }
     }
-    Ok()
+    Ok(left_out)
 }
 
 // Whether the set of the function `start` depends on a check that is running: `start`'s own or a
@@ -154,21 +166,36 @@ pub const Covered = struct {
     pub const NONE: Covered = Covered { types: 0, values: 0 }
 }
 
-/// Extends `table` to every type the pool holds beyond `covered`, and marks the `extern` functions
-/// among the new values; the new `Covered`.  The whole-program stages and the interpreter ask about
-/// types of any function, so they read a table of the pool's types rather than one per tree.
+/// Extends `table` to the types the pool holds beyond `covered` whose shapes are answered, and
+/// marks the `extern` functions among the new values; the new `Covered`.  The interpreter reads a
+/// table of the pool's types rather than one per tree; it runs inside checks, so a type still to
+/// be computed is left for a later call (`Reading.Answered`).
 pub fn cover_pool(
     db: &Db(Host),
     table: &mut Table,
     covered: Covered,
     temp: Allocator,
 ) Stop!Covered {
+    cover(db, table, covered, temp, .Answered)
+}
+
+// `cover_pool` as `reading` says; `Covered.types` stops at the first type left out.
+fn cover(
+    db: &Db(Host),
+    table: &mut Table,
+    covered: Covered,
+    temp: Allocator,
+    reading: Reading,
+) Stop!Covered {
     let pool = db.host().pool
     let (types, values) = (pool.type_count(), pool.value_count())
+    var first_left_out: ?usize = None
     for at in covered.types..types {
         let ty = TypeId.try_from(at.truncate(u32))
             ?? return Err(db.ctx().bug("facts: a type id out of range"))
-        facts_of(db, table, ty, temp, .Computing)?
+        if facts_of(db, table, ty, temp, reading)? and first_left_out is None {
+            first_left_out = Some(at)
+        }
     }
     for at in covered.values..values {
         let value = ValueId.try_from(at.truncate(u32))
@@ -180,13 +207,13 @@ pub fn cover_pool(
         if kind != Some(.Fn) and kind != Some(.ExternFn) { continue }
         if db.get(Signature, DeclKey.from(decl))?.is_extern { table.mark_extern(decl)? }
     }
-    Ok(Covered { types, values })
+    Ok(Covered { types: first_left_out ?? types, values })
 }
 
 /// A table of the nominal facts of every type the pool holds.  It lives in `temp`.
 pub fn pool_facts(db: &Db(Host), temp: Allocator) Stop!Table {
     var facts = Table.init(temp)
     errdefer facts.deinit()
-    _ = cover_pool(db, &mut facts, Covered.NONE, temp)?
+    _ = cover(db, &mut facts, Covered.NONE, temp, .Computing)?
     Ok(facts)
 }
