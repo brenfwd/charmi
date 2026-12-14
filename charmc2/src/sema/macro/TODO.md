@@ -26,11 +26,6 @@ check the result in place of the call.
 - Limits: expansion depth; the cases where macros are not expanded (the specification lists them).
 - `unsafe` inside expansions is attributed to the macro's definition, for the audit.
 
-## Deliberate stubs
-
-- "the parts of a statement or an item as code": `children`, `as_binary` and `as_call` of a statement or an item are not
-  read yet (nodes); owner: `sema/macro`.
-
 ## Invariants
 
 - An expansion is a pure function of the macro's code and the argument tokens.
@@ -65,6 +60,11 @@ syntactic evaluator (`eval`, `value`, `env`, `template`) is gone.  End-to-end te
 `sema/wire` (`macro_test`, `fixtures/macros`, `fixtures/macro_rejects`): the session needs `std.meta`.
 
 ## Left
+
+- **Statement macros bind no names in the caller's block.**  A statement-position expansion is read as a
+  block (`Wanted.Stmts`) and checked as one, so a `let` it writes stays inside it; `children`, `as_binary`
+  and `as_call` of `Ast(.Stmt)` / `Ast(.Item)` read (an expression statement is its expression; `pub` and
+  attributes are looked through).  Module-level item expansions wait for `module_items` (`sema/decl`).
 
 - **Names of the quote operations.**  The host recognises the three `std.meta` functions by path
   (`meta.HOST_FUNCTIONS`, the one table to change); they have `loop {}` bodies only so the installed
