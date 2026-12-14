@@ -152,3 +152,16 @@ Blocking groups found, with minimal repros:
   `fn gen(comptime P: Lat(), p: &mut P) u8 { p.bottom() }` reports "cannot move linear value `p` out from behind a reference"; the same with `const Lat = interface {..}` is clean.
   `analysis/flow/solve` (`Problem(Fact)`) needs it.
 - `backend.lir.lower.push_decimal`, `toolchain.find_libc` and the rest of the survey list were clean on the way here; a further survey after "for over a drain" will name the next.
+
+### rw-stage1c (after "for over a drain" landed)
+
+Probe tooling (not checked in): a directory of symlinks to `charmc2/src/*` with a one-line `zprobe.charmi` (`import a.b.Item`), `charmc2 check zprobe.charmi` there (no
+`unused-import` lint, so no span-rendering stop hides the real one), walking each module's imports to the leaf that stops.
+
+First stop now: `driver.build.compile` -> `analysis.linearity.report` (leaf; also `defers`, `object` through it): **"not implemented: a declaration where a value is expected"**,
+whose node is a `Param` (found with a temporary per-kind message in `sema/body/dispatch.rare_value`).  It does not depend on the file's size or any one method; removing any
+one method of `Reporter` makes the import check clean (the check is lazy), so the trigger is something an import forces, not a single body.
+
+Minimal repro of a neighbouring ICE (a method with a receiver and an interface-bounded comptime parameter): `const Env = interface { fn name(self: &Self) u8 }`,
+`const S = struct { a: u8, pub fn warn(self: &S, comptime E: Env) u8 { 1 } }`, `pub fn main() void {}` gives "internal error: sema.queries.stable: a saved text form that does not read"
+(without `self`, or with `comptime E: type`, it is clean).  `Reporter.consumers/leak/join_help/disagree` have exactly this shape, so this is the likely cause of the stop above.

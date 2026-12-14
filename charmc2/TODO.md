@@ -95,3 +95,11 @@ on both until then)
 
 The full CI passes with the new compiler alone; stage 2 equals stage 3 with either back end building the other;
 the budgets in `PLAN.md` section 3 are met and recorded; no `TODO.md` remains under `charmc2/`.
+
+## Cutover (see `ROADMAP.md` areas 1 and 3)
+
+After the acceptance above: install stage 3 as the compiler; rename `charmc2/` to `compiler/` in one commit
+(manifest, `tests/layers.tsv`, `./x next` commands, `tools/`, `ci.sh`, docs); delete `charmc/` in the next; the
+binary is `charmi`, with no `charmc` alias; the changelog gives each downstream application an inline one-off
+`charmi code fix --rule - <<'EOF'` for each user-visible rename (nothing checked in).  Delete the workaround
+rows, markers and probes at the install.
