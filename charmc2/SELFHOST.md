@@ -465,3 +465,25 @@ Other directories (`charmc test --no-cache charmc2/src/DIR`, one at a time), wha
 6. `cir`: a closure literal with a written inferred set `fn (..) !void { .. }` is T0907 ("written only as the result of a function"); `expect` in such a closure body is then C0003.
 7. `analysis`: "a file outside every source root" (the directory has files that are no test); probe per file.
 8. A file with no `test` block prints nothing (`charmc test base/testctx.charmi`): exit 0, no "0 passed" line.
+
+### rw-s1c
+
+Fixed, each with a regression test (`driver/build/build_test`, `interp/fixtures/memory.cir`):
+
+- A block's result may point at a local of the entry function (`comptime { var pairs ..; &pairs }`): `StorageDead` of an entry-frame local is a no-op (`exec.storage`), the freeze accepts `Local` objects (`freeze.range_of`); a pointer to a callee's local is still `result_dangling` (`memory.cir` `via_ref_local`).
+- `&CONST`, a `comptime { .. }` block and a struct literal as a compile-time argument fold (`generic_call.is_foldable_form`); `xs.len` of a compile-time slice is a repetition count (`ops.folded_length`).
+- A call whose compile-time arguments are locals of the running `comptime` block is instantiated when the block runs (`generic_call.value_argument`, `deferred_function`: a dependent parameter type is read from the arguments before it).
+- `mod.Type.Variant(..)` through a module alias (`call.member_call` uses `case_call_on`); `S.Variant(..)` in a pattern with `S` a type parameter (`check.held_type`); `.A(i) | .B(i)` binds one name (`check.rebound_by_alternative`).
+- `std.meta.build(P, fn (comptime f) { .. })` is implemented (`sema/body/reflect_build.charmi`): the struct literal of `P`, the body checked per field with `f` bound to its `P.fields` row.
+- Trap for the next author: in `sema/pattern/check.charmi` a helper that reads `cx.binding(..)` and returns a value with `?? return` or an `is` test inside a `@noescape cx` function of the recursive cycle makes the whole package fail B0103 (`check_block keeps cx`); a helper taking `cx: &Cx` without `@noescape` that uses `match` is fine.
+
+Stage 1 now passes lowering of nothing yet: `charmc2 build src/main.charmi` reports 50 checker errors (the checker used to stop earlier on the three above).  Groups, with the first site of each:
+
+1. `row takes 5 arguments but 3 were given` (T0101): `cir/func.charmi:423`, `row(&self.locals, id, "..")`: a generic helper with defaults, probably named wrongly resolved.
+2. `?` of `AllocError!X` inside a function returning `Nested!`/`Deep!`/`Stop!` (T0001): `interp/freeze.charmi:158`, `interp/repr.charmi:229`, `sema/tyexpr/{calls,names,walk}`, `sema/decl/lifts:188`, `sema/macro/splice:77-82`: the widening of an error set into a larger union is not applied there.
+3. `.Variant` shorthand not typed (T0002): `types/text.charmi:712,749-760,807-822` (array of tuples with bare variants).
+4. `Ok(..)`/`Err(..)` with no expected type (T0002): `interp/exec.charmi:645,664`.
+5. N0102 `Memory.word` private: `interp/exec.charmi:697`, `interp/intrinsic.charmi:334` (a `pub(package)` field read from a sibling module).
+6. String literal for `&[N]u8` (T0001): `sema/body/defers.charmi:762`, `types/text.charmi:657`.
+7. Others: B0003 `sema/ctx/cx.charmi:1246`; `??` double option `sema/ctx/sources.charmi:199`; `names.charmi:166` (`?(A, B)` for `(A, B)`); `queries/stable.charmi:72` (`i32` for `u8`); `types/layout.charmi:795` (shift by `u32`); unreachable arm `pattern/site.charmi:495`, `queries/cycles.charmi:149`; `T0502` recursive struct `CtorPat` (`pattern/usefulness.charmi:69`, a recursion through a slice).
+8. Not yet reached: lowering, codegen, link, the stage-1 binary and stage 2.

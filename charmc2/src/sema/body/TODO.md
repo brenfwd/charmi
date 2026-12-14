@@ -342,6 +342,9 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "`impl fn` results": not handled yet (job); owner: `sema/body`.
 - "a `$` at the end of a quote": not handled yet (quoted); owner: `sema/body`.
 - "a `$` before this in a quote": not handled yet (quoted); owner: `sema/body`.
+- "`build` with a closure that has no parameter and body": not handled yet (reflect_build); owner: `sema/body`.  (C0102 for a misused `build`.)
+- "`build` with a maker that is no closure written in place": not handled yet (reflect_build); owner: `sema/body`.
+- "`build` with a parameter that is no name": not handled yet (reflect_build); owner: `sema/body`.
 - "a closure bound for a later run-time argument beside explicit type arguments": not handled yet (generic_call); owner: `sema/body`.
 - "a compile-time intrinsic with this result": not handled yet (host_call); owner: `sema/body`.
 - "a compile-time value that is no type, written as a type": not handled yet (block); owner: `sema/body`.
