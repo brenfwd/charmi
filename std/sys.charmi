@@ -22,6 +22,7 @@ import std.mem
 import std.sys.errno_slot
 import std.sys.linux
 import std.sys.macos
+import std.sys.park
 import std.sys.wasi
 import std.target
 import std.testing
@@ -197,32 +198,6 @@ pub(package) extern "c" {
     fn sched_yield() i32
 }
 
-// The POSIX mutexes and condition variables of the parking lot below:
-// small C functions without I/O, so 2048 bytes each, as the other calls a
-// fiber makes; a fiber may be the first to park.
-extern "c" {
-    @stack_hint(2048)
-    fn pthread_mutex_init(m: *mut u8, attr: ?*u8) i32
-    @stack_hint(2048)
-    fn pthread_mutex_lock(m: *mut u8) i32
-    @stack_hint(2048)
-    fn pthread_mutex_unlock(m: *mut u8) i32
-    @stack_hint(2048)
-    fn pthread_condattr_init(attr: *mut u8) i32
-    @stack_hint(2048)
-    fn pthread_condattr_setclock(attr: *mut u8, clock: i32) i32
-    @stack_hint(2048)
-    fn pthread_condattr_destroy(attr: *mut u8) i32
-    @stack_hint(2048)
-    fn pthread_cond_init(c: *mut u8, attr: ?*u8) i32
-    @stack_hint(2048)
-    fn pthread_cond_wait(c: *mut u8, m: *mut u8) i32
-    @stack_hint(2048)
-    fn pthread_cond_timedwait(c: *mut u8, m: *mut u8, deadline: *i64) i32
-    @stack_hint(2048)
-    fn pthread_cond_broadcast(c: *mut u8) i32
-}
-
 /// Adds "change directory to `path`" to the spawn file actions `fa`: C's
 /// `posix_spawn_file_actions_addchdir` when <spawn.h> declares it, else its
 /// `_np` spelling (macOS); returns its result (0 or an error number).
@@ -241,9 +216,9 @@ fn c_layout() *usize
 /// `heap.process_state` declaration (here: lock words below 1024, the parking lot
 /// from 1024, std.heap's process allocator from 10240).
 @intrinsic("heap.process_state")
-fn process_state() *mut u8
+pub(package) fn process_state() *mut u8
 
-fn layout_word(k: usize) usize {
+pub(package) fn layout_word(k: usize) usize {
     // SAFETY: `c_layout` points to six words.
     unsafe { c_layout().add(k).read() }
 }
@@ -379,10 +354,10 @@ pub(package) unsafe fn futex_wait(w: *mut u32, expected: u32, timeout_ns: i64) b
     unsafe {
         match target.os {
             .Macos => macos.futex_wait(w, expected, timeout_ns),
-            .Linux => park_wait(w, expected, timeout_ns),
+            .Linux => park.park_wait(w, expected, timeout_ns),
             // One thread: nothing else can change the word.
             .Wasi => true,
-            .Windows => park_wait(w, expected, timeout_ns),
+            .Windows => park.park_wait(w, expected, timeout_ns),
         }
     }
 }
@@ -395,125 +370,10 @@ pub(package) unsafe fn futex_wake(w: *mut u32, n: i32) void {
     unsafe {
         match target.os {
             .Macos => macos.futex_wake(w, n),
-            .Linux => park_wake(w),
+            .Linux => park.park_wake(w),
             .Wasi => {},
-            .Windows => park_wake(w),
+            .Windows => park.park_wake(w),
         }
-    }
-}
-
-// -- the parking lot -------------------------------------------
-//
-// `futex_wait` / `futex_wake` over POSIX mutexes and condition variables, so
-// std needs no raw system call: PARK_BUCKETS buckets of a `pthread_mutex_t`
-// (at 0) and a `pthread_cond_t` on the monotonic clock (at PARK_HALF), in
-// the process state from byte PARK_AT; an address hashes to its bucket.  A
-// waiter locks the bucket's mutex, re-reads the word and sleeps on the
-// condition only if it still holds `expected`; a waker changes the word
-// first, then locks the same mutex and broadcasts, so no wake-up is lost
-// (the waiter either sees the new value or is already asleep).  Several
-// words may share a bucket: a broadcast wakes their waiters too, which
-// re-check, as after any spurious wake-up.  The buckets are made with
-// `pthread_mutex_init` / `pthread_cond_init` on first use (no C library's
-// static initializer is assumed); the compiler checks the target's types fit PARK_HALF bytes.
-const PARK_AT: usize = 1024
-const PARK_BUCKETS: usize = 64
-const PARK_HALF: usize = 64
-const PARK_STATE_AT: usize = PARK_AT + PARK_BUCKETS * PARK_HALF * 2
-pub(package) const PARK_END: usize = PARK_STATE_AT + 4
-
-fn park_state() *mut u32 {
-    comptime if PARK_STATE_AT + 4 > 16384 {
-        @compile_error("the parking lot does not fit heap.process_state")
-    }
-    // SAFETY: PARK_STATE_AT is inside the 16 KiB, 16-aligned global and a
-    // multiple of 4.
-    unsafe { @bit_cast(*mut u32, process_state().add(PARK_STATE_AT)) }
-}
-
-fn park_bucket(w: *mut u32) *mut u8 {
-    // SAFETY: reading a pointer's bits is defined.
-    let a = unsafe { @bit_cast(usize, w) }
-    let h = ((a >> 2) *% 0x9E3779B97F4A7C15) >> 58
-    // SAFETY: `h < PARK_BUCKETS`, so the bucket is inside the global.
-    unsafe { process_state().add(PARK_AT + h * PARK_HALF * 2) }
-}
-
-// Makes the buckets once: 0 not made, 1 being made, 2 ready.  The use of
-// `sys.c_layout` makes the compiler read the target's pthread sizes, and
-// check they fit PARK_HALF, for every program that can park (F0103
-// otherwise).
-fn park_ready() void {
-    let st = park_state()
-    // SAFETY: `st` is the parking lot's own state word.
-    unsafe {
-        if atomic_load(u32, st, ACQUIRE) == 2 { return }
-        let _ = layout_word(4).max(layout_word(5))
-        if atomic_cmpxchg(u32, st, 0, 1, ACQUIRE, ACQUIRE) == 0 {
-            var attr: [8]u64 = [0u64] ** 8
-            let ap = @bit_cast(*mut u8, &mut attr as *mut [8]u64)
-            let have_attr = pthread_condattr_init(ap) == 0
-            if have_attr { let _ = pthread_condattr_setclock(ap, CLOCK_MONOTONIC) }
-            for i in 0..PARK_BUCKETS {
-                let b = process_state().add(PARK_AT + i * PARK_HALF * 2)
-                let _ = pthread_mutex_init(b, null)
-                if have_attr {
-                    let _ = pthread_cond_init(b.add(PARK_HALF), Some(@bit_cast(*u8, ap)))
-                } else {
-                    let _ = pthread_cond_init(b.add(PARK_HALF), null)
-                }
-            }
-            if have_attr { let _ = pthread_condattr_destroy(ap) }
-            atomic_store(u32, st, 2, RELEASE)
-            return
-        }
-        while atomic_load(u32, st, ACQUIRE) != 2 { yield_now() }
-    }
-}
-
-// SAFETY: `w` is a valid, aligned `u32` other threads change atomically
-unsafe fn park_wait(w: *mut u32, expected: u32, timeout_ns: i64) bool {
-    park_ready()
-    let b = park_bucket(w)
-    var deadline: [_]i64 = [0, 0]
-    if timeout_ns >= 0 {
-        // SAFETY: `deadline` is a writable `struct timespec`.
-        let _ = unsafe {
-            clock_gettime(CLOCK_MONOTONIC, @bit_cast(*mut i64, &mut deadline as *mut [2]i64))
-        }
-        let ns = deadline[1].saturating_add(timeout_ns % 1000000000)
-        deadline[0] = deadline[0]
-            .saturating_add(timeout_ns / 1000000000)
-            .saturating_add(ns / 1000000000)
-        deadline[1] = ns % 1000000000
-    }
-    var timed_out = false
-    // SAFETY: the bucket's mutex and condition were made by `park_ready`;
-    // `w` is the caller's valid word; `deadline` a valid timespec.
-    unsafe {
-        let _ = pthread_mutex_lock(b)
-        if atomic_load(u32, w, SEQ_CST) == expected {
-            if timeout_ns < 0 {
-                let _ = pthread_cond_wait(b.add(PARK_HALF), b)
-            } else {
-                let dp = @bit_cast(*i64, &deadline as *[2]i64)
-                timed_out = pthread_cond_timedwait(b.add(PARK_HALF), b, dp) == ETIMEDOUT
-            }
-        }
-        let _ = pthread_mutex_unlock(b)
-    }
-    not timed_out
-}
-
-// SAFETY: `w` is a valid, aligned `u32`
-unsafe fn park_wake(w: *mut u32) void {
-    park_ready()
-    let b = park_bucket(w)
-    // SAFETY: as in `park_wait`.
-    unsafe {
-        let _ = pthread_mutex_lock(b)
-        let _ = pthread_cond_broadcast(b.add(PARK_HALF))
-        let _ = pthread_mutex_unlock(b)
     }
 }
 
@@ -637,22 +497,29 @@ pub(package) const MAP_PRIVATE: i32 = 2
 pub(package) const MAP_ANONYMOUS: i32 = match target.os {
     .Macos => macos.MAP_ANON,
     .Linux => linux.MAP_ANONYMOUS,
-    .Windows | .Wasi => linux.MAP_ANONYMOUS,
+    .Windows => linux.MAP_ANONYMOUS,
+    .Wasi => linux.MAP_ANONYMOUS,
 }
 
 // -- files (the same on Linux and macOS unless selected) ----------------------
 
 pub(package) const O_RDONLY: i32 = match target.os {
     .Wasi => wasi.O_RDONLY,
-    .Linux | .Macos | .Windows => 0,
+    .Macos => 0,
+    .Linux => 0,
+    .Windows => 0,
 }
 pub(package) const O_WRONLY: i32 = match target.os {
     .Wasi => wasi.O_WRONLY,
-    .Linux | .Macos | .Windows => 1,
+    .Macos => 1,
+    .Linux => 1,
+    .Windows => 1,
 }
 pub(package) const O_RDWR: i32 = match target.os {
     .Wasi => wasi.O_RDWR,
-    .Linux | .Macos | .Windows => 2,
+    .Macos => 2,
+    .Linux => 2,
+    .Windows => 2,
 }
 pub(package) const O_CREAT: i32 = match target.os {
     .Macos => macos.O_CREAT,
@@ -723,15 +590,21 @@ pub(package) const DIRENT_NAME: usize = match target.os {
 }
 pub(package) const DT_DIR: u8 = match target.os {
     .Wasi => wasi.DT_DIR,
-    .Linux | .Macos | .Windows => 4,
+    .Macos => 4,
+    .Linux => 4,
+    .Windows => 4,
 }
 pub(package) const DT_REG: u8 = match target.os {
     .Wasi => wasi.DT_REG,
-    .Linux | .Macos | .Windows => 8,
+    .Macos => 8,
+    .Linux => 8,
+    .Windows => 8,
 }
 pub(package) const DT_LNK: u8 = match target.os {
     .Wasi => wasi.DT_LNK,
-    .Linux | .Macos | .Windows => 10,
+    .Macos => 10,
+    .Linux => 10,
+    .Windows => 10,
 }
 
 pub(package) const SIGKILL: i32 = 9
@@ -740,7 +613,9 @@ pub(package) const SIGPIPE: i32 = 13
 pub(package) const WNOHANG: i32 = 1
 pub(package) const CLOCK_REALTIME: i32 = match target.os {
     .Wasi => wasi.CLOCK_REALTIME,
-    .Linux | .Macos | .Windows => 0,
+    .Macos => 0,
+    .Linux => 0,
+    .Windows => 0,
 }
 pub(package) const CLOCK_MONOTONIC: i32 = match target.os {
     .Macos => macos.CLOCK_MONOTONIC,
@@ -757,7 +632,8 @@ pub(package) const AF_UNIX: i32 = 1
 pub(package) const AF_INET6: i32 = match target.os {
     .Macos => macos.AF_INET6,
     .Linux => linux.AF_INET6,
-    .Windows | .Wasi => linux.AF_INET6,
+    .Windows => linux.AF_INET6,
+    .Wasi => linux.AF_INET6,
 }
 pub(package) const SOCK_STREAM: i32 = 1
 pub(package) const SOCK_DGRAM: i32 = 2
@@ -768,53 +644,65 @@ pub(package) const TCP_NODELAY: i32 = 1
 pub(package) const IPV6_V6ONLY: i32 = match target.os {
     .Macos => macos.IPV6_V6ONLY,
     .Linux => linux.IPV6_V6ONLY,
-    .Windows | .Wasi => linux.IPV6_V6ONLY,
+    .Windows => linux.IPV6_V6ONLY,
+    .Wasi => linux.IPV6_V6ONLY,
 }
 pub(package) const SOL_SOCKET: i32 = match target.os {
     .Macos => macos.SOL_SOCKET,
     .Linux => linux.SOL_SOCKET,
-    .Windows | .Wasi => linux.SOL_SOCKET,
+    .Windows => linux.SOL_SOCKET,
+    .Wasi => linux.SOL_SOCKET,
 }
 pub(package) const SO_REUSEADDR: i32 = match target.os {
     .Macos => macos.SO_REUSEADDR,
     .Linux => linux.SO_REUSEADDR,
-    .Windows | .Wasi => linux.SO_REUSEADDR,
+    .Windows => linux.SO_REUSEADDR,
+    .Wasi => linux.SO_REUSEADDR,
 }
 pub(package) const SO_ERROR: i32 = match target.os {
     .Macos => macos.SO_ERROR,
     .Linux => linux.SO_ERROR,
-    .Windows | .Wasi => linux.SO_ERROR,
+    .Windows => linux.SO_ERROR,
+    .Wasi => linux.SO_ERROR,
 }
 pub(package) const SO_BROADCAST: i32 = match target.os {
     .Macos => macos.SO_BROADCAST,
     .Linux => linux.SO_BROADCAST,
-    .Windows | .Wasi => linux.SO_BROADCAST,
+    .Windows => linux.SO_BROADCAST,
+    .Wasi => linux.SO_BROADCAST,
 }
 pub(package) const SO_RCVTIMEO: i32 = match target.os {
     .Macos => macos.SO_RCVTIMEO,
     .Linux => linux.SO_RCVTIMEO,
-    .Windows | .Wasi => linux.SO_RCVTIMEO,
+    .Windows => linux.SO_RCVTIMEO,
+    .Wasi => linux.SO_RCVTIMEO,
 }
 pub(package) const SO_SNDTIMEO: i32 = match target.os {
     .Macos => macos.SO_SNDTIMEO,
     .Linux => linux.SO_SNDTIMEO,
-    .Windows | .Wasi => linux.SO_SNDTIMEO,
+    .Windows => linux.SO_SNDTIMEO,
+    .Wasi => linux.SO_SNDTIMEO,
 }
 pub(package) const MSG_TRUNC: i32 = match target.os {
     .Macos => macos.MSG_TRUNC,
     .Linux => linux.MSG_TRUNC,
-    .Windows | .Wasi => linux.MSG_TRUNC,
+    .Windows => linux.MSG_TRUNC,
+    .Wasi => linux.MSG_TRUNC,
 }
 pub(package) const SHUT_RD: i32 = 0
 pub(package) const SHUT_WR: i32 = 1
 pub(package) const SHUT_RDWR: i32 = 2
 pub(package) const F_GETFL: i32 = match target.os {
     .Wasi => wasi.F_GETFL,
-    .Linux | .Macos | .Windows => 3,
+    .Macos => 3,
+    .Linux => 3,
+    .Windows => 3,
 }
 pub(package) const F_SETFL: i32 = match target.os {
     .Wasi => wasi.F_SETFL,
-    .Linux | .Macos | .Windows => 4,
+    .Macos => 4,
+    .Linux => 4,
+    .Windows => 4,
 }
 // `struct sockaddr_in` / `sockaddr_in6` sizes (the same on both).
 pub(package) const SOCKADDR_IN_SIZE: u32 = 16
@@ -824,52 +712,62 @@ pub(package) const SOCKADDR_IN6_SIZE: u32 = 28
 pub(package) const EAI_BADFLAGS: i32 = match target.os {
     .Macos => macos.EAI_BADFLAGS,
     .Linux => linux.EAI_BADFLAGS,
-    .Windows | .Wasi => linux.EAI_BADFLAGS,
+    .Windows => linux.EAI_BADFLAGS,
+    .Wasi => linux.EAI_BADFLAGS,
 }
 pub(package) const EAI_NONAME: i32 = match target.os {
     .Macos => macos.EAI_NONAME,
     .Linux => linux.EAI_NONAME,
-    .Windows | .Wasi => linux.EAI_NONAME,
+    .Windows => linux.EAI_NONAME,
+    .Wasi => linux.EAI_NONAME,
 }
 pub(package) const EAI_AGAIN: i32 = match target.os {
     .Macos => macos.EAI_AGAIN,
     .Linux => linux.EAI_AGAIN,
-    .Windows | .Wasi => linux.EAI_AGAIN,
+    .Windows => linux.EAI_AGAIN,
+    .Wasi => linux.EAI_AGAIN,
 }
 pub(package) const EAI_FAIL: i32 = match target.os {
     .Macos => macos.EAI_FAIL,
     .Linux => linux.EAI_FAIL,
-    .Windows | .Wasi => linux.EAI_FAIL,
+    .Windows => linux.EAI_FAIL,
+    .Wasi => linux.EAI_FAIL,
 }
 pub(package) const EAI_NODATA: i32 = match target.os {
     .Macos => macos.EAI_NODATA,
     .Linux => linux.EAI_NODATA,
-    .Windows | .Wasi => linux.EAI_NODATA,
+    .Windows => linux.EAI_NODATA,
+    .Wasi => linux.EAI_NODATA,
 }
 pub(package) const EAI_FAMILY: i32 = match target.os {
     .Macos => macos.EAI_FAMILY,
     .Linux => linux.EAI_FAMILY,
-    .Windows | .Wasi => linux.EAI_FAMILY,
+    .Windows => linux.EAI_FAMILY,
+    .Wasi => linux.EAI_FAMILY,
 }
 pub(package) const EAI_SERVICE: i32 = match target.os {
     .Macos => macos.EAI_SERVICE,
     .Linux => linux.EAI_SERVICE,
-    .Windows | .Wasi => linux.EAI_SERVICE,
+    .Windows => linux.EAI_SERVICE,
+    .Wasi => linux.EAI_SERVICE,
 }
 pub(package) const EAI_ADDRFAMILY: i32 = match target.os {
     .Macos => macos.EAI_ADDRFAMILY,
     .Linux => linux.EAI_ADDRFAMILY,
-    .Windows | .Wasi => linux.EAI_ADDRFAMILY,
+    .Windows => linux.EAI_ADDRFAMILY,
+    .Wasi => linux.EAI_ADDRFAMILY,
 }
 pub(package) const EAI_MEMORY: i32 = match target.os {
     .Macos => macos.EAI_MEMORY,
     .Linux => linux.EAI_MEMORY,
-    .Windows | .Wasi => linux.EAI_MEMORY,
+    .Windows => linux.EAI_MEMORY,
+    .Wasi => linux.EAI_MEMORY,
 }
 pub(package) const EAI_SYSTEM: i32 = match target.os {
     .Macos => macos.EAI_SYSTEM,
     .Linux => linux.EAI_SYSTEM,
-    .Windows | .Wasi => linux.EAI_SYSTEM,
+    .Windows => linux.EAI_SYSTEM,
+    .Wasi => linux.EAI_SYSTEM,
 }
 pub(package) const ADDRINFO_SIZE: usize = 48
 
@@ -881,87 +779,129 @@ pub(package) const PATH_MAX: usize = 4096
 // selected per OS.
 pub(package) const EPERM: i32 = match target.os {
     .Wasi => wasi.EPERM,
-    .Linux | .Macos | .Windows => 1,
+    .Macos => 1,
+    .Linux => 1,
+    .Windows => 1,
 }
 pub(package) const ENOENT: i32 = match target.os {
     .Wasi => wasi.ENOENT,
-    .Linux | .Macos | .Windows => 2,
+    .Macos => 2,
+    .Linux => 2,
+    .Windows => 2,
 }
 pub(package) const ESRCH: i32 = match target.os {
     .Wasi => wasi.ESRCH,
-    .Linux | .Macos | .Windows => 3,
+    .Macos => 3,
+    .Linux => 3,
+    .Windows => 3,
 }
 pub(package) const EINTR: i32 = match target.os {
     .Wasi => wasi.EINTR,
-    .Linux | .Macos | .Windows => 4,
+    .Macos => 4,
+    .Linux => 4,
+    .Windows => 4,
 }
 pub(package) const EIO: i32 = match target.os {
     .Wasi => wasi.EIO,
-    .Linux | .Macos | .Windows => 5,
+    .Macos => 5,
+    .Linux => 5,
+    .Windows => 5,
 }
 pub(package) const EBADF: i32 = match target.os {
     .Wasi => wasi.EBADF,
-    .Linux | .Macos | .Windows => 9,
+    .Macos => 9,
+    .Linux => 9,
+    .Windows => 9,
 }
 pub(package) const ECHILD: i32 = match target.os {
     .Wasi => wasi.ECHILD,
-    .Linux | .Macos | .Windows => 10,
+    .Macos => 10,
+    .Linux => 10,
+    .Windows => 10,
 }
 pub(package) const ENOMEM: i32 = match target.os {
     .Wasi => wasi.ENOMEM,
-    .Linux | .Macos | .Windows => 12,
+    .Macos => 12,
+    .Linux => 12,
+    .Windows => 12,
 }
 pub(package) const EACCES: i32 = match target.os {
     .Wasi => wasi.EACCES,
-    .Linux | .Macos | .Windows => 13,
+    .Macos => 13,
+    .Linux => 13,
+    .Windows => 13,
 }
 pub(package) const EBUSY: i32 = match target.os {
     .Wasi => wasi.EBUSY,
-    .Linux | .Macos | .Windows => 16,
+    .Macos => 16,
+    .Linux => 16,
+    .Windows => 16,
 }
 pub(package) const EEXIST: i32 = match target.os {
     .Wasi => wasi.EEXIST,
-    .Linux | .Macos | .Windows => 17,
+    .Macos => 17,
+    .Linux => 17,
+    .Windows => 17,
 }
 pub(package) const EXDEV: i32 = match target.os {
     .Wasi => wasi.EXDEV,
-    .Linux | .Macos | .Windows => 18,
+    .Macos => 18,
+    .Linux => 18,
+    .Windows => 18,
 }
 pub(package) const ENOTDIR: i32 = match target.os {
     .Wasi => wasi.ENOTDIR,
-    .Linux | .Macos | .Windows => 20,
+    .Macos => 20,
+    .Linux => 20,
+    .Windows => 20,
 }
 pub(package) const EISDIR: i32 = match target.os {
     .Wasi => wasi.EISDIR,
-    .Linux | .Macos | .Windows => 21,
+    .Macos => 21,
+    .Linux => 21,
+    .Windows => 21,
 }
 pub(package) const EINVAL: i32 = match target.os {
     .Wasi => wasi.EINVAL,
-    .Linux | .Macos | .Windows => 22,
+    .Macos => 22,
+    .Linux => 22,
+    .Windows => 22,
 }
 pub(package) const ENFILE: i32 = match target.os {
     .Wasi => wasi.ENFILE,
-    .Linux | .Macos | .Windows => 23,
+    .Macos => 23,
+    .Linux => 23,
+    .Windows => 23,
 }
 pub(package) const EMFILE: i32 = match target.os {
     .Wasi => wasi.EMFILE,
-    .Linux | .Macos | .Windows => 24,
+    .Macos => 24,
+    .Linux => 24,
+    .Windows => 24,
 }
 pub(package) const ETXTBSY: i32 = match target.os {
     .Wasi => wasi.ETXTBSY,
-    .Linux | .Macos | .Windows => 26,
+    .Macos => 26,
+    .Linux => 26,
+    .Windows => 26,
 }
 pub(package) const ENOSPC: i32 = match target.os {
     .Wasi => wasi.ENOSPC,
-    .Linux | .Macos | .Windows => 28,
+    .Macos => 28,
+    .Linux => 28,
+    .Windows => 28,
 }
 pub(package) const EROFS: i32 = match target.os {
     .Wasi => wasi.EROFS,
-    .Linux | .Macos | .Windows => 30,
+    .Macos => 30,
+    .Linux => 30,
+    .Windows => 30,
 }
 pub(package) const EPIPE: i32 = match target.os {
     .Wasi => wasi.EPIPE,
-    .Linux | .Macos | .Windows => 32,
+    .Macos => 32,
+    .Linux => 32,
+    .Windows => 32,
 }
 /// `getcwd`'s "buffer too small" (the same on Linux and macOS; WASI never reaches it).
 pub(package) const ERANGE: i32 = 34
@@ -1048,12 +988,14 @@ const NO_ERRNO: i32 = 0 - 1  // no OS's errno: a constant a target lacks matches
 pub(package) const EAFNOSUPPORT: i32 = match target.os {
     .Macos => macos.EAFNOSUPPORT,
     .Wasi => wasi.EAFNOSUPPORT,
-    .Linux | .Windows => linux.EAFNOSUPPORT,
+    .Linux => linux.EAFNOSUPPORT,
+    .Windows => linux.EAFNOSUPPORT,
 }
 pub(package) const EHOSTDOWN: i32 = match target.os {
     .Macos => macos.EHOSTDOWN,
     .Wasi => NO_ERRNO,  // WASI has none
-    .Linux | .Windows => linux.EHOSTDOWN,
+    .Linux => linux.EHOSTDOWN,
+    .Windows => linux.EHOSTDOWN,
 }
 
 // -- per-OS calls ------------------------------------------------------------------
@@ -1087,7 +1029,8 @@ pub(package) unsafe fn pipe_cloexec(fds: *mut i32) i32 {
         match target.os {
             .Macos => macos.pipe_cloexec(fds),
             .Linux => linux.pipe_cloexec(fds),
-            .Windows | .Wasi => linux.pipe_cloexec(fds),
+            .Windows => linux.pipe_cloexec(fds),
+            .Wasi => linux.pipe_cloexec(fds),
         }
     }
     fd_lock_give(taken)
@@ -1102,7 +1045,8 @@ pub(package) fn socket_fd(family: i32, kind: i32, protocol: i32, nonblocking: bo
     let r = match target.os {
         .Macos => macos.socket_fd(family, kind, protocol, nonblocking),
         .Linux => linux.socket_fd(family, kind, protocol, nonblocking),
-        .Windows | .Wasi => linux.socket_fd(family, kind, protocol, nonblocking),
+        .Windows => linux.socket_fd(family, kind, protocol, nonblocking),
+        .Wasi => linux.socket_fd(family, kind, protocol, nonblocking),
     }
     fd_lock_give(taken)
     r
@@ -1138,7 +1082,8 @@ pub(package) fn send_flags() i32 {
     match target.os {
         .Macos => macos.send_flags(),
         .Linux => linux.send_flags(),
-        .Windows | .Wasi => linux.send_flags(),
+        .Windows => linux.send_flags(),
+        .Wasi => linux.send_flags(),
     }
 }
 
@@ -1149,7 +1094,8 @@ pub(package) fn sockaddr_head(family: i32, len: u32) u16 {
     match target.os {
         .Macos => macos.sockaddr_head(family, len),
         .Linux => linux.sockaddr_head(family, len),
-        .Windows | .Wasi => linux.sockaddr_head(family, len),
+        .Windows => linux.sockaddr_head(family, len),
+        .Wasi => linux.sockaddr_head(family, len),
     }
 }
 
@@ -1158,7 +1104,8 @@ pub(package) fn sockaddr_family(head: u16) i32 {
     match target.os {
         .Macos => macos.sockaddr_family(head),
         .Linux => linux.sockaddr_family(head),
-        .Windows | .Wasi => linux.sockaddr_family(head),
+        .Windows => linux.sockaddr_family(head),
+        .Wasi => linux.sockaddr_family(head),
     }
 }
 
@@ -1204,7 +1151,7 @@ pub(package) fn cwd_into(buf: *mut u8, len: usize) isize {
             set_errno(ENOSYS)
             -1
         },
-        .Linux | .Macos | .Windows => {
+        .Macos | .Linux | .Windows => {
             // SAFETY: the caller's `buf` holds `len` writable bytes.
             if unsafe { getcwd(buf, len) }.is_none() { return -1 }
             var n: usize = 0
@@ -1223,7 +1170,9 @@ pub(package) fn change_dir(path: *u8) i32 {
             -1
         },
         // SAFETY: the caller passes a NUL-terminated path.
-        .Linux | .Macos | .Windows => unsafe { chdir(path) },
+        .Macos => unsafe { chdir(path) },
+        .Linux => unsafe { chdir(path) },
+        .Windows => unsafe { chdir(path) },
     }
 }
 
@@ -1374,13 +1323,16 @@ pub(package) unsafe fn load_word(a: usize) usize {
 /// ENOMEM, so WASI asks for 16 MiB at a time.
 pub(package) const MAX_RW: usize = match target.os {
     .Wasi => 16777216,
-    .Linux | .Macos | .Windows => 0x7ffff000,
+    .Macos => 0x7ffff000,
+    .Linux => 0x7ffff000,
+    .Windows => 0x7ffff000,
 }
 
 /// The size of a C pointer: 8, or 4 on wasm32 (argv / envp slots).
 pub(package) const PTR_SIZE: usize = match target.arch {
     .Wasm32 => 4,
-    .X86_64 | .Aarch64 => 8,
+    .X86_64 => 8,
+    .Aarch64 => 8,
 }
 
 /// Ends the process at once with `status` (exit_group): no atexit
@@ -1412,7 +1364,8 @@ pub(package) fn page_size() usize {
     let fallback: usize = match target.os {
         .Macos => 16384,
         .Linux => 4096,
-        .Windows | .Wasi => 4096,
+        .Windows => 4096,
+        .Wasi => 4096,
     }
     if n <= 0 { return fallback }
     usize.try_from(n) ?? fallback
