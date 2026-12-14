@@ -29,6 +29,9 @@
   becomes a made-up number.  Return the error (`?? return Err(ctx.bug(..))`) or let the language trap.  Only a
   numeric literal after `??` is flagged: a named bound (`?? u64.MAX`, `?? NEVER`) is a saturating conversion that
   says what it does, a block or `return` handles the miss, and flagging those would rewrite sound code.
+- enum-wildcard: a `_ =>` arm in a `match` over a declared enum that stands for at most four variants: a variant
+  added later falls into the wildcard with no compile error.  List the remaining variants.  A wildcard over five
+  or more is a deliberate "any other kind" (see `enum_wildcards`) and is not flagged.
 
 Each rule is precise enough that every hit is a real fix: there is no baseline and no allowlist.
 `charmc2/src/lint/TODO.md` has the matching `charmi lint` rules.
@@ -65,6 +68,12 @@ BYTE_HELPER = re.compile(
 )
 ASCII_HOME = "ascii.charmi"
 CHECKED_FALLBACK = re.compile(r"(?:\bchecked_\w+|\btry_from)\([^;]*\)\s*\?\?\s*-?\d")
+ENUM_ARM = re.compile(r"^\s*\.[A-Z]\w*")
+ARM_VARIANT = re.compile(r"(?:^|\|)\s*\.([A-Z]\w*)")
+ENUM_DECL = re.compile(r"\bconst\s+\w+\s*=\s*(?:linear\s+)?enum\b[^{;]*\{")
+WILDCARD_MAX = 4
+MIN_ARMS = 2
+WILDCARD_ARM = re.compile(r"^(\s*)_\s*=>")
 PRIMITIVES = {"u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64"}
 
 
@@ -201,6 +210,74 @@ def checked_fallbacks(lines: list[str]) -> list[int]:
     """The line numbers of a checked or fallible conversion whose failure is replaced by a value."""
     return [number for number, line in enumerate(lines, 1) if CHECKED_FALLBACK.search(line.split("//", 1)[0])]
 
+@functools.cache
+def enum_variants() -> list[frozenset[str]]:
+    """The variant-name set of every `enum` declared under the scanned roots (names are not unique, so a list)."""
+    sets: list[frozenset[str]] = []
+    for root in (SOURCES, STD):
+        for folder, _, files in os.walk(root):
+            for name in sorted(files):
+                if name.endswith(".charmi"):
+                    with open(os.path.join(folder, name), encoding="utf-8") as f:
+                        sets += declared_enums(f.read())
+    return sets
+
+
+def declared_enums(text: str) -> list[frozenset[str]]:
+    """The variant names of each `enum { .. }` declaration in `text` (comments ignored)."""
+    text = re.sub(r"//[^\n]*", "", text)
+    out: list[frozenset[str]] = []
+    for head in ENUM_DECL.finditer(text):
+        depth, item, names, at = 1, "", set(), head.end()
+        while depth and at < len(text):
+            char = text[at]
+            depth += char in "{([" and 1 or -(char in "})]")
+            if depth == 1 and char == "," or depth == 0:
+                first = re.match(r"\s*([A-Z]\w*)", item)
+                if first:
+                    names.add(first.group(1))
+                item = ""
+            else:
+                item += char
+            at += 1
+        out.append(frozenset(names))
+    return out
+
+
+def arm_variants(lines: list[str], number: int, indent: int) -> set[str]:
+    """The variants named by the arms at `indent` above line `number` (1-based) in the same `match`."""
+    names: set[str] = set()
+    for before in reversed(lines[: number - 1]):
+        width = len(before) - len(before.lstrip())
+        if not before.strip() or width > indent:
+            continue
+        if width < indent:
+            break
+        if ENUM_ARM.match(before):
+            names.update(ARM_VARIANT.findall(before.split("=>")[0]))
+    return names
+
+
+def enum_wildcards(lines: list[str], enums: list[frozenset[str]] | None = None) -> list[int]:
+    """The line numbers of a `_ =>` arm that stands for at most `WILDCARD_MAX` variants of the enum matched.
+
+    The enum is the declared one(s) holding every variant the other arms name; when several declare them all, each
+    must pass.  A wildcard over more variants is a deliberate "any other kind" (a token kind, an operation, a type
+    key): listing dozens of variants hides the arms that matter.  A match with one variant arm and a wildcard
+    (`.Task(t) => Some(t), _ => None`) tests that one variant, as `is` and `let .. else` do: not flagged.  `Option`, `Result` and match over tuples or numbers name no declared enum."""
+    sets = enum_variants() if enums is None else enums
+    found: list[int] = []
+    for number, line in enumerate(lines, 1):
+        wild = WILDCARD_ARM.match(line)
+        if not wild:
+            continue
+        names = arm_variants(lines, number, len(wild.group(1)))
+        owners = [declared for declared in sets if len(names) >= MIN_ARMS and names <= declared]
+        if owners and all(len(declared - names) <= WILDCARD_MAX for declared in owners):
+            found.append(number)
+    return found
+
+
 RULES = {
     "vacuous-test": vacuous_tests,
     "typed-variant-names": typed_variant_names,
@@ -210,6 +287,7 @@ RULES = {
     "get-fallback": get_fallbacks,
     "byte-helper-copy": byte_helper_copies,
     "checked-fallback": checked_fallbacks,
+    "enum-wildcard": enum_wildcards,
 }
 
 
@@ -368,6 +446,42 @@ class Detection(unittest.TestCase):
             "    // a.checked_add(b) ?? 0",
         ]
         self.assertEqual(checked_fallbacks(text), [1, 2])
+    def test_enum_wildcard(self) -> None:
+        text = [
+            "    match k {",
+            "        .A => 1,",
+            "        _ => 2,",
+            "    }",
+            "    match n {",
+            "        0 => 1,",
+            "        _ => 2,",
+            "    }",
+            "    match o {",
+            "        .B => {",
+            "            match n {",
+            "                _ => 1,",
+            "            }",
+            "        }",
+            "    }",
+            "    match big {",
+            "        .A | .B => 1,",
+            "        _ => 2,",
+            "    }",
+            "    match one {",
+            "        .A => 1,",
+            "        _ => 2,",
+            "    }",
+            "    match opt {",
+            "        .Some(x) => x,",
+            "        _ => 0,",
+            "    }",
+        ]
+        small = frozenset({"A", "B", "C"})
+        large = frozenset({"A", "B", "C", "D", "E", "F", "G"})
+        self.assertEqual(enum_wildcards(text, [small]), [18])
+        self.assertEqual(enum_wildcards(text, [small, large]), [])
+        self.assertEqual(enum_wildcards(text, [large]), [])
+        self.assertEqual(declared_enums("const K = enum(u8) {\n    A, // (x\n    B(u8),\n    C { n: u8 },\n}"), [small])
 
 if __name__ == "__main__":
     unittest.main()
