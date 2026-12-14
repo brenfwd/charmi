@@ -29,6 +29,8 @@
   becomes a made-up number.  Return the error (`?? return Err(ctx.bug(..))`) or let the language trap.  Only a
   numeric literal after `??` is flagged: a named bound (`?? u64.MAX`, `?? NEVER`) is a saturating conversion that
   says what it does, a block or `return` handles the miss, and flagging those would rewrite sound code.
+- enum-wildcard: a `_ =>` arm in a `match` whose other arms are `.Variant` patterns: a variant added later falls into
+  the wildcard with no compile error.  List the remaining variants.
 
 Each rule is precise enough that every hit is a real fix: there is no baseline and no allowlist.
 `charmc2/src/lint/TODO.md` has the matching `charmi lint` rules.
@@ -65,6 +67,8 @@ BYTE_HELPER = re.compile(
 )
 ASCII_HOME = "ascii.charmi"
 CHECKED_FALLBACK = re.compile(r"(?:\bchecked_\w+|\btry_from)\([^;]*\)\s*\?\?\s*-?\d")
+ENUM_ARM = re.compile(r"^\s*\.[A-Z]\w*")
+WILDCARD_ARM = re.compile(r"^(\s*)_\s*=>")
 PRIMITIVES = {"u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64"}
 
 
@@ -201,6 +205,25 @@ def checked_fallbacks(lines: list[str]) -> list[int]:
     """The line numbers of a checked or fallible conversion whose failure is replaced by a value."""
     return [number for number, line in enumerate(lines, 1) if CHECKED_FALLBACK.search(line.split("//", 1)[0])]
 
+def enum_wildcards(lines: list[str]) -> list[int]:
+    """The line numbers of a `_ =>` arm with a `.Variant` arm at the same indent in the same `match`."""
+    found: list[int] = []
+    for number, line in enumerate(lines, 1):
+        wild = WILDCARD_ARM.match(line)
+        if not wild:
+            continue
+        indent = len(wild.group(1))
+        for before in reversed(lines[: number - 1]):
+            if not before.strip():
+                continue
+            width = len(before) - len(before.lstrip())
+            if width < indent:
+                break
+            if width == indent and ENUM_ARM.match(before) and "=>" in before:
+                found.append(number)
+                break
+    return found
+
 RULES = {
     "vacuous-test": vacuous_tests,
     "typed-variant-names": typed_variant_names,
@@ -210,6 +233,7 @@ RULES = {
     "get-fallback": get_fallbacks,
     "byte-helper-copy": byte_helper_copies,
     "checked-fallback": checked_fallbacks,
+    "enum-wildcard": enum_wildcards,
 }
 
 
@@ -368,6 +392,25 @@ class Detection(unittest.TestCase):
             "    // a.checked_add(b) ?? 0",
         ]
         self.assertEqual(checked_fallbacks(text), [1, 2])
+    def test_enum_wildcard(self) -> None:
+        text = [
+            "    match k {",
+            "        .A => 1,",
+            "        _ => 2,",
+            "    }",
+            "    match n {",
+            "        0 => 1,",
+            "        _ => 2,",
+            "    }",
+            "    match o {",
+            "        .B => {",
+            "            match n {",
+            "                _ => 1,",
+            "            }",
+            "        }",
+            "    }",
+        ]
+        self.assertEqual(enum_wildcards(text), [3])
 
 if __name__ == "__main__":
     unittest.main()
