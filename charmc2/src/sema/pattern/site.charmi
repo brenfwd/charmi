@@ -49,6 +49,8 @@ import sema.tt.ids.DecId
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
 import sema.tt.ids.PatId
+import sema.tt.node.Agg
+import sema.tt.node.Aggregate
 import sema.tt.node.Arm
 import sema.tt.node.Block
 import sema.tt.node.Both
@@ -56,6 +58,7 @@ import sema.tt.node.Let
 import sema.tt.node.LetPat
 import sema.tt.node.Load
 import sema.tt.node.Match
+import sema.tt.node.Part
 import sema.tt.node.Payload
 import sema.tt.node.Test
 import sema.tt.node.Use
@@ -401,7 +404,11 @@ fn check_arms(
         written.push(pat_at)?
         let body_want = arm_expect(cx, want, first, body_at)
         let body = cx.value(body_at, body_want)?
-        if first is None and is_shaped(cx, cx.tree().ty(body)) { first = Some(cx.tree().ty(body)) }
+        if first is None and
+            is_shaped(cx, cx.tree().ty(body)) and
+            not is_open_result(cx, cx.tree().ty(body)) {
+            first = Some(cx.tree().ty(body))
+        }
         bodies.push(body)?
     }
     Ok(true)
@@ -423,7 +430,28 @@ fn arm_expect(cx: &Cx, want: Expect, first: ?TypeId, at: Node) Expect {
     if first is Some(ty) and is_untyped_variant(cx.source().syntax, at) {
         return Expect.init(ty, Why.rule(.Arm))
     }
+    if is_bare_result(cx.source().syntax, at) { return Expect { ty: None, why: Why.rule(.Arm) } }
     Expect.infer()
+}
+
+// Whether `ty` is the result of a bare `Ok(..)` or `Err(..)` arm: one side is still open.
+fn is_open_result(cx: &Cx, ty: TypeId) bool {
+    let .ErrorUnion(pair) = cx.pool().type_key(ty) else { return false }
+    pair.err == NEVER or pair.ok == NEVER
+}
+
+// Whether the arm body `at` is `Ok(..)` or `Err(..)`, alone or as the tail of a block.
+fn is_bare_result(syn: Syntax, at: Node) bool {
+    var tail = at
+    if syn.kind(at) == .Block {
+        var each = syn.children(at)
+        while each.next() is Some(child) { tail = child }
+    }
+    if syn.kind(tail) != .Call { return false }
+    let Some(callee) = syn.child(tail, 0) else { return false }
+    if syn.kind(callee) != .Name { return false }
+    let word = syn.token_text(syn.main_token(callee))
+    word == "Ok" or word == "Err"
 }
 
 // Whether the arm body `at` is a variant written without its type (`.V`, `.V(x)`, `None`, `Ok(..)`,
@@ -450,6 +478,7 @@ fn join_arms(@noescape cx: &mut Cx, want: Expect, bodies: &mut List(NodeId)) Sto
         }
         return Ok(if bodies.is_empty() { expected } else { NEVER })
     }
+    close_open_results(cx, bodies)?
     let fixed = match fixed_type(cx, bodies.as_slice()) {
         .Known(ty) => ty,
         .Failed => return Ok(ERROR),
@@ -464,6 +493,82 @@ fn join_arms(@noescape cx: &mut Cx, want: Expect, bodies: &mut List(NodeId)) Sto
         if bodies.get_mut(i) is Some(slot) { *slot = converted }
     }
     Ok(fixed)
+}
+
+// The arms `Ok(x)` and `Err(e)` written with no type take the result type their siblings make
+// together: `E!T` from the error of an `Err` arm and the payload of an `Ok` arm.  An arm left open
+// is T0002.
+fn close_open_results(@noescape cx: &mut Cx, bodies: &mut List(NodeId)) Stop!void {
+    let sides = open_sides(cx, bodies.as_slice())
+    for i in 0..bodies.len() {
+        let body = bodies.as_slice()[i]
+        if not is_open_result(cx, cx.tree().ty(body)) { continue }
+        match (sides.err, sides.ok) {
+            (Some(e), Some(t)) => {
+                let closed = cx.pool().error_union(e, t)?
+                bodies.as_mut_slice()[i] = retyped(cx, body, closed)?
+            },
+            _ => report_open_result(cx, body)?,
+        }
+    }
+    Ok()
+}
+
+// The result `body` built, as a value of `closed`.
+fn retyped(@noescape cx: &mut Cx, body: NodeId, closed: TypeId) Stop!NodeId {
+    let Some(built) = case_of(cx, body) else { return Ok(body) }
+    let parts = [Part { slot: 0, value: built.value }]
+    cx.made(closed, .Aggregate(Aggregate { kind: Agg.Case(built.variant), parts: &parts }))
+}
+
+// A variant built with one payload.
+const Built = struct {
+    variant: u32,
+    value: NodeId,
+}
+
+// The variant and the payload of the result `body` builds, when it builds one.
+fn case_of(cx: &Cx, body: NodeId) ?Built {
+    let .Aggregate(made) = cx.tree().node(body) else { return None }
+    let .Case(variant) = made.kind else { return None }
+    let first = made.parts.get(0) ?? return None
+    Some(Built { variant, value: first.value })
+}
+
+// The two sides of a result that the arms already settle: the first error type and the first payload
+// type among the results that name them.
+const OpenSides = struct {
+    err: ?TypeId,
+    ok: ?TypeId,
+}
+
+fn open_sides(cx: &Cx, bodies: []NodeId) OpenSides {
+    var sides = OpenSides { err: None, ok: None }
+    for body in bodies {
+        if cx.pool().type_key(cx.tree().ty(body)) is .ErrorUnion(pair) {
+            if pair.err != NEVER and sides.err is None { sides.err = Some(pair.err) }
+            if pair.ok != NEVER and sides.ok is None { sides.ok = Some(pair.ok) }
+        }
+    }
+    sides
+}
+
+// T0002: an `Ok(..)` or `Err(..)` arm with no sibling that gives the other side of its result.
+fn report_open_result(@noescape cx: &mut Cx, body: NodeId) Stop!void {
+    let at = cx.origin_node(cx.tree().origin(body))
+    match at {
+        Some(node) => report_at(
+            cx,
+            .TypeNotInferred,
+            cx.pos(node),
+            "type unknown",
+            "cannot infer the type of a bare `Ok(..)` or `Err(..)` arm",
+            Some(
+                "give the whole expression a type (`let r: MyError!u32 = match ..`), or write one arm whose type is known",
+            ),
+        ),
+        None => Ok(),
+    }
 }
 
 // What the arms' own types fix.
