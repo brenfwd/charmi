@@ -75,7 +75,7 @@ Left, each named `unimplemented` or a TODO (the owners are the later pieces):
 - Parameters bounded by an interface, parameters typed by another parameter (`x: T` with `comptime x: T`), array
   lengths that are compile-time parameters (`[N]u8` needs `const_value(instance, .Expr)`, `comptime`), type functions
   whose body is more than one type literal (`comptime`), a member called by its bare name inside its type function, inferred error sets and `impl fn` results
-  of instances, type constructors as inference sources (`xs: &mut List(T)`).
+  of instances, a type constructor over a nested constructor (`xs: &Box(List(T))`; one level is an inference source, `infer.push_constructor_args`).
 - The instance diagnostics carry no "in the instance `f(T = u8)`, first instantiated at ..." notes yet.  Design
   decided by the design owner: the origin is a deterministic function of the call sites, e.g. the minimum
   (file, offset) among the sites that request the instance, computed at report time from the recorded reverse edges,

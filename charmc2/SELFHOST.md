@@ -468,3 +468,21 @@ Stops now (`charmc test --no-cache charmc2/src/DIR`):
 | `cir` | not implemented: embedded files (`@embed_dir`, rw-sw9b); the `build_variant` errors are gone |
 | `jobs` | one error: `map_err(InitError.Io)` (`std/fiber.charmi:811`): a variant with a payload named without a call is a function (spec 5.1); needs a derived function per variant |
 | `source` | P0001 range proofs (rw-sw9b); L0101 and L0004 at `fsloader:102`: `let x = r else \|_\| {..}` on a linear `E!T` temporary, `lower/pattern` destructures the subject on the failing path before the `else` block binds it (`write_decision` `.Fail`, `otherwise_block`), and the hidden `held` local of `site.else_part` is never consumed |
+
+## rw-sw11a: next stops after the sweep
+
+Fixed: `&.A(n)` in `&[..]` (variant payload no longer blocks the wanted `&K`); a string literal is a `Str` where one is wanted
+(`body/str_literal`, T0403 for invalid UTF-8); type constructors as inference sources (`&Box(T)`); an arm that awaits its
+type (`None`, `.V`) after a typed arm (`pattern/awaiting`); let-else on a linear `E!T` temporary (`else |e|` binds the kept
+subject); a comptime call nested in a region argument; interp host-call arguments freeze local objects (`Keep.Locals`);
+whole-result and nested `@from` lifts.  `diag`, `source` (but P0001) and `jobs` (but one) build and test.
+
+| dir | stop |
+|---|---|
+| `jobs` | `map_err(InitError.Io)` (`std/fiber.charmi:811`): a payload variant as a function value (also when the wanted type is a generic `F`, not `Fn`); needs a derived function per variant (`case_value`) |
+| `source` | P0001 range proofs (`anchor.charmi:155`, `memloader.charmi:130`; rw-sw11b) |
+| `cir` | `func.charmi:775` `(if a {1} else {0}) + (if b {1} else {0})` expects u32 found i32; `annotation` N0004 on `meta.Variant` (`inst.charmi:668`, `std/meta/variant.charmi:40`: meta annotation sugar, intrinsics not host-answered); C0005 `cir.types.classify.Visit` as a map key |
+| `types` | T0401 `0xFFFF_FFFF` as `?u128` args (`abi.charmi:502`, `layout.charmi:1062`); T0002 `&[None, None]` (`abi.charmi:503`); N0103 test-only `Want`/`Definer` built inside `pub(test)` fns; L0205 `defer var` of `Work`; B0003 argument copy then mutate (16); C0005 `Visit`; N0001 `ty` (`pool.charmi:1169`); C0003 `expect_r` |
+| free `error.Name` | not reproduced inside charmc2 (every use is `Err(error.X)`); the oracle gives T0002 without a context |
+| bare variant before a closure | the `generic_call.check_before_closure` stub is not hit by any charmc2 source so far |
+| `Str == "lit"` | the new compiler rejects it (T0006, `Str` declares `eql`) where the installed one accepts; `diag/suite` now writes `.as_bytes() == ..` |
