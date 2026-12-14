@@ -1,5 +1,28 @@
 # Critical path to self-hosting
 
+## The self-survey (one command)
+
+```
+./x next build && (cd charmc2 && CHARMI_STDLIB=$PWD/../std CHARMC_SURVEY=1 ../x run -- ../build/next/charmc check src/main.charmi)
+```
+
+Takes about 10 minutes.  The last lines of standard error are `survey: ROOTS roots, CLEAN clean, N reasons`, then one
+line per reason: `COUNT x <stop kind> <reason>: first <root>` (or `x error CODE` for a root that finished with an
+error diagnostic).  Always build first (a stale `build/next/charmc` measures an older tip) and always set
+`CHARMI_STDLIB` (without it every `import std..` is N0201 and about 4,800 roots vanish).  The two earlier
+disagreeing measurements (13,322 of 13,495 clean, against 11,839 of 13,510 with a 1,526-root "layout: the error type
+has no layout" group) were of different trees: the 11,839 run was taken before the `import m.Item as Alias` fix of
+`sema/decl/items.add_import` and the reflection fixes named below; on this tip the layout group does not reproduce
+(it is not among the 34 reasons).  The survey is deterministic for a given binary and std.
+
+True numbers (tip 5b298192a0, built here, `CHARMI_STDLIB` set): 13,523 roots, 13,367 clean, 34 reasons.  After
+`sema/body/template.has_value_template` (a member of a type function with a value parameter, `SourcePrint.fingerprint`,
+is not walked: each instance is checked when made; fixture `template_value_param`): 13,524 roots, 13,390 clean, 34
+reasons; that stop fell from 26 to 4 roots (first `std.crypto::digest`, a different shape).  The layout/`WIRING`
+group is not real on this tip.  Still open, each a feature of its own: 15 `for` over a drain (needs a `loop` whose
+`break` carries the `Done` value, a `match` of the step enum, L0001 on early exit), 10 embedded files / `assert_free`
+(`@embed_file` needs the source directory read through the session), 3 "views at compile time".
+
 Measured with `CHARMC_SURVEY=1 charmc check src/main.charmi` in `charmc2/` (tip 3ded4da53f plus the fix below):
 13,335 roots (the compiler's 10,7xx functions plus the std it loads), 7,641 clean, 34 reasons.  A root counts
 once, under the first stop it meets; one cause often stops many roots, so the counts are weights, not distinct bugs.
