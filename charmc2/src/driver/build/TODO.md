@@ -206,3 +206,26 @@ Each is a named gap a program can reach today; the row names its message, files 
 
 - "a function value in a frozen object": not handled yet (object); owner: `driver/build`.
 - "the native back end for a generic instance": not handled yet (object); owner: `driver/build`.
+
+## LLVM back end in the driver (what remains)
+
+Done: `build` and `run` choose the back end from the resolved optimization level and `--backend native|llvm`
+(`driver/build/backend.charmi`: native at -O0 where the target supports it, LLVM at every other level; native
+at an optimized level is refused with status 2 and a line naming `--backend llvm`).  Flags: `--release`,
+`--profile NAME`, `-O0 -O1 -O2 -O3 -Os`, `--backend` (spec 7.6 names the first four; `--backend` is the
+contract's, `backend/TODO.md`).  `llvm_object.charmi` lowers the reached functions into one shard, defines the
+method tables, runs LLVM and returns the object; the start-up module and the C `main` go through it as for
+the native path.  Tests: `backend_test` (std-free, sret, method tables, real `examples/01_hello.charmi` on
+both back ends at -O0/-O2: same stdout and status).  Back-end gaps fixed on the way: the bitcode type table
+now precedes the attribute groups (`sret(T)`), an empty byte string is `zeroinitializer`.
+
+- `test` command: not in the CLI yet (`driver/test`); it takes the same flags when it arrives.
+- Shards: one shard per program; the contract's stable-hash shards, `available_externally` imports and parallel
+  LLVM jobs are not wired (`Shard.push_import`).  Functions are lowered in discovery order, not sorted by symbol.
+- Trap messages: the LLVM path prints `PATH:LINE:COL: ` but not the operator of an overflow
+  (``arithmetic overflow in `+` ``, `driver/build/operators`), which the native path has; stderr only.
+- Targets: both paths are x86-64 Linux; `--target`, `--cpu`, `--target-features`, `-g` (LLVM stops "debug
+  information (-g)"), `--emit-llvm` and cross links are not parsed.
+- `llvm_program_object` takes the analyses (`llvm_analyses`) separately: borrow summaries are per parameter and
+  `lower_function` keeps its arguments as far as they can tell (`@noescape` on `x: &In` in `backend/llvm/lower`
+  fails B0103), so lowering beside `Findings` is refused; the C entry lives in `Reached` for the same reason.

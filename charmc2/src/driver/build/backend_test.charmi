@@ -1,0 +1,149 @@
+// driver.build.backend_test: the same programs built by both back ends, run, and compared.
+//
+// Exports nothing.  Each test links against LLVM-libc as `driver.build.toolchain` finds it and skips
+// without it; the real-std one also needs `$CHARMI_STDLIB`.  The program a test starts is the test
+// runner's to stop if it hangs (the programs here do not wait for anything).
+
+import driver.build.backend.Backend
+import driver.build.build.Task
+import driver.build.build.execute
+import driver.build.toolchain.find_libc
+import project.manifest.OptLevel
+import std.fs.TempDir
+import std.mem
+import std.process.Command
+import std.process.ExitStatus
+import std.testing
+
+// A program that writes through the C library and returns a status.
+const HELLO: []u8 =
+    "extern \"c\" {\n    fn write(fd: i32, buf: *u8, n: usize) isize\n}\n\npub fn main() i32 {\n    let message = \"hello\\n\"\n    // SAFETY: a live slice of the program's data.\n    unsafe { write(1, message.ptr, message.len) }\n    7\n}\n"
+
+// Arithmetic, a loop, a method table and a checked trap, so the two back ends meet more than a call.
+const MIXED: []u8 =
+    "const Shape = interface {\n    fn area(self: &Self) i32\n}\n\nconst Square = struct { side: i32 }\n\nfn square_area(s: &Square) i32 { s.side * s.side }\n\nfn total(n: i32) i32 {\n    var sum: i32 = 0\n    var i: i32 = 0\n    while i < n {\n        sum += i * 3\n        i += 1\n    }\n    sum\n}\n\npub fn main() i32 {\n    let s = Square { side: 4 }\n    total(10) + square_area(&s)\n}\n"
+
+// A result returned in memory (`sret(T)` names its type by number: the bitcode's type table comes first).
+const SRET: []u8 =
+    "const Big = struct { a: i64, b: i64, c: i64, d: i64 }\n\nfn make(n: i64) Big { Big { a: n, b: 2, c: 3, d: 4 } }\n\npub fn main() i32 {\n    let v = make(1)\n    (v.a + v.d).truncate(i32)\n}\n"
+
+// The repository's examples/01_hello.charmi, beside `$CHARMI_STDLIB` (the repository's `std`).
+const EXAMPLE_HELLO_BESIDE_STD: []u8 = "/../examples/01_hello.charmi"
+
+// What a program wrote and how it ended.
+const Ran = struct {
+    stdout: List(u8),
+    status: ExitStatus,
+
+    fn deinit(self: Ran) void {
+        let Ran { stdout, status: _ } = self
+        stdout.deinit()
+    }
+}
+
+// Builds `source` with `task`'s back end and level into `dir`, runs it, and reports what it did.
+fn built_and_run(env: &Env, dir: &TempDir, source: []u8, backend: Backend, level: ?OptLevel) !Ran {
+    let alloc = env.allocator()
+    let file = dir.join(alloc, "program.charmi")?
+    defer file.deinit()
+    let out = dir.join(alloc, "program-out")?
+    defer out.deinit()
+    env.fs().write_file(file.as_slice(), source)?
+    let task = Task {
+        mode: .Build,
+        file: file.as_slice(),
+        output: Some(out.as_slice()),
+        args: &[],
+        opt_level: level,
+        backend: Some(backend),
+    }
+    testing.expect_eq(0u8, execute(env, &task))?
+    let got = env.spawner().output(alloc, &Command.init(&[out.as_slice()]))?
+    defer got.deinit()
+    var stdout = List(u8).init(alloc)
+    errdefer stdout.deinit()
+    stdout.extend_from_slice(got.stdout.as_slice())?
+    Ok(Ran { stdout, status: got.status })
+}
+
+// The program `source` built natively at -O0, by LLVM at -O0 and by LLVM at -O2 agrees on its
+// standard output and its exit status.
+fn expect_back_ends_agree(env: &Env, dir: &TempDir, source: []u8) !void {
+    let native = built_and_run(env, dir, source, .Native, None)?
+    defer native.deinit()
+    let llvm0 = built_and_run(env, dir, source, .Llvm, Some(.O0))?
+    defer llvm0.deinit()
+    let llvm2 = built_and_run(env, dir, source, .Llvm, Some(.O2))?
+    defer llvm2.deinit()
+    testing.expect(native.status == llvm0.status)?
+    testing.expect(native.status == llvm2.status)?
+    testing.expect(mem.eql(u8, native.stdout.as_slice(), llvm0.stdout.as_slice()))?
+    testing.expect(mem.eql(u8, native.stdout.as_slice(), llvm2.stdout.as_slice()))?
+}
+
+test "a program without std agrees on both back ends" (env: &Env, dir: TempDir) {
+    let libc = find_libc(env, env.allocator())? ?? return testing.skip("no LLVM-libc")
+    libc.deinit()
+    expect_back_ends_agree(env, &dir, HELLO)?
+    let hello = built_and_run(env, &dir, HELLO, .Llvm, Some(.O2))?
+    defer hello.deinit()
+    testing.expect(hello.status == ExitStatus.Exited(7))?
+    testing.expect(mem.eql(u8, hello.stdout.as_slice(), "hello\n"))?
+}
+
+test "loops, arithmetic and a method table agree on both back ends" (env: &Env, dir: TempDir) {
+    let libc = find_libc(env, env.allocator())? ?? return testing.skip("no LLVM-libc")
+    libc.deinit()
+    expect_back_ends_agree(env, &dir, MIXED)?
+    let mixed = built_and_run(env, &dir, MIXED, .Llvm, Some(.O2))?
+    defer mixed.deinit()
+    testing.expect(mixed.status == ExitStatus.Exited(151))?
+}
+
+test "a result in memory agrees on both back ends" (env: &Env, dir: TempDir) {
+    let libc = find_libc(env, env.allocator())? ?? return testing.skip("no LLVM-libc")
+    libc.deinit()
+    expect_back_ends_agree(env, &dir, SRET)?
+    let sret = built_and_run(env, &dir, SRET, .Llvm, Some(.O2))?
+    defer sret.deinit()
+    testing.expect(sret.status == ExitStatus.Exited(5))?
+}
+
+test "examples/01_hello.charmi agrees on both back ends" (env: &Env, dir: TempDir) {
+    let libc = find_libc(env, env.allocator())? ?? return testing.skip("no LLVM-libc")
+    libc.deinit()
+    let std_dir = env.vars().get("CHARMI_STDLIB") ?? return testing.skip("no $CHARMI_STDLIB")
+    var path = List(u8).init(env.allocator())
+    defer path.deinit()
+    path.extend_from_slice(std_dir)?
+    path.extend_from_slice(EXAMPLE_HELLO_BESIDE_STD)?
+    let example = env.fs().read_file(env.allocator(), path.as_slice())?
+    defer example.deinit()
+    expect_back_ends_agree(env, &dir, example.as_slice())?
+    let hello = built_and_run(env, &dir, example.as_slice(), .Llvm, Some(.O2))?
+    defer hello.deinit()
+    testing.expect(hello.status == ExitStatus.Exited(0))?
+    testing.expect(mem.eql(u8, hello.stdout.as_slice(), "Hello, Charmi!\n"))?
+}
+
+test "--release builds with LLVM and --backend native at -O2 is refused with a line" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    let file = dir.join(alloc, "five.charmi")?
+    defer file.deinit()
+    let out = dir.join(alloc, "five-out")?
+    defer out.deinit()
+    env.fs().write_file(file.as_slice(), "pub fn main() i32 {\n    5\n}\n")?
+    let refused = Task {
+        mode: .Build,
+        file: file.as_slice(),
+        output: Some(out.as_slice()),
+        args: &[],
+        release: true,
+        backend: Some(.Native),
+    }
+    testing.expect_eq(2u8, execute(env, &refused))?
+    testing.expect(not env.fs().exists(out.as_slice()))?
+}
