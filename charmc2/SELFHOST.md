@@ -172,5 +172,22 @@ Minimal repro of a neighbouring ICE (a method with a receiver and an interface-b
 `main.driver.build.build::report_stop` with "not implemented: a computed compile-time message".  Cause:
 `fmt` of an enum argument (`{}` of `Stop`) asks `format.check` for each variant's `///` doc, and the
 checker's `Variant.doc` / `Field.doc` rows are empty (`sema/body/reflect_rows.charmi`), so `check` is false and
-the `@compile_error(why(F, A))` branch is entered.  Next: give `Case` a doc (enum_shape, error_set_decl,
-stable save/load, fingerprint) and fill the rows.
+the `@compile_error(why(F, A))` branch is entered.
+
+### rw-vdocs
+
+Fixed: `FieldInfo.doc` (`sema/queries/type_of_decl`) holds the `///` text of every field, union member and enum variant
+(an enum's variants have `FieldInfo` entries too); `typedecl.documented` fills it after `build` (off the deepest stack
+path: P0202 bounds the query engine's and the checker's chains to a few hundred bytes, so a new field of `TypeDecl`, or
+work inside `build`, overruns them); it is fingerprinted, saved and loaded; the index's head hash covers doc comments
+(`syntax.hash.node_doc_hash`), so an edit of a doc invalidates the type's facts.  `Cx` nests 60 activations per segment
+(was 64) and `check_in` takes its `Start` by reference, to stay inside the 2 MiB check stack.  Tests: `build_test`
+(a documented enum printed with `{}`, doc lengths through reflection), `caching_test` (a doc edit through a warm table),
+`stable_test` (round trip with a doc).
+
+Known, not caused here: after an edit that changes a `const N: usize = comptime { E.variants.len }` input,
+`--verify-cache` dies with "a query's result changed although nothing it read did" (the installed repro: add a variant
+to `E`; the same with the base commit).  Next stop of the stage-1 build: "compile-time builtins and reflection"
+compiling `std.collections::List.deinit`: `mem.disposable` calls `text.name(T)`, and the three `@intrinsic("meta.*")`
+functions of `std.meta.text` (`concat`, `fmt`, `name`) have no evaluator (`sema/consteval/host.charmi` `answer`);
+owner: `sema/consteval` (`name` is the type printer's text; `fmt` needs the `{:spec}` forms of its doc comment).
