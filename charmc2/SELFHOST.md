@@ -93,3 +93,25 @@ Real errors the survey raised on the compiler's own code (each is a checker gap,
 
 - `sema/body/literal.type_member`: `T.NAME` and `T.f` where the member is an associated constant or function now
   read as the declaration's value (were "an associated item named as a value"); fixture `sema/body/fixtures/assoc_consts`.
+
+## The `test` command (rw-ctest)
+
+`charmc test FILE|DIR` builds one test executable (`OUT.tests` table) and runs each test in its own process
+(`exe N`, verdict on fd 3, 120 s timeout).  Test parameters `Env`, `&Env` and `Allocator` work; `TempDir`
+fixtures do not (`sema/entry/TODO.md`).  Modules passing in full: 0 of the 17 files of `src/base`; only probes
+(an empty test, an `&Env` test, an `Allocator` test, `match target.os` folding) pass.  Blocking groups, in order:
+
+1. Linear `?` in a test body: `testing.expect(true)?` is rejected by the analyses (L0004 "linear temporary of
+   type TestError is discarded" in the test, L0002 in the entry `charmi.start::run`), so every test that calls
+   an expectation fails.  The `Try` lowering (`sema/lower/pattern.charmi` `try_value`) destructures the operand on
+   both paths; the analysis does not accept it after the failure payload was moved out.  Affects all 13 base
+   files with `expect`/`testing.expect*` (counted, decl, hash, id, once, pile, slots, stop, store, symbols, sym,
+   table, typed) and every other module.
+2. `expect COND` (`sema/body/expect.charmi`) calls `std.testing.expect_that`, a macro over `Ast(.Expr)` that needs
+   `to_tokens()`, `as_binary()` and `quote` splices of tokens (`$op`, `$l`, `$r`): M0004 and N0004 today (macro
+   lane).  `Span` line and column read 0 (`sema/body/TODO.md`).
+3. `TempDir` fixtures (36 tests in charmc2/src, `test_arguments`).
+4. 4 base files (bitset, bytes, ctx, text) were blocked on parameters; now untested past group 1.
+
+A file with no `test` block reports "a file outside every source root" instead of "no tests" (`report_stop` when
+`build()` stops without a reason): fix with the reason of a zero-test table.
