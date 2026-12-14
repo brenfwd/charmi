@@ -1,0 +1,253 @@
+// source.embedtree: the directories `@embed_dir` names, read once when the program loads.
+//
+// Exports, each imported by name (`import source.embedtree.Trees`): `Trees`, `TreeCall`, `Problem`,
+// `Table`, `TreeFailure`.
+//
+// The same shape as the files of `source.embeds`: the load stage finds each call, reads its tree
+// through the loader (`source.embedwalk`) and keeps the table; the checker only looks up.  A call is
+// named by the file that holds it and the number of its builtin token (a directory has options, so
+// its path alone is no key).  The table is part of what `fingerprint` hashes, so a file added to,
+// removed from or edited in the directory invalidates exactly what embedded it.
+
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import source.embedpath.inside_package
+import source.embedpath.is_relative
+import source.embedpath.lists_below
+import source.embedpath.package_dir
+import source.embedpath.target
+import source.embedwalk.Spec
+import source.embedwalk.TreeError
+import source.embedwalk.Walked
+import source.embedwalk.read_tree
+import source.loader.Loader
+import source.loader.content_key
+
+/// A call: the file holding it and the number of its `@embed_dir` token.
+pub const TreeCall = struct {
+    pub from: []u8,
+    pub token: u32,
+}
+
+/// A fault found in the options before any directory is read: its cause, the text it is about and
+/// the number of the token to point at.
+pub const Problem = struct {
+    pub why: TreeError,
+    pub detail: []u8,
+    pub blame: u32,
+}
+
+/// Why a call has no table, with what the diagnostic needs.
+pub const TreeFailure = struct {
+    pub why: TreeError,
+    /// A pattern, a path below the directory, or the directory itself.
+    pub detail: []u8,
+    /// The calling file's package directory.
+    pub home: []u8,
+    /// The number of the token to point at.
+    pub blame: u32,
+}
+
+/// What a call names.
+pub const Table = enum {
+    /// the `std.embed` table of the tree
+    Bytes([]u8),
+    /// no table
+    Failed(TreeFailure),
+}
+
+// The number of the token of a call's path argument: the builtin, `(`, then the path.
+const PATH_AFTER_CALL: u32 = 2
+
+const Tree = linear struct {
+    owner: List(u8),
+    call: u32,
+    target: List(u8),
+    home: List(u8),
+    spec: Spec,
+    blob: List(u8),
+    failure: ?TreeError,
+    detail: List(u8),
+    blame: u32,
+    // False when the options or the path already failed: nothing to read again.
+    walks: bool,
+
+    // A fingerprint of the directory, the failure and the table.
+    fn print(self: &Tree) Fingerprint {
+        var hasher = Hasher.init()
+        hasher.update_bytes(self.target.as_slice())
+        hasher.update_u8(
+            match self.failure {
+                None => 0,
+                Some(why) => 1 + (why as u8),
+            },
+        )
+        hasher.update_bytes(self.detail.as_slice())
+        hasher.update_key(&content_key(self.blob.as_slice()))
+        hasher.finish()
+    }
+
+    // Walks the directory again and keeps the result; true when it differs.
+    fn read_again(self: &mut Tree, alloc: Allocator, loader: dyn &Loader) Stop!bool {
+        let Ok(home) = loader.canonical(alloc, self.home.as_slice()) else { return Ok(false) }
+        defer home.deinit()
+        let walked = read_tree(alloc, loader, self.target.as_slice(), home.as_slice(), &self.spec)?
+        let before = self.print()
+        self.keep(walked)
+        Ok(not before.eql(&self.print()))
+    }
+
+    // Records why the call has no table.
+    fn fail(self: &mut Tree, why: TreeError, detail: []u8, blame: u32) AllocError!void {
+        self.failure = Some(why)
+        self.blame = blame
+        self.detail.clear()
+        self.detail.extend_from_slice(detail)?
+    }
+
+    fn free(self: Tree) void {
+        let Tree {
+            owner,
+            call: _,
+            target,
+            home,
+            spec,
+            blob,
+            failure: _,
+            detail,
+            blame: _,
+            walks: _,
+        } = self
+        owner.deinit()
+        target.deinit()
+        home.deinit()
+        spec.deinit()
+        blob.deinit()
+        detail.deinit()
+    }
+
+    // Keeps a walk's table and trouble in place of the old ones.
+    fn keep(self: &mut Tree, walked: Walked) void {
+        self.failure = walked.keep_in(&mut self.blob, &mut self.detail)
+    }
+}
+
+/// The directories of a program, in the order the load stage met their calls.
+pub const Trees = linear struct {
+    entries: List(Tree),
+    alloc: Allocator,
+
+    /// No directories.
+    pub fn init(alloc: Allocator) Trees { Trees { entries: List(Tree).init(alloc), alloc } }
+
+    /// Frees the directories.
+    pub fn deinit(self: Trees) void {
+        let Trees { entries, alloc: _ } = self
+        let rest = for tree in entries.drain() { tree.free() }
+        rest.free_empty()
+    }
+
+    /// Reads what `@embed_dir(literal, ..)` at `call` names, unless it is there; `spec` is what its
+    /// options select, or `problem` what is wrong with them.  An empty or absolute `literal` names
+    /// nothing and is kept as one that leaves the package (the checker words it).
+    pub fn put(
+        self: &mut Trees,
+        loader: dyn &Loader,
+        call: TreeCall,
+        literal: []u8,
+        spec: Spec,
+        problem: ?Problem,
+    ) Stop!void {
+        if self.index_of(call) is Some(_) {
+            spec.deinit()
+            return Ok()
+        }
+        let alloc = self.alloc
+        errdefer spec.deinit()
+        let path = target(alloc, call.from, literal)?
+        errdefer path.deinit()
+        let home = package_dir(alloc, loader, call.from)?
+        errdefer home.deinit()
+        var owner = List(u8).init(alloc)
+        errdefer owner.deinit()
+        owner.extend_from_slice(call.from)?
+        var tree = Tree {
+            owner,
+            call: call.token,
+            target: path,
+            home,
+            spec,
+            blob: List(u8).init(alloc),
+            failure: None,
+            detail: List(u8).init(alloc),
+            blame: call.token + PATH_AFTER_CALL,
+            walks: false,
+        }
+        errdefer tree.free()
+        if problem is Some(found) {
+            tree.fail(found.why, found.detail, found.blame)?
+        } else if is_relative(literal) and
+            inside_package(alloc, loader, tree.home.as_slice(), tree.target.as_slice())? {
+            tree.walks = true
+            _ = tree.read_again(alloc, loader)?
+        } else {
+            tree.fail(.Escapes, "", tree.blame)?
+        }
+        if self.entries.try_push(tree) is Err((_, back)) {
+            back.free()
+            return Err(.OutOfMemory)
+        }
+        Ok()
+    }
+
+    /// Reads again the trees that hold one of `paths` (the editor's changed files); true when one
+    /// changed.
+    pub fn refresh(self: &mut Trees, loader: dyn &Loader, paths: [][]u8) Stop!bool {
+        var changed = false
+        for tree in &mut self.entries {
+            if not tree.walks or not lists_below(self.alloc, paths, tree.target.as_slice())? {
+                continue
+            }
+            if tree.read_again(self.alloc, loader)? { changed = true }
+        }
+        Ok(changed)
+    }
+
+    /// The table of the call `call`; `None` when no call at that token was met.
+    pub fn get(self: &Trees, call: TreeCall) ?Table {
+        let tree = self.entries.get(self.index_of(call)?)?
+        let Some(why) = tree.failure else { return Some(.Bytes(tree.blob.as_slice())) }
+        Some(.Failed(TreeFailure {
+            why,
+            detail: tree.detail.as_slice(),
+            home: tree.home.as_slice(),
+            blame: tree.blame,
+        }))
+    }
+
+    /// A fingerprint of every directory and what it holds, in order.
+    pub fn fingerprint(self: &Trees) Fingerprint {
+        var hasher = Hasher.init()
+        hasher.update_u64(self.entries.len() as u64)
+        for tree in &self.entries { hasher.update_fingerprint(tree.print()) }
+        hasher.finish()
+    }
+
+    /// The normalized path of the `i`-th directory and the fingerprint of what it holds.
+    pub fn part(self: &Trees, i: usize) ?([]u8, Fingerprint) {
+        let tree = self.entries.get(i)?
+        Some((tree.target.as_slice(), tree.print()))
+    }
+
+    /// The number of directories.
+    pub fn len(self: &Trees) usize { self.entries.len() }
+
+    fn index_of(self: &Trees, call: TreeCall) ?usize {
+        for i in 0..self.entries.len() {
+            let tree = self.entries.get(i)?
+            if tree.call == call.token and tree.owner.as_slice() == call.from { return Some(i) }
+        }
+        None
+    }
+}

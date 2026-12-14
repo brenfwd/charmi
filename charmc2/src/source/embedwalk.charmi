@@ -1,0 +1,593 @@
+// source.embedwalk: the files below a directory, as `@embed_dir` embeds them (spec 6.1).
+//
+// Exports, each imported by name (`import source.embedwalk.read_tree`): `read_tree`, `Spec`,
+// `Walked`, `Trouble`, `TreeError`.
+//
+// The walk goes through the session's loader, so its input log sees every listing and read.  A
+// directory is visited after its parent's names, which the loader gives in byte order; the files are
+// then sorted by their whole `/`-separated path, the order the `std.embed.Dir` lookups binary-search.
+// A link is followed only when it stays inside the package and does not lead back to a directory
+// above it.  Dot-files, dot-directories, `*~` and `#*#` backups and `Thumbs.db` are left out unless
+// `Spec.hidden`.  The walk uses a stack of open directories, not recursion (safe code may not
+// recurse); Go's `embed` and rustc's `include_dir` make the same sorted flat table.
+//
+// The result is the constant table of `std.embed` (its module comment is the layout): a header, 48-byte
+// records, then the bytes of the paths and of the files.  The sha256 of each file is computed here
+// with `std.crypto`, as the contract of `Entry.hash` says the compiler does.
+
+import base.stop.Stop
+import source.embedpath.below
+import source.embedpath.is_below
+import source.glob.Glob
+import source.loader.Loader
+import source.loader.Names
+import source.memloader.MemLoader
+import std.crypto
+import std.mem
+import std.testing
+
+/// What is wrong with an `@embed_dir` call, found while its options are read or its directory walked.
+pub const TreeError = enum {
+    /// no such directory
+    Missing,
+    /// the path names a file
+    NotDirectory,
+    /// something in the tree cannot be read
+    Unreadable,
+    /// the path leaves its package
+    Escapes,
+    /// a link in the tree leads outside the package; the detail is the link's path below the
+    /// directory, `LINK_TARGET_SEPARATOR` and where it leads
+    LinkOut,
+    /// a link in the tree leads to a directory above it
+    LinkLoop,
+    /// an `include` pattern matches no file
+    NoMatch,
+    /// an `include` pattern with a `{` and no `}`
+    BadInclude,
+    /// an `exclude` pattern with a `{` and no `}`
+    BadExclude,
+    /// an option the call does not take
+    UnknownOption,
+    /// an option written twice
+    DuplicateOption,
+    /// `hidden` is neither `true` nor `false`
+    BadHidden,
+    /// `include` or `exclude` is no list of string literals
+    BadList,
+    /// `build`, `inputs` or `env`: the build step of a directory
+    BuildStep,
+}
+
+/// Between a link's path and its target in the detail of `TreeError.LinkOut`; no path holds it.
+pub const LINK_TARGET_SEPARATOR: u8 = 0
+
+/// A failed walk: the cause and the text it is about (a pattern, or the path below the directory).
+pub const Trouble = linear struct {
+    pub why: TreeError,
+    pub detail: List(u8),
+
+    /// Frees the text.
+    pub fn deinit(self: Trouble) void {
+        let Trouble { why: _, detail } = self
+        detail.deinit()
+    }
+}
+
+// A pattern and its text, kept for the diagnostic that names it.
+const Pattern = linear struct {
+    text: List(u8),
+    glob: Glob,
+}
+
+/// What a call selects: the `include` and `exclude` patterns and `hidden`.
+pub const Spec = linear struct {
+    include: List(Pattern),
+    exclude: List(Pattern),
+    pub hidden: bool,
+    alloc: Allocator,
+
+    /// The whole tree, without hidden files.
+    pub fn init(alloc: Allocator) Spec {
+        Spec {
+            include: List(Pattern).init(alloc),
+            exclude: List(Pattern).init(alloc),
+            hidden: false,
+            alloc
+        }
+    }
+
+    /// Frees the patterns.
+    pub fn deinit(self: Spec) void {
+        let Spec { include, exclude, hidden: _, alloc: _ } = self
+        free_patterns(include)
+        free_patterns(exclude)
+    }
+
+    /// Leaves hidden files in (or out again).
+    pub fn set_hidden(self: &mut Spec, hidden: bool) void { self.hidden = hidden }
+
+    /// Adds an `include` pattern; false (nothing added) for a `{` with no `}`.
+    pub fn add_include(self: &mut Spec, text: []u8) AllocError!bool {
+        add(self.alloc, &mut self.include, text)
+    }
+
+    /// Adds an `exclude` pattern; false (nothing added) for a `{` with no `}`.
+    pub fn add_exclude(self: &mut Spec, text: []u8) AllocError!bool {
+        add(self.alloc, &mut self.exclude, text)
+    }
+
+    /// A clone of the spec.
+    pub fn clone(self: &Spec) AllocError!Spec {
+        var made = Spec.init(self.alloc)
+        errdefer made.deinit()
+        made.hidden = self.hidden
+        for each in &self.include { _ = made.add_include(each.text.as_slice())? }
+        for each in &self.exclude { _ = made.add_exclude(each.text.as_slice())? }
+        Ok(made)
+    }
+
+    // Whether any of `patterns` matches `path`.
+    fn any(patterns: &List(Pattern), alloc: Allocator, path: []u8) AllocError!bool {
+        for each in patterns {
+            if each.glob.matches(alloc, path)? { return Ok(true) }
+        }
+        Ok(false)
+    }
+}
+
+fn add(alloc: Allocator, patterns: &mut List(Pattern), text: []u8) AllocError!bool {
+    let Some(glob) = Glob.compile(alloc, text)? else { return Ok(false) }
+    errdefer glob.deinit()
+    var copy = List(u8).init(alloc)
+    errdefer copy.deinit()
+    copy.extend_from_slice(text)?
+    patterns.push(Pattern { text: copy, glob })?
+    Ok(true)
+}
+
+fn free_patterns(patterns: List(Pattern)) void {
+    let rest = for each in patterns.drain() {
+        let Pattern { text, glob } = each
+        text.deinit()
+        glob.deinit()
+    }
+    rest.free_empty()
+}
+
+/// The table of the tree, or why there is none.
+pub const Walked = linear struct {
+    /// The `std.embed` table; empty when `trouble` is set.
+    blob: List(u8),
+    trouble: ?Trouble,
+
+    /// Moves the table into `blob` and the text of the trouble into `detail` (each frees what it
+    /// held); the cause of the trouble, if any.
+    pub fn keep_in(self: Walked, blob: &mut List(u8), detail: &mut List(u8)) ?TreeError {
+        let Walked { blob: table, trouble } = self
+        mem.replace(List(u8), blob, table).deinit()
+        detail.clear()
+        if trouble is Some(found) {
+            let Trouble { why, detail: text } = found
+            mem.replace(List(u8), detail, text).deinit()
+            return Some(why)
+        }
+        None
+    }
+}
+
+// The questions about one walk that do not change while it runs.
+const Site = struct {
+    alloc: Allocator,
+    root: []u8,
+    home: []u8,
+    spec: &Spec,
+}
+
+const File = linear struct {
+    path: List(u8),
+    bytes: List(u8),
+}
+
+// An open directory: its path below the root, its resolved path, its names and the next to visit.
+const Frame = linear struct {
+    rel: List(u8),
+    real: List(u8),
+    names: Names,
+    next: usize,
+}
+
+// The next name of a directory, with the directory's two paths.
+const Step = linear struct {
+    name: List(u8),
+    parent: List(u8),
+    real: List(u8),
+
+    fn deinit(self: Step) void {
+        let Step { name, parent, real } = self
+        name.deinit()
+        parent.deinit()
+        real.deinit()
+    }
+}
+
+const Run = linear struct {
+    stack: List(Frame),
+    files: List(File),
+    hits: List(bool),
+
+    fn deinit(self: Run) void {
+        let Run { stack, files, hits } = self
+        let open = for frame in stack.drain() {
+            let Frame { rel, real, names, next: _ } = frame
+            rel.deinit()
+            real.deinit()
+            names.deinit()
+        }
+        open.free_empty()
+        free_files(files)
+        hits.deinit()
+    }
+}
+
+fn free_files(files: List(File)) void {
+    let rest = for file in files.drain() {
+        let File { path, bytes } = file
+        path.deinit()
+        bytes.deinit()
+    }
+    rest.free_empty()
+}
+
+/// The files below the directory `root` that `spec` selects.  `home` is the package directory with
+/// its links resolved.
+pub fn read_tree(
+    alloc: Allocator,
+    loader: dyn &Loader,
+    root: []u8,
+    home: []u8,
+    spec: &Spec,
+) Stop!Walked {
+    let site = Site { alloc, root, home, spec }
+    var run = Run {
+        stack: List(Frame).init(alloc),
+        files: List(File).init(alloc),
+        hits: List(bool).init(alloc)
+    }
+    errdefer run.deinit()
+    run.hits.push_n(spec.include.len(), false)?
+    let trouble = walk(&mut run, site, loader)?
+    if trouble is Some(found) {
+        run.deinit()
+        return Ok(Walked { blob: List(u8).init(alloc), trouble: Some(found) })
+    }
+    let blob = table_of(alloc, &run.files)?
+    run.deinit()
+    Ok(Walked { blob, trouble: None })
+}
+
+fn walk(run: &mut Run, site: Site, loader: dyn &Loader) Stop!?Trouble {
+    let Ok(real) = loader.canonical(site.alloc, site.root) else {
+        return trouble(site.alloc, .Unreadable, site.root)
+    }
+    errdefer real.deinit()
+    let names = match loader.list(site.alloc, site.root) {
+        Ok(names) => names,
+        Err(.NotFound) => {
+            real.deinit()
+            return trouble(site.alloc, .Missing, site.root)
+        },
+        Err(.WrongKind) => {
+            real.deinit()
+            return trouble(site.alloc, .NotDirectory, site.root)
+        },
+        Err(_) => {
+            real.deinit()
+            return trouble(site.alloc, .Unreadable, site.root)
+        },
+    }
+    run.stack.push(Frame { rel: List(u8).init(site.alloc), real, names, next: 0 })?
+    while run.stack.len() > 0 {
+        let Some(step) = take_next(run, site.alloc)? else { continue }
+        defer step.deinit()
+        if visit(run, site, loader, &step)? is Some(found) { return Ok(Some(found)) }
+    }
+    unmatched(run, site)
+}
+
+// An `include` pattern no file matched.
+fn unmatched(run: &Run, site: Site) Stop!?Trouble {
+    for i in 0..run.hits.len() {
+        if *(run.hits.get(i) ?? &true) { continue }
+        let Some(pattern) = site.spec.include.get(i) else { continue }
+        return trouble(site.alloc, .NoMatch, pattern.text.as_slice())
+    }
+    Ok(None)
+}
+
+fn trouble(alloc: Allocator, why: TreeError, detail: []u8) Stop!?Trouble {
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    text.extend_from_slice(detail)?
+    Ok(Some(Trouble { why, detail: text }))
+}
+
+// A link `rel` that leads to `real`, outside the package.
+fn link_out(alloc: Allocator, rel: []u8, real: []u8) Stop!?Trouble {
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    text.extend_from_slice(rel)?
+    text.push(LINK_TARGET_SEPARATOR)?
+    text.extend_from_slice(real)?
+    Ok(Some(Trouble { why: .LinkOut, detail: text }))
+}
+
+// The next name of the innermost open directory; closes the directory when none is left.
+fn take_next(run: &mut Run, alloc: Allocator) Stop!?Step {
+    let Some(frame) = run.stack.last_mut() else { return Ok(None) }
+    let Some(name) = frame.names.get(frame.next) else {
+        if run.stack.pop() is Some(done) {
+            let Frame { rel, real, names, next: _ } = done
+            rel.deinit()
+            real.deinit()
+            names.deinit()
+        }
+        return Ok(None)
+    }
+    frame.next += 1
+    let mut_name = copy_of(alloc, name)?
+    errdefer mut_name.deinit()
+    let parent = copy_of(alloc, frame.rel.as_slice())?
+    errdefer parent.deinit()
+    let real = copy_of(alloc, frame.real.as_slice())?
+    Ok(Some(Step { name: mut_name, parent, real }))
+}
+
+fn copy_of(alloc: Allocator, text: []u8) AllocError!List(u8) {
+    var copy = List(u8).init(alloc)
+    errdefer copy.deinit()
+    copy.extend_from_slice(text)?
+    Ok(copy)
+}
+
+// `name` below `dir` in the `/`-separated form of an embedded path.
+fn joined(alloc: Allocator, dir: []u8, name: []u8) AllocError!List(u8) {
+    var path = List(u8).init(alloc)
+    errdefer path.deinit()
+    path.extend_from_slice(dir)?
+    if dir.len > 0 { path.push(b'/')? }
+    path.extend_from_slice(name)?
+    Ok(path)
+}
+
+// One name of a directory: left out, descended into, or taken as a file.
+fn visit(run: &mut Run, site: Site, loader: dyn &Loader, step: &Step) Stop!?Trouble {
+    let name = step.name.as_slice()
+    if not site.spec.hidden and is_hidden(name) { return Ok(None) }
+    let rel = joined(site.alloc, step.parent.as_slice(), name)?
+    defer rel.deinit()
+    let full = below(site.alloc, site.root, rel.as_slice())?
+    defer full.deinit()
+    let Ok(real) = loader.canonical(site.alloc, full.as_slice()) else {
+        return trouble(site.alloc, .Unreadable, rel.as_slice())
+    }
+    defer real.deinit()
+    let expected = below(site.alloc, step.real.as_slice(), name)?
+    defer expected.deinit()
+    let linked = real.as_slice() != expected.as_slice()
+    if linked and not is_below(site.home, real.as_slice()) {
+        return link_out(site.alloc, rel.as_slice(), real.as_slice())
+    }
+    match loader.list(site.alloc, full.as_slice()) {
+        Ok(names) => descend(
+            run,
+            site,
+            rel.as_slice(),
+            real.as_slice(),
+            step.real.as_slice(),
+            linked,
+            names,
+        ),
+        Err(.WrongKind) => take_file(run, site, loader, rel.as_slice(), full.as_slice()),
+        Err(_) => trouble(site.alloc, .Unreadable, rel.as_slice()),
+    }
+}
+
+// Opens the directory `rel`; a link to a directory above the current one is a loop.
+fn descend(
+    run: &mut Run,
+    site: Site,
+    rel: []u8,
+    real: []u8,
+    inside: []u8,
+    linked: bool,
+    names: Names,
+) Stop!?Trouble {
+    errdefer names.deinit()
+    if linked and is_below(real, inside) {
+        names.deinit()
+        return trouble(site.alloc, .LinkLoop, rel)
+    }
+    let frame_rel = copy_of(site.alloc, rel)?
+    errdefer frame_rel.deinit()
+    let frame_real = copy_of(site.alloc, real)?
+    run.stack.push(Frame { rel: frame_rel, real: frame_real, names, next: 0 })?
+    Ok(None)
+}
+
+// Reads the file `rel` when the patterns select it.
+fn take_file(run: &mut Run, site: Site, loader: dyn &Loader, rel: []u8, full: []u8) Stop!?Trouble {
+    let spec = site.spec
+    var included = spec.include.is_empty()
+    for i in 0..spec.include.len() {
+        let Some(pattern) = spec.include.get(i) else { continue }
+        if not pattern.glob.matches(site.alloc, rel)? { continue }
+        included = true
+        if run.hits.get_mut(i) is Some(hit) { *hit = true }
+    }
+    if not included or Spec.any(&spec.exclude, site.alloc, rel)? { return Ok(None) }
+    let path = copy_of(site.alloc, rel)?
+    errdefer path.deinit()
+    let Ok(bytes) = loader.read(site.alloc, full) else {
+        path.deinit()
+        return trouble(site.alloc, .Unreadable, rel)
+    }
+    run.files.push(File { path, bytes })?
+    Ok(None)
+}
+
+/// Whether a file or directory name is left out unless the call says `hidden = true`.
+fn is_hidden(name: []u8) bool {
+    mem.starts_with(u8, name, ".") or
+        mem.ends_with(u8, name, "~") or
+        (mem.starts_with(u8, name, "#") and mem.ends_with(u8, name, "#")) or
+        name == "Thumbs.db"
+}
+
+// The files in path order.
+fn by_path(files: &List(File), a: &usize, b: &usize) bool {
+    let (Some(left), Some(right)) = (files.get(*a), files.get(*b)) else { return false }
+    mem.compare(u8, left.path.as_slice(), right.path.as_slice()) == .Less
+}
+
+const HEADER: usize = 8
+const RECORD: usize = 48
+const VERSION: u32 = 1
+
+// The `std.embed` table of `files`.
+fn table_of(alloc: Allocator, files: &List(File)) Stop!List(u8) {
+    var order = List(usize).init(alloc)
+    defer order.deinit()
+    for i in 0..files.len() { order.push(i)? }
+    order.sort_with_ctx(List(File), files, by_path)?
+    var blob = List(u8).init(alloc)
+    errdefer blob.deinit()
+    blob.push_le(u32, word(files.len())?)?
+    blob.push_le(u32, VERSION)?
+    var path_at = HEADER + files.len() * RECORD
+    var paths_len = 0usize
+    for file in files { paths_len += file.path.len() }
+    var data_at = path_at + paths_len
+    for i in order.as_slice() {
+        let file = files.get(i) ?? continue
+        blob.push_le(u32, word(path_at)?)?
+        blob.push_le(u32, word(file.path.len())?)?
+        blob.push_le(u32, word(data_at)?)?
+        blob.push_le(u32, word(file.bytes.len())?)?
+        blob.extend_from_slice(crypto.sha256(file.bytes.as_slice()).as_bytes())?
+        path_at += file.path.len()
+        data_at += file.bytes.len()
+    }
+    for i in order.as_slice() {
+        if files.get(i) is Some(file) { blob.extend_from_slice(file.path.as_slice())? }
+    }
+    for i in order.as_slice() {
+        if files.get(i) is Some(file) { blob.extend_from_slice(file.bytes.as_slice())? }
+    }
+    Ok(blob)
+}
+
+// `n` as a table word; a table past 4 GiB is out of memory for the compiler.
+fn word(n: usize) Stop!u32 { Ok(u32.try_from(n) ?? return Err(.OutOfMemory)) }
+
+fn sample(alloc: Allocator) AllocError!MemLoader {
+    var loader = MemLoader.init(alloc)
+    errdefer loader.deinit()
+    loader.put("/p/charmi.toml", "")?
+    loader.put("/p/site/b.html", "<b>")?
+    loader.put("/p/site/a.txt", "a")?
+    loader.put("/p/site/sub/c.html", "<c>")?
+    loader.put("/p/site/.hidden", "h")?
+    loader.put("/p/site/old~", "o")?
+    loader.put("/p/site/a-b.txt", "ab")?
+    Ok(loader)
+}
+
+// The paths of a table, in order, each followed by a newline.
+fn paths_of(alloc: Allocator, blob: []u8) AllocError!List(u8) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    let count = word_at(blob, 0)
+    for i in 0..count {
+        let record = HEADER + i * RECORD
+        let at = word_at(blob, record)
+        let end = at + word_at(blob, record + 4)
+        out.extend_from_slice(blob.slice(at, end) ?? "")?
+        out.push(b'\n')?
+    }
+    Ok(out)
+}
+
+fn word_at(blob: []u8, at: usize) usize {
+    var value = 0usize
+    for k in 0..4usize {
+        value |= (*(blob.get(at + k) ?? &0) as usize) << (8 * k)
+    }
+    value
+}
+
+// What a walk found as text: the paths, or `why: detail`.
+fn show(alloc: Allocator, walked: Walked) AllocError!List(u8) {
+    let Walked { blob, trouble } = walked
+    defer blob.deinit()
+    if trouble is Some(found) {
+        defer found.deinit()
+        var out = List(u8).init(alloc)
+        errdefer out.deinit()
+        out.extend_from_slice(
+            match found.why {
+                .NoMatch => "no match: ",
+                .Missing => "missing: ",
+                .NotDirectory => "not a directory: ",
+                _ => "other: ",
+            },
+        )?
+        out.extend_from_slice(found.detail.as_slice())?
+        return Ok(out)
+    }
+    paths_of(alloc, blob.as_slice())
+}
+
+fn walked(alloc: Allocator, loader: &MemLoader, root: []u8, spec: &Spec) Stop!List(u8) {
+    let result = read_tree(alloc, loader, root, "/p", spec)?
+    Ok(show(alloc, result)?)
+}
+
+test "the files are sorted by path, hidden ones left out" (alloc: Allocator) {
+    let loader = sample(alloc)?
+    defer loader.deinit()
+    let spec = Spec.init(alloc)
+    defer spec.deinit()
+    defer let paths = walked(alloc, &loader, "/p/site", &spec)?
+    testing.expect_eq([]u8, "a-b.txt\na.txt\nb.html\nsub/c.html\n", paths.as_slice())?
+}
+
+test "hidden = true keeps dot-files and backups; patterns select" (alloc: Allocator) {
+    let loader = sample(alloc)?
+    defer loader.deinit()
+    var spec = Spec.init(alloc)
+    defer spec.deinit()
+    spec.hidden = true
+    testing.expect(spec.add_include("**/*.{html,txt}")?)?
+    testing.expect(spec.add_exclude("a-*")?)?
+    defer let paths = walked(alloc, &loader, "/p/site", &spec)?
+    testing.expect_eq([]u8, "a.txt\nb.html\nsub/c.html\n", paths.as_slice())?
+}
+
+test "an include pattern that matches nothing, a missing and a plain path are troubles" (
+    alloc: Allocator,
+) {
+    let loader = sample(alloc)?
+    defer loader.deinit()
+    var spec = Spec.init(alloc)
+    defer spec.deinit()
+    testing.expect(spec.add_include("*.zzz")?)?
+    defer let none = walked(alloc, &loader, "/p/site", &spec)?
+    testing.expect_eq([]u8, "no match: *.zzz", none.as_slice())?
+    let plain = Spec.init(alloc)
+    defer plain.deinit()
+    defer let missing = walked(alloc, &loader, "/p/none", &plain)?
+    testing.expect_eq([]u8, "missing: /p/none", missing.as_slice())?
+    defer let file = walked(alloc, &loader, "/p/site/a.txt", &plain)?
+    testing.expect_eq([]u8, "not a directory: /p/site/a.txt", file.as_slice())?
+}

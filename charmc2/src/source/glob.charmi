@@ -1,0 +1,221 @@
+// source.glob: the patterns of `@embed_dir(.., include = [..], exclude = [..])` (spec 6.1).
+//
+// Exports, each imported by name (`import source.glob.Glob`): `Glob`.
+//
+// A pattern is `*` (any bytes but `/`), `**` (any bytes), `**/` (any directories, none included),
+// `?` (one byte but `/`) and `{a,b}` (alternatives, nested); any other byte stands for itself.  The
+// braces are expanded when the pattern is compiled, so matching sees plain wildcards only and runs
+// as the set-of-prefixes automaton of Thompson's matcher (RE2, Go's `path.Match`): linear in the
+// path for each wildcard, no backtracking and no recursion.
+
+import std.mem
+import std.testing
+
+// One element of a brace-free pattern.
+const Piece = enum {
+    /// a byte
+    Byte(u8),
+    /// `?`
+    One,
+    /// `*`
+    Star,
+    /// `**`
+    Deep,
+    /// `**/`
+    Dirs,
+}
+
+/// A compiled pattern: one list of pieces per brace alternative.
+pub const Glob = linear struct {
+    alternatives: List(List(Piece)),
+
+    /// Compiles `pattern`; `None` when a `{` has no `}`.
+    pub fn compile(alloc: Allocator, pattern: []u8) AllocError!?Glob {
+        var plain = List(List(u8)).init(alloc)
+        defer for each in plain.drain() { each.deinit() }.free_empty()
+        if not expand(alloc, pattern, &mut plain)? { return Ok(None) }
+        var alternatives = List(List(Piece)).init(alloc)
+        errdefer free_alternatives(alternatives)
+        for text in plain.as_slice() { alternatives.push(pieces_of(alloc, text.as_slice())?)? }
+        Ok(Some(Glob { alternatives }))
+    }
+
+    /// Frees the pattern.
+    pub fn deinit(self: Glob) void {
+        let Glob { alternatives } = self
+        free_alternatives(alternatives)
+    }
+
+    /// True when the whole of `path` fits one alternative.
+    pub fn matches(self: &Glob, alloc: Allocator, path: []u8) AllocError!bool {
+        for alternative in &self.alternatives {
+            if fits(alloc, alternative.as_slice(), path)? { return Ok(true) }
+        }
+        Ok(false)
+    }
+}
+
+fn free_alternatives(alternatives: List(List(Piece))) void {
+    let rest = for each in alternatives.drain() { each.deinit() }
+    rest.free_empty()
+}
+
+// Expands the braces of `pattern` into brace-free texts appended to `out`; false for a `{` with no `}`.
+fn expand(alloc: Allocator, pattern: []u8, out: &mut List(List(u8))) AllocError!bool {
+    var pending = List(List(u8)).init(alloc)
+    defer for each in pending.drain() { each.deinit() }.free_empty()
+    pending.push(copy_of(alloc, pattern)?)?
+    while pending.pop() is Some(text) {
+        let Some(open) = find_open(text.as_slice()) else {
+            out.push(text)?
+            continue
+        }
+        defer text.deinit()
+        let Some(close) = matching_close(text.as_slice(), open) else { return Ok(false) }
+        let whole = text.as_slice()
+        let inner = whole.slice(open + 1, close) ?? ""
+        var from = 0usize
+        var depth = 0usize
+        for i in 0..=inner.len {
+            let byte = *(inner.get(i) ?? &0)
+            let at_end = i == inner.len
+            if not at_end and byte == b'{' { depth += 1 }
+            if not at_end and byte == b'}' { depth -= 1 }
+            if not (at_end or (byte == b',' and depth == 0)) { continue }
+            var next = List(u8).init(alloc)
+            errdefer next.deinit()
+            next.extend_from_slice(whole.slice(0, open) ?? "")?
+            next.extend_from_slice(inner.slice(from, i) ?? "")?
+            next.extend_from_slice(whole.slice(close + 1, whole.len) ?? "")?
+            pending.push(next)?
+            from = i + 1
+        }
+    }
+    Ok(true)
+}
+
+fn copy_of(alloc: Allocator, text: []u8) AllocError!List(u8) {
+    var copy = List(u8).init(alloc)
+    errdefer copy.deinit()
+    copy.extend_from_slice(text)?
+    Ok(copy)
+}
+
+fn find_open(text: []u8) ?usize {
+    for i in 0..text.len {
+        if text[i] == b'{' { return Some(i) }
+    }
+    None
+}
+
+// The `}` that closes the `{` at `open`.
+fn matching_close(text: []u8, open: usize) ?usize {
+    var depth = 0usize
+    for i in open..text.len {
+        if text[i] == b'{' { depth += 1 }
+        if text[i] == b'}' {
+            depth -= 1
+            if depth == 0 { return Some(i) }
+        }
+    }
+    None
+}
+
+fn pieces_of(alloc: Allocator, text: []u8) AllocError!List(Piece) {
+    var pieces = List(Piece).init(alloc)
+    errdefer pieces.deinit()
+    var i = 0usize
+    while i < text.len {
+        let rest = text.slice(i, text.len) ?? ""
+        if mem.starts_with(u8, rest, "**/") {
+            pieces.push(.Dirs)?
+            i += 3
+        } else if mem.starts_with(u8, rest, "**") {
+            pieces.push(.Deep)?
+            i += 2
+        } else {
+            pieces.push(
+                match text[i] {
+                    b'*' => Piece.Star,
+                    b'?' => Piece.One,
+                    other => Piece.Byte(other),
+                },
+            )?
+            i += 1
+        }
+    }
+    Ok(pieces)
+}
+
+// Whether `pieces` match all of `path`: `reach[j]` says the first `j` bytes are matched so far.
+fn fits(alloc: Allocator, pieces: []Piece, path: []u8) AllocError!bool {
+    var reach = List(bool).init(alloc)
+    defer reach.deinit()
+    var next = List(bool).init(alloc)
+    defer next.deinit()
+    reach.push(true)?
+    for _ in 0..path.len { reach.push(false)? }
+    for piece in pieces {
+        step(piece, path, reach.as_slice(), &mut next)?
+        mem.swap(List(bool), &mut reach, &mut next)
+    }
+    Ok(flag(reach.as_slice(), path.len))
+}
+
+fn flag(bits: []bool, at: usize) bool { *(bits.get(at) ?? &false) }
+
+// `next` from `reach` after `piece`.
+fn step(piece: Piece, path: []u8, reach: []bool, next: &mut List(bool)) AllocError!void {
+    next.clear()
+    var any = false
+    var before = false
+    for j in 0..=path.len {
+        let here = flag(reach, j)
+        let consumed = j > 0 and flag(reach, j - 1)
+        let last = if j > 0 { *(path.get(j - 1) ?? &0) } else { 0 }
+        let value = match piece {
+            .Byte(b) => consumed and last == b,
+            .One => consumed and last != b'/',
+            .Star => here or (before and last != b'/'),
+            .Deep => here or before,
+            .Dirs => here or (last == b'/' and any),
+        }
+        next.push(value)?
+        before = value
+        any = here or any
+    }
+}
+
+fn accepts(pattern: []u8, path: []u8, alloc: Allocator) AllocError!bool {
+    let glob = Glob.compile(alloc, pattern)? ?? return Ok(false)
+    defer glob.deinit()
+    glob.matches(alloc, path)
+}
+
+test "wildcards" (alloc: Allocator) {
+    testing.expect(accepts("*.html", "a.html", alloc)?)?
+    testing.expect(not accepts("*.html", "sub/a.html", alloc)?)?
+    testing.expect(accepts("**/*.html", "sub/deep/a.html", alloc)?)?
+    testing.expect(accepts("**/*.html", "a.html", alloc)?)?
+    testing.expect(accepts("img/**", "img/a/b.png", alloc)?)?
+    testing.expect(not accepts("img/**", "css/a.png", alloc)?)?
+    testing.expect(accepts("a?c", "abc", alloc)?)?
+    testing.expect(not accepts("a?c", "a/c", alloc)?)?
+}
+
+test "braces expand, nested too" (alloc: Allocator) {
+    testing.expect(accepts("**/*.{html,css}", "x/y.css", alloc)?)?
+    testing.expect(not accepts("**/*.{html,css}", "x/y.js", alloc)?)?
+    testing.expect(accepts("{a,b{c,d}}.txt", "bd.txt", alloc)?)?
+    testing.expect(not accepts("{a,b{c,d}}.txt", "b.txt", alloc)?)?
+}
+
+test "a brace with no close does not compile" (alloc: Allocator) {
+    match Glob.compile(alloc, "x{")? {
+        Some(glob) => {
+            glob.deinit()
+            testing.expect_msg(false, "compiled")?
+        },
+        None => {},
+    }
+}
