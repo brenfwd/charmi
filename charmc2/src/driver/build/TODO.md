@@ -110,9 +110,14 @@ N0001 on `TargetOs`:
   `comptime assert_free(T)` is honoured by the definition check (`Cx.assume_free`, `body/assumed`): the false L0106 on
   `StaticMap.get` is gone.  Survey of `examples/01_hello.charmi` (2,550 roots): before 1,494 clean (947 roots stopped at
   the deferred call), after 1,805.  `main` of `01_hello` now stops at the next ones:
-  - C0003 on `comptime if args.len == 0` in `std.str::fmt`: `args` is a macro's `..Ast(.Expr)` parameter, its length is
-    known only when the macro runs, so a `comptime if` inside a macro body must be a run-time branch of the macro (9 roots).
-  - M0004 on `quote { $widths $id, }` in `std.str::fmt`: a `$` of a `Tokens` accumulated in a local (12 roots).
+  - Done: `comptime if` in a macro's own body is an ordinary `if` (`body/region.branches_at_run`); `quote { $widths $id, }`
+    needed nothing more (its M0004 was the cascade of the failed `id`); `Some((a, b))` over a tuple payload
+    (`pattern/check.tuple_payload`); a compile-time-only function (a tuple or `comptime_int`/`type`/code result) is
+    compile-time code (`macro_body.in_comptime_only_fn`), so `format.parse_into` checks.
+  - Next stop (21 roots, `main` of `01_hello` and the macro roots): lowering `format.parse_into` meets `@comptime_alloc`,
+    `@comptime_free`, `@comptime_slice`.  The interpreter runs them as `MachineOp` declarations named `interp::...`
+    (`interp/kit`); `sema/lower/call` must emit a call of such a declaration and the session's host must answer
+    `callee` with `Machine(op)`: a question for the design owner (who names the declarations).
   - then the survey's other groups: 537 "constants in a block", 98 "compile-time integers wider than 128 bits", 21 "the
     compile-time-only built-in types", 10 "a module or a type member named as a value", 6 "compile-time parameters typed by
     another parameter", 5 N0003.
