@@ -1,0 +1,158 @@
+// interp.number: the operators of `comptime_int`, a handle to an interned value.
+//
+// Exports, each imported by name (`import interp.number.binary`): `binary`, `negate`, `Outcome`.
+//
+// A `comptime_int` register holds the `ValueId` of its value (`interp.repr`), so an operator reads
+// both operands from the pool and, for arithmetic, interns the result: two equal numbers are one
+// handle, and the order of two handles says nothing about the order of the numbers.  A value that
+// fits `i128` is an `Int`; a larger one is a `Big` (sign and limbs).  Comparisons are exact for
+// both; arithmetic is exact while the operands and the result fit `i128` and is `Failed.Overflow`
+// beyond (a `Big` operand of arithmetic is refused the same way).
+
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.inst.BinaryOp
+import cir.inst.UnaryOp
+import interp.arith.Failed
+import interp.repr.Env
+import types.key.BigValue
+import types.key.COMPTIME_INT
+import types.key.IntValue
+import types.key.ValueId
+
+/// What an operator gives: the register bits (a handle, or 0 and 1 for a comparison), or why it has
+/// no result.
+pub const Outcome = enum {
+    Bits(u128),
+    Refused(Failed),
+}
+
+// A number read from the pool.
+const Num = enum {
+    Small(i128),
+    Large(BigValue),
+}
+
+// The shift amounts a `comptime_int` of 128 bits can take.
+const MAX_SHIFT: i128 = 127
+
+/// `a op b` for the handles `a` and `b`: integers of `comptime_int`, or the other compile-time
+/// values, which only compare for equality.
+pub fn binary(ctx: &Ctx, env: Env, op: BinaryOp, a: u128, b: u128) Stop!Outcome {
+    // The other handles (types, floats, code) are interned too: equal values are equal handles.
+    let (Some(x), Some(y)) = (read(env, a), read(env, b)) else {
+        return Ok(
+            match op {
+                .Eq => .Bits(if a == b { 1 } else { 0 }),
+                .Ne => .Bits(if a != b { 1 } else { 0 }),
+                _ => .Refused(.Kind),
+            },
+        )
+    }
+    if op.is_comparison() { return Ok(.Bits(if holds(op, order(x, y)) { 1 } else { 0 })) }
+    let (.Small(left), .Small(right)) = (x, y) else { return Ok(.Refused(.Overflow)) }
+    match small_binary(op, left, right) {
+        Ok(result) => Ok(.Bits(intern(ctx, env, result)?)),
+        Err(why) => Ok(.Refused(why)),
+    }
+}
+
+/// `-a` or `~a` for the handle `a`.
+pub fn negate(ctx: &Ctx, env: Env, op: UnaryOp, a: u128) Stop!Outcome {
+    let Some(number) = read(env, a) else { return Ok(.Refused(.Kind)) }
+    let .Small(x) = number else { return Ok(.Refused(.Overflow)) }
+    let result = match op {
+        .Neg => (0i128).checked_sub(x) ?? return Ok(.Refused(.Overflow)),
+        _ => ~x,
+    }
+    Ok(.Bits(intern(ctx, env, result)?))
+}
+
+// The value `handle` names, when it is an integer.
+fn read(env: Env, handle: u128) ?Num {
+    let id = ValueId.try_from(handle.truncate(u32))?
+    match env.types.pool.value_key(id) {
+        .Int(int) => Some(.Small(int.bits.bit_cast(i128))),
+        .Big(big) => Some(.Large(big)),
+        _ => None,
+    }
+}
+
+fn intern(ctx: &Ctx, env: Env, value: i128) Stop!u128 {
+    let id = env.types.pool.intern_value(ctx, env.types.decls, .Int(IntValue {
+        ty: COMPTIME_INT,
+        bits: value.bit_cast(u128)
+    }))?
+    Ok(id.raw() as u128)
+}
+
+// -1, 0 or 1: how `x` compares with `y`.
+fn order(x: Num, y: Num) i32 {
+    match (x, y) {
+        (.Small(a), .Small(b)) => if a < b { -1 } else if a > b { 1 } else { 0 },
+        // A `Big` is beyond every `i128`, on the side of its sign.
+        (.Large(a), .Small(_)) => if a.negative { -1 } else { 1 },
+        (.Small(_), .Large(b)) => if b.negative { 1 } else { -1 },
+        (.Large(a), .Large(b)) => order_large(&a, &b),
+    }
+}
+
+fn order_large(a: &BigValue, b: &BigValue) i32 {
+    if a.negative != b.negative { return if a.negative { -1 } else { 1 } }
+    let sign: i32 = if a.negative { -1 } else { 1 }
+    if a.limbs.len != b.limbs.len { return if a.limbs.len < b.limbs.len { -sign } else { sign } }
+    var at = a.limbs.len
+    while at > 0 {
+        at -= 1
+        let (x, y) = (a.limbs[at], b.limbs[at])
+        if x != y { return if x < y { -sign } else { sign } }
+    }
+    0
+}
+
+fn holds(op: BinaryOp, order: i32) bool {
+    match op {
+        .Eq => order == 0,
+        .Ne => order != 0,
+        .Lt => order < 0,
+        .Le => order <= 0,
+        .Gt => order > 0,
+        _ => order >= 0,
+    }
+}
+
+fn small_binary(op: BinaryOp, a: i128, b: i128) Failed!i128 {
+    match op {
+        .Add | .AddWrap => Ok(a.checked_add(b) ?? return Err(.Overflow)),
+        .Sub | .SubWrap => Ok(a.checked_sub(b) ?? return Err(.Overflow)),
+        .Mul | .MulWrap => Ok(a.checked_mul(b) ?? return Err(.Overflow)),
+        .Div | .Rem => divide(op, a, b),
+        .BitAnd => Ok(a & b),
+        .BitOr => Ok(a | b),
+        .BitXor => Ok(a ^ b),
+        .Shl | .ShlMask => shift_left(a, b),
+        .Shr | .ShrMask => shift_right(a, b),
+        _ => Err(.Kind),
+    }
+}
+
+fn divide(op: BinaryOp, a: i128, b: i128) Failed!i128 {
+    if b == 0 { return Err(.DivisorZero) }
+    let result = if op == .Div { a.checked_div(b) } else { a.checked_rem(b) }
+    Ok(result ?? return Err(.DivisionOverflow))
+}
+
+fn shift_left(a: i128, by: i128) Failed!i128 {
+    if by < 0 { return Err(.ShiftAmount) }
+    if a == 0 { return Ok(0) }
+    if by > MAX_SHIFT { return Err(.Overflow) }
+    let result = a.shl_wrapping(by)
+    // Bits shifted out of the 128 make the exact result larger.
+    if result.shr_wrapping(by) != a { return Err(.Overflow) }
+    Ok(result)
+}
+
+fn shift_right(a: i128, by: i128) Failed!i128 {
+    if by < 0 { return Err(.ShiftAmount) }
+    Ok(a.shr_wrapping(if by > MAX_SHIFT { MAX_SHIFT } else { by }))
+}
