@@ -71,6 +71,7 @@ import sema.body.words.type_text
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
+import sema.ctx.expect.Mode
 import sema.ctx.expect.Why
 import sema.queries.member.MemberKey
 import sema.queries.member.Step
@@ -431,7 +432,10 @@ fn sequence_field(
     index: u32,
     ty: TypeId,
 ) Stop!NodeId {
-    if index == SLICE_LEN { return cx.node(USIZE, at, .Len(owner)) }
+    if index == SLICE_LEN {
+        if constant_len(cx, owner) is Some(len) { return constant_usize(cx, at, len) }
+        return cx.node(USIZE, at, .Len(owner))
+    }
     let owner_ty = cx.tree().ty(owner)
     let slice = match cx.pool().type_key(owner_ty) {
         .Array(array) => {
@@ -447,6 +451,31 @@ fn sequence_field(
         _ => load(cx, at, owner)?,
     }
     cx.node(ty, at, .Convert(Convert { conv: .Cast(.SliceToPtr), operand: slice, implicit: false }))
+}
+
+// The length of the frozen slice `owner` when compile-time code reads it: a region folds it, so that
+// `xs.len` of a reflected slice (`E.variants.len`) is a number the types around it can name.
+fn constant_len(cx: &Cx, owner: NodeId) ?u64 {
+    if not (cx.in_region() or cx.mode() == Mode.Const) { return None }
+    var node = owner
+    while cx.tree().node(node) is .Temp(inner) { node = inner }
+    if cx.tree().node(node) is .Convert(widened) and widened.conv == .Cast(.ArrayToSlice) {
+        if not (cx.tree().node(widened.operand) is .Const(_)) { return None }
+        let .Ref(reference) = cx.pool().type_key(cx.tree().ty(widened.operand)) else { return None }
+        let .Array(array) = cx.pool().type_key(reference.to) else { return None }
+        return Some(array.len)
+    }
+    let .Const(constant) = cx.tree().node(node) else { return None }
+    let .Slice(slice) = cx.pool().value_key(constant.value) else { return None }
+    Some(slice.len)
+}
+
+// The constant `len` of type `usize`.
+fn constant_usize(@noescape cx: &mut Cx, at: Node, len: u64) Stop!NodeId {
+    let host = cx.host()
+    let key = ValueKey.Int(IntValue { ty: USIZE, bits: len as u128 })
+    let value = host.pool.intern_value(cx.ctx(), host.decls, key)?
+    cx.node(USIZE, at, .Const(Const { value, decl: None }))
 }
 
 // N0003 for a struct, union or tuple without the field; T0007 for a type without fields.
@@ -830,7 +859,8 @@ fn borrowed_place(@noescape cx: &mut Cx, operand: Node, want: Expect) Stop!NodeI
 
 // Whether `at` is code whose type comes from its context: a number or string literal, `None`, a
 // `.Name`, `Some(..)` / `Ok(..)` / `Err(..)` / `.Name(..)` or a tuple of such code, or such code under
-// parentheses, a minus or an arithmetic operator.
+// parentheses, a minus or an arithmetic operator.  The arguments of a variant call are checked
+// against its payload, so they do not decide.
 fn takes_context_type(@noescape cx: &mut Cx, at: Node) Stop!bool {
     let syn = cx.source().syntax
     defer var pending = List(Node).init(cx.scratch())
@@ -846,10 +876,10 @@ fn takes_context_type(@noescape cx: &mut Cx, at: Node) Stop!bool {
                 pending.push(syn.child(node, 0) ?? return Ok(false))?
                 pending.push(syn.child(node, 1) ?? return Ok(false))?
             },
-            .Call | .Tuple => {
-                if syn.kind(node) == .Call and not variant_call(syn, node) { return Ok(false) }
-                var args = syn.list(node)
-                while args.next() is Some(arg) { pending.push(arg)? }
+            .Call => if not variant_call(syn, node) { return Ok(false) },
+            .Tuple => {
+                var parts = syn.list(node)
+                while parts.next() is Some(part) { pending.push(part)? }
             },
             _ => return Ok(false),
         }

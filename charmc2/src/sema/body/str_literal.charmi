@@ -1,0 +1,90 @@
+// sema.body.str_literal: a string the compiler knows where `std.str.Str` is wanted (spec 3.4).
+//
+// The `&[N]u8` of a literal, or of any constant string, becomes `Str { b: bytes }` once its bytes
+// are valid UTF-8 (T0403 otherwise).
+
+import base.stop.Stop
+import diag.diagnostic.formatted_message
+import sema.body.convert.syntax_of
+import sema.body.words.Report
+import sema.ctx.cx.Cx
+import sema.resolve.lookup.prelude_decl
+import sema.tt.ids.NodeId
+import sema.tt.node.Aggregate
+import sema.tt.node.Convert
+import sema.tt.node.Part
+import std.str.utf8
+import syntax.tree.Node
+import types.key.TypeId
+import types.key.U8
+
+const STR_FIELD: u32 = 0
+
+/// The `Str` made of `node` (of type `have`) for `target`, `None` when the row does not apply: `node` is not a
+/// constant string or `target` is not `Str`.
+pub fn string_into_str(
+    @noescape cx: &mut Cx,
+    node: NodeId,
+    have: TypeId,
+    target: TypeId,
+) Stop!?NodeId {
+    let .Nominal(owner) = cx.pool().type_key(target) else { return Ok(None) }
+    if prelude_decl(cx.db(), "Str")? != Some(owner.decl) { return Ok(None) }
+    let Some(bytes) = constant_bytes(cx, node, have) else { return Ok(None) }
+    if utf8.validate(bytes) is Err(invalid) {
+        let at = syntax_of(cx, node) ?? return Ok(None)
+        report_invalid(cx, at, valid_up_to(invalid))?
+        return Ok(Some(cx.error_node(at)?))
+    }
+    let slice_ty = cx.pool().slice_of(U8, false)?
+    let slice = cx.made(slice_ty, .Convert(Convert {
+        conv: .Cast(.ArrayToSlice),
+        operand: node,
+        implicit: true,
+    }))?
+    let parts: []Part = &[Part { slot: STR_FIELD, value: slice }]
+    Ok(Some(cx.made(target, .Aggregate(Aggregate { kind: .Struct, parts }))?))
+}
+
+// The bytes of `node` when it is a constant `&[N]u8` pointing at frozen bytes.
+fn constant_bytes(cx: &Cx, node: NodeId, have: TypeId) ?[]u8 {
+    let .Ref(reference) = cx.pool().type_key(have) else { return None }
+    let .Array(array) = cx.pool().type_key(reference.to) else { return None }
+    if array.of != U8 { return None }
+    let .Const(constant) = cx.tree().node(node) else { return None }
+    let .Pointer(pointer) = cx.pool().value_key(constant.value) else { return None }
+    let .Frozen(object) = pointer.base else { return None }
+    let .Bytes(held) = cx.pool().value_key(object) else { return None }
+    Some(held.bytes)
+}
+
+// The offset the validation stopped at.
+fn valid_up_to(error: utf8.Utf8Error) usize {
+    match error {
+        .InvalidLead(at) |
+            .InvalidContinuation(at) |
+            .Overlong(at) |
+            .Surrogate(at) |
+            .TooLarge(at) |
+            .EndOfInput(at) => at,
+    }
+}
+
+// T0403 at the string.
+fn report_invalid(@noescape cx: &mut Cx, at: Node, offset: usize) Stop!void {
+    let alloc = cx.scratch()
+    let report = Report {
+        code: .InvalidUtf8Literal,
+        at: cx.pos(at),
+        label: formatted_message(
+            alloc,
+            fmt("the byte at offset {} starts no UTF-8 character", offset)
+        ),
+        message: "this string is not valid UTF-8, so it cannot be a `Str`",
+        help: Some(
+            "keep the bytes as a `[]u8`, or check them at run time with `Str.from_utf8(..)`"
+        ),
+    }
+    report.send(cx)
+    Ok()
+}

@@ -1086,3 +1086,86 @@ test "a closure bound for a later run-time argument beside explicit type argumen
     testing.expect_eq([]u8, "", output.stderr.as_slice())?
     testing.expect(output.status == ExitStatus.Exited(21))?
 }
+
+// The part of `std.str` the prelude's `Str` needs.
+const STR_MODULE: []u8 =
+    "pub const Str = struct {\n    b: []u8,\n\n    pub fn len(self: Str) usize { self.b.len }\n\n    pub fn starts_with(self: Str, p: Str) bool { self.b.len >= p.b.len }\n}\n"
+
+// A string the compiler knows is a `Str` where one is wanted: as an argument and in a `let`.
+const STR_LITERAL: []u8 =
+    "fn size(s: Str) usize { s.len() }\n\npub fn main() i32 {\n    let word: Str = \"abc\"\n    if size(\"abcd\") == 4 and word.starts_with(\"ab\") and word == \"abc\" and size(\"abcd\") != 5 { 7 } else { 0 }\n}\n"
+
+test "a string literal is a Str where one is wanted" (env: &Env, dir: TempDir) {
+    let modules = [StdFile { module: "str", text: STR_MODULE }]
+    let output = run_std(env, &dir, STR_LITERAL, &modules)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(7))?
+}
+
+// Bytes that are no UTF-8 cannot be a `Str`: T0403.
+const BAD_STR_LITERAL: []u8 =
+    "pub fn main() i32 {\n    let word: Str = x\"6162ff\"\n    word.len().truncate(i32)\n}\n"
+
+test "a string literal that is not UTF-8 is T0403 where a Str is wanted" (alloc: Allocator) {
+    defer var text = List(u8).init(alloc)
+    defer var links = List(u8).init(alloc)
+    let modules = [StdFile { module: "str", text: STR_MODULE }]
+    let object = object_std(alloc, BAD_STR_LITERAL, &modules, &mut text, &mut links)?
+    let none = object is None
+    if object is Some(bytes) { bytes.deinit() }
+    testing.expect(none)?
+    testing.expect(mem.index_of_slice(u8, text.as_slice(), "T0403") is Some(_))?
+}
+
+// `let x = r else |e| { .. }` on a linear `E!T` temporary: the failing path owns the error, the
+// succeeding one the value.
+const LET_ELSE_LINEAR: []u8 =
+    "const Tok = linear struct { n: i32 }\n\nfn close(t: Tok) i32 {\n    let Tok { n: n } = t\n    n\n}\n\nfn make(ok: bool) !Tok {\n    if not ok { return Err(error.Bad) }\n    Ok(Tok { n: 3 })\n}\n\npub fn main() i32 {\n    var total: i32 = 0\n    var i: i32 = 0\n    while i < 3 {\n        i += 1\n        let t = make(i != 2) else |_| { continue }\n        total += close(t)\n    }\n    total\n}\n"
+
+test "a let-else on a linear result temporary binds the error and consumes the rest" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_source(env, &dir, LET_ELSE_LINEAR)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(6))?
+}
+
+// A compile-time call given a compile-time call as its argument, inside a region, runs.
+const NESTED_COMPTIME: []u8 =
+    "fn keep(comptime n: usize) usize { n }\n\nfn twice(comptime n: usize) usize { n }\n\nfn size(tag: usize) usize {\n    comptime for n in [0usize, 1] {\n        if tag == n {\n            let word = comptime twice(keep(n))\n            return word + 10\n        }\n    }\n    0\n}\n\npub fn main() i32 {\n    (size(0) + size(1)).truncate(i32)\n}\n"
+
+test "a compile-time call of a compile-time call inside a region runs" (env: &Env, dir: TempDir) {
+    let output = run_with(env, &dir, NESTED_COMPTIME, Some(STD_META))?
+        ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(21))?
+}
+
+// A whole `E2!T` result lifted through `@from` at a tail, and a lift through a variant whose
+// payload is an enum that lifts the error itself (`@from(Mid, Small) M(Mid)`).
+const LIFTED_RESULTS: []u8 =
+    "const Small = enum { X }\nconst Mid = enum { @from(Small) S(Small), Y }\nconst Big = enum { @from(Mid, Small) M(Mid), Z }\n\nfn small(fail: bool) Small!u32 {\n    if fail { return Err(.X) }\n    Ok(3)\n}\n\nfn tail_lift(fail: bool) Mid!u32 { small(fail) }\n\nfn nested_try(fail: bool) Big!u32 {\n    let n = small(fail)?\n    Ok(n)\n}\n\nfn nested_tail(fail: bool) Big!u32 { small(fail) }\n\npub fn main() i32 {\n    var n: i32 = 0\n    if tail_lift(false) is Ok(v) { n += v.truncate(i32) }\n    if tail_lift(true) is Err(.S(_)) { n += 4 }\n    if nested_try(true) is Err(.M(_)) { n += 8 }\n    if nested_tail(true) is Err(.M(_)) { n += 16 }\n    n\n}\n"
+
+test "a whole result lifts through @from at a tail, and a nested lift reaches its variant" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_source(env, &dir, LIFTED_RESULTS)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(31))?
+}
+
+const VARIANT_FUNCTIONS: []u8 =
+    "const E = enum { A(u32), B(u8), C }\n\nfn apply(f: fn(u32) E, n: u32) E { f(n) }\n\nfn twice(comptime F: type, f: F, n: u32) E { f(n) }\n\npub fn main() i32 {\n    let a = apply(E.A, 4)\n    let g = E.A\n    let b = twice(@type_of(g), g, 5)\n    let c: fn(u32) E = E.A\n    let d = c(6)\n    let (x, y, z) = (a == E.A(4), b == E.A(5), d == E.A(6))\n    if x and y and z { 9 } else { 0 }\n}\n"
+
+test "a variant with a payload named without a call is a function" (env: &Env, dir: TempDir) {
+    let output = run_source(env, &dir, VARIANT_FUNCTIONS)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(9))?
+}
