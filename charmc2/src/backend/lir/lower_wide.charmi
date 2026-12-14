@@ -39,6 +39,7 @@ import cir.ids.PlaceId
 import cir.inst.Binary
 import cir.inst.BinaryOp as CirBinaryOp
 import cir.inst.Cast
+import cir.inst.IntrinsicOp
 import cir.inst.ObligationKind
 import cir.inst.Operand
 import cir.inst.Unary
@@ -99,7 +100,7 @@ pub fn binary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Binary) Stop!void {
     let signed = signed_of(l, ctx, ty)?
     let a = words(l, ctx, &v.lhs)?
     if v.op == .Shl or v.op == .Shr or v.op == .ShlMask or v.op == .ShrMask {
-        let amount = lower_mem.read_reg(l, ctx, &v.rhs)?
+        let amount = shift_amount(l, ctx, &v.rhs)?
         let shifted = shift(l, a, amount, v.op == .Shl or v.op == .ShlMask, signed)?
         return store_words(l, ctx, v.dst, shifted)
     }
@@ -315,6 +316,98 @@ fn signed_of(l: &mut Lower, ctx: &Ctx, ty: TypeId) Stop!bool {
     Ok(signed_kind(lower_mem.info(l, ctx, ty)?.int))
 }
 
+/// `Some(a op b)` of the 128-bit `Checked*` intrinsic `op`, or `None` when the exact result does not
+/// fit, written to the option `out`.  `op` is `IntCheckedAdd`, `IntCheckedSub` or `IntCheckedMul`.
+pub fn checked(
+    l: &mut Lower,
+    ctx: &Ctx,
+    op: IntrinsicOp,
+    sides: (&Operand, &Operand),
+    out: PlaceId,
+) Stop!void {
+    let ty = lower_mem.operand_type(l, ctx, sides.0)?
+    let signed = signed_of(l, ctx, ty)?
+    let a = words(l, ctx, sides.0)?
+    let b = words(l, ctx, sides.1)?
+    let (result, flag) = match op {
+        .IntCheckedAdd => sum_flag(l, true, a, b, signed)?,
+        .IntCheckedSub => sum_flag(l, false, a, b, signed)?,
+        .IntCheckedMul => product_flag(l, a, b, signed)?,
+        _ => return Err(ctx.unimplemented("lir.lower: a 128-bit integer method")),
+    }
+    let payload = lower_checked.write_tag(l, ctx, out, flag)?
+    l.b.store(.I64, payload, .Reg(result.low))?
+    l.b.store(.I64, lower_mem.plus(l, payload, HIGH_OFFSET)?, .Reg(result.high))
+}
+
+// The wrapped sum (`add`) or difference and a flag that is 1 when the exact one does not fit.
+fn sum_flag(l: &mut Lower, add: bool, a: Words, b: Words, signed: bool) Stop!(Words, VReg) {
+    let op = if add { CarryOp.AddCarry } else { CarryOp.SubBorrow }
+    let (result, carry) = chained_carry(l, op, a, b)?
+    if not signed { return Ok((result, carry)) }
+    let sign = lower_checked.overflow_sign(l, add, a.high, b.high, result.high)?
+    Ok((result, l.b.cmp_set(.I8, .Slt, sign, .Imm(0))?))
+}
+
+// The wrapped product and a flag that is 1 when the exact one does not fit.  A signed product is
+// the unsigned one of the magnitudes, which must stay below 2^127 (2^127 itself for a negative).
+fn product_flag(l: &mut Lower, a: Words, b: Words, signed: bool) Stop!(Words, VReg) {
+    if not signed { return unsigned_product(l, a, b) }
+    let a_negative = l.b.cmp_set(.I8, .Slt, a.high, .Imm(0))?
+    let b_negative = l.b.cmp_set(.I8, .Slt, b.high, .Imm(0))?
+    let negative = l.b.binary(.Xor, a_negative, .Reg(b_negative))?
+    let (magnitude, overflowed) = unsigned_product(l, magnitude_of(l, a)?, magnitude_of(l, b)?)?
+    let top = l.b.cmp_set(.I8, .Slt, magnitude.high, .Imm(0))?
+    // 2^127 is the one magnitude with the top bit set that a negative product can have.
+    let below_top = l.b.binary(.Shl, magnitude.high, .Imm(1))?
+    let low_bits = l.b.binary(.Or, magnitude.low, .Reg(below_top))?
+    let is_min = l.b.cmp_set(.I8, .Eq, low_bits, .Imm(0))?
+    let min_fits = l.b.binary(.And, is_min, .Reg(negative))?
+    let too_big = l.b.binary(.And, top, .Reg(l.b.binary(.Xor, min_fits, .Imm(1))?))?
+    Ok((multiply(l, a, b)?, l.b.binary(.Or, overflowed, .Reg(too_big))?))
+}
+
+// The absolute value of `a` as unsigned words (`MIN` stays `2^127`).
+fn magnitude_of(l: &mut Lower, a: Words) Stop!Words {
+    let zero = Words { low: l.b.iconst(.I64, 0)?, high: l.b.iconst(.I64, 0)? }
+    let negated = chained(l, .SubBorrow, zero, a)?
+    Ok(Words {
+        low: l.b.select(.Slt, a.high, .Imm(0), negated.low, a.low)?,
+        high: l.b.select(.Slt, a.high, .Imm(0), negated.high, a.high)?
+    })
+}
+
+// The wrapped unsigned product and a flag that is 1 when it needs more than 128 bits.
+fn unsigned_product(l: &mut Lower, a: Words, b: Words) Stop!(Words, VReg) {
+    let low = l.b.binary(.Mul, a.low, .Reg(b.low))?
+    let carried = l.b.binary(.Umulh, a.low, .Reg(b.low))?
+    let cross_a = l.b.binary(.Mul, a.low, .Reg(b.high))?
+    let cross_b = l.b.binary(.Mul, a.high, .Reg(b.low))?
+    let partial = l.b.binary(.Add, carried, .Reg(cross_a))?
+    let high = l.b.binary(.Add, partial, .Reg(cross_b))?
+    // Each way a bit can pass 2^128: both high words set, a high product above its word, a carry.
+    let both = l.b.binary(
+        .And,
+        l.b.cmp_set(.I8, .Ne, a.high, .Imm(0))?,
+        .Reg(l.b.cmp_set(.I8, .Ne, b.high, .Imm(0))?),
+    )?
+    let above_a = l.b.cmp_set(.I8, .Ne, l.b.binary(.Umulh, a.low, .Reg(b.high))?, .Imm(0))?
+    let above_b = l.b.cmp_set(.I8, .Ne, l.b.binary(.Umulh, a.high, .Reg(b.low))?, .Imm(0))?
+    let first = l.b.cmp_set(.I8, .Ult, partial, .Reg(carried))?
+    let second = l.b.cmp_set(.I8, .Ult, high, .Reg(partial))?
+    var flag = both
+    for each in [above_a, above_b, first, second] { flag = l.b.binary(.Or, flag, .Reg(each))? }
+    Ok((Words { low, high }, flag))
+}
+
+// The register holding a shift amount: an amount of a 128-bit type is its low word (the amount is
+// taken modulo 128).
+fn shift_amount(l: &mut Lower, ctx: &Ctx, operand: &Operand) Stop!VReg {
+    let ty = lower_mem.operand_type(l, ctx, operand)?
+    if lower_mem.info(l, ctx, ty)?.rep is .Mem { return Ok(words(l, ctx, operand)?.low) }
+    lower_mem.read_reg(l, ctx, operand)
+}
+
 // The words of a 128-bit operand.
 fn words(l: &mut Lower, ctx: &Ctx, operand: &Operand) Stop!Words {
     let at = lower_mem.read_mem(l, ctx, operand)?
@@ -332,10 +425,16 @@ fn store_words(l: &mut Lower, ctx: &Ctx, dst: PlaceId, value: Words) Stop!void {
 
 // The sum (`AddCarry`) or difference (`SubBorrow`): the low words' carry goes into the high ones.
 fn chained(l: &mut Lower, op: CarryOp, a: Words, b: Words) Stop!Words {
+    let (words, _) = chained_carry(l, op, a, b)?
+    Ok(words)
+}
+
+// `chained` and the carry (borrow) out of the high words: 1 when the unsigned result wrapped.
+fn chained_carry(l: &mut Lower, op: CarryOp, a: Words, b: Words) Stop!(Words, VReg) {
     let none = l.b.iconst(.I8, 0)?
     let (low, carry) = l.b.carry(op, a.low, b.low, none)?
-    let (high, _) = l.b.carry(op, a.high, b.high, carry)?
-    Ok(Words { low, high })
+    let (high, out) = l.b.carry(op, a.high, b.high, carry)?
+    Ok((Words { low, high }, out))
 }
 
 fn multiply(l: &mut Lower, a: Words, b: Words) Stop!Words {
