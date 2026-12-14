@@ -198,3 +198,11 @@ N0001 on `TargetOs`:
   (`lower/convert.result_widen`, `lower/pattern.take_payload`).
 - Open: `W.method(x)` on a type-valued
   parameter (N0004) is not on this path and is still open.
+
+## Deliberate stubs (`unimplemented(..)`)
+
+Each is a named gap a program can reach today; the row names its message, files and owning directory.
+`charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
+
+- "a function value in a frozen object": not handled yet (object); owner: `driver/build`.
+- "the native back end for a generic instance": not handled yet (object); owner: `driver/build`.

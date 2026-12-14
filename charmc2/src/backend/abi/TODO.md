@@ -56,3 +56,12 @@ Open:
 
 - Acceptance 2, the round-trip run test per target (Charmi calls C and C calls Charmi with every signature of
   the table, built with each back end): it needs a back end that emits calls.
+
+## Deliberate stubs (`unimplemented(..)`)
+
+Each is a named gap a program can reach today; the row names its message, files and owning directory.
+`charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
+
+- "abi: a call of more than 255 parameters": not handled yet (place); owner: `backend/abi`.
+- "abi: a vector in a C signature": not handled yet (aapcs, classify, sysv, wasm); owner: `backend/abi`.
+- "backend.abi: a value of 4 GiB or more passed by value": not handled yet (place); owner: `backend/abi`.

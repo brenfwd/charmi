@@ -134,3 +134,15 @@ compiler's own sources on 16 cores: elaboration under 1.5 s.
   an option payload, a compile-time-only type at run time) are the checker's, with `types.facts`.
 - A type nested deeper than `tyexpr.site.NESTING` (32) stops the computation (`Exhausted`) instead
   of a diagnostic at the type.
+
+## Deliberate stubs (`unimplemented(..)`)
+
+Each is a named gap a program can reach today; the row names its message, files and owning directory.
+`charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
+
+- "lower: a spawn of a closure made elsewhere": not handled yet (call); owner: `sema/lower`.
+- "lower: this runtime builtin as a call": not handled yet (call); owner: `sema/lower`.
+- "compiling on this host": not handled yet (target); owner: `sema/queries`.
+- "a type body outside a declaration": not handled yet (declared); owner: `sema/tyexpr`.
+- "the compile-time-only built-in types": not handled yet (names); owner: `sema/tyexpr`.
+- "units of measure in a type": not handled yet (walk); owner: `sema/tyexpr`.

@@ -15,6 +15,17 @@
   value is present, and the call records its reason in the job, which then ends as failed.  Write
   `value ?? return Err(ctx.bug(..))`.
 
+- unimplemented-stub: a `ctx.unimplemented("what")` outside a test whose `what` text appears in no `TODO.md` of its
+  directory or an ancestor below the scanned root.  A deliberate stub is legal, but it is named in the contract
+  that owns it (what is missing and the slice that fills it); the check is that the row exists.  A stub whose
+  message is not a string literal cannot be matched: give it one.
+- get-fallback: `.get(i) ?? &VALUE`: an index past the end reads as a made-up value (`&NONE`, `&U8`, `&None`) and
+  the bug that produced the index is lost.  Return the error (`.get(i) ?? return Err(ctx.bug(..))`), or index
+  with a checked accessor.
+- byte-helper-copy: a private `fn is_digit|is_alpha|is_alnum|is_space|is_hex|is_upper|is_lower|lower|upper|
+  hex_digit|hex_val(c: u8)`: `std.ascii` has them (`ascii.is_digit`, `ascii.to_lower`, `ascii.hex_value`).
+  Applies to `std/` too; `std/ascii.charmi` is where they live.
+
 Each rule is precise enough that every hit is a real fix: there is no baseline and no allowlist.
 `charmc2/src/lint/TODO.md` has the matching `charmi lint` rules.
 
@@ -23,12 +34,15 @@ Run: `python3 charmc2/tests/patterns.py` (or `./x next lint`).
 
 from __future__ import annotations
 
+import functools
 import os
 import re
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCES = os.path.join(os.path.dirname(HERE), "src")
+STD = os.path.join(os.path.dirname(os.path.dirname(HERE)), "std")
 
 TEST_START = re.compile(r'^test\s+"')
 VACUOUS = re.compile(r"\breturn\s+Ok\(\)")
@@ -39,6 +53,13 @@ ARM = re.compile(r"^\s*[.\w|( ]+=>")
 SIZE_TRUNCATE = re.compile(r"(?<![\w.])([a-z_]\w*(?:\.[a-z_]\w*)*)\.truncate\(u(?:8|16|32)\)")
 SIZE_NAME = re.compile(r"^(?:size|align|\w+_size|\w+_align)$")
 EAGER_OK_OR = re.compile(r"\.ok_or\([^;]*\.(?:bug|unimplemented|exhausted)\(")
+UNIMPLEMENTED = re.compile(r'(?<!fn )\bunimplemented\(\s*(?!what\))(?:"([^"]*)")?')
+GET_FALLBACK = re.compile(r"\.get\([^;]*\)\s*\?\?\s*&[A-Za-z_]")
+BYTE_HELPER = re.compile(
+    r"^\s*(?:pub\s+)?fn\s+(?:is_digit|is_alpha|is_alnum|is_space|is_hex|is_upper|is_lower|lower|upper|"
+    r"hex_digit|hex_val)\(\w+:\s*u8\)"
+)
+ASCII_HOME = "ascii.charmi"
 PRIMITIVES = {"u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64"}
 
 
@@ -116,11 +137,70 @@ def eager_ok_or(lines: list[str]) -> list[int]:
     return [number for number, line in enumerate(lines, 1) if EAGER_OK_OR.search(line.split("//", 1)[0])]
 
 
+def squash(text: str) -> str:
+    """`text` lower-cased with every run of whitespace as one space, so a wrapped TODO row still matches."""
+    return " ".join(text.lower().split())
+
+
+def stub_message(lines: list[str], index: int) -> str | None:
+    """The string literal of the `unimplemented(` call on `lines[index]` (on that line or the next), if any."""
+    code = lines[index].split("//", 1)[0]
+    found = UNIMPLEMENTED.search(code)
+    if found is None:
+        return None
+    if found.group(1) is not None or code[found.end() :].strip() or index + 1 >= len(lines):
+        return found.group(1)
+    follow = re.match(r'\s*"([^"]*)"', lines[index + 1])
+    return follow.group(1) if follow else None
+
+
+def unimplemented_stubs(lines: list[str], todo: str) -> list[int]:
+    """The line numbers of an `unimplemented("what")` call outside a `test` block whose `what` is not in `todo`."""
+    rows = squash(todo)
+    found: list[int] = []
+    inside = False
+    for number, line in enumerate(lines, 1):
+        if TEST_START.match(line):
+            inside = True
+        elif inside and line == "}":
+            inside = False
+        elif not inside and UNIMPLEMENTED.search(line.split("//", 1)[0]):
+            message = stub_message(lines, number - 1)
+            if message is None or squash(message) not in rows:
+                found.append(number)
+    return found
+
+
+def todo_rows(folder: str, root: str) -> str:
+    """The text of the `TODO.md` of `folder` and of every ancestor up to `root`."""
+    text: list[str] = []
+    while True:
+        path = os.path.join(folder, "TODO.md")
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                text.append(f.read())
+        if folder == root or len(folder) <= len(root):
+            return "\n".join(text)
+        folder = os.path.dirname(folder)
+
+def get_fallbacks(lines: list[str]) -> list[int]:
+    """The line numbers of a `.get(..) ?? &VALUE` that turns a bad index into a made-up value."""
+    return [number for number, line in enumerate(lines, 1) if GET_FALLBACK.search(line.split("//", 1)[0])]
+
+
+def byte_helper_copies(lines: list[str]) -> list[int]:
+    """The line numbers of a private one-byte ASCII helper that `std.ascii` already has."""
+    return [number for number, line in enumerate(lines, 1) if BYTE_HELPER.match(line)]
+
+
 RULES = {
     "vacuous-test": vacuous_tests,
     "typed-variant-names": typed_variant_names,
     "size-truncate": size_truncates,
     "eager-ok-or": eager_ok_or,
+    "unimplemented-stub": unimplemented_stubs,
+    "get-fallback": get_fallbacks,
+    "byte-helper-copy": byte_helper_copies,
 }
 
 
@@ -137,13 +217,19 @@ def findings(root: str) -> list[str]:
                 lines = f.read().split("\n")
             rel = os.path.relpath(path, root)
             for rule, check in RULES.items():
+                if rule == "unimplemented-stub":
+                    if name.endswith("_test.charmi"):
+                        continue
+                    check = functools.partial(check, todo=todo_rows(folder, root))
+                if name == ASCII_HOME and rule == "byte-helper-copy":
+                    continue
                 out += [f"{rel}:{number}: {rule}" for number in check(lines)]
     return out
 
 
 class RealTree(unittest.TestCase):
     def test_no_source_has_a_pattern(self) -> None:
-        self.assertEqual(findings(SOURCES), [])
+        self.assertEqual(findings(SOURCES) + findings(STD), [])
 
 
 class Detection(unittest.TestCase):
@@ -209,6 +295,60 @@ class Detection(unittest.TestCase):
             '    y.ok_or(db.ctx().unimplemented("e"))',
         ]
         self.assertEqual(eager_ok_or(text), [1, 5])
+
+    def test_unimplemented_stub(self) -> None:
+        text = [
+            "    return Err(cx.unimplemented(\"alpha\"))",
+            "// cx.unimplemented(\"beta\")",
+            "test \"t\" {",
+            "    let x = cx.unimplemented(\"gamma\")",
+            "}",
+            "    fn g() { ctx.unimplemented(\"delta\") }",
+        ]
+        todo = "| ranges |\n| the wrapped\nmessage | x |"
+        self.assertEqual(unimplemented_stubs(text, todo), [1, 6])
+        self.assertEqual(unimplemented_stubs(text, todo + " alpha delta"), [])
+
+    def test_unimplemented_stub_forms(self) -> None:
+        text = [
+            "    Err(cx.unimplemented(\"A Wrapped  Message\"))",
+            "    Err(cx.unimplemented(",
+            "        \"ranges\"))",
+            "    Err(cx.unimplemented(each.name))",
+            "    Deep.Stop(self.ctx.unimplemented(what))",
+        ]
+        self.assertEqual(unimplemented_stubs(text, "ranges; a wrapped message"), [4])
+        self.assertEqual(unimplemented_stubs(text, ""), [1, 2, 4])
+
+    def test_todo_rows_reach_ancestors(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            inner = os.path.join(root, "a", "b")
+            os.makedirs(inner)
+            for folder, row in ((root, "top"), (os.path.join(root, "a"), "mid")):
+                with open(os.path.join(folder, "TODO.md"), "w", encoding="utf-8") as f:
+                    f.write(row)
+            self.assertEqual(todo_rows(inner, root), "mid\ntop")
+            self.assertEqual(todo_rows(os.path.join(root, "a"), root), "mid\ntop")
+
+    def test_get_fallback(self) -> None:
+        text = [
+            "    *(self.lhs.get(i) ?? &NONE)",
+            "    let ty = *(inferred.get(seen) ?? &None)",
+            "    let v = list.get(i) ?? return Err(ctx.bug(\"i\"))",
+            "    let n = map.get(k) ?? 0",
+            "    // x.get(i) ?? &NONE",
+        ]
+        self.assertEqual(get_fallbacks(text), [1, 2])
+
+    def test_byte_helper_copy(self) -> None:
+        text = [
+            "fn is_digit(c: u8) bool { c >= b'0' and c <= b'9' }",
+            "pub fn lower(b: u8) u8 {",
+            "pub fn lower(comptime s: []u8) []u8 {",
+            "fn is_hex(s: []u8) bool {",
+            "fn lowercase(c: u8) u8 {",
+        ]
+        self.assertEqual(byte_helper_copies(text), [1, 2])
 
 
 if __name__ == "__main__":

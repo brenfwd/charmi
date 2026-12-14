@@ -324,3 +324,90 @@ Part 1 first (it lands the dispatch every other part fills in).  Then parts 2, 3
 - Every part's acceptance; the run and reject cases of the type family that need no standard library (M1), then
   all of them (M3).
 - Speed: at least 300,000 lines of bodies a second per core on the compiler's own sources.
+
+## Deliberate stubs (`unimplemented(..)`)
+
+Each is a named gap a program can reach today; the row names its message, files and owning directory.
+`charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
+
+- "`comptime for` over `.enumerate()` with a pattern that is no pair": not handled yet (region); owner: `sema/body`.
+- "`comptime for` over a value that is not a constant array": not handled yet (region); owner: `sema/body`.
+- "`comptime for` with a one-name pair": not handled yet (region); owner: `sema/body`.
+- "`comptime for` with a pattern that is no name": not handled yet (region); owner: `sema/body`.
+- "`comptime for` with an empty pair": not handled yet (region); owner: `sema/body`.
+- "`comptime for` with more than a pair": not handled yet (region); owner: `sema/body`.
+- "`defer let` of a generic method": not handled yet (defers); owner: `sema/body`.
+- "`defer let` of a type whose release fails": not handled yet (defers); owner: `sema/body`.
+- "`impl fn` results": not handled yet (job); owner: `sema/body`.
+- "a `$` at the end of a quote": not handled yet (quoted); owner: `sema/body`.
+- "a `$` before this in a quote": not handled yet (quoted); owner: `sema/body`.
+- "a compile-time intrinsic with this result": not handled yet (host_call); owner: `sema/body`.
+- "a compile-time value that is no type, written as a type": not handled yet (block); owner: `sema/body`.
+- "a computed compile-time message": not handled yet (builtin_calls); owner: `sema/body`.
+- "a computed field name that is not a string": not handled yet (builtin_calls); owner: `sema/body`.
+- "a computed variant number": not handled yet (builtin_enums); owner: `sema/body`.
+- "a declaration where a value is expected": not handled yet (dispatch, typevalue); owner: `sema/body`.
+- "a default method called with no argument to take `Self` from": not handled yet (generic_call); owner: `sema/body`.
+- "a macro argument that is a list of code": not handled yet (macro_call); owner: `sema/body`.
+- "a macro argument that is not a string literal": not handled yet (macro_call); owner: `sema/body`.
+- "a macro that no file writes": not handled yet (macro_call); owner: `sema/body`.
+- "a method named without a call": not handled yet (method, place); owner: `sema/body`.
+- "a module called": not handled yet (call); owner: `sema/body`.
+- "a module named as a value": not handled yet (names); owner: `sema/body`.
+- "a module or a built-in name called": not handled yet (call); owner: `sema/body`.
+- "a module or a type member named as a value": not handled yet (modpath); owner: `sema/body`.
+- "a part of a declaration where a value is expected": not handled yet (dispatch); owner: `sema/body`.
+- "a pattern where a value is expected": not handled yet (dispatch); owner: `sema/body`.
+- "a release method whose receiver is no `Self` or reference to it": not handled yet (defers); owner: `sema/body`.
+- "a repetition count known only while compile-time code runs": not handled yet (ops); owner: `sema/body`.
+- "a repetition over no slice of code": not handled yet (quoted); owner: `sema/body`.
+- "a repetition that does not close in a quote": not handled yet (quoted); owner: `sema/body`.
+- "a repetition that does not end in `*`": not handled yet (quoted); owner: `sema/body`.
+- "a splice of a capture": not handled yet (quoted); owner: `sema/body`.
+- "a splice of a compile-time value": not handled yet (quoted); owner: `sema/body`.
+- "a statement where a value is expected": not handled yet (dispatch); owner: `sema/body`.
+- "a tuple pattern of another length": not handled yet (foreach); owner: `sema/body`.
+- "a tuple pattern over an item that is no tuple": not handled yet (foreach); owner: `sema/body`.
+- "a variant number written in another base": not handled yet (builtin_enums); owner: `sema/body`.
+- "a view made from another view": not handled yet (view); owner: `sema/body`.
+- "an array longer than 2^64 elements": not handled yet (ops); owner: `sema/body`.
+- "an associated item named as a value": not handled yet (literal); owner: `sema/body`.
+- "an associated item named without a call": not handled yet (place); owner: `sema/body`.
+- "an enumerated `for` whose pattern is no pair": not handled yet (foreach); owner: `sema/body`.
+- "an intrinsic call with this parameter": not handled yet (host_call); owner: `sema/body`.
+- "an intrinsic call with this result": not handled yet (host_call); owner: `sema/body`.
+- "an item no file declares, as a value": not handled yet (names); owner: `sema/body`.
+- "an item no file declares, called": not handled yet (call); owner: `sema/body`.
+- "associated items and macros called": not handled yet (call); owner: `sema/body`.
+- "associated items, variants and macros of a type value": not handled yet (method); owner: `sema/body`.
+- "calling an associated constant": not handled yet (view); owner: `sema/body`.
+- "calls of `impl fn` results": not handled yet (callee); owner: `sema/body`.
+- "calls of this kind of item": not handled yet (call); owner: `sema/body`.
+- "checking this kind of item": not handled yet (job); owner: `sema/body`.
+- "compile-time functions called with a macro's values": not handled yet (generic_call); owner: `sema/body`.
+- "compile-time integers wider than 128 bits": not handled yet (cast, ops); owner: `sema/body`.
+- "compile-time parameters of a default method": not handled yet (generic_call); owner: `sema/body`.
+- "deferred calls with a computed result": not handled yet (generic_call); owner: `sema/body`.
+- "deferred calls with computed parameters": not handled yet (generic_call); owner: `sema/body`.
+- "deferred calls with parameters left to defaults": not handled yet (generic_call); owner: `sema/body`.
+- "embedded files and assert_free": not handled yet (builtin_calls); owner: `sema/body`.
+- "for over a drain": not handled yet (foreach); owner: `sema/body`.
+- "for try": not handled yet (flow); owner: `sema/body`.
+- "generic functions as values": not handled yet (names); owner: `sema/body`.
+- "inline for": not handled yet (flow); owner: `sema/body`.
+- "items without syntax": not handled yet (job); owner: `sema/body`.
+- "library forms": not handled yet (dispatch); owner: `sema/body`.
+- "members of a type function called by name": not handled yet (generic_call); owner: `sema/body`.
+- "nested repetitions in a quote": not handled yet (quoted); owner: `sema/body`.
+- "or_dispose of a generic type": not handled yet (builtins); owner: `sema/body`.
+- "or_dispose of a linear part that is no named type": not handled yet (builtins); owner: `sema/body`.
+- "or_dispose of a linear part without a release method": not handled yet (builtins); owner: `sema/body`.
+- "test blocks with parameters": not handled yet (job); owner: `sema/body`.
+- "the file, line and column of a `Span`": not handled yet (place); owner: `sema/body`.
+- "this built-in method's arguments": not handled yet (builtins); owner: `sema/body`.
+- "this built-in method's result": not handled yet (builtins); owner: `sema/body`.
+- "this kind of item as a value": not handled yet (names); owner: `sema/body`.
+- "this pattern in a `for` over a range": not handled yet (flow); owner: `sema/body`.
+- "this pattern in a `for` over a sequence or an iterator": not handled yet (foreach); owner: `sema/body`.
+- "units of measure": not handled yet (dispatch); owner: `sema/body`.
+- "variants and associated items on a value": not handled yet (method); owner: `sema/body`.
