@@ -1,0 +1,95 @@
+// backend.lir.lower_machine: the intrinsics of 10.1 on the CPU that are not byte lookups:
+// `arch.cpu_has`, `x86.crc32c_*` and `aarch64.crc32*`.
+//
+// Exports, each imported by name (`import backend.lir.lower_machine.machine`): `machine`.
+//
+// `arch.cpu_has(name)` is a constant when the answer is known when compiling: `false` for a
+// feature of another architecture, `true` for one the build or the function's `@target_features`
+// assumes.  Otherwise it tests the feature's bit in the word the start-up code fills
+// (`backend.abi.runtime.CPU_FEATURES`).  The CRC instructions are computed bit by bit with
+// ordinary instructions, so no target needs to encode them: a reflected CRC folds the data into the
+// low bits of the state and shifts once per data bit.  Data of 64 bits goes through in two halves.
+
+import backend.abi.runtime
+import backend.lir.inst.Addr
+import backend.lir.inst.Cond
+import backend.lir.inst.VReg
+import backend.lir.lower.Lower
+import backend.lir.lower_intrinsic.arg
+import backend.lir.lower_intrinsic.const_text
+import backend.lir.lower_intrinsic.dst
+import backend.lir.lower_intrinsic.state_word
+import backend.lir.lower_mem
+import backend.lir.lower_ops
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.inst.Intrinsic
+import targets.features.Feature
+
+// The reflected polynomials: CRC-32C (Castagnoli) and CRC-32 (IEEE 802.3).
+const CASTAGNOLI: i64 = 0x82F63B78
+const IEEE: i64 = 0xEDB88320
+
+// The width of a CRC state, and so the most data bits one fold takes.
+const STATE_BITS: u32 = 32
+
+/// Lowers `arch.cpu_has` or a CRC instruction.
+pub fn machine(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    match v.op {
+        .ArchCpuHas => cpu_has(l, ctx, v),
+        .X86Crc32c => crc(l, ctx, v, CASTAGNOLI),
+        .Aarch64Crc32 => crc(l, ctx, v, IEEE),
+        _ => Err(ctx.bug("lir.lower: an operation that is not on the CPU")),
+    }
+}
+
+// `arch.cpu_has(name)`.
+fn cpu_has(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let target = l.env.layouts.target
+    let name = const_text(l, ctx, v, 0)?
+    // A feature of another architecture (an unknown name was refused before) is false.
+    let Some(f) = Feature.from_name(target.arch, name) else { return answer(l, ctx, v, 0) }
+    if target.features.has(f) or l.f.attrs.features.has(f) { return answer(l, ctx, v, 1) }
+    let word = state_word(l, ctx, runtime.CPU_FEATURES, .Process)?
+    let bits = l.b.load(.I64, .I64, .Zero, Addr.at(.Reg(word), 0))?
+    let mask = l.b.iconst(.I64, runtime.cpu_feature_bit(f).bit_cast(i64))?
+    let set = l.b.binary(.And, bits, .Reg(mask))?
+    let has = l.b.cmp_set(.I8, Cond.Ne, set, .Imm(0))?
+    lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(has))
+}
+
+// The constant `bool` `value` as the result.
+fn answer(l: &mut Lower, ctx: &Ctx, v: &Intrinsic, value: i64) Stop!void {
+    lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(l.b.iconst(.I8, value)?))
+}
+
+// `crc(state, data)` for the reflected polynomial `poly`: the state after the data's bytes, little
+// endian.  The result has the class of the state.
+fn crc(l: &mut Lower, ctx: &Ctx, v: &Intrinsic, poly: i64) Stop!void {
+    let state = lower_mem.read_reg(l, ctx, arg(ctx, v, 0)?)?
+    let data = lower_mem.read_reg(l, ctx, arg(ctx, v, 1)?)?
+    let polynomial = l.b.iconst(.I32, poly)?
+    var acc = lower_ops.resize(l, state, .I32, false)?
+    var rest = data
+    var left = l.b.class_of(data).bytes() * 8
+    while left > 0 {
+        let width = if left < STATE_BITS { left } else { STATE_BITS }
+        let chunk = lower_ops.resize(l, rest, .I32, false)?
+        acc = fold(l, acc, chunk, width, polynomial)?
+        left -= width
+        if left > 0 { rest = l.b.binary(.Shr, rest, .Imm(STATE_BITS.bit_cast(i32)))? }
+    }
+    let out = lower_ops.resize(l, acc, l.b.class_of(state), false)?
+    lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(out))
+}
+
+// The state `acc` with the low `width` bits of `chunk` folded in.
+fn fold(l: &mut Lower, acc: VReg, chunk: VReg, width: u32, polynomial: VReg) Stop!VReg {
+    var state = l.b.binary(.Xor, acc, .Reg(chunk))?
+    for _ in 0..width {
+        let low = l.b.binary(.And, state, .Imm(1))?
+        let take = l.b.binary(.And, l.b.unary(.Neg, low)?, .Reg(polynomial))?
+        state = l.b.binary(.Xor, l.b.binary(.Shr, state, .Imm(1))?, .Reg(take))?
+    }
+    Ok(state)
+}
