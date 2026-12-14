@@ -1,7 +1,7 @@
 // source.embeds: the files `@embed_file` names, read once when the program loads.
 //
 // Exports, each imported by name (`import source.embeds.Embeds`): `Embeds`, `Embedded`, `EmbedError`,
-// `target`.
+// `Failure`, `target`, `plain_literal`, `is_relative`, `directory_of`.
 //
 // The load stage finds every `@embed_file("path")` call in the files it parses, resolves its path
 // relative to the calling file's directory (`target`) and `put`s it: the file is read through the
@@ -29,18 +29,27 @@ import std.testing
 pub const EmbedError = enum {
     /// no such file
     Missing,
-    /// a directory, or a file the loader could not read
+    /// a directory
+    IsDirectory,
+    /// a file the loader could not read
     Unreadable,
     /// the path leaves the package
     Escapes,
+}
+
+/// Why a path has no bytes, and the package it was judged against.
+pub const Failure = struct {
+    pub why: EmbedError,
+    /// The directory holding the calling file's `charmi.toml`, normalized.
+    pub home: []u8,
 }
 
 /// What a path names.
 pub const Embedded = enum {
     /// the file's bytes
     Bytes([]u8),
-    /// no bytes, and why
-    Failed(EmbedError),
+    /// no bytes
+    Failed(Failure),
 }
 
 const MANIFEST = "charmi.toml"
@@ -49,7 +58,22 @@ const MANIFEST = "charmi.toml"
 const Entry = linear struct {
     target: List(u8),
     bytes: List(u8),
+    home: List(u8),
     failure: ?EmbedError,
+
+    // A fingerprint of the path, the failure and the bytes.
+    fn print(self: &Entry) Fingerprint {
+        var hasher = Hasher.init()
+        hasher.update_bytes(self.target.as_slice())
+        hasher.update_u8(
+            match self.failure {
+                None => 0,
+                Some(why) => 1 + (why as u8),
+            },
+        )
+        hasher.update_key(&content_key(self.bytes.as_slice()))
+        hasher.finish()
+    }
 }
 
 /// The embedded files of a program, in the order the load stage met them.
@@ -64,14 +88,17 @@ pub const Embeds = linear struct {
     pub fn deinit(self: Embeds) void {
         let Embeds { entries, alloc: _ } = self
         let rest = for entry in entries.drain() {
-            let Entry { target, bytes, failure: _ } = entry
+            let Entry { target, bytes, home, failure: _ } = entry
             target.deinit()
             bytes.deinit()
+            home.deinit()
         }
         rest.free_empty()
     }
 
     /// Adds what `@embed_file(literal)` in the file `from` names, unless it is there.
+    /// An empty or absolute `literal` names nothing, and is kept as one that leaves the package
+    /// (the checker words it).
     pub fn put(self: &mut Embeds, loader: dyn &Loader, from: []u8, literal: []u8) Stop!void {
         let path = target(self.alloc, from, literal)?
         errdefer path.deinit()
@@ -79,16 +106,25 @@ pub const Embeds = linear struct {
             path.deinit()
             return Ok()
         }
+        let home = package_dir(self.alloc, loader, from)?
+        errdefer home.deinit()
         var bytes = List(u8).init(self.alloc)
         errdefer bytes.deinit()
-        let failure = self.read_into(loader, from, path.as_slice(), &mut bytes)?
-        self.entries.push(Entry { target: path, bytes, failure })?
+        let inside = is_relative(literal) and
+            inside_package(self.alloc, loader, home.as_slice(), path.as_slice())?
+        let failure = if inside {
+            read_file(self.alloc, loader, path.as_slice(), &mut bytes)
+        } else {
+            Some(.Escapes)
+        }
+        self.entries.push(Entry { target: path, bytes, home, failure })?
     }
 
     /// Reads again the files among `paths` (the editor's changed files); true when one changed.
     pub fn refresh(self: &mut Embeds, loader: dyn &Loader, paths: [][]u8) Stop!bool {
         var changed = false
         for entry in &mut self.entries {
+            if entry.failure == Some(EmbedError.Escapes) { continue }
             if not names(self.alloc, paths, entry.target.as_slice())? { continue }
             var fresh = List(u8).init(self.alloc)
             let failure = read_file(self.alloc, loader, entry.target.as_slice(), &mut fresh)
@@ -107,24 +143,22 @@ pub const Embeds = linear struct {
         let at = self.index_of(path)?
         let entry = self.entries.get(at)?
         let Some(why) = entry.failure else { return Some(.Bytes(entry.bytes.as_slice())) }
-        Some(.Failed(why))
+        Some(.Failed(Failure { why, home: entry.home.as_slice() }))
     }
 
     /// A fingerprint of every path and content, in order.
     pub fn fingerprint(self: &Embeds) Fingerprint {
         var hasher = Hasher.init()
         hasher.update_u64(self.entries.len() as u64)
-        for entry in &self.entries {
-            hasher.update_bytes(entry.target.as_slice())
-            hasher.update_u8(
-                match entry.failure {
-                    None => 0,
-                    Some(why) => 1 + (why as u8),
-                },
-            )
-            hasher.update_key(&content_key(entry.bytes.as_slice()))
-        }
+        for entry in &self.entries { hasher.update_fingerprint(entry.print()) }
         hasher.finish()
+    }
+
+    /// The normalized path of the `i`-th file and the fingerprint of what it holds (its bytes, or
+    /// why it has none), for the build cache's input log.
+    pub fn part(self: &Embeds, i: usize) ?(([]u8), Fingerprint) {
+        let entry = self.entries.get(i)?
+        Some((entry.target.as_slice(), entry.print()))
     }
 
     /// The number of paths.
@@ -136,18 +170,18 @@ pub const Embeds = linear struct {
         }
         None
     }
+}
 
-    // Reads `path` into `bytes` when it stays inside `from`'s package; the failure otherwise.
-    fn read_into(
-        self: &Embeds,
-        loader: dyn &Loader,
-        from: []u8,
-        path: []u8,
-        bytes: &mut List(u8),
-    ) Stop!?EmbedError {
-        if not inside_package(self.alloc, loader, from, path)? { return Ok(Some(.Escapes)) }
-        Ok(read_file(self.alloc, loader, path, bytes))
+/// Whether `literal` names a path below the calling file's directory: not empty, not absolute.
+pub fn is_relative(literal: []u8) bool { literal.len > 0 and literal[0] != b'/' }
+
+/// The text between the quotes of a string-literal token; `None` when it has an escape.
+pub fn plain_literal(token: []u8) ?[]u8 {
+    let inner = token.slice(1, token.len.saturating_sub(1))?
+    for byte in inner {
+        if byte == b'\\' { return None }
     }
+    Some(inner)
 }
 
 /// The normalized path `literal` names in a file `from`: relative to `from`'s directory.
@@ -166,8 +200,8 @@ fn below(alloc: Allocator, dir: []u8, rest: []u8) AllocError!List(u8) {
     normalize(alloc, joined.as_slice())
 }
 
-// The directory part of a path; `.` for a bare file name.
-fn directory_of(path: []u8) []u8 {
+/// The directory part of a path; `.` for a bare file name.
+pub fn directory_of(path: []u8) []u8 {
     var end = path.len
     while end > 0 and path[end - 1] != b'/' { end -= 1 }
     if end == 0 { return "." }
@@ -206,11 +240,9 @@ fn package_dir(alloc: Allocator, loader: dyn &Loader, from: []u8) Stop!List(u8) 
     Ok(normalize(alloc, own)?)
 }
 
-// Whether `path`, links resolved, lies below the package of `from`.
-fn inside_package(alloc: Allocator, loader: dyn &Loader, from: []u8, path: []u8) Stop!bool {
-    let home = package_dir(alloc, loader, from)?
-    defer home.deinit()
-    let Ok(root) = loader.canonical(alloc, home.as_slice()) else { return Ok(false) }
+// Whether `path`, links resolved, lies below the package directory `home`.
+fn inside_package(alloc: Allocator, loader: dyn &Loader, home: []u8, path: []u8) Stop!bool {
+    let Ok(root) = loader.canonical(alloc, home) else { return Ok(false) }
     defer root.deinit()
     let Ok(real) = loader.canonical(alloc, path) else { return Ok(false) }
     defer real.deinit()
@@ -237,6 +269,7 @@ fn read_file(alloc: Allocator, loader: dyn &Loader, path: []u8, out: &mut List(u
             None
         },
         Err(.NotFound) => Some(.Missing),
+        Err(.WrongKind) => Some(.IsDirectory),
         Err(_) => Some(.Unreadable),
     }
 }
@@ -246,9 +279,12 @@ fn shown(found: ?Embedded) []u8 {
     match found {
         None => "unnamed",
         Some(.Bytes(bytes)) => bytes,
-        Some(.Failed(.Missing)) => "missing",
-        Some(.Failed(.Unreadable)) => "unreadable",
-        Some(.Failed(.Escapes)) => "escapes",
+        Some(.Failed(failure)) => match failure.why {
+            .Missing => "missing",
+            .IsDirectory => "directory",
+            .Unreadable => "unreadable",
+            .Escapes => "escapes",
+        },
     }
 }
 
