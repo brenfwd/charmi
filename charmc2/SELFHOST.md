@@ -150,8 +150,7 @@ fixtures do not (`sema/entry/TODO.md`).  Modules passing in full: 0 of the 17 fi
    but no body; id, ctx, decl, hash, symbols, table); `?` of `AllocError` into `Stop!`/`EscapeError!` (`@from` lift: bytes,
    pile, slots, stop, text); `T0003` closures (counted, pile); "sig: a declaration that is no function" (once, store, typed);
    `facts.Table` (bitset); "lir.lower: a frozen object the names table does not have" (sym); `T0007` `type` has no fields
-   (slots); "a computed compile-time message" (hash).  `children`/`as_binary`/`as_call` of a statement or an item are still
-   stubs (`sema/macro/TODO.md`; the parser has no statement or item fragment).  Probe with `CHARMI_NO_CACHE=1`: a cache keyed by
+   (slots); "a computed compile-time message" (hash).  Probe with `CHARMI_NO_CACHE=1`: a cache keyed by
    file name replays an old ICE.
 3. `TempDir` fixtures (rw-ckgaps2): a parameter whose type declares `test_fixture(t: &mut testing.Context) !Self`
    is built after the `Env` parameters (`testing.fixture`), released by its `deinit` in reverse order, and a
@@ -274,3 +273,11 @@ sequences of non-numbers (origin/rewrite had no structural `==` yet); id "associ
 object the names table does not have"; table "closure: a literal the file's index does not declare"; typed `T.decls` (the `decls`
 reflection member: `std.mem.has_close`).
 
+### rw-stage1e
+
+`charmc2 build src/main.charmi` now checks the whole program (no check errors) and stops in lowering
+`main.driver.build.build::report_stop` with "not implemented: a computed compile-time message".  Cause:
+`fmt` of an enum argument (`{}` of `Stop`) asks `format.check` for each variant's `///` doc, and the
+checker's `Variant.doc` / `Field.doc` rows are empty (`sema/body/reflect_rows.charmi`), so `check` is false and
+the `@compile_error(why(F, A))` branch is entered.  Next: give `Case` a doc (enum_shape, error_set_decl,
+stable save/load, fingerprint) and fill the rows.

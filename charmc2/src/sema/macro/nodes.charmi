@@ -70,7 +70,7 @@ pub const Node = struct {
 /// parser a stack segment; without one the parse runs on the caller's stack.
 pub fn read(job: ?&Job, ctx: &Ctx, alloc: Allocator, text: []u8, what: CodeKind) Stop!Node {
     let fragment = fragment_of(what)
-        ?? return Err(ctx.unimplemented("the parts of a statement or an item as code"))
+        ?? return Err(ctx.bug("meta: a node operation on code that has no syntax of its own"))
     let Some(running) = job else { return read_here(ctx, alloc, text, fragment) }
     var slot = Once(Node).init()
     let ran = running.grow_stack_sized(PARSE_STACK, void, fn |&mut slot, alloc, text, fragment| (
@@ -85,14 +85,16 @@ pub fn read(job: ?&Job, ctx: &Ctx, alloc: Allocator, text: []u8, what: CodeKind)
     Ok(made ?? return Err(Stop.Bug))
 }
 
-// The fragment a code type reads as; `None` for `Tokens` and the forms no fragment reads.
+// The fragment a code type reads as; `None` for `Tokens` and the values that are no syntax.
 fn fragment_of(what: CodeKind) ?Fragment {
     match what {
         .Expr => Some(Fragment.Expr),
         .Type => Some(Fragment.Type),
         .Pattern => Some(Fragment.Pattern),
         .Block => Some(Fragment.Block),
-        _ => None,
+        .Stmt => Some(Fragment.Stmt),
+        .Item => Some(Fragment.Item),
+        .Tokens | .Span | .EnumLiteral => None,
     }
 }
 
@@ -105,7 +107,24 @@ fn read_here(ctx: &Ctx, alloc: Allocator, text: []u8, fragment: Fragment) Stop!N
     let Some(item) = tree.items().get(0) else {
         return Ok(Node { syntax: .Error, kind: NodeKind.Error as usize, op: None, children: &[] })
     }
-    node_of(&syn, item.root, alloc)
+    node_of(&syn, declared(&syn, item.root), alloc)
+}
+
+// The declaration under the attributes and visibility written before it: `pub fn f` and
+// `@inline fn f` read as the `fn`.  An expression statement has no node of its own: it reads as
+// its expression.
+fn declared(syn: &Syntax, root: SyntaxNode) SyntaxNode {
+    var node = root
+    while true {
+        let target = match syn.kind(node) {
+            .Vis => syn.child(node, 0),
+            .Attr => syn.child(node, 1),
+            _ => None,
+        }
+        let Some(inner) = target else { break }
+        node = inner
+    }
+    node
 }
 
 // The node `root` and its children's ranges.
@@ -113,12 +132,10 @@ fn node_of(syn: &Syntax, root: SyntaxNode, alloc: Allocator) Stop!Node {
     let kind = syn.kind(root)
     var children = List(Child).init(alloc)
     errdefer children.deinit()
-    var each = syn.children(root)
-    var slot: u32 = 0
-    while each.next() is Some(child) {
+    for slot in 0..syn.tree.slot_count(root) {
+        let Some(child) = syn.child(root, slot) else { continue }
         let span = syn.span(child)
         children.push(Child { part: Part { lo: span.lo, hi: span.hi }, role: role_of(kind, slot) })?
-        slot += 1
     }
     let op = match PairView.from(*syn, root, .Binary) {
         Some(pair) => {
@@ -138,21 +155,31 @@ fn served_kind(kind: NodeKind) usize {
     }
 }
 
-// The position of the `slot`th present child of a `kind` node.  Only the declarations and
-// statements that hold other forms are told apart; every other child is an expression.
+// The position of the child in slot `slot` (fixed slots first, then the list, as the syntax
+// numbers them) of a `kind` node.  Only the statements and declarations that hold other forms are
+// told apart; every other child is an expression.
 fn role_of(kind: NodeKind, slot: u32) Role {
     match kind {
-        .Let | .Var => {
-            if slot == 0 {
-                Role.Pattern
-            } else if slot == 1 {
-                Role.Type
-            } else {
-                Role.Expr
-            }
+        .Let | .Var => match slot {
+            0 => .Pattern,
+            1 => .Type,
+            _ => .Expr,
         },
-        .Block => Role.Stmt,
-        _ => Role.Expr,
+        .Const => if slot == 0 { Role.Type } else { Role.Expr },
+        .Param => if slot == 0 { Role.Type } else { Role.Expr },
+        .Fn => if slot == 2 { Role.Block } else { Role.Type },
+        .If => if slot == 1 { Role.Block } else { Role.Expr },
+        .While => if slot == 1 { Role.Block } else { Role.Expr },
+        .For => match slot {
+            0 => .Pattern,
+            2 => .Block,
+            _ => .Expr,
+        },
+        .Block => .Stmt,
+        .Vis => .Item,
+        .Attr => if slot == 1 { Role.Item } else { Role.Expr },
+        .ExternBlock | .StructType | .UnionType | .InterfaceType | .EnumType => .Item,
+        _ => .Expr,
     }
 }
 
