@@ -45,6 +45,16 @@ and `gdb` on a linked program when they are installed):
   equal input gives equal bytes; ELF fields that point into another DWARF section are relocations, Mach-O's
   are the offsets.
 
+- Unwinding in practice (`driver/build/link` passes `--eh-frame-hdr -z separate-code`): gdb and lldb give
+  `deepest <- middle <- outer <- main <- C main <- do_start <- _start` for a native `-g` build; `perf record
+  --call-graph dwarf` unwinds the same chain.  lld packs the file of a default link tighter than memory, and
+  perf's libdw then rejects the mappings as overlapping modules: `-z separate-code` keeps separate code
+  segments and pads the file like memory.  Frame-pointer unwinding (`--call-graph fp`) needs neither.
+- The compile unit's language is `DW_LANG_C99` (no registered code for Charmi; lldb reads the functions of a
+  unit only for a language it has a type system for).  Ask for a DWARF language code once the language is
+  public; no `DW_AT_linkage_name` is written (gdb would name the function by it, and `break NAME` would find
+  nothing).
+
 Left:
 
 - Variables: `DW_TAG_variable` / `DW_TAG_formal_parameter` with a frame-offset location per named local
