@@ -190,11 +190,11 @@ N0001 on `TargetOs`:
   for a `comptime for` variable); a variant pattern written through a module path (`utf8.Piece.Valid(v)`,
   `sema/pattern/check.names_in_module`); `cir/program.constants` counts a slice constant's frozen object; a stop in the
   object phase names the function (`Findings.lowering`, `compile.name_lowering`).
-- Open: a type function's argument is not converted to the parameter's type (`Box(5)` for `comptime K: usize` is
-  an `i32`: `tyexpr/calls.argument` reads `.Expr(offset)` with no target type); write `5usize` until a typed slot exists.
-- Open: `io.println(out, "Hello")` (the `Writer.println` macro) stops in `main`'s lowering "an operand without a
-  type": the tail `f()` of a `!void` function where `f` returns `io.IoError!void` (inferred error set fed by
-  a call; `fn h() !void { f()? }` stops "facts.Table: a type that was not defined" in the native back end).
-  `env.println("Hello")` builds and prints.  `println("a {}", 1)`: the argument is checked against `Range(u32, 2, 37)`
-  at `std/str/format.charmi:1314` (T0001, an integer constant for a ranged `u32`).  `W.method(x)` on a type-valued
+- Done: `examples/01_hello.charmi` builds and prints.  A type function's integer-literal argument takes the parameter's
+  type (`tyexpr/calls.typed_literal`: `Box(5)` is `Box(5usize)`); an integer constant converts to a `Range` that holds
+  it, T0401 otherwise (`body/convert.fold_into_range`); an inferred set with a payload member has an enum shape
+  (`decl/typedecl.error_set_decl`) and lowering defines its members' source and payload types
+  (`wire/body.ensure_member_facts`); `Ok(void)` is widened and taken without a payload place
+  (`lower/convert.result_widen`, `lower/pattern.take_payload`).
+- Open: `W.method(x)` on a type-valued
   parameter (N0004) is not on this path and is still open.
