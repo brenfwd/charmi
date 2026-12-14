@@ -1,0 +1,305 @@
+// source.embeds: the files `@embed_file` names, read once when the program loads.
+//
+// Exports, each imported by name (`import source.embeds.Embeds`): `Embeds`, `Embedded`, `EmbedError`,
+// `target`.
+//
+// The load stage finds every `@embed_file("path")` call in the files it parses, resolves its path
+// relative to the calling file's directory (`target`) and `put`s it: the file is read through the
+// session's loader (so its input log sees the read), checked to lie inside the calling file's package
+// (the directory holding `charmi.toml`, else the file's own directory; spec 6.1) and kept.  The
+// checker only looks up (`get`), so it needs no loader and every worker shares the table.  The
+// session's `embedded` input is `fingerprint`, which covers every key and content, so an edit of an
+// embedded file invalidates exactly the results that read the input.
+//
+// Precedent: rustc records `include_bytes!` files in the dep-info (`source_map().file_depinfo`) and
+// resolves them against the calling file; Go's `//go:embed` is likewise resolved and confined to the
+// package by the build, not at run time.
+
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import source.loader.Loader
+import source.loader.content_key
+import source.loader.normalize
+import source.memloader.MemLoader
+import std.mem
+import std.testing
+
+/// Why an embedded file has no bytes.
+pub const EmbedError = enum {
+    /// no such file
+    Missing,
+    /// a directory, or a file the loader could not read
+    Unreadable,
+    /// the path leaves the package
+    Escapes,
+}
+
+/// What a path names.
+pub const Embedded = enum {
+    /// the file's bytes
+    Bytes([]u8),
+    /// no bytes, and why
+    Failed(EmbedError),
+}
+
+const MANIFEST = "charmi.toml"
+
+// One embedded path: its normalized target and what reading it gave.
+const Entry = linear struct {
+    target: List(u8),
+    bytes: List(u8),
+    failure: ?EmbedError,
+}
+
+/// The embedded files of a program, in the order the load stage met them.
+pub const Embeds = linear struct {
+    entries: List(Entry),
+    alloc: Allocator,
+
+    /// No files.
+    pub fn init(alloc: Allocator) Embeds { Embeds { entries: List(Entry).init(alloc), alloc } }
+
+    /// Frees the files.
+    pub fn deinit(self: Embeds) void {
+        let Embeds { entries, alloc: _ } = self
+        let rest = for entry in entries.drain() {
+            let Entry { target, bytes, failure: _ } = entry
+            target.deinit()
+            bytes.deinit()
+        }
+        rest.free_empty()
+    }
+
+    /// Adds what `@embed_file(literal)` in the file `from` names, unless it is there.
+    pub fn put(self: &mut Embeds, loader: dyn &Loader, from: []u8, literal: []u8) Stop!void {
+        let path = target(self.alloc, from, literal)?
+        errdefer path.deinit()
+        if self.index_of(path.as_slice()) is Some(_) {
+            path.deinit()
+            return Ok()
+        }
+        var bytes = List(u8).init(self.alloc)
+        errdefer bytes.deinit()
+        let failure = self.read_into(loader, from, path.as_slice(), &mut bytes)?
+        self.entries.push(Entry { target: path, bytes, failure })?
+    }
+
+    /// Reads again the files among `paths` (the editor's changed files); true when one changed.
+    pub fn refresh(self: &mut Embeds, loader: dyn &Loader, paths: [][]u8) Stop!bool {
+        var changed = false
+        for entry in &mut self.entries {
+            if not names(self.alloc, paths, entry.target.as_slice())? { continue }
+            var fresh = List(u8).init(self.alloc)
+            let failure = read_file(self.alloc, loader, entry.target.as_slice(), &mut fresh)
+            if failure != entry.failure or fresh.as_slice() != entry.bytes.as_slice() {
+                changed = true
+            }
+            entry.failure = failure
+            let old = mem.replace(List(u8), &mut entry.bytes, fresh)
+            old.deinit()
+        }
+        Ok(changed)
+    }
+
+    /// The file whose normalized path is `path` (`target`'s result); `None` when no call named it.
+    pub fn get(self: &Embeds, path: []u8) ?Embedded {
+        let at = self.index_of(path)?
+        let entry = self.entries.get(at)?
+        let Some(why) = entry.failure else { return Some(.Bytes(entry.bytes.as_slice())) }
+        Some(.Failed(why))
+    }
+
+    /// A fingerprint of every path and content, in order.
+    pub fn fingerprint(self: &Embeds) Fingerprint {
+        var hasher = Hasher.init()
+        hasher.update_u64(self.entries.len() as u64)
+        for entry in &self.entries {
+            hasher.update_bytes(entry.target.as_slice())
+            hasher.update_u8(
+                match entry.failure {
+                    None => 0,
+                    Some(why) => 1 + (why as u8),
+                },
+            )
+            hasher.update_key(&content_key(entry.bytes.as_slice()))
+        }
+        hasher.finish()
+    }
+
+    /// The number of paths.
+    pub fn len(self: &Embeds) usize { self.entries.len() }
+
+    fn index_of(self: &Embeds, path: []u8) ?usize {
+        for i in 0..self.entries.len() {
+            if self.entries[i].target.as_slice() == path { return Some(i) }
+        }
+        None
+    }
+
+    // Reads `path` into `bytes` when it stays inside `from`'s package; the failure otherwise.
+    fn read_into(
+        self: &Embeds,
+        loader: dyn &Loader,
+        from: []u8,
+        path: []u8,
+        bytes: &mut List(u8),
+    ) Stop!?EmbedError {
+        if not inside_package(self.alloc, loader, from, path)? { return Ok(Some(.Escapes)) }
+        Ok(read_file(self.alloc, loader, path, bytes))
+    }
+}
+
+/// The normalized path `literal` names in a file `from`: relative to `from`'s directory.
+pub fn target(alloc: Allocator, from: []u8, literal: []u8) AllocError!List(u8) {
+    if literal.len > 0 and literal[0] == b'/' { return normalize(alloc, literal) }
+    below(alloc, directory_of(from), literal)
+}
+
+// `rest` below the directory `dir`, normalized.
+fn below(alloc: Allocator, dir: []u8, rest: []u8) AllocError!List(u8) {
+    var joined = List(u8).init(alloc)
+    defer joined.deinit()
+    joined.extend_from_slice(dir)?
+    joined.push(b'/')?
+    joined.extend_from_slice(rest)?
+    normalize(alloc, joined.as_slice())
+}
+
+// The directory part of a path; `.` for a bare file name.
+fn directory_of(path: []u8) []u8 {
+    var end = path.len
+    while end > 0 and path[end - 1] != b'/' { end -= 1 }
+    if end == 0 { return "." }
+    if end == 1 { return "/" }
+    path.slice(0, end - 1) ?? "."
+}
+
+// The parent of a normalized directory; `None` at the top.
+fn parent_of(dir: []u8) ?[]u8 {
+    if dir == "." or dir == "/" or dir == ".." or mem.ends_with(u8, dir, "/..") { return None }
+    let up = directory_of(dir)
+    if up == "." and dir.len > 0 and dir[0] == b'/' { return Some("/") }
+    Some(up)
+}
+
+// Whether `names` lists the normalized `path`.
+fn names(alloc: Allocator, paths: [][]u8, path: []u8) Stop!bool {
+    for each in paths {
+        let normal = normalize(alloc, each)?
+        defer normal.deinit()
+        if normal.as_slice() == path { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// The directory holding `charmi.toml` above `from`, else `from`'s directory.
+fn package_dir(alloc: Allocator, loader: dyn &Loader, from: []u8) Stop!List(u8) {
+    let own = directory_of(from)
+    var dir = own
+    loop {
+        let manifest = below(alloc, dir, MANIFEST)?
+        defer manifest.deinit()
+        if loader.exists(manifest.as_slice()) { return Ok(normalize(alloc, dir)?) }
+        dir = parent_of(dir) ?? break
+    }
+    Ok(normalize(alloc, own)?)
+}
+
+// Whether `path`, links resolved, lies below the package of `from`.
+fn inside_package(alloc: Allocator, loader: dyn &Loader, from: []u8, path: []u8) Stop!bool {
+    let home = package_dir(alloc, loader, from)?
+    defer home.deinit()
+    let Ok(root) = loader.canonical(alloc, home.as_slice()) else { return Ok(false) }
+    defer root.deinit()
+    let Ok(real) = loader.canonical(alloc, path) else { return Ok(false) }
+    defer real.deinit()
+    Ok(is_below(root.as_slice(), real.as_slice()))
+}
+
+// Whether the normalized `path` is `root` or lies below it.
+fn is_below(root: []u8, path: []u8) bool {
+    if root == "." {
+        return path != ".." and
+            not mem.starts_with(u8, path, "../") and
+            *(path.get(0) ?? &0) != b'/'
+    }
+    if path == root { return true }
+    mem.starts_with(u8, path, root) and *(path.get(root.len) ?? &0) == b'/'
+}
+
+// Reads `path` into `out`; the failure when it cannot be.
+fn read_file(alloc: Allocator, loader: dyn &Loader, path: []u8, out: &mut List(u8)) ?EmbedError {
+    match loader.read(alloc, path) {
+        Ok(bytes) => {
+            let old = mem.replace(List(u8), out, bytes)
+            old.deinit()
+            None
+        },
+        Err(.NotFound) => Some(.Missing),
+        Err(_) => Some(.Unreadable),
+    }
+}
+
+// A lookup's result as text, for the tests.
+fn shown(found: ?Embedded) []u8 {
+    match found {
+        None => "unnamed",
+        Some(.Bytes(bytes)) => bytes,
+        Some(.Failed(.Missing)) => "missing",
+        Some(.Failed(.Unreadable)) => "unreadable",
+        Some(.Failed(.Escapes)) => "escapes",
+    }
+}
+
+fn files(alloc: Allocator) AllocError!MemLoader {
+    var loader = MemLoader.init(alloc)
+    errdefer loader.deinit()
+    loader.put("/p/charmi.toml", "")?
+    loader.put("/p/src/a.charmi", "")?
+    loader.put("/p/data/x.txt", "xyz")?
+    loader.put("/outside.txt", "out")?
+    Ok(loader)
+}
+
+test "a path is resolved against the calling file's directory" (alloc: Allocator) {
+    let path = target(alloc, "/p/src/a.charmi", "../data/x.txt")?
+    defer path.deinit()
+    testing.expect_eq([]u8, "/p/data/x.txt", path.as_slice())?
+    let bare = target(alloc, "a.charmi", "x.txt")?
+    defer bare.deinit()
+    testing.expect_eq([]u8, "x.txt", bare.as_slice())?
+}
+
+test "a file inside the package is read; a missing one and one that leaves it fail" (
+    alloc: Allocator,
+) {
+    let loader = files(alloc)?
+    defer loader.deinit()
+    var embeds = Embeds.init(alloc)
+    defer embeds.deinit()
+    embeds.put(&loader, "/p/src/a.charmi", "../data/x.txt")?
+    embeds.put(&loader, "/p/src/a.charmi", "../data/none.txt")?
+    embeds.put(&loader, "/p/src/a.charmi", "../../outside.txt")?
+    embeds.put(&loader, "/p/src/a.charmi", "../data/x.txt")?
+    testing.expect_eq(usize, 3, embeds.len())?
+    testing.expect_eq([]u8, "xyz", shown(embeds.get("/p/data/x.txt")))?
+    testing.expect_eq([]u8, "missing", shown(embeds.get("/p/data/none.txt")))?
+    testing.expect_eq([]u8, "escapes", shown(embeds.get("/outside.txt")))?
+    testing.expect_eq([]u8, "unnamed", shown(embeds.get("/p/other")))?
+}
+
+test "an edit of an embedded file changes the fingerprint" (alloc: Allocator) {
+    var loader = files(alloc)?
+    defer loader.deinit()
+    var embeds = Embeds.init(alloc)
+    defer embeds.deinit()
+    embeds.put(&loader, "/p/src/a.charmi", "../data/x.txt")?
+    let before = embeds.fingerprint()
+    loader.put("/p/data/x.txt", "changed")?
+    testing.expect(before.eql(&embeds.fingerprint()))?
+    testing.expect(embeds.refresh(&loader, &["/p/data/x.txt"])?)?
+    testing.expect(not before.eql(&embeds.fingerprint()))?
+    testing.expect_eq([]u8, "changed", shown(embeds.get("/p/data/x.txt")))?
+    testing.expect(not embeds.refresh(&loader, &["/p/data/x.txt"])?)?
+}
