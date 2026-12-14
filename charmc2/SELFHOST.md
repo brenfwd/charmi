@@ -490,3 +490,30 @@ Stops now (`charmc test --no-cache charmc2/src/DIR`, `CHARMI_STDLIB=$PWD/std`):
 | `base` | 71 passed, 5 failed (open) |
 | `types` | 33 errors (open) |
 
+### rw-sw12
+
+Fixed, each with a corpus program in `tests/run` (the installed compiler and `charmc` agree on each):
+
+- A `comptime T: type` left out of a call is read through a type function applied to it (`&List(T)`, `&Pair(K, V)`; `sema/generic/infer.push_applied`): `project` `manifest:651` is gone (`infer_through_type_function`).
+- A deferred call whose operands branch (`defer for .. {}.free_empty()`, `defer f(if c { 1 } else { 2 })`) is written out at each exit like the block form instead of captured as a group (`lower/exit.run`, `walk.branches`): the `source` ICE (`defer_call_branching_argument`).
+- `let x = r else |e| { .. }` on a linear `E!T`: `else |e|` binds the error straight from the subject (no hidden whole-value local), the failure path leaves the subject for it and then consumes the rest (`pattern/site.else_part`, `lower/pattern.bind_other`): L0101/L0004 at `fsloader:102` (`let_else_linear_result`).
+- A `&mut` element chosen at run time, given for a `&mut` parameter, is reborrowed (`place.place_value`; `mut_ref_element_reborrow`).
+- Warnings from the analyses no longer drop the object (they were findings, so the program had no entry and `charmc test` ran nothing and exited 101 without a word): `Findings.rejects()` is true for errors only (`warning_keeps_object`).
+- The vtable of a type a type function made names the instance's methods (`iface/satisfy.method_item`; `dyn_of_type_function_instance`): the `Logged(MemLoader)` link error in `source`.
+- `import std.heap` lets the module be written by its full path, `std.heap.page()`, as the installed compiler does (`resolve/path.imported_by_path`; `import_full_path`).
+- A `pub(test)` item used in a test file's expansion (`env.eprintln("{}", loaded.lines)`) is a test use: the site's test context follows the token's module, not the macro's (`body/access.in_test_context`).
+- The `sema.decl.sig` bug names the declaration.
+
+Stops now (`charmc test --no-cache charmc2/src/DIR`, `CHARMI_STDLIB=$PWD/std`):
+
+| dir | stop |
+|---|---|
+| `source` | 42 passed |
+| `project`, `diag` | Str literal and `identity` (rw-sw11a) |
+| `jobs` | `map_err(InitError.Io)` (rw-sw11a) |
+| `syntax` | the test build reaches 8 GB and is killed (137) at `lexer`, `token`, `fuzz_test`, `corpus_test`: memory of the compiler or of the test, not yet found |
+| `index` | or-pattern `.Module(m) \| .ModuleGlob(m)` binding, `Stop!void = AllocError!void` assignment, `??EntryId` for `?EntryId`, `const WEB_ROOTS` C0004, `inputs.slice(1, 2) ?? &[]` under an `if` expectation (open) |
+| `driver`, `session` tests | ICE `sema.decl.sig: ... no function: sema.query.gen::KeyTable.Self` (a call or a function value reaches `const Self = @This()` of a type function's struct; open) |
+| `sema/lower`, `sema/body` fixtures | do not build under the bootstrap (`Refusal` `pub(test)`, `&[16]u8` vs `&[16]i32`, empty `None`; open) |
+| `types` | 33 errors: B0003 "copies a value that argument N then mutates" (16), `pub(test)` construction, `u32.MAX` as `i32`, `Visit` map key (open) |
+| `base` | 71 passed, 5 failed (open) |
