@@ -338,3 +338,21 @@ Base sweep (`charmc test charmc2/src/base/F.charmi`, `CHARMI_STDLIB=$PWD/std`) a
 table "closure: a literal the file's index does not declare"; typed `T.decls` (not answered: `reflect`); decl `==` of sequences of non-numbers; id `expect_l` C0003; sym
 "a frozen object the names table does not have"; hash `T.size` of `extern` structs; slots "items without syntax".  Stage 1 (`charmc2 build src/main.charmi`) no longer
 stops on the ICE: it reports about 50 checker errors (`Once` Send/Sync C0005, `[]mut u8` for `[]u8` T0001, private `Db.job` N0102, `T.linear` of a key type N0004, L0205 `defer var` of a `Table`).
+
+### rw-sweep4
+
+Base sweep (`charmc test --no-cache charmc2/src/base/F.charmi`, `CHARMI_STDLIB=$PWD/std`; a compile cache replays old stops, so always `--no-cache`)
+now passes `stop`, `text`, `bitset`, `bytes`, `counted`, `once`, `pile`, `id`, `sym` (counted/once/pile run their threads).  Fixed, each with a test:
+
+- `Id.try_from(raw)` on a type parameter: a built-in associated function of a type value (`method.type_member_call`, `Builtin`).  Test `compile_test` "an associated function of a type parameter and a call through a closure reference run".
+- A call through a reference to a closure (`same: &S`, `same(x)`): `callee.value_call` dereferences it.  Same test.
+- A frozen object inside an aggregate or case constant (a table of structs holding text) had no name: `cir/program.constants` walks the parts with a work list.  Test `compile_test` "a constant table of structs that hold text compiles and runs" (and `base/sym`).
+- `facts.Table: a type that was not defined` (`Group.spawn_sized`): `facts_of` covers a closure type's capture and call types.
+- `T.size`/reflection of a module-qualified type (`c.SHA_CTX.size`, `time.Duration.size`): `modpath.module_value` (`reflect.reflect_member`).
+- A name a macro was handed is looked up in its own token's module (`call.names_type`, `method.function_named`): `expect Id.MAX.raw() == 1u32` was C0003 + N0004 (`base/id` has the test).
+- `==` of sequences of non-numbers (structs, options, nested slices): `lower/equality.sequence_equal` compares the elements as parts.
+- `T.child` written as a type, `[]T.child` (`tyexpr/names.child_chain`).  Test `compile_test` "a reflection member written as a type runs".
+- A signature whose type calls a function with a `comptime` parameter (`fn f() [dl(2)]u8`) was T0002 "depends on itself": the region of a signature is not the function's body (`macro_body.in_macro_body` asked the item's own signature).
+- `span.file` reads empty text (`place.span_file`), as `line` and `col` read 0.
+
+Still stopping: `table` (and every `expect` whose argument holds a closure literal: `expect t.find(h, fn |&k| (v) { .. })`; also `store` "cannot find type X" in `expect` arguments): the macro expansion of `expect` re-parses the argument into its own syntax tree, whose closure literals the file's index does not declare (`closure.identity.closure_decl` "a literal the file's index does not declare"); a closure made by an expansion needs a decl and a site that no file's index holds (`decl_map`, `closure_site`, `check_here` "items without syntax" are all keyed on the file).  Repro: `test "t" { let w = 3u32  expect probe(fn |&w| (h) { *h == w }) == true }` with `fn probe(comptime S: fn(&u32) bool, same: S) bool`.  `typed`: `T.decls` (std `mem.has_close`) is not answered by reflection.  `hash`: `expect a.as_bytes() == b.as_bytes()` where `as_bytes` returns `&[N]u8` is C0003 (`@type_of(*expect_l)` region; repro in this note's `Dig(N)` shape: a type function whose method returns `&[N]u8`).  `ctx`: L0002 "the temporary" at the end of a test that calls `stop_recorded(alloc, Stop.X, "..")?` twice (a function with `comptime` parameters returning `!void`).  `slots`: "items without syntax" in `std.testing.expect_eq` (a test fixture with a type function).  `decl`: compiles, then link fails (`finish` of an instance not collected; aws-lc symbols `blake2b_*` not linked in `charmc test`).  `symbols`: P0001 "index into `digits` is not proven in range" in `std.testing` `push_hex` (range analysis of `while n < 32` with `n -= 1`). 
