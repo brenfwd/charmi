@@ -146,3 +146,11 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "a type body outside a declaration": not handled yet (declared); owner: `sema/tyexpr`.
 - "the compile-time-only built-in types": not handled yet (names); owner: `sema/tyexpr`.
 - "units of measure in a type": not handled yet (walk); owner: `sema/tyexpr`.
+
+## Error tolerance (after the cutover; `charmc2/ROADMAP.md` area 8)
+
+1. A poison type: every error flows through one error type that suppresses cascades (rustc `TyKind::Error`); a lint,
+   no baseline, that no diagnostic site returns a plain value.  2. Dev builds defer a broken item to a run-time trap
+   (GHC `-fdefer-type-errors`) through `driver/build/traps`.  3. Marked holes make sema total (Hazel, POPL 2024),
+   one directory at a time, every diagnostic site returning a marked result, zero findings per directory.
+   Constraint-based blame (SHErrLoc) is skipped for now.  Item isolation (signature and body queries) exists.

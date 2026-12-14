@@ -52,3 +52,11 @@ chapter of `docs/`, and the std inventory's description of the runner's interfac
   agrees with the cached verdicts.
 - `charmc corpus` gives the same verdict as the existing runner on every case, and the whole corpus runs within
   the budget of PLAN.md section 6 when warm; the cold time is recorded.
+
+## State and order (see `charmc2/ROADMAP.md` area 5)
+
+Not started: the `test` command is not in the CLI (`cli/run.charmi`).  Order: select, build and run the test
+executable with the corpus's text format; JSON events; verdict caching and `--affected` (needs cache lane 3);
+doc tests; `bench`; `fuzz`; `charmc corpus`.  It takes the build flags `build` takes (`--release`, `--profile`,
+`-O*`, `--backend`).  Precedent: Go `go test` result caching, rustc libtest.  The stage-1 test sweep
+(`ROADMAP.md` area 1 step 2) needs it.  First step: a `test` entry in the command table running a one-test fixture.
