@@ -2,7 +2,7 @@
 
 Read `PLAN.md` first (design), then this file (what is left and in what order).  Per-area contracts are the `TODO.md`
 files named below; this file only orders them.  State was read from `origin/rewrite` tip `199d951f30` (2026-12-14);
-`./x next test` there is about 962 tests (coordinator count; a local run of this lane, taken while other jobs ran, showed 837 `ok` before it was stopped and one failure, `driver.build.backend_test` "examples/01_hello.charmi agrees on both back ends", not investigated: re-run it alone first).  Re-read `git log --oneline origin/rewrite` before trusting a sha.
+`./x next test` there is about 962 tests (a count given by the design owner; a local run of this lane, taken while other jobs ran, showed 837 `ok` before it was stopped and one failure, `driver.build.backend_test` "examples/01_hello.charmi agrees on both back ends", not investigated: re-run it alone first).  Re-read `git log --oneline origin/rewrite` before trusting a sha.
 
 ## How to resume cold
 
@@ -30,7 +30,7 @@ The lane process:
 
 1. One worktree and branch per lane (`rw-X`), from `origin/rewrite`; commit as you go, each message ending exactly
    `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`; push only your branch: `git push origin HEAD:rw-X`.
-2. The gate before landing on `rewrite` (the coordinator, or the lane when told to), on the tip merged with
+2. The gate before landing on `rewrite` (the design owner, or the lane when told to), on the tip merged with
    `origin/rewrite`:
    a. `./x next check`;
    b. in parallel: `./x next lint`, `./x next fmt`, `./x preflight`, `python3 tools/doc_drift.py`, and
@@ -135,11 +135,11 @@ Cutover ORDER (each step lands alone and leaves the trunk green):
    if not already in `compiler/explain`.
 5. Rename the binary to `charmi` everywhere (docs, install, `tools/`); no `charmc` alias or wrapper.
 6. Changelog entry with an inline one-off `charmi code fix --rule - <<'EOF' ... EOF` for each downstream app
-   (fridgie, agentio) covering any user-visible rename; nothing checked in.
+   (each application) covering any user-visible rename; nothing checked in.
 
 Precedent: rustc and Go moved from C/bootstrap implementations by freezing the old one as the seed, never aliasing;
 Zig deleted its C++ stage1 only after stage3 == stage4.  Verify: `git grep -n charmc2` and `charmc/` references are
-empty; `./ci.sh` green; `tests/unit/test_trunk_const.py`.
+empty; `./ci.sh` green; the trunk-name test under `tests/unit/`.
 
 State: not started (needs area 1).  First step: list every textual reference to `charmc2` and `charmc/` outside those
 trees (`./x grep` with explicit paths: `tools`, `docs`, `tests`, `ci.sh`) into a checklist.
