@@ -1,0 +1,142 @@
+// driver.build.reuse_test: an entry's hit or miss is explained against what was stored under its
+// name, a verification names the entries that differ, and a cache that is off counts nothing.
+
+import base.hash.Fingerprint
+import driver.build.reuse.Entry
+import driver.build.reuse.Reuse
+import driver.cache.store.DEFAULT_LIMIT
+import driver.cache.store.Store
+import driver.cache.table.TableKey
+import std.fs.TempDir
+import std.mem
+import std.testing
+
+// A fingerprint that is `n` in every byte.
+fn print_of(n: u8) Fingerprint { Fingerprint.from_bytes(&([n] ** 16)) }
+
+// The key every test's cache is made with.
+fn table_key() TableKey { TableKey { compiler: print_of(1), settings: print_of(2), root: "t" } }
+
+// Whether `text` holds `part`.
+fn has(text: []u8, part: []u8) bool { mem.index_of_slice(u8, text, part) is Some(_) }
+
+// The entry of the code of `label` whose one input has the fingerprint `n`.
+fn code_entry(reuse: &Reuse, label: []u8, n: u8) !Entry {
+    var entry = reuse.entry(.Code, label, label)?
+    if entry.include("the lowered function", print_of(n)) is Err(stop) {
+        entry.deinit()
+        return Err(stop)
+    }
+    Ok(entry)
+}
+
+// Whether the cache holds nothing for `entry`.
+fn absent(reuse: &Reuse, entry: &Entry) bool {
+    match reuse.find(entry) {
+        Some(found) => {
+            found.deinit()
+            false
+        },
+        None => true,
+    }
+}
+
+// The path of the file `entry` is stored in below `cache`.
+fn file_of(cache: []u8, entry: &Entry, out: &mut List(u8)) !void {
+    let hex = entry.key().to_hex()
+    out.extend_from_slice(cache)?
+    out.extend_from_slice("/code/")?
+    out.extend_from_slice(hex.slice(0, 2) ?? "")?
+    out.push(b'/')?
+    out.extend_from_slice(&hex)?
+}
+
+test "a miss is explained against the record of what was stored under the name" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    defer let cache = dir.join(alloc, "cache")?
+    let store = Store.init(env.fs(), alloc, cache.as_slice(), DEFAULT_LIMIT, 1, env.clock())?
+    defer store.deinit()
+    let reuse = Reuse.init(alloc, Some(&store), Some(table_key()), false, true)
+    defer reuse.deinit()
+    let same = code_entry(&reuse, "f", 7)?
+    defer same.deinit()
+    // Nothing stored yet.
+    reuse.miss(&same)?
+    testing.expect(absent(&reuse, &same))?
+    reuse.keep(&same, "machine code")?
+    defer let found = testing.expect_some(List(u8), reuse.find(&same))?
+    testing.expect(found.as_slice() == "machine code")?
+    reuse.hit(&same)?
+    // An input changed, an input is new, an input is gone.
+    let changed = code_entry(&reuse, "f", 8)?
+    defer changed.deinit()
+    reuse.miss(&changed)?
+    var extra = code_entry(&reuse, "f", 7)?
+    defer extra.deinit()
+    extra.include("the back end", print_of(3))?
+    reuse.miss(&extra)?
+    reuse.keep(&extra, "other")?
+    reuse.miss(&same)?
+    // The entry's file is gone, then damaged.
+    var path = List(u8).init(alloc)
+    defer path.deinit()
+    file_of(cache.as_slice(), &extra, &mut path)?
+    env.fs().remove_file(path.as_slice())?
+    reuse.miss(&extra)?
+    reuse.keep(&extra, "other")?
+    env.fs().write_file(path.as_slice(), "not an entry")?
+    reuse.miss(&extra)?
+    var said = List(u8).init(alloc)
+    defer said.deinit()
+    reuse.copy_said(&mut said)?
+    let text = said.as_slice()
+    testing.expect(has(text, "cache: code f: miss: new: nothing was stored for it before\n"))?
+    testing.expect(has(text, "cache: code f: hit\n"))?
+    testing.expect(has(text, "cache: code f: miss: changed: the lowered function\n"))?
+    testing.expect(has(text, "cache: code f: miss: new input: the back end\n"))?
+    testing.expect(has(text, "cache: code f: miss: dropped input: the back end\n"))?
+    testing.expect(has(text, "cache: code f: miss: evicted: "))?
+    testing.expect(has(text, "cache: code f: miss: corrupt: "))?
+    let tally = reuse.tally()
+    testing.expect(tally.hits_of(.Code) == 1 and tally.misses_of(.Code) == 6)?
+}
+
+test "a verification lists the entries whose recomputation differs" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    defer let cache = dir.join(alloc, "cache")?
+    let store = Store.init(env.fs(), alloc, cache.as_slice(), DEFAULT_LIMIT, 1, env.clock())?
+    defer store.deinit()
+    let reuse = Reuse.init(alloc, Some(&store), Some(table_key()), true, false)
+    defer reuse.deinit()
+    let one = code_entry(&reuse, "same", 1)?
+    defer one.deinit()
+    let two = code_entry(&reuse, "wrong", 2)?
+    defer two.deinit()
+    reuse.compare(&one, "bytes", "bytes")?
+    testing.expect(reuse.tally().differences == 0)?
+    reuse.compare(&two, "old bytes", "new bytes")?
+    var differing = List(u8).init(alloc)
+    defer differing.deinit()
+    reuse.copy_differing(&mut differing)?
+    testing.expect(differing.as_slice() == "code wrong\n")?
+    testing.expect(reuse.tally().differences == 1)?
+}
+
+test "a cache that is off finds nothing, keeps nothing and says nothing" (env: &Env) {
+    let alloc = env.allocator()
+    let reuse = Reuse.off(alloc)
+    defer reuse.deinit()
+    testing.expect(not reuse.enabled())?
+    let entry = code_entry(&reuse, "f", 1)?
+    defer entry.deinit()
+    testing.expect(absent(&reuse, &entry))?
+    reuse.keep(&entry, "bytes")?
+    testing.expect(absent(&reuse, &entry))?
+    var said = List(u8).init(alloc)
+    defer said.deinit()
+    reuse.copy_said(&mut said)?
+    testing.expect(said.len() == 0)?
+}

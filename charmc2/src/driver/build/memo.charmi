@@ -1,0 +1,441 @@
+// driver.build.memo: the per-function and per-shard entries of a compile, used by the object paths.
+//
+// Exports, each imported by name (`import driver.build.memo.analyses`): `analyses`,
+// `machine_code`, `shard_entry`, `found_shard`, `kept_shard`, `check_shard`.
+//
+// The kinds (`driver.cache.cache`), each keyed from content only (`driver.build.reuse`):
+//
+// - Function: the proofs and decisions of one function's analyses (`driver.build.analyze`).  The key
+//   is the function's `cir.hash.fingerprint` and the digest of the types its locals reach, through
+//   their fields, payloads and pointees, with each one's stable hash, linearity and copyability:
+//   everything the analyses read besides the function (they know no callee yet: `NoCallees`).  Only
+//   a function without diagnostics is stored; one with errors is analyzed again, and reports them.
+// - Code: the machine code of one lowered function.  The key is the hash of the LIR's text (the
+//   lowering has already decided every layout, name and trap message in it), the back end and its
+//   options, so an edit to another function, a comment or a type the function does not use leaves it.
+//   A function whose relocations name a symbol outside its own table (the legalizer added one) is
+//   not stored.
+// - Shard: the LLVM back end's object for one shard; the key is the hash of its bitcode, the level
+//   and the target.  The frame sizes LLVM reported are not stored: the object path does not use them.
+//
+// Every stage answers the same whether the entry hit or not (`--verify-cache` computes again and
+// compares the encoded bytes).
+
+import analysis.borrow.summary.Summary
+import backend.lir.function.Function as LirFunction
+import backend.lir.function.Symbol
+import backend.lir.text.Printer
+import backend.native.compile.MachFunction
+import backend.native.compile.compile
+import backend.x86_64.machine.X86
+import base.ctx.Ctx
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import cir.func.Function
+import cir.hash.fingerprint
+import cir.types.Types
+import diag.buf.Buf
+import driver.build.analyze.Analyzed
+import driver.build.analyze.analyzed
+import driver.build.reuse.Entry
+import driver.build.reuse.Reuse
+import driver.cache.code.CodeEntry
+import driver.cache.code.decode as decode_code
+import driver.cache.code.encode as encode_code
+import driver.cache.function.decode as decode_function
+import driver.cache.function.encode_parts
+import driver.cache.outputs.ShardEntry
+import driver.cache.outputs.decode_shard
+import driver.cache.outputs.encode_shard
+import sema.queries.host.Host
+import std.collections.Set
+import types.key.TypeId
+import types.key.ValueId
+
+// What the native back end's code depends on besides the LIR: the machine and the options
+// `driver.build.object` fixes.
+const NATIVE_BACKEND: []u8 = "native x86-64 linux O0 no-debug"
+
+// The fingerprint of `text`.
+fn print_of(text: []u8) Fingerprint {
+    var h = Hasher.init()
+    h.update_bytes(text)
+    h.finish()
+}
+
+/// The proofs and decisions of `function`, from the cache when the entry is there; what the
+/// analyses reject goes to `found`.  `label` is the function's path for `--explain-cache`.
+pub fn analyses(
+    reuse: &Reuse,
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    @noescape label: []u8,
+    found: &mut Buf,
+) Stop!Analyzed {
+    if not reuse.enabled() { return analyzed(ctx, function, types, found) }
+    let name = types.pool.stable_hash(ValueId, function.name).to_hex()
+    var entry = reuse.entry(.Function, label, &name)?
+    defer entry.deinit()
+    entry.include("the function's code", fingerprint(ctx, function, types)?)?
+    entry.include("the types it uses", type_environment(ctx, function, types)?)?
+    if reused_analyses(reuse, ctx, &entry)? is Some(cached) {
+        if not reuse.verify { return Ok(cached) }
+        return verified_analyses(reuse, ctx, function, types, &entry, cached, found)
+    }
+    reuse.miss(&entry)?
+    let decided = analyzed(ctx, function, types, found)?
+    if found.len() > 0 { return Ok(decided) }
+    let stored = keep_analyses(reuse, ctx, function, &entry, &decided)
+    if stored is Err(stop) {
+        decided.deinit()
+        return Err(stop)
+    }
+    Ok(decided)
+}
+
+// Stores the decisions as the entry.
+fn keep_analyses(
+    reuse: &Reuse,
+    ctx: &Ctx,
+    function: &Function,
+    entry: &Entry,
+    decided: &Analyzed,
+) Stop!void {
+    var content = List(u8).init(ctx.alloc())
+    defer content.deinit()
+    if encoded(ctx, function, decided, &mut content)? { reuse.keep(entry, content.as_slice())? }
+    Ok()
+}
+
+// The cached decisions of the entry, counted as a hit; `None` for a miss.
+fn reused_analyses(reuse: &Reuse, ctx: &Ctx, entry: &Entry) Stop!?Analyzed {
+    let Some(content) = reuse.find(entry) else { return Ok(None) }
+    defer content.deinit()
+    let Some(value) = decode_function(ctx.alloc(), content.as_slice())? else { return Ok(None) }
+    if value.diagnostics.len() > 0 {
+        value.deinit()
+        return Ok(None)
+    }
+    if reuse.hit(entry) is Err(stop) {
+        value.deinit()
+        return Err(stop)
+    }
+    let (proofs, defers) = value.into_decisions()
+    Ok(Some(Analyzed.from_parts(proofs, defers)))
+}
+
+// Verification of a hit: the analyses again, compared with what the entry gave; the fresh ones are
+// the answer.
+fn verified_analyses(
+    reuse: &Reuse,
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    entry: &Entry,
+    cached: Analyzed,
+    found: &mut Buf,
+) Stop!Analyzed {
+    defer cached.deinit()
+    let fresh = analyzed(ctx, function, types, found)?
+    let compared = compare_analyses(reuse, ctx, function, entry, &cached, &fresh, found)
+    if compared is Err(stop) {
+        fresh.deinit()
+        return Err(stop)
+    }
+    Ok(fresh)
+}
+
+// Compares the encoded decisions of the entry and of the analyses made again; what the fresh
+// analyses reported is a difference too.
+fn compare_analyses(
+    reuse: &Reuse,
+    ctx: &Ctx,
+    function: &Function,
+    entry: &Entry,
+    cached: &Analyzed,
+    fresh: &Analyzed,
+    found: &Buf,
+) Stop!void {
+    var was = List(u8).init(ctx.alloc())
+    defer was.deinit()
+    var now = List(u8).init(ctx.alloc())
+    defer now.deinit()
+    let both = encoded(ctx, function, cached, &mut was)? and
+        encoded(ctx, function, fresh, &mut now)?
+    if found.len() > 0 or not both { now.clear() }
+    reuse.compare(entry, was.as_slice(), now.as_slice())
+}
+
+// Appends the entry of `decided` to `out`; false when it has no byte form.
+fn encoded(ctx: &Ctx, function: &Function, decided: &Analyzed, out: &mut List(u8)) Stop!bool {
+    let summary = Summary.init(ctx.alloc(), function.params().len as usize)?
+    defer summary.deinit()
+    encode_parts(ctx.alloc(), &decided.proofs, &decided.defers, &summary, &[], out)
+}
+
+// What the analyses read of the types `function`'s locals reach: each type's stable hash, linearity
+// and copyability, and its fields', payloads' and pointees' in turn.
+fn type_environment(ctx: &Ctx, function: &Function, types: &Types) Stop!Fingerprint {
+    var h = Hasher.init()
+    h.update_bytes("charmi.types")
+    var seen = Set(TypeId).init(ctx.alloc())
+    defer seen.deinit()
+    var work = List(TypeId).init(ctx.alloc())
+    defer work.deinit()
+    for id in function.locals().iter() { reach(&mut seen, &mut work, function.local(id).ty)? }
+    var next: usize = 0
+    while next < work.len() {
+        let ty = *(work.get(next) ?? break)
+        next += 1
+        ctx.check()?
+        h.update_fingerprint(types.pool.stable_hash(TypeId, ty))
+        h.update_bool(types.is_linear(ctx, ty)?)
+        h.update_bool(types.is_copyable(ctx, ty)?)
+        reach_parts(ctx, types, ty, &mut seen, &mut work)?
+    }
+    Ok(h.finish())
+}
+
+// Queues `ty` when it has not been seen.
+fn reach(seen: &mut Set(TypeId), work: &mut List(TypeId), ty: TypeId) Stop!void {
+    if seen.insert(ty)? { work.push(ty)? }
+    Ok()
+}
+
+// Queues the types `ty` is made of.
+fn reach_parts(
+    ctx: &Ctx,
+    types: &Types,
+    ty: TypeId,
+    seen: &mut Set(TypeId),
+    work: &mut List(TypeId),
+) Stop!void {
+    match types.key(ty) {
+        .Ref(k) => reach(seen, work, k.to)?,
+        .Ptr(k) => reach(seen, work, k.to)?,
+        .Slice(k) => reach(seen, work, k.of)?,
+        .Array(k) => reach(seen, work, k.of)?,
+        .Option(of) => reach(seen, work, of)?,
+        .Vector(k) => reach(seen, work, k.of)?,
+        .Range(k) => reach(seen, work, k.of)?,
+        .Dyn(k) => reach(seen, work, k.iface)?,
+        .ErrorUnion(k) => {
+            reach(seen, work, k.err)?
+            reach(seen, work, k.ok)?
+        },
+        .Tuple(items) => {
+            for item in items { reach(seen, work, item)? }
+        },
+        _ => {},
+    }
+    let base = types.base(ctx, ty)?
+    if base != ty { reach(seen, work, base)? }
+    reach_members(ctx, types, ty, seen, work)
+}
+
+// Queues the field types and the payload types of a struct or an enum.
+fn reach_members(
+    ctx: &Ctx,
+    types: &Types,
+    ty: TypeId,
+    seen: &mut Set(TypeId),
+    work: &mut List(TypeId),
+) Stop!void {
+    let fields = types.field_count(ctx, ty)? ?? 0
+    for index in 0..fields {
+        if types.field_type(ctx, ty, index)? is Some(field) { reach(seen, work, field)? }
+    }
+    let cases = types.case_count(ctx, ty)? ?? 0
+    for case in 0..cases {
+        let length = types.payload_len(ctx, ty, case)? ?? 0
+        for index in 0..length {
+            if types.payload_type(ctx, ty, case, index)? is Some(item) {
+                reach(seen, work, item)?
+            }
+        }
+    }
+    Ok()
+}
+
+/// The machine code of `lir` on `machine`, from the cache when the entry is there.  `label` is the
+/// function's path for `--explain-cache`.
+pub fn machine_code(
+    reuse: &Reuse,
+    ctx: &Ctx,
+    host: &Host,
+    machine: &X86,
+    lir: &LirFunction,
+    label: []u8,
+) Stop!MachFunction {
+    if not reuse.enabled() { return compile(X86, ctx, lir, machine) }
+    var text = List(u8).init(ctx.alloc())
+    defer text.deinit()
+    Printer.init(ctx, host.pool, host.decls).write_function(&mut text, lir)?
+    var entry = reuse.entry(.Code, label, ctx.symbols.text(lir.name))?
+    defer entry.deinit()
+    entry.include("the lowered function", print_of(text.as_slice()))?
+    entry.include("the back end", print_of(NATIVE_BACKEND))?
+    if restored_code(reuse, ctx, lir, &entry)? is Some(cached) {
+        if not reuse.verify { return Ok(cached) }
+        return verified_code(reuse, ctx, machine, lir, &entry, cached)
+    }
+    reuse.miss(&entry)?
+    let made = compile(X86, ctx, lir, machine)?
+    let stored = keep_code(reuse, lir, &entry, &made)
+    if stored is Err(stop) {
+        made.deinit()
+        return Err(stop)
+    }
+    Ok(made)
+}
+
+// Stores the code as the entry when it has a byte form.
+fn keep_code(reuse: &Reuse, lir: &LirFunction, entry: &Entry, made: &MachFunction) Stop!void {
+    var content = List(u8).init(reuse.alloc)
+    defer content.deinit()
+    if code_bytes(lir, made, &mut content)? { reuse.keep(entry, content.as_slice())? }
+    Ok()
+}
+
+// The cached code of the entry, counted as a hit; `None` for a miss.
+fn restored_code(reuse: &Reuse, ctx: &Ctx, lir: &LirFunction, entry: &Entry) Stop!?MachFunction {
+    let Some(content) = reuse.find(entry) else { return Ok(None) }
+    defer content.deinit()
+    let Some(cached) = decode_code(ctx.alloc(), content.as_slice())? else { return Ok(None) }
+    var symbols = List(Symbol).init(ctx.alloc())
+    errdefer symbols.deinit()
+    for id in lir.symbol_ids().iter() {
+        let symbol = lir.symbol(id) ?? return Err(ctx.bug("memo: a symbol the function lacks"))
+        symbols.push(symbol)?
+    }
+    for r in cached.relocs {
+        if r.to is .Symbol(symbol) and symbol.raw() as usize >= symbols.len() {
+            symbols.deinit()
+            return Ok(None)
+        }
+    }
+    if reuse.hit(entry) is Err(stop) {
+        symbols.deinit()
+        return Err(stop)
+    }
+    let mach = MachFunction {
+        code: list_of(ctx, cached.code)?,
+        relocs: list_of(ctx, cached.relocs)?,
+        symbols,
+        lines: list_of(ctx, cached.lines)?,
+        unwind: list_of(ctx, cached.unwind)?,
+        frame_size: cached.frame,
+        slots: List(i32).init(ctx.alloc()),
+    }
+    Ok(Some(mach))
+}
+
+// A list of `items`.
+fn list_of(comptime T: type, ctx: &Ctx, items: []T) Stop!List(T) {
+    var list = List(T).init_capacity(ctx.alloc(), items.len)?
+    errdefer list.deinit()
+    list.extend_from_slice(items)?
+    Ok(list)
+}
+
+// Appends the entry of `made`; false, with nothing appended, when a relocation names a symbol
+// outside the function's own table.
+fn code_bytes(lir: &LirFunction, made: &MachFunction, out: &mut List(u8)) Stop!bool {
+    let own = lir.symbol_ids().len
+    for r in made.relocs.as_slice() {
+        if r.to is .Symbol(symbol) and symbol.raw() >= own { return Ok(false) }
+    }
+    let value = CodeEntry {
+        code: made.code.as_slice(),
+        frame: made.frame_size,
+        relocs: made.relocs.as_slice(),
+        unwind: made.unwind.as_slice(),
+        lines: made.lines.as_slice(),
+    }
+    encode_code(&value, out)?
+    Ok(true)
+}
+
+// Verification of a hit: the code again, compared with the entry's bytes; the fresh code is the
+// answer.
+fn verified_code(
+    reuse: &Reuse,
+    ctx: &Ctx,
+    machine: &X86,
+    lir: &LirFunction,
+    entry: &Entry,
+    cached: MachFunction,
+) Stop!MachFunction {
+    defer cached.deinit()
+    let fresh = compile(X86, ctx, lir, machine)?
+    let compared = compare_code(reuse, lir, entry, &cached, &fresh)
+    if compared is Err(stop) {
+        fresh.deinit()
+        return Err(stop)
+    }
+    Ok(fresh)
+}
+
+// Compares the encoded entries of the two codes.
+fn compare_code(
+    reuse: &Reuse,
+    lir: &LirFunction,
+    entry: &Entry,
+    cached: &MachFunction,
+    fresh: &MachFunction,
+) Stop!void {
+    var was = List(u8).init(reuse.alloc)
+    defer was.deinit()
+    var now = List(u8).init(reuse.alloc)
+    defer now.deinit()
+    if code_bytes(lir, cached, &mut was)? and code_bytes(lir, fresh, &mut now)? {
+        reuse.compare(entry, was.as_slice(), now.as_slice())
+    } else {
+        reuse.compare(entry, "stored", "not storable")
+    }
+}
+
+/// The entry of the shard whose bitcode is `bitcode` compiled at `level` for the target.
+pub fn shard_entry(reuse: &Reuse, bitcode: []u8, level: u8, label: []u8) Stop!Entry {
+    var entry = reuse.entry(.Shard, label, label)?
+    if entry.include("the shard's LLVM IR", print_of(bitcode)) is Err(stop) {
+        entry.deinit()
+        return Err(stop)
+    }
+    var detail = Hasher.init()
+    detail.update_bytes("charmi.shard")
+    detail.update_u8(level)
+    if entry.include("the level and the target", detail.finish()) is Err(stop) {
+        entry.deinit()
+        return Err(stop)
+    }
+    Ok(entry)
+}
+
+/// The object the cache holds for `entry`, copied into `out`; counted as a hit.
+pub fn found_shard(reuse: &Reuse, entry: &Entry, out: Allocator) Stop!?List(u8) {
+    let Some(content) = reuse.find(entry) else { return Ok(None) }
+    defer content.deinit()
+    let Some(shard) = decode_shard(out, content.as_slice())? else { return Ok(None) }
+    var object = List(u8).init(out)
+    errdefer object.deinit()
+    object.extend_from_slice(shard.object)?
+    reuse.hit(entry)?
+    Ok(Some(object))
+}
+
+/// Stores `object` as the shard's entry.
+pub fn kept_shard(reuse: &Reuse, entry: &Entry, object: []u8) Stop!void {
+    var content = List(u8).init(reuse.alloc)
+    defer content.deinit()
+    let value = ShardEntry { object, frames: &[] }
+    if encode_shard(&value, &mut content)? { reuse.keep(entry, content.as_slice())? }
+    Ok()
+}
+
+/// Verification: the object the entry held and the one compiled again.
+pub fn check_shard(reuse: &Reuse, entry: &Entry, cached: []u8, fresh: []u8) Stop!void {
+    reuse.compare(entry, cached, fresh)
+}

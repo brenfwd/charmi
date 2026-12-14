@@ -9,6 +9,7 @@ import driver.build.caching.Observed
 import driver.build.toolchain.find_libc
 import sema.query.decl.Stats
 import std.fs.TempDir
+import std.mem
 import std.testing
 
 const CLEAN: []u8 =
@@ -81,8 +82,9 @@ test "a warm check reuses the saved table, and a cold, a warm and a verified run
         )?
         let first = testing.expect_some(Stats, cold.stats)?
         let second = testing.expect_some(Stats, warm.stats)?
+        // The saved table is read, and the compile it describes is replayed from its entry.
         testing.expect_msg(
-            second.reused > 0 and second.computed < first.computed,
+            warm.tally.hits_of(.Build) == 1 and second.computed < first.computed,
             "the warm run reused nothing",
         )?
     }
@@ -110,16 +112,16 @@ test "an edit is seen through a warm table and agrees with a fresh compile" (
     testing.expect_msg(not same_text(&first, &broken), "the broken edit reported nothing new")?
 }
 
-// Replaces every saved table below `cache` (`queries/XX/KEY`) with a damaged copy of itself: cut in
-// half, or with the middle byte flipped.  Returns how many it damaged.
-fn damage_tables(env: &Env, cache: []u8, flip: bool) !usize {
+// Replaces every entry of the kind directory `kind` below `cache` (`KIND/XX/KEY`) with a damaged copy
+// of itself: cut in half, or with the middle byte flipped.  Returns how many it damaged.
+fn damage_kind(env: &Env, cache: []u8, kind: []u8, flip: bool) !usize {
     let alloc = env.allocator()
     let hex = "0123456789abcdef"
     var count: usize = 0
     for hi in hex {
         for lo in hex {
             let fan = [hi, lo]
-            defer let fan_dir = join_path(alloc, &[cache, "/queries/", &fan])?
+            defer let fan_dir = join_path(alloc, &[cache, "/", kind, "/", &fan])?
             count += damage_dir(env, fan_dir.as_slice(), flip)?
         }
     }
@@ -170,8 +172,13 @@ test "damaged tables are refused and recomputed, never trusted" (env: &Env, dir:
     let status = check_once(env, file.as_slice(), cache.as_slice(), false, &mut cold)
     for flip in [false, true] {
         testing.expect_msg(
-            damage_tables(env, cache.as_slice(), flip)? > 0,
+            damage_kind(env, cache.as_slice(), "queries", flip)? > 0,
             "no saved table to damage",
+        )?
+        // The replay of the whole compile would skip the table: damage its entry too.
+        testing.expect_msg(
+            damage_kind(env, cache.as_slice(), "build", flip)? > 0,
+            "no build entry to damage",
         )?
         var after = Observed.init()
         testing.expect(
@@ -266,6 +273,214 @@ test "a table saved for another program of the same name is never reused wrongly
         testing.expect_msg(got == want and same_text(&reference, &cached), "cached run differs")?
         _ = at
     }
+}
+
+// One `build` of `file` into `out` with the cache in `cache`.
+fn build_once(
+    env: &Env,
+    file: []u8,
+    out: []u8,
+    cache: []u8,
+    options: Switches,
+    seen: &mut Observed,
+) u8 {
+    let task = Task {
+        mode: .Build,
+        file,
+        output: Some(out),
+        args: &[],
+        cache_dir: Some(cache),
+        no_cache: Some(options.off),
+        verify_cache: options.verify,
+        explain_cache: options.explain.len > 0,
+        explain_file: if options.explain.len > 0 { Some(options.explain) } else { None },
+    }
+    execute_observed(env, &task, seen)
+}
+
+// The cache switches a build is run with.
+const Switches = struct {
+    off: bool,
+    verify: bool,
+    /// The file the explanation goes to; none when empty.
+    explain: []u8,
+}
+
+const PLAIN: Switches = Switches { off: false, verify: false, explain: "" }
+const VERIFIED: Switches = Switches { off: false, verify: true, explain: "" }
+const OFF: Switches = Switches { off: true, verify: false, explain: "" }
+
+// Whether `text` holds `part`.
+fn has(text: []u8, part: []u8) bool { mem.index_of_slice(u8, text, part) is Some(_) }
+
+// The bytes of the file `path`.
+fn bytes_of(env: &Env, path: []u8) !List(u8) { env.fs().read_file(env.allocator(), path) }
+
+// How many entries of each kind a command found or computed.
+fn entries(seen: &Observed) u32 {
+    seen.tally.hits_of(.Function) + seen.tally.hits_of(.Code) + seen.tally.hits_of(.Build)
+}
+
+test "a one-function edit recompiles only that function's code and relinks" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    libc.deinit()
+    defer let cache = dir.join(alloc, "cache")?
+    defer let file = write_in(env, &dir, "inc.charmi", CLEAN)?
+    defer let cold_exe = dir.join(alloc, "cold")?
+    defer let warm_exe = dir.join(alloc, "warm")?
+    defer let edit_exe = dir.join(alloc, "edit")?
+    defer let fresh_exe = dir.join(alloc, "fresh")?
+    let (f, c, e) = (file.as_slice(), cache.as_slice(), env)
+    var cold = Observed.init()
+    testing.expect(build_once(e, f, cold_exe.as_slice(), c, PLAIN, &mut cold) == 0)?
+    let functions = cold.tally.misses_of(.Function)
+    let codes = cold.tally.misses_of(.Code)
+    testing.expect_msg(functions >= 3 and codes >= 3, "a cold build analyzed or compiled nothing")?
+    testing.expect_msg(entries(&cold) == 0, "a cold build hit")?
+    // The same program: the whole compile is replayed, nothing is analyzed or compiled.
+    var warm = Observed.init()
+    testing.expect(build_once(e, f, warm_exe.as_slice(), c, PLAIN, &mut warm) == 0)?
+    testing.expect_msg(warm.tally.hits_of(.Build) == 1, "a warm build did not replay")?
+    testing.expect_msg(
+        warm.tally.misses_of(.Function) + warm.tally.misses_of(.Code) == 0,
+        "a replay computed a function",
+    )?
+    testing.expect(same_text(&cold, &warm))?
+    // One body changes: one function's analyses and one function's code are computed, the rest hit.
+    env.fs().write_file(f, EDITED)?
+    var edited = Observed.init()
+    let status = build_once(e, f, edit_exe.as_slice(), c, VERIFIED, &mut edited)
+    testing.expect_msg(status == 0 and edited.verified, "the edited build was not verified")?
+    testing.expect_msg(edited.tally.hits_of(.Build) == 0, "an edit replayed the old compile")?
+    testing.expect_msg(
+        edited.tally.misses_of(.Function) == 1 and edited.tally.hits_of(.Function) == functions - 1,
+        "an edit did not analyze exactly one function",
+    )?
+    testing.expect_msg(
+        edited.tally.misses_of(.Code) == 1 and edited.tally.hits_of(.Code) == codes - 1,
+        "an edit did not compile exactly one function",
+    )?
+    // What the entries gave is what a compile without the cache gives.
+    var fresh = Observed.init()
+    testing.expect(build_once(e, f, fresh_exe.as_slice(), c, OFF, &mut fresh) == 0)?
+    testing.expect_msg(entries(&fresh) == 0, "--no-cache used an entry")?
+    defer let want = bytes_of(env, fresh_exe.as_slice())?
+    defer let got = bytes_of(env, edit_exe.as_slice())?
+    testing.expect_msg(
+        want.as_slice() == got.as_slice(),
+        "the executable of the edit differs from a fresh build",
+    )?
+}
+
+test "--explain-cache says per entry why it was a hit or a miss, the same way every time" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    libc.deinit()
+    defer let file = write_in(env, &dir, "why.charmi", CLEAN)?
+    defer let out = dir.join(alloc, "out")?
+    defer let lines = dir.join(alloc, "lines")?
+    let (f, o) = (file.as_slice(), out.as_slice())
+    let explaining = Switches { off: false, verify: false, explain: lines.as_slice() }
+    var texts = List(List(u8)).init(alloc)
+    defer texts.deinit()
+    // Two cold builds in caches of their own explain alike.
+    for name in ["cache-a", "cache-b"] {
+        defer let cache = dir.join(alloc, name)?
+        var seen = Observed.init()
+        testing.expect(build_once(env, f, o, cache.as_slice(), explaining, &mut seen) == 0)?
+        texts.push(bytes_of(env, lines.as_slice())?)?
+    }
+    let cold = texts.get(0) ?? return Err(testing.fail("no text"))
+    let again = texts.get(1) ?? return Err(testing.fail("no text"))
+    testing.expect_msg(cold.as_slice() == again.as_slice(), "the explanation is not deterministic")?
+    testing.expect(
+        has(
+            cold.as_slice(),
+            "cache: queries why: miss: no analysis of this package was saved yet\n",
+        ),
+    )?
+    testing.expect(has(cold.as_slice(), "cache: build "))?
+    testing.expect(has(cold.as_slice(), ": miss: new: nothing was stored for it before\n"))?
+    testing.expect_msg(not has(cold.as_slice(), ": hit\n"), "a cold build explains a hit")?
+    // The same program in the cache the first build filled: the whole compile is one hit.
+    defer let cache = dir.join(alloc, "cache-a")?
+    var warm = Observed.init()
+    testing.expect(build_once(env, f, o, cache.as_slice(), explaining, &mut warm) == 0)?
+    defer let hit = bytes_of(env, lines.as_slice())?
+    testing.expect(has(hit.as_slice(), "cache: build "))?
+    testing.expect(has(hit.as_slice(), ": hit\n"))?
+    testing.expect_msg(not has(hit.as_slice(), "miss"), "a replay explains a miss")?
+    // One body changes: the build names the file, the function says its code changed, the rest hit.
+    env.fs().write_file(f, EDITED)?
+    var edited = Observed.init()
+    testing.expect(build_once(env, f, o, cache.as_slice(), explaining, &mut edited) == 0)?
+    defer let changed = bytes_of(env, lines.as_slice())?
+    testing.expect(has(changed.as_slice(), ": miss: changed: the file `"))?
+    testing.expect(has(changed.as_slice(), "thrice: miss: changed: the function's code\n"))?
+    testing.expect(has(changed.as_slice(), "twice: hit\n"))?
+    testing.expect(has(changed.as_slice(), "cache: code "))?
+}
+
+test "damaged function, code and build entries are refused and recomputed" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    libc.deinit()
+    defer let cache = dir.join(alloc, "cache")?
+    defer let file = write_in(env, &dir, "dmg.charmi", CLEAN)?
+    defer let first = dir.join(alloc, "first")?
+    defer let again = dir.join(alloc, "again")?
+    let (f, c) = (file.as_slice(), cache.as_slice())
+    var cold = Observed.init()
+    testing.expect(build_once(env, f, first.as_slice(), c, PLAIN, &mut cold) == 0)?
+    defer let want = bytes_of(env, first.as_slice())?
+    for flip in [false, true] {
+        for kind in ["build", "code", "function"] {
+            testing.expect_msg(damage_kind(env, c, kind, flip)? > 0, "no entry to damage")?
+        }
+        var after = Observed.init()
+        testing.expect(build_once(env, f, again.as_slice(), c, VERIFIED, &mut after) == 0)?
+        testing.expect_msg(entries(&after) == 0, "a damaged entry was used")?
+        defer let got = bytes_of(env, again.as_slice())?
+        testing.expect_msg(
+            want.as_slice() == got.as_slice(),
+            "a damaged entry changed the executable",
+        )?
+    }
+}
+
+test "a cache that is off keeps and finds nothing" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    libc.deinit()
+    defer let cache = dir.join(alloc, "cache")?
+    defer let file = write_in(env, &dir, "off.charmi", CLEAN)?
+    defer let out = dir.join(alloc, "out")?
+    for _ in 0..2 {
+        var seen = Observed.init()
+        testing.expect(
+            build_once(env, file.as_slice(), out.as_slice(), cache.as_slice(), OFF, &mut seen) == 0,
+        )?
+        testing.expect_msg(entries(&seen) == 0, "--no-cache found an entry")?
+    }
+    let made = match env.fs().read_dir(cache.as_slice()) {
+        Ok(listing) => {
+            var open = listing
+            _ = open.close()
+            true
+        },
+        Err(_) => false,
+    }
+    testing.expect_msg(not made, "--no-cache made the cache directory")?
 }
 
 test "a table saved with an interface member's `Self` in it is read back and verified" (

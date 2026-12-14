@@ -1,0 +1,152 @@
+// driver.build.replay: the whole-compile entry (`Kind.Build`): what a command computed, kept so that
+// the same program, settings and compiler replay it.
+//
+// Exports, each imported by name (`import driver.build.replay.replayed`): `Replayed`, `build_entry`,
+// `replayed`, `keep_build`.
+//
+// The key is the compiler, the settings, the command (its mode and code options) and the *input
+// log* of the session: the path as given and the content hash of every file the session loaded,
+// in the order of their paths (the files are the compile's only reads: the loader answers nothing
+// else after the program is loaded; `@embed_file` joins the log when `sema` reads files through
+// it).  The path as given is part of the key because the diagnostics and the trap messages the
+// object holds name it.  The value is the `driver.cache.outputs.BuildEntry` of the command: its
+// status, its rendered diagnostics (as `stderr`) and, for a build, the object as the one file
+// `program.o`.  A replay skips analysis and code generation; the link and the files the command
+// asks for are done again from the object (spec 8.7).  Precedent: Bazel's action cache and rustc's
+// whole-crate incremental reuse, which also key a result by the hash of every input read.
+
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import driver.build.reuse.Entry
+import driver.build.reuse.Reuse
+import driver.cache.outputs.BuildEntry
+import driver.cache.outputs.OutputFile
+import driver.cache.outputs.decode_build
+import driver.cache.outputs.encode_build
+import sema.queries.host.Host
+import source.files.Files
+import std.heap
+import std.mem
+
+// The name the object has in the entry.
+const OBJECT_FILE: []u8 = "program.o"
+
+/// A command's result, read back.
+pub const Replayed = struct {
+    pub status: u8,
+    pub text: List(u8),
+    pub object: ?List(u8),
+
+    /// The status, the text and the object.
+    pub fn into_parts(self: Replayed) (u8, List(u8), ?List(u8)) {
+        let Replayed { status, text, object } = self
+        (status, text, object)
+    }
+
+    /// Frees the text and the object.
+    pub fn deinit(self: Replayed) void {
+        let Replayed { status: _, text, object } = self
+        text.deinit()
+        if object is Some(bytes) { bytes.deinit() }
+    }
+}
+
+// One loaded file: the path as given and the hash of its bytes.
+const Row = struct {
+    path: []u8,
+    print: Fingerprint,
+}
+
+/// The entry of the command `label` (the file as given; `name` identifies it across edits) with the
+/// `command` fingerprint, over the files `host` loaded.
+pub fn build_entry(
+    reuse: &Reuse,
+    host: &Host,
+    label: []u8,
+    name: []u8,
+    command: Fingerprint,
+    alloc: Allocator,
+) Stop!Entry {
+    var entry = reuse.entry(.Build, label, name)?
+    if add_inputs(&mut entry, host.files, command, alloc) is Err(stop) {
+        entry.deinit()
+        return Err(stop)
+    }
+    Ok(entry)
+}
+
+// Adds the command and a part per loaded file to `entry`.
+fn add_inputs(entry: &mut Entry, files: &Files, command: Fingerprint, alloc: Allocator) Stop!void {
+    entry.include("the command and its options", command)?
+    var rows = List(Row).init(alloc)
+    defer rows.deinit()
+    for id in files.ids().iter() {
+        if files.latest(id) != id { continue }
+        var h = Hasher.init()
+        let key = files.content_key(id)
+        h.update_key(&key)
+        rows.push(Row { path: files.path(id), print: h.finish() })?
+    }
+    rows.sort_with(fn (a: &Row, b: &Row) bool { mem.compare(u8, a.path, b.path) == .Less })?
+    for row in rows.as_slice() {
+        var label = List(u8).init(alloc)
+        defer label.deinit()
+        label.extend_from_slice("the file `")?
+        label.extend_from_slice(row.path)?
+        label.push(b'`')?
+        entry.include(label.as_slice(), row.print)?
+    }
+    Ok()
+}
+
+/// The result the cache holds for `entry`, counted as a hit; `None` for a miss.  `builds` says the
+/// command writes an object (a successful `build` or `run`): an entry whose object does not match
+/// is refused.
+pub fn replayed(reuse: &Reuse, entry: &Entry, builds: bool, alloc: Allocator) Stop!?Replayed {
+    let Some(content) = reuse.find(entry) else { return Ok(None) }
+    defer content.deinit()
+    // The decoded entry is read once and copied: its memory goes with the arena.
+    defer var scratch = heap.Arena.init(alloc)?
+    let Some(stored) = decode_build(scratch.allocator(), content.as_slice())? else {
+        return Ok(None)
+    }
+    if stored.status > 255 or stored.stdout.len > 0 { return Ok(None) }
+    let has_object = stored.files.len == 1 and stored.files[0].path == OBJECT_FILE
+    let wants_object = builds and stored.status == 0
+    if stored.files.len > 1 or has_object != wants_object { return Ok(None) }
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    text.extend_from_slice(stored.stderr)?
+    let object = if has_object { Some(copy_of(alloc, stored.files[0].contents)?) } else { None }
+    let made = Replayed { status: stored.status.truncate(u8), text, object }
+    if reuse.hit(entry) is Err(stop) {
+        made.deinit()
+        return Err(stop)
+    }
+    Ok(Some(made))
+}
+
+// A list of `bytes`.
+fn copy_of(alloc: Allocator, bytes: []u8) Stop!List(u8) {
+    var list = List(u8).init_capacity(alloc, bytes.len)?
+    errdefer list.deinit()
+    list.extend_from_slice(bytes)?
+    Ok(list)
+}
+
+/// Stores a result as the entry: its `status`, rendered diagnostics `text` and the `object` of a
+/// build.
+pub fn keep_build(reuse: &Reuse, entry: &Entry, status: u8, text: []u8, object: ?[]u8) Stop!void {
+    var content = List(u8).init(reuse.alloc)
+    defer content.deinit()
+    let one = [OutputFile { path: OBJECT_FILE, contents: object ?? "" }]
+    let value = BuildEntry {
+        status: status as u32,
+        stdout: "",
+        stderr: text,
+        files: if object is Some(_) { &one } else { &[] },
+    }
+    if encode_build(&value, &mut content)? { reuse.keep(entry, content.as_slice())? }
+    Ok()
+}
