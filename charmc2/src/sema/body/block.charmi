@@ -30,6 +30,7 @@ import sema.body.defers.defer_statement
 import sema.body.defers.report_dropped_error
 import sema.body.defers.report_jump_out
 import sema.body.local_const.const_statement
+import sema.body.region.known_value
 import sema.closure.written.type_of as written_type_of
 import sema.closure.written.type_of_initialized
 import sema.ctx.cx.Cx
@@ -37,12 +38,15 @@ import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
 import sema.errset.coerce.ends_with_ok
 import sema.pattern.site.let_pattern
+import sema.queries.member.MemberKey
 import sema.tt.ids.NodeId
 import sema.tt.node.Block
 import sema.tt.node.Let
 import sema.tt.tree.Local
+import syntax.token.Tok
 import syntax.tree.Node
 import syntax.tree.NodeKind
+import syntax.view.FieldView
 import syntax.view.LetView
 import types.key.COMPTIME_FLOAT
 import types.key.COMPTIME_INT
@@ -52,6 +56,7 @@ import types.key.I32
 import types.key.NEVER
 import types.key.TypeId
 import types.key.VOID
+import types.key.ValueKey
 
 /// The block `at`, its value converted to `want`; `is_unsafe` for the block of `unsafe`.
 pub fn check_block(@noescape cx: &mut Cx, at: Node, want: Expect, is_unsafe: bool) Stop!NodeId {
@@ -360,4 +365,45 @@ fn annotation(@noescape cx: &mut Cx, written: ?Node, value: Node) Stop!Expect {
 
 /// The type a type expression written in the body stands for (`sema/tyexpr`); its problems are
 /// reported into the check.
-pub fn type_of(@noescape cx: &mut Cx, at: Node) Stop!TypeId { written_type_of(cx, at) }
+pub fn type_of(@noescape cx: &mut Cx, at: Node) Stop!TypeId {
+    if is_value_path(cx, at)? { return value_type(cx, at) }
+    written_type_of(cx, at)
+}
+
+// Whether `at` is a field path from a local that holds a compile-time value that is no type (`f.ty`
+// of a `comptime for` over fields): the path is an expression, not a type's name.
+fn is_value_path(@noescape cx: &mut Cx, at: Node) Stop!bool {
+    let syn = cx.source().syntax
+    var head = at
+    var name: ?Tok = None
+    while syn.kind(head) == .Field {
+        let Some(view) = FieldView.from(syn, head) else { return Ok(false) }
+        if name is None { name = Some(view.name()) }
+        head = view.base() ?? return Ok(false)
+    }
+    if head == at or syn.kind(head) != .Name { return Ok(false) }
+    let Some(.Const(value)) = cx.binding(head) else { return Ok(false) }
+    let ValueKey.Type(ty) = cx.host().pool.value_key(value) else { return Ok(true) }
+    // `T.child` of a type `T`: a reflection member, unless `T` has an associated item of that name.
+    let Some(member) = name else { return Ok(false) }
+    let text = syn.token_text(member)
+    let Some(outer) = FieldView.from(syn, at) else { return Ok(false) }
+    if not is_reflection(text) or outer.base() != Some(head) { return Ok(false) }
+    let sym = cx.ctx().symbols.intern(text)?
+    let found = cx.member(MemberKey { ty, name: sym, on_type: true, called: false })?
+    Ok(found.found is .None(_))
+}
+
+// The members of a type value that spec 3.2 answers by reflection.
+fn is_reflection(name: []u8) bool {
+    name == "child" or name == "name" or name == "fields" or name == "variants" or name == "unit"
+}
+
+// The type the compile-time expression `at` evaluates to.
+fn value_type(@noescape cx: &mut Cx, at: Node) Stop!TypeId {
+    let Some(value) = known_value(cx, at)? else { return Ok(ERROR) }
+    match cx.host().pool.value_key(value) {
+        .Type(ty) => Ok(ty),
+        _ => Err(cx.unimplemented("a compile-time value that is no type, written as a type")),
+    }
+}
