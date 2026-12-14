@@ -1,0 +1,6 @@
+# sema/lower/: what remains
+
+- `==` and `!=` of arrays and slices whose elements are not numbers, `bool`s or floats (strings, structs,
+  options, nested sequences): `lower: `==` of sequences of elements that are not numbers`
+  (`equality.sequence_equal`) stops the build.  The element comparison becomes a call of the element type's
+  equality once aggregates and options have one (3, Equality); `Function.is_prefix` is the first user.
