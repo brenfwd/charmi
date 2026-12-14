@@ -1,0 +1,173 @@
+// base.bytes: writing and reading the little-endian byte forms that are kept between sessions.
+//
+// Exports, each imported by name (`import base.bytes.Cursor`): `Cursor`, `put_u16`, `put_u32`,
+// `put_u64`, `put_i32`, `put_i64`, `put_blob`, `put_fingerprint`.
+//
+// Integers are little-endian; a blob is its length as a `u32`, then its bytes.  Precedent: Go's
+// `encoding/binary` and rustc's `rustc_serialize` opaque encoder (fixed-width, no self-description;
+// the owner of the form versions it).  `Cursor` never traps and never allocates: every read says
+// `None` when the bytes run out, and a count is checked against the bytes left before the reader
+// makes room for it, so damaged input costs a refusal, not memory.
+
+import base.hash.Fingerprint
+import base.stop.Stop
+import std.math
+import std.testing.expect
+
+// The bytes of a fingerprint (`Fingerprint.to_bytes`).
+const FINGERPRINT_BYTES: usize = 16
+
+/// Appends `x` as 2 bytes.
+pub fn put_u16(out: &mut List(u8), x: u16) Stop!void {
+    out.extend_from_slice(&math.to_le_bytes(u16, x))?
+    Ok()
+}
+
+/// Appends `x` as 4 bytes.
+pub fn put_u32(out: &mut List(u8), x: u32) Stop!void {
+    out.extend_from_slice(&math.to_le_bytes(u32, x))?
+    Ok()
+}
+
+/// Appends `x` as 8 bytes.
+pub fn put_u64(out: &mut List(u8), x: u64) Stop!void {
+    out.extend_from_slice(&math.to_le_bytes(u64, x))?
+    Ok()
+}
+
+/// Appends `x` as 4 bytes, two's complement.
+pub fn put_i32(out: &mut List(u8), x: i32) Stop!void { put_u32(out, x.truncate(u32)) }
+
+/// Appends `x` as 8 bytes, two's complement.
+pub fn put_i64(out: &mut List(u8), x: i64) Stop!void { put_u64(out, x.truncate(u64)) }
+
+/// Appends `bytes` behind their length.
+pub fn put_blob(out: &mut List(u8), bytes: []u8) Stop!void {
+    put_u32(out, bytes.len.truncate(u32))?
+    out.extend_from_slice(bytes)?
+    Ok()
+}
+
+/// Appends the 16 bytes of `f`.
+pub fn put_fingerprint(out: &mut List(u8), f: Fingerprint) Stop!void {
+    out.extend_from_slice(&f.to_bytes())?
+    Ok()
+}
+
+/// A reader over bytes that may be damaged.
+pub const Cursor = struct {
+    bytes: []u8,
+    at: usize,
+
+    /// A reader at the start of `bytes`.
+    pub fn init(bytes: []u8) Cursor { Cursor { bytes, at: 0 } }
+
+    /// Whether every byte was read.
+    pub fn is_done(self: &Cursor) bool { self.at == self.bytes.len }
+
+    /// The next byte.
+    pub fn u8(self: &mut Cursor) ?u8 {
+        let byte = *self.bytes.get(self.at)?
+        self.at += 1
+        Some(byte)
+    }
+
+    /// The next 2 bytes as a number.
+    pub fn u16(self: &mut Cursor) ?u16 {
+        let low = self.u8()? as u16
+        let high = self.u8()? as u16
+        Some(high << 8 | low)
+    }
+
+    /// The next 4 bytes as a number.
+    pub fn u32(self: &mut Cursor) ?u32 {
+        let low = self.u16()? as u32
+        let high = self.u16()? as u32
+        Some(high << 16 | low)
+    }
+
+    /// The next 8 bytes as a number.
+    pub fn u64(self: &mut Cursor) ?u64 {
+        let low = self.u32()? as u64
+        let high = self.u32()? as u64
+        Some(high << 32 | low)
+    }
+
+    /// The next 4 bytes as a two's complement number.
+    pub fn i32(self: &mut Cursor) ?i32 {
+        let raw = self.u32()?
+        Some(raw.truncate(i32))
+    }
+
+    /// The next 8 bytes as a two's complement number.
+    pub fn i64(self: &mut Cursor) ?i64 {
+        let raw = self.u64()?
+        Some(raw.truncate(i64))
+    }
+
+    /// The next `len` bytes, where `len` is the `u32` read first; they stay in the input.
+    pub fn blob(self: &mut Cursor) ?[]u8 {
+        let len = self.u32()? as usize
+        self.take(len)
+    }
+
+    /// The next `len` bytes.
+    pub fn take(self: &mut Cursor, len: usize) ?[]u8 {
+        let end = self.at.checked_add(len)?
+        let taken = self.bytes.slice(self.at, end)?
+        self.at = end
+        Some(taken)
+    }
+
+    /// The next 16 bytes as a fingerprint.
+    pub fn fingerprint(self: &mut Cursor) ?Fingerprint {
+        let raw = self.take(FINGERPRINT_BYTES)?
+        var bytes = [0u8] ** FINGERPRINT_BYTES
+        for at in 0..FINGERPRINT_BYTES { bytes[at] = *raw.get(at)? }
+        Some(Fingerprint.from_bytes(&bytes))
+    }
+
+    /// A count (a `u32`) of items that each take at least `least` bytes: a count the rest cannot
+    /// hold is refused, so nothing is allocated for it.
+    pub fn count(self: &mut Cursor, least: usize) ?usize {
+        let count = self.u32()? as usize
+        let left = self.bytes.len.checked_sub(self.at)?
+        if count.checked_mul(least)? > left { return None }
+        Some(count)
+    }
+}
+
+test "numbers, blobs and fingerprints read back what was written" (alloc: Allocator) {
+    defer var out = List(u8).init(alloc)
+    let zero = [0u8] ** FINGERPRINT_BYTES
+    let seven = [7u8] ** FINGERPRINT_BYTES
+    let print = Fingerprint.from_bytes(&seven)
+    put_u16(&mut out, 0xBEEF)?
+    put_u32(&mut out, 0xDEADBEEF)?
+    put_u64(&mut out, 0x0123456789ABCDEF)?
+    put_blob(&mut out, "abc")?
+    put_fingerprint(&mut out, print)?
+    var cursor = Cursor.init(out.as_slice())
+    expect cursor.u16() == Some(0xBEEF)
+    expect cursor.u32() == Some(0xDEADBEEF)
+    expect cursor.u64() == Some(0x0123456789ABCDEF)
+    expect cursor.blob() == Some("abc")
+    expect (cursor.fingerprint() ?? Fingerprint.from_bytes(&zero)).eql(&print)
+    expect cursor.is_done()
+    expect cursor.u8() is None
+}
+
+test "every prefix of a form is refused by some read, and a huge count allocates nothing" (
+    alloc: Allocator,
+) {
+    defer var out = List(u8).init(alloc)
+    put_blob(&mut out, "abcdef")?
+    for cut in 0..out.len() {
+        var cursor = Cursor.init(out.as_slice().slice(0, cut) ?? "")
+        expect cursor.blob() is None
+    }
+    defer var huge = List(u8).init(alloc)
+    put_u32(&mut huge, u32.MAX)?
+    var cursor = Cursor.init(huge.as_slice())
+    expect cursor.count(1) is None
+}

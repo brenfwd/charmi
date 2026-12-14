@@ -1,0 +1,211 @@
+// driver.cache.code: the entry of one function's emitted machine code.
+//
+// Exports, each imported by name (`import driver.cache.code.CodeEntry`): `CodeEntry`, `encode`,
+// `decode`.
+//
+// The key of this entry is the function's fingerprint with the tables, target, back end and
+// options.  The value is what `backend.native` leaves in its `Sink` once every fix-up is patched,
+// and the frame size, in the order the machine wrote it:
+//
+//     blob code, u32 frame bytes,
+//     u32 count, then per relocation: u32 offset, u8 kind, u8 target (0 symbol, 1 trap routine),
+//         u32 symbol number (0 for the trap routine), i64 addend,
+//     u32 count, then per unwind row: u32 offset, u8 change, then its operands (`u16 reg`,
+//         `i32 offset` as the change names them),
+//     u32 count, then per line row: u32 offset, u32 marker number
+//
+// A relocation's symbol is a number of the function's own symbol table, which is rebuilt in the
+// same order from the same function (it is part of what the fingerprint hashes), so the number
+// means the same symbol in every session.  A form is read back only when every kind and tag is one
+// the compiler knows and no byte is left over.
+
+import backend.lir.inst.SymbolId
+import backend.native.sink.LineRow
+import backend.native.sink.Reloc
+import backend.native.sink.RelocTarget
+import backend.native.sink.Unwind
+import backend.native.sink.UnwindRow
+import backend.obj.kinds.RelocKind
+import base.bytes
+import base.bytes.Cursor
+import base.stop.Stop
+import diag.keep.keep_text
+import driver.cache.entry
+
+// The bytes each counted item takes at least.
+const MIN_RELOC_BYTES: usize = 4 + 1 + 1 + 4 + 8
+const MIN_UNWIND_BYTES: usize = 4 + 1
+const MIN_LINE_BYTES: usize = 4 + 4
+
+const TARGET_SYMBOL: u8 = 0
+const TARGET_TRAP: u8 = 1
+
+/// The code of one function, ready to be placed in an object.
+pub const CodeEntry = struct {
+    pub code: []u8,
+    pub frame: u32,
+    pub relocs: []Reloc,
+    pub unwind: []UnwindRow,
+    pub lines: []LineRow,
+}
+
+/// Appends the entry.
+pub fn encode(code: &CodeEntry, out: &mut List(u8)) Stop!void {
+    entry.begin(.Code, out)?
+    bytes.put_blob(out, code.code)?
+    bytes.put_u32(out, code.frame)?
+    bytes.put_u32(out, code.relocs.len.truncate(u32))?
+    for r in code.relocs { put_reloc(&r, out)? }
+    bytes.put_u32(out, code.unwind.len.truncate(u32))?
+    for row in code.unwind { put_unwind(&row, out)? }
+    bytes.put_u32(out, code.lines.len.truncate(u32))?
+    for row in code.lines {
+        bytes.put_u32(out, row.offset)?
+        bytes.put_u32(out, row.pos)?
+    }
+    Ok()
+}
+
+/// The entry `encode` wrote, in `alloc`; `None` when `input` is not exactly one.
+pub fn decode(alloc: Allocator, input: []u8) Stop!?CodeEntry {
+    let Some(opened) = entry.open(.Code, input) else { return Ok(None) }
+    var cursor = opened
+    let Some(blob) = cursor.blob() else { return Ok(None) }
+    let Some(frame) = cursor.u32() else { return Ok(None) }
+    let Some(relocs) = read_relocs(alloc, &mut cursor)? else { return Ok(None) }
+    let Some(unwind) = read_unwind(alloc, &mut cursor)? else { return Ok(None) }
+    let Some(lines) = read_lines(alloc, &mut cursor)? else { return Ok(None) }
+    if not cursor.is_done() { return Ok(None) }
+    Ok(Some(CodeEntry { code: keep_text(alloc, blob)?, frame, relocs, unwind, lines }))
+}
+
+fn put_reloc(r: &Reloc, out: &mut List(u8)) Stop!void {
+    bytes.put_u32(out, r.offset)?
+    out.push(r.kind as u8)?
+    match r.to {
+        .Symbol(symbol) => {
+            out.push(TARGET_SYMBOL)?
+            bytes.put_u32(out, symbol.raw())?
+        },
+        .TrapRoutine => {
+            out.push(TARGET_TRAP)?
+            bytes.put_u32(out, 0)?
+        },
+    }
+    bytes.put_i64(out, r.addend)
+}
+
+fn read_reloc(cursor: &mut Cursor) ?Reloc {
+    let offset = cursor.u32()?
+    let kind = RelocKind.try_from(cursor.u8()?)?
+    let tag = cursor.u8()?
+    let number = cursor.u32()?
+    let to = if tag == TARGET_SYMBOL {
+        RelocTarget.Symbol(SymbolId.try_from(number)?)
+    } else if tag == TARGET_TRAP and number == 0 {
+        RelocTarget.TrapRoutine
+    } else {
+        return None
+    }
+    Some(Reloc { offset, kind, to, addend: cursor.i64()? })
+}
+
+fn read_relocs(alloc: Allocator, cursor: &mut Cursor) Stop!?[]Reloc {
+    let Some(count) = cursor.count(MIN_RELOC_BYTES) else { return Ok(None) }
+    var list = List(Reloc).init_capacity(alloc, count)?
+    errdefer list.deinit()
+    for _ in 0..count {
+        let Some(r) = read_reloc(cursor) else {
+            list.deinit()
+            return Ok(None)
+        }
+        list.push(r)?
+    }
+    Ok(Some(list.leak()))
+}
+
+fn put_unwind(row: &UnwindRow, out: &mut List(u8)) Stop!void {
+    bytes.put_u32(out, row.offset)?
+    match row.change {
+        .DefCfa(reg, delta) => {
+            out.push(UNWIND_DEF_CFA)?
+            bytes.put_u16(out, reg)?
+            bytes.put_i32(out, delta)?
+        },
+        .CfaOffset(delta) => {
+            out.push(UNWIND_CFA_OFFSET)?
+            bytes.put_i32(out, delta)?
+        },
+        .CfaRegister(reg) => {
+            out.push(UNWIND_CFA_REGISTER)?
+            bytes.put_u16(out, reg)?
+        },
+        .Saved(reg, delta) => {
+            out.push(UNWIND_SAVED)?
+            bytes.put_u16(out, reg)?
+            bytes.put_i32(out, delta)?
+        },
+        .Restored(reg) => {
+            out.push(UNWIND_RESTORED)?
+            bytes.put_u16(out, reg)?
+        },
+        .Remember => out.push(UNWIND_REMEMBER)?,
+        .Restore => out.push(UNWIND_RESTORE)?,
+    }
+    Ok()
+}
+
+const UNWIND_DEF_CFA: u8 = 0
+const UNWIND_CFA_OFFSET: u8 = 1
+const UNWIND_CFA_REGISTER: u8 = 2
+const UNWIND_SAVED: u8 = 3
+const UNWIND_RESTORED: u8 = 4
+const UNWIND_REMEMBER: u8 = 5
+const UNWIND_RESTORE: u8 = 6
+
+fn read_unwind_row(cursor: &mut Cursor) ?UnwindRow {
+    let offset = cursor.u32()?
+    let change = match cursor.u8()? {
+        UNWIND_DEF_CFA => Unwind.DefCfa(cursor.u16()?, cursor.i32()?),
+        UNWIND_CFA_OFFSET => Unwind.CfaOffset(cursor.i32()?),
+        UNWIND_CFA_REGISTER => Unwind.CfaRegister(cursor.u16()?),
+        UNWIND_SAVED => Unwind.Saved(cursor.u16()?, cursor.i32()?),
+        UNWIND_RESTORED => Unwind.Restored(cursor.u16()?),
+        UNWIND_REMEMBER => Unwind.Remember,
+        UNWIND_RESTORE => Unwind.Restore,
+        _ => return None,
+    }
+    Some(UnwindRow { offset, change })
+}
+
+fn read_unwind(alloc: Allocator, cursor: &mut Cursor) Stop!?[]UnwindRow {
+    let Some(count) = cursor.count(MIN_UNWIND_BYTES) else { return Ok(None) }
+    var list = List(UnwindRow).init_capacity(alloc, count)?
+    errdefer list.deinit()
+    for _ in 0..count {
+        let Some(row) = read_unwind_row(cursor) else {
+            list.deinit()
+            return Ok(None)
+        }
+        list.push(row)?
+    }
+    Ok(Some(list.leak()))
+}
+
+fn read_lines(alloc: Allocator, cursor: &mut Cursor) Stop!?[]LineRow {
+    let Some(count) = cursor.count(MIN_LINE_BYTES) else { return Ok(None) }
+    var list = List(LineRow).init_capacity(alloc, count)?
+    errdefer list.deinit()
+    for _ in 0..count {
+        let Some(offset) = cursor.u32() else {
+            list.deinit()
+            return Ok(None)
+        }
+        let Some(pos) = cursor.u32() else {
+            list.deinit()
+            return Ok(None)
+        }
+        list.push(LineRow { offset, pos })?
+    }
+    Ok(Some(list.leak()))
+}

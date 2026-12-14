@@ -1,0 +1,158 @@
+// driver.cache.function: the entry of one function's analyses.
+//
+// Exports, each imported by name (`import driver.cache.function.FunctionEntry`): `FunctionEntry`,
+// `encode`, `decode`.
+//
+// The key of this entry is the function's `cir.hash.fingerprint`, the summaries it used and the
+// settings, so what it holds is what recomputing from those inputs gives:
+//
+//     proofs     u32 count, one byte per obligation (`cir.side.Proof`)
+//     defers     u32 universe, then ceil(universe / 8) bytes of bits, bit n set when the group of the
+//                `Deferred` instruction n runs; bits past the universe are zero
+//     summary    a blob of `Summary.save`
+//     diagnostics   `entry.put_diagnostics`; relative to the function, so they hold wherever it moves
+//
+// The tables are indexed by the function's own ids, which count up in the order lowering made them
+// and are part of what the fingerprint hashes, so the same fingerprint means the same indices.
+
+import analysis.borrow.summary.Summary
+import base.bytes
+import base.bytes.Cursor
+import base.stop.Stop
+import cir.ids.InstId
+import cir.side.Defers
+import cir.side.Proof
+import cir.side.Proofs
+import diag.diagnostic.Diagnostic
+import driver.cache.entry
+
+const BITS_PER_BYTE: usize = 8
+
+/// What the analyses learned about one function.
+pub const FunctionEntry = linear struct {
+    pub proofs: Proofs,
+    pub defers: Defers,
+    pub summary: Summary,
+    pub diagnostics: List(Diagnostic),
+
+    /// Frees the tables and the list (the diagnostics' texts belong to their arena).
+    pub fn deinit(self: FunctionEntry) void {
+        let FunctionEntry { proofs, defers, summary, diagnostics } = self
+        proofs.deinit()
+        defers.deinit()
+        summary.deinit()
+        diagnostics.deinit()
+    }
+}
+
+/// The bytes of `entry`, appended to `out`; `alloc` is scratch.  False, with `out` as it was, when a
+/// diagnostic has an absolute position.
+pub fn encode(alloc: Allocator, value: &FunctionEntry, out: &mut List(u8)) Stop!bool {
+    var body = List(u8).init(alloc)
+    defer body.deinit()
+    entry.begin(.Function, &mut body)?
+    put_proofs(&value.proofs, &mut body)?
+    put_defers(&value.defers, &mut body)?
+    var summary = List(u8).init(alloc)
+    defer summary.deinit()
+    value.summary.save(&mut summary)?
+    bytes.put_blob(&mut body, summary.as_slice())?
+    if not entry.put_diagnostics(alloc, value.diagnostics.as_slice(), &mut body)? {
+        return Ok(false)
+    }
+    out.extend_from_slice(body.as_slice())?
+    Ok(true)
+}
+
+/// The entry `encode` wrote; `None` when `input` is not exactly one.  Lists are in `alloc`, so are
+/// the diagnostics' texts.
+pub fn decode(alloc: Allocator, input: []u8) Stop!?FunctionEntry {
+    let Some(opened) = entry.open(.Function, input) else { return Ok(None) }
+    var cursor = opened
+    let Some(proofs) = read_proofs(alloc, &mut cursor)? else { return Ok(None) }
+    errdefer proofs.deinit()
+    let Some(defers) = read_defers(alloc, &mut cursor)? else {
+        proofs.deinit()
+        return Ok(None)
+    }
+    errdefer defers.deinit()
+    let Some(blob) = cursor.blob() else {
+        proofs.deinit()
+        defers.deinit()
+        return Ok(None)
+    }
+    let Some(summary) = Summary.load(alloc, blob)? else {
+        proofs.deinit()
+        defers.deinit()
+        return Ok(None)
+    }
+    errdefer summary.deinit()
+    let Some(diagnostics) = entry.read_diagnostics(&mut cursor, alloc)? else {
+        proofs.deinit()
+        defers.deinit()
+        summary.deinit()
+        return Ok(None)
+    }
+    if not cursor.is_done() {
+        proofs.deinit()
+        defers.deinit()
+        summary.deinit()
+        diagnostics.deinit()
+        return Ok(None)
+    }
+    Ok(Some(FunctionEntry { proofs, defers, summary, diagnostics }))
+}
+
+fn put_proofs(proofs: &Proofs, out: &mut List(u8)) Stop!void {
+    bytes.put_u32(out, proofs.len().truncate(u32))?
+    for answer in proofs.as_slice() { out.push(answer as u8)? }
+    Ok()
+}
+
+fn read_proofs(alloc: Allocator, cursor: &mut Cursor) Stop!?Proofs {
+    let Some(count) = cursor.count(1) else { return Ok(None) }
+    var answers = List(Proof).init_capacity(alloc, count)?
+    defer answers.deinit()
+    for _ in 0..count {
+        let Some(raw) = cursor.u8() else { return Ok(None) }
+        let Some(answer) = Proof.try_from(raw) else { return Ok(None) }
+        answers.push(answer)?
+    }
+    Ok(Some(Proofs.from_answers(alloc, answers.as_slice())?))
+}
+
+fn put_defers(defers: &Defers, out: &mut List(u8)) Stop!void {
+    let universe = defers.len()
+    bytes.put_u32(out, universe.truncate(u32))?
+    let first = out.len()
+    for _ in 0..(universe + BITS_PER_BYTE - 1) / BITS_PER_BYTE { out.push(0)? }
+    var runs = defers.runs()
+    while runs.next() is Some(n) {
+        if out.get_mut(first + n / BITS_PER_BYTE) is Some(byte) {
+            *byte |= 1u8 << (n % BITS_PER_BYTE).truncate(u8)
+        }
+    }
+    Ok()
+}
+
+fn read_defers(alloc: Allocator, cursor: &mut Cursor) Stop!?Defers {
+    let Some(universe) = cursor.u32() else { return Ok(None) }
+    let universe = universe as usize
+    let Some(bits) = cursor.take((universe + BITS_PER_BYTE - 1) / BITS_PER_BYTE) else {
+        return Ok(None)
+    }
+    var defers = Defers.with_len(alloc, universe)?
+    for (at, byte) in bits.enumerate() {
+        for bit in 0..BITS_PER_BYTE {
+            if byte & (1u8 << bit.truncate(u8)) == 0 { continue }
+            let n = at * BITS_PER_BYTE + bit
+            let id = if n < universe { InstId.try_from(n.truncate(u32)) } else { None }
+            let Some(id) = id else {
+                defers.deinit()
+                return Ok(None)
+            }
+            defers.set(id, .Run)
+        }
+    }
+    Ok(Some(defers))
+}

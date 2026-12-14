@@ -18,10 +18,16 @@
 //
 // and is "none" for a summary that says nothing.
 
+import base.bytes
+import base.bytes.Cursor
 import base.stop.Stop
 import std.str
 import std.testing
 import std.testing.expect
+
+// The bytes of a saved parameter (three flags) and of a saved store (two numbers and a reach).
+const PARAM_BYTES: usize = 3
+const STORE_BYTES: usize = 9
 
 /// Which borrows of an argument a flow carries.
 pub const Reach = struct {
@@ -212,6 +218,72 @@ pub const Summary = linear struct {
         if out.len() == start { out.extend_from_slice("none")? }
         Ok()
     }
+
+    /// Appends the byte form kept between sessions (the same bytes for the same summary): the
+    /// parameters (a count, then returned, kept and rule of each), the stores (a count, then
+    /// `from`, `into` and reach of each) and the made-up flag.
+    pub fn save(self: &Summary, out: &mut List(u8)) Stop!void {
+        bytes.put_u32(out, self.params.len().truncate(u32))?
+        for flow in self.params.as_slice() {
+            out.push(reach_byte(flow.returned))?
+            out.push(reach_byte(flow.kept))?
+            out.push(flow.rule as u8)?
+        }
+        bytes.put_u32(out, self.stored.len().truncate(u32))?
+        for entry in self.stored.as_slice() {
+            bytes.put_u32(out, entry.from)?
+            bytes.put_u32(out, entry.into)?
+            out.push(reach_byte(entry.reach))?
+        }
+        out.push(if self.made_up { 1 } else { 0 })?
+        Ok()
+    }
+
+    /// The summary `save` wrote as `input`, in `alloc`; `None` when `input` is not exactly one.
+    pub fn load(alloc: Allocator, input: []u8) Stop!?Summary {
+        var summary = Summary.init(alloc, 0)?
+        errdefer summary.deinit()
+        let ok = summary.read(&mut Cursor.init(input))?
+        if not ok {
+            summary.deinit()
+            return Ok(None)
+        }
+        Ok(Some(summary))
+    }
+
+    // Reads the body of `save` into the empty summary; false when the bytes are damaged.
+    fn read(self: &mut Summary, cursor: &mut Cursor) Stop!bool {
+        let Some(params) = cursor.count(PARAM_BYTES) else { return Ok(false) }
+        for _ in 0..params {
+            let Some(returned) = read_reach(cursor) else { return Ok(false) }
+            let Some(kept) = read_reach(cursor) else { return Ok(false) }
+            let Some(raw) = cursor.u8() else { return Ok(false) }
+            let Some(rule) = Rule.try_from(raw) else { return Ok(false) }
+            self.params.push(ParamFlow { returned, kept, rule })?
+        }
+        let Some(stores) = cursor.count(STORE_BYTES) else { return Ok(false) }
+        for _ in 0..stores {
+            let Some(from) = cursor.u32() else { return Ok(false) }
+            let Some(into) = cursor.u32() else { return Ok(false) }
+            let Some(reach) = read_reach(cursor) else { return Ok(false) }
+            self.stored.push(Stored { from, into, reach })?
+        }
+        let Some(made_up) = cursor.u8() else { return Ok(false) }
+        if made_up > 1 or not cursor.is_done() { return Ok(false) }
+        self.made_up = made_up == 1
+        Ok(true)
+    }
+}
+
+// The saved form of a `Reach`: bit 0 own, bit 1 deep.
+fn reach_byte(reach: Reach) u8 {
+    (if reach.own { 1u8 } else { 0u8 }) | (if reach.deep { 2u8 } else { 0u8 })
+}
+
+fn read_reach(cursor: &mut Cursor) ?Reach {
+    let byte = cursor.u8()?
+    if byte > 3 { return None }
+    Some(Reach { own: byte & 1 != 0, deep: byte & 2 != 0 })
 }
 
 // Starts an item about parameter `index`, after a separator unless it is the first since
@@ -242,4 +314,45 @@ test "a join grows by what the other side adds, and the text lists it" (alloc: A
     defer var text = List(u8).init(alloc)
     a.write(&mut text)?
     testing.expect_eq([]u8, "p0 returns deep; p1 kept own+deep; p0 into p1 own", text.as_slice())?
+}
+
+// Whether `Summary.load` refuses `input`.
+fn refused(alloc: Allocator, input: []u8) Stop!bool {
+    match Summary.load(alloc, input)? {
+        Some(summary) => {
+            summary.deinit()
+            Ok(false)
+        },
+        None => Ok(true),
+    }
+}
+
+test "the byte form reads back, is the same for the same summary, and refuses damage" (
+    alloc: Allocator,
+) {
+    defer var a = Summary.init(alloc, 3)?
+    _ = a.returns(0, Reach { deep: true })
+    _ = a.keeps(2, Reach { own: true, deep: true })
+    a.by_type(1)
+    _ = a.stores(0, 2, Reach { own: true })?
+    a.set_made_up()
+    defer var first = List(u8).init(alloc)
+    a.save(&mut first)?
+    defer var second = List(u8).init(alloc)
+    a.save(&mut second)?
+    expect first.as_slice() == second.as_slice()
+    let Some(back) = Summary.load(alloc, first.as_slice())? else {
+        return Err(testing.fail("a saved summary was not read back"))
+    }
+    defer back.deinit()
+    expect back.params.as_slice() == a.params.as_slice()
+    expect back.stored.as_slice() == a.stored.as_slice()
+    expect back.made_up
+    for cut in 0..first.len() {
+        expect refused(alloc, first.as_slice().slice(0, cut) ?? "")?
+    }
+    defer var longer = List(u8).init(alloc)
+    longer.extend_from_slice(first.as_slice())?
+    longer.push(0)?
+    expect refused(alloc, longer.as_slice())?
 }
