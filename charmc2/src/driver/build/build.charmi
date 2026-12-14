@@ -19,6 +19,9 @@ import base.ctx.Ctx
 import base.ctx.Scratch
 import base.ctx.StopReason
 import base.stop.Stop
+import driver.build.backend.Backend
+import driver.build.backend.CodeOptions
+import driver.build.backend.choose
 import driver.build.caching.Observed
 import driver.build.caching.open_store
 import driver.build.caching.table_key
@@ -55,6 +58,9 @@ import index.lookup.RootSpec
 import jobs.pool.Config
 import jobs.pool.Pool
 import project.manifest.LeakCheck
+import project.manifest.OptLevel
+import project.settings.NO_OVERRIDES
+import project.settings.Overrides
 import project.settings.Settings
 import sema.builtin.prelude.AUTOLOAD
 import sema.queries.host.Host
@@ -69,6 +75,7 @@ import std.process
 import std.process.Command
 import std.process.ExitStatus
 import std.thread
+import targets.target.Target
 
 /// What a command does with the program.
 pub const Mode = enum {
@@ -93,6 +100,14 @@ pub const Task = struct {
     /// `--leak-check[=all]`: the build checks for leaks, over the profile's and the manifest's
     /// choice.
     pub leak_check: ?LeakCheck = None,
+    /// `--release`: the release profile.
+    pub release: bool = false,
+    /// `--profile NAME`.
+    pub profile: ?[]u8 = None,
+    /// `-O0` .. `-Os`: the optimization level, over the profile's.
+    pub opt_level: ?OptLevel = None,
+    /// `--backend native|llvm`: the back end, over the profile's choice.
+    pub backend: ?Backend = None,
     /// The cache directory, instead of the user's (`$XDG_CACHE_HOME/charmi`); tests give a private one.
     pub cache_dir: ?[]u8 = None,
     /// Recompute what the saved table answered and fail on a difference (`--verify-cache`).
@@ -108,6 +123,8 @@ const NOT_IMPLEMENTED: u8 = 70
 const INTERNAL_ERROR: u8 = 101
 // The status of a command that found errors in the program, or could not finish.
 const FAILED: u8 = 1
+// The status of a flag combination the build refuses.
+const REFUSED: u8 = 2
 // The start-up package's place in `Inputs.packages`: after the program's and `std`.
 const RUNTIME_PKG: u32 = 2
 // What `run` makes its directory of.
@@ -129,12 +146,18 @@ pub fn execute_observed(env: &Env, task: &Task, seen: &mut Observed) u8 {
     var manifest = List(u8).init(alloc)
     defer manifest.deinit()
     if manifest_text(stem, &mut manifest) is Err(_) { return INTERNAL_ERROR }
-    let made = settings_of(alloc, manifest.as_slice(), task.leak_check)
+    let made = settings_of(alloc, manifest.as_slice(), &overrides_of(task))
     let Ok(settings) = made else {
         env.eprintln("charmc: `{}` is not a name a package can have", stem)
         return FAILED
     }
     defer settings.deinit()
+    if task.mode != .Check {
+        if choose(&HOST, settings.opt_level, task.backend) is .Refused(why) {
+            env.eprintln("error: {}", why)
+            return REFUSED
+        }
+    }
     // A source root is a directory the file's path starts with: `hello.charmi` is `./hello.charmi`.
     var path = List(u8).init(alloc)
     defer path.deinit()
@@ -143,6 +166,29 @@ pub fn execute_observed(env: &Env, task: &Task, seen: &mut Observed) u8 {
     }
     if path.extend_from_slice(task.file).is_err() { return INTERNAL_ERROR }
     run_with_std(env, task, stem, path.as_slice(), &settings, alloc, seen)
+}
+
+// The target builds are made for: the host's.
+const HOST: Target = Target.init(.X86_64Linux)
+
+// The command line's overrides of the manifest's settings.
+fn overrides_of(task: &Task) Overrides {
+    var overrides = NO_OVERRIDES
+    overrides.leak_check = task.leak_check
+    overrides.release = task.release
+    overrides.profile = task.profile
+    overrides.opt_level = task.opt_level
+    overrides
+}
+
+// What the object path is asked for: the settings' level on the back end the profile and the flag
+// choose (`execute` has refused a choice that cannot be honoured).
+fn code_options(task: &Task, settings: &Settings) CodeOptions {
+    let backend = match choose(&HOST, settings.opt_level, task.backend) {
+        .Use(backend) => backend,
+        .Refused(_) => Backend.Llvm,
+    }
+    CodeOptions { backend, level: settings.opt_level }
 }
 
 // The standard library directory: `$CHARMI_STDLIB`, when set.
@@ -353,7 +399,15 @@ fn run_command(
     if env.vars().get("CHARMC_SURVEY") is Some(only) {
         return survey_command(env, &mut session, pool, only, alloc)
     }
-    let made = produce(env, task, &mut session, pool, start_up, alloc)?
+    let made = produce(
+        env,
+        task,
+        &mut session,
+        pool,
+        start_up,
+        code_options(task, inputs.settings),
+        alloc,
+    )?
     defer made.deinit()
     // A table that cannot be stored costs the next compile its reuse, nothing more.
     _ = session.save(pool, cache)
@@ -390,7 +444,15 @@ fn differs_when_fresh(
     let start_up = inputs.packages.len > RUNTIME_PKG as usize
     var fresh = Session.open(alloc, base, inputs, Options { wiring: WIRING }, pool, loader, &none)?
     defer fresh.deinit()
-    defer let again = produce(env, task, &mut fresh, pool, start_up, alloc)?
+    defer let again = produce(
+        env,
+        task,
+        &mut fresh,
+        pool,
+        start_up,
+        code_options(task, inputs.settings),
+        alloc,
+    )?
     Ok(made.difference(&again))
 }
 
@@ -453,12 +515,22 @@ fn produce(
     session: &mut Session,
     pool: &mut Pool,
     start_up: bool,
+    code: CodeOptions,
     alloc: Allocator,
 ) Stop!Produced {
+    if session.syntax_failed() { return produce_syntax_errors(session, pool, alloc) }
     match task.mode {
         .Check => produce_check(session, pool, alloc),
-        .Build | .Run | .Test => produce_build(env, task, session, pool, start_up, alloc),
+        .Build | .Run | .Test => produce_build(env, task, session, pool, start_up, code, alloc),
     }
+}
+
+// The syntax errors alone: a file that did not parse is not checked or compiled, and the files
+// that did parse are not either (the checker never sees a tree with errors).
+fn produce_syntax_errors(session: &mut Session, pool: &mut Pool, alloc: Allocator) Stop!Produced {
+    defer let report = session.report(pool)?
+    let text = rendered_text(session, &report, alloc)?
+    Ok(Produced.new(true, report.stats, text, None))
 }
 
 // The diagnostics of every function of the program's own package.
@@ -479,12 +551,13 @@ fn produce_build(
     session: &mut Session,
     pool: &mut Pool,
     start_up: bool,
+    code: CodeOptions,
     alloc: Allocator,
 ) Stop!Produced {
     var culprit = List(u8).init(alloc)
     defer culprit.deinit()
     let goal = if task.mode == .Test { Goal.Tests } else { Goal.Main }
-    let compiled = compile(session, pool, goal, start_up, alloc, &mut culprit)
+    let compiled = compile(session, pool, goal, start_up, code, alloc, &mut culprit)
     if compiled is Err(_) and culprit.len() > 0 {
         env.eprintln("charmc: while compiling {}", culprit.as_slice())
     }

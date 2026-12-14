@@ -1,0 +1,195 @@
+// driver.build.llvm_object: the functions of a program as one relocatable object, by the LLVM
+// back end.
+//
+// Exports, each imported by name (`import driver.build.llvm_object.llvm_program_object`):
+// `llvm_program_object`.
+//
+// The same inputs as the native path (`driver.build.object.program_object`): the analyses decide
+// each function (`driver.build.analyze`), the lowering writes it into one shard (`backend.llvm`),
+// the method tables are the program's data, and LLVM compiles the shard's bitcode at the build's
+// level.  Names are the lowering's own (`types.mangle`; an `extern "c"` function by its C name, an
+// `@export` by that name), so the start-up module's `charmi_entry` and the C `main` come out as the
+// link expects.  The shard is one for now: `driver/build/TODO.md`, "LLVM back end".
+
+import backend.abi.positions.Positions
+import backend.llvm.lower.func.lower_function
+import backend.llvm.lower.session.Level
+import backend.llvm.lower.session.Options
+import backend.llvm.lower.session.Session
+import backend.llvm.run.compile_shard
+import backend.llvm.shard.Shard
+import base.ctx.Ctx
+import base.stop.Stop
+import base.store.Store
+import cir.func.Function
+import cir.program.Program
+import cir.types.Types
+import diag.buf.Buf
+import driver.build.analyze.Analyzed
+import driver.build.analyze.Findings
+import driver.build.analyze.analyzed
+import driver.build.object.TableDef
+import driver.build.object.decl_key
+import driver.build.object.fn_target
+import driver.build.places.record_place
+import project.manifest.OptLevel
+import sema.queries.host.Host
+import sema.query.db.Db
+import std.str.String
+import targets.target.Target
+import types.classify.Types as ClassifyTypes
+import types.key.FnRef
+import types.key.ValueId
+import types.layout.Layouts
+import types.mangle.Mangler
+
+// The target builds are made for.
+const TARGET: Target = Target.init(.X86_64Linux)
+
+/// The ELF object of `functions` (each a global symbol, with its analyses' decisions in `facts`,
+/// from `llvm_analyses`) and `tables`, for x86-64 Linux, compiled by LLVM at `level`, in `out`.
+/// `at` names the function being lowered, for a stop in it.
+pub fn llvm_program_object(
+    db: &Db(Host),
+    types: &Types,
+    store: &Store,
+    functions: []&Function,
+    facts: []Analyzed,
+    tables: []TableDef,
+    level: OptLevel,
+    at: &mut ?ValueId,
+    out: Allocator,
+) Stop!List(u8) {
+    let ctx = db.ctx()
+    let layouts = Layouts.init(ClassifyTypes.init(types.pool, types.facts), &TARGET, store)
+    defer var positions = Positions.init(ctx.alloc())
+    place_functions(db, functions, &mut positions)?
+    let session = Session {
+        target: &TARGET,
+        types,
+        layouts: &layouts,
+        positions: &positions,
+        options: Options { level: llvm_level(level), debug: false },
+    }
+    defer var shard = Shard.init(ctx.alloc())
+    lower_all(ctx, &session, functions, facts, &mut shard, at)?
+    defer var program = Program.init(ctx.alloc())
+    add_tables(db, functions, tables, &mut program)?
+    if program.vtable_count() > 0 { shard.add_program_data(ctx, &session, &program)? }
+    object_of(ctx, &session, &shard, out)
+}
+
+// LLVM's level for the build's.
+fn llvm_level(level: OptLevel) Level {
+    match level {
+        .O0 => .O0,
+        .O1 => .O1,
+        .O2 => .O2,
+        .O3 => .O3,
+        .Os => .Os,
+    }
+}
+
+// Records where each function with a declaration is declared, by the symbol the lowering names it
+// (its export name, else its mangled path).
+fn place_functions(db: &Db(Host), functions: []&Function, positions: &mut Positions) Stop!void {
+    let ctx = db.ctx()
+    let host = db.host()
+    let mangler = Mangler.init(ctx, host.pool, host.decls)
+    for function in functions {
+        let FnRef.Decl(decl) = fn_target(host, function.name) else { continue }
+        defer var symbol = List(u8).init(ctx.alloc())
+        match function.attrs.export_name {
+            Some(name) => symbol.extend_from_slice(ctx.symbols.text(name))?,
+            None => mangler.write_fn(&mut symbol, FnRef.Decl(decl))?,
+        }
+        record_place(db, decl, ctx.symbols.intern(symbol.as_slice())?, positions)?
+    }
+    Ok()
+}
+
+// TODO(workaround/llvm-lower-keeps-args): the analyses are a call apart from the lowering: with the
+// findings in the same call, the lowering's kept arguments would tie the functions to them.
+/// The analyses of every function, in order; what they reject goes to `findings`, and the object is
+/// made only when it has none.  The lowering takes no findings (borrow summaries are per
+/// parameter: lowering and findings in one function would tie the functions to the findings, which
+/// outlive them).
+pub fn llvm_analyses(
+    db: &Db(Host),
+    types: &Types,
+    functions: []&Function,
+    findings: &mut Findings,
+) Stop!List(Analyzed) {
+    let ctx = db.ctx()
+    let host = db.host()
+    var facts = List(Analyzed).init(ctx.alloc())
+    errdefer facts.deinit()
+    for function in functions {
+        var found = Buf.for_decl(ctx.alloc(), decl_key(host, function))
+        defer found.deinit()
+        let decided = analyzed(ctx, function, types, &mut found)?
+        if found.len() > 0 {
+            decided.deinit()
+            findings.record(Some(decl_key(host, function)), &found)?
+        } else {
+            facts.push(decided)?
+        }
+    }
+    Ok(facts)
+}
+
+// Lowers each function with its analyses' decisions (`facts`, in the order of `functions`) into
+// `shard`; `at` is the function being lowered.
+fn lower_all(
+    ctx: &Ctx,
+    session: &Session,
+    functions: []&Function,
+    facts: []Analyzed,
+    shard: &mut Shard,
+    at: &mut ?ValueId,
+) Stop!void {
+    for (k, function) in functions.enumerate() {
+        let decided = facts.get(k)
+            ?? return Err(ctx.bug("llvm object: a function without its analyses"))
+        *at = Some(function.name)
+        let lowered = lower_function(ctx, session, function, &decided.proofs, &decided.defers)?
+        shard.push(ctx, lowered)?
+    }
+    *at = None
+    Ok()
+}
+
+// Adds each method table to `program`: the methods are the functions of the program that fill them.
+fn add_tables(
+    db: &Db(Host),
+    functions: []&Function,
+    tables: []TableDef,
+    program: &mut Program,
+) Stop!void {
+    let ctx = db.ctx()
+    for table in tables {
+        defer var methods = List(ValueId).init(ctx.alloc())
+        for method in table.methods { methods.push(function_named(db, functions, method)?)? }
+        program.add_vtable(table.iface, table.concrete, methods.as_slice(), table.consts)?
+    }
+    Ok()
+}
+
+// The value that names the function of `target` among `functions`.
+fn function_named(db: &Db(Host), functions: []&Function, target: FnRef) Stop!ValueId {
+    for function in functions {
+        if fn_target(db.host(), function.name) == target { return Ok(function.name) }
+    }
+    Err(db.ctx().bug("llvm object: a method table names a function the program lacks"))
+}
+
+// The shard compiled to an object, copied into `out`.
+fn object_of(ctx: &Ctx, session: &Session, shard: &Shard, out: Allocator) Stop!List(u8) {
+    defer let bitcode = shard.write_bitcode(ctx, session, "program")?
+    defer var message = String.init(ctx.alloc())
+    defer let emitted = compile_shard(ctx, bitcode.as_slice(), session, &mut message)?
+    var object = List(u8).init(out)
+    errdefer object.deinit()
+    object.extend_from_slice(emitted.bytes.as_slice())?
+    Ok(object)
+}
