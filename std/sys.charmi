@@ -22,6 +22,7 @@ import std.mem
 import std.sys.errno_slot
 import std.sys.linux
 import std.sys.macos
+import std.sys.park
 import std.sys.wasi
 import std.target
 import std.testing
@@ -197,32 +198,6 @@ pub(package) extern "c" {
     fn sched_yield() i32
 }
 
-// The POSIX mutexes and condition variables of the parking lot below:
-// small C functions without I/O, so 2048 bytes each, as the other calls a
-// fiber makes; a fiber may be the first to park.
-extern "c" {
-    @stack_hint(2048)
-    fn pthread_mutex_init(m: *mut u8, attr: ?*u8) i32
-    @stack_hint(2048)
-    fn pthread_mutex_lock(m: *mut u8) i32
-    @stack_hint(2048)
-    fn pthread_mutex_unlock(m: *mut u8) i32
-    @stack_hint(2048)
-    fn pthread_condattr_init(attr: *mut u8) i32
-    @stack_hint(2048)
-    fn pthread_condattr_setclock(attr: *mut u8, clock: i32) i32
-    @stack_hint(2048)
-    fn pthread_condattr_destroy(attr: *mut u8) i32
-    @stack_hint(2048)
-    fn pthread_cond_init(c: *mut u8, attr: ?*u8) i32
-    @stack_hint(2048)
-    fn pthread_cond_wait(c: *mut u8, m: *mut u8) i32
-    @stack_hint(2048)
-    fn pthread_cond_timedwait(c: *mut u8, m: *mut u8, deadline: *i64) i32
-    @stack_hint(2048)
-    fn pthread_cond_broadcast(c: *mut u8) i32
-}
-
 /// Adds "change directory to `path`" to the spawn file actions `fa`: C's
 /// `posix_spawn_file_actions_addchdir` when <spawn.h> declares it, else its
 /// `_np` spelling (macOS); returns its result (0 or an error number).
@@ -241,9 +216,9 @@ fn c_layout() *usize
 /// `heap.process_state` declaration (here: lock words below 1024, the parking lot
 /// from 1024, std.heap's process allocator from 10240).
 @intrinsic("heap.process_state")
-fn process_state() *mut u8
+pub(package) fn process_state() *mut u8
 
-fn layout_word(k: usize) usize {
+pub(package) fn layout_word(k: usize) usize {
     // SAFETY: `c_layout` points to six words.
     unsafe { c_layout().add(k).read() }
 }
@@ -379,10 +354,10 @@ pub(package) unsafe fn futex_wait(w: *mut u32, expected: u32, timeout_ns: i64) b
     unsafe {
         match target.os {
             .Macos => macos.futex_wait(w, expected, timeout_ns),
-            .Linux => park_wait(w, expected, timeout_ns),
+            .Linux => park.park_wait(w, expected, timeout_ns),
             // One thread: nothing else can change the word.
             .Wasi => true,
-            .Windows => park_wait(w, expected, timeout_ns),
+            .Windows => park.park_wait(w, expected, timeout_ns),
         }
     }
 }
@@ -395,125 +370,10 @@ pub(package) unsafe fn futex_wake(w: *mut u32, n: i32) void {
     unsafe {
         match target.os {
             .Macos => macos.futex_wake(w, n),
-            .Linux => park_wake(w),
+            .Linux => park.park_wake(w),
             .Wasi => {},
-            .Windows => park_wake(w),
+            .Windows => park.park_wake(w),
         }
-    }
-}
-
-// -- the parking lot -------------------------------------------
-//
-// `futex_wait` / `futex_wake` over POSIX mutexes and condition variables, so
-// std needs no raw system call: PARK_BUCKETS buckets of a `pthread_mutex_t`
-// (at 0) and a `pthread_cond_t` on the monotonic clock (at PARK_HALF), in
-// the process state from byte PARK_AT; an address hashes to its bucket.  A
-// waiter locks the bucket's mutex, re-reads the word and sleeps on the
-// condition only if it still holds `expected`; a waker changes the word
-// first, then locks the same mutex and broadcasts, so no wake-up is lost
-// (the waiter either sees the new value or is already asleep).  Several
-// words may share a bucket: a broadcast wakes their waiters too, which
-// re-check, as after any spurious wake-up.  The buckets are made with
-// `pthread_mutex_init` / `pthread_cond_init` on first use (no C library's
-// static initializer is assumed); the compiler checks the target's types fit PARK_HALF bytes.
-const PARK_AT: usize = 1024
-const PARK_BUCKETS: usize = 64
-const PARK_HALF: usize = 64
-const PARK_STATE_AT: usize = PARK_AT + PARK_BUCKETS * PARK_HALF * 2
-pub(package) const PARK_END: usize = PARK_STATE_AT + 4
-
-fn park_state() *mut u32 {
-    comptime if PARK_STATE_AT + 4 > 16384 {
-        @compile_error("the parking lot does not fit heap.process_state")
-    }
-    // SAFETY: PARK_STATE_AT is inside the 16 KiB, 16-aligned global and a
-    // multiple of 4.
-    unsafe { @bit_cast(*mut u32, process_state().add(PARK_STATE_AT)) }
-}
-
-fn park_bucket(w: *mut u32) *mut u8 {
-    // SAFETY: reading a pointer's bits is defined.
-    let a = unsafe { @bit_cast(usize, w) }
-    let h = ((a >> 2) *% 0x9E3779B97F4A7C15) >> 58
-    // SAFETY: `h < PARK_BUCKETS`, so the bucket is inside the global.
-    unsafe { process_state().add(PARK_AT + h * PARK_HALF * 2) }
-}
-
-// Makes the buckets once: 0 not made, 1 being made, 2 ready.  The use of
-// `sys.c_layout` makes the compiler read the target's pthread sizes, and
-// check they fit PARK_HALF, for every program that can park (F0103
-// otherwise).
-fn park_ready() void {
-    let st = park_state()
-    // SAFETY: `st` is the parking lot's own state word.
-    unsafe {
-        if atomic_load(u32, st, ACQUIRE) == 2 { return }
-        let _ = layout_word(4).max(layout_word(5))
-        if atomic_cmpxchg(u32, st, 0, 1, ACQUIRE, ACQUIRE) == 0 {
-            var attr: [8]u64 = [0u64] ** 8
-            let ap = @bit_cast(*mut u8, &mut attr as *mut [8]u64)
-            let have_attr = pthread_condattr_init(ap) == 0
-            if have_attr { let _ = pthread_condattr_setclock(ap, CLOCK_MONOTONIC) }
-            for i in 0..PARK_BUCKETS {
-                let b = process_state().add(PARK_AT + i * PARK_HALF * 2)
-                let _ = pthread_mutex_init(b, null)
-                if have_attr {
-                    let _ = pthread_cond_init(b.add(PARK_HALF), Some(@bit_cast(*u8, ap)))
-                } else {
-                    let _ = pthread_cond_init(b.add(PARK_HALF), null)
-                }
-            }
-            if have_attr { let _ = pthread_condattr_destroy(ap) }
-            atomic_store(u32, st, 2, RELEASE)
-            return
-        }
-        while atomic_load(u32, st, ACQUIRE) != 2 { yield_now() }
-    }
-}
-
-// SAFETY: `w` is a valid, aligned `u32` other threads change atomically
-unsafe fn park_wait(w: *mut u32, expected: u32, timeout_ns: i64) bool {
-    park_ready()
-    let b = park_bucket(w)
-    var deadline: [_]i64 = [0, 0]
-    if timeout_ns >= 0 {
-        // SAFETY: `deadline` is a writable `struct timespec`.
-        let _ = unsafe {
-            clock_gettime(CLOCK_MONOTONIC, @bit_cast(*mut i64, &mut deadline as *mut [2]i64))
-        }
-        let ns = deadline[1].saturating_add(timeout_ns % 1000000000)
-        deadline[0] = deadline[0]
-            .saturating_add(timeout_ns / 1000000000)
-            .saturating_add(ns / 1000000000)
-        deadline[1] = ns % 1000000000
-    }
-    var timed_out = false
-    // SAFETY: the bucket's mutex and condition were made by `park_ready`;
-    // `w` is the caller's valid word; `deadline` a valid timespec.
-    unsafe {
-        let _ = pthread_mutex_lock(b)
-        if atomic_load(u32, w, SEQ_CST) == expected {
-            if timeout_ns < 0 {
-                let _ = pthread_cond_wait(b.add(PARK_HALF), b)
-            } else {
-                let dp = @bit_cast(*i64, &deadline as *[2]i64)
-                timed_out = pthread_cond_timedwait(b.add(PARK_HALF), b, dp) == ETIMEDOUT
-            }
-        }
-        let _ = pthread_mutex_unlock(b)
-    }
-    not timed_out
-}
-
-// SAFETY: `w` is a valid, aligned `u32`
-unsafe fn park_wake(w: *mut u32) void {
-    park_ready()
-    let b = park_bucket(w)
-    // SAFETY: as in `park_wait`.
-    unsafe {
-        let _ = pthread_mutex_lock(b)
-        let _ = pthread_cond_broadcast(b.add(PARK_HALF))
-        let _ = pthread_mutex_unlock(b)
     }
 }
 
