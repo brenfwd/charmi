@@ -45,6 +45,7 @@ import sema.body.access.require_unsafe
 import sema.body.access.require_unsafe_at
 import sema.body.access.use_site
 import sema.body.block.with_default
+import sema.body.code_ops.code_field
 import sema.body.code_ops.code_span
 import sema.body.code_ops.is_code
 import sema.body.code_ops.is_enum_literal
@@ -86,6 +87,7 @@ import sema.tt.node.SliceOf
 import sema.tt.node.Static
 import syntax.token.Tok
 import syntax.tree.Node
+import syntax.tree.Syntax
 import syntax.view.FieldView
 import syntax.view.PairView
 import types.key.COMPTIME_INT
@@ -194,6 +196,9 @@ pub fn named_field(
     if base_ty == ERROR { return Ok(.Value(cx.error_node(at)?)) }
     if name.text == "span" and is_code(cx, base_ty) {
         return Ok(.Value(code_span(cx, at, base_at)?))
+    }
+    if is_code(cx, base_ty) and code_field(cx, at, base_at, name.text)? is Some(field) {
+        return Ok(.Value(field))
     }
     if is_span(cx, base_ty) and (name.text == "line" or name.text == "col") {
         // A `Span` holds byte offsets that are not placed in a file yet (`TODO.md`): both read 0.
@@ -725,14 +730,52 @@ pub fn borrow_value(@noescape cx: &mut Cx, at: Node, want: Expect, exclusive: bo
 }
 
 // The place `&operand` borrows.  A number written there takes the type the reference is wanted to
-// point to (`&0` where a `&u8` is wanted is a `u8`), as an initializer does.
+// point to (`&0` where a `&u8` is wanted is a `u8`), as an initializer does; so does code that takes its
+// type from where it stands (`&(2 * 8)`, `&-1`, `&Some(3)`, `&None`, `&.Red`).
 fn borrowed_place(@noescape cx: &mut Cx, operand: Node, want: Expect) Stop!NodeId {
-    let kind = cx.source().syntax.kind(operand)
-    if kind != .IntLit and kind != .FloatLit { return cx.place(operand, .Read) }
+    if not takes_context_type(cx, operand)? { return cx.place(operand, .Read) }
     let Some(wanted) = want.ty else { return cx.place(operand, .Read) }
     let .Ref(target) = cx.pool().type_key(wanted) else { return cx.place(operand, .Read) }
     let value = cx.value(operand, Expect.init(target.to, want.why))?
     temp(cx, operand, value)
+}
+
+// Whether `at` is code whose type comes from its context: a number literal, `None`, a `.Name`,
+// `Some(..)` / `Ok(..)` / `Err(..)` / `.Name(..)` of such code, or such code under parentheses, a
+// minus or an arithmetic operator.
+fn takes_context_type(@noescape cx: &mut Cx, at: Node) Stop!bool {
+    let syn = cx.source().syntax
+    defer var pending = List(Node).init(cx.scratch())
+    pending.push(at)?
+    while pending.pop() is Some(node) {
+        match syn.kind(node) {
+            .IntLit | .FloatLit | .DotName => {},
+            .Name => {
+                if syn.token_text(syn.main_token(node)) != "None" { return Ok(false) }
+            },
+            .Paren | .Neg => pending.push(syn.child(node, 0) ?? return Ok(false))?,
+            .Binary => {
+                pending.push(syn.child(node, 0) ?? return Ok(false))?
+                pending.push(syn.child(node, 1) ?? return Ok(false))?
+            },
+            .Call => {
+                if not variant_call(syn, node) { return Ok(false) }
+                var args = syn.list(node)
+                while args.next() is Some(arg) { pending.push(arg)? }
+            },
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+// Whether the call `at` is `.Name(..)` or `Some(..)`, `Ok(..)`, `Err(..)`.
+fn variant_call(syn: Syntax, at: Node) bool {
+    let Some(callee) = syn.child(at, 0) else { return false }
+    if syn.kind(callee) == .DotName { return true }
+    if syn.kind(callee) != .Name { return false }
+    let name = syn.token_text(syn.main_token(callee))
+    name == "Some" or name == "Ok" or name == "Err"
 }
 
 /// The borrow `kind` of `place`, attributed to `at`; `implicit` for one the program did not write

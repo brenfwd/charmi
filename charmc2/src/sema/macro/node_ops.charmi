@@ -1,0 +1,233 @@
+// sema.macro.node_ops: `to_tokens`, `kind_of`, `as_binary`, `as_call`, `children` and the elements of
+// `Tokens` as frozen values (6.4).
+//
+// Exports, each imported by name (`import sema.macro.node_ops.as_binary`): `Env`, `to_tokens`,
+// `kind_of`, `as_binary`, `as_call`, `children`, `trees`.
+//
+// The checker types each call with the types `std.meta` serves for it (`sema.builtin.meta_types`:
+// `NodeKind`, `BinaryNode`, `CallNode`, `AstChild`, `TokenTree`, `Group`, `Delim`) and passes them
+// after the code as `type` constants: argument 0 is the code, the rest name the types the answer is
+// made of, so the values are built here without asking the checker's queries.  Each part of an answer
+// is a slice of the code (`Code.range`), so its hygiene and its origins are the code's own.
+
+import base.ctx.Ctx
+import base.decl.Decls
+import base.stop.Stop
+import index.hygiene.Mark
+import jobs.job.Job
+import sema.macro.code.Code
+import sema.macro.nodes.Node
+import sema.macro.nodes.Part
+import sema.macro.nodes.Role
+import sema.macro.nodes.pieces
+import sema.macro.nodes.read
+import sema.macro.values.freeze
+import sema.macro.values.span_of
+import sema.macro.values.thaw
+import types.key.AggregateValue
+import types.key.CaseValue
+import types.key.CodeKind
+import types.key.NONE_CASE
+import types.key.SOME_CASE
+import types.key.SliceValue
+import types.key.TypeId
+import types.key.ValueId
+import types.pool.Pool
+
+/// What the answers are made in: the session's pool and declarations, the context of what the
+/// macro writes, and the job whose stack the parser may use.
+pub const Env = struct {
+    pub pool: &Pool,
+    pub decls: &Decls,
+    pub own: Mark,
+    pub job: ?&Job,
+}
+
+/// `ast.to_tokens()`: the same code as `Tokens`.
+pub fn to_tokens(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
+    let code = code_arg(env, ctx, args)?
+    freeze(
+        env.pool,
+        env.decls,
+        ctx,
+        &Code { text: code.text, segs: code.segs, expr: false },
+        .Tokens,
+    )
+}
+
+/// `ast.kind_of`: a case of `NodeKind` (the type is argument 1).
+pub fn kind_of(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
+    let node = node_of(env, ctx, args)?
+    case(env, ctx, type_arg(env, ctx, args, 1)?, node.kind.truncate(u32), None)
+}
+
+/// `ast.as_binary()`: a `?BinaryNode` (the type is argument 1): the operator, then the two operands.
+pub fn as_binary(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
+    let node = node_of(env, ctx, args)?
+    let option = option_of(env, ctx, type_arg(env, ctx, args, 1)?)?
+    let (Some(op), Some(lhs), Some(rhs)) = (
+        node.op,
+        node.children.get(0),
+        node.children.get(1),
+    ) else {
+        return none(env, ctx, option)
+    }
+    let code = code_arg(env, ctx, args)?
+    let fields = [
+        part_value(env, ctx, &code, op, .Tokens)?,
+        part_value(env, ctx, &code, lhs.part, .Expr)?,
+        part_value(env, ctx, &code, rhs.part, .Expr)?,
+    ]
+    let made = aggregate(env, ctx, type_arg(env, ctx, args, 1)?, fields[..])?
+    some(env, ctx, option, made)
+}
+
+/// `ast.as_call()`: a `?CallNode` (the type is argument 1): the callee, then the arguments.
+pub fn as_call(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
+    let node = node_of(env, ctx, args)?
+    let call_ty = type_arg(env, ctx, args, 1)?
+    let option = option_of(env, ctx, call_ty)?
+    if node.syntax != .Call or node.children.len == 0 { return none(env, ctx, option) }
+    let code = code_arg(env, ctx, args)?
+    defer var made = List(ValueId).init(ctx.alloc())
+    for child in node.children { made.push(part_value(env, ctx, &code, child.part, .Expr)?)? }
+    let callee = *(made.get(0) ?? return Err(ctx.bug("meta: a call without a callee")))
+    let arg_ty = env.pool.intern_type(ctx, env.decls, .Code(.Expr))?
+    let rest = made.as_slice().slice(1, made.len()) ?? return Err(ctx.bug("meta: a call"))
+    let fields = [callee, slice_of(env, ctx, arg_ty, rest)?]
+    let value = aggregate(env, ctx, call_ty, fields[..])?
+    some(env, ctx, option, value)
+}
+
+/// `ast.children`: a `[]AstChild` (the type is argument 1), one case per child.
+pub fn children(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
+    let node = node_of(env, ctx, args)?
+    let code = code_arg(env, ctx, args)?
+    let child_ty = type_arg(env, ctx, args, 1)?
+    defer var made = List(ValueId).init(ctx.alloc())
+    for child in node.children {
+        let kind = role_kind(child.role)
+        let payload = part_value(env, ctx, &code, child.part, kind)?
+        made.push(case(env, ctx, child_ty, child.role as u32, Some(payload))?)?
+    }
+    slice_of(env, ctx, child_ty, made.as_slice())
+}
+
+/// The `[]TokenTree` of `Tokens` (the types are arguments 1 to 3: `TokenTree`, `Group`, `Delim`).
+pub fn trees(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
+    let code = code_arg(env, ctx, args)?
+    let tree_ty = type_arg(env, ctx, args, 1)?
+    let group_ty = type_arg(env, ctx, args, 2)?
+    let delim_ty = type_arg(env, ctx, args, 3)?
+    defer var made = List(ValueId).init(ctx.alloc())
+    for piece in pieces(ctx.alloc(), code.text)? {
+        let value = match piece.delim {
+            Some(delim) => {
+                let inside = part_value(env, ctx, &code, piece.inside, .Tokens)?
+                let whole = code.range(piece.part.lo, piece.part.hi, false, ctx.alloc())?
+                let fields = [
+                    case(env, ctx, delim_ty, delim.truncate(u32), None)?,
+                    inside,
+                    span_value(env, ctx, &whole)?,
+                ]
+                let group = aggregate(env, ctx, group_ty, fields[..])?
+                case(env, ctx, tree_ty, GROUP, Some(group))?
+            },
+            None => {
+                let token = part_value(env, ctx, &code, piece.part, .Tokens)?
+                case(env, ctx, tree_ty, TOKEN, Some(token))?
+            },
+        }
+        made.push(value)?
+    }
+    slice_of(env, ctx, tree_ty, made.as_slice())
+}
+
+// The indexes of the variants of `TokenTree`.
+const TOKEN: u32 = 0
+const GROUP: u32 = 1
+
+// The code type of a position.
+fn role_kind(role: Role) CodeKind {
+    match role {
+        .Expr => .Expr,
+        .Stmt => .Stmt,
+        .Block => .Block,
+        .Item => .Item,
+        .Type => .Type,
+        .Pattern => .Pattern,
+    }
+}
+
+// The code argument 0 is, thawed.
+fn code_arg(env: &Env, ctx: &Ctx, args: []ValueId) Stop!Code {
+    thaw(
+        env.pool,
+        ctx,
+        *(args.get(0) ?? return Err(ctx.bug("meta: a node operation without code"))),
+    )
+}
+
+// The node argument 0 reads as, by the form its type names.
+fn node_of(env: &Env, ctx: &Ctx, args: []ValueId) Stop!Node {
+    let first = *(args.get(0) ?? return Err(ctx.bug("meta: a node operation without code")))
+    let .Code(held) = env.pool.value_key(first) else {
+        return Err(ctx.bug("meta: a node operation on a value that is no code"))
+    }
+    let .Code(what) = env.pool.type_key(held.ty) else {
+        return Err(ctx.bug("meta: a code value of no code type"))
+    }
+    read(env.job, ctx, ctx.alloc(), code_arg(env, ctx, args)?.text, what)
+}
+
+// The type argument `i` names.
+fn type_arg(env: &Env, ctx: &Ctx, args: []ValueId, i: usize) Stop!TypeId {
+    let given = *(args.get(i) ?? return Err(ctx.bug("meta: a node operation without its type")))
+    let .Type(ty) = env.pool.value_key(given) else {
+        return Err(ctx.bug("meta: a node operation whose type argument is no type"))
+    }
+    Ok(ty)
+}
+
+// The part of `code` as a frozen value of the code type `kind`.
+fn part_value(env: &Env, ctx: &Ctx, code: &Code, part: Part, kind: CodeKind) Stop!ValueId {
+    let piece = code.range(part.lo, part.hi, kind == .Expr, ctx.alloc())?
+    freeze(env.pool, env.decls, ctx, &piece, kind)
+}
+
+// The `Span` of `code`.
+fn span_value(env: &Env, ctx: &Ctx, code: &Code) Stop!ValueId {
+    span_of(env.pool, env.decls, ctx, env.own, code)
+}
+
+fn aggregate(env: &Env, ctx: &Ctx, ty: TypeId, elems: []ValueId) Stop!ValueId {
+    env.pool.intern_value(ctx, env.decls, .Aggregate(AggregateValue { ty, elems }))
+}
+
+fn case(env: &Env, ctx: &Ctx, ty: TypeId, index: u32, payload: ?ValueId) Stop!ValueId {
+    env.pool.intern_value(ctx, env.decls, .Case(CaseValue { ty, index, payload }))
+}
+
+fn option_of(env: &Env, ctx: &Ctx, of: TypeId) Stop!TypeId {
+    _ = ctx
+    env.pool.option_of(of)
+}
+
+fn some(env: &Env, ctx: &Ctx, option: TypeId, payload: ValueId) Stop!ValueId {
+    case(env, ctx, option, SOME_CASE as u32, Some(payload))
+}
+
+fn none(env: &Env, ctx: &Ctx, option: TypeId) Stop!ValueId {
+    case(env, ctx, option, NONE_CASE as u32, None)
+}
+
+// The slice `[]elem` of a frozen array of `items`.
+fn slice_of(env: &Env, ctx: &Ctx, elem: TypeId, items: []ValueId) Stop!ValueId {
+    let array = aggregate(env, ctx, env.pool.array_of(elem, items.len as u64)?, items)?
+    env.pool.intern_value(ctx, env.decls, .Slice(SliceValue {
+        ty: env.pool.slice_of(elem, false)?,
+        base: .Frozen(array),
+        offset: 0,
+        len: items.len as u64,
+    }))
+}
