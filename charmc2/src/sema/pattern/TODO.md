@@ -51,8 +51,8 @@ Done (files in this directory):
   the driver builds and runs an enum `match` program (`driver/build/compile_test.charmi`).
 
 Left:
-- String patterns and constant-name patterns in `check.charmi` (each reports "unimplemented"); `compile.charmi`
-  needs a `Guard` on string equality for `Pat.Bytes`.
+- Constant-name patterns in `check.charmi` report "unimplemented".  String patterns are done (`Pat.Bytes`, a
+  `Guard` on `==` in `compile.charmi`; fixture `body/fixtures/string_patterns`).
 - A type annotation on a `let` pattern reports "unimplemented".  `else |err|` on a result binds the error
   (`site.charmi`, `else_part`); on another pattern `else |other|` binds the whole value that did not match.
 - Building an enum value with a payload (`Shape.Circle(2)`) stops a driver build with an internal error, with or
