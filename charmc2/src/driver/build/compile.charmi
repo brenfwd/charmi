@@ -38,6 +38,8 @@ import sema.entry.main.Main
 import sema.entry.main.c_main
 import sema.entry.main.find_main
 import sema.queries.body.Body
+import sema.queries.facts.Covered
+import sema.queries.facts.grow_pool_facts
 import sema.queries.facts.pool_facts
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
@@ -49,6 +51,7 @@ import sema.query.db.Db
 import source.span.Span
 import std.collections.Set
 import std.heap
+import types.facts.Table
 import types.key.FnRef
 import types.key.TypeId
 import types.key.ValueId
@@ -297,9 +300,9 @@ const Reached = linear struct {
 fn reachable(db: &Db(Host), main: Main, start_up: bool, out: &mut Reached) Stop!void {
     var seen = Set(Item).init(db.ctx().alloc())
     defer seen.deinit()
-    defer let facts = pool_facts(db, db.ctx().alloc())?
+    defer var facts = Table.init(db.ctx().alloc())
+    var covered = grow_pool_facts(db, &mut facts, Covered.NONE, db.ctx().alloc())?
     let host = db.host()
-    let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
     var wanted = List(Pair).init(db.ctx().alloc())
     defer wanted.deinit()
     let first = Item.Decl(main.decl())
@@ -307,9 +310,21 @@ fn reachable(db: &Db(Host), main: Main, start_up: bool, out: &mut Reached) Stop!
     out.items.push(first)?
     // The entry's own calls (the start-up functions of `std`) are roots too, and so is the
     // start-up module's own entry point.
-    let entry = c_main(db, &types, main, start_up)?
+    let entry = c_main(
+        db,
+        &Types { pool: host.pool, decls: host.decls, facts: &facts },
+        main,
+        start_up,
+    )?
     defer entry.deinit()
-    enqueue_entry(db, &types, &entry, &mut seen, out, &mut wanted)?
+    enqueue_entry(
+        db,
+        &Types { pool: host.pool, decls: host.decls, facts: &facts },
+        &entry,
+        &mut seen,
+        out,
+        &mut wanted,
+    )?
     if start_up { root_item(db, ENTRY_POINT, &mut seen, out)? }
     var next: usize = 0
     var next_table: usize = 0
@@ -319,6 +334,9 @@ fn reachable(db: &Db(Host), main: Main, start_up: bool, out: &mut Reached) Stop!
             next += 1
             out.at = Some(item)
             let code = db.get(Body, item)?
+            // Checking the body interned types (its closures) that the table lacks.
+            covered = grow_pool_facts(db, &mut facts, covered, db.ctx().alloc())?
+            let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
             for function in code.functions {
                 enqueue_callees(db, &types, &entry, function, &mut seen, out, &mut wanted)?
             }
@@ -419,6 +437,12 @@ fn root_item(db: &Db(Host), path: []u8, seen: &mut Set(Item), out: &mut Reached)
     Ok()
 }
 
+// Whether `decl` is a closure literal: its function is lowered with the function that holds it,
+// so it is no item of its own.
+fn is_closure(db: &Db(Host), decl: DeclId) bool {
+    db.host().decl_map.kind(decl) == Some(.Closure)
+}
+
 // Adds the functions with code that `function` refers to (`cir.program.needs`); the entry's own
 // functions have none to add.
 fn enqueue_callees(
@@ -444,13 +468,14 @@ fn enqueue_callees(
         }
         let item = match fn_target(db.host(), callee) {
             .Decl(decl) => {
-                if entry.defines(decl) { continue }
+                if entry.defines(decl) or is_closure(db, decl) { continue }
                 if not db.get(Signature, DeclKey.from(decl))?.has_body { continue }
                 Item.Decl(decl)
             },
             .Instance(instance) => {
                 // An intrinsic with compile-time parameters is a call of an operation, not code.
                 let template = db.host().pool.instance_key(instance).template
+                if is_closure(db, template) { continue }
                 if not db.get(Signature, DeclKey.from(template))?.has_body { continue }
                 Item.Instance(instance)
             },
