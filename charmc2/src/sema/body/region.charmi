@@ -36,6 +36,8 @@ import sema.tt.node.Const
 import sema.tt.tree.Body
 import std.str.fmt
 import syntax.tree.Node
+import syntax.view.CallView
+import syntax.view.FieldView
 import syntax.view.ForView
 import syntax.view.IfView
 import types.key.BOOL
@@ -46,6 +48,7 @@ import types.key.FnValue
 import types.key.InstanceKey
 import types.key.IntValue
 import types.key.TypeId
+import types.key.USIZE
 import types.key.VOID
 import types.key.ValueId
 
@@ -218,21 +221,17 @@ pub fn comptime_for(@noescape cx: &mut Cx, at: Node, inner: Node, want: Expect) 
     ) else {
         return cx.error_node(at)
     }
-    let Some(items) = known_value(cx, iterable)? else { return cx.error_node(at) }
+    let source = enumerated(cx, iterable)
+    let Some(items) = known_value(cx, source.items)? else { return cx.error_node(at) }
     defer var elements = List(ValueId).init(cx.scratch())
     if not elements_of(cx, items, &mut elements)? {
         return Err(cx.unimplemented("`comptime for` over a value that is not a constant array"))
     }
-    var bound: ?ScopeLocal = None
-    if cx.source().syntax.kind(pattern) != .Underscore {
-        bound = Some(
-            cx.declared(pattern)
-                ?? return Err(cx.unimplemented("`comptime for` with a pattern that is no name")),
-        )
-    }
+    let names = round_names(cx, pattern, source.counted)?
     defer var rounds = List(NodeId).init(cx.scratch())
-    for element in elements.as_slice() {
-        if bound is Some(local) { cx.bind(local, .Const(element))? }
+    for (i, element) in elements.as_slice().enumerate() {
+        if names.index is Some(local) { cx.bind(local, .Const(count_value(cx, i)?))? }
+        if names.item is Some(local) { cx.bind(local, .Const(element))? }
         rounds.push(cx.block(body, Expect.init(VOID, Why.rule(.Tail)))?)?
     }
     let made = cx.node(VOID, at, .Block(Block {
@@ -241,6 +240,66 @@ pub fn comptime_for(@noescape cx: &mut Cx, at: Node, inner: Node, want: Expect) 
         is_unsafe: false
     }))?
     cx.convert(made, want)
+}
+
+// What a `comptime for` walks: `items`, with the index counted when written `xs.enumerate()`.
+const Walked = struct {
+    items: Node,
+    counted: bool,
+}
+
+// `xs.enumerate()` is `xs` with its indexes: the unrolled loop needs no iterator.
+fn enumerated(cx: &Cx, iterable: Node) Walked {
+    let syn = cx.source().syntax
+    let plain = Walked { items: iterable, counted: false }
+    let Some(call) = CallView.from(syn, iterable) else { return plain }
+    let callee = call.callee() ?? return plain
+    let Some(field) = FieldView.from(syn, callee) else { return plain }
+    var args = call.args()
+    if args.next() is Some(_) or syn.token_text(field.name()) != "enumerate" { return plain }
+    Walked { items: field.base() ?? return plain, counted: true }
+}
+
+// The locals a `comptime for` pattern binds each round.
+const RoundNames = struct {
+    index: ?ScopeLocal,
+    item: ?ScopeLocal,
+}
+
+// The names of `pattern`: one name for the element, or `(index, element)` over an enumeration; `_`
+// binds nothing.
+fn round_names(@noescape cx: &mut Cx, pattern: Node, counted: bool) Stop!RoundNames {
+    if not counted { return Ok(RoundNames { index: None, item: name_of(cx, pattern)? }) }
+    let syn = cx.source().syntax
+    if syn.kind(pattern) != .Tuple {
+        return Err(
+            cx.unimplemented("`comptime for` over `.enumerate()` with a pattern that is no pair"),
+        )
+    }
+    var parts = syn.list(pattern)
+    let first = parts.next() ?? return Err(cx.unimplemented("`comptime for` with an empty pair"))
+    let second = parts.next() ?? return Err(cx.unimplemented("`comptime for` with a one-name pair"))
+    if parts.next() is Some(_) {
+        return Err(cx.unimplemented("`comptime for` with more than a pair"))
+    }
+    Ok(RoundNames { index: name_of(cx, first)?, item: name_of(cx, second)? })
+}
+
+// The local a name pattern binds; `None` for `_`.
+fn name_of(@noescape cx: &mut Cx, pattern: Node) Stop!?ScopeLocal {
+    if cx.source().syntax.kind(pattern) == .Underscore { return Ok(None) }
+    Ok(
+        Some(
+            cx.declared(pattern)
+                ?? return Err(cx.unimplemented("`comptime for` with a pattern that is no name")),
+        ),
+    )
+}
+
+// The `usize` value `index`.
+fn count_value(cx: &Cx, index: usize) Stop!ValueId {
+    let host = cx.host()
+    host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty: USIZE, bits: index as u128 }))
 }
 
 // The elements of the frozen array or slice `items`, pushed to `out`; false for any other value.
