@@ -535,3 +535,35 @@ whole-result and nested `@from` lifts.  `diag`, `source` (but P0001) and `jobs` 
 | free `error.Name` | not reproduced inside charmc2 (every use is `Err(error.X)`); the oracle gives T0002 without a context |
 | bare variant before a closure | the `generic_call.check_before_closure` stub is not hit by any charmc2 source so far |
 | `Str == "lit"` | fixed: `Str` is exempt from the own-`eql` rule (the oracle accepts it) and a literal beside a `Str` converts (`ops.str_peers`) |
+
+### rw-sw13
+
+Fixed, each with a corpus program in `tests/run` (the installed compiler and `charmc` agree on each):
+
+- The `syntax` memory blowup was the range analysis: `ranges/terms` listed the keys of a copied aggregate again for each copy, so a function with a dozen `x == "lit"` tests (or a string `match`) doubled its key list per test and ran out of memory.  The keys are sorted and deduplicated after each copy (`Keys.dedup`; `many_string_arms`).
+- The native back end has 128-bit `checked_add`, `checked_sub`, `checked_mul`, `saturating_*` (`lower_wide.checked`, `saturating`) and a 128-bit shift amount (`int128_checked_arith`, `int128_saturating_arith`): `syntax.literal.int_value` and `std.event.timeout_ms` hit "a register operand of a type held in memory".
+- A slice of enum cases with payloads, or of structs, is a frozen object like a slice of numbers (`literal.constant_element`): `const WAVES: [N]Wave = [Wave { edits: &[.Input(0, 13)], .. }]` is no C0004 any more (`const_array_of_payload_cases`).  Not yet: a reference nested in the element of a `&[..]` constant (`&[Wave { edits: &[], .. }]`).
+- A name written again in a later `|` alternative binds the first alternative's local (`pattern/check.rebind`; `or_pattern_binding_repeated`).
+- `T.decls` of a type function's instance no longer asks for the signature of a constant (`reflect_rows.decl_row`): `std.mem.release`, `has_close` on any instance with `const Self = @This()` was the `KeyTable.Self` ICE (`decls_of_type_function_instance`).
+- `a ?? None` on a `??T` is the inner `?T` without an expected type (`or_else.check_alt`; `coalesce_none_of_nested_option`).
+- An implicit reborrow of a reference (`f(r)`, `r.method()` for `r: &mut T`) is no change of the local for B0003 (`lower/walk.changed`; `copy_beside_reborrow_through_field`): 16 of the 20 `types` errors.
+- A struct that owns memory derives `deinit` whether or not it is written `linear` (spec 4.9; `members.derives_release`; `derived_release_plain_struct`).
+- `&.Name(Struct { .. })` takes its enum from the expected reference type (`place.takes_context_type`; `ref_to_shorthand_variant_struct_payload`).
+- `Q.Codec.method(..)` where `Q.Codec` is a type at compile time (`method.type_receiver`; `type_const_path_method_call`).
+- Code of a `pub(test)` item is test code for `pub(test)` fields (`access.in_test_item`).
+
+Stops now (`charmc test --no-cache charmc2/src/DIR`, `CHARMI_STDLIB=$PWD/std`; `syntax` from inside `charmc2/`, where its corpus test reads `../charmc`, `../std`):
+
+| dir | stop |
+|---|---|
+| `syntax` | 43 passed (from `charmc2/`; from the repository root the corpus tests fail on the relative path, as designed) |
+| `driver` | 3 passed |
+| `index` | `Stop!void = AllocError!void` (a whole `E2!T` result with a `@from` lift into a named `E!T` at a `let` or an assignment: `coerce_error` handles inferred sets only; needs a lift node and its lowering), `const WEB_ROOTS` C0004 (a `&[..]` constant whose elements hold references), `inputs.slice(1, 2) ?? &[]` under an `if` expectation (T0002), `InitError.Io` as a function (rw-sw11a) |
+| `types` | 3 errors: `u128.MAX.shl_wrapping(k)` (the receiver `u32.MAX` has no integer type for T0006), the `AllocError!void` assignment above, `Visit` as a map key (C0005) |
+| `sema/query`, `driver/session` | ICE `facts.Table: a type that was not defined` (a closure type reaches lowering without its facts; open) |
+| `base` | 71 passed, 5 failed (the worker-race tests: `typed`, `table`, `symbols`, `store`, `decl`; open) |
+| `source` | 42 passed |
+| `project`, `diag` | Str literal and `identity` (rw-sw11a) |
+| `jobs` | `map_err(InitError.Io)` (rw-sw11a) |
+| `sema/lower`, `sema/body` fixtures | not re-run (open) |
+
