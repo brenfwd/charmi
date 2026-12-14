@@ -1,0 +1,189 @@
+// backend.dwarf.frame: call frame information, the `.eh_frame` section.
+//
+// Exports, each imported by name (`import backend.dwarf.frame.write_frames`): `write_frames`.
+//
+// One common information entry (CIE) and one frame description entry (FDE) per function, in the
+// format of the Linux Standard Base's `.eh_frame` (version 1 CIE, augmentation `zR`, FDE
+// pointers as 32-bit pc-relative numbers), which gdb, lldb, libunwind and `perf --call-graph
+// dwarf` read.  Precedent: LLVM's `MCDwarfFrameEmitter` and Cranelift's `gimli::write::FrameTable`
+// write the same shape.  Every function starts with the rule the call instruction made: the
+// canonical frame address is the stack pointer plus 8, the return address at its top.  A function
+// with no rows keeps that rule for its whole range.
+
+import backend.dwarf.model.FrameChange
+import backend.dwarf.table.Func
+import backend.dwarf.table.Table
+import backend.dwarf.wire.pad_to_multiple
+import backend.dwarf.wire.patch_u32
+import backend.dwarf.wire.put_sleb
+import backend.dwarf.wire.put_u16
+import backend.dwarf.wire.put_u32
+import backend.dwarf.wire.put_u8
+import backend.dwarf.wire.put_uleb
+import backend.obj.builder.ObjectBuilder
+import backend.obj.builder.RelocAt
+import base.ctx.Ctx
+import base.stop.Stop
+
+// DWARF call frame opcodes (DWARF 5, 7.24).
+const CFA_ADVANCE_LOC: u8 = 0x40
+const CFA_OFFSET: u8 = 0x80
+const CFA_RESTORE: u8 = 0xc0
+const CFA_NOP: u8 = 0x00
+const CFA_ADVANCE_LOC1: u8 = 0x02
+const CFA_ADVANCE_LOC2: u8 = 0x03
+const CFA_ADVANCE_LOC4: u8 = 0x04
+const CFA_OFFSET_EXTENDED: u8 = 0x05
+const CFA_RESTORE_EXTENDED: u8 = 0x06
+const CFA_REMEMBER_STATE: u8 = 0x0a
+const CFA_RESTORE_STATE: u8 = 0x0b
+const CFA_DEF_CFA: u8 = 0x0c
+const CFA_DEF_CFA_REGISTER: u8 = 0x0d
+const CFA_DEF_CFA_OFFSET: u8 = 0x0e
+// The registers an opcode can hold in its low 6 bits.
+const SHORT_REGISTER_LIMIT: u16 = 64
+const SHORT_DELTA_LIMIT: u32 = 64
+// An FDE's pointers: `DW_EH_PE_pcrel | DW_EH_PE_sdata4`.
+const POINTER_ENCODING: u8 = 0x1b
+// x86-64: the return address column, the stack pointer, the width of a stack word.
+const RETURN_COLUMN: u64 = 16
+const STACK_POINTER: u64 = 7
+const WORD: i32 = 8
+// What an entry's length is a multiple of.
+const ENTRY_ALIGN: usize = 8
+
+/// Writes the `.eh_frame` of every function in `table` into `obj`, with the pc-relative
+/// relocation of each function's start against the code section.
+pub fn write_frames(ctx: &Ctx, table: &Table, obj: &mut ObjectBuilder) Stop!void {
+    if table.funcs.len() == 0 { return Ok() }
+    var out = List(u8).init(ctx.alloc())
+    defer out.deinit()
+    var starts = List(usize).init(ctx.alloc())
+    defer starts.deinit()
+    cie(&mut out)?
+    for f in table.funcs.as_slice() {
+        starts.push(out.len() + FDE_START_FIELD)?
+        fde(ctx, table, &f, &mut out)?
+    }
+    let base = obj.append(ctx, .EhFrame, out.as_slice(), ENTRY_ALIGN as u64)?
+    var at: usize = 0
+    for f in table.funcs.as_slice() {
+        let field = *(starts.get(at) ?? return Err(ctx.bug("frame: a function without its entry")))
+        at += 1
+        obj.add_reloc(ctx, .EhFrame, RelocAt {
+            offset: base + field as u64,
+            kind: .Pc32,
+            to: .Section(.Code),
+            addend: f.code_at.truncate(i64),
+        })?
+    }
+    Ok()
+}
+
+// Where the function's start lies in its entry: the length and the CIE pointer come first.
+const FDE_START_FIELD: usize = 8
+
+// The CIE: the rule every function starts with.
+fn cie(out: &mut List(u8)) Stop!void {
+    let start = out.len()
+    put_u32(out, 0)?
+    put_u32(out, 0)?
+    put_u8(out, 1)?
+    out.extend_from_slice("zR")?
+    put_u8(out, 0)?
+    put_uleb(out, 1)?
+    put_sleb(out, -WORD as i64)?
+    put_uleb(out, RETURN_COLUMN)?
+    put_uleb(out, 1)?
+    put_u8(out, POINTER_ENCODING)?
+    put_u8(out, CFA_DEF_CFA)?
+    put_uleb(out, STACK_POINTER)?
+    put_uleb(out, WORD as u64)?
+    put_u8(out, CFA_OFFSET | RETURN_COLUMN.truncate(u8))?
+    put_uleb(out, 1)?
+    end_entry(out, start)
+}
+
+// Pads the entry that began at `start` and fills in its length.
+fn end_entry(out: &mut List(u8), start: usize) Stop!void {
+    pad_to_multiple(out, ENTRY_ALIGN, CFA_NOP)?
+    patch_u32(out, start, (out.len() - start - 4).truncate(u32))
+    Ok()
+}
+
+// The FDE of `f`; its pointer to the CIE counts back to the start of the section.
+fn fde(ctx: &Ctx, table: &Table, f: &Func, out: &mut List(u8)) Stop!void {
+    let start = out.len()
+    put_u32(out, 0)?
+    put_u32(out, (start + 4).truncate(u32))?
+    put_u32(out, 0)?
+    put_u32(out, f.size.truncate(u32))?
+    put_uleb(out, 0)?
+    var at: u32 = 0
+    for row in table.frames_of(f) {
+        advance(out, row.offset - at)?
+        at = row.offset
+        instruction(ctx, &row.change, out)?
+    }
+    end_entry(out, start)
+}
+
+// Moves the location forward by `delta` bytes of code.
+fn advance(out: &mut List(u8), delta: u32) Stop!void {
+    if delta == 0 { return Ok() }
+    if delta < SHORT_DELTA_LIMIT { return put_u8(out, CFA_ADVANCE_LOC | delta.truncate(u8)) }
+    if delta < 256 {
+        put_u8(out, CFA_ADVANCE_LOC1)?
+        return put_u8(out, delta.truncate(u8))
+    }
+    if delta < 65536 {
+        put_u8(out, CFA_ADVANCE_LOC2)?
+        return put_u16(out, delta.truncate(u16))
+    }
+    put_u8(out, CFA_ADVANCE_LOC4)?
+    put_u32(out, delta)
+}
+
+// One change of the rule.
+fn instruction(ctx: &Ctx, change: &FrameChange, out: &mut List(u8)) Stop!void {
+    match change {
+        .DefCfa(reg, offset) => {
+            put_u8(out, CFA_DEF_CFA)?
+            put_uleb(out, *reg as u64)?
+            put_uleb(out, unsigned(ctx, *offset)?)
+        },
+        .CfaOffset(offset) => {
+            put_u8(out, CFA_DEF_CFA_OFFSET)?
+            put_uleb(out, unsigned(ctx, *offset)?)
+        },
+        .CfaRegister(reg) => {
+            put_u8(out, CFA_DEF_CFA_REGISTER)?
+            put_uleb(out, *reg as u64)
+        },
+        .Saved(reg, offset) => saved(ctx, *reg, *offset, out),
+        .Restored(reg) => register_op(out, CFA_RESTORE, CFA_RESTORE_EXTENDED, *reg),
+        .Remember => put_u8(out, CFA_REMEMBER_STATE),
+        .Restore => put_u8(out, CFA_RESTORE_STATE),
+    }
+}
+
+// A register saved `offset` bytes (a multiple of the word, at or below 0) from the frame address:
+// the offset counts in words below it (the CIE's data alignment is minus a word).
+fn saved(ctx: &Ctx, reg: u16, offset: i32, out: &mut List(u8)) Stop!void {
+    if offset > 0 or offset % WORD != 0 { return Err(ctx.bug("frame: a save slot off the grid")) }
+    register_op(out, CFA_OFFSET, CFA_OFFSET_EXTENDED, reg)?
+    put_uleb(out, (-offset / WORD) as u64)
+}
+
+// A register operation in its short form (the register in the opcode) or its extended one.
+fn register_op(out: &mut List(u8), short: u8, extended: u8, reg: u16) Stop!void {
+    if reg < SHORT_REGISTER_LIMIT { return put_u8(out, short | reg.truncate(u8)) }
+    put_u8(out, extended)?
+    put_uleb(out, reg as u64)
+}
+
+// A non-negative offset as the unsigned number of an operand.
+fn unsigned(ctx: &Ctx, offset: i32) Stop!u64 {
+    if offset < 0 { return Err(ctx.bug("frame: a negative frame address offset")) }
+    Ok(offset as u64)
+}

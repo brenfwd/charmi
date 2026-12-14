@@ -1,0 +1,243 @@
+// backend.dwarf.line: the line number table, the `.debug_line` section (DWARF 5, 6.2).
+//
+// Exports, each imported by name (`import backend.dwarf.line.write_lines`): `write_lines`.
+//
+// One table for the object: a directory and file table (names in `.debug_line_str`) and one
+// sequence per function with a source file, starting at the function's address.  The code from
+// the function's first byte to its first source position (the prologue) is attributed to the
+// declaration's line, so a debugger that skips to the second row of a function stops after the
+// prologue.  Rows are encoded with special opcodes when the step fits one (the shape LLVM's
+// `MCDwarfLineAddr` writes), else with the standard opcodes.
+
+import backend.dwarf.files.Files
+import backend.dwarf.model.Config
+import backend.dwarf.model.LineRow
+import backend.dwarf.paths.split
+import backend.dwarf.refs.Refs
+import backend.dwarf.table.Func
+import backend.dwarf.table.Table
+import backend.dwarf.wire.patch_u32
+import backend.dwarf.wire.put_cstr
+import backend.dwarf.wire.put_sleb
+import backend.dwarf.wire.put_u16
+import backend.dwarf.wire.put_u32
+import backend.dwarf.wire.put_u8
+import backend.dwarf.wire.put_uleb
+import backend.obj.builder.ObjectBuilder
+import base.ctx.Ctx
+import base.stop.Stop
+
+const VERSION: u16 = 5
+const ADDRESS_SIZE: u8 = 8
+const MIN_INSTRUCTION_LENGTH: u8 = 1
+const MAX_OPS_PER_INSTRUCTION: u8 = 1
+const DEFAULT_IS_STMT: u8 = 1
+const LINE_BASE: i64 = -5
+const LINE_RANGE: u64 = 14
+const OPCODE_BASE: u64 = 13
+// The operand counts of the standard opcodes 1 to 12 (DWARF 5, 6.2.5.2).
+const OPERAND_COUNTS: [12]u8 = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]
+// Standard opcodes.
+const LNS_COPY: u8 = 1
+const LNS_ADVANCE_PC: u8 = 2
+const LNS_ADVANCE_LINE: u8 = 3
+const LNS_SET_FILE: u8 = 4
+const LNS_SET_COLUMN: u8 = 5
+// Extended opcodes, after a zero byte and their length.
+const LNE_END_SEQUENCE: u8 = 1
+const LNE_SET_ADDRESS: u8 = 2
+// Entry formats: the content types and forms of the directory and file tables.
+const LNCT_PATH: u64 = 1
+const LNCT_DIRECTORY_INDEX: u64 = 2
+const FORM_LINE_STRP: u64 = 0x1f
+const FORM_UDATA: u64 = 0x0f
+
+// What the program tracks of the machine's registers.
+const Regs = struct {
+    addr: u32,
+    line: i64,
+    col: u32,
+    file: u32,
+}
+
+// The tables' text and numbers: each directory's path and each file's directory and name.
+const Names = struct {
+    // Offsets into `.debug_line_str` of the directories (0 is the build directory) and files.
+    dirs: List(u32),
+    files_dir: List(u32),
+    files_name: List(u32),
+
+    // Frees the lists.
+    fn free(self: Names) void {
+        let Names { dirs, files_dir, files_name } = self
+        dirs.deinit()
+        files_dir.deinit()
+        files_name.deinit()
+    }
+}
+
+/// Writes the line table of `table` into `obj`, whose functions are in `file_of` (the file
+/// number of each, as `files` numbered it); returns the table's offset in the section.
+pub fn write_lines(
+    ctx: &Ctx,
+    config: &Config,
+    table: &Table,
+    files: &Files,
+    file_of: []u32,
+    relocate: bool,
+    obj: &mut ObjectBuilder,
+) Stop!u64 {
+    let alloc = ctx.alloc()
+    var strings = List(u8).init(alloc)
+    defer strings.deinit()
+    var names = Names {
+        dirs: List(u32).init(alloc),
+        files_dir: List(u32).init(alloc),
+        files_name: List(u32).init(alloc),
+    }
+    defer names.free()
+    string_pool(ctx, files, &mut strings, &mut names)?
+    let strings_at = obj.append(ctx, .DebugLineStr, strings.as_slice(), 1)?
+    var refs = Refs.init(alloc, relocate)
+    defer refs.deinit()
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    header(&mut out, &mut refs, &names, strings_at)?
+    var at: usize = 0
+    for f in table.funcs.as_slice() {
+        let number = *(file_of.get(at) ?? return Err(ctx.bug("line: a function without its file")))
+        at += 1
+        if f.file.len > 0 { sequence(table, &f, number, &mut refs, &mut out)? }
+    }
+    patch_u32(&mut out, 0, (out.len() - 4).truncate(u32))
+    let base = obj.append(ctx, .DebugLine, out.as_slice(), 1)?
+    refs.flush(ctx, obj, .DebugLine, base)?
+    Ok(base)
+}
+
+// Writes the directory and file names into `strings` and notes their offsets in it.  A file's
+// directory is the first directory with its path, the build directory being the first of all.
+fn string_pool(ctx: &Ctx, files: &Files, strings: &mut List(u8), names: &mut Names) Stop!void {
+    let alloc = ctx.alloc()
+    let build = files.build_dir()
+    defer var dirs = List([]u8).init(alloc)
+    dirs.push(build)?
+    names.dirs.push(strings.len().truncate(u32))?
+    put_cstr(strings, build)?
+    for number in 0..files.len() {
+        let (dir, name) = split(files.path(number))
+        var index: usize = 0
+        for known in 0..dirs.len() { if *(dirs.get(known) ?? break) == dir { index = known } }
+        if index == 0 and dir != build {
+            index = dirs.len()
+            dirs.push(dir)?
+            names.dirs.push(strings.len().truncate(u32))?
+            put_cstr(strings, dir)?
+        }
+        names.files_dir.push(index.truncate(u32))?
+        names.files_name.push(strings.len().truncate(u32))?
+        put_cstr(strings, name)?
+    }
+    Ok()
+}
+
+// The header: parameters, the directory table and the file table.
+fn header(out: &mut List(u8), refs: &mut Refs, names: &Names, strings_at: u64) Stop!void {
+    put_u32(out, 0)?
+    put_u16(out, VERSION)?
+    put_u8(out, ADDRESS_SIZE)?
+    put_u8(out, 0)?
+    let length_at = out.len()
+    put_u32(out, 0)?
+    put_u8(out, MIN_INSTRUCTION_LENGTH)?
+    put_u8(out, MAX_OPS_PER_INSTRUCTION)?
+    put_u8(out, DEFAULT_IS_STMT)?
+    put_u8(out, LINE_BASE.truncate(u8))?
+    put_u8(out, LINE_RANGE.truncate(u8))?
+    put_u8(out, OPCODE_BASE.truncate(u8))?
+    for count in &OPERAND_COUNTS { put_u8(out, count)? }
+    put_u8(out, 1)?
+    put_uleb(out, LNCT_PATH)?
+    put_uleb(out, FORM_LINE_STRP)?
+    put_uleb(out, names.dirs.len() as u64)?
+    for offset in names.dirs.as_slice() {
+        refs.put_offset(out, .DebugLineStr, strings_at + offset as u64)?
+    }
+    put_u8(out, 2)?
+    put_uleb(out, LNCT_PATH)?
+    put_uleb(out, FORM_LINE_STRP)?
+    put_uleb(out, LNCT_DIRECTORY_INDEX)?
+    put_uleb(out, FORM_UDATA)?
+    put_uleb(out, names.files_name.len() as u64)?
+    for (at, offset) in names.files_name.as_slice().enumerate() {
+        refs.put_offset(out, .DebugLineStr, strings_at + offset as u64)?
+        put_uleb(out, *(names.files_dir.get(at) ?? &0) as u64)?
+    }
+    patch_u32(out, length_at, (out.len() - length_at - 4).truncate(u32))
+    Ok()
+}
+
+// The sequence of one function: its address, its rows, its end.
+fn sequence(table: &Table, f: &Func, file: u32, refs: &mut Refs, out: &mut List(u8)) Stop!void {
+    put_u8(out, 0)?
+    put_uleb(out, 9)?
+    put_u8(out, LNE_SET_ADDRESS)?
+    refs.put_code_address(out, f.code_at)?
+    var regs = Regs { addr: 0, line: 1, col: 0, file: 1 }
+    let rows = table.lines_of(f)
+    let first_at = if rows.get(0) is Some(row) { row.offset } else { f.size.truncate(u32) }
+    if first_at > 0 {
+        row(out, &mut regs, &LineRow { offset: 0, line: f.line, col: f.col }, file)?
+    }
+    for (at, each) in rows.enumerate() {
+        // A later row at the same offset replaces this one.
+        if rows.get(at + 1) is Some(next) and next.offset == each.offset { continue }
+        row(out, &mut regs, &each, file)?
+    }
+    put_u8(out, LNS_ADVANCE_PC)?
+    put_uleb(out, (f.size.truncate(u32) - regs.addr) as u64)?
+    put_u8(out, 0)?
+    put_uleb(out, 1)?
+    put_u8(out, LNE_END_SEQUENCE)
+}
+
+// One row: the registers it changes, then a special opcode or an advance and a copy.
+fn row(out: &mut List(u8), regs: &mut Regs, at: &LineRow, file: u32) Stop!void {
+    if regs.file != file {
+        put_u8(out, LNS_SET_FILE)?
+        put_uleb(out, file as u64)?
+        regs.file = file
+    }
+    if regs.col != at.col {
+        put_u8(out, LNS_SET_COLUMN)?
+        put_uleb(out, at.col as u64)?
+        regs.col = at.col
+    }
+    let lines = at.line as i64 - regs.line
+    let bytes = (at.offset - regs.addr) as u64
+    let special = special_opcode(lines, bytes)
+    if special is Some(opcode) {
+        put_u8(out, opcode)?
+    } else {
+        if lines != 0 {
+            put_u8(out, LNS_ADVANCE_LINE)?
+            put_sleb(out, lines)?
+        }
+        if bytes != 0 {
+            put_u8(out, LNS_ADVANCE_PC)?
+            put_uleb(out, bytes)?
+        }
+        put_u8(out, LNS_COPY)?
+    }
+    regs.line = at.line as i64
+    regs.addr = at.offset
+    Ok()
+}
+
+// The special opcode that advances the line by `lines` and the address by `bytes`, when one does.
+fn special_opcode(lines: i64, bytes: u64) ?u8 {
+    let step = lines - LINE_BASE
+    if step < 0 or step >= LINE_RANGE.truncate(i64) { return None }
+    let opcode = step.truncate(u64) + LINE_RANGE * bytes + OPCODE_BASE
+    if opcode > 255 { None } else { Some(opcode.truncate(u8)) }
+}
