@@ -1,0 +1,110 @@
+// driver.build.link_test: which vendored archives a link takes, against a made-up cache.
+//
+// Exports nothing.
+
+import backend.link.plan.Root
+import backend.link.plan.Vendored
+import base.testctx.TestCtx
+import driver.build.link.find_vendored
+import driver.build.toolchain.find_archives
+import driver.build.toolchain.vendor_of
+import std.fs.TempDir
+import std.heap
+import std.testing
+
+const LIBC_LIB: []u8 = "cache/llvm-libc-x86_64-aaaa/lib"
+
+// A cache of two builds of the pinned aws-lc, a newer version, another architecture, and a blake2
+// entry without its archive; returns the path of the C library's `lib` directory.
+fn make_cache(env: &Env, dir: &TempDir, alloc: Allocator) !List(u8) {
+    let fs = env.fs()
+    for rel in [
+        LIBC_LIB,
+        "cache/awslc-5.14.0-x86_64-1111/lib",
+        "cache/awslc-5.14.0-x86_64-2222/lib",
+        "cache/awslc-9.0.0-x86_64-9999/lib",
+        "cache/awslc-5.14.0-aarch64-ffff/lib",
+        "cache/blake2-20190724-x86_64-3333/lib",
+    ] {
+        let path = dir.join(alloc, rel)?
+        defer path.deinit()
+        fs.create_dir_all(path.as_slice())?
+    }
+    for entry in [
+        "cache/awslc-5.14.0-x86_64-1111",
+        "cache/awslc-5.14.0-x86_64-2222",
+        "cache/awslc-9.0.0-x86_64-9999",
+        "cache/awslc-5.14.0-aarch64-ffff",
+    ] {
+        for archive in ["/lib/libcrypto.a", "/lib/libssl.a"] {
+            defer var name = List(u8).init(alloc)
+            name.extend_from_slice(entry)?
+            name.extend_from_slice(archive)?
+            let path = dir.join(alloc, name.as_slice())?
+            defer path.deinit()
+            fs.write_file(path.as_slice(), "!<arch>\n")?
+        }
+    }
+    dir.join(alloc, LIBC_LIB)
+}
+
+test "the archive is the pinned version's, the last build by name" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    let libc = make_cache(env, &dir, alloc)?
+    defer libc.deinit()
+    defer var arena = heap.Arena.init(alloc)?
+    let crypto = vendor_of("crypto") ?? return Err(testing.fail("no crypto vendor"))
+    let found = find_archives(env, arena.allocator(), libc.as_slice(), crypto)?
+    testing.expect_eq(usize, 1, found.len)?
+    testing.expect_eq(
+        []u8,
+        "awslc-5.14.0-x86_64-2222/lib/libcrypto.a",
+        *(found.get(0) ?? return Err(testing.fail("no archive"))),
+    )?
+    let ssl = vendor_of("ssl") ?? return Err(testing.fail("no ssl vendor"))
+    let both = find_archives(env, arena.allocator(), libc.as_slice(), ssl)?
+    testing.expect_eq(usize, 2, both.len)?
+    testing.expect_eq(
+        []u8,
+        "awslc-5.14.0-x86_64-2222/lib/libcrypto.a",
+        *(both.get(1) ?? return Err(testing.fail("no archive"))),
+    )?
+    let blake2 = vendor_of("blake2") ?? return Err(testing.fail("no blake2 vendor"))
+    testing.expect_eq(
+        usize,
+        0,
+        find_archives(env, arena.allocator(), libc.as_slice(), blake2)?.len,
+    )?
+}
+
+test "a link takes the archives of the libraries the program names, once each" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    let libc = make_cache(env, &dir, alloc)?
+    defer libc.deinit()
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var arena = heap.Arena.init(alloc)?
+    defer var none = List(Vendored).init(alloc)
+    find_vendored(&ctx, env, arena.allocator(), libc.as_slice(), &["m", "pthread"], &mut none)?
+    testing.expect_eq(usize, 0, none.len())?
+    defer var named = List(Vendored).init(alloc)
+    find_vendored(
+        &ctx,
+        env,
+        arena.allocator(),
+        libc.as_slice(),
+        &["m", "crypto", "blake2", "crypto"],
+        &mut named,
+    )?
+    testing.expect_eq(usize, 1, named.len())?
+    let crypto = named.get(0) ?? return Err(testing.fail("no library"))
+    testing.expect_eq([]u8, "crypto", crypto.name)?
+    testing.expect_eq(usize, 1, crypto.archives.len)?
+    let archive = crypto.archives.get(0) ?? return Err(testing.fail("no archive"))
+    testing.expect(archive.root == Root.Deps)?
+    testing.expect_eq([]u8, "awslc-5.14.0-x86_64-2222/lib/libcrypto.a", archive.rel)?
+}

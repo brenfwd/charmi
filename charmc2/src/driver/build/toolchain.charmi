@@ -1,6 +1,7 @@
 // driver.build.toolchain: where the target's C library comes from.
 //
-// Exports, each imported by name (`import driver.build.toolchain.find_libc`): `find_libc`.
+// Exports, each imported by name (`import driver.build.toolchain.find_libc`): `find_libc`, `cache_of`,
+// `Vendor`, `VENDORS`, `vendor_of`, `find_archives`.
 //
 // LLVM-libc's `lib` directory for x86-64: `$CHARMI_LLVM_LIBC` (the entry's root, `lib` below it),
 // else the newest x86-64 entry with start-up objects of the cache `tools/llvm_libc_build.py`
@@ -57,34 +58,78 @@ fn existing(env: &Env, alloc: Allocator, parts: [][]u8) AllocError!?List(u8) {
     Ok(None)
 }
 
-/// The path of aws-lc's `libcrypto.a` for x86-64, relative to the cache that holds the C library
-/// whose `lib` directory is `libc` (the entries sit side by side: `awslc-VERSION-x86_64-HASH`); the
-/// last entry by name with the archive wins.  Empty when no entry has one.
-pub fn find_crypto_archive(env: &Env, alloc: Allocator, libc: []u8) !List(u8) {
-    var best = List(u8).init(alloc)
-    errdefer best.deinit()
-    let cache = cache_of(libc) ?? return Ok(best)
-    var dir = env.fs().read_dir(cache).ok() ?? return Ok(best)
+/// A vendored static library `@link` names (`third_party/deps.toml`): its cache entry
+/// (`NAME-VERSION-x86_64-HASH`, `entry` is the part before the hash, so the entry is the one the pinned
+/// version built) and its archives, relative to the entry, in link order.
+pub const Vendor = struct {
+    pub link: []u8,
+    pub entry: []u8,
+    pub archives: [][]u8,
+}
+
+const CRYPTO: [1][]u8 = ["/lib/libcrypto.a"]
+const SSL: [2][]u8 = ["/lib/libssl.a", "/lib/libcrypto.a"]
+const BLAKE2: [1][]u8 = ["/lib/libblake2.a"]
+const LZ4: [1][]u8 = ["/lib/liblz4.a"]
+const SQLITE: [1][]u8 = ["/lib/libsqlite3.a"]
+const TURBOJPEG: [1][]u8 = ["/lib/libturbojpeg.a"]
+const IWASM: [1][]u8 = ["/lib/libiwasm.a"]
+
+/// The vendored libraries; `tests/pinned_deps.py` checks the versions against `third_party/deps.toml`.
+pub const VENDORS: [7]Vendor = [
+    Vendor { link: "crypto", entry: "awslc-5.14.0-x86_64-", archives: &CRYPTO },
+    Vendor { link: "ssl", entry: "awslc-5.14.0-x86_64-", archives: &SSL },
+    Vendor { link: "blake2", entry: "blake2-20190724-x86_64-", archives: &BLAKE2 },
+    Vendor { link: "lz4", entry: "lz4-1.10.0-x86_64-", archives: &LZ4 },
+    Vendor { link: "sqlite3", entry: "sqlite-3.54.1-x86_64-", archives: &SQLITE },
+    Vendor { link: "turbojpeg", entry: "libjpeg-turbo-2.1.5.1-x86_64-", archives: &TURBOJPEG },
+    Vendor { link: "iwasm", entry: "wamr-2.4.6-x86_64-", archives: &IWASM },
+]
+
+/// The vendored library `@link(link)` names.
+pub fn vendor_of(link: []u8) ?&Vendor {
+    for (i, v) in VENDORS.enumerate() { if v.link == link { return VENDORS.get(i) } }
+    None
+}
+
+/// The entry of `vendor` in the cache that holds the C library whose `lib` directory is `libc` (the
+/// entries sit side by side): the last by name among those that have all its archives.  The paths of
+/// its archives relative to the cache, in `alloc` (an arena: nothing frees them); empty when the cache
+/// has no such entry.
+pub fn find_archives(env: &Env, alloc: Allocator, libc: []u8, vendor: &Vendor) ![][]u8 {
+    let cache = cache_of(libc) ?? return Ok(&[])
+    var dir = env.fs().read_dir(cache).ok() ?? return Ok(&[])
+    defer var best = List(u8).init(alloc)
     errdefer dir.close()
     while dir.next()? is Some(entry) {
         let name = entry.name()
-        if not mem.starts_with(u8, name, "awslc-") or
-            mem.index_of_slice(u8, name, "-x86_64-") is None {
-            continue
-        }
-        if best.as_slice() >= name { continue }
-        let archive = existing(env, alloc, &[cache, "/", name, CRYPTO_ARCHIVE])? ?? continue
-        archive.deinit()
+        if not mem.starts_with(u8, name, vendor.entry) or best.as_slice() >= name { continue }
+        if not has_all(env, alloc, cache, name, vendor.archives)? { continue }
         best.clear()
         best.extend_from_slice(name)?
     }
     dir.close()?
-    if best.len() > 0 { best.extend_from_slice(CRYPTO_ARCHIVE)? }
-    Ok(best)
+    if best.len() == 0 { return Ok(&[]) }
+    var found = List([]u8).init(alloc)
+    errdefer found.deinit()
+    for archive in vendor.archives {
+        var rel = List(u8).init(alloc)
+        errdefer rel.deinit()
+        rel.extend_from_slice(best.as_slice())?
+        rel.extend_from_slice(archive)?
+        found.push(rel.leak())?
+    }
+    Ok(found.leak())
 }
 
-// The archive's place inside an entry.
-const CRYPTO_ARCHIVE: []u8 = "/lib/libcrypto.a"
+// True when every archive is in the entry `name` of `cache`.
+fn has_all(env: &Env, alloc: Allocator, cache: []u8, name: []u8, archives: [][]u8) !bool {
+    for archive in archives {
+        let file = existing(env, alloc, &[cache, "/", name, archive])? ?? return Ok(false)
+        file.deinit()
+    }
+    Ok(true)
+}
 
 /// The cache directory of a C library's `lib` directory `libc` (`CACHE/ENTRY/lib`).
 pub fn cache_of(libc: []u8) ?[]u8 {
