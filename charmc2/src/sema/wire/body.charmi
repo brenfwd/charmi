@@ -50,6 +50,7 @@ import sema.tt.tree.Tree
 import sema.wire.checked.checked
 import std.sync.Atomic
 import types.facts.Table
+import types.key.NominalKey
 import types.key.NominalKind
 import types.key.TypeId
 
@@ -95,16 +96,22 @@ fn listed(sets: []SetMembers, ty: TypeId) bool {
     false
 }
 
+// The nominal error set a node of type `ty` carries (`ty` itself, or the error side of an error union), with its key.
+fn set_of(db: &Db(Host), ty: TypeId) ?(TypeId, NominalKey) {
+    let pool = db.host().pool
+    let held = match pool.type_key(ty) {
+        .ErrorUnion(sides) => sides.err,
+        _ => ty,
+    }
+    let .Nominal(nominal) = pool.type_key(held) else { return None }
+    if nominal.kind == NominalKind.ErrorSet { Some((held, nominal)) } else { None }
+}
+
 // The members of every inferred error set the tree's types mention, each set once.
 fn error_sets(db: &Db(Host), tree: &Tree, out: &mut List(SetMembers)) Stop!void {
     for id in tree.node_ids() {
-        let pool = db.host().pool
-        let ty = match pool.type_key(tree.ty(id)) {
-            .ErrorUnion(sides) => sides.err,
-            _ => tree.ty(id),
-        }
-        let .Nominal(nominal) = pool.type_key(ty) else { continue }
-        if nominal.kind != NominalKind.ErrorSet or listed(out.as_slice(), ty) { continue }
+        let Some((ty, nominal)) = set_of(db, tree.ty(id)) else { continue }
+        if listed(out.as_slice(), ty) { continue }
         let members = db.get(ErrorSet, set_item(db.host(), &nominal)?)?.members
         out.push(SetMembers { set: ty, members })?
     }
@@ -142,6 +149,9 @@ fn head_of(db: &Db(Host), key: Item) Stop!(DeclId, Attrs) {
             Ok((decl, attrs))
         },
         .Instance(id) => {
+            let template = db.host().pool.instance_key(id).template
+            // A constant made for a type function's arguments is a plain nullary function.
+            if db.host().decl_map.kind(template) == Some(.Const) { return Ok((template, attrs)) }
             let sig = db.get(Instance, InstanceKey.from(id))?.sig
             attrs.conv = sig.conv
             attrs.unsafe_fn = sig.is_unsafe
@@ -222,6 +232,18 @@ pub fn fill_facts(db: &Db(Host), facts: &mut Table, tree: &Tree, temp: Allocator
     for id in tree.pat_ids() { ensure_facts(db, facts, tree.pat_ty(id), temp)? }
     for id in tree.local_ids() { ensure_facts(db, facts, tree.local(id).ty, temp)? }
     for id in tree.body_ids() { ensure_facts(db, facts, tree.body(id).result, temp)? }
+    for id in tree.node_ids() { ensure_member_facts(db, facts, tree.ty(id), temp)? }
+    Ok()
+}
+
+// Defines the types an inferred set's members name (the enum a variant comes from, its payload): the set's own
+// shape does not mention them, but widening into the set reads them.
+fn ensure_member_facts(db: &Db(Host), facts: &mut Table, ty: TypeId, temp: Allocator) Stop!void {
+    let Some((_, nominal)) = set_of(db, ty) else { return Ok() }
+    for member in db.get(ErrorSet, set_item(db.host(), &nominal)?)?.members {
+        ensure_facts(db, facts, member.source, temp)?
+        if member.payload is Some(payload) { ensure_facts(db, facts, payload, temp)? }
+    }
     Ok()
 }
 
