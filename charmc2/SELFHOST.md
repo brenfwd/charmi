@@ -141,7 +141,19 @@ fixtures do not (`sema/entry/TODO.md`).  Modules passing in full: 0 of the 17 fi
    `let f = fn |&k| (v: u32) u32 { v + k }` in a plain program); slots on `sema.decl.sig: the signature of a
    declaration that is no function`; 3 files (kept, pin, racekit, testctx) hold no test.  Also seen:
    `expect_eq([]u8, ..)` links with an undefined `fits`.
-3. `TempDir` fixtures (36 tests in charmc2/src, `test_arguments`): not started.
+   then rw-macroq2 fixed: names of an argument's types in expansions (`Site.module` per token), `T.MAX`/`T.MIN` bind as `T` in an
+   untyped `let`, `Run(P).size` (members of a type function's result), a variant operand takes the other side's type
+   (`x == Some(5)`), `&List(T)`/`&String` to a slice, integer casts of constants fold (`i.truncate(u32)`), a `comptime for` that
+   returns ends its block (dead code after it is not checked), `D.from(..)` in unrolled compile-time code.  Base sweep now: 0 of
+   17 pass (4 have no tests); what stops them, by count: `==` of options/tuples/structs is miscompiled (lowering emits a raw
+   `Binary Eq`: native false, interp ICE "a vector operation on a value of no vector type"; the derived `eql` has a signature
+   but no body; id, ctx, decl, hash, symbols, table); `?` of `AllocError` into `Stop!`/`EscapeError!` (`@from` lift: bytes,
+   pile, slots, stop, text); `T0003` closures (counted, pile); "sig: a declaration that is no function" (once, store, typed);
+   `facts.Table` (bitset); "lir.lower: a frozen object the names table does not have" (sym); `T0007` `type` has no fields
+   (slots); "a computed compile-time message" (hash).  `children`/`as_binary`/`as_call` of a statement or an item are still
+   stubs (`sema/macro/TODO.md`; the parser has no statement or item fragment).  Probe with `CHARMI_NO_CACHE=1`: a cache keyed by
+   file name replays an old ICE.
+3. `TempDir` fixtures (36 tests in charmc2/src, `test_arguments`).
 
 A file with no `test` block reports "a file outside every source root" instead of "no tests" (`report_stop` when
 `build()` stops without a reason): fix with the reason of a zero-test table.
