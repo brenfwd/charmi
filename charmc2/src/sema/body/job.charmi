@@ -147,6 +147,9 @@ import base.sym.Sym
 import sema.body.answers.DeclSites
 import sema.body.assumed.assume_asserted_free
 import sema.body.block.type_of
+import sema.body.defers.Release
+import sema.body.defers.release_call
+import sema.body.defers.release_of
 import sema.body.dispatch.BodyChecker
 import sema.body.names.fn_type
 import sema.body.region.run_region
@@ -171,6 +174,7 @@ import sema.ctx.expect.Why
 import sema.ctx.frames.BodyFrame
 import sema.ctx.frames.ResultForm
 import sema.decl.sig.inferred
+import sema.decl.test_fixture.fixture_of
 import sema.decl.written.module_of
 import sema.errset.shape.is_inferred_set
 import sema.errset.shape.result_of
@@ -192,6 +196,8 @@ import sema.query.db.Db
 import sema.query.engine.Engine
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
+import sema.tt.node.Block
+import sema.tt.node.Defer
 import sema.tt.tree.Body
 import sema.tt.tree.Local
 import sema.tt.tree.Tree
@@ -878,6 +884,41 @@ fn comptime_body(@noescape cx: &mut Cx, decl: DeclId, core: Node) Stop!Body {
     })
 }
 
+// The root of a test: the body, run with the fixtures among the parameters released after it, in reverse
+// order of the parameters, also when it fails (10.3.2 rule 4: `defer testing.teardown(T, x)`).
+fn test_root(
+    @noescape cx: &mut Cx,
+    body: Node,
+    result: TypeId,
+    nodes: []Node,
+    params: Run(LocalId),
+) Stop!NodeId {
+    let want = Expect.init(result, Why.rule(.Tail))
+    cx.enter_body(BodyFrame.init(want, ResultForm.InferredSet, None))?
+    let inner = cx.block(body, want)?
+    defer var stmts = List(NodeId).init(cx.scratch())
+    var rest = params.iter()
+    for param in nodes {
+        let local = rest.next() ?? break
+        let ty = cx.tree().local(local).ty
+        if fixture_of(cx.db(), ty)? is None { continue }
+        let Release.Method(release) = release_of(cx, ty)? else { continue }
+        let Some(call) = release_call(cx, param, param, local, release)? else { continue }
+        stmts.push(cx.node(VOID, param, .Defer(Defer { body: call, on_error: false }))?)?
+    }
+    let root = if stmts.len() == 0 {
+        inner
+    } else {
+        cx.node(cx.tree().ty(inner), body, .Block(Block {
+            stmts: stmts.as_slice(),
+            tail: Some(inner),
+            is_unsafe: false
+        }))?
+    }
+    _ = cx.leave_body()?
+    Ok(root)
+}
+
 // A test block: its parameters and its body, of type `!void`.
 fn test_body(@noescape cx: &mut Cx, decl: DeclId, core: Node) Stop!Body {
     let syn = cx.source().syntax
@@ -890,7 +931,7 @@ fn test_body(@noescape cx: &mut Cx, decl: DeclId, core: Node) Stop!Body {
     defer var nodes = List(Node).init(cx.scratch())
     if view.params() is Some(written) { for param in written.iter() { nodes.push(param)? } }
     let params = bind_params(cx, nodes.as_slice(), false, true, 0)?
-    let root = body_root(cx, body, result, ResultForm.InferredSet)?
+    let root = test_root(cx, body, result, nodes.as_slice(), params)?
     let sig = cx.db().get(Signature, DeclKey.from(decl))?
     let Some(ty) = fn_type(cx.ctx(), cx.host().decls, cx.host().pool, sig)? else {
         return Err(cx.unimplemented("a test with a parameter of no known type"))

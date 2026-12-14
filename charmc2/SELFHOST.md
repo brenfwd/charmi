@@ -153,7 +153,26 @@ fixtures do not (`sema/entry/TODO.md`).  Modules passing in full: 0 of the 17 fi
    (slots); "a computed compile-time message" (hash).  `children`/`as_binary`/`as_call` of a statement or an item are still
    stubs (`sema/macro/TODO.md`; the parser has no statement or item fragment).  Probe with `CHARMI_NO_CACHE=1`: a cache keyed by
    file name replays an old ICE.
-3. `TempDir` fixtures (36 tests in charmc2/src, `test_arguments`).
+3. `TempDir` fixtures (rw-ckgaps2): a parameter whose type declares `test_fixture(t: &mut testing.Context) !Self`
+   is built after the `Env` parameters (`testing.fixture`), released by its `deinit` in reverse order, and a
+   failing fixture ends the test with its error (`sema/entry/tests.charmi`, `sema/decl/test_fixture.charmi`).
+   `test "dir" (dir: TempDir) { .. }` runs and removes its `/tmp/charmi-test-*` directory.  Fixed on the way
+   (each in `sema/body/fixtures/fixture_gaps` or the two programs in `driver/build/build_test.charmi`): a
+   `void` payload place (`Ok(v)` of `E!void` in a generic `match`), the length of a `const X: []u8` (`X[i & 15]`
+   proven), a slice's `.ptr` read no longer un-tracks the slice beside `get_mut` (`ranges.terms.mark_untracked`),
+   `slice_mut` (row), a widened linear result consumed on its error path, a type function's static member that names
+   its parameter (`Self.fits(n)`, now a generic call), `Some({})` (an empty raw group is the void value), an
+   integer into a `Range` of it (`ToRange`, proven by the range analysis, P0002), `Err(.Name)` in an inferred set
+   (the one variant of that name the body took in), `==` of options, error unions, tuples, structs and enums with
+   payloads (lowered part by part: the `vector operation` ICE and a wrong runtime answer), a method named like a
+   private field (`dir.path()`), `Err` arms on an inferred set.  Base sweep after that: still 0 of 21 files pass
+   (11 on the macro API; id: `NodeId.MAX` is no associated item; ctx `facts.Table: a type that was not defined`;
+   hash `items without syntax` in `expect_eq`; slots `sema.decl.sig: ... no function`; decl T0203 on the
+   `let (a, b) = x? ?? return Err(.Bug)` tuple patterns).  `driver/cache/store_test` stops first on `T.size` of an
+   `extern` struct (`b2.blake2b_state.size`), `0 -% 1` as an argument of a `comptime T: type` call and `for e in
+   found.entries.as_slice()` over linear elements (L0106).  Open: a program of 14 `if`s over `==` of options with a
+   `const` computed by one of the calls ends with "a query's result changed although nothing it read did"
+   (`sema/query/db.recompute`; remove any one line and it passes).
 
 A file with no `test` block reports "a file outside every source root" instead of "no tests" (`report_stop` when
 `build()` stops without a reason): fix with the reason of a zero-test table.
