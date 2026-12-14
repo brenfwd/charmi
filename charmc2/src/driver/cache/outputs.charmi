@@ -1,0 +1,208 @@
+// driver.cache.outputs: the entries that hold what a step printed or wrote: a test's verdict, a
+// shard's object, a whole build's replay.
+//
+// Exports, each imported by name (`import driver.cache.outputs.ShardEntry`): `TestVerdict`,
+// `Frame`, `ShardEntry`, `OutputFile`, `BuildEntry`, `is_relative_path` and the `encode_*` /
+// `decode_*` of each.
+//
+// The forms (see `driver.cache.entry` for the frame and the rules every decoder follows):
+//
+//     test verdict   blob output (a cached verdict is a pass; only passes are kept)
+//     shard          blob object, u32 count, then per function blob symbol, u64 frame bytes, the
+//                    functions strictly increasing by symbol
+//     build          u32 exit status, blob stdout, blob stderr (as rendered, with the diagnostics
+//                    in it), u32 count, then per written file blob path and blob contents, the
+//                    paths strictly increasing
+//
+// A path of a build is relative to the output directory and cannot leave it (no leading `/`, no
+// `\`, no `:`, no empty, `.` or `..` segment): the entry names nothing of the machine that made it,
+// so a copied cache directory replays in another checkout.
+
+import base.bytes
+import base.bytes.Cursor
+import base.stop.Stop
+import diag.keep.keep_text
+import driver.cache.entry
+import std.mem
+
+// What a counted item takes at least: a frame (two lengths, frame bytes) and a file (two lengths).
+const MIN_FRAME_BYTES: usize = 4 + 8
+const MIN_FILE_BYTES: usize = 4 + 4
+
+/// A test that passed, with what it printed.
+pub const TestVerdict = struct {
+    pub output: []u8,
+}
+
+/// The stack frame LLVM gave one function of a shard.
+pub const Frame = struct {
+    pub symbol: []u8,
+    pub bytes: u64,
+}
+
+/// What compiling one shard made.
+pub const ShardEntry = struct {
+    pub object: []u8,
+    /// Strictly increasing by symbol.
+    pub frames: []Frame,
+}
+
+/// One file a build wrote.
+pub const OutputFile = struct {
+    /// Relative to the output directory (`is_relative_path`).
+    pub path: []u8,
+    pub contents: []u8,
+}
+
+/// What a compile did, to be replayed.
+pub const BuildEntry = struct {
+    pub status: u32,
+    pub stdout: []u8,
+    pub stderr: []u8,
+    /// Strictly increasing by path.
+    pub files: []OutputFile,
+}
+
+/// Whether `path` stays below the directory it is joined to, on every system.
+pub fn is_relative_path(path: []u8) bool {
+    if path.len == 0 { return false }
+    var start: usize = 0
+    for (at, byte) in path.enumerate() {
+        if byte == b'\\' or byte == b':' or byte == 0 { return false }
+        if byte != b'/' { continue }
+        if not clean_segment(path.slice(start, at) ?? "") { return false }
+        start = at + 1
+    }
+    clean_segment(path.slice(start, path.len) ?? "")
+}
+
+// Whether a path segment is a name: not empty, not `.`, not `..`.
+fn clean_segment(segment: []u8) bool { segment.len != 0 and segment != "." and segment != ".." }
+
+// Whether `a` sorts before `b`.
+fn before(a: []u8, b: []u8) bool { mem.compare(u8, a, b) == .Less }
+
+/// Appends the verdict entry.
+pub fn encode_verdict(verdict: &TestVerdict, out: &mut List(u8)) Stop!void {
+    entry.begin(.TestVerdict, out)?
+    bytes.put_blob(out, verdict.output)
+}
+
+/// The verdict `encode_verdict` wrote, its output in `alloc`; `None` when `input` is not one.
+pub fn decode_verdict(alloc: Allocator, input: []u8) Stop!?TestVerdict {
+    let Some(opened) = entry.open(.TestVerdict, input) else { return Ok(None) }
+    var cursor = opened
+    let Some(output) = read_blob(alloc, &mut cursor)? else { return Ok(None) }
+    if not cursor.is_done() { return Ok(None) }
+    Ok(Some(TestVerdict { output }))
+}
+
+/// Appends the shard entry; false, with nothing appended, when the frames are not strictly
+/// increasing by symbol (the producer sorts them: LLVM reports them in a map's order).
+pub fn encode_shard(shard: &ShardEntry, out: &mut List(u8)) Stop!bool {
+    var previous: ?[]u8 = None
+    for frame in shard.frames {
+        if previous is Some(before_it) and not before(before_it, frame.symbol) { return Ok(false) }
+        previous = Some(frame.symbol)
+    }
+    entry.begin(.Shard, out)?
+    bytes.put_blob(out, shard.object)?
+    bytes.put_u32(out, shard.frames.len.truncate(u32))?
+    for frame in shard.frames {
+        bytes.put_blob(out, frame.symbol)?
+        bytes.put_u64(out, frame.bytes)?
+    }
+    Ok(true)
+}
+
+/// The shard `encode_shard` wrote, in `alloc`; `None` when `input` is not one.
+pub fn decode_shard(alloc: Allocator, input: []u8) Stop!?ShardEntry {
+    let Some(opened) = entry.open(.Shard, input) else { return Ok(None) }
+    var cursor = opened
+    let Some(object) = read_blob(alloc, &mut cursor)? else { return Ok(None) }
+    let Some(count) = cursor.count(MIN_FRAME_BYTES) else { return Ok(None) }
+    var frames = List(Frame).init_capacity(alloc, count)?
+    errdefer frames.deinit()
+    if not read_frames(alloc, &mut cursor, count, &mut frames)? or not cursor.is_done() {
+        frames.deinit()
+        return Ok(None)
+    }
+    Ok(Some(ShardEntry { object, frames: frames.leak() }))
+}
+
+// Reads `count` frames into `frames`; false when they are damaged or out of order.
+fn read_frames(
+    alloc: Allocator,
+    cursor: &mut Cursor,
+    count: usize,
+    frames: &mut List(Frame),
+) Stop!bool {
+    for _ in 0..count {
+        let Some(symbol) = read_blob(alloc, cursor)? else { return Ok(false) }
+        let Some(size) = cursor.u64() else { return Ok(false) }
+        if frames.last() is Some(last) and not before(last.symbol, symbol) { return Ok(false) }
+        frames.push(Frame { symbol, bytes: size })?
+    }
+    Ok(true)
+}
+
+/// Appends the build entry; false, with nothing appended, when a path is not relative and clean
+/// or the paths are not strictly increasing.
+pub fn encode_build(build: &BuildEntry, out: &mut List(u8)) Stop!bool {
+    var previous: ?[]u8 = None
+    for file in build.files {
+        if not is_relative_path(file.path) { return Ok(false) }
+        if previous is Some(before_it) and not before(before_it, file.path) { return Ok(false) }
+        previous = Some(file.path)
+    }
+    entry.begin(.Build, out)?
+    bytes.put_u32(out, build.status)?
+    bytes.put_blob(out, build.stdout)?
+    bytes.put_blob(out, build.stderr)?
+    bytes.put_u32(out, build.files.len.truncate(u32))?
+    for file in build.files {
+        bytes.put_blob(out, file.path)?
+        bytes.put_blob(out, file.contents)?
+    }
+    Ok(true)
+}
+
+/// The build `encode_build` wrote, in `alloc`; `None` when `input` is not one.
+pub fn decode_build(alloc: Allocator, input: []u8) Stop!?BuildEntry {
+    let Some(opened) = entry.open(.Build, input) else { return Ok(None) }
+    var cursor = opened
+    let Some(status) = cursor.u32() else { return Ok(None) }
+    let Some(stdout) = read_blob(alloc, &mut cursor)? else { return Ok(None) }
+    let Some(stderr) = read_blob(alloc, &mut cursor)? else { return Ok(None) }
+    let Some(count) = cursor.count(MIN_FILE_BYTES) else { return Ok(None) }
+    var files = List(OutputFile).init_capacity(alloc, count)?
+    errdefer files.deinit()
+    if not read_files(alloc, &mut cursor, count, &mut files)? or not cursor.is_done() {
+        files.deinit()
+        return Ok(None)
+    }
+    Ok(Some(BuildEntry { status, stdout, stderr, files: files.leak() }))
+}
+
+// Reads `count` files into `files`; false when they are damaged, unclean or out of order.
+fn read_files(
+    alloc: Allocator,
+    cursor: &mut Cursor,
+    count: usize,
+    files: &mut List(OutputFile),
+) Stop!bool {
+    for _ in 0..count {
+        let Some(path) = read_blob(alloc, cursor)? else { return Ok(false) }
+        let Some(contents) = read_blob(alloc, cursor)? else { return Ok(false) }
+        if not is_relative_path(path) { return Ok(false) }
+        if files.last() is Some(last) and not before(last.path, path) { return Ok(false) }
+        files.push(OutputFile { path, contents })?
+    }
+    Ok(true)
+}
+
+// The next blob, copied into `alloc`.
+fn read_blob(alloc: Allocator, cursor: &mut Cursor) Stop!?[]u8 {
+    let Some(blob) = cursor.blob() else { return Ok(None) }
+    Ok(Some(keep_text(alloc, blob)?))
+}

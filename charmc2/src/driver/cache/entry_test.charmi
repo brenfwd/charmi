@@ -1,0 +1,412 @@
+// driver.cache.entry_test: the byte forms of every entry kind: each reads back what was written, the
+// same value gives the same bytes, and damage (a cut, a flipped bit, a wrong frame) is a refusal that
+// never traps.  Nothing here is part of the compiler.
+
+import analysis.borrow.summary.Reach
+import analysis.borrow.summary.Summary
+import backend.lir.inst.SymbolId
+import backend.native.sink.LineRow
+import backend.native.sink.Reloc
+import backend.native.sink.RelocTarget
+import backend.native.sink.Unwind
+import backend.native.sink.UnwindRow
+import base.bytes
+import base.ctx.Scratch
+import base.stop.Stop
+import cir.ids.InstId
+import cir.side.Defers
+import cir.side.Proof
+import cir.side.Proofs
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Edit
+import diag.diagnostic.Fix
+import diag.diagnostic.Label
+import diag.diagnostic.LineAt
+import diag.diagnostic.Pos
+import driver.cache.cache.Kind
+import driver.cache.code
+import driver.cache.code.CodeEntry
+import driver.cache.entry
+import driver.cache.function
+import driver.cache.function.FunctionEntry
+import driver.cache.outputs
+import driver.cache.outputs.BuildEntry
+import driver.cache.outputs.Frame
+import driver.cache.outputs.OutputFile
+import driver.cache.outputs.ShardEntry
+import driver.cache.outputs.TestVerdict
+import source.files.FileId
+import source.span.Span
+import std.testing
+import std.testing.expect
+
+// The instructions of the sample's `Deferred` groups that run: one in the first byte of the bits, one
+// at a byte boundary and the last of the 70.
+const RUNS: [3]usize = [3, 64, 69]
+const UNIVERSE: usize = 70
+
+// A diagnostic with every part present, relative to its declaration.
+fn sample_diagnostic(alloc: Allocator) Stop!Diagnostic {
+    var labels = List(Label(Pos)).init(alloc)
+    errdefer labels.deinit()
+    labels.push(Label(Pos) { at: Pos.rel(3, 9), text: "here" })?
+    var notes = List([]u8).init(alloc)
+    errdefer notes.deinit()
+    notes.push("a note")?
+    var edits = List(Edit(Pos)).init(alloc)
+    errdefer edits.deinit()
+    edits.push(Edit(Pos) { at: Pos.rel(3, 9), replacement: "there" })?
+    var fixes = List(Fix(Pos)).init(alloc)
+    errdefer fixes.deinit()
+    fixes.push(Fix(Pos) { title: "swap it", safety: .MaybeIncorrect, edits: edits.leak() })?
+    var lines = List(LineAt).init(alloc)
+    errdefer lines.deinit()
+    lines.push(LineAt.Own(4))?
+    Ok(Diagnostic {
+        code: .TypeMismatch,
+        severity: .Error,
+        rule: Some("a-rule"),
+        message: "mismatch {line 0}",
+        primary: Some(Label(Pos) { at: Pos.rel(0, 3), text: "" }),
+        labels: labels.leak(),
+        notes: notes.leak(),
+        help: Some("help text"),
+        fixes: fixes.leak(),
+        lines: lines.leak(),
+    })
+}
+
+// The same diagnostic with a position in a file, which has no byte form.
+fn absolute_diagnostic(alloc: Allocator) Stop!Diagnostic {
+    let relative = sample_diagnostic(alloc)?
+    Ok(Diagnostic {
+        code: relative.code,
+        severity: relative.severity,
+        rule: None,
+        message: "absolute",
+        primary: Some(Label(Pos) {
+            at: Pos.Abs(Span { file: FileId.MIN, lo: 1, hi: 2 }),
+            text: ""
+        }),
+        labels: relative.labels,
+        notes: relative.notes,
+        help: None,
+        fixes: relative.fixes,
+        lines: relative.lines,
+    })
+}
+
+fn sample_function(alloc: Allocator, last: Diagnostic) Stop!FunctionEntry {
+    let answers = [Proof.Proven, .Traps, .Reported, .Proven]
+    var proofs = Proofs.from_answers(alloc, &answers)?
+    errdefer proofs.deinit()
+    var defers = Defers.with_len(alloc, UNIVERSE)?
+    errdefer defers.deinit()
+    for n in RUNS { defers.set(InstId.try_from(n.truncate(u32)) ?? return Err(.Bug), .Run) }
+    var summary = Summary.init(alloc, 2)?
+    errdefer summary.deinit()
+    _ = summary.returns(0, Reach { deep: true })
+    var diagnostics = List(Diagnostic).init(alloc)
+    errdefer diagnostics.deinit()
+    diagnostics.push(sample_diagnostic(alloc)?)?
+    diagnostics.push(last)?
+    Ok(FunctionEntry { proofs, defers, summary, diagnostics })
+}
+
+// `value` as bytes; `alloc` is scratch.
+fn function_bytes(alloc: Allocator, value: &FunctionEntry) Stop![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    if not function.encode(alloc, value, &mut out)? { return Err(.Bug) }
+    Ok(out.leak())
+}
+
+// What `input` decodes to, encoded again; `None` when it is refused.
+fn function_again(alloc: Allocator, input: []u8) Stop!?[]u8 {
+    let Some(decoded) = function.decode(alloc, input)? else { return Ok(None) }
+    defer decoded.deinit()
+    Ok(Some(function_bytes(alloc, &decoded)?))
+}
+
+fn verdict_again(alloc: Allocator, input: []u8) Stop!?[]u8 {
+    let Some(decoded) = outputs.decode_verdict(alloc, input)? else { return Ok(None) }
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    outputs.encode_verdict(&decoded, &mut out)?
+    Ok(Some(out.leak()))
+}
+
+fn shard_again(alloc: Allocator, input: []u8) Stop!?[]u8 {
+    let Some(decoded) = outputs.decode_shard(alloc, input)? else { return Ok(None) }
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    if not outputs.encode_shard(&decoded, &mut out)? { return Err(.Bug) }
+    Ok(Some(out.leak()))
+}
+
+fn build_again(alloc: Allocator, input: []u8) Stop!?[]u8 {
+    let Some(decoded) = outputs.decode_build(alloc, input)? else { return Ok(None) }
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    if not outputs.encode_build(&decoded, &mut out)? { return Err(.Bug) }
+    Ok(Some(out.leak()))
+}
+
+fn code_again(alloc: Allocator, input: []u8) Stop!?[]u8 {
+    let Some(decoded) = code.decode(alloc, input)? else { return Ok(None) }
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    code.encode(&decoded, &mut out)?
+    Ok(Some(out.leak()))
+}
+
+// Every cut of `original`, every byte with each bit flipped, and a byte appended go through `again`
+// (decode, then encode): nothing traps, a prefix or an extension is refused, and what is accepted is
+// a form an encoder writes (so it encodes to the damaged bytes themselves).  Returns how many
+// damaged inputs were refused.
+fn damage(
+    alloc: Allocator,
+    original: []u8,
+    comptime Again: fn(Allocator, []u8) Stop!?[]u8,
+    again: Again,
+) !usize {
+    var scratch = Scratch.init(alloc)?
+    defer scratch.deinit()
+    let arena = scratch.allocator()
+    var refused: usize = 0
+    for cut in 0..original.len {
+        if again(arena, original.slice(0, cut) ?? "")? is Some(_) {
+            return Err(testing.fail("a cut form was accepted"))
+        }
+        refused += 1
+    }
+    defer var mutated = List(u8).init(arena)
+    mutated.extend_from_slice(original)?
+    for at in 0..original.len {
+        for bit in 0..8 {
+            if mutated.get_mut(at) is Some(byte) { *byte ^= 1u8 << bit.truncate(u8) }
+            if again(arena, mutated.as_slice())? is Some(back) {
+                if back != mutated.as_slice() {
+                    return Err(testing.fail("an accepted form is not canonical"))
+                }
+            } else {
+                refused += 1
+            }
+            if mutated.get_mut(at) is Some(byte) { *byte ^= 1u8 << bit.truncate(u8) }
+        }
+    }
+    mutated.push(0)?
+    if again(arena, mutated.as_slice())? is Some(_) {
+        return Err(testing.fail("a form with a byte appended was accepted"))
+    }
+    Ok(refused + 1)
+}
+
+test "diagnostics: a list reads back, an absolute position has no form and appends nothing" (
+    backing: Allocator,
+) {
+    var scratch = Scratch.init(backing)?
+    defer scratch.deinit()
+    let alloc = scratch.allocator()
+    let relative = sample_diagnostic(alloc)?
+    defer var out = List(u8).init(alloc)
+    expect entry.put_diagnostics(alloc, &[relative, relative], &mut out)?
+    var cursor = bytes.Cursor.init(out.as_slice())
+    let Some(back) = entry.read_diagnostics(&mut cursor, alloc)? else {
+        return Err(testing.fail("the list was not read back"))
+    }
+    defer back.deinit()
+    expect back.len() == 2 and cursor.is_done()
+    defer var again = List(u8).init(alloc)
+    expect entry.put_diagnostics(alloc, back.as_slice(), &mut again)?
+    expect again.as_slice() == out.as_slice()
+    defer var nothing = List(u8).init(alloc)
+    expect not entry.put_diagnostics(alloc, &[relative, absolute_diagnostic(alloc)?], &mut nothing)?
+    expect nothing.len() == 0
+}
+
+test "function: the tables, summary and diagnostics read back; the bytes are canonical" (
+    backing: Allocator,
+) {
+    var scratch = Scratch.init(backing)?
+    defer scratch.deinit()
+    let alloc = scratch.allocator()
+    let value = sample_function(alloc, sample_diagnostic(alloc)?)?
+    defer value.deinit()
+    let first = function_bytes(alloc, &value)?
+    let second = function_bytes(alloc, &value)?
+    expect first == second
+    let Some(back) = function.decode(alloc, first)? else {
+        return Err(testing.fail("the entry was not read back"))
+    }
+    defer back.deinit()
+    expect back.proofs.as_slice() == value.proofs.as_slice()
+    expect back.defers.len() == UNIVERSE
+    var runs = back.defers.runs()
+    for want in RUNS { expect runs.next() == Some(want) }
+    expect runs.next() is None
+    expect back.summary.params.as_slice() == value.summary.params.as_slice()
+    expect back.diagnostics.len() == 2
+    expect function_bytes(alloc, &back)? == first
+}
+
+test "function: damage is refused and nothing traps" (backing: Allocator) {
+    var scratch = Scratch.init(backing)?
+    defer scratch.deinit()
+    let alloc = scratch.allocator()
+    let value = sample_function(alloc, sample_diagnostic(alloc)?)?
+    defer value.deinit()
+    let original = function_bytes(alloc, &value)?
+    expect damage(backing, original, function_again)? > original.len
+}
+
+test "function: a diagnostic with an absolute position is not encoded" (backing: Allocator) {
+    var scratch = Scratch.init(backing)?
+    defer scratch.deinit()
+    let alloc = scratch.allocator()
+    let value = sample_function(alloc, absolute_diagnostic(alloc)?)?
+    defer value.deinit()
+    defer var out = List(u8).init(alloc)
+    expect not function.encode(alloc, &value, &mut out)?
+    expect out.len() == 0
+}
+
+test "every kind refuses another kind's bytes and another format" (backing: Allocator) {
+    var scratch = Scratch.init(backing)?
+    defer scratch.deinit()
+    let alloc = scratch.allocator()
+    let value = sample_function(alloc, sample_diagnostic(alloc)?)?
+    defer value.deinit()
+    let good = function_bytes(alloc, &value)?
+    expect entry.open(.Function, good) is Some(_)
+    for kind in Kind.values() {
+        if kind != .Function { expect entry.open(kind, good) is None }
+    }
+    defer var wrong = List(u8).init(alloc)
+    wrong.extend_from_slice(good)?
+    if wrong.get_mut(0) is Some(format) { *format = entry.FORMAT + 1 }
+    expect entry.open(.Function, wrong.as_slice()) is None
+    expect function_again(alloc, wrong.as_slice())? is None
+}
+
+test "test verdict: output reads back, damage is refused" (backing: Allocator) {
+    var scratch = Scratch.init(backing)?
+    defer scratch.deinit()
+    let alloc = scratch.allocator()
+    defer var out = List(u8).init(alloc)
+    outputs.encode_verdict(&TestVerdict { output: "line 1\nline 2\n" }, &mut out)?
+    let Some(back) = outputs.decode_verdict(alloc, out.as_slice())? else {
+        return Err(testing.fail("the verdict was not read back"))
+    }
+    expect back.output == "line 1\nline 2\n"
+    expect damage(backing, out.as_slice(), verdict_again)? > out.len()
+}
+
+test "shard: object and frames read back; frames out of order are not encoded" (
+    backing: Allocator,
+) {
+    var scratch = Scratch.init(backing)?
+    defer scratch.deinit()
+    let alloc = scratch.allocator()
+    let frames = [Frame { symbol: "a", bytes: 16 }, Frame { symbol: "ab", bytes: 48 }]
+    let shard = ShardEntry { object: "\x7fELF object", frames: &frames }
+    defer var out = List(u8).init(alloc)
+    expect outputs.encode_shard(&shard, &mut out)?
+    let Some(back) = outputs.decode_shard(alloc, out.as_slice())? else {
+        return Err(testing.fail("the shard was not read back"))
+    }
+    expect back.object == shard.object and back.frames.len == 2
+    let Some(second) = back.frames.get(1) else { return Err(testing.fail("a frame is missing")) }
+    expect second.symbol == "ab" and second.bytes == 48
+    expect damage(backing, out.as_slice(), shard_again)? > out.len()
+    let unsorted = [Frame { symbol: "b", bytes: 1 }, Frame { symbol: "a", bytes: 2 }]
+    defer var none = List(u8).init(alloc)
+    expect not outputs.encode_shard(&ShardEntry { object: "", frames: &unsorted }, &mut none)?
+    expect none.len() == 0
+}
+
+test "build: status, streams and files read back; a path that leaves the directory has no form" (
+    backing: Allocator,
+) {
+    var scratch = Scratch.init(backing)?
+    defer scratch.deinit()
+    let alloc = scratch.allocator()
+    let files = [
+        OutputFile { path: "a.o", contents: "obj" },
+        OutputFile { path: "bin/app", contents: "exe" },
+    ]
+    let build = BuildEntry { status: 1, stdout: "out", stderr: "error: x\n", files: &files }
+    defer var out = List(u8).init(alloc)
+    expect outputs.encode_build(&build, &mut out)?
+    let Some(back) = outputs.decode_build(alloc, out.as_slice())? else {
+        return Err(testing.fail("the build was not read back"))
+    }
+    expect back.status == 1 and back.stdout == "out" and back.stderr == "error: x\n"
+    let Some(second) = back.files.get(1) else { return Err(testing.fail("a file is missing")) }
+    expect back.files.len == 2 and second.path == "bin/app"
+    expect damage(backing, out.as_slice(), build_again)? > out.len()
+    for path in ["/abs/a.o", "../a.o", "a/../b", "a//b", "a/", "", ".", "C:x", "a\\b"] {
+        let bad = [OutputFile { path, contents: "" }]
+        defer var none = List(u8).init(alloc)
+        expect not outputs.encode_build(
+            &BuildEntry { status: 0, stdout: "", stderr: "", files: &bad },
+            &mut none,
+        )?
+        expect none.len() == 0
+    }
+}
+
+test "build: a form whose path is absolute is refused on reading too" (backing: Allocator) {
+    var scratch = Scratch.init(backing)?
+    defer scratch.deinit()
+    let alloc = scratch.allocator()
+    defer var out = List(u8).init(alloc)
+    entry.begin(.Build, &mut out)?
+    bytes.put_u32(&mut out, 0)?
+    bytes.put_blob(&mut out, "")?
+    bytes.put_blob(&mut out, "")?
+    bytes.put_u32(&mut out, 1)?
+    bytes.put_blob(&mut out, "/etc/passwd")?
+    bytes.put_blob(&mut out, "x")?
+    expect outputs.decode_build(alloc, out.as_slice())? is None
+}
+
+test "code: bytes, relocations, unwind and line rows read back" (backing: Allocator) {
+    var scratch = Scratch.init(backing)?
+    defer scratch.deinit()
+    let alloc = scratch.allocator()
+    let sym = SymbolId.try_from(7) ?? return Err(.Bug)
+    let relocs = [
+        Reloc { offset: 1, kind: .X86Call32, to: RelocTarget.Symbol(sym), addend: -4 },
+        Reloc { offset: 9, kind: .Pc32, to: RelocTarget.TrapRoutine, addend: i64.MIN },
+    ]
+    let unwind = [
+        UnwindRow { offset: 1, change: Unwind.DefCfa(7, 16) },
+        UnwindRow { offset: 4, change: Unwind.Saved(6, -16) },
+        UnwindRow { offset: 5, change: Unwind.CfaRegister(6) },
+        UnwindRow { offset: 9, change: Unwind.Remember },
+        UnwindRow { offset: 12, change: Unwind.Restore },
+        UnwindRow { offset: 13, change: Unwind.CfaOffset(-8) },
+        UnwindRow { offset: 14, change: Unwind.Restored(6) },
+    ]
+    let lines = [LineRow { offset: 0, pos: 1 }, LineRow { offset: 6, pos: 2 }]
+    let entry_ = CodeEntry {
+        code: "ABCDE",
+        frame: 32,
+        relocs: &relocs,
+        unwind: &unwind,
+        lines: &lines
+    }
+    defer var out = List(u8).init(alloc)
+    code.encode(&entry_, &mut out)?
+    let Some(back) = code.decode(alloc, out.as_slice())? else {
+        return Err(testing.fail("the code was not read back"))
+    }
+    expect back.code == entry_.code and back.frame == 32
+    let Some(trap) = back.relocs.get(1) else { return Err(testing.fail("a relocation is missing")) }
+    expect back.relocs.len == 2 and trap.addend == i64.MIN and trap.to is .TrapRoutine
+    let Some(call) = back.relocs.get(0) else { return Err(testing.fail("a relocation is missing")) }
+    expect call.addend == -4
+    expect back.unwind.len == 7 and back.lines.len == 2
+    expect damage(backing, out.as_slice(), code_again)? > out.len()
+}

@@ -1,0 +1,93 @@
+// driver.cache.entry: the shared frame of every entry's bytes, and the diagnostics inside them.
+//
+// Exports, each imported by name (`import driver.cache.entry.begin`): `FORMAT`, `begin`, `open`,
+// `put_diagnostics`, `read_diagnostics`.
+//
+// An entry's payload (what `Cache.put` stores; the store adds its own checksum, kind and key) is
+//
+//     u8 FORMAT, u8 kind, then the fields of its kind (`function`, `outputs`, `code`)
+//
+// The forms are canonical: the same value gives the same bytes in every session and on every
+// machine, and a decoder refuses every byte string that no encoder writes (an unknown tag, a count
+// the rest cannot hold, trailing bytes, a path that is absolute), so `decode` then `encode` gives
+// the input back and damage is a miss, never a wrong hit.  Nothing in a form is an absolute path, a
+// session id or a time; where a value holds an id of the session (a symbol, a position) the form
+// holds what that id stands for or a number counted from the entry's own start.  Precedent: rustc's
+// incremental cache files (a version header, then the encoded query results, a stale or damaged file
+// is dropped whole) and Cargo's fingerprint files.
+//
+// The memory convention of the decoders: slices and texts of a decoded value are allocated in the
+// `alloc` the caller passes, which is meant to be an arena that lives as long as the value (the job's
+// scratch); a linear value that owns lists says so and is freed with `deinit`.
+
+import base.bytes
+import base.bytes.Cursor
+import base.stop.Stop
+import diag.codec
+import diag.diagnostic.Diagnostic
+import driver.cache.cache.Kind
+
+/// The first byte of every entry; raised when any entry's layout changes, so an older compiler's
+/// entries are misses.
+pub const FORMAT: u8 = 1
+
+// What each diagnostic takes at least: the length of its blob.
+const MIN_DIAGNOSTIC_BYTES: usize = 4
+
+/// Starts the entry of `kind` in `out`.
+pub fn begin(kind: Kind, out: &mut List(u8)) Stop!void {
+    out.push(FORMAT)?
+    out.push(kind as u8)?
+    Ok()
+}
+
+/// The reader over the fields of `input`, which must be an entry of `kind` of this format.
+pub fn open(kind: Kind, input: []u8) ?Cursor {
+    var cursor = Cursor.init(input)
+    if cursor.u8()? != FORMAT { return None }
+    if cursor.u8()? != kind as u8 { return None }
+    Some(cursor)
+}
+
+/// Appends `diagnostics`: a count, then each as a blob of its `diag.codec` bytes.  False, with
+/// nothing appended, when one has an absolute position and so no byte form: whoever caches
+/// diagnostics keeps them relative to their declaration.
+pub fn put_diagnostics(alloc: Allocator, diagnostics: []Diagnostic, out: &mut List(u8)) Stop!bool {
+    for d in diagnostics { if codec.is_absolute(&d) { return Ok(false) } }
+    bytes.put_u32(out, diagnostics.len.truncate(u32))?
+    for d in diagnostics {
+        var one = List(u8).init(alloc)
+        defer one.deinit()
+        if not codec.encode(&d, &mut one)? { return Err(.Bug) }
+        bytes.put_blob(out, one.as_slice())?
+    }
+    Ok(true)
+}
+
+/// The diagnostics `put_diagnostics` wrote, their texts in `alloc`; the list is in `alloc` too.
+/// `None` when the bytes are damaged.
+pub fn read_diagnostics(cursor: &mut Cursor, alloc: Allocator) Stop!?List(Diagnostic) {
+    let Some(count) = cursor.count(MIN_DIAGNOSTIC_BYTES) else { return Ok(None) }
+    var list = List(Diagnostic).init_capacity(alloc, count)?
+    errdefer list.deinit()
+    if not read_each(cursor, alloc, count, &mut list)? {
+        list.deinit()
+        return Ok(None)
+    }
+    Ok(Some(list))
+}
+
+// Reads `count` diagnostics into `list`; false when one is damaged.
+fn read_each(
+    cursor: &mut Cursor,
+    alloc: Allocator,
+    count: usize,
+    list: &mut List(Diagnostic),
+) Stop!bool {
+    for _ in 0..count {
+        let Some(one) = cursor.blob() else { return Ok(false) }
+        let Some(d) = codec.decode(one, alloc)? else { return Ok(false) }
+        list.push(d)?
+    }
+    Ok(true)
+}
