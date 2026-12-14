@@ -260,6 +260,19 @@ work inside `build`, overruns them); it is fingerprinted, saved and loaded; the 
 (a documented enum printed with `{}`, doc lengths through reflection), `caching_test` (a doc edit through a warm table),
 `stable_test` (round trip with a doc).
 
+Fixed (rw-meta): the three `meta.*` string intrinsics have evaluators (`sema/consteval/meta_text`, `meta_format`; `host.answer`): `name` is the
+diagnostic spelling of `T.name` seen from the evaluated declaration's module, `fmt` takes the `{:[[fill]<|>|^][+][0][width][x|X|b|o]}` forms with the
+installed compiler's C0101 words (label at the call: the literal's own span is not placed), `concat` joins.  `DeclSites` moved to `sema/decl/sites` (the
+evaluator needs it; `sema/body` imports it from there).  `T.private_fields` is answered (`sema/body/reflect`; `std.collections.base` reads it).  Tests:
+wire fixture `meta_text`, body fixture `reflect_members`, `build_test` "std.meta.text builds names ..".
+
+Stage-1 state after that: `charmc2 build src/main.charmi` stops at **"facts.Table: a type that was not defined"** compiling `base.symbols::Symbols.deinit`
+(`let Symbols { table, store } = self; table.deinit()`; repro: `match Symbols.init() { Ok(s) => s.deinit(), Err(_) => {} }` in `main`).  `Store`,
+`Atomic`, `Mutex`, `heap.page().free` alone are clean.  The type is `AppendTable([]u8, Sym)`, a `linear struct` a type function returns: `mem.disposable(T)`
+runs in the interpreter and reads its facts (`T.linear`, `T.satisfies`) from `Reach.facts`, but `cover_pool(.Answered)` leaves out a type whose shape is
+not answered yet.  Computing it there (`.Computing`) may close the cycle `facts.cover` documents, so the fix needs a design choice (compute the shapes of the
+type arguments a run passes to an instance, in `QueryHost.instance`/`Reach.close`, with a cycle guard) and is left for `sema/consteval`'s owner.
+
 Known, not caused here: after an edit that changes a `const N: usize = comptime { E.variants.len }` input,
 `--verify-cache` dies with "a query's result changed although nothing it read did" (the installed repro: add a variant
 to `E`; the same with the base commit).  Next stop of the stage-1 build: "compile-time builtins and reflection"
