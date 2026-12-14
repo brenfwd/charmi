@@ -169,3 +169,32 @@ N0001 on `TargetOs`:
   or the function (`build/analyze.charmi`): render them.
 - Open: `const ROWS: [_]T = [..]` used from a function of the body fixtures' harness reports "depends on itself" (the
   stand-in `const_value`; the driver builds it).
+- Done: a written type's expressions in region code (`@type_of(args)` as a type function's argument in a `fmt`
+  expansion) are checked in place (`body/region.leaf_value`), so `fmt(..)` and `println` with arguments type-check;
+  an expression check that stops no longer ends as "a region left open" (`body/job.expression_here`); a macro member
+  of an interface is no slot of a `dyn` view (`decl/typedecl`).
+- Done: an interface's default method is an instance `(decl, [.., Self])`: `Self` is the argument after the method's own
+  compile-time ones (`tyexpr/declared.member_self`).  `Writer.twice(&mut s, 1)` and a call inside another default method
+  (`self.write_all(..)`, `body/method.default_sibling_call`) make it (`body/generic_call.default_call`); a `dyn` method
+  table slot is filled by the same instance (`driver/build/compile.default_instance`).  `dyn I(value)` builds a view
+  (`body/view.view_value`).  Open: `W.method(x)` on a type-valued parameter or local is N0004 "no method on type `type`".
+- Done: the silent `failed` of `Formatted.write_to` was a constant of a type function's type (`const SHAPE = parsed(F).0`
+  read as `Self.SHAPE`): it was checked as a plain declaration, where the function's parameters are unbound, and
+  its report was lost.  `Self.N` on a type a type function made is now the instance `(N, the type's arguments)`
+  (`body/names.constant_item`; `body/job.check_here` checks it as a constant, `constant_body` binds the enclosing
+  parameters; `wire/body.head_of`).  A constant that is a type body keeps its plain declaration.  Found by marking each silent
+  `error_node` with its position (probe, removed): `cx.fail()` itself is by design silent when the failure's owner
+  reported it (an instance's signature, a default); the lost report here was the unbound parameter's.
+- Done: `@field(x, name)` with a name computed at compile time (`A.fields[i].name`, `body/builtin_calls.field_of`
+  via `region.leaf_value`); a field of a constant struct or tuple is a constant (`body/place.folded_field`: `sl.spec`
+  for a `comptime for` variable); a variant pattern written through a module path (`utf8.Piece.Valid(v)`,
+  `sema/pattern/check.names_in_module`); `cir/program.constants` counts a slice constant's frozen object; a stop in the
+  object phase names the function (`Findings.lowering`, `compile.name_lowering`).
+- Done: `examples/01_hello.charmi` builds and prints.  A type function's integer-literal argument takes the parameter's
+  type (`tyexpr/calls.typed_literal`: `Box(5)` is `Box(5usize)`); an integer constant converts to a `Range` that holds
+  it, T0401 otherwise (`body/convert.fold_into_range`); an inferred set with a payload member has an enum shape
+  (`decl/typedecl.error_set_decl`) and lowering defines its members' source and payload types
+  (`wire/body.ensure_member_facts`); `Ok(void)` is widened and taken without a payload place
+  (`lower/convert.result_widen`, `lower/pattern.take_payload`).
+- Open: `W.method(x)` on a type-valued
+  parameter (N0004) is not on this path and is still open.
