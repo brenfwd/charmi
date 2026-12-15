@@ -1,0 +1,436 @@
+// sema.consteval.reflect: dynamic reflection of a `type` value during compile-time evaluation.
+//
+// Exports, each imported by name (`import sema.consteval.reflect.reflect_answer`): `reflect_answer`.
+//
+// When compile-time code (`comptime { .. }`, a comptime-only function, or a macro) reads a reflection
+// member (`t.kind_of`, `t.size`, `t.fields`, `t.child`, `t.BITS`, ..) on a `type` local whose value is
+// known only when the interpreter runs, `sema.body.reflect.dynamic_reflect` lowers it to
+// `HostBuiltin.Reflect(t, member_name, result_type)`.  This module answers that call from `Db`.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.Sym
+import diag.diagnostic.formatted_message
+import sema.consteval.frozen.freeze_text
+import sema.consteval.meta_text.Namer
+import sema.queries.facts.ensure_facts
+import sema.queries.host.Host
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.layout_of.LayoutOf
+import sema.queries.target.session_target
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import std.str.fmt
+import types.classify.Types
+import types.facts.Case
+import types.facts.Table
+import types.key.AggregateValue
+import types.key.BigValue
+import types.key.COMPTIME_INT
+import types.key.CaseValue
+import types.key.IntKind
+import types.key.IntValue
+import types.key.NominalKind
+import types.key.SliceValue
+import types.key.TypeId
+import types.key.U8
+import types.key.USIZE
+import types.key.VOID
+import types.key.ValueId
+import types.layout.Parts
+import types.layout.Sized
+
+/// Evaluates `ty.<member>` dynamically, producing a frozen value of `result_ty`.
+pub fn reflect_answer(
+    db: &Db(Host),
+    ctx: &Ctx,
+    home: DeclId,
+    ty: TypeId,
+    member: []u8,
+    result_ty: TypeId,
+) Stop!ValueId {
+    if member == "size" or member == "align" { return layout_member(db, ctx, ty, member) }
+    if member == "private_fields" { return private_fields_of(db, ctx, ty) }
+    if member == "name" { return name_of(db, ctx, home, ty) }
+    if member == "kind_of" { return kind_of(db, ctx, ty, result_ty) }
+    if member == "child" { return child_of(db, ctx, ty) }
+    if member == "result" { return fn_result_of(db, ctx, ty) }
+    if member == "fields" { return fields_of(db, ctx, ty, result_ty) }
+    if member == "variants" { return variants_of(db, ctx, ty, result_ty) }
+    if member == "linear" or
+        member == "signed" or
+        member == "copyable" or
+        member == "send" or
+        member == "sync" or
+        member == "view" {
+        return bool_member(db, ctx, ty, member)
+    }
+    if member == "BITS" or member == "MIN" or member == "MAX" {
+        return int_member(db, ctx, ty, member)
+    }
+    if member == "lanes" { return lanes_of(db, ctx, ty) }
+    Err(ctx.bug("consteval.reflect: unknown reflection member"))
+}
+
+fn layout_member(db: &Db(Host), ctx: &Ctx, ty: TypeId, member: []u8) Stop!ValueId {
+    let host = db.host()
+    let Sized.Fits(layout) = *db.get(LayoutOf, QueryType.from(ty))? else {
+        return Err(ctx.bug("consteval.reflect: layout of unsized or endless type"))
+    }
+    let n: u128 = if member == "size" { layout.size as u128 } else { layout.align as u128 }
+    host.pool.intern_value(ctx, host.decls, .Int(IntValue { ty: USIZE, bits: n }))
+}
+
+fn private_fields_of(db: &Db(Host), ctx: &Ctx, ty: TypeId) Stop!ValueId {
+    let host = db.host()
+    var count: u128 = 0
+    if host.pool.type_key(ty) is .Nominal(nom) and (nom.kind == .Struct or nom.kind == .Union) {
+        let decl = db.get(TypeOfDecl, QueryType.from(ty))?
+        for info in decl.fields { if info.vis == .Private { count += 1 } }
+    }
+    host.pool.intern_value(ctx, host.decls, .Int(IntValue { ty: USIZE, bits: count }))
+}
+
+fn name_of(db: &Db(Host), ctx: &Ctx, home: DeclId, ty: TypeId) Stop!ValueId {
+    let host = db.host()
+    let namer = Namer { db, home }
+    let text = namer.type_text(ctx, ty)?
+    freeze_text(host.pool, host.decls, ctx, text)
+}
+
+fn kind_of(db: &Db(Host), ctx: &Ctx, ty: TypeId, result_ty: TypeId) Stop!ValueId {
+    let host = db.host()
+    let kind_name = kind_name_of(db, ty)?
+    let decl = db.get(TypeOfDecl, QueryType.from(result_ty))?
+    let .Enum(shape) = decl.shape else {
+        return Err(ctx.bug("consteval.reflect: TypeKind is not an enum"))
+    }
+    for (i, c) in shape.cases.enumerate() {
+        if host.symbols.text(c.name) == kind_name {
+            return host.pool.intern_value(ctx, host.decls, .Case(CaseValue {
+                ty: result_ty,
+                index: i.truncate(u32),
+                payload: None,
+            }))
+        }
+    }
+    Err(ctx.bug("consteval.reflect: unknown TypeKind variant"))
+}
+
+fn kind_name_of(db: &Db(Host), ty: TypeId) Stop![]u8 {
+    let pool = db.host().pool
+    var at = ty
+    loop {
+        match pool.type_key(at) {
+            .Units(u) => { at = u.number },
+            .Nominal(nom) => {
+                if nom.kind != .Distinct { break }
+                let decl = db.get(TypeOfDecl, QueryType.from(at))?
+                let .Distinct(shape) = decl.shape else { break }
+                at = shape.base
+            },
+            _ => break,
+        }
+    }
+    Ok(
+        match pool.type_key(at) {
+            .Bool => "Bool",
+            .Void => "Void",
+            .Never => "Never",
+            .Type => "Type",
+            .ComptimeInt => "ComptimeInt",
+            .ComptimeFloat => "ComptimeFloat",
+            .Int(_) => "Int",
+            .Float(_) => "Float",
+            .Code(_) => "Code",
+            .Ref(_) => "Ref",
+            .Ptr(_) => "Pointer",
+            .Slice(_) => "Slice",
+            .Array(_) => "Array",
+            .Tuple(_) => "Tuple",
+            .Option(_) | .ErrorUnion(_) => "Enum",
+            .Fn(_) => "Fn",
+            .Vector(_) => "Vector",
+            .Range(_) => "Range",
+            .Dyn(v) => if v.mode == .Linear { "LinearDyn" } else { "Dyn" },
+            .Nominal(nom) => nominal_kind_name(nom.kind),
+            .Units(_) | .SelfType | .Param(_) | .Error => "Void",
+        },
+    )
+}
+
+fn nominal_kind_name(kind: NominalKind) []u8 {
+    match kind {
+        .Struct | .Opaque | .Distinct => "Struct",
+        .Enum | .ErrorSet => "Enum",
+        .Union => "Union",
+        .Interface => "Interface",
+        .Closure => "Fn",
+    }
+}
+
+fn child_of(db: &Db(Host), ctx: &Ctx, ty: TypeId) Stop!ValueId {
+    let host = db.host()
+    let child = match host.pool.type_key(ty) {
+        .Slice(s) => s.of,
+        .Array(a) => a.of,
+        .Ref(r) => r.to,
+        .Ptr(p) => p.to,
+        .Option(of) => of,
+        .ErrorUnion(u) => u.ok,
+        .Vector(v) => v.of,
+        .Range(r) => r.of,
+        _ => return Err(ctx.bug("consteval.reflect: type has no child")),
+    }
+    host.pool.intern_value(ctx, host.decls, .Type(child))
+}
+
+fn fn_result_of(db: &Db(Host), ctx: &Ctx, ty: TypeId) Stop!ValueId {
+    let host = db.host()
+    let .Fn(f) = host.pool.type_key(ty) else {
+        return Err(ctx.bug("consteval.reflect: result of non-fn type"))
+    }
+    host.pool.intern_value(ctx, host.decls, .Type(f.result))
+}
+
+fn lanes_of(db: &Db(Host), ctx: &Ctx, ty: TypeId) Stop!ValueId {
+    let host = db.host()
+    let .Vector(v) = host.pool.type_key(ty) else {
+        return Err(ctx.bug("consteval.reflect: lanes of non-vector type"))
+    }
+    host.pool.intern_value(ctx, host.decls, .Int(IntValue { ty: USIZE, bits: v.lanes as u128 }))
+}
+
+fn bool_member(db: &Db(Host), ctx: &Ctx, ty: TypeId, member: []u8) Stop!ValueId {
+    let host = db.host()
+    var table = Table.init(ctx.alloc())
+    defer table.deinit()
+    ensure_facts(db, &mut table, ty, ctx.alloc())?
+    let types = Types.init(host.pool, &table)
+    let yes: bool = if member == "linear" {
+        types.is_linear(ctx, ty)?
+    } else if member == "copyable" {
+        types.is_copyable(ctx, ty)?
+    } else if member == "send" {
+        types.is_send(ctx, ty)?
+    } else if member == "sync" {
+        types.is_sync(ctx, ty)?
+    } else if member == "view" {
+        types.is_view(ctx, ty)?
+    } else if int_kind_of(db, ty)? is Some(k) {
+        k.signed()
+    } else {
+        false
+    }
+    host.pool.intern_value(ctx, host.decls, .Bool(yes))
+}
+
+fn int_kind_of(db: &Db(Host), ty: TypeId) Stop!?IntKind {
+    let pool = db.host().pool
+    match pool.type_key(ty) {
+        .Int(k) => Ok(Some(k)),
+        .Range(r) => match pool.type_key(r.of) {
+            .Int(k) => Ok(Some(k)),
+            _ => Ok(None),
+        },
+        .Nominal(nom) => {
+            if nom.kind != .Distinct { return Ok(None) }
+            let decl = db.get(TypeOfDecl, QueryType.from(ty))?
+            let .Distinct(shape) = decl.shape else { return Ok(None) }
+            match pool.type_key(shape.base) {
+                .Int(k) => Ok(Some(k)),
+                _ => Ok(None),
+            }
+        },
+        _ => Ok(None),
+    }
+}
+
+fn int_member(db: &Db(Host), ctx: &Ctx, ty: TypeId, member: []u8) Stop!ValueId {
+    let host = db.host()
+    let Some(kind) = int_kind_of(db, ty)? else {
+        return Err(ctx.bug("consteval.reflect: int member on non-int type"))
+    }
+    let ptr_bits = (session_target(db)?.pointer_bytes() as u32) * 8
+    let bits: u32 = match kind {
+        .Usize | .Isize => ptr_bits,
+        _ => kind.bits() as u32,
+    }
+    if member == "BITS" {
+        return host.pool.intern_value(ctx, host.decls, .Int(IntValue {
+            ty: COMPTIME_INT,
+            bits: bits as u128,
+        }))
+    }
+    if member == "MAX" {
+        let shift: u32 = if kind.signed() { bits - 1 } else { bits }
+        let max_val: u128 = if shift >= 128 { u128.MAX } else { (1u128 << shift) - 1 }
+        return host.pool.intern_value(ctx, host.decls, .Int(IntValue {
+            ty: COMPTIME_INT,
+            bits: max_val,
+        }))
+    }
+    if not kind.signed() {
+        return host.pool.intern_value(ctx, host.decls, .Int(IntValue { ty: COMPTIME_INT, bits: 0 }))
+    }
+    let mag: u128 = 1u128.shl_wrapping(bits - 1)
+    let lo = mag.truncate(u64)
+    let hi = (mag >> 64).truncate(u64)
+    if hi == 0 {
+        host.pool.intern_value(ctx, host.decls, .Big(BigValue { negative: true, limbs: &[lo] }))
+    } else {
+        host.pool.intern_value(ctx, host.decls, .Big(BigValue { negative: true, limbs: &[lo, hi] }))
+    }
+}
+
+fn fields_of(db: &Db(Host), ctx: &Ctx, ty: TypeId, slice_ty: TypeId) Stop!ValueId {
+    let host = db.host()
+    let .Slice(slice) = host.pool.type_key(slice_ty) else {
+        return Err(ctx.bug("consteval.reflect: fields result is not a slice"))
+    }
+    let row_ty = slice.of
+    defer var rows = List(ValueId).init(ctx.alloc())
+    if host.pool.type_key(ty) is .Tuple(parts) {
+        for (i, part) in parts.enumerate() {
+            let name = formatted_message(ctx.alloc(), fmt("{}", i))
+            rows.push(field_row(db, ctx, row_ty, ty, name, part, i, true, &[])?)?
+        }
+        return slice_of_rows(host, ctx, row_ty, rows.as_slice())
+    }
+    if host.pool.type_key(ty) is .Nominal(nom) and (nom.kind == .Struct or nom.kind == .Union) {
+        let decl = db.get(TypeOfDecl, QueryType.from(ty))?
+        let fields = match decl.shape {
+            .Struct(shape) => shape.fields,
+            .Union(members) => members,
+            _ => &[],
+        }
+        for (i, field) in fields.enumerate() {
+            let name = host.symbols.text(field.name)
+            let (is_pub, pnames) = if decl.fields.get(i) is Some(info) {
+                (info.vis != .Private, info.param_names)
+            } else {
+                (false, &[])
+            }
+            rows.push(field_row(db, ctx, row_ty, ty, name, field.ty, i, is_pub, pnames)?)?
+        }
+    }
+    slice_of_rows(host, ctx, row_ty, rows.as_slice())
+}
+
+fn field_row(
+    db: &Db(Host),
+    ctx: &Ctx,
+    row_ty: TypeId,
+    owner: TypeId,
+    name: []u8,
+    ty: TypeId,
+    index: usize,
+    is_pub: bool,
+    pnames: []Sym,
+) Stop!ValueId {
+    let host = db.host()
+    let offset = field_offset(db, owner, index)?
+    let text_slice_ty = host.pool.slice_of(U8, false)?
+    defer var texts = List(ValueId).init(ctx.alloc())
+    for sym in pnames {
+        texts.push(freeze_text(host.pool, host.decls, ctx, host.symbols.text(sym))?)?
+    }
+    let param_names = slice_of_rows(host, ctx, text_slice_ty, texts.as_slice())?
+    let parts = [
+        freeze_text(host.pool, host.decls, ctx, name)?,
+        host.pool.intern_value(ctx, host.decls, .Type(ty))?,
+        host.pool.intern_value(ctx, host.decls, .Int(IntValue { ty: USIZE, bits: offset }))?,
+        host.pool.intern_value(ctx, host.decls, .Type(owner))?,
+        freeze_text(host.pool, host.decls, ctx, "")?,
+        host.pool.intern_value(ctx, host.decls, .Bool(is_pub))?,
+        param_names,
+    ]
+    host.pool.intern_value(ctx, host.decls, .Aggregate(AggregateValue {
+        ty: row_ty,
+        elems: parts[..],
+    }))
+}
+
+fn field_offset(db: &Db(Host), owner: TypeId, index: usize) Stop!u128 {
+    let Sized.Fits(layout) = *db.get(LayoutOf, QueryType.from(owner))? else { return Ok(0) }
+    let Parts.Fields(placed) = layout.parts else { return Ok(0) }
+    Ok(*(placed.offsets.get(index) ?? &0) as u128)
+}
+
+fn variants_of(db: &Db(Host), ctx: &Ctx, ty: TypeId, slice_ty: TypeId) Stop!ValueId {
+    let host = db.host()
+    let .Slice(slice) = host.pool.type_key(slice_ty) else {
+        return Err(ctx.bug("consteval.reflect: variants result is not a slice"))
+    }
+    let row_ty = slice.of
+    defer var rows = List(ValueId).init(ctx.alloc())
+    match host.pool.type_key(ty) {
+        .Option(of) => {
+            rows.push(variant_row(host, ctx, row_ty, ty, "Some", Some(of), 0)?)?
+            rows.push(variant_row(host, ctx, row_ty, ty, "None", None, 1)?)?
+        },
+        .ErrorUnion(u) => {
+            rows.push(variant_row(host, ctx, row_ty, ty, "Ok", Some(u.ok), 0)?)?
+            rows.push(variant_row(host, ctx, row_ty, ty, "Err", Some(u.err), 1)?)?
+        },
+        .Nominal(nom) => {
+            if nom.kind == .Enum or nom.kind == .ErrorSet {
+                let decl = db.get(TypeOfDecl, QueryType.from(ty))?
+                let cases: []Case = match decl.shape {
+                    .Enum(shape) => shape.cases,
+                    .ErrorSet(c) => c,
+                    _ => &[],
+                }
+                for (i, c) in cases.enumerate() {
+                    let name = host.symbols.text(c.name)
+                    rows.push(variant_row(host, ctx, row_ty, ty, name, c.payload, i as u128)?)?
+                }
+            }
+        },
+        _ => {},
+    }
+    slice_of_rows(host, ctx, row_ty, rows.as_slice())
+}
+
+fn variant_row(
+    host: &Host,
+    ctx: &Ctx,
+    row_ty: TypeId,
+    owner: TypeId,
+    name: []u8,
+    payload: ?TypeId,
+    tag: u128,
+) Stop!ValueId {
+    let parts = [
+        freeze_text(host.pool, host.decls, ctx, name)?,
+        host.pool.intern_value(ctx, host.decls, .Type(payload ?? VOID))?,
+        host.pool.intern_value(ctx, host.decls, .Bool(payload is Some(_)))?,
+        host.pool.intern_value(ctx, host.decls, .Int(IntValue { ty: USIZE, bits: tag }))?,
+        host.pool.intern_value(ctx, host.decls, .Type(owner))?,
+        freeze_text(host.pool, host.decls, ctx, "")?,
+    ]
+    host.pool.intern_value(ctx, host.decls, .Aggregate(AggregateValue {
+        ty: row_ty,
+        elems: parts[..],
+    }))
+}
+
+fn slice_of_rows(host: &Host, ctx: &Ctx, row_ty: TypeId, rows: []ValueId) Stop!ValueId {
+    let slice_ty = host.pool.slice_of(row_ty, false)?
+    if rows.len == 0 {
+        let empty = host.pool.array_of(row_ty, 0)?
+        return host.pool.intern_value(ctx, host.decls, .Zst(empty))
+    }
+    let arr_ty = host.pool.array_of(row_ty, rows.len as u64)?
+    let arr = host.pool.intern_value(ctx, host.decls, .Aggregate(AggregateValue {
+        ty: arr_ty,
+        elems: rows,
+    }))?
+    host.pool.intern_value(ctx, host.decls, .Slice(SliceValue {
+        ty: slice_ty,
+        base: .Frozen(arr),
+        offset: 0,
+        len: rows.len as u64,
+    }))
+}

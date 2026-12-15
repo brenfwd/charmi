@@ -1,0 +1,302 @@
+// sema.consteval.annotations: dynamic `@annotation` lookup during compile-time evaluation.
+//
+// Exports, each imported by name (`import sema.consteval.annotations.annotation_of_type_answer`):
+// `annotation_of_type_answer`, `annotation_of_field_answer`.
+//
+// When compile-time code (`comptime { .. }`, a comptime-only function, or a macro) calls
+// `std.meta.annotation.of_type(T, A)` or `std.meta.annotation.of_field(T, field, A)` with a dynamic
+// `type` or `[]u8` local, `sema.body.annotations` lowers it to `HostBuiltin.AnnotationOfType` /
+// `HostBuiltin.AnnotationOfField`.  This module answers those calls from `Db`.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.Sym
+import sema.consteval.frozen.freeze_text
+import sema.decl.parts.member_attrs
+import sema.decl.written.Written
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
+import sema.queries.host.Host
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.lookup.Lookup
+import sema.queries.lookup.Named
+import sema.queries.type_of_decl.FieldInfo
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import std.mem
+import syntax.literal.int_value
+import syntax.tree.Node
+import syntax.tree.Syntax
+import syntax.view.AttrView
+import syntax.view.PairView
+import types.facts.Field
+import types.key.AggregateValue
+import types.key.CaseValue
+import types.key.IntValue
+import types.key.NONE_CASE
+import types.key.SOME_CASE
+import types.key.TypeId
+import types.key.ValueId
+
+const Given = enum {
+    Arg(Node),
+    Flag,
+}
+
+/// Evaluates `annotation.of_type(owner, wanted)`, returning a frozen `?wanted`.
+pub fn annotation_of_type_answer(
+    db: &Db(Host),
+    ctx: &Ctx,
+    owner: TypeId,
+    wanted: TypeId,
+) Stop!ValueId {
+    let found = find_type_annotation(db, ctx, owner, wanted)?
+    finish_option(db.host(), ctx, wanted, found)
+}
+
+/// Evaluates `annotation.of_field(owner, field_name, wanted)`, returning a frozen `?wanted`.
+pub fn annotation_of_field_answer(
+    db: &Db(Host),
+    ctx: &Ctx,
+    owner: TypeId,
+    field_name: []u8,
+    wanted: TypeId,
+) Stop!ValueId {
+    let sym = ctx.symbols.intern(field_name)?
+    let found = find_field_annotation(db, ctx, owner, sym, wanted)?
+    finish_option(db.host(), ctx, wanted, found)
+}
+
+fn finish_option(host: &Host, ctx: &Ctx, wanted: TypeId, found: ?ValueId) Stop!ValueId {
+    let option = host.pool.option_of(wanted)?
+    let case = CaseValue {
+        ty: option,
+        index: if found is Some(_) { SOME_CASE } else { NONE_CASE },
+        payload: found,
+    }
+    host.pool.intern_value(ctx, host.decls, .Case(case))
+}
+
+fn find_type_annotation(db: &Db(Host), ctx: &Ctx, owner: TypeId, wanted: TypeId) Stop!?ValueId {
+    let .Nominal(nominal) = db.host().pool.type_key(owner) else { return Ok(None) }
+    let Some(written) = Written.find(db, nominal.decl)? else { return Ok(None) }
+    var attrs = written.view.attrs()
+    while attrs.next() is Some(view) {
+        if annotation_matches(db, ctx, &written, &view, wanted)? {
+            return build_annotation(db, ctx, written.syn(), &view, wanted)
+        }
+    }
+    Ok(None)
+}
+
+fn find_field_annotation(
+    db: &Db(Host),
+    ctx: &Ctx,
+    owner: TypeId,
+    field_name: Sym,
+    wanted: TypeId,
+) Stop!?ValueId {
+    let .Nominal(nominal) = db.host().pool.type_key(owner) else { return Ok(None) }
+    let Some(written) = Written.find(db, nominal.decl)? else { return Ok(None) }
+    let Some((body, _)) = written.body() else { return Ok(None) }
+    for entry in written.index.members() {
+        if entry.body != body or entry.duplicate or entry.name != field_name { continue }
+        var attrs = member_attrs(&written, &entry)
+        while attrs.next() is Some(view) {
+            if annotation_matches(db, ctx, &written, &view, wanted)? {
+                return build_annotation(db, ctx, written.syn(), &view, wanted)
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn bare_name(view: &AttrView) []u8 {
+    let name = view.name()
+    name.slice(1, name.len) ?? ""
+}
+
+fn annotation_matches(
+    db: &Db(Host),
+    ctx: &Ctx,
+    written: &Written,
+    view: &AttrView,
+    wanted: TypeId,
+) Stop!bool {
+    let .Nominal(wanted_nom) = db.host().pool.type_key(wanted) else { return Ok(false) }
+    var scope = written.module
+    var rest = bare_name(view)
+    var found: ?DeclId = None
+    loop {
+        let dot = mem.index_of(u8, rest, b'.')
+        let part = rest.slice(0, dot ?? rest.len) ?? ""
+        let sym = ctx.symbols.intern(part)?
+        match *db.get(Lookup, Named { scope, name: sym })? {
+            .Module(module) => { scope = module },
+            .Decl(decl) => { found = Some(decl) },
+            .Builtin(_) | .None(_, _) => return Ok(false),
+        }
+        let Some(at) = dot else { break }
+        rest = rest.slice(at + 1, rest.len) ?? ""
+    }
+    Ok(found == Some(wanted_nom.decl))
+}
+
+fn build_annotation(
+    db: &Db(Host),
+    ctx: &Ctx,
+    syn: Syntax,
+    view: &AttrView,
+    wanted: TypeId,
+) Stop!?ValueId {
+    let host = db.host()
+    let .Nominal(wanted_nom) = host.pool.type_key(wanted) else { return Ok(None) }
+    let decl = db.get(TypeOfDecl, QueryType.from(wanted))?
+    let .Struct(shape) = decl.shape else { return Ok(None) }
+    defer var given = List(?Given).init(ctx.alloc())
+    for _ in shape.fields { given.push(None)? }
+    place_arguments(ctx, host, syn, view, shape.fields, given.as_mut_slice())?
+    defer var elems = List(ValueId).init(ctx.alloc())
+    for (i, field) in shape.fields.enumerate() {
+        let written = if given.get(i) is Some(slot) { *slot } else { None }
+        let value = match written {
+            Some(.Flag) => Some(flag_value(host, ctx, field.ty)?),
+            Some(.Arg(node)) => literal_arg(host, ctx, syn, node, field.ty)?,
+            None => left_out(db, ctx, wanted_nom.decl, i, field.ty, has_default(decl.fields, i))?,
+        }
+        let Some(made) = value else { return Ok(None) }
+        elems.push(made)?
+    }
+    Ok(Some(host.pool.intern_value(ctx, host.decls, .Aggregate(AggregateValue {
+                ty: wanted,
+                elems: elems.as_slice(),
+            }))?))
+}
+
+fn place_arguments(
+    ctx: &Ctx,
+    host: &Host,
+    syn: Syntax,
+    view: &AttrView,
+    fields: []Field,
+    given: []mut ?Given,
+) Stop!void {
+    let Some(list) = view.args() else { return Ok() }
+    var each = list
+    var first = true
+    while each.next() is Some(node) {
+        let assign = PairView.from(syn, node, .Assign)
+        let (slot, value) = if assign is Some(pair) {
+            let right = pair.right()
+            (
+                slot_named(ctx, syn, fields, pair.left())?,
+                if right is Some(n) { Some(Given.Arg(n)) } else { None },
+            )
+        } else if is_flag(ctx, host, syn, fields, node)? {
+            (slot_named(ctx, syn, fields, Some(node))?, Some(Given.Flag))
+        } else {
+            (if first { Some(0) } else { None }, Some(Given.Arg(node)))
+        }
+        if assign is None { first = false }
+        if slot is Some(at) and value is Some(written) and at < given.len {
+            given[at] = Some(written)
+        }
+    }
+    Ok()
+}
+
+fn is_flag(ctx: &Ctx, host: &Host, syn: Syntax, fields: []Field, node: Node) Stop!bool {
+    let Some(at) = slot_named(ctx, syn, fields, Some(node))? else { return Ok(false) }
+    let Some(field) = fields.get(at) else { return Ok(false) }
+    Ok(host.pool.type_key(field.ty) is .Bool)
+}
+
+fn slot_named(ctx: &Ctx, syn: Syntax, fields: []Field, name: ?Node) Stop!?usize {
+    let Some(node) = name else { return Ok(None) }
+    if syn.kind(node) != .Name { return Ok(None) }
+    let sym = ctx.symbols.intern(syn.token_text(syn.main_token(node)))?
+    for (i, field) in fields.enumerate() {
+        if field.name == sym { return Ok(Some(i)) }
+    }
+    Ok(None)
+}
+
+fn has_default(infos: []FieldInfo, i: usize) bool {
+    if infos.get(i) is Some(info) { info.has_default } else { false }
+}
+
+fn flag_value(host: &Host, ctx: &Ctx, ty: TypeId) Stop!ValueId {
+    let held = host.pool.intern_value(ctx, host.decls, .Bool(true))?
+    if host.pool.type_key(ty) is .Option(_) {
+        return host.pool.intern_value(ctx, host.decls, .Case(CaseValue {
+            ty,
+            index: SOME_CASE,
+            payload: Some(held),
+        }))
+    }
+    Ok(held)
+}
+
+fn left_out(
+    db: &Db(Host),
+    ctx: &Ctx,
+    owner: DeclId,
+    index: usize,
+    ty: TypeId,
+    defaulted: bool,
+) Stop!?ValueId {
+    let host = db.host()
+    if defaulted {
+        let key = ConstKey { item: .Decl(owner), slot: .Default(index.truncate(u32)) }
+        let found = *db.get(ConstValue, key)?
+        if found.value is Some(v) { return Ok(Some(v)) }
+    }
+    match host.pool.type_key(ty) {
+        .Option(_) => Ok(Some(host.pool.intern_value(ctx, host.decls, .Case(CaseValue {
+                    ty,
+                    index: NONE_CASE,
+                    payload: None,
+                }))?)),
+        .Bool => Ok(Some(host.pool.intern_value(ctx, host.decls, .Bool(false))?)),
+        _ => Ok(None),
+    }
+}
+
+fn literal_arg(host: &Host, ctx: &Ctx, syn: Syntax, node: Node, ty: TypeId) Stop!?ValueId {
+    if host.pool.type_key(ty) is .Option(inner) {
+        if syn.kind(node) == .Name and syn.token_text(syn.main_token(node)) == "None" {
+            return Ok(Some(host.pool.intern_value(ctx, host.decls, .Case(CaseValue {
+                        ty,
+                        index: NONE_CASE,
+                        payload: None,
+                    }))?))
+        }
+        let Some(inner_val) = scalar_arg(host, ctx, syn, node, inner)? else { return Ok(None) }
+        return Ok(Some(host.pool.intern_value(ctx, host.decls, .Case(CaseValue {
+                    ty,
+                    index: SOME_CASE,
+                    payload: Some(inner_val),
+                }))?))
+    }
+    scalar_arg(host, ctx, syn, node, ty)
+}
+
+fn scalar_arg(host: &Host, ctx: &Ctx, syn: Syntax, node: Node, ty: TypeId) Stop!?ValueId {
+    match syn.kind(node) {
+        .StrLit => {
+            let raw = syn.token_text(syn.main_token(node))
+            let inner = if raw.len >= 2 { raw.slice(1, raw.len - 1) ?? "" } else { "" }
+            Ok(Some(freeze_text(host.pool, host.decls, ctx, inner)?))
+        },
+        .IntLit => {
+            let Some(n) = int_value(syn.token_text(syn.main_token(node))) else { return Ok(None) }
+            Ok(Some(host.pool.intern_value(ctx, host.decls, .Int(IntValue { ty, bits: n }))?))
+        },
+        .BoolLit => {
+            let yes = syn.token_text(syn.main_token(node)) == "true"
+            Ok(Some(host.pool.intern_value(ctx, host.decls, .Bool(yes))?))
+        },
+        _ => Ok(None),
+    }
+}
