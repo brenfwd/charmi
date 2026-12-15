@@ -1,0 +1,202 @@
+// driver.build.compile_parity_test: corpus parity regression tests compiled and run end-to-end.
+//
+// Exports nothing.
+
+import driver.build.compile_test.NO_LIBC
+import driver.build.compile_test.STD_META
+import driver.build.compile_test.object_of
+import driver.build.compile_test.object_with
+import driver.build.compile_test.run_source
+import driver.build.compile_test.run_with
+import std.fs.TempDir
+import std.mem
+import std.process.ExitStatus
+import std.testing
+
+const UNIT_SCALES_DECL: []u8 =
+    "const Seconds = distinct(.additive) f64\nconst Millis = distinct(.additive, .scale = Seconds / 1000) i64\nconst Hours = distinct(.additive, .scale = 3600 * Seconds) f64\nconst Meters = distinct(.additive) f64\nconst Inches = distinct(.additive, .scale = Meters * 254 / 10000) f64\nconst Liters = distinct(.additive, .scale = Meters * Meters * Meters / 1000) f64\n\npub fn main() i32 {\n    let m = Millis.from(5)\n    let h = Hours.from(2.0)\n    let i = Inches.from(1.0)\n    let l = Liters.from(3.0)\n    let f = if i32.try_from(h.raw() + i.raw() + l.raw()) is Some(v) { v } else { 0 }\n    m.raw().truncate(i32) + f\n}\n"
+
+test "scaled distinct(.additive, .scale = ..) units declare and run" (env: &Env, dir: TempDir) {
+    let output = run_source(env, &dir, UNIT_SCALES_DECL)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(11))?
+}
+
+const BLOCK_CALL_ARG: []u8 =
+    "fn add(a: i32, b: i32) i32 { a + b }\n\npub fn main() i32 {\n    let base = 10\n    add(base, {\n        let x = 3\n        x + 4\n    })\n}\n"
+
+test "non-empty brace block arguments to ordinary calls parse and run" (env: &Env, dir: TempDir) {
+    let output = run_source(env, &dir, BLOCK_CALL_ARG)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(17))?
+}
+
+// Brace calls: `m() { ... }`, `m { ... }`, and method brace calls `x.m { ... }`.
+const BRACE_CALL_MACROS: []u8 =
+    "const Acc = struct {\n    pub n: i32,\n    pub fn add(comptime self: Ast(.Expr), comptime x: Ast(.Expr)) Tokens {\n        quote { ($self).n + $x }\n    }\n}\n\nfn k(comptime t: Tokens) Tokens { quote { 5 } }\nfn m(comptime t: Tokens) Tokens { quote { k() { $t } } }\nconst X = m() { 1 }\n\npub fn main() i32 {\n    let a = Acc { n: 30 }\n    let b = a.add { 7 }\n    b + X\n}\n"
+
+test "brace calls expand for functions, const initializers, and methods" (env: &Env, dir: TempDir) {
+    let output = run_with(env, &dir, BRACE_CALL_MACROS, Some(STD_META))?
+        ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(42))?
+}
+
+const DEPENDENT_COMPTIME_PARAM: []u8 =
+    "fn double(x: i32) i32 { x * 2 }\nfn Box(comptime H: type, comptime f: H) type {\n    struct {\n        pub fn call(self: &Self, x: i32) i32 { f(x) }\n    }\n}\nfn Route(comptime H: type) type { struct { pub handler: H } }\nfn get(comptime H: type, comptime handler: H) Route(H) { Route(H) { handler: handler } }\nfn wrap(comptime H: type, comptime handler: H) Box(H, handler) { Box(H, handler) {} }\nconst ROUTES = (get(double),)\npub fn main() i32 {\n    let routes = ROUTES\n    let w = wrap(double)\n    routes.0.handler(10) + w.call(11)\n}\n"
+
+test "omitted type parameters with dependent comptime params infer and instantiate in return types" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_source(env, &dir, DEPENDENT_COMPTIME_PARAM)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(42))?
+}
+
+// A type-returning call over a non-type comptime parameter's type field (`d.ty`) evaluates the
+// path as a value leaf instead of treating `d` as a type parameter.
+const COMPTIME_FIELD_TYPE: []u8 =
+    "const Desc = struct { pub ty: type }\n\nfn id_type(comptime T: type) type { T }\n\nfn apply_type(comptime F: type, v: F) i32 { v }\n\nfn run_desc(comptime d: Desc, comptime base: i32) i32 { apply_type(id_type(d.ty), base) }\n\npub fn main() i32 { run_desc(Desc { ty: i32 }, 42) }\n"
+
+test "type expressions with non-type comptime value parameters evaluate without ICE" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_source(env, &dir, COMPTIME_FIELD_TYPE)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(42))?
+}
+
+const PIPELINE_RUN: []u8 =
+    "fn small(x: u8) i32 { x as i32 }\nfn read_ref(p: &i32) i32 { *p }\n\npub fn main() i32 {\n    let a = 10 |> small(_) + 2\n    let b = 3 |> (_ +% 1) |> read_ref(&_)\n    if a == 12 and b == 4 { 42 } else { 1 }\n}\n"
+
+test "pipelines evaluate lhs, adopt literal topics, and borrow topic locals" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_source(env, &dir, PIPELINE_RUN)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(42))?
+}
+
+test "brace calls report M0001 on bad Ast(K) group and M0007 on non-macro" (alloc: Allocator) {
+    defer var text = List(u8).init(alloc)
+    let source =
+        "const Acc = struct { n: i32, pub fn total(self: &Self) i32 { self.n } }\nfn wrap(comptime e: Ast(.Expr)) Tokens { quote { $e } }\npub fn main() i32 {\n    let a = Acc { n: 1 }\n    let _ = a.total { 5 }\n    let _ = wrap() { 1 2 }\n    0\n}\n"
+    let object = object_with(alloc, source, Some(STD_META), &mut text)?
+    if object is Some(bytes) { bytes.deinit() }
+    testing.expect(mem.index_of_slice(u8, text.as_slice(), "M0007") is Some(_))?
+    testing.expect(mem.index_of_slice(u8, text.as_slice(), "M0001") is Some(_))?
+}
+
+// Early `return` inside a `comptime { .. }` block converts to the region's expected type (no C0004
+// uninit), and methods on a comptime-only struct holding `Tokens` may use `@comptime_alloc`,
+// `@comptime_slice`, and `quote {}`.
+const COMPTIME_REGION_RETURN_AND_LIST: []u8 =
+    "const Bag = struct {\n    cells: ?*mut u32,\n    len: usize,\n    mark: Tokens,\n\n    pub fn init() Self { Self { cells: None, len: 0, mark: quote {} } }\n\n    pub fn set_one(self: &mut Self, x: u32) void {\n        let q = @comptime_alloc(u32, 2)\n        unsafe { *q = x }\n        self.cells = Some(q)\n        self.len = 1\n    }\n\n    pub fn as_slice(self: Self) []u32 {\n        match self.cells {\n            Some(p) => unsafe { @comptime_slice(p, self.len) },\n            None => &[],\n        }\n    }\n}\n\nfn suffix(comptime flag: bool) []u8 {\n    comptime {\n        if flag { return \"hello\" }\n        \"no\"\n    }\n}\n\nconst VALS: []u32 = comptime {\n    var b = Bag.init()\n    b.set_one(20)\n    b.as_slice()\n}\n\npub fn main() i32 {\n    let s = suffix(true)\n    (VALS[0] as usize + s.len).truncate(i32)\n}\n"
+
+test "comptime region return converts to expected type and comptime-only struct methods run" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_with(env, &dir, COMPTIME_REGION_RETURN_AND_LIST, Some(STD_META))?
+        ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(25))?
+}
+
+test "pipelines report T0105, T0106, and T0107" (alloc: Allocator) {
+    defer var text = List(u8).init(alloc)
+    let source =
+        "fn f(x: i32) i32 {\n    let a = x |> 1\n    let b = _\n    let c = x |> fn () i32 { _ }\n    a + b + c\n}\npub fn main() i32 { f(1) }\n"
+    let object = object_of(alloc, source, &mut text)?
+    if object is Some(bytes) { bytes.deinit() }
+    testing.expect(mem.index_of_slice(u8, text.as_slice(), "T0105") is Some(_))?
+    testing.expect(mem.index_of_slice(u8, text.as_slice(), "T0106") is Some(_))?
+    testing.expect(mem.index_of_slice(u8, text.as_slice(), "T0107") is Some(_))?
+}
+
+const COMPTIME_FOR_RANGE: []u8 =
+    "pub fn main() i32 {\n    var sum: i32 = 0\n    comptime for i in 0..8 {\n        comptime if i % 2 == 0 { continue }\n        comptime if i == 7 { break }\n        sum += i\n    }\n    comptime for j in 1u32..=3 { sum += j.truncate(i32) }\n    sum\n}\n"
+
+test "comptime for over ranges unrolls with continue, break, and inclusive bounds" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_source(env, &dir, COMPTIME_FOR_RANGE)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(15))?
+}
+
+test "comptime for unroll limit reports I0102 once" (alloc: Allocator) {
+    defer var text = List(u8).init(alloc)
+    let source =
+        "fn f() u32 {\n    var n: u32 = 0\n    comptime for a in 0..200 {\n        comptime for b in 0..200 { n +%= 1 }\n    }\n    n\n}\npub fn main() i32 { f().truncate(i32) }\n"
+    let object = object_of(alloc, source, &mut text)?
+    if object is Some(bytes) { bytes.deinit() }
+    testing.expect(mem.index_of_slice(u8, text.as_slice(), "I0102") is Some(_))?
+}
+
+test "select reports T0809 when waiting on no channel" (alloc: Allocator) {
+    defer var text = List(u8).init(alloc)
+    let source = "pub fn main() i32 {\n    select { else => {} }\n    0\n}\n"
+    let object = object_of(alloc, source, &mut text)?
+    if object is Some(bytes) { bytes.deinit() }
+    testing.expect(mem.index_of_slice(u8, text.as_slice(), "T0809") is Some(_))?
+}
+
+test "borrow check rejects B0101 with interfaces, generics, held mut refs, self-refs, and temp as_ref" (
+    alloc: Allocator,
+) {
+    let cases: [_][]u8 = [
+        // Interface + generic function must not suppress borrow checking.
+        "const S = interface { fn f(self: &Self) void }\nfn id(comptime T: type, x: T) T { x }\nfn bad(out: &mut ?&u32) void {\n    let x: u32 = 1\n    *out = Some(id(&u32, &x))\n}\npub fn main() i32 {\n    var s: ?&u32 = None\n    bad(&mut s)\n    let _ = s\n    0\n}\n",
+        // Option.as_ref() on a temporary.
+        "fn mk() ?u32 { Some(1) }\npub fn main() i32 {\n    let r = mk().as_ref()\n    let _ = r\n    0\n}\n",
+        // Self-referential slice store directly and through a helper call.
+        "fn set(d: &mut []u8, p: &[8]u8) void { *d = p[0..2] }\nconst R = struct {\n    data: []u8,\n    path: [8]u8,\n    fn a(self: &mut Self) void { self.data = self.path[0..2] }\n    fn b(self: &mut Self) void { set(&mut self.data, &self.path) }\n}\npub fn main() i32 {\n    let e: [0]u8 = []\n    var r = R { data: &e, path: [0u8] ** 8 }\n    r.a()\n    r.b()\n    0\n}\n",
+        // Storing through a held `&mut` field in a struct parameter.
+        "const Sink = struct { pub slot: &mut ?&u32 }\nfn put(s: &mut Sink, v: &u32) void { *s.slot = Some(v) }\npub fn main() i32 {\n    var cell: ?&u32 = None\n    {\n        let x: u32 = 1\n        var s = Sink { slot: &mut cell }\n        put(&mut s, &x)\n    }\n    if cell is Some(r) { return (*r).truncate(i32) }\n    0\n}\n",
+    ]
+    for source in cases {
+        defer var text = List(u8).init(alloc)
+        let object = object_of(alloc, source, &mut text)?
+        let none = object is None
+        if object is Some(bytes) { bytes.deinit() }
+        testing.expect(none)?
+        testing.expect(mem.index_of_slice(u8, text.as_slice(), "B0101") is Some(_))?
+    }
+}
+
+test "vector wrapping arithmetic and comparisons check without T0006" (alloc: Allocator) {
+    defer var text = List(u8).init(alloc)
+    let source =
+        "fn vops(a: Vector(4, u32), b: Vector(4, u32)) Vector(4, bool) {\n    let sum = a +% b\n    let diff = sum -% a\n    let mask = diff == b\n    mask\n}\npub fn main() i32 { 0 }\n"
+    let object = object_of(alloc, source, &mut text)?
+    let has_object = object is Some(_)
+    if object is Some(bytes) { bytes.deinit() }
+    testing.expect(has_object)?
+    testing.expect_eq([]u8, "", text.as_slice())?
+}
+
+test "range analysis proves disjunctive len, nested for-loops, sliced_mut with RefToRaw, and array-len loop" (
+    alloc: Allocator,
+) {
+    defer var text = List(u8).init(alloc)
+    let source =
+        "fn disj(xs: []u8) u8 {\n    let ok = xs.len == 6 or xs.len == 9\n    if not ok { return 0 }\n    xs[0] +% xs[3]\n}\nfn nested(x: []mut i32) void {\n    for i in 0..x.len {\n        var s = x[i]\n        for j in 0..i { s +%= j as i32 }\n        x[i] = s\n    }\n}\nfn arr_loop(n: usize) u8 {\n    var digits: [20]u8 = [0u8] ** 20\n    var k: usize = 0\n    var v = n\n    loop {\n        if k < digits.len { digits[k] = 1 }\n        k +%= 1\n        v /= 10\n        if v == 0 or k >= digits.len { break }\n    }\n    var sum: u8 = 0\n    while k > 0 {\n        k -%= 1\n        sum +%= digits[k]\n    }\n    sum\n}\nfn widen_elem(t: []u8, table: [256]u8) u8 {\n    if t.len == 0 { return 0 }\n    let idx = t[0] as usize\n    table[idx]\n}\npub fn main() i32 { 0 }\n"
+    let object = object_of(alloc, source, &mut text)?
+    let has_object = object is Some(_)
+    if object is Some(bytes) { bytes.deinit() }
+    testing.expect(has_object)?
+    testing.expect_eq([]u8, "", text.as_slice())?
+}
