@@ -36,6 +36,9 @@ import driver.build.links.link_names
 import driver.build.paths.dir_of
 import driver.build.paths.name_of
 import driver.build.paths.stem_of
+import driver.build.pkg.has_manifest
+import driver.build.pkg.is_dir
+import driver.build.pkg.prepare_package
 import driver.build.replay.Replayed
 import driver.build.replay.build_entry
 import driver.build.replay.keep_build
@@ -143,6 +146,16 @@ pub const Task = struct {
     pub link_args: [][]u8 = &[],
     /// Diagnostic rendering format (`--error-format`).
     pub error_format: ErrorFormat = .Human,
+    /// Standard library directory (`--stdlib`), over `$CHARMI_STDLIB`.
+    pub stdlib: ?[]u8 = None,
+    /// Enabled features (`--features`), each `name` or `package/name`.
+    pub features: [][]u8 = &[],
+    /// `--no-default-features`.
+    pub no_default_features: bool = false,
+    /// `--all-features`.
+    pub all_features: bool = false,
+    /// Build options (`--option`), each `NAME=VALUE` or `PACKAGE/NAME=VALUE`.
+    pub options: [][]u8 = &[],
 
     /// This task as a `Test` build of the same file into `output`, with every flag kept.
     pub fn as_test_build(self: &Task, output: []u8) Task {
@@ -165,6 +178,11 @@ pub const Task = struct {
             debug_maps: self.debug_maps,
             link_args: self.link_args,
             error_format: self.error_format,
+            stdlib: self.stdlib,
+            features: self.features,
+            no_default_features: self.no_default_features,
+            all_features: self.all_features,
+            options: self.options,
         }
     }
 }
@@ -194,7 +212,21 @@ pub fn execute(env: &Env, task: &Task) u8 {
 /// printed.
 pub fn execute_observed(env: &Env, task: &Task, seen: &mut Observed) u8 {
     let alloc = env.allocator()
-    let stem = stem_of(task.file)
+    if is_dir(env, task.file) {
+        if has_manifest(env, alloc, task.file) {
+            return execute_package(env, task, alloc, seen)
+        }
+        if task.mode != .Test {
+            env.eprintln("error[K0301]: cannot read manifest in `{}`: no `charmi.toml`", task.file)
+            return FAILED
+        }
+    }
+    let raw_stem = stem_of(task.file)
+    let stem = if task.mode == .Test and (raw_stem == "." or raw_stem == "") {
+        "tests"
+    } else {
+        raw_stem
+    }
     var manifest = List(u8).init(alloc)
     defer manifest.deinit()
     if manifest_text(stem, &mut manifest) is Err(_) { return INTERNAL_ERROR }
@@ -204,20 +236,7 @@ pub fn execute_observed(env: &Env, task: &Task, seen: &mut Observed) u8 {
         return FAILED
     }
     defer settings.deinit()
-    if task.mode != .Check {
-        if choose(&HOST, settings.opt_level, task.backend) is .Refused(why) {
-            env.eprintln("error: {}", why)
-            return REFUSED
-        }
-    }
-    if task.mode != .Check and task.debug {
-        if choose(&HOST, settings.opt_level, task.backend) is .Use(.Llvm) {
-            env.eprintln(
-                "charmc: not implemented: `-g` with the LLVM back end; use `--backend native` at -O0",
-            )
-            return NOT_IMPLEMENTED
-        }
-    }
+    if check_backend(env, task, &settings) is Some(code) { return code }
     // A source root is a directory the file's path starts with: `hello.charmi` is `./hello.charmi`.
     var path = List(u8).init(alloc)
     defer path.deinit()
@@ -226,6 +245,51 @@ pub fn execute_observed(env: &Env, task: &Task, seen: &mut Observed) u8 {
     }
     if path.extend_from_slice(task.file).is_err() { return INTERNAL_ERROR }
     run_with_std(env, task, stem, path.as_slice(), &settings, alloc, seen)
+}
+
+fn check_backend(env: &Env, task: &Task, settings: &Settings) ?u8 {
+    if task.mode == .Check { return None }
+    let chosen = choose(&HOST, settings.opt_level, task.backend)
+    if chosen is .Refused(why) {
+        env.eprintln("error: {}", why)
+        return Some(REFUSED)
+    }
+    if task.debug and chosen is .Use(.Llvm) {
+        env.eprintln(
+            "charmc: not implemented: `-g` with the LLVM back end; use `--backend native` at -O0",
+        )
+        return Some(NOT_IMPLEMENTED)
+    }
+    None
+}
+
+fn execute_package(env: &Env, task: &Task, alloc: Allocator, seen: &mut Observed) u8 {
+    var arena = match heap.Arena.init(alloc) {
+        Ok(a) => a,
+        Err(_) => return INTERNAL_ERROR,
+    }
+    defer arena.deinit()
+    let std_dir = std_dir_of(env, task)
+    let overrides = overrides_of(task)
+    let prepared = match prepare_package(
+        env,
+        arena.allocator(),
+        task.file,
+        task.mode == .Test,
+        std_dir,
+        &overrides,
+        task.error_format as u8,
+        alloc,
+    ) {
+        Ok(Some(p)) => p,
+        Ok(None) => return FAILED,
+        Err(stop) => return report_stop(env, stop, None),
+    }
+    defer prepared.deinit()
+    let inputs = prepared.inputs()
+    if check_backend(env, task, inputs.settings) is Some(code) { return code }
+    if task.mode == .Test and inputs.files.len == 0 { return refuse_empty_test(env, task) }
+    run_inputs(env, task, prepared.pkg_name, &inputs, alloc, seen)
 }
 
 // The target builds are made for: the host's.
@@ -238,6 +302,11 @@ fn overrides_of(task: &Task) Overrides {
     overrides.release = task.release
     overrides.profile = task.profile
     overrides.opt_level = task.opt_level
+    overrides.features = task.features
+    overrides.no_default_features = task.no_default_features
+    overrides.all_features = task.all_features
+    overrides.options = task.options
+    overrides.link_args = task.link_args
     overrides
 }
 
@@ -266,8 +335,9 @@ fn build_dir_of(env: &Env, task: &Task, alloc: Allocator) List(u8) {
     List(u8).init(alloc)
 }
 
-// The standard library directory: `$CHARMI_STDLIB`, when set.
-fn std_dir_of(env: &Env) ?[]u8 {
+// The standard library directory: `--stdlib`, else `$CHARMI_STDLIB`, when set.
+fn std_dir_of(env: &Env, task: &Task) ?[]u8 {
+    if task.stdlib is Some(dir) and dir.len > 0 { return Some(dir) }
     let dir = env.vars().get("CHARMI_STDLIB") ?? return None
     if dir.len == 0 { None } else { Some(dir) }
 }
@@ -328,7 +398,7 @@ fn run_with_std(
     defer module_text.deinit()
     var modules = List(Start).init(alloc)
     defer modules.deinit()
-    let std_dir = std_dir_of(env)
+    let std_dir = std_dir_of(env, task)
     if std_dir is Some(dir) {
         own[1].dir = dir
         std_roots[0].dir = dir
@@ -367,10 +437,10 @@ fn run_with_std(
         files: starts.as_slice(),
         modules: modules.as_slice(),
         settings,
-        testing: false,
+        testing: task.mode == .Test,
         facts: false,
     }
-    run_inputs(env, task, &inputs, alloc, seen)
+    run_inputs(env, task, stem, &inputs, alloc, seen)
 }
 
 // The files the command starts from: `file`, or for `test` the `.charmi` files a directory holds.
@@ -397,13 +467,20 @@ fn manifest_text(stem: []u8, out: &mut List(u8)) Stop!void {
 }
 
 // Opens the session over `inputs` and runs the command; a stop becomes a line and a status.
-fn run_inputs(env: &Env, task: &Task, inputs: &Inputs, alloc: Allocator, seen: &mut Observed) u8 {
+fn run_inputs(
+    env: &Env,
+    task: &Task,
+    pkg_name: []u8,
+    inputs: &Inputs,
+    alloc: Allocator,
+    seen: &mut Observed,
+) u8 {
     let Ok(base) = Base.init() else { return INTERNAL_ERROR }
     defer base.deinit()
     let Ok(made_pool) = new_pool(env, &base, alloc) else { return INTERNAL_ERROR }
     var pool = made_pool
     defer pool.deinit()
-    let status = in_session(env, task, inputs, &base, &mut pool, alloc, seen)
+    let status = in_session(env, task, pkg_name, inputs, &base, &mut pool, alloc, seen)
     match status {
         Ok(code) => code,
         Err(stop) => report_stop(env, stop, Session.reason(&pool)),
@@ -435,6 +512,7 @@ fn report_stop(env: &Env, stop: Stop, reason: ?StopReason) u8 {
 fn in_session(
     env: &Env,
     task: &Task,
+    pkg_name: []u8,
     inputs: &Inputs,
     base: &Base,
     pool: &mut Pool,
@@ -448,12 +526,13 @@ fn in_session(
     let surveying = env.vars().get("CHARMC_SURVEY")
     if surveying is None and open_store(env, task.cache_dir, task.no_cache, alloc) is Some(store) {
         defer store.deinit()
-        let key = table_key(env, inputs.settings, stem_of(task.file), alloc)
+        let key = table_key(env, inputs.settings, pkg_name, alloc)
         let entries = Some(&store)
         return run_command(
             Store,
             env,
             task,
+            pkg_name,
             inputs,
             base,
             pool,
@@ -466,7 +545,25 @@ fn in_session(
         )
     }
     let none = NullCache.init()
-    run_command(NullCache, env, task, inputs, base, pool, &loader, &none, None, None, alloc, seen)
+    run_command(
+        NullCache,
+        env,
+        task,
+        pkg_name,
+        inputs,
+        base,
+        pool,
+        &loader,
+        &none,
+        None,
+        None,
+        alloc,
+        seen,
+    )
+}
+
+fn has_runtime(inputs: &Inputs) bool {
+    inputs.packages.len > 0 and inputs.packages[inputs.packages.len - 1].name == RUNTIME_PACKAGE
 }
 
 // One command on a session that starts from the table `key` names in `cache`, and saves the table
@@ -477,6 +574,7 @@ fn run_command(
     comptime C: type,
     env: &Env,
     task: &Task,
+    pkg_name: []u8,
     inputs: &Inputs,
     base: &Base,
     pool: &mut Pool,
@@ -487,8 +585,8 @@ fn run_command(
     alloc: Allocator,
     seen: &mut Observed,
 ) Stop!u8 {
-    // The start-up module is in the program when its package is (`run_with_std`).
-    let start_up = inputs.packages.len > RUNTIME_PKG as usize
+    // The start-up module is in the program when its package is (`run_with_std` / `prepare_package`).
+    let start_up = has_runtime(inputs)
     let reuse = Reuse.init(alloc, entries, key, task.verify_cache, task.explain_cache)
     defer reuse.deinit()
     defer var comp_dir = build_dir_of(env, task, alloc)
@@ -507,46 +605,92 @@ fn run_command(
     }
     if task.explain_cache and key is Some(table) { explain_table(&reuse, &table, alloc, cache)? }
     let code = code_options(task, inputs.settings, comp_dir.as_slice())
-    let made = produce_cached(env, task, &mut session, pool, start_up, code, &reuse, alloc)?
+    let primary = if inputs.files.len > 0 { inputs.files[0].path } else { task.file }
+    let made = produce_cached(
+        env,
+        task,
+        pkg_name,
+        primary,
+        &mut session,
+        pool,
+        start_up,
+        code,
+        &reuse,
+        alloc,
+    )?
     defer made.deinit()
-    let replay = reuse.tally().hits_of(.Build) > 0
     // A replay computed nothing: its table would replace a fuller one.  A table that cannot be
     // stored costs the next compile its reuse, nothing more.
-    if not replay { _ = session.save(pool, cache) }
+    if reuse.tally().hits_of(.Build) == 0 { _ = session.save(pool, cache) }
     seen.loaded = session.loaded_table
     seen.stats = Some(made.stats)
     seen.record_text(made.text.as_slice())
     seen.tally = reuse.tally()
-    if task.verify_cache and (session.loaded_table or reuse.tally().any_hit()) {
-        var differing = List(u8).init(alloc)
-        defer differing.deinit()
-        reuse.copy_differing(&mut differing)?
-        if differing.len() > 0 { return Ok(report_entries(env, differing.as_slice())) }
-        let fresh = differs_when_fresh(
-            env,
-            task,
-            inputs,
-            loader,
-            &made,
-            comp_dir.as_slice(),
-            alloc,
-        )?
-        if fresh is Some(what) {
-            env.eprintln(
-                "charmc: cache verification failed: the {} differ from a fresh compile",
-                what,
-            )
-            return Ok(INTERNAL_ERROR)
-        }
-        seen.verified = true
-    }
-    if task.explain_cache { say_cache(env, task, &reuse, alloc)? }
+    let verified = verify_run(
+        env,
+        task,
+        pkg_name,
+        inputs,
+        loader,
+        &reuse,
+        &session,
+        &made,
+        comp_dir.as_slice(),
+        alloc,
+        seen,
+    )?
+    if verified is Some(code) { return Ok(code) }
+    finish_command(env, task, pkg_name, base, &session, pool, &made, &reuse, start_up, alloc)
+}
+
+fn finish_command(
+    env: &Env,
+    task: &Task,
+    pkg_name: []u8,
+    base: &Base,
+    session: &Session,
+    pool: &mut Pool,
+    made: &Produced,
+    reuse: &Reuse,
+    start_up: bool,
+    alloc: Allocator,
+) Stop!u8 {
+    if task.explain_cache { say_cache(env, task, reuse, alloc)? }
     defer var texts = heap.Arena.init(alloc)?
     defer var links = List([]u8).init(alloc)
     if made.object_bytes() is Some(_) and made.status == 0 {
-        link_names(&session, pool, texts.allocator(), &mut links)?
+        link_names(session, pool, texts.allocator(), &mut links)?
     }
-    deliver(env, task, base, &made, links.as_slice(), start_up, alloc)
+    deliver(env, task, pkg_name, base, made, links.as_slice(), start_up, alloc)
+}
+
+fn verify_run(
+    env: &Env,
+    task: &Task,
+    pkg_name: []u8,
+    inputs: &Inputs,
+    loader: &Runtime(Served(FsLoader)),
+    reuse: &Reuse,
+    session: &Session,
+    made: &Produced,
+    comp_dir: []u8,
+    alloc: Allocator,
+    seen: &mut Observed,
+) Stop!?u8 {
+    if not (task.verify_cache and (session.loaded_table or reuse.tally().any_hit())) {
+        return Ok(None)
+    }
+    var differing = List(u8).init(alloc)
+    defer differing.deinit()
+    reuse.copy_differing(&mut differing)?
+    if differing.len() > 0 { return Ok(Some(report_entries(env, differing.as_slice()))) }
+    let fresh = differs_when_fresh(env, task, pkg_name, inputs, loader, made, comp_dir, alloc)?
+    if fresh is Some(what) {
+        env.eprintln("charmc: cache verification failed: the {} differ from a fresh compile", what)
+        return Ok(Some(INTERNAL_ERROR))
+    }
+    seen.verified = true
+    Ok(None)
 }
 
 // Says which entries a verification found different from a recomputation (`lines`, one per entry);
@@ -591,6 +735,8 @@ fn explain_table(reuse: &Reuse, key: &TableKey, alloc: Allocator, cache: dyn &Ca
 fn produce_cached(
     env: &Env,
     task: &Task,
+    pkg_name: []u8,
+    primary: []u8,
     session: &mut Session,
     pool: &mut Pool,
     start_up: bool,
@@ -600,10 +746,10 @@ fn produce_cached(
 ) Stop!Produced {
     // A replay holds no session to list the tests of, so a test build always compiles.
     if not reuse.enabled() or task.mode == .Test {
-        return produce(env, task, session, pool, start_up, code, reuse, alloc)
+        return produce(env, task, pkg_name, session, pool, start_up, code, reuse, alloc)
     }
     defer var name = List(u8).init(alloc)
-    name.extend_from_slice(stem_of(task.file))?
+    name.extend_from_slice(pkg_name)?
     name.extend_from_slice(mode_word(task.mode))?
     var command = Hasher.init()
     command.update_u8(task.mode as u8)
@@ -613,14 +759,14 @@ fn produce_cached(
     command.update_bytes(code.debug.comp_dir)
     for map in code.debug.maps { command.update_bytes(map) }
     let host = session.host()
-    var entry = build_entry(reuse, &host, task.file, name.as_slice(), command.finish(), alloc)?
+    var entry = build_entry(reuse, &host, primary, name.as_slice(), command.finish(), alloc)?
     defer entry.deinit()
     let builds = task.mode != .Check
     if replayed(reuse, &entry, builds, alloc)? is Some(back) {
         return Ok(Produced.from_replay(back))
     }
     reuse.miss(&entry)?
-    let made = produce(env, task, session, pool, start_up, code, reuse, alloc)?
+    let made = produce(env, task, pkg_name, session, pool, start_up, code, reuse, alloc)?
     let stored = if made.refusal is Some(why) {
         reuse.refuse(&entry, why)
     } else {
@@ -648,6 +794,7 @@ fn mode_word(mode: Mode) []u8 {
 fn differs_when_fresh(
     env: &Env,
     task: &Task,
+    pkg_name: []u8,
     inputs: &Inputs,
     loader: &Runtime(Served(FsLoader)),
     made: &Produced,
@@ -655,7 +802,7 @@ fn differs_when_fresh(
     alloc: Allocator,
 ) Stop!?[]u8 {
     let none = NullCache.init()
-    let start_up = inputs.packages.len > RUNTIME_PKG as usize
+    let start_up = has_runtime(inputs)
     // Tables and jobs of its own: what the cached compile interned is not the fresh compile's to see.
     let base = Base.init()?
     defer base.deinit()
@@ -675,6 +822,7 @@ fn differs_when_fresh(
     defer let again = produce(
         env,
         task,
+        pkg_name,
         &mut fresh,
         &mut pool,
         start_up,
@@ -772,6 +920,7 @@ const Produced = struct {
 fn produce(
     env: &Env,
     task: &Task,
+    pkg_name: []u8,
     session: &mut Session,
     pool: &mut Pool,
     start_up: bool,
@@ -787,6 +936,7 @@ fn produce(
         .Build | .Run | .Test => produce_build(
             env,
             task,
+            pkg_name,
             session,
             pool,
             start_up,
@@ -838,6 +988,7 @@ fn produce_check(
 fn produce_build(
     env: &Env,
     task: &Task,
+    pkg_name: []u8,
     session: &mut Session,
     pool: &mut Pool,
     start_up: bool,
@@ -861,7 +1012,9 @@ fn produce_build(
     )
     let object = outcome.into_object()
     // A table that cannot be written is reported there and the test run finds no table.
-    if task.mode == .Test and object is Some(_) { _ = write_table(env, task, session, pool, alloc) }
+    if task.mode == .Test and object is Some(_) {
+        _ = write_table(env, task, pkg_name, session, pool, alloc)
+    }
     match rendered {
         Ok(text) => Ok(Produced.new(failed, stats, refusal, text, object)),
         Err(stop) => {
@@ -895,6 +1048,7 @@ fn rendered_text(
 fn deliver(
     env: &Env,
     task: &Task,
+    pkg_name: []u8,
     base: &Base,
     made: &Produced,
     links: [][]u8,
@@ -904,13 +1058,14 @@ fn deliver(
     if made.text.len() > 0 { env.eprint("{}", made.text.as_slice()) }
     let Some(bytes) = made.object_bytes() else { return Ok(made.status) }
     if made.status != 0 { return Ok(made.status) }
-    emit(env, task, base, bytes, links, start_up, alloc)
+    emit(env, task, pkg_name, base, bytes, links, start_up, alloc)
 }
 
 // Writes the test table beside the test executable: `OUT.tests`.
 fn write_table(
     env: &Env,
     task: &Task,
+    pkg_name: []u8,
     session: &Session,
     pool: &mut Pool,
     alloc: Allocator,
@@ -920,7 +1075,7 @@ fn write_table(
     table_text(session, pool, alloc, &mut text)?
     var path = List(u8).init(alloc)
     defer path.deinit()
-    path.extend_from_slice(task.output ?? stem_of(task.file))?
+    path.extend_from_slice(task.output ?? pkg_name)?
     path.extend_from_slice(TABLE_SUFFIX)?
     if env.fs().write_file(path.as_slice(), text.as_slice()).is_err() {
         env.eprintln("charmc: cannot write {}", path.as_slice())
@@ -942,6 +1097,7 @@ const Place = struct {
 fn emit(
     env: &Env,
     task: &Task,
+    pkg_name: []u8,
     base: &Base,
     object: []u8,
     links: [][]u8,
@@ -956,7 +1112,7 @@ fn emit(
     defer libc.deinit()
     var scratch = List(u8).init(alloc)
     defer scratch.deinit()
-    let place = place_of(task, &mut scratch)?
+    let place = place_of(task, pkg_name, &mut scratch)?
     if task.mode == .Run and env.fs().create_dir_all(place.dir).is_err() {
         env.eprintln("charmc: cannot make {}", place.dir)
         return Ok(FAILED)
@@ -986,13 +1142,13 @@ fn emit(
 }
 
 // Where the executable goes: `-o`, else `./STEM`; for `run`, a directory of the process's own.
-fn place_of(task: &Task, scratch: &mut List(u8)) Stop!Place {
+fn place_of(task: &Task, pkg_name: []u8, scratch: &mut List(u8)) Stop!Place {
     if task.mode == .Run {
         scratch.extend_from_slice(RUN_DIR_PREFIX)?
         push_decimal(scratch, process.id() as u64)?
-        return Ok(Place { dir: scratch.as_slice(), name: stem_of(task.file) })
+        return Ok(Place { dir: scratch.as_slice(), name: pkg_name })
     }
-    let out = task.output ?? stem_of(task.file)
+    let out = task.output ?? pkg_name
     Ok(Place { dir: dir_of(out), name: name_of(out) })
 }
 

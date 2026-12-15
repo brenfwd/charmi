@@ -1,0 +1,756 @@
+// driver.build.pkg: loading a package directory (`charmi.toml`) into session `Inputs`.
+//
+// Exports, each imported by name (`import driver.build.pkg.prepare_package`):
+// `PreparedPackage`, `is_dir`, `has_manifest`, `prepare_package`.
+//
+// Resolves the package graph (`project.resolve`) over local path manifests, validates settings
+// (`project.settings`), prints manifest/resolution/settings diagnostics on failure, collects
+// root and dependency `PackageInput`s (`project.roots`), and gathers entry or `test` start files.
+
+import base.stop.Stop
+import diag.buf.Buf
+import diag.human
+import diag.machine
+import diag.place.Locator
+import diag.place.NoDecls
+import diag.sink.Levels
+import diag.sink.Sink
+import driver.build.runtime.MODULE as RUNTIME_MODULE
+import driver.build.runtime.PACKAGE as RUNTIME_PACKAGE
+import driver.build.runtime.ROOT as RUNTIME_ROOT
+import driver.session.inputs.Inputs
+import driver.session.inputs.Start
+import driver.session.inputs.root_specs
+import index.graph.PackageInput
+import index.lookup.RootSpec
+import project.graph.Found
+import project.graph.Node
+import project.graph.NodeId
+import project.graph.PackageGraph
+import project.graph.Resolver
+import project.load.join
+import project.manifest.Manifest
+import project.manifest.Role
+import project.parse.parse as parse_manifest
+import project.problems.Problems
+import project.report.Reporter
+import project.resolve.resolve as resolve_graph
+import project.roots.DepRoot
+import project.roots.source_roots
+import project.settings.NO_OVERRIDES
+import project.settings.Overrides
+import project.settings.Settings
+import project.settings.resolve as resolve_settings
+import sema.builtin.prelude.AUTOLOAD
+import source.anchor.Anchors
+import source.files.FileId
+import source.files.Files
+import source.loader.Names
+import source.loader.normalize
+import std.fs.FileKind
+import std.fs.TempDir
+import std.heap
+import std.mem
+import std.testing
+
+/// A resolved package ready to compile in a `Session`.
+pub const PreparedPackage = linear struct {
+    settings: Settings,
+    packages: List(PackageInput),
+    files: List(Start),
+    modules: List(Start),
+    pub pkg_name: []u8,
+    testing: bool,
+
+    /// Releases the prepared package (`arena` owns the string slices it holds).
+    pub fn deinit(self: PreparedPackage) void {
+        let PreparedPackage {
+            settings,
+            packages,
+            files,
+            modules,
+            pkg_name: _,
+            testing: _,
+        } = self
+        packages.deinit()
+        files.deinit()
+        modules.deinit()
+        settings.deinit()
+    }
+
+    /// The `Inputs` borrowing from `self` for the duration of a session.
+    pub fn inputs(self: &PreparedPackage) Inputs {
+        Inputs {
+            packages: self.packages.as_slice(),
+            files: self.files.as_slice(),
+            modules: self.modules.as_slice(),
+            settings: &self.settings,
+            testing: self.testing,
+            facts: false,
+        }
+    }
+}
+
+/// True when `path` names an existing directory.
+pub fn is_dir(env: &Env, path: []u8) bool {
+    match env.fs().stat(path) {
+        Ok(info) => info.kind().is(FileKind.Dir),
+        Err(_) => false,
+    }
+}
+
+/// True when `dir/charmi.toml` exists on disk.
+pub fn has_manifest(env: &Env, alloc: Allocator, dir: []u8) bool {
+    let Ok(path) = join(alloc, dir, "charmi.toml") else { return false }
+    defer path.deinit()
+    env.fs().exists(path.as_slice())
+}
+
+// One preloaded manifest on disk, keyed by its normalized package directory.
+const LoadedToml = struct {
+    dir: []u8,
+    file: FileId,
+    text: []u8,
+    role: Role,
+}
+
+// Immutable resolver over the manifests collected prior to `project.resolve`.
+const MapResolver = @satisfies(Resolver) struct {
+    entries: []LoadedToml,
+
+    pub fn tags(self: &Self, alloc: Allocator, url: []u8, out: &mut Names) Stop!bool {
+        _ = self
+        _ = alloc
+        _ = url
+        _ = out
+        Ok(false)
+    }
+
+    pub fn git_manifest(
+        self: &Self,
+        alloc: Allocator,
+        url: []u8,
+        reference: []u8,
+        subdir: []u8,
+    ) Stop!?Found {
+        _ = self
+        _ = alloc
+        _ = url
+        _ = reference
+        _ = subdir
+        Ok(None)
+    }
+
+    pub fn path_manifest(self: &Self, alloc: Allocator, dir: []u8) Stop!?Found {
+        for e in self.entries {
+            if e.dir == dir {
+                var quiet = Reporter.init(alloc, e.file)
+                let parsed = parse_manifest(alloc, e.text, e.role, &mut quiet)
+                quiet.deinit()
+                let m = parsed?
+                return Ok(Some(Found { manifest: m, file: e.file }))
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn toolchain_manifest(self: &Self, alloc: Allocator, name: []u8) Stop!?Found {
+        _ = self
+        _ = alloc
+        _ = name
+        Ok(None)
+    }
+}
+
+const BuiltParts = (Settings, List(PackageInput), List(Start), List(Start), []u8)
+
+/// Resolves the package at `raw_dir`, validates its manifest and settings (printing any diagnostics
+/// according to `format_kind`: 0 human, 1 short, 2 json), and returns `None` if an error was
+/// reported.  String slices in the returned `PreparedPackage` live in `arena`.
+pub fn prepare_package(
+    env: &Env,
+    a: Allocator,
+    raw_dir: []u8,
+    for_tests: bool,
+    std_dir: ?[]u8,
+    overrides: &Overrides,
+    format_kind: u8,
+    alloc: Allocator,
+) Stop!?PreparedPackage {
+    let prep = build_from_dir(env, a, alloc, raw_dir, for_tests, std_dir, overrides, format_kind)?
+        ?? return Ok(None)
+    let (settings, packages, files, modules, pkg_name) = prep
+    Ok(Some(PreparedPackage { settings, packages, files, modules, pkg_name, testing: for_tests }))
+}
+
+fn build_from_dir(
+    env: &Env,
+    a: Allocator,
+    alloc: Allocator,
+    raw_dir: []u8,
+    for_tests: bool,
+    std_dir: ?[]u8,
+    overrides: &Overrides,
+    format_kind: u8,
+) Stop!?BuiltParts {
+    let root_dir = normalize(a, raw_dir)?.leak()
+    var files = Files.init(alloc, Anchors.init(alloc))
+    defer files.deinit()
+    var entries = List(LoadedToml).init(a)
+    defer entries.deinit()
+    let first_file = FileId.try_from(0u32) ?? return Err(.Bug)
+    var rep = Reporter.init(a, first_file)
+    let collected = collect_manifests(env, a, a, root_dir, &mut files, &mut rep, &mut entries)
+    if collected is Err(e) {
+        rep.deinit()
+        return Err(e)
+    }
+    if rep.error_count() > 0 {
+        _ = print_buf(env, alloc, &files, rep.finish(), format_kind)?
+        return Ok(None)
+    }
+    let resolver = MapResolver { entries: entries.as_slice() }
+    let resolved = resolve_graph(a, dyn Resolver(&resolver), root_dir, "", &mut rep)
+    let manifest_buf = rep.finish()
+    let graph = match resolved {
+        Ok(g) => g,
+        Err(e) => {
+            manifest_buf.deinit()
+            return Err(e)
+        },
+    }
+    let manifest_errors = manifest_buf.error_count() > 0
+    let printed = match print_buf(env, alloc, &files, manifest_buf, format_kind) {
+        Ok(p) => p,
+        Err(e) => {
+            if graph is Some(g) { g.deinit() }
+            return Err(e)
+        },
+    }
+    if printed and manifest_errors {
+        if graph is Some(g) { g.deinit() }
+        return Ok(None)
+    }
+    let Some(graph) = graph else { return Ok(None) }
+    defer graph.deinit()
+    assemble_parts(
+        env,
+        a,
+        alloc,
+        root_dir,
+        &files,
+        &graph,
+        for_tests,
+        std_dir,
+        overrides,
+        format_kind,
+    )
+}
+
+fn assemble_parts(
+    env: &Env,
+    a: Allocator,
+    alloc: Allocator,
+    root_dir: []u8,
+    files: &Files,
+    graph: &PackageGraph,
+    for_tests: bool,
+    std_dir: ?[]u8,
+    overrides: &Overrides,
+    format_kind: u8,
+) Stop!?BuiltParts {
+    let root_id = graph.root()
+    let root_node = graph.node(root_id) ?? return Err(.Bug)
+    let root_manifest = graph.manifest_of(root_id) ?? return Err(.Bug)
+    let settings = resolve_checked_settings(
+        env,
+        alloc,
+        files,
+        root_node.file,
+        root_manifest,
+        overrides,
+        format_kind,
+    )?
+        ?? return Ok(None)
+    errdefer settings.deinit()
+
+    var packages = List(PackageInput).init(alloc)
+    errdefer packages.deinit()
+    var starts = List(Start).init(alloc)
+    errdefer starts.deinit()
+    var modules = List(Start).init(alloc)
+    errdefer modules.deinit()
+
+    build_packages(a, alloc, graph, root_dir, &settings, for_tests, std_dir, &mut packages)?
+    collect_starts(env, a, root_manifest, packages.get(0), for_tests, &mut starts)?
+    if std_dir is Some(sdir) {
+        add_std_and_runtime(a, sdir, &mut packages, &mut modules)?
+    }
+    let raw_name = root_manifest.name()
+    let pkg_name = dupe(a, if raw_name.len > 0 { raw_name } else { "app" })?
+    Ok(Some((settings, packages, starts, modules, pkg_name)))
+}
+
+fn resolve_checked_settings(
+    env: &Env,
+    alloc: Allocator,
+    files: &Files,
+    root_file: FileId,
+    root_manifest: &Manifest,
+    overrides: &Overrides,
+    format_kind: u8,
+) Stop!?Settings {
+    var diag_arena = heap.Arena.init(alloc)?
+    defer diag_arena.deinit()
+    var problems = Problems.init(diag_arena.allocator())
+    let settings = match resolve_settings(alloc, root_manifest, overrides, &mut problems) {
+        Ok(s) => s,
+        Err(e) => {
+            problems.deinit()
+            return Err(e)
+        },
+    }
+    errdefer settings.deinit()
+    var s_rep = Reporter.init(diag_arena.allocator(), root_file)
+    s_rep.take(problems)
+    let s_buf = s_rep.finish()
+    let s_errors = s_buf.error_count() > 0
+    if print_buf(env, alloc, files, s_buf, format_kind)? and s_errors {
+        settings.deinit()
+        return Ok(None)
+    }
+    Ok(Some(settings))
+}
+
+// Walks local path dependencies breadth-first so every reachable `charmi.toml` enters `files` and
+// `rep` once before `resolve_graph` runs.
+fn collect_manifests(
+    env: &Env,
+    a: Allocator,
+    alloc: Allocator,
+    root_dir: []u8,
+    files: &mut Files,
+    rep: &mut Reporter,
+    entries: &mut List(LoadedToml),
+) Stop!void {
+    var queue = List([]u8).init(a)
+    defer queue.deinit()
+    queue.push(root_dir)?
+    var i: usize = 0
+    while i < queue.len() {
+        let dir = queue[i]
+        let is_root = i == 0
+        i += 1
+        let toml_path = join(a, dir, "charmi.toml")?.leak()
+        let bytes = match env.fs().read_file(a, toml_path) {
+            Ok(b) => b.leak(),
+            Err(_) => continue,
+        }
+        let id = files.add(toml_path, bytes)?
+        let role = if is_root { Role.Root } else { Role.Dependency }
+        rep.switch_file(id)
+        let m = parse_manifest(alloc, bytes, role, rep)?
+        defer m.deinit()
+        entries.push(LoadedToml { dir, file: id, text: bytes, role })?
+        enqueue_manifest_deps(a, dir, &m, is_root, &mut queue)?
+    }
+    Ok()
+}
+
+fn enqueue_manifest_deps(
+    a: Allocator,
+    dir: []u8,
+    m: &Manifest,
+    is_root: bool,
+    queue: &mut List([]u8),
+) Stop!void {
+    for dep in m.dependency_list() {
+        if dep.source is .Path(t) { enqueue_dep(a, dir, m.bytes(t), queue)? }
+    }
+    if not is_root { return Ok() }
+    for dep in m.dev_dependency_list() {
+        if dep.source is .Path(t) { enqueue_dep(a, dir, m.bytes(t), queue)? }
+    }
+    for patch in m.patch_list() { enqueue_dep(a, dir, m.bytes(patch.path), queue)? }
+    Ok()
+}
+
+fn enqueue_dep(a: Allocator, base_dir: []u8, rel: []u8, queue: &mut List([]u8)) Stop!void {
+    let path = join(a, base_dir, rel)?.leak()
+    for existing in queue.as_slice() { if existing == path { return Ok() } }
+    queue.push(path)
+}
+
+// Prints `buf` to standard error if it has diagnostics; true when it held any.
+fn print_buf(env: &Env, alloc: Allocator, files: &Files, buf: Buf, format_kind: u8) Stop!bool {
+    if buf.as_slice().len == 0 {
+        buf.deinit()
+        return Ok(false)
+    }
+    var rank = List(FileId).init(alloc)
+    if collect_ranks(files, &mut rank) is Err(e) {
+        rank.deinit()
+        buf.deinit()
+        return Err(e)
+    }
+    defer rank.deinit()
+    let sink = match Sink.init(Levels.init()) {
+        Ok(s) => s,
+        Err(e) => {
+            buf.deinit()
+            return Err(e)
+        },
+    }
+    let nowhere = NoDecls.init()
+    if sink.merge(buf, dyn Locator(&nowhere)) is Err(e) {
+        sink.deinit()
+        return Err(e)
+    }
+    let finished = sink.finish(files, rank.as_slice())?
+    defer finished.deinit()
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    match format_kind {
+        1 => machine.render_short(&mut out, &finished, files)?,
+        2 => machine.render_json(&mut out, &finished, files, false)?,
+        _ => human.render(&mut out, &finished, files)?,
+    }
+    env.eprint("{}", out.as_slice())
+    Ok(true)
+}
+
+fn collect_ranks(files: &Files, out: &mut List(FileId)) Stop!void {
+    for id in files.ids() { out.push(id)? }
+    Ok()
+}
+
+// Builds `PackageInput`s for the root package (0) and every resolved dependency.
+fn build_packages(
+    a: Allocator,
+    alloc: Allocator,
+    graph: &PackageGraph,
+    root_dir: []u8,
+    settings: &Settings,
+    for_tests: bool,
+    std_dir: ?[]u8,
+    out: &mut List(PackageInput),
+) Stop!void {
+    let n = graph.list().len
+    for i in 0..n {
+        let pkg = build_one_package(a, alloc, graph, root_dir, settings, for_tests, std_dir, i)?
+        out.push(pkg)?
+    }
+    Ok()
+}
+
+fn build_one_package(
+    a: Allocator,
+    alloc: Allocator,
+    graph: &PackageGraph,
+    root_dir: []u8,
+    settings: &Settings,
+    for_tests: bool,
+    std_dir: ?[]u8,
+    i: usize,
+) Stop!PackageInput {
+    let id = NodeId.try_from(i.truncate(u32)) ?? return Err(.Bug)
+    let node = graph.node(id) ?? return Err(.Bug)
+    let m = graph.manifest_of(id) ?? return Err(.Bug)
+    let dir = node_dir(graph, node, root_dir)?
+    var deps = List(DepRoot).init(alloc)
+    defer deps.deinit()
+    var dev_names = List([]u8).init(a)
+    errdefer dev_names.deinit()
+    for edge in graph.edges_of(node) {
+        let is_dev = edge.kind == .Dev
+        if is_dev and not (i == 0 and for_tests) { continue }
+        if edge.optional and not (i == 0 and dep_enabled(settings, graph.bytes(edge.key))) {
+            continue
+        }
+        let dep_node = graph.node(edge.to) ?? return Err(.Bug)
+        let dep_m = graph.manifest_of(edge.to) ?? return Err(.Bug)
+        let dep_dir = node_dir(graph, dep_node, root_dir)?
+        let dep_id = match dep_m.pkg.id {
+            Some(t) => Some(dep_m.bytes(t)),
+            None => None,
+        }
+        let key = graph.bytes(edge.key)
+        deps.push(DepRoot { name: key, id: dep_id, dir: dep_dir, manifest: dep_m })?
+        if i == 0 and is_dev { dev_names.push(dupe(a, key)?)? }
+    }
+    let include_tests = i == 0 and for_tests
+    let roots = source_roots(alloc, m, dir, &[], deps.as_slice(), std_dir ?? "", include_tests)?
+    defer roots.deinit()
+    var specs = List(RootSpec).init(alloc)
+    defer specs.deinit()
+    root_specs(&roots, &mut specs)?
+    let copied_specs = copy_specs(a, specs.as_slice(), std_dir is Some(_))?
+    let raw = graph.bytes(node.name)
+    let pkg_name = dupe(a, if raw.len > 0 { raw } else { "app" })?
+    Ok(PackageInput {
+        name: pkg_name,
+        roots: copied_specs,
+        note: None,
+        dev_dependencies: dev_names.leak(),
+    })
+}
+
+fn node_dir(graph: &PackageGraph, node: &Node, root_dir: []u8) Stop![]u8 {
+    match node.source {
+        .Root => Ok(root_dir),
+        .Path(t) => Ok(graph.bytes(t)),
+        .Git(_) | .Toolchain => Err(.Unimplemented),
+    }
+}
+
+fn dep_enabled(settings: &Settings, name: []u8) bool {
+    for d in settings.dependencies_on() { if settings.bytes(d) == name { return true } }
+    false
+}
+
+fn copy_specs(a: Allocator, specs: []RootSpec, has_std: bool) Stop![]RootSpec {
+    var out = List(RootSpec).init(a)
+    errdefer out.deinit()
+    for r in specs {
+        if r.kind == .Std and not has_std { continue }
+        out.push(RootSpec {
+            kind: r.kind,
+            dir: dupe(a, r.dir)?,
+            mount: dupe(a, r.mount)?,
+            id: dupe(a, r.id)?,
+        })?
+    }
+    Ok(out.leak())
+}
+
+// Appends the `"std"` package, the runtime start-up package, and autoloaded starts.
+fn add_std_and_runtime(
+    a: Allocator,
+    std_dir: []u8,
+    packages: &mut List(PackageInput),
+    modules: &mut List(Start),
+) Stop!void {
+    let sdir = dupe(a, std_dir)?
+    var std_roots = List(RootSpec).init(a)
+    errdefer std_roots.deinit()
+    std_roots.push(RootSpec { kind: .Std, dir: sdir, mount: "std", id: "" })?
+    var rt_roots = List(RootSpec).init(a)
+    errdefer rt_roots.deinit()
+    rt_roots.push(RootSpec { kind: .Own, dir: RUNTIME_ROOT, mount: "", id: "" })?
+    rt_roots.push(RootSpec { kind: .Std, dir: sdir, mount: "std", id: "" })?
+    packages.push(PackageInput {
+        name: "std",
+        roots: std_roots.leak(),
+        note: None,
+        dev_dependencies: &[],
+    })?
+    let rt_pkg = packages.len().truncate(u32)
+    packages.push(PackageInput {
+        name: RUNTIME_PACKAGE,
+        roots: rt_roots.leak(),
+        note: None,
+        dev_dependencies: &[],
+    })?
+    for row in &AUTOLOAD {
+        var mod_path = List(u8).init(a)
+        errdefer mod_path.deinit()
+        mod_path.extend_from_slice("std.")?
+        mod_path.extend_from_slice(row.module)?
+        modules.push(Start { pkg: 0, path: mod_path.leak() })?
+    }
+    modules.push(Start { pkg: rt_pkg, path: RUNTIME_MODULE })
+}
+
+// Gathers the entry start (`check`/`build`/`run`) or all `.Own` + `.Tests` `.charmi` files (`test`).
+fn collect_starts(
+    env: &Env,
+    a: Allocator,
+    manifest: &Manifest,
+    root_pkg: ?&PackageInput,
+    for_tests: bool,
+    out: &mut List(Start),
+) Stop!void {
+    let Some(pkg) = root_pkg else { return Ok() }
+    if for_tests {
+        var seen = List([]u8).init(a)
+        defer seen.deinit()
+        for root in pkg.roots {
+            if root.kind != .Own and root.kind != .Tests { continue }
+            walk_root(env, a, root.dir, &mut seen, out)?
+        }
+        return Ok()
+    }
+    let rel = entry_rel_path(a, manifest.entry_module())?
+    var fallback: ?[]u8 = None
+    for root in pkg.roots {
+        if root.kind != .Own { continue }
+        let full = join_under(a, root.dir, rel)?
+        if fallback is None { fallback = Some(full) }
+        if env.fs().exists(full) {
+            out.push(Start { pkg: 0, path: full })?
+            return Ok()
+        }
+    }
+    if fallback is Some(first) { out.push(Start { pkg: 0, path: first })? }
+    Ok()
+}
+
+fn entry_rel_path(a: Allocator, module: []u8) Stop![]u8 {
+    var rel = List(u8).init(a)
+    errdefer rel.deinit()
+    for b in module { rel.push(if b == b'.' { b'/' } else { b })? }
+    rel.extend_from_slice(".charmi")?
+    Ok(rel.leak())
+}
+
+fn join_under(a: Allocator, root_dir: []u8, rel: []u8) Stop![]u8 {
+    var out = List(u8).init(a)
+    errdefer out.deinit()
+    out.extend_from_slice(root_dir)?
+    if root_dir.len > 0 and root_dir[root_dir.len - 1] != b'/' { out.push(b'/')? }
+    out.extend_from_slice(rel)?
+    Ok(out.leak())
+}
+
+fn walk_root(
+    env: &Env,
+    a: Allocator,
+    root_dir: []u8,
+    seen: &mut List([]u8),
+    out: &mut List(Start),
+) Stop!void {
+    var pending = List([]u8).init(a)
+    defer pending.deinit()
+    pending.push("")?
+    while pending.pop() is Some(sub) {
+        visit_dir(env, a, root_dir, sub, seen, &mut pending, out)?
+    }
+    Ok()
+}
+
+fn visit_dir(
+    env: &Env,
+    a: Allocator,
+    root_dir: []u8,
+    sub: []u8,
+    seen: &mut List([]u8),
+    pending: &mut List([]u8),
+    out: &mut List(Start),
+) Stop!void {
+    let dir_path = if sub.len == 0 { root_dir } else { join_under(a, root_dir, sub)? }
+    var dir = match env.fs().read_dir(dir_path) {
+        Ok(d) => d,
+        Err(_) => return Ok(),
+    }
+    defer _ = dir.close()
+    var files = List([]u8).init(a)
+    defer files.deinit()
+    var dirs = List([]u8).init(a)
+    defer dirs.deinit()
+    loop {
+        let next = dir.next().ok() ?? break
+        let entry = next ?? break
+        let name = entry.name()
+        if entry.kind().is(FileKind.Dir) {
+            dirs.push(dupe(a, name)?)?
+        } else if entry.kind().is(FileKind.File) and mem.ends_with(u8, name, ".charmi") {
+            files.push(dupe(a, name)?)?
+        }
+    }
+    sort_names(files.as_mut_slice())
+    sort_names(dirs.as_mut_slice())
+    for name in files.as_slice() {
+        let rel = join_rel(a, sub, name)?
+        if not list_has(seen.as_slice(), rel) {
+            seen.push(rel)?
+            out.push(Start { pkg: 0, path: join_under(a, root_dir, rel)? })?
+        }
+    }
+    // Push subdirectories in reverse order so the stack visits them in sorted order.
+    var idx = dirs.len()
+    while idx > 0 {
+        idx -= 1
+        pending.push(join_rel(a, sub, dirs[idx])?)?
+    }
+    Ok()
+}
+
+fn join_rel(a: Allocator, sub: []u8, name: []u8) Stop![]u8 {
+    if sub.len == 0 { Ok(name) } else { join_under(a, sub, name) }
+}
+
+fn list_has(items: [][]u8, needle: []u8) bool {
+    for item in items { if item == needle { return true } }
+    false
+}
+
+fn sort_names(names: []mut []u8) void {
+    for i in 1..names.len {
+        var at = i
+        while at > 0 and mem.compare(u8, names[at], names[at - 1]) == .Less {
+            let held = names[at]
+            names[at] = names[at - 1]
+            names[at - 1] = held
+            at -= 1
+        }
+    }
+}
+
+fn dupe(a: Allocator, s: []u8) Stop![]u8 {
+    var out = List(u8).init(a)
+    errdefer out.deinit()
+    out.extend_from_slice(s)?
+    Ok(out.leak())
+}
+
+test "prepare_package does not leak on valid or invalid manifests" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    let fs = env.fs()
+    let app_src = dir.join(alloc, "app/src")?
+    defer app_src.deinit()
+    fs.create_dir_all(app_src.as_slice())?
+    let toml = dir.join(alloc, "app/charmi.toml")?
+    defer toml.deinit()
+    fs.write_file(toml.as_slice(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n")?
+    let main_f = dir.join(alloc, "app/src/main.charmi")?
+    defer main_f.deinit()
+    fs.write_file(main_f.as_slice(), "pub fn main() i32 { 0 }\n")?
+    let app = dir.join(alloc, "app")?
+    defer app.deinit()
+    var arena = heap.Arena.init(alloc)?
+    defer arena.deinit()
+    let overrides = NO_OVERRIDES
+    let prep = prepare_package(
+        env,
+        arena.allocator(),
+        app.as_slice(),
+        false,
+        None,
+        &overrides,
+        0,
+        alloc,
+    )?
+        ?? return Err(testing.fail("expected Some"))
+    prep.deinit()
+
+    let bad_src = dir.join(alloc, "bad")?
+    defer bad_src.deinit()
+    fs.create_dir_all(bad_src.as_slice())?
+    let bad_toml = dir.join(alloc, "bad/charmi.toml")?
+    defer bad_toml.deinit()
+    fs.write_file(bad_toml.as_slice(), "[package]\nunknown_key = 1\n")?
+    let bad_prep = prepare_package(
+        env,
+        arena.allocator(),
+        bad_src.as_slice(),
+        false,
+        None,
+        &overrides,
+        0,
+        alloc,
+    )?
+    if bad_prep is Some(p) {
+        p.deinit()
+        return Err(testing.fail("expected None"))
+    }
+}
