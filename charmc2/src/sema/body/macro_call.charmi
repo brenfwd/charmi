@@ -18,8 +18,11 @@
 
 import base.decl.DeclId
 import base.stop.Stop
+import diag.buf.Buf
 import diag.codes.Code as DiagCode
 import diag.diagnostic.Builder
+import diag.diagnostic.Offsets
+import diag.diagnostic.Pos
 import index.hygiene.Marks
 import sema.body.block.type_of
 import sema.body.generic_call.compile_time_argument
@@ -49,6 +52,8 @@ import sema.queries.key.DeclKey
 import sema.queries.signature.Param
 import sema.queries.signature.Signature
 import sema.tt.ids.NodeId
+import source.span.Span
+import syntax.parser.Fragment
 import syntax.token.Tok
 import syntax.tree.ItemId
 import syntax.tree.Node
@@ -115,26 +120,20 @@ fn expand_macro_call(
         ?? return Err(cx.unimplemented("a macro that no file writes"))
     let shape = shape_of(host.symbols, alloc, &found)?
         ?? return Err(cx.ctx().bug("body: a macro that is no function"))
+    if cx.source().syntax.kind(at) == .BraceCall and shape.is_variadic() {
+        report(
+            cx,
+            at,
+            .InvalidVariadicMacro,
+            "a variadic macro call cannot have a trailing brace argument",
+            "trailing brace argument not allowed on a variadic macro",
+        )
+        return cx.error_node(at)
+    }
     if not has_arity(cx, at, &shape, args.len) { return cx.error_node(at) }
     defer var items = List(Arg).init(alloc)
-    for (i, node) in args.enumerate() {
-        match take_of(&shape, i) {
-            .Code(form) | .Rest(form) => {
-                let code = if i == 0 and borrow_receiver {
-                    borrowed_code_of(cx, alloc, node, form)?
-                } else {
-                    code_of(cx, alloc, node, form)?
-                }
-                items.push(Arg.Code(code))?
-            },
-            .Items => return Err(cx.unimplemented("a macro argument that is a list of code")),
-            .Literal => {
-                let Some(arg) = literal_arg(cx, alloc, decl, i, node)? else {
-                    return cx.error_node(at)
-                }
-                items.push(arg)?
-            },
-        }
+    if not collect_args(cx, alloc, decl, &shape, args, borrow_receiver, &mut items)? {
+        return cx.error_node(at)
     }
     let tried = expand_call(cx, at, decl, items.as_slice(), .Expr, want)?
     match tried {
@@ -156,6 +155,37 @@ fn expand_macro_call(
             }
         },
     }
+}
+
+// Converts each call argument into a macro `Arg`; `false` after reporting a diagnostic.
+fn collect_args(
+    @noescape cx: &mut Cx,
+    alloc: Allocator,
+    decl: DeclId,
+    shape: &Shape,
+    args: []Node,
+    borrow_receiver: bool,
+    @noescape items: &mut List(Arg),
+) Stop!bool {
+    for (i, node) in args.enumerate() {
+        match take_of(shape, i) {
+            .Code(form) | .Rest(form) => {
+                let code = if i == 0 and borrow_receiver {
+                    borrowed_code_of(cx, alloc, node, form)?
+                } else {
+                    let Some(made) = code_of(cx, alloc, node, form)? else { return Ok(false) }
+                    made
+                }
+                items.push(Arg.Code(code))?
+            },
+            .Items => return Err(cx.unimplemented("a macro argument that is a list of code")),
+            .Literal => {
+                let Some(arg) = literal_arg(cx, alloc, decl, i, node)? else { return Ok(false) }
+                items.push(arg)?
+            },
+        }
+    }
+    Ok(true)
 }
 
 // The result of one try: the checked expansion, or text that is not code of the wanted form.
@@ -251,27 +281,151 @@ fn eval_value_arg(@noescape cx: &mut Cx, param_ty: ?TypeId, node: Node) Stop!?Va
 }
 
 // The code of the argument `node`: its text, a mark for each token.  A gap between tokens has the
-// mark of the token before it.
-fn code_of(@noescape cx: &Cx, alloc: Allocator, node: Node, form: Form) Stop!Code {
+// mark of the token before it.  Returns `None` after reporting `M0001` if a brace group fails to
+// parse as `form`.
+fn code_of(@noescape cx: &mut Cx, alloc: Allocator, node: Node, form: Form) Stop!?Code {
+    let syn = cx.source().syntax
+    if syn.kind(node) == .StructLit {
+        return struct_lit_brace_code(cx, alloc, node, form)
+    }
+    let first = syn.tree.first_token(node)
+    let last = syn.tree.last_token(node)
+    if first.raw() == last.raw() {
+        let kind = syn.tree.token_kind(first)
+        if kind == .Group or kind == .CodeGroup {
+            return brace_group_code(cx, alloc, node, first, form)
+        }
+    }
+    var b = CodeBuilder.init(alloc)
+    errdefer b.deinit()
+    push_node_tokens(cx, node, &mut b)?
+    Ok(Some(b.finish(form == .Expr)))
+}
+
+fn struct_lit_brace_code(
+    @noescape cx: &mut Cx,
+    alloc: Allocator,
+    node: Node,
+    form: Form,
+) Stop!?Code {
+    let syn = cx.source().syntax
+    var first = syn.main_token(node).raw()
+    var last = syn.tree.last_token(node).raw()
+    var b = CodeBuilder.init(alloc)
+    errdefer b.deinit()
+    if form != .Block and first < last {
+        first += 1
+        last -= 1
+    }
+    if first > last { return Ok(Some(b.finish(false))) }
+    for n in first..last + 1 {
+        let tok = Tok.try_from(n) ?? return Err(cx.ctx().bug("body: a token that is not"))
+        let start = syn.tree.token_start(tok)
+        let end = if n < last {
+            syn.tree.token_start(Tok.try_from(n + 1) ?? return Err(cx.ctx().bug("body: no token")))
+        } else {
+            syn.token_end(tok)
+        }
+        let bytes = syn.bytes.slice(start as usize, end as usize) ?? ""
+        b.push_text(bytes, cx.mark_of(tok)?, true, start)?
+    }
+    Ok(Some(b.finish(form == .Expr)))
+}
+
+fn brace_group_code(
+    @noescape cx: &mut Cx,
+    alloc: Allocator,
+    node: Node,
+    tok: Tok,
+    form: Form,
+) Stop!?Code {
     var b = CodeBuilder.init(alloc)
     errdefer b.deinit()
     let syn = cx.source().syntax
-    let first = syn.tree.first_token(node)
-    let last = syn.tree.last_token(node)
-    if form == .Tokens and first.raw() == last.raw() {
-        let kind = syn.tree.token_kind(first)
-        if kind == .Group or kind == .CodeGroup {
-            let start = syn.tree.token_start(first)
-            let end = syn.token_end(first)
-            if end >= start + 2 {
-                let inner = syn.bytes.slice((start + 1) as usize, (end - 1) as usize) ?? ""
-                b.push_text(inner, cx.mark_of(first)?, true, start + 1)?
-            }
-            return Ok(b.finish(false))
-        }
+    let start = syn.tree.token_start(tok)
+    let end = syn.token_end(tok)
+    if end < start + 2 { return Ok(Some(b.finish(false))) }
+    let inner = syn.bytes.slice((start + 1) as usize, (end - 1) as usize) ?? ""
+    if form == .Tokens {
+        b.push_text(inner, cx.mark_of(tok)?, true, start + 1)?
+        return Ok(Some(b.finish(false)))
     }
-    push_node_tokens(cx, node, &mut b)?
-    Ok(b.finish(form == .Expr))
+    let (parse_src, base_offset): ([]u8, u32) = if form == .Block {
+        (syn.bytes.slice(start as usize, end as usize) ?? "", 0)
+    } else {
+        (inner, 1)
+    }
+    var problems = Buf.for_file(alloc)
+    defer problems.deinit()
+    let opened = Opened.open_as(
+        cx.db().job(),
+        alloc,
+        parse_src,
+        Marks.user(),
+        fragment_of(form),
+        &mut problems,
+    )?
+    opened.deinit()
+    if problems.len() > 0 {
+        b.deinit()
+        let group_pos = cx.pos(node)
+        let at_pos = map_group_pos(group_pos, &problems, parse_src.len.truncate(u32), base_offset)
+        var diag = Builder.init(
+            alloc,
+            .MacroArgumentParse,
+            at_pos,
+            "could not parse macro argument",
+            "macro argument failed to parse",
+        )
+        diag.label(group_pos, "in this macro argument")
+        cx.report(diag.finish())
+        return Ok(None)
+    }
+    b.push_text(parse_src, cx.mark_of(tok)?, true, start + base_offset)?
+    Ok(Some(b.finish(form == .Expr)))
+}
+
+fn fragment_of(form: Form) Fragment {
+    match form {
+        .Expr | .Tokens => .Expr,
+        .Stmt => .Stmt,
+        .Block => .Block,
+        .Item => .Item,
+        .Type => .Type,
+        .Pattern => .Pattern,
+    }
+}
+
+fn map_group_pos(group_pos: Pos, problems: &Buf, text_len: u32, base_offset: u32) Pos {
+    let (d_lo, d_hi) = match problems.as_slice().get(0) {
+        Some(first) => match first.primary {
+            Some(primary) => match primary.at {
+                .Abs(span) => (span.lo, span.hi),
+                .Rel(off) => (off.lo, off.hi),
+            },
+            None => (0u32, 0u32),
+        },
+        None => (0u32, 0u32),
+    }
+    let at_end = d_lo >= text_len
+    match group_pos {
+        .Abs(span) => {
+            if at_end and span.hi > span.lo {
+                return Pos.Abs(Span { file: span.file, lo: span.hi - 1, hi: span.hi })
+            }
+            let lo = span.lo + base_offset + d_lo
+            let hi = if d_hi > d_lo { span.lo + base_offset + d_hi } else { lo + 1 }
+            Pos.Abs(Span { file: span.file, lo, hi: if hi > span.hi { span.hi } else { hi } })
+        },
+        .Rel(off) => {
+            if at_end and off.hi > off.lo {
+                return Pos.Rel(Offsets { lo: off.hi - 1, hi: off.hi })
+            }
+            let lo = off.lo + base_offset + d_lo
+            let hi = if d_hi > d_lo { off.lo + base_offset + d_hi } else { lo + 1 }
+            Pos.Rel(Offsets { lo, hi: if hi > off.hi { off.hi } else { hi } })
+        },
+    }
 }
 
 // `(&mut <node>)` for an interface method macro called on a non-reference, non-dyn receiver.
