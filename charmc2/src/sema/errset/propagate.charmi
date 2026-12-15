@@ -11,6 +11,7 @@
 // inferred (`!U`) the error is widened to the set (`widen`); where the named error enum lifts the
 // error type (`@from`, `lift`) the error is made into that variant.
 
+import base.decl.DeclId
 import base.stop.Stop
 import diag.diagnostic.formatted_message
 import diag.diagnostic.message_of
@@ -32,14 +33,24 @@ import sema.errset.widen.take_in
 import sema.errset.widen.widen_error
 import sema.errset.words.report_at
 import sema.errset.words.type_text
+import sema.queries.key.DeclKey
+import sema.queries.signature.Signature
 import sema.tt.ids.NodeId
+import sema.tt.node.Call
+import sema.tt.node.Const
 import sema.tt.node.Try
+import source.lines.ColUnit
+import std.str.fmt
 import syntax.tree.Node
+import types.key.BytesValue
 import types.key.ERROR
 import types.key.ERR_CASE
+import types.key.FnValue
 import types.key.NEVER
 import types.key.NONE_CASE
+import types.key.SliceValue
 import types.key.TypeId
+import types.key.U8
 
 /// The `?` or `try` expression `at`, converted to `want`.
 pub fn propagate(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
@@ -105,12 +116,104 @@ fn propagate_none(@noescape cx: &mut Cx, at: Node, operand: NodeId) Stop!NodeId 
     }
     if result == ERROR { return cx.error_node(at) }
     if option_payload(cx, result) is None {
+        if test_fail_none(cx, at, operand, payload, result)? is Some(made) {
+            return Ok(made)
+        }
         report_cannot_leave(cx, at, ty, ty, result, .None)?
         return cx.error_node(at)
     }
     let none = case_node(cx, result, None, NONE_CASE, None)?
     let exit = cx.made(NEVER, .Return(Some(none)))?
     cx.node(payload, at, .Try(Try { operand, failure: None, exit }))
+}
+
+fn test_fail_none(
+    @noescape cx: &mut Cx,
+    at: Node,
+    operand: NodeId,
+    payload: TypeId,
+    result: TypeId,
+) Stop!?NodeId {
+    let .Decl(decl) = cx.item() else { return Ok(None) }
+    if cx.host().decl_kind(decl) != Some(.Test) { return Ok(None) }
+    let Some(target) = result_of(cx, result) else { return Ok(None) }
+    let host = cx.host()
+    let Some(nf_decl) = host.decls.parse_path("std.testing.none_failed", host.symbols)? else {
+        return Ok(None)
+    }
+    let sig = cx.db().get(Signature, DeclKey.from(nf_decl))?
+    let Some(test_err_ty) = sig.result else { return Ok(None) }
+    let Some(fn_ty) = sig.fn_type(host, cx.ctx())? else { return Ok(None) }
+    let infers = is_own_inferred_set(cx, target.err)?
+    let lifting: ?Lifting = if target.err == test_err_ty or infers {
+        None
+    } else {
+        find_lift(cx, target.err, test_err_ty)?
+    }
+    if target.err != test_err_ty and
+        lifting is None and
+        not (infers and take_in(cx, test_err_ty)?) {
+        return Ok(None)
+    }
+    let msg_const = none_failed_message(cx, decl, at)?
+    let fn_val = host.pool.intern_value(cx.ctx(), host.decls, .Fn(FnValue {
+        ty: fn_ty,
+        target: .Decl(nf_decl)
+    }))?
+    var error = cx.made(test_err_ty, .Call(Call {
+        callee: .Fn(fn_val),
+        args: &[msg_const],
+        spawn: None,
+    }))?
+    if lifting is Some(lift) {
+        error = lift_node(cx, target.err, lift, error)?
+    } else if target.err != test_err_ty {
+        error = widen_error(cx, target.err, error)?
+    }
+    let wrapped = case_node(cx, result, None, ERR_CASE, Some(error))?
+    let exit = cx.made(NEVER, .Return(Some(wrapped)))?
+    Ok(Some(cx.node(payload, at, .Try(Try { operand, failure: None, exit }))?))
+}
+
+fn none_failed_message(@noescape cx: &mut Cx, decl: DeclId, at: Node) Stop!NodeId {
+    let syn = cx.source().syntax
+    let operand_at = syn.child(at, 0) ?? at
+    let src_span = syn.span(operand_at)
+    let src = syn.bytes.slice(src_span.lo as usize, src_span.hi as usize) ?? ""
+    let Some(found) = cx.host().decl_map.find(decl) else { return cx.error_node(at) }
+    let file = found.file
+    let offset = syn.span(at).lo + cx.source().base
+    let lc = cx.host().files.line_col(file, offset, ColUnit.Chars)
+    let full_path = cx.host().files.path(file)
+    let file_name = base_name(full_path)
+    let alloc = cx.scratch()
+    let msg = formatted_message(
+        alloc,
+        fmt("`{}` is None at {}:{}:{}", src, file_name, lc.line, lc.col),
+    )
+    let host = cx.host()
+    let ctx = cx.ctx()
+    let array = host.pool.array_of(U8, msg.len as u64)?
+    let frozen = host.pool.intern_value(ctx, host.decls, .Bytes(BytesValue {
+        ty: array,
+        bytes: msg,
+    }))?
+    let slice_ty = host.pool.slice_of(U8, false)?
+    let val = host.pool.intern_value(ctx, host.decls, .Slice(SliceValue {
+        ty: slice_ty,
+        base: .Frozen(frozen),
+        offset: 0,
+        len: msg.len as u64,
+    }))?
+    cx.node(slice_ty, at, .Const(Const { value: val, decl: None }))
+}
+
+fn base_name(path: []u8) []u8 {
+    var start: usize = 0
+    for (i, b) in path.enumerate() {
+        if b == b'/' or b == b'\\' { start = i + 1 }
+    }
+    path.slice(start, path.len) ?? path
 }
 
 // What cannot leave the function.
