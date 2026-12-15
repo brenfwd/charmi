@@ -49,8 +49,11 @@ import sema.queries.type_of_decl.MemberKind
 import sema.queries.type_of_decl.MemberRow
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
+import sema.tyexpr.site.Site
+import sema.tyexpr.walk.type_of_syntax
 import std.testing.expect
 import syntax.tree.Node
+import syntax.tree.Syntax
 import syntax.view.ConstView
 import syntax.view.Decl
 import syntax.view.FnView
@@ -76,6 +79,7 @@ pub const Table = struct {
 pub fn member_table(
     db: &Db(Host),
     written: &Written,
+    site: &Site,
     kind: NominalKind,
     is_linear: bool,
     shape: &Shape,
@@ -92,7 +96,7 @@ pub fn member_table(
     } else {
         said.sync
     }
-    var release = written_rows(db, written, &mut rows, &mut marks, out)?
+    var release = written_rows(db, written, site, &mut rows, &mut marks, out)?
     let host = db.host()
     let eql = host.symbols.intern("eql")?
     let deinit = host.symbols.intern("deinit")?
@@ -197,14 +201,20 @@ fn has_plain_release(db: &Db(Host), ty: TypeId) Stop!bool {
 fn written_rows(
     db: &Db(Host),
     written: &Written,
+    site: &Site,
     rows: &mut List(MemberRow),
     marks: &mut Marks,
     out: &mut Buf,
 ) Stop!?DeclId {
     var release: ?DeclId = None
+    var family: ?Entry = None
     let Some((body, _)) = written.body() else { return Ok(None) }
     for entry in written.index.entries() {
         if entry.body != Some(body) or entry.duplicate { continue }
+        if entry.kind == .Family {
+            if family is None { family = Some(entry) }
+            continue
+        }
         let row = row_of(db, written, &entry)?
         if row.kind == .Const { mark(db, written, &entry, marks) }
         if row.kind == .Method and is_release(written, &entry) {
@@ -216,7 +226,73 @@ fn written_rows(
         }
         rows.push(row)?
     }
+    if family is Some(fam) { expand_family(db, written, site, &fam, rows, out)? }
     Ok(release)
+}
+
+// Expands a method family `fn [name in S](self, args: ..P) R` into one method row per field of `S`
+// that is not already declared by the type itself.
+fn expand_family(
+    db: &Db(Host),
+    written: &Written,
+    site: &Site,
+    entry: &Entry,
+    rows: &mut List(MemberRow),
+    out: &mut Buf,
+) Stop!void {
+    let syn = written.syn()
+    let Some(node) = member_node(written, entry) else { return Ok() }
+    let Some(view) = FnView.from(syn, Decl.from(syn, node).core) else { return Ok() }
+    if not valid_family_params(syn, &view) {
+        out.report(
+            Builder
+                .init(
+                    db.ctx().alloc(),
+                    Code.UnexpectedToken,
+                    written.at(view.node),
+                    "bad method family signature",
+                    "a method family takes `self` and one `..` parameter",
+                )
+                .finish(),
+        )
+        return Ok()
+    }
+    let Some(set_node) = view.family_set() else { return Ok() }
+    let set_ty = match type_of_syntax(db, *site, set_node, out)? {
+        .Known(ty) => ty,
+        .Generic => return Ok(),
+    }
+    let host = db.host()
+    let .Nominal(nom) = host.pool.type_key(set_ty) else { return Ok() }
+    if nom.kind != .Struct { return Ok() }
+    let set_decl = db.get(TypeOfDecl, TypeKey.from(set_ty))?
+    let .Struct(shape) = set_decl.shape else { return Ok() }
+    let family_decl = host.decls.intern(host.symbols, Some(written.decl), entry.segment)?
+    for field in shape.fields {
+        if named(rows.as_slice(), field.name) is Some(_) { continue }
+        let decl = host.decls.intern(host.symbols, Some(family_decl), Segment.item(field.name))?
+        rows.push(MemberRow {
+            name: field.name,
+            kind: .Method,
+            decl,
+            vis: entry.vis,
+            derived: false
+        })?
+    }
+    Ok()
+}
+
+// Spec 3.2: a method family takes `self` and one `..` parameter.
+fn valid_family_params(syn: Syntax, view: &FnView) bool {
+    let Some(list) = view.params() else { return false }
+    var each = list.iter()
+    let Some(p0_node) = each.next() else { return false }
+    let Some(p0) = ParamView.from(syn, Decl.from(syn, p0_node).core) else { return false }
+    if p0.is_comptime() or p0.is_rest() or syn.token_text(p0.name()) != "self" { return false }
+    let Some(p1_node) = each.next() else { return false }
+    let Some(p1) = ParamView.from(syn, Decl.from(syn, p1_node).core) else { return false }
+    if p1.is_comptime() or not p1.is_rest() { return false }
+    each.next() is None
 }
 
 // The row of a written member.
@@ -227,8 +303,15 @@ fn row_of(db: &Db(Host), written: &Written, entry: &Entry) Stop!MemberRow {
     let kind: MemberKind = match entry.kind {
         .Fn => function_kind(written, node),
         .Const => const_kind(written, node),
-        .Family => return Err(db.ctx().unimplemented("the methods of a method family")),
-        .ExternFn | .Test | .Bench | .Fuzz | .Comptime | .Closure | .LocalConst | .TypeBody => {
+        .Family |
+            .ExternFn |
+            .Test |
+            .Bench |
+            .Fuzz |
+            .Comptime |
+            .Closure |
+            .LocalConst |
+            .TypeBody => {
             return Err(db.ctx().bug("a member of a type body of another kind"))
         },
     }

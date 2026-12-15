@@ -1,0 +1,161 @@
+// sema.body.family_call: a call of a method family's generated method (`x.m(a, b)`).
+//
+// Exports, each imported by name (`import sema.body.family_call.family_call`): `is_family_member`,
+// `family_call`.
+
+import base.decl.DeclId
+import base.stop.Stop
+import sema.body.callee.CallSite
+import sema.body.callee.Formal
+import sema.body.callee.check_loosely
+import sema.body.callee.count_report
+import sema.body.callee.finish_call
+import sema.body.callee.function_label
+import sema.body.words.span_pos
+import sema.consteval.frozen.freeze_text
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.queries.host.Host
+import sema.queries.instance.Instance
+import sema.queries.key.InstanceKey
+import sema.tt.ids.NodeId
+import sema.tt.node.Aggregate
+import sema.tt.node.Const
+import sema.tt.node.Part
+import syntax.tree.Node
+import types.key.ERROR
+import types.key.FnValue
+import types.key.InstanceKey as PoolInstanceKey
+import types.key.TypeId
+import types.key.VOID
+import types.key.ValueId
+
+/// True when `decl` is a method expanded from a `fn [name in S]` family.
+pub fn is_family_member(host: &Host, decl: DeclId) bool {
+    let Some(parent) = host.decls.parent(decl) else { return false }
+    host.decl_map.kind(parent) == Some(.Family)
+}
+
+/// Checks and lowers a call to a method family's method `decl`.
+pub fn family_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    decl: DeclId,
+    receiver: ?NodeId,
+    owner: ?TypeId,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    let host = cx.host()
+    let Some(family_decl) = host.decls.parent(decl) else {
+        check_loosely(cx, args)?
+        return cx.error_node(at)
+    }
+    let shown = function_label(cx, cx.scratch(), decl)?
+    defer var values = List(ValueId).init(cx.scratch())
+    push_owner_args(cx, receiver, owner, &mut values)?
+    values.push(freeze_text(host.pool, host.decls, cx.ctx(), shown)?)?
+    let id = host.pool.intern_instance(host.decls, PoolInstanceKey {
+        template: family_decl,
+        args: values.as_slice()
+    })?
+    host.pending.record_site(id, cx.item(), cx.pos(at))?
+    let found = cx.db().get(Instance, InstanceKey.from(id))?
+    let (Some(fn_ty), Some(result)) = (found.ty, found.sig.result) else {
+        check_loosely(cx, args)?
+        return cx.error_node(at)
+    }
+    if found.failed or found.sig.params.len < 2 {
+        check_loosely(cx, args)?
+        return cx.error_node(at)
+    }
+    let rest_param = found.sig.params[1]
+    let rest_ty = rest_param.ty ?? ERROR
+    let expected = tuple_elements(host, rest_ty)
+    let site = CallSite { at, shown, args, owner: Some(family_decl), variadic: false, checked: &[] }
+    if args.len != expected.len { return report_arity(cx, &site, expected.len, args) }
+    let packed = pack_args(cx, at, rest_ty, expected, args)?
+    let function = host.pool.intern_value(cx.ctx(), host.decls, .Fn(FnValue {
+        ty: fn_ty,
+        target: .Instance(id)
+    }))?
+    let formals = [Formal { ty: rest_ty, name: rest_param.name, has_default: false, index: 1 }]
+    var checked_site = site
+    let dummy = [at]
+    let checked = [packed]
+    checked_site.args = dummy[..]
+    checked_site.checked = checked[..]
+    finish_call(cx, &checked_site, formals[..], receiver, .Fn(function), result, want)
+}
+
+fn report_arity(@noescape cx: &mut Cx, site: &CallSite, expected: usize, args: []Node) Stop!NodeId {
+    let pos = if args.len > expected {
+        let Some(first) = args.get(expected) else { return cx.error_node(site.at) }
+        let Some(last) = args.get(args.len - 1) else { return cx.error_node(site.at) }
+        span_pos(cx, *first, *last)
+    } else {
+        cx.pos(site.at)
+    }
+    let report = count_report(
+        cx.scratch(),
+        site,
+        expected,
+        args.len,
+        pos,
+        "pass one argument per field of the family's parameter tuple",
+    )
+    report.send(cx)
+    check_loosely(cx, args)?
+    cx.error_node(site.at)
+}
+
+fn push_owner_args(
+    @noescape cx: &Cx,
+    receiver: ?NodeId,
+    owner: ?TypeId,
+    out: &mut List(ValueId),
+) Stop!void {
+    let base_ty = owner ?? if receiver is Some(node) { cx.tree().ty(node) } else { return Ok() }
+    var ty = base_ty
+    loop {
+        match cx.pool().type_key(ty) {
+            .Ref(r) => { ty = r.to },
+            .Ptr(p) => { ty = p.to },
+            .Nominal(nom) => {
+                out.extend_from_slice(nom.args)?
+                return Ok()
+            },
+            _ => return Ok(),
+        }
+    }
+}
+
+fn tuple_elements(host: &Host, ty: TypeId) []TypeId {
+    if ty == VOID { return &[] }
+    match host.pool.type_key(ty) {
+        .Tuple(elems) => elems,
+        _ => &[],
+    }
+}
+
+fn pack_args(
+    @noescape cx: &mut Cx,
+    at: Node,
+    rest_ty: TypeId,
+    expected: []TypeId,
+    args: []Node,
+) Stop!NodeId {
+    let host = cx.host()
+    if expected.len == 0 {
+        let zst = host.pool.intern_value(cx.ctx(), host.decls, .Zst(VOID))?
+        return cx.node(VOID, at, .Const(Const { value: zst, decl: None }))
+    }
+    defer var parts = List(Part).init(cx.scratch())
+    for (i, arg) in args.enumerate() {
+        let ty = if i < expected.len { expected[i] } else { ERROR }
+        let checked = cx.value(arg, Expect.init(ty, Why.rule(.Arg)))?
+        parts.push(Part { slot: i.truncate(u32), value: checked })?
+    }
+    cx.node(rest_ty, at, .Aggregate(Aggregate { kind: .Tuple, parts: parts.as_slice() }))
+}
