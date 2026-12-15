@@ -1,0 +1,272 @@
+// sema.body.generic_deferred: calls to generic functions whose compile-time arguments are known only at run time.
+//
+// Exports, each imported by name (`import sema.body.generic_deferred.call_deferred`): `LaterArg`,
+// `call_deferred`, `param_names_deferred`.
+
+import base.stop.Stop
+import diag.diagnostic.formatted_message
+import sema.body.block.type_of
+import sema.body.callee.CallSite
+import sema.body.callee.Formal
+import sema.body.callee.argument
+import sema.body.callee.finish_call
+import sema.body.derived.syntax_of
+import sema.body.generic_args.Site
+import sema.body.generic_args.param_name
+import sema.body.typevalue.uses_local
+import sema.body.words.Report
+import sema.body.words.source_text
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.generic.instance.comptime_param_type
+import sema.generic.instance.comptime_result_type
+import sema.queries.key.DeclKey
+import sema.queries.signature.FnSig
+import sema.queries.signature.Signature
+import sema.tt.ids.NodeId
+import sema.tt.node.Const
+import std.str.fmt
+import syntax.tree.Node
+import syntax.tree.Syntax
+import syntax.view.Decl
+import syntax.view.FnView
+import syntax.view.ParamView
+import types.key.FnKey
+import types.key.FnValue
+import types.key.Param as FnParam
+import types.key.TYPE
+import types.key.TypeId
+import types.key.ValueId
+
+/// A compile-time parameter deferred to the interpreter, with its written argument node.
+pub const LaterArg = struct {
+    pub param: usize,
+    pub arg: Node,
+}
+
+/// Checks a deferred generic call whose compile-time arguments are not all known at check time.
+pub fn call_deferred(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    values: []ValueId,
+    later_args: []LaterArg,
+    want: Expect,
+) Stop!NodeId {
+    let sig = cx.db().get(Signature, DeclKey.from(site.decl))?
+    if site.args.len != site.params.len {
+        return Err(cx.unimplemented("deferred calls with parameters left to defaults"))
+    }
+    if not check_deferred_signature(cx, site, sig, later_args)? { return cx.error_node(site.at) }
+    let result = sig.result ?? comptime_result_type(cx.db(), site.decl, values)?
+    defer var formals = List(Formal).init(cx.scratch())
+    defer var checked = List(NodeId).init(cx.scratch())
+    let function = deferred_function(cx, site, sig, values, result, &mut formals)?
+    check_deferred_arguments(cx, site, &formals, &mut checked)?
+    let call = CallSite {
+        at: site.at,
+        shown: site.shown,
+        args: site.args,
+        owner: Some(site.decl),
+        variadic: false,
+        checked: checked.as_slice()
+    }
+    finish_call(cx, &call, formals.as_slice(), None, .Fn(function), result, want)
+}
+
+/// True when the written type of parameter `target` mentions any deferred compile-time parameter.
+pub fn param_names_deferred(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    later_args: []LaterArg,
+    target: usize,
+) Stop!bool {
+    if later_args.len == 0 { return Ok(false) }
+    let found = syntax_of(cx.db(), site.decl)?
+        ?? return Err(cx.ctx().bug("sema.body.generic_deferred: a template without syntax"))
+    let syn = found.syntax
+    let view = FnView.from(syn, Decl.from(syn, found.node).core)
+        ?? return Err(cx.ctx().bug("sema.body.generic_deferred: a template that is no function"))
+    let Some(list) = view.params() else { return Ok(false) }
+    var each = list.iter()
+    var passed: usize = 0
+    var i: usize = 0
+    while each.next() is Some(node) {
+        passed += 1
+        if passed <= site.skip { continue }
+        let Some(pview) = ParamView.from(syn, Decl.from(syn, node).core) else { continue }
+        if i == target {
+            let Some(pty) = pview.ty() else { return Ok(false) }
+            return Ok(find_deferred_mention(cx, site, &syn, pty, later_args)? is Some(_))
+        }
+        i += 1
+    }
+    Ok(false)
+}
+
+fn check_deferred_signature(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    sig: &FnSig,
+    later_args: []LaterArg,
+) Stop!bool {
+    if later_args.len == 0 { return Ok(true) }
+    let found = syntax_of(cx.db(), site.decl)?
+        ?? return Err(cx.ctx().bug("sema.body.generic_deferred: a template without syntax"))
+    let syn = found.syntax
+    let view = FnView.from(syn, Decl.from(syn, found.node).core)
+        ?? return Err(cx.ctx().bug("sema.body.generic_deferred: a template that is no function"))
+    if not check_deferred_params(cx, site, &syn, &view, later_args)? { return Ok(false) }
+    if sig.result is None and view.result() is Some(ret_node) {
+        if find_deferred_mention(cx, site, &syn, ret_node, later_args)? is Some(later) {
+            report_deferred_signature(cx, site, later, None)
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+fn check_deferred_params(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    syn: &Syntax,
+    view: &FnView,
+    later_args: []LaterArg,
+) Stop!bool {
+    let Some(list) = view.params() else { return Ok(true) }
+    var each = list.iter()
+    var passed: usize = 0
+    var i: usize = 0
+    while each.next() is Some(node) {
+        passed += 1
+        if passed <= site.skip { continue }
+        let Some(pview) = ParamView.from(*syn, Decl.from(*syn, node).core) else { continue }
+        let param = *(site.params.get(i)
+            ?? return Err(
+                cx.ctx().bug("sema.body.generic_deferred: a parameter without a signature"),
+            ))
+        let idx = i
+        i += 1
+        if param.ty is Some(_) { continue }
+        let Some(pty) = pview.ty() else { continue }
+        if find_deferred_mention(cx, site, syn, pty, later_args)? is Some(later) {
+            report_deferred_signature(cx, site, later, Some(param_name(cx, site, idx)))
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+fn find_deferred_mention(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    syn: &Syntax,
+    node: Node,
+    later_args: []LaterArg,
+) Stop!?LaterArg {
+    for later in later_args {
+        if mentions_name(cx.scratch(), syn, node, param_name(cx, site, later.param))? {
+            return Ok(Some(later))
+        }
+    }
+    Ok(None)
+}
+
+fn report_deferred_signature(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    later: LaterArg,
+    param_label: ?[]u8,
+) void {
+    let alloc = cx.scratch()
+    let arg_text = source_text(cx, alloc, later.arg)
+    let deferred_name = param_name(cx, site, later.param)
+    let help = match param_label {
+        Some(pname) => formatted_message(
+            alloc,
+            fmt("In this case `{}`'s parameter `{}` names `{}`", site.shown, pname, deferred_name),
+        ),
+        None => formatted_message(
+            alloc,
+            fmt("In this case `{}`'s return type names `{}`", site.shown, deferred_name),
+        ),
+    }
+    let report = Report {
+        code: .NotComptimeEvaluable,
+        at: cx.pos(later.arg),
+        label: "not known at compile time",
+        message: formatted_message(
+            alloc,
+            fmt("`{}` is not known when this call is checked", arg_text)
+        ),
+        help: Some(help),
+    }
+    report.send(cx)
+}
+
+fn mentions_name(alloc: Allocator, syn: &Syntax, root: Node, name: []u8) Stop!bool {
+    defer var stack = List(Node).init(alloc)
+    stack.push(root)?
+    while stack.pop() is Some(node) {
+        if syn.kind(node) is .Name {
+            if syn.token_text(syn.main_token(node)) == name { return Ok(true) }
+            continue
+        }
+        var kids = syn.children(node)
+        while kids.next() is Some(child) { stack.push(child)? }
+    }
+    Ok(false)
+}
+
+// The function reference of the template itself, typed by all its parameters; its formals into `out`.
+fn deferred_function(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    sig: &FnSig,
+    values: []ValueId,
+    result: TypeId,
+    out: &mut List(Formal),
+) Stop!ValueId {
+    defer var params = List(FnParam).init(cx.scratch())
+    for (i, param) in site.params.enumerate() {
+        let ty = param.ty ?? comptime_param_type(cx.db(), site.decl, values, i + site.skip)?
+        params.push(FnParam { ty, escape: param.escape })?
+        out.push(Formal {
+            ty,
+            name: param.name,
+            has_default: param.has_default,
+            index: i.truncate(u32)
+        })?
+    }
+    let host = cx.host()
+    let key = FnKey { params: params.as_slice(), result, conv: sig.conv, variadic: false }
+    let ty = host.pool.intern_type(cx.ctx(), host.decls, .Fn(key))?
+    host.pool.intern_value(cx.ctx(), host.decls, .Fn(FnValue { ty, target: .Decl(site.decl) }))
+}
+
+// Every argument of a deferred call as a node.  The compile-time ones were checked to find that
+// the run must give them (and reported then); checking them again makes their nodes.
+fn check_deferred_arguments(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    formals: &List(Formal),
+    out: &mut List(NodeId),
+) Stop!void {
+    for (i, formal) in formals.as_slice().enumerate() {
+        let arg = site.args.get(i)
+            ?? return Err(cx.ctx().bug("sema.body.generic_deferred: a deferred call's argument"))
+        if formal.ty == TYPE {
+            if uses_local(cx, *arg)? {
+                out.push(argument(cx, *arg, Expect.init(TYPE, Why.rule(.Arg)))?)?
+            } else {
+                let held = type_of(cx, *arg)?
+                let host = cx.host()
+                let value = host.pool.intern_value(cx.ctx(), host.decls, .Type(held))?
+                out.push(cx.node(TYPE, *arg, .Const(Const { value, decl: None }))?)?
+            }
+        } else {
+            out.push(argument(cx, *arg, Expect.init(formal.ty, Why.rule(.Arg)))?)?
+        }
+    }
+    Ok()
+}
