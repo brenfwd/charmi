@@ -17,24 +17,33 @@
 // the next steps: the text is the variant's name for every error today.  The functions the entry
 // calls become reachable code like any call of the program (`cir.program.needs`).
 
+import base.decl.DeclId
 import base.stop.Stop
 import base.sym.Sym
 import cir.func.Builder
 import cir.ids.BlockId
 import cir.ids.LocalId
 import cir.ids.PlaceId
+import cir.inst.Aggregate
 import cir.inst.Call
 import cir.inst.CaseArm
 import cir.inst.Cast
+import cir.inst.MakeView
 import cir.inst.Operand
 import cir.inst.Ref
 import cir.inst.SwitchCase
 import cir.types.Types
 import sema.builtin.items.LangItem
 import sema.builtin.items.row
+import sema.queries.body.Body
 import sema.queries.entry.MainFn
+import sema.queries.error_set.ErrorMember
+import sema.queries.error_set.ErrorSet
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
+import sema.queries.key.Item
+import sema.queries.member.Member
+import sema.queries.member.MemberKey
 import sema.queries.signature.Signature
 import sema.query.db.Db
 import types.key.BytesValue
@@ -65,6 +74,58 @@ pub const Arguments = struct {
 pub(package) const Startup = struct {
     pub(package) callee: ValueId,
     pub(package) result: TypeId,
+}
+
+pub fn prepare_main(db: &Db(Host), decl: DeclId) Stop!void {
+    _ = db.get(Body, Item.Decl(decl))?
+    var has_format = false
+    let sig = db.get(Signature, DeclKey.from(decl))?
+    if sig.result is Some(res) and db.host().pool.type_key(res) is .ErrorUnion(sides) {
+        if format_method(db, sides.err)? is Some(fmt_decl) {
+            _ = db.get(Signature, DeclKey.from(fmt_decl))?
+            has_format = true
+        }
+    }
+    if prepare_error_formats(db, decl)? { has_format = true }
+    if has_format {
+        _ = startup_of(db, .EnvStartErrOut)?
+        _ = startup_of(db, .EnvStartErrDone)?
+    }
+    Ok()
+}
+
+pub(package) fn prepare_error_formats(db: &Db(Host), decl: DeclId) Stop!bool {
+    var found = false
+    let raised = db.get(ErrorSet, Item.Decl(decl))?
+    for member in raised.members {
+        if format_method(db, member.source)? is Some(fmt_decl) {
+            _ = db.get(Signature, DeclKey.from(fmt_decl))?
+            found = true
+            continue
+        }
+        if member.payload is Some(p_ty) {
+            if format_method(db, p_ty)? is Some(fmt_decl) {
+                _ = db.get(Signature, DeclKey.from(fmt_decl))?
+                found = true
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn format_method(db: &Db(Host), ty: TypeId) Stop!?DeclId {
+    let format_sym = db.host().symbols.intern("format")?
+    let resolved = db.get(Member, MemberKey {
+        ty,
+        name: format_sym,
+        on_type: true,
+        called: false,
+    })?
+    let .Method(decl) = resolved.found else { return Ok(None) }
+    let sig = db.get(Signature, DeclKey.from(decl))?
+    if sig.params.len != 2 { return Ok(None) }
+    if sig.params[0].is_comptime or sig.params[1].is_comptime { return Ok(None) }
+    Ok(Some(decl))
 }
 
 /// Fills `b`, whose parameters and result are declared and whose current block is open, with the
@@ -219,6 +280,18 @@ pub(package) const Writer = struct {
         let TypeKey.ErrorUnion(sides) = self.types.key(main.result) else {
             return Err(ctx.bug("start-up: a result that is no error union"))
         }
+        if format_method(self.db, sides.err)? is Some(fmt_decl) {
+            emit_formatted_error(
+                self,
+                fmt_decl,
+                sides.err,
+                failure,
+                .EnvStartErrOut,
+                .EnvStartErrDone,
+                Some(self.status),
+            )?
+            return self.leave()
+        }
         let names = self.variant_names(sides.err)?
         // An error set with no member has no value: nothing fails.
         if names.len == 0 { return Ok(self.b.end(.Unreachable, None)?) }
@@ -232,15 +305,33 @@ pub(package) const Writer = struct {
             .SwitchCase(SwitchCase { of: failure, arms: arms.as_slice(), default: None }),
             None,
         )?
+        let raised = self.db.get(ErrorSet, Item.Decl(main.decl))?
         let start_err = self.startup(.EnvStartErr)?
         for (index, name) in names.enumerate() {
             let arm = arms.get(index) ?? return Err(ctx.bug("start-up: a missing arm"))
             self.b.switch_to(arm.target)?
-            let text = self.text(self.db.host().symbols.text(name))?
-            self.call(start_err.callee, Some(self.status), &[Operand.Move(text)], false)?
+            if not format_member(
+                self,
+                sides.err,
+                failure,
+                index,
+                name,
+                raised.members,
+                .EnvStartErrOut,
+                .EnvStartErrDone,
+                Some(self.status),
+            )? {
+                let text = self.text(self.db.host().symbols.text(name))?
+                self.call(start_err.callee, Some(self.status), &[Operand.Move(text)], false)?
+            }
             self.leave()?
         }
         Ok()
+    }
+
+    pub(package) fn temp_place(self: &mut Writer, ty: TypeId) Stop!PlaceId {
+        let local = self.b.local(ty, None, true, None)?
+        self.b.place(local)
     }
 
     // The names of the variants of the error type `ty`, in variant order.
@@ -288,4 +379,124 @@ pub(package) const Writer = struct {
         _ = self.b.push(.Cast(Cast { dst: at, kind: .ArrayToSlice, arg: .Const(address) }), None)?
         Ok(at)
     }
+}
+
+pub(package) fn format_member(
+    w: &mut Writer,
+    err_ty: TypeId,
+    failure: PlaceId,
+    at: usize,
+    name: Sym,
+    members: []ErrorMember,
+    out_item: LangItem,
+    done_item: LangItem,
+    result_dst: ?PlaceId,
+) Stop!bool {
+    var found: ?ErrorMember = None
+    for m in members {
+        if m.variant == name {
+            found = Some(m)
+            break
+        }
+    }
+    let Some(member) = found else { return Ok(false) }
+    if format_method(w.db, member.source)? is Some(fmt_decl) {
+        if member.source == err_ty {
+            emit_formatted_error(
+                w,
+                fmt_decl,
+                member.source,
+                failure,
+                out_item,
+                done_item,
+                result_dst,
+            )?
+            return Ok(true)
+        }
+        let src_names = w.variant_names(member.source)?
+        var src_at: ?u32 = None
+        for (i, n) in src_names.enumerate() {
+            if n == name {
+                src_at = Some(i.truncate(u32))
+                break
+            }
+        }
+        let Some(tag) = src_at else { return Ok(false) }
+        let args: []Operand = if member.payload is Some(_) {
+            let p = w.b.project(failure, .Payload(at.truncate(u32), 0))?
+            &[Operand.Move(p)]
+        } else {
+            &[]
+        }
+        let src_place = w.temp_place(member.source)?
+        _ = w.b.push(.Aggregate(Aggregate { dst: src_place, kind: .Case(tag), args }), None)?
+        emit_formatted_error(
+            w,
+            fmt_decl,
+            member.source,
+            src_place,
+            out_item,
+            done_item,
+            result_dst,
+        )?
+        return Ok(true)
+    }
+    if member.payload is Some(p_ty) {
+        if format_method(w.db, p_ty)? is Some(fmt_decl) {
+            let payload_place = w.b.project(failure, .Payload(at.truncate(u32), 0))?
+            emit_formatted_error(w, fmt_decl, p_ty, payload_place, out_item, done_item, result_dst)?
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn emit_formatted_error(
+    w: &mut Writer,
+    fmt_decl: DeclId,
+    recv_ty: TypeId,
+    self_place: PlaceId,
+    out_item: LangItem,
+    done_item: LangItem,
+    result_dst: ?PlaceId,
+) Stop!void {
+    let ctx = w.db.ctx()
+    let host = w.db.host()
+    let out_fn = w.startup(out_item)?
+    let done_fn = w.startup(done_item)?
+    let fmt_sig = w.db.get(Signature, DeclKey.from(fmt_decl))?
+    let fmt_ty = fmt_sig.fn_type(host, ctx)?
+        ?? return Err(ctx.bug("entry: a format method of no fn type"))
+    let fmt_res_ty = fmt_sig.result
+        ?? return Err(ctx.bug("entry: a format method without a result"))
+    let fmt_callee = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
+        ty: fmt_ty,
+        target: .Decl(fmt_decl),
+    }))?
+    let writer_param = fmt_sig.params.get(1)
+        ?? return Err(ctx.bug("entry: a format method without writer parameter"))
+    let Some(writer_ty) = writer_param.ty else {
+        return Err(ctx.bug("entry: a format method without writer type"))
+    }
+    let TypeKey.Dyn(dyn_key) = w.types.key(writer_ty) else {
+        return Err(ctx.bug("entry: a format method writer that is not dyn"))
+    }
+    let out_place = w.temp_place(out_fn.result)?
+    w.call(out_fn.callee, Some(out_place), &[], false)?
+    let out_ref_ty = host.pool.ref_to(out_fn.result, true)?
+    let out_ref = w.temp_place(out_ref_ty)?
+    _ = w.b.push(.Ref(Ref { dst: out_ref, of: out_place, kind: .Exclusive }), None)?
+    let writer = w.temp_place(writer_ty)?
+    _ = w.b.push(.MakeView(MakeView {
+            dst: writer,
+            mode: dyn_key.mode,
+            arg: Operand.Move(out_ref),
+            concrete: out_fn.result,
+        }), None)?
+    let self_ref_ty = host.pool.ref_to(recv_ty, false)?
+    let self_ref = w.temp_place(self_ref_ty)?
+    _ = w.b.push(.Ref(Ref { dst: self_ref, of: self_place, kind: .Shared }), None)?
+    let fmt_res = w.temp_place(fmt_res_ty)?
+    w.call(fmt_callee, Some(fmt_res), &[Operand.Copy(self_ref), Operand.Move(writer)], false)?
+    w.call(done_fn.callee, result_dst, &[Operand.Move(fmt_res)], false)
 }
