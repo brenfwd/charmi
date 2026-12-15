@@ -21,10 +21,13 @@ import base.stop.Stop
 import diag.codes.Code as DiagCode
 import diag.diagnostic.Builder
 import index.hygiene.Marks
+import sema.body.block.type_of
+import sema.body.generic_call.compile_time_argument
 import sema.body.scalars.plain_string
 import sema.ctx.cx.Cx
 import sema.ctx.cx.Expansion as Entered
 import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
 import sema.decl.written.module_of
 import sema.macro.args.Arg
 import sema.macro.args.Args
@@ -42,10 +45,18 @@ import sema.macro.shape.shape_of
 import sema.queries.expansion.CallKey
 import sema.queries.expansion.Expanded
 import sema.queries.expansion.Expansion
+import sema.queries.key.DeclKey
+import sema.queries.signature.Param
+import sema.queries.signature.Signature
 import sema.tt.ids.NodeId
 import syntax.token.Tok
 import syntax.tree.ItemId
 import syntax.tree.Node
+import types.key.ERROR
+import types.key.TYPE
+import types.key.TypeId
+import types.key.U8
+import types.key.ValueId
 
 /// The most expansions inside one another (spec 06-comptime: M0003).
 pub const MAX_DEPTH: usize = 128
@@ -107,19 +118,23 @@ fn expand_macro_call(
     if not has_arity(cx, at, &shape, args.len) { return cx.error_node(at) }
     defer var items = List(Arg).init(alloc)
     for (i, node) in args.enumerate() {
-        let item = match take_of(&shape, i) {
+        match take_of(&shape, i) {
             .Code(form) | .Rest(form) => {
                 let code = if i == 0 and borrow_receiver {
                     borrowed_code_of(cx, alloc, node, form)?
                 } else {
                     code_of(cx, alloc, node, form)?
                 }
-                Arg.Code(code)
+                items.push(Arg.Code(code))?
             },
             .Items => return Err(cx.unimplemented("a macro argument that is a list of code")),
-            .Literal => literal_of(cx, alloc, node)? ?? return cx.error_node(at),
+            .Literal => {
+                let Some(arg) = literal_arg(cx, alloc, decl, i, node)? else {
+                    return cx.error_node(at)
+                }
+                items.push(arg)?
+            },
         }
-        items.push(item)?
     }
     let tried = expand_call(cx, at, decl, items.as_slice(), .Expr, want)?
     match tried {
@@ -181,32 +196,86 @@ fn has_arity(@noescape cx: &mut Cx, at: Node, shape: &Shape, count: usize) bool 
     false
 }
 
-// The literal argument `node` for a `comptime` parameter that is no code; `None` after the
-// diagnostic when it is no string literal.
-fn literal_of(@noescape cx: &mut Cx, alloc: Allocator, node: Node) Stop!?Arg {
-    if cx.source().syntax.kind(node) != .StrLit {
-        return Err(cx.unimplemented("a macro argument that is not a string literal"))
+fn param_ty_of(@noescape params: []Param, i: usize) ?TypeId {
+    match params.get(i) {
+        Some(param) => param.ty,
+        None => None,
     }
-    var bytes = List(u8).init(alloc)
-    errdefer bytes.deinit()
-    if not plain_string(cx, node, &mut bytes)? {
-        bytes.deinit()
-        return Ok(None)
+}
+
+// Evaluates the compile-time value argument `node` for a non-code `comptime` parameter `i` of
+// `decl`; `None` after reporting a diagnostic.
+fn literal_arg(
+    @noescape cx: &mut Cx,
+    alloc: Allocator,
+    decl: DeclId,
+    i: usize,
+    node: Node,
+) Stop!?Arg {
+    let param_ty = param_ty_of(cx.db().get(Signature, DeclKey.from(decl))?.params, i)
+    let expects_bytes = match param_ty {
+        Some(ty) => match cx.pool().type_key(ty) {
+            .Slice(s) => s.of == U8,
+            _ => false,
+        },
+        None => true,
     }
-    Ok(Some(Arg.Str(bytes.leak())))
+    if cx.source().syntax.kind(node) == .StrLit and expects_bytes {
+        var bytes = List(u8).init(alloc)
+        errdefer bytes.deinit()
+        if not plain_string(cx, node, &mut bytes)? {
+            bytes.deinit()
+            return Ok(None)
+        }
+        return Ok(Some(Arg.Str(bytes.leak())))
+    }
+    let Some(val) = eval_value_arg(cx, param_ty, node)? else { return Ok(None) }
+    Ok(Some(Arg.Value(val)))
+}
+
+// Evaluates a non-string-literal comptime macro argument to a frozen `ValueId`.
+fn eval_value_arg(@noescape cx: &mut Cx, param_ty: ?TypeId, node: Node) Stop!?ValueId {
+    if param_ty == Some(TYPE) {
+        let ty = type_of(cx, node)?
+        if ty == ERROR { return Ok(None) }
+        let host = cx.host()
+        return Ok(Some(host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?))
+    }
+    let checked = match param_ty {
+        Some(ty) => cx.value(node, Expect.init(ty, Why.rule(.Arg)))?,
+        None => cx.infer(node)?,
+    }
+    let ty = cx.tree().ty(checked)
+    if ty == ERROR { return Ok(None) }
+    compile_time_argument(cx, node, checked, ty)
 }
 
 // The code of the argument `node`: its text, a mark for each token.  A gap between tokens has the
 // mark of the token before it.
-fn code_of(cx: &Cx, alloc: Allocator, node: Node, form: Form) Stop!Code {
+fn code_of(@noescape cx: &Cx, alloc: Allocator, node: Node, form: Form) Stop!Code {
     var b = CodeBuilder.init(alloc)
     errdefer b.deinit()
+    let syn = cx.source().syntax
+    let first = syn.tree.first_token(node)
+    let last = syn.tree.last_token(node)
+    if form == .Tokens and first.raw() == last.raw() {
+        let kind = syn.tree.token_kind(first)
+        if kind == .Group or kind == .CodeGroup {
+            let start = syn.tree.token_start(first)
+            let end = syn.token_end(first)
+            if end >= start + 2 {
+                let inner = syn.bytes.slice((start + 1) as usize, (end - 1) as usize) ?? ""
+                b.push_text(inner, cx.mark_of(first)?, true, start + 1)?
+            }
+            return Ok(b.finish(false))
+        }
+    }
     push_node_tokens(cx, node, &mut b)?
     Ok(b.finish(form == .Expr))
 }
 
 // `(&mut <node>)` for an interface method macro called on a non-reference, non-dyn receiver.
-fn borrowed_code_of(cx: &Cx, alloc: Allocator, node: Node, form: Form) Stop!Code {
+fn borrowed_code_of(@noescape cx: &Cx, alloc: Allocator, node: Node, form: Form) Stop!Code {
     let syn = cx.source().syntax
     var b = CodeBuilder.init(alloc)
     errdefer b.deinit()
@@ -218,7 +287,7 @@ fn borrowed_code_of(cx: &Cx, alloc: Allocator, node: Node, form: Form) Stop!Code
     Ok(b.finish(form == .Expr))
 }
 
-fn push_node_tokens(cx: &Cx, node: Node, b: &mut CodeBuilder) Stop!void {
+fn push_node_tokens(@noescape cx: &Cx, node: Node, b: &mut CodeBuilder) Stop!void {
     let syn = cx.source().syntax
     let first = syn.tree.first_token(node).raw()
     let last = syn.tree.last_token(node).raw()

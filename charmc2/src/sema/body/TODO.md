@@ -350,7 +350,6 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "a declaration where a value is expected": not handled yet (dispatch, typevalue); owner: `sema/body`.
 - "a default method called with no argument to take `Self` from": not handled yet (generic_call); owner: `sema/body`.
 - "a macro argument that is a list of code": not handled yet (macro_call); owner: `sema/body`.
-- "a macro argument that is not a string literal": not handled yet (macro_call); owner: `sema/body`.
 - "a macro that no file writes": not handled yet (macro_call); owner: `sema/body`.
 - "a method named without a call": not handled yet (method, place); owner: `sema/body`.
 - "a module called": not handled yet (call); owner: `sema/body`.

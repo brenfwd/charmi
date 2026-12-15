@@ -14,11 +14,13 @@
 
 import base.ctx.Ctx
 import base.decl.DeclId
+import base.decl.Segment
 import base.hash.Fingerprint
 import base.stop.Stop
 import base.sym.Sym
 import index.entry.EntryKind
 import index.entry.Vis
+import index.resolved.Resolved
 import sema.queries.cycles.recover_with
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
@@ -85,4 +87,85 @@ pub const ModuleItems = struct {
     pub fn load(db: &Db(Host), ctx: &Ctx, bytes: []u8) Stop!Items {
         ValueCodec(Items).load(db, ctx, bytes)
     }
+}
+
+/// The items of `module`, or its written items when the current job is actively expanding a
+/// module-level macro inside `module` (avoiding a `ModuleItems -> Expansion -> Lookup ->
+/// ModuleItems` cycle).
+pub fn items_of(db: &Db(Host), module: DeclId) Stop!Items {
+    if db.host().items.is_expanding(module, db.job().id() as u64) {
+        return written_items_of(db, module, db.keep())
+    }
+    Ok(*db.get(ModuleItems, DeclKey.from(module))?)
+}
+
+/// The written declarations and imports of `module`, allocated in `alloc`.  Called only while
+/// `module_items` is actively expanding `module` (so `ModuleIndex` has already run).
+pub fn written_items_of(db: &Db(Host), module: DeclId, alloc: Allocator) Stop!Items {
+    let host = db.host()
+    let Some(index) = host.modules.index_of(module) else { return Ok(Items.empty()) }
+    var names = List(NamedItem).init(alloc)
+    errdefer names.deinit()
+    var unnamed = List(DeclId).init(alloc)
+    errdefer unnamed.deinit()
+    for entry in index.entries() {
+        if entry.parent is Some(_) or entry.duplicate { continue }
+        let decl = host.decls.intern(host.symbols, Some(module), entry.segment)?
+        match entry.kind {
+            .Fn | .Const | .ExternFn => names.push(NamedItem {
+                name: entry.segment.name,
+                decl,
+                kind: entry.kind,
+                vis: entry.vis,
+            })?,
+            .Test | .Bench | .Fuzz | .Comptime => unnamed.push(decl)?,
+            .Family | .Closure | .LocalConst | .TypeBody => {},
+        }
+    }
+    let imports = written_imports(db, module, alloc)?
+    Ok(Items { names: names.leak(), unnamed: unnamed.leak(), imports })
+}
+
+fn written_imports(db: &Db(Host), module: DeclId, alloc: Allocator) Stop![]Import {
+    let host = db.host()
+    var imports = List(Import).init(alloc)
+    errdefer imports.deinit()
+    let Some(id) = host.graph.find(module) else { return Ok(imports.leak()) }
+    for found in host.graph.imports_of(id) {
+        push_import(host, &mut imports, &found, .Private)?
+    }
+    Ok(imports.leak())
+}
+
+fn push_import(host: &Host, imports: &mut List(Import), found: &Resolved, vis: Vis) Stop!void {
+    let graph = host.graph
+    match found.target {
+        .Module(id) => imports.push(Import {
+            target: graph.module(id).decl,
+            binds: found.bound,
+            vis,
+        })?,
+        .Item(item) => {
+            let target = host.decls.intern(
+                host.symbols,
+                Some(graph.module(item.module).decl),
+                Segment.item(item.name),
+            )?
+            imports.push(Import { target, binds: found.bound ?? Some(item.name), vis })?
+        },
+        .ModuleGlob(id) => imports.push(Import {
+            target: graph.module(id).decl,
+            binds: None,
+            vis,
+        })?,
+        .PackageGlob(run) => {
+            for each in graph.glob_modules(run) {
+                let decl = graph.module(each).decl
+                let name: Sym = host.decls.segment(decl).name
+                imports.push(Import { target: decl, binds: Some(name), vis })?
+            }
+        },
+        .Unresolved => {},
+    }
+    Ok()
 }
