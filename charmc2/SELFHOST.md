@@ -518,6 +518,24 @@ Stops now (`charmc test --no-cache charmc2/src/DIR`, `CHARMI_STDLIB=$PWD/std`):
 | `types` | 33 errors: B0003 "copies a value that argument N then mutates" (16), `pub(test)` construction, `u32.MAX` as `i32`, `Visit` map key (open) |
 | `base` | 71 passed, 5 failed (open) |
 
+## rw-sw11a: next stops after the sweep
+
+Fixed: `&.A(n)` in `&[..]` (variant payload no longer blocks the wanted `&K`); a string literal is a `Str` where one is wanted
+(`body/str_literal`, T0403 for invalid UTF-8); type constructors as inference sources (`&Box(T)`); an arm that awaits its
+type (`None`, `.V`) after a typed arm (`pattern/awaiting`); let-else on a linear `E!T` temporary (`else |e|` binds the kept
+subject); a comptime call nested in a region argument; interp host-call arguments freeze local objects (`Keep.Locals`);
+whole-result and nested `@from` lifts.  `diag`, `source` (but P0001) and `jobs` (but one) build and test.
+
+| dir | stop |
+|---|---|
+| `jobs` | front end clean (the variant function, `body/names.variant_function` + derived `variant` member, and B0003 through a pointer, `lower/walk.Rewrites`, are fixed); `charmc test` stops at "the native back end for a generic instance" |
+| `source` | P0001 range proofs (`anchor.charmi:155`, `memloader.charmi:130`; rw-sw11b) |
+| `cir` | `func.charmi:775` `(if a {1} else {0}) + (if b {1} else {0})` expects u32 found i32; `annotation` N0004 on `meta.Variant` (`inst.charmi:668`, `std/meta/variant.charmi:40`: meta annotation sugar, intrinsics not host-answered); C0005 `cir.types.classify.Visit` as a map key |
+| `types` | T0401 `0xFFFF_FFFF` as `?u128` args (`abi.charmi:502`, `layout.charmi:1062`); T0002 `&[None, None]` (`abi.charmi:503`); N0103 test-only `Want`/`Definer` built inside `pub(test)` fns; L0205 `defer var` of `Work`; B0003 argument copy then mutate (16); C0005 `Visit`; N0001 `ty` (`pool.charmi:1169`); C0003 `expect_r` |
+| free `error.Name` | not reproduced inside charmc2 (every use is `Err(error.X)`); the oracle gives T0002 without a context |
+| bare variant before a closure | the `generic_call.check_before_closure` stub is not hit by any charmc2 source so far |
+| `Str == "lit"` | fixed: `Str` is exempt from the own-`eql` rule (the oracle accepts it) and a literal beside a `Str` converts (`ops.str_peers`) |
+
 ### rw-sw13
 
 Fixed, each with a corpus program in `tests/run` (the installed compiler and `charmc` agree on each):
@@ -549,20 +567,3 @@ Stops now (`charmc test --no-cache charmc2/src/DIR`, `CHARMI_STDLIB=$PWD/std`; `
 | `jobs` | `map_err(InitError.Io)` (rw-sw11a) |
 | `sema/lower`, `sema/body` fixtures | not re-run (open) |
 
-## rw-sw11a: next stops after the sweep
-
-Fixed: `&.A(n)` in `&[..]` (variant payload no longer blocks the wanted `&K`); a string literal is a `Str` where one is wanted
-(`body/str_literal`, T0403 for invalid UTF-8); type constructors as inference sources (`&Box(T)`); an arm that awaits its
-type (`None`, `.V`) after a typed arm (`pattern/awaiting`); let-else on a linear `E!T` temporary (`else |e|` binds the kept
-subject); a comptime call nested in a region argument; interp host-call arguments freeze local objects (`Keep.Locals`);
-whole-result and nested `@from` lifts.  `diag`, `source` (but P0001) and `jobs` (but one) build and test.
-
-| dir | stop |
-|---|---|
-| `jobs` | front end clean (the variant function, `body/names.variant_function` + derived `variant` member, and B0003 through a pointer, `lower/walk.Rewrites`, are fixed); `charmc test` stops at "the native back end for a generic instance" |
-| `source` | P0001 range proofs (`anchor.charmi:155`, `memloader.charmi:130`; rw-sw11b) |
-| `cir` | `func.charmi:775` `(if a {1} else {0}) + (if b {1} else {0})` expects u32 found i32; `annotation` N0004 on `meta.Variant` (`inst.charmi:668`, `std/meta/variant.charmi:40`: meta annotation sugar, intrinsics not host-answered); C0005 `cir.types.classify.Visit` as a map key |
-| `types` | T0401 `0xFFFF_FFFF` as `?u128` args (`abi.charmi:502`, `layout.charmi:1062`); T0002 `&[None, None]` (`abi.charmi:503`); N0103 test-only `Want`/`Definer` built inside `pub(test)` fns; L0205 `defer var` of `Work`; B0003 argument copy then mutate (16); C0005 `Visit`; N0001 `ty` (`pool.charmi:1169`); C0003 `expect_r` |
-| free `error.Name` | not reproduced inside charmc2 (every use is `Err(error.X)`); the oracle gives T0002 without a context |
-| bare variant before a closure | the `generic_call.check_before_closure` stub is not hit by any charmc2 source so far |
-| `Str == "lit"` | fixed: `Str` is exempt from the own-`eql` rule (the oracle accepts it) and a literal beside a `Str` converts (`ops.str_peers`) |
