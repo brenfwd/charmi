@@ -155,6 +155,8 @@ import sema.body.defers.release_of
 import sema.body.derived.names_module
 import sema.body.derived.syntax_of
 import sema.body.dispatch.BodyChecker
+import sema.body.impl_fn.fn_type_with_result
+import sema.body.impl_fn.report_unsettled_impl
 import sema.body.names.fn_type
 import sema.body.region.run_region
 import sema.body.region.subject_of
@@ -176,6 +178,7 @@ import sema.ctx.expect.Expect
 import sema.ctx.expect.Mode
 import sema.ctx.expect.Why
 import sema.ctx.frames.BodyFrame
+import sema.ctx.frames.ImplReturn
 import sema.ctx.frames.ResultForm
 import sema.decl.sig.inferred
 import sema.decl.sites.DeclSites
@@ -196,7 +199,9 @@ import sema.queries.items.ItemSyntax
 import sema.queries.key.DeclKey
 import sema.queries.key.InstanceKey
 import sema.queries.key.Item
+import sema.queries.signature.FnSig
 import sema.queries.signature.Param
+import sema.queries.signature.ResultForm as SigResultForm
 import sema.queries.signature.Signature
 import sema.queries.target.session_target
 import sema.query.db.Db
@@ -223,6 +228,7 @@ import types.key.FnKey
 import types.key.FnRef
 import types.key.FnValue
 import types.key.InstanceId
+import types.key.NominalKey
 import types.key.TypeId
 import types.key.VOID
 import types.key.ValueId
@@ -267,6 +273,9 @@ pub fn check(db: &Db(Host), item: Item, evaluator: dyn &Evaluator) Stop!Check {
 const Code = enum {
     /// A function with a body: its `Fn` node, its result and its `fn` type.
     Function(Node, TypeId, TypeId),
+    /// A function returning `impl fn(..)`, `E!impl fn(..)` or `!impl fn(..)`: its `Fn` node, its
+    /// written constraint type and its signature result form.
+    ImplFunction(Node, TypeId, SigResultForm),
     /// A constant: its `Const` node.
     Constant(Node),
     /// A test block: its `Test` node.
@@ -313,8 +322,14 @@ fn check_here(db: &Db(Host), item: Item, evaluator: dyn &Evaluator) Stop!Check {
 // signature; `None` when that signature failed (its diagnostics are its own).
 fn instance_code(db: &Db(Host), instance: InstanceId, syntax: &ItemSyntax) Stop!?Code {
     let found = db.get(Instance, InstanceKey.from(instance))?
-    let Some(ty) = found.ty else { return Ok(None) }
+    if found.failed { return Ok(None) }
     let Some(result) = found.sig.result else { return Ok(None) }
+    if found.sig.form.is_impl() {
+        return Ok(
+            Some(.ImplFunction(Decl.from(syntax.syntax, syntax.node).core, result, found.sig.form)),
+        )
+    }
+    let Some(ty) = found.ty else { return Ok(None) }
     Ok(Some(.Function(Decl.from(syntax.syntax, syntax.node).core, result, ty)))
 }
 
@@ -599,6 +614,7 @@ fn copy_check(keep: Allocator, @noescape check: &Check) Stop!Check {
         captures,
         closure_raised: List(ClosureRaise).from_slice(keep, check.closure_raised)?.leak(),
         closure_callees: List(ClosureCallee).from_slice(keep, check.closure_callees)?.leak(),
+        impl_result: check.impl_result,
         tree: check.tree
     })
 }
@@ -639,16 +655,28 @@ fn code_of(db: &Db(Host), decl: DeclId, syntax: &ItemSyntax) Stop!Code {
 fn function_code(db: &Db(Host), decl: DeclId, core: Node) Stop!Code {
     let sig = db.get(Signature, DeclKey.from(decl))?
     if not sig.has_body { return Ok(.Bodiless) }
-    if sig.form == .Impl { return Err(db.ctx().unimplemented("`impl fn` results")) }
     let host = db.host()
     // A member of a type function stands for the type its parameters make (`Self`).
     if is_member_of_type_function(host, decl) { return template_code(db, decl) }
+    if sig.form.is_impl() {
+        if has_comptime_params(sig) { return template_code(db, decl) }
+        let result = sig.result ?? return template_code(db, decl)
+        if has_value_template(db, decl)? { return Ok(.Bodiless) }
+        return Ok(.ImplFunction(core, result, sig.form))
+    }
     let Some(ty) = fn_type(db.ctx(), host.decls, host.pool, sig)? else {
         return template_code(db, decl)
     }
     let result = sig.result ?? return template_code(db, decl)
     if has_value_template(db, decl)? { return Ok(.Bodiless) }
     Ok(.Function(core, result, ty))
+}
+
+fn has_comptime_params(sig: &FnSig) bool {
+    for param in sig.params {
+        if (param.is_comptime and not sig.is_macro) or param.ty is None { return true }
+    }
+    false
 }
 
 // Whether a type function's body holds `decl`.
@@ -670,7 +698,8 @@ fn template_code(db: &Db(Host), decl: DeclId) Stop!Code {
     if not is_prechecked(db, decl)? { return Ok(.Bodiless) }
     let Some(instance) = template_instance(db, decl)? else { return Ok(.Bodiless) }
     let found = db.get(Instance, InstanceKey.from(instance))?
-    if found.ty is None or found.sig.result is None { return Ok(.Bodiless) }
+    if found.failed or found.sig.result is None { return Ok(.Bodiless) }
+    if not found.sig.form.is_impl() and found.ty is None { return Ok(.Bodiless) }
     Ok(.Instantiated(instance))
 }
 
@@ -687,6 +716,13 @@ fn checked_instance(db: &Db(Host), item: Item) Stop!?InstanceId {
 fn walk(@noescape cx: &mut Cx, decl: DeclId, code: Code) Stop!Body {
     match code {
         .Function(core, result, ty) => function_body(cx, decl, core, result, ty),
+        .ImplFunction(core, constraint, sig_form) => impl_function_body(
+            cx,
+            decl,
+            core,
+            constraint,
+            sig_form,
+        ),
         .Constant(core) => constant_body(cx, decl, core),
         .Test(core) => test_body(cx, decl, core),
         .Comptime(core) => comptime_body(cx, decl, core),
@@ -694,6 +730,134 @@ fn walk(@noescape cx: &mut Cx, decl: DeclId, code: Code) Stop!Body {
             Err(cx.ctx().bug("body: code that is not walked is not checked"))
         },
     }
+}
+
+// A function returning `impl fn(..)`, `E!impl fn(..)` or `!impl fn(..)`: checks the body with a
+// unique placeholder result, settles the concrete closure type, rewrites placeholder nodes to it,
+// and records `impl_result` on the check.
+fn impl_function_body(
+    @noescape cx: &mut Cx,
+    decl: DeclId,
+    core: Node,
+    constraint: TypeId,
+    sig_form: SigResultForm,
+) Stop!Body {
+    let syn = cx.source().syntax
+    let Some(view) = FnView.from(syn, core) else {
+        return Err(cx.ctx().bug("body: a function without its node"))
+    }
+    let Some(body) = view.body() else {
+        return Err(cx.ctx().bug("body: a function without its body"))
+    }
+    defer var params = List(Node).init(cx.scratch())
+    if view.params() is Some(written) { for param in written.iter() { params.push(param)? } }
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    let outer = bind_enclosing_params(cx, decl)?
+    let params = bind_params(cx, params.as_slice(), sig.is_macro, true, outer)?
+    if cx.mode().is_template() { assume_asserted_free(cx, body)? }
+    if constraint == ERROR {
+        let root = body_root(cx, body, ERROR, .Plain)?
+        cx.set_impl_result(ERROR)
+        return Ok(Body {
+            name: nullary_value(cx, decl, ERROR)?,
+            params,
+            result: ERROR,
+            root,
+            closure: None
+        })
+    }
+    let impl_ret = make_impl_return(cx, decl, constraint, sig_form)?
+    let want = Expect.init(impl_ret.placeholder, Why.rule(.Tail))
+    var frame = BodyFrame.init(want, result_form(cx, impl_ret.placeholder), None)
+    frame.impl_ret = Some(impl_ret)
+    cx.enter_body(frame)?
+    let root = cx.block(body, want)?
+    let left = cx.leave_body()?
+    let ret = left.impl_ret
+        ?? return Err(cx.ctx().bug("body: impl_function_body left without impl_ret"))
+    let concrete = finalize_impl_return(cx, body, &ret)?
+    let fn_sig = match cx.item() {
+        .Decl(_) => sig,
+        .Instance(instance) => &cx.db().get(Instance, InstanceKey.from(instance))?.sig,
+    }
+    let host = cx.host()
+    let concrete_fn_ty = fn_type_with_result(cx.ctx(), host.decls, host.pool, fn_sig, concrete)?
+        ?? return Err(cx.ctx().bug("body: an impl fn body without its concrete fn type"))
+    Ok(Body {
+        name: function_value(cx, decl, concrete_fn_ty)?,
+        params,
+        result: concrete,
+        root,
+        closure: None
+    })
+}
+
+// Builds the placeholder `ImplReturn` state for an `impl fn`, `E!impl fn` or `!impl fn` body.
+fn make_impl_return(
+    @noescape cx: &Cx,
+    decl: DeclId,
+    constraint: TypeId,
+    sig_form: SigResultForm,
+) Stop!ImplReturn {
+    let none: ?TypeId = None
+    let (err_ty, fn_ty) = match sig_form {
+        .Impl => (none, constraint),
+        .ImplError | .ImplInferredSet => {
+            let Some(sides) = result_of(cx, constraint) else {
+                return Err(cx.ctx().bug("body: an impl error result that is no error union"))
+            }
+            (Some(sides.err), sides.ok)
+        },
+        .Plain | .InferredSet => return Err(
+            cx.ctx().bug("body: impl_function_body called on non-impl form"),
+        ),
+    }
+    let host = cx.host()
+    let args: []ValueId = match cx.item() {
+        .Decl(_) => &[],
+        .Instance(instance) => host.pool.instance_key(instance).args,
+    }
+    let placeholder_ok = host.pool.intern_type(cx.ctx(), host.decls, .Nominal(NominalKey {
+        kind: .Opaque,
+        decl,
+        args
+    }))?
+    let placeholder = match err_ty {
+        Some(e) => host.pool.error_union(e, placeholder_ok)?,
+        None => placeholder_ok,
+    }
+    Ok(ImplReturn {
+        fn_ty,
+        err_ty,
+        display_ty: constraint,
+        placeholder_ok,
+        placeholder,
+        settled: None,
+        settled_result: None,
+        settled_at: None,
+        failed: false
+    })
+}
+
+// Rewrites temporary placeholder node types to the settled concrete result and records it on `cx`.
+fn finalize_impl_return(@noescape cx: &mut Cx, body: Node, ret: &ImplReturn) Stop!TypeId {
+    let concrete = match ret.settled_result {
+        Some(resolved) => {
+            cx.replace_node_type(ret.placeholder, resolved)
+            if ret.err_ty is Some(_) {
+                if ret.settled is Some(ok) { cx.replace_node_type(ret.placeholder_ok, ok) }
+            }
+            resolved
+        },
+        None => {
+            if not ret.failed and not cx.failed() { report_unsettled_impl(cx, body, ret.fn_ty)? }
+            cx.replace_node_type(ret.placeholder, ERROR)
+            cx.replace_node_type(ret.placeholder_ok, ERROR)
+            ERROR
+        },
+    }
+    cx.set_impl_result(concrete)
+    Ok(concrete)
 }
 
 // A function: its parameters bound to locals of the tree, its body checked against its result.
