@@ -364,7 +364,6 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "a repetition that does not close in a quote": not handled yet (quoted); owner: `sema/body`.
 - "a repetition that does not end in `*`": not handled yet (quoted); owner: `sema/body`.
 - "a splice of a capture": not handled yet (quoted); owner: `sema/body`.
-- "a splice of a compile-time value": not handled yet (quoted); owner: `sema/body`.
 - "a statement where a value is expected": not handled yet (dispatch); owner: `sema/body`.
 - "a tuple pattern of another length": not handled yet (foreach); owner: `sema/body`.
 - "a tuple pattern over an item that is no tuple": not handled yet (foreach); owner: `sema/body`.
