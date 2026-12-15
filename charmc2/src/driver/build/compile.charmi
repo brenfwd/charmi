@@ -24,8 +24,10 @@ import driver.build.backend.CodeOptions
 import driver.build.llvm_object.llvm_analyses
 import driver.build.llvm_object.llvm_program_object
 import driver.build.object.TableDef
+import driver.build.object.analyze_program
 import driver.build.object.fn_target
 import driver.build.object.program_object
+import driver.build.object.release_facts
 import driver.build.reuse.Reuse
 import driver.session.report.Report
 import driver.session.session.Session
@@ -457,7 +459,7 @@ fn reachable(db: &Db(Host), program: Program, start_up: bool, out: &mut Reached)
             covered = grow_pool_facts(db, &mut facts, covered, db.ctx().alloc())?
             let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
             for function in code.functions {
-                enqueue_callees(db, &types, &entry, function, &mut seen, out, &mut wanted)?
+                enqueue_callees(db, &types, Some(&entry), function, &mut seen, out, &mut wanted)?
             }
         } else if next_table < wanted.len() {
             let pair = *(wanted.get(next_table) ?? break)
@@ -572,7 +574,7 @@ fn is_closure(db: &Db(Host), decl: DeclId) bool { db.host().is_closure(decl) }
 fn enqueue_callees(
     db: &Db(Host),
     types: &Types,
-    entry: &CEntry,
+    entry: ?&CEntry,
     function: &Function,
     seen: &mut Set(Item),
     out: &mut Reached,
@@ -592,7 +594,8 @@ fn enqueue_callees(
         }
         let item = match fn_target(db.host(), callee) {
             .Decl(decl) => {
-                if entry.defines(decl) or is_closure(db, decl) { continue }
+                let is_entry = if entry is Some(e) { e.defines(decl) } else { false }
+                if is_entry or is_closure(db, decl) { continue }
                 if not db.get(Signature, DeclKey.from(decl))?.has_body { continue }
                 Item.Decl(decl)
             },
@@ -625,7 +628,7 @@ fn llvm_bytes(
     reuse: &Reuse,
 ) Stop!List(u8) {
     let ctx = db.ctx()
-    defer var facts = llvm_analyses(db, types, functions, findings, reuse)?
+    defer var facts = llvm_analyses(db, types, functions, tables, findings, reuse)?
     if findings.rejects() { return Ok(List(u8).init(ctx.alloc())) }
     var at: ?ValueId = None
     let made = llvm_program_object(
@@ -738,4 +741,90 @@ fn failed_body_bug(db: &Db(Host), item: Item) Stop!Stop {
     host.decls.write_path(decl, host.symbols, &mut msg)?
     let kept = ctx.symbols.intern(msg.as_slice())?
     Ok(ctx.bug_kept(ctx.symbols.text(kept)))
+}
+
+/// Runs the CIR analyses (borrow, linearity, ranges, recursion) over `roots` and the callees they
+/// reach, returning the combined report (including any analysis findings).
+pub fn check_analyses(
+    @noescape session: &mut Session,
+    pool: &mut Pool,
+    roots: []Item,
+    reuse: &Reuse,
+    alloc: Allocator,
+) Stop!Report {
+    defer var texts = heap.Arena.init(alloc)?
+    defer var findings = Findings.init(texts.allocator())
+    let engine = session.engine()
+    let host = session.host()
+    let out = &mut findings
+    pool.run(void, fn |engine, &host, roots, out, reuse, alloc| (job: &Job) Stop!void {
+        let db = Db(Host).init(engine, &host, job)?
+        defer db.finish()
+        job.grow_stack_sized(OBJECT_STACK, void, fn |&db, roots, out, reuse, alloc| (_) Stop!void {
+            analyze_roots(&db, roots, out, reuse, alloc)
+        })
+    })?
+    if findings.items.len() == 0 { return session.report(pool) }
+    session.report_with(pool, &findings.items)
+}
+
+fn analyze_roots(
+    db: &Db(Host),
+    roots: []Item,
+    findings: &mut Findings,
+    reuse: &Reuse,
+    alloc: Allocator,
+) Stop!void {
+    var reached = Reached.init(alloc)
+    defer reached.deinit()
+    var seen = Set(Item).init(db.ctx().alloc())
+    defer seen.deinit()
+    defer var facts = Table.init(db.ctx().alloc())
+    var covered = grow_pool_facts(db, &mut facts, Covered.NONE, db.ctx().alloc())?
+    let host = db.host()
+    var wanted = List(Pair).init(db.ctx().alloc())
+    defer wanted.deinit()
+    for root in roots {
+        if seen.insert(root)? { reached.items.push(root)? }
+    }
+    var next: usize = 0
+    var next_table: usize = 0
+    loop {
+        if next < reached.items.len() {
+            let item = *(reached.items.get(next) ?? break)
+            next += 1
+            let code = db.get(Body, item)?
+            if code.failed { continue }
+            covered = grow_pool_facts(db, &mut facts, covered, db.ctx().alloc())?
+            let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
+            for function in code.functions {
+                enqueue_callees(db, &types, None, function, &mut seen, &mut reached, &mut wanted)?
+            }
+        } else if next_table < wanted.len() {
+            let pair = *(wanted.get(next_table) ?? break)
+            next_table += 1
+            add_table(db, pair, &mut seen, &mut reached, &mut wanted)?
+        } else {
+            break
+        }
+    }
+    var functions = List(&Function).init(db.ctx().alloc())
+    defer functions.deinit()
+    for item in reached.items.as_slice() {
+        let code = db.get(Body, item)?
+        if code.failed { continue }
+        for function in code.functions { functions.push(function)? }
+    }
+    defer var tables = reached.defs(db.ctx().alloc())?
+    let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
+    let analyzed = analyze_program(
+        db,
+        &types,
+        functions.as_slice(),
+        tables.as_slice(),
+        findings,
+        reuse,
+    )?
+    release_facts(analyzed)
+    Ok()
 }

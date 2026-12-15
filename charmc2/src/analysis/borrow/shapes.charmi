@@ -19,6 +19,7 @@
 // and an opaque type fit anything.  Both answers are pure functions of the types; `Shapes`
 // memoizes them for one function, and the engine's `BorrowEnv.fits` for the session.
 
+import analysis.borrow.env.BorrowEnv
 import base.ctx.Ctx
 import base.stop.Stop
 import cir.types.Types
@@ -34,8 +35,8 @@ pub const Part = enum {
     Inline(TypeId),
     /// What a reference or slice points at; true when it may be written through.
     Points(TypeId, bool),
-    /// A view: its referent is any type; true when it may be written through.
-    View(bool),
+    /// A view of `iface`: true when it may be written through.
+    View(TypeId, bool),
     /// What a raw pointer points at.
     Raw(TypeId),
     /// An opaque type: nothing is known of it.
@@ -47,7 +48,7 @@ pub fn parts(ctx: &Ctx, types: &Types, ty: TypeId, out: &mut List(Part)) Stop!vo
     match types.key(ty) {
         .Ref(reference) => out.push(.Points(reference.to, reference.exclusive))?,
         .Slice(slice) => out.push(.Points(slice.of, slice.mutable))?,
-        .Dyn(view) => out.push(.View(view.mode != .Shared))?,
+        .Dyn(view) => out.push(.View(view.iface, view.mode != .Shared))?,
         .Ptr(pointer) => out.push(.Raw(pointer.to))?,
         .Array(array) => out.push(.Inline(array.of))?,
         .Tuple(elems) => for elem in elems { out.push(.Inline(elem))? },
@@ -210,7 +211,7 @@ fn carries(ctx: &Ctx, types: &Types, alloc: Allocator, ty: TypeId) Stop!bool {
         for part in found.as_slice() {
             match part {
                 .Inline(inner) => { _ = walk.push(inner)? },
-                .Points(_, _) | .View(_) | .Raw(_) | .Unknown => return Ok(true),
+                .Points(_, _) | .View(_, _) | .Raw(_) | .Unknown => return Ok(true),
             }
         }
         if walk.exhausted() { return Ok(true) }
@@ -231,6 +232,101 @@ pub fn fits(ctx: &Ctx, types: &Types, alloc: Allocator, holder: TypeId, arg: Typ
     Ok(false)
 }
 
+/// True when a value of `holder` can hold a reference/slice/view pointing into `target`'s own
+/// memory (its inline types, stopping at `SEALED_FIELDS`), using `env.implements` for `dyn` views.
+pub fn holes_match_own(
+    comptime E: BorrowEnv,
+    env: &E,
+    ctx: &Ctx,
+    types: &Types,
+    alloc: Allocator,
+    holder: TypeId,
+    target: TypeId,
+) Stop!bool {
+    defer var holes = Reached.init(alloc)
+    defer var ifaces = List(TypeId).init(alloc)
+    holder_holes(ctx, types, alloc, holder, &mut holes, &mut ifaces)?
+    if holes.any { return Ok(true) }
+    if holes.types.is_empty() and ifaces.is_empty() { return Ok(false) }
+    defer var own = Reached.init(alloc)
+    inline_types(ctx, types, alloc, target, &mut own)?
+    if own.any { return Ok(true) }
+    for ty in own.types.as_slice() {
+        if holes.types.contains(&ty) { return Ok(true) }
+        for iface in ifaces.as_slice() { if env.implements(ty, iface) { return Ok(true) } }
+    }
+    Ok(false)
+}
+
+fn record_hole_part(
+    ctx: &Ctx,
+    types: &Types,
+    part: Part,
+    walk: &mut Walk,
+    out: &mut Reached,
+    ifaces: &mut List(TypeId),
+) Stop!void {
+    match part {
+        .Inline(inner) => { _ = walk.push(inner)? },
+        .Points(pointee, exclusive) => {
+            out.add(pointee)?
+            if pointee_is_unknown(ctx, types, pointee)? { out.any = true }
+            if exclusive { _ = walk.push(pointee)? }
+        },
+        .View(iface, _) => { if not ifaces.contains(&iface) { ifaces.push(iface)? } },
+        .Unknown => { out.any = true },
+        .Raw(_) => {},
+    }
+    Ok()
+}
+
+fn holder_holes(
+    ctx: &Ctx,
+    types: &Types,
+    alloc: Allocator,
+    holder: TypeId,
+    out: &mut Reached,
+    ifaces: &mut List(TypeId),
+) Stop!void {
+    defer var walk = Walk.init(alloc)
+    _ = walk.push(holder)?
+    while walk.next() is Some(at) {
+        defer var found = List(Part).init(walk.alloc)
+        parts(ctx, types, at, &mut found)?
+        for part in found.as_slice() {
+            record_hole_part(ctx, types, part, &mut walk, out, ifaces)?
+        }
+        if walk.exhausted() { out.any = true }
+    }
+    Ok()
+}
+
+fn inline_types(
+    ctx: &Ctx,
+    types: &Types,
+    alloc: Allocator,
+    target: TypeId,
+    out: &mut Reached,
+) Stop!void {
+    defer var walk = Walk.init(alloc)
+    _ = walk.push(target)?
+    while walk.next() is Some(at) {
+        out.add(at)?
+        if is_sealed(ctx, types, at)? { continue }
+        defer var found = List(Part).init(walk.alloc)
+        parts(ctx, types, at, &mut found)?
+        for part in found.as_slice() {
+            match part {
+                .Inline(inner) => { _ = walk.push(inner)? },
+                .Unknown => { out.any = true },
+                .Points(_, _) | .View(_, _) | .Raw(_) => {},
+            }
+        }
+        if walk.exhausted() { out.any = true }
+    }
+    Ok()
+}
+
 // A set of types found by a walk, or `any` when one of them stands for every type.
 const Reached = linear struct {
     types: List(TypeId),
@@ -249,6 +345,11 @@ const Reached = linear struct {
     }
 }
 
+fn is_sealed(ctx: &Ctx, types: &Types, ty: TypeId) Stop!bool {
+    if types.key(ty) is .Nominal(_) { return Ok(types.facts.marks(ctx, ty)?.sealed_fields) }
+    Ok(false)
+}
+
 // The pointees of the references, slices and views of `holder` that a borrow can be stored into:
 // reachable by value or behind an exclusive reference.
 fn holes_of(
@@ -261,6 +362,7 @@ fn holes_of(
     defer var walk = Walk.init(alloc)
     _ = walk.push(holder)?
     while walk.next() is Some(at) {
+        if is_sealed(ctx, types, at)? { continue }
         defer var found = List(Part).init(walk.alloc)
         parts(ctx, types, at, &mut found)?
         for part in found.as_slice() {
@@ -271,7 +373,7 @@ fn holes_of(
                     if pointee_is_unknown(ctx, types, pointee)? { out.any = true }
                     if exclusive { _ = walk.push(pointee)? }
                 },
-                .View(_) | .Unknown => { out.any = true },
+                .View(_, _) | .Unknown => { out.any = true },
                 .Raw(_) => {},
             }
         }
@@ -299,13 +401,14 @@ fn reached_by(
         let recorded = *(behind.get(walk.taken - 1)
             ?? return Err(ctx.bug("borrow.shapes: a walked type has no recorded depth")))
         if recorded { out.add(at)? }
+        if is_sealed(ctx, types, at)? { continue }
         defer var found = List(Part).init(walk.alloc)
         parts(ctx, types, at, &mut found)?
         for part in found.as_slice() {
             let pushed = match part {
                 .Inline(inner) => (inner, recorded),
                 .Points(pointee, _) => (pointee, true),
-                .View(_) | .Unknown => {
+                .View(_, _) | .Unknown => {
                     out.any = true
                     continue
                 },

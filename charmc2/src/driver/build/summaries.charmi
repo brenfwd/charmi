@@ -2,7 +2,7 @@
 // them: callees first.
 //
 // Exports, each imported by name (`import driver.build.summaries.Summaries`): `Summaries`,
-// `callee_first`, `callee_digest`.
+// `callee_first`, `callee_first_with_members`, `callee_digest`.
 //
 // A caller's range analysis knows a call by its callee's `RangeSummary` (5.3: the result of
 // `xs.len()` is the length of `xs`, so `for i in 0..xs.len() { xs[i] }` is in range), so a function
@@ -15,6 +15,7 @@
 // changes without changing its summary does not.  Precedent: rustc's per-function MIR queries read
 // each callee's summary query (inline cost, `fn_sig`) and are re-run only when it changes.
 
+import analysis.borrow.summary.Summary as BorrowSummary
 import analysis.ranges.summary.RangeSummary
 import base.ctx.Ctx
 import base.hash.Fingerprint
@@ -22,29 +23,228 @@ import base.hash.Hasher
 import base.stop.Stop
 import base.testctx.TestCtx
 import cir.func.Function
+import cir.inst.Operand
 import cir.types.Types
+import cir.typing
 import std.collections.Map
 import std.testing
+import types.key.TypeId
 import types.key.ValueId
+
+const MemberSlot = struct {
+    iface: TypeId,
+    slot: u32,
+    index: usize,
+    joined: bool,
+}
+
+const ImplSlot = struct {
+    func: ValueId,
+    member_index: usize,
+}
 
 /// The summaries made so far, by function.
 pub const Summaries = linear struct {
     made: Map(ValueId, RangeSummary),
+    borrows: List(BorrowSummary),
+    borrow_at: Map(ValueId, usize),
+    members: List(MemberSlot),
+    member_summaries: List(BorrowSummary),
+    impls: List(ImplSlot),
+    impl_types: List((TypeId, TypeId)),
 
     /// No summary.
     pub fn init(alloc: Allocator) Summaries {
-        Summaries { made: Map(ValueId, RangeSummary).init(alloc) }
+        Summaries {
+            made: Map(ValueId, RangeSummary).init(alloc),
+            borrows: List(BorrowSummary).init(alloc),
+            borrow_at: Map(ValueId, usize).init(alloc),
+            members: List(MemberSlot).init(alloc),
+            member_summaries: List(BorrowSummary).init(alloc),
+            impls: List(ImplSlot).init(alloc),
+            impl_types: List((TypeId, TypeId)).init(alloc),
+        }
     }
 
     /// Frees the table.
     pub fn deinit(self: Summaries) void {
-        let Summaries { made } = self
+        let Summaries {
+            made,
+            borrows,
+            borrow_at,
+            members,
+            member_summaries,
+            impls,
+            impl_types,
+        } = self
         made.deinit()
+        borrow_at.deinit()
+        members.deinit()
+        impls.deinit()
+        impl_types.deinit()
+        var list = borrows
+        let rest = for summary in list.drain() { summary.deinit() }
+        rest.free_empty()
+        var mlist = member_summaries
+        let mrest = for summary in mlist.drain() { summary.deinit() }
+        mrest.free_empty()
     }
 
-    /// Records the summary of `function`.
+    /// Records that concrete type `concrete` implements interface `iface`.
+    pub fn register_iface_impl(self: &mut Summaries, concrete: TypeId, iface: TypeId) Stop!void {
+        for (c, i) in self.impl_types.as_slice() {
+            if c == concrete and i == iface { return Ok() }
+        }
+        self.impl_types.push((concrete, iface))
+    }
+
+    /// True when concrete type `concrete` is known to implement interface `iface`.
+    pub fn implements(self: &Summaries, concrete: TypeId, iface: TypeId) bool {
+        for (c, i) in self.impl_types.as_slice() {
+            if c == concrete and i == iface { return true }
+        }
+        false
+    }
+
+    /// Records that `func` implements interface `iface` method `slot`.
+    pub fn register_member_impl(
+        self: &mut Summaries,
+        alloc: Allocator,
+        iface: TypeId,
+        slot: u32,
+        func: ValueId,
+    ) Stop!void {
+        for m in self.members.as_slice() {
+            if m.iface == iface and m.slot == slot {
+                return self.impls.push(ImplSlot { func, member_index: m.index })
+            }
+        }
+        let fresh = BorrowSummary.init(alloc, 0)?
+        let i = self.member_summaries.len()
+        if self.member_summaries.try_push(fresh) is Err((_, rejected)) {
+            rejected.deinit()
+            return Err(.OutOfMemory)
+        }
+        self.members.push(MemberSlot { iface, slot, index: i, joined: false })?
+        self.impls.push(ImplSlot { func, member_index: i })
+    }
+
+    /// Records the range summary of `function`.
     pub fn record(self: &mut Summaries, function: ValueId, summary: RangeSummary) Stop!void {
         _ = self.made.insert(function, summary)?
+        Ok()
+    }
+
+    /// Seeds an empty borrow summary for `function` (for fixed-point iteration over a recursive SCC).
+    pub fn seed_borrow(
+        self: &mut Summaries,
+        alloc: Allocator,
+        function: ValueId,
+        params: usize,
+    ) Stop!void {
+        if self.borrow_at.get(&function) is Some(_) { return Ok() }
+        let fresh = BorrowSummary.init(alloc, params)?
+        let index = self.borrows.len()
+        if self.borrows.try_push(fresh) is Err((_, rejected)) {
+            rejected.deinit()
+            return Err(.OutOfMemory)
+        }
+        _ = self.borrow_at.insert(function, index)?
+        Ok()
+    }
+
+    /// Joins `fresh` into `function`'s borrow summary and any interface member it implements;
+    /// returns true when any summary grew.
+    pub fn join_borrow(self: &mut Summaries, function: ValueId, fresh: &BorrowSummary) Stop!bool {
+        var changed = false
+        if self.borrow_at.get(&function) is Some(index) {
+            if self.borrows.get_mut(*index) is Some(slot) {
+                if slot.join(fresh)? { changed = true }
+            }
+        }
+        for imp in self.impls.as_slice() {
+            if imp.func != function { continue }
+            if self.member_summaries.get_mut(imp.member_index) is Some(joined) {
+                if joined.join(fresh)? { changed = true }
+                if self.members.get_mut(imp.member_index) is Some(m) {
+                    if not m.joined {
+                        m.joined = true
+                        changed = true
+                    }
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Records the borrow summary of `function` and joins it into any interface member it implements.
+    pub fn record_borrow(
+        self: &mut Summaries,
+        function: ValueId,
+        summary: BorrowSummary,
+    ) Stop!void {
+        for imp in self.impls.as_slice() {
+            if imp.func != function { continue }
+            if self.member_summaries.get_mut(imp.member_index) is Some(joined) {
+                if joined.join(&summary) is Err(stop) {
+                    summary.deinit()
+                    return Err(stop)
+                }
+                if self.members.get_mut(imp.member_index) is Some(m) { m.joined = true }
+            }
+        }
+        if self.borrow_at.get(&function) is Some(existing) {
+            if self.borrows.get_mut(*existing) is Some(slot) {
+                let res = slot.join(&summary)
+                summary.deinit()
+                _ = res?
+                return Ok()
+            }
+        }
+        let index = self.borrows.len()
+        if self.borrows.try_push(summary) is Err((_, rejected)) {
+            rejected.deinit()
+            return Err(.OutOfMemory)
+        }
+        _ = self.borrow_at.insert(function, index)?
+        Ok()
+    }
+
+    /// The borrow summary of `callee`, when made so far.
+    pub fn borrow_summary(self: &Summaries, callee: ValueId) ?&BorrowSummary {
+        let index = self.borrow_at.get(&callee)?
+        self.borrows.get(*index)
+    }
+
+    /// The joined borrow summary of interface `iface` method `slot`, when implementations are known.
+    pub fn member_summary(self: &Summaries, iface: TypeId, slot: u32) ?&BorrowSummary {
+        for m in self.members.as_slice() {
+            if m.iface == iface and m.slot == slot {
+                if not m.joined { return None }
+                return self.member_summaries.get(m.index)
+            }
+        }
+        None
+    }
+
+    /// Appends every implementation function registered for `(iface, slot)` to `out`.
+    pub fn member_impls(
+        self: &Summaries,
+        iface: TypeId,
+        slot: u32,
+        out: &mut List(ValueId),
+    ) Stop!void {
+        var idx: ?usize = None
+        for m in self.members.as_slice() {
+            if m.iface == iface and m.slot == slot {
+                idx = Some(m.index)
+                break
+            }
+        }
+        let Some(member_index) = idx else { return Ok() }
+        for imp in self.impls.as_slice() {
+            if imp.member_index == member_index { out.push(imp.func)? }
+        }
         Ok()
     }
 
@@ -65,8 +265,50 @@ fn direct_callees(function: &Function, out: &mut List(ValueId)) Stop!void {
     Ok()
 }
 
+// The type of `operand` in `function`.
+fn operand_type(ctx: &Ctx, function: &Function, types: &Types, operand: &Operand) Stop!?TypeId {
+    match *operand {
+        .Copy(place) | .Move(place) => typing.place_type(ctx, function, types, place),
+        .Const(value) => Ok(Some(types.type_of(value))),
+    }
+}
+
+// The functions `function` calls directly, through a closure, or through an interface view, in
+// call order.
+fn all_callees(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    summaries: &Summaries,
+    out: &mut List(ValueId),
+) Stop!void {
+    for id in function.insts().iter() {
+        let .Call(call) = function.inst(id) else { continue }
+        match call.callee {
+            .Direct(target) => out.push(target)?,
+            .Method(member) => {
+                if types.key(member.sig) is .Fn(fn_key) and fn_key.params.len > 0 {
+                    var recv = fn_key.params[0].ty
+                    if types.key(recv) is .Ref(r) { recv = r.to }
+                    if types.key(recv) is .Dyn(view) {
+                        summaries.member_impls(view.iface, member.slot, out)?
+                    }
+                }
+            },
+            .Indirect(target) => {
+                if operand_type(ctx, function, types, &target)? is Some(ty) {
+                    if types.closure_of(ctx, ty)? is Some(closure) {
+                        out.push(closure.function)?
+                    }
+                }
+            },
+        }
+    }
+    Ok()
+}
+
 /// The indices of `functions` in an order that puts each function after the functions it calls
-/// (those a cycle lets it), appended to `out`.
+/// directly (those a cycle lets it), appended to `out`.
 pub fn callee_first(ctx: &Ctx, functions: []&Function, out: &mut List(usize)) Stop!void {
     let alloc = ctx.alloc()
     var position = Map(ValueId, usize).init(alloc)
@@ -78,6 +320,228 @@ pub fn callee_first(ctx: &Ctx, functions: []&Function, out: &mut List(usize)) St
         var named = List(ValueId).init(alloc)
         defer named.deinit()
         direct_callees(function, &mut named)?
+        var targets = List(usize).init(alloc)
+        errdefer targets.deinit()
+        for callee in named.as_slice() {
+            if position.get(&callee) is Some(at) { targets.push(*at)? }
+        }
+        calls.push(targets)?
+    }
+    let walked = walk(ctx, calls.as_slice(), out)
+    let rest = for targets in calls.drain() { targets.deinit() }
+    rest.free_empty()
+    walked
+}
+
+/// Strongly connected components of a program's call graph, in callee-first order.
+pub const Sccs = linear struct {
+    members: List(usize),
+    bounds: List(usize),
+    cyclic: List(bool),
+
+    /// Frees the lists.
+    pub fn deinit(self: Sccs) void {
+        let Sccs { members, bounds, cyclic } = self
+        members.deinit()
+        bounds.deinit()
+        cyclic.deinit()
+    }
+
+    /// How many components were found.
+    pub fn len(self: &Sccs) usize { self.cyclic.len() }
+
+    /// The function indices belonging to component `i`.
+    pub fn component(self: &Sccs, i: usize) []usize {
+        let lo = *(self.bounds.get(i) ?? &0)
+        let hi = *(self.bounds.get(i + 1) ?? &0)
+        self.members.as_slice().slice(lo, hi) ?? &[]
+    }
+
+    /// True when component `i` is recursive (more than one function, or calls itself).
+    pub fn is_cyclic(self: &Sccs, i: usize) bool {
+        if self.cyclic.get(i) is Some(c) { *c } else { false }
+    }
+}
+
+/// The strongly connected components of `functions` (over direct calls and interface method
+/// implementations) in callee-first topological order.
+pub fn callee_sccs_with_members(
+    ctx: &Ctx,
+    functions: []&Function,
+    types: &Types,
+    summaries: &Summaries,
+) Stop!Sccs {
+    let alloc = ctx.alloc()
+    var position = Map(ValueId, usize).init(alloc)
+    defer position.deinit()
+    for (at, function) in functions.enumerate() { _ = position.insert(function.name, at)? }
+    var calls = List(List(usize)).init(alloc)
+    defer calls.deinit()
+    for function in functions {
+        var named = List(ValueId).init(alloc)
+        defer named.deinit()
+        all_callees(ctx, function, types, summaries, &mut named)?
+        var targets = List(usize).init(alloc)
+        errdefer targets.deinit()
+        for callee in named.as_slice() {
+            if position.get(&callee) is Some(at) { targets.push(*at)? }
+        }
+        calls.push(targets)?
+    }
+    let result = tarjan_sccs(ctx, calls.as_slice())
+    let rest = for targets in calls.drain() { targets.deinit() }
+    rest.free_empty()
+    result
+}
+
+const TarjanState = linear struct {
+    index: List(u32),
+    low: List(u32),
+    on_stack: List(bool),
+    scc_stack: List(usize),
+    call_stack: List(Open),
+    next_index: u32,
+
+    fn init(alloc: Allocator, n: usize) Stop!TarjanState {
+        var index = List(u32).init(alloc)
+        errdefer index.deinit()
+        var low = List(u32).init(alloc)
+        errdefer low.deinit()
+        var on_stack = List(bool).init(alloc)
+        errdefer on_stack.deinit()
+        for _ in 0..n {
+            index.push(0)?
+            low.push(0)?
+            on_stack.push(false)?
+        }
+        Ok(TarjanState {
+            index,
+            low,
+            on_stack,
+            scc_stack: List(usize).init(alloc),
+            call_stack: List(Open).init(alloc),
+            next_index: 1,
+        })
+    }
+
+    fn deinit(self: TarjanState) void {
+        let TarjanState { index, low, on_stack, scc_stack, call_stack, next_index: _ } = self
+        index.deinit()
+        low.deinit()
+        on_stack.deinit()
+        scc_stack.deinit()
+        call_stack.deinit()
+    }
+
+    fn enter(self: &mut TarjanState, v: usize) Stop!void {
+        let id = self.next_index
+        self.next_index += 1
+        if self.index.get_mut(v) is Some(s) { *s = id }
+        if self.low.get_mut(v) is Some(s) { *s = id }
+        if self.on_stack.get_mut(v) is Some(s) { *s = true }
+        self.scc_stack.push(v)?
+        self.call_stack.push(Open { at: v, next: 0 })
+    }
+
+    fn lower(self: &mut TarjanState, v: usize, candidate: u32) void {
+        if self.low.get_mut(v) is Some(s) { if candidate < *s { *s = candidate } }
+    }
+
+    fn emit_component(
+        self: &mut TarjanState,
+        v: usize,
+        calls: []List(usize),
+        out: &mut Sccs,
+    ) Stop!void {
+        let start = out.members.len()
+        loop {
+            let Some(w) = self.scc_stack.pop() else { break }
+            if self.on_stack.get_mut(w) is Some(s) { *s = false }
+            out.members.push(w)?
+            if w == v { break }
+        }
+        out.bounds.push(out.members.len())?
+        let len = out.members.len() - start
+        let is_self = len == 1 and has_self_edge(calls, v)
+        out.cyclic.push(len > 1 or is_self)
+    }
+}
+
+fn has_self_edge(calls: []List(usize), v: usize) bool {
+    let Some(list) = calls.get(v) else { return false }
+    for target in list.as_slice() { if target == v { return true } }
+    false
+}
+
+// One step of the iterative Tarjan DFS loop.
+fn tarjan_step(st: &mut TarjanState, calls: []List(usize), out: &mut Sccs) Stop!void {
+    let Some(frame) = st.call_stack.last_mut() else { return Ok() }
+    let (v, edge) = (frame.at, frame.next)
+    let Some(list) = calls.get(v) else {
+        _ = st.call_stack.pop()
+        return Ok()
+    }
+    if list.get(edge) is Some(w) {
+        frame.next += 1
+        let w_idx = *(st.index.get(*w) ?? &0)
+        if w_idx == 0 {
+            st.enter(*w)?
+        } else if st.on_stack.get(*w) is Some(on) and *on {
+            st.lower(v, w_idx)
+        }
+        return Ok()
+    }
+    _ = st.call_stack.pop()
+    let v_low = *(st.low.get(v) ?? &0)
+    let v_idx = *(st.index.get(v) ?? &0)
+    if v_low == v_idx { st.emit_component(v, calls, out)? }
+    let parent_at = if st.call_stack.last() is Some(parent) { Some(parent.at) } else { None }
+    if parent_at is Some(p) { st.lower(p, v_low) }
+    Ok()
+}
+
+// Iterative Tarjan's SCC algorithm: emits components in callee-first topological order.
+fn tarjan_sccs(ctx: &Ctx, calls: []List(usize)) Stop!Sccs {
+    let alloc = ctx.alloc()
+    var st = TarjanState.init(alloc, calls.len)?
+    defer st.deinit()
+    var out = Sccs {
+        members: List(usize).init(alloc),
+        bounds: List(usize).init(alloc),
+        cyclic: List(bool).init(alloc),
+    }
+    errdefer out.deinit()
+    out.bounds.push(0)?
+    for first in 0..calls.len {
+        if *(st.index.get(first) ?? &0) != 0 { continue }
+        st.enter(first)?
+        while st.call_stack.len() > 0 {
+            ctx.check()?
+            tarjan_step(&mut st, calls, &mut out)?
+        }
+    }
+    Ok(out)
+}
+
+/// Like `callee_first`, also ordering interface method implementations before functions that call
+/// them through a `dyn` view.
+pub fn callee_first_with_members(
+    ctx: &Ctx,
+    functions: []&Function,
+    types: &Types,
+    summaries: &Summaries,
+    out: &mut List(usize),
+) Stop!void {
+    let alloc = ctx.alloc()
+    var position = Map(ValueId, usize).init(alloc)
+    defer position.deinit()
+    for (at, function) in functions.enumerate() { _ = position.insert(function.name, at)? }
+    var calls = List(List(usize)).init(alloc)
+    defer calls.deinit()
+    for function in functions {
+        var named = List(ValueId).init(alloc)
+        defer named.deinit()
+        all_callees(ctx, function, types, summaries, &mut named)?
         var targets = List(usize).init(alloc)
         errdefer targets.deinit()
         for callee in named.as_slice() {
@@ -141,7 +605,7 @@ pub fn callee_digest(
 ) Stop!Fingerprint {
     var named = List(ValueId).init(ctx.alloc())
     defer named.deinit()
-    direct_callees(function, &mut named)?
+    all_callees(ctx, function, types, summaries, &mut named)?
     var h = Hasher.init()
     h.update_bytes("charmi.callees")
     var saved = List(u8).init(ctx.alloc())
@@ -152,6 +616,14 @@ pub fn callee_digest(
         match summaries.summary(callee) {
             Some(summary) => {
                 summary.save(&mut saved)?
+                h.update_bytes(saved.as_slice())
+            },
+            None => h.update_bytes(""),
+        }
+        saved.clear()
+        match summaries.borrow_summary(callee) {
+            Some(borrow) => {
+                borrow.save(&mut saved)?
                 h.update_bytes(saved.as_slice())
             },
             None => h.update_bytes(""),

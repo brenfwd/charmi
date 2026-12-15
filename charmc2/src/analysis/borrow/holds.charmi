@@ -15,6 +15,9 @@ import analysis.borrow.loans.LoanId
 import analysis.borrow.loans.Loans
 import analysis.borrow.loans.Places
 import analysis.borrow.shapes.Shapes
+import analysis.borrow.shapes.holes_match_own
+import analysis.borrow.summary.ParamFlow
+import analysis.borrow.summary.Stored
 import analysis.borrow.summary.Summary
 import analysis.borrow.tables.Loanset
 import analysis.borrow.tables.Tables
@@ -53,6 +56,34 @@ import cir.typing
 import types.key.TypeId
 
 /// The per-function tables the problem is built from.
+// True when reading `place` (of type `found`) can carry a borrow.  A raw pointer field of an
+// `OWNS_POINTEE` type (e.g. `List(u8).ptr`) carries only what its pointee type carries (7.4).
+fn place_carries(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    shapes: &mut Shapes,
+    place: PlaceId,
+    found: TypeId,
+) Stop!bool {
+    let .Ptr(pointer) = types.key(found) else { return shapes.carries(ctx, types, found) }
+    let view = function.place(place)
+    if view.path.len == 0 or not (view.path[view.path.len - 1] is .Field(_)) {
+        return shapes.carries(ctx, types, found)
+    }
+    var ty = function.local(view.local).ty
+    for i in 0..(view.path.len - 1) {
+        let Some(next) = typing.step_type(ctx, types, ty, &view.path[i])? else {
+            return shapes.carries(ctx, types, found)
+        }
+        ty = next
+    }
+    if types.key(ty) is .Nominal(_) and types.facts.marks(ctx, ty)?.owns_pointee {
+        return shapes.carries(ctx, types, pointer.to)
+    }
+    shapes.carries(ctx, types, found)
+}
+
 pub const Setup = linear struct {
     pub places: Places,
     pub loans: Loans,
@@ -81,7 +112,8 @@ pub const Setup = linear struct {
         for place in function.places().iter() {
             let ty = typing.place_type(ctx, function, types, place)?
             place_types.push(ty)?
-            if ty is Some(found) and shapes.carries(ctx, types, found)? {
+            if ty is Some(found) and
+                place_carries(ctx, function, types, &mut shapes, place, found)? {
                 _ = carrying.insert(place.raw() as usize)
             }
         }
@@ -300,6 +332,14 @@ pub fn Holds(comptime E: BorrowEnv) type {
             var value = Loanset.init(self.ctx.alloc())
             errdefer value.deinit()
             self.tables().operand(fact, operand, &mut value)?
+            if operand.place() is Some(place) and self.function.place(place).path.len > 0 {
+                if self.place_type(place) is Some(place_ty) and value.len() > 0 {
+                    defer var filtered = Loanset.init(self.ctx.alloc())
+                    self.extend_matching(place_ty, value.as_slice(), &mut filtered)?
+                    value.clear()
+                    value.extend_from_slice(filtered.as_slice())?
+                }
+            }
             self.moved(fact, operand)?
             Ok(value)
         }
@@ -391,9 +431,8 @@ pub fn Holds(comptime E: BorrowEnv) type {
             }
             if loans.len == 0 { return Ok() }
             defer var targets = List(u32).init(self.ctx.alloc())
-            let raw = self.tables().place_targets(fact, dst, &mut targets)?
+            let _ = self.tables().place_targets(fact, dst, &mut targets)?
             for target in targets.as_slice() { fact.add(target, loans)? }
-            if raw { self.escape(loans) }
             Ok()
         }
 
@@ -406,9 +445,8 @@ pub fn Holds(comptime E: BorrowEnv) type {
         ) Stop!void {
             if loans.len == 0 { return Ok() }
             defer var targets = List(u32).init(self.ctx.alloc())
-            let raw = self.tables().targets(fact, through, &mut targets)?
+            let _ = self.tables().targets(fact, through, &mut targets)?
             for target in targets.as_slice() { fact.add(target, loans)? }
-            if raw { self.escape(loans) }
             Ok()
         }
 
@@ -441,8 +479,19 @@ pub fn Holds(comptime E: BorrowEnv) type {
         ) Stop!void {
             self.at = Some(at)
             defer var value = Loanset.init(self.ctx.alloc())
-            self.tables().through(fact, of, &mut value)?
-            if self.setup.loans.of_inst(at) is Some(loan) { value.push(loan)? }
+            let inst_loan = self.setup.loans.of_inst(at)
+            let shared_subslice = if inst_loan is Some(id) {
+                let l = self.setup.loans.get(id)
+                l.through and l.kind == .Shared and self.setup.places.pointers(of) > 0
+            } else {
+                false
+            }
+            if shared_subslice {
+                self.tables().value(fact, of, &mut value)?
+            } else {
+                self.tables().through(fact, of, &mut value)?
+            }
+            if inst_loan is Some(loan) { value.push(loan)? }
             normalize(&mut value)
             self.store(fact, dst, value.as_slice())
         }
@@ -465,10 +514,11 @@ pub fn Holds(comptime E: BorrowEnv) type {
             let env = self.env
             match v.callee {
                 .Direct(callee) => {
+                    let sig = Some(self.types.type_of(callee))
                     if env.summary(callee) is Some(summary) {
-                        self.apply(fact, v, &args, summary, out)?
+                        self.apply(fact, v, &args, summary, sig, out)?
                     } else {
-                        self.type_based(fact, v, &args, Some(self.types.type_of(callee)), out)?
+                        self.type_based(fact, v, &args, sig, out)?
                     }
                 },
                 .Indirect(target) => self.type_based(
@@ -482,7 +532,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
                     let iface = self.receiver_iface(v)
                     let found = if iface is Some(ty) { env.member(ty, member.slot) } else { None }
                     if found is Some(summary) {
-                        self.apply(fact, v, &args, summary, out)?
+                        self.apply(fact, v, &args, summary, Some(member.sig), out)?
                     } else {
                         self.type_based(fact, v, &args, Some(member.sig), out)?
                     }
@@ -496,7 +546,8 @@ pub fn Holds(comptime E: BorrowEnv) type {
         // The interface of the view a method call is made through.
         fn receiver_iface(self: &Self, v: &Call) ?TypeId {
             let receiver = v.args.get(0) ?? return None
-            let ty = self.operand_type(receiver) ?? return None
+            var ty = self.operand_type(receiver) ?? return None
+            if self.types.key(ty) is .Ref(r) { ty = r.to }
             if self.types.key(ty) is .Dyn(view) { Some(view.iface) } else { None }
         }
 
@@ -507,35 +558,135 @@ pub fn Holds(comptime E: BorrowEnv) type {
             v: &Call,
             args: &ArgSets,
             summary: &Summary,
+            sig: ?TypeId,
             out: &mut Loanset,
         ) Stop!void {
             for k in 0..args.count() {
-                let flow = summary.param(k)
-                if flow.rule == .ByType or not flow.kept.is_none() {
-                    self.type_based_arg(fact, v, args, k, out)?
-                }
-                // What the callee keeps of a parameter of this function, this function keeps.
-                if flow.kept.own { self.keep_params(fact, args.own(k))? }
-                if flow.kept.deep { self.keep_params(fact, args.deep(k))? }
-                if flow.returned.own { out.extend_from_slice(args.own(k))? }
-                if flow.returned.deep { out.extend_from_slice(args.deep(k))? }
+                self.apply_param(fact, v, args, k, summary.param(k), out)?
             }
             for entry in summary.stored.as_slice() {
-                let from = entry.from as usize
-                let into = entry.into as usize
-                if from >= args.count() or into >= args.count() {
-                    return Err(self.ctx.bug("borrow: a summary entry past the call's arguments"))
+                self.apply_stored(fact, v, args, entry)?
+            }
+            if summary.made_up { self.apply_made_up(args, sig, out)? }
+            Ok()
+        }
+
+        // One parameter's summary flow at a call.
+        fn apply_param(
+            self: &mut Self,
+            fact: &mut Fact,
+            v: &Call,
+            args: &ArgSets,
+            k: usize,
+            flow: ParamFlow,
+            out: &mut Loanset,
+        ) Stop!void {
+            if flow.rule == .ByType {
+                self.type_based_arg(fact, v, args, k, args.both(k), out)?
+            } else if flow.kept.own {
+                let loans = args.by_reach(k, true, flow.kept.deep)
+                self.type_based_arg(fact, v, args, k, loans, out)?
+            } else if flow.kept.deep {
+                self.type_based_deep(fact, v, args, k, args.deep(k), out)?
+            }
+            // What the callee keeps of a parameter of this function, this function keeps.
+            if flow.kept.own { self.keep_params(fact, args.own(k))? }
+            if flow.kept.deep { self.keep_params(fact, args.deep(k))? }
+            if flow.returned.own {
+                if v.dst is Some(dst) and self.place_type(dst) is Some(result_ty) {
+                    self.extend_matching(result_ty, args.own(k), out)?
+                } else {
+                    out.extend_from_slice(args.own(k))?
                 }
-                defer var stored = Loanset.init(self.ctx.alloc())
-                if entry.reach.own { stored.extend_from_slice(args.own(from))? }
-                if entry.reach.deep { stored.extend_from_slice(args.deep(from))? }
-                normalize(&mut stored)
-                self.store_through(fact, args.own(into), stored.as_slice())?
             }
-            if summary.made_up {
-                out.push(self.setup.loans.made_up())?
-                for k in 0..args.count() { out.extend_from_slice(args.own(k))? }
+            if flow.returned.deep {
+                if v.dst is Some(dst) and self.place_type(dst) is Some(result_ty) {
+                    self.extend_matching(result_ty, args.deep(k), out)?
+                } else {
+                    out.extend_from_slice(args.deep(k))?
+                }
             }
+            Ok()
+        }
+
+        // One `from into into` entry of a callee's summary.
+        fn apply_stored(
+            self: &mut Self,
+            fact: &mut Fact,
+            v: &Call,
+            args: &ArgSets,
+            entry: Stored,
+        ) Stop!void {
+            let from = entry.from as usize
+            let into = entry.into as usize
+            if from >= args.count() or into >= args.count() {
+                return Err(self.ctx.bug("borrow: a summary entry past the call's arguments"))
+            }
+            defer var stored = Loanset.init(self.ctx.alloc())
+            if entry.reach.own { stored.extend_from_slice(args.own(from))? }
+            if entry.reach.deep {
+                let recv = if v.args.get(into) is Some(arg) {
+                    self.receiving(arg)?
+                } else {
+                    None
+                }
+                if recv is Some(recv_ty) {
+                    self.extend_matching(recv_ty, args.deep(from), &mut stored)?
+                } else {
+                    stored.extend_from_slice(args.deep(from))?
+                }
+            }
+            normalize(&mut stored)
+            self.store_through(fact, args.own(into), stored.as_slice())
+        }
+
+        // Appends every loan in `loans` whose referent type can live in a value of `holder_ty`.
+        fn extend_matching(
+            self: &Self,
+            holder_ty: TypeId,
+            loans: []LoanId,
+            out: &mut Loanset,
+        ) Stop!void {
+            for loan in loans {
+                if self.loan_fits_holder(holder_ty, loan)? { out.push(loan)? }
+            }
+            Ok()
+        }
+
+        // True when a value of `holder_ty` can hold `loan`.
+        fn loan_fits_holder(self: &Self, holder_ty: TypeId, loan: LoanId) Stop!bool {
+            let target = match self.setup.loans.get(loan).source {
+                .MadeUp | .Deep(_) => return Ok(true),
+                .Borrow(borrowed) => self.place_type(borrowed.place) ?? return Ok(true),
+                .Own(index) => {
+                    let Some(local) = self.function.params().get(index) else {
+                        return Ok(true)
+                    }
+                    let ty = self.function.local(local).ty
+                    match self.types.key(ty) {
+                        .Ref(r) => r.to,
+                        .Slice(s) => s.of,
+                        _ => return Ok(true),
+                    }
+                },
+            }
+            holes_match_own(E, self.env, self.ctx, self.types, self.ctx.alloc(), holder_ty, target)
+        }
+
+        // A call whose result is made up from a raw pointer or integer borrows every argument that
+        // carries a loan and is not promised `@noescape`; only when no such argument carries one
+        // does the made-up bit propagate out.
+        fn apply_made_up(self: &Self, args: &ArgSets, sig: ?TypeId, out: &mut Loanset) Stop!void {
+            var tied = false
+            for k in 0..args.count() {
+                if self.promised(sig, k) { continue }
+                let own = args.own(k)
+                if own.len > 0 {
+                    out.extend_from_slice(own)?
+                    tied = true
+                }
+            }
+            if not tied { out.push(self.setup.loans.made_up())? }
             Ok()
         }
 
@@ -551,10 +702,10 @@ pub fn Holds(comptime E: BorrowEnv) type {
         ) Stop!void {
             for k in 0..args.count() {
                 if self.promised(sig, k) { continue }
-                self.type_based_arg(fact, v, args, k, out)?
-                // A function that passes its parameter to a callee without a body or a summary
-                // keeps it (4.4).
-                self.keep_params(fact, args.both(k))?
+                self.type_based_arg(fact, v, args, k, args.both(k), out)?
+                // An extern callee (no body) may stash its argument globally (4.4); Charmi `fn`
+                // values and `dyn` views can only route borrows through their result or receivers.
+                if v.callee is .Direct(_) { self.keep_params(fact, args.both(k))? }
             }
             Ok()
         }
@@ -580,6 +731,34 @@ pub fn Holds(comptime E: BorrowEnv) type {
             false
         }
 
+        // Like `type_based_arg`, for a callee that keeps only `deep` of argument `k`: each deep
+        // loan is routed only to a result or receiver whose type can actually hold that loan's
+        // referent, avoiding cross-field pollution across unrelated fields of a struct.
+        fn type_based_deep(
+            self: &mut Self,
+            fact: &mut Fact,
+            v: &Call,
+            args: &ArgSets,
+            k: usize,
+            loans: []LoanId,
+            out: &mut Loanset,
+        ) Stop!void {
+            if loans.len == 0 { return Ok() }
+            let arg_ty = self.operand_type(v.args.get(k) ?? return Ok()) ?? return Ok()
+            if v.dst is Some(dst) and self.place_type(dst) is Some(result) {
+                if self.fits(result, arg_ty)? { self.extend_matching(result, loans, out)? }
+            }
+            for j in 0..args.count() {
+                if j == k { continue }
+                let receiver = self.receiving(v.args.get(j) ?? continue)? ?? continue
+                if not self.fits(receiver, arg_ty)? { continue }
+                defer var matching = Loanset.init(self.ctx.alloc())
+                self.extend_matching(receiver, loans, &mut matching)?
+                self.store_through(fact, args.own(j), matching.as_slice())?
+            }
+            Ok()
+        }
+
         // The type-based rule for argument `k`: the result receives its borrows when its type
         // fits; so does the memory behind every other exclusive argument whose pointee fits.
         fn type_based_arg(
@@ -588,18 +767,18 @@ pub fn Holds(comptime E: BorrowEnv) type {
             v: &Call,
             args: &ArgSets,
             k: usize,
+            loans: []LoanId,
             out: &mut Loanset,
         ) Stop!void {
-            let both = args.both(k)
-            if both.len == 0 { return Ok() }
+            if loans.len == 0 { return Ok() }
             let arg_ty = self.operand_type(v.args.get(k) ?? return Ok()) ?? return Ok()
             if v.dst is Some(dst) and self.place_type(dst) is Some(result) {
-                if self.fits(result, arg_ty)? { out.extend_from_slice(both)? }
+                if self.fits(result, arg_ty)? { out.extend_from_slice(loans)? }
             }
             for j in 0..args.count() {
                 if j == k { continue }
                 let receiver = self.receiving(v.args.get(j) ?? continue)? ?? continue
-                if self.fits(receiver, arg_ty)? { self.store_through(fact, args.own(j), both)? }
+                if self.fits(receiver, arg_ty)? { self.store_through(fact, args.own(j), loans)? }
             }
             Ok()
         }
@@ -656,7 +835,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 .PtrAdd | .PtrSub => out.extend_from_slice(args.own(0))?,
                 .SliceCopyFrom => self.store_through(fact, args.own(0), args.deep(1))?,
                 .AtomicStore | .AtomicSwap | .AtomicCmpxchg | .AtomicCmpxchgWeak => {
-                    for k in 0..args.count() { self.escape(args.both(k)) }
+                    for k in 1..args.count() { self.escape(args.both(k)) }
                     self.result_by_type(v, &args, out)?
                 },
                 .MemCopy | .MemSet | .MemLeak | .PatternDestructure => {},
@@ -768,4 +947,10 @@ const ArgSets = linear struct {
 
     // Both.
     fn both(self: &ArgSets, k: usize) []LoanId { self.range(2 * k, 2 * k + 2) }
+
+    // The loans of argument `k` selected by a reach's `own`/`deep` flags.
+    fn by_reach(self: &ArgSets, k: usize, want_own: bool, want_deep: bool) []LoanId {
+        if want_own and want_deep { return self.both(k) }
+        if want_own { self.own(k) } else { self.deep(k) }
+    }
 }

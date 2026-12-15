@@ -11,6 +11,10 @@
 // the caller passes (made for the function's declaration, so their positions are relative to it);
 // the caller renders them through the session's report and does not compile the function.
 
+import analysis.borrow.borrow.check_function as check_borrow
+import analysis.borrow.env.Promise
+import analysis.borrow.shapes
+import analysis.borrow.summary.Summary as BorrowSummary
 import analysis.flow.flow.FnFlow
 import analysis.linearity.env.CallName
 import analysis.linearity.env.NoneAfter
@@ -38,21 +42,29 @@ import types.key.ValueId
 pub const Analyzed = linear struct {
     pub proofs: Proofs,
     pub defers: Defers,
+    /// What the function's callers' borrow analyses know of a call of it.
+    pub borrow: BorrowSummary,
     /// What the function's callers' range analyses know of a call of it.
     pub ranges: RangeSummary,
 
     pub const DISPOSABLE: bool = true
 
     /// The decisions of an analysis.
-    pub fn from_parts(proofs: Proofs, defers: Defers, ranges: RangeSummary) Analyzed {
-        Analyzed { proofs, defers, ranges }
+    pub fn from_parts(
+        proofs: Proofs,
+        defers: Defers,
+        borrow: BorrowSummary,
+        ranges: RangeSummary,
+    ) Analyzed {
+        Analyzed { proofs, defers, borrow, ranges }
     }
 
-    /// Frees both tables.
+    /// Frees the tables.
     pub fn deinit(self: Analyzed) void {
-        let Analyzed { proofs, defers, ranges: _ } = self
+        let Analyzed { proofs, defers, borrow, ranges: _ } = self
         proofs.deinit()
         defers.deinit()
+        borrow.deinit()
     }
 }
 
@@ -76,7 +88,7 @@ pub const Findings = struct {
 
     /// Keeps a copy of the diagnostics `found` holds, those of the declaration `key` (none: of no
     /// declaration, with absolute positions).
-    pub fn record(self: &mut Findings, key: ?Fingerprint, found: &Buf) Stop!void {
+    pub fn record(self: &mut Findings, key: ?Fingerprint, @noescape found: &Buf) Stop!void {
         var kept = List(Diagnostic).init(self.keep)
         errdefer kept.deinit()
         for d in found.as_slice() { kept.push(keep_diagnostic(self.keep, &d)?)? }
@@ -101,6 +113,52 @@ const NoFunctions = struct {
     pub fn none_after(self: &NoFunctions, callee: ValueId, args: []Operand) ?NoneAfter { None }
 }
 
+// The borrow environment backed by the summaries collected so far and the current function's
+// `@noescape` promises.
+const BorrowCallees = struct {
+    summaries: &Summaries,
+    fn_promises: []Promise,
+
+    pub fn summary(self: &BorrowCallees, callee: ValueId) ?&BorrowSummary {
+        self.summaries.borrow_summary(callee)
+    }
+
+    pub fn member(self: &BorrowCallees, iface: TypeId, slot: u32) ?&BorrowSummary {
+        self.summaries.member_summary(iface, slot)
+    }
+
+    pub fn fits(
+        self: &BorrowCallees,
+        ctx: &Ctx,
+        types: &Types,
+        holder: TypeId,
+        arg: TypeId,
+    ) Stop!bool {
+        shapes.fits(ctx, types, ctx.alloc(), holder, arg)
+    }
+
+    pub fn promises(self: &BorrowCallees, function: ValueId, out: &mut List(Promise)) Stop!void {
+        for p in self.fn_promises { out.push(p)? }
+        Ok()
+    }
+
+    pub fn fn_name(self: &BorrowCallees, function: ValueId) []u8 { "" }
+
+    pub fn implements(self: &BorrowCallees, concrete: TypeId, iface: TypeId) bool {
+        self.summaries.implements(concrete, iface)
+    }
+}
+
+fn collect_promises(types: &Types, function: ValueId, out: &mut List(Promise)) Stop!void {
+    let .Fn(found) = types.key(types.type_of(function)) else { return Ok() }
+    for (index, param) in found.params.enumerate() {
+        if param.escape == .Never {
+            out.push(Promise { param: index.truncate(u32), escapes: false, via: None })?
+        }
+    }
+    Ok()
+}
+
 /// The proofs and the decisions of `function`, in `ctx`'s memory; what the analyses reject is
 /// reported into `diagnostics`.
 pub fn analyzed(
@@ -123,6 +181,31 @@ pub fn analyzed(
     )?
     let (defers, consumed) = decided.into_parts()
     consumed.deinit()
+    var fn_promises = List(Promise).init(ctx.alloc())
+    if collect_promises(types, function.name, &mut fn_promises) is Err(stop) {
+        fn_promises.deinit()
+        defers.deinit()
+        return Err(stop)
+    }
+    // Lives in `ctx`'s job arena, matching `analysis.borrow.borrow.check_function`.
+    let borrow_env = BorrowCallees { summaries: callees, fn_promises: fn_promises.leak() }
+    let borrowed = check_borrow(
+        BorrowCallees,
+        ctx,
+        function,
+        &flow,
+        types,
+        &borrow_env,
+        &defers,
+        diagnostics,
+    )
+    let borrow = match borrowed {
+        Ok(checked) => checked.into_summary(),
+        Err(stop) => {
+            defers.deinit()
+            return Err(stop)
+        },
+    }
     let checked = check_ranges(
         Summaries,
         ctx,
@@ -137,9 +220,53 @@ pub fn analyzed(
         Ok(checked) => checked,
         Err(stop) => {
             defers.deinit()
+            borrow.deinit()
             return Err(stop)
         },
     }
     let (proofs, ranges) = checked.into_parts()
-    Ok(Analyzed { proofs, defers, ranges })
+    Ok(Analyzed { proofs, defers, borrow, ranges })
+}
+
+/// Computes only the borrow summary of `function` (discarding diagnostics), for fixed-point
+/// iteration over a recursive SCC before the final diagnostic pass.
+pub fn borrow_summary_only(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    callees: &Summaries,
+) Stop!BorrowSummary {
+    defer var flow = FnFlow.build(ctx, function, types)?
+    var scratch = Buf.for_file(ctx.alloc())
+    defer scratch.deinit()
+    let decided = check_linearity(
+        NoFunctions,
+        ctx,
+        function,
+        &flow,
+        types,
+        &NoFunctions {},
+        Options {},
+        &mut scratch,
+    )?
+    let (defers, consumed) = decided.into_parts()
+    consumed.deinit()
+    defer defers.deinit()
+    var fn_promises = List(Promise).init(ctx.alloc())
+    if collect_promises(types, function.name, &mut fn_promises) is Err(stop) {
+        fn_promises.deinit()
+        return Err(stop)
+    }
+    let borrow_env = BorrowCallees { summaries: callees, fn_promises: fn_promises.leak() }
+    let borrowed = check_borrow(
+        BorrowCallees,
+        ctx,
+        function,
+        &flow,
+        types,
+        &borrow_env,
+        &defers,
+        &mut scratch,
+    )?
+    Ok(borrowed.into_summary())
 }
