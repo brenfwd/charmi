@@ -55,6 +55,7 @@ import types.key.FloatKind
 import types.key.IntKind
 import types.key.IntValue
 import types.key.NEVER
+import types.key.RangeKey
 import types.key.TypeId
 import types.key.ValueId
 
@@ -168,11 +169,17 @@ fn typed_cast(
     ranged: TypeId,
     to: TypeId,
 ) Stop!NodeId {
-    // A ranged integer casts as its integer type.
+    // A ranged integer casts by its proven bounds when they fit the target, else as its base type.
     var operand = written
     var have = ranged
     if cx.pool().type_key(ranged) is .Range(range) {
         operand = cx.convert(written, Expect.init(range.of, Why.rule(.Operand)))?
+        if range_row(cx, &range, to)? is Some(row) {
+            return match row {
+                .Cast(kind) => explicit(cx, at, to, kind, operand),
+                .Refused(why) => refuse(cx, at, range.of, to, why),
+            }
+        }
         have = range.of
     }
     let hc = classify(cx, have)?
@@ -273,6 +280,49 @@ fn resized_constant(@noescape cx: &mut Cx, to: TypeId, operand: NodeId) Stop!?Va
     let bits = wrap_into(held.bits.bit_cast(i128), into).bit_cast(u128)
     let host = cx.host()
     Ok(Some(host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty: to, bits }))?))
+}
+
+// A cast row for a `Range(T, lo, hi)` whose proven bounds `[lo, hi)` fit in `to`.
+fn range_row(cx: &Cx, range: &RangeKey, to: TypeId) Stop!?Row {
+    let pool = cx.pool()
+    let (.Int(lo_val), .Int(hi_val)) = (pool.value_key(range.lo), pool.value_key(range.hi)) else {
+        return Ok(None)
+    }
+    let lo = lo_val.bits.bit_cast(i128)
+    let hi = hi_val.bits.bit_cast(i128)
+    if lo >= hi { return Ok(None) }
+    let max = hi - 1
+    match pool.type_key(to) {
+        .Int(into) => {
+            if not (fits_i128_kind(lo, into) and fits_i128_kind(max, into)) { return Ok(None) }
+            let .Int(from) = pool.type_key(range.of) else { return Ok(None) }
+            if into.bits() == from.bits() { return Ok(Some(.Cast(.BitCast))) }
+            if into.bits() > from.bits() { return Ok(Some(.Cast(.IntWiden))) }
+            Ok(Some(.Cast(.IntTruncate)))
+        },
+        .Float(f) => {
+            let limit: i128 = if f == .F32 { 1i128 << 24 } else { 1i128 << 53 }
+            if lo >= -limit and max <= limit {
+                Ok(Some(.Cast(.IntToFloat)))
+            } else {
+                Ok(None)
+            }
+        },
+        _ => Ok(None),
+    }
+}
+
+fn fits_i128_kind(v: i128, kind: IntKind) bool {
+    let bits = kind.bits()
+    if bits == 128 { return if kind.signed() { true } else { v >= 0 } }
+    if kind.signed() {
+        let shift = (bits - 1).min(126)
+        let half = 1i128 << shift
+        return v >= -half and v < half
+    }
+    let shift = bits.min(126)
+    let max = (1i128 << shift) - 1
+    v >= 0 and v <= max
 }
 
 // The row from `have`, of class `class` (no `distinct` type), to `to`.
