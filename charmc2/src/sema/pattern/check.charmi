@@ -25,7 +25,6 @@ import base.stop.Stop
 import base.sym.ERR
 import base.sym.NONE
 import base.sym.OK
-import base.sym.SELF_TYPE
 import base.sym.SOME
 import base.sym.Sym
 import diag.diagnostic.formatted_message
@@ -35,6 +34,11 @@ import sema.ctx.cx.Cx
 import sema.ctx.frames.Binding
 import sema.pattern.deconstruct.copy
 import sema.pattern.deconstruct.declared_fields
+import sema.pattern.errset.ErrorSetMatch
+import sema.pattern.errset.is_error_set
+import sema.pattern.errset.match_bare_error_set
+import sema.pattern.errset.match_qualified_error_set
+import sema.pattern.errset.names_nominal_type
 import sema.pattern.usefulness.Deep
 import sema.pattern.words.Report
 import sema.pattern.words.invalid
@@ -73,7 +77,6 @@ import types.key.SOME_CASE
 import types.key.TypeId
 import types.key.U8
 import types.key.ValueId
-import types.key.ValueKey
 
 /// The most nested patterns the checker follows.
 const NESTING: u32 = 32
@@ -287,7 +290,8 @@ fn builtin_case(
 ) Deep!PatId {
     let syn = cx.source().syntax
     let name = cx.ctx().symbols.intern(syn.token_text(syn.main_token(node)))?
-    case_with(cx, names, node, ty, mode, name, &[])
+    let lookup = lookup_case(cx, ty, name)?
+    case_with(cx, names, node, ty, mode, name, lookup, &[])
 }
 
 @recursive(max_depth = NESTING)
@@ -722,6 +726,79 @@ fn payload_values(cx: &Cx, payload: ?TypeId, out: &mut List(TypeId)) Stop!void {
     Ok()
 }
 
+// The outcome of resolving a variant name (regular enum, option, result, or inferred error set).
+const CaseLookup = enum {
+    Found(Case),
+    NotFound,
+    Reported,
+}
+
+// Looks up a regular (non-error-set) variant by name.
+fn lookup_case(@noescape cx: &mut Cx, ty: TypeId, name: Sym) Stop!CaseLookup {
+    Ok(
+        match case_named(cx, ty, name)? {
+            Some(found) => .Found(found),
+            None => .NotFound,
+        },
+    )
+}
+
+// Turns an inferred error-set match outcome into a `CaseLookup`, reporting qualifier mismatch.
+fn error_set_lookup(
+    @noescape cx: &mut Cx,
+    node: Node,
+    base: ?Node,
+    ty: TypeId,
+    found: ErrorSetMatch,
+) Stop!CaseLookup {
+    match found {
+        .Found(index, payload) => Ok(.Found(Case { index, payload })),
+        .NotFound => Ok(.NotFound),
+        .WrongQualifier => {
+            wrong_pattern_type(cx, node, base, ty)?
+            Ok(.Reported)
+        },
+        .Reported => Ok(.Reported),
+    }
+}
+
+// Resolves a `.V` or `.V(args..)` variant against `ty`.
+fn resolve_dot(
+    @noescape cx: &mut Cx,
+    node: Node,
+    ty: TypeId,
+    name: Sym,
+    has_parens: bool,
+    arg_count: usize,
+) Stop!CaseLookup {
+    if is_error_set(cx, ty) {
+        let found = match_bare_error_set(cx, node, ty, name, has_parens, arg_count)?
+        return error_set_lookup(cx, node, None, ty, found)
+    }
+    lookup_case(cx, ty, name)
+}
+
+// Resolves a `Base.V` or `Base.V(args..)` variant against `ty`.
+fn resolve_field(
+    @noescape cx: &mut Cx,
+    node: Node,
+    base: ?Node,
+    ty: TypeId,
+    name: Sym,
+    has_parens: bool,
+    arg_count: usize,
+) Stop!CaseLookup {
+    if is_error_set(cx, ty) {
+        let found = match_qualified_error_set(cx, node, base, ty, name, has_parens, arg_count)?
+        return error_set_lookup(cx, node, base, ty, found)
+    }
+    if not names_nominal_type(cx, base, ty)? {
+        wrong_pattern_type(cx, node, base, ty)?
+        return Ok(.Reported)
+    }
+    lookup_case(cx, ty, name)
+}
+
 // `.V`.
 @recursive(max_depth = NESTING)
 fn dot_pattern(
@@ -736,10 +813,11 @@ fn dot_pattern(
         return Ok(cx.pat(ty, node, Pat.Error)?)
     }
     let name = cx.ctx().symbols.intern(syn.token_text(view.name()))?
-    case_with(cx, names, node, ty, mode, name, &[])
+    let lookup = resolve_dot(cx, node, ty, name, false, 0)?
+    case_with(cx, names, node, ty, mode, name, lookup, &[])
 }
 
-// `E.V`: a variant named through its type.
+// `E.V`: a variant named through its type, or `error.V` / `E.V` in an inferred error set.
 @recursive(max_depth = NESTING)
 fn path_pattern(
     @noescape cx: &mut Cx,
@@ -750,67 +828,52 @@ fn path_pattern(
 ) Deep!PatId {
     let syn = cx.source().syntax
     let Some(view) = FieldView.from(syn, node) else { return Ok(cx.pat(ty, node, Pat.Error)?) }
-    let base = view.base()
     let name = cx.ctx().symbols.intern(syn.token_text(view.name()))?
+    let lookup = resolve_field(cx, node, view.base(), ty, name, false, 0)?
+    case_with(cx, names, node, ty, mode, name, lookup, &[])
+}
+
+// T0001: a qualified variant pattern `Base.V` whose `Base` does not match `ty`.
+fn wrong_pattern_type(@noescape cx: &mut Cx, node: Node, base: ?Node, ty: TypeId) Stop!void {
+    let syn = cx.source().syntax
     let head = cx.ctx().symbols.intern(syn.token_text(syn.main_token(base ?? node)))?
-    if not names_type(cx, base, ty)? {
-        let alloc = cx.scratch()
-        let written = formatted_message(
-            alloc,
-            fmt("a pattern of `{}`", cx.ctx().symbols.text(head)),
-        )
-        mismatch(
-            cx,
-            node,
-            ty,
-            written,
-            Some("name a variant of the matched type, or bind the value with a name"),
-        )?
-        return Ok(cx.pat(ty, node, Pat.Error)?)
-    }
-    case_with(cx, names, node, ty, mode, name, &[])
+    let alloc = cx.scratch()
+    let written = formatted_message(alloc, fmt("a pattern of `{}`", cx.ctx().symbols.text(head)))
+    mismatch(
+        cx,
+        node,
+        ty,
+        written,
+        Some("name a variant of the matched type, or bind the value with a name"),
+    )
 }
 
-// True when `base` names the type `ty`.
-// The declaration of the type whose body holds the checked function: what `Self` names.
-fn type_around(cx: &Cx) ?DeclId {
-    let code = match cx.item() {
-        .Decl(decl) => decl,
-        .Instance(instance) => cx.host().pool.instance_key(instance).template,
-    }
-    cx.host().decls.parent(code)
-}
-
-fn names_type(@noescape cx: &mut Cx, base: ?Node, ty: TypeId) Stop!bool {
+// Resolves the callee of a call pattern `V(args..)` into `(variant_name, lookup)`.
+fn resolve_callee(
+    @noescape cx: &mut Cx,
+    node: Node,
+    callee: Node,
+    ty: TypeId,
+    arg_count: usize,
+) Stop!?(Sym, CaseLookup) {
     let syn = cx.source().syntax
-    let Some(at) = base else { return Ok(false) }
-    let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(false) }
-    if syn.kind(at) == .Field { return names_in_module(cx, at, nominal.decl) }
-    if syn.kind(at) != .Name { return Ok(false) }
-    // A local bound to the type (`const S = StepOf(C, X)`, then `S.Item(x)`).
-    if cx.binding(at) is Some(.Const(value)) {
-        let ValueKey.Type(held) = cx.host().pool.value_key(value) else { return Ok(false) }
-        return Ok(held == ty)
+    match syn.kind(callee) {
+        .Name => {
+            let name = cx.ctx().symbols.intern(syn.token_text(syn.main_token(callee)))?
+            Ok(Some((name, lookup_case(cx, ty, name)?)))
+        },
+        .DotName => {
+            let Some(named) = NamedView.from(syn, callee, .DotName) else { return Ok(None) }
+            let name = cx.ctx().symbols.intern(syn.token_text(named.name()))?
+            Ok(Some((name, resolve_dot(cx, node, ty, name, true, arg_count)?)))
+        },
+        .Field => {
+            let Some(field) = FieldView.from(syn, callee) else { return Ok(None) }
+            let name = cx.ctx().symbols.intern(syn.token_text(field.name()))?
+            Ok(Some((name, resolve_field(cx, node, field.base(), ty, name, true, arg_count)?)))
+        },
+        _ => Err(cx.unimplemented("this form of pattern")),
     }
-    let sym = cx.ctx().symbols.intern(syn.token_text(syn.main_token(at)))?
-    if sym == SELF_TYPE { return Ok(Some(nominal.decl) == type_around(cx)) }
-    let module = cx.module_of(syn.main_token(at))?
-    let .Decl(decl) = cx.lookup(module, sym)? else { return Ok(false) }
-    Ok(nominal.decl == decl)
-}
-
-// Whether the path `module.Type` at `at` (`utf8.Piece`) names the declaration `decl`.
-fn names_in_module(@noescape cx: &mut Cx, at: Node, decl: DeclId) Stop!bool {
-    let syn = cx.source().syntax
-    let Some(path) = FieldView.from(syn, at) else { return Ok(false) }
-    let Some(head) = path.base() else { return Ok(false) }
-    if syn.kind(head) != .Name { return Ok(false) }
-    let module = cx.ctx().symbols.intern(syn.token_text(syn.main_token(head)))?
-    let name = cx.ctx().symbols.intern(syn.token_text(path.name()))?
-    let site = cx.module_of(syn.main_token(head))?
-    let .Module(inner) = cx.lookup(site, module)? else { return Ok(false) }
-    let .Decl(found) = cx.lookup(inner, name)? else { return Ok(false) }
-    Ok(found == decl)
 }
 
 // `V(p, ..)` with `V` one of `Some`, `Ok`, `Err`, `None`, `.V` or `E.V`.
@@ -827,28 +890,10 @@ fn call_pattern(
     let Some(callee) = view.callee() else { return Ok(cx.pat(ty, node, Pat.Error)?) }
     defer var args = List(Node).init(cx.scratch())
     for each in view.args() { args.push(each)? }
-    let name = match syn.kind(callee) {
-        .Name => cx.ctx().symbols.intern(syn.token_text(syn.main_token(callee)))?,
-        .DotName => match NamedView.from(syn, callee, .DotName) {
-            Some(named) => cx.ctx().symbols.intern(syn.token_text(named.name()))?,
-            None => return Ok(cx.pat(ty, node, Pat.Error)?),
-        },
-        .Field => match FieldView.from(syn, callee) {
-            Some(field) => {
-                let base = field.base()
-                let sym = cx.ctx().symbols.intern(syn.token_text(field.name()))?
-                if not names_type(cx, base, ty)? {
-                    return Err(
-                        Deep.Stop(cx.unimplemented("a variant of another type in a pattern")),
-                    )
-                }
-                sym
-            },
-            None => return Ok(cx.pat(ty, node, Pat.Error)?),
-        },
-        _ => return Err(Deep.Stop(cx.unimplemented("this form of pattern"))),
+    let Some((name, lookup)) = resolve_callee(cx, node, callee, ty, args.len())? else {
+        return Ok(cx.pat(ty, node, Pat.Error)?)
     }
-    case_with(cx, names, node, ty, mode, name, args.as_slice())
+    case_with(cx, names, node, ty, mode, name, lookup, args.as_slice())
 }
 
 // The case pattern `name(args)` of the type `ty`.
@@ -860,11 +905,16 @@ fn case_with(
     ty: TypeId,
     mode: BindMode,
     name: Sym,
+    lookup: CaseLookup,
     args: []Node,
 ) Deep!PatId {
-    let Some(found) = case_named(cx, ty, name)? else {
-        no_such_case(cx, node, ty, name)?
-        return Ok(cx.pat(ty, node, Pat.Error)?)
+    let found = match lookup {
+        .Found(found) => found,
+        .NotFound => {
+            no_such_case(cx, node, ty, name)?
+            return Ok(cx.pat(ty, node, Pat.Error)?)
+        },
+        .Reported => return Ok(cx.pat(ty, node, Pat.Error)?),
     }
     defer var values = List(TypeId).init(cx.scratch())
     payload_values(cx, found.payload, &mut values)?
@@ -905,7 +955,8 @@ fn no_such_case(@noescape cx: &mut Cx, node: Node, ty: TypeId, name: Sym) Stop!v
     let alloc = cx.scratch()
     let shown = type_text(cx, alloc, ty)?
     let variant = cx.ctx().symbols.text(name)
-    if cx.pool().type_key(ty) is .Nominal(nominal) and nominal.kind == .Enum {
+    if cx.pool().type_key(ty) is .Nominal(nominal) and
+        (nominal.kind == .Enum or nominal.kind == .ErrorSet) {
         let message = formatted_message(alloc, fmt("no variant named `{}` in `{}`", variant, shown))
         Report {
             code: .UnknownMember,
@@ -1047,7 +1098,7 @@ fn struct_text(@noescape cx: &mut Cx, alloc: Allocator, head: Node) Stop![]u8 {
 
 // The declared fields of the struct `ty` when the pattern's head `head` names it.
 fn struct_fields(@noescape cx: &mut Cx, alloc: Allocator, head: Node, ty: TypeId) Stop!?[]Field {
-    if not names_type(cx, head, ty)? { return Ok(None) }
+    if not names_nominal_type(cx, head, ty)? { return Ok(None) }
     cx.ensure_facts(ty)?
     declared_fields(cx, alloc, ty)
 }

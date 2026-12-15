@@ -1,0 +1,381 @@
+// sema.pattern.errset: type-path resolution and inferred error-set patterns (spec 5.1).
+//
+// Exports, each imported by name (`import sema.pattern.errset.names_nominal_type`):
+// `PatternType`, `ErrorSetMatch`, `resolve_pattern_type`, `names_nominal_type`,
+// `match_bare_error_set`, `match_qualified_error_set`.
+//
+// Resolves pattern type qualifiers through `const` type aliases and multi-segment module paths,
+// and matches bare (`.V`, `.V(..)`) and qualified (`E.V`, `E.V(..)`, `error.V`) patterns against
+// inferred error sets, reporting T0902 on ambiguity and T0903 while a set is still being checked.
+
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.SELF_TYPE
+import base.sym.Sym
+import diag.diagnostic.formatted_message
+import index.entry.EntryKind
+import sema.ctx.cx.Cx
+import sema.pattern.words.Report
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
+import sema.queries.error_set.ErrorMember
+import sema.queries.lookup.Meaning
+import std.mem
+import syntax.tree.Node
+import syntax.view.FieldView
+import types.key.NAMED_ERROR_SOURCE
+import types.key.TypeId
+import types.key.ValueKey
+
+/// What a pattern's type qualifier names before `.Variant` or `{ .. }`.
+pub const PatternType = enum {
+    /// A concrete type, from a local or module `const` type alias.
+    Type(TypeId),
+    /// A nominal type declaration, matching any instantiation of that declaration.
+    Decl(DeclId),
+    /// A function's inferred error set written `fn_name.Error` (or `mod.fn_name.Error`).
+    ErrorSet(DeclId),
+    /// The built-in `error` namespace, matching `NAMED_ERROR_SOURCE` in an inferred error set.
+    ErrorKeyword,
+}
+
+/// The outcome of matching a variant pattern against an inferred error set.
+pub const ErrorSetMatch = enum {
+    /// Matched the member at `variant` with `payload`.
+    Found(u32, ?TypeId),
+    /// No member of that name exists in the set (or for the named source).
+    NotFound,
+    /// The qualifier does not name any source enum of the set.
+    WrongQualifier,
+    /// T0902 or T0903 was already reported.
+    Reported,
+}
+
+/// True when `ty` is an inferred error set (`!T`).
+pub fn is_error_set(cx: &Cx, ty: TypeId) bool {
+    match cx.pool().type_key(ty) {
+        .Nominal(nominal) => nominal.kind == .ErrorSet,
+        _ => false,
+    }
+}
+
+/// Resolves a pattern's type qualifier (`E`, `m.E`, `a.b.E`, a `const` alias, `Self`, or `error`).
+pub fn resolve_pattern_type(@noescape cx: &mut Cx, base: ?Node) Stop!?PatternType {
+    let syn = cx.source().syntax
+    let Some(at) = base else { return Ok(None) }
+    if syn.kind(at) == .Field { return resolve_path(cx, at) }
+    if syn.kind(at) != .Name { return Ok(None) }
+    if cx.binding(at) is Some(bound) {
+        if bound is .Const(value) and cx.host().pool.value_key(value) is .Type(held) {
+            return Ok(Some(.Type(held)))
+        }
+        return Ok(None)
+    }
+    let sym = cx.ctx().symbols.intern(syn.token_text(syn.main_token(at)))?
+    if sym == SELF_TYPE {
+        return Ok(
+            match type_around(cx) {
+                Some(decl) => Some(.Decl(decl)),
+                None => None,
+            },
+        )
+    }
+    let module = cx.module_of(syn.main_token(at))?
+    match cx.lookup(module, sym)? {
+        Meaning.Decl(decl) => resolve_decl_type(cx, decl),
+        Meaning.None(_, _) => {
+            if mem.eql(u8, cx.ctx().symbols.text(sym), "error") {
+                return Ok(Some(.ErrorKeyword))
+            }
+            Ok(None)
+        },
+        Meaning.Module(_) | Meaning.Builtin(_) => Ok(None),
+    }
+}
+
+/// True when `base` names the nominal type `ty` (directly, through `Self`, a module path, or a
+/// `const` type alias).
+pub fn names_nominal_type(@noescape cx: &mut Cx, base: ?Node, ty: TypeId) Stop!bool {
+    let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(false) }
+    let Some(found) = resolve_pattern_type(cx, base)? else { return Ok(false) }
+    Ok(
+        match found {
+            .Type(held) => held == ty,
+            .Decl(decl) => nominal.decl == decl,
+            .ErrorSet(decl) => nominal.kind == .ErrorSet and nominal.decl == decl,
+            .ErrorKeyword => false,
+        },
+    )
+}
+
+/// Matches a bare `.Name` or `.Name(args..)` against the inferred error set `ty`.
+pub fn match_bare_error_set(
+    @noescape cx: &mut Cx,
+    node: Node,
+    ty: TypeId,
+    name: Sym,
+    has_parens: bool,
+    arg_count: usize,
+) Stop!ErrorSetMatch {
+    let Some(members) = cx.error_set_members(ty)? else {
+        report_not_known(cx, node, ty)?
+        return Ok(.Reported)
+    }
+    defer var by_name = List(u32).init(cx.scratch())
+    for (i, member) in members.enumerate() {
+        if member.variant == name { by_name.push(i.truncate(u32))? }
+    }
+    if by_name.len() == 0 { return Ok(.NotFound) }
+    if by_name.len() == 1 {
+        let idx = by_name[0]
+        let member = members.get(idx as usize) ?? return Ok(.NotFound)
+        return Ok(.Found(idx, member.payload))
+    }
+    // Multiple members share `name`: disambiguate by payload shape (spec 5.1).
+    defer var by_shape = List(u32).init(cx.scratch())
+    for idx in by_name.as_slice() {
+        let member = members.get(idx as usize) ?? continue
+        if member.payload.is_some() == has_parens { by_shape.push(idx)? }
+    }
+    if by_shape.len() == 1 {
+        let idx = by_shape[0]
+        let member = members.get(idx as usize) ?? return Ok(.NotFound)
+        return Ok(.Found(idx, member.payload))
+    }
+    if by_shape.len() > 1 and has_parens {
+        defer var by_arity = List(u32).init(cx.scratch())
+        for idx in by_shape.as_slice() {
+            let member = members.get(idx as usize) ?? continue
+            if payload_arity(cx, member.payload) == arg_count { by_arity.push(idx)? }
+        }
+        if by_arity.len() == 1 {
+            let idx = by_arity[0]
+            let member = members.get(idx as usize) ?? return Ok(.NotFound)
+            return Ok(.Found(idx, member.payload))
+        }
+    }
+    let candidates = if by_shape.len() > 1 { by_shape.as_slice() } else { by_name.as_slice() }
+    report_ambiguous(cx, node, ty, name, has_parens, members, candidates)?
+    Ok(.Reported)
+}
+
+/// Matches a qualified `E.Name`, `E.Name(..)`, `fn.Error.Name`, or `error.Name` against the
+/// inferred error set `ty`.
+pub fn match_qualified_error_set(
+    @noescape cx: &mut Cx,
+    node: Node,
+    base: ?Node,
+    ty: TypeId,
+    name: Sym,
+    has_parens: bool,
+    arg_count: usize,
+) Stop!ErrorSetMatch {
+    let Some(found) = resolve_pattern_type(cx, base)? else { return Ok(.WrongQualifier) }
+    if names_same_error_set(cx, found, ty) {
+        return match_bare_error_set(cx, node, ty, name, has_parens, arg_count)
+    }
+    let Some(members) = cx.error_set_members(ty)? else {
+        report_not_known(cx, node, ty)?
+        return Ok(.Reported)
+    }
+    var has_source = found is .ErrorKeyword
+    for (i, member) in members.enumerate() {
+        if not matches_source(cx, found, member.source) { continue }
+        has_source = true
+        if member.variant == name { return Ok(.Found(i.truncate(u32), member.payload)) }
+    }
+    Ok(if has_source { .NotFound } else { .WrongQualifier })
+}
+
+// True when `found` names the inferred error set `ty` itself (`fn.Error` or a `const` alias to it).
+fn names_same_error_set(cx: &Cx, found: PatternType, ty: TypeId) bool {
+    match found {
+        .Type(held) => held == ty,
+        .ErrorSet(decl) => match cx.pool().type_key(ty) {
+            .Nominal(nominal) => nominal.kind == .ErrorSet and nominal.decl == decl,
+            _ => false,
+        },
+        .Decl(_) | .ErrorKeyword => false,
+    }
+}
+
+// The declaration of the type whose body holds the checked function: what `Self` names.
+fn type_around(cx: &Cx) ?DeclId {
+    let code = match cx.item() {
+        .Decl(decl) => decl,
+        .Instance(instance) => cx.host().pool.instance_key(instance).template,
+    }
+    cx.host().decls.parent(code)
+}
+
+// Resolves a declaration looked up in a module: a `const` type alias becomes its concrete `TypeId`.
+fn resolve_decl_type(@noescape cx: &mut Cx, decl: DeclId) Stop!?PatternType {
+    if cx.host().decl_map.kind(decl) != Some(EntryKind.Const) { return Ok(Some(.Decl(decl))) }
+    let found = cx.db().get(ConstValue, ConstKey.value_of(.Decl(decl)))?
+    let Some(value) = found.value else { return Ok(None) }
+    match cx.host().pool.value_key(value) {
+        ValueKey.Type(held) => Ok(Some(.Type(held))),
+        _ => Ok(None),
+    }
+}
+
+// Resolves a multi-segment path `a.b.Type` or `a.fn_name.Error` through imported modules and
+// `const` aliases.
+fn resolve_path(@noescape cx: &mut Cx, at: Node) Stop!?PatternType {
+    let syn = cx.source().syntax
+    defer var parts = List(Sym).init(cx.scratch())
+    var cur = at
+    while syn.kind(cur) == .Field {
+        let Some(view) = FieldView.from(syn, cur) else { return Ok(None) }
+        parts.push(cx.ctx().symbols.intern(syn.token_text(view.name()))?)?
+        let Some(next) = view.base() else { return Ok(None) }
+        cur = next
+    }
+    if syn.kind(cur) != .Name { return Ok(None) }
+    let head_sym = cx.ctx().symbols.intern(syn.token_text(syn.main_token(cur)))?
+    let site = cx.module_of(syn.main_token(cur))?
+    let last = *(parts.get(0) ?? return Ok(None))
+    let is_error_assoc = mem.eql(u8, cx.ctx().symbols.text(last), "Error")
+    match cx.lookup(site, head_sym)? {
+        Meaning.Decl(decl) => {
+            if parts.len() == 1 and is_error_assoc { return Ok(Some(.ErrorSet(decl))) }
+            Ok(None)
+        },
+        Meaning.Module(mut_mod) => {
+            var module = mut_mod
+            var idx = parts.len()
+            while idx > 1 {
+                idx -= 1
+                let seg = *(parts.get(idx) ?? return Ok(None))
+                match cx.lookup(module, seg)? {
+                    Meaning.Module(next_mod) => { module = next_mod },
+                    Meaning.Decl(decl) => {
+                        if idx == 1 and is_error_assoc { return Ok(Some(.ErrorSet(decl))) }
+                        return Ok(None)
+                    },
+                    Meaning.Builtin(_) | Meaning.None(_, _) => return Ok(None),
+                }
+            }
+            match cx.lookup(module, last)? {
+                Meaning.Decl(decl) => resolve_decl_type(cx, decl),
+                Meaning.Module(_) | Meaning.Builtin(_) | Meaning.None(_, _) => Ok(None),
+            }
+        },
+        Meaning.Builtin(_) | Meaning.None(_, _) => Ok(None),
+    }
+}
+
+// True when `found` names the source enum (or `error`) of an error-set member.
+fn matches_source(cx: &Cx, found: PatternType, source: TypeId) bool {
+    match found {
+        .ErrorKeyword => source == NAMED_ERROR_SOURCE,
+        .Type(held) => source == held,
+        .Decl(decl) => {
+            if source == NAMED_ERROR_SOURCE { return false }
+            match cx.pool().type_key(source) {
+                .Nominal(nominal) => nominal.decl == decl,
+                _ => false,
+            }
+        },
+        .ErrorSet(_) => false,
+    }
+}
+
+// How many payload values a variant's payload type carries.
+fn payload_arity(cx: &Cx, payload: ?TypeId) usize {
+    let Some(ty) = payload else { return 0 }
+    match cx.pool().type_key(ty) {
+        .Tuple(types) => types.len,
+        _ => 1,
+    }
+}
+
+// `fnname.Error` for an inferred error set.
+fn error_set_name(cx: &Cx, alloc: Allocator, ty: TypeId) Stop![]u8 {
+    let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok("Error") }
+    let seg = cx.host().decls.segment(nominal.decl)
+    let base = cx.ctx().symbols.text(seg.name)
+    Ok(formatted_message(alloc, fmt("{}.Error", base)))
+}
+
+// The short qualifier name of a member's source (`error` or the enum's name).
+fn source_name(cx: &Cx, source: TypeId) []u8 {
+    if source == NAMED_ERROR_SOURCE { return "error" }
+    match cx.pool().type_key(source) {
+        .Nominal(nominal) => cx.ctx().symbols.text(cx.host().decls.segment(nominal.decl).name),
+        _ => "error",
+    }
+}
+
+// T0902: ambiguous bare variant `.Name` in an inferred error set.
+fn report_ambiguous(
+    @noescape cx: &mut Cx,
+    node: Node,
+    ty: TypeId,
+    name: Sym,
+    has_parens: bool,
+    members: []ErrorMember,
+    candidates: []u32,
+) Stop!void {
+    let alloc = cx.scratch()
+    let variant = cx.ctx().symbols.text(name)
+    let set_name = error_set_name(cx, alloc, ty)?
+    defer var sources = List([]u8).init(alloc)
+    for idx in candidates {
+        let member = members.get(idx as usize) ?? continue
+        let text = source_name(cx, member.source)
+        var seen = false
+        for prev in sources.as_slice() { if mem.eql(u8, prev, text) { seen = true } }
+        if not seen { sources.push(text)? }
+    }
+    sources.sort_with(fn (a, b) { mem.compare(u8, *a, *b) == .Less })?
+    defer var label = List(u8).init(alloc)
+    label.extend_from_slice("`")?
+    label.extend_from_slice(variant)?
+    label.extend_from_slice("` is an error")?
+    for (i, src) in sources.as_slice().enumerate() {
+        label.extend_from_slice(if i == 0 { " of `" } else { " and of `" })?
+        label.extend_from_slice(src)?
+        label.extend_from_slice("`")?
+    }
+    defer var help = List(u8).init(alloc)
+    help.extend_from_slice("name the enum the error comes from: ")?
+    let suffix = if has_parens { "(..)" } else { "" }
+    for (i, src) in sources.as_slice().enumerate() {
+        if i > 0 { help.extend_from_slice(" or ")? }
+        help.extend_from_slice("`")?
+        help.extend_from_slice(src)?
+        help.extend_from_slice(".")?
+        help.extend_from_slice(variant)?
+        if not mem.eql(u8, src, "error") { help.extend_from_slice(suffix)? }
+        help.extend_from_slice("`")?
+    }
+    let message = formatted_message(
+        alloc,
+        fmt("ambiguous variant `.{}` in the inferred error set `{}`", variant, set_name),
+    )
+    Report {
+        code: .ErrorSetConflict,
+        at: node,
+        label: label.as_slice(),
+        message,
+        help: Some(help.as_slice()),
+    }.send(cx)
+}
+
+// T0903: matching a variant of an inferred error set whose body is still being checked.
+fn report_not_known(@noescape cx: &mut Cx, node: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let set_name = error_set_name(cx, alloc, ty)?
+    let message = formatted_message(
+        alloc,
+        fmt("inferred error set `{}` is not known yet", set_name),
+    )
+    Report {
+        code: .ErrorSetNotKnownYet,
+        at: node,
+        label: "variants are still being inferred",
+        message,
+        help: Some("propagate the error with `?`, or declare an explicit error enum"),
+    }.send(cx)
+}
