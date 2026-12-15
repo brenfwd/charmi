@@ -10,8 +10,14 @@
 import base.stop.Stop
 import sema.closure.written.code_decl
 import sema.ctx.cx.Cx
+import sema.queries.instance.Instance
 import sema.queries.key.DeclKey
+import sema.queries.key.InstanceKey
+import sema.queries.key.TypeKey
+import sema.queries.signature.FnSig
 import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import std.collections.Set
 import types.key.TypeId
 
 /// Whether the code being checked is the body of a macro (a function that takes or returns code).
@@ -24,33 +30,76 @@ pub fn in_macro_body(@noescape cx: &Cx) Stop!bool {
     Ok(cx.db().get(Signature, DeclKey.from(decl))?.is_macro)
 }
 
-/// Whether the whole body being checked is compile-time code: a macro's, or a function whose result has no run-time
-/// form (a `comptime_int`, a type, code, or a tuple holding one).
+/// Whether the whole body being checked is compile-time code: a macro's, or a function that takes
+/// or returns a compile-time-only type (a `comptime_int`, `type`, code, or a composite/reference
+/// holding one; spec 6.1).
 pub fn in_compile_time_fn(@noescape cx: &Cx) Stop!bool {
-    // An instance of a function with compile-time parameters is the template's code.
     let decl = code_decl(cx)
     if cx.host().decl_map.kind(decl) != Some(.Fn) { return Ok(false) }
-    let sig = cx.db().get(Signature, DeclKey.from(decl))?
-    if sig.is_macro { return Ok(true) }
-    let Some(result) = sig.result else { return Ok(false) }
-    Ok(holds_comptime_only(cx, result))
-}
-
-// Whether `ty` is a compile-time-only type or a tuple that holds one (one level of nesting a lane met).
-fn holds_comptime_only(@noescape cx: &Cx, ty: TypeId) bool {
-    let pool = cx.pool()
-    match pool.type_key(ty) {
-        .Tuple(elems) => {
-            for each in elems { if comptime_only_type(cx, each) { return true } }
-            false
+    match cx.item() {
+        .Instance(id) => {
+            let inst = cx.db().get(Instance, InstanceKey.from(id))?
+            sig_is_comptime_only(cx, &inst.sig)
         },
-        _ => comptime_only_type(cx, ty),
+        .Decl(_) => {
+            let sig = cx.db().get(Signature, DeclKey.from(decl))?
+            sig_is_comptime_only(cx, sig)
+        },
     }
 }
 
-fn comptime_only_type(@noescape cx: &Cx, ty: TypeId) bool {
-    match cx.pool().type_key(ty) {
-        .ComptimeInt | .ComptimeFloat | .Type | .Code(_) => true,
-        _ => false,
+fn sig_is_comptime_only(@noescape cx: &Cx, sig: &FnSig) Stop!bool {
+    if sig.is_macro { return Ok(true) }
+    if sig.result is Some(result) and holds_comptime_only(cx, result)? { return Ok(true) }
+    for param in sig.params {
+        if param.ty is Some(pty) and holds_comptime_only(cx, pty)? { return Ok(true) }
     }
+    Ok(false)
+}
+
+// Whether `ty` is a compile-time-only type, or a composite/reference holding one (iterative, cycle-safe).
+fn holds_comptime_only(@noescape cx: &Cx, ty: TypeId) Stop!bool {
+    let alloc = cx.scratch()
+    defer var work = List(TypeId).init(alloc)
+    defer var seen = Set(TypeId).init(alloc)
+    work.push(ty)?
+    while work.pop() is Some(cur) {
+        if not seen.insert(cur)? { continue }
+        if push_parts_or_comptime(cx, cur, &mut work)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
+fn push_parts_or_comptime(@noescape cx: &Cx, cur: TypeId, work: &mut List(TypeId)) Stop!bool {
+    match cx.pool().type_key(cur) {
+        .ComptimeInt | .ComptimeFloat | .Type | .Code(_) => return Ok(true),
+        .Ref(r) => work.push(r.to)?,
+        .Ptr(p) => work.push(p.to)?,
+        .Option(inner) => work.push(inner)?,
+        .Slice(s) => work.push(s.of)?,
+        .Array(a) => work.push(a.of)?,
+        .ErrorUnion(eu) => {
+            work.push(eu.err)?
+            work.push(eu.ok)?
+        },
+        .Tuple(elems) => for each in elems { work.push(each)? },
+        .Nominal(nom) => match nom.kind {
+            .Struct | .Enum | .Union | .Distinct => push_nominal_parts(cx, cur, work)?,
+            .Interface | .ErrorSet | .Closure | .Opaque => {},
+        },
+        _ => {},
+    }
+    Ok(false)
+}
+
+fn push_nominal_parts(@noescape cx: &Cx, ty: TypeId, work: &mut List(TypeId)) Stop!void {
+    let decl = cx.db().get(TypeOfDecl, TypeKey.from(ty))?
+    match decl.shape {
+        .Struct(s) => for f in s.fields { work.push(f.ty)? },
+        .Union(fields) => for f in fields { work.push(f.ty)? },
+        .Enum(e) => for c in e.cases { if c.payload is Some(p) { work.push(p)? } },
+        .Distinct(inner) => work.push(inner.base)?,
+        .Interface(_) | .ErrorSet(_) | .Closure(_) | .Opaque => {},
+    }
+    Ok()
 }
