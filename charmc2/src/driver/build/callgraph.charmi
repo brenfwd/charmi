@@ -1,0 +1,405 @@
+// driver.build.callgraph: whole-program call-graph checks (`analysis.callgraph`), wired into
+// `driver.build.object.analyze_program`.
+//
+// Exports, each imported by name (`import driver.build.callgraph.check_callgraph`):
+// `check_callgraph`.
+
+import analysis.callgraph.calls.Calls
+import analysis.callgraph.calls.Kind
+import analysis.callgraph.calls.Made
+import analysis.callgraph.calls.Order
+import analysis.callgraph.calls.Site
+import analysis.callgraph.calls.Started
+import analysis.callgraph.calls.Taken
+import analysis.callgraph.calls.Target
+import analysis.callgraph.calls.Upcast
+import analysis.callgraph.graph.Graph
+import analysis.callgraph.names.Names
+import analysis.callgraph.recursion.check_recursion
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.stop.Stop
+import cir.func.Function
+import cir.ids.InstId
+import cir.ids.SpanId
+import cir.inst.Call
+import cir.inst.Operand
+import cir.program.VTable
+import cir.types.Types
+import cir.typing
+import diag.buf.Buf
+import driver.build.analyze.Findings
+import driver.build.object.TableDef
+import sema.queries.host.Host
+import sema.query.db.Db
+import source.files.FileId
+import source.span.Span
+import std.str
+import types.key.InstanceId
+import types.key.TypeId
+import types.key.ValueId
+import types.text.Printer as TypePrinter
+
+// Anchors a function's relative CIR spans to absolute source spans and a stable `Order`.
+const Anchor = struct {
+    file: FileId,
+    start: u32,
+    end: u32,
+    instance: u64,
+
+    fn span_id(self: &Anchor, function: &Function, span: ?SpanId) Span {
+        let Some(sid) = span else { return self.decl_span() }
+        let rel = function.span(sid)
+        Span.init(self.file, self.start + rel.lo, self.start + rel.hi)
+    }
+
+    fn order(self: &Anchor) Order {
+        Order { file: self.file.raw(), offset: self.start, instance: self.instance }
+    }
+
+    fn decl_span(self: &Anchor) Span { Span.init(self.file, self.start, self.end) }
+}
+
+// How `analysis.callgraph` messages spell functions, types, interface members and places.
+const HostNames = @satisfies(Names) struct {
+    ctx: &Ctx,
+    host: &Host,
+
+    pub fn function(self: &HostNames, out: &mut List(u8), name: ValueId) Stop!void {
+        let .Fn(named) = self.host.pool.value_key(name) else {
+            out.extend_from_slice("<fn>")?
+            return Ok()
+        }
+        let decl = match named.target {
+            .Decl(d) => d,
+            .Instance(inst) => self.host.pool.instance_key(inst).template,
+        }
+        let seg = self.host.decls.segment(decl)
+        out.extend_from_slice(self.host.symbols.text(seg.name))?
+        Ok()
+    }
+
+    pub fn ty(self: &HostNames, out: &mut List(u8), ty: TypeId) Stop!void {
+        let printer = TypePrinter.init(self.ctx, self.host.pool, self.host.decls)
+        printer.write_type(out, ty)
+    }
+
+    pub fn member(self: &HostNames, out: &mut List(u8), iface: TypeId, slot: u32) Stop!void {
+        let printer = TypePrinter.init(self.ctx, self.host.pool, self.host.decls)
+        printer.write_type(out, iface)?
+        out.extend_from_slice(".#")?
+        push_u64(out, slot as u64)
+    }
+
+    pub fn place(self: &HostNames, out: &mut List(u8), at: Span) Stop!void {
+        if (at.file.raw() as usize) >= self.host.files.len() {
+            out.extend_from_slice("<generated>")?
+            return Ok()
+        }
+        let lc = self.host.files.line_col(at.file, at.lo, .Chars)
+        out.extend_from_slice(self.host.files.path(at.file))?
+        out.push(':')?
+        push_u64(out, lc.line as u64)?
+        out.push(':')?
+        push_u64(out, lc.col as u64)
+    }
+}
+
+fn push_u64(out: &mut List(u8), n: u64) Stop!void {
+    var buf: [20]u8 = [0] ** 20
+    out.extend_from_slice(str.fmt_u64(&mut buf, n))
+}
+
+/// Runs whole-program call-graph checks (currently P0201 safe recursion) over `functions` and
+/// `tables`, recording any diagnostics into `findings`.
+pub fn check_callgraph(
+    db: &Db(Host),
+    types: &Types,
+    functions: []&Function,
+    tables: []TableDef,
+    findings: &mut Findings,
+) Stop!void {
+    let ctx = db.ctx()
+    let host = db.host()
+    let alloc = ctx.alloc()
+    var calls = List(Calls).init(alloc)
+    defer calls.deinit()
+    for function in functions {
+        ctx.check()?
+        calls.push(build_calls(db, ctx, function, types)?)?
+    }
+    var vtables = List(VTable).init(alloc)
+    defer vtables.deinit()
+    build_vtables(host, alloc, functions, tables, &mut vtables)?
+    var graph = Graph.build(ctx, alloc, calls.as_slice(), vtables.as_slice())?
+    defer graph.deinit()
+    let names = HostNames { ctx, host }
+    var found = Buf.for_file(alloc)
+    defer found.deinit()
+    check_recursion(ctx, &mut graph, dyn Names(&names), &mut found)?
+    if found.len() > 0 { findings.record(None, &found)? }
+    Ok()
+}
+
+fn anchor_of(db: &Db(Host), name: ValueId) Anchor {
+    let host = db.host()
+    let .Fn(named) = host.pool.value_key(name) else {
+        return Anchor { file: FileId.MIN, start: 0, end: 0, instance: 0 }
+    }
+    let (decl, instance) = match named.target {
+        .Decl(d) => (d, 0u64),
+        .Instance(inst) => (
+            host.pool.instance_key(inst).template,
+            host.pool.stable_hash(InstanceId, inst).hash(),
+        ),
+    }
+    let Some(found) = host.decl_map.find(decl) else {
+        return Anchor { file: FileId.MIN, start: 0, end: 0, instance }
+    }
+    let Ok(Some(item)) = host.item(db.job(), decl) else {
+        return Anchor { file: found.file, start: 0, end: 0, instance }
+    }
+    let span = item.syntax.span(item.node)
+    Anchor { file: found.file, start: span.lo, end: span.hi, instance }
+}
+
+const Parts = linear struct {
+    sites: List(Site),
+    taken: List(Taken),
+    made: List(Made),
+    upcasts: List(Upcast),
+    spawns: List(Started),
+
+    fn init(alloc: Allocator) Parts {
+        Parts {
+            sites: List(Site).init(alloc),
+            taken: List(Taken).init(alloc),
+            made: List(Made).init(alloc),
+            upcasts: List(Upcast).init(alloc),
+            spawns: List(Started).init(alloc),
+        }
+    }
+
+    fn deinit(self: Parts) void {
+        let Parts { sites, taken, made, upcasts, spawns } = self
+        sites.deinit()
+        taken.deinit()
+        made.deinit()
+        upcasts.deinit()
+        spawns.deinit()
+    }
+
+    fn finish(self: Parts, function: &Function, anchor: &Anchor) Calls {
+        let Parts { sites, taken, made, upcasts, spawns } = self
+        let decl_at = anchor.decl_span()
+        Calls {
+            name: function.name,
+            order: anchor.order(),
+            name_at: decl_at,
+            decl_at,
+            kind: Kind.Defined,
+            unsafe_fn: function.attrs.unsafe_fn,
+            recursion: function.attrs.recursion,
+            c_entry: function.attrs.c_entry(),
+            unavailable: None,
+            sites: sites.leak(),
+            taken: taken.leak(),
+            made: made.leak(),
+            upcasts: upcasts.leak(),
+            spawns: spawns.leak(),
+        }
+    }
+}
+
+fn build_calls(db: &Db(Host), ctx: &Ctx, function: &Function, types: &Types) Stop!Calls {
+    let anchor = anchor_of(db, function.name)
+    var parts = Parts.init(ctx.alloc())
+    errdefer parts.deinit()
+    for id in function.insts().iter() { scan_inst(ctx, function, types, &anchor, id, &mut parts)? }
+    Ok(parts.finish(function, &anchor))
+}
+
+fn scan_inst(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    anchor: &Anchor,
+    id: InstId,
+    parts: &mut Parts,
+) Stop!void {
+    let inst = function.inst(id)
+    let at = anchor.span_id(function, function.inst_span(id))
+    match inst {
+        .Call(call) => scan_call(ctx, function, types, &call, at, parts),
+        .MakeView(mv) => {
+            collect_taken(types, &[mv.arg], at, &mut parts.taken)?
+            let Some(dst_ty) = typing.place_type(ctx, function, types, mv.dst)? else {
+                return Ok()
+            }
+            if types.key(dst_ty) is .Dyn(view) {
+                parts.made.push(Made { iface: view.iface, concrete: mv.concrete, at })?
+            }
+            Ok()
+        },
+        .ViewUpcast(vu) => {
+            collect_taken(types, &[vu.arg], at, &mut parts.taken)?
+            let Some(from_ty) = typing.operand_type(ctx, function, types, &vu.arg)? else {
+                return Ok()
+            }
+            let Some(to_ty) = typing.place_type(ctx, function, types, vu.dst)? else {
+                return Ok()
+            }
+            if types.key(from_ty) is .Dyn(from_view) and types.key(to_ty) is .Dyn(to_view) {
+                parts.upcasts.push(Upcast { from: from_view.iface, to: to_view.iface })?
+            }
+            Ok()
+        },
+        .Assign(v) => collect_taken(types, &[v.src], at, &mut parts.taken),
+        .Unary(v) => collect_taken(types, &[v.arg], at, &mut parts.taken),
+        .Binary(v) => collect_taken(types, &[v.lhs, v.rhs], at, &mut parts.taken),
+        .Cast(v) => collect_taken(types, &[v.arg], at, &mut parts.taken),
+        .Aggregate(v) => collect_taken(types, v.args, at, &mut parts.taken),
+        .Repeat(v) => collect_taken(types, &[v.arg], at, &mut parts.taken),
+        .Intrinsic(v) => collect_taken(types, v.args, at, &mut parts.taken),
+        .Ref(_) |
+            .RawAddr(_) |
+            .Slice(_) |
+            .Len(_) |
+            .Discriminant(_) |
+            .ViewConst(_) |
+            .StorageLive(_) |
+            .StorageDead(_) |
+            .Deferred(_) => Ok(),
+    }
+}
+
+fn scan_call(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    call: &Call,
+    at: Span,
+    parts: &mut Parts,
+) Stop!void {
+    match call.callee {
+        .Direct(callee) => parts.sites.push(Site {
+            target: Target.Direct(callee),
+            in_unsafe: call.in_unsafe,
+            at
+        })?,
+        .Indirect(target) => scan_indirect(
+            ctx,
+            function,
+            types,
+            &target,
+            call.in_unsafe,
+            at,
+            parts,
+        )?,
+        .Method(member) => scan_method(ctx, function, types, call, member.slot, at, parts)?,
+    }
+    collect_taken(types, call.args, at, &mut parts.taken)?
+    if call.spawn is Some(sp) { parts.spawns.push(Started { spawn: sp, at })? }
+    Ok()
+}
+
+fn scan_indirect(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    target: &Operand,
+    in_unsafe: bool,
+    at: Span,
+    parts: &mut Parts,
+) Stop!void {
+    collect_taken(types, &[*target], at, &mut parts.taken)?
+    let Some(callee_ty) = typing.operand_type(ctx, function, types, target)? else { return Ok() }
+    let kind = if types.closure_of(ctx, callee_ty)? is Some(cl) {
+        Target.Direct(cl.function)
+    } else {
+        Target.Value(callee_ty)
+    }
+    parts.sites.push(Site { target: kind, in_unsafe, at })
+}
+
+fn scan_method(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    call: &Call,
+    slot: u32,
+    at: Span,
+    parts: &mut Parts,
+) Stop!void {
+    let Some(recv) = call.args.get(0) else { return Ok() }
+    let Some(recv_ty) = typing.operand_type(ctx, function, types, recv)? else { return Ok() }
+    let peeled = match types.key(recv_ty) {
+        .Ref(r) => r.to,
+        _ => recv_ty,
+    }
+    if types.key(peeled) is .Dyn(view) {
+        parts.sites.push(Site {
+            target: Target.View(view.iface, slot),
+            in_unsafe: call.in_unsafe,
+            at
+        })?
+    }
+    Ok()
+}
+
+fn collect_taken(types: &Types, operands: []Operand, at: Span, out: &mut List(Taken)) Stop!void {
+    for op in operands {
+        let Operand.Const(val) = op else { continue }
+        if types.pool.value_key(val) is .Fn(_) {
+            out.push(Taken { ty: types.type_of(val), function: val, at })?
+        }
+    }
+    Ok()
+}
+
+fn build_vtables(
+    host: &Host,
+    alloc: Allocator,
+    functions: []&Function,
+    tables: []TableDef,
+    out: &mut List(VTable),
+) Stop!void {
+    var by_decl = Map(DeclId, ValueId).init(alloc)
+    defer by_decl.deinit()
+    var by_inst = Map(InstanceId, ValueId).init(alloc)
+    defer by_inst.deinit()
+    for function in functions {
+        let .Fn(named) = host.pool.value_key(function.name) else { continue }
+        match named.target {
+            .Decl(d) => { _ = by_decl.insert(d, function.name)? },
+            .Instance(inst) => { _ = by_inst.insert(inst, function.name)? },
+        }
+    }
+    for table in tables {
+        var methods = List(ValueId).init(alloc)
+        errdefer methods.deinit()
+        for method in table.methods {
+            let found = match method {
+                .Decl(d) => by_decl.get(&d),
+                .Instance(inst) => by_inst.get(&inst),
+            }
+            if found is Some(func) { methods.push(*func)? }
+        }
+        let slice = methods.leak()
+        out.push(VTable {
+            iface: table.iface,
+            concrete: table.concrete,
+            methods: slice,
+            consts: &[],
+        })?
+        for embed in table.embeds {
+            out.push(VTable {
+                iface: embed,
+                concrete: table.concrete,
+                methods: slice,
+                consts: &[],
+            })?
+        }
+    }
+    Ok()
+}
