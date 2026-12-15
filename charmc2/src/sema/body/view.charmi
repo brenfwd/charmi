@@ -21,9 +21,12 @@
 // precedent is rustc's dyn-compatible method call (`ObjectCandidate`: the receiver adjusted to
 // the trait object, the vtable slot named by the method).
 
+import base.decl.DeclId
 import base.stop.Stop
 import base.sym.Sym
 import cir.inst.Method
+import diag.codes.Code
+import diag.diagnostic.Builder
 import diag.diagnostic.Pos
 import diag.diagnostic.formatted_message
 import sema.body.block.type_of
@@ -71,6 +74,7 @@ import types.key.FnKey
 import types.key.Param
 import types.key.TypeId
 import types.key.TypeKey
+import types.pool.Pool
 
 /// The view that `node`, of type `have`, makes for the parameter type `target` (`dyn I`, `dyn &I`
 /// or `?dyn I`); `None` when no view applies (the caller reports the mismatch).  Reports T0301.
@@ -82,6 +86,7 @@ pub fn make_view(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: Type
     }
     let .Dyn(view) = pool.type_key(goal) else { return Ok(None) }
     let .Ref(source) = pool.type_key(have) else { return Ok(None) }
+    if pool.type_key(source.to) is .Dyn(_) { return Ok(None) }
     if view.mode == .Linear or (view.mode == .Exclusive and not source.exclusive) {
         return Ok(None)
     }
@@ -113,8 +118,9 @@ pub fn make_view(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: Type
     Ok(Some(made))
 }
 
-/// The conversion `dyn I(value)` written at `at`: `value` (a reference, or a view of `I` already) as a
-/// view of `I`, `dyn I` for a `&mut` and `dyn &I` for a `&`.  A `dyn I` that is no conversion is a type.
+/// The conversion `dyn I(value)` or `linear dyn I(box)` written at `at`: `value` (a reference, or a
+/// view of `I` already) as a view of `I`, `dyn I` for a `&mut` and `dyn &I` for a `&`; `box` (a
+/// `std.mem.Box(T)`) as a `linear dyn I`.  A `dyn I` or `linear dyn I` that is no conversion is a type.
 pub fn view_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     let syn = cx.source().syntax
     let Some(call) = syn.child(at, 0) else { return cx.error_node(at) }
@@ -122,31 +128,158 @@ pub fn view_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     let (Some(written), Some(value)) = (syn.child(call, 0), syn.child(call, 1)) else {
         return cx.error_node(at)
     }
+    let is_linear = syn.token_kind(syn.main_token(at)) == .KwLinear
     let iface = type_of(cx, written)?
     let node = argument(cx, value, Expect.infer())?
     let have = cx.tree().ty(node)
     if iface == ERROR or have == ERROR { return cx.error_node(at) }
     let pool = cx.pool()
-    let made = match pool.type_key(have) {
-        .Dyn(held) => {
-            if held.iface != iface { return Err(cx.unimplemented("a view made from another view")) }
-            node
-        },
-        .Ref(source) => {
-            let mode = if source.exclusive { DynMode.Exclusive } else { DynMode.Shared }
-            let goal = pool.intern_type(cx.ctx(), cx.host().decls, .Dyn(DynKey { iface, mode }))?
-            make_view(cx, node, have, goal)?
-                ?? cx.convert(node, Expect.init(goal, Why.rule(.Default)))?
-        },
-        _ => {
-            let goal = pool.intern_type(cx.ctx(), cx.host().decls, .Dyn(DynKey {
-                iface,
-                mode: .Exclusive
-            }))?
-            cx.convert(node, Expect.init(goal, Why.rule(.Default)))?
-        },
+    if not is_interface(pool, iface) {
+        report_not_interface(cx, written, iface)?
+        return cx.error_node(at)
+    }
+    let made = if is_linear {
+        linear_view(cx, at, written, value, iface, node, have)?
+    } else {
+        match pool.type_key(have) {
+            .Dyn(held) => {
+                if held.iface != iface {
+                    return Err(cx.unimplemented("a view made from another view"))
+                }
+                node
+            },
+            .Ref(source) => {
+                let mode = if source.exclusive { DynMode.Exclusive } else { DynMode.Shared }
+                let goal = pool.intern_type(cx.ctx(), cx.host().decls, .Dyn(DynKey {
+                    iface,
+                    mode
+                }))?
+                make_view(cx, node, have, goal)?
+                    ?? cx.convert(node, Expect.init(goal, Why.rule(.Default)))?
+            },
+            _ => {
+                let goal = pool.intern_type(cx.ctx(), cx.host().decls, .Dyn(DynKey {
+                    iface,
+                    mode: .Exclusive
+                }))?
+                cx.convert(node, Expect.init(goal, Why.rule(.Default)))?
+            },
+        }
     }
     cx.convert(made, want)
+}
+
+// `linear dyn I(b)`: `I` must declare at least one `self: Self` method (T0303), and `b` must be
+// `std.mem.Box(T)` where `T` satisfies `I` (T0301).
+fn linear_view(
+    @noescape cx: &mut Cx,
+    at: Node,
+    written: Node,
+    value: Node,
+    iface: TypeId,
+    node: NodeId,
+    have: TypeId,
+) Stop!NodeId {
+    if not has_consuming_method(cx, iface)? {
+        report_no_consumer(cx, written, iface)?
+        return cx.error_node(at)
+    }
+    let pool = cx.pool()
+    let goal = pool.intern_type(cx.ctx(), cx.host().decls, .Dyn(DynKey { iface, mode: .Linear }))?
+    if boxed_type(cx, have)? is Some(concrete) {
+        if require_boxed_satisfies(cx, cx.pos(value), concrete, iface)? {
+            return cx.error_node(at)
+        }
+        return cx.made(goal, .Convert(Convert {
+            conv: .MakeView(concrete),
+            operand: node,
+            implicit: true
+        }))
+    }
+    cx.convert(node, Expect.init(goal, Why.rule(.Default)))
+}
+
+// The `T` inside `std.mem.Box(T)`, or `None` when `ty` is not `std.mem.Box(...)`.
+fn boxed_type(cx: &Cx, ty: TypeId) Stop!?TypeId {
+    let pool = cx.pool()
+    let .Nominal(nominal) = pool.type_key(ty) else { return Ok(None) }
+    let Some(box_decl) = mem_box_decl(cx)? else { return Ok(None) }
+    if nominal.decl != box_decl { return Ok(None) }
+    let Some(first) = nominal.args.get(0) else { return Ok(None) }
+    let .Type(concrete) = pool.value_key(*first) else { return Ok(None) }
+    Ok(Some(concrete))
+}
+
+// `std.mem::Box`, when `std.mem` is loaded in this program.
+fn mem_box_decl(cx: &Cx) Stop!?DeclId {
+    cx.host().decls.parse_path("std.mem::Box", cx.host().symbols)
+}
+
+// Whether `iface` declares (or inherits) at least one consuming `self: Self` method.
+fn has_consuming_method(@noescape cx: &mut Cx, iface: TypeId) Stop!bool {
+    defer var slots = List(Slot).init(cx.scratch())
+    slots_of(cx.db(), iface, &mut slots)?
+    for slot in slots.as_slice() {
+        if slot.kind == .Method and slot.receiver == .Value { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// Whether `ty` is an interface type.
+fn is_interface(pool: &Pool, ty: TypeId) bool {
+    let .Nominal(n) = pool.type_key(ty) else { return false }
+    n.kind == .Interface
+}
+
+// N0005 for `dyn T(x)` when `T` is not an interface.
+fn report_not_interface(@noescape cx: &mut Cx, written: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let message = formatted_message(alloc, fmt("`{}` is not an interface", shown))
+    let made = Builder.init(alloc, Code.ExpectedType, cx.pos(written), "not an interface", message)
+    cx.report(made.finish())
+    Ok()
+}
+
+// T0303 for `linear dyn I(b)` when `I` has no consuming `self: Self` method.
+fn report_no_consumer(@noescape cx: &mut Cx, written: Node, iface: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, iface)?
+    let message = formatted_message(
+        alloc,
+        fmt(
+            "`{}` has no `self: Self` method, so `linear dyn {}` can never be consumed",
+            shown,
+            shown,
+        ),
+    )
+    var made = Builder.init(
+        alloc,
+        Code.NotDynCompatible,
+        cx.pos(written),
+        "no consuming method",
+        message,
+    )
+    made.help("add a `fn close(self: Self)` (or similar) method, or use `dyn`")
+    cx.report(made.finish())
+    Ok()
+}
+
+// T0301 for the type inside `Box(T)` when it does not satisfy `iface`.
+fn require_boxed_satisfies(
+    @noescape cx: &mut Cx,
+    at: Pos,
+    concrete: TypeId,
+    iface: TypeId,
+) Stop!bool {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, concrete)?
+    let wanted = type_text(cx, alloc, iface)?
+    let label = formatted_message(
+        alloc,
+        fmt("the boxed type (`{}`) must satisfy `{}`", shown, wanted),
+    )
+    require_satisfies(cx, at, concrete, iface, label)
 }
 
 // T0301 for the type behind the reference when it does not satisfy the view's interface.
