@@ -1,56 +1,131 @@
 // sema.body.typevalue: a type written where a value is expected.
 //
 // Exports, each imported by name (`import sema.body.typevalue.type_value`): `type_value`,
-// `builtin_value`.
+// `body_value`, `attributed_value`, `builtin_value`.
 //
 // `Range(u32, 0, 10)`, `Vector(4, f32)`, a primitive's name, `[]u8`, `?T`, `fn(i32) i32`: in a
 // constant's initializer or a compile-time argument these are values of the type `type`.  The type
-// is read by syntax (`sema.tyexpr`), as everywhere else a type is written in a body, and the node
-// is a `Const` holding it.  A built-in name is either a type (`Range`, `Vector`, `Ast`) or one of
-// the constructors `Some`, `None`, `Ok`, `Err`, which are `sema.errset`'s.
+// is read by syntax (`sema.tyexpr`) when all parts are statically known; inside comptime code when
+// a type expression names a comptime local (`[2]t`, `[n]u8`, `?t`, `fn(t) ?t`, `struct { v: t }`),
+// it lowers to host-answered `Make*` calls so the interpreter builds the type at comptime run time.
 
 import base.decl.DeclId
 import base.stop.Stop
+import index.scope.LocalId as ScopeLocal
 import sema.body.block.type_of
+import sema.body.host_call.call_host
+import sema.body.macro_body.in_compile_time_fn
 import sema.builtin.index.RowId
 import sema.builtin.index.Table
+import sema.consteval.builtin_ops.HostBuiltin
+import sema.consteval.builtin_ops.decl_of
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
+import sema.ctx.expect.Mode
+import sema.ctx.expect.Why
 import sema.errset.construct.construct
 import sema.queries.host.Host
 import sema.queries.key.Item
 import sema.query.db.Db
 import sema.tt.ids.BuiltinId
+import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
 import sema.tt.node.Const
+import sema.tt.node.Load
+import sema.tt.node.Use
+import sema.tyexpr.declared.applied_body_kind
 import sema.tyexpr.declared.applied_type
 import syntax.tree.Node
+import syntax.view.ArrayTypeView
+import syntax.view.ClosureView
 import syntax.view.Decl
+import syntax.view.ParamView
+import types.key.BOOL
 import types.key.ERROR
+import types.key.IntValue
+import types.key.NominalKey
+import types.key.NominalKind
 import types.key.TYPE
 import types.key.TypeId
+import types.key.USIZE
+import types.key.VOID
 import types.key.ValueId
 
 /// The type written at `at`, as a value of type `type`, converted to `want`.
 pub fn type_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    if in_comptime_eval(cx)? and uses_local(cx, at)? {
+        let made = dynamic_type_value(cx, at)?
+        return cx.convert(made, want)
+    }
+    let made = static_type_value(cx, at)?
+    cx.convert(made, want)
+}
+
+fn static_type_value(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
     let ty = type_of(cx, at)?
     if ty == ERROR { return cx.error_node(at) }
     let host = cx.host()
     let value = host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?
-    let made = cx.node(TYPE, at, .Const(Const { value, decl: None }))?
-    cx.convert(made, want)
+    cx.node(TYPE, at, .Const(Const { value, decl: None }))
 }
 
 /// The type body written at `at` as a value of type `type`: in a type function it is the type the
 /// function makes for the arguments of the instance being checked (in a definition check, for its
 /// own parameters), anywhere else the type the declaration holding it names.
 pub fn body_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
-    let made = made_type(cx.db(), cx.item(), cx.module(), at)?
-    let Some(ty) = made else { return type_value(cx, at, want) }
+    defer var captured = List((ScopeLocal, LocalId)).init(cx.scratch())
+    collect_captured_locals(cx, at, &mut captured)?
+    if captured.len() == 0 {
+        let Some(ty) = made_type(cx.db(), cx.item(), cx.module(), at)? else {
+            return type_value(cx, at, want)
+        }
+        let host = cx.host()
+        let value = host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?
+        let base = cx.node(TYPE, at, .Const(Const { value, decl: None }))?
+        return cx.convert(base, want)
+    }
+    let .Instance(instance) = cx.item() else { return type_value(cx, at, want) }
+    let inst_key = cx.pool().instance_key(instance)
+    let Some(kind) = applied_body_kind(cx.db(), cx.module(), inst_key.template, Some(at))? else {
+        return type_value(cx, at, want)
+    }
+    // Pass an Opaque carrier so nothing interns or queries TypeOfDecl on the incomplete nominal.
     let host = cx.host()
-    let value = host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?
-    let node = cx.node(TYPE, at, .Const(Const { value, decl: None }))?
-    cx.convert(node, want)
+    defer var base_args = List(ValueId).init(cx.scratch())
+    for arg in inst_key.args { base_args.push(arg)? }
+    let carrier = host.pool.intern_type(cx.ctx(), host.decls, .Nominal(NominalKey {
+        kind: .Opaque,
+        decl: inst_key.template,
+        args: base_args.as_slice(),
+    }))?
+    let base_val = host.pool.intern_value(cx.ctx(), host.decls, .Type(carrier))?
+    let base = cx.node(TYPE, at, .Const(Const { value: base_val, decl: None }))?
+    let kind_val = host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue {
+        ty: USIZE,
+        bits: nominal_kind_tag(kind) as u128,
+    }))?
+    let kind_node = cx.node(USIZE, at, .Const(Const { value: kind_val, decl: None }))?
+    defer var args = List(NodeId).init(cx.scratch())
+    args.push(base)?
+    args.push(kind_node)?
+    for (_, local) in captured.as_slice() {
+        let local_ty = cx.tree().local(local).ty
+        let place = cx.made(local_ty, .Local(local))?
+        args.push(cx.made(local_ty, .Load(Load { place, mode: Use.Copy }))?)?
+    }
+    let built = make_call(cx, at, .MakeNominal, args.as_slice())?
+    cx.convert(built, want)
+}
+
+fn nominal_kind_tag(kind: NominalKind) u64 {
+    match kind {
+        .Struct => 0,
+        .Enum => 1,
+        .Union => 2,
+        .Interface => 3,
+        .Distinct => 4,
+        .ErrorSet | .Closure | .Opaque => 0,
+    }
 }
 
 /// A type body written after attributes (`@send(T.send) linear struct { .. }`) as a value; any other
@@ -66,6 +141,286 @@ pub fn attributed_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!Node
         ),
         _ => Err(cx.unimplemented("a declaration where a value is expected")),
     }
+}
+
+// Whether `cx` is currently checking compile-time code where local variables of type `type` or
+// `usize` can construct types when evaluated by the interpreter.
+fn in_comptime_eval(@noescape cx: &Cx) Stop!bool {
+    if cx.mode() == Mode.Const or cx.in_region() { return Ok(true) }
+    in_compile_time_fn(cx)
+}
+
+// True when `at` or any descendant is a `.Name` bound to a mutable/let `.Local(_)`.
+fn uses_local(@noescape cx: &Cx, at: Node) Stop!bool {
+    let syn = cx.source().syntax
+    defer var stack = List(Node).init(cx.scratch())
+    stack.push(at)?
+    while stack.pop() is Some(cur) {
+        if syn.kind(cur) == .Name and cx.binding(cur) is Some(.Local(_)) { return Ok(true) }
+        for child in syn.children(cur) { stack.push(child)? }
+    }
+    Ok(false)
+}
+
+// Collects distinct `.Local(_)` bindings of type `TYPE` referenced inside `at`, in pre-order.
+fn collect_captured_locals(
+    @noescape cx: &Cx,
+    at: Node,
+    out: &mut List((ScopeLocal, LocalId)),
+) Stop!void {
+    let syn = cx.source().syntax
+    defer var stack = List(Node).init(cx.scratch())
+    stack.push(at)?
+    while stack.pop() is Some(cur) {
+        if syn.kind(cur) == .Name {
+            record_captured_local(cx, cur, out)?
+            continue
+        }
+        push_children_rev(cx, cur, &mut stack)?
+    }
+    Ok()
+}
+
+fn record_captured_local(
+    @noescape cx: &Cx,
+    cur: Node,
+    out: &mut List((ScopeLocal, LocalId)),
+) Stop!void {
+    let Some(.Local(local)) = cx.binding(cur) else { return Ok() }
+    if cx.tree().local(local).ty != TYPE { return Ok() }
+    let Some(scope_id) = cx.local_of(cur) else { return Ok() }
+    for (prev, _) in out.as_slice() { if prev == scope_id { return Ok() } }
+    Ok(out.push((scope_id, local))?)
+}
+
+fn push_children_rev(@noescape cx: &Cx, cur: Node, stack: &mut List(Node)) Stop!void {
+    let syn = cx.source().syntax
+    defer var kids = List(Node).init(cx.scratch())
+    for child in syn.children(cur) { kids.push(child)? }
+    for child in syn.list(cur) { kids.push(child)? }
+    while kids.pop() is Some(child) { stack.push(child)? }
+    Ok()
+}
+
+const TypeOp = enum {
+    Opt,
+    Slice(bool),
+    Array(Node),
+    Ref(bool),
+    Ptr(bool),
+    ErrUnion,
+    Fn(bool),
+    Tuple,
+}
+
+const TypeEmit = struct {
+    at: Node,
+    op: TypeOp,
+    arity: usize,
+}
+
+const TypeStep = enum {
+    Visit(Node),
+    Emit(TypeEmit),
+}
+
+// Builds a dynamic comptime expression of type `TYPE` for a type expression naming comptime locals.
+// Uses an explicit post-order stack so type_value adds no recursion depth to the body-checker fiber.
+fn dynamic_type_value(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+    defer var work = List(TypeStep).init(cx.scratch())
+    defer var vals = List(NodeId).init(cx.scratch())
+    work.push(.Visit(at))?
+    while work.pop() is Some(step) {
+        match step {
+            .Visit(node) => visit_dynamic(cx, node, &mut work, &mut vals)?,
+            .Emit(e) => emit_dynamic(cx, e.at, e.op, e.arity, &mut vals)?,
+        }
+    }
+    match vals.pop() {
+        Some(node) => Ok(node),
+        None => cx.error_node(at),
+    }
+}
+
+fn visit_dynamic(
+    @noescape cx: &mut Cx,
+    node: Node,
+    work: &mut List(TypeStep),
+    vals: &mut List(NodeId),
+) Stop!void {
+    if not uses_local(cx, node)? {
+        vals.push(static_type_value(cx, node)?)?
+        return Ok()
+    }
+    let syn = cx.source().syntax
+    let kind = syn.kind(node)
+    match kind {
+        .Paren => match syn.child(node, 0) {
+            Some(inner) => work.push(.Visit(inner))?,
+            None => vals.push(cx.error_node(node)?)?,
+        },
+        .Opt => push_unary(cx, node, .Opt, work, vals)?,
+        .Ref | .RefMut => push_unary(cx, node, .Ref(kind == .RefMut), work, vals)?,
+        .Deref | .PtrMut => push_unary(cx, node, .Ptr(kind == .PtrMut), work, vals)?,
+        .ArrayType | .SliceType => push_sequence(cx, node, work, vals)?,
+        .ErrUnion => {
+            let (Some(e_at), Some(ok_at)) = (syn.child(node, 0), syn.child(node, 1)) else {
+                vals.push(cx.error_node(node)?)?
+                return Ok()
+            }
+            work.push(.Emit(TypeEmit { at: node, op: .ErrUnion, arity: 2 }))?
+            work.push(.Visit(ok_at))?
+            work.push(.Visit(e_at))?
+        },
+        .FnType => push_fn_type(cx, node, work, vals)?,
+        .Tuple => {
+            defer var elems = List(Node).init(cx.scratch())
+            for elem in syn.list(node) { elems.push(elem)? }
+            work.push(.Emit(TypeEmit { at: node, op: .Tuple, arity: elems.len() }))?
+            while elems.pop() is Some(elem) { work.push(.Visit(elem))? }
+        },
+        _ => vals.push(cx.value(node, Expect.init(TYPE, Why.rule(.Arg)))?)?,
+    }
+    Ok()
+}
+
+fn push_unary(
+    @noescape cx: &mut Cx,
+    node: Node,
+    op: TypeOp,
+    work: &mut List(TypeStep),
+    vals: &mut List(NodeId),
+) Stop!void {
+    let Some(inner) = cx.source().syntax.child(node, 0) else {
+        vals.push(cx.error_node(node)?)?
+        return Ok()
+    }
+    work.push(.Emit(TypeEmit { at: node, op, arity: 1 }))?
+    work.push(.Visit(inner))?
+    Ok()
+}
+
+fn push_sequence(
+    @noescape cx: &mut Cx,
+    node: Node,
+    work: &mut List(TypeStep),
+    vals: &mut List(NodeId),
+) Stop!void {
+    let syn = cx.source().syntax
+    let is_slice = syn.kind(node) == .SliceType
+    let Some(view) = ArrayTypeView.from(syn, node) else {
+        vals.push(cx.error_node(node)?)?
+        return Ok()
+    }
+    let Some(elem_at) = view.element() else {
+        vals.push(cx.error_node(node)?)?
+        return Ok()
+    }
+    if is_slice {
+        work.push(.Emit(TypeEmit { at: node, op: .Slice(view.is_mut()), arity: 1 }))?
+        work.push(.Visit(elem_at))?
+        return Ok()
+    }
+    let Some(len_at) = view.length() else {
+        vals.push(cx.error_node(node)?)?
+        return Ok()
+    }
+    work.push(.Emit(TypeEmit { at: node, op: .Array(len_at), arity: 1 }))?
+    work.push(.Visit(elem_at))?
+    Ok()
+}
+
+fn push_fn_type(
+    @noescape cx: &mut Cx,
+    node: Node,
+    work: &mut List(TypeStep),
+    vals: &mut List(NodeId),
+) Stop!void {
+    let syn = cx.source().syntax
+    let Some(view) = ClosureView.from(syn, node) else {
+        vals.push(cx.error_node(node)?)?
+        return Ok()
+    }
+    defer var params = List(Node).init(cx.scratch())
+    if view.params() is Some(list) {
+        for each in list.iter() {
+            let ty_node = if ParamView.from(syn, each) is Some(p) { p.ty() } else { Some(each) }
+            if ty_node is Some(written) { params.push(written)? }
+        }
+    }
+    let res_opt = view.result()
+    let has_res = res_opt is Some(_)
+    let arity = params.len() + (if has_res { 1 } else { 0 })
+    work.push(.Emit(TypeEmit { at: node, op: .Fn(has_res), arity }))?
+    while params.pop() is Some(p) { work.push(.Visit(p))? }
+    if res_opt is Some(res_at) { work.push(.Visit(res_at))? }
+    Ok()
+}
+
+fn emit_dynamic(
+    @noescape cx: &mut Cx,
+    at: Node,
+    op: TypeOp,
+    arity: usize,
+    vals: &mut List(NodeId),
+) Stop!void {
+    let start = if vals.len() >= arity { vals.len() - arity } else { 0 }
+    defer var args = List(NodeId).init(cx.scratch())
+    if vals.as_slice().slice(start, vals.len()) is Some(part) {
+        for item in part { args.push(item)? }
+    }
+    vals.truncate(start)
+    let made = match op {
+        .Opt => make_call(cx, at, .MakeOpt, args.as_slice())?,
+        .Slice(is_mut) => {
+            let Some(elem) = args.as_slice().get(0) else { return Ok() }
+            let flag = bool_const(cx, at, is_mut)?
+            make_call(cx, at, .MakeSlice, &[*elem, flag])?
+        },
+        .Array(len_at) => {
+            let Some(elem) = args.as_slice().get(0) else { return Ok() }
+            let len = cx.value(len_at, Expect.init(USIZE, Why.rule(.Arg)))?
+            make_call(cx, at, .MakeArray, &[len, *elem])?
+        },
+        .Ref(is_mut) => {
+            let Some(inner) = args.as_slice().get(0) else { return Ok() }
+            let flag = bool_const(cx, at, is_mut)?
+            make_call(cx, at, .MakeRef, &[*inner, flag])?
+        },
+        .Ptr(is_mut) => {
+            let Some(inner) = args.as_slice().get(0) else { return Ok() }
+            let flag = bool_const(cx, at, is_mut)?
+            make_call(cx, at, .MakePtr, &[*inner, flag])?
+        },
+        .ErrUnion => make_call(cx, at, .MakeErrUnion, args.as_slice())?,
+        .Tuple => make_call(cx, at, .MakeTuple, args.as_slice())?,
+        .Fn(has_res) => emit_fn_type(cx, at, has_res, args.as_slice())?,
+    }
+    vals.push(made)?
+    Ok()
+}
+
+fn emit_fn_type(@noescape cx: &mut Cx, at: Node, has_res: bool, items: []NodeId) Stop!NodeId {
+    if has_res { return make_call(cx, at, .MakeFn, items) }
+    let host = cx.host()
+    let v = host.pool.intern_value(cx.ctx(), host.decls, .Type(VOID))?
+    let void_node = cx.node(TYPE, at, .Const(Const { value: v, decl: None }))?
+    defer var full = List(NodeId).init(cx.scratch())
+    full.push(void_node)?
+    for item in items { full.push(item)? }
+    make_call(cx, at, .MakeFn, full.as_slice())
+}
+
+fn bool_const(@noescape cx: &mut Cx, at: Node, b: bool) Stop!NodeId {
+    let host = cx.host()
+    let v = host.pool.intern_value(cx.ctx(), host.decls, .Bool(b))?
+    cx.node(BOOL, at, .Const(Const { value: v, decl: None }))
+}
+
+fn make_call(@noescape cx: &mut Cx, at: Node, op: HostBuiltin, args: []NodeId) Stop!NodeId {
+    let host = cx.host()
+    let decl = decl_of(host.decls, host.symbols, op)?
+    call_host(cx, at, decl, args, TYPE)
 }
 
 // The type the type function `item` is an instance of makes at the body `at`; `None` outside a type

@@ -60,13 +60,20 @@ import syntax.view.BodyView
 import syntax.view.ConstView
 import syntax.view.Decl
 import syntax.view.MemberView
+import types.key.CallConv
 import types.key.CodeKind
+import types.key.Escape
+import types.key.FnKey
 import types.key.FnRef
 import types.key.FnValue
 import types.key.InstanceKey as PoolInstanceKey
+import types.key.NominalKey
+import types.key.NominalKind
+import types.key.Param
 import types.key.TypeId
 import types.key.ValueId
 import types.layout.Sized
+import types.pool.Pool
 
 /// How the run asks to be made again with the function it just named (`Reach.want`).  The
 /// interpreter hands a host's stop back unchanged; `sema.consteval.eval` consumes it.
@@ -212,7 +219,9 @@ pub const QueryHost = struct {
         }
         if self.feature(ctx, made.target, args, stack)? is Some(answer) { return Ok(answer) }
         if self.fact(made.target)? is Some(value) { return Ok(.Value(value)) }
-        if self.builtin(made.target)? is Some(op) { return self.failed_with(ctx, op, args, stack) }
+        if self.builtin(made.target)? is Some(op) {
+            return self.builtin_answer(ctx, op, args, stack)
+        }
         if self.meta_text(ctx, made.target, args, stack)? is Some(answer) { return Ok(answer) }
         Err(ctx.unimplemented("compile-time builtins and reflection"))
     }
@@ -254,6 +263,124 @@ pub const QueryHost = struct {
             Some(site) => Ok(self.locate(ctx, *site)?.at),
             None => Ok(Pos.rel(0, 0)),
         }
+    }
+
+    // Dispatches a host-answered builtin operation: `@compile_error*` or dynamic type builders.
+    fn builtin_answer(
+        self: &QueryHost,
+        ctx: &Ctx,
+        op: HostBuiltin,
+        args: []ValueId,
+        stack: []Site,
+    ) Stop!Answer {
+        match op {
+            .CompileError | .CompileErrorAt => self.failed_with(ctx, op, args, stack),
+            .MakeOpt |
+                .MakeArray |
+                .MakeSlice |
+                .MakeRef |
+                .MakePtr |
+                .MakeErrUnion |
+                .MakeFn |
+                .MakeTuple |
+                .MakeNominal => Ok(.Value(self.make_type(ctx, op, args)?)),
+            .CodeSpan |
+                .CodeToText |
+                .CallerSpan |
+                .CodeToTokens |
+                .CodeKindOf |
+                .CodeAsBinary |
+                .CodeAsCall |
+                .CodeChildren |
+                .CodeTrees => Err(ctx.bug("comptime: a code operation the caller does not answer")),
+        }
+    }
+
+    // Dynamic comptime type construction (`[n]t`, `?t`, `fn(t) ?t`, nominal with captured locals).
+    fn make_type(self: &QueryHost, ctx: &Ctx, op: HostBuiltin, args: []ValueId) Stop!ValueId {
+        let host = self.db.host()
+        let pool = host.pool
+        let ty: TypeId = match op {
+            .MakeOpt => pool.option_of(type_arg(ctx, pool, args, 0)?)?,
+            .MakeArray => pool.array_of(
+                type_arg(ctx, pool, args, 1)?,
+                int_arg(ctx, pool, args, 0)?,
+            )?,
+            .MakeSlice => pool.slice_of(
+                type_arg(ctx, pool, args, 0)?,
+                bool_arg(ctx, pool, args, 1)?,
+            )?,
+            .MakeRef => pool.ref_to(type_arg(ctx, pool, args, 0)?, bool_arg(ctx, pool, args, 1)?)?,
+            .MakePtr => pool.ptr_to(type_arg(ctx, pool, args, 0)?, bool_arg(ctx, pool, args, 1)?)?,
+            .MakeErrUnion => pool.error_union(
+                type_arg(ctx, pool, args, 0)?,
+                type_arg(ctx, pool, args, 1)?,
+            )?,
+            .MakeFn => self.make_fn_type(ctx, args)?,
+            .MakeTuple => self.make_tuple_type(ctx, args)?,
+            .MakeNominal => self.make_nominal_type(ctx, args)?,
+            .CompileError |
+                .CompileErrorAt |
+                .CodeSpan |
+                .CodeToText |
+                .CallerSpan |
+                .CodeToTokens |
+                .CodeKindOf |
+                .CodeAsBinary |
+                .CodeAsCall |
+                .CodeChildren |
+                .CodeTrees => return Err(ctx.bug("comptime: non-type op in make_type")),
+        }
+        pool.intern_value(ctx, host.decls, .Type(ty))
+    }
+
+    fn make_fn_type(self: &QueryHost, ctx: &Ctx, args: []ValueId) Stop!TypeId {
+        let host = self.db.host()
+        let pool = host.pool
+        let result = type_arg(ctx, pool, args, 0)?
+        defer var params = List(Param).init(ctx.alloc())
+        for i in 1..args.len {
+            params.push(Param { ty: type_arg(ctx, pool, args, i)?, escape: Escape.May })?
+        }
+        pool.intern_type(ctx, host.decls, .Fn(FnKey {
+            params: params.as_slice(),
+            result,
+            conv: CallConv.Charmi,
+            variadic: false
+        }))
+    }
+
+    fn make_tuple_type(self: &QueryHost, ctx: &Ctx, args: []ValueId) Stop!TypeId {
+        let host = self.db.host()
+        let pool = host.pool
+        defer var elems = List(TypeId).init(ctx.alloc())
+        for i in 0..args.len { elems.push(type_arg(ctx, pool, args, i)?)? }
+        pool.intern_type(ctx, host.decls, .Tuple(elems.as_slice()))
+    }
+
+    fn make_nominal_type(self: &QueryHost, ctx: &Ctx, args: []ValueId) Stop!TypeId {
+        let host = self.db.host()
+        let pool = host.pool
+        let base = type_arg(ctx, pool, args, 0)?
+        let .Nominal(key) = pool.type_key(base) else {
+            return Err(ctx.bug("comptime: MakeNominal on a non-nominal type"))
+        }
+        let kind: NominalKind = match int_arg(ctx, pool, args, 1)? {
+            0 => .Struct,
+            1 => .Enum,
+            2 => .Union,
+            3 => .Interface,
+            4 => .Distinct,
+            _ => key.kind,
+        }
+        defer var all = List(ValueId).init(ctx.alloc())
+        all.extend_from_slice(key.args)?
+        for i in 2..args.len { all.push(args[i])? }
+        pool.intern_type(ctx, host.decls, .Nominal(NominalKey {
+            kind,
+            decl: key.decl,
+            args: all.as_slice()
+        }))
     }
 
     // `@compile_error(msg)` and `@compile_error_at(at, msg[, help])`: the evaluation fails with C0005.
@@ -495,4 +622,26 @@ fn le_u32(bytes: []u8, at: usize) ?u32 {
     let b2 = *(bytes.get(at + 2)?) as u32
     let b3 = *(bytes.get(at + 3)?) as u32
     Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+fn type_arg(ctx: &Ctx, pool: &Pool, args: []ValueId, i: usize) Stop!TypeId {
+    let val = *(args.get(i) ?? return Err(ctx.bug("comptime: missing type argument")))
+    let .Type(ty) = pool.value_key(val) else {
+        return Err(ctx.bug("comptime: expected type value"))
+    }
+    Ok(ty)
+}
+
+fn int_arg(ctx: &Ctx, pool: &Pool, args: []ValueId, i: usize) Stop!u64 {
+    let val = *(args.get(i) ?? return Err(ctx.bug("comptime: missing integer argument")))
+    let .Int(n) = pool.value_key(val) else {
+        return Err(ctx.bug("comptime: expected integer value"))
+    }
+    Ok(n.bits.truncate(u64))
+}
+
+fn bool_arg(ctx: &Ctx, pool: &Pool, args: []ValueId, i: usize) Stop!bool {
+    let val = *(args.get(i) ?? return Err(ctx.bug("comptime: missing bool argument")))
+    let .Bool(b) = pool.value_key(val) else { return Err(ctx.bug("comptime: expected bool value")) }
+    Ok(b)
 }
