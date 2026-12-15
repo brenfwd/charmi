@@ -22,6 +22,7 @@
 import base.decl.DeclId
 import base.stop.Stop
 import cir.func.Function
+import cir.inst.Operand
 import cir.program.Symbol
 import cir.program.VTable
 import cir.program.needs
@@ -36,8 +37,7 @@ import sema.consteval.tables.default_instance
 import sema.consteval.tables.fillers
 import sema.queries.body.Body
 import sema.queries.body.Code
-import sema.queries.facts.Covered
-import sema.queries.facts.cover_pool
+import sema.queries.facts.ensure_answered_facts
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
 import sema.queries.key.Item
@@ -68,7 +68,6 @@ pub const Reach = linear struct {
     /// The method tables of the views the functions make, by (interface, type).
     tables: List(ViewTable),
     facts: Table,
-    covered: Covered,
     /// A function the evaluation needs has no code because its own check failed (its
     /// diagnostics are its own): the evaluation must not run.
     pub failed: bool,
@@ -88,7 +87,6 @@ pub const Reach = linear struct {
             names: Map(ValueId, usize).init(alloc),
             tables: List(ViewTable).init(alloc),
             facts: Table.init(alloc),
-            covered: Covered.NONE,
             failed: false,
             answers: None,
             wanted: Atomic(u32).init(0),
@@ -115,7 +113,6 @@ pub const Reach = linear struct {
             names,
             tables,
             facts,
-            covered: _,
             failed: _,
             answers: _,
             wanted,
@@ -173,22 +170,126 @@ pub const Reach = linear struct {
             let name = self.roots.get(index) ?? break
             self.register(name.name, .Root(index), name)?
         }
+        let temp = db.ctx().alloc()
+        defer var pending = List(TypeId).init(temp)
+        defer var values = List(ValueId).init(temp)
+        defer var wanted = List(Symbol).init(temp)
         var next: usize = 0
         while next < self.places.len() {
             let function = self.function(db, next)? ?? break
             next += 1
-            self.covered = cover_pool(db, &mut self.facts, self.covered, db.ctx().alloc())?
-            defer var wanted = List(Symbol).init(db.ctx().alloc())
+            self.ensure_function_facts(db, function, &mut pending, &mut values, temp)?
+            wanted.clear()
             needs(db.ctx(), function, &self.types(db), &mut wanted)?
             for symbol in wanted.as_slice() {
                 match symbol {
                     .Function(name) => self.reach(db, name)?,
-                    .Frozen(_) => {},
-                    .VTable(iface, concrete) => self.add_table(db, iface, concrete)?,
+                    .Frozen(object) => {
+                        self.ensure_value_facts(db, object, &mut pending, &mut values, temp)?
+                    },
+                    .VTable(iface, concrete) => {
+                        ensure_answered_facts(db, &mut self.facts, iface, &mut pending, temp)?
+                        ensure_answered_facts(db, &mut self.facts, concrete, &mut pending, temp)?
+                        self.add_table(db, iface, concrete)?
+                    },
                 }
             }
         }
-        self.covered = cover_pool(db, &mut self.facts, self.covered, db.ctx().alloc())?
+        Ok()
+    }
+
+    // Loads the answered nominal facts for every type and constant mentioned in `function`.
+    fn ensure_function_facts(
+        self: &mut Reach,
+        db: &Db(Host),
+        function: &Function,
+        pending: &mut List(TypeId),
+        values: &mut List(ValueId),
+        temp: Allocator,
+    ) Stop!void {
+        for local in function.locals().iter() {
+            ensure_answered_facts(db, &mut self.facts, function.local(local).ty, pending, temp)?
+        }
+        for id in function.insts().iter() {
+            match function.inst(id) {
+                .Call(call) => {
+                    if call.callee is .Indirect(target) {
+                        self.ensure_operands(db, &[target], pending, values, temp)?
+                    }
+                    self.ensure_operands(db, call.args, pending, values, temp)?
+                },
+                .MakeView(view) => {
+                    ensure_answered_facts(db, &mut self.facts, view.concrete, pending, temp)?
+                    self.ensure_operands(db, &[view.arg], pending, values, temp)?
+                },
+                .Assign(v) => self.ensure_operands(db, &[v.src], pending, values, temp)?,
+                .Unary(v) => self.ensure_operands(db, &[v.arg], pending, values, temp)?,
+                .Binary(v) => self.ensure_operands(db, &[v.lhs, v.rhs], pending, values, temp)?,
+                .Cast(v) => self.ensure_operands(db, &[v.arg], pending, values, temp)?,
+                .Aggregate(v) => self.ensure_operands(db, v.args, pending, values, temp)?,
+                .Repeat(v) => self.ensure_operands(db, &[v.arg], pending, values, temp)?,
+                .ViewUpcast(v) => self.ensure_operands(db, &[v.arg], pending, values, temp)?,
+                .Intrinsic(v) => self.ensure_operands(db, v.args, pending, values, temp)?,
+                .Ref(_) |
+                    .RawAddr(_) |
+                    .Slice(_) |
+                    .Len(_) |
+                    .Discriminant(_) |
+                    .ViewConst(_) |
+                    .StorageLive(_) |
+                    .StorageDead(_) |
+                    .Deferred(_) => {},
+            }
+        }
+        Ok()
+    }
+
+    fn ensure_operands(
+        self: &mut Reach,
+        db: &Db(Host),
+        operands: []Operand,
+        pending: &mut List(TypeId),
+        values: &mut List(ValueId),
+        temp: Allocator,
+    ) Stop!void {
+        for operand in operands {
+            if operand is Operand.Const(value) {
+                self.ensure_value_facts(db, value, pending, values, temp)?
+            }
+        }
+        Ok()
+    }
+
+    fn ensure_value_facts(
+        self: &mut Reach,
+        db: &Db(Host),
+        root: ValueId,
+        pending: &mut List(TypeId),
+        values: &mut List(ValueId),
+        temp: Allocator,
+    ) Stop!void {
+        let pool = db.host().pool
+        values.clear()
+        values.push(root)?
+        while values.pop() is Some(value) {
+            ensure_answered_facts(db, &mut self.facts, pool.type_of(value), pending, temp)?
+            match pool.value_key(value) {
+                .Type(ty) => ensure_answered_facts(db, &mut self.facts, ty, pending, temp)?,
+                .Pointer(pointer) => {
+                    if pointer.base is .Frozen(object) { values.push(object)? }
+                },
+                .Slice(slice) => {
+                    if slice.base is .Frozen(object) { values.push(object)? }
+                },
+                .Aggregate(parts) => {
+                    for part in parts.elems { values.push(part)? }
+                },
+                .Case(case) => {
+                    if case.payload is Some(part) { values.push(part)? }
+                },
+                _ => {},
+            }
+        }
         Ok()
     }
 
@@ -219,6 +320,7 @@ pub const Reach = linear struct {
                 if op_of(host.decls, host.symbols, decl)? is Some(_) { return Ok() }
                 if machine_op_of(host.decls, host.symbols, decl) is Some(_) { return Ok() }
                 let sig = db.get(Signature, DeclKey.from(decl))?
+                if sig.is_extern { self.facts.mark_extern(decl)? }
                 if not sig.has_body or is_template(sig) { return Ok() }
                 Item.Decl(decl)
             },

@@ -368,6 +368,25 @@ const RegionKey = struct {
     }
 }
 
+// Maximum nesting depth of compile-time regions inside one item check (e.g. a local `const` or
+// repeat count evaluated inside a `comptime` block).
+const MAX_REGION_DEPTH: usize = 3
+
+// The three region builders of a `Cx`, abandoned cleanly if any allocation fails.
+fn init_region_builders(ctx: &Ctx, tree: Allocator) Stop!(Builder, Builder, Builder) {
+    let r0 = Builder.init(ctx, tree, false)?
+    let r1 = Builder.init(ctx, tree, false) else |stop| {
+        r0.abandon()
+        return Err(stop)
+    }
+    let r2 = Builder.init(ctx, tree, false) else |stop| {
+        r1.abandon()
+        r0.abandon()
+        return Err(stop)
+    }
+    Ok((r0, r1, r2))
+}
+
 /// The state of one check.
 pub const Cx = linear struct {
     queries: &Db(Host),
@@ -383,11 +402,15 @@ pub const Cx = linear struct {
     spelling: Spelling,
     main: Builder,
     region: Builder,
-    in_region: bool,
-    // The locals of the current source bound while a region is checked: its own, as against those of
-    // the code around it, which are run-time values to it.
+    region1: Builder,
+    region2: Builder,
+    region_depth: usize,
+    // The locals of the current source bound while regions are checked, with `region_marks[d]`
+    // holding the start index for nesting depth `d`.
     region_bound: List(scope.LocalId),
-    // What the region being checked is for, in words, and where it is once it runs.
+    region_marks: [MAX_REGION_DEPTH]usize,
+    // What each nested region is for, and where the currently evaluating region is.
+    region_subjects: [MAX_REGION_DEPTH]Subject,
     region_subject: Subject,
     region_at: ?diagnostic.Pos,
     buf: Buf,
@@ -424,11 +447,12 @@ pub const Cx = linear struct {
             sources.deinit()
             return Err(stop)
         }
-        let region = Builder.init(parts.db.ctx(), parts.tree, false) else |stop| {
+        let regions = init_region_builders(parts.db.ctx(), parts.tree) else |stop| {
             main.abandon()
             sources.deinit()
             return Err(stop)
         }
+        let (region, region1, region2) = regions
         Ok(Cx {
             queries: parts.db,
             code: parts.item,
@@ -442,8 +466,12 @@ pub const Cx = linear struct {
             spelling: parts.spelling,
             main,
             region,
-            in_region: false,
+            region1,
+            region2,
+            region_depth: 0,
             region_bound: List(scope.LocalId).init(scratch),
+            region_marks: [0] ** MAX_REGION_DEPTH,
+            region_subjects: [Subject.Block] ** MAX_REGION_DEPTH,
             region_subject: .Block,
             region_at: None,
             buf: Buf.for_decl(scratch, parts.key),
@@ -473,7 +501,7 @@ pub const Cx = linear struct {
     /// (`Host.backing`, where it was built), the diagnostics are copied into `Ends.notes` (the
     /// job's memory), the result's lists into `Ends.keep` (`db.keep()`).
     pub fn finish(@noescape self: &mut Cx, ends: Ends, main: Body) Stop!Finished {
-        if self.in_region { return Err(self.ctx().bug("ctx: a region left open")) }
+        if self.region_depth > 0 { return Err(self.ctx().bug("ctx: a region left open")) }
         let key = self.buf.key() ?? return Err(self.ctx().bug("ctx: diagnostics of no declaration"))
         let failed = self.failed()
         let check = self.check_result(ends.keep, failed)?
@@ -545,8 +573,12 @@ pub const Cx = linear struct {
             spelling: _,
             main,
             region,
-            in_region: _,
+            region1,
+            region2,
+            region_depth: _,
             region_bound,
+            region_marks: _,
+            region_subjects: _,
             region_subject: _,
             region_at: _,
             buf,
@@ -567,6 +599,8 @@ pub const Cx = linear struct {
             free: _,
         } = self
         region.abandon()
+        region1.abandon()
+        region2.abandon()
         region_bound.deinit()
         nominal.deinit()
         shapes.deinit()
@@ -605,7 +639,7 @@ pub const Cx = linear struct {
     pub fn scratch(self: &Cx) Allocator { self.temp }
 
     /// True while a compile-time region is checked.
-    pub fn in_region(self: &Cx) bool { self.in_region }
+    pub fn in_region(self: &Cx) bool { self.region_depth > 0 }
 
     /// True when a diagnostic of severity error was reported or a failure was recorded.
     pub fn failed(self: &Cx) bool { self.failure or self.buf.error_count() > 0 }
@@ -709,16 +743,24 @@ pub const Cx = linear struct {
 
     // ---- the tree
 
-    // The builder records go to: the region's, or the item's.
+    // The builder records go to: the active region's, or the item's.
     fn builder(self: &mut Cx) &mut Builder {
-        if self.in_region { return &mut self.region }
-        &mut self.main
+        match self.region_depth {
+            1 => &mut self.region,
+            2 => &mut self.region1,
+            3 => &mut self.region2,
+            _ => &mut self.main,
+        }
     }
 
-    /// The tree made so far (of the region while one is checked).
+    /// The tree made so far (of the active region while one is checked).
     pub fn tree(self: &Cx) &Tree {
-        if self.in_region { return self.region.tree() }
-        self.main.tree()
+        match self.region_depth {
+            1 => self.region.tree(),
+            2 => self.region1.tree(),
+            3 => self.region2.tree(),
+            _ => self.main.tree(),
+        }
     }
 
     /// Where the record of `at` comes from.
@@ -830,7 +872,7 @@ pub const Cx = linear struct {
     /// generation of the regions' memo.
     pub fn bind(self: &mut Cx, local: scope.LocalId, binding: Binding) Stop!void {
         if binding is .Const(_) { self.generation +%= 1 }
-        if self.in_region { self.region_bound.push(local)? }
+        if self.region_depth > 0 { self.region_bound.push(local)? }
         self.sources.bind(local, binding)
     }
 
@@ -1039,13 +1081,16 @@ pub const Cx = linear struct {
     }
 
     /// Starts the tree of a compile-time region, which `subject` says what is for: a failed
-    /// evaluation is labelled with it.  Regions do not nest: code
-    /// inside a region already runs at compile time, so a `comptime` there is checked as part of it.
+    /// evaluation is labelled with it.  Regions may nest up to `MAX_REGION_DEPTH` levels (e.g. a
+    /// local `const` or repeat count evaluated inside a `comptime` block).
     pub fn enter_region(self: &mut Cx, subject: Subject) Stop!void {
-        if self.in_region { return Err(self.ctx().bug("ctx: a region inside a region")) }
-        self.in_region = true
-        self.region_subject = subject
-        self.region_bound.clear()
+        if self.region_depth >= MAX_REGION_DEPTH {
+            return Err(self.ctx().bug("ctx: compile-time regions nested past the limit"))
+        }
+        let slot = self.region_depth
+        self.region_marks[slot] = self.region_bound.len()
+        self.region_subjects[slot] = subject
+        self.region_depth += 1
         self.copy_sources()
     }
 
@@ -1057,7 +1102,7 @@ pub const Cx = linear struct {
                 ?? return Err(self.ctx().bug("ctx: a source number past the limit"))
             let source = *(self.main.tree().source(id)
                 ?? return Err(self.ctx().bug("ctx: a source the tree lacks")))
-            self.region.expansion(source)?
+            self.builder().expansion(source)?
         }
         Ok()
     }
@@ -1072,26 +1117,45 @@ pub const Cx = linear struct {
     /// True when the local `local` of the current source belongs to the code around the region being
     /// checked: to the region it is a run-time value.
     pub fn is_outside_region(self: &Cx, local: scope.LocalId) bool {
-        if not self.in_region { return false }
-        for each in self.region_bound.as_slice() { if each == local { return false } }
+        if self.region_depth == 0 or self.region_depth > MAX_REGION_DEPTH { return false }
+        let start = self.region_marks[self.region_depth - 1]
+        let slice = self.region_bound.as_slice()
+        let bound = slice.slice(start, slice.len) ?? return true
+        for each in bound { if each == local { return false } }
         true
     }
 
     /// Finishes the region at `at` with `main` as its body and evaluates it.  A region whose
     /// check failed is not evaluated.
     pub fn leave_region(self: &mut Cx, at: Node, main: Body) Stop!Evaluated {
-        if not self.in_region { return Err(self.ctx().bug("ctx: no region to leave")) }
-        self.in_region = false
-        let lowerable = self.region.tree().lowerable()
-        self.region_at = Some(self.pos(at))
-        let tree = self.region.finish_next(main, self.tree_memory)?
+        if self.region_depth == 0 or self.region_depth > MAX_REGION_DEPTH {
+            return Err(self.ctx().bug("ctx: no region to leave"))
+        }
+        let slot = self.region_depth - 1
+        self.region_depth = slot
+        self.region_bound.truncate(self.region_marks[slot])
+        let lowerable = match slot {
+            0 => self.region.tree().lowerable(),
+            1 => self.region1.tree().lowerable(),
+            _ => self.region2.tree().lowerable(),
+        }
+        let tree = match slot {
+            0 => self.region.finish_next(main, self.tree_memory)?,
+            1 => self.region1.finish_next(main, self.tree_memory)?,
+            _ => self.region2.finish_next(main, self.tree_memory)?,
+        }
         if not lowerable {
             tree.deinit()
             return Ok(.Failed)
         }
+        let prev_at = self.region_at
+        let prev_subject = self.region_subject
+        self.region_at = Some(self.pos(at))
+        self.region_subject = self.region_subjects[slot]
         let evaluator = self.evaluator
         let outcome = evaluator.eval(self, tree)
-        self.region_at = None
+        self.region_at = prev_at
+        self.region_subject = prev_subject
         let outcome = outcome?
         self.evaluated.insert(self.region_key(at), outcome)?
         Ok(outcome)

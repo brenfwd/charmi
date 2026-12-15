@@ -10,13 +10,24 @@
 import base.stop.Stop
 import diag.codes.Code
 import diag.diagnostic.Builder
+import index.scope.LocalId as ScopeLocal
+import sema.body.block.type_of
+import sema.body.reflect_rows.fields_of
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
 import sema.errset.shape.case_node
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.type_of_decl.TypeOfDecl
 import sema.tt.ids.NodeId
+import sema.tt.node.Agg
+import sema.tt.node.Aggregate
+import sema.tt.node.Part
 import syntax.tree.Node
+import syntax.view.ClosureView
+import types.key.ERROR
 import types.key.TypeId
+import types.key.ValueId
 
 // The places of the parts of a `std.meta.Variant` row (`reflect_rows.variant_row`).
 const PAYLOAD_PART: usize = 1
@@ -62,6 +73,75 @@ fn row_of(@noescape cx: &mut Cx, node: NodeId) ?Row {
     let .Bool(has_payload) = pool.value_key(parts.elems[HAS_PAYLOAD_PART]) else { return None }
     let .Int(tag) = pool.value_key(parts.elems[TAG_PART]) else { return None }
     Some(Row { owner, tag: tag.bits.truncate(u32), payload, has_payload })
+}
+
+/// `std.meta.build.build(P, fn (comptime f) { .. })` at `at`, converted to `want` (spec 3.2):
+/// expands the closure's body once per field of struct `P` in the enclosing function's scope.
+pub fn build_struct(@noescape cx: &mut Cx, at: Node, args: []Node, want: Expect) Stop!NodeId {
+    if cx.mode().is_template() { return cx.unknown_node(at) }
+    if args.len != 2 {
+        return misused_build(
+            cx,
+            at,
+            "`build(P, fn (comptime f) { .. })` takes a struct type and a closure",
+        )
+    }
+    let ty = type_of(cx, args[0])?
+    if ty == ERROR { return cx.error_node(at) }
+    let .Struct(shape) = cx.db().get(TypeOfDecl, QueryType.from(ty))?.shape else {
+        return misused_build(cx, args[0], "not a struct type")
+    }
+    let Some((param, body)) = builder_closure(cx, args[1]) else {
+        return misused_build(cx, args[1], "not a one-parameter closure written in place")
+    }
+    defer var rows = List(ValueId).init(cx.scratch())
+    if not field_rows(cx, ty, &mut rows)? { return cx.error_node(at) }
+    defer var parts = List(Part).init(cx.scratch())
+    for (slot, field) in shape.fields.enumerate() {
+        let row = *(rows.get(slot) ?? return cx.error_node(at))
+        cx.bind(param, .Const(row))?
+        let value = cx.value(body, Expect.init(field.ty, Why.rule(.Field)))?
+        parts.push(Part { slot: slot.truncate(u32), value })?
+    }
+    let made = cx.node(ty, at, .Aggregate(Aggregate { kind: Agg.Struct, parts: parts.as_slice() }))?
+    cx.convert(made, want)
+}
+
+// The single parameter local and body of the closure literal `at`.
+fn builder_closure(cx: &Cx, at: Node) ?(ScopeLocal, Node) {
+    let view = ClosureView.from(cx.source().syntax, at)?
+    if view.is_type() { return None }
+    let body = view.body()?
+    let params = view.params()?
+    var iter = params.iter()
+    let first = iter.next()?
+    if iter.next() is Some(_) { return None }
+    let local = cx.declared(first)?
+    Some((local, body))
+}
+
+// Appends the frozen `std.meta.Field` row values for struct `ty` into `out`.
+fn field_rows(@noescape cx: &mut Cx, ty: TypeId, out: &mut List(ValueId)) Stop!bool {
+    let Some(typed) = fields_of(cx, ty)? else { return Ok(false) }
+    let pool = cx.pool()
+    let .Slice(slice) = pool.value_key(typed.value) else { return Ok(false) }
+    if slice.len == 0 { return Ok(true) }
+    let .Frozen(obj) = slice.base else { return Ok(false) }
+    let .Aggregate(agg) = pool.value_key(obj) else { return Ok(false) }
+    out.extend_from_slice(agg.elems)?
+    Ok(true)
+}
+
+fn misused_build(@noescape cx: &mut Cx, at: Node, label: []u8) Stop!NodeId {
+    let made = Builder.init(
+        cx.scratch(),
+        Code.MisusedReflectiveBuild,
+        cx.pos(at),
+        label,
+        "`build(P, fn (comptime f) { .. })` takes a struct type and a one-parameter closure",
+    )
+    cx.report(made.finish())
+    cx.error_node(at)
 }
 
 fn misused(@noescape cx: &mut Cx, at: Node, label: []u8) Stop!NodeId {

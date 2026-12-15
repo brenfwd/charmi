@@ -39,7 +39,9 @@ import std.mem
 import std.mem.Order
 
 /// The most differences one term takes part in on each side.
-pub const ROW_MAX: usize = 16
+pub const ROW_MAX: usize = 32
+/// The most differences one fact keeps across all terms (caps join work on huge functions).
+pub const MAX_DIFFS: usize = 1024
 /// How many widenings of one fact move its bounds to thresholds before they go to the type's.
 pub const WIDEN_STEPS: u32 = 8
 
@@ -343,7 +345,7 @@ pub const Fact = linear struct {
         match self.find_diff(x, y) {
             .Found(index) => if self.diffs.get_mut(index) is Some(d) { d.c = d.c.min(c) },
             .Insert(index) => {
-                if self.row_full(x, y) { return Ok() }
+                if self.diffs.len() >= MAX_DIFFS or self.row_full(x, y) { return Ok() }
                 insert_at(&mut self.diffs, index, Diff { x, y, c })?
             },
         }
@@ -429,50 +431,100 @@ pub const Fact = linear struct {
     }
 
     fn join_intervals(self: &mut Fact, terms: &Terms, a: &Fact, b: &Fact) Stop!void {
-        for bound in a.ivals.as_slice() {
-            let other = b.interval(terms, bound.term)
-            self.store(terms, bound.term, bound.ival.hull(&other))?
-        }
-        for bound in b.ivals.as_slice() {
-            if a.find_ival(bound.term) is .Found(_) { continue }
-            let other = a.interval(terms, bound.term)
-            self.store(terms, bound.term, bound.ival.hull(&other))?
+        let xs = a.ivals.as_slice()
+        let ys = b.ivals.as_slice()
+        var i: usize = 0
+        var j: usize = 0
+        while i < xs.len and j < ys.len {
+            let bx = xs[i]
+            let by = ys[j]
+            match order(bx.term.raw(), by.term.raw()) {
+                .Less => { i += 1 },
+                .Greater => { j += 1 },
+                .Equal => {
+                    let joined = bx.ival.hull(&by.ival)
+                    if not joined.eq(&terms.range(bx.term)) {
+                        self.ivals.push(Bound { term: bx.term, ival: joined })?
+                    }
+                    i += 1
+                    j += 1
+                },
+            }
         }
         Ok()
     }
 
     fn join_diffs(self: &mut Fact, terms: &Terms, a: &Fact, b: &Fact) Stop!void {
-        for d in a.diffs.as_slice() { self.join_pair(terms, a, b, d.x, d.y)? }
-        for d in b.diffs.as_slice() {
-            if a.find_diff(d.x, d.y) is .Found(_) { continue }
-            self.join_pair(terms, a, b, d.x, d.y)?
-        }
-        Ok()
-    }
-
-    // Keeps `x - y <= max` of the two sides' bounds, when the joined intervals do not imply it.
-    fn join_pair(
-        self: &mut Fact,
-        terms: &Terms,
-        a: &Fact,
-        b: &Fact,
-        x: TermId,
-        y: TermId,
-    ) Stop!void {
-        let c = a.diff_bound(terms, x, y).max(b.diff_bound(terms, x, y))
-        let implied = self.interval(terms, x).hi.sub(self.interval(terms, y).lo)
-        if implied.le(c) or c.is_inf() { return Ok() }
-        match self.find_diff(x, y) {
-            .Found(index) => if self.diffs.get_mut(index) is Some(d) { d.c = c },
-            .Insert(index) => insert_at(&mut self.diffs, index, Diff { x, y, c })?,
+        let xs = a.diffs.as_slice()
+        let ys = b.diffs.as_slice()
+        var i: usize = 0
+        var j: usize = 0
+        var last_x: ?TermId = None
+        var x_count: usize = 0
+        while self.diffs.len() < MAX_DIFFS {
+            let (x, y, c) = if i < xs.len and j < ys.len {
+                let da = xs[i]
+                let db = ys[j]
+                match diff_order(da, db) {
+                    .Less => {
+                        i += 1
+                        (da.x, da.y, da.c.max(b.diff_bound(terms, da.x, da.y)))
+                    },
+                    .Greater => {
+                        j += 1
+                        (db.x, db.y, a.diff_bound(terms, db.x, db.y).max(db.c))
+                    },
+                    .Equal => {
+                        i += 1
+                        j += 1
+                        (da.x, da.y, da.c.max(db.c))
+                    },
+                }
+            } else if i < xs.len {
+                let da = xs[i]
+                i += 1
+                (da.x, da.y, da.c.max(b.diff_bound(terms, da.x, da.y)))
+            } else if j < ys.len {
+                let db = ys[j]
+                j += 1
+                (db.x, db.y, a.diff_bound(terms, db.x, db.y).max(db.c))
+            } else {
+                break
+            }
+            if last_x != Some(x) {
+                last_x = Some(x)
+                x_count = 0
+            }
+            if x_count >= ROW_MAX or c.is_inf() { continue }
+            let implied = self.interval(terms, x).hi.sub(self.interval(terms, y).lo)
+            if implied.le(c) { continue }
+            self.diffs.push(Diff { x, y, c })?
+            x_count += 1
         }
         Ok()
     }
 
     fn join_conds(self: &mut Fact, a: &Fact, b: &Fact) Stop!void {
-        for c in a.conds.as_slice() {
-            let other = b.cond(c.term) ?? continue
-            self.set_cond(c.term, c.on_true.join(other.on_true), c.on_false.join(other.on_false))?
+        let xs = a.conds.as_slice()
+        let ys = b.conds.as_slice()
+        var i: usize = 0
+        var j: usize = 0
+        while i < xs.len and j < ys.len {
+            let cx = xs[i]
+            let cy = ys[j]
+            match order(cx.term.raw(), cy.term.raw()) {
+                .Less => { i += 1 },
+                .Greater => { j += 1 },
+                .Equal => {
+                    let on_true = cx.on_true.join(cy.on_true)
+                    let on_false = cx.on_false.join(cy.on_false)
+                    if not (on_true is .Nothing and on_false is .Nothing) {
+                        self.conds.push(Cond { term: cx.term, on_true, on_false })?
+                    }
+                    i += 1
+                    j += 1
+                },
+            }
         }
         Ok()
     }
@@ -572,6 +624,10 @@ fn keep_if(comptime T: type, list: &mut List(T), comptime F: fn(&T) bool, keep: 
         kept += 1
     }
     list.truncate(kept)
+}
+
+fn diff_order(a: Diff, b: Diff) Order {
+    if a.x != b.x { order(a.x.raw(), b.x.raw()) } else { order(a.y.raw(), b.y.raw()) }
 }
 
 fn order(a: u32, b: u32) Order {

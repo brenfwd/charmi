@@ -123,7 +123,9 @@ pub fn binary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Binary) Stop!void {
         },
         .Mul | .MulWrap => {
             if v.op == .Mul and lower_ops.overflow_traps(l, ctx, id)? {
-                return Err(ctx.unimplemented("lir.lower: a 128-bit product that traps"))
+                let (res, flag, _) = product(l, a, b, signed)?
+                lower_check.check(l, ctx, .Overflow, .Ne, flag, .Imm(0))?
+                return store_words(l, ctx, v.dst, res)
             }
             multiply(l, a, b)?
         },
@@ -600,9 +602,11 @@ fn product(l: &mut Lower, a: Words, b: Words, signed: bool) Stop!(Words, VReg, V
 /// Lowers an integer method of CIR's second intrinsic table on 128-bit integers.
 pub fn int_op(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
     let a_operand = lower_intrinsic.arg(ctx, v, 0)?
-    let signed = signed_of(l, ctx, lower_mem.operand_type(l, ctx, a_operand)?)?
+    let b_operand = lower_intrinsic.arg(ctx, v, 1)?
+    let ty = lower_mem.operand_type(l, ctx, a_operand)?
+    let signed = signed_of(l, ctx, ty)?
     let a = words(l, ctx, a_operand)?
-    let b = words(l, ctx, lower_intrinsic.arg(ctx, v, 1)?)?
+    let b = words(l, ctx, b_operand)?
     let out = lower_intrinsic.dst(ctx, v)?
     match v.op {
         .IntAddUnchecked => store_words(l, ctx, out, chained(l, .AddCarry, a, b)?),
@@ -633,11 +637,76 @@ pub fn int_op(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
             }
             store_words(l, ctx, out, choose(l, flag, past, result)?)
         },
-        .IntCheckedDiv | .IntCheckedRem => Err(
-            ctx.unimplemented("lir.lower: a checked 128-bit division or remainder"),
+        .IntCheckedDiv | .IntCheckedRem => checked_divide(
+            l,
+            ctx,
+            v.op == .IntCheckedDiv,
+            a_operand,
+            b_operand,
+            a,
+            b,
+            ty,
+            signed,
+            out,
         ),
         _ => Err(ctx.bug("lir.lower: an intrinsic that is no integer method")),
     }
+}
+
+// `checked_div` and `checked_rem` on 128-bit integers: `None` on division by zero or signed
+// `MIN / -1`, else `Some(result)` from the support library.
+fn checked_divide(
+    l: &mut Lower,
+    ctx: &Ctx,
+    is_div: bool,
+    a_operand: &Operand,
+    b_operand: &Operand,
+    a: Words,
+    b: Words,
+    ty: TypeId,
+    signed: bool,
+    out: PlaceId,
+) Stop!void {
+    let b_or = l.b.binary(.Or, b.low, .Reg(b.high))?
+    let zero_div = l.b.cmp_set(.I8, .Eq, b_or, .Imm(0))?
+    let bad = if signed {
+        let low_min = l.b.cmp_set(.I8, .Eq, a.low, .Imm(0))?
+        let min_hi = l.b.iconst(.I64, i64.MIN)?
+        let high_min = l.b.cmp_set(.I8, .Eq, a.high, .Reg(min_hi))?
+        let a_min = l.b.binary(.And, low_min, .Reg(high_min))?
+        let low_neg1 = l.b.cmp_set(.I8, .Eq, b.low, .Imm(-1))?
+        let high_neg1 = l.b.cmp_set(.I8, .Eq, b.high, .Imm(-1))?
+        let b_neg1 = l.b.binary(.And, low_neg1, .Reg(high_neg1))?
+        let ovf = l.b.binary(.And, a_min, .Reg(b_neg1))?
+        l.b.binary(.Or, zero_div, .Reg(ovf))?
+    } else {
+        zero_div
+    }
+    let none_block = l.b.block()?
+    let ok_block = l.b.block()?
+    let done_block = l.b.block()?
+    l.b.cmp_branch(.Ne, bad, .Imm(0), none_block, ok_block)?
+    l.b.begin(none_block)?
+    let one = l.b.iconst(.I8, 1)?
+    _ = lower_checked.write_tag(l, ctx, out, one)?
+    l.b.jump(done_block)?
+    l.b.begin(ok_block)?
+    let zero = l.b.iconst(.I8, 0)?
+    let payload = lower_checked.write_tag(l, ctx, out, zero)?
+    let name = match (is_div, signed) {
+        (true, true) => runtime.DIV_I128,
+        (true, false) => runtime.DIV_U128,
+        (false, true) => runtime.REM_I128,
+        (false, false) => runtime.REM_U128,
+    }
+    let a_val = lower_mem.read(l, ctx, a_operand)?
+    let b_val = lower_mem.read(l, ctx, b_operand)?
+    let params = [Param { ty, escape: Escape.May }, Param { ty, escape: Escape.May }]
+    let fn_ty = lower_call.c_fn_type(l, ctx, &params, ty)?
+    let named = Named { name: ctx.symbols.intern(name)?, linkage: .Foreign }
+    lower_call.call_values(l, ctx, named, fn_ty, &[a_val, b_val], payload)?
+    l.b.jump(done_block)?
+    l.b.begin(done_block)
 }
 
 // Writes `Some(result)`, or `None` when `flag` is 1, to the option `out`.

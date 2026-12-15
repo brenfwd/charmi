@@ -26,6 +26,7 @@
 // compiler's.  Its N0102 also labels the field in the other file: that label is left out, so that
 // a diagnostic of this item depends on no other file's text.
 
+import base.decl.DeclId
 import base.stop.Stop
 import base.sym.Sym
 import cir.inst.BorrowKind
@@ -48,11 +49,15 @@ import sema.body.words.type_text
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
+import sema.generic.instance.comptime_param_type
 import sema.queries.const_value.ConstKey
 import sema.queries.const_value.ConstValue
+import sema.queries.key.DeclKey
 import sema.queries.key.TypeKey as QueryType
 import sema.queries.member.MemberKey
+import sema.queries.signature.Signature
 import sema.queries.type_of_decl.TypeOfDecl
+import sema.resolve.member.view_order
 import sema.resolve.near.Nearest
 import sema.resolve.report.REFLECTION_HELP
 import sema.resolve.visible.field_visible
@@ -79,6 +84,7 @@ import types.key.ERROR
 import types.key.F64
 import types.key.I32
 import types.key.TypeId
+import types.key.ValueId
 import types.key.ValueId
 import types.key.ValueKey
 import types.pool.Pool
@@ -966,8 +972,86 @@ pub fn type_member(
     let found = cx.member(MemberKey { ty, name: sym, on_type: true, called: false })?
     match found.found {
         .Assoc(decl) | .Method(decl) => decl_value(cx, at, decl, Some(ty), want),
-        _ => case_value(cx, at, ty, name, want, false),
+        _ => {
+            if default_bound_const(cx, at, sym, want)? is Some(node) { return Ok(node) }
+            case_value(cx, at, ty, name, want, false)
+        },
     }
+}
+
+// Finds the interface bound of comptime type parameter `base_sym` on `owner` (whose comptime
+// arguments start at `arg_offset` in `args`), or `None` if `owner` has no such parameter.
+fn param_interface_bound(
+    @noescape cx: &mut Cx,
+    owner: DeclId,
+    args: []ValueId,
+    arg_offset: usize,
+    base_sym: Sym,
+) Stop!?TypeId {
+    if cx.host().decl_map.kind(owner) != Some(.Fn) { return Ok(None) }
+    let sig = cx.db().get(Signature, DeclKey.from(owner))?
+    var ct_seen: usize = 0
+    for (i, param) in sig.params.enumerate() {
+        if not param.is_comptime { continue }
+        if param.name == Some(base_sym) {
+            return Ok(
+                match param.ty {
+                    Some(t) => Some(t),
+                    None => Some(
+                        comptime_param_type(
+                            cx.db(),
+                            owner,
+                            args.slice(0, arg_offset + ct_seen) ?? &[],
+                            i,
+                        )?,
+                    ),
+                },
+            )
+        }
+        ct_seen += 1
+    }
+    Ok(None)
+}
+
+// A default associated constant inherited from the interface bound of a comptime type parameter
+// (`P.JOINS_BEFORE_WIDEN` when `P: Problem(Fact)` and the concrete type omits the constant).
+fn default_bound_const(@noescape cx: &mut Cx, at: Node, sym: Sym, want: Expect) Stop!?NodeId {
+    let .Instance(inst) = cx.item() else { return Ok(None) }
+    let syn = cx.source().syntax
+    let Some(view) = FieldView.from(syn, at) else { return Ok(None) }
+    let Some(base) = view.base() else { return Ok(None) }
+    if syn.kind(base) != .Name { return Ok(None) }
+    let base_sym = token_symbol(cx, syn.main_token(base))?
+    let host = cx.host()
+    let key = host.pool.instance_key(inst)
+    var total_ct: usize = 0
+    if host.decl_map.kind(key.template) == Some(.Fn) {
+        let sig = cx.db().get(Signature, DeclKey.from(key.template))?
+        for param in sig.params { if param.is_comptime { total_ct += 1 } }
+    }
+    let base_offset = if key.args.len >= total_ct { key.args.len - total_ct } else { 0 }
+    var bound_ty = param_interface_bound(cx, key.template, key.args, base_offset, base_sym)?
+    if bound_ty is None and base_offset > 0 {
+        if host.decls.parent(key.template) is Some(owner) {
+            bound_ty = param_interface_bound(cx, owner, key.args, 0, base_sym)?
+        }
+    }
+    let Some(iface) = bound_ty else { return Ok(None) }
+    let .Nominal(n) = host.pool.type_key(iface) else { return Ok(None) }
+    if n.kind != .Interface { return Ok(None) }
+    defer var order = List(TypeId).init(cx.scratch())
+    view_order(cx.db(), iface, &mut order)?
+    for each in order.as_slice() {
+        let decl = cx.db().get(TypeOfDecl, QueryType.from(each))?
+        let .Interface(shape) = decl.shape else { continue }
+        for constant in shape.consts {
+            if constant.name == sym and constant.default is Some(val) {
+                let made = cx.node(constant.ty, at, .Const(Const { value: val, decl: None }))?
+                return Ok(Some(cx.convert(made, want)?))
+            }
+        }
+    }
+    Ok(None)
 }
 
 // The enum `want` asks for, through its options.

@@ -87,6 +87,8 @@ import sema.tt.node.Deref
 import sema.tt.node.Field
 import sema.tt.node.Index
 import sema.tt.node.Load
+import sema.tt.node.Node as TtNode
+import sema.tt.node.Payload
 import sema.tt.node.RawAddr
 import sema.tt.node.SliceOf
 import sema.tt.node.Static
@@ -143,15 +145,32 @@ pub fn field_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
 }
 
 // The place `place` of expression `at` read as a value converted to `want`: a `&mut` read where a
-// `&mut` is wanted is reborrowed, anything else is loaded.
+// `&mut` is wanted is reborrowed, a borrowed `dyn` view read where a borrowed `dyn` view is wanted
+// is reborrowed, and anything else is loaded.
 fn place_value(@noescape cx: &mut Cx, at: Node, place: NodeId, want: Expect) Stop!NodeId {
     if reborrows(cx, place, want) {
         let pointee = through_derefs(cx, at, place, 1)?
         let borrow = borrow_of(cx, at, pointee, BorrowKind.Reserved, true)?
         return cx.convert(borrow, want)
     }
+    if reborrows_view(cx, place, want) {
+        let ty = cx.tree().ty(place)
+        let read = cx.node(ty, at, .Load(Load { place, mode: .Copy }))?
+        return cx.convert(read, want)
+    }
     let read = load(cx, at, place)?
     cx.convert(read, want)
+}
+
+// Whether `place` is a borrowed `dyn` view or `[]mut T` slice read where a matching view/slice is
+// wanted (reborrowed rather than moved out from behind a reference).
+fn reborrows_view(@noescape cx: &Cx, place: NodeId, want: Expect) bool {
+    let Some(target) = want.ty else { return false }
+    let held = cx.pool().type_key(cx.tree().ty(place))
+    let wanted = cx.pool().type_key(target)
+    if held is .Dyn(h) and wanted is .Dyn(w) { return h.mode != .Linear and w.mode != .Linear }
+    if held is .Slice(h) and wanted is .Slice(w) { return h.mutable and h.of == w.of }
+    false
 }
 
 // Whether the field or element `place`, a `&mut`, is read where a `&mut` is wanted: it is reborrowed
@@ -441,8 +460,9 @@ fn sequence_field(
     let slice = match cx.pool().type_key(owner_ty) {
         .Array(array) => {
             let slice_ty = cx.pool().slice_of(array.of, false)?
+            let target = frozen(cx, owner)?
             cx.node(slice_ty, at, .SliceOf(SliceOf {
-                place: owner,
+                place: target,
                 lo: None,
                 hi: None,
                 kind: .Shared,
@@ -454,10 +474,9 @@ fn sequence_field(
     cx.node(ty, at, .Convert(Convert { conv: .Cast(.SliceToPtr), operand: slice, implicit: false }))
 }
 
-// The length of the frozen slice `owner` when compile-time code reads it: a region folds it, so that
-// `xs.len` of a reflected slice (`E.variants.len`) is a number the types around it can name.
+// The length of the frozen slice `owner` when known at compile time: folding `E.variants.len`
+// keeps compile-time-only slices (`[]std.meta.Variant`) out of runtime CIR and lets types name it.
 fn constant_len(cx: &Cx, owner: NodeId) ?u64 {
-    if not (cx.in_region() or cx.mode() == Mode.Const) { return None }
     var node = owner
     while cx.tree().node(node) is .Temp(inner) { node = inner }
     if cx.tree().node(node) is .Convert(widened) and widened.conv == .Cast(.ArrayToSlice) {
@@ -681,7 +700,8 @@ fn slice_value(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
     if fails(cx, lo) or fails(cx, hi) { return cx.error_node(at) }
     let ty = cx.pool().slice_of(sequence.element, sequence.exclusive)?
     let kind = if sequence.exclusive { BorrowKind.Exclusive } else { BorrowKind.Shared }
-    cx.node(ty, at, .SliceOf(SliceOf { place: sequence.place, lo, hi, kind, inclusive }))
+    let target = if sequence.exclusive { sequence.place } else { frozen(cx, sequence.place)? }
+    cx.node(ty, at, .SliceOf(SliceOf { place: target, lo, hi, kind, inclusive }))
 }
 
 // True for a bound whose check failed.
@@ -839,8 +859,7 @@ pub fn deref_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId 
 /// `*p` read as a value, converted to `want`.
 pub fn deref_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     let place = deref_place(cx, at, .Read)?
-    let read = load(cx, at, place)?
-    cx.convert(read, want)
+    place_value(cx, at, place, want)
 }
 
 // T0006: a dereference of a value that is no reference or pointer.
@@ -947,7 +966,51 @@ pub fn borrow_of(
 
 // The frozen object of a constant given storage (`Temp` of a `Const`: a named constant, a
 // literal), as a `Static`, a compile-time number in its default type; any other place as it is.
+// Promotes a `.Temp(.Const)` root of `place` (walking through field, index and payload
+// projections) to a `.Static` frozen object so `&CONST[i]` borrows read-only data instead of a
+// stack copy.
 fn frozen(@noescape cx: &mut Cx, place: NodeId) Stop!NodeId {
+    defer var chain = List(NodeId).init(cx.scratch())
+    var cur = place
+    loop {
+        match cx.tree().node(cur) {
+            .Field(f) => {
+                chain.push(cur)?
+                cur = f.base
+            },
+            .Index(i) => {
+                chain.push(cur)?
+                cur = i.base
+            },
+            .Payload(p) => {
+                chain.push(cur)?
+                cur = p.base
+            },
+            _ => break,
+        }
+    }
+    let root = freeze_temp(cx, cur)?
+    if root == cur { return Ok(place) }
+    var rebuilt = root
+    while chain.pop() is Some(step) {
+        let ty = cx.tree().ty(step)
+        let next = match cx.tree().node(step) {
+            .Field(f) => TtNode.Field(Field { base: rebuilt, index: f.index }),
+            .Index(i) => TtNode.Index(Index { base: rebuilt, index: i.index }),
+            .Payload(p) => {
+                TtNode.Payload(Payload { base: rebuilt, variant: p.variant, index: p.index })
+            },
+            _ => return Ok(place),
+        }
+        rebuilt = match syntax_of(cx, step) {
+            Some(at) => cx.node(ty, at, next)?,
+            None => cx.made(ty, next)?,
+        }
+    }
+    Ok(rebuilt)
+}
+
+fn freeze_temp(@noescape cx: &mut Cx, place: NodeId) Stop!NodeId {
     let .Temp(value) = cx.tree().node(place) else { return Ok(place) }
     if not (cx.tree().node(value) is .Const(_)) { return Ok(place) }
     let settled = with_default(cx, value)?

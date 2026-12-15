@@ -178,10 +178,17 @@ fn each(@noescape cx: &mut Cx, at: Node, p: &Parts) Stop!NodeId {
     let looped = match cx.pool().type_key(target) {
         .Array(array) => {
             let holder = anchor(cx, p.source, place, derefs, &mut stmts)?
-            sequence(cx, at, p, holder, array.of, &mut stmts)?
+            if p.access == .Read and
+                cx.is_linear(array.of)? and
+                cx.tree().node(holder) is .Local(_) and
+                array.len <= 64 {
+                unroll_linear_array(cx, at, p, holder, array.of, array.len, &mut stmts)?
+            } else {
+                sequence(cx, at, p, holder, array.of, &mut stmts)?
+            }
         },
         .Slice(slice) => {
-            let holder = anchor(cx, p.source, place, derefs, &mut stmts)?
+            let holder = anchor_slice(cx, p.source, place, derefs, slice.mutable, &mut stmts)?
             sequence(cx, at, p, holder, slice.of, &mut stmts)?
         },
         .Code(.Tokens) => {
@@ -239,6 +246,25 @@ fn anchor(
     through_derefs(cx, at, base, derefs)
 }
 
+// Anchors a slice expression into a hidden local when it is not already a plain local (e.g.
+// `self.function.place(p).path`), so the loop evaluates it once and range analysis sees one local.
+fn anchor_slice(
+    @noescape cx: &mut Cx,
+    at: Node,
+    place: NodeId,
+    derefs: u32,
+    mutable: bool,
+    stmts: &mut List(NodeId),
+) Stop!NodeId {
+    let holder = anchor(cx, at, place, derefs, stmts)?
+    if mutable or cx.tree().node(holder) is .Local(_) { return Ok(holder) }
+    let ty = cx.tree().ty(holder)
+    let value = load(cx, at, holder)?
+    let kept = hidden(cx, at, ty, false)?
+    stmts.push(cx.made(VOID, .Let(Let { local: kept, init: value }))?)?
+    cx.node(ty, at, .Local(kept))
+}
+
 // A local the checker makes.
 fn hidden(@noescape cx: &mut Cx, at: Node, ty: TypeId, mutable: bool) Stop!LocalId {
     let origin = cx.origin(at)
@@ -250,6 +276,32 @@ fn hidden(@noescape cx: &mut Cx, at: Node, ty: TypeId, mutable: bool) Stop!Local
         kind: .Hidden,
         mutable
     })
+}
+
+// Unrolls `for x in arr` over an owned local `[N]L` array of linear elements into `N` constant-
+// index moves so linearity analysis sees every element `0..N` consumed once.
+fn unroll_linear_array(
+    @noescape cx: &mut Cx,
+    at: Node,
+    p: &Parts,
+    holder: NodeId,
+    element: TypeId,
+    len: u64,
+    stmts: &mut List(NodeId),
+) Stop!NodeId {
+    for i in 0..len {
+        let index = usize_node(cx, p.source, i as u128)?
+        let slot = cx.node(element, p.source, .Index(Index { base: holder, index }))?
+        let item = cx.node(element, at, .Load(Load { place: slot, mode: .Move }))?
+        defer var round = List(NodeId).init(cx.scratch())
+        bind_round(cx, at, p, Round { item, item_ty: element, number: Some(index) }, &mut round)?
+        let body = cx.block(p.body, Expect.init(VOID, Why.rule(.Tail)))?
+        round.push(body)?
+        stmts.push(
+            cx.made(VOID, .Block(Block { stmts: round.as_slice(), tail: None, is_unsafe: false }))?,
+        )?
+    }
+    cx.node(VOID, at, .Block(Block { stmts: &[], tail: None, is_unsafe: false }))
 }
 
 // The loop over the elements of the array or slice place `holder`.
@@ -307,8 +359,14 @@ fn element_item(
     if p.access is .Borrow(kind) {
         return borrow_of(cx, p.source, place, kind, true)
     }
-    // An element that is not copyable is lent, not moved out of the sequence.
+    // An element that is not copyable is lent, unless the sequence is an owned local array of
+    // linear elements (`for x in arr`), which consumes each element by value.
     if not cx.is_copyable(element)? {
+        if cx.is_linear(element)? and
+            cx.pool().type_key(cx.tree().ty(holder)) is .Array(_) and
+            cx.tree().node(holder) is .Local(_) {
+            return cx.node(element, at, .Load(Load { place, mode: .Move }))
+        }
         return borrow_of(cx, p.source, place, BorrowKind.Shared, true)
     }
     load(cx, at, place)

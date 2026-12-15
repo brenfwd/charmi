@@ -28,6 +28,7 @@ import cir.inst.Branch
 import cir.inst.Callee
 import cir.inst.Inst
 import cir.inst.Operand
+import cir.inst.Projection
 import cir.inst.SwitchCase
 import cir.runs.grouped
 import cir.types.Types
@@ -86,7 +87,7 @@ pub const Tracked = linear struct {
             none_edge: List(?NoneEdge).init(alloc),
         }
         errdefer tracked.deinit()
-        tracked.number(ctx, paths, types)?
+        tracked.number(ctx, function, paths, types)?
         tracked.index(ctx, function, paths)?
         defer var refs = ref_places(ctx, function)?
         for id in function.insts().iter() {
@@ -165,7 +166,13 @@ pub const Tracked = linear struct {
     }
 
     // Counts the linear and the option paths before each path.
-    fn number(self: &mut Tracked, ctx: &Ctx, paths: &Paths, types: &Types) Stop!void {
+    fn number(
+        self: &mut Tracked,
+        ctx: &Ctx,
+        function: &Function,
+        paths: &Paths,
+        types: &Types,
+    ) Stop!void {
         var linears: u32 = 0
         var options: u32 = 0
         for path in paths.ids().iter() {
@@ -173,8 +180,10 @@ pub const Tracked = linear struct {
             self.option_before.push(options)?
             let ty = paths.ty(path) ?? continue
             if paths.owned(path) and types.is_linear(ctx, ty)? {
-                linears += 1
-                self.linear_paths.push(path)?
+                if not all_linear_parts_tracked(ctx, function, paths, types, path, ty)? {
+                    linears += 1
+                    self.linear_paths.push(path)?
+                }
             }
             if is_linear_option(ctx, types, ty)? { options += 1 }
         }
@@ -431,4 +440,101 @@ fn last_write(function: &Function, block: BlockId, place: PlaceId) ?InstId {
         }
     }
     None
+}
+
+// True when `path` is a non-`linear` composite (struct, tuple or fixed array) whose every linear
+// field or element already has a direct child path in `paths`, so moving all linear parts consumes
+// `path` completely without needing a separate root obligation slot.
+fn all_linear_parts_tracked(
+    ctx: &Ctx,
+    function: &Function,
+    paths: &Paths,
+    types: &Types,
+    path: PathId,
+    ty: TypeId,
+) Stop!bool {
+    match types.key(ty) {
+        .Tuple(parts) => tuple_parts_tracked(ctx, function, paths, types, path, parts),
+        .Nominal(n) => if n.kind == .Struct {
+            struct_parts_tracked(ctx, function, paths, types, path, ty)
+        } else {
+            Ok(false)
+        },
+        .Array(array) => array_parts_tracked(
+            ctx,
+            function,
+            paths,
+            types,
+            path,
+            array.of,
+            array.len,
+        ),
+        _ => Ok(false),
+    }
+}
+
+fn tuple_parts_tracked(
+    ctx: &Ctx,
+    function: &Function,
+    paths: &Paths,
+    types: &Types,
+    path: PathId,
+    parts: []TypeId,
+) Stop!bool {
+    var any = false
+    for (i, part) in parts.enumerate() {
+        if not types.is_linear(ctx, part)? { continue }
+        any = true
+        if not has_child_step(function, paths, path, .Field(i.truncate(u32))) { return Ok(false) }
+    }
+    Ok(any)
+}
+
+fn struct_parts_tracked(
+    ctx: &Ctx,
+    function: &Function,
+    paths: &Paths,
+    types: &Types,
+    path: PathId,
+    ty: TypeId,
+) Stop!bool {
+    if types.facts.marks(ctx, ty)?.is_linear { return Ok(false) }
+    let count = types.field_count(ctx, ty)? ?? return Ok(false)
+    var any = false
+    for i in 0..count {
+        let field_ty = types.field_type(ctx, ty, i)? ?? return Ok(false)
+        if not types.is_linear(ctx, field_ty)? { continue }
+        any = true
+        if not has_child_step(function, paths, path, .Field(i)) { return Ok(false) }
+    }
+    Ok(any)
+}
+
+fn array_parts_tracked(
+    ctx: &Ctx,
+    function: &Function,
+    paths: &Paths,
+    types: &Types,
+    path: PathId,
+    of: TypeId,
+    len: u64,
+) Stop!bool {
+    if len == 0 or len > 64 or not types.is_linear(ctx, of)? { return Ok(false) }
+    for i in 0..len {
+        if not has_child_step(function, paths, path, .ConstIndex(i.truncate(u32))) {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+fn has_child_step(function: &Function, paths: &Paths, parent: PathId, wanted: Projection) bool {
+    var kids = paths.children(parent)
+    while kids.next() is Some(child) {
+        if paths.parent(child) != Some(parent) { continue }
+        let Some(place) = paths.place(child) else { continue }
+        let steps = function.place(place).path
+        if steps.len > 0 and steps[steps.len - 1] == wanted { return true }
+    }
+    false
 }

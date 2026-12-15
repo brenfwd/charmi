@@ -1,6 +1,7 @@
 // sema.pattern.awaiting: the arms of an `if` or a `match` whose type is unknown until a sibling gives it.
 //
-// Exports, each imported by name (`import sema.pattern.awaiting.awaits_arm`): `awaits_arm`.
+// Exports, each imported by name (`import sema.pattern.awaiting.awaits_arm`): `awaits_arm`,
+// `awaits_match_arm`.
 //
 // An arm that is `None`, `Ok(..)`, `Err(..)`, a bare variant `.V` / `.V(..)`, or `Some(..)` of such a
 // value takes its type from the arm checked before it (rustc's `CoerceMany`: the first arm with a
@@ -8,24 +9,86 @@
 
 import sema.ctx.cx.Cx
 import syntax.tree.Node
+import syntax.tree.Syntax
 import syntax.view.CallView
 
 /// Whether the arm `at` (a block, judged by its tail, or an expression) awaits a sibling's type.
-pub fn awaits_arm(cx: &Cx, at: Node) bool {
+pub fn awaits_arm(cx: &Cx, at: Node) bool { awaits_arm_with(cx, at, false) }
+
+/// Like `awaits_arm`, also deferring untyped numeric literals so `match` arms like `0` or
+/// `if flag { 1 } else { 0 }` inherit a later concrete sibling's numeric type.
+pub fn awaits_match_arm(cx: &Cx, at: Node) bool { awaits_arm_with(cx, at, true) }
+
+fn awaits_arm_with(cx: &Cx, at: Node, defer_untyped: bool) bool {
     let syn = cx.source().syntax
-    if syn.kind(at) != .Block { return awaits_type(cx, at) }
-    var tail: ?Node = None
+    let node = tail_of(syn, at)
+    if syn.kind(node) == .Tuple {
+        var elems = syn.list(node)
+        while elems.next() is Some(elem) {
+            if awaits_expr(cx, tail_of(syn, elem), defer_untyped) { return true }
+        }
+        return false
+    }
+    awaits_expr(cx, node, defer_untyped)
+}
+
+fn awaits_expr(cx: &Cx, node: Node, defer_untyped: bool) bool {
+    let syn = cx.source().syntax
+    if syn.kind(node) == .If {
+        let then_waits = if syn.child(node, 1) is Some(b) {
+            awaits_leaf(cx, tail_of(syn, b), defer_untyped)
+        } else {
+            false
+        }
+        let else_waits = if syn.child(node, 2) is Some(b) {
+            awaits_leaf(cx, tail_of(syn, b), defer_untyped)
+        } else {
+            false
+        }
+        return then_waits and else_waits
+    }
+    awaits_leaf(cx, node, defer_untyped)
+}
+
+fn tail_of(syn: Syntax, at: Node) Node {
+    if syn.kind(at) != .Block { return at }
+    var tail = at
     var each = syn.children(at)
-    while each.next() is Some(child) { tail = Some(child) }
-    let Some(last) = tail else { return false }
-    awaits_type(cx, last)
+    while each.next() is Some(child) { tail = child }
+    tail
+}
+
+// Whether `at` is an empty array literal `[]` or `&[]`.
+fn is_empty_array(syn: Syntax, at: Node) bool {
+    var node = at
+    if syn.kind(node) == .Ref or syn.kind(node) == .RefMut {
+        node = syn.child(node, 0) ?? return false
+    }
+    if syn.kind(node) != .ArrayLit { return false }
+    var elems = syn.list(node)
+    elems.next() is None
+}
+
+// Whether `at` is an unsuffixed integer or float literal (`1`, `0.5`, not `1u32` or `1.0f32`).
+fn is_untyped_number(syn: Syntax, at: Node) bool {
+    let kind = syn.kind(at)
+    if kind != .IntLit and kind != .FloatLit { return false }
+    let text = syn.token_text(syn.main_token(at))
+    for b in text {
+        if kind == .IntLit and (b == b'i' or b == b'u') { return false }
+        if kind == .FloatLit and b == b'f' { return false }
+    }
+    true
 }
 
 // Whether the expression `at` takes its type from where it stands.
-fn awaits_type(cx: &Cx, at: Node) bool {
+fn awaits_leaf(cx: &Cx, at: Node, defer_untyped: bool) bool {
     let syn = cx.source().syntax
     var node = at
+    var untyped_waits = defer_untyped
     loop {
+        if is_empty_array(syn, node) { return true }
+        if untyped_waits and is_untyped_number(syn, node) { return true }
         let name_at = if syn.kind(node) == .Call {
             let Some(call) = CallView.from(syn, node) else { return false }
             call.callee() ?? node
@@ -39,6 +102,7 @@ fn awaits_type(cx: &Cx, at: Node) bool {
                 if syn.kind(node) != .Call { return false }
                 var args = syn.list(node)
                 node = args.next() ?? return false
+                untyped_waits = true
             },
             _ => return false,
         }

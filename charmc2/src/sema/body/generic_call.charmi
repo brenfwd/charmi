@@ -68,6 +68,7 @@ import sema.queries.signature.FnSig
 import sema.queries.signature.Param
 import sema.queries.signature.Signature
 import sema.tt.ids.NodeId
+import sema.tt.node.Const
 import sema.tyexpr.declared.declared_type
 import sema.tyexpr.names.primitive
 import std.str.fmt
@@ -199,11 +200,9 @@ const Site = struct {
 }
 
 // Whether a compile-time value that is not known while checking may be passed on to the run: inside
-// a macro's body or a compile-time region, to a plain function whose compile-time parameters are all
-// values.
+// a macro's body or a compile-time region, to a free function (spec 6.1).
 fn defers_values(@noescape cx: &mut Cx, site: &Site, plan: &Planned) Stop!bool {
     if site.receiver is Some(_) or plan.values.len() > 0 { return Ok(false) }
-    for kind in site.kinds { if kind is .Type or kind is .Bounded(_) { return Ok(false) } }
     if cx.in_region() { return Ok(true) }
     in_macro_body(cx)
 }
@@ -503,22 +502,35 @@ fn argument_value(
             if ty == ERROR { return Ok(.Failed) }
             Ok(.Known(host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?))
         },
-        .Bounded(iface) => {
-            let ty = type_of(cx, arg)?
-            if ty == ERROR { return Ok(.Failed) }
-            let label = bound_label(cx, site, i, iface)?
-            if require_satisfies(cx, cx.pos(arg), ty, iface, label)? { return Ok(.Failed) }
-            Ok(.Known(host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?))
-        },
+        .Bounded(iface) => bounded_argument(cx, site, i, iface, arg),
         .Value(ty) => value_argument(cx, arg, ty, later),
         .Dependent => {
             let at = i + site.skip
             let ty = comptime_param_type(cx.db(), site.decl, plan.values.as_slice(), at)?
             if ty == ERROR { return Ok(.Failed) }
+            if cx.pool().type_key(ty) is .Nominal(n) and n.kind == .Interface {
+                return bounded_argument(cx, site, i, ty, arg)
+            }
             value_argument(cx, arg, ty, later)
         },
         .Runtime => Err(cx.ctx().bug("sema.body.generic_call: a run-time parameter's value")),
     }
+}
+
+// Checks a type argument `arg` against an interface bound `iface`.
+fn bounded_argument(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    i: usize,
+    iface: TypeId,
+    arg: Node,
+) Stop!Given {
+    let host = cx.host()
+    let ty = type_of(cx, arg)?
+    if ty == ERROR { return Ok(.Failed) }
+    let label = bound_label(cx, site, i, iface)?
+    if require_satisfies(cx, cx.pos(arg), ty, iface, label)? { return Ok(.Failed) }
+    Ok(.Known(host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?))
 }
 
 // The compile-time value of `arg` as a `ty`.
@@ -550,8 +562,14 @@ pub fn compile_time_argument(
 ) Stop!?ValueId {
     if cx.tree().node(node) is .Const(c) { return Ok(Some(c.value)) }
     if frozen_slice(cx, node)? is Some(slice) { return Ok(Some(slice)) }
-    if (cx.tree().node(node) is .Call(_) or cx.tree().node(node) is .Aggregate(_)) and
-        not cx.mode().is_template() {
+    let runnable = cx.tree().node(node) is .Call(_) or
+        cx.tree().node(node) is .Aggregate(_) or
+        cx.tree().node(node) is .Block(_) or
+        cx.tree().node(node) is .Convert(_) or
+        cx.tree().node(node) is .Borrow(_) or
+        cx.tree().node(node) is .Len(_) or
+        cx.tree().node(node) is .Field(_)
+    if runnable and not cx.mode().is_template() {
         let found = run_region(cx, arg, arg, Expect.init(ty, Why.rule(.Arg)), subject_of(cx, arg))?
         return Ok(if found is Some(done) { Some(done.value) } else { None })
     }
@@ -1174,7 +1192,7 @@ fn call_deferred(@noescape cx: &mut Cx, site: &Site, plan: &Planned, want: Expec
     }
     defer var formals = List(Formal).init(cx.scratch())
     defer var checked = List(NodeId).init(cx.scratch())
-    let function = deferred_function(cx, site, sig, result, &mut formals)?
+    let function = deferred_function(cx, site, sig, plan, result, &mut formals)?
     check_deferred_arguments(cx, site, &formals, &mut checked)?
     let call = CallSite {
         at: site.at,
@@ -1192,12 +1210,14 @@ fn deferred_function(
     @noescape cx: &mut Cx,
     site: &Site,
     sig: &FnSig,
+    plan: &Planned,
     result: TypeId,
     out: &mut List(Formal),
 ) Stop!ValueId {
     defer var params = List(FnParam).init(cx.scratch())
     for (i, param) in site.params.enumerate() {
-        let ty = param.ty ?? return Err(cx.unimplemented("deferred calls with computed parameters"))
+        let ty = param.ty
+            ?? comptime_param_type(cx.db(), site.decl, plan.values.as_slice(), i + site.skip)?
         params.push(FnParam { ty, escape: param.escape })?
         out.push(Formal {
             ty,
@@ -1223,7 +1243,14 @@ fn check_deferred_arguments(
     for (i, formal) in formals.as_slice().enumerate() {
         let arg = site.args.get(i)
             ?? return Err(cx.ctx().bug("sema.body.generic_call: a deferred call's argument"))
-        out.push(argument(cx, *arg, Expect.init(formal.ty, Why.rule(.Arg)))?)?
+        if formal.ty == TYPE {
+            let held = type_of(cx, *arg)?
+            let host = cx.host()
+            let value = host.pool.intern_value(cx.ctx(), host.decls, .Type(held))?
+            out.push(cx.node(TYPE, *arg, .Const(Const { value, decl: None }))?)?
+        } else {
+            out.push(argument(cx, *arg, Expect.init(formal.ty, Why.rule(.Arg)))?)?
+        }
     }
     Ok()
 }

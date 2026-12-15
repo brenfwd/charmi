@@ -26,7 +26,7 @@ import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
 import sema.ctx.frames.Binding
-import sema.pattern.awaiting.awaits_arm
+import sema.pattern.awaiting.awaits_match_arm
 import sema.pattern.check.Checked
 import sema.pattern.check.check_name
 import sema.pattern.check.check_pattern
@@ -63,6 +63,7 @@ import sema.tt.pat.CasePat
 import sema.tt.pat.Pat
 import sema.tt.tree.Local
 import sema.tt.tree.LocalKind
+import std.heap
 import syntax.token.Tok
 import syntax.tree.Node
 import syntax.tree.Syntax
@@ -79,6 +80,7 @@ import types.key.OK_CASE
 import types.key.SOME_CASE
 import types.key.TypeId
 import types.key.VOID
+import types.pool.Pool
 
 // What is matched: the checked scrutinee, the local that stands for it in the decision and the
 // node of that local.
@@ -377,6 +379,45 @@ pub fn match_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     cx.convert(made, want)
 }
 
+// Checked outputs of one match arm.
+const CheckedArm = struct {
+    pat: PatId,
+    written: Node,
+    body: NodeId,
+}
+
+// Checks one match arm `arm`, using `known` when the arm awaits a sibling's type.
+fn check_one_arm(
+    @noescape cx: &mut Cx,
+    arm: Node,
+    ty: TypeId,
+    want: Expect,
+    is_deferred: bool,
+    known: &mut ?TypeId,
+) Stop!?CheckedArm {
+    let (Some(pat_at), Some(body_at)) = (child_of(cx, arm, 0), child_of(cx, arm, 1)) else {
+        return Ok(None)
+    }
+    let checked = check_pattern(cx, pat_at, ty, .Move)?
+    let arm_want = if want.ty is Some(_) {
+        want
+    } else if (is_deferred or is_tuple_arm(cx.source().syntax, body_at)) and *known is Some(first) {
+        Expect.init(first, Why.rule(.Arm))
+    } else if is_bare_result(cx.source().syntax, body_at) {
+        Expect { ty: None, why: Why.rule(.Arm) }
+    } else {
+        Expect.infer()
+    }
+    let body = cx.value(body_at, arm_want)?
+    if *known is None and
+        not is_deferred and
+        is_concrete(cx.tree().ty(body)) and
+        not is_open_result(cx, cx.tree().ty(body)) {
+        *known = Some(cx.tree().ty(body))
+    }
+    Ok(Some(CheckedArm { pat: checked.pat, written: pat_at, body }))
+}
+
 // Checks each arm's pattern against `ty`, then its body (the pattern's names are bound by then),
 // appending to the three lists; false when an arm is not written as `pattern => body`.
 fn check_arms(
@@ -389,34 +430,72 @@ fn check_arms(
     bodies: &mut List(NodeId),
 ) Stop!bool {
     defer var arms_at = List(Node).init(cx.scratch())
-    for arm in cx.source().syntax.list(at) { arms_at.push(arm)? }
-    // Without an expected type, an arm that awaits a sibling's type takes the first typed arm's.
-    var known: ?TypeId = None
-    for arm in arms_at.as_slice() {
-        let (Some(pat_at), Some(body_at)) = (child_of(cx, arm, 0), child_of(cx, arm, 1)) else {
+    defer var deferred = List(bool).init(cx.scratch())
+    var any_deferred = false
+    for arm in cx.source().syntax.list(at) {
+        let (Some(_), Some(body_at)) = (child_of(cx, arm, 0), child_of(cx, arm, 1)) else {
             return Ok(false)
         }
-        let checked = check_pattern(cx, pat_at, ty, .Move)?
-        pats.push(checked.pat)?
-        written.push(pat_at)?
-        let awaits = awaits_arm(cx, body_at)
-        let arm_want = if want.ty is Some(_) {
-            want
-        } else if awaits and known is Some(first) {
-            Expect.init(first, Why.rule(.Arm))
-        } else if is_bare_result(cx.source().syntax, body_at) {
-            Expect { ty: None, why: Why.rule(.Arm) }
-        } else {
-            Expect.infer()
+        let defer_arm = want.ty is None and awaits_match_arm(cx, body_at)
+        if defer_arm { any_deferred = true }
+        arms_at.push(arm)?
+        deferred.push(defer_arm)?
+    }
+    var known: ?TypeId = None
+    if not any_deferred {
+        for arm in arms_at.as_slice() {
+            let Some(done) = check_one_arm(cx, arm, ty, want, false, &mut known)? else {
+                return Ok(false)
+            }
+            pats.push(done.pat)?
+            written.push(done.written)?
+            bodies.push(done.body)?
         }
-        let body = cx.value(body_at, arm_want)?
-        if known is None and
-            not awaits and
-            is_concrete(cx.tree().ty(body)) and
-            not is_open_result(cx, cx.tree().ty(body)) {
-            known = Some(cx.tree().ty(body))
+        return Ok(true)
+    }
+    check_arms_two_pass(
+        cx,
+        arms_at.as_slice(),
+        deferred.as_slice(),
+        ty,
+        want,
+        &mut known,
+        pats,
+        written,
+        bodies,
+    )
+}
+
+// Checks non-awaiting arms before awaiting ones so `None`, `Ok(..)`, `Err(..)`, `&[]` or `.V` in
+// any arm inherits the first concrete sibling's type while keeping the original arm order.
+fn check_arms_two_pass(
+    @noescape cx: &mut Cx,
+    arms_at: []Node,
+    deferred: []bool,
+    ty: TypeId,
+    want: Expect,
+    known: &mut ?TypeId,
+    pats: &mut List(PatId),
+    written: &mut List(Node),
+    bodies: &mut List(NodeId),
+) Stop!bool {
+    defer var results = List(?CheckedArm).init(heap.page())
+    for _ in 0..arms_at.len { results.push(None)? }
+    for pass in 0..2 {
+        for i in 0..arms_at.len {
+            let is_deferred = if i < deferred.len { deferred[i] } else { false }
+            if (pass == 0 and is_deferred) or (pass == 1 and not is_deferred) { continue }
+            let Some(done) = check_one_arm(cx, arms_at[i], ty, want, is_deferred, known)? else {
+                return Ok(false)
+            }
+            if results.get_mut(i) is Some(slot) { *slot = Some(done) }
         }
-        bodies.push(body)?
+    }
+    for item in results.as_slice() {
+        let Some(done) = item else { return Ok(false) }
+        pats.push(done.pat)?
+        written.push(done.written)?
+        bodies.push(done.body)?
     }
     Ok(true)
 }
@@ -430,6 +509,17 @@ fn is_concrete(ty: TypeId) bool {
 fn is_open_result(cx: &Cx, ty: TypeId) bool {
     let .ErrorUnion(pair) = cx.pool().type_key(ty) else { return false }
     pair.err == NEVER or pair.ok == NEVER
+}
+
+// Whether the arm body `at` is a tuple literal, alone or as the tail of a block: a later tuple arm
+// checks against the first arm's tuple type so element conversions (e.g. `"void"` to `[]u8`) run.
+fn is_tuple_arm(syn: Syntax, at: Node) bool {
+    var tail = at
+    if syn.kind(at) == .Block {
+        var each = syn.children(at)
+        while each.next() is Some(child) { tail = child }
+    }
+    syn.kind(tail) == .Tuple
 }
 
 // Whether the arm body `at` is `Ok(..)` or `Err(..)`, alone or as the tail of a block.
@@ -455,7 +545,7 @@ fn join_arms(@noescape cx: &mut Cx, want: Expect, bodies: &mut List(NodeId)) Sto
         return Ok(if bodies.is_empty() { expected } else { NEVER })
     }
     close_open_results(cx, bodies)?
-    let fixed = match fixed_type(cx, bodies.as_slice()) {
+    let fixed = match fixed_type(cx, bodies.as_slice())? {
         .Known(ty) => ty,
         .Failed => return Ok(ERROR),
         .Nothing => return Ok(if bodies.is_empty() { VOID } else { NEVER }),
@@ -557,24 +647,50 @@ const Fixed = enum {
 }
 
 // The first concrete type of an arm, else the default of the first compile-time number.
-fn fixed_type(cx: &Cx, bodies: []NodeId) Fixed {
+// Two `&[N]T` / `&[M]T` array references of different lengths (e.g. string literals) widen to `[]T`.
+fn fixed_type(cx: &Cx, bodies: []NodeId) Stop!Fixed {
     var target: ?TypeId = None
     var number: ?TypeId = None
     for body in bodies {
         let ty = cx.tree().ty(body)
-        if ty == ERROR { return .Failed }
+        if ty == ERROR { return Ok(.Failed) }
         if ty == NEVER { continue }
         if ty == COMPTIME_INT or ty == COMPTIME_FLOAT {
             if number is None { number = Some(ty) }
-        } else if target is None {
+        } else if target is Some(prev) {
+            target = Some(join_arm_types(cx, prev, ty)?)
+        } else {
             target = Some(ty)
         }
     }
-    if target is Some(ty) { return .Known(ty) }
-    match number {
-        Some(COMPTIME_INT) => .Known(I32),
-        Some(_) => .Known(F64),
-        None => .Nothing,
+    if target is Some(ty) { return Ok(.Known(ty)) }
+    Ok(
+        match number {
+            Some(COMPTIME_INT) => .Known(I32),
+            Some(_) => .Known(F64),
+            None => .Nothing,
+        },
+    )
+}
+
+// Widens `&[N]T` + `&[M]T` (different lengths) or `&[N]T` + `[]T` to `[]T`; keeps `a` otherwise.
+fn join_arm_types(cx: &Cx, a: TypeId, b: TypeId) Stop!TypeId {
+    if a == b { return Ok(a) }
+    let pool = cx.pool()
+    let Some((a_elem, a_mut)) = array_ref_or_slice(pool, a) else { return Ok(a) }
+    let Some((b_elem, b_mut)) = array_ref_or_slice(pool, b) else { return Ok(a) }
+    if a_elem != b_elem or a_mut or b_mut { return Ok(a) }
+    cx.host().pool.slice_of(a_elem, false)
+}
+
+fn array_ref_or_slice(pool: &Pool, ty: TypeId) ?(TypeId, bool) {
+    match pool.type_key(ty) {
+        .Slice(s) => Some((s.of, s.mutable)),
+        .Ref(r) => {
+            let .Array(arr) = pool.type_key(r.to) else { return None }
+            Some((arr.of, r.exclusive))
+        },
+        _ => None,
     }
 }
 

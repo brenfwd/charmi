@@ -16,6 +16,7 @@
 
 import base.stop.Stop
 import cir.ids.BlockId
+import cir.ids.LocalId
 import cir.ids.PlaceId
 import cir.ids.SpanId
 import cir.inst.Assign
@@ -47,7 +48,10 @@ pub fn element_of(l: &Lowerer, ty: TypeId) ?TypeId {
 }
 
 // The place of the sequence `operand` of type `ty`, behind the references, with the sequence type.
-fn sequence_place(l: &mut Lowerer, n: NodeId, operand: Operand, ty: TypeId) Deep!PlaceId {
+fn sequence_place(l: &mut Lowerer, n: NodeId, operand: Operand, ty: TypeId) Deep!(
+    PlaceId,
+    ?LocalId,
+) {
     // A slice or a reference is copied once: its place may be an index or a field whose checks
     // the loop would repeat in blocks that do not see what the code before it proved.
     let view = l.types.key(ty) is .Slice(_) or l.types.key(ty) is .Ref(_)
@@ -55,11 +59,14 @@ fn sequence_place(l: &mut Lowerer, n: NodeId, operand: Operand, ty: TypeId) Deep
         .Copy(at) | .Move(at) => Some(at),
         .Const(_) => None,
     }
+    var temp_local: ?LocalId = None
     var place = if named is Some(at) and not view {
         at
     } else {
-        let held = l.temp_place(ty)?
+        let local = l.temp(ty)?
+        let held = l.place_of(local)?
         _ = l.push(.Assign(Assign { dst: held, src: operand }), l.span(n)?)?
+        temp_local = Some(local)
         held
     }
     var at = ty
@@ -67,7 +74,7 @@ fn sequence_place(l: &mut Lowerer, n: NodeId, operand: Operand, ty: TypeId) Deep
         place = l.project(place, .Deref)?
         at = reference.to
     }
-    Ok(place)
+    Ok((place, temp_local))
 }
 
 /// `lhs == rhs` (or `!=` for `op`) of two sequences, into `dst`.
@@ -81,11 +88,12 @@ pub fn sequence_equal(
     dst: PlaceId,
 ) Deep!void {
     let element = element_of(l, types.0) ?? return Err(l.bug("lower: an equality of no sequence"))
-    let a = sequence_place(l, n, sides.0, types.0)?
-    let b = sequence_place(l, n, sides.1, types.1)?
+    let (a, a_temp) = sequence_place(l, n, sides.0, types.0)?
+    let (b, b_temp) = sequence_place(l, n, sides.1, types.1)?
     let (head, body, step) = (l.block()?, l.block()?, l.block()?)
     let (same, differ, done) = (l.block()?, l.block()?, l.block()?)
-    let (la, lb) = (length(l, n, a)?, length(l, n, b)?)
+    let (la_local, la) = length(l, n, a)?
+    let (lb_local, lb) = length(l, n, b)?
     let counter = l.temp(USIZE)?
     let at = l.place_of(counter)?
     let span = l.span(n)?
@@ -106,14 +114,23 @@ pub fn sequence_equal(
     let one = Operand.Const(l.int_value(USIZE, 1)?)
     _ = l.push(.Binary(Binary { dst: at, op: .Add, lhs: .Copy(at), rhs: one }), span)?
     l.goto(test, span)?
-    finish(l, dst, (same, differ, done), op == .Eq, span)
+    finish(l, dst, (same, differ, done), op == .Eq, span)?
+    // Release the comparison's temp locals so chained `==` / string `match` arms don't accumulate
+    // dead length aliases in range analysis's difference table.
+    _ = l.push(.StorageDead(la_local), span)?
+    _ = l.push(.StorageDead(lb_local), span)?
+    _ = l.push(.StorageDead(counter), span)?
+    if a_temp is Some(t) { _ = l.push(.StorageDead(t), span)? }
+    if b_temp is Some(t) { _ = l.push(.StorageDead(t), span)? }
+    Ok()
 }
 
-// The length of the sequence at `of`.
-fn length(l: &mut Lowerer, n: NodeId, of: PlaceId) Deep!Operand {
-    let at = l.temp_place(USIZE)?
+// The length of the sequence at `of`, with its temp local.
+fn length(l: &mut Lowerer, n: NodeId, of: PlaceId) Deep!(LocalId, Operand) {
+    let local = l.temp(USIZE)?
+    let at = l.place_of(local)?
     _ = l.push(.Len(Len { dst: at, of }), l.span(n)?)?
-    Ok(Operand.Copy(at))
+    Ok((local, Operand.Copy(at)))
 }
 
 // Writes the answer in the blocks `same` and `differ` (`want_same`: `==`) and opens `done`.
@@ -166,13 +183,16 @@ pub fn structural_equal(
     ty: TypeId,
     dst: PlaceId,
 ) Deep!void {
-    let a = sequence_place(l, n, sides.0, ty)?
-    let b = sequence_place(l, n, sides.1, ty)?
+    let (a, a_temp) = sequence_place(l, n, sides.0, ty)?
+    let (b, b_temp) = sequence_place(l, n, sides.1, ty)?
     let (same, differ, done) = (l.block()?, l.block()?, l.block()?)
     parts_equal(l, n, (a, b), ty, differ)?
     let span = l.span(n)?
     l.goto(same, span)?
-    finish(l, dst, (same, differ, done), op == .Eq, span)
+    finish(l, dst, (same, differ, done), op == .Eq, span)?
+    if a_temp is Some(t) { _ = l.push(.StorageDead(t), span)? }
+    if b_temp is Some(t) { _ = l.push(.StorageDead(t), span)? }
+    Ok()
 }
 
 // How deep parts nest in one compared value (a struct of a struct of ..).
