@@ -59,4 +59,3 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "items made by a module-level macro call": not handled yet (items); owner: `sema/decl`.
 - "the layout of a type parameter in a generic's pre-check": not handled yet (layout); owner: `sema/decl`.
 - "the methods of a method family": not handled yet (members, sig); owner: `sema/decl`.
-- "the scale of a unit": not handled yet (distinct); owner: `sema/decl`.

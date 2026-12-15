@@ -4,23 +4,38 @@
 //
 // `distinct (options) B`: the base `B`, the operator set (`.additive`, `.all`, `.secret`, else
 // comparison and hashing), the niche (`.niche` is the base's largest value, `.niche = N` an
-// integer literal) and the scale.  A scale, and a niche that needs evaluating, wait for
-// `const_value`; the rules of 3 "Distinct types" that need the base's facts (a niche on a float,
-// a niche out of range: T1103) are checked where the type is used.
+// integer literal) and the scale (`.scale = U * num / den` for a unit `U` and positive integer
+// factors).  The rules of 3 "Distinct types" that need the base's facts (a niche on a float, a
+// niche out of range: T1103) are checked where the type is used.
 
 import base.stop.Stop
 import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.formatted_message
 import sema.decl.parts.field_type
 import sema.decl.written.Written
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
 import sema.queries.host.Host
 import sema.query.db.Db
 import sema.tyexpr.site.Site
+import std.str.fmt
 import syntax.literal.int_value
 import syntax.tree.Node
+import syntax.view.ConstView
+import syntax.view.Decl
+import syntax.view.PairView
 import types.facts.DistinctShape
+import types.facts.Scale
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.Factor
 import types.key.IntValue
 import types.key.TypeId
+import types.key.UnitsKey
 import types.key.ValueId
+import types.text.Printer
 
 /// The shape of the `distinct` type expression `node`.
 pub fn distinct_shape(
@@ -35,6 +50,7 @@ pub fn distinct_shape(
     var shape = DistinctShape { base, ops: .Comparison, niche: None, scale: None }
     let Some(options) = syn.child(node, 0) else { return Ok(shape) }
     var each = syn.list(options)
+    var scale_opt: ?(Node, ?Node) = None
     while each.next() is Some(option) {
         // The option's main token is its `.`; the name follows it.
         let name = syn.token_text(syn.token_after(syn.main_token(option), 1))
@@ -48,7 +64,23 @@ pub fn distinct_shape(
         } else if name == "niche" {
             shape.niche = niche_of(db, written, base, value)?
         } else if name == "scale" {
-            return Err(db.ctx().unimplemented("the scale of a unit"))
+            scale_opt = Some((option, value))
+        }
+    }
+    if scale_opt is Some((opt, expr_opt)) {
+        if shape.ops != .Additive {
+            report(
+                db,
+                written,
+                opt,
+                .InvalidNiche,
+                "needs `.additive`",
+                "only a unit of measure has a scale: `.scale` needs `.additive`",
+                "write `distinct(.additive, .scale = ..)`",
+                out,
+            )
+        } else if expr_opt is Some(expr) {
+            shape.scale = scale_of(db, written, site, expr, out)?
         }
     }
     Ok(shape)
@@ -76,4 +108,293 @@ fn niche_of(db: &Db(Host), written: &Written, base: TypeId, value: ?Node) Stop!?
 fn largest(bits: u32, signed: bool) u128 {
     let magnitude = if signed { bits - 1 } else { bits }
     if magnitude < 128 { (1u128 << magnitude) - 1 } else { u128.MAX }
+}
+
+const ScaleParts = struct {
+    of: ?TypeId,
+    num: u128,
+    den: u128,
+}
+
+fn scale_of(db: &Db(Host), written: &Written, site: &Site, expr: Node, out: &mut Buf) Stop!?Scale {
+    db.job().grow_stack_sized(262144, ?Scale, fn |db, written, site, expr, out| (job) Stop!?Scale {
+            _ = job
+            scale_of_here(db, written, site, expr, out)
+        })
+}
+
+fn scale_of_here(
+    db: &Db(Host),
+    written: &Written,
+    site: &Site,
+    expr: Node,
+    out: &mut Buf,
+) Stop!?Scale {
+    let Some(parts) = parse_scale_expr(db, written, site, expr, out)? else { return Ok(None) }
+    let Some(of) = parts.of else {
+        report_bad_factor(db, written, expr, out)
+        return Ok(None)
+    }
+    let host = db.host()
+    let num = host.pool.intern_value(db.ctx(), host.decls, .Int(IntValue {
+        ty: COMPTIME_INT,
+        bits: parts.num,
+    }))?
+    let den = host.pool.intern_value(db.ctx(), host.decls, .Int(IntValue {
+        ty: COMPTIME_INT,
+        bits: parts.den,
+    }))?
+    Ok(Some(Scale { of, num, den }))
+}
+
+fn parse_scale_expr(
+    db: &Db(Host),
+    written: &Written,
+    site: &Site,
+    node: Node,
+    out: &mut Buf,
+) Stop!?ScaleParts {
+    let syn = written.syn()
+    defer var stack = List((Node, bool)).init(db.ctx().alloc())
+    stack.push((node, false))?
+    var acc = ScaleParts { of: None, num: 1, den: 1 }
+    while stack.pop() is Some((raw, inv)) {
+        var cur = raw
+        while syn.kind(cur) == .Paren { cur = syn.child(cur, 0) ?? return Ok(None) }
+        if PairView.from(syn, cur, .Binary) is Some(pair) and pair.op() is Some(op) {
+            if op == .Mul or op == .Div {
+                let (Some(lhs), Some(rhs)) = (pair.left(), pair.right()) else { return Ok(None) }
+                // Push rhs first so lhs is processed before rhs (left-to-right diagnostics).
+                stack.push((rhs, if op == .Div { not inv } else { inv }))?
+                stack.push((lhs, inv))?
+                continue
+            }
+        }
+        let Some(leaf) = parse_scale_leaf(db, written, site, cur, out)? else { return Ok(None) }
+        if not merge_scale_leaf(db, written, site, cur, &mut acc, &leaf, inv, out)? {
+            return Ok(None)
+        }
+    }
+    Ok(Some(acc))
+}
+
+fn merge_scale_leaf(
+    db: &Db(Host),
+    written: &Written,
+    site: &Site,
+    cur: Node,
+    acc: &mut ScaleParts,
+    leaf: &ScaleParts,
+    inv: bool,
+    out: &mut Buf,
+) Stop!bool {
+    if inv {
+        if leaf.of is Some(_) {
+            report_bad_factor(db, written, cur, out)
+            return Ok(false)
+        }
+        let Some(den) = acc.den.checked_mul(leaf.num) else {
+            report_bad_factor(db, written, cur, out)
+            return Ok(false)
+        }
+        acc.den = den
+        return Ok(true)
+    }
+    acc.of = match (acc.of, leaf.of) {
+        (Some(a), Some(b)) => Some(unit_product(db, site, a, b, out)?),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+    let Some(num) = acc.num.checked_mul(leaf.num) else {
+        report_bad_factor(db, written, cur, out)
+        return Ok(false)
+    }
+    acc.num = num
+    Ok(true)
+}
+
+fn parse_scale_leaf(
+    db: &Db(Host),
+    written: &Written,
+    site: &Site,
+    node: Node,
+    out: &mut Buf,
+) Stop!?ScaleParts {
+    let syn = written.syn()
+    let kind = syn.kind(node)
+    if kind == .IntLit {
+        let Some(k) = int_value(syn.token_text(syn.main_token(node))) else {
+            report_bad_factor(db, written, node, out)
+            return Ok(None)
+        }
+        if k == 0 {
+            report_bad_factor(db, written, node, out)
+            return Ok(None)
+        }
+        return Ok(Some(ScaleParts { of: None, num: k, den: 1 }))
+    }
+    if kind == .FloatLit {
+        report_bad_factor(db, written, node, out)
+        return Ok(None)
+    }
+    var scratch = Buf.for_file(db.ctx().alloc())
+    defer scratch.deinit()
+    let ty = field_type(db, site, Some(node), &mut scratch)?
+    if ty != ERROR {
+        if not is_unit_type(db, ty)? {
+            report_non_unit(db, written, node, ty, out)?
+            return Ok(None)
+        }
+        return Ok(Some(ScaleParts { of: Some(ty), num: 1, den: 1 }))
+    }
+    if syn.offset_in_item(node) is Some(offset) {
+        let key = ConstKey { item: .Decl(written.decl), slot: .Expr(offset) }
+        let made = *db.get(ConstValue, key)?
+        if made.value is Some(id) and db.host().pool.value_key(id) is .Int(int) {
+            if int.bits > 0 and int.bits <= (i128.MAX as u128) {
+                return Ok(Some(ScaleParts { of: None, num: int.bits, den: 1 }))
+            }
+        }
+    }
+    report_bad_factor(db, written, node, out)
+    Ok(None)
+}
+
+fn is_unit_type(db: &Db(Host), ty: TypeId) Stop!bool {
+    let pool = db.host().pool
+    match pool.type_key(ty) {
+        .Units(_) | .Param(_) => Ok(true),
+        .Nominal(nom) => {
+            if nom.kind != .Distinct { return Ok(false) }
+            let Some(w) = Written.find(db, nom.decl)? else { return Ok(false) }
+            let syn = w.syn()
+            let core = Decl.from(syn, w.source.node).core
+            let target = if ConstView.from(syn, core) is Some(c) {
+                Decl.from(syn, c.value() ?? return Ok(false)).core
+            } else {
+                core
+            }
+            let Some(options) = syn.child(target, 0) else { return Ok(false) }
+            var each = syn.list(options)
+            while each.next() is Some(option) {
+                let name = syn.token_text(syn.token_after(syn.main_token(option), 1))
+                if name == "additive" { return Ok(true) }
+            }
+            Ok(false)
+        },
+        _ => Ok(false),
+    }
+}
+
+fn unit_product(db: &Db(Host), site: &Site, a: TypeId, b: TypeId, out: &mut Buf) Stop!TypeId {
+    let host = db.host()
+    let alloc = db.ctx().alloc()
+    defer var factors = List(Factor).init(alloc)
+    let base_a = push_unit_factors(db, site, a, &mut factors, out)?
+    _ = push_unit_factors(db, site, b, &mut factors, out)?
+    host.pool.intern_type(db.ctx(), host.decls, .Units(UnitsKey {
+        number: base_a,
+        factors: factors.as_slice(),
+    }))
+}
+
+fn push_unit_factors(
+    db: &Db(Host),
+    site: &Site,
+    ty: TypeId,
+    out_factors: &mut List(Factor),
+    out: &mut Buf,
+) Stop!TypeId {
+    let pool = db.host().pool
+    match pool.type_key(ty) {
+        .Units(uk) => {
+            for f in uk.factors { add_factor(out_factors, f)? }
+            Ok(uk.number)
+        },
+        .Nominal(nom) => {
+            add_factor(out_factors, Factor { unit: ty, power: 1 })?
+            let Some(w) = Written.find(db, nom.decl)? else { return Ok(ty) }
+            let syn = w.syn()
+            let core = Decl.from(syn, w.source.node).core
+            let target = if ConstView.from(syn, core) is Some(c) {
+                Decl.from(syn, c.value() ?? return Ok(ty)).core
+            } else {
+                core
+            }
+            field_type(db, site, syn.child(target, 1), out)
+        },
+        _ => {
+            add_factor(out_factors, Factor { unit: ty, power: 1 })?
+            Ok(ty)
+        },
+    }
+}
+
+fn add_factor(out: &mut List(Factor), f: Factor) Stop!void {
+    for i in 0..out.len() {
+        let existing = out.get_mut(i) ?? continue
+        if existing.unit == f.unit {
+            existing.power += f.power
+            return Ok()
+        }
+    }
+    Ok(out.push(f)?)
+}
+
+fn report_bad_factor(db: &Db(Host), written: &Written, at: Node, out: &mut Buf) void {
+    report(
+        db,
+        written,
+        at,
+        .NotImplemented,
+        "not a positive integer constant",
+        "the factor of a scale must be a positive integer known at compile time",
+        "write an integer multiplier or divisor, e.g. `.scale = Meters * 254 / 10000`",
+        out,
+    )
+}
+
+fn report_non_unit(
+    db: &Db(Host),
+    written: &Written,
+    at: Node,
+    ty: TypeId,
+    out: &mut Buf,
+) Stop!void {
+    let host = db.host()
+    let alloc = db.ctx().alloc()
+    defer var shown = List(u8).init(alloc)
+    Printer.init(db.ctx(), host.pool, host.decls).write_type(&mut shown, ty)?
+    let msg = formatted_message(
+        alloc,
+        fmt("`.scale` names a unit of measure, found `{}`", shown.as_slice()),
+    )
+    report(
+        db,
+        written,
+        at,
+        .NotImplemented,
+        "not a unit of measure",
+        msg,
+        "a unit of measure is `distinct(.additive) f64` (or an integer base), or a product of units",
+        out,
+    )
+    Ok()
+}
+
+fn report(
+    db: &Db(Host),
+    written: &Written,
+    at: Node,
+    code: Code,
+    label: []u8,
+    message: []u8,
+    help: []u8,
+    out: &mut Buf,
+) void {
+    let alloc = db.ctx().alloc()
+    var b = Builder.init(alloc, code, written.at(at), label, message)
+    b.help(help)
+    out.report(b.finish())
 }
