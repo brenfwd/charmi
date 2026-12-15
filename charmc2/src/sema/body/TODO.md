@@ -340,7 +340,6 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "the operations of code in a build without `std.meta`": the served `std.meta` types are absent (code_ops); owner: `sema/body`.
 - "`defer let` of a generic method": not handled yet (defers); owner: `sema/body`.
 - "`defer let` of a type whose release fails": not handled yet (defers); owner: `sema/body`.
-- "`impl fn` results": not handled yet (job); owner: `sema/body`.
 - "a `$` at the end of a quote": not handled yet (quoted); owner: `sema/body`.
 - "a `$` before this in a quote": not handled yet (quoted); owner: `sema/body`.
 - "a closure bound for a later run-time argument beside explicit type arguments": not handled yet (generic_call); owner: `sema/body`.
@@ -383,7 +382,6 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "associated items and macros called": not handled yet (call); owner: `sema/body`.
 - "associated items, variants and macros of a type value": not handled yet (method); owner: `sema/body`.
 - "calling an associated constant": not handled yet (view); owner: `sema/body`.
-- "calls of `impl fn` results": not handled yet (callee); owner: `sema/body`.
 - "calls of this kind of item": not handled yet (call); owner: `sema/body`.
 - "checking this kind of item": not handled yet (job); owner: `sema/body`.
 - "compile-time functions called with a macro's values": not handled yet (generic_call); owner: `sema/body`.

@@ -1,0 +1,354 @@
+// sema.body.impl_fn: checking, settling and calling functions with `impl fn(..)`, `E!impl fn(..)`
+// and `!impl fn(..)` results (spec 3.3).
+//
+// Exports, each imported by name (`import sema.body.impl_fn.convert_impl_return`):
+// `convert_impl_return`, `resolve_impl_result`, `fn_type_with_result`, `report_unsettled_impl`.
+//
+// While an `impl fn` body is checked, its `BodyFrame.impl_ret` holds a unique internal placeholder
+// (`placeholder_ok`, wrapped in `E!placeholder_ok` for `E!impl fn` / `!impl fn`).  Closure literals
+// in return or `Ok(..)` position take their parameter and result types from `fn_ty`, and
+// `convert_impl_return` settles the concrete callable type on the first returned closure or
+// function (verifying later returns agree and reporting T0001 otherwise).  Callers resolve the
+// concrete result from `Checked.impl_result` (or, for a self-call, from the running body's
+// `root_impl_return`, reporting T0002 before a `return` has settled it).
+
+import base.ctx.Ctx
+import base.decl.Decls
+import base.stop.Stop
+import diag.diagnostic.Pos
+import diag.diagnostic.formatted_message
+import sema.body.words.Report
+import sema.body.words.type_text
+import sema.closure.identity.call_shape
+import sema.closure.identity.is_closure_type
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.frames.ImplReturn
+import sema.errset.lift.find_lift
+import sema.errset.lift.lift_node
+import sema.errset.shape.case_node
+import sema.errset.shape.hidden_local
+import sema.errset.shape.is_inferred_set
+import sema.errset.shape.load_local
+import sema.errset.shape.result_of
+import sema.errset.shape.syntax_of
+import sema.errset.widen.take_in
+import sema.errset.widen.widen_result
+import sema.queries.checked.Checked
+import sema.queries.key.Item
+import sema.queries.signature.FnSig
+import sema.tt.ids.NodeId
+import sema.tt.node.Convert
+import sema.tt.node.Try
+import std.str.fmt
+import syntax.tree.Node
+import types.key.ERROR
+import types.key.ERR_CASE
+import types.key.FnKey
+import types.key.NEVER
+import types.key.OK_CASE
+import types.key.Param
+import types.key.TypeId
+import types.pool.Pool
+
+/// Handles conversion of `node` (of type `have`) when `want` expects the running body's `impl fn`
+/// placeholder (`placeholder_ok` for plain `impl fn` or `Ok(..)` payload; `placeholder` for a
+/// whole error union in `E!impl fn` / `!impl fn`).  `None` when `want` is no `impl fn` placeholder.
+pub fn convert_impl_return(
+    @noescape cx: &mut Cx,
+    node: NodeId,
+    have: TypeId,
+    want: Expect,
+) Stop!?NodeId {
+    let target = want.ty ?? return Ok(None)
+    let Some(ret) = cx.impl_return() else { return Ok(None) }
+    if target != ret.placeholder_ok and target != ret.placeholder { return Ok(None) }
+    if have == NEVER {
+        let conv = Convert { conv: .Never, operand: node, implicit: true }
+        return Ok(Some(cx.made(target, .Convert(conv))?))
+    }
+    if target == ret.placeholder_ok {
+        if settle_type(cx, node, have, &ret)? is None { return Ok(Some(error_at(cx, node)?)) }
+        return Ok(Some(node))
+    }
+    let Some(dst_err) = ret.err_ty else { return Ok(None) }
+    let Some(src) = result_of(cx, have) else {
+        let unmasked = Expect { ty: Some(ret.display_ty), why: want.why }
+        let Some(at) = syntax_of(cx, node) else { return Ok(Some(cx.made(ERROR, .Error)?)) }
+        return Ok(Some(cx.mismatch(at, have, unmasked)?))
+    }
+    let Some(settled_result) = settle_type(cx, node, src.ok, &ret)? else {
+        return Ok(Some(error_at(cx, node)?))
+    }
+    if src.err == dst_err { return Ok(Some(node)) }
+    if is_inferred_set(cx, dst_err) and take_in(cx, src.err)? {
+        return Ok(Some(widen_result(cx, settled_result, node)?))
+    }
+    if not is_inferred_set(cx, dst_err) and not is_inferred_set(cx, src.err) {
+        if find_lift(cx, dst_err, src.err)? is Some(lifting) {
+            if syntax_of(cx, node) is Some(at) {
+                let failure = hidden_local(cx, at, src.err)?
+                let error = lift_node(cx, dst_err, lifting, load_local(cx, failure)?)?
+                let wrapped = case_node(cx, settled_result, None, ERR_CASE, Some(error))?
+                let exit = cx.made(NEVER, .Return(Some(wrapped)))?
+                let ok = cx.node(src.ok, at, .Try(Try {
+                    operand: node,
+                    failure: Some(failure),
+                    exit
+                }))?
+                return Ok(Some(case_node(cx, settled_result, None, OK_CASE, Some(ok))?))
+            }
+        }
+    }
+    let unmasked = Expect { ty: Some(ret.display_ty), why: want.why }
+    let Some(at) = syntax_of(cx, node) else { return Ok(Some(cx.made(ERROR, .Error)?)) }
+    Ok(Some(cx.mismatch(at, have, unmasked)?))
+}
+
+/// Resolves the concrete return type of a call at `at` to the `impl fn` item `callee`.
+/// Reports T0002 and returns `None` if `callee` is currently being checked and has not settled yet.
+pub fn resolve_impl_result(
+    @noescape cx: &mut Cx,
+    at: Node,
+    callee: Item,
+    shown: []u8,
+) Stop!?TypeId {
+    if callee.eql(&cx.item()) {
+        if cx.root_impl_return() is Some(ret) and ret.settled_result is Some(concrete) {
+            return Ok(Some(concrete))
+        }
+        report_self_call(cx, at, shown)?
+        return Ok(None)
+    }
+    if cx.db().is_computing(Checked, callee)? {
+        report_self_call(cx, at, shown)?
+        return Ok(None)
+    }
+    let checked = cx.db().get(Checked, callee)?
+    Ok(checked.impl_result)
+}
+
+/// The `fn` type of `sig` with `result` substituted as its concrete result type.
+pub fn fn_type_with_result(
+    ctx: &Ctx,
+    decls: &Decls,
+    pool: &Pool,
+    sig: &FnSig,
+    result: TypeId,
+) Stop!?TypeId {
+    defer var params = List(Param).init(ctx.alloc())
+    for param in sig.params {
+        if param.is_comptime and not sig.is_macro { return Ok(None) }
+        let Some(ty) = param.ty else { return Ok(None) }
+        params.push(Param { ty, escape: param.escape })?
+    }
+    let key = FnKey { params: params.as_slice(), result, conv: sig.conv, variadic: sig.variadic }
+    Ok(Some(pool.intern_type(ctx, decls, .Fn(key))?))
+}
+
+/// T0002 when an `impl fn` body finishes without ever settling its concrete return type.
+pub fn report_unsettled_impl(@noescape cx: &mut Cx, body_at: Node, fn_ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let name = own_fn_name(cx)
+    let want = type_text(cx, alloc, fn_ty)?
+    let report = Report {
+        code: .TypeNotInferred,
+        at: cx.pos(body_at),
+        label: "result type never settled",
+        message: formatted_message(
+            alloc,
+            fmt(
+                "cannot infer the result type of `{}`: body never returns a value matching `impl {}`",
+                name,
+                want
+            ),
+        ),
+        help: Some("return a closure or function matching the `impl fn(..)` result type"),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// Validates that `ok_ty` is callable as `ret.fn_ty`, checks agreement with any earlier return,
+// and settles `BodyFrame.impl_ret` if not yet settled.  Returns the concrete full result type.
+fn settle_type(@noescape cx: &mut Cx, node: NodeId, ok_ty: TypeId, ret: &ImplReturn) Stop!?TypeId {
+    if ok_ty == ERROR { return Ok(None) }
+    if not matches_impl_fn(cx, node, ok_ty, ret)? {
+        mark_impl_failed(cx)?
+        return Ok(None)
+    }
+    if ret.settled is Some(prev) {
+        if prev == ok_ty { return Ok(ret.settled_result) }
+        report_different_closures(cx, node, ret.settled_at)?
+        mark_impl_failed(cx)?
+        return Ok(None)
+    }
+    let full = match ret.err_ty {
+        Some(err_ty) => cx.pool().error_union(err_ty, ok_ty)?,
+        None => ok_ty,
+    }
+    let settled_at = syntax_of(cx, node)
+    let frame = cx.body_frame()?
+    if frame.impl_ret is Some(held) {
+        var next = held
+        next.settled = Some(ok_ty)
+        next.settled_result = Some(full)
+        next.settled_at = settled_at
+        frame.impl_ret = Some(next)
+    }
+    Ok(Some(full))
+}
+
+// Verifies that `ok_ty` is a closure or `fn` type with the exact signature `ret.fn_ty`.
+fn matches_impl_fn(@noescape cx: &mut Cx, node: NodeId, ok_ty: TypeId, ret: &ImplReturn) Stop!bool {
+    if is_closure_type(cx, ok_ty) {
+        let Some(shape) = call_shape(cx, ok_ty)? else { return Ok(false) }
+        if same_fn_sig(cx, shape.call, ret.fn_ty) { return Ok(true) }
+        report_closure_mismatch(cx, node, shape.call, ret.fn_ty)?
+        return Ok(false)
+    }
+    if cx.pool().type_key(ok_ty) is .Fn(_) and same_fn_sig(cx, ok_ty, ret.fn_ty) {
+        return Ok(true)
+    }
+    report_type_mismatch(cx, node, ok_ty, ret.fn_ty)?
+    Ok(false)
+}
+
+// True when `a` and `b` are `fn` types with the same parameter and result types.
+fn same_fn_sig(cx: &Cx, a: TypeId, b: TypeId) bool {
+    let (.Fn(left), .Fn(right)) = (cx.pool().type_key(a), cx.pool().type_key(b)) else {
+        return false
+    }
+    if left.params.len != right.params.len or left.result != right.result { return false }
+    for (i, param) in left.params.enumerate() {
+        if param.ty != right.params[i].ty { return false }
+    }
+    true
+}
+
+// T0001: a closure literal whose signature does not match `impl fn(..)`.
+fn report_closure_mismatch(
+    @noescape cx: &mut Cx,
+    node: NodeId,
+    have_sig: TypeId,
+    want_sig: TypeId,
+) Stop!void {
+    let Some(at) = syntax_of(cx, node) else { return Ok() }
+    let alloc = cx.scratch()
+    let name = own_fn_name(cx)
+    let have = type_text(cx, alloc, have_sig)?
+    let want = type_text(cx, alloc, want_sig)?
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(at),
+        label: formatted_message(alloc, fmt("closure has signature `{}`", have)),
+        message: formatted_message(
+            alloc,
+            fmt(
+                "this closure's signature `{}` does not match the result of `{}`, `impl {}`",
+                have,
+                name,
+                want
+            ),
+        ),
+        help: Some(
+            "leave the closure's types out (`fn |..| (x) { .. }`) to take them from the result type",
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// T0001: a non-closure value whose type does not match `impl fn(..)`.
+fn report_type_mismatch(
+    @noescape cx: &mut Cx,
+    node: NodeId,
+    have_ty: TypeId,
+    want_sig: TypeId,
+) Stop!void {
+    let Some(at) = syntax_of(cx, node) else { return Ok() }
+    let alloc = cx.scratch()
+    let name = own_fn_name(cx)
+    let have = type_text(cx, alloc, have_ty)?
+    let want = type_text(cx, alloc, want_sig)?
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(at),
+        label: formatted_message(alloc, fmt("expected `impl {}`", want)),
+        message: formatted_message(
+            alloc,
+            fmt("the type `{}` does not match the result of `{}`, `impl {}`", have, name, want),
+        ),
+        help: None,
+    }
+    report.send(cx)
+    Ok()
+}
+
+// T0001: two different closure literals returned from one `impl fn` function.
+fn report_different_closures(@noescape cx: &mut Cx, node: NodeId, first: ?Node) Stop!void {
+    let Some(at) = syntax_of(cx, node) else { return Ok() }
+    let alloc = cx.scratch()
+    let name = own_fn_name(cx)
+    let second: ?(Pos, []u8) = match first {
+        Some(prev) => {
+            let label: []u8 = "the result type is this closure's"
+            Some((cx.pos(prev), label))
+        },
+        None => None,
+    }
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(at),
+        label: "different closure type",
+        message: formatted_message(alloc, fmt("`{}` returns two different closures", name)),
+        help: Some("each closure literal has its own type"),
+        second,
+    }
+    report.send(cx)
+    Ok()
+}
+
+// T0002: self-call (or mutual call) of an `impl fn` function before its result type is settled.
+fn report_self_call(@noescape cx: &mut Cx, at: Node, shown: []u8) Stop!void {
+    let alloc = cx.scratch()
+    let report = Report {
+        code: .TypeNotInferred,
+        at: cx.pos(at),
+        label: "result type not known yet",
+        message: formatted_message(
+            alloc,
+            fmt("the result type of `{}` is not known yet: it is what its body returns", shown),
+        ),
+        help: Some(
+            "a function returning `impl fn(..)` may call itself only after a `return` has set its result type",
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+fn mark_impl_failed(@noescape cx: &mut Cx) Stop!void {
+    let frame = cx.body_frame()?
+    if frame.impl_ret is Some(held) {
+        var next = held
+        next.failed = true
+        frame.impl_ret = Some(next)
+    }
+    Ok()
+}
+
+fn error_at(@noescape cx: &mut Cx, node: NodeId) Stop!NodeId {
+    match syntax_of(cx, node) {
+        Some(at) => cx.error_node(at),
+        None => cx.made(ERROR, .Error),
+    }
+}
+
+fn own_fn_name(cx: &Cx) []u8 {
+    let decl = match cx.item() {
+        .Decl(d) => d,
+        .Instance(id) => cx.host().pool.instance_key(id).template,
+    }
+    cx.ctx().symbols.text(cx.host().decls.segment(decl).name)
+}

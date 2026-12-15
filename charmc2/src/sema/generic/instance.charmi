@@ -25,6 +25,10 @@
 import base.decl.DeclId
 import base.stop.Stop
 import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import diag.diagnostic.formatted_message
 import sema.decl.sig.inferred
 import sema.decl.written.module_of
 import sema.queries.host.Host
@@ -41,6 +45,7 @@ import sema.query.engine.Engine
 import sema.tyexpr.declared.member_self
 import sema.tyexpr.site.Site
 import sema.tyexpr.walk.type_of_syntax
+import std.str.fmt
 import syntax.tree.Node
 import syntax.view.Decl
 import syntax.view.FnView
@@ -61,9 +66,6 @@ fn instance_sig(db: &Db(Host), key: &InstanceKey) Stop!InstanceSig {
     let template = host.pool.instance_key(key.id).template
     let sig = db.get(Signature, DeclKey.from(template))?
     if sig.failed { return Ok(failed_sig()) }
-    if sig.form == .Impl {
-        return Err(db.ctx().unimplemented("`impl fn` results of instances"))
-    }
     let found = host.item(db.job(), template)?
         ?? return Err(db.ctx().bug("sema.generic: a template without syntax"))
     let syn = found.syntax
@@ -193,6 +195,7 @@ fn signature_in(
     }
     if result == ERROR { failed = true }
     var sig = FnSig.plain(params.leak(), Some(result))
+    sig.form = template.form
     sig.conv = template.conv
     sig.variadic = template.variadic
     sig.is_unsafe = template.is_unsafe
@@ -202,16 +205,61 @@ fn signature_in(
     Ok(InstanceSig { ty, sig, failed })
 }
 
-// The result written at `node`: for `!T` the instance's own inferred error set over `T` read at the site.
+// The result written at `node`: handles `!T`, `impl fn(..)`, `E!impl fn(..)`, and `!impl fn(..)`.
 fn result_here(db: &Db(Host), site: Site, node: Node, form: ResultForm, buf: &mut Buf) Stop!TypeId {
-    if form != .InferredSet { return type_here(db, site, Some(node), buf) }
     let syn = site.syntax.syntax
-    let .Instance(id) = site.env else {
-        return Err(db.ctx().bug("sema.generic: an instance's result read outside its instance"))
+    match form {
+        .Plain => type_here(db, site, Some(node), buf),
+        .InferredSet => {
+            let .Instance(id) = site.env else {
+                return Err(
+                    db.ctx().bug("sema.generic: an instance's result read outside its instance"),
+                )
+            }
+            let ok = type_here(db, site, syn.child(node, 1), buf)?
+            let key = db.host().pool.instance_key(id)
+            inferred(db, key.template, key.args, ok)
+        },
+        .Impl => impl_here(db, site, node, buf),
+        .ImplError => {
+            let err = type_here(db, site, syn.child(node, 0), buf)?
+            let Some(ok_node) = syn.child(node, 1) else { return Ok(ERROR) }
+            let ok = impl_here(db, site, ok_node, buf)?
+            if err == ERROR or ok == ERROR { return Ok(ERROR) }
+            db.host().pool.error_union(err, ok)
+        },
+        .ImplInferredSet => {
+            let .Instance(id) = site.env else {
+                return Err(
+                    db.ctx().bug("sema.generic: an instance's result read outside its instance"),
+                )
+            }
+            let Some(ok_node) = syn.child(node, 1) else { return Ok(ERROR) }
+            let ok = impl_here(db, site, ok_node, buf)?
+            let key = db.host().pool.instance_key(id)
+            inferred(db, key.template, key.args, ok)
+        },
     }
-    let ok = type_here(db, site, syn.child(node, 1), buf)?
-    let key = db.host().pool.instance_key(id)
-    inferred(db, key.template, key.args, ok)
+}
+
+// The `fn(..) R` type written after `impl` at `node`; `ERROR` after reporting I0002 when not a `fn`.
+fn impl_here(db: &Db(Host), site: Site, node: Node, buf: &mut Buf) Stop!TypeId {
+    let syn = site.syntax.syntax
+    let Some(target) = syn.child(node, 0) else { return Ok(ERROR) }
+    let ty = type_here(db, site, Some(target), buf)?
+    if ty == ERROR { return Ok(ERROR) }
+    if db.host().pool.type_key(ty) is .Fn(_) { return Ok(ty) }
+    let span = syn.span(target)
+    let spelled = syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+    let base = syn.span(site.syntax.node).lo
+    let at_span = syn.span(node)
+    let at = Pos.rel(at_span.lo.saturating_sub(base), at_span.hi.saturating_sub(base))
+    let alloc = db.ctx().alloc()
+    let message = formatted_message(alloc, fmt("`impl` takes a `fn` type, not `{}`", spelled))
+    var b = Builder.init(alloc, Code.NotImplemented, at, "expected a `fn` type", message)
+    b.help("write `impl fn(Args) Ret` to return a capturing closure")
+    buf.report(b.finish())
+    Ok(ERROR)
 }
 
 // The type written at `node`; `ERROR` when it has none or is wrong (reported into `buf`).

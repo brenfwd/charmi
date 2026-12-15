@@ -9,7 +9,9 @@
 //
 // - `!T`: `InferredSet`; the result is `E!T` where `E` is the function's inferred set, the
 //   nominal `ErrorSet` type whose declaration is the function;
-// - `impl fn(..) R`: `Impl`, the result `None` (the body's closure type);
+// - `impl fn(..) R`: `Impl`, the result is the written `fn(..) R` constraint (`None` if generic);
+// - `E!impl fn(..) R` / `!impl fn(..) R`: `ImplError` / `ImplInferredSet`, the result is
+//   `E!fn(..) R` / `set!fn(..) R` (`None` if generic);
 // - no result: `void`.
 //
 // `extern "c" fn` (a definition) and a function of an `extern "c" { .. }` block use the C
@@ -580,21 +582,76 @@ fn result_of(db: &Db(Host), written: &Written, view: &FnView, site: &Site, out: 
     let syn = written.syn()
     let Some(node) = view.result() else { return Ok((Some(VOID), .Plain)) }
     match syn.kind(node) {
-        .Impl => return Ok((None, .Impl)),
+        .Impl => return Ok((impl_target(db, written, view, site, node, out)?, .Impl)),
         .ErrUnion => {
-            if syn.child(node, 0) is None {
-                let Some(ok_node) = syn.child(node, 1) else {
-                    return Ok((Some(ERROR), .InferredSet))
+            let err_node = syn.child(node, 0)
+            let ok_node = syn.child(node, 1)
+            if ok_node is Some(ok) and syn.kind(ok) == .Impl {
+                let target = impl_target(db, written, view, site, ok, out)?
+                let Some(err_at) = err_node else {
+                    let Some(ok_ty) = target else { return Ok((None, .ImplInferredSet)) }
+                    return Ok((Some(inferred(db, written.decl, &[], ok_ty)?), .ImplInferredSet))
                 }
-                let Some(ok) = known(type_of_syntax(db, *site, ok_node, out)?) else {
+                let err = known(type_of_syntax(db, *site, err_at, out)?)
+                let (Some(err_ty), Some(ok_ty)) = (err, target) else {
+                    return Ok((None, .ImplError))
+                }
+                if err_ty == ERROR or ok_ty == ERROR { return Ok((Some(ERROR), .ImplError)) }
+                return Ok((Some(db.host().pool.error_union(err_ty, ok_ty)?), .ImplError))
+            }
+            if err_node is None {
+                let Some(ok) = ok_node else { return Ok((Some(ERROR), .InferredSet)) }
+                let Some(ok_ty) = known(type_of_syntax(db, *site, ok, out)?) else {
                     return Ok((None, .InferredSet))
                 }
-                return Ok((Some(inferred(db, written.decl, &[], ok)?), .InferredSet))
+                return Ok((Some(inferred(db, written.decl, &[], ok_ty)?), .InferredSet))
             }
         },
         _ => {},
     }
     Ok((known(type_of_syntax(db, *site, node, out)?), .Plain))
+}
+
+// The `fn(..) R` type written after `impl` at `node`; `None` when generic, `Some(ERROR)` after I0002.
+fn impl_target(
+    db: &Db(Host),
+    written: &Written,
+    view: &FnView,
+    site: &Site,
+    node: Node,
+    out: &mut Buf,
+) Stop!?TypeId {
+    let syn = written.syn()
+    if view.body() is None {
+        let alloc = db.ctx().alloc()
+        let b = Builder.init(
+            alloc,
+            Code.NotImplemented,
+            written.at(node),
+            "no function body",
+            "`impl fn(..)` requires a function body",
+        )
+        out.report(b.finish())
+        return Ok(Some(ERROR))
+    }
+    let Some(target) = syn.child(node, 0) else { return Ok(Some(ERROR)) }
+    let Some(ty) = known(type_of_syntax(db, *site, target, out)?) else { return Ok(None) }
+    if ty == ERROR { return Ok(Some(ERROR)) }
+    if db.host().pool.type_key(ty) is .Fn(_) { return Ok(Some(ty)) }
+    let span = syn.span(target)
+    let spelled = syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+    let alloc = db.ctx().alloc()
+    let message = formatted_message(alloc, fmt("`impl` takes a `fn` type, not `{}`", spelled))
+    var b = Builder.init(
+        alloc,
+        Code.NotImplemented,
+        written.at(node),
+        "expected a `fn` type",
+        message,
+    )
+    b.help("write `impl fn(Args) Ret` to return a capturing closure")
+    out.report(b.finish())
+    Ok(Some(ERROR))
 }
 
 // T0707: a `@recursive` function whose result is not an error union (its depth cap fails with
