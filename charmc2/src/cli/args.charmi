@@ -52,9 +52,19 @@ pub const Fault = struct {
 }
 
 /// The command `words` (the program's name first) spell; the task borrows `rest`: the words of
-/// each `--debug-prefix-map` first, then the arguments of `run`.
-// fmt-allow: cognitive-complexity one flat dispatch over the command and its words
+/// each `--debug-prefix-map` first, then `--link-arg`, `--features`, `--option` and the arguments of
+/// `run`.
 pub fn parse(words: [][]u8, rest: &mut List([]u8)) Parsed {
+    parse_with(words, rest, false)
+}
+
+/// Like `parse`, but when `has_manifest` is true an omitted `FILE` defaults to `"."`.
+pub fn parse_for_project(words: [][]u8, rest: &mut List([]u8), has_manifest: bool) Parsed {
+    parse_with(words, rest, has_manifest)
+}
+
+// fmt-allow: cognitive-complexity one flat dispatch over the command and its words
+fn parse_with(words: [][]u8, rest: &mut List([]u8), allow_cwd_manifest: bool) Parsed {
     let command = words.get(1) ?? return Parsed.Help
     let mode = match *command {
         "check" => Mode.Check,
@@ -86,14 +96,17 @@ pub fn parse(words: [][]u8, rest: &mut List([]u8)) Parsed {
             file = Some(word)
         }
     }
-    let Some(path) = file else { return fault(.MissingFile, *command, "") }
+    let path = file
+        ?? if allow_cwd_manifest { "." } else { return fault(.MissingFile, *command, "") }
     let maps_end = first + flags.maps
     let link_end = maps_end + flags.link_args
+    let feat_end = link_end + flags.features
+    let opt_end = feat_end + flags.options
     Parsed.Task(Task {
         mode,
         file: path,
         output: flags.output,
-        args: rest.as_slice().slice(link_end, rest.len()) ?? &[],
+        args: rest.as_slice().slice(opt_end, rest.len()) ?? &[],
         leak_check: flags.leak_check,
         release: flags.release,
         profile: flags.profile,
@@ -106,6 +119,11 @@ pub fn parse(words: [][]u8, rest: &mut List([]u8)) Parsed {
         debug_maps: rest.as_slice().slice(first, maps_end) ?? &[],
         link_args: rest.as_slice().slice(maps_end, link_end) ?? &[],
         error_format: flags.error_format,
+        stdlib: flags.stdlib,
+        features: rest.as_slice().slice(link_end, feat_end) ?? &[],
+        no_default_features: flags.no_default_features,
+        all_features: flags.all_features,
+        options: rest.as_slice().slice(feat_end, opt_end) ?? &[],
     })
 }
 
@@ -128,10 +146,17 @@ const Flags = struct {
     backend: ?Backend,
     debug: bool,
     error_format: ErrorFormat,
+    stdlib: ?[]u8,
+    no_default_features: bool,
+    all_features: bool,
     // The number of `--debug-prefix-map` words pushed to `rest`.
     maps: usize,
     // The number of `--link-arg` words pushed to `rest` right after `maps`.
     link_args: usize,
+    // The number of `--features` items pushed to `rest` right after `link_args`.
+    features: usize,
+    // The number of `--option` words pushed to `rest` right after `features`.
+    options: usize,
     // Set when a flag was given with a value it does not accept.
     fault: ?FaultKind,
 
@@ -148,8 +173,13 @@ const Flags = struct {
             backend: None,
             debug: false,
             error_format: .Human,
+            stdlib: None,
+            no_default_features: false,
+            all_features: false,
             maps: 0,
             link_args: 0,
+            features: 0,
+            options: 0,
             fault: None,
         }
     }
@@ -170,10 +200,7 @@ fn level_of(word: []u8) ?OptLevel {
     }
 }
 
-// Takes `word` (and the value after it, at `words[*i]`) when it is a flag of the command `mode`:
-// `-o OUT` (build), `--leak-check[=all]`, `--no-cache`, `--verify-cache`, `--explain-cache`, and for build and run `-g`, `--debug-prefix-map FROM=TO`, `--release`, `--profile NAME`,
-// `-O0` .. `-Os` and `--backend native|llvm` (also `--backend=native`).  A value that is missing
-// or not accepted sets `flags.fault`.
+// Takes `word` (and the value after it, at `words[*i]`) when it is a flag of the command `mode`.
 fn take_flag(
     flags: &mut Flags,
     mode: Mode,
@@ -182,67 +209,127 @@ fn take_flag(
     i: &mut usize,
     rest: &mut List([]u8),
 ) Taken {
-    if word == "--leak-check" {
-        flags.leak_check = Some(.On)
-    } else if word == "--leak-check=all" {
-        flags.leak_check = Some(.All)
-    } else if word == "--no-cache" {
-        flags.no_cache = Some(true)
-    } else if word == "--verify-cache" {
-        flags.verify_cache = true
-    } else if word == "--explain-cache" {
-        flags.explain_cache = true
-    } else if word == "--error-format" {
-        take_error_format(flags, value_after(flags, words, i))
-    } else if mem.starts_with(word, "--error-format=") {
-        take_error_format(flags, Some(word.slice("--error-format=".len, word.len) ?? ""))
-    } else if mode == .Check {
-        return Taken.No
-    } else if word == "-o" and (mode == .Build or mode == .Test) {
-        flags.output = value_after(flags, words, i)
-    } else if word == "--release" {
-        flags.release = true
-    } else if level_of(word) is Some(level) {
-        flags.opt_level = Some(level)
-    } else if word == "--profile" {
-        flags.profile = value_after(flags, words, i)
-    } else if word == "--backend" {
-        let text = value_after(flags, words, i)
-        flags.backend = backend_named(flags, text)
-    } else if word == "-g" {
-        flags.debug = true
-    } else if word == "--debug-prefix-map" {
-        take_map(flags, value_after(flags, words, i), rest)
-    } else if mem.starts_with(word, "--debug-prefix-map=") {
-        take_map(flags, Some(word.slice("--debug-prefix-map=".len, word.len) ?? ""), rest)
-    } else if word == "--link-arg" {
-        take_link_arg(flags, value_after(flags, words, i), rest)
-    } else if mem.starts_with(word, "--link-arg=") {
-        take_link_arg(flags, Some(word.slice("--link-arg=".len, word.len) ?? ""), rest)
-    } else if mem.starts_with(word, "--backend=") {
-        flags.backend = backend_named(flags, Some(word.slice("--backend=".len, word.len) ?? ""))
+    if take_common_flag(flags, word, words, i, rest) == .Yes { return Taken.Yes }
+    if mode == .Check { return Taken.No }
+    take_build_flag(flags, mode, word, words, i, rest)
+}
+
+fn flag_value(flags: &mut Flags, word: []u8, name: []u8, words: [][]u8, i: &mut usize) ?[]u8 {
+    if word == name { return value_after(flags, words, i) }
+    if word.len > name.len and mem.starts_with(word, name) and word[name.len] == b'=' {
+        return Some(word.slice(name.len + 1, word.len) ?? "")
+    }
+    None
+}
+
+fn take_common_flag(
+    flags: &mut Flags,
+    word: []u8,
+    words: [][]u8,
+    i: &mut usize,
+    rest: &mut List([]u8),
+) Taken {
+    if take_switch_flag(flags, word) == .Yes { return Taken.Yes }
+    if flag_value(flags, word, "--error-format", words, i) is Some(v) {
+        take_error_format(flags, Some(v))
+    } else if flag_value(flags, word, "--stdlib", words, i) is Some(v) {
+        flags.stdlib = Some(v)
+    } else if flag_value(flags, word, "--features", words, i) is Some(v) {
+        take_features(flags, Some(v), rest)
+    } else if flag_value(flags, word, "--option", words, i) is Some(v) {
+        take_option(flags, Some(v), rest)
+    } else if flags.fault is Some(_) {
+        return Taken.Yes
     } else {
         return Taken.No
     }
     Taken.Yes
 }
 
-// Keeps the `FROM=TO` word of `--debug-prefix-map`, or sets a bad-value fault.
-fn take_map(flags: &mut Flags, text: ?[]u8, rest: &mut List([]u8)) void {
-    let Some(word) = text else { return }
-    if parse_rule(word) is None or rest.push(word).is_err() {
-        flags.fault = Some(.BadValue)
-        return
+fn take_switch_flag(flags: &mut Flags, word: []u8) Taken {
+    match word {
+        "--leak-check" => { flags.leak_check = Some(.On) },
+        "--leak-check=all" => { flags.leak_check = Some(.All) },
+        "--no-cache" => { flags.no_cache = Some(true) },
+        "--verify-cache" => { flags.verify_cache = true },
+        "--explain-cache" => { flags.explain_cache = true },
+        "--no-default-features" => { flags.no_default_features = true },
+        "--all-features" => { flags.all_features = true },
+        _ => return Taken.No,
     }
+    Taken.Yes
+}
+
+fn take_build_flag(
+    flags: &mut Flags,
+    mode: Mode,
+    word: []u8,
+    words: [][]u8,
+    i: &mut usize,
+    rest: &mut List([]u8),
+) Taken {
+    if word == "-o" and (mode == .Build or mode == .Test) {
+        flags.output = value_after(flags, words, i)
+    } else if word == "--release" {
+        flags.release = true
+    } else if word == "-g" {
+        flags.debug = true
+    } else if level_of(word) is Some(level) {
+        flags.opt_level = Some(level)
+    } else if take_build_value_flag(flags, word, words, i, rest) == .Yes {
+        return Taken.Yes
+    } else {
+        return Taken.No
+    }
+    Taken.Yes
+}
+
+fn take_build_value_flag(
+    flags: &mut Flags,
+    word: []u8,
+    words: [][]u8,
+    i: &mut usize,
+    rest: &mut List([]u8),
+) Taken {
+    if word == "--profile" {
+        flags.profile = value_after(flags, words, i)
+    } else if flag_value(flags, word, "--backend", words, i) is Some(v) {
+        flags.backend = backend_named(flags, Some(v))
+    } else if flag_value(flags, word, "--debug-prefix-map", words, i) is Some(v) {
+        take_map(flags, Some(v), rest)
+    } else if flag_value(flags, word, "--link-arg", words, i) is Some(v) {
+        take_link_arg(flags, Some(v), rest)
+    } else if flags.fault is Some(_) {
+        return Taken.Yes
+    } else {
+        return Taken.No
+    }
+    Taken.Yes
+}
+
+// Pushes `word` before the trailing `tail` elements already in `rest`.
+fn insert_before_tail(rest: &mut List([]u8), tail: usize, word: []u8) bool {
+    if rest.push(word).is_err() { return false }
     let items = rest.as_mut_slice()
     if items.len > 0 {
         var pos = items.len - 1
-        for _ in 0..flags.link_args {
+        for _ in 0..tail {
             if pos == 0 { break }
             items[pos] = items[pos - 1]
             pos -= 1
         }
         items[pos] = word
+    }
+    true
+}
+
+// Keeps the `FROM=TO` word of `--debug-prefix-map`, or sets a bad-value fault.
+fn take_map(flags: &mut Flags, text: ?[]u8, rest: &mut List([]u8)) void {
+    let Some(word) = text else { return }
+    let tail = flags.link_args + flags.features + flags.options
+    if parse_rule(word) is None or not insert_before_tail(rest, tail, word) {
+        flags.fault = Some(.BadValue)
+        return
     }
     flags.maps += 1
 }
@@ -250,11 +337,46 @@ fn take_map(flags: &mut Flags, text: ?[]u8, rest: &mut List([]u8)) void {
 // Keeps one `--link-arg` word for the linker.
 fn take_link_arg(flags: &mut Flags, text: ?[]u8, rest: &mut List([]u8)) void {
     let Some(word) = text else { return }
-    if rest.push(word).is_err() {
+    let tail = flags.features + flags.options
+    if not insert_before_tail(rest, tail, word) {
         flags.fault = Some(.BadValue)
         return
     }
     flags.link_args += 1
+}
+
+// Splits comma-separated `--features` entries into `rest`.
+fn take_features(flags: &mut Flags, text: ?[]u8, rest: &mut List([]u8)) void {
+    let Some(word) = text else { return }
+    var start: usize = 0
+    while start <= word.len {
+        let tail_slice = word.slice(start, word.len) ?? break
+        let comma = mem.index_of(u8, tail_slice, b',')
+        let end = match comma {
+            Some(off) => start + off,
+            None => word.len,
+        }
+        let item = word.slice(start, end) ?? ""
+        if item.len > 0 {
+            if not insert_before_tail(rest, flags.options, item) {
+                flags.fault = Some(.BadValue)
+                return
+            }
+            flags.features += 1
+        }
+        let Some(off) = comma else { break }
+        start = start + off + 1
+    }
+}
+
+// Keeps one `--option NAME=VALUE` word in `rest`.
+fn take_option(flags: &mut Flags, text: ?[]u8, rest: &mut List([]u8)) void {
+    let Some(word) = text else { return }
+    if not insert_before_tail(rest, 0, word) {
+        flags.fault = Some(.BadValue)
+        return
+    }
+    flags.options += 1
 }
 
 // Parses `--error-format` (`human`, `short` or `json`), or sets a bad-value fault.
@@ -488,4 +610,38 @@ test "--error-format accepts human, short and json on every command" (alloc: All
     let bad = fault_of(&["charmc", "check", "--error-format=xml", "a.charmi"], &mut rest)
         ?? return Err(testing.fail("bad"))
     testing.expect(bad.kind == .BadValue)?
+}
+
+test "parse_for_project defaults omitted FILE to `.` and parses package flags" (alloc: Allocator) {
+    var rest = List([]u8).init(alloc)
+    defer rest.deinit()
+    testing.expect(parse_for_project(&["charmc", "check"], &mut rest, false) is .Fault(_))?
+    let parsed = parse_for_project(
+        &[
+            "charmc",
+            "build",
+            "--stdlib",
+            "std",
+            "--features",
+            "tls,fast",
+            "--no-default-features",
+            "--all-features",
+            "--option",
+            "rounds=5",
+            "--link-arg=-lfoo",
+            "-o",
+            "out",
+        ],
+        &mut rest,
+        true,
+    )
+    let .Task(task) = parsed else { return Err(testing.fail("task")) }
+    testing.expect_eq([]u8, ".", task.file)?
+    testing.expect(task.stdlib == Some("std") and task.output == Some("out"))?
+    testing.expect(task.no_default_features and task.all_features)?
+    testing.expect(
+        task.features.len == 2 and task.features[0] == "tls" and task.features[1] == "fast",
+    )?
+    testing.expect(task.options.len == 1 and task.options[0] == "rounds=5")?
+    testing.expect(task.link_args.len == 1 and task.link_args[0] == "-lfoo")?
 }
