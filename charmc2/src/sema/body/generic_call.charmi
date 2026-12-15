@@ -289,7 +289,9 @@ fn is_explicit(@noescape cx: &mut Cx, site: &Site) Stop!bool {
 // parameters that are values (the type parameters are the ones left out).
 fn written_count(site: &Site) usize {
     var count: usize = 0
-    for kind in site.kinds { if kind is .Runtime or kind is .Value(_) { count += 1 } }
+    for kind in site.kinds {
+        if kind is .Runtime or kind is .Value(_) or kind is .Dependent { count += 1 }
+    }
     count
 }
 
@@ -297,7 +299,7 @@ fn written_count(site: &Site) usize {
 fn written_kind(site: &Site, n: usize) ?Kind {
     var seen: usize = 0
     for kind in site.kinds {
-        if not (kind is .Runtime or kind is .Value(_)) { continue }
+        if not (kind is .Runtime or kind is .Value(_) or kind is .Dependent) { continue }
         if seen == n { return Some(kind) }
         seen += 1
     }
@@ -743,6 +745,7 @@ fn omitted_from(
     }
     let later = defers_values(cx, site, plan)?
     defer var fixed = List(Given).init(site.alloc)
+    defer var dep_args = List(Node).init(site.alloc)
     defer var types = List(?TypeId).init(site.alloc)
     // An argument that takes its type from its parameter (`None`) is checked with the instance's
     // signature, after the arguments before it have named the type parameters; so are the ones
@@ -751,6 +754,11 @@ fn omitted_from(
     for (at, arg) in rest.enumerate() {
         if written_kind(site, at) is Some(.Value(ty)) {
             fixed.push(value_argument(cx, arg, ty, later)?)?
+            continue
+        }
+        if written_kind(site, at) is Some(.Dependent) {
+            dep_args.push(arg)?
+            if not push_dependent_type(cx, arg, &mut postponed, &mut types)? { return Ok(false) }
             continue
         }
         plan.runtime.push(arg)?
@@ -780,7 +788,34 @@ fn omitted_from(
     }
     defer var inferred = List(?TypeId).init(site.alloc)
     if not read_types(cx, site, types.as_slice(), &mut inferred)? { return Ok(false) }
-    plan_omitted(cx, site, explicit_prefix, inferred.as_slice(), fixed.as_slice(), plan)
+    plan_omitted(
+        cx,
+        site,
+        explicit_prefix,
+        later,
+        inferred.as_slice(),
+        fixed.as_slice(),
+        dep_args.as_slice(),
+        plan,
+    )
+}
+
+fn push_dependent_type(
+    @noescape cx: &mut Cx,
+    arg: Node,
+    postponed: &mut bool,
+    types: &mut List(?TypeId),
+) Stop!bool {
+    if *postponed or is_untyped(cx, arg) {
+        *postponed = true
+        types.push(None)?
+        return Ok(true)
+    }
+    let node = cx.value(arg, Expect.infer())?
+    let ty = cx.tree().ty(node)
+    if ty == ERROR { return Ok(false) }
+    types.push(if ty == COMPTIME_INT or ty == COMPTIME_FLOAT { None } else { Some(ty) })?
+    Ok(true)
 }
 
 // The `n`th argument, checked before its type parameter is known: a closure literal for a
@@ -838,7 +873,7 @@ fn enclosing_type(@noescape cx: &mut Cx, site: &Site, values: []ValueId, n: usiz
 fn independent_type(site: &Site, n: usize) ?TypeId {
     var seen: usize = 0
     for (i, kind) in site.kinds.enumerate() {
-        if not (kind is .Runtime) { continue }
+        if not (kind is .Runtime or kind is .Dependent) { continue }
         if seen == n { return (site.params.get(i)?).ty }
         seen += 1
     }
@@ -986,7 +1021,11 @@ fn run_inference(@noescape cx: &mut Cx, site: &Site, types: []?TypeId) Stop!Infe
             at += 1
             match kind {
                 .Type | .Bounded(_) => names.push(Some(syn.token_text(param.name())))?,
-                .Value(_) | .Dependent => names.push(None)?,
+                .Value(_) => names.push(None)?,
+                .Dependent => {
+                    names.push(None)?
+                    written.push(param.ty())?
+                },
                 .Runtime => written.push(param.ty())?,
             }
         }
@@ -1023,13 +1062,15 @@ fn plan_omitted(
     @noescape cx: &mut Cx,
     site: &Site,
     explicit_prefix: usize,
+    later: bool,
     inferred: []?TypeId,
     fixed: []Given,
+    dep_args: []Node,
     plan: &mut Planned,
 ) Stop!bool {
-    let host = cx.host()
     var seen: usize = 0
     var written: usize = 0
+    var dep_at: usize = 0
     for (i, kind) in site.kinds.enumerate() {
         if kind is .Runtime { continue }
         if i < explicit_prefix {
@@ -1043,6 +1084,13 @@ fn plan_omitted(
             if not plan.record(*given)? { return Ok(false) }
             continue
         }
+        if kind is .Dependent and dep_args.get(dep_at) is Some(arg) {
+            dep_at += 1
+            seen += 1
+            let given = argument_value(cx, site, i, .Dependent, *arg, later, plan)?
+            if not plan.record(given)? { return Ok(false) }
+            continue
+        }
         let ty = *(inferred.get(seen)
             ?? return Err(
                 cx
@@ -1052,19 +1100,32 @@ fn plan_omitted(
                     ),
             ))
         seen += 1
-        if ty is Some(found) {
-            if kind is .Bounded(iface) and inferred_unsatisfied(cx, site, i, found, iface)? {
-                return Ok(false)
-            }
-            plan.values.push(host.pool.intern_value(cx.ctx(), host.decls, .Type(found))?)?
-            continue
-        }
-        var has_default = false
-        if site.params.get(i) is Some(param) { has_default = param.has_default }
-        if not has_default { return missing(cx, site, i) }
-        let Some(value) = default_value(cx, site, i)? else { return Ok(false) }
-        plan.values.push(value)?
+        if not plan_inferred_or_default(cx, site, i, kind, ty, plan)? { return Ok(false) }
     }
+    Ok(true)
+}
+
+fn plan_inferred_or_default(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    i: usize,
+    kind: Kind,
+    ty: ?TypeId,
+    plan: &mut Planned,
+) Stop!bool {
+    let host = cx.host()
+    if ty is Some(found) {
+        if kind is .Bounded(iface) and inferred_unsatisfied(cx, site, i, found, iface)? {
+            return Ok(false)
+        }
+        plan.values.push(host.pool.intern_value(cx.ctx(), host.decls, .Type(found))?)?
+        return Ok(true)
+    }
+    var has_default = false
+    if site.params.get(i) is Some(param) { has_default = param.has_default }
+    if not has_default { return missing(cx, site, i) }
+    let Some(value) = default_value(cx, site, i)? else { return Ok(false) }
+    plan.values.push(value)?
     Ok(true)
 }
 
