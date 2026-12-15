@@ -29,6 +29,9 @@ import interp.host.MachineOp
 import interp.trap.Site
 import sema.consteval.answers.Answers
 import sema.consteval.build_facts.build_fact_of
+import sema.consteval.builtin_ops.CALLER_FILE_SPAN_LABEL
+import sema.consteval.builtin_ops.CALLER_SPAN_LABEL
+import sema.consteval.builtin_ops.CALLER_SPAN_MARKER
 import sema.consteval.builtin_ops.HostBuiltin
 import sema.consteval.builtin_ops.op_of
 import sema.consteval.frozen.text_of
@@ -51,6 +54,13 @@ import sema.queries.signature.Signature
 import sema.query.db.Db
 import source.span.Span
 import std.str.fmt
+import syntax.tree.Node
+import syntax.tree.Syntax
+import syntax.view.BodyView
+import syntax.view.ConstView
+import syntax.view.Decl
+import syntax.view.MemberView
+import types.key.CodeKind
 import types.key.FnRef
 import types.key.FnValue
 import types.key.InstanceKey as PoolInstanceKey
@@ -247,7 +257,6 @@ pub const QueryHost = struct {
     }
 
     // `@compile_error(msg)` and `@compile_error_at(at, msg[, help])`: the evaluation fails with C0005.
-    // The label is at the call that reached it (the span `at` names is not placed yet).
     fn failed_with(
         self: &QueryHost,
         ctx: &Ctx,
@@ -263,20 +272,136 @@ pub const QueryHost = struct {
         let given = args.get(first_text)
             ?? return Err(ctx.bug("comptime: a compile error without a message"))
         let message = text_of(pool, ctx, *given)?
-        let at = self.call_pos(ctx, stack)?
+        let call_at = self.call_pos(ctx, stack)?
         let help = match args.get(first_text + 1) {
             Some(given) => Some(text_of(pool, ctx, *given)?),
             None => None,
         }
-        var made = Builder.init(
-            ctx.alloc(),
-            Code.UserCompileError,
-            at,
-            "`@compile_error` evaluated here",
-            message,
-        )
+        let target = if op == .CompileErrorAt {
+            match args.get(0) {
+                Some(place) => self.error_target(ctx, *place)?,
+                None => ErrorTarget.Here,
+            }
+        } else {
+            ErrorTarget.Here
+        }
+        var made = match target {
+            .Here => Builder.init(
+                ctx.alloc(),
+                Code.UserCompileError,
+                call_at,
+                "`@compile_error` evaluated here",
+                message,
+            ),
+            .Caller => Builder.init(
+                ctx.alloc(),
+                Code.UserCompileError,
+                call_at,
+                CALLER_SPAN_LABEL,
+                message,
+            ),
+            .Placed(pos, label) => {
+                var b = Builder.init(ctx.alloc(), Code.UserCompileError, pos, label, message)
+                b.label(call_at, "`@compile_error_at` evaluated here")
+                b
+            },
+            .CallerOffsets(lo, hi) => {
+                var b = Builder.init(
+                    ctx.alloc(),
+                    Code.UserCompileError,
+                    Pos.rel(lo, hi),
+                    CALLER_FILE_SPAN_LABEL,
+                    message,
+                )
+                b.label(call_at, "`@compile_error_at` evaluated here")
+                b
+            },
+        }
         made.help(help ?? REACHED_HELP)
         Ok(.Failed(made.finish()))
+    }
+
+    // Where `@compile_error_at(at, ..)` places its primary span.
+    fn error_target(self: &QueryHost, ctx: &Ctx, value: ValueId) Stop!ErrorTarget {
+        let host = self.db.host()
+        let pool = host.pool
+        match pool.value_key(value) {
+            .Type(ty) => match self.type_pos(ty)? {
+                Some(pos) => Ok(.Placed(pos, "rejected here")),
+                None => Ok(.Here),
+            },
+            .Aggregate(agg) => match self.member_row_pos(ctx, agg.ty, agg.elems)? {
+                Some(pos) => Ok(.Placed(pos, "rejected here")),
+                None => Ok(.Here),
+            },
+            .Code(held) => {
+                if pool.type_key(held.ty) != .Code(CodeKind.Span) { return Ok(.Here) }
+                let Some((lo, hi)) = decode_span_bytes(held.bytes) else { return Ok(.Here) }
+                if lo == CALLER_SPAN_MARKER and hi == CALLER_SPAN_MARKER { return Ok(.Caller) }
+                if hi > lo { return Ok(.CallerOffsets(lo, hi)) }
+                Ok(.Here)
+            },
+            _ => Ok(.Here),
+        }
+    }
+
+    // The declaration span of a nominal type `ty`.
+    fn type_pos(self: &QueryHost, ty: TypeId) Stop!?Pos {
+        let host = self.db.host()
+        let .Nominal(nominal) = host.pool.type_key(ty) else { return Ok(None) }
+        let Some(found) = host.item(self.db.job(), nominal.decl)? else { return Ok(None) }
+        let syn = found.syntax
+        let core = Decl.from(syn, found.node).core
+        let span = match ConstView.from(syn, core) {
+            Some(view) => match view.name() {
+                Some(tok) => syn.token_span(tok),
+                None => syn.span(found.node),
+            },
+            None => syn.span(found.node),
+        }
+        Ok(Some(self.pos_in_decl(nominal.decl, syn.span(found.node), span)))
+    }
+
+    // The declaration span of a `std.meta.Field` or `std.meta.Variant` row.
+    fn member_row_pos(self: &QueryHost, ctx: &Ctx, row_ty: TypeId, elems: []ValueId) Stop!?Pos {
+        let host = self.db.host()
+        let pool = host.pool
+        let .Nominal(row_nom) = pool.type_key(row_ty) else { return Ok(None) }
+        let row_name = host.symbols.text(host.decls.segment(row_nom.decl).name)
+        let owner_slot: usize = if row_name == "Field" {
+            3
+        } else if row_name == "Variant" {
+            4
+        } else {
+            return Ok(None)
+        }
+        let Some(name_val) = elems.get(0) else { return Ok(None) }
+        let Some(owner_val) = elems.get(owner_slot) else { return Ok(None) }
+        let .Type(owner_ty) = pool.value_key(*owner_val) else { return Ok(None) }
+        let .Nominal(owner_nom) = pool.type_key(owner_ty) else { return Ok(None) }
+        let member_name = text_of(pool, ctx, *name_val)?
+        let Some(found) = host.item(self.db.job(), owner_nom.decl)? else { return Ok(None) }
+        let syn = found.syntax
+        let decl_span = syn.span(found.node)
+        let body_node = type_body_node(syn, found.node) ?? return self.type_pos(owner_ty)
+        let Some(body) = BodyView.from(syn, body_node) else { return self.type_pos(owner_ty) }
+        for member in body.members() {
+            let Some(mv) = MemberView.from(syn, Decl.from(syn, member).core) else { continue }
+            let tok = mv.name()
+            if syn.token_text(tok) == member_name {
+                return Ok(Some(self.pos_in_decl(owner_nom.decl, decl_span, syn.token_span(tok))))
+            }
+        }
+        self.type_pos(owner_ty)
+    }
+
+    // `span` as a `Pos`: relative when inside `self.home`, absolute otherwise.
+    fn pos_in_decl(self: &QueryHost, decl: DeclId, decl_span: Span, span: Span) Pos {
+        if decl == self.home and span.lo >= decl_span.lo {
+            Pos.rel(span.lo - decl_span.lo, span.hi - decl_span.lo)
+        } else {
+            Pos.Abs(span)
+        }
     }
 
     /// The instance of the template `name` for `args`, the compile-time arguments the run computed
@@ -336,4 +461,38 @@ pub const QueryHost = struct {
         let text = found.syntax.bytes.slice(lo as usize, hi as usize) ?? ""
         Ok(Located { at: Pos.Abs(Span.init(first.file, lo, hi)), text, place: "" })
     }
+}
+
+// Where `@compile_error_at(at, ..)` wants its primary diagnostic placed.
+const ErrorTarget = enum {
+    Here,
+    Caller,
+    Placed(Pos, []u8),
+    CallerOffsets(u32, u32),
+}
+
+// The struct/enum/union body node of a type declaration `node`, if any.
+fn type_body_node(syn: Syntax, node: Node) ?Node {
+    let core = Decl.from(syn, node).core
+    if BodyView.from(syn, core) is Some(_) { return Some(core) }
+    if ConstView.from(syn, core) is Some(view) {
+        let val = view.value()?
+        return Some(Decl.from(syn, val).core)
+    }
+    None
+}
+
+// Decodes `(lo, hi)` from the encoded bytes of a `Code(.Span)` value (`Code.encode` of 8 bytes).
+fn decode_span_bytes(bytes: []u8) ?(u32, u32) {
+    if bytes.len < 12 { return None }
+    if le_u32(bytes, 0)? != 8 { return None }
+    Some((le_u32(bytes, 4)?, le_u32(bytes, 8)?))
+}
+
+fn le_u32(bytes: []u8, at: usize) ?u32 {
+    let b0 = *(bytes.get(at)?) as u32
+    let b1 = *(bytes.get(at + 1)?) as u32
+    let b2 = *(bytes.get(at + 2)?) as u32
+    let b3 = *(bytes.get(at + 3)?) as u32
+    Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
 }
