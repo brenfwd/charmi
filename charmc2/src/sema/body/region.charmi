@@ -18,12 +18,15 @@
 
 import base.id.Run
 import base.stop.Stop
+import diag.diagnostic.Builder
 import diag.diagnostic.formatted_message
+import index.scope
 import index.scope.LocalId as ScopeLocal
 import sema.body.block.never_ends
 import sema.body.block.type_of
 import sema.body.block.with_default
 import sema.body.macro_body.in_macro_body
+import sema.body.words.type_text
 import sema.ctx.cx.Cx
 import sema.ctx.cx.Subject
 import sema.ctx.expect.Expect
@@ -31,6 +34,7 @@ import sema.ctx.expect.Mode
 import sema.ctx.expect.Why
 import sema.ctx.frames.BodyFrame
 import sema.pattern.site.condition
+import sema.tt.ids.LabelId
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
 import sema.tt.node.Block
@@ -43,12 +47,16 @@ import syntax.view.CallView
 import syntax.view.FieldView
 import syntax.view.ForView
 import syntax.view.IfView
+import syntax.view.PairView
 import types.key.BOOL
 import types.key.COMPTIME_INT
 import types.key.ERROR
 import types.key.FnKey
 import types.key.FnValue
+import types.key.I128
+import types.key.I32
 import types.key.InstanceKey
+import types.key.IntKind
 import types.key.IntValue
 import types.key.NEVER
 import types.key.TypeId
@@ -267,26 +275,499 @@ pub fn comptime_for(@noescape cx: &mut Cx, at: Node, inner: Node, want: Expect) 
         return cx.error_node(at)
     }
     let source = enumerated(cx, iterable)
+    let range = unparen(cx, source.items)
+    if cx.source().syntax.kind(range) == .Range {
+        return comptime_for_range(cx, at, pattern, range, body, source.counted, want)
+    }
     let Some(items) = known_value(cx, source.items)? else { return cx.error_node(at) }
     defer var elements = List(ValueId).init(cx.scratch())
     if not elements_of(cx, items, &mut elements)? {
         return Err(cx.unimplemented("`comptime for` over a value that is not a constant array"))
     }
     let names = round_names(cx, pattern, source.counted)?
+    let label = cx.enter_loop(.For, at, Expect.infer())?
     defer var rounds = List(NodeId).init(cx.scratch())
+    var outcome: Stop!void = Ok()
     for (i, element) in elements.as_slice().enumerate() {
         if cx.is_halted() { break }
-        if names.index is Some(local) { cx.bind(local, .Const(count_value(cx, i)?))? }
-        if names.item is Some(local) { cx.bind(local, .Const(element))? }
-        rounds.push(cx.block(body, Expect.init(VOID, Why.rule(.Tail)))?)?
+        if names.index is Some(local) {
+            if cx.bind(local, .Const(count_value(cx, i)?)) is Err(stop) {
+                outcome = Err(stop)
+                break
+            }
+        }
+        if names.item is Some(local) {
+            if cx.bind(local, .Const(element)) is Err(stop) {
+                outcome = Err(stop)
+                break
+            }
+        }
+        match unroll_round(cx, at, body, label, &mut rounds) {
+            Ok(.Next) => {},
+            Ok(.Break) | Ok(.Limit) => break,
+            Err(stop) => {
+                outcome = Err(stop)
+                break
+            },
+        }
     }
-    let ty = if any_never(cx, rounds.as_slice()) { NEVER } else { VOID }
-    let made = cx.node(ty, at, .Block(Block {
-        stmts: rounds.as_slice(),
-        tail: None,
-        is_unsafe: false
-    }))?
+    _ = cx.leave_loop()?
+    outcome?
+    finish_comptime_for(cx, at, rounds.as_slice(), want)
+}
+
+fn finish_comptime_for(
+    @noescape cx: &mut Cx,
+    at: Node,
+    rounds: []NodeId,
+    want: Expect,
+) Stop!NodeId {
+    let ty = if any_never(cx, rounds) { NEVER } else { VOID }
+    let made = cx.node(ty, at, .Block(Block { stmts: rounds, tail: None, is_unsafe: false }))?
     cx.convert(made, want)
+}
+
+const RoundOutcome = enum {
+    Next,
+    Break,
+    Limit,
+}
+
+const JumpKind = enum {
+    Continue,
+    Break,
+}
+
+fn unroll_round(
+    @noescape cx: &mut Cx,
+    at: Node,
+    body: Node,
+    label: LabelId,
+    rounds: &mut List(NodeId),
+) Stop!RoundOutcome {
+    match cx.unroll_step() {
+        .Ok => {},
+        .HitLimit => {
+            report_unroll_limit(cx, at)?
+            return Ok(.Limit)
+        },
+        .AlreadyLimited => return Ok(.Limit),
+    }
+    let made = cx.block(body, Expect.init(VOID, Why.rule(.Tail)))?
+    let (jump, rest) = strip_trailing_jump(cx, made, label)?
+    if rest is Some(kept) { rounds.push(kept)? }
+    match jump {
+        Some(.Break) => Ok(.Break),
+        _ => Ok(.Next),
+    }
+}
+
+fn strip_trailing_jump(@noescape cx: &mut Cx, node: NodeId, label: LabelId) Stop!(
+    ?JumpKind,
+    ?NodeId,
+) {
+    var path = List(NodeId).init(cx.scratch())
+    defer path.deinit()
+    let Some(found) = find_trailing_jump(cx, node, label, &mut path)? else {
+        return Ok((None, Some(node)))
+    }
+    let replacement = rebuild_without_jump(cx, path.as_slice())?
+    Ok((Some(found), replacement))
+}
+
+fn find_trailing_jump(
+    cx: &Cx,
+    start: NodeId,
+    label: LabelId,
+    path: &mut List(NodeId),
+) Stop!?JumpKind {
+    var cur = start
+    loop {
+        match cx.tree().node(cur) {
+            .Continue(l) => return Ok(if l == label { Some(.Continue) } else { None }),
+            .Break(b) => return Ok(if b.label == label { Some(.Break) } else { None }),
+            .Convert(conv) => if conv.conv == .Never {
+                cur = conv.operand
+            } else {
+                return Ok(None)
+            },
+            .Block(block) => {
+                if block.tail is Some(tail) {
+                    path.push(cur)?
+                    cur = tail
+                } else if block.stmts.len > 0 {
+                    path.push(cur)?
+                    cur = block.stmts[block.stmts.len - 1]
+                } else {
+                    return Ok(None)
+                }
+            },
+            _ => return Ok(None),
+        }
+    }
+}
+
+fn rebuild_without_jump(@noescape cx: &mut Cx, path: []NodeId) Stop!?NodeId {
+    var replacement: ?NodeId = None
+    var idx = path.len
+    while idx > 0 {
+        idx -= 1
+        let (is_unsafe, has_tail, count) = match cx.tree().node(path[idx]) {
+            .Block(block) => (block.is_unsafe, block.tail is Some(_), block.stmts.len),
+            _ => break,
+        }
+        defer var copied = List(NodeId).init(cx.scratch())
+        for i in 0..count {
+            let .Block(block) = cx.tree().node(path[idx]) else { break }
+            if i < block.stmts.len { copied.push(block.stmts[i])? }
+        }
+        replacement = rebuild_block_without_jump(
+            cx,
+            copied.as_slice(),
+            is_unsafe,
+            has_tail,
+            replacement,
+        )?
+    }
+    Ok(replacement)
+}
+
+fn rebuild_block_without_jump(
+    @noescape cx: &mut Cx,
+    old_stmts: []NodeId,
+    is_unsafe: bool,
+    has_tail: bool,
+    replacement: ?NodeId,
+) Stop!?NodeId {
+    if has_tail {
+        if replacement is None and old_stmts.len == 0 { return Ok(None) }
+        let ty = if replacement is Some(r) { cx.tree().ty(r) } else { VOID }
+        return Ok(Some(cx.made(ty, .Block(Block {
+                    stmts: old_stmts,
+                    tail: replacement,
+                    is_unsafe,
+                }))?))
+    }
+    defer var stmts = List(NodeId).init(cx.scratch())
+    for i in 0..old_stmts.len {
+        if i + 1 < old_stmts.len { stmts.push(old_stmts[i])? }
+    }
+    if replacement is Some(r) { stmts.push(r)? }
+    if stmts.len() == 0 { return Ok(None) }
+    Ok(Some(cx.made(VOID, .Block(Block {
+                stmts: stmts.as_slice(),
+                tail: None,
+                is_unsafe,
+            }))?))
+}
+
+const RangeBounds = struct {
+    base: TypeId,
+    kind: IntKind,
+    lo_bits: u128,
+    hi_bits: u128,
+}
+
+fn eval_range_bound(@noescape cx: &mut Cx, at: Node) Stop!?(TypeId, ValueId) {
+    if cx.in_region() or cx.mode() == Mode.Const {
+        let node = cx.value(at, Expect.infer())?
+        let .Const(known) = cx.tree().node(node) else { return Ok(None) }
+        return Ok(Some((cx.tree().ty(node), known.value)))
+    }
+    cx.enter_region(.Expression)?
+    cx.enter_body(BodyFrame.init(Expect.infer(), .Plain, None))?
+    var root = cx.value(at, Expect.infer())?
+    let raw_ty = cx.tree().ty(root)
+    if raw_ty == COMPTIME_INT {
+        root = cx.convert(root, Expect.init(I128, Why.rule(.Operand)))?
+    } else {
+        root = with_default(cx, root)?
+    }
+    _ = cx.leave_body()?
+    let ty = cx.tree().ty(root)
+    let main = Body {
+        name: region_name(cx, at, ty)?,
+        params: Run(LocalId).empty(),
+        result: ty,
+        root,
+        closure: None,
+    }
+    match cx.leave_region(at, main)? {
+        .Value(value) => Ok(Some((raw_ty, value))),
+        .Failed | .Halted => Ok(None),
+    }
+}
+
+fn bound_value_for(cx: &Cx, raw_ty: TypeId, val: ValueId, bits: u128) Stop!ValueId {
+    if raw_ty != COMPTIME_INT { return Ok(val) }
+    let host = cx.host()
+    host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty: COMPTIME_INT, bits }))
+}
+
+fn resolve_range_bounds(
+    @noescape cx: &mut Cx,
+    at: Node,
+    range: Node,
+    lo_syntax: Node,
+    hi_syntax: Node,
+    indexes: bool,
+) Stop!?RangeBounds {
+    let Some((lo_ty, lo_eval)) = eval_range_bound(cx, lo_syntax)? else { return Ok(None) }
+    let Some((hi_ty, hi_eval)) = eval_range_bound(cx, hi_syntax)? else { return Ok(None) }
+    let Some((_, lo_raw)) = int_parts_of(cx, lo_eval) else {
+        report_range_not_int(cx, range, lo_ty)?
+        return Ok(None)
+    }
+    let Some((_, hi_raw)) = int_parts_of(cx, hi_eval) else {
+        report_range_not_int(cx, range, hi_ty)?
+        return Ok(None)
+    }
+    let a = range_base_of(cx, lo_ty)
+    let b = range_base_of(cx, hi_ty)
+    if a != b and a != COMPTIME_INT and b != COMPTIME_INT {
+        report_range_mismatch(cx, range, a, b)?
+        return Ok(None)
+    }
+    let base = match (a == COMPTIME_INT, b == COMPTIME_INT) {
+        (true, true) => if indexes { USIZE } else { I32 },
+        (true, false) => b,
+        (false, true) => a,
+        (false, false) => a,
+    }
+    let .Int(kind) = cx.pool().type_key(base) else {
+        report_range_not_int(cx, range, if a == COMPTIME_INT { b } else { a })?
+        return Ok(None)
+    }
+    let lo_val = bound_value_for(cx, lo_ty, lo_eval, lo_raw)?
+    let hi_val = bound_value_for(cx, hi_ty, hi_eval, hi_raw)?
+    let lo_node = cx.node(lo_ty, lo_syntax, .Const(Const { value: lo_val, decl: None }))?
+    let lo_conv = cx.convert(lo_node, Expect.init(base, Why.rule(.Operand)))?
+    let hi_node = cx.node(hi_ty, hi_syntax, .Const(Const { value: hi_val, decl: None }))?
+    let hi_conv = cx.convert(hi_node, Expect.init(base, Why.rule(.Operand)))?
+    if cx.tree().ty(lo_conv) == ERROR or cx.tree().ty(hi_conv) == ERROR {
+        _ = at
+        return Ok(None)
+    }
+    Ok(Some(RangeBounds {
+        base,
+        kind,
+        lo_bits: folded_bits(cx, lo_conv, lo_raw),
+        hi_bits: folded_bits(cx, hi_conv, hi_raw),
+    }))
+}
+
+fn comptime_for_range(
+    @noescape cx: &mut Cx,
+    at: Node,
+    pattern: Node,
+    range: Node,
+    body: Node,
+    counted: bool,
+    want: Expect,
+) Stop!NodeId {
+    let Some(pair) = PairView.from(cx.source().syntax, range, .Range) else {
+        return cx.error_node(at)
+    }
+    let (Some(lo_syntax), Some(hi_syntax)) = (pair.left(), pair.right()) else {
+        return cx.error_node(at)
+    }
+    let inclusive = pair.is_inclusive()
+    let names = round_names(cx, pattern, counted)?
+    let indexes = match names.item {
+        Some(local) => range_indexes_with(cx, body, local)?,
+        None => false,
+    }
+    let Some(bounds) = resolve_range_bounds(cx, at, range, lo_syntax, hi_syntax, indexes)? else {
+        return cx.error_node(at)
+    }
+    let label = cx.enter_loop(.For, at, Expect.infer())?
+    defer var rounds = List(NodeId).init(cx.scratch())
+    let outcome = if bounds.kind.signed() {
+        unroll_signed_range(cx, at, body, label, &names, &bounds, inclusive, &mut rounds)
+    } else {
+        unroll_unsigned_range(cx, at, body, label, &names, &bounds, inclusive, &mut rounds)
+    }
+    _ = cx.leave_loop()?
+    outcome?
+    finish_comptime_for(cx, at, rounds.as_slice(), want)
+}
+
+fn unroll_signed_range(
+    @noescape cx: &mut Cx,
+    at: Node,
+    body: Node,
+    label: LabelId,
+    names: &RoundNames,
+    bounds: &RangeBounds,
+    inclusive: bool,
+    rounds: &mut List(NodeId),
+) Stop!void {
+    var cur = bounds.lo_bits.bit_cast(i128)
+    let end = bounds.hi_bits.bit_cast(i128)
+    var step: usize = 0
+    while if inclusive { cur <= end } else { cur < end } {
+        if cx.is_halted() { break }
+        bind_range_round(cx, names, bounds.base, cur.bit_cast(u128), step)?
+        match unroll_round(cx, at, body, label, rounds)? {
+            .Next => {},
+            .Break | .Limit => break,
+        }
+        if inclusive and cur == end { break }
+        cur += 1
+        step +%= 1
+    }
+    Ok()
+}
+
+fn unroll_unsigned_range(
+    @noescape cx: &mut Cx,
+    at: Node,
+    body: Node,
+    label: LabelId,
+    names: &RoundNames,
+    bounds: &RangeBounds,
+    inclusive: bool,
+    rounds: &mut List(NodeId),
+) Stop!void {
+    var cur = bounds.lo_bits
+    let end = bounds.hi_bits
+    var step: usize = 0
+    while if inclusive { cur <= end } else { cur < end } {
+        if cx.is_halted() { break }
+        bind_range_round(cx, names, bounds.base, cur, step)?
+        match unroll_round(cx, at, body, label, rounds)? {
+            .Next => {},
+            .Break | .Limit => break,
+        }
+        if inclusive and cur == end { break }
+        cur += 1
+        step +%= 1
+    }
+    Ok()
+}
+
+fn bind_range_round(
+    @noescape cx: &mut Cx,
+    names: &RoundNames,
+    base: TypeId,
+    bits: u128,
+    step: usize,
+) Stop!void {
+    if names.index is Some(local) { cx.bind(local, .Const(count_value(cx, step)?))? }
+    if names.item is Some(local) {
+        let host = cx.host()
+        let val = host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty: base, bits }))?
+        cx.bind(local, .Const(val))?
+    }
+    Ok()
+}
+
+fn int_parts_of(cx: &Cx, val: ValueId) ?(TypeId, u128) {
+    match cx.host().pool.value_key(val) {
+        .Int(v) => Some((v.ty, v.bits)),
+        _ => None,
+    }
+}
+
+fn folded_bits(cx: &Cx, node: NodeId, fallback: u128) u128 {
+    let .Const(c) = cx.tree().node(node) else { return fallback }
+    let .Int(v) = cx.host().pool.value_key(c.value) else { return fallback }
+    v.bits
+}
+
+fn unparen(cx: &Cx, at: Node) Node {
+    let syn = cx.source().syntax
+    var inner = at
+    while syn.kind(inner) == .Paren { inner = syn.child(inner, 0) ?? return inner }
+    inner
+}
+
+fn range_base_of(cx: &Cx, ty: TypeId) TypeId {
+    if cx.pool().type_key(ty) is .Range(range) { range.of } else { ty }
+}
+
+fn range_indexes_with(cx: &Cx, body: Node, counter: ScopeLocal) Stop!bool {
+    let syn = cx.source().syntax
+    defer var pending = List(Node).init(cx.scratch())
+    pending.push(body)?
+    while pending.pop() is Some(next) {
+        if syn.kind(next) == .Index and syn.child(next, 1) is Some(index) {
+            if range_names_counter(cx, index, counter)? { return Ok(true) }
+        }
+        for child in syn.children(next) { pending.push(child)? }
+    }
+    Ok(false)
+}
+
+fn range_names_counter(cx: &Cx, at: Node, counter: ScopeLocal) Stop!bool {
+    let syn = cx.source().syntax
+    defer var pending = List(Node).init(cx.scratch())
+    pending.push(at)?
+    while pending.pop() is Some(next) {
+        match syn.kind(next) {
+            .Name => if cx.local_of(next) == Some(counter) { return Ok(true) },
+            .Paren | .Binary | .Range | .Neg => {
+                for child in syn.children(next) { pending.push(child)? }
+            },
+            _ => {},
+        }
+    }
+    Ok(false)
+}
+
+fn report_unroll_limit(@noescape cx: &mut Cx, at: Node) Stop!void {
+    var made = cx.diag(
+        .ImplementationLimit,
+        at,
+        "too many unrolled iterations",
+        "`comptime for` exceeded the 16,384 iteration unroll limit",
+    )?
+    made.help("move the loop to run time or reduce the range")
+    cx.report(made.finish())
+    Ok()
+}
+
+fn report_range_mismatch(@noescape cx: &mut Cx, range: Node, a: TypeId, b: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let first = type_text(cx, alloc, a)?
+    let second = type_text(cx, alloc, b)?
+    let message = formatted_message(
+        alloc,
+        fmt("mismatched operand types for `..`: `{}` and `{}`", first, second),
+    )
+    let pos = cx.token_pos(cx.source().syntax.main_token(range))
+    var made = Builder.init(
+        cx.scratch(),
+        .InvalidOperandTypes,
+        pos,
+        "operand types differ",
+        message,
+    )
+    made.help("there are no implicit integer conversions; widen with `as`")
+    cx.report(made.finish())
+    Ok()
+}
+
+fn report_range_not_int(@noescape cx: &mut Cx, range: Node, found: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, found)?
+    let message = formatted_message(
+        alloc,
+        fmt("the bounds of a `for` range must be integers, found `{}`", shown),
+    )
+    let pos = cx.token_pos(cx.source().syntax.main_token(range))
+    var made = Builder.init(
+        cx.scratch(),
+        .InvalidOperandTypes,
+        pos,
+        "not an integer range",
+        message,
+    )
+    made.help(
+        "`for i in a..b` counts over integers; iterate over an array or slice with `for x in xs`",
+    )
+    cx.report(made.finish())
+    Ok()
 }
 
 // Whether one of the checked `nodes` never finishes.
