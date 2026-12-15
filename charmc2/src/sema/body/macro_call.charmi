@@ -50,6 +50,7 @@ import sema.queries.expansion.CallKey
 import sema.queries.expansion.Expanded
 import sema.queries.expansion.Expansion
 import sema.queries.key.DeclKey
+import sema.queries.key.Item
 import sema.queries.signature.Param
 import sema.queries.signature.Signature
 import sema.tt.ids.NodeId
@@ -59,6 +60,7 @@ import syntax.token.Tok
 import syntax.tree.ItemId
 import syntax.tree.Node
 import types.key.ERROR
+import types.key.InstanceKey
 import types.key.TYPE
 import types.key.TypeId
 import types.key.U8
@@ -72,10 +74,11 @@ pub fn macro_call(
     @noescape cx: &mut Cx,
     at: Node,
     decl: DeclId,
+    owner: ?TypeId,
     args: []Node,
     want: Expect,
 ) Stop!NodeId {
-    expand_macro_call(cx, at, decl, args, false, want)
+    expand_macro_call(cx, at, decl, owner, args, false, want)
 }
 
 /// `receiver.m(args..)`: the method macro `decl` chosen by the receiver's type.  The receiver is the
@@ -86,6 +89,7 @@ pub fn method_macro_call(
     @noescape cx: &mut Cx,
     at: Node,
     decl: DeclId,
+    owner: ?TypeId,
     receiver: Node,
     args: []Node,
     borrow_receiver: bool,
@@ -94,13 +98,14 @@ pub fn method_macro_call(
     defer var all = List(Node).init(cx.scratch())
     all.push(receiver)?
     for arg in args { all.push(arg)? }
-    expand_macro_call(cx, at, decl, all.as_slice(), borrow_receiver, want)
+    expand_macro_call(cx, at, decl, owner, all.as_slice(), borrow_receiver, want)
 }
 
 fn expand_macro_call(
     @noescape cx: &mut Cx,
     at: Node,
     decl: DeclId,
+    owner: ?TypeId,
     args: []Node,
     borrow_receiver: bool,
     want: Expect,
@@ -136,26 +141,30 @@ fn expand_macro_call(
     if not collect_args(cx, alloc, decl, &shape, args, borrow_receiver, &mut items)? {
         return cx.error_node(at)
     }
-    let tried = expand_call(cx, at, decl, items.as_slice(), .Expr, want)?
-    match tried {
-        .Done(made) => Ok(made),
-        .NotSyntax => {
-            let second = expand_call(cx, at, decl, items.as_slice(), .Stmts, want)?
-            match second {
-                .Done(made) => Ok(made),
-                .NotSyntax => {
-                    report(
-                        cx,
-                        at,
-                        .MacroArgumentParse,
-                        "the expansion is not valid code",
-                        "this macro call expands to text that is no expression or statements",
-                    )
-                    cx.error_node(at)
-                },
-            }
-        },
-    }
+    let target = macro_item(cx, decl, owner)?
+    if target is .Instance(id) { host.pending.record_site(id, cx.item(), cx.pos(at))? }
+    try_expand(cx, at, decl, target, items.as_slice(), want)
+}
+
+// Tries expanding `target` first as an expression, then as statements.
+fn try_expand(
+    @noescape cx: &mut Cx,
+    at: Node,
+    decl: DeclId,
+    target: Item,
+    items: []Arg,
+    want: Expect,
+) Stop!NodeId {
+    if expand_call(cx, at, decl, target, items, .Expr, want)? is .Done(made) { return Ok(made) }
+    if expand_call(cx, at, decl, target, items, .Stmts, want)? is .Done(made) { return Ok(made) }
+    report(
+        cx,
+        at,
+        .MacroArgumentParse,
+        "the expansion is not valid code",
+        "this macro call expands to text that is no expression or statements",
+    )
+    cx.error_node(at)
 }
 
 // Converts each call argument into a macro `Arg`; `false` after reporting a diagnostic.
@@ -453,11 +462,24 @@ fn push_node_tokens(@noescape cx: &Cx, node: Node, b: &mut CodeBuilder) Stop!voi
     Ok()
 }
 
+// The macro item to expand: `decl` alone, or its instance on an enclosing type function's arguments.
+fn macro_item(cx: &Cx, decl: DeclId, owner: ?TypeId) Stop!Item {
+    let host = cx.host()
+    let Some(ty) = owner else { return Ok(Item.Decl(decl)) }
+    let Some(up) = host.decls.parent(decl) else { return Ok(Item.Decl(decl)) }
+    if host.decl_map.kind(up) != Some(.Fn) { return Ok(Item.Decl(decl)) }
+    let .Nominal(key) = cx.pool().type_key(ty) else { return Ok(Item.Decl(decl)) }
+    if key.decl != up or key.args.len == 0 { return Ok(Item.Decl(decl)) }
+    let made = InstanceKey { template: decl, args: key.args }
+    Ok(Item.Instance(host.pool.intern_instance(host.decls, made)?))
+}
+
 // The expansion of the call read as `wanted`, checked in place of the call.
 fn expand_call(
     @noescape cx: &mut Cx,
     at: Node,
     decl: DeclId,
+    target: Item,
     items: []Arg,
     wanted: Wanted,
     want: Expect,
@@ -465,7 +487,7 @@ fn expand_call(
     let host = cx.host()
     let ctx = cx.ctx()
     let key = CallKey {
-        macro: .Decl(decl),
+        macro: target,
         args: intern(host, ctx, &Args { wanted, items })?,
     }
     let caller_file = cx.source().syntax.span(at).file
