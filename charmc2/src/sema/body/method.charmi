@@ -67,14 +67,22 @@ import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
 import sema.queries.key.DeclKey
+import sema.queries.key.TypeKey
 import sema.queries.member.MemberKey
 import sema.queries.member.Resolved
 import sema.queries.member.Step
+import sema.queries.module_items.ModuleItems
+import sema.queries.satisfies.Pair
+import sema.queries.satisfies.Satisfies
 import sema.queries.signature.Param
 import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.resolve.member.view_order
 import sema.resolve.path.path
 import sema.resolve.report.report_no_member
+import sema.resolve.visible.visible
 import sema.tt.ids.NodeId
+import sema.tyexpr.declared.written_type
 import syntax.token.Tok
 import syntax.tree.Node
 import syntax.view.FieldView
@@ -137,7 +145,7 @@ pub fn method_call(
         .Field(_) => value_call(cx, at, callee, args, want),
         .Builtin(id) => builtin_method(cx, &call, id, found.steps, want),
         .Slot(number) => view_call(cx, &call, number, found.steps, want),
-        .Macro(decl) => method_macro_call(cx, at, decl, base_at, args, want),
+        .Macro(decl) => member_macro_call(cx, &call, decl, base_ty, want),
         .Variant(_) | .Assoc(_) => Err(
             cx.unimplemented("variants and associated items on a value"),
         ),
@@ -161,7 +169,7 @@ pub fn method_call(
 }
 
 // A call whose method the value's type does not list: a default method of the interface being
-// checked, or `row.annotation(A)` of a `std.meta` row.
+// checked, an interface method macro (`x.print(..)`), or `row.annotation(A)` of a `std.meta` row.
 fn unlisted_call(
     @noescape cx: &mut Cx,
     call: &Invocation,
@@ -170,7 +178,88 @@ fn unlisted_call(
     want: Expect,
 ) Stop!?NodeId {
     if default_sibling_call(cx, call, base_ty, name, want)? is Some(made) { return Ok(Some(made)) }
+    if iface_macro_call(cx, call, base_ty, name, want)? is Some(made) { return Ok(Some(made)) }
     annotation_call(cx, call.at, call.callee, call.args, call.base, want)
+}
+
+fn member_macro_call(
+    @noescape cx: &mut Cx,
+    call: &Invocation,
+    decl: DeclId,
+    base_ty: TypeId,
+    want: Expect,
+) Stop!NodeId {
+    let level = pointee_level(cx, base_ty)
+    let borrow = cx.pool().type_key(level) is .Param(_) and
+        should_borrow_for_iface_macro(cx, base_ty)
+    method_macro_call(cx, call.at, decl, call.base_at, call.args, borrow, want)
+}
+
+fn should_borrow_for_iface_macro(cx: &Cx, base_ty: TypeId) bool {
+    not (cx.pool().type_key(base_ty) is .Ref(_) or cx.pool().type_key(base_ty) is .Dyn(_))
+}
+
+// Expands an interface method macro `name` on any receiver whose type satisfies the interface
+// (spec 3.5), borrowing the receiver as `(&mut x)` unless it is already a reference or `dyn`.
+fn iface_macro_call(
+    @noescape cx: &mut Cx,
+    call: &Invocation,
+    base_ty: TypeId,
+    name: Sym,
+    want: Expect,
+) Stop!?NodeId {
+    let level = pointee_level(cx, base_ty)
+    if level == ERROR { return Ok(None) }
+    let Some(decl) = find_iface_macro(cx, level, name)? else { return Ok(None) }
+    let borrow = should_borrow_for_iface_macro(cx, base_ty)
+    Ok(Some(method_macro_call(cx, call.at, decl, call.base_at, call.args, borrow, want)?))
+}
+
+fn find_iface_macro(@noescape cx: &mut Cx, ty: TypeId, name: Sym) Stop!?DeclId {
+    let count = cx.host().modules.len()
+    for m in 0..count {
+        let Some(mod_decl) = cx.host().modules.decl_at(m) else { continue }
+        if iface_macro_in_module(cx, mod_decl, ty, name)? is Some(decl) { return Ok(Some(decl)) }
+    }
+    Ok(None)
+}
+
+fn iface_macro_in_module(
+    @noescape cx: &mut Cx,
+    mod_decl: DeclId,
+    ty: TypeId,
+    name: Sym,
+) Stop!?DeclId {
+    let caller_mod = cx.module()
+    let site = use_site(cx)
+    let items = cx.db().get(ModuleItems, DeclKey.from(mod_decl))?
+    for named in items.names {
+        if named.kind != .Const { continue }
+        if mod_decl != caller_mod and visible(cx.host(), named.vis, mod_decl, &site) != .Allowed {
+            continue
+        }
+        let Some(iface_ty) = written_type(cx.db(), named.decl)? else { continue }
+        let .Nominal(nk) = cx.pool().type_key(iface_ty) else { continue }
+        if nk.kind != .Interface { continue }
+        let Some(macro_decl) = iface_macro_named(cx, iface_ty, name)? else { continue }
+        if *cx.db().get(Satisfies, Pair { ty, iface: iface_ty })? is .Yes(_) {
+            return Ok(Some(macro_decl))
+        }
+    }
+    Ok(None)
+}
+
+fn iface_macro_named(@noescape cx: &mut Cx, iface: TypeId, name: Sym) Stop!?DeclId {
+    var order = List(TypeId).init(cx.scratch())
+    defer order.deinit()
+    view_order(cx.db(), iface, &mut order)?
+    for each in order.as_slice() {
+        let decl = cx.db().get(TypeOfDecl, TypeKey.from(each))?
+        for row in decl.members {
+            if row.name == name and row.kind == .Macro { return Ok(Some(row.decl)) }
+        }
+    }
+    Ok(None)
 }
 
 // In an instance of a default method, `self.other(..)` names another default method of the interface,

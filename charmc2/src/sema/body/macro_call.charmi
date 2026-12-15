@@ -58,6 +58,36 @@ pub fn macro_call(
     args: []Node,
     want: Expect,
 ) Stop!NodeId {
+    expand_macro_call(cx, at, decl, args, false, want)
+}
+
+/// `receiver.m(args..)`: the method macro `decl` chosen by the receiver's type.  The receiver is the
+/// first argument, as the code it is written as (`comptime self: Ast(.Expr)`), borrowed as
+/// `(&mut receiver)` when `borrow_receiver` is true (interface method macros on non-ref/non-dyn
+/// receivers, spec 3.5).
+pub fn method_macro_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    decl: DeclId,
+    receiver: Node,
+    args: []Node,
+    borrow_receiver: bool,
+    want: Expect,
+) Stop!NodeId {
+    defer var all = List(Node).init(cx.scratch())
+    all.push(receiver)?
+    for arg in args { all.push(arg)? }
+    expand_macro_call(cx, at, decl, all.as_slice(), borrow_receiver, want)
+}
+
+fn expand_macro_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    decl: DeclId,
+    args: []Node,
+    borrow_receiver: bool,
+    want: Expect,
+) Stop!NodeId {
     if cx.expansion_depth() >= MAX_DEPTH {
         report(
             cx,
@@ -78,7 +108,14 @@ pub fn macro_call(
     defer var items = List(Arg).init(alloc)
     for (i, node) in args.enumerate() {
         let item = match take_of(&shape, i) {
-            .Code(form) | .Rest(form) => Arg.Code(code_of(cx, alloc, node, form)?),
+            .Code(form) | .Rest(form) => {
+                let code = if i == 0 and borrow_receiver {
+                    borrowed_code_of(cx, alloc, node, form)?
+                } else {
+                    code_of(cx, alloc, node, form)?
+                }
+                Arg.Code(code)
+            },
             .Items => return Err(cx.unimplemented("a macro argument that is a list of code")),
             .Literal => literal_of(cx, alloc, node)? ?? return cx.error_node(at),
         }
@@ -104,22 +141,6 @@ pub fn macro_call(
             }
         },
     }
-}
-
-/// `receiver.m(args..)`: the method macro `decl` chosen by the receiver's type.  The receiver is the
-/// first argument, as the code it is written as (`comptime self: Ast(.Expr)`).
-pub fn method_macro_call(
-    @noescape cx: &mut Cx,
-    at: Node,
-    decl: DeclId,
-    receiver: Node,
-    args: []Node,
-    want: Expect,
-) Stop!NodeId {
-    defer var all = List(Node).init(cx.scratch())
-    all.push(receiver)?
-    for arg in args { all.push(arg)? }
-    macro_call(cx, at, decl, all.as_slice(), want)
 }
 
 // The result of one try: the checked expansion, or text that is not code of the wanted form.
@@ -178,9 +199,27 @@ fn literal_of(@noescape cx: &mut Cx, alloc: Allocator, node: Node) Stop!?Arg {
 // The code of the argument `node`: its text, a mark for each token.  A gap between tokens has the
 // mark of the token before it.
 fn code_of(cx: &Cx, alloc: Allocator, node: Node, form: Form) Stop!Code {
+    var b = CodeBuilder.init(alloc)
+    errdefer b.deinit()
+    push_node_tokens(cx, node, &mut b)?
+    Ok(b.finish(form == .Expr))
+}
+
+// `(&mut <node>)` for an interface method macro called on a non-reference, non-dyn receiver.
+fn borrowed_code_of(cx: &Cx, alloc: Allocator, node: Node, form: Form) Stop!Code {
     let syn = cx.source().syntax
     var b = CodeBuilder.init(alloc)
     errdefer b.deinit()
+    let first = syn.tree.first_token(node)
+    b.push_text("(&mut ", cx.mark_of(first)?, true, syn.tree.token_start(first))?
+    push_node_tokens(cx, node, &mut b)?
+    let last = syn.tree.last_token(node)
+    b.push_text(")", cx.mark_of(last)?, true, syn.token_end(last))?
+    Ok(b.finish(form == .Expr))
+}
+
+fn push_node_tokens(cx: &Cx, node: Node, b: &mut CodeBuilder) Stop!void {
+    let syn = cx.source().syntax
     let first = syn.tree.first_token(node).raw()
     let last = syn.tree.last_token(node).raw()
     for n in first..last + 1 {
@@ -194,7 +233,7 @@ fn code_of(cx: &Cx, alloc: Allocator, node: Node, form: Form) Stop!Code {
         let bytes = syn.bytes.slice(start as usize, end as usize) ?? ""
         b.push_text(bytes, cx.mark_of(tok)?, true, start)?
     }
-    Ok(b.finish(form == .Expr))
+    Ok()
 }
 
 // The expansion of the call read as `wanted`, checked in place of the call.
