@@ -35,14 +35,19 @@ import sema.queries.expansion.CallKey
 import sema.queries.expansion.Expansion
 import sema.queries.host.Host
 import sema.queries.instance.Instance
+import sema.queries.key.DeclKey
 import sema.queries.key.Item
+import sema.queries.key.TypeKey as QueryType
 import sema.queries.pending.InstSite
 import sema.queries.pending.MacroSite
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.engine.Engine
 import source.files.FileId
 import source.span.Span
 import std.str.fmt
 import types.key.InstanceId
+import types.key.ValueId
 
 // One remapped `std` guard diagnostic, kept until all engine buffers are scanned so multiple
 // instances hitting the same `(code, orig_span, message)` collapse to the earliest user site.
@@ -287,8 +292,7 @@ pub const Attributor = linear struct {
             self.user_span_for_instance(inst, false, places)?
         }
         let Some(target) = user_span else { return Ok(.Pass) }
-        let template = self.host.pool.instance_key(inst).template
-        let note = if in_std { self.std_origin_note(orig, Some(template))? } else { None }
+        let note = if in_std { self.std_origin_note(orig, Some(inst))? } else { None }
         let rebuilt = rebuild_at_call(self.alloc, d, target, orig, anchor, places, note)
         if in_std and not has_closure_arg(self.host, inst) {
             return Ok(.StdGuard(Remapped {
@@ -401,32 +405,103 @@ pub const Attributor = linear struct {
         }
     }
 
-    // Note naming the library function and its line, per spec 6.1.
-    fn std_origin_note(self: &Attributor, orig: Span, template: ?DeclId) Stop!?[]u8 {
+    // Note naming the library function, its compile-time arguments, and its line, per spec 6.1.
+    fn std_origin_note(self: &Attributor, orig: Span, inst: ?InstanceId) Stop!?[]u8 {
         let loc = self.host.files.line_col(orig.file, orig.lo, .Chars)
         let path = self.host.files.path(orig.file)
-        match template {
-            Some(decl) => {
-                defer var fn_path = List(u8).init(self.alloc)
-                self.host.decls.write_path(decl, self.host.symbols, &mut fn_path)?
-                Ok(
-                    Some(
-                        formatted_message(
-                            self.alloc,
-                            fmt("in call to `{}` ({}:{})", fn_path.as_slice(), path, loc.line),
-                        ),
-                    ),
-                )
-            },
-            None => Ok(
+        let Some(id) = inst else {
+            return Ok(
                 Some(
                     formatted_message(
                         self.alloc,
                         fmt("in standard library check ({}:{})", path, loc.line),
                     ),
                 ),
-            ),
+            )
         }
+        defer var label = List(u8).init(self.alloc)
+        self.write_instance_label(id, &mut label)?
+        Ok(
+            Some(
+                formatted_message(
+                    self.alloc,
+                    fmt(
+                        "reported by `@compile_error` in `{}`, at {}:{}",
+                        label.as_slice(),
+                        path,
+                        loc.line,
+                    ),
+                ),
+            ),
+        )
+    }
+
+    // Formats `std.pipe.Pass(level = Framer)` for an instance note.
+    fn write_instance_label(self: &Attributor, id: InstanceId, out: &mut List(u8)) Stop!void {
+        let key = self.host.pool.instance_key(id)
+        defer var raw = List(u8).init(self.alloc)
+        self.host.decls.write_path(key.template, self.host.symbols, &mut raw)?
+        // Render `::` as `.` for user-facing library paths (`std.pipe.Pass`).
+        let bytes = raw.as_slice()
+        var i: usize = 0
+        while i < bytes.len {
+            if bytes[i] == b':' and bytes.get(i + 1) is Some(next) and *next == b':' {
+                out.push('.')?
+                i += 2
+            } else {
+                out.push(bytes[i])?
+                i += 1
+            }
+        }
+        if key.args.len == 0 { return Ok() }
+        out.push('(')?
+        let sig = self.engine.cached(Signature, DeclKey.from(key.template))
+        var ct_idx: usize = 0
+        for (ai, arg) in key.args.enumerate() {
+            if ai > 0 { out.extend_from_slice(", ")? }
+            if sig is Some(s) {
+                while ct_idx < s.params.len and not s.params[ct_idx].is_comptime { ct_idx += 1 }
+                if ct_idx < s.params.len {
+                    if s.params[ct_idx].name is Some(pname) {
+                        out.extend_from_slice(self.host.symbols.text(pname))?
+                        out.extend_from_slice(" = ")?
+                    }
+                    ct_idx += 1
+                }
+            }
+            self.write_short_value(arg, out)?
+        }
+        out.push(')')?
+        Ok()
+    }
+
+    // Concise spelling of a compile-time argument for a library origin note.
+    fn write_short_value(self: &Attributor, val: ValueId, out: &mut List(u8)) Stop!void {
+        let pool = self.host.pool
+        match pool.value_key(val) {
+            .Case(c) => {
+                if self.engine.cached(TypeOfDecl, QueryType.from(c.ty)) is Some(decl) {
+                    if decl.shape is .Enum(e) and e.cases.get(c.index as usize) is Some(case) {
+                        out.extend_from_slice(self.host.symbols.text(case.name))?
+                        return Ok()
+                    }
+                }
+                out.extend_from_slice(formatted_message(self.alloc, fmt("{}", c.index)))?
+            },
+            .Type(ty) => {
+                if pool.type_key(ty) is .Nominal(nom) {
+                    out.extend_from_slice(
+                        self.host.symbols.text(self.host.decls.segment(nom.decl).name),
+                    )?
+                } else {
+                    out.extend_from_slice("type")?
+                }
+            },
+            .Int(iv) => out.extend_from_slice(formatted_message(self.alloc, fmt("{}", iv.bits)))?,
+            .Bool(b) => out.extend_from_slice(if b { "true" } else { "false" })?,
+            _ => out.extend_from_slice("..")?,
+        }
+        Ok()
     }
 }
 
@@ -560,7 +635,15 @@ fn rebuild_at_call(
     }
     for note in d.notes { made.note(note) }
     if extra_note is Some(text) { made.note(text) }
-    if d.help is Some(help) { made.help(help) }
+    if d.help is Some(help) {
+        if extra_note is Some(_) and
+            help.len >= 24 and
+            help.slice(0, 24) == Some("the message comes from a") {
+            made.help("the library's message names what to change")
+        } else {
+            made.help(help)
+        }
+    }
     if d.rule is Some(rule) { made.rule(rule) }
     for line in d.lines {
         if place_line(&line, anchor, places) is Some(abs) { _ = made.line(abs) }
@@ -585,7 +668,15 @@ fn rebuild_placed(
     }
     for note in d.notes { made.note(note) }
     if extra_note is Some(text) { made.note(text) }
-    if d.help is Some(help) { made.help(help) }
+    if d.help is Some(help) {
+        if extra_note is Some(_) and
+            help.len >= 24 and
+            help.slice(0, 24) == Some("the message comes from a") {
+            made.help("the library's message names what to change")
+        } else {
+            made.help(help)
+        }
+    }
     if d.rule is Some(rule) { made.rule(rule) }
     for line in d.lines {
         if place_line(&line, anchor, places) is Some(abs) { _ = made.line(abs) }
