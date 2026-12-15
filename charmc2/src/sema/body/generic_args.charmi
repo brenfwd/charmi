@@ -1,0 +1,386 @@
+// sema.body.generic_args: type-argument recognition and diagnostics for `sema.body.generic_call`.
+//
+// Exports, each imported by name (`import sema.body.generic_args.names_a_type`): `Kind`, `Site`,
+// `names_a_type`, `matched_help`, `arg_node`, `param_name`, `report_conflict`, `report_literal`,
+// `bound_label`, `inferred_unsatisfied`.
+
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.Sym
+import diag.diagnostic.formatted_message
+import sema.body.access.use_site_at
+import sema.body.callee.check_loosely
+import sema.body.unsatisfied.require_satisfies
+import sema.body.words.Report
+import sema.body.words.copied
+import sema.body.words.source_text
+import sema.body.words.type_text
+import sema.ctx.cx.Cx
+import sema.generic.infer.Source
+import sema.queries.key.DeclKey
+import sema.queries.signature.Param
+import sema.queries.signature.Signature
+import sema.resolve.path.follow
+import sema.resolve.path.path
+import sema.tt.ids.NodeId
+import sema.tyexpr.declared.declared_type
+import sema.tyexpr.names.primitive
+import std.str.fmt
+import syntax.tree.Node
+import syntax.tree.Syntax
+import syntax.view.CallView
+import syntax.view.FieldView
+import types.key.TYPE
+import types.key.TypeId
+
+/// What a parameter of the template is for a call.
+pub const Kind = enum {
+    /// `comptime T: type`.
+    Type,
+    /// `comptime T: I`: a type that must satisfy the interface `I` (3.5).
+    Bounded(TypeId),
+    /// A compile-time parameter of another type (a number, a `bool`).
+    Value(TypeId),
+    /// `comptime n: T`: a value whose type is the argument of an earlier parameter.
+    Dependent,
+    /// A run-time parameter.
+    Runtime,
+}
+
+/// What a generic call is made from.
+pub const Site = struct {
+    pub at: Node,
+    pub decl: DeclId,
+    /// The parameters after the receiver's: what the written arguments are matched to.
+    pub params: []Param,
+    /// The parameters before `params` in the declaration: 1 for a method call, else 0.
+    pub skip: usize,
+    pub kinds: []Kind,
+    /// The receiver of a method call, checked and converted to `self`'s form.
+    pub receiver: ?NodeId,
+    pub args: []Node,
+    pub shown: []u8,
+    /// The memory of the plan: the check's scratch, taken once so that no result borrows the `Cx`.
+    pub alloc: Allocator,
+}
+
+/// Whether the argument `node` is written as a type: a type constructor of the language, a name of
+/// a primitive or of a declared type, a dotted type path, a type-function call, a tuple of types,
+/// or a compile-time parameter holding one.
+pub fn names_a_type(@noescape cx: &mut Cx, node: Node) Stop!bool {
+    defer var work = List(Node).init(cx.scratch())
+    work.push(node)?
+    var steps: usize = 0
+    while work.pop() is Some(at) {
+        steps += 1
+        if steps > 256 { return Ok(false) }
+        if not type_node_step(cx, at, &mut work)? { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn type_node_step(@noescape cx: &mut Cx, at: Node, work: &mut List(Node)) Stop!bool {
+    let syn = cx.source().syntax
+    match syn.kind(at) {
+        .SliceType |
+            .ArrayType |
+            .Opt |
+            .ErrUnion |
+            .TypeType |
+            .FnType |
+            .Dyn |
+            .StructType |
+            .EnumType |
+            .UnionType |
+            .InterfaceType |
+            .Distinct => Ok(true),
+        .Paren | .Ref | .RefMut | .Deref | .PtrMut => {
+            let inner = syn.child(at, 0) ?? return Ok(false)
+            work.push(inner)?
+            Ok(true)
+        },
+        .Tuple => push_tuple_type_elems(syn, at, work),
+        .Name => name_names_a_type(cx, at),
+        .Field => field_names_a_type(cx, at),
+        .Call => call_names_a_type(cx, at),
+        _ => Ok(false),
+    }
+}
+
+fn push_tuple_type_elems(syn: Syntax, at: Node, work: &mut List(Node)) Stop!bool {
+    var elems = syn.list(at)
+    var any = false
+    while elems.next() is Some(elem) {
+        any = true
+        work.push(elem)?
+    }
+    Ok(any)
+}
+
+fn name_names_a_type(@noescape cx: &mut Cx, node: Node) Stop!bool {
+    let syn = cx.source().syntax
+    if cx.binding(node) is Some(bound) {
+        return Ok(if bound is .Const(value) { cx.pool().type_of(value) == TYPE } else { false })
+    }
+    let text = syn.token_text(syn.main_token(node))
+    if primitive(text) is Some(_) { return Ok(true) }
+    let name = cx.ctx().symbols.intern(text)?
+    let module = cx.module_of(syn.main_token(node))?
+    match cx.lookup(module, name)? {
+        .Decl(decl) => Ok(declared_type(cx.db(), decl)? is Some(_)),
+        _ => Ok(false),
+    }
+}
+
+fn field_names_a_type(@noescape cx: &mut Cx, node: Node) Stop!bool {
+    match resolve_type_path(cx, node)? {
+        .Decl(decl) => Ok(declared_type(cx.db(), decl)? is Some(_)),
+        .Type => Ok(true),
+        .None => Ok(false),
+    }
+}
+
+fn call_names_a_type(@noescape cx: &mut Cx, node: Node) Stop!bool {
+    let syn = cx.source().syntax
+    let Some(view) = CallView.from(syn, node) else { return Ok(false) }
+    let Some(callee) = view.callee() else { return Ok(false) }
+    match syn.kind(callee) {
+        .Name => {
+            if cx.binding(callee) is Some(_) { return Ok(false) }
+            let text = syn.token_text(syn.main_token(callee))
+            if text == "Vector" or text == "Range" { return Ok(true) }
+            let name = cx.ctx().symbols.intern(text)?
+            let module = cx.module_of(syn.main_token(callee))?
+            let .Decl(decl) = cx.lookup(module, name)? else { return Ok(false) }
+            decl_returns_type(cx, decl)
+        },
+        .Field => match resolve_type_path(cx, callee)? {
+            .Decl(decl) => decl_returns_type(cx, decl),
+            .Type | .None => Ok(false),
+        },
+        _ => Ok(false),
+    }
+}
+
+fn decl_returns_type(@noescape cx: &mut Cx, decl: DeclId) Stop!bool {
+    if cx.host().decl_map.kind(decl) != Some(.Fn) { return Ok(false) }
+    Ok(cx.db().get(Signature, DeclKey.from(decl))?.result == Some(TYPE))
+}
+
+const PathTarget = enum {
+    Decl(DeclId),
+    Type,
+    None,
+}
+
+fn resolve_type_path(@noescape cx: &mut Cx, node: Node) Stop!PathTarget {
+    let syn = cx.source().syntax
+    defer var reversed = List(Node).init(cx.scratch())
+    var at = node
+    loop {
+        reversed.push(at)?
+        match syn.kind(at) {
+            .Field => {
+                let Some(view) = FieldView.from(syn, at) else { return Ok(.None) }
+                at = view.base() ?? return Ok(.None)
+            },
+            .Name => break,
+            _ => return Ok(.None),
+        }
+    }
+    let count = reversed.len()
+    let Some(head) = reversed.get(count - 1) else { return Ok(.None) }
+    defer var names = List(Sym).init(cx.scratch())
+    for k in 0..count {
+        let seg = *(reversed.get(count - 1 - k) ?? return Ok(.None))
+        let tok = match FieldView.from(syn, seg) {
+            Some(view) => view.name(),
+            None => syn.main_token(seg),
+        }
+        names.push(cx.ctx().symbols.intern(syn.token_text(tok))?)?
+    }
+    let site = use_site_at(cx, syn.tree.first_token(node))?
+    let reached = if cx.binding(*head) is Some(bound) {
+        let .Const(value) = bound else { return Ok(.None) }
+        if cx.pool().type_of(value) != TYPE { return Ok(.None) }
+        let .Type(ty) = cx.pool().value_key(value) else { return Ok(.None) }
+        follow(cx.db(), &site, .Type(ty), names.as_slice(), 1)?
+    } else {
+        path(cx.db(), &site, names.as_slice())?
+    }
+    match reached {
+        .Meaning(.Decl(decl)) => Ok(.Decl(decl)),
+        .Member(_, resolved) => match resolved.found {
+            .Assoc(decl) | .Method(decl) => Ok(.Decl(decl)),
+            _ => Ok(.None),
+        },
+        .Type(_) => Ok(.Type),
+        .Stuck(_, _) | .Meaning(_) => Ok(.None),
+    }
+}
+
+/// "arguments are matched to parameters in order, comptime parameters first: ..." for a wrong count.
+pub fn matched_help(@noescape cx: &mut Cx, alloc: Allocator, site: &Site, given: usize) Stop![]u8 {
+    defer var out = List(u8).init(alloc)
+    out.extend_from_slice(
+        "arguments are matched to parameters in order, comptime parameters first: ",
+    )?
+    for (i, param) in site.params.enumerate() {
+        let Some(name) = param.name else { continue }
+        if i >= given { break }
+        if i > 0 { out.extend_from_slice(", ")? }
+        out.extend_from_slice(
+            formatted_message(alloc, fmt("`{}` = argument {}", cx.ctx().symbols.text(name), i + 1)),
+        )?
+    }
+    if given < site.params.len {
+        let next = site.params[given]
+        let word = if next.name is Some(name) { cx.ctx().symbols.text(name) } else { "_" }
+        out.extend_from_slice(formatted_message(alloc, fmt("; no argument for `{}`", word)))?
+    } else if given > site.params.len {
+        out.extend_from_slice(
+            formatted_message(
+                alloc,
+                fmt("; argument {} has no parameter: remove it", site.params.len + 1),
+            ),
+        )?
+    }
+    Ok(out.leak())
+}
+
+/// The written argument `n`; the call itself when there is none (an omitted default argument).
+pub fn arg_node(site: &Site, n: usize) Node {
+    if n < site.args.len { site.args[n] } else { site.at }
+}
+
+// The template parameter number of the `n`th compile-time parameter.
+fn comptime_number(site: &Site, n: usize) usize {
+    var seen: usize = 0
+    for (i, kind) in site.kinds.enumerate() {
+        if kind is .Runtime { continue }
+        if seen == n { return i }
+        seen += 1
+    }
+    0
+}
+
+/// The name of the template's parameter number `i`.
+pub fn param_name(@noescape cx: &mut Cx, site: &Site, i: usize) []u8 {
+    let Some(param) = site.params.get(i) else { return "_" }
+    if param.name is Some(name) { copied(site.alloc, cx.ctx().symbols.text(name)) } else { "_" }
+}
+
+// The name of the `n`th run-time parameter.
+fn runtime_name(@noescape cx: &mut Cx, site: &Site, n: usize) []u8 {
+    var seen: usize = 0
+    for (i, kind) in site.kinds.enumerate() {
+        if not (kind is .Runtime) { continue }
+        if seen == n { return param_name(cx, site, i) }
+        seen += 1
+    }
+    "_"
+}
+
+/// T0004: two arguments give the type parameter different types.
+pub fn report_conflict(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    param: usize,
+    first: Source,
+    second: Source,
+) Stop!void {
+    let alloc = cx.scratch()
+    let number = comptime_number(site, param)
+    let name = param_name(cx, site, number)
+    let one = type_text(cx, alloc, first.ty)?
+    let two = type_text(cx, alloc, second.ty)?
+    let from_one = runtime_name(cx, site, first.arg)
+    let from_two = runtime_name(cx, site, second.arg)
+    let report = Report {
+        code: .ComptimeArgumentNotInferred,
+        at: cx.pos(arg_node(site, second.arg)),
+        label: formatted_message(alloc, fmt("gives `{}`", two)),
+        message: formatted_message(
+            alloc,
+            fmt("`{}` is `{}` from `{}` but `{}` from `{}`", name, one, from_one, two, from_two)
+        ),
+        help: Some(
+            formatted_message(
+                alloc,
+                fmt(
+                    "pass `{}` explicitly as argument {}, or convert one argument",
+                    name,
+                    number + 1
+                )
+            ),
+        ),
+        second: Some(
+            (cx.pos(arg_node(site, first.arg)), formatted_message(alloc, fmt("gives `{}`", one)))
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// T0004: every argument that could give the parameter is an untyped literal.
+pub fn report_literal(@noescape cx: &mut Cx, site: &Site, param: usize, arg: usize) Stop!void {
+    let alloc = cx.scratch()
+    let number = comptime_number(site, param)
+    let name = param_name(cx, site, number)
+    let literal = source_text(cx, alloc, arg_node(site, arg))
+    let report = Report {
+        code: .ComptimeArgumentNotInferred,
+        at: cx.pos(arg_node(site, arg)),
+        label: "a literal has no type of its own",
+        message: formatted_message(alloc, fmt("cannot infer `{}` from a literal", name)),
+        help: Some(
+            formatted_message(
+                alloc,
+                fmt(
+                    "pass `{}` explicitly as argument {}, or give the literal a type: `{} as i64`",
+                    name,
+                    number + 1,
+                    literal
+                )
+            ),
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// The label of T0301 for the explicit argument of the bounded parameter `i`.
+pub fn bound_label(cx: &mut Cx, site: &Site, i: usize, iface: TypeId) Stop![]u8 {
+    let alloc = cx.scratch()
+    let name = param_name(cx, site, i)
+    let wanted = type_text(cx, alloc, iface)?
+    Ok(formatted_message(alloc, fmt("the argument of `{}` must satisfy `{}`", name, wanted)))
+}
+
+/// T0301 for the type `found` that the arguments gave the bounded parameter `i`; true after the
+/// report.  The label is at the first run-time argument: the parameter's sources are not kept.
+pub fn inferred_unsatisfied(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    i: usize,
+    found: TypeId,
+    iface: TypeId,
+) Stop!bool {
+    let alloc = cx.scratch()
+    let name = param_name(cx, site, i)
+    let shown = type_text(cx, alloc, found)?
+    let wanted = type_text(cx, alloc, iface)?
+    let label = formatted_message(
+        alloc,
+        fmt(
+            "`{}` is inferred from this argument, `{}`, and must satisfy `{}`",
+            name,
+            shown,
+            wanted,
+        ),
+    )
+    let at = cx.pos(arg_node(site, 0))
+    let failed = require_satisfies(cx, at, found, iface, label)?
+    if failed { check_loosely(cx, site.args)? }
+    Ok(failed)
+}
