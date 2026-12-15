@@ -330,6 +330,21 @@ def enum_wildcards(lines: list[str], enums: list[frozenset[str]] | None = None) 
     return found
 
 
+def duplicate_imports(lines: list[str]) -> list[int]:
+    """An `import` statement repeated verbatim in the same file."""
+    seen: set[str] = set()
+    hits: list[int] = []
+    for i, raw in enumerate(lines, 1):
+        stripped = raw.strip()
+        if not stripped.startswith("import "):
+            continue
+        if stripped in seen:
+            hits.append(i)
+        else:
+            seen.add(stripped)
+    return hits
+
+
 RULES = {
     "vacuous-test": vacuous_tests,
     "typed-variant-names": typed_variant_names,
@@ -343,6 +358,7 @@ RULES = {
     "enum-wildcard": enum_wildcards,
     "forwarding-wrapper": forwarding_wrappers,
     "restating-doc": restating_docs,
+    "duplicate-import": duplicate_imports,
 }
 
 
@@ -578,6 +594,15 @@ class Detection(unittest.TestCase):
         self.assertEqual(enum_wildcards(text, [small, large]), [])
         self.assertEqual(enum_wildcards(text, [large]), [])
         self.assertEqual(declared_enums("const K = enum(u8) {\n    A, // (x\n    B(u8),\n    C { n: u8 },\n}"), [small])
+
+    def test_duplicate_import(self) -> None:
+        text = [
+            "import std.mem",
+            "import std.str",
+            "import std.mem",
+            "import std.mem as m",
+        ]
+        self.assertEqual(duplicate_imports(text), [3])
 
 if __name__ == "__main__":
     unittest.main()

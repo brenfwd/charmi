@@ -89,6 +89,8 @@ first version (`./x next lint`), which this replaces:
   `of`, ..., are all words of the function's name (`/// The body.` on `body`).  Help: say what the name does not
   (the form returned, when `None`, what a caller may rely on).  A doc starting with a backtick is a syntax form
   and is not flagged.  The first version is in `charmc2/tests/patterns.py`.
+- `duplicate-import` (syntactic; slop review 2026-12-15): an `import` line repeated verbatim in the same file.
+  Help: remove the duplicate import.  Fix: delete the repeated line.  The first version is in `charmc2/tests/patterns.py`.
 Add them to the documentation's rule tables with this lane.
 
 ## Acceptance
