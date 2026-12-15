@@ -58,15 +58,21 @@ import sema.body.place.variant_call
 import sema.body.region.run_region
 import sema.body.scalars.integer_constant
 import sema.body.str_literal.string_into_str
+import sema.body.words.Report
 import sema.ctx.cx.Cx
+import sema.ctx.cx.Topic
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
 import sema.errset.or_else.or_else
+import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
 import sema.tt.node.Binary
+import sema.tt.node.Block
 import sema.tt.node.Both
 import sema.tt.node.Const
+import sema.tt.node.Let
 import sema.tt.node.Unary
+import sema.tt.tree.Local
 import std.testing
 import syntax.token.TokenKind
 import syntax.tree.Node
@@ -80,6 +86,7 @@ import types.key.I32
 import types.key.IntValue
 import types.key.TypeId
 import types.key.USIZE
+import types.key.VOID
 import types.key.ValueKey
 
 // What a binary operator token means.
@@ -241,7 +248,7 @@ pub fn binary(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
         .And => logic(cx, at, left, right, want, false),
         .Or => logic(cx, at, left, right, want, true),
         .OrElse => or_else(cx, at, want),
-        .Pipeline => Err(cx.unimplemented("closures")),
+        .Pipeline => pipeline(cx, at, left, right, want),
         .Repeat => repeat(cx, Operation { at, tok, op: .Mul }, left, right, want),
     }
 }
@@ -657,6 +664,96 @@ fn constant_bool(cx: &Cx, node: NodeId) ?bool {
     let .Const(c) = cx.tree().node(node) else { return None }
     let .Bool(truth) = cx.pool().value_key(c.value) else { return None }
     Some(truth)
+}
+
+// `lhs |> rhs`: evaluate `lhs` once into a hidden local (or keep a compile-time constant
+// topic as `const_value` so literals adopt at `_` and fold in types), then evaluate `rhs`
+// with `_` bound to it (T0105 when `rhs` never uses `_`).
+fn pipeline(@noescape cx: &mut Cx, at: Node, left: Node, right: Node, want: Expect) Stop!NodeId {
+    let init = cx.value(left, Expect.infer())?
+    let lhs_ty = cx.tree().ty(init)
+    let const_value = if cx.tree().node(init) is .Const(c) { Some(c.value) } else { None }
+    let untyped_num = lhs_ty == COMPTIME_INT or lhs_ty == COMPTIME_FLOAT
+    let local: ?LocalId = if lhs_ty == ERROR or untyped_num {
+        None
+    } else {
+        let origin = cx.origin(left)
+        Some(cx.local(Local {
+                name: None,
+                ty: lhs_ty,
+                syntax: None,
+                source: origin.source,
+                kind: .Hidden,
+                mutable: false,
+            })?)
+    }
+    let saved_topic = cx.topic
+    cx.topic = Some(Topic {
+        local,
+        local_init: None,
+        ty: lhs_ty,
+        const_value,
+        used: false,
+        in_closure: false,
+    })
+    defer { cx.topic = saved_topic }
+    let rhs = cx.value(right, want)?
+    finish_pipeline(cx, at, right, rhs, local, init)
+}
+
+fn finish_pipeline(
+    @noescape cx: &mut Cx,
+    at: Node,
+    right: Node,
+    rhs: NodeId,
+    local: ?LocalId,
+    init: NodeId,
+) Stop!NodeId {
+    var final_local = local
+    var final_init = init
+    if cx.topic is Some(t) {
+        if not t.used {
+            let report = Report {
+                code: .PipelineWithoutPlaceholder,
+                at: cx.pos(right),
+                label: "right-hand side of `|>` does not use `_`",
+                message: "right-hand side of `|>` does not mention `_`",
+                help: Some("refer to the piped value with `_`, as in `x |> f(_)`"),
+            }
+            report.send(cx)
+        }
+        if final_local is None and t.local is Some(b) and t.local_init is Some(i) {
+            final_local = Some(b)
+            final_init = i
+        }
+    }
+    let rhs_ty = cx.tree().ty(rhs)
+    if rhs_ty == VOID {
+        if final_local is Some(bound) {
+            let let_stmt = cx.made(VOID, .Let(Let { local: bound, init: final_init }))?
+            return cx.node(VOID, at, .Block(Block {
+                stmts: &[let_stmt, rhs],
+                tail: None,
+                is_unsafe: false,
+            }))
+        }
+        return cx.node(VOID, at, .Block(Block {
+            stmts: &[rhs],
+            tail: None,
+            is_unsafe: false,
+        }))
+    }
+    let stmts: []NodeId = if final_local is Some(bound) {
+        let let_stmt = cx.made(VOID, .Let(Let { local: bound, init: final_init }))?
+        &[let_stmt]
+    } else {
+        &[]
+    }
+    cx.node(rhs_ty, at, .Block(Block {
+        stmts,
+        tail: Some(rhs),
+        is_unsafe: false,
+    }))
 }
 
 /// A prefix operator: `-x`, `not x`, `~x`.
