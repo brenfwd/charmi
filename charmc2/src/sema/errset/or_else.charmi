@@ -10,20 +10,38 @@
 // operator is T0901 (it would discard the error); a reference to an option is a later part.
 
 import base.stop.Stop
+import base.sym.Sym
 import diag.codes.Code
 import diag.diagnostic.formatted_message
 import diag.diagnostic.message_of
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
+import sema.errset.construct.none_value
+import sema.errset.construct.some_value
+import sema.errset.shape.case_node
 import sema.errset.shape.option_payload
 import sema.errset.shape.result_of
 import sema.errset.words.type_text
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
+import sema.queries.key.DeclKey
+import sema.queries.key.Item
+import sema.queries.member.MemberKey
+import sema.queries.signature.Signature
 import sema.tt.ids.NodeId
 import sema.tt.node.OrElse
 import syntax.tree.Node
+import syntax.tree.NodeKind
 import syntax.tree.Syntax
+import syntax.view.BinOp
+import syntax.view.CallView
+import syntax.view.FieldView
+import syntax.view.IfView
+import syntax.view.NamedView
+import syntax.view.PairView
 import types.key.ERROR
+import types.key.SOME_CASE
 import types.key.TypeId
 
 /// The `??` expression `at`, converted to `want`.
@@ -43,7 +61,7 @@ pub fn or_else(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
         _ = cx.infer(right)?
         return cx.error_node(at)
     }
-    let alt = check_alt(cx, right, ty, payload, want)?
+    let alt = check_alt(cx, right, ty, payload)?
     let alt_ty = cx.tree().ty(alt)
     if alt_ty == ERROR { return cx.error_node(at) }
     let value_ty = if alt_ty == ty { ty } else { payload }
@@ -51,31 +69,587 @@ pub fn or_else(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     cx.convert(made, want)
 }
 
+// How the right-hand side of `??` resolves between `?T`, `T`, or needing inference.
+const AltKind = enum {
+    Option,
+    Payload,
+    Unknown,
+}
+
 // The alternative `right` of an option `option` with payload `payload`.
-fn check_alt(
-    @noescape cx: &mut Cx,
-    right: Node,
-    option: TypeId,
-    payload: TypeId,
-    want: Expect,
-) Stop!NodeId {
-    if want.ty == Some(option) {
-        return cx.value(right, Expect.init(option, Why.rule(.Operand)))
-    }
-    let syn = cx.source().syntax
-    // `None` names no type of its own: it is the operand's option.
-    if syn.kind(right) == .Name and syn.token_text(syn.main_token(right)) == "None" {
-        // On an option of an option, `None` is the inner one unless the whole option is wanted.
-        let inner = want.ty == Some(payload) or cx.pool().type_key(payload) is .Option(_)
-        let target = if inner { payload } else { option }
+fn check_alt(@noescape cx: &mut Cx, right: Node, option: TypeId, payload: TypeId) Stop!NodeId {
+    let inner = unparen(cx.source().syntax, right)
+    if is_builtin_none(cx, inner)? {
+        let target = if cx.pool().type_key(payload) is .Option(_) { payload } else { option }
         return cx.value(right, Expect.init(target, Why.rule(.Operand)))
     }
-    if is_typed_by_itself(syn, right) {
-        let alt = cx.infer(right)?
-        if cx.tree().ty(alt) == option { return Ok(alt) }
-        return alt_as_payload(cx, right, alt, option, payload)
+    if dot_name_text(cx.source().syntax, inner) is Some(name) {
+        if name == "None" {
+            if enum_has_variant(cx, payload, "None")? {
+                return cx.value(right, Expect.init(payload, Why.rule(.Operand)))
+            }
+            let target = if cx.pool().type_key(payload) is .Option(_) { payload } else { option }
+            return none_value(cx, inner, Expect.init(target, Why.rule(.Operand)))
+        }
+        return cx.value(right, Expect.init(payload, Why.rule(.Operand)))
+    }
+    if cx.source().syntax.kind(inner) == .NullLit {
+        let target = null_target(cx, option, payload)
+        return cx.value(right, Expect.init(target, Why.rule(.Operand)))
+    }
+    if some_call(cx, inner, payload)? is Some(is_dot) {
+        return check_some_alt(cx, inner, is_dot, option, payload)
+    }
+    if is_compound_alt(cx.source().syntax, inner) {
+        return match classify_alt(cx, inner, option, payload)? {
+            .Option => cx.value(right, Expect.init(option, Why.rule(.Operand))),
+            .Payload => cx.value(right, Expect.init(payload, Why.rule(.Operand))),
+            .Unknown => infer_alt(cx, right, option, payload),
+        }
+    }
+    if is_typed_by_itself(cx.source().syntax, inner) {
+        return infer_alt(cx, right, option, payload)
     }
     cx.value(right, Expect.init(payload, Why.rule(.Operand)))
+}
+
+// Infers `right` without an expected type; keeps `option` or checks it as `payload`.
+fn infer_alt(@noescape cx: &mut Cx, right: Node, option: TypeId, payload: TypeId) Stop!NodeId {
+    let alt = cx.infer(right)?
+    if cx.tree().ty(alt) == option { return Ok(alt) }
+    alt_as_payload(cx, right, alt, option, payload)
+}
+
+// `node` with surrounding parentheses removed.
+fn unparen(syn: Syntax, node: Node) Node {
+    var cur = node
+    while syn.kind(cur) == .Paren { cur = syn.child(cur, 0) ?? break }
+    cur
+}
+
+// True when `node` is the built-in `None` constructor (not shadowed by a local or item).
+fn is_builtin_none(@noescape cx: &mut Cx, node: Node) Stop!bool {
+    let is_plain = {
+        let syn = cx.source().syntax
+        syn.kind(node) == .Name and syn.token_text(syn.main_token(node)) == "None"
+    }
+    if not is_plain or cx.binding(node) is Some(_) { return Ok(false) }
+    let tok = cx.source().syntax.main_token(node)
+    let sym = cx.ctx().symbols.intern("None")?
+    let module = cx.module_of(tok)?
+    Ok(cx.lookup(module, sym)? is .Builtin(_))
+}
+
+// True when `node` is the built-in `Some` name (not shadowed by a local or item).
+fn is_builtin_some(@noescape cx: &mut Cx, node: Node) Stop!bool {
+    let is_plain = {
+        let syn = cx.source().syntax
+        syn.kind(node) == .Name and syn.token_text(syn.main_token(node)) == "Some"
+    }
+    if not is_plain or cx.binding(node) is Some(_) { return Ok(false) }
+    let tok = cx.source().syntax.main_token(node)
+    let sym = cx.ctx().symbols.intern("Some")?
+    let module = cx.module_of(tok)?
+    Ok(cx.lookup(module, sym)? is .Builtin(_))
+}
+
+// Variant name text if `node` is `.Name`.
+fn dot_name_text(syn: Syntax, node: Node) ?[]u8 {
+    let view = NamedView.from(syn, node, .DotName)?
+    Some(syn.token_text(view.name()))
+}
+
+// True when `ty` is an enum declaring a variant named `name_text`.
+fn enum_has_variant(@noescape cx: &mut Cx, ty: TypeId, name_text: []u8) Stop!bool {
+    let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(false) }
+    if nominal.kind != .Enum { return Ok(false) }
+    let sym = cx.ctx().symbols.intern(name_text)?
+    let found = cx.member(MemberKey { ty, name: sym, on_type: true, called: false })?
+    Ok(found.found is .Variant(_))
+}
+
+// Expected type for `null` on `option = ?payload`: `payload` when `payload` is `?*T`, `option` when
+// `payload` is `*T`, else `payload` (so `null_literal` reports T0001).
+fn null_target(cx: &Cx, option: TypeId, payload: TypeId) TypeId {
+    let pool = cx.pool()
+    if pool.type_key(payload) is .Option(inner) and pool.type_key(inner) is .Ptr(_) {
+        return payload
+    }
+    if pool.type_key(payload) is .Ptr(_) { return option }
+    payload
+}
+
+// `Some(true)` if `node` is `.Some(..)` (when `payload` has no `Some` variant), `Some(false)` if
+// `node` is built-in `Some(..)`, else `None`.
+fn some_call(@noescape cx: &mut Cx, node: Node, payload: TypeId) Stop!?bool {
+    let callee = {
+        let syn = cx.source().syntax
+        if syn.kind(node) != .Call { return Ok(None) }
+        syn.child(node, 0) ?? return Ok(None)
+    }
+    if is_builtin_some(cx, callee)? { return Ok(Some(false)) }
+    let is_dot_some = dot_name_text(cx.source().syntax, callee) == Some("Some")
+    if is_dot_some and not enum_has_variant(cx, payload, "Some")? { return Ok(Some(true)) }
+    Ok(None)
+}
+
+// Checks `Some(args..)` or `.Some(args..)` against `option` or `payload` (when `payload` is `?U`).
+fn check_some_alt(
+    @noescape cx: &mut Cx,
+    call_node: Node,
+    is_dot: bool,
+    option: TypeId,
+    payload: TypeId,
+) Stop!NodeId {
+    defer var args = List(Node).init(cx.scratch())
+    {
+        let syn = cx.source().syntax
+        let Some(view) = CallView.from(syn, call_node) else { return cx.error_node(call_node) }
+        for each in view.args() { args.push(each)? }
+    }
+    let slice = args.as_slice()
+    let .Option(inner_p) = cx.pool().type_key(payload) else {
+        let want = Expect.init(option, Why.rule(.Operand))
+        return if is_dot {
+            some_value(cx, call_node, slice, want)
+        } else {
+            cx.value(call_node, want)
+        }
+    }
+    if slice.len != 1 {
+        let want = Expect.init(payload, Why.rule(.Operand))
+        return if is_dot {
+            some_value(cx, call_node, slice, want)
+        } else {
+            cx.value(call_node, want)
+        }
+    }
+    let arg = slice[0]
+    if some_arg_wants_option(cx, arg, payload, inner_p)? {
+        let want = Expect.init(option, Why.rule(.Operand))
+        return if is_dot {
+            some_value(cx, call_node, slice, want)
+        } else {
+            cx.value(call_node, want)
+        }
+    }
+    if is_typed_by_itself(cx.source().syntax, unparen(cx.source().syntax, arg)) {
+        let val = cx.infer(arg)?
+        if cx.tree().ty(val) == ERROR { return cx.error_node(call_node) }
+        if cx.tree().ty(val) == payload {
+            return case_node(cx, option, Some(call_node), SOME_CASE, Some(val))
+        }
+        let conv = cx.convert(val, Expect.init(inner_p, Why.rule(.Payload)))?
+        if cx.tree().ty(conv) == ERROR { return cx.error_node(call_node) }
+        return case_node(cx, payload, Some(call_node), SOME_CASE, Some(conv))
+    }
+    let want = Expect.init(payload, Why.rule(.Operand))
+    if is_dot { some_value(cx, call_node, slice, want) } else { cx.value(call_node, want) }
+}
+
+// True when the single argument `arg` of `Some(arg)` on `??U` requires building `??U` rather than `?U`.
+fn some_arg_wants_option(
+    @noescape cx: &mut Cx,
+    arg: Node,
+    payload: TypeId,
+    inner_p: TypeId,
+) Stop!bool {
+    let inner = unparen(cx.source().syntax, arg)
+    if is_builtin_none(cx, inner)? {
+        return Ok(not (cx.pool().type_key(inner_p) is .Option(_)))
+    }
+    if dot_name_text(cx.source().syntax, inner) == Some("None") {
+        if enum_has_variant(cx, inner_p, "None")? { return Ok(false) }
+        return Ok(not (cx.pool().type_key(inner_p) is .Option(_)))
+    }
+    if cx.source().syntax.kind(inner) == .NullLit {
+        return Ok(cx.pool().type_key(inner_p) is .Ptr(_))
+    }
+    if some_call(cx, inner, inner_p)? is Some(_) {
+        return Ok(not (cx.pool().type_key(inner_p) is .Option(_)))
+    }
+    if expr_type_hint(cx, inner)? is Some(ty) { return Ok(ty == payload) }
+    Ok(false)
+}
+
+fn is_compound_alt(syn: Syntax, node: Node) bool {
+    match syn.kind(node) {
+        .Block | .Unsafe | .If | .Match | .Comptime => true,
+        _ => false,
+    }
+}
+
+// Classifies a compound `alt` (`Block`, `Unsafe`, `If`, `Match`, `Comptime`) iteratively by its
+// tail positions.
+fn classify_alt(@noescape cx: &mut Cx, node: Node, option: TypeId, payload: TypeId) Stop!AltKind {
+    defer var stack = List(Node).init(cx.scratch())
+    stack.push(node)?
+    var saw_unknown = false
+    while stack.pop() is Some(cur) {
+        let inner = unparen(cx.source().syntax, cur)
+        if push_compound_children(cx, inner, &mut stack, &mut saw_unknown)? { continue }
+        match classify_leaf(cx, inner, option, payload)? {
+            .Option => return Ok(.Option),
+            .Unknown => { saw_unknown = true },
+            .Payload => {},
+        }
+    }
+    Ok(if saw_unknown { .Unknown } else { .Payload })
+}
+
+// Pushes the tail children of a compound expression onto `stack`; false for a leaf expression.
+fn push_compound_children(
+    cx: &Cx,
+    inner: Node,
+    stack: &mut List(Node),
+    saw_unknown: &mut bool,
+) Stop!bool {
+    let syn = cx.source().syntax
+    match syn.kind(inner) {
+        .Block => push_tail_of(syn, inner, stack),
+        .Unsafe => {
+            if syn.child(inner, 0) is Some(b) { _ = push_tail_of(syn, b, stack)? }
+            Ok(true)
+        },
+        .If => {
+            let Some(view) = IfView.from(syn, inner) else { return Ok(true) }
+            let (Some(then_at), Some(else_at)) = (view.then(), view.otherwise()) else {
+                return Ok(true)
+            }
+            stack.push(else_at)?
+            stack.push(then_at)?
+            Ok(true)
+        },
+        .Match => {
+            for arm in syn.list(inner) {
+                if syn.child(arm, 1) is Some(body_at) { stack.push(body_at)? }
+            }
+            Ok(true)
+        },
+        .Comptime => push_comptime_children(cx, syn, inner, stack, saw_unknown),
+        _ => Ok(false),
+    }
+}
+
+fn push_tail_of(syn: Syntax, block: Node, stack: &mut List(Node)) Stop!bool {
+    if block_tail_expr(syn, block) is Some(tail) { stack.push(tail)? }
+    Ok(true)
+}
+
+fn push_comptime_children(
+    cx: &Cx,
+    syn: Syntax,
+    inner: Node,
+    stack: &mut List(Node),
+    saw_unknown: &mut bool,
+) Stop!bool {
+    if cx.mode().is_template() {
+        *saw_unknown = true
+        return Ok(true)
+    }
+    let Some(c_inner) = syn.child(inner, 0) else {
+        *saw_unknown = true
+        return Ok(true)
+    }
+    if syn.kind(c_inner) == .Block { return push_tail_of(syn, c_inner, stack) }
+    *saw_unknown = true
+    Ok(true)
+}
+
+fn block_tail_expr(syn: Syntax, block: Node) ?Node {
+    var last: ?Node = None
+    for child in syn.list(block) { last = Some(child) }
+    let tail = last?
+    if not is_expr_kind(syn.kind(tail)) { return None }
+    Some(tail)
+}
+
+fn is_expr_kind(kind: NodeKind) bool {
+    match kind {
+        .Let | .Var | .Const | .Assign | .Defer | .Errdefer | .Expect => false,
+        _ => true,
+    }
+}
+
+fn classify_leaf(@noescape cx: &mut Cx, inner: Node, option: TypeId, payload: TypeId) Stop!AltKind {
+    let kind = cx.source().syntax.kind(inner)
+    if kind == .Return or kind == .Break or kind == .Continue { return Ok(.Payload) }
+    if is_builtin_none(cx, inner)? {
+        return Ok(if cx.pool().type_key(payload) is .Option(_) { .Payload } else { .Option })
+    }
+    if dot_name_text(cx.source().syntax, inner) == Some("None") {
+        let is_payload = enum_has_variant(cx, payload, "None")? or
+            cx.pool().type_key(payload) is .Option(_)
+        return Ok(if is_payload { .Payload } else { .Option })
+    }
+    if kind == .NullLit {
+        return Ok(if null_target(cx, option, payload) == option { .Option } else { .Payload })
+    }
+    if some_call(cx, inner, payload)? is Some(_) { return classify_some_leaf(cx, inner, payload) }
+    classify_hint_leaf(cx, inner, option, payload)
+}
+
+fn classify_some_leaf(@noescape cx: &mut Cx, inner: Node, payload: TypeId) Stop!AltKind {
+    let .Option(inner_p) = cx.pool().type_key(payload) else { return Ok(.Option) }
+    defer var args = List(Node).init(cx.scratch())
+    {
+        let syn = cx.source().syntax
+        let Some(view) = CallView.from(syn, inner) else { return Ok(.Unknown) }
+        for each in view.args() { args.push(each)? }
+    }
+    if args.len() != 1 { return Ok(.Payload) }
+    let arg = args.as_slice()[0]
+    if some_arg_wants_option(cx, arg, payload, inner_p)? { return Ok(.Option) }
+    if expr_type_hint(cx, arg)? is Some(_) { return Ok(.Payload) }
+    let syn = cx.source().syntax
+    if is_non_option_literal(syn, unparen(syn, arg)) { return Ok(.Payload) }
+    Ok(.Unknown)
+}
+
+fn classify_hint_leaf(
+    @noescape cx: &mut Cx,
+    inner: Node,
+    option: TypeId,
+    payload: TypeId,
+) Stop!AltKind {
+    if expr_type_hint(cx, inner)? is Some(ty) {
+        if ty == option { return Ok(.Option) }
+        if cx.pool().type_key(ty) is .Option(_) and
+            not (cx.pool().type_key(payload) is .Option(_)) {
+            return Ok(.Option)
+        }
+        return Ok(.Payload)
+    }
+    if is_non_option_syntax(cx.source().syntax, inner) { return Ok(.Payload) }
+    Ok(.Unknown)
+}
+
+fn is_non_option_literal(syn: Syntax, node: Node) bool {
+    match syn.kind(node) {
+        .IntLit |
+            .FloatLit |
+            .CharLit |
+            .ByteLit |
+            .BoolLit |
+            .StrLit |
+            .RawStrLit |
+            .HexLit |
+            .StructLit |
+            .ArrayLit |
+            .Tuple => true,
+        _ => false,
+    }
+}
+
+fn is_non_option_syntax(syn: Syntax, node: Node) bool {
+    if is_non_option_literal(syn, node) { return true }
+    match syn.kind(node) {
+        .Neg |
+            .Not |
+            .BitNot |
+            .Ref |
+            .RefMut |
+            .Is |
+            .Range |
+            .Loop |
+            .While |
+            .For |
+            .Closure => {
+            true
+        },
+        .Binary => match PairView.from(syn, node, .Binary) {
+            Some(pair) => pair.op() != Some(.Coalesce),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+// One postfix step unwrapped by `expr_type_hint`, applied back outward from the base type.
+const HintStep = enum {
+    Field(Sym),
+    Index,
+    Deref,
+    Unwrap,
+    CallFn,
+    CallMethod(Sym),
+}
+
+// Read-only type hint for an expression using outer bindings/signatures without emitting diagnostics.
+fn expr_type_hint(@noescape cx: &mut Cx, at: Node) Stop!?TypeId {
+    defer var steps = List(HintStep).init(cx.scratch())
+    var cur = at
+    let base_ty = loop {
+        let step = peel_hint_step(cx, &mut cur)?
+        match step {
+            .Done(ty) => break ty,
+            .Push(next) => steps.push(next)?,
+        }
+    }
+    var ty = base_ty ?? return Ok(None)
+    while steps.pop() is Some(step) {
+        let Some(next_ty) = apply_hint_step(cx, ty, step)? else { return Ok(None) }
+        ty = next_ty
+    }
+    Ok(Some(ty))
+}
+
+const Peel = enum {
+    Push(HintStep),
+    Done(?TypeId),
+}
+
+fn peel_hint_step(@noescape cx: &mut Cx, cur: &mut Node) Stop!Peel {
+    let syn = cx.source().syntax
+    let node = unparen(syn, *cur)
+    match syn.kind(node) {
+        .Name => Ok(.Done(name_type_hint(cx, node)?)),
+        .Field => {
+            let Some(view) = FieldView.from(syn, node) else { return Ok(.Done(None)) }
+            let Some(base) = view.base() else { return Ok(.Done(None)) }
+            let name_tok = view.name()
+            let sym = cx.ctx().symbols.intern(syn.token_text(name_tok))?
+            *cur = base
+            Ok(.Push(.Field(sym)))
+        },
+        .Index => {
+            let (Some(base), Some(idx)) = (syn.child(node, 0), syn.child(node, 1)) else {
+                return Ok(.Done(None))
+            }
+            if syn.kind(idx) == .Range { return Ok(.Done(None)) }
+            *cur = base
+            Ok(.Push(.Index))
+        },
+        .Deref => {
+            let Some(base) = syn.child(node, 0) else { return Ok(.Done(None)) }
+            *cur = base
+            Ok(.Push(.Deref))
+        },
+        .Propagate | .Try => {
+            let Some(base) = syn.child(node, 0) else { return Ok(.Done(None)) }
+            *cur = base
+            Ok(.Push(.Unwrap))
+        },
+        .Call => peel_call_step(cx, node, cur),
+        _ => Ok(.Done(None)),
+    }
+}
+
+fn peel_call_step(@noescape cx: &mut Cx, node: Node, cur: &mut Node) Stop!Peel {
+    let callee = {
+        let syn = cx.source().syntax
+        let Some(view) = CallView.from(syn, node) else { return Ok(.Done(None)) }
+        view.callee() ?? return Ok(.Done(None))
+    }
+    let callee_kind = cx.source().syntax.kind(callee)
+    if callee_kind == .Name and cx.binding(callee) is None {
+        return Ok(.Done(direct_call_hint(cx, callee)?))
+    }
+    if callee_kind == .Field {
+        let syn = cx.source().syntax
+        let Some(fv) = FieldView.from(syn, callee) else { return Ok(.Done(None)) }
+        let Some(base) = fv.base() else { return Ok(.Done(None)) }
+        let name_tok = fv.name()
+        let sym = cx.ctx().symbols.intern(syn.token_text(name_tok))?
+        *cur = base
+        return Ok(.Push(.CallMethod(sym)))
+    }
+    *cur = callee
+    Ok(.Push(.CallFn))
+}
+
+fn apply_hint_step(@noescape cx: &mut Cx, ty: TypeId, step: HintStep) Stop!?TypeId {
+    match step {
+        .Field(sym) => {
+            let found = cx.member(MemberKey { ty, name: sym, on_type: false, called: false })?
+            match found.found {
+                .Field(_) | .Slot(_) => Ok(found.ty),
+                _ => Ok(None),
+            }
+        },
+        .Index => {
+            let inner = peel_refs(cx, ty)
+            match cx.pool().type_key(inner) {
+                .Array(a) => Ok(Some(a.of)),
+                .Slice(s) => Ok(Some(s.of)),
+                _ => Ok(None),
+            }
+        },
+        .Deref => match cx.pool().type_key(ty) {
+            .Ref(r) => Ok(Some(r.to)),
+            .Ptr(p) => Ok(Some(p.to)),
+            _ => Ok(None),
+        },
+        .Unwrap => match cx.pool().type_key(ty) {
+            .Option(inner) => Ok(Some(inner)),
+            .ErrorUnion(pair) => Ok(Some(pair.ok)),
+            _ => Ok(None),
+        },
+        .CallFn => match cx.pool().type_key(ty) {
+            .Fn(f) => Ok(Some(f.result)),
+            _ => Ok(None),
+        },
+        .CallMethod(sym) => {
+            let found = cx.member(MemberKey { ty, name: sym, on_type: false, called: true })?
+            if found.found is .Method(decl) {
+                let sig = cx.db().get(Signature, DeclKey.from(decl))?
+                if sig.form == .Plain and not sig.failed { return Ok(sig.result) }
+                return Ok(None)
+            }
+            if found.ty is Some(m_ty) and cx.pool().type_key(m_ty) is .Fn(f) {
+                return Ok(Some(f.result))
+            }
+            Ok(None)
+        },
+    }
+}
+
+fn peel_refs(cx: &Cx, ty: TypeId) TypeId {
+    var cur = ty
+    while cx.pool().type_key(cur) is .Ref(r) { cur = r.to }
+    cur
+}
+
+fn name_type_hint(@noescape cx: &mut Cx, node: Node) Stop!?TypeId {
+    match cx.binding(node) {
+        Some(.Local(local)) => Ok(Some(cx.tree().local(local).ty)),
+        Some(.Const(value)) => Ok(Some(cx.pool().type_of(value))),
+        Some(.Capture(_)) | Some(.Failed) => Ok(None),
+        None => {
+            let tok = cx.source().syntax.main_token(node)
+            let sym = cx.ctx().symbols.intern(cx.source().syntax.token_text(tok))?
+            let module = cx.module_of(tok)?
+            let .Decl(decl) = cx.lookup(module, sym)? else { return Ok(None) }
+            let host = cx.host()
+            match host.decl_map.kind(decl) {
+                Some(.Const) => {
+                    if host.decls.parent(decl) is Some(up) and host.decl_map.kind(up) == Some(.Fn) {
+                        return Ok(None)
+                    }
+                    let found = cx.db().get(ConstValue, ConstKey.value_of(Item.Decl(decl)))?
+                    Ok(if found.value is Some(_) { Some(found.ty) } else { None })
+                },
+                Some(.Fn) | Some(.ExternFn) => {
+                    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+                    if sig.failed { return Ok(None) }
+                    sig.fn_type(host, cx.ctx())
+                },
+                _ => Ok(None),
+            }
+        },
+    }
+}
+
+fn direct_call_hint(@noescape cx: &mut Cx, callee: Node) Stop!?TypeId {
+    let tok = cx.source().syntax.main_token(callee)
+    let sym = cx.ctx().symbols.intern(cx.source().syntax.token_text(tok))?
+    let module = cx.module_of(tok)?
+    let .Decl(decl) = cx.lookup(module, sym)? else { return Ok(None) }
+    let kind = cx.host().decl_map.kind(decl)
+    if kind != Some(.Fn) and kind != Some(.ExternFn) { return Ok(None) }
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    if sig.form != .Plain or sig.failed { return Ok(None) }
+    Ok(sig.result)
 }
 
 // An inferred `alt` that is not an option of the operand's type: it must be a `T`.  A mismatch
@@ -111,6 +685,10 @@ fn is_typed_by_itself(syn: Syntax, node: Node) bool {
         .Call => {
             let Some(callee) = syn.child(node, 0) else { return false }
             syn.kind(callee) != .DotName
+        },
+        .Binary => match PairView.from(syn, node, .Binary) {
+            Some(pair) => pair.op() == Some(BinOp.Coalesce),
+            None => false,
         },
         .Name | .Field | .Index | .Deref | .Propagate | .Try => true,
         _ => false,
