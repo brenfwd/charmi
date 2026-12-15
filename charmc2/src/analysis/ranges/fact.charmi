@@ -37,6 +37,7 @@ import cir.inst.BinaryOp
 import std.collections.Search
 import std.mem
 import std.mem.Order
+import std.testing
 
 /// The most differences one term takes part in on each side.
 pub const ROW_MAX: usize = 32
@@ -81,12 +82,15 @@ pub const Test = enum {
     Never,
     /// `lhs op rhs` held, `op` a comparison.
     Cmp(BinaryOp, Side, Side),
+    /// `term` lies in `ival`.
+    Bounds(TermId, Interval),
 
     /// True when the two are the same test.
     pub fn same(self: Test, other: Test) bool {
         match (self, other) {
             (.Nothing, .Nothing) | (.Never, .Never) => true,
             (.Cmp(o1, l1, r1), .Cmp(o2, l2, r2)) => o1 == o2 and l1.same(l2) and r1.same(r2),
+            (.Bounds(t1, i1), .Bounds(t2, i2)) => t1 == t2 and i1.eq(&i2),
             _ => false,
         }
     }
@@ -95,13 +99,69 @@ pub const Test = enum {
     pub fn join(self: Test, other: Test) Test {
         if self is .Never { return other }
         if other is .Never { return self }
-        if self.same(other) { self } else { Test.Nothing }
+        if self.same(other) { return self }
+        if as_bounds(self) is Some((t1, i1)) and as_bounds(other) is Some((t2, i2)) {
+            if t1 == t2 { return Test.Bounds(t1, i1.hull(&i2)) }
+        }
+        Test.Nothing
     }
 
     /// True when the test names a term of `run`.
     pub fn mentions(self: Test, run: Run(TermId)) bool {
-        let .Cmp(_, lhs, rhs) = self else { return false }
-        side_in(lhs, run) or side_in(rhs, run)
+        match self {
+            .Cmp(_, lhs, rhs) => side_in(lhs, run) or side_in(rhs, run),
+            .Bounds(t, _) => run.contains(t),
+            .Nothing | .Never => false,
+        }
+    }
+}
+
+fn join_test(terms: &Terms, a: &Fact, ta: Test, b: &Fact, tb: Test) Test {
+    let joined = ta.join(tb)
+    if not (joined is .Nothing) { return joined }
+    if ta is .Nothing and as_bounds(tb) is Some((t, ib)) {
+        let ia = a.interval(terms, t)
+        if not ia.eq(&terms.range(t)) { return Test.Bounds(t, ia.hull(&ib)) }
+    }
+    if tb is .Nothing and as_bounds(ta) is Some((t, ia)) {
+        let ib = b.interval(terms, t)
+        if not ib.eq(&terms.range(t)) { return Test.Bounds(t, ia.hull(&ib)) }
+    }
+    Test.Nothing
+}
+
+fn as_bounds(test: Test) ?(TermId, Interval) {
+    match test {
+        .Bounds(t, ival) => Some((t, ival)),
+        .Cmp(op, lhs, rhs) => match (lhs, rhs) {
+            (.Term(t), .Value(n)) => if cmp_bounds(op, n) is Some(i) { Some((t, i)) } else { None },
+            (.Value(n), .Term(t)) => {
+                if cmp_bounds(flip_cmp(op), n) is Some(i) { Some((t, i)) } else { None }
+            },
+            _ => None,
+        },
+        .Nothing | .Never => None,
+    }
+}
+
+fn cmp_bounds(op: BinaryOp, n: Num) ?Interval {
+    match op {
+        .Eq => Some(Interval.single(n)),
+        .Lt => Some(Interval.init(Num.NEG_INF, n.sub(Num.ONE))),
+        .Le => Some(Interval.init(Num.NEG_INF, n)),
+        .Gt => Some(Interval.init(n.add(Num.ONE), Num.POS_INF)),
+        .Ge => Some(Interval.init(n, Num.POS_INF)),
+        _ => None,
+    }
+}
+
+fn flip_cmp(op: BinaryOp) BinaryOp {
+    match op {
+        .Lt => .Gt,
+        .Le => .Ge,
+        .Gt => .Lt,
+        .Ge => .Le,
+        _ => op,
     }
 }
 
@@ -341,7 +401,7 @@ pub const Fact = linear struct {
         self.narrow_one(terms, y, Interval.init(ix.lo.sub(c), Num.POS_INF))?
         if not self.reached { return Ok() }
         let implied = self.interval(terms, x).hi.sub(self.interval(terms, y).lo)
-        if implied.le(c) { return Ok() }
+        if Num.ZERO.lt(c) and implied.le(c) { return Ok() }
         match self.find_diff(x, y) {
             .Found(index) => if self.diffs.get_mut(index) is Some(d) { d.c = d.c.min(c) },
             .Insert(index) => {
@@ -423,7 +483,7 @@ pub const Fact = linear struct {
         joined.widened = self.widened
         joined.join_intervals(terms, self, other)?
         joined.join_diffs(terms, self, other)?
-        joined.join_conds(self, other)?
+        joined.join_conds(terms, self, other)?
         let changed = not joined.same(self)
         let old = mem.replace(Fact, self, joined)
         old.deinit()
@@ -497,14 +557,14 @@ pub const Fact = linear struct {
             }
             if x_count >= ROW_MAX or c.is_inf() { continue }
             let implied = self.interval(terms, x).hi.sub(self.interval(terms, y).lo)
-            if implied.le(c) { continue }
+            if Num.ZERO.lt(c) and implied.le(c) { continue }
             self.diffs.push(Diff { x, y, c })?
             x_count += 1
         }
         Ok()
     }
 
-    fn join_conds(self: &mut Fact, a: &Fact, b: &Fact) Stop!void {
+    fn join_conds(self: &mut Fact, terms: &Terms, a: &Fact, b: &Fact) Stop!void {
         let xs = a.conds.as_slice()
         let ys = b.conds.as_slice()
         var i: usize = 0
@@ -516,8 +576,8 @@ pub const Fact = linear struct {
                 .Less => { i += 1 },
                 .Greater => { j += 1 },
                 .Equal => {
-                    let on_true = cx.on_true.join(cy.on_true)
-                    let on_false = cx.on_false.join(cy.on_false)
+                    let on_true = join_test(terms, a, cx.on_true, b, cy.on_true)
+                    let on_false = join_test(terms, a, cx.on_false, b, cy.on_false)
                     if not (on_true is .Nothing and on_false is .Nothing) {
                         self.conds.push(Cond { term: cx.term, on_true, on_false })?
                     }
@@ -634,4 +694,12 @@ fn order(a: u32, b: u32) Order {
     if a < b { return .Less }
     if a > b { return .Greater }
     Order.Equal
+}
+
+test "Test.join merges comparisons on the same term into Bounds" {
+    let t = TermId.try_from(0) ?? return Err(.Bug)
+    let eq6 = Test.Cmp(.Eq, .Term(t), .Value(Num.from(6)))
+    let eq9 = Test.Cmp(.Eq, .Term(t), .Value(Num.from(9)))
+    let joined = eq6.join(eq9)
+    testing.expect(joined.same(Test.Bounds(t, Interval.init(Num.from(6), Num.from(9)))))?
 }

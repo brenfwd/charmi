@@ -62,6 +62,7 @@ import analysis.ranges.summary.ParamPath
 import analysis.ranges.summary.Path
 import analysis.ranges.summary.RangeSummary
 import analysis.ranges.summary.Step
+import analysis.ranges.summary.type_interval
 import base.bitset.BitSet
 import base.ctx.Ctx
 import base.id.Run
@@ -173,6 +174,7 @@ const Node = struct {
 const PlaceInfo = struct {
     exact: ?TermId,
     forget: Run(TermId),
+    range: ?Interval,
 }
 
 // The place a local's dereference is, in `Terms.alias_steps`.
@@ -189,6 +191,7 @@ const LocalInfo = struct {
     other_uses: u32,
     raw: bool,
     borrowed_mut: bool,
+    sliced_mut: bool,
 }
 
 // How many aliases one canonical place may go through.
@@ -236,7 +239,7 @@ pub const Terms = linear struct {
             untracked,
         }
         errdefer terms.deinit()
-        defer var info = scan_locals(ctx, function)?
+        defer var info = scan_locals(ctx, function, types)?
         terms.mark_untracked(function, types, &info)
         terms.find_aliases(ctx, function, types, &info)?
         terms.make_tree(C, ctx, function, types, callees)?
@@ -330,6 +333,9 @@ pub const Terms = linear struct {
 
     /// The terms a write of `place` changes.
     pub fn forget_of(self: &Terms, place: PlaceId) Run(TermId) { self.place_info(place).forget }
+
+    /// The type interval of `place`, when it is an integer.
+    pub fn place_range(self: &Terms, place: PlaceId) ?Interval { self.place_info(place).range }
 
     /// The term of the bare local `local`.
     pub fn root(self: &Terms, local: LocalId) ?TermId {
@@ -498,8 +504,10 @@ pub const Terms = linear struct {
             let index = id.raw() as usize
             let entry = info.get(index) ?? continue
             let slice = types.key(function.local(id).ty) is .Slice(_)
-            let reached = to_whole or (to_elements and not slice)
-            if entry.raw or (reached and entry.borrowed_mut) { _ = self.untracked.insert(index) }
+            let elem_mut = entry.borrowed_mut or (entry.sliced_mut and not slice)
+            if entry.raw or (to_whole and entry.borrowed_mut) or (to_elements and elem_mut) {
+                _ = self.untracked.insert(index)
+            }
         }
     }
 
@@ -803,11 +811,21 @@ pub const Terms = linear struct {
         defer var scratch = List(Step).init(ctx.alloc())
         for place in function.places().iter() {
             let canon = self.canonical_place(ctx, function, types, place, &mut scratch)?
-            var info = PlaceInfo { exact: None, forget: Run(TermId).empty() }
+            let range = if place_type(ctx, function, types, place)? is Some(ty) {
+                if type_interval(ctx, types, ty)? is Some((_, bounds)) {
+                    Some(bounds)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+            var info = PlaceInfo { exact: None, forget: Run(TermId).empty(), range }
             if canon.cut != .Untracked {
                 if self.lookup(canon.local, scratch.as_slice()) is Some(found) {
                     if canon.cut == .Whole {
-                        info = PlaceInfo { exact: Some(found), forget: self.subtree(found) }
+                        info.exact = Some(found)
+                        info.forget = self.subtree(found)
                     } else {
                         info.forget = self.elements(found)
                     }
@@ -1043,6 +1061,15 @@ pub const Terms = linear struct {
             for operand in operands.as_slice() {
                 self.add_constant(ctx, types, &operand, compares)?
             }
+            if inst is .Len(_) {
+                if self.effect(id) is Some(e) and e.relation is .Within(ival) {
+                    if ival.value() is Some(k) {
+                        self.thresholds.push(k.sub(Num.ONE))?
+                        self.thresholds.push(k)?
+                        self.thresholds.push(k.add(Num.ONE))?
+                    }
+                }
+            }
         }
         for block in function.blocks().iter() {
             let term = function.terminator(block)
@@ -1132,11 +1159,17 @@ fn dedup_nums(nums: &mut List(Num)) {
 
 // ---- the scan of locals
 
-fn scan_locals(ctx: &Ctx, function: &Function) Stop!List(LocalInfo) {
+fn scan_locals(ctx: &Ctx, function: &Function, types: &Types) Stop!List(LocalInfo) {
     var info = List(LocalInfo).init(ctx.alloc())
     errdefer info.deinit()
     for _ in function.locals().iter() {
-        info.push(LocalInfo { writes: 0, other_uses: 0, raw: false, borrowed_mut: false })?
+        info.push(LocalInfo {
+            writes: 0,
+            other_uses: 0,
+            raw: false,
+            borrowed_mut: false,
+            sliced_mut: false
+        })?
     }
     defer var places = List(PlaceId).init(ctx.alloc())
     for id in function.insts().iter() {
@@ -1152,7 +1185,7 @@ fn scan_locals(ctx: &Ctx, function: &Function) Stop!List(LocalInfo) {
                 entry.other_uses += 1
             }
         }
-        note_borrow(function, &inst, &mut info)
+        note_borrow(function, types, &inst, &mut info)
     }
     for block in function.blocks().iter() {
         places.clear()
@@ -1166,18 +1199,21 @@ fn scan_locals(ctx: &Ctx, function: &Function) Stop!List(LocalInfo) {
 }
 
 // Records the raw and the mutable borrows `inst` takes.
-fn note_borrow(function: &Function, inst: &Inst, info: &mut List(LocalInfo)) {
-    let (of, raw, mutable) = match *inst {
-        .RawAddr(v) => (v.of, true, true),
-        .Ref(v) => (v.of, false, v.kind != .Shared),
-        .Slice(v) => (v.of, false, v.kind != .Shared),
+fn note_borrow(function: &Function, types: &Types, inst: &Inst, info: &mut List(LocalInfo)) {
+    let (of, raw, mutable, is_slice) = match *inst {
+        .RawAddr(v) => (v.of, true, true, false),
+        .Ref(v) => (v.of, false, v.kind != .Shared, false),
+        .Slice(v) => (v.of, false, v.kind != .Shared, true),
         // No other instruction borrows.
         _ => return,
     }
     let view = function.place(of)
+    let sliced = is_slice or
+        (not raw and view.path.len > 0 and types.key(function.local(view.local).ty) is .Slice(_))
     let entry = info.get_mut(view.local.raw() as usize) ?? return
     if raw { entry.raw = true }
-    if mutable { entry.borrowed_mut = true }
+    if mutable and not sliced { entry.borrowed_mut = true }
+    if mutable and sliced { entry.sliced_mut = true }
     // A borrow of what the local refers to leaves the local itself as it was.
     if mutable and not path_derefs(view.path) { entry.writes += 1 }
 }
@@ -1437,41 +1473,6 @@ pub fn projection_of(step: Step) ?Projection {
 }
 
 // ---- types
-
-/// The integer kind and the interval of `ty` when its base is an integer type: the type's bounds,
-/// cut to `[lo, hi - 1]` by each `Range(T, lo, hi)` around it.
-pub fn type_interval(ctx: &Ctx, types: &Types, ty: TypeId) Stop!?(IntKind, Interval) {
-    var at = ty
-    var bounds = Interval.init(Num.NEG_INF, Num.POS_INF)
-    for _ in 0..64 {
-        match types.key(at) {
-            .Range(range) => {
-                let lo = bound_value(types, range.lo)
-                let hi = bound_value(types, range.hi).sub(Num.ONE)
-                bounds = bounds.meet(&Interval.init(lo, hi))
-                at = range.of
-            },
-            .Int(kind) => return Ok(Some((kind, bounds.meet(&Interval.of_int(kind))))),
-            .Nominal(_) => {
-                let .Distinct(distinct) = types.facts.shape(ctx, at)? else { return Ok(None) }
-                at = distinct.base
-            },
-            // No other type holds an integer.
-            _ => return Ok(None),
-        }
-    }
-    Ok(None)
-}
-
-// A bound of a `Range` type: a `comptime_int`.
-fn bound_value(types: &Types, value: ValueId) Num {
-    match types.pool.value_key(value) {
-        .Int(int) => Num.of_bits(int.bits, true),
-        .Big(big) => if big.negative { Num.NEG_INF } else { Num.POS_INF },
-        // A bound is always an integer.
-        _ => Num.ZERO,
-    }
-}
 
 /// The summary of the callee of `call`: what `callees` has for a direct call, else unknown.
 pub fn summary_of(comptime C: Callees, callees: &C, call: &Call) RangeSummary {
