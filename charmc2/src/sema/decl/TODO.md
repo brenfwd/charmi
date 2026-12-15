@@ -53,7 +53,6 @@ Each is a named gap a program can reach today; the row names its message, files 
 `charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
 
 - "a niche literal of this form": not handled yet (distinct); owner: `sema/decl`.
-- "a niche that needs evaluating": not handled yet (distinct); owner: `sema/decl`.
 - "an `@recursive` depth that is computed": not handled yet (attrs); owner: `sema/decl`.
 - "an `@send` or `@sync` condition that needs evaluating": not handled yet (attrs); owner: `sema/decl`.
 - "items made by a module-level macro call": not handled yet (items); owner: `sema/decl`.
