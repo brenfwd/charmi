@@ -96,7 +96,6 @@ Each is a named gap a program can reach today; the row names its message, files 
 
 - "a macro argument that is a list of code": not handled yet (expand); owner: `sema/macro`.
 - "a macro argument that is no code": not handled yet (expand); owner: `sema/macro`.
-- "a macro argument that is not a string literal": not handled yet (expand); owner: `sema/macro`.
 - "a macro that is generic": not handled yet (expand); owner: `sema/macro`.
 - "a macro that no file writes": not handled yet (expand); owner: `sema/macro`.
 - "a macro whose parameters need type arguments": not handled yet (expand); owner: `sema/macro`.
