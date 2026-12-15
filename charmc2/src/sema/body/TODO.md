@@ -346,7 +346,6 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "a closure bound for a later run-time argument beside explicit type arguments": not handled yet (generic_call); owner: `sema/body`.
 - "a compile-time intrinsic with this result": not handled yet (host_call); owner: `sema/body`.
 - "a compile-time value that is no type, written as a type": not handled yet (block); owner: `sema/body`.
-- "a computed `@compile_warning` message": not handled yet (builtin_calls); owner: `sema/body`.  (A computed `@compile_error` message is deferred to the run.)
 - "a computed field name that is not a string": not handled yet (builtin_calls); owner: `sema/body`.
 - "a computed variant number": not handled yet (builtin_enums); owner: `sema/body`.
 - "a declaration where a value is expected": not handled yet (dispatch, typevalue); owner: `sema/body`.

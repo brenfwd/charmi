@@ -170,6 +170,8 @@ pub fn generic_call(
     let planned = if is_explicit(cx, &site)? {
         if is_without_bounds(cx, &site)? {
             explicit_without_bounds(cx, &site, &mut plan)?
+        } else if partial_explicit_count(&site) is Some(given) {
+            partial_explicit(cx, &site, given, &mut plan)?
         } else {
             explicit(cx, &site, &mut plan)?
         }
@@ -690,9 +692,55 @@ fn matched_help(@noescape cx: &mut Cx, alloc: Allocator, site: &Site, given: usi
 }
 
 // The omitted form: the run-time arguments are checked first and give the type parameters.
+// The number of leading explicit type arguments when a call gives a prefix of the type parameters
+// explicitly and leaves the rest to be inferred (`parse_from(T, *argv, alloc)` for `T, S, S, Allocator`).
+fn partial_explicit_count(site: &Site) ?usize {
+    let w = written_count(site)
+    if site.args.len <= w or site.args.len >= site.params.len { return None }
+    let count = site.args.len - w
+    for i in 0..count {
+        let Some(kind) = site.kinds.get(i) else { return None }
+        if not (*kind is .Type or *kind is .Bounded(_)) { return None }
+    }
+    Some(count)
+}
+
+// Parses the leading `given` explicit type arguments into `plan.values`, then infers the remaining
+// omitted type parameters from the rest of the arguments.
+fn partial_explicit(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    given: usize,
+    plan: &mut Planned,
+) Stop!bool {
+    let later = defers_values(cx, site, plan)?
+    var failed = false
+    for i in 0..given {
+        let kind = *(site.kinds.get(i) ?? return Ok(false))
+        let arg = *(site.args.get(i) ?? return Ok(false))
+        let val = argument_value(cx, site, i, kind, arg, later, plan)?
+        if not plan.record(val)? { failed = true }
+    }
+    if failed { return Ok(false) }
+    omitted_from(cx, site, given, plan)
+}
+
+// The omitted form: every type parameter inferred from the written arguments.
 fn omitted(@noescape cx: &mut Cx, site: &Site, plan: &mut Planned) Stop!bool {
+    omitted_from(cx, site, 0, plan)
+}
+
+fn omitted_from(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    explicit_prefix: usize,
+    plan: &mut Planned,
+) Stop!bool {
     let count = written_count(site)
-    if site.args.len > count or (site.args.len == 0 and count > 0) { return missing(cx, site, 0) }
+    let rest = site.args.slice(explicit_prefix, site.args.len) ?? &[]
+    if rest.len > count or (rest.len == 0 and count > 0) {
+        return missing(cx, site, explicit_prefix)
+    }
     let later = defers_values(cx, site, plan)?
     defer var fixed = List(Given).init(site.alloc)
     defer var types = List(?TypeId).init(site.alloc)
@@ -700,7 +748,7 @@ fn omitted(@noescape cx: &mut Cx, site: &Site, plan: &mut Planned) Stop!bool {
     // signature, after the arguments before it have named the type parameters; so are the ones
     // after it (a checked argument is always a prefix of the list).
     var postponed = false
-    for (at, arg) in site.args.enumerate() {
+    for (at, arg) in rest.enumerate() {
         if written_kind(site, at) is Some(.Value(ty)) {
             fixed.push(value_argument(cx, arg, ty, later)?)?
             continue
@@ -721,7 +769,7 @@ fn omitted(@noescape cx: &mut Cx, site: &Site, plan: &mut Planned) Stop!bool {
     }
     defer var inferred = List(?TypeId).init(site.alloc)
     if not read_types(cx, site, types.as_slice(), &mut inferred)? { return Ok(false) }
-    plan_omitted(cx, site, inferred.as_slice(), fixed.as_slice(), plan)
+    plan_omitted(cx, site, explicit_prefix, inferred.as_slice(), fixed.as_slice(), plan)
 }
 
 // The `n`th argument, checked before its type parameter is known: a closure literal for a
@@ -967,6 +1015,7 @@ fn report_literal(@noescape cx: &mut Cx, site: &Site, param: usize, arg: usize) 
 fn plan_omitted(
     @noescape cx: &mut Cx,
     site: &Site,
+    explicit_prefix: usize,
     inferred: []?TypeId,
     fixed: []Given,
     plan: &mut Planned,
@@ -976,6 +1025,10 @@ fn plan_omitted(
     var written: usize = 0
     for (i, kind) in site.kinds.enumerate() {
         if kind is .Runtime { continue }
+        if i < explicit_prefix {
+            seen += 1
+            continue
+        }
         // A value parameter takes the argument written for it.
         if kind is .Value(_) and fixed.get(written) is Some(given) {
             written += 1

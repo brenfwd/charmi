@@ -1,6 +1,7 @@
 // sema.body.annotations: `row.annotation(A)` of a `std.meta` field or variant row (spec 3.2).
 //
-// Exports, each imported by name (`import sema.body.annotations.annotation_call`): `annotation_call`.
+// Exports, each imported by name (`import sema.body.annotations.annotation_call`): `annotation_call`,
+// `annotation_of_type`, `annotation_of_field`.
 //
 // `f.annotation(A)` is `of_field(f.owner, f.name, A)`: the annotation of type `A` written before the
 // field or variant, as a `?A`.  The row names its owner type and member; this reads the attributes
@@ -15,12 +16,14 @@
 import base.stop.Stop
 import base.sym.Sym
 import sema.body.block.type_of
+import sema.body.generic_call.compile_time_argument
 import sema.body.reflect_rows.meta_type
 import sema.builtin.attributes.find
 import sema.consteval.frozen.freeze_text
 import sema.consteval.frozen.text_of
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
 import sema.decl.parts.member_attrs
 import sema.decl.written.Written
 import sema.queries.key.TypeKey as QueryType
@@ -89,6 +92,80 @@ pub fn annotation_call(
     let value = host.pool.intern_value(cx.ctx(), host.decls, .Case(case))?
     let made = cx.node(option, at, .Const(Const { value, decl: None }))?
     Ok(Some(cx.convert(made, want)?))
+}
+
+/// `meta.annotation.of_type(T, A)` at `at`, converted to `want`.
+pub fn annotation_of_type(@noescape cx: &mut Cx, at: Node, args: []Node, want: Expect) Stop!NodeId {
+    if cx.mode().is_template() { return cx.unknown_node(at) }
+    let (Some(owner_arg), Some(wanted_arg)) = (args.get(0), args.get(1)) else {
+        return cx.error_node(at)
+    }
+    let owner = type_of(cx, *owner_arg)?
+    let wanted = type_of(cx, *wanted_arg)?
+    if owner == ERROR or wanted == ERROR { return cx.error_node(at) }
+    let found = type_annotation_value(cx, owner, wanted)?
+    finish_annotation(cx, at, wanted, found, want)
+}
+
+/// `meta.annotation.of_field(T, field, A)` at `at`, converted to `want`.
+pub fn annotation_of_field(
+    @noescape cx: &mut Cx,
+    at: Node,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    if cx.mode().is_template() { return cx.unknown_node(at) }
+    let (Some(owner_arg), Some(field_arg), Some(wanted_arg)) = (
+        args.get(0),
+        args.get(1),
+        args.get(2),
+    ) else {
+        return cx.error_node(at)
+    }
+    let owner = type_of(cx, *owner_arg)?
+    let wanted = type_of(cx, *wanted_arg)?
+    if owner == ERROR or wanted == ERROR { return cx.error_node(at) }
+    let bytes = cx.pool().slice_of(U8, false)?
+    let field_node = cx.value(*field_arg, Expect.init(bytes, Why.rule(.Arg)))?
+    if cx.tree().ty(field_node) == ERROR { return cx.error_node(at) }
+    let Some(field_val) = compile_time_argument(cx, *field_arg, field_node, bytes)? else {
+        return cx.error_node(at)
+    }
+    let text = text_of(cx.pool(), cx.ctx(), field_val)?
+    let member = Member { owner, name: cx.ctx().symbols.intern(text)? }
+    let found = annotation_value(cx, &member, wanted)?
+    finish_annotation(cx, at, wanted, found, want)
+}
+
+fn finish_annotation(
+    @noescape cx: &mut Cx,
+    at: Node,
+    wanted: TypeId,
+    found: ?ValueId,
+    want: Expect,
+) Stop!NodeId {
+    let option = cx.pool().option_of(wanted)?
+    let case = CaseValue {
+        ty: option,
+        index: if found is Some(_) { SOME_CASE } else { NONE_CASE },
+        payload: found,
+    }
+    let host = cx.host()
+    let value = host.pool.intern_value(cx.ctx(), host.decls, .Case(case))?
+    let made = cx.node(option, at, .Const(Const { value, decl: None }))?
+    cx.convert(made, want)
+}
+
+fn type_annotation_value(@noescape cx: &mut Cx, owner: TypeId, wanted: TypeId) Stop!?ValueId {
+    let .Nominal(nominal) = cx.pool().type_key(owner) else { return Ok(None) }
+    let Some(written) = Written.find(cx.db(), nominal.decl)? else { return Ok(None) }
+    var attrs = written.view.attrs()
+    while attrs.next() is Some(view) {
+        if find(bare_name(&view)) is Some(_) { continue }
+        if annotation_type(cx, &written, &view)? != Some(wanted) { continue }
+        return Ok(Some(build(cx, written.syn(), &view, wanted)?))
+    }
+    Ok(None)
 }
 
 // Whether `ty` is `std.meta.Field` or `std.meta.Variant`.
@@ -277,6 +354,12 @@ fn literal(@noescape cx: &mut Cx, syn: Syntax, node: Node, ty: TypeId) Stop!Valu
             let bits = int_value(text) ?? return Err(cx.unimplemented("a large annotation number"))
             constant(cx, .Int(IntValue { ty, bits }))
         },
+        (.Int(_), .CharLit) => {
+            let Some(bits) = char_bits(text) else {
+                return Err(cx.unimplemented("an annotation text that is not plain"))
+            }
+            constant(cx, .Int(IntValue { ty, bits }))
+        },
         (.Bool, .BoolLit) => constant(cx, .Bool(text == "true")),
         (.Bool, .Name) => constant(cx, .Bool(true)),
         _ => Err(cx.unimplemented("an annotation argument that is not a literal")),
@@ -292,4 +375,23 @@ fn option_case(@noescape cx: &mut Cx, ty: TypeId, index: u32, payload: ?ValueId)
 fn constant(@noescape cx: &mut Cx, key: ValueKey) Stop!ValueId {
     let host = cx.host()
     host.pool.intern_value(cx.ctx(), host.decls, key)
+}
+
+fn char_bits(text: []u8) ?u128 {
+    let start: usize = if text.len >= 3 and text[0] == b'b' and text[1] == b'\'' { 2 } else { 1 }
+    if text.len < start + 2 or text[text.len - 1] != b'\'' { return None }
+    let inner = text.slice(start, text.len - 1)?
+    if inner.len == 1 and inner[0] != b'\\' { return Some(inner[0] as u128) }
+    if inner.len == 2 and inner[0] == b'\\' {
+        return match inner[1] {
+            b'n' => Some(b'\n' as u128),
+            b'r' => Some(b'\r' as u128),
+            b't' => Some(b'\t' as u128),
+            b'\\' => Some(b'\\' as u128),
+            b'\'' => Some(b'\'' as u128),
+            b'0' => Some(0u128),
+            _ => None,
+        }
+    }
+    None
 }
