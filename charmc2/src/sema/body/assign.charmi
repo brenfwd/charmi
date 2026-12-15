@@ -23,22 +23,30 @@ import base.stop.Stop
 import cir.inst.BinaryOp
 import diag.diagnostic.formatted_message
 import sema.body.block.with_default
+import sema.body.names.name_place
 import sema.body.names.name_value
+import sema.body.place.load
 import sema.body.place.read_back
+import sema.body.place.temp
 import sema.body.words.Report
 import sema.body.words.copied
 import sema.body.words.token_pos
 import sema.body.words.type_text
 import sema.ctx.cx.Cx
+import sema.ctx.cx.Topic
+import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
 import sema.tt.ids.NodeId
 import sema.tt.node.Assign
 import sema.tt.node.AssignOp
+import sema.tt.node.Const
+import sema.tt.tree.Local
 import syntax.token.Tok
 import syntax.token.TokenKind
 import syntax.tree.Node
 import syntax.view.PairView
+import types.key.COMPTIME_FLOAT
 import types.key.COMPTIME_INT
 import types.key.ERROR
 import types.key.TypeId
@@ -217,6 +225,111 @@ fn report_operator(
 /// `_` read as a value: the value a pipeline binds it to, else T0106.
 pub fn placeholder_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     if cx.binding(at) is Some(_) { return name_value(cx, at, want) }
+    match resolve_topic(cx, at)? {
+        .Bound(t) => {
+            if t.ty == ERROR { return cx.error_node(at) }
+            if t.const_value is Some(value) and
+                (cx.in_region() or t.ty == COMPTIME_INT or t.ty == COMPTIME_FLOAT) {
+                let c = cx.node(t.ty, at, .Const(Const { value, decl: None }))?
+                return cx.convert(c, want)
+            }
+            if cx.in_region() {
+                let report = Report {
+                    code: .NotComptimeEvaluable,
+                    at: cx.pos(at),
+                    label: "not a compile-time constant",
+                    message: "pipeline topic `_` is not a compile-time constant",
+                    help: Some(
+                        "only a constant left-hand side can be used in a compile-time position"
+                    ),
+                }
+                report.send(cx)
+                return cx.error_node(at)
+            }
+            let Some(local) = t.local else { return cx.error_node(at) }
+            let place = cx.node(t.ty, at, .Local(local))?
+            let value = load(cx, at, place)?
+            cx.convert(value, want)
+        },
+        .InClosure => cx.error_node(at),
+        .Unbound => {
+            report_outside_pipeline(cx, at)
+            cx.error_node(at)
+        },
+    }
+}
+
+/// `_` as a place (for `&_`, `&mut _`, `_.field`): the pipeline topic's hidden local.
+pub fn placeholder_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId {
+    if cx.binding(at) is Some(_) { return name_place(cx, at, access) }
+    match resolve_topic(cx, at)? {
+        .Bound(t) => {
+            if t.ty == ERROR {
+                let err = cx.error_node(at)?
+                return temp(cx, at, err)
+            }
+            if t.local is Some(local) { return cx.node(t.ty, at, .Local(local)) }
+            if t.const_value is Some(value) {
+                let c = cx.node(t.ty, at, .Const(Const { value, decl: None }))?
+                let defaulted = with_default(cx, c)?
+                let def_ty = cx.tree().ty(defaulted)
+                let origin = cx.origin(at)
+                let bound = cx.local(Local {
+                    name: None,
+                    ty: def_ty,
+                    syntax: None,
+                    source: origin.source,
+                    kind: .Hidden,
+                    mutable: false,
+                })?
+                var updated = t
+                updated.local = Some(bound)
+                updated.local_init = Some(defaulted)
+                updated.ty = def_ty
+                cx.topic = Some(updated)
+                return cx.node(def_ty, at, .Local(bound))
+            }
+            let err = cx.error_node(at)?
+            temp(cx, at, err)
+        },
+        .InClosure => {
+            let err = cx.error_node(at)?
+            temp(cx, at, err)
+        },
+        .Unbound => {
+            report_outside_pipeline(cx, at)
+            let err = cx.error_node(at)?
+            temp(cx, at, err)
+        },
+    }
+}
+
+const TopicUse = enum {
+    Bound(Topic),
+    InClosure,
+    Unbound,
+}
+
+fn resolve_topic(@noescape cx: &mut Cx, at: Node) Stop!TopicUse {
+    let Some(t) = cx.topic else { return Ok(.Unbound) }
+    var updated = t
+    updated.used = true
+    cx.topic = Some(updated)
+    if t.in_closure {
+        let report = Report {
+            code: .PlaceholderInPipelineClosure,
+            at: cx.pos(at),
+            label: "`_` cannot cross into a closure",
+            message: "`_` cannot be used inside a closure in the right-hand side of `|>`",
+            help: Some("bind the piped value before the closure or pass it as a parameter"),
+        }
+        report.send(cx)
+        return Ok(.InClosure)
+    }
+    Ok(.Bound(t))
+}
+
+fn report_outside_pipeline(@noescape cx: &mut Cx, at: Node) void {
     let report = Report {
         code: .PlaceholderOutsidePipeline,
         at: cx.pos(at),
@@ -227,5 +340,4 @@ pub fn placeholder_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!Nod
         ),
     }
     report.send(cx)
-    cx.error_node(at)
 }
