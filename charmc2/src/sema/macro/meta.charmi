@@ -53,10 +53,14 @@ import sema.macro.values.freeze
 import sema.macro.values.span_at
 import sema.macro.values.span_of
 import sema.macro.values.thaw
+import source.files.FileId
+import source.files.Files
 import std.sync.Atomic
 import types.key.AggregateValue
 import types.key.CodeKind
+import types.key.IntValue
 import types.key.SliceValue
+import types.key.U32
 import types.key.ValueId
 import types.key.ValueKey
 import types.pool.Pool
@@ -76,6 +80,10 @@ pub const MetaOp = enum(u8) {
     ToText,
     /// `@caller_span()`
     CallerSpan,
+    /// `span.line`
+    SpanLine,
+    /// `span.col`
+    SpanCol,
     /// `std.meta.text.concat(a, b)`: the bytes of `a` then of `b`.
     TextConcat,
     /// `ast.to_tokens()`
@@ -110,6 +118,8 @@ const HOST_FUNCTIONS: [_]HostFunction = [
     HostFunction { path: path_of(.CodeSpan), op: .Span },
     HostFunction { path: path_of(.CodeToText), op: .ToText },
     HostFunction { path: path_of(.CallerSpan), op: .CallerSpan },
+    HostFunction { path: path_of(.SpanLine), op: .SpanLine },
+    HostFunction { path: path_of(.SpanCol), op: .SpanCol },
     HostFunction { path: "std.meta.text::concat", op: .TextConcat },
     HostFunction { path: path_of(.CodeToTokens), op: .ToTokens },
     HostFunction { path: path_of(.CodeKindOf), op: .KindOf },
@@ -173,12 +183,21 @@ pub const MetaHost = struct {
     pub own: Mark,
     /// The job the run is part of: the node operations read code on a stack segment through it.
     pub job: ?&Job,
+    pub files: ?&Files,
+    pub caller_file: ?FileId,
     /// How many names `gensym` made in this run.
     gensyms: Atomic(u32),
 
     /// The operations over `pool`, for a macro whose quotes are written by `own`.
-    pub fn init(pool: &Pool, decls: &Decls, own: Mark, job: ?&Job) MetaHost {
-        MetaHost { pool, decls, own, job, gensyms: Atomic(u32).init(0) }
+    pub fn init(
+        pool: &Pool,
+        decls: &Decls,
+        own: Mark,
+        job: ?&Job,
+        files: ?&Files,
+        caller_file: ?FileId,
+    ) MetaHost {
+        MetaHost { pool, decls, own, job, files, caller_file, gensyms: Atomic(u32).init(0) }
     }
 
     // `std.meta.text.concat(a, b)` of two `[]u8` values.
@@ -227,6 +246,9 @@ pub const MetaHost = struct {
         if op == .Span {
             return span_of(self.pool, self.decls, ctx, self.own, &self.thaw(ctx, first)?)
         }
+        if op == .SpanLine or op == .SpanCol {
+            return self.span_position(ctx, first, op == .SpanCol)
+        }
         if op.is_node_operation() { return self.node_operation(ctx, op, args) }
         if op == .ToText { return self.freeze_text(ctx, self.thaw(ctx, first)?.text) }
         if op == .TextConcat { return self.text_concat(ctx, args) }
@@ -234,6 +256,24 @@ pub const MetaHost = struct {
         errdefer b.deinit()
         let kind = self.build_code(ctx, op, first, args, &mut b)?
         self.freeze(ctx, &b.finish(false), kind)
+    }
+
+    fn span_position(self: &MetaHost, ctx: &Ctx, arg: ValueId, is_col: bool) Stop!ValueId {
+        var pos: u32 = 0
+        if self.files is Some(files) and self.caller_file is Some(file) {
+            let held = self.thaw(ctx, arg)?
+            if held.text.len >= 4 {
+                let lo = (held.text[0] as u32) |
+                    ((held.text[1] as u32) << 8) |
+                    ((held.text[2] as u32) << 16) |
+                    ((held.text[3] as u32) << 24)
+                if lo != CALLER_SPAN_MARKER {
+                    let lc = files.line_col(file, lo, .Bytes)
+                    pos = if is_col { lc.col } else { lc.line }
+                }
+            }
+        }
+        self.pool.intern_value(ctx, self.decls, .Int(IntValue { ty: U32, bits: pos as u128 }))
     }
 
     // Pushes the code `op` makes of `first` and `args` into `b`; the kind of code it is.
@@ -286,6 +326,8 @@ pub const MetaHost = struct {
             .Span |
                 .ToText |
                 .CallerSpan |
+                .SpanLine |
+                .SpanCol |
                 .ToTokens |
                 .TextConcat |
                 .KindOf |
