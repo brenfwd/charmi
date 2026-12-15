@@ -487,3 +487,24 @@ Stage 1 now passes lowering of nothing yet: `charmc2 build src/main.charmi` repo
 6. String literal for `&[N]u8` (T0001): `sema/body/defers.charmi:762`, `types/text.charmi:657`.
 7. Others: B0003 `sema/ctx/cx.charmi:1246`; `??` double option `sema/ctx/sources.charmi:199`; `names.charmi:166` (`?(A, B)` for `(A, B)`); `queries/stable.charmi:72` (`i32` for `u8`); `types/layout.charmi:795` (shift by `u32`); unreachable arm `pattern/site.charmi:495`, `queries/cycles.charmi:149`; `T0502` recursive struct `CtorPat` (`pattern/usefulness.charmi:69`, a recursion through a slice).
 8. Not yet reached: lowering, codegen, link, the stage-1 binary and stage 2.
+
+### rw-s1d
+
+Stage 1 (`charmc2 build src/main.charmi`) is down from about 50 checker errors to 17; it still stops before lowering.
+
+Fixed, each with a regression test (fixtures under `sema/body/fixtures`, `driver/build/build_test`):
+
+- Nested `@from` lifts (`Nested = enum { @from(Halt, Stop, AllocError) Halted(Halt) }`), innermost first (`errset/lift`, `decl/lifts`).  `rw-sw11a` implemented the same; merging it conflicts in about 10 files, so one side must be dropped.
+- Bare `Ok`/`Err` arms of a `match` join (`pattern/site`, `errset/construct`); `x ?? None` on `??T`; `a? ?? b? else`.
+- A struct field beside a method of the same name (`member.plain_type`); a derived-release cycle through `*T` and `[]T` fields.
+- Operand-order check B0003 is field-sensitive (`lower/walk.disjoint`); `Some((a, b))` patterns over a tuple payload; constants of `distinct` types in patterns.
+- `u128.MAX.shl_wrapping(n)` types its receiver as `u128`.
+- `T.has("eql")` no longer counts the derived `eql` (std `declares_hash` made every struct unusable as a map key, C0005).  The derived `DISPOSABLE` still counts.
+
+Workaround: `queries/stable.charmi` writes `yes as u8` for `out.push(if yes {1} else {0})`; an `if`-valued argument of a generic method is typed `i32` too early.
+
+Left (17 errors):
+
+- `rw-sw11a`: `row` 3-of-5 arguments (5), whole-result `Stop!void` vs `AllocError!void` (7), string literal for `&[0]u8` (2), `InitError.Io` as a function value (1), bare `.Variant` in tuple arrays.
+- Not owned: user annotations are checked but never read.  `v.annotation(A)` (row sugar on `meta.Field` and `meta.Variant`) and the intrinsics `meta.annotation.of_type` and `of_field` have rows but no evaluation, and `std.meta.variant.text_of` and `from_text` (16 files in charmc2) need them.  It also gives `T0101` "an intrinsic takes the arguments its declaration lists" at `variant.charmi:86`.  This blocks stage 1.
+- The backend rejects `u128` arithmetic ("lir.lower: a register operand of a type held in memory").
