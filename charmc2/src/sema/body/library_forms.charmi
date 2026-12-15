@@ -1,0 +1,991 @@
+// sema.body.library_forms: `measure { .. }` and `select { .. }`.
+//
+// Exports, each imported by name (`import sema.body.library_forms.select_value`):
+// `measure_value`, `select_value`.
+
+import base.stop.Stop
+import base.sym.Sym
+import cir.inst.BorrowKind
+import diag.diagnostic.formatted_message
+import index.scope
+import sema.body.block.never_ends
+import sema.body.callee.direct_call
+import sema.body.callee.direct_call_checked
+import sema.body.foreach.leading_form
+import sema.body.method.receiver_node
+import sema.body.place.load
+import sema.body.words.source_text
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Access
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Mode
+import sema.ctx.expect.Why
+import sema.pattern.check.check_pattern
+import sema.pattern.site.match_checked
+import sema.queries.member.MemberKey
+import sema.queries.member.Step
+import sema.tt.ids.LabelId
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.ids.PatId
+import sema.tt.node.Assign
+import sema.tt.node.Binary
+import sema.tt.node.Block
+import sema.tt.node.Borrow
+import sema.tt.node.Break
+import sema.tt.node.Const
+import sema.tt.node.Field
+import sema.tt.node.If
+import sema.tt.node.Let
+import sema.tt.node.Load
+import sema.tt.node.Loop
+import sema.tt.node.Use
+import sema.tt.pat.Bind
+import sema.tt.pat.CasePat
+import sema.tt.pat.Pat
+import sema.tt.tree.Local
+import sema.tt.tree.LocalKind
+import std.str.fmt
+import syntax.tree.Node
+import syntax.view.CallView
+import syntax.view.FieldView
+import syntax.view.SelectView
+import types.key.BOOL
+import types.key.ERROR
+import types.key.ERR_CASE
+import types.key.IntValue
+import types.key.NEVER
+import types.key.OK_CASE
+import types.key.RefKey
+import types.key.TypeId
+import types.key.U32
+import types.key.VOID
+
+const BENCH_MEASURE_NEXT: []u8 = "std.bench.measure_next"
+
+/// `measure { body }` as `while std.bench.measure_next() { body }`.
+pub fn measure_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let Some(body_at) = cx.source().syntax.child(at, 0) else { return cx.error_node(at) }
+    let host = cx.host()
+    let Some(decl) = host.decls.parse_path(BENCH_MEASURE_NEXT, host.symbols)? else {
+        var made = cx.diag(
+            .NotImplemented,
+            at,
+            "missing `std.bench`",
+            "`measure` requires `std.bench` in the program",
+        )?
+        cx.report(made.finish())
+        return cx.error_node(at)
+    }
+    let label = cx.enter_loop(.While, at, Expect.infer())?
+    let cond = direct_call(cx, at, decl, None, None, &[], Expect.init(BOOL, Why.rule(.Cond)))
+    let body = cx.block(body_at, Expect.init(VOID, Why.rule(.Tail)))
+    _ = cx.leave_loop()?
+    let leave = cx.made(NEVER, .Break(Break { label, value: None }))?
+    let test = cx.made(VOID, .If(If { cond: cond?, then: body?, otherwise: Some(leave) }))?
+    let made = cx.node(VOID, at, .Loop(Loop { label, body: test }))?
+    cx.convert(made, want)
+}
+
+const OpKind = enum {
+    Recv,
+    Send,
+}
+
+const TimerKind = enum {
+    After,
+    At,
+}
+
+const TimerArm = struct {
+    kind: TimerKind,
+    arm: Node,
+    arg: Node,
+    body: Node,
+}
+
+const ElseArm = struct {
+    arm: Node,
+    body: Node,
+}
+
+const ChannelArms = struct {
+    key: Sym,
+    ch_node: Node,
+    first_arm: Node,
+    op_kind: ?OpKind,
+    op_arm: ?Node,
+    pat: ?Node,
+    send_var: ?Node,
+    send_local: ?scope.LocalId,
+    op_body: ?Node,
+    closed_arm: ?Node,
+    closed_body: ?Node,
+}
+
+const ParsedSelect = struct {
+    channels: List(ChannelArms),
+    timer: ?TimerArm,
+    else_arm: ?ElseArm,
+    failed: bool,
+
+    fn deinit(self: ParsedSelect) void {
+        let ParsedSelect { channels, timer: _, else_arm: _, failed: _ } = self
+        channels.deinit()
+    }
+}
+
+/// `select { ... }` lowered to `std.sync`'s `Select` / `SelectArm` protocol (spec 10.3.6).
+pub fn select_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    if cx.in_region() or cx.mode() == Mode.Const {
+        report_comptime_select(cx, at)?
+        return cx.error_node(at)
+    }
+    let Some(biased) = (match SelectView.from(cx.source().syntax, at) {
+        Some(view) => Some(view.is_biased()),
+        None => None,
+    }) else {
+        return cx.error_node(at)
+    }
+    var parsed = ParsedSelect {
+        channels: List(ChannelArms).init(cx.scratch()),
+        timer: None,
+        else_arm: None,
+        failed: false,
+    }
+    defer parsed.deinit()
+    parse_select(cx, at, &mut parsed)?
+    if parsed.failed { return cx.error_node(at) }
+    if not validate_select(cx, at, &parsed)? { return cx.error_node(at) }
+    lower_select(cx, at, biased, &parsed, want)
+}
+
+fn report_comptime_select(@noescape cx: &mut Cx, at: Node) Stop!void {
+    var made = cx.diag(
+        .NotComptimeEvaluable,
+        at,
+        "run-time only",
+        "`select` cannot be evaluated at compile time",
+    )?
+    cx.report(made.finish())
+    Ok()
+}
+
+fn parse_select(@noescape cx: &mut Cx, at: Node, parsed: &mut ParsedSelect) Stop!void {
+    defer var arms = List(Node).init(cx.scratch())
+    if SelectView.from(cx.source().syntax, at) is Some(view) {
+        for arm in view.arms() { arms.push(arm)? }
+    }
+    for arm in arms.as_slice() {
+        let pat = cx.source().syntax.child(arm, 0)
+        let op = cx.source().syntax.child(arm, 1)
+        let Some(body) = cx.source().syntax.child(arm, 2) else {
+            parsed.failed = true
+            continue
+        }
+        if op is None {
+            record_else(cx, arm, body, parsed)?
+            continue
+        }
+        let Some(op_node) = op else { continue }
+        record_op_arm(cx, arm, pat, op_node, body, parsed)?
+    }
+    Ok()
+}
+
+fn record_else(@noescape cx: &mut Cx, arm: Node, body: Node, parsed: &mut ParsedSelect) Stop!void {
+    if parsed.else_arm is Some(_) {
+        report_arm_count(cx, arm, "a `select` has at most one `else` arm")?
+        parsed.failed = true
+        return Ok()
+    }
+    parsed.else_arm = Some(ElseArm { arm, body })
+    Ok()
+}
+
+fn record_op_arm(
+    @noescape cx: &mut Cx,
+    arm: Node,
+    pat: ?Node,
+    op_node: Node,
+    body: Node,
+    parsed: &mut ParsedSelect,
+) Stop!void {
+    let Some(call) = CallView.from(cx.source().syntax, op_node) else {
+        parsed.failed = true
+        return Ok()
+    }
+    let Some(callee) = call.callee() else {
+        parsed.failed = true
+        return Ok()
+    }
+    if cx.source().syntax.kind(callee) == .Name {
+        var args = call.args()
+        let arg = args.next()
+        let timer_name = cx.source().syntax.token_text(cx.source().syntax.main_token(callee))
+        return record_timer_arm(cx, arm, timer_name, arg, body, parsed)
+    }
+    let Some(field) = FieldView.from(cx.source().syntax, callee) else {
+        parsed.failed = true
+        return Ok()
+    }
+    let Some(ch_node) = field.base() else {
+        parsed.failed = true
+        return Ok()
+    }
+    let method = cx.source().syntax.token_text(field.name())
+    let key = strip_ws(cx, source_text(cx, cx.scratch(), ch_node))?
+    let idx = find_or_add_channel(&mut parsed.channels, key, ch_node, arm)?
+    let Some(ch_slot) = parsed.channels.as_mut_slice().get_mut(idx) else { return Ok() }
+    if method == "recv" {
+        record_recv(cx, ch_slot, arm, pat, body, &mut parsed.failed)?
+    } else if method == "send" {
+        var args = call.args()
+        let Some(arg) = args.next() else {
+            parsed.failed = true
+            return Ok()
+        }
+        record_send(cx, ch_slot, arm, ch_node, arg, body, &mut parsed.failed)?
+    } else if method == "closed" {
+        record_closed(cx, ch_slot, arm, body, &mut parsed.failed)?
+    } else {
+        parsed.failed = true
+    }
+    Ok()
+}
+
+fn record_timer_arm(
+    @noescape cx: &mut Cx,
+    arm: Node,
+    name: []u8,
+    maybe_arg: ?Node,
+    body: Node,
+    parsed: &mut ParsedSelect,
+) Stop!void {
+    let kind = if name == "after" {
+        TimerKind.After
+    } else if name == "at" {
+        TimerKind.At
+    } else {
+        parsed.failed = true
+        return Ok()
+    }
+    let Some(arg) = maybe_arg else {
+        parsed.failed = true
+        return Ok()
+    }
+    if parsed.timer is Some(_) {
+        report_arm_count(cx, arm, "a `select` has at most one timer arm")?
+        parsed.failed = true
+        return Ok()
+    }
+    parsed.timer = Some(TimerArm { kind, arm, arg, body })
+    Ok()
+}
+
+fn find_or_add_channel(
+    channels: &mut List(ChannelArms),
+    key: Sym,
+    ch_node: Node,
+    arm: Node,
+) Stop!usize {
+    for (i, ch) in channels.as_slice().enumerate() {
+        if ch.key == key { return Ok(i) }
+    }
+    let idx = channels.len()
+    channels.push(ChannelArms {
+        key,
+        ch_node,
+        first_arm: arm,
+        op_kind: None,
+        op_arm: None,
+        pat: None,
+        send_var: None,
+        send_local: None,
+        op_body: None,
+        closed_arm: None,
+        closed_body: None,
+    })?
+    Ok(idx)
+}
+
+fn record_recv(
+    @noescape cx: &mut Cx,
+    ch: &mut ChannelArms,
+    arm: Node,
+    pat: ?Node,
+    body: Node,
+    failed: &mut bool,
+) Stop!void {
+    if ch.op_kind is Some(existing) {
+        let msg = if existing == .Recv {
+            "a second receive arm on the same channel"
+        } else {
+            "a channel cannot have both a receive and a send arm in the same `select`"
+        }
+        report_closed_pairing(cx, arm, msg, "")?
+        *failed = true
+        return Ok()
+    }
+    ch.op_kind = Some(.Recv)
+    ch.op_arm = Some(arm)
+    ch.pat = pat
+    ch.op_body = Some(body)
+    Ok()
+}
+
+fn record_send(
+    @noescape cx: &mut Cx,
+    ch: &mut ChannelArms,
+    arm: Node,
+    ch_node: Node,
+    arg: Node,
+    body: Node,
+    failed: &mut bool,
+) Stop!void {
+    if ch.op_kind is Some(existing) {
+        let msg = if existing == .Send {
+            "a second send arm on the same channel"
+        } else {
+            "a channel cannot have both a send and a receive arm in the same `select`"
+        }
+        report_closed_pairing(cx, arm, msg, "")?
+        *failed = true
+        return Ok()
+    }
+    let syn = cx.source().syntax
+    var inner = arg
+    while syn.kind(inner) == .Paren { inner = syn.child(inner, 0) ?? break }
+    let local = if syn.kind(inner) == .Name { cx.local_of(inner) } else { None }
+    if local is None {
+        let ch_text = source_text(cx, cx.scratch(), ch_node)
+        let arg_text = source_text(cx, cx.scratch(), arg)
+        let help = formatted_message(
+            cx.scratch(),
+            fmt(
+                "bind it first: `let v = {}` before the `select`, then `{}.send(v) => ..`",
+                arg_text,
+                ch_text,
+            ),
+        )
+        var made = cx.diag(
+            .SelectSendOfVariable,
+            arm,
+            "not a variable",
+            "a send arm sends a variable, so the value can come back when another arm is chosen",
+        )?
+        made.help(help)
+        cx.report(made.finish())
+        *failed = true
+        return Ok()
+    }
+    ch.op_kind = Some(.Send)
+    ch.op_arm = Some(arm)
+    ch.send_var = Some(inner)
+    ch.send_local = local
+    ch.op_body = Some(body)
+    Ok()
+}
+
+fn record_closed(
+    @noescape cx: &mut Cx,
+    ch: &mut ChannelArms,
+    arm: Node,
+    body: Node,
+    failed: &mut bool,
+) Stop!void {
+    if ch.closed_arm is Some(_) {
+        report_closed_pairing(cx, arm, "a second `closed()` arm on the same channel", "")?
+        *failed = true
+        return Ok()
+    }
+    ch.closed_arm = Some(arm)
+    ch.closed_body = Some(body)
+    Ok()
+}
+
+fn validate_select(@noescape cx: &mut Cx, at: Node, parsed: &ParsedSelect) Stop!bool {
+    var ok = true
+    if parsed.else_arm is Some(e) and parsed.timer is Some(_) {
+        report_arm_count(cx, e.arm, "`else` never waits, so the timer arm could never be chosen")?
+        ok = false
+    }
+    if parsed.channels.len() == 0 {
+        report_arm_count(cx, at, "a `select` waits on at least one channel")?
+        return Ok(false)
+    }
+    for ch in parsed.channels.as_slice() {
+        if ch.op_kind is Some(kind) and ch.closed_arm is None {
+            report_missing_closed(cx, &ch, kind)?
+            ok = false
+        }
+        if ch.closed_arm is Some(carm) and ch.closed_body is Some(cbody) {
+            let in_loop = cx.innermost_loop() is Some(_)
+            if in_loop and body_does_nothing(cx, cbody) {
+                report_spinning_closed(cx, carm, ch.ch_node)?
+            }
+        }
+    }
+    Ok(ok)
+}
+
+fn report_missing_closed(@noescape cx: &mut Cx, ch: &ChannelArms, kind: OpKind) Stop!void {
+    let op_arm = ch.op_arm ?? ch.first_arm
+    let alloc = cx.scratch()
+    let ch_text = source_text(cx, alloc, ch.ch_node)
+    let verb = if kind == .Recv { "receives from" } else { "sends on" }
+    let msg = formatted_message(
+        alloc,
+        fmt("this `select` {} `{}` but has no `{}.closed()` arm", verb, ch_text, ch_text),
+    )
+    let help = formatted_message(
+        alloc,
+        fmt("add `{}.closed() => break,` (or a body that stops waiting on it)", ch_text),
+    )
+    var made = cx.diag(.SelectClosedArmPairing, op_arm, "missing or duplicate arm", msg)?
+    made.help(help)
+    cx.report(made.finish())
+    Ok()
+}
+
+fn report_spinning_closed(@noescape cx: &mut Cx, carm: Node, ch_node: Node) Stop!void {
+    let alloc = cx.scratch()
+    let ch_text = source_text(cx, alloc, ch_node)
+    let msg = formatted_message(
+        alloc,
+        fmt("this `select` chooses `{}.closed()` again at once on every round", ch_text),
+    )
+    var made = cx.diag(.SelectClosedArmSpins, carm, "does nothing", msg)?
+    made.help("leave the loop (`break`, `return`) or change a variable the loop tests")
+    cx.report(made.finish())
+    Ok()
+}
+
+fn body_does_nothing(cx: &Cx, body: Node) bool {
+    let syn = cx.source().syntax
+    if syn.kind(body) != .Block { return false }
+    syn.list(body).next() is None
+}
+
+fn strip_ws(cx: &Cx, text: []u8) Stop!Sym {
+    var out = List(u8).init(cx.scratch())
+    defer out.deinit()
+    for b in text {
+        if b != b' ' and b != b'\t' and b != b'\n' and b != b'\r' { out.push(b)? }
+    }
+    cx.ctx().symbols.intern(out.as_slice())
+}
+
+fn report_arm_count(@noescape cx: &mut Cx, at: Node, msg: []u8) Stop!void {
+    var made = cx.diag(.SelectArmCount, at, "invalid `select` arms", msg)?
+    cx.report(made.finish())
+    Ok()
+}
+
+fn report_closed_pairing(@noescape cx: &mut Cx, at: Node, msg: []u8, help: []u8) Stop!void {
+    var made = cx.diag(.SelectClosedArmPairing, at, "missing or duplicate arm", msg)?
+    if help.len > 0 { made.help(help) }
+    cx.report(made.finish())
+    Ok()
+}
+
+fn lower_select(
+    @noescape cx: &mut Cx,
+    at: Node,
+    biased: bool,
+    parsed: &ParsedSelect,
+    want: Expect,
+) Stop!NodeId {
+    defer var stmts = List(NodeId).init(cx.scratch())
+    defer var arm_locals = List(LocalId).init(cx.scratch())
+    for ch in parsed.channels.as_slice() {
+        let Some(local) = setup_channel_arm(cx, &ch, &mut stmts)? else {
+            return cx.error_node(at)
+        }
+        arm_locals.push(local)?
+    }
+    let Some(sel_local) = setup_select_state(
+        cx,
+        at,
+        biased,
+        arm_locals.as_slice(),
+        parsed.timer,
+        &mut stmts,
+    )? else {
+        return cx.error_node(at)
+    }
+    let loop_node = build_select_loop(cx, at, sel_local, arm_locals.as_slice(), parsed, want)?
+    let final_ty = cx.tree().ty(loop_node)
+    stmts.push(loop_node)?
+    let made = cx.node(final_ty, at, .Block(Block {
+        stmts: stmts.as_slice(),
+        tail: None,
+        is_unsafe: false,
+    }))?
+    cx.convert(made, want)
+}
+
+fn setup_channel_arm(
+    @noescape cx: &mut Cx,
+    ch: &ChannelArms,
+    stmts: &mut List(NodeId),
+) Stop!?LocalId {
+    let arm_at = ch.first_arm
+    let place = cx.place(ch.ch_node, Access.Read)?
+    let ty = cx.tree().ty(place)
+    if ty == ERROR { return Ok(None) }
+    let sym = cx.ctx().symbols.intern("select_arm")?
+    let found = cx.member(MemberKey { ty, name: sym, on_type: false, called: false })?
+    let .Method(decl) = found.found else {
+        report_not_channel(cx, arm_at, ch.ch_node)?
+        return Ok(None)
+    }
+    if ch.op_kind == Some(.Recv) and leading_form(found.steps) == Some(Step.BorrowMut) {
+        if cx.pool().type_key(ty) is .Ref(r) and not r.exclusive {
+            let ch_text = source_text(cx, cx.scratch(), ch.ch_node)
+            let msg = formatted_message(
+                cx.scratch(),
+                fmt(
+                    "cannot receive from `*{}` in a `select`: a receive arm needs it mutable",
+                    ch_text,
+                ),
+            )
+            var made = cx.diag(.MutBorrowOfImmutable, arm_at, "shared reference", msg)?
+            cx.report(made.finish())
+            return Ok(None)
+        }
+    }
+    let receiver = receiver_node(cx, arm_at, place, found.steps, "select_arm")?
+    if cx.tree().ty(receiver) == ERROR { return Ok(None) }
+    let call = direct_call_checked(cx, arm_at, decl, Some(receiver), &[], Expect.infer())?
+    let arm_ty = cx.tree().ty(call)
+    if arm_ty == ERROR { return Ok(None) }
+    let local = hidden_local(cx, arm_at, arm_ty, true)?
+    stmts.push(cx.made(VOID, .Let(Let { local, init: call }))?)?
+    Ok(Some(local))
+}
+
+fn report_not_channel(@noescape cx: &mut Cx, at: Node, ch_node: Node) Stop!void {
+    let ch_text = source_text(cx, cx.scratch(), ch_node)
+    let msg = formatted_message(cx.scratch(), fmt("`{}` is not a selectable channel", ch_text))
+    var made = cx.diag(.UnknownMember, at, "not a channel", msg)?
+    cx.report(made.finish())
+    Ok()
+}
+
+fn setup_select_state(
+    @noescape cx: &mut Cx,
+    at: Node,
+    biased: bool,
+    arms: []LocalId,
+    timer: ?TimerArm,
+    stmts: &mut List(NodeId),
+) Stop!?LocalId {
+    let n_node = u32_const(cx, at, arms.len as u128)?
+    let biased_node = bool_const(cx, at, biased)?
+    let Some(first_arm) = arms.get(0) else { return Ok(None) }
+    let Some(sel_call) = call_arm_method(cx, at, *first_arm, "select", &[
+        n_node,
+        biased_node,
+    ])? else {
+        return Ok(None)
+    }
+    let sel_ty = cx.tree().ty(sel_call)
+    if sel_ty == ERROR { return Ok(None) }
+    let sel_local = hidden_local(cx, at, sel_ty, true)?
+    stmts.push(cx.made(VOID, .Let(Let { local: sel_local, init: sel_call }))?)?
+    for i in 1..arms.len {
+        let s_ref = mut_ref_local(cx, at, sel_local)?
+        let Some(mix) = call_arm_method(cx, at, arms[i], "mix_into", &[s_ref])? else {
+            return Ok(None)
+        }
+        stmts.push(mix)?
+    }
+    if timer is Some(t) {
+        let name = if t.kind == .After { "timer_after" } else { "timer_at" }
+        let sel_place = cx.node(sel_ty, t.arm, .Local(sel_local))?
+        let sym = cx.ctx().symbols.intern(name)?
+        let found = cx.member(MemberKey { ty: sel_ty, name: sym, on_type: false, called: false })?
+        let .Method(decl) = found.found else { return Ok(None) }
+        let recv = receiver_node(cx, t.arm, sel_place, found.steps, name)?
+        let call = direct_call(cx, t.arm, decl, Some(recv), None, &[t.arg], Expect.infer())?
+        stmts.push(call)?
+    }
+    Ok(Some(sel_local))
+}
+
+fn build_select_loop(
+    @noescape cx: &mut Cx,
+    at: Node,
+    sel_local: LocalId,
+    arm_locals: []LocalId,
+    parsed: &ParsedSelect,
+    want: Expect,
+) Stop!NodeId {
+    let select_label = cx.fresh_label()?
+    let Some(turn_call) = call_local_method(cx, at, sel_local, "turn", &[])? else {
+        return cx.error_node(at)
+    }
+    let k_local = hidden_local(cx, at, U32, false)?
+    let k_let = cx.made(VOID, .Let(Let { local: k_local, init: turn_call }))?
+    var result_ty: ?TypeId = if want.ty == Some(VOID) { Some(VOID) } else { None }
+    defer var branches = List((u128, NodeId)).init(cx.scratch())
+    let channels = parsed.channels.as_slice()
+    for i in 0..channels.len {
+        let Some(arm_local) = arm_locals.get(i) else { return cx.error_node(at) }
+        let branch = build_channel_branch(
+            cx,
+            sel_local,
+            *arm_local,
+            &channels[i],
+            select_label,
+            &mut result_ty,
+            want,
+        )?
+        branches.push((i as u128, branch))?
+    }
+    if parsed.else_arm is Some(e) {
+        let body = check_arm_body(cx, e.body, select_label, &mut result_ty, want)?
+        branches.push((channels.len as u128, body))?
+    } else if parsed.timer is Some(t) {
+        let branch = build_timer_branch(cx, sel_local, t, select_label, &mut result_ty, want)?
+        branches.push((channels.len as u128, branch))?
+    }
+    let final_ty = result_ty ?? want.ty ?? VOID
+    var chain = void_const(cx, at)?
+    var idx = branches.len()
+    while idx > 0 {
+        idx -= 1
+        let (k_val, action) = branches.as_slice()[idx]
+        let k_read = load_local(cx, at, k_local)?
+        let cmp = cx.made(BOOL, .Binary(Binary {
+            op: .Eq,
+            lhs: k_read,
+            rhs: u32_const(cx, at, k_val)?,
+        }))?
+        chain = cx.made(VOID, .If(If { cond: cmp, then: action, otherwise: Some(chain) }))?
+    }
+    let body = cx.made(VOID, .Block(Block {
+        stmts: &[k_let, chain],
+        tail: None,
+        is_unsafe: false
+    }))?
+    cx.node(final_ty, at, .Loop(Loop { label: select_label, body }))
+}
+
+fn build_channel_branch(
+    @noescape cx: &mut Cx,
+    sel_local: LocalId,
+    arm_local: LocalId,
+    ch: &ChannelArms,
+    select_label: LabelId,
+    result_ty: &mut ?TypeId,
+    want: Expect,
+) Stop!NodeId {
+    match ch.op_kind {
+        Some(.Recv) => build_recv_branch(
+            cx,
+            sel_local,
+            arm_local,
+            ch,
+            select_label,
+            result_ty,
+            want,
+        ),
+        Some(.Send) => build_send_branch(
+            cx,
+            sel_local,
+            arm_local,
+            ch,
+            select_label,
+            result_ty,
+            want,
+        ),
+        None => {
+            let carm = ch.closed_arm ?? ch.first_arm
+            let cbody = ch.closed_body ?? return cx.error_node(carm)
+            let s_ref = mut_ref_local(cx, carm, sel_local)?
+            let Some(cond) = call_arm_method(cx, carm, arm_local, "closed", &[s_ref])? else {
+                return cx.error_node(carm)
+            }
+            let done = check_arm_body(cx, cbody, select_label, result_ty, want)?
+            cx.made(VOID, .If(If { cond, then: done, otherwise: None }))
+        },
+    }
+}
+
+fn build_recv_branch(
+    @noescape cx: &mut Cx,
+    sel_local: LocalId,
+    arm_local: LocalId,
+    ch: &ChannelArms,
+    select_label: LabelId,
+    result_ty: &mut ?TypeId,
+    want: Expect,
+) Stop!NodeId {
+    let arm_at = ch.op_arm ?? ch.first_arm
+    let s_ref = mut_ref_local(cx, arm_at, sel_local)?
+    let Some(res) = call_arm_method(cx, arm_at, arm_local, "recv", &[s_ref])? else {
+        return cx.error_node(arm_at)
+    }
+    let res_ty = cx.tree().ty(res)
+    let .ErrorUnion(pair) = cx.pool().type_key(res_ty) else { return cx.error_node(arm_at) }
+    let ok_inner = match ch.pat {
+        Some(pat_at) => check_pattern(cx, pat_at, pair.ok, .Move)?.pat,
+        None => cx.pat(pair.ok, arm_at, Pat.Wild)?,
+    }
+    let ok_pat = cx.pat(res_ty, ch.pat ?? arm_at, Pat.Case(CasePat {
+        variant: OK_CASE,
+        pats: &[ok_inner],
+    }))?
+    let recv_done = check_arm_body(cx, ch.op_body ?? arm_at, select_label, result_ty, want)?
+    let Some(closed_pat) = closed_err_pat(cx, arm_at, res_ty, pair.err)? else {
+        return cx.error_node(arm_at)
+    }
+    let closed_done = check_arm_body(cx, ch.closed_body ?? arm_at, select_label, result_ty, want)?
+    let wild_pat = cx.pat(res_ty, arm_at, Pat.Wild)?
+    let retry_done = void_const(cx, arm_at)?
+    match_checked(
+        cx,
+        arm_at,
+        res,
+        &[ok_pat, closed_pat, wild_pat],
+        &[recv_done, closed_done, retry_done],
+        VOID,
+    )
+}
+
+fn build_send_branch(
+    @noescape cx: &mut Cx,
+    sel_local: LocalId,
+    arm_local: LocalId,
+    ch: &ChannelArms,
+    select_label: LabelId,
+    result_ty: &mut ?TypeId,
+    want: Expect,
+) Stop!NodeId {
+    let arm_at = ch.op_arm ?? ch.first_arm
+    let v_node = ch.send_var ?? return cx.error_node(arm_at)
+    let v_place = cx.place(v_node, Access.Read)?
+    let v_val = load(cx, v_node, v_place)?
+    let s_ref = mut_ref_local(cx, arm_at, sel_local)?
+    let Some(res) = call_arm_method(cx, arm_at, arm_local, "send", &[v_val, s_ref])? else {
+        return cx.error_node(arm_at)
+    }
+    let res_ty = cx.tree().ty(res)
+    let .ErrorUnion(pair) = cx.pool().type_key(res_ty) else { return cx.error_node(arm_at) }
+    let .Tuple(tuple_elems) = cx.pool().type_key(pair.err) else { return cx.error_node(arm_at) }
+    if tuple_elems.len != 2 { return cx.error_node(arm_at) }
+    let err_enum_ty = tuple_elems[0]
+    let val_ty = tuple_elems[1]
+    let ok_pat = cx.pat(res_ty, arm_at, Pat.Case(CasePat {
+        variant: OK_CASE,
+        pats: &[cx.pat(pair.ok, arm_at, Pat.Wild)?],
+    }))?
+    let send_done = check_arm_body(cx, ch.op_body ?? arm_at, select_label, result_ty, want)?
+
+    let err_pair_local = hidden_local(cx, arm_at, pair.err, false)?
+    let err_pair_pat = cx.pat(pair.err, arm_at, Pat.Bind(Bind {
+        local: err_pair_local,
+        mode: .Move,
+    }))?
+    let err_pat = cx.pat(res_ty, arm_at, Pat.Case(CasePat {
+        variant: ERR_CASE,
+        pats: &[err_pair_pat],
+    }))?
+    let Some(err_done) = build_send_err_done(
+        cx,
+        arm_at,
+        v_node,
+        err_pair_local,
+        pair.err,
+        err_enum_ty,
+        val_ty,
+        ch.closed_body ?? arm_at,
+        select_label,
+        result_ty,
+        want,
+    )? else {
+        return cx.error_node(arm_at)
+    }
+    match_checked(cx, arm_at, res, &[ok_pat, err_pat], &[send_done, err_done], VOID)
+}
+
+fn build_send_err_done(
+    @noescape cx: &mut Cx,
+    arm_at: Node,
+    v_node: Node,
+    err_pair_local: LocalId,
+    err_pair_ty: TypeId,
+    err_enum_ty: TypeId,
+    val_ty: TypeId,
+    closed_body_at: Node,
+    select_label: LabelId,
+    result_ty: &mut ?TypeId,
+    want: Expect,
+) Stop!?NodeId {
+    let err_pair_place = cx.node(err_pair_ty, arm_at, .Local(err_pair_local))?
+    let err_kind_place = cx.node(err_enum_ty, arm_at, .Field(Field {
+        base: err_pair_place,
+        index: 0,
+    }))?
+    let err_kind_val = load(cx, arm_at, err_kind_place)?
+    let back_place = cx.node(val_ty, arm_at, .Field(Field {
+        base: err_pair_place,
+        index: 1,
+    }))?
+    let back_mode = if cx.is_copyable(val_ty)? { Use.Copy } else { Use.Move }
+    let back_val = cx.node(val_ty, arm_at, .Load(Load { place: back_place, mode: back_mode }))?
+    let v_restore_place = cx.place(v_node, Access.Read)?
+    let restore = cx.made(VOID, .Assign(Assign { place: v_restore_place, value: back_val }))?
+    let closed_inner = closed_variant_pat(cx, arm_at, err_enum_ty)? else { return Ok(None) }
+    let wild_err = cx.pat(err_enum_ty, arm_at, Pat.Wild)?
+    let closed_body = check_arm_body(cx, closed_body_at, select_label, result_ty, want)?
+    let retry_body = void_const(cx, arm_at)?
+    let closed_check = match_checked(
+        cx,
+        arm_at,
+        err_kind_val,
+        &[closed_inner, wild_err],
+        &[closed_body, retry_body],
+        VOID,
+    )?
+    Ok(Some(cx.made(VOID, .Block(Block {
+                stmts: &[restore, closed_check],
+                tail: None,
+                is_unsafe: false,
+            }))?))
+}
+
+fn build_timer_branch(
+    @noescape cx: &mut Cx,
+    sel_local: LocalId,
+    timer: TimerArm,
+    select_label: LabelId,
+    result_ty: &mut ?TypeId,
+    want: Expect,
+) Stop!NodeId {
+    let Some(cond) = call_local_method(cx, timer.arm, sel_local, "timed_out", &[])? else {
+        return cx.error_node(timer.arm)
+    }
+    let done = check_arm_body(cx, timer.body, select_label, result_ty, want)?
+    cx.made(VOID, .If(If { cond, then: done, otherwise: None }))
+}
+
+fn check_arm_body(
+    @noescape cx: &mut Cx,
+    body_at: Node,
+    select_label: LabelId,
+    result_ty: &mut ?TypeId,
+    want: Expect,
+) Stop!NodeId {
+    let arm_want = match *result_ty {
+        Some(ty) => Expect.init(ty, Why.rule(.Arm)),
+        None => want,
+    }
+    let checked = cx.value(body_at, arm_want)?
+    let ty = cx.tree().ty(checked)
+    if *result_ty is None and ty != NEVER and ty != ERROR { *result_ty = Some(ty) }
+    if never_ends(cx, checked) { return Ok(checked) }
+    let out_ty = *result_ty ?? ty
+    if out_ty == VOID or out_ty == ERROR {
+        let leave = cx.made(NEVER, .Break(Break { label: select_label, value: None }))?
+        return cx.made(VOID, .Block(Block {
+            stmts: &[checked, leave],
+            tail: None,
+            is_unsafe: false
+        }))
+    }
+    cx.made(NEVER, .Break(Break { label: select_label, value: Some(checked) }))
+}
+
+fn closed_err_pat(@noescape cx: &mut Cx, at: Node, res_ty: TypeId, err_ty: TypeId) Stop!?PatId {
+    let Some(inner) = closed_variant_pat(cx, at, err_ty)? else { return Ok(None) }
+    Ok(Some(cx.pat(res_ty, at, Pat.Case(CasePat { variant: ERR_CASE, pats: &[inner] }))?))
+}
+
+fn closed_variant_pat(@noescape cx: &mut Cx, at: Node, err_ty: TypeId) Stop!?PatId {
+    let sym = cx.ctx().symbols.intern("Closed")?
+    let found = cx.member(MemberKey { ty: err_ty, name: sym, on_type: true, called: false })?
+    let .Variant(idx) = found.found else { return Ok(None) }
+    Ok(Some(cx.pat(err_ty, at, Pat.Case(CasePat { variant: idx, pats: &[] }))?))
+}
+
+fn call_arm_method(
+    @noescape cx: &mut Cx,
+    at: Node,
+    arm_local: LocalId,
+    name: []u8,
+    args: []NodeId,
+) Stop!?NodeId {
+    call_local_method(cx, at, arm_local, name, args)
+}
+
+fn call_local_method(
+    @noescape cx: &mut Cx,
+    at: Node,
+    local: LocalId,
+    name: []u8,
+    args: []NodeId,
+) Stop!?NodeId {
+    let sym = cx.ctx().symbols.intern(name)?
+    let ty = cx.tree().local(local).ty
+    let place = cx.node(ty, at, .Local(local))?
+    let found = cx.member(MemberKey { ty, name: sym, on_type: false, called: false })?
+    let .Method(decl) = found.found else { return Ok(None) }
+    let recv = receiver_node(cx, at, place, found.steps, name)?
+    Ok(Some(direct_call_checked(cx, at, decl, Some(recv), args, Expect.infer())?))
+}
+
+fn hidden_local(@noescape cx: &mut Cx, at: Node, ty: TypeId, mutable: bool) Stop!LocalId {
+    let origin = cx.origin(at)
+    cx.local(Local {
+        name: None,
+        ty,
+        syntax: origin.syntax,
+        source: origin.source,
+        kind: LocalKind.Hidden,
+        mutable,
+    })
+}
+
+fn load_local(@noescape cx: &mut Cx, at: Node, local: LocalId) Stop!NodeId {
+    let ty = cx.tree().local(local).ty
+    let place = cx.node(ty, at, .Local(local))?
+    load(cx, at, place)
+}
+
+fn mut_ref_local(@noescape cx: &mut Cx, at: Node, local: LocalId) Stop!NodeId {
+    ref_local(cx, at, local, true)
+}
+
+fn shared_ref_local(@noescape cx: &mut Cx, at: Node, local: LocalId) Stop!NodeId {
+    ref_local(cx, at, local, false)
+}
+
+fn ref_local(@noescape cx: &mut Cx, at: Node, local: LocalId, exclusive: bool) Stop!NodeId {
+    let host = cx.host()
+    let ty = cx.tree().local(local).ty
+    let ref_ty = host.pool.intern_type(cx.ctx(), host.decls, .Ref(RefKey { to: ty, exclusive }))?
+    let place = cx.node(ty, at, .Local(local))?
+    let kind = if exclusive { BorrowKind.Exclusive } else { BorrowKind.Shared }
+    cx.node(ref_ty, at, .Borrow(Borrow { place, kind, implicit: true }))
+}
+
+fn u32_const(@noescape cx: &mut Cx, at: Node, n: u128) Stop!NodeId {
+    let host = cx.host()
+    let val = host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty: U32, bits: n }))?
+    cx.node(U32, at, .Const(Const { value: val, decl: None }))
+}
+
+fn bool_const(@noescape cx: &mut Cx, at: Node, b: bool) Stop!NodeId {
+    let host = cx.host()
+    let val = host.pool.intern_value(cx.ctx(), host.decls, .Bool(b))?
+    cx.node(BOOL, at, .Const(Const { value: val, decl: None }))
+}
+
+fn void_const(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+    let host = cx.host()
+    let val = host.pool.intern_value(cx.ctx(), host.decls, .Zst(VOID))?
+    cx.node(VOID, at, .Const(Const { value: val, decl: None }))
+}
