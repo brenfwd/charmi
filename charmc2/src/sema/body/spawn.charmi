@@ -1,0 +1,459 @@
+// sema.body.spawn: `@thread_spawn` call-site checks and `ScopedHandle` erasure checks (7.4, 10.3.7).
+//
+// Exports, each imported by name (`import sema.body.spawn.check_spawn_call`): `check_spawn_call`,
+// `holds_scoped_handle`.
+
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.Sym
+import cir.inst.SpawnKind
+import diag.diagnostic.Builder
+import sema.body.callee.CallSite
+import sema.body.callee.Formal
+import sema.ctx.cx.Cx
+import sema.queries.key.DeclKey
+import sema.queries.signature.FnSig
+import sema.queries.signature.Signature
+import sema.queries.signature.SpawnAttr
+import sema.tt.ids.NodeId
+import sema.tt.node.Spawn
+import std.collections.List
+import std.collections.Set
+import syntax.tree.Node
+import types.facts.Capture
+import types.key.ERROR
+import types.key.FnKey
+import types.key.NEVER
+import types.key.TypeId
+
+const FIBER_STACK_MIN: u128 = 32 * 1024
+const FIBER_STACK_MAX: u128 = 1024 * 1024 * 1024
+const SCOPED_HANDLE_PATH: []u8 = "std.thread::ScopedHandle"
+
+/// Checks a call to `decl` when `decl` is marked `@thread_spawn(KIND, STACK, F)` and returns the
+/// `Spawn` metadata to attach to the `Call` node (`None` when not a spawn or when forwarding a
+/// generic closure parameter inside std).
+pub fn check_spawn_call(
+    @noescape cx: &mut Cx,
+    site: &CallSite,
+    decl: DeclId,
+    formals: []Formal,
+    has_receiver: bool,
+    nodes: []NodeId,
+) Stop!?Spawn {
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    let Some(attr) = sig.spawn else { return Ok(None) }
+    if caller_is_spawn(cx)? { return Ok(None) }
+    let Some(fi) = find_formal_index(formals, attr.closure) else { return Ok(None) }
+    let offset: usize = if has_receiver { 1 } else { 0 }
+    let closure_arg = offset + fi
+    let Some(closure_node) = nodes.get(closure_arg) else { return Ok(None) }
+    var closure_ty = cx.tree().ty(*closure_node)
+    if cx.pool().type_key(closure_ty) is .Ref(r) { closure_ty = r.to }
+    if closure_ty == ERROR or cx.pool().type_key(closure_ty) is .Param(_) { return Ok(None) }
+    if cx.tree().closure_body(closure_ty) is None { return Ok(None) }
+    cx.ensure_facts(closure_ty)?
+    var captures = List(Capture).init(cx.scratch())
+    defer captures.deinit()
+    let call_ty = match cx.types().facts.shape(cx.ctx(), closure_ty)? {
+        .Closure(shape) => {
+            captures.extend_from_slice(shape.captures)?
+            shape.call
+        },
+        _ => return Ok(None),
+    }
+    let .Fn(fn_key) = cx.pool().type_key(call_ty) else { return Ok(None) }
+    let stack_bytes = comptime_stack_size(sig, attr, site, cx)
+    let is_pool = attr.kind == .Scoped and fn_key.params.len > 0
+    let label = callee_label(cx, decl, site.shown)?
+    match attr.kind {
+        .Fiber => check_fiber(cx, site.at, stack_bytes, fn_key.result)?,
+        .Scoped => if is_pool {
+            check_pool(cx, site.at, label, captures.as_slice(), &fn_key)?
+        } else {
+            check_thread_or_scoped(cx, site.at, label, .Scoped, captures.as_slice(), fn_key.result)?
+        },
+        .Thread => check_thread_or_scoped(
+            cx,
+            site.at,
+            label,
+            .Thread,
+            captures.as_slice(),
+            fn_key.result,
+        )?,
+    }
+    let closure_u32 = closure_arg.truncate(u32)
+    let stack_arg = if find_formal_index(formals, attr.stack) is Some(si) {
+        (offset + si).truncate(u32)
+    } else {
+        closure_u32
+    }
+    Ok(Some(Spawn { kind: attr.kind, stack: stack_arg, closure: closure_u32 }))
+}
+
+// Formats a top-level std spawn function with its module name (e.g. `thread.spawn`).
+fn callee_label(cx: &Cx, decl: DeclId, shown: []u8) Stop![]u8 {
+    for b in shown { if b == b'.' { return Ok(shown) } }
+    let host = cx.host()
+    let Some(parent) = host.decls.parent(decl) else { return Ok(shown) }
+    let parent_name = host.symbols.text(host.decls.segment(parent).name)
+    if parent_name.len == 0 { return Ok(shown) }
+    var buf = List(u8).init(cx.scratch())
+    errdefer buf.deinit()
+    buf.extend_from_slice(parent_name)?
+    buf.push('.')?
+    buf.extend_from_slice(shown)?
+    Ok(buf.leak())
+}
+
+// Whether the enclosing function being checked is itself a `@thread_spawn` function in std
+// (forwarding to an inner spawn helper is not re-checked, spec 10.3.7).
+fn caller_is_spawn(cx: &Cx) Stop!bool {
+    let caller_decl = match cx.item() {
+        .Decl(d) => d,
+        .Instance(id) => cx.pool().instance_key(id).template,
+    }
+    let Some(kind) = cx.host().decl_map.kind(caller_decl) else { return Ok(false) }
+    if kind != .Fn { return Ok(false) }
+    let caller_sig = cx.db().get(Signature, DeclKey.from(caller_decl))?
+    Ok(caller_sig.spawn is Some(_))
+}
+
+// The index of the runtime formal named `name`, if any.
+fn find_formal_index(formals: []Formal, name: Sym) ?usize {
+    for (i, formal) in formals.enumerate() {
+        if formal.name == Some(name) { return Some(i) }
+    }
+    None
+}
+
+// The compile-time integer stack size passed to `attr.stack`, if `attr.stack` is a comptime int.
+fn comptime_stack_size(sig: &FnSig, attr: SpawnAttr, site: &CallSite, cx: &Cx) ?u128 {
+    var ct_idx: usize = 0
+    for param in sig.params {
+        if not param.is_comptime { continue }
+        if param.name == Some(attr.stack) {
+            let val = *(site.comptime_args.get(site.enclosing_comptime + ct_idx)?)
+            if cx.pool().value_key(val) is .Int(iv) { return Some(iv.bits) }
+            return None
+        }
+        ct_idx += 1
+    }
+    None
+}
+
+// Checks fiber stack bounds [32 KiB, 1 GiB] and result rules (no `never`, no references).
+fn check_fiber(@noescape cx: &mut Cx, at: Node, stack: ?u128, result_ty: TypeId) Stop!void {
+    if stack is Some(n) and (n < FIBER_STACK_MIN or n > FIBER_STACK_MAX) {
+        report_c0005(cx, at, "fiber stack size must be between 32 KiB and 1 GiB")
+    }
+    if result_ty == NEVER {
+        report_c0005(cx, at, "a fiber's result may not be `never`")
+    } else if holds_reference(cx, result_ty)? {
+        report_c0005(cx, at, "a fiber's result may not hold a reference")
+    }
+    Ok()
+}
+
+// Checks a pool closure (`@thread_spawn(scoped, ..)` with parameters): Sync captures, no `&mut`,
+// and no interior-mutable capture holding references when a parameter borrows.
+fn check_pool(
+    @noescape cx: &mut Cx,
+    at: Node,
+    shown: []u8,
+    captures: []Capture,
+    fn_key: &FnKey,
+) Stop!void {
+    var param_borrows = false
+    for p in fn_key.params {
+        if holds_reference(cx, p.ty)? {
+            param_borrows = true
+            break
+        }
+    }
+    for cap in captures {
+        if cap.mode == .RefMut or holds_mut_ref(cx, cap.ty)? {
+            report_pool_mut(cx, at, shown, cap.name)?
+        } else if not cx.types().is_sync(cx.ctx(), cap.ty)? {
+            report_not_send_or_sync(cx, at, shown, "Sync", cap)?
+        } else if param_borrows and holds_interior_mut_ref(cx, cap.ty)? {
+            report_pool_keeps_borrow(cx, at, shown, cap.name)?
+        }
+    }
+    Ok()
+}
+
+// Checks a `thread` or non-pool `scoped` closure: Send captures, Send/no-ref/non-never result,
+// and no borrowed captures for plain `thread`.
+fn check_thread_or_scoped(
+    @noescape cx: &mut Cx,
+    at: Node,
+    shown: []u8,
+    kind: SpawnKind,
+    captures: []Capture,
+    result_ty: TypeId,
+) Stop!void {
+    for cap in captures {
+        if kind == .Thread and
+            (cap.mode == .Ref or cap.mode == .RefMut or holds_reference(cx, cap.ty)?) {
+            report_thread_borrow(cx, at, shown, cap.name)?
+        } else if not cx.types().is_send(cx.ctx(), cap.ty)? {
+            report_not_send_or_sync(cx, at, shown, "Send", cap)?
+        }
+    }
+    if result_ty == NEVER {
+        report_c0005(cx, at, "a thread's result may not be `never`")
+    } else if holds_reference(cx, result_ty)? {
+        report_c0005(cx, at, "a thread's result may not hold a reference")
+    } else if not cx.types().is_send(cx.ctx(), result_ty)? {
+        report_c0005(cx, at, "a thread's result must be `Send`")
+    }
+    Ok()
+}
+
+fn report_pool_mut(@noescape cx: &mut Cx, at: Node, shown: []u8, name: Sym) Stop!void {
+    var msg = List(u8).init(cx.scratch())
+    defer msg.deinit()
+    msg.push('`')?
+    msg.extend_from_slice(shown)?
+    msg.extend_from_slice("` needs a `Sync` closure, but the capture `")?
+    msg.extend_from_slice(cx.host().symbols.text(name))?
+    msg.extend_from_slice(
+        "` is not `Sync`: it holds a `&mut` borrow, which several threads would write at once",
+    )?
+    report_c0005(cx, at, msg.as_slice())
+    Ok()
+}
+
+fn report_pool_keeps_borrow(@noescape cx: &mut Cx, at: Node, shown: []u8, name: Sym) Stop!void {
+    var msg = List(u8).init(cx.scratch())
+    defer msg.deinit()
+    msg.push('`')?
+    msg.extend_from_slice(shown)?
+    msg.extend_from_slice("` closure captures `")?
+    msg.extend_from_slice(cx.host().symbols.text(name))?
+    msg.extend_from_slice(
+        "`, whose interior-mutable reference could keep a borrowed parameter past the call",
+    )?
+    report_c0005(cx, at, msg.as_slice())
+    Ok()
+}
+
+fn report_thread_borrow(@noescape cx: &mut Cx, at: Node, shown: []u8, name: Sym) Stop!void {
+    var msg = List(u8).init(cx.scratch())
+    defer msg.deinit()
+    msg.push('`')?
+    msg.extend_from_slice(shown)?
+    msg.extend_from_slice("` needs a closure with no loans, but the capture `")?
+    msg.extend_from_slice(cx.host().symbols.text(name))?
+    msg.extend_from_slice("` holds a borrow")?
+    report_c0005(cx, at, msg.as_slice())
+    Ok()
+}
+
+fn report_not_send_or_sync(
+    @noescape cx: &mut Cx,
+    at: Node,
+    shown: []u8,
+    need: []u8,
+    cap: Capture,
+) Stop!void {
+    var msg = List(u8).init(cx.scratch())
+    defer msg.deinit()
+    msg.push('`')?
+    msg.extend_from_slice(shown)?
+    msg.extend_from_slice("` needs a `")?
+    msg.extend_from_slice(need)?
+    msg.extend_from_slice("` closure, but the capture `")?
+    msg.extend_from_slice(cx.host().symbols.text(cap.name))?
+    msg.extend_from_slice("` is not `")?
+    msg.extend_from_slice(need)?
+    msg.extend_from_slice("`: it holds `")?
+    cx.write_type(&mut msg, cap.ty)?
+    msg.extend_from_slice("`, which is not `")?
+    msg.extend_from_slice(need)?
+    msg.push('`')?
+    let want_sync = need == "Sync"
+    if find_leaf_blocker(cx, cap.ty, want_sync)? is Some((leaf, linear_not_sync)) {
+        msg.extend_from_slice(" (it holds `")?
+        cx.write_type(&mut msg, leaf)?
+        if linear_not_sync {
+            msg.extend_from_slice("`, which is linear and not declared `Sync`)")?
+        } else {
+            msg.extend_from_slice("`, which is not `")?
+            msg.extend_from_slice(need)?
+            msg.extend_from_slice("`)")?
+        }
+    }
+    report_c0005(cx, at, msg.as_slice())
+    Ok()
+}
+
+// Walks `root` to find a leaf nominal type responsible for `!Send` or `!Sync` (e.g. a linear
+// handle like `Poller` inside `Shared(Payload)`).
+fn find_leaf_blocker(@noescape cx: &mut Cx, root: TypeId, want_sync: bool) Stop!?(TypeId, bool) {
+    defer var todo = List(TypeId).init(cx.scratch())
+    defer var seen = Set(TypeId).init(cx.scratch())
+    todo.push(root)?
+    while todo.pop() is Some(ty) {
+        if not seen.insert(ty)? { continue }
+        if ty != root {
+            let ok = if want_sync {
+                cx.types().is_sync(cx.ctx(), ty)?
+            } else {
+                cx.types().is_send(cx.ctx(), ty)? and cx.types().is_sync(cx.ctx(), ty)?
+            }
+            if ok { continue }
+        }
+        let before = todo.len()
+        push_blocker_children(cx, ty, &mut todo)?
+        if todo.len() == before and ty != root {
+            let linear_not_sync = cx.is_linear(ty)? and not cx.types().is_sync(cx.ctx(), ty)?
+            return Ok(Some((ty, linear_not_sync)))
+        }
+    }
+    Ok(None)
+}
+
+fn push_blocker_children(@noescape cx: &mut Cx, ty: TypeId, out: &mut List(TypeId)) Stop!void {
+    match cx.pool().type_key(ty) {
+        .Nominal(nom) => {
+            cx.ensure_facts(ty)?
+            let marks = cx.types().facts.marks(cx.ctx(), ty)?
+            if marks.send != .Computed or marks.sync != .Computed {
+                for arg in nom.args {
+                    if cx.pool().value_key(arg) is .Type(inner) { out.push(inner)? }
+                }
+            } else {
+                push_nominal_fields(cx, ty, out)?
+            }
+        },
+        _ => push_children(cx, ty, out)?,
+    }
+    Ok()
+}
+
+/// Whether `root` holds a `std.thread.ScopedHandle` value anywhere inside it.
+pub fn holds_scoped_handle(@noescape cx: &mut Cx, root: TypeId) Stop!bool {
+    let host = cx.host()
+    let Some(handle_decl) = host.decls.parse_path(SCOPED_HANDLE_PATH, host.symbols)? else {
+        return Ok(false)
+    }
+    defer var todo = List(TypeId).init(cx.scratch())
+    defer var seen = Set(TypeId).init(cx.scratch())
+    todo.push(root)?
+    while todo.pop() is Some(ty) {
+        if not seen.insert(ty)? { continue }
+        if cx.pool().type_key(ty) is .Nominal(nom) and nom.decl == handle_decl {
+            return Ok(true)
+        }
+        push_children(cx, ty, &mut todo)?
+    }
+    Ok(false)
+}
+
+fn holds_reference(@noescape cx: &mut Cx, root: TypeId) Stop!bool {
+    defer var todo = List(TypeId).init(cx.scratch())
+    defer var seen = Set(TypeId).init(cx.scratch())
+    todo.push(root)?
+    while todo.pop() is Some(ty) {
+        if not seen.insert(ty)? { continue }
+        match cx.pool().type_key(ty) {
+            .Ref(_) | .Slice(_) => return Ok(true),
+            _ => push_children(cx, ty, &mut todo)?,
+        }
+    }
+    Ok(false)
+}
+
+fn holds_mut_ref(@noescape cx: &mut Cx, root: TypeId) Stop!bool {
+    defer var todo = List(TypeId).init(cx.scratch())
+    defer var seen = Set(TypeId).init(cx.scratch())
+    todo.push(root)?
+    while todo.pop() is Some(ty) {
+        if not seen.insert(ty)? { continue }
+        match cx.pool().type_key(ty) {
+            .Ref(r) => {
+                if r.exclusive { return Ok(true) }
+                todo.push(r.to)?
+            },
+            .Slice(s) => {
+                if s.mutable { return Ok(true) }
+                todo.push(s.of)?
+            },
+            .Nominal(_) => {
+                cx.ensure_facts(ty)?
+                if cx.types().facts.marks(cx.ctx(), ty)?.interior_mut { continue }
+                push_nominal_fields(cx, ty, &mut todo)?
+            },
+            _ => push_children(cx, ty, &mut todo)?,
+        }
+    }
+    Ok(false)
+}
+
+fn holds_interior_mut_ref(@noescape cx: &mut Cx, root: TypeId) Stop!bool {
+    defer var todo = List(TypeId).init(cx.scratch())
+    defer var seen = Set(TypeId).init(cx.scratch())
+    todo.push(root)?
+    while todo.pop() is Some(ty) {
+        if not seen.insert(ty)? { continue }
+        match cx.pool().type_key(ty) {
+            .Ref(r) => todo.push(r.to)?,
+            .Nominal(nom) => {
+                cx.ensure_facts(ty)?
+                let marks = cx.types().facts.marks(cx.ctx(), ty)?
+                if marks.interior_mut {
+                    for arg in nom.args {
+                        if cx.pool().value_key(arg) is .Type(inner) and
+                            holds_reference(cx, inner)? {
+                            return Ok(true)
+                        }
+                    }
+                }
+                push_nominal_fields(cx, ty, &mut todo)?
+            },
+            _ => push_children(cx, ty, &mut todo)?,
+        }
+    }
+    Ok(false)
+}
+
+fn push_children(@noescape cx: &mut Cx, ty: TypeId, out: &mut List(TypeId)) Stop!void {
+    match cx.pool().type_key(ty) {
+        .Option(inner) => out.push(inner)?,
+        .ErrorUnion(r) => {
+            out.push(r.ok)?
+            out.push(r.err)?
+        },
+        .Array(a) => out.push(a.of)?,
+        .Tuple(elems) => for e in elems { out.push(e)? },
+        .Nominal(_) => push_nominal_fields(cx, ty, out)?,
+        _ => {},
+    }
+    Ok()
+}
+
+fn push_nominal_fields(@noescape cx: &mut Cx, ty: TypeId, out: &mut List(TypeId)) Stop!void {
+    cx.ensure_facts(ty)?
+    match cx.types().facts.shape(cx.ctx(), ty)? {
+        .Struct(s) => for f in s.fields { out.push(f.ty)? },
+        .Enum(e) => for c in e.cases { if c.payload is Some(p) { out.push(p)? } },
+        .Union(fields) => for f in fields { out.push(f.ty)? },
+        .Distinct(d) => out.push(d.base)?,
+        .Closure(c) => for cap in c.captures { out.push(cap.ty)? },
+        .Interface(_) | .ErrorSet(_) | .Opaque => {},
+    }
+    Ok()
+}
+
+fn report_c0005(@noescape cx: &mut Cx, at: Node, message: []u8) void {
+    let made = Builder.init(
+        cx.scratch(),
+        .UserCompileError,
+        cx.pos(at),
+        "spawn check failed",
+        message,
+    )
+    cx.report_continuing(made.finish())
+}

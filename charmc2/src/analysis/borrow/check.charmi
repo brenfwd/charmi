@@ -43,8 +43,11 @@ import cir.ids.PlaceId
 import cir.inst.Call
 import cir.inst.Inst
 import cir.inst.Operand
+import cir.inst.Spawn
+import cir.inst.SpawnKind
 import cir.types.Types
 import diag.diagnostic.Pos
+import types.key.TypeId
 
 /// What the pass reads besides the facts: the function, its tables, and what was precomputed.
 pub const Scope = struct {
@@ -200,7 +203,174 @@ pub fn check_before(
         if activates { activate(scope, pass, id, &alive)? }
     }
     if inst.dst() is Some(dst) { self_reference(scope, pass, id, inst, dst, fact)? }
+    if *inst is .Call(call) and call.spawn is Some(spawn) {
+        check_spawn_loans(scope, pass, id, &call, spawn, fact)?
+    }
     Ok()
+}
+
+// Checks loans held by a spawned closure against `@thread_spawn` rules (7.4, 10.3.7):
+// `thread` permits no loans; `scoped` permits only loans of `Sync` (shared) or `Send` (exclusive)
+// owners visible in this function (not loans from non-Sync owners or opaque parameters).
+fn check_spawn_loans(
+    scope: &Scope,
+    pass: &mut Pass,
+    id: InstId,
+    call: &Call,
+    spawn: Spawn,
+    fact: &Fact,
+) Stop!void {
+    if spawn.kind == .Fiber { return Ok() }
+    let holders = Holders.from(scope.function)
+    defer var loans = Loanset.init(scope.ctx.alloc())
+    for arg in call.args {
+        let Some(place) = arg.place() else { continue }
+        let local = scope.function.place(place).local
+        let mut_ty = scope.function.local(local).ty
+        if not is_closure_arg(scope.types, mut_ty) { continue }
+        loans.clear()
+        fact.held(holders.local(local), &mut loans)?
+        if bad_spawn_loan(scope, spawn.kind, mut_ty, &holders, fact, loans.as_slice())? is Some(
+            msg
+        ) {
+            pass.reporter.spawn_loan(
+                pass.reporter.inst_pos(id),
+                "the thread's closure borrows it",
+                msg,
+            )
+            return Ok()
+        }
+    }
+    Ok()
+}
+
+fn is_closure_arg(types: &Types, ty: TypeId) bool {
+    var inner = ty
+    if types.key(inner) is .Ref(r) { inner = r.to }
+    if types.key(inner) is .Nominal(nom) { return nom.kind == .Closure }
+    false
+}
+
+fn bad_spawn_loan(
+    scope: &Scope,
+    kind: SpawnKind,
+    closure_ty: TypeId,
+    holders: &Holders,
+    fact: &Fact,
+    initial: []LoanId,
+) Stop!?[]u8 {
+    defer var todo = Loanset.init(scope.ctx.alloc())
+    defer var seen_locals = BitSet.init(scope.ctx.alloc(), scope.function.locals().len as usize)?
+    todo.extend_from_slice(initial)?
+    var idx: usize = 0
+    while idx < todo.len() {
+        let loan_id = *(todo.get(idx) ?? break)
+        idx += 1
+        if kind == .Thread { return Ok(Some("a plain thread closure may not hold any loan")) }
+        let bad = check_scoped_loan(
+            scope,
+            loan_id,
+            closure_ty,
+            holders,
+            fact,
+            &mut seen_locals,
+            &mut todo,
+        )?
+        if bad is Some(msg) { return Ok(Some(msg)) }
+    }
+    Ok(None)
+}
+
+fn check_scoped_loan(
+    scope: &Scope,
+    loan_id: LoanId,
+    closure_ty: TypeId,
+    holders: &Holders,
+    fact: &Fact,
+    seen_locals: &mut BitSet,
+    todo: &mut Loanset,
+) Stop!?[]u8 {
+    let loan = scope.setup.loans.get(loan_id)
+    match loan.source {
+        .Borrow(b) => {
+            let owner_local = scope.function.place(b.place).local
+            let owner_ty = scope.function.local(owner_local).ty
+            if loan.kind == .Shared and not scope.types.is_sync(scope.ctx, owner_ty)? {
+                return Ok(Some("a scoped thread cannot borrow from a non-`Sync` owner"))
+            }
+            if loan.kind == .Exclusive and not scope.types.is_send(scope.ctx, owner_ty)? {
+                return Ok(Some("a scoped thread cannot mutably borrow from a non-`Send` owner"))
+            }
+            let raw = owner_local.raw() as usize
+            if not seen_locals.contains(raw) {
+                seen_locals.insert(raw)
+                fact.held(holders.local(owner_local), todo)?
+            }
+            Ok(None)
+        },
+        .Own(p) => {
+            let Some(local) = LocalId.try_from(p) else { return Ok(None) }
+            let param_ty = scope.function.local(local).ty
+            if is_opaque_scoped_param(scope, param_ty)? {
+                return Ok(Some("a scoped thread cannot hold a loan through an opaque parameter"))
+            }
+            Ok(None)
+        },
+        .Deep(p) => {
+            if LocalId.try_from(p) is Some(local) and
+                is_closure_or_shared_sync(scope, scope.function.local(local).ty)? {
+                if closure_captures_opaque_view(scope, closure_ty)? {
+                    return Ok(Some("a scoped thread cannot hold an opaque view capture"))
+                }
+                return Ok(None)
+            }
+            Ok(Some("a scoped thread cannot hold a loan whose owner is not visible"))
+        },
+        .MadeUp => Ok(Some("a scoped thread cannot hold a loan whose owner is not visible")),
+    }
+}
+
+// Whether `ty` is an enclosing closure or a shared `&T` parameter whose target is `Sync`
+// (e.g. `g: &Group` or `env: &Env`).
+fn is_closure_or_shared_sync(scope: &Scope, ty: TypeId) Stop!bool {
+    if is_closure_arg(scope.types, ty) { return Ok(true) }
+    if scope.types.key(ty) is .Ref(r) and not r.exclusive {
+        return scope.types.is_sync(scope.ctx, r.to)
+    }
+    Ok(false)
+}
+
+// Whether `closure_ty` captures an opaque view (`Allocator` or a non-Sync ref) from an enclosing
+// closure; plain `&Sync` captures like `&Atomic(u64)` or `CancelSignal` are allowed.
+fn closure_captures_opaque_view(scope: &Scope, ty: TypeId) Stop!bool {
+    var inner = ty
+    if scope.types.key(inner) is .Ref(r) { inner = r.to }
+    let .Closure(shape) = scope.types.facts.shape(scope.ctx, inner)? else { return Ok(false) }
+    for cap in shape.captures {
+        if is_opaque_scoped_param(scope, cap.ty)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// Whether a parameter's own loan cannot be proven `Sync` in a scoped thread: `std.mem::Allocator`
+// (whose underlying allocator may be a non-`Sync` `Arena`) or a non-`Sync` reference/value.
+fn is_opaque_scoped_param(scope: &Scope, ty: TypeId) Stop!bool {
+    match scope.types.key(ty) {
+        .Ref(r) => {
+            if r.exclusive { return Ok(not scope.types.is_send(scope.ctx, r.to)?) }
+            Ok(not scope.types.is_sync(scope.ctx, r.to)?)
+        },
+        .Slice(s) => {
+            if s.mutable { return Ok(not scope.types.is_send(scope.ctx, s.of)?) }
+            Ok(not scope.types.is_sync(scope.ctx, s.of)?)
+        },
+        .Nominal(nom) => {
+            let alloc_decl = scope.types.decls.parse_path("std.mem::Allocator", scope.ctx.symbols)?
+            if alloc_decl == Some(nom.decl) { return Ok(true) }
+            Ok(not scope.types.is_sync(scope.ctx, ty)?)
+        },
+        _ => Ok(not scope.types.is_sync(scope.ctx, ty)?),
+    }
 }
 
 /// Checks instruction `id`, which is `inst`, after it ran, given `fact` and the live locals
