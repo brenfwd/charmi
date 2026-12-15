@@ -1,31 +1,181 @@
-// driver.session.embedscan: the `@embed_file("path")` calls of a parsed file.
+// driver.session.embedscan: the `@embed_file("path")` and `@embed_dir("path", ..)` calls of a parsed file.
 //
 // Exports, each imported by name (`import driver.session.embedscan.read_embeds`): `read_embeds`.
 //
 // Reading is the load stage's, so the checker never touches the file system and the session's
 // loader sees every question (`source.embeds`).  The scan walks the file's tokens, not its nodes: a
-// call is the builtin token `@embed_file`, `(` and a string literal; a path with an escape or a
-// computed one is left to the checker, which reports it (`sema.body.embedded`).
+// call is the builtin token, `(` and a string literal; a path with an escape or a computed one is
+// left to the checker, which reports it (`sema.body.embedded`).  A macro's `quote` body is one
+// token of its file, so its own tokens are read too: a literal path there is the macro file's.  The
+// options of `@embed_dir` are read here, from the tokens after the path, and a fault in them is kept
+// with the token to point at; the checker words it (`sema.body.embedded_dir`).
 
 import base.stop.Stop
+import source.embedpath.plain_literal
 import source.embeds.Embeds
-import source.embeds.plain_literal
+import source.embedtree.Problem
+import source.embedtree.TreeCall
+import source.embedwalk.Spec
+import source.embedwalk.TreeError
 import source.loader.Loader
+import syntax.lexer.GroupTokens
 import syntax.token.Tok
+import syntax.token.TokenKind
 import syntax.tree.Syntax
 
-const BUILTIN = "@embed_file"
+const FILE_CALL = "@embed_file"
+const DIR_CALL = "@embed_dir"
 
-/// Reads the files the `@embed_file` calls of `syn`, the syntax of the file `from`, name.
+const OPTION_INCLUDE = "include"
+const OPTION_EXCLUDE = "exclude"
+const OPTION_HIDDEN = "hidden"
+const OPTIONS_OF_BUILD = ["build", "inputs", "env"]
+
+// The tokens of a call, read one at a time: `at` counts tokens from the call.
+const Cursor = struct {
+    syn: Syntax,
+    call: Tok,
+    at: u32,
+
+    fn tok(self: &Cursor) Tok { self.syn.token_after(self.call, self.at) }
+
+    fn kind(self: &Cursor) TokenKind { self.syn.token_kind(self.tok()) }
+
+    fn text(self: &Cursor) []u8 { self.syn.token_text(self.tok()) }
+
+    // The number of the current token.
+    fn number(self: &Cursor) u32 { self.tok().raw() }
+
+    // Steps over the token when it has kind `want`.
+    fn eat(self: &mut Cursor, want: TokenKind) bool {
+        if self.kind() != want { return false }
+        self.at += 1
+        true
+    }
+}
+
+/// Reads the files and directories the `@embed_file` and `@embed_dir` calls of `syn`, the syntax of
+/// the file `from`, name.
 pub fn read_embeds(embeds: &mut Embeds, loader: dyn &Loader, syn: Syntax, from: []u8) Stop!void {
     for at in 0..syn.tree.token_count() {
-        let Some(call) = Tok.try_from(at) else { break }
-        if syn.token_kind(call) != .Builtin or syn.token_text(call) != BUILTIN { continue }
-        let open = syn.token_after(call, 1)
-        let path = syn.token_after(call, 2)
-        if syn.token_kind(open) != .LParen or syn.token_kind(path) != .Str { continue }
-        let Some(literal) = plain_literal(syn.token_text(path)) else { continue }
-        embeds.put(loader, from, literal)?
+        let Some(tok) = Tok.try_from(at) else { break }
+        match syn.token_kind(tok) {
+            .Builtin => read_call(embeds, loader, syn, from, tok)?,
+            .CodeGroup => read_group(embeds, loader, from, syn.token_text(tok))?,
+            _ => {},
+        }
     }
     Ok()
+}
+
+fn read_call(
+    embeds: &mut Embeds,
+    loader: dyn &Loader,
+    syn: Syntax,
+    from: []u8,
+    call: Tok,
+) Stop!void {
+    let name = syn.token_text(call)
+    if name != FILE_CALL and name != DIR_CALL { return Ok() }
+    var cursor = Cursor { syn, call, at: 1 }
+    if not cursor.eat(.LParen) or cursor.kind() != .Str { return Ok() }
+    let Some(literal) = plain_literal(cursor.text()) else { return Ok() }
+    if name == FILE_CALL { return embeds.put(loader, from, literal) }
+    cursor.at += 1
+    var spec = embeds.new_spec()
+    errdefer spec.deinit()
+    let problem = read_options(&mut spec, &mut cursor)?
+    embeds.put_tree(loader, TreeCall { from, token: call.raw() }, literal, spec, problem)
+}
+
+// The `@embed_file("path")` calls among the tokens of a code group; where each is in the group
+// does not matter, a file call is named by its path alone.
+fn read_group(embeds: &mut Embeds, loader: dyn &Loader, from: []u8, text: []u8) Stop!void {
+    var tokens = GroupTokens.init_code(text, 0, text.len.truncate(u32))
+    var seen = 0u8
+    while tokens.next() is Some(token) {
+        let spelled = text.slice(token.lo as usize, token.hi as usize) ?? ""
+        let paren = token.kind == .LParen
+        if seen == 2 and token.kind == .Str {
+            if plain_literal(spelled) is Some(literal) { embeds.put(loader, from, literal)? }
+        }
+        seen = if token.kind == .Builtin and spelled == FILE_CALL {
+            1
+        } else if seen == 1 and paren {
+            2
+        } else {
+            0
+        }
+    }
+    Ok()
+}
+
+// Which options were written, to refuse a second one.
+const Seen = struct {
+    include: bool,
+    exclude: bool,
+    hidden: bool,
+}
+
+// `, name = value` until the `)`; the first fault, or `None`.
+fn read_options(spec: &mut Spec, cursor: &mut Cursor) Stop!?Problem {
+    var seen = Seen { include: false, exclude: false, hidden: false }
+    while cursor.eat(.Comma) and cursor.kind() == .Ident {
+        let name = cursor.text()
+        let at = cursor.number()
+        cursor.at += 1
+        if not cursor.eat(.Eq) { break }
+        let fault = read_option(spec, cursor, &mut seen, name, at)?
+        if fault is Some(_) { return Ok(fault) }
+    }
+    Ok(None)
+}
+
+fn read_option(
+    spec: &mut Spec,
+    cursor: &mut Cursor,
+    seen: &mut Seen,
+    name: []u8,
+    at: u32,
+) Stop!?Problem {
+    if name == OPTION_INCLUDE or name == OPTION_EXCLUDE {
+        let twice = if name == OPTION_INCLUDE { seen.include } else { seen.exclude }
+        if twice { return Ok(Some(problem(.DuplicateOption, name, at))) }
+        if name == OPTION_INCLUDE { seen.include = true } else { seen.exclude = true }
+        return read_patterns(spec, cursor, name)
+    }
+    if name == OPTION_HIDDEN {
+        if seen.hidden { return Ok(Some(problem(.DuplicateOption, name, at))) }
+        seen.hidden = true
+        let value = cursor.kind()
+        if value != .KwTrue and value != .KwFalse {
+            return Ok(Some(problem(.BadHidden, name, cursor.number())))
+        }
+        spec.set_hidden(value == .KwTrue)
+        cursor.at += 1
+        return Ok(None)
+    }
+    for build in OPTIONS_OF_BUILD {
+        if name == build { return Ok(Some(problem(.BuildStep, name, at))) }
+    }
+    Ok(Some(problem(.UnknownOption, name, at)))
+}
+
+fn problem(why: TreeError, detail: []u8, blame: u32) Problem { Problem { why, detail, blame } }
+
+// `["a", "b"]` into the patterns of the option `name`.
+fn read_patterns(spec: &mut Spec, cursor: &mut Cursor, name: []u8) Stop!?Problem {
+    let include = name == OPTION_INCLUDE
+    if not cursor.eat(.LBracket) { return Ok(Some(problem(.BadList, name, cursor.number()))) }
+    while cursor.kind() != .RBracket {
+        let plain = if cursor.kind() == .Str { plain_literal(cursor.text()) } else { None }
+        let Some(pattern) = plain else { return Ok(Some(problem(.BadList, name, cursor.number()))) }
+        let fine = if include { spec.add_include(pattern)? } else { spec.add_exclude(pattern)? }
+        let bad = if include { TreeError.BadInclude } else { TreeError.BadExclude }
+        if not fine { return Ok(Some(problem(bad, pattern, cursor.number()))) }
+        cursor.at += 1
+        if not cursor.eat(.Comma) { break }
+    }
+    if not cursor.eat(.RBracket) { return Ok(Some(problem(.BadList, name, cursor.number()))) }
+    Ok(None)
 }

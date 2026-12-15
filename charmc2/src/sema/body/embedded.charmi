@@ -10,8 +10,11 @@
 // literal, is empty or absolute, names no regular file or leaves its package, with the named
 // option `missing = "help"` as the help of a missing file.
 //
-// Not here, each a named stop: `@embed_file(fetch = ..)` (a `[[build.fetch]]` input) and a call in
-// a macro's expansion (the load stage scans the files' own tokens).
+// A call in a macro's expansion resolves against the directory of the file that declares the macro
+// (probed): the load stage reads the literal paths of a `quote` body with the macro's file.
+//
+// Not here, a named stop: `@embed_file(fetch = ..)` (a `[[build.fetch]]` input), and a path the
+// macro splices in (the load stage sees literal paths only).
 
 import base.stop.Stop
 import diag.diagnostic.formatted_message
@@ -22,11 +25,11 @@ import sema.queries.embed_files.EmbedFiles
 import sema.queries.key.NoKey
 import sema.tt.ids.NodeId
 import sema.tt.node.Const
+import source.embedpath.directory_of
+import source.embedpath.is_relative
+import source.embedpath.plain_literal
+import source.embedpath.target
 import source.embeds.Failure
-import source.embeds.directory_of
-import source.embeds.is_relative
-import source.embeds.plain_literal
-import source.embeds.target
 import std.str.fmt
 import syntax.tree.Node
 import types.key.BytesValue
@@ -35,6 +38,22 @@ import types.key.U8
 
 const OPTION_MISSING = "missing"
 const OPTION_FETCH = "fetch"
+
+/// What a call embeds, for the words of the diagnostics both calls share.
+pub const What = struct {
+    /// The builtin, `@embed_file`.
+    pub name: []u8,
+    /// `file` or `directory`.
+    pub noun: []u8,
+    /// A path written as the help shows it.
+    pub example: []u8,
+}
+
+/// `@embed_file`.
+pub const FILE = What { name: "@embed_file", noun: "file", example: "data/table.txt" }
+
+/// `@embed_dir`.
+pub const DIR = What { name: "@embed_dir", noun: "directory", example: "site" }
 
 // The options of a call, `name = value`.
 const Options = struct {
@@ -54,13 +73,10 @@ pub fn embed_file(@noescape cx: &mut Cx, at: Node, args: []Node) Stop!NodeId {
     }
     let path_at = paths[0]
     defer var text = List(u8).init(cx.scratch())
-    if not path_literal(cx, path_at, &mut text)? { return cx.error_node(at) }
+    if not path_literal(cx, path_at, &mut text, FILE)? { return cx.error_node(at) }
     let literal = text.as_slice()
-    if cx.source().macro_decl is Some(_) {
-        return Err(cx.unimplemented("`@embed_file` in a macro expansion"))
-    }
     let host = cx.host()
-    let from = host.files.path(cx.source().syntax.tree.file)
+    let from = calling_file(cx)
     let resolved = target(cx.scratch(), from, literal)?
     defer resolved.deinit()
     _ = cx.db().get(EmbedFiles, NoKey.ONE)?
@@ -70,10 +86,20 @@ pub fn embed_file(@noescape cx: &mut Cx, at: Node, args: []Node) Stop!NodeId {
     match found {
         .Bytes(bytes) => bytes_reference(cx, at, bytes),
         .Failed(failure) => {
-            refuse_file(cx, path_at, written.missing, literal, resolved.as_slice(), failure)?
+            refuse_file(cx, path_at, written.missing, literal, from, resolved.as_slice(), failure)?
             cx.error_node(at)
         },
     }
+}
+
+/// The path of the file a call's path is relative to: the file holding the call, or for a call in a
+/// macro's expansion the file that declares the macro.
+pub fn calling_file(cx: &Cx) []u8 {
+    let host = cx.host()
+    if cx.source().macro_decl is Some(macro_decl) {
+        if host.decl_map.find(macro_decl) is Some(found) { return host.files.path(found.file) }
+    }
+    host.files.path(cx.source().syntax.tree.file)
 }
 
 // Sorts the arguments into `paths` and the options (`name = value`).
@@ -100,14 +126,14 @@ fn read_options(@noescape cx: &Cx, args: []Node, paths: &mut List(Node)) Stop!Op
 
 // Appends the text of the string literal `arg` to `out`; false after the diagnostic of an argument
 // that is not a plain string literal.
-fn path_literal(@noescape cx: &mut Cx, arg: Node, out: &mut List(u8)) Stop!bool {
+pub fn path_literal(@noescape cx: &mut Cx, arg: Node, out: &mut List(u8), what: What) Stop!bool {
     let syn = cx.source().syntax
     if syn.kind(arg) != .StrLit {
-        report_not_literal(cx, arg)?
+        report_not_literal(cx, arg, what)?
         return Ok(false)
     }
     let Some(literal) = plain_literal(syn.token_text(syn.main_token(arg))) else {
-        refuse_escape(cx, arg)?
+        refuse_escape(cx, arg, what)?
         return Ok(false)
     }
     out.extend_from_slice(literal)?
@@ -115,7 +141,7 @@ fn path_literal(@noescape cx: &mut Cx, arg: Node, out: &mut List(u8)) Stop!bool 
 }
 
 // C0201: the path is not a string literal.
-fn report_not_literal(@noescape cx: &mut Cx, arg: Node) Stop!void {
+fn report_not_literal(@noescape cx: &mut Cx, arg: Node, what: What) Stop!void {
     let syn = cx.source().syntax
     let alloc = cx.scratch()
     let found = if syn.kind(arg) == .Name {
@@ -125,27 +151,42 @@ fn report_not_literal(@noescape cx: &mut Cx, arg: Node) Stop!void {
     }
     let words = formatted_message(
         alloc,
-        fmt("the `@embed_file` path must be a string literal, found {}", found),
+        fmt("the `{}` path must be a string literal, found {}", what.name, found),
     )
-    var made = cx.diag(.EmbedFailed, arg, "cannot embed this file", words)?
+    let label = formatted_message(alloc, fmt("cannot embed this {}", what.noun))
+    var made = cx.diag(.EmbedFailed, arg, label, words)?
     made.note(
-        "the compiler reads the file while it checks the call, before any comptime code runs, so the path is written in the call (spec 6.1)",
+        formatted_message(
+            alloc,
+            fmt(
+                "the compiler reads the {} while it checks the call, before any comptime code runs, so the path is written in the call (spec 6.1)",
+                what.noun,
+            ),
+        ),
     )
-    made.help("write the path itself: `@embed_file(\"data/table.txt\")`")
+    made.help(
+        formatted_message(
+            alloc,
+            fmt("write the path itself: `{}(\"{}\")`", what.name, what.example),
+        ),
+    )
     cx.report(made.finish())
     Ok()
 }
 
 // C0201 for a path written with an escape.
-fn refuse_escape(@noescape cx: &mut Cx, arg: Node) Stop!void {
-    var made = cx.diag(
-        .EmbedFailed,
-        arg,
-        "cannot embed this file",
-        "the `@embed_file` path has an escape",
-    )?
+fn refuse_escape(@noescape cx: &mut Cx, arg: Node, what: What) Stop!void {
+    let alloc = cx.scratch()
+    let words = formatted_message(alloc, fmt("the `{}` path has an escape", what.name))
+    var made = cx.diag(.EmbedFailed, arg, "cannot embed this file", words)?
     made.note(
-        "`@embed_file` paths are relative to the calling file's directory and are written without escapes",
+        formatted_message(
+            alloc,
+            fmt(
+                "`{}` paths are relative to the calling file's directory and are written without escapes",
+                what.name,
+            ),
+        ),
     )
     made.help("write the path without `\\`")
     cx.report(made.finish())
@@ -153,15 +194,22 @@ fn refuse_escape(@noescape cx: &mut Cx, arg: Node) Stop!void {
 }
 
 // C0201 for an empty or an absolute path.
-fn refuse_form(@noescape cx: &mut Cx, arg: Node, literal: []u8, home: []u8) Stop!void {
+pub fn refuse_form(
+    @noescape cx: &mut Cx,
+    arg: Node,
+    what: What,
+    literal: []u8,
+    home: []u8,
+) Stop!void {
     let alloc = cx.scratch()
     let words = if literal.len == 0 {
-        "the `@embed_file` path is empty"
+        formatted_message(alloc, fmt("the `{}` path is empty", what.name))
     } else {
         formatted_message(
             alloc,
             fmt(
-                "the `@embed_file` path `{}` is absolute: it must be relative to the calling file's directory",
+                "the `{}` path `{}` is absolute: it must be relative to the calling file's directory",
+                what.name,
                 literal,
             ),
         )
@@ -171,7 +219,41 @@ fn refuse_form(@noescape cx: &mut Cx, arg: Node, literal: []u8, home: []u8) Stop
         formatted_message(
             alloc,
             fmt(
-                "`@embed_file` paths are relative to the calling file's directory and must stay inside its package `{}`, the directory holding `charmi.toml`",
+                "`{}` paths are relative to the calling file's directory and must stay inside its package `{}`, the directory holding `charmi.toml`",
+                what.name,
+                home,
+            ),
+        ),
+    )
+    cx.report(made.finish())
+    Ok()
+}
+
+/// C0201 for a path that is empty or absolute (`is_relative` is false), or climbs out of its package.
+pub fn refuse_outside(
+    @noescape cx: &mut Cx,
+    arg: Node,
+    what: What,
+    literal: []u8,
+    from: []u8,
+    resolved: []u8,
+    home: []u8,
+) Stop!void {
+    if not is_relative(literal) { return refuse_form(cx, arg, what, literal, home) }
+    let alloc = cx.scratch()
+    let words = formatted_message(
+        alloc,
+        fmt("the `{}` path `{}` leaves the package `{}`", what.name, literal, home),
+    )
+    var made = cx.diag(.EmbedFailed, arg, "cannot embed this file", words)?
+    made.note(
+        formatted_message(
+            alloc,
+            fmt(
+                "`{}` from `{}` is `{}`, outside the package `{}`; `..` may not leave it",
+                literal,
+                directory_of(from),
+                resolved,
                 home,
             ),
         ),
@@ -186,41 +268,20 @@ fn refuse_file(
     arg: Node,
     missing: ?Node,
     literal: []u8,
+    from: []u8,
     resolved: []u8,
     failure: Failure,
 ) Stop!void {
+    if failure.why == .Escapes {
+        return refuse_outside(cx, arg, FILE, literal, from, resolved, failure.home)
+    }
     let alloc = cx.scratch()
-    let from = cx.host().files.path(cx.source().syntax.tree.file)
     let dir = directory_of(from)
     let why = match failure.why {
         .Missing => "no such file",
         .IsDirectory => "it is a directory, not a regular file",
         .Unreadable => "it cannot be read",
         .Escapes => "",
-    }
-    if failure.why == .Escapes and not is_relative(literal) {
-        return refuse_form(cx, arg, literal, failure.home)
-    }
-    if failure.why == .Escapes {
-        let words = formatted_message(
-            alloc,
-            fmt("the `@embed_file` path `{}` leaves the package `{}`", literal, failure.home),
-        )
-        var made = cx.diag(.EmbedFailed, arg, "cannot embed this file", words)?
-        made.note(
-            formatted_message(
-                alloc,
-                fmt(
-                    "`{}` from `{}` is `{}`, outside the package `{}`; `..` may not leave it",
-                    literal,
-                    dir,
-                    resolved,
-                    failure.home,
-                ),
-            ),
-        )
-        cx.report(made.finish())
-        return Ok()
     }
     defer var help = List(u8).init(alloc)
     let has_help = missing_help(cx, missing, &mut help)?

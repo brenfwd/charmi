@@ -469,6 +469,55 @@ Stops now (`charmc test --no-cache charmc2/src/DIR`):
 | `jobs` | one error: `map_err(InitError.Io)` (`std/fiber.charmi:811`): a variant with a payload named without a call is a function (spec 5.1); needs a derived function per variant |
 | `source` | P0001 range proofs (rw-sw9b); L0101 and L0004 at `fsloader:102`: `let x = r else \|_\| {..}` on a linear `E!T` temporary, `lower/pattern` destructures the subject on the failing path before the `else` block binds it (`write_decision` `.Fail`, `otherwise_block`), and the hidden `held` local of `site.else_part` is never consumed |
 
+### rw-sw11b
+
+Done, each with a test:
+
+- `@embed_dir` per spec 6.1/10.2 (`source/glob`, `embedpath`, `embedwalk`, `embedtree`, `sema/body/embedded_dir`): include/exclude globs, `hidden`, symlinks followed inside the package (C0201 out or looping), sorted table with sha256, listing and contents in the Build cache key (`caching_test`: an edit of the directory is a miss).  `@embed_file` in a macro `quote` resolves against the macro's file; the scan (`driver/session/embedscan`) reads macro bodies.
+- Ranges: `ROW_MAX` 8 to 16 keeps the length chain of `for (i, c) in text.enumerate() { bytes[i] = c }` after `text.len` checks (P0001 at `targets/cpu.charmi:30`; `analysis/TODO.md`).
+- A `None` arm after a `Some` arm takes the first arm's type; `P { a, b: 2 }` shorthand inside macro args; `x ?? None` on `??T` with `?T` wanted; `std.embed` autoloads.
+
+Stops now (`charmc test --no-cache charmc2/src/DIR`, `CHARMI_STDLIB=$PWD/std`):
+
+| dir | stop |
+|---|---|
+| `targets` | 24 passed |
+| `project`, `diag` | 2 errors each; Str literal and `identity` (rw-sw11a), `manifest:651` `rows_of(&self.deps, ..)` "comptime T not inferred" (open) |
+| `source` | ICE `lower: a deferred call that branches` (open) |
+| `jobs` | `map_err(InitError.Io)` (rw-sw11a) |
+| `cir` | `row` arity (rw-sw11a) |
+| `syntax`, `index` | 1 and 7 errors: or-pattern `.Module(m) \| .ModuleGlob(m)` binding, `pub(test)` field, empty `[]`, AllocError vs Stop (open) |
+| `base` | 71 passed, 5 failed (open) |
+| `types` | 33 errors (open) |
+
+### rw-sw12
+
+Fixed, each with a corpus program in `tests/run` (the installed compiler and `charmc` agree on each):
+
+- A `comptime T: type` left out of a call is read through a type function applied to it (`&List(T)`, `&Pair(K, V)`; `sema/generic/infer.push_applied`): `project` `manifest:651` is gone (`infer_through_type_function`).
+- A deferred call whose operands branch (`defer for .. {}.free_empty()`, `defer f(if c { 1 } else { 2 })`) is written out at each exit like the block form instead of captured as a group (`lower/exit.run`, `walk.branches`): the `source` ICE (`defer_call_branching_argument`).
+- `let x = r else |e| { .. }` on a linear `E!T`: `else |e|` binds the error straight from the subject (no hidden whole-value local), the failure path leaves the subject for it and then consumes the rest (`pattern/site.else_part`, `lower/pattern.bind_other`): L0101/L0004 at `fsloader:102` (`let_else_linear_result`).
+- A `&mut` element chosen at run time, given for a `&mut` parameter, is reborrowed (`place.place_value`; `mut_ref_element_reborrow`).
+- Warnings from the analyses no longer drop the object (they were findings, so the program had no entry and `charmc test` ran nothing and exited 101 without a word): `Findings.rejects()` is true for errors only (`warning_keeps_object`).
+- The vtable of a type a type function made names the instance's methods (`iface/satisfy.method_item`; `dyn_of_type_function_instance`): the `Logged(MemLoader)` link error in `source`.
+- `import std.heap` lets the module be written by its full path, `std.heap.page()`, as the installed compiler does (`resolve/path.imported_by_path`; `import_full_path`).
+- A `pub(test)` item used in a test file's expansion (`env.eprintln("{}", loaded.lines)`) is a test use: the site's test context follows the token's module, not the macro's (`body/access.in_test_context`).
+- The `sema.decl.sig` bug names the declaration.
+
+Stops now (`charmc test --no-cache charmc2/src/DIR`, `CHARMI_STDLIB=$PWD/std`):
+
+| dir | stop |
+|---|---|
+| `source` | 42 passed |
+| `project`, `diag` | Str literal and `identity` (rw-sw11a) |
+| `jobs` | `map_err(InitError.Io)` (rw-sw11a) |
+| `syntax` | the test build reaches 8 GB and is killed (137) at `lexer`, `token`, `fuzz_test`, `corpus_test`: memory of the compiler or of the test, not yet found |
+| `index` | or-pattern `.Module(m) \| .ModuleGlob(m)` binding, `Stop!void = AllocError!void` assignment, `??EntryId` for `?EntryId`, `const WEB_ROOTS` C0004, `inputs.slice(1, 2) ?? &[]` under an `if` expectation (open) |
+| `driver`, `session` tests | ICE `sema.decl.sig: ... no function: sema.query.gen::KeyTable.Self` (a call or a function value reaches `const Self = @This()` of a type function's struct; open) |
+| `sema/lower`, `sema/body` fixtures | do not build under the bootstrap (`Refusal` `pub(test)`, `&[16]u8` vs `&[16]i32`, empty `None`; open) |
+| `types` | 33 errors: B0003 "copies a value that argument N then mutates" (16), `pub(test)` construction, `u32.MAX` as `i32`, `Visit` map key (open) |
+| `base` | 71 passed, 5 failed (open) |
+
 ## rw-sw11a: next stops after the sweep
 
 Fixed: `&.A(n)` in `&[..]` (variant payload no longer blocks the wanted `&K`); a string literal is a `Str` where one is wanted
@@ -486,6 +535,37 @@ whole-result and nested `@from` lifts.  `diag`, `source` (but P0001) and `jobs` 
 | free `error.Name` | not reproduced inside charmc2 (every use is `Err(error.X)`); the oracle gives T0002 without a context |
 | bare variant before a closure | the `generic_call.check_before_closure` stub is not hit by any charmc2 source so far |
 | `Str == "lit"` | fixed: `Str` is exempt from the own-`eql` rule (the oracle accepts it) and a literal beside a `Str` converts (`ops.str_peers`) |
+
+### rw-sw13
+
+Fixed, each with a corpus program in `tests/run` (the installed compiler and `charmc` agree on each):
+
+- The `syntax` memory blowup was the range analysis: `ranges/terms` listed the keys of a copied aggregate again for each copy, so a function with a dozen `x == "lit"` tests (or a string `match`) doubled its key list per test and ran out of memory.  The keys are sorted and deduplicated after each copy (`Keys.dedup`; `many_string_arms`).
+- The native back end has 128-bit `checked_add`, `checked_sub`, `checked_mul`, `saturating_*` (`lower_wide.checked`, `saturating`) and a 128-bit shift amount (`int128_checked_arith`, `int128_saturating_arith`): `syntax.literal.int_value` and `std.event.timeout_ms` hit "a register operand of a type held in memory".
+- A slice of enum cases with payloads, or of structs, is a frozen object like a slice of numbers (`literal.constant_element`): `const WAVES: [N]Wave = [Wave { edits: &[.Input(0, 13)], .. }]` is no C0004 any more (`const_array_of_payload_cases`).  Not yet: a reference nested in the element of a `&[..]` constant (`&[Wave { edits: &[], .. }]`).
+- A name written again in a later `|` alternative binds the first alternative's local (`pattern/check.rebind`; `or_pattern_binding_repeated`).
+- `T.decls` of a type function's instance no longer asks for the signature of a constant (`reflect_rows.decl_row`): `std.mem.release`, `has_close` on any instance with `const Self = @This()` was the `KeyTable.Self` ICE (`decls_of_type_function_instance`).
+- `a ?? None` on a `??T` is the inner `?T` without an expected type (`or_else.check_alt`; `coalesce_none_of_nested_option`).
+- An implicit reborrow of a reference (`f(r)`, `r.method()` for `r: &mut T`) is no change of the local for B0003 (`lower/walk.changed`; `copy_beside_reborrow_through_field`): 16 of the 20 `types` errors.
+- A struct that owns memory derives `deinit` whether or not it is written `linear` (spec 4.9; `members.derives_release`; `derived_release_plain_struct`).
+- `&.Name(Struct { .. })` takes its enum from the expected reference type (`place.takes_context_type`; `ref_to_shorthand_variant_struct_payload`).
+- `Q.Codec.method(..)` where `Q.Codec` is a type at compile time (`method.type_receiver`; `type_const_path_method_call`).
+- Code of a `pub(test)` item is test code for `pub(test)` fields (`access.in_test_item`).
+
+Stops now (`charmc test --no-cache charmc2/src/DIR`, `CHARMI_STDLIB=$PWD/std`; `syntax` from inside `charmc2/`, where its corpus test reads `../charmc`, `../std`):
+
+| dir | stop |
+|---|---|
+| `syntax` | 43 passed (from `charmc2/`; from the repository root the corpus tests fail on the relative path, as designed) |
+| `driver` | 3 passed |
+| `index` | `Stop!void = AllocError!void` (a whole `E2!T` result with a `@from` lift into a named `E!T` at a `let` or an assignment: `coerce_error` handles inferred sets only; needs a lift node and its lowering), `const WEB_ROOTS` C0004 (a `&[..]` constant whose elements hold references), `inputs.slice(1, 2) ?? &[]` under an `if` expectation (T0002), `InitError.Io` as a function (rw-sw11a) |
+| `types` | 3 errors: `u128.MAX.shl_wrapping(k)` (the receiver `u32.MAX` has no integer type for T0006), the `AllocError!void` assignment above, `Visit` as a map key (C0005) |
+| `sema/query`, `driver/session` | ICE `facts.Table: a type that was not defined` (a closure type reaches lowering without its facts; open) |
+| `base` | 71 passed, 5 failed (the worker-race tests: `typed`, `table`, `symbols`, `store`, `decl`; open) |
+| `source` | 42 passed |
+| `project`, `diag` | Str literal and `identity` (rw-sw11a) |
+| `jobs` | `map_err(InitError.Io)` (rw-sw11a) |
+| `sema/lower`, `sema/body` fixtures | not re-run (open) |
 
 ## rw-sw14: jobs and cir to the back end
 

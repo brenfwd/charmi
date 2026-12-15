@@ -1,0 +1,328 @@
+// sema.body.embedded_dir: `@embed_dir("path", include = [..], exclude = [..], hidden = true)` (6.1).
+//
+// Exports, each imported by name (`import sema.body.embedded_dir.embed_dir`): `embed_dir`.
+//
+// The load stage read the tree and its options (`source.embedtree`, `driver.session.embedscan`); the
+// check looks the call up by its file and token and makes a constant `std.embed.Dir` over the table:
+// `Dir { blob, lo, hi, strip }`, the slice of the whole table and the full range of its records.  As
+// with `@embed_file`, reading the `embed_files` input first makes whatever embeds depend on the
+// directory's listing and bytes.  The diagnostics are the installed compiler's (probed): `C0201` for
+// a path that is not a plain literal, is empty or absolute, names no directory, leaves its package,
+// reaches outside it through a link or a link loop, an `include` that matches nothing, a bad option
+// value or pattern; `T0101` for an option the call does not take or one written twice.
+//
+// Not here, each a named stop: a call in a macro's expansion (the load stage reads the options of the
+// file's own tokens), the build step (`build`, `inputs`, `env`), and a program that does not import
+// `std.embed` (its `Dir` is declared there).
+
+import base.decl.Segment
+import base.stop.Stop
+import diag.codes.Code
+import diag.diagnostic.formatted_message
+import sema.body.builtin_words.report_arity
+import sema.body.embedded.DIR
+import sema.body.embedded.calling_file
+import sema.body.embedded.path_literal
+import sema.body.embedded.refuse_outside
+import sema.builtin.builtins.Builtin
+import sema.ctx.cx.Cx
+import sema.queries.embed_files.EmbedFiles
+import sema.queries.key.DeclKey
+import sema.queries.key.NoKey
+import sema.queries.module_items.ModuleItems
+import sema.resolve.lookup.is_module
+import sema.tt.ids.NodeId
+import sema.tt.node.Const
+import sema.tyexpr.declared.declared_type
+import source.embedpath.target
+import source.embedtree.Refusal
+import source.embedtree.TreeCall
+import source.embedwalk.LINK_TARGET_SEPARATOR
+import source.embedwalk.TreeError
+import std.str.fmt
+import syntax.token.Tok
+import syntax.tree.Node
+import types.key.AggregateValue
+import types.key.BytesValue
+import types.key.IntValue
+import types.key.SliceValue
+import types.key.TypeId
+import types.key.U8
+import types.key.USIZE
+import types.key.ValueId
+
+const EMBED_MODULE = "embed"
+const DIR_TYPE = "Dir"
+
+/// `@embed_dir(..)` at `at`, with the arguments `args`: the constant `std.embed.Dir` of the tree.
+pub fn embed_dir(@noescape cx: &mut Cx, at: Node, args: []Node) Stop!NodeId {
+    let Some(path_at) = positional(cx, args) else {
+        report_arity(cx, at, Builtin.EmbedDir, args.len)
+        return cx.error_node(at)
+    }
+    defer var text = List(u8).init(cx.scratch())
+    if not path_literal(cx, path_at, &mut text, DIR)? { return cx.error_node(at) }
+    if cx.source().macro_decl is Some(_) {
+        return Err(cx.unimplemented("`@embed_dir` in a macro expansion"))
+    }
+    let literal = text.as_slice()
+    let from = calling_file(cx)
+    let call = TreeCall { from, token: cx.source().syntax.main_token(at).raw() }
+    _ = cx.db().get(EmbedFiles, NoKey.ONE)?
+    let host = cx.host()
+    let Some(found) = host.embeds.tree(call) else {
+        return Err(cx.unimplemented("an `@embed_dir` the load stage did not find"))
+    }
+    match found {
+        .Bytes(table) => table_value(cx, at, table),
+        .Failed(failure) => {
+            let resolved = target(cx.scratch(), from, literal)?
+            defer resolved.deinit()
+            refuse(cx, path_at, literal, from, resolved.as_slice(), failure)?
+            cx.error_node(at)
+        },
+    }
+}
+
+// The path argument: the only one that is not `name = value`; `None` when there is not exactly one.
+fn positional(@noescape cx: &Cx, args: []Node) ?Node {
+    let syn = cx.source().syntax
+    var found: ?Node = None
+    for arg in args {
+        if syn.kind(arg) == .Assign { continue }
+        if found is Some(_) { return None }
+        found = Some(arg)
+    }
+    found
+}
+
+// The constant `Dir` over `table`.
+fn table_value(@noescape cx: &mut Cx, at: Node, table: []u8) Stop!NodeId {
+    let Some(dir) = dir_type(cx)? else {
+        return Err(cx.unimplemented("`@embed_dir` in a program that does not import `std.embed`"))
+    }
+    let host = cx.host()
+    let ctx = cx.ctx()
+    let array = host.pool.array_of(U8, table.len as u64)?
+    let bytes = host.pool.intern_value(ctx, host.decls, .Bytes(BytesValue {
+        ty: array,
+        bytes: table
+    }))?
+    let slice = host.pool.intern_value(ctx, host.decls, .Slice(SliceValue {
+        ty: host.pool.slice_of(U8, false)?,
+        base: .Frozen(bytes),
+        offset: 0,
+        len: table.len as u64,
+    }))?
+    let first = count(cx, 0)?
+    let last = count(cx, word_at(table, 0))?
+    let value = host.pool.intern_value(ctx, host.decls, .Aggregate(AggregateValue {
+        ty: dir,
+        elems: &[slice, first, last, first]
+    }))?
+    cx.node(dir, at, .Const(Const { value, decl: None }))
+}
+
+// A `usize` constant.
+fn count(@noescape cx: &mut Cx, n: usize) Stop!ValueId {
+    let host = cx.host()
+    host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty: USIZE, bits: n as u128 }))
+}
+
+// The little-endian `u32` at `at` of the table, the number of records for `at == 0`.
+fn word_at(table: []u8, at: usize) usize {
+    var value = 0usize
+    for k in 0..4usize { value |= (*(table.get(at + k) ?? &0) as usize) << (8 * k) }
+    value
+}
+
+// `std.embed.Dir`; `None` when the program does not load `std.embed`.
+fn dir_type(@noescape cx: &mut Cx) Stop!?TypeId {
+    let host = cx.host()
+    let db = cx.db()
+    let std = host.decls.intern(host.symbols, None, Segment.root(host.symbols.intern("std")?))?
+    let segment = Segment.module(host.symbols.intern(EMBED_MODULE)?)
+    let module = host.decls.intern(host.symbols, Some(std), segment)?
+    if not is_module(db, module)? { return Ok(None) }
+    let name = host.symbols.intern(DIR_TYPE)?
+    let items = db.get(ModuleItems, DeclKey.from(module))?
+    for named in items.names {
+        if named.name == name { return declared_type(db, named.decl) }
+    }
+    Ok(None)
+}
+
+// C0201 or T0101 for what is wrong with the call.
+fn refuse(
+    @noescape cx: &mut Cx,
+    path_at: Node,
+    literal: []u8,
+    from: []u8,
+    resolved: []u8,
+    failure: Refusal,
+) Stop!void {
+    if failure.why == .Escapes {
+        return refuse_outside(cx, path_at, DIR, literal, from, resolved, failure.home)
+    }
+    if failure.why == .BuildStep {
+        return Err(cx.unimplemented("the build step of `@embed_dir`"))
+    }
+    let alloc = cx.scratch()
+    let words = failure_words(alloc, resolved, failure)
+    let at = cx.token_pos(
+        Tok.try_from(failure.blame) ?? return Err(cx.ctx().bug("embed_dir: no token")),
+    )
+    let code = if failure.why == .UnknownOption or failure.why == .DuplicateOption {
+        Code.WrongArgumentCount
+    } else {
+        Code.EmbedFailed
+    }
+    var made = cx.diag_at(code, at, failure_label(failure.why), words)?
+    if note_of(alloc, failure) is Some(note) { made.note(note) }
+    if help_of(alloc, failure) is Some(help) { made.help(help) }
+    cx.report(made.finish())
+    Ok()
+}
+
+fn failure_label(why: TreeError) []u8 {
+    match why {
+        .UnknownOption => "unknown option",
+        .DuplicateOption => "given twice",
+        _ => "cannot embed this directory",
+    }
+}
+
+// The headline of a failure; `Escapes` and `BuildStep` are told apart before.
+fn failure_words(alloc: Allocator, resolved: []u8, failure: Refusal) []u8 {
+    let detail = failure.detail
+    match failure.why {
+        .Missing => formatted_message(
+            alloc,
+            fmt("cannot embed the directory `{}`: no such directory", resolved),
+        ),
+        .NotDirectory => formatted_message(
+            alloc,
+            fmt("cannot embed the directory `{}`: it is a file, not a directory", resolved),
+        ),
+        .Unreadable => formatted_message(
+            alloc,
+            fmt("cannot embed `{}`: `{}` cannot be read", resolved, detail),
+        ),
+        .LinkOut => {
+            let (link, goes) = link_parts(detail)
+            formatted_message(
+                alloc,
+                fmt(
+                    "cannot embed `{}`: `{}` leads outside the package `{}` through a symbolic link, to `{}`",
+                    resolved,
+                    link,
+                    failure.home,
+                    goes,
+                ),
+            )
+        },
+        .LinkLoop => formatted_message(
+            alloc,
+            fmt(
+                "cannot embed `{}`: `{}` is a symbolic link to a directory above it (a loop)",
+                resolved,
+                detail,
+            ),
+        ),
+        .NoMatch => formatted_message(
+            alloc,
+            fmt("the `include` pattern `{}` matches no file in `{}`", detail, resolved),
+        ),
+        .BadInclude => formatted_message(
+            alloc,
+            fmt("the `include` pattern `{}` has a `{{` with no `}}`", detail),
+        ),
+        .BadExclude => formatted_message(
+            alloc,
+            fmt("the `exclude` pattern `{}` has a `{{` with no `}}`", detail),
+        ),
+        .Escapes | .BuildStep => "",
+        .UnknownOption | .DuplicateOption | .BadHidden | .BadList => option_words(alloc, failure),
+    }
+}
+
+// The headline of a fault in the options.
+fn option_words(alloc: Allocator, failure: Refusal) []u8 {
+    let detail = failure.detail
+    match failure.why {
+        .UnknownOption => formatted_message(alloc, fmt("`@embed_dir` has no option `{}`", detail)),
+        .DuplicateOption => formatted_message(alloc, fmt("the option `{}` is given twice", detail)),
+        .BadHidden => "the `hidden` option of `@embed_dir` must be `true` or `false`",
+        _ => formatted_message(
+            alloc,
+            fmt(
+                "the `{}` option of `@embed_dir` must be a list of string literals, found an expression",
+                detail,
+            ),
+        ),
+    }
+}
+
+// A link's path and where it leads, from the detail of `LinkOut`.
+fn link_parts(detail: []u8) ([]u8, []u8) {
+    for i in 0..detail.len {
+        if detail[i] == LINK_TARGET_SEPARATOR {
+            return (detail.slice(0, i) ?? "", detail.slice(i + 1, detail.len) ?? "")
+        }
+    }
+    (detail, "")
+}
+
+// The note of a failure, when it has one.
+fn note_of(alloc: Allocator, failure: Refusal) ?[]u8 {
+    match failure.why {
+        .Missing | .Unreadable | .LinkOut | .LinkLoop => Some(
+            formatted_message(
+                alloc,
+                fmt(
+                    "`@embed_dir` paths are relative to the calling file's directory and must stay inside its package `{}`, the directory holding `charmi.toml`",
+                    failure.home,
+                ),
+            ),
+        ),
+        .NoMatch => Some(
+            "patterns match the path below the embedded directory, as written: `*.html` matches only files directly in it, `**/*.html` files at any depth; dot-files and editor backups are left out unless `hidden = true`",
+        ),
+        .BadInclude | .BadExclude => Some(
+            "patterns use `*` (any characters but `/`), `**` (any characters), `**/` (any directories), `?` and `{a,b}`; they match the path below the embedded directory",
+        ),
+        .BadList => Some(
+            "the compiler lists the directory while it checks the call, before any comptime code runs, so the patterns are written in the call",
+        ),
+        _ => None,
+    }
+}
+
+// The help of a failure, when it has one.
+fn help_of(alloc: Allocator, failure: Refusal) ?[]u8 {
+    match failure.why {
+        .Missing | .Unreadable | .LinkOut | .LinkLoop | .NoMatch => {
+            Some("check the path: it is relative to this file's directory")
+        },
+        .NotDirectory => Some(
+            "`@embed_dir` embeds a directory tree; to embed one file write `@embed_file(\"path\")`",
+        ),
+        .BadInclude | .BadExclude => Some(
+            "write a pattern such as `\"**/*.{html,css}\"` or `\"img/**\"`",
+        ),
+        .UnknownOption => Some(
+            "the options are `include = [\"*.html\"]`, `exclude = [\"**/*.map\"]`, `hidden = true`, and the build step's `build = \"bun run build\"`, `inputs = [..]` and `env = [..]` (spec 6.1)",
+        ),
+        .DuplicateOption => Some(
+            formatted_message(
+                alloc,
+                fmt("list every pattern in one list: `{} = [\"a/**\", \"b/**\"]`", failure.detail),
+            ),
+        ),
+        .BadHidden => Some(
+            "write `hidden = true` to include dot-files, dot-directories and editor backups",
+        ),
+        .BadList => Some("write the patterns themselves: `include = [\"**/*.html\", \"css/**\"]`"),
+        .Escapes | .BuildStep => None,
+    }
+}

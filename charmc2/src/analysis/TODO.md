@@ -44,6 +44,13 @@ did.
 - Every diagnostic text and code is the specification's; where the specification describes a message's content
   (what a linearity error names, 8.5), the fixture checks it.
 - No analysis reads syntax or the typed tree; if it seems to need to, CIR is missing something: ask.
+- Range analysis: a sequence's index is bounded by its `len(p)` term, and a copy loop into an array
+  is proven through the chain `i < len(text) <= K <= array length`.  Every link is a difference row of
+  `len(text)`, which also holds the iterator's copy, the narrowed result of `try_from`, and the loop
+  counters; `ROW_MAX` (16) is the least that keeps the chain through a checked-length copy with an early
+  return (`Cpu.init`, regression `compile_test`).  A relation the rows drop is lost, never invented:
+  the cap only costs precision, so a program that needs more rows is rejected with P0001, not
+  miscompiled.
 
 ## Acceptance
 

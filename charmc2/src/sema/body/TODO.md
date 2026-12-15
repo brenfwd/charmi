@@ -393,9 +393,11 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "deferred calls with a computed result": not handled yet (generic_call); owner: `sema/body`.
 - "deferred calls with computed parameters": not handled yet (generic_call); owner: `sema/body`.
 - "deferred calls with parameters left to defaults": not handled yet (generic_call); owner: `sema/body`.
-- "embedded directories": `@embed_dir` needs the `std.embed.Dir` table built from a directory scan at load (builtin_calls); owner: `sema/body`.
 - "`@embed_file(fetch = ..)`": a fetched file is not handled yet (embedded); owner: `sema/body`.
-- "`@embed_file` in a macro expansion": the path would resolve against the macro's file (embedded); owner: `sema/body`.
+- "`@embed_dir` in a macro expansion": the scan reads the macro body but the table is keyed by the call site (embedded_dir); owner: `sema/body`.
+- "the build step of `@embed_dir`": `build`, `inputs` and `env` options are not run (embedded_dir); owner: `sema/body`.
+- "`@embed_dir` in a program that does not import `std.embed`": the `Dir` type is looked up in the loaded `std.embed` (autoloaded; reached only if it is missing); owner: `sema/body`.
+- "an `@embed_dir` the load stage did not find": the call came from a spliced path the scan did not see (embedded_dir); owner: `sema/body`.
 - "an `@embed_file` the load stage did not find": the load-stage scan sees literal paths only (embedscan); owner: `sema/body`.
 - "for try": not handled yet (flow); owner: `sema/body`.
 - "generic functions as values": not handled yet (names); owner: `sema/body`.
