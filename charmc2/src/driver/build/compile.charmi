@@ -29,6 +29,10 @@ import driver.build.object.fn_target
 import driver.build.object.program_object
 import driver.build.object.release_facts
 import driver.build.reuse.Reuse
+import driver.build.thunks.ThunkSpec
+import driver.build.thunks.build_unbox_thunk
+import driver.build.thunks.is_consuming_slot
+import driver.build.thunks.plan_unbox_thunk
 import driver.session.report.Report
 import driver.session.session.Session
 import jobs.job.Job
@@ -368,6 +372,10 @@ const Reached = linear struct {
     methods: List(FnRef),
     consts: List(ValueId),
     embeds: List(TypeId),
+    /// Plans for synthesized `linear dyn` vtable unboxing thunks (built in `emit_object`).
+    thunk_specs: List(ThunkSpec),
+    /// Synthesized `linear dyn` vtable unboxing thunks.
+    thunks: List(Function),
     // TODO(workaround/llvm-lower-keeps-args): the C entry, kept here while the object is made: the object's functions borrow it, and the LLVM
     // lowering keeps its arguments as far as the borrow summary can tell, so a local would not do.
     entry: ?CEntry,
@@ -380,6 +388,8 @@ const Reached = linear struct {
             methods: List(FnRef).init(alloc),
             consts: List(ValueId).init(alloc),
             embeds: List(TypeId).init(alloc),
+            thunk_specs: List(ThunkSpec).init(alloc),
+            thunks: List(Function).init(alloc),
             entry: None,
         }
     }
@@ -404,8 +414,20 @@ const Reached = linear struct {
     }
 
     fn deinit(self: Reached) void {
-        let Reached { at: _, items, tables, methods, consts, embeds, entry } = self
+        let Reached {
+            at: _,
+            items,
+            tables,
+            methods,
+            consts,
+            embeds,
+            thunk_specs,
+            thunks,
+            entry,
+        } = self
         if entry is Some(made) { made.deinit() }
+        thunks.drain_into(fn (function) { function.deinit() })
+        thunk_specs.deinit()
         items.deinit()
         tables.deinit()
         methods.deinit()
@@ -465,7 +487,9 @@ fn reachable(db: &Db(Host), program: Program, start_up: bool, out: &mut Reached)
         } else if next_table < wanted.len() {
             let pair = *(wanted.get(next_table) ?? break)
             next_table += 1
-            add_table(db, pair, &mut seen, out, &mut wanted)?
+            covered = grow_pool_facts(db, &mut facts, covered, db.ctx().alloc())?
+            let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
+            add_table(db, Some(&types), pair, &mut seen, out, &mut wanted)?
         } else {
             break
         }
@@ -492,6 +516,7 @@ fn want(wanted: &mut List(Pair), pair: Pair) Stop!void {
 // constants and embedded interfaces are words of it (`backend.abi.vtable`).
 fn add_table(
     db: &Db(Host),
+    types: ?&Types,
     pair: Pair,
     seen: &mut Set(Item),
     out: &mut Reached,
@@ -499,18 +524,23 @@ fn add_table(
 ) Stop!void {
     let fillers = table_fillers(db, pair.iface, pair.concrete)?
     let (methods, consts) = (out.methods.len(), out.consts.len())
+    var method_slot: usize = 0
     // The fillers are in view order, so each kind is in the order of its slots.
     for filler in fillers {
         match filler {
             .Fn(item) => {
-                out.methods.push(item.as_fn())?
                 if seen.insert(item)? { out.items.push(item)? }
+                let slot_fn = table_method_fn(db, types, pair, method_slot, item, seen, out)?
+                out.methods.push(slot_fn)?
+                method_slot += 1
             },
             .Const(value) => out.consts.push(value)?,
             .Default(decl) => {
                 let item = default_instance(db, decl, pair.concrete)?
-                out.methods.push(item.as_fn())?
                 if seen.insert(item)? { out.items.push(item)? }
+                let slot_fn = table_method_fn(db, types, pair, method_slot, item, seen, out)?
+                out.methods.push(slot_fn)?
+                method_slot += 1
             },
         }
     }
@@ -529,6 +559,25 @@ fn add_table(
         consts: Words { start: consts, end: out.consts.len() },
         embeds: Words { start: embeds, end: out.embeds.len() },
     })
+}
+
+fn table_method_fn(
+    db: &Db(Host),
+    types: ?&Types,
+    pair: Pair,
+    slot: usize,
+    item: Item,
+    seen: &mut Set(Item),
+    out: &mut Reached,
+) Stop!FnRef {
+    let Some(t) = types else { return Ok(item.as_fn()) }
+    if not is_consuming_slot(db.ctx(), t, pair.iface, slot)? { return Ok(item.as_fn()) }
+    let Some(spec) = plan_unbox_thunk(db, pair.iface, pair.concrete, slot, item)? else {
+        return Ok(item.as_fn())
+    }
+    out.thunk_specs.push(spec)?
+    if seen.insert(spec.unbox)? { out.items.push(spec.unbox)? }
+    Ok(FnRef.Decl(spec.decl))
 }
 
 // The functions with code the entry's functions refer to.
@@ -696,6 +745,15 @@ fn emit_object(
     let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
     // TODO(workaround/llvm-lower-keeps-args): the entry is kept in `reached`, not a local.
     if reached.entry is None { reached.entry = Some(c_main(db, &types, program, start_up)?) }
+    if reached.thunks.len() == 0 {
+        for spec in reached.thunk_specs.as_slice() {
+            let thunk = build_unbox_thunk(db, &types, &spec)?
+            if reached.thunks.try_push(thunk) is Err((_, back)) {
+                back.deinit()
+                return Err(Stop.OutOfMemory)
+            }
+        }
+    }
     var functions = List(&Function).init(ctx.alloc())
     defer functions.deinit()
     for item in reached.items.as_slice() {
@@ -704,6 +762,9 @@ fn emit_object(
         for function in body.functions { functions.push(function)? }
     }
     if &reached.entry is Some(entry) { entry.parts(&mut functions)? }
+    for i in 0..reached.thunks.len() {
+        if reached.thunks.get(i) is Some(thunk) { functions.push(thunk)? }
+    }
     defer var tables = reached.defs(ctx.alloc())?
     defer let bytes = match code.backend {
         .Native => program_object(
@@ -824,7 +885,7 @@ fn walk_reached(db: &Db(Host), roots: []Item, reached: &mut Reached) Stop!bool {
         } else if next_table < wanted.len() {
             let pair = *(wanted.get(next_table) ?? break)
             next_table += 1
-            add_table(db, pair, &mut seen, reached, &mut wanted)?
+            add_table(db, None, pair, &mut seen, reached, &mut wanted)?
         } else {
             break
         }

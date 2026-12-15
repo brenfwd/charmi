@@ -1,0 +1,254 @@
+// driver.build.thunks: vtable unboxing thunks for `linear dyn` consuming (`self: Self`) methods.
+//
+// Exports, each imported by name (`import driver.build.thunks.make_unbox_thunk`):
+// `is_consuming_slot`, `make_unbox_thunk`.
+//
+// A `linear dyn I` stores `(Box(T), *VTable)` and passes the `Box(T)` bytes to any `self: Self`
+// method slot.  The concrete method `T.m(self: T, ...)` expects `T` by value, so the vtable slot
+// holds a synthesized CIR thunk that calls `std.mem.Box(T).unbox(box)` (reading `T` and freeing
+// the box) and then forwards `(val, args...)` to `T.m`.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.decl.Segment
+import base.stop.Stop
+import cir.func.Attrs
+import cir.func.Builder
+import cir.func.Function
+import cir.ids.LocalId
+import cir.inst.Call
+import cir.inst.Operand
+import cir.inst.Terminator
+import cir.types.Members
+import cir.types.Types
+import sema.queries.host.Host
+import sema.queries.instance.Instance
+import sema.queries.key.DeclKey
+import sema.queries.key.InstanceKey as QueryInstanceKey
+import sema.queries.key.Item
+import sema.queries.member.Member
+import sema.queries.member.MemberKey
+import sema.queries.signature.Signature
+import sema.query.db.Db
+import std.collections.List
+import std.str.fmt
+import types.key.FnKey
+import types.key.FnValue
+import types.key.InstanceKey
+import types.key.NominalKey
+import types.key.Param
+import types.key.TypeId
+import types.key.ValueId
+
+// Synthetic package/module path for generated vtable thunks.
+const THUNK_PACKAGE: []u8 = "__charmi_thunk"
+const THUNK_MODULE: []u8 = "vtable"
+
+/// True when method slot `slot` of interface `iface` takes `self: Self` by value (not `&Self` /
+/// `&mut Self`), so calls through `linear dyn iface` pass `Box(T)` and require an unboxing thunk.
+pub fn is_consuming_slot(ctx: &Ctx, types: &Types, iface: TypeId, slot: usize) Stop!bool {
+    defer var members = Members.init(ctx.alloc())
+    types.members(ctx, iface, &mut members)?
+    let Some(member) = members.methods().get(slot) else { return Ok(false) }
+    let .Fn(fn_key) = types.key(member.sig) else { return Ok(false) }
+    let Some(first) = fn_key.params.get(0) else { return Ok(false) }
+    Ok(not (types.key(first.ty) is .Ref(_)))
+}
+
+/// Metadata for a synthesized `linear dyn` vtable unboxing thunk, built in `emit_object`.
+pub const ThunkSpec = struct {
+    pub iface: TypeId,
+    pub concrete: TypeId,
+    pub slot: usize,
+    pub target: Item,
+    pub unbox: Item,
+    pub box_ty: TypeId,
+    pub decl: DeclId,
+}
+
+/// Plans an unboxing thunk for `(iface, concrete, slot)` calling `target`, returning a `ThunkSpec`
+/// so `reach` can enqueue `spec.unbox` and record `FnRef.Decl(spec.decl)` in the vtable.
+/// Returns `None` when `std.mem.Box` is not loaded (no-std).
+pub fn plan_unbox_thunk(
+    db: &Db(Host),
+    iface: TypeId,
+    concrete: TypeId,
+    slot: usize,
+    target: Item,
+) Stop!?ThunkSpec {
+    let host = db.host()
+    let ctx = db.ctx()
+    let Some(box_decl) = host.decls.parse_path("std.mem::Box", host.symbols)? else {
+        return Ok(None)
+    }
+    let concrete_arg = host.pool.intern_value(ctx, host.decls, .Type(concrete))?
+    let box_ty = host.pool.intern_type(ctx, host.decls, .Nominal(NominalKey {
+        decl: box_decl,
+        args: &[concrete_arg],
+        kind: .Struct,
+    }))?
+    let unbox_sym = host.symbols.intern("unbox")?
+    let unbox_found = db.get(Member, MemberKey {
+        ty: box_ty,
+        name: unbox_sym,
+        on_type: false,
+        called: true,
+    })?
+    let .Method(unbox_decl) = unbox_found.found else { return Ok(None) }
+    let unbox_inst = host.pool.intern_instance(host.decls, InstanceKey {
+        template: unbox_decl,
+        args: &[concrete_arg],
+    })?
+    let decl = thunk_decl_id(ctx, host, iface, concrete, slot)?
+    Ok(Some(ThunkSpec {
+        iface,
+        concrete,
+        slot,
+        target,
+        unbox: Item.Instance(unbox_inst),
+        box_ty,
+        decl,
+    }))
+}
+
+/// Synthesizes the CIR `Function` for `spec` inside `emit_object`, where `types` covers the pool.
+pub fn build_unbox_thunk(db: &Db(Host), types: &Types, spec: &ThunkSpec) Stop!Function {
+    let host = db.host()
+    let ctx = db.ctx()
+    let unbox_fn_ty = item_fn_type(db, spec.unbox)?
+        ?? return Err(ctx.bug("thunks: Box.unbox has no function type"))
+    let target_fn_ty = item_fn_type(db, spec.target)?
+        ?? return Err(ctx.bug("thunks: vtable target has no function type"))
+    let unbox_val = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
+        ty: unbox_fn_ty,
+        target: spec.unbox.as_fn(),
+    }))?
+    let target_val = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
+        ty: target_fn_ty,
+        target: spec.target.as_fn(),
+    }))?
+    let .Fn(target_key) = host.pool.type_key(target_fn_ty) else {
+        return Err(ctx.bug("thunks: vtable target is not a function"))
+    }
+    let thunk_ty = thunk_fn_type(ctx, host, spec.box_ty, &target_key)?
+    let thunk_val = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
+        ty: thunk_ty,
+        target: .Decl(spec.decl),
+    }))?
+    build_thunk(
+        ctx,
+        types,
+        thunk_val,
+        spec.box_ty,
+        spec.concrete,
+        unbox_val,
+        target_val,
+        &target_key,
+    )
+}
+
+fn item_fn_type(db: &Db(Host), item: Item) Stop!?TypeId {
+    match item {
+        .Decl(decl) => db.get(Signature, DeclKey.from(decl))?.fn_type(db.host(), db.ctx()),
+        .Instance(inst) => Ok(db.get(Instance, QueryInstanceKey.from(inst))?.ty),
+    }
+}
+
+fn thunk_fn_type(ctx: &Ctx, host: &Host, box_ty: TypeId, target: &FnKey) Stop!TypeId {
+    defer var params = List(Param).init(ctx.alloc())
+    params.push(Param { ty: box_ty, escape: .May })?
+    for (i, param) in target.params.enumerate() {
+        if i > 0 { params.push(param)? }
+    }
+    host.pool.intern_type(ctx, host.decls, .Fn(FnKey {
+        params: params.as_slice(),
+        result: target.result,
+        conv: .Charmi,
+        variadic: false,
+    }))
+}
+
+fn thunk_decl_id(ctx: &Ctx, host: &Host, iface: TypeId, concrete: TypeId, slot: usize) Stop!DeclId {
+    let symbols = ctx.symbols
+    let root = host.decls.intern(symbols, None, Segment.root(symbols.intern(THUNK_PACKAGE)?))?
+    let module = host.decls.intern(
+        symbols,
+        Some(root),
+        Segment.module(symbols.intern(THUNK_MODULE)?),
+    )?
+    let iface_hex = host.pool.stable_hash(TypeId, iface).to_hex()
+    let concrete_hex = host.pool.stable_hash(TypeId, concrete).to_hex()
+    let text = fmt("unbox_{}_{}_{}", &iface_hex, &concrete_hex, slot).to_string(ctx.alloc())
+    let name = match text {
+        Ok(s) => {
+            let bytes = s.into_list()
+            defer bytes.deinit()
+            symbols.intern(bytes.as_slice())?
+        },
+        Err(_) => return Err(Stop.OutOfMemory),
+    }
+    host.decls.intern(symbols, Some(module), Segment.item(name))
+}
+
+fn build_thunk(
+    ctx: &Ctx,
+    types: &Types,
+    name: ValueId,
+    box_ty: TypeId,
+    concrete: TypeId,
+    unbox_val: ValueId,
+    target_val: ValueId,
+    target_key: &FnKey,
+) Stop!Function {
+    var b = Builder.init(ctx, name, Attrs.plain())
+    let filled = fill_thunk(ctx, &mut b, box_ty, concrete, unbox_val, target_val, target_key)
+    if filled is Err(stop) {
+        b.abandon()
+        return Err(stop)
+    }
+    b.finish(types)
+}
+
+fn fill_thunk(
+    ctx: &Ctx,
+    b: &mut Builder,
+    box_ty: TypeId,
+    concrete: TypeId,
+    unbox_val: ValueId,
+    target_val: ValueId,
+    target_key: &FnKey,
+) Stop!void {
+    let box_local = b.param(box_ty, None, false, None)?
+    defer var arg_places = List(Operand).init(ctx.alloc())
+    defer var extra_locals = List(LocalId).init(ctx.alloc())
+    for (i, param) in target_key.params.enumerate() {
+        if i == 0 { continue }
+        extra_locals.push(b.param(param.ty, None, false, None)?)?
+    }
+    let res_local = b.result(target_key.result)?
+    let val_local = b.local(concrete, None, false, None)?
+    let box_place = b.place(box_local)?
+    let val_place = b.place(val_local)?
+    let res_place = b.place(res_local)?
+    arg_places.push(.Move(val_place))?
+    for local in extra_locals.as_slice() { arg_places.push(.Move(b.place(local)?))? }
+    let bb0 = b.block()?
+    b.switch_to(bb0)?
+    _ = b.push(.StorageLive(val_local), None)?
+    _ = b.push(.Call(Call {
+            dst: Some(val_place),
+            callee: .Direct(unbox_val),
+            args: &[.Move(box_place)],
+            in_unsafe: false,
+            spawn: None,
+        }), None)?
+    _ = b.push(.Call(Call {
+            dst: Some(res_place),
+            callee: .Direct(target_val),
+            args: arg_places.as_slice(),
+            in_unsafe: false,
+            spawn: None,
+        }), None)?
+    _ = b.push(.StorageDead(val_local), None)?
+    b.end(Terminator.Return, None)
+}
