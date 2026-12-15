@@ -25,6 +25,8 @@ import sema.body.reflect_rows.kind_of
 import sema.body.reflect_rows.name_of
 import sema.body.reflect_rows.no_rows
 import sema.body.reflect_rows.variants_of
+import sema.body.region.leaf_value
+import sema.body.runtime.report_runtime_value
 import sema.body.scalars.plain_string
 import sema.closure.identity.call_shape
 import sema.closure.identity.is_closure_type
@@ -129,6 +131,20 @@ pub fn reflect_call(
     answer_query(cx, at, asked, want)
 }
 
+/// `has` and `satisfies` called on the type `ty`; `None` when the call is neither or `ty` has an
+/// associated item of that name.
+pub fn reflect_call_type(
+    @noescape cx: &mut Cx,
+    at: Node,
+    callee: Node,
+    args: []Node,
+    ty: TypeId,
+    want: Expect,
+) Stop!?NodeId {
+    let Some(asked) = query_of(cx, ty, callee, args)? else { return Ok(None) }
+    answer_query(cx, at, asked, want)
+}
+
 /// `has` and `satisfies` called on the checked expression `base` when it is a type constant
 /// (`Q.Key.satisfies(Hashable)` with `Q` a compile-time parameter); `None` otherwise.
 pub fn reflect_call_on(
@@ -143,8 +159,7 @@ pub fn reflect_call_on(
     let value = if cx.tree().node(base) is .Temp(inner) { inner } else { base }
     let .Const(held) = cx.tree().node(value) else { return Ok(None) }
     let Some(ty) = type_in(cx, held.value) else { return Ok(None) }
-    let Some(asked) = query_of(cx, ty, callee, args)? else { return Ok(None) }
-    answer_query(cx, at, asked, want)
+    reflect_call_type(cx, at, callee, args, ty, want)
 }
 
 // What a reflection call asks: of the type `ty`, `has` (else `satisfies`) the argument `arg`.
@@ -177,7 +192,12 @@ fn answer_query(@noescape cx: &mut Cx, at: Node, asked: Asked, want: Expect) Sto
         return Ok(Some(cx.unknown_node(at)?))
     }
     let held = if asked.has {
-        declares(cx, asked.ty, asked.arg)?
+        match declares(cx, asked.ty, asked.arg)? {
+            .Yes => Some(true),
+            .No => Some(false),
+            .Failed => return Ok(Some(cx.error_node(at)?)),
+            .Unknown => None,
+        }
     } else {
         fills(cx, asked.ty, asked.arg)?
     }
@@ -187,6 +207,8 @@ fn answer_query(@noescape cx: &mut Cx, at: Node, asked: Asked, want: Expect) Sto
     Ok(Some(cx.convert(made, want)?))
 }
 
+const Declares = enum { Yes, No, Failed, Unknown }
+
 // The argument of a call on a type parameter, which the definition check does not decide: a type
 // is read (its problems are reported), a string is left alone.
 fn check_loosely_one(@noescape cx: &mut Cx, arg: Node, is_type: bool) Stop!void {
@@ -194,17 +216,34 @@ fn check_loosely_one(@noescape cx: &mut Cx, arg: Node, is_type: bool) Stop!void 
     Ok()
 }
 
-// Whether `ty` declares the associated item or method named by the string literal `arg`; `None`
-// when the argument is no plain string literal.
-fn declares(@noescape cx: &mut Cx, ty: TypeId, arg: Node) Stop!?bool {
-    if cx.source().syntax.kind(arg) != .StrLit { return Ok(None) }
+// Whether `ty` declares the associated item or method named by `arg` (a string literal or
+// compile-time string); reports C0003 when `arg` is a run-time local.
+fn declares(@noescape cx: &mut Cx, ty: TypeId, arg: Node) Stop!Declares {
     defer var text = List(u8).init(cx.scratch())
-    if not plain_string(cx, arg, &mut text)? { return Ok(None) }
-    if not (cx.pool().type_key(ty) is .Nominal(_)) { return Ok(Some(false)) }
+    if cx.source().syntax.kind(arg) == .StrLit {
+        if not plain_string(cx, arg, &mut text)? { return Ok(.Failed) }
+    } else if cx.local_of(arg) is Some(_) {
+        report_runtime_value(cx, arg)?
+        return Ok(.Failed)
+    } else {
+        let Some(value) = leaf_value(cx, arg)? else { return Ok(.Failed) }
+        let Some(written) = frozen_bytes(cx, value) else { return Ok(.Unknown) }
+        text.extend_from_slice(written)?
+    }
+    if not (cx.pool().type_key(ty) is .Nominal(_)) { return Ok(.No) }
     let name = cx.ctx().symbols.intern(text.as_slice())?
     let item = cx.member(MemberKey { ty, name, on_type: true, called: false })?
     let field = cx.member(MemberKey { ty, name, on_type: false, called: false })?
-    Ok(Some(declared_by(cx, &item) or field.found is .Field(_)))
+    Ok(if declared_by(cx, &item) or field.found is .Field(_) { .Yes } else { .No })
+}
+
+fn frozen_bytes(cx: &Cx, value: ValueId) ?[]u8 {
+    let pool = cx.pool()
+    let .Slice(slice) = pool.value_key(value) else { return None }
+    let .Frozen(holder) = slice.base else { return None }
+    let .Bytes(held) = pool.value_key(holder) else { return None }
+    let lo = slice.offset.truncate(usize)
+    held.bytes.slice(lo, lo + slice.len.truncate(usize))
 }
 
 // Whether the member found counts for `T.has`: written items, variants, and derived release items
