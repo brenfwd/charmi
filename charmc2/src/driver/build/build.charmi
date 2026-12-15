@@ -30,6 +30,7 @@ import driver.build.caching.open_store
 import driver.build.caching.table_key
 import driver.build.compile.Goal
 import driver.build.compile.check_analyses
+import driver.build.compile.check_reached_instances
 import driver.build.compile.compile
 import driver.build.link.link_program
 import driver.build.links.link_names
@@ -619,9 +620,11 @@ fn run_command(
         alloc,
     )?
     defer made.deinit()
-    // A replay computed nothing: its table would replace a fuller one.  A table that cannot be
-    // stored costs the next compile its reuse, nothing more.
-    if reuse.tally().hits_of(.Build) == 0 { _ = session.save(pool, cache) }
+    let replay = reuse.tally().hits_of(.Build) > 0
+    // A replay computed nothing: its table would replace a fuller one.  A compile whose report
+    // relied on call-site attribution in `Host.pending` skips saving its query table so a warm
+    // load with another error format does not bypass attribution.
+    if not replay and not made.attributed { _ = session.save(pool, cache) }
     seen.loaded = session.loaded_table
     seen.stats = Some(made.stats)
     seen.record_text(made.text.as_slice())
@@ -753,6 +756,7 @@ fn produce_cached(
     name.extend_from_slice(mode_word(task.mode))?
     var command = Hasher.init()
     command.update_u8(task.mode as u8)
+    command.update_u8(task.error_format as u8)
     command.update_u8(code.backend as u8)
     command.update_u8(code.level as u8)
     command.update_bool(code.debug.on)
@@ -870,9 +874,25 @@ const Produced = struct {
     stats: Stats,
     /// Why the result is not stored: it is not the program's genuine diagnostics (see `refusal_of`).
     refusal: ?[]u8,
+    /// True when call-site attribution remapped at least one diagnostic.
+    attributed: bool,
 
-    fn new(failed: bool, stats: Stats, refusal: ?[]u8, text: List(u8), object: ?List(u8)) Produced {
-        Produced { status: if failed { FAILED } else { 0 }, text, object, stats, refusal }
+    fn new(
+        failed: bool,
+        stats: Stats,
+        refusal: ?[]u8,
+        attributed: bool,
+        text: List(u8),
+        object: ?List(u8),
+    ) Produced {
+        Produced {
+            status: if failed { FAILED } else { 0 },
+            text,
+            object,
+            stats,
+            refusal,
+            attributed
+        }
     }
 
     // A result without an object, from `report`.
@@ -881,6 +901,7 @@ const Produced = struct {
             report.failed(),
             report.stats,
             refusal_of(report.diagnostics.as_slice(), report.diagnostics.lost_count()),
+            report.attributed,
             text,
             None,
         )
@@ -889,12 +910,12 @@ const Produced = struct {
     // The result of a replayed compile: nothing was computed.
     fn from_replay(back: Replayed) Produced {
         let (status, text, object) = back.into_parts()
-        Produced { status, text, object, stats: NOTHING_COMPUTED, refusal: None }
+        Produced { status, text, object, stats: NOTHING_COMPUTED, refusal: None, attributed: false }
     }
 
     // Frees the text and the object.
     fn deinit(self: Produced) void {
-        let Produced { status: _, text, object, stats: _, refusal: _ } = self
+        let Produced { status: _, text, object, stats: _, refusal: _, attributed: _ } = self
         text.deinit()
         if object is Some(bytes) { bytes.deinit() }
     }
@@ -974,9 +995,10 @@ fn produce_check(
     session.check_entry(pool)?
     let report = session.check(pool, roots.as_slice())?
     if report.failed() {
-        defer report.deinit()
-        let text = rendered_text(session, &report, format, alloc)?
-        return Ok(Produced.of_report(&report, text))
+        report.deinit()
+        defer let full = check_reached_instances(session, pool, roots.as_slice(), alloc)?
+        let text = rendered_text(session, &full, format, alloc)?
+        return Ok(Produced.of_report(&full, text))
     }
     report.deinit()
     defer let full = check_analyses(session, pool, roots.as_slice(), reuse, alloc)?
@@ -1005,10 +1027,11 @@ fn produce_build(
     }
     let outcome = compiled?
     let rendered = rendered_text(session, &outcome.report, task.error_format, alloc)
-    let (failed, stats, refusal) = (
+    let (failed, stats, refusal, attributed) = (
         outcome.report.failed(),
         outcome.report.stats,
         refusal_of(outcome.report.diagnostics.as_slice(), outcome.report.diagnostics.lost_count()),
+        outcome.report.attributed,
     )
     let object = outcome.into_object()
     // A table that cannot be written is reported there and the test run finds no table.
@@ -1016,7 +1039,7 @@ fn produce_build(
         _ = write_table(env, task, pkg_name, session, pool, alloc)
     }
     match rendered {
-        Ok(text) => Ok(Produced.new(failed, stats, refusal, text, object)),
+        Ok(text) => Ok(Produced.new(failed, stats, refusal, attributed, text, object)),
         Err(stop) => {
             if object is Some(bytes) { bytes.deinit() }
             Err(stop)

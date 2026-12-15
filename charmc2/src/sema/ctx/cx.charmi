@@ -50,6 +50,8 @@ import index.hygiene.Marks as TokenMarks
 import index.hygiene.USER
 import index.scope
 import index.scope.ItemScopes
+import sema.ctx.diag.copy_buf
+import sema.ctx.diag.copy_diagnostic
 import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Mode
@@ -182,6 +184,8 @@ pub const Evaluated = enum {
     Value(ValueId),
     /// It failed; the evaluator reported why.
     Failed,
+    /// It failed with C0005 (`@compile_error`), which stops checking the enclosing body.
+    Halted,
 }
 
 /// Runs compile-time regions, implemented by `sema/wire`.
@@ -315,33 +319,6 @@ fn is_free_leaf(pool: &Pool, free: u64, ty: TypeId) bool {
     free.shr_wrapping(key.index as u64) & 1 == 1
 }
 
-fn copy_buf(@noescape from: &Buf, alloc: Allocator, key: Fingerprint) Buf {
-    var into = Buf.for_decl(alloc, key)
-    for made in from.as_slice() { into.report(copy_diagnostic(alloc, &made)) }
-    into
-}
-
-// A copy of `d` in `alloc`: every text is copied by the builder.
-fn copy_diagnostic(alloc: Allocator, @noescape d: &Diagnostic) Diagnostic {
-    var made = match d.primary {
-        Some(primary) => diagnostic.Builder.init(
-            alloc,
-            d.code,
-            primary.at,
-            primary.text,
-            d.message,
-        ),
-        None => diagnostic.Builder.bare(alloc, d.code, d.message),
-    }
-    for label in d.labels { made.label(label.at, label.text) }
-    for note in d.notes { made.note(note) }
-    if d.help is Some(help) { made.help(help) }
-    if d.rule is Some(rule) { made.rule(rule) }
-    for fix in d.fixes { made.fix(fix.title, fix.safety, fix.edits) }
-    for at in d.lines { _ = made.line(at) }
-    made.finish()
-}
-
 // One nested step of the checker.
 const Step = enum {
     Value(Node, Expect),
@@ -437,6 +414,8 @@ pub const Cx = linear struct {
     generation: u32,
     on_segment: u32,
     failure: bool,
+    // A C0005 (`@compile_error`) fired in this check: stop checking subsequent statements in the body.
+    halted: bool,
     // The type parameters, by position, that the function asserts free (`assert_free`): their opaque
     // types are plain, copyable values.
     free: u64,
@@ -497,6 +476,7 @@ pub const Cx = linear struct {
             generation: 0,
             on_segment: 0,
             failure: false,
+            halted: false,
             free: 0,
             impl_result: None,
         })
@@ -606,6 +586,7 @@ pub const Cx = linear struct {
             generation: _,
             on_segment: _,
             failure: _,
+            halted: _,
             free: _,
             impl_result: _,
         } = self
@@ -1224,6 +1205,7 @@ pub const Cx = linear struct {
         self.region_at = prev_at
         self.region_subject = prev_subject
         let outcome = outcome?
+        if outcome is .Halted { self.halted = true }
         self.evaluated.insert(self.region_key(at), outcome)?
         Ok(outcome)
     }
@@ -1351,7 +1333,13 @@ pub const Cx = linear struct {
     }
 
     /// Reports `diagnostic`.
-    pub fn report(self: &mut Cx, made: Diagnostic) void { self.buf.report(made) }
+    pub fn report(self: &mut Cx, made: Diagnostic) void {
+        if made.code == .UserCompileError { self.halted = true }
+        self.buf.report(made)
+    }
+
+    /// Whether a C0005 (`@compile_error`) has fired in this check.
+    pub fn is_halted(self: &Cx) bool { self.halted }
 
     /// Reports a copy of each diagnostic of `from`, which another stage wrote for this item
     /// (positions relative to it): the copies are in the check's memory and borrow nothing.

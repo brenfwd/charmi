@@ -1,0 +1,671 @@
+// driver.session.attribute: call-site attribution for C0005/C0006 diagnostics from generic
+// functions, type functions, `@caller_span()`, and macros.
+//
+// Exports, each imported by name (`import driver.session.attribute.Attributor`): `Attributor`.
+//
+// When `@compile_error` / `@compile_warning` fires inside `std`, or `@compile_error_at` uses
+// `@caller_span()` or a macro argument's `Span`, the diagnostic is recorded on the owning query
+// node (`Checked`, `ConstValue`, `Instance`, `Body`, or `Expansion`) with positions relative to
+// the library or macro declaration.  At report merge time, `Attributor` walks the instantiation
+// sites recorded in `Host.pending` back to the innermost call outside `std` (or the direct caller
+// for `@caller_span()` in user code, or the macro argument's token span for macros), rewrites the
+// primary span to that site, attaches the original location as a secondary label and note, and
+// collapses duplicate instances hitting the same `std` guard to the earliest call site in
+// deterministic module-graph order.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.LineAt
+import diag.diagnostic.Pos
+import diag.diagnostic.formatted_message
+import diag.place.DeclStart
+import diag.place.Locator
+import diag.sink.Sink
+import index.resolved.ModuleId
+import sema.consteval.builtin_ops.CALLER_FILE_SPAN_LABEL
+import sema.consteval.builtin_ops.CALLER_SPAN_LABEL
+import sema.queries.body.Body
+import sema.queries.checked.Checked
+import sema.queries.const_value.ConstValue
+import sema.queries.expansion.CallKey
+import sema.queries.expansion.Expansion
+import sema.queries.host.Host
+import sema.queries.instance.Instance
+import sema.queries.key.Item
+import sema.queries.pending.InstSite
+import sema.queries.pending.MacroSite
+import sema.query.engine.Engine
+import source.files.FileId
+import source.span.Span
+import std.str.fmt
+import types.key.InstanceId
+
+// One remapped `std` guard diagnostic, kept until all engine buffers are scanned so multiple
+// instances hitting the same `(code, orig_span, message)` collapse to the earliest user site.
+const Remapped = struct {
+    code: Code,
+    orig: Span,
+    message: []u8,
+    user: Span,
+    diag: Diagnostic,
+}
+
+/// Attributes C0005/C0006 diagnostics from engine query nodes to their user call sites.
+pub const Attributor = linear struct {
+    alloc: Allocator,
+    host: &Host,
+    engine: &Engine(Host),
+    rank: []FileId,
+    std_files: Set(FileId),
+    remapped: List(Remapped),
+    /// True when at least one diagnostic was attributed via `Host.pending` call sites.
+    pub attributed: bool,
+
+    /// Prepares attribution state for one report merge.
+    pub fn init(
+        alloc: Allocator,
+        host: &Host,
+        engine: &Engine(Host),
+        rank: []FileId,
+    ) Stop!Attributor {
+        var std_files = Set(FileId).init(alloc)
+        errdefer std_files.deinit()
+        let graph = host.graph
+        for i in 0..graph.len() {
+            let Some(id) = ModuleId.try_from(i) else { continue }
+            let module = graph.module(id)
+            if module.file is Some(file) and is_std_decl(host, module.decl) {
+                _ = std_files.insert(file)?
+            }
+        }
+        Ok(Attributor {
+            alloc,
+            host,
+            engine,
+            rank,
+            std_files,
+            remapped: List(Remapped).init(alloc),
+            attributed: false,
+        })
+    }
+
+    /// Frees temporary tables.
+    pub fn deinit(self: Attributor) void {
+        let Attributor {
+            alloc: _,
+            host: _,
+            engine: _,
+            rank: _,
+            std_files,
+            remapped,
+            attributed: _,
+        } = self
+        std_files.deinit()
+        remapped.deinit()
+    }
+
+    /// Merges one engine query node's diagnostic buffer into `sink`, remapping any C0005/C0006
+    /// that belongs at a caller site.
+    pub fn process(
+        self: &mut Attributor,
+        slot: usize,
+        key_num: u32,
+        buf: Buf,
+        sink: &Sink,
+        places: dyn &Locator,
+    ) Stop!void {
+        if not has_user_compile_diag(&buf) { return sink.merge(buf, places) }
+        let owner = owner_of(self.engine, slot, key_num)
+        if owner is .None { return sink.merge(buf, places) }
+        let anchor = match buf.key() {
+            Some(key) => places.anchor(key),
+            None => None,
+        }
+        var passthrough = match buf.key() {
+            Some(key) => Buf.for_decl(self.alloc, key),
+            None => Buf.for_file(self.alloc),
+        }
+        var direct = Buf.for_file(self.alloc)
+        var ok: Stop!void = Ok()
+        for d in buf.as_slice() {
+            if d.code != .UserCompileError and d.code != .UserCompileWarning {
+                passthrough.report(d)
+                continue
+            }
+            match self.try_remap(&d, &owner, anchor, places) {
+                Ok(.Pass) => passthrough.report(d),
+                Ok(.Direct(placed)) => {
+                    self.attributed = true
+                    direct.report(placed)
+                },
+                Ok(.StdGuard(entry)) => {
+                    self.attributed = true
+                    if self.remapped.push(entry) is Err(e) {
+                        ok = Err(e)
+                        break
+                    }
+                },
+                Err(stop) => {
+                    ok = Err(stop)
+                    break
+                },
+            }
+        }
+        if ok is Err(stop) {
+            passthrough.deinit()
+            direct.deinit()
+            buf.deinit()
+            return Err(stop)
+        }
+        let merged_pass = sink.merge(passthrough, places)
+        buf.deinit()
+        if merged_pass is Err(stop) {
+            direct.deinit()
+            return Err(stop)
+        }
+        sink.merge(direct, places)
+    }
+
+    /// Deduplicates and merges all collected `std` guard diagnostics into `sink`.
+    pub fn flush(self: &mut Attributor, sink: &Sink, places: dyn &Locator) Stop!void {
+        if self.remapped.len() == 0 { return Ok() }
+        let host = self.host
+        let rank = self.rank
+        self.remapped.sort_with(fn |host, rank| (a, b) { remapped_precedes(host, rank, a, b) })?
+        let items = self.remapped.as_slice()
+        var emitted = List(bool).init(self.alloc)
+        defer emitted.deinit()
+        for _ in 0..items.len { emitted.push(false)? }
+        var merged = Buf.for_file(self.alloc)
+        for i in 0..items.len {
+            if emitted.get(i) is Some(done) and *done { continue }
+            let first = items[i]
+            let extras = mark_duplicates(items, i, &first, &mut emitted)
+            merged.report(annotated_group(self.alloc, &first.diag, extras))
+        }
+        sink.merge(merged, places)
+    }
+
+    // Attempts to remap one C0005/C0006 diagnostic.
+    fn try_remap(
+        self: &Attributor,
+        @noescape d: &Diagnostic,
+        owner: &Owner,
+        anchor: ?DeclStart,
+        places: dyn &Locator,
+    ) Stop!Action {
+        let Some(primary) = d.primary else { return Ok(.Pass) }
+        match *owner {
+            .Expansion(call_key) => self.remap_expansion(
+                d,
+                &primary.at,
+                primary.text,
+                call_key,
+                anchor,
+                places,
+            ),
+            .Instance(inst) => self.remap_instance(
+                d,
+                &primary.at,
+                primary.text,
+                inst,
+                anchor,
+                places,
+            ),
+            .None => Ok(.Pass),
+        }
+    }
+
+    // Remaps a macro expansion's C0005 (`@compile_error_at(tok.span, ..)` or `@compile_error` in std).
+    fn remap_expansion(
+        self: &Attributor,
+        @noescape d: &Diagnostic,
+        @noescape primary_pos: &Pos,
+        @noescape primary_text: []u8,
+        call_key: CallKey,
+        anchor: ?DeclStart,
+        places: dyn &Locator,
+    ) Stop!Action {
+        var sites = List(MacroSite).init(self.alloc)
+        defer sites.deinit()
+        self.host.pending.copy_macro_sites(call_key, &mut sites)?
+        if sites.len() == 0 { return Ok(.Pass) }
+        if primary_text == CALLER_FILE_SPAN_LABEL {
+            let .Rel(offsets) = *primary_pos else { return Ok(.Pass) }
+            let Some(site) = self.earliest_macro_site(sites.as_slice(), places) else {
+                return Ok(.Pass)
+            }
+            let target = Span.init(site.file, offsets.lo, offsets.hi)
+            let rebuilt = rebuild_placed(
+                self.alloc,
+                d,
+                target,
+                "`@compile_error_at` pointed here",
+                None,
+                anchor,
+                places,
+            )
+            return Ok(.Direct(rebuilt))
+        }
+        let Some(orig) = resolve_pos(primary_pos, anchor) else { return Ok(.Pass) }
+        if not self.std_files.contains(&orig.file) { return Ok(.Pass) }
+        let Some(user_span) = self.user_span_for_macro(sites.as_slice(), places)? else {
+            return Ok(.Pass)
+        }
+        let note = self.std_origin_note(orig, None)?
+        let rebuilt = rebuild_at_call(self.alloc, d, user_span, orig, anchor, places, note)
+        Ok(.StdGuard(Remapped {
+            code: d.code,
+            orig,
+            message: rebuilt.message,
+            user: user_span,
+            diag: rebuilt,
+        }))
+    }
+
+    // Remaps a generic/type-function instance's C0005/C0006.
+    fn remap_instance(
+        self: &Attributor,
+        @noescape d: &Diagnostic,
+        @noescape primary_pos: &Pos,
+        @noescape primary_text: []u8,
+        inst: InstanceId,
+        anchor: ?DeclStart,
+        places: dyn &Locator,
+    ) Stop!Action {
+        let Some(orig) = resolve_pos(primary_pos, anchor) else { return Ok(.Pass) }
+        let is_caller_span = primary_text == CALLER_SPAN_LABEL
+        let in_std = self.std_files.contains(&orig.file)
+        if not is_caller_span and not in_std { return Ok(.Pass) }
+        let user_span = if in_std {
+            self.user_span_for_instance(inst, true, places)?
+        } else {
+            self.user_span_for_instance(inst, false, places)?
+        }
+        let Some(target) = user_span else { return Ok(.Pass) }
+        let template = self.host.pool.instance_key(inst).template
+        let note = if in_std { self.std_origin_note(orig, Some(template))? } else { None }
+        let rebuilt = rebuild_at_call(self.alloc, d, target, orig, anchor, places, note)
+        if in_std and not has_closure_arg(self.host, inst) {
+            return Ok(.StdGuard(Remapped {
+                code: d.code,
+                orig,
+                message: rebuilt.message,
+                user: target,
+                diag: rebuilt,
+            }))
+        }
+        Ok(.Direct(rebuilt))
+    }
+
+    // The earliest call site reaching `inst`: outside `std` when `leave_std` is true, or the
+    // direct caller when false (for user `@caller_span()`).
+    fn user_span_for_instance(
+        self: &Attributor,
+        start: InstanceId,
+        leave_std: bool,
+        places: dyn &Locator,
+    ) Stop!?Span {
+        var queue = List(InstanceId).init(self.alloc)
+        defer queue.deinit()
+        var visited = Set(InstanceId).init(self.alloc)
+        defer visited.deinit()
+        var sites = List(InstSite).init(self.alloc)
+        defer sites.deinit()
+        _ = visited.insert(start)?
+        queue.push(start)?
+        var best: ?Span = None
+        var cursor: usize = 0
+        while cursor < queue.len() {
+            let current = *(queue.get(cursor) ?? break)
+            cursor += 1
+            sites.clear()
+            self.host.pending.copy_sites(current, &mut sites)?
+            for site in sites.as_slice() {
+                let caller_decl = decl_of_item(self.host, site.caller)
+                let caller_in_std = is_std_decl(self.host, caller_decl)
+                if leave_std and caller_in_std {
+                    if site.caller is .Instance(parent) and visited.insert(parent)? {
+                        queue.push(parent)?
+                    }
+                    continue
+                }
+                if self.place_caller_site(caller_decl, &site.at, places) is Some(span) {
+                    best = pick_earlier(self.host, self.rank, best, span)
+                }
+            }
+            // For user `@caller_span()`, stop after direct callers.
+            if not leave_std { break }
+        }
+        Ok(best)
+    }
+
+    // The earliest user call site reaching a macro expansion.
+    fn user_span_for_macro(self: &Attributor, sites: []MacroSite, places: dyn &Locator) Stop!?Span {
+        var best: ?Span = None
+        for site in sites {
+            let caller_decl = decl_of_item(self.host, site.caller)
+            if is_std_decl(self.host, caller_decl) {
+                if site.caller is .Instance(parent) {
+                    if self.user_span_for_instance(parent, true, places)? is Some(span) {
+                        best = pick_earlier(self.host, self.rank, best, span)
+                    }
+                }
+                continue
+            }
+            if self.place_caller_site(caller_decl, &site.at, places) is Some(span) {
+                best = pick_earlier(self.host, self.rank, best, span)
+            }
+        }
+        Ok(best)
+    }
+
+    // The earliest macro site by its placed call span.
+    fn earliest_macro_site(self: &Attributor, sites: []MacroSite, places: dyn &Locator) ?MacroSite {
+        var best_site: ?MacroSite = None
+        var best_span: ?Span = None
+        for site in sites {
+            let caller_decl = decl_of_item(self.host, site.caller)
+            let span = self.place_caller_site(caller_decl, &site.at, places)
+                ?? Span.init(site.file, 0, 0)
+            let better = match best_span {
+                None => true,
+                Some(prev) => span_precedes(self.host, self.rank, span, prev),
+            }
+            if better {
+                best_span = Some(span)
+                best_site = Some(site)
+            }
+        }
+        best_site
+    }
+
+    // Places `at` relative to `caller_decl`.
+    fn place_caller_site(
+        self: &Attributor,
+        caller_decl: DeclId,
+        at: &Pos,
+        places: dyn &Locator,
+    ) ?Span {
+        match *at {
+            .Abs(span) => Some(span),
+            .Rel(_) => {
+                let key = self.host.decls.fingerprint(caller_decl)
+                let anchor = places.anchor(key)?
+                resolve_pos(at, Some(anchor))
+            },
+        }
+    }
+
+    // Note naming the library function and its line, per spec 6.1.
+    fn std_origin_note(self: &Attributor, orig: Span, template: ?DeclId) Stop!?[]u8 {
+        let loc = self.host.files.line_col(orig.file, orig.lo, .Chars)
+        let path = self.host.files.path(orig.file)
+        match template {
+            Some(decl) => {
+                defer var fn_path = List(u8).init(self.alloc)
+                self.host.decls.write_path(decl, self.host.symbols, &mut fn_path)?
+                Ok(
+                    Some(
+                        formatted_message(
+                            self.alloc,
+                            fmt("in call to `{}` ({}:{})", fn_path.as_slice(), path, loc.line),
+                        ),
+                    ),
+                )
+            },
+            None => Ok(
+                Some(
+                    formatted_message(
+                        self.alloc,
+                        fmt("in standard library check ({}:{})", path, loc.line),
+                    ),
+                ),
+            ),
+        }
+    }
+}
+
+const Owner = enum {
+    None,
+    Instance(InstanceId),
+    Expansion(CallKey),
+}
+
+const Action = enum {
+    Pass,
+    Direct(Diagnostic),
+    StdGuard(Remapped),
+}
+
+// Whether `buf` holds any C0005 or C0006 diagnostic.
+fn has_user_compile_diag(buf: &Buf) bool {
+    for d in buf.as_slice() {
+        if d.code == .UserCompileError or d.code == .UserCompileWarning { return true }
+    }
+    false
+}
+
+// Which instance or macro expansion produced the diagnostics of query `(slot, key_num)`.
+fn owner_of(engine: &Engine(Host), slot: usize, key_num: u32) Owner {
+    if slot == Checked.INFO.slot {
+        if engine.key_of(Checked, key_num) is Some(.Instance(inst)) {
+            return Owner.Instance(inst)
+        }
+    } else if slot == ConstValue.INFO.slot {
+        if engine.key_of(ConstValue, key_num) is Some(ck) and ck.item is .Instance(inst) {
+            return Owner.Instance(inst)
+        }
+    } else if slot == Instance.INFO.slot {
+        if engine.key_of(Instance, key_num) is Some(ik) { return Owner.Instance(ik.id) }
+    } else if slot == Body.INFO.slot {
+        if engine.key_of(Body, key_num) is Some(.Instance(inst)) { return Owner.Instance(inst) }
+    } else if slot == Expansion.INFO.slot {
+        if engine.key_of(Expansion, key_num) is Some(call_key) {
+            return Owner.Expansion(call_key)
+        }
+    }
+    Owner.None
+}
+
+// Whether `decl` belongs to the `std` package.
+fn is_std_decl(host: &Host, decl: DeclId) bool {
+    var at = decl
+    while host.decls.parent(at) is Some(up) { at = up }
+    host.symbols.text(host.decls.segment(at).name) == "std"
+}
+
+fn decl_of_item(host: &Host, item: Item) DeclId {
+    match item {
+        .Decl(decl) => decl,
+        .Instance(inst) => host.pool.instance_key(inst).template,
+    }
+}
+
+fn resolve_pos(pos: &Pos, anchor: ?DeclStart) ?Span {
+    match *pos {
+        .Abs(span) => Some(span),
+        .Rel(offsets) => {
+            let at = anchor?
+            let lo = at.start.checked_add(offsets.lo)?
+            let hi = at.start.checked_add(offsets.hi)?
+            Some(Span.init(at.file, lo, hi))
+        },
+    }
+}
+
+fn pick_earlier(host: &Host, rank: []FileId, current: ?Span, candidate: Span) ?Span {
+    match current {
+        None => Some(candidate),
+        Some(prev) => if span_precedes(host, rank, candidate, prev) {
+            Some(candidate)
+        } else {
+            Some(prev)
+        },
+    }
+}
+
+fn span_precedes(host: &Host, rank: []FileId, a: Span, b: Span) bool {
+    if a.file != b.file { return file_precedes(host, rank, a.file, b.file) }
+    if a.lo != b.lo { return a.lo < b.lo }
+    a.hi < b.hi
+}
+
+fn file_precedes(host: &Host, rank: []FileId, a: FileId, b: FileId) bool {
+    match (file_rank(rank, a), file_rank(rank, b)) {
+        (Some(x), Some(y)) => x < y,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => host.files.path(a) < host.files.path(b),
+    }
+}
+
+fn file_rank(rank: []FileId, file: FileId) ?usize {
+    for (i, listed) in rank.enumerate() {
+        if listed == file { return Some(i) }
+    }
+    None
+}
+
+// Rebuilds `d` with primary at `user_span` and a secondary label at `orig_span`, all positions absolute.
+fn rebuild_at_call(
+    alloc: Allocator,
+    @noescape d: &Diagnostic,
+    user_span: Span,
+    orig_span: Span,
+    anchor: ?DeclStart,
+    places: dyn &Locator,
+    extra_note: ?[]u8,
+) Diagnostic {
+    let primary_label: []u8 = if d.code == .UserCompileWarning {
+        "`@compile_warning` triggered by this call"
+    } else {
+        "`@compile_error` triggered by this call"
+    }
+    let secondary_label: []u8 = if d.code == .UserCompileWarning {
+        "`@compile_warning` evaluated here"
+    } else {
+        "`@compile_error` evaluated here"
+    }
+    var made = Builder.init(alloc, d.code, Pos.Abs(user_span), primary_label, d.message)
+    made.label(Pos.Abs(orig_span), secondary_label)
+    for label in d.labels {
+        let Some(span) = resolve_pos(&label.at, anchor) else { continue }
+        if span == orig_span or span == user_span { continue }
+        made.label(Pos.Abs(span), label.text)
+    }
+    for note in d.notes { made.note(note) }
+    if extra_note is Some(text) { made.note(text) }
+    if d.help is Some(help) { made.help(help) }
+    if d.rule is Some(rule) { made.rule(rule) }
+    for line in d.lines {
+        if place_line(&line, anchor, places) is Some(abs) { _ = made.line(abs) }
+    }
+    made.finish()
+}
+
+// Rebuilds `d` with primary at `target` and all existing labels/lines made absolute.
+fn rebuild_placed(
+    alloc: Allocator,
+    @noescape d: &Diagnostic,
+    target: Span,
+    primary_label: []u8,
+    extra_note: ?[]u8,
+    anchor: ?DeclStart,
+    places: dyn &Locator,
+) Diagnostic {
+    var made = Builder.init(alloc, d.code, Pos.Abs(target), primary_label, d.message)
+    for label in d.labels {
+        let Some(span) = resolve_pos(&label.at, anchor) else { continue }
+        made.label(Pos.Abs(span), label.text)
+    }
+    for note in d.notes { made.note(note) }
+    if extra_note is Some(text) { made.note(text) }
+    if d.help is Some(help) { made.help(help) }
+    if d.rule is Some(rule) { made.rule(rule) }
+    for line in d.lines {
+        if place_line(&line, anchor, places) is Some(abs) { _ = made.line(abs) }
+    }
+    made.finish()
+}
+
+fn remapped_precedes(host: &Host, rank: []FileId, a: &Remapped, b: &Remapped) bool {
+    if span_precedes(host, rank, a.user, b.user) { return true }
+    if span_precedes(host, rank, b.user, a.user) { return false }
+    if span_precedes(host, rank, a.orig, b.orig) { return true }
+    if span_precedes(host, rank, b.orig, a.orig) { return false }
+    a.message < b.message
+}
+
+// Whether any compile-time argument of `inst` is a closure type: each closure literal is unique
+// to its call site and carries its own captures, so two closure calls are never collapsed.
+fn has_closure_arg(host: &Host, inst: InstanceId) bool {
+    let pool = host.pool
+    for arg in pool.instance_key(inst).args {
+        if pool.value_key(arg) is .Type(ty) and
+            pool.type_key(ty) is .Nominal(nominal) and
+            nominal.kind == .Closure {
+            return true
+        }
+    }
+    false
+}
+
+fn mark_duplicates(
+    items: []Remapped,
+    start: usize,
+    first: &Remapped,
+    emitted: &mut List(bool),
+) usize {
+    var extras: usize = 0
+    for j in (start + 1)..items.len {
+        if emitted.get(j) is Some(done) and *done { continue }
+        let other = items[j]
+        if other.code == first.code and
+            other.orig == first.orig and
+            other.message == first.message {
+            if emitted.get_mut(j) is Some(flag) { *flag = true }
+            extras += 1
+        }
+    }
+    extras
+}
+
+fn annotated_group(alloc: Allocator, d: &Diagnostic, extras: usize) Diagnostic {
+    if extras == 0 { return *d }
+    let word = if extras == 1 { "instance" } else { "instances" }
+    let note = formatted_message(alloc, fmt("also reported for {} more {}", extras, word))
+    with_extra_note(alloc, d, note)
+}
+
+fn with_extra_note(alloc: Allocator, @noescape d: &Diagnostic, extra: []u8) Diagnostic {
+    var made = match d.primary {
+        Some(primary) => Builder.init(alloc, d.code, primary.at, primary.text, d.message),
+        None => Builder.bare(alloc, d.code, d.message),
+    }
+    for label in d.labels { made.label(label.at, label.text) }
+    for note in d.notes { made.note(note) }
+    made.note(extra)
+    if d.help is Some(help) { made.help(help) }
+    if d.rule is Some(rule) { made.rule(rule) }
+    for line in d.lines { _ = made.line(line) }
+    made.finish()
+}
+
+fn place_line(line: &LineAt, anchor: ?DeclStart, places: dyn &Locator) ?LineAt {
+    match *line {
+        .Own(offset) => {
+            let at = anchor?
+            Some(LineAt.Abs(at.file, at.start.checked_add(offset)?))
+        },
+        .Decl(key, offset) => {
+            let at = places.anchor(key)?
+            Some(LineAt.Abs(at.file, at.start.checked_add(offset)?))
+        },
+        .Abs(file, offset) => Some(LineAt.Abs(file, offset)),
+    }
+}
