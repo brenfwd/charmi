@@ -10,13 +10,14 @@
 // `A`: a positional argument fills the first field, `k = v` the field `k`, a bare name that spells a
 // `bool` field sets it, a field left out is `None` (`?T`) or `false`.  The arguments are literals (a
 // string for `[]u8`, an integer, `true`/`false`, each possibly given where a `?T` field wants a `T`);
-// any other argument, and a field with a default, is "not implemented" until the compile-time
-// evaluator can run an expression of another file's module.
+// any other argument, and a field with a default, is evaluated in the declaring module.
 
+import base.decl.DeclId
 import base.stop.Stop
 import base.sym.Sym
 import sema.body.block.type_of
 import sema.body.generic_call.compile_time_argument
+import sema.body.job.check_typed_expression
 import sema.body.reflect_rows.meta_type
 import sema.builtin.attributes.find
 import sema.consteval.frozen.freeze_text
@@ -26,6 +27,8 @@ import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
 import sema.decl.parts.member_attrs
 import sema.decl.written.Written
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
 import sema.queries.key.TypeKey as QueryType
 import sema.queries.type_of_decl.FieldInfo
 import sema.queries.type_of_decl.TypeOfDecl
@@ -62,6 +65,19 @@ const Member = struct {
     name: Sym,
 }
 
+// The outcome of looking up and building one annotation.
+const Found = enum {
+    Absent,
+    Built(ValueId),
+    Failed,
+}
+
+// How one field of an annotation was supplied.
+const Given = enum {
+    Arg(Node),
+    Flag,
+}
+
 /// `row.annotation(A)` at `at` (`callee` is `row.annotation`, `args` is `A`), converted to `want`,
 /// when `base` is a `Field` or `Variant` row known now; `None` when the call is not that.  In a
 /// definition check the row is not known: the answer is unknown.
@@ -81,17 +97,12 @@ pub fn annotation_call(
     let Some(member) = member_of(cx, base)? else { return Ok(None) }
     let wanted = type_of(cx, args[0])?
     if wanted == ERROR { return Ok(Some(cx.error_node(at)?)) }
-    let found = annotation_value(cx, &member, wanted)?
-    let option = cx.pool().option_of(wanted)?
-    let case = CaseValue {
-        ty: option,
-        index: if found is Some(_) { SOME_CASE } else { NONE_CASE },
-        payload: found
+    let found = match annotation_value(cx, &member, wanted)? {
+        .Absent => None,
+        .Built(v) => Some(v),
+        .Failed => return Ok(Some(cx.error_node(at)?)),
     }
-    let host = cx.host()
-    let value = host.pool.intern_value(cx.ctx(), host.decls, .Case(case))?
-    let made = cx.node(option, at, .Const(Const { value, decl: None }))?
-    Ok(Some(cx.convert(made, want)?))
+    Ok(Some(finish_annotation(cx, at, wanted, found, want)?))
 }
 
 /// `meta.annotation.of_type(T, A)` at `at`, converted to `want`.
@@ -103,7 +114,11 @@ pub fn annotation_of_type(@noescape cx: &mut Cx, at: Node, args: []Node, want: E
     let owner = type_of(cx, *owner_arg)?
     let wanted = type_of(cx, *wanted_arg)?
     if owner == ERROR or wanted == ERROR { return cx.error_node(at) }
-    let found = type_annotation_value(cx, owner, wanted)?
+    let found = match type_annotation_value(cx, owner, wanted)? {
+        .Absent => None,
+        .Built(v) => Some(v),
+        .Failed => return cx.error_node(at),
+    }
     finish_annotation(cx, at, wanted, found, want)
 }
 
@@ -133,7 +148,11 @@ pub fn annotation_of_field(
     }
     let text = text_of(cx.pool(), cx.ctx(), field_val)?
     let member = Member { owner, name: cx.ctx().symbols.intern(text)? }
-    let found = annotation_value(cx, &member, wanted)?
+    let found = match annotation_value(cx, &member, wanted)? {
+        .Absent => None,
+        .Built(v) => Some(v),
+        .Failed => return cx.error_node(at),
+    }
     finish_annotation(cx, at, wanted, found, want)
 }
 
@@ -156,16 +175,19 @@ fn finish_annotation(
     cx.convert(made, want)
 }
 
-fn type_annotation_value(@noescape cx: &mut Cx, owner: TypeId, wanted: TypeId) Stop!?ValueId {
-    let .Nominal(nominal) = cx.pool().type_key(owner) else { return Ok(None) }
-    let Some(written) = Written.find(cx.db(), nominal.decl)? else { return Ok(None) }
+fn type_annotation_value(@noescape cx: &mut Cx, owner: TypeId, wanted: TypeId) Stop!Found {
+    let .Nominal(nominal) = cx.pool().type_key(owner) else { return Ok(.Absent) }
+    let Some(written) = Written.find(cx.db(), nominal.decl)? else { return Ok(.Absent) }
     var attrs = written.view.attrs()
     while attrs.next() is Some(view) {
         if find(bare_name(&view)) is Some(_) { continue }
         if annotation_type(cx, &written, &view)? != Some(wanted) { continue }
-        return Ok(Some(build(cx, written.syn(), &view, wanted)?))
+        return match build(cx, nominal.decl, written.syn(), &view, wanted)? {
+            Some(v) => Ok(.Built(v)),
+            None => Ok(.Failed),
+        }
     }
-    Ok(None)
+    Ok(.Absent)
 }
 
 // Whether `ty` is `std.meta.Field` or `std.meta.Variant`.
@@ -194,21 +216,24 @@ fn member_of(@noescape cx: &mut Cx, base: NodeId) Stop!?Member {
     Ok(Some(Member { owner: owner_ty, name: cx.ctx().symbols.intern(text)? }))
 }
 
-// The value of the annotation of type `wanted` written before `member`; `None` when there is none.
-fn annotation_value(@noescape cx: &mut Cx, member: &Member, wanted: TypeId) Stop!?ValueId {
-    let .Nominal(nominal) = cx.pool().type_key(member.owner) else { return Ok(None) }
-    let Some(written) = Written.find(cx.db(), nominal.decl)? else { return Ok(None) }
-    let Some((body, _)) = written.body() else { return Ok(None) }
+// The value of the annotation of type `wanted` written before `member`; `Absent` when there is none.
+fn annotation_value(@noescape cx: &mut Cx, member: &Member, wanted: TypeId) Stop!Found {
+    let .Nominal(nominal) = cx.pool().type_key(member.owner) else { return Ok(.Absent) }
+    let Some(written) = Written.find(cx.db(), nominal.decl)? else { return Ok(.Absent) }
+    let Some((body, _)) = written.body() else { return Ok(.Absent) }
     for entry in written.index.members() {
         if entry.body != body or entry.duplicate or entry.name != member.name { continue }
         var attrs = member_attrs(&written, &entry)
         while attrs.next() is Some(view) {
             if find(bare_name(&view)) is Some(_) { continue }
             if annotation_type(cx, &written, &view)? != Some(wanted) { continue }
-            return Ok(Some(build(cx, written.syn(), &view, wanted)?))
+            return match build(cx, nominal.decl, written.syn(), &view, wanted)? {
+                Some(v) => Ok(.Built(v)),
+                None => Ok(.Failed),
+            }
         }
     }
-    Ok(None)
+    Ok(.Absent)
 }
 
 // The attribute's name without its `@`.
@@ -239,28 +264,39 @@ fn annotation_type(@noescape cx: &mut Cx, written: &Written, view: &AttrView) St
 }
 
 // The struct literal `wanted { .. }` the attribute `view` writes.
-fn build(@noescape cx: &mut Cx, syn: Syntax, view: &AttrView, wanted: TypeId) Stop!ValueId {
+fn build(
+    @noescape cx: &mut Cx,
+    owner_decl: DeclId,
+    syn: Syntax,
+    view: &AttrView,
+    wanted: TypeId,
+) Stop!?ValueId {
+    let .Nominal(wanted_nominal) = cx.pool().type_key(wanted) else {
+        return Err(cx.unimplemented("an annotation type that is not a struct"))
+    }
     let decl = cx.db().get(TypeOfDecl, QueryType.from(wanted))?
     let .Struct(shape) = decl.shape else {
         return Err(cx.unimplemented("an annotation type that is not a struct"))
     }
-    defer var given = List(?Node).init(cx.scratch())
+    defer var given = List(?Given).init(cx.scratch())
     for _ in shape.fields { given.push(None)? }
     place_arguments(cx, syn, view, shape.fields, given.as_mut_slice())?
     defer var elems = List(ValueId).init(cx.scratch())
     for (i, field) in shape.fields.enumerate() {
         let written = if given.get(i) is Some(slot) { *slot } else { None }
         let value = match written {
-            Some(node) => argument(cx, syn, node, field.ty)?,
-            None => left_out(cx, field.ty, has_default(decl.fields, i))?,
+            Some(.Flag) => Some(flag_value(cx, field.ty)?),
+            Some(.Arg(node)) => argument(cx, owner_decl, syn, node, field.ty)?,
+            None => left_out(cx, wanted_nominal.decl, i, field.ty, has_default(decl.fields, i))?,
         }
-        elems.push(value)?
+        let Some(made) = value else { return Ok(None) }
+        elems.push(made)?
     }
     let host = cx.host()
-    host.pool.intern_value(cx.ctx(), host.decls, .Aggregate(AggregateValue {
-        ty: wanted,
-        elems: elems.as_slice()
-    }))
+    Ok(Some(host.pool.intern_value(cx.ctx(), host.decls, .Aggregate(AggregateValue {
+                ty: wanted,
+                elems: elems.as_slice()
+            }))?))
 }
 
 // Records which argument fills which field: the first positional one the first field, `k = v` the
@@ -270,7 +306,7 @@ fn place_arguments(
     syn: Syntax,
     view: &AttrView,
     fields: []Field,
-    given: []mut ?Node,
+    given: []mut ?Given,
 ) Stop!void {
     let Some(list) = view.args() else { return Ok() }
     var each = list
@@ -278,11 +314,15 @@ fn place_arguments(
     while each.next() is Some(node) {
         let assign = PairView.from(syn, node, .Assign)
         let (slot, value) = if assign is Some(pair) {
-            (slot_named(cx, syn, fields, pair.left())?, pair.right())
+            let right = pair.right()
+            (
+                slot_named(cx, syn, fields, pair.left())?,
+                if right is Some(n) { Some(Given.Arg(n)) } else { None },
+            )
         } else if is_flag(cx, syn, fields, node)? {
-            (slot_named(cx, syn, fields, Some(node))?, Some(node))
+            (slot_named(cx, syn, fields, Some(node))?, Some(Given.Flag))
         } else {
-            (if first { Some(0) } else { None }, Some(node))
+            (if first { Some(0) } else { None }, Some(Given.Arg(node)))
         }
         if assign is None { first = false }
         let (Some(at), Some(written)) = (slot, value) else {
@@ -319,51 +359,108 @@ fn has_default(infos: []FieldInfo, i: usize) bool {
     if infos.get(i) is Some(info) { info.has_default } else { false }
 }
 
-// The field of type `ty` left out of the annotation: `None` of a `?T`, `false` of a `bool`.
-fn left_out(@noescape cx: &mut Cx, ty: TypeId, defaulted: bool) Stop!ValueId {
-    if defaulted { return Err(cx.unimplemented("an annotation field with a default")) }
+// The `true` value of a bare flag field of type `bool` or `?bool`.
+fn flag_value(@noescape cx: &mut Cx, ty: TypeId) Stop!ValueId {
+    let held = constant(cx, .Bool(true))?
+    if cx.pool().type_key(ty) is .Option(_) {
+        return option_case(cx, ty, SOME_CASE, Some(held))
+    }
+    Ok(held)
+}
+
+// The field of type `ty` left out of the annotation: its default, `None` of a `?T`, `false` of a `bool`.
+fn left_out(
+    @noescape cx: &mut Cx,
+    wanted_decl: DeclId,
+    i: usize,
+    ty: TypeId,
+    defaulted: bool,
+) Stop!?ValueId {
+    if defaulted {
+        let key = ConstKey { item: .Decl(wanted_decl), slot: .Default(i.truncate(u32)) }
+        let found = *cx.db().get(ConstValue, key)?
+        let Some(value) = found.value else {
+            cx.fail()
+            return Ok(None)
+        }
+        return Ok(Some(value))
+    }
     match cx.pool().type_key(ty) {
-        .Option(_) => option_case(cx, ty, NONE_CASE, None),
-        .Bool => constant(cx, .Bool(false)),
+        .Option(_) => Ok(Some(option_case(cx, ty, NONE_CASE, None)?)),
+        .Bool => Ok(Some(constant(cx, .Bool(false))?)),
         _ => Err(cx.unimplemented("an annotation without a field that has no default")),
     }
 }
 
 // The value of the argument `node` for a field of type `ty`: a `T` where a `?T` is wanted is `Some`.
-fn argument(@noescape cx: &mut Cx, syn: Syntax, node: Node, ty: TypeId) Stop!ValueId {
-    let .Option(inner) = cx.pool().type_key(ty) else { return literal(cx, syn, node, ty) }
-    if syn.kind(node) == .Name and syn.token_text(syn.main_token(node)) == "None" {
-        return option_case(cx, ty, NONE_CASE, None)
+fn argument(
+    @noescape cx: &mut Cx,
+    owner_decl: DeclId,
+    syn: Syntax,
+    node: Node,
+    ty: TypeId,
+) Stop!?ValueId {
+    let .Option(inner) = cx.pool().type_key(ty) else {
+        return arg_value(cx, owner_decl, syn, node, ty)
     }
-    let held = literal(cx, syn, node, inner)?
-    option_case(cx, ty, SOME_CASE, Some(held))
+    if syn.kind(node) == .Name and syn.token_text(syn.main_token(node)) == "None" {
+        return Ok(Some(option_case(cx, ty, NONE_CASE, None)?))
+    }
+    let Some(held) = arg_value(cx, owner_decl, syn, node, inner)? else { return Ok(None) }
+    Ok(Some(option_case(cx, ty, SOME_CASE, Some(held))?))
 }
 
-// The value of the literal `node` as a `ty`.
-fn literal(@noescape cx: &mut Cx, syn: Syntax, node: Node, ty: TypeId) Stop!ValueId {
+// The value of the argument `node` as a `ty`: simple literals directly, everything else via consteval.
+fn arg_value(
+    @noescape cx: &mut Cx,
+    owner_decl: DeclId,
+    syn: Syntax,
+    node: Node,
+    ty: TypeId,
+) Stop!?ValueId {
     let text = syn.token_text(syn.main_token(node))
     match (cx.pool().type_key(ty), syn.kind(node)) {
-        (.Slice(slice), .StrLit) => {
-            if slice.of != U8 or mem.index_of(u8, text, b'\\') is Some(_) {
-                return Err(cx.unimplemented("an annotation text that is not plain"))
-            }
+        (.Slice(slice), .StrLit) => if slice.of == U8 and mem.index_of(u8, text, b'\\') is None {
             let host = cx.host()
-            freeze_text(host.pool, host.decls, cx.ctx(), text.slice(1, text.len - 1) ?? "")
+            return Ok(
+                Some(
+                    freeze_text(
+                        host.pool,
+                        host.decls,
+                        cx.ctx(),
+                        text.slice(1, text.len - 1) ?? "",
+                    )?,
+                ),
+            )
         },
-        (.Int(_), .IntLit) => {
-            let bits = int_value(text) ?? return Err(cx.unimplemented("a large annotation number"))
-            constant(cx, .Int(IntValue { ty, bits }))
+        (.Int(_), .IntLit) => if int_value(text) is Some(bits) {
+            return Ok(Some(constant(cx, .Int(IntValue { ty, bits }))?))
         },
-        (.Int(_), .CharLit) => {
-            let Some(bits) = char_bits(text) else {
-                return Err(cx.unimplemented("an annotation text that is not plain"))
-            }
-            constant(cx, .Int(IntValue { ty, bits }))
+        (.Int(_), .CharLit) => if char_bits(text) is Some(bits) {
+            return Ok(Some(constant(cx, .Int(IntValue { ty, bits }))?))
         },
-        (.Bool, .BoolLit) => constant(cx, .Bool(text == "true")),
-        (.Bool, .Name) => constant(cx, .Bool(true)),
-        _ => Err(cx.unimplemented("an annotation argument that is not a literal")),
+        (.Bool, .BoolLit) => return Ok(Some(constant(cx, .Bool(text == "true"))?)),
+        _ => {},
     }
+    eval_arg(cx, owner_decl, syn, node, ty)
+}
+
+fn eval_arg(
+    @noescape cx: &mut Cx,
+    owner_decl: DeclId,
+    syn: Syntax,
+    node: Node,
+    ty: TypeId,
+) Stop!?ValueId {
+    let Some(offset) = syn.offset_in_item(node) else {
+        return Err(cx.ctx().bug("annotations: argument node outside its item"))
+    }
+    let done = check_typed_expression(cx.db(), .Decl(owner_decl), offset, ty, cx.evaluator())?
+    let Some(value) = done.value else {
+        cx.fail()
+        return Ok(None)
+    }
+    Ok(Some(value))
 }
 
 // The `Some`/`None` case of the option type `ty`.
