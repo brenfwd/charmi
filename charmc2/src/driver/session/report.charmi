@@ -27,6 +27,7 @@ import diag.place.DeclStart
 import diag.place.Locator
 import diag.sink.Finished
 import diag.sink.Sink
+import driver.session.attribute.Attributor
 import driver.session.sources.Sources
 import index.graph.ModuleGraph
 import index.resolved.ModuleId
@@ -45,10 +46,12 @@ pub const Report = linear struct {
     pub stats: Stats,
     /// The revision: 0 for the first load, one more for each `update`.
     pub revision: u32,
+    /// True when call-site attribution remapped at least one diagnostic through `Host.pending`.
+    pub attributed: bool,
 
     /// Frees the diagnostics.
     pub fn deinit(self: Report) void {
-        let Report { diagnostics, stats: _, revision: _ } = self
+        let Report { diagnostics, stats: _, revision: _, attributed: _ } = self
         diagnostics.deinit()
     }
 
@@ -126,7 +129,8 @@ pub const Found = struct {
 }
 
 /// Merges into `sink`, in one job on `pool`: the graph's problems `graph_buf` (consumed), each
-/// source's problems, the findings `extra` of a later stage, and every diagnostic of the engine's valid results.
+/// source's problems, the findings `extra` of a later stage, and every diagnostic of the engine's
+/// valid results.  Returns true when call-site attribution remapped any diagnostic.
 pub fn merge_revision(
     pool: &mut Pool,
     alloc: Allocator,
@@ -135,9 +139,10 @@ pub fn merge_revision(
     engine: &Engine(Host),
     sources: &Sources,
     by_key: &Map(Fingerprint, DeclId),
+    rank: []FileId,
     graph_buf: Buf,
     extra: &List(Found),
-) Stop!void {
+) Stop!bool {
     var modules = List(DeclId).init(alloc)
     defer modules.deinit()
     if sources.modules(&mut modules) is Err(stop) {
@@ -145,9 +150,18 @@ pub fn merge_revision(
         return Err(stop)
     }
     let order = &modules
-    pool.run(void, fn |sink, host, engine, sources, by_key, var graph_buf, order, extra, alloc| (
-        job: &Job,
-    ) Stop!void {
+    pool.run(bool, fn |
+        sink,
+        host,
+        engine,
+        sources,
+        by_key,
+        rank,
+        var graph_buf,
+        order,
+        extra,
+        alloc,
+    | (job: &Job) Stop!bool {
         let places = Places { host, job, by_key }
         sink.merge(graph_buf, dyn Locator(&places))?
         for module in order.as_slice() {
@@ -158,9 +172,16 @@ pub fn merge_revision(
             let Some(found) = extra.get(k) else { continue }
             sink.merge(found.buf(alloc), dyn Locator(&places))?
         }
-        engine.diagnostics(alloc, fn |sink, &places| (buf: Buf) Stop!void {
-            sink.merge(buf, dyn Locator(&places))
-        })
+        defer var attributor = Attributor.init(alloc, host, engine, rank)?
+        engine.diagnostics_by_node(alloc, fn |sink, &places, &mut attributor| (
+            slot: usize,
+            key_num: u32,
+            buf: Buf,
+        ) Stop!void {
+            attributor.process(slot, key_num, buf, sink, dyn Locator(&places))
+        })?
+        attributor.flush(sink, dyn Locator(&places))?
+        Ok(attributor.attributed)
     })
 }
 

@@ -59,6 +59,7 @@ import std.collections.Set
 import std.heap
 import types.facts.Table
 import types.key.FnRef
+import types.key.InstanceId
 import types.key.TypeId
 import types.key.ValueId
 
@@ -768,15 +769,30 @@ pub fn check_analyses(
     session.report_with(pool, &findings.items)
 }
 
-fn analyze_roots(
-    db: &Db(Host),
+/// Checks all reachable generic/function instances called from non-failed `roots` without running
+/// CIR analyses (used when checking already reported an error on a sibling root).
+pub fn check_reached_instances(
+    @noescape session: &mut Session,
+    pool: &mut Pool,
     roots: []Item,
-    findings: &mut Findings,
-    reuse: &Reuse,
     alloc: Allocator,
-) Stop!void {
-    var reached = Reached.init(alloc)
-    defer reached.deinit()
+) Stop!Report {
+    let engine = session.engine()
+    let host = session.host()
+    pool.run(void, fn |engine, &host, roots, alloc| (job: &Job) Stop!void {
+        let db = Db(Host).init(engine, &host, job)?
+        defer db.finish()
+        job.grow_stack_sized(OBJECT_STACK, void, fn |&db, roots, alloc| (_) Stop!void {
+            var reached = Reached.init(alloc)
+            defer reached.deinit()
+            _ = walk_reached(&db, roots, &mut reached)?
+            Ok()
+        })
+    })?
+    session.report(pool)
+}
+
+fn walk_reached(db: &Db(Host), roots: []Item, reached: &mut Reached) Stop!bool {
     var seen = Set(Item).init(db.ctx().alloc())
     defer seen.deinit()
     defer var facts = Table.init(db.ctx().alloc())
@@ -787,6 +803,7 @@ fn analyze_roots(
     for root in roots {
         if seen.insert(root)? { reached.items.push(root)? }
     }
+    var any_failed = false
     var next: usize = 0
     var next_table: usize = 0
     loop {
@@ -794,20 +811,78 @@ fn analyze_roots(
             let item = *(reached.items.get(next) ?? break)
             next += 1
             let code = db.get(Body, item)?
-            if code.failed { continue }
+            if code.failed {
+                any_failed = true
+                enqueue_pending_callees(db, item, &mut seen, reached)?
+                continue
+            }
             covered = grow_pool_facts(db, &mut facts, covered, db.ctx().alloc())?
             let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
             for function in code.functions {
-                enqueue_callees(db, &types, None, function, &mut seen, &mut reached, &mut wanted)?
+                enqueue_callees(db, &types, None, function, &mut seen, reached, &mut wanted)?
             }
         } else if next_table < wanted.len() {
             let pair = *(wanted.get(next_table) ?? break)
             next_table += 1
-            add_table(db, pair, &mut seen, &mut reached, &mut wanted)?
+            add_table(db, pair, &mut seen, reached, &mut wanted)?
         } else {
             break
         }
     }
+    Ok(any_failed)
+}
+
+// Enqueues generic/type-function instances recorded in `Host.pending` for a user caller whose own
+// body failed (for example after a failing type function), so sibling generic calls in that body
+// are still checked and attributed.  `std` callers are skipped: once a `std` guard fires C0005 its
+// internal callees need not be checked.
+fn enqueue_pending_callees(
+    db: &Db(Host),
+    caller: Item,
+    seen: &mut Set(Item),
+    out: &mut Reached,
+) Stop!void {
+    let host = db.host()
+    let caller_decl = match caller {
+        .Decl(decl) => decl,
+        .Instance(inst) => host.pool.instance_key(inst).template,
+    }
+    if is_std_decl(host, caller_decl) { return Ok() }
+    var ids = List(InstanceId).init(db.ctx().alloc())
+    defer ids.deinit()
+    host.pending.copy_callees(caller, &mut ids)?
+    for id in ids.as_slice() {
+        let template = host.pool.instance_key(id).template
+        if is_closure(db, template) { continue }
+        if host.decl_map.kind(template) != Some(.Fn) { continue }
+        if host.item(db.job(), template)? is None { continue }
+        if not db.get(Signature, DeclKey.from(template))?.has_body { continue }
+        let item = Item.Instance(id)
+        if seen.insert(item)? { out.items.push(item)? }
+    }
+    Ok()
+}
+
+fn is_std_decl(host: &Host, decl: DeclId) bool {
+    var at = decl
+    while host.decls.parent(at) is Some(up) { at = up }
+    host.symbols.text(host.decls.segment(at).name) == "std"
+}
+
+fn analyze_roots(
+    db: &Db(Host),
+    roots: []Item,
+    findings: &mut Findings,
+    reuse: &Reuse,
+    alloc: Allocator,
+) Stop!void {
+    var reached = Reached.init(alloc)
+    defer reached.deinit()
+    let any_failed = walk_reached(db, roots, &mut reached)?
+    if any_failed { return Ok() }
+    defer var facts = Table.init(db.ctx().alloc())
+    _ = grow_pool_facts(db, &mut facts, Covered.NONE, db.ctx().alloc())?
+    let host = db.host()
     var functions = List(&Function).init(db.ctx().alloc())
     defer functions.deinit()
     for item in reached.items.as_slice() {

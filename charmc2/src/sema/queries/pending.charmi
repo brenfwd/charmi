@@ -13,17 +13,39 @@
 
 import base.decl.DeclId
 import base.stop.Stop
+import diag.diagnostic.Pos
+import sema.queries.expansion.CallKey
 import sema.queries.key.Item
 import sema.tt.kit.add_tree
 import sema.tt.tree.Tree
+import source.files.FileId
 import std.mem
 import std.sync.Mutex
 import std.testing
 import types.facts.Capture
 import types.facts.ClosureShape
+import types.key.InstanceId
 import types.key.TypeId
 import types.key.ValueId
 import types.kit.Kit
+
+/// One place where `caller` instantiated a generic function or type function.
+pub const InstSite = struct {
+    /// The declaration or instance whose code made the instantiation.
+    pub caller: Item,
+    /// Where in `caller` the call or type expression was written.
+    pub at: Pos,
+}
+
+/// One place where `caller` invoked a macro expansion.
+pub const MacroSite = struct {
+    /// The declaration or instance whose code wrote the macro call.
+    pub caller: Item,
+    /// Where in `caller` the macro call was written.
+    pub at: Pos,
+    /// The file of the macro call's source tokens.
+    pub file: FileId,
+}
 
 // A closure type's shape with its captures owned.
 const Closure = struct {
@@ -32,27 +54,147 @@ const Closure = struct {
     function: ValueId,
 }
 
-/// The trees checked and not yet lowered, by item, and the shapes of the closure types the checks in
-/// flight made.  Shared by the workers (`&Pending`).
+/// The trees checked and not yet lowered, by item, the shapes of the closure types the checks in
+/// flight made, and the call sites that instantiated generic/type functions and macros (for C0005
+/// call-site attribution).  Shared by the workers (`&Pending`).
 pub const Pending = linear struct {
     alloc: Allocator,
     trees: Mutex(Map(Item, Tree)),
     closures: Mutex(Map(TypeId, Closure)),
+    sites: Mutex(Map(InstanceId, List(InstSite))),
+    macro_sites: Mutex(Map(CallKey, List(MacroSite))),
 
     /// An empty table whose index is allocated from `alloc`.
     pub fn init(alloc: Allocator) Pending {
         Pending {
             alloc,
             trees: Mutex(Map(Item, Tree)).init(Map(Item, Tree).init(alloc)),
-            closures: Mutex(Map(TypeId, Closure)).init(Map(TypeId, Closure).init(alloc))
+            closures: Mutex(Map(TypeId, Closure)).init(Map(TypeId, Closure).init(alloc)),
+            sites: Mutex(Map(InstanceId, List(InstSite))).init(
+                Map(InstanceId, List(InstSite)).init(alloc),
+            ),
+            macro_sites: Mutex(Map(CallKey, List(MacroSite))).init(
+                Map(CallKey, List(MacroSite)).init(alloc),
+            ),
         }
     }
 
     /// Frees the table and every tree in it.
     pub fn deinit(self: Pending) void {
-        let Pending { alloc: _, trees, closures } = self
+        let Pending { alloc: _, trees, closures, sites, macro_sites } = self
         free_all(trees.into_inner())
         free_closures(closures.into_inner())
+        free_sites(sites.into_inner())
+        free_macro_sites(macro_sites.into_inner())
+    }
+
+    /// Records that `caller` instantiated `callee` at `at`.
+    pub fn record_site(self: &Pending, callee: InstanceId, caller: Item, at: Pos) Stop!void {
+        var held = self.sites.lock()
+        defer held.unlock()
+        if held.get_mut().get_mut(&callee) is Some(list) {
+            for existing in list.as_slice() {
+                if existing.caller.eql(&caller) and existing.at == at { return Ok() }
+            }
+            list.push(InstSite { caller, at })?
+            return Ok()
+        }
+        var fresh = List(InstSite).init(self.alloc)
+        errdefer fresh.deinit()
+        fresh.push(InstSite { caller, at })?
+        if held.get_mut().insert(callee, fresh)? is Some(older) { older.deinit() }
+        Ok()
+    }
+
+    /// Appends every recorded instantiation site of `callee` to `out`.
+    pub fn copy_sites(self: &Pending, callee: InstanceId, out: &mut List(InstSite)) Stop!void {
+        var held = self.sites.lock()
+        defer held.unlock()
+        let Some(list) = held.get_mut().get(&callee) else { return Ok() }
+        out.extend_from_slice(list.as_slice())?
+        Ok()
+    }
+
+    /// Appends every `InstanceId` instantiated by `caller` to `out`.
+    pub fn copy_callees(self: &Pending, caller: Item, out: &mut List(InstanceId)) Stop!void {
+        var held = self.sites.lock()
+        defer held.unlock()
+        for (callee, list) in held.get_mut().iter() {
+            for site in list.as_slice() {
+                if site.caller.eql(&caller) {
+                    out.push(*callee)?
+                    break
+                }
+            }
+        }
+        Ok()
+    }
+
+    /// Records that `caller` invoked the macro expansion `key` at `at` in `file`.
+    pub fn record_macro_site(
+        self: &Pending,
+        key: CallKey,
+        caller: Item,
+        at: Pos,
+        file: FileId,
+    ) Stop!void {
+        var held = self.macro_sites.lock()
+        defer held.unlock()
+        if held.get_mut().get_mut(&key) is Some(list) {
+            for existing in list.as_slice() {
+                if existing.caller.eql(&caller) and existing.at == at and existing.file == file {
+                    return Ok()
+                }
+            }
+            list.push(MacroSite { caller, at, file })?
+            return Ok()
+        }
+        var fresh = List(MacroSite).init(self.alloc)
+        errdefer fresh.deinit()
+        fresh.push(MacroSite { caller, at, file })?
+        if held.get_mut().insert(key, fresh)? is Some(older) { older.deinit() }
+        Ok()
+    }
+
+    /// Appends every recorded call site of the macro expansion `key` to `out`.
+    pub fn copy_macro_sites(self: &Pending, key: CallKey, out: &mut List(MacroSite)) Stop!void {
+        var held = self.macro_sites.lock()
+        defer held.unlock()
+        let Some(list) = held.get_mut().get(&key) else { return Ok() }
+        out.extend_from_slice(list.as_slice())?
+        Ok()
+    }
+
+    /// Removes stale instantiation and macro call sites recorded by `caller` before it re-checks.
+    pub fn clear_caller(self: &Pending, caller: Item) void {
+        var held = self.sites.lock()
+        for (_, list) in held.get_mut().iter_mut() {
+            var keep: usize = 0
+            let len = list.len()
+            for i in 0..len {
+                let entry = *(list.get(i) ?? continue)
+                if not entry.caller.eql(&caller) {
+                    if list.get_mut(keep) is Some(dst) { *dst = entry }
+                    keep += 1
+                }
+            }
+            list.truncate(keep)
+        }
+        held.unlock()
+        var macros = self.macro_sites.lock()
+        for (_, list) in macros.get_mut().iter_mut() {
+            var keep: usize = 0
+            let len = list.len()
+            for i in 0..len {
+                let entry = *(list.get(i) ?? continue)
+                if not entry.caller.eql(&caller) {
+                    if list.get_mut(keep) is Some(dst) { *dst = entry }
+                    keep += 1
+                }
+            }
+            list.truncate(keep)
+        }
+        macros.unlock()
     }
 
     /// Records the shape of the closure type `ty` while its owner is still being checked: a query
@@ -150,6 +292,16 @@ fn free_closures(closures: Map(TypeId, Closure)) void {
 // Frees `trees` and the trees in it.
 fn free_all(trees: Map(Item, Tree)) void {
     let rest = for (_, tree) in trees.drain() { tree.deinit() }
+    rest.free_empty()
+}
+
+fn free_sites(sites: Map(InstanceId, List(InstSite))) void {
+    let rest = for (_, list) in sites.drain() { list.deinit() }
+    rest.free_empty()
+}
+
+fn free_macro_sites(sites: Map(CallKey, List(MacroSite))) void {
+    let rest = for (_, list) in sites.drain() { list.deinit() }
     rest.free_empty()
 }
 
