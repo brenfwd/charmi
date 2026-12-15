@@ -1,6 +1,6 @@
 // interp.freeze: from the memory of a finished evaluation to a value of the pool.
 //
-// Exports, each imported by name (`import interp.freeze.freeze`): `freeze`, `Frozen`.
+// Exports, each imported by name (`import interp.freeze.freeze`): `freeze`, `Frozen`, `Keep`.
 //
 // A value is frozen by its type: a scalar as its value, a struct, tuple, closure, array or
 // vector as an `Aggregate` of its parts (an array of `u8` as `Bytes`, a value without bytes as
@@ -21,7 +21,9 @@
 // name objects not frozen yet waits on a stack until they are.
 //
 // What a result may not hold is in `interp.trap.ResultFault`; each is reported for the whole
-// evaluation, not for a place in it.
+// evaluation, not for a place in it.  An argument of a call the host answers is frozen too, and
+// may point into the locals of a running frame (`Keep.Locals`): its bytes are copied now, as
+// `text.concat(out, &byte)` reads them, and the frame goes on.
 
 import base.ctx.Ctx
 import interp.arith
@@ -98,8 +100,9 @@ const Freezer = linear struct {
     // A walk met a pointer whose object is not frozen: its value is not to be interned.
     blocked: bool,
     fault: ?ResultFault,
+    keep: Keep,
 
-    fn init(alloc: Allocator) Freezer {
+    fn init(alloc: Allocator, keep: Keep) Freezer {
         Freezer {
             ranges: List(Range).init(alloc),
             index: Map(RangeKey, u32).init(alloc),
@@ -107,6 +110,7 @@ const Freezer = linear struct {
             collecting: true,
             blocked: false,
             fault: None,
+            keep,
         }
     }
 
@@ -116,6 +120,14 @@ const Freezer = linear struct {
         index.deinit()
         todo.deinit()
     }
+}
+
+/// Which objects a frozen value may point into besides the ones a result keeps.
+pub const Keep = enum {
+    /// A result: the heap, `@comptime_alloc` blocks and constants.
+    Result,
+    /// An argument of a host call: the locals of the running frames as well.
+    Locals,
 }
 
 // The value a walk gives where it may not intern.
@@ -128,10 +140,18 @@ pub const Frozen = enum {
 }
 
 /// The result of an evaluation as a value of the pool: the scalar `reg` when the result local
-/// is a register, else the bytes at the arena offset `at`.
-pub fn freeze(ctx: &Ctx, env: Env, image: &mut Image, ty: TypeId, reg: ?Reg, at: u64) Halt!Frozen {
+/// is a register, else the bytes at the arena offset `at`; `keep` says which objects it may point into.
+pub fn freeze(
+    ctx: &Ctx,
+    env: Env,
+    image: &mut Image,
+    ty: TypeId,
+    reg: ?Reg,
+    at: u64,
+    keep: Keep,
+) Halt!Frozen {
     if env.types.is_linear(ctx, ty)? { return Ok(.Refused(.Linear)) }
-    var f = Freezer.init(ctx.alloc())
+    var f = Freezer.init(ctx.alloc(), keep)
     let done = settle(ctx, env, image, &mut f, ty, reg, at)
     let fault = f.fault
     f.deinit()
@@ -497,7 +517,10 @@ fn range_of(
         return Ok(None)
     }
     let inside = addr >= object.addr and addr - object.addr + size <= object.size
-    let kept = object.kind == .Heap or object.kind == .Comptime or object.kind == .Constant
+    let kept = object.kind == .Heap or
+        object.kind == .Comptime or
+        object.kind == .Constant or
+        (f.keep == .Locals and object.kind == .Local)
     if not inside or not kept {
         _ = refuse(f, .Dangling)
         return Ok(None)
