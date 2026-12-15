@@ -57,4 +57,3 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "an `@send` or `@sync` condition that needs evaluating": not handled yet (attrs); owner: `sema/decl`.
 - "the layout of a type parameter in a generic's pre-check": not handled yet (layout); owner: `sema/decl`.
 - "the methods of a method family": not handled yet (members, sig); owner: `sema/decl`.
-- "the scale of a unit": not handled yet (distinct); owner: `sema/decl`.
