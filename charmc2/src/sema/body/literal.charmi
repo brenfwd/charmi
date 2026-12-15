@@ -33,9 +33,11 @@ import cir.inst.BorrowKind
 import diag.diagnostic.Pos
 import diag.diagnostic.formatted_message
 import index.entry.Vis
+import sema.body.access.use_site
 import sema.body.access.use_site_at
 import sema.body.block.type_of
 import sema.body.block.with_default
+import sema.body.call.segments_of
 import sema.body.enum_literal.enum_literal_value
 import sema.body.enum_literal.wants_enum_literal
 import sema.body.generic_call.frozen_slice
@@ -59,6 +61,8 @@ import sema.queries.signature.Signature
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.resolve.member.view_order
 import sema.resolve.near.Nearest
+import sema.resolve.path.follow
+import sema.resolve.path.path as resolve_path
 import sema.resolve.report.REFLECTION_HELP
 import sema.resolve.visible.field_visible
 import sema.resolve.visible.module_of
@@ -109,13 +113,17 @@ pub fn token_symbol(cx: &Cx, tok: Tok) Stop!Sym {
 }
 
 /// The type that the base of the field expression `at` names, with the token of the name after
-/// it: `E` in `E.V`, a name that is no local and whose declaration is a type, or `Self` (the type the
-/// member is written in).  `None` for a field of a value.
+/// it: `E` in `E.V`, a name that is no local and whose declaration is a type, `Self`, or a dotted
+/// path that names a type (`parse.Error`, `Lexer.next.Error`, `m.E`).  `None` for a field of a value.
 pub fn type_base(@noescape cx: &mut Cx, at: Node) Stop!?(TypeId, Tok) {
     let syn = cx.source().syntax
     let Some(view) = FieldView.from(syn, at) else { return Ok(None) }
     let name = view.name()
     let Some(base) = view.base() else { return Ok(None) }
+    if syn.kind(base) == .Field {
+        let Some(ty) = field_type_path(cx, base)? else { return Ok(None) }
+        return Ok(Some((ty, name)))
+    }
     if syn.kind(base) != .Name or cx.binding(base) is Some(_) { return Ok(None) }
     if syn.token_text(syn.main_token(base)) == "Self" {
         let ty = type_of(cx, base)?
@@ -126,6 +134,29 @@ pub fn type_base(@noescape cx: &mut Cx, at: Node) Stop!?(TypeId, Tok) {
     let .Decl(decl) = cx.lookup(module, sym)? else { return Ok(None) }
     let Some(ty) = declared_type(cx.db(), decl)? else { return Ok(None) }
     Ok(Some((ty, name)))
+}
+
+/// The type named by the dotted path `at` (`parse.Error`, `Self.next.Error`, `m.f.Error`),
+/// or `None` when `at` does not resolve to a type.
+pub fn field_type_path(@noescape cx: &mut Cx, at: Node) Stop!?TypeId {
+    defer var names = List(Sym).init(cx.scratch())
+    defer var nodes = List(Node).init(cx.scratch())
+    if not segments_of(cx, at, &mut names, &mut nodes)? { return Ok(None) }
+    let Some(first) = nodes.get(0) else { return Ok(None) }
+    let site = use_site(cx)
+    let syn = cx.source().syntax
+    let reached = if syn.token_text(syn.main_token(*first)) == "Self" {
+        let ty = type_of(cx, *first)?
+        if ty == ERROR { return Ok(None) }
+        follow(cx.db(), &site, .Type(ty), names.as_slice(), 1)?
+    } else {
+        resolve_path(cx.db(), &site, names.as_slice())?
+    }
+    match reached {
+        .Type(ty) => Ok(Some(ty)),
+        .Meaning(.Decl(decl)) => declared_type(cx.db(), decl),
+        .Meaning(_) | .Member(_, _) | .Stuck(_, _) => Ok(None),
+    }
 }
 
 // The type `want` asks for, its options taken off: what a literal is built as before `convert`
@@ -1053,11 +1084,11 @@ fn default_bound_const(@noescape cx: &mut Cx, at: Node, sym: Sym, want: Expect) 
     Ok(None)
 }
 
-// The enum `want` asks for, through its options.
+// The enum or error set `want` asks for, through its options.
 fn enum_of(cx: &Cx, want: Expect) ?TypeId {
     let ty = wanted(cx, want)?
     let .Nominal(nominal) = cx.pool().type_key(ty) else { return None }
-    if nominal.kind == .Enum { Some(ty) } else { None }
+    if nominal.kind == .Enum or nominal.kind == .ErrorSet { Some(ty) } else { None }
 }
 
 // T0002: `.V` where no enum is expected.

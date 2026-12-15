@@ -37,6 +37,9 @@ import diag.codes.Code
 import diag.diagnostic.Builder
 import diag.diagnostic.formatted_message
 import index.entry.Vis
+import index.scope.ItemScopes
+import index.scope.LocalId as ScopeLocal
+import index.scope.LocalKind
 import sema.builtin.attributes.Place
 import sema.decl.attrs.Said
 import sema.decl.attrs.Spot
@@ -70,6 +73,7 @@ import sema.queries.type_of_decl.FieldInfo
 import sema.queries.type_of_decl.TypeDecl
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
+import sema.tyexpr.site.FixedLocal
 import sema.tyexpr.site.Site
 import sema.tyexpr.walk.type_of_syntax
 import std.str.fmt
@@ -94,6 +98,7 @@ import types.key.NominalKey
 import types.key.NominalKind
 import types.key.SELF
 import types.key.TypeId
+import types.key.ValueId
 
 /// What the nominal type `key` is made of.
 pub fn type_of_decl(db: &Db(Host), key: &TypeKey) Stop!TypeDecl {
@@ -245,6 +250,10 @@ fn build(
     // A type function's parameters are locals of its item: its fields name them.
     let scopes = written.index.scopes(written.source.item)
     let in_function = db.host().decl_map.kind(written.decl) is Some(.Fn | .LocalConst)
+    defer var fixed_locals = List(FixedLocal).init(db.ctx().alloc())
+    if in_function and nominal.args.len > 0 {
+        collect_fixed_locals(db, written, inner.core, &scopes, nominal.args, &mut fixed_locals)?
+    }
     let site = Site {
         syntax: written.source,
         module: written.module,
@@ -252,11 +261,71 @@ fn build(
         generics: &[],
         env,
         uses: if in_function { Some(&scopes) } else { None },
-        fixed: &[],
+        fixed: fixed_locals.as_slice(),
         outer: &[],
     }
     let parts = parts_of(db, written, &site, kind, inner.core, said, name, out)?
     assemble(db, written, kind, inner, parts, said, out)
+}
+
+// Pairs captured local variables of type `type` referenced in `body` with trailing values appended
+// to `nominal.args` by `MakeNominal` when a type function computes a field's type in a local.
+fn collect_fixed_locals(
+    db: &Db(Host),
+    written: &Written,
+    body: Node,
+    scopes: &ItemScopes,
+    args: []ValueId,
+    out: &mut List(FixedLocal),
+) Stop!void {
+    let syn = written.syn()
+    let alloc = db.ctx().alloc()
+    let ct_count = count_comptime_locals(scopes)
+    if args.len <= ct_count { return Ok() }
+    defer var captured = List(ScopeLocal).init(alloc)
+    defer var stack = List(Node).init(alloc)
+    stack.push(body)?
+    while stack.pop() is Some(cur) {
+        if syn.kind(cur) == .Name {
+            record_fixed_name(syn, scopes, cur, &mut captured)?
+            continue
+        }
+        push_children_rev(alloc, syn, cur, &mut stack)?
+    }
+    let pool = db.host().pool
+    for (i, id) in captured.as_slice().enumerate() {
+        let Some(val) = args.get(ct_count + i) else { break }
+        if pool.value_key(*val) is .Type(ty) { out.push(FixedLocal { local: id, ty })? }
+    }
+    Ok()
+}
+
+fn count_comptime_locals(scopes: &ItemScopes) usize {
+    var count: usize = 0
+    for local in scopes.locals { if local.kind == LocalKind.ComptimeParam { count += 1 } }
+    count
+}
+
+fn record_fixed_name(
+    syn: Syntax,
+    scopes: &ItemScopes,
+    cur: Node,
+    out: &mut List(ScopeLocal),
+) Stop!void {
+    let Some(off) = syn.offset_in_item(cur) else { return Ok() }
+    let Some(id) = scopes.binding(off) ?? None else { return Ok() }
+    let kind = scopes.local(id).kind
+    if kind == LocalKind.ComptimeParam or kind == LocalKind.LocalConst { return Ok() }
+    for prev in out.as_slice() { if prev == id { return Ok() } }
+    Ok(out.push(id)?)
+}
+
+fn push_children_rev(alloc: Allocator, syn: Syntax, cur: Node, stack: &mut List(Node)) Stop!void {
+    defer var kids = List(Node).init(alloc)
+    for child in syn.children(cur) { kids.push(child)? }
+    for child in syn.list(cur) { kids.push(child)? }
+    while kids.pop() is Some(child) { stack.push(child)? }
+    Ok()
 }
 
 // The type from its parts: the member table, the marks and the destructuring visibility.  Apart
