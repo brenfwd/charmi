@@ -23,6 +23,7 @@ import base.decl.DeclId
 import base.stop.Stop
 import base.sym.Sym
 import cir.inst.BorrowKind
+import cir.inst.SpawnKind
 import diag.diagnostic.Pos
 import diag.diagnostic.formatted_message
 import sema.body.access.require_mutable_call
@@ -61,6 +62,7 @@ import sema.ctx.expect.Expect
 import sema.ctx.expect.Mode
 import sema.ctx.expect.Why
 import sema.decl.attrs.intrinsic_of
+import sema.decl.attrs.thread_spawn_of
 import sema.queries.const_value.ConstKey
 import sema.queries.const_value.ConstValue
 import sema.queries.host.Host
@@ -75,6 +77,7 @@ import sema.tt.node.Callee
 import sema.tt.node.Const
 import sema.tt.node.Convert
 import sema.tt.node.Load
+import sema.tt.node.Spawn
 import sema.tt.node.Use
 import syntax.tree.Node
 import types.key.COMPTIME_FLOAT
@@ -485,10 +488,11 @@ pub fn finish_call(
     defer var guards = List(NodeId).init(cx.scratch())
     let offset: usize = if receiver is Some(_) { 1 } else { 0 }
     guard_operands(cx, site.at, site.args, offset, &mut nodes, &mut guards)?
+    let spawn = spawn_for_call(cx, callee, formals, offset, nodes.as_slice())?
     var made = cx.node(result, site.at, .Call(Call {
         callee,
         args: nodes.as_slice(),
-        spawn: None
+        spawn
     }))?
     if guards.len() > 0 {
         made = cx.node(result, site.at, .Block(Block {
@@ -498,6 +502,42 @@ pub fn finish_call(
         }))?
     }
     cx.convert(made, want)
+}
+
+// Attaches `Spawn` metadata to a call of a `@thread_spawn` function when the closure argument
+// is a closure literal defined in this tree.
+fn spawn_for_call(
+    @noescape cx: &Cx,
+    callee: Callee,
+    formals: []Formal,
+    offset: usize,
+    nodes: []NodeId,
+) Stop!?Spawn {
+    let Callee.Fn(value) = callee else { return Ok(None) }
+    let .Fn(fn_val) = cx.pool().value_key(value) else { return Ok(None) }
+    let decl = match fn_val.target {
+        .Decl(decl) => decl,
+        .Instance(instance) => cx.pool().instance_key(instance).template,
+    }
+    let Some(attr) = thread_spawn_of(cx.db(), decl)? else { return Ok(None) }
+    var closure_idx: ?u32 = None
+    var stack_idx: ?u32 = None
+    for (i, formal) in formals.enumerate() {
+        let Some(sym) = formal.name else { continue }
+        if sym == attr.closure { closure_idx = Some((offset + i).truncate(u32)) }
+        if sym == attr.stack { stack_idx = Some((offset + i).truncate(u32)) }
+    }
+    let Some(closure) = closure_idx else { return Ok(None) }
+    let Some(closure_node) = nodes.get(closure as usize) else { return Ok(None) }
+    var ty = cx.tree().ty(*closure_node)
+    if cx.pool().type_key(ty) is .Ref(r) { ty = r.to }
+    if cx.tree().closure_body(ty) is None { return Ok(None) }
+    let kind = match attr.kind {
+        .Thread => SpawnKind.Thread,
+        .Scoped => SpawnKind.Scoped,
+        .Fiber => SpawnKind.Fiber,
+    }
+    Ok(Some(Spawn { kind, stack: stack_idx ?? closure, closure }))
 }
 
 /// Checks every written argument of `site` against `formals` in order, pushing the nodes; the

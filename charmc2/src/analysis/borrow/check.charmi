@@ -40,6 +40,7 @@ import cir.ids.BlockId
 import cir.ids.InstId
 import cir.ids.LocalId
 import cir.ids.PlaceId
+import cir.inst.Call
 import cir.inst.Inst
 import cir.inst.Operand
 import cir.types.Types
@@ -209,9 +210,11 @@ pub fn check_after(
     pass: &mut Pass,
     id: InstId,
     inst: &Inst,
+    before: &Fact,
     fact: &Fact,
     live: &BitSet,
 ) Stop!void {
+    if inst is .Call(call) { self_reference_call(scope, pass, id, call, before, fact)? }
     let dst = inst.dst()
     let dead = if *inst is .StorageDead(local) { Some(local) } else { None }
     var touched = false
@@ -528,13 +531,70 @@ fn self_reference(
     dst: PlaceId,
     before: &Fact,
 ) Stop!void {
-    let source = if inst is .Assign(v) { v.src } else { return Ok() }
     let target = scope.function.place(dst)
     if target.path.len == 0 { return Ok() }
     defer var value = Loanset.init(scope.ctx.alloc())
-    scope.tables().operand(before, &source, &mut value)?
+    match *inst {
+        .Assign(v) => scope.tables().operand(before, &v.src, &mut value)?,
+        .Aggregate(v) => {
+            for arg in v.args { scope.tables().operand(before, &arg, &mut value)? }
+        },
+        .Ref(_) | .Slice(_) => {
+            if scope.setup.loans.of_inst(id) is Some(loan) { value.push(loan)? }
+        },
+        _ => return Ok(),
+    }
+    _ = check_self_ref_loans(scope, pass, id, dst, value.as_slice())
+    Ok()
+}
+
+// `B0101` when a call stores a borrow of memory into the value that memory is part of
+// (e.g. `set(&mut self.data, &self.path)`).
+fn self_reference_call(
+    scope: &Scope,
+    pass: &mut Pass,
+    id: InstId,
+    call: &Call,
+    before: &Fact,
+    after: &Fact,
+) Stop!void {
+    defer var arg_loans = Loanset.init(scope.ctx.alloc())
+    defer var targets = List(u32).init(scope.ctx.alloc())
+    defer var held = Loanset.init(scope.ctx.alloc())
+    let tables = scope.tables()
+    for arg in call.args {
+        arg_loans.clear()
+        tables.operand(before, &arg, &mut arg_loans)?
+        for arg_loan in arg_loans.as_slice() {
+            let entry = scope.setup.loans.get(arg_loan)
+            if entry.kind == .Shared { continue }
+            let borrowed = entry.borrowed() ?? continue
+            let dst = borrowed.place
+            if scope.function.place(dst).path.len == 0 { continue }
+            targets.clear()
+            let _ = tables.targets(before, &[arg_loan], &mut targets)?
+            for target in targets.as_slice() {
+                held.clear()
+                after.held(target, &mut held)?
+                if check_self_ref_loans(scope, pass, id, dst, held.as_slice()) {
+                    return Ok()
+                }
+            }
+        }
+    }
+    Ok()
+}
+
+fn check_self_ref_loans(
+    scope: &Scope,
+    pass: &mut Pass,
+    id: InstId,
+    dst: PlaceId,
+    loans: []LoanId,
+) bool {
+    let target = scope.function.place(dst)
     let places = &scope.setup.places
-    for loan in value.as_slice() {
+    for loan in loans {
         let stored = scope.setup.loans.get(loan)
         let borrowed = stored.borrowed() ?? continue
         let place = borrowed.place
@@ -542,9 +602,9 @@ fn self_reference(
         if places.pointers(place) != places.pointers(dst) { continue }
         if not same_base(scope, place, dst) { continue }
         pass.reporter.self_reference(place, borrowed.inst, pass.reporter.inst_pos(id), target.local)
-        return Ok()
+        return true
     }
-    Ok()
+    false
 }
 
 // True when `a` and `b` take the same steps up to and including the last step of `b` that goes

@@ -28,6 +28,7 @@ import base.stop.Stop
 import cir.func.Function
 import cir.ids.BlockId
 import cir.ids.InstId
+import cir.ids.LocalId
 import cir.ids.PlaceId
 import cir.inst.Aggregate
 import cir.inst.Assign
@@ -54,6 +55,7 @@ import cir.side.Defers
 import cir.types.Types
 import cir.typing
 import types.key.TypeId
+import types.key.VOID
 
 /// The per-function tables the problem is built from.
 // True when reading `place` (of type `found`) can carry a borrow.  A raw pointer field of an
@@ -430,6 +432,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 return fact.add(holder, loans)
             }
             if loans.len == 0 { return Ok() }
+            if self.setup.places.through_raw(dst) { fact.add(holder, loans)? }
             defer var targets = List(u32).init(self.ctx.alloc())
             let _ = self.tables().place_targets(fact, dst, &mut targets)?
             for target in targets.as_slice() { fact.add(target, loans)? }
@@ -538,7 +541,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
                     }
                 },
             }
-            self.spawned(fact, v, &args)?
+            self.spawned(fact, v, &args, out)?
             normalize(out)
             Ok()
         }
@@ -582,10 +585,10 @@ pub fn Holds(comptime E: BorrowEnv) type {
             out: &mut Loanset,
         ) Stop!void {
             if flow.rule == .ByType {
-                self.type_based_arg(fact, v, args, k, args.both(k), out)?
+                self.type_based_arg(fact, v, args, k, args.both(k), false, out)?
             } else if flow.kept.own {
                 let loans = args.by_reach(k, true, flow.kept.deep)
-                self.type_based_arg(fact, v, args, k, loans, out)?
+                self.type_based_arg(fact, v, args, k, loans, args.count() > 1, out)?
             } else if flow.kept.deep {
                 self.type_based_deep(fact, v, args, k, args.deep(k), out)?
             }
@@ -637,7 +640,31 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 }
             }
             normalize(&mut stored)
-            self.store_through(fact, args.own(into), stored.as_slice())
+            self.store_through(fact, args.own(into), stored.as_slice())?
+            defer var deep_mut = Loanset.init(self.ctx.alloc())
+            for loan in args.deep(into) {
+                if self.deep_writable_target(loan)? { deep_mut.push(loan)? }
+            }
+            if deep_mut.len() > 0 {
+                self.store_through(fact, deep_mut.as_slice(), stored.as_slice())?
+            }
+            Ok()
+        }
+
+        // True when a deep loan behind a receiver argument can be written through (mutable borrow,
+        // interior-mutable target, or parameter of a receiving type).
+        fn deep_writable_target(self: &mut Self, loan: LoanId) Stop!bool {
+            let found = self.setup.loans.get(loan)
+            if found.kind != .Shared { return Ok(true) }
+            if found.borrowed() is Some(borrowed) {
+                let ty = self.place_type(borrowed.place) ?? return Ok(false)
+                return self.shapes.holds(self.ctx, self.types, ty, .InteriorMut)
+            }
+            if found.source is .Own(index) | .Deep(index) {
+                let param = LocalId.try_from(index) ?? return Ok(false)
+                return Ok(self.receiving_type(self.function.local(param).ty)? is Some(_))
+            }
+            Ok(false)
         }
 
         // Appends every loan in `loans` whose referent type can live in a value of `holder_ty`.
@@ -702,7 +729,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
         ) Stop!void {
             for k in 0..args.count() {
                 if self.promised(sig, k) { continue }
-                self.type_based_arg(fact, v, args, k, args.both(k), out)?
+                self.type_based_arg(fact, v, args, k, args.both(k), false, out)?
                 // An extern callee (no body) may stash its argument globally (4.4); Charmi `fn`
                 // values and `dyn` views can only route borrows through their result or receivers.
                 if v.callee is .Direct(_) { self.keep_params(fact, args.both(k))? }
@@ -768,6 +795,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
             args: &ArgSets,
             k: usize,
             loans: []LoanId,
+            self_ok: bool,
             out: &mut Loanset,
         ) Stop!void {
             if loans.len == 0 { return Ok() }
@@ -776,7 +804,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 if self.fits(result, arg_ty)? { out.extend_from_slice(loans)? }
             }
             for j in 0..args.count() {
-                if j == k { continue }
+                if j == k and not self_ok { continue }
                 let receiver = self.receiving(v.args.get(j) ?? continue)? ?? continue
                 if self.fits(receiver, arg_ty)? { self.store_through(fact, args.own(j), loans)? }
             }
@@ -787,6 +815,10 @@ pub fn Holds(comptime E: BorrowEnv) type {
         // a mutable view itself.
         fn receiving(self: &mut Self, operand: &Operand) Stop!?TypeId {
             let ty = self.operand_type(operand) ?? return Ok(None)
+            self.receiving_type(ty)
+        }
+
+        fn receiving_type(self: &mut Self, ty: TypeId) Stop!?TypeId {
             if self.types.key(ty) is .Ref(reference) and not reference.exclusive {
                 let changed = self.shapes.holds(self.ctx, self.types, reference.to, .InteriorMut)?
                 return Ok(if changed { Some(reference.to) } else { None })
@@ -802,17 +834,27 @@ pub fn Holds(comptime E: BorrowEnv) type {
         }
 
         // A call that starts a thread or a fiber (7.4): a scope's spawn keeps the closure's
-        // loans in its receiver; a plain thread keeps them beyond the function.
-        fn spawned(self: &mut Self, fact: &mut Fact, v: &Call, args: &ArgSets) Stop!void {
+        // loans in its receiver (or in its returned handle when non-void); a plain thread keeps
+        // them beyond the function.
+        fn spawned(
+            self: &mut Self,
+            fact: &mut Fact,
+            v: &Call,
+            args: &ArgSets,
+            out: &mut Loanset,
+        ) Stop!void {
             let spawn = v.spawn ?? return Ok()
             match spawn.kind {
                 .Thread => {
                     for k in 0..args.count() { fact.add(self.holders.kept(), args.both(k))? }
                 },
                 .Scoped | .Fiber => {
-                    if v.dst is Some(_) { return Ok() }
-                    for k in 1..args.count() {
-                        self.store_through(fact, args.own(0), args.both(k))?
+                    if v.dst is Some(dst) and self.place_type(dst) is Some(ty) and ty != VOID {
+                        for k in 1..args.count() { out.extend_from_slice(args.both(k))? }
+                    } else {
+                        for k in 1..args.count() {
+                            self.store_through(fact, args.own(0), args.both(k))?
+                        }
                     }
                 },
             }
