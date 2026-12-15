@@ -48,6 +48,9 @@ import sema.body.generic_args.names_a_type
 import sema.body.generic_args.param_name
 import sema.body.generic_args.report_conflict
 import sema.body.generic_args.report_literal
+import sema.body.generic_deferred.LaterArg
+import sema.body.generic_deferred.call_deferred
+import sema.body.generic_deferred.param_names_deferred
 import sema.body.impl_fn.fn_type_with_result
 import sema.body.impl_fn.resolve_impl_result
 import sema.body.macro_body.in_compile_time_fn
@@ -77,7 +80,6 @@ import sema.queries.instance.Instance
 import sema.queries.instance.InstanceSig
 import sema.queries.key.DeclKey
 import sema.queries.key.InstanceKey
-import sema.queries.signature.FnSig
 import sema.queries.signature.Param
 import sema.queries.signature.Signature
 import sema.tt.ids.NodeId
@@ -91,11 +93,9 @@ import syntax.view.ParamView
 import types.key.COMPTIME_FLOAT
 import types.key.COMPTIME_INT
 import types.key.ERROR
-import types.key.FnKey
 import types.key.FnValue
 import types.key.InstanceId
 import types.key.InstanceKey as PoolInstanceKey
-import types.key.Param as FnParam
 import types.key.SliceValue
 import types.key.TYPE
 import types.key.TypeId
@@ -112,6 +112,8 @@ const Planned = struct {
     checked: List(NodeId),
     /// A compile-time argument is a value only the run knows: the call is made by the interpreter.
     deferred: bool,
+    /// Compile-time parameters deferred to the interpreter, with their written argument nodes.
+    later_args: List(LaterArg),
 
     fn init(alloc: Allocator) Planned {
         Planned {
@@ -119,25 +121,32 @@ const Planned = struct {
             enclosing: 0,
             runtime: List(Node).init(alloc),
             checked: List(NodeId).init(alloc),
-            deferred: false
+            deferred: false,
+            later_args: List(LaterArg).init(alloc)
         }
     }
 
     // Notes the argument of one compile-time parameter; false when it failed.
-    fn record(self: &mut Planned, given: Given) Stop!bool {
+    fn record(self: &mut Planned, @noescape cx: &mut Cx, i: usize, given: Given) Stop!bool {
         match given {
             .Known(value) => self.values.push(value)?,
-            .Later => { self.deferred = true },
+            .Later(arg) => {
+                let host = cx.host()
+                self.deferred = true
+                self.values.push(host.pool.intern_value(cx.ctx(), host.decls, .Type(ERROR))?)?
+                self.later_args.push(LaterArg { param: i, arg })?
+            },
             .Failed => return Ok(false),
         }
         Ok(true)
     }
 
     fn deinit(self: Planned) void {
-        let Planned { values, enclosing: _, runtime, checked, deferred: _ } = self
+        let Planned { values, enclosing: _, runtime, checked, deferred: _, later_args } = self
         values.deinit()
         runtime.deinit()
         checked.deinit()
+        later_args.deinit()
     }
 }
 
@@ -183,7 +192,9 @@ pub fn generic_call(
         omitted(cx, &site, &mut plan)?
     }
     if not planned { return cx.error_node(at) }
-    if plan.deferred { return call_deferred(cx, &site, &plan, want) }
+    if plan.deferred {
+        return call_deferred(cx, &site, plan.values.as_slice(), plan.later_args.as_slice(), want)
+    }
     call_instance(cx, &site, &plan, want)
 }
 
@@ -344,7 +355,7 @@ fn explicit(@noescape cx: &mut Cx, site: &Site, plan: &mut Planned) Stop!bool {
                         None => Given.Failed,
                     },
                 }
-                if not plan.record(given)? { failed = true }
+                if not plan.record(cx, i, given)? { failed = true }
             },
         }
     }
@@ -394,7 +405,7 @@ fn explicit_without_bounds(@noescape cx: &mut Cx, site: &Site, plan: &mut Planne
             .Runtime => plan.runtime.push(arg)?,
             _ => {
                 let given = argument_value(cx, site, i, kind, arg, later, plan)?
-                if not plan.record(given)? { failed = true }
+                if not plan.record(cx, i, given)? { failed = true }
             },
         }
     }
@@ -522,8 +533,8 @@ fn before_type(
 const Given = enum {
     /// A value.
     Known(ValueId),
-    /// A value of the macro's run.
-    Later,
+    /// A value of the macro's run, with its written argument node.
+    Later(Node),
     /// A report was made.
     Failed,
 }
@@ -554,6 +565,9 @@ fn argument_value(
             let at = i + site.skip
             let needed = plan.enclosing + comptime_before(site, i)
             if plan.values.len() < needed { return Ok(.Failed) }
+            if plan.deferred and param_names_deferred(cx, site, plan.later_args.as_slice(), i)? {
+                return Ok(.Later(arg))
+            }
             let ty = comptime_param_type(cx.db(), site.decl, plan.values.as_slice(), at)?
             if ty == ERROR { return Ok(.Failed) }
             if cx.pool().type_key(ty) is .Nominal(n) and n.kind == .Interface {
@@ -587,7 +601,7 @@ fn value_argument(@noescape cx: &mut Cx, arg: Node, ty: TypeId, later: bool) Sto
     if cx.tree().ty(node) == ERROR { return Ok(.Failed) }
     if cx.tree().node(node) is .Const(c) { return Ok(.Known(c.value)) }
     if frozen_slice(cx, node)? is Some(slice) { return Ok(.Known(slice)) }
-    if later { return Ok(.Later) }
+    if later { return Ok(.Later(arg)) }
     if in_macro_body(cx)? {
         return Err(cx.unimplemented("compile-time functions called with a macro's values"))
     }
@@ -742,7 +756,7 @@ fn partial_explicit(
         let kind = *(site.kinds.get(i) ?? return Ok(false))
         let arg = *(site.args.get(i) ?? return Ok(false))
         let val = argument_value(cx, site, i, kind, arg, later, plan)?
-        if not plan.record(val)? { failed = true }
+        if not plan.record(cx, i, val)? { failed = true }
     }
     if failed { return Ok(false) }
     omitted_from(cx, site, given, plan)
@@ -1102,14 +1116,14 @@ fn plan_omitted(
         if kind is .Value(_) and fixed.get(written) is Some(given) {
             written += 1
             seen += 1
-            if not plan.record(*given)? { return Ok(false) }
+            if not plan.record(cx, i, *given)? { return Ok(false) }
             continue
         }
         if kind is .Dependent and dep_args.get(dep_at) is Some(arg) {
             dep_at += 1
             seen += 1
             let given = argument_value(cx, site, i, .Dependent, *arg, later, plan)?
-            if not plan.record(given)? { return Ok(false) }
+            if not plan.record(cx, i, given)? { return Ok(false) }
             continue
         }
         let ty = *(inferred.get(seen)
@@ -1352,85 +1366,4 @@ fn instance_target(
         return Ok(None)
     }
     Ok(Some((ty, resolved)))
-}
-
-// The call of the template itself, its compile-time arguments among the ordinary ones: a macro body
-// passes on values only its run knows, so the interpreter names the instance when it reaches the
-// call (`interp.host.Callee.Template`, `QueryHost.instance`).  Every parameter is written and the
-// signature is known without the compile-time values; the callee is the template's own function
-// reference, whose `fn` type has all the parameters.  Precedent: Zig's generic calls instantiated
-// during comptime evaluation, rustc's late-bound const arguments.
-fn call_deferred(@noescape cx: &mut Cx, site: &Site, plan: &Planned, want: Expect) Stop!NodeId {
-    let sig = cx.db().get(Signature, DeclKey.from(site.decl))?
-    let result = sig.result ?? return Err(cx.unimplemented("deferred calls with a computed result"))
-    if site.args.len != site.params.len {
-        return Err(cx.unimplemented("deferred calls with parameters left to defaults"))
-    }
-    defer var formals = List(Formal).init(cx.scratch())
-    defer var checked = List(NodeId).init(cx.scratch())
-    let function = deferred_function(cx, site, sig, plan, result, &mut formals)?
-    check_deferred_arguments(cx, site, &formals, &mut checked)?
-    let call = CallSite {
-        at: site.at,
-        shown: site.shown,
-        args: site.args,
-        owner: Some(site.decl),
-        variadic: false,
-        checked: checked.as_slice()
-    }
-    finish_call(cx, &call, formals.as_slice(), None, .Fn(function), result, want)
-}
-
-// The function reference of the template itself, typed by all its parameters; its formals into `out`.
-fn deferred_function(
-    @noescape cx: &mut Cx,
-    site: &Site,
-    sig: &FnSig,
-    plan: &Planned,
-    result: TypeId,
-    out: &mut List(Formal),
-) Stop!ValueId {
-    defer var params = List(FnParam).init(cx.scratch())
-    for (i, param) in site.params.enumerate() {
-        let ty = param.ty
-            ?? comptime_param_type(cx.db(), site.decl, plan.values.as_slice(), i + site.skip)?
-        params.push(FnParam { ty, escape: param.escape })?
-        out.push(Formal {
-            ty,
-            name: param.name,
-            has_default: param.has_default,
-            index: i.truncate(u32)
-        })?
-    }
-    let host = cx.host()
-    let key = FnKey { params: params.as_slice(), result, conv: sig.conv, variadic: false }
-    let ty = host.pool.intern_type(cx.ctx(), host.decls, .Fn(key))?
-    host.pool.intern_value(cx.ctx(), host.decls, .Fn(FnValue { ty, target: .Decl(site.decl) }))
-}
-
-// Every argument of a deferred call as a node.  The compile-time ones were checked to find that
-// the run must give them (and reported then); checking them again makes their nodes.
-fn check_deferred_arguments(
-    @noescape cx: &mut Cx,
-    site: &Site,
-    formals: &List(Formal),
-    out: &mut List(NodeId),
-) Stop!void {
-    for (i, formal) in formals.as_slice().enumerate() {
-        let arg = site.args.get(i)
-            ?? return Err(cx.ctx().bug("sema.body.generic_call: a deferred call's argument"))
-        if formal.ty == TYPE {
-            if uses_local(cx, *arg)? {
-                out.push(argument(cx, *arg, Expect.init(TYPE, Why.rule(.Arg)))?)?
-            } else {
-                let held = type_of(cx, *arg)?
-                let host = cx.host()
-                let value = host.pool.intern_value(cx.ctx(), host.decls, .Type(held))?
-                out.push(cx.node(TYPE, *arg, .Const(Const { value, decl: None }))?)?
-            }
-        } else {
-            out.push(argument(cx, *arg, Expect.init(formal.ty, Why.rule(.Arg)))?)?
-        }
-    }
-    Ok()
 }
