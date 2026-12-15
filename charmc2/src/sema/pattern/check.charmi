@@ -72,6 +72,7 @@ import types.key.SOME_CASE
 import types.key.TypeId
 import types.key.U8
 import types.key.ValueId
+import types.key.ValueKey
 
 /// The most nested patterns the checker follows.
 const NESTING: u32 = 32
@@ -188,6 +189,7 @@ fn name_pattern(
     mode: BindMode,
 ) Deep!PatId {
     if cx.declared(node) is None {
+        if repeated_name(cx, names, node, ty, mode)? is Some(pat) { return Ok(pat) }
         // `None` and its kin are uses of a built-in, not bindings.
         return through_references(cx, names, node, ty, mode)
     }
@@ -249,6 +251,58 @@ fn var_pattern(
     bind_name(cx, names, node, ty, mode, true)
 }
 
+// The pattern for a name another alternative of an `|` bound already: the same tree local.
+// `None` when the name at `node` is no such name.
+fn repeated_name(
+    @noescape cx: &mut Cx,
+    names: &mut List(scope.LocalId),
+    node: Node,
+    ty: TypeId,
+    mode: BindMode,
+) Stop!?PatId {
+    let Some(index_local) = cx.local_of(node) else { return Ok(None) }
+    let Some(.Local(existing)) = cx.binding(node) else { return Ok(None) }
+    let name = cx.source().scopes.local(index_local).name
+    if names.contains(&index_local) {
+        duplicate_binding(cx, node, name)?
+        return Ok(Some(cx.pat(ty, node, Pat.Error)?))
+    }
+    let effective = effective_mode(cx, ty, mode)?
+    let bound = bound_type(cx, ty, effective)?
+    if cx.tree().local(existing).ty != bound {
+        let message = formatted_message(
+            cx.scratch(),
+            fmt("`{}` has another type in this alternative", cx.ctx().symbols.text(name)),
+        )
+        invalid(
+            cx,
+            node,
+            message,
+            "bound with a different type",
+            Some("every alternative of a pattern binds a name with the same type"),
+        )?
+        return Ok(Some(cx.pat(ty, node, Pat.Error)?))
+    }
+    names.push(index_local)?
+    Ok(Some(cx.pat(ty, node, Pat.Bind(Bind { local: existing, mode: effective }))?))
+}
+
+fn duplicate_binding(@noescape cx: &mut Cx, node: Node, name: Sym) Stop!void {
+    let message = formatted_message(
+        cx.scratch(),
+        fmt("`{}` is bound more than once in the same pattern", cx.ctx().symbols.text(name)),
+    )
+    invalid(
+        cx,
+        node,
+        message,
+        "bound again here",
+        Some(
+            "give each binding in a pattern its own name, or write `_` for a value you do not need",
+        ),
+    )
+}
+
 // The binding of the name at `node`.
 fn bind_name(
     @noescape cx: &mut Cx,
@@ -264,22 +318,7 @@ fn bind_name(
     }
     let declared = *cx.source().scopes.local(index_local)
     if names.contains(&index_local) {
-        let message = formatted_message(
-            cx.scratch(),
-            fmt(
-                "`{}` is bound more than once in the same pattern",
-                cx.ctx().symbols.text(declared.name),
-            ),
-        )
-        invalid(
-            cx,
-            node,
-            message,
-            "bound again here",
-            Some(
-                "give each binding in a pattern its own name, or write `_` for a value you do not need",
-            ),
-        )?
+        duplicate_binding(cx, node, declared.name)?
         return Ok(cx.pat(ty, node, Pat.Error)?)
     }
     names.push(index_local)?
@@ -338,14 +377,44 @@ fn or_pattern(
     mode: BindMode,
 ) Deep!PatId {
     defer var alts = List(PatId).init(cx.scratch())
-    defer var sets = List(usize).init(cx.scratch())
+    defer var first = List(scope.LocalId).init(cx.scratch())
     defer var flat = List(Node).init(cx.scratch())
     flatten(cx, node, &mut flat)?
+    // Each alternative binds from the names before the `|`; the first one sets the names the rest
+    // must bind.
+    let before = names.len()
     for alt in flat.as_slice() {
-        sets.push(names.len())?
+        while names.len() > before { _ = names.pop() }
         alts.push(pattern(cx, names, alt, ty, mode)?)?
+        if alts.len() == 1 {
+            first.extend_from_slice(names.as_slice().slice(before, names.len()) ?? &[])?
+        } else if not binds_same(
+            names.as_slice().slice(before, names.len()) ?? &[],
+            first.as_slice(),
+        ) {
+            invalid(
+                cx,
+                alt,
+                "this alternative does not bind the same names as the first",
+                "binds different names",
+                Some("bind the same names in every alternative of a pattern, or none"),
+            )?
+        }
     }
+    while names.len() > before { _ = names.pop() }
+    names.extend_from_slice(first.as_slice())?
     Ok(cx.pat(ty, node, Pat.Or(alts.as_slice()))?)
+}
+
+// Whether `bound` holds the same locals as `expected`, in any order.
+fn binds_same(bound: []scope.LocalId, expected: []scope.LocalId) bool {
+    if bound.len != expected.len { return false }
+    for local in bound {
+        var found = false
+        for other in expected { found = found or other == local }
+        if not found { return false }
+    }
+    true
 }
 
 /// The alternatives of `a | b | c`, in order (the node itself when it is not an `|`).
@@ -704,6 +773,11 @@ fn names_type(@noescape cx: &mut Cx, base: ?Node, ty: TypeId) Stop!bool {
     let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(false) }
     if syn.kind(at) == .Field { return names_in_module(cx, at, nominal.decl) }
     if syn.kind(at) != .Name { return Ok(false) }
+    // A local bound to the type (`const S = StepOf(C, X)`, then `S.Item(x)`).
+    if cx.binding(at) is Some(.Const(value)) {
+        let ValueKey.Type(held) = cx.host().pool.value_key(value) else { return Ok(false) }
+        return Ok(held == ty)
+    }
     let sym = cx.ctx().symbols.intern(syn.token_text(syn.main_token(at)))?
     if sym == SELF_TYPE { return Ok(Some(nominal.decl) == type_around(cx)) }
     let module = cx.module_of(syn.main_token(at))?

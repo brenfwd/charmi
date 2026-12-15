@@ -1,7 +1,7 @@
 // backend.lir.lower_wide: 128-bit integers.
 //
 // Exports, each imported by name (`import backend.lir.lower_wide.binary`): `unary`, `binary`,
-// `resize`, `to_range`; for the lowering alone.
+// `resize`, `to_range`, `int_op`; for the lowering alone.
 //
 // A 128-bit integer is two 64-bit words, the low one first (10.4, little-endian targets).  Sums
 // and differences chain `add_carry` and `sub_borrow`; a product is the low product, `umulh`, and
@@ -28,6 +28,7 @@ import backend.lir.lower.Named
 import backend.lir.lower_call
 import backend.lir.lower_check
 import backend.lir.lower_checked
+import backend.lir.lower_intrinsic
 import backend.lir.lower_mem
 import backend.lir.lower_mem.Val
 import backend.lir.lower_ops
@@ -39,6 +40,7 @@ import cir.ids.PlaceId
 import cir.inst.Binary
 import cir.inst.BinaryOp as CirBinaryOp
 import cir.inst.Cast
+import cir.inst.Intrinsic
 import cir.inst.ObligationKind
 import cir.inst.Operand
 import cir.inst.Unary
@@ -483,4 +485,150 @@ fn divide(l: &mut Lower, ctx: &Ctx, v: &Binary, ty: TypeId, signed: bool) Stop!v
     let named = Named { name: ctx.symbols.intern(name)?, linkage: .Foreign }
     let to = lower_mem.dest(l, ctx, v.dst)? ?? return Ok()
     lower_call.call_values(l, ctx, named, fn_ty, &[a, b], to)
+}
+
+// -- the integer methods ------------------------------------------------------------------
+
+// The words of the lowest and the highest value of a 128-bit integer.
+fn lowest_words(l: &mut Lower, signed: bool) Stop!Words {
+    let high = if signed { i64.MIN } else { 0 }
+    Ok(Words { low: l.b.iconst(.I64, 0)?, high: l.b.iconst(.I64, high)? })
+}
+
+fn highest_words(l: &mut Lower, signed: bool) Stop!Words {
+    let high = if signed { i64.MAX } else { -1 }
+    Ok(Words { low: l.b.iconst(.I64, -1)?, high: l.b.iconst(.I64, high)? })
+}
+
+// What a saturating sum (`add`) or difference of `a` and another value stops at: the bottom when
+// `a` is negative, else the top; an unsigned difference stops at 0.
+fn sum_bound(l: &mut Lower, add: bool, signed: bool, a: Words) Stop!Words {
+    if signed { return choose(l, negative(l, a)?, lowest_words(l, true)?, highest_words(l, true)?) }
+    if add { highest_words(l, false) } else { lowest_words(l, false) }
+}
+
+// 1 when the signed 128-bit `a` is negative.
+fn negative(l: &mut Lower, a: Words) Stop!VReg { l.b.cmp_set(.I8, .Slt, a.high, .Imm(0)) }
+
+// 1 when the sum (`add`) or difference `result` of `a` and `b` did not fit.
+fn overflowed_sum(
+    l: &mut Lower,
+    add: bool,
+    a: Words,
+    b: Words,
+    result: Words,
+    signed: bool,
+) Stop!VReg {
+    if signed {
+        let sign = lower_checked.overflow_sign(l, add, a.high, b.high, result.high)?
+        return l.b.cmp_set(.I8, .Slt, sign, .Imm(0))
+    }
+    if add { less(l, result, a, false) } else { less(l, a, b, false) }
+}
+
+// The product of two unsigned values, and 1 when it did not fit in 128 bits: a high word in both
+// operands, a cross product past 64 bits, or a carry out of adding the parts.
+fn unsigned_product(l: &mut Lower, a: Words, b: Words) Stop!(Words, VReg) {
+    let a_high = l.b.cmp_set(.I8, .Ne, a.high, .Imm(0))?
+    let b_high = l.b.cmp_set(.I8, .Ne, b.high, .Imm(0))?
+    let both = l.b.binary(.And, a_high, .Reg(b_high))?
+    let wide_a = l.b.binary(.Umulh, a.high, .Reg(b.low))?
+    let wide_b = l.b.binary(.Umulh, a.low, .Reg(b.high))?
+    let past_a = l.b.cmp_set(.I8, .Ne, wide_a, .Imm(0))?
+    let past_b = l.b.cmp_set(.I8, .Ne, wide_b, .Imm(0))?
+    let cross_a = l.b.binary(.Mul, a.low, .Reg(b.high))?
+    let cross_b = l.b.binary(.Mul, a.high, .Reg(b.low))?
+    let middle = l.b.binary(.Add, cross_a, .Reg(cross_b))?
+    let carried_middle = l.b.cmp_set(.I8, .Ult, middle, .Reg(cross_a))?
+    let low = l.b.binary(.Mul, a.low, .Reg(b.low))?
+    let carried = l.b.binary(.Umulh, a.low, .Reg(b.low))?
+    let high = l.b.binary(.Add, carried, .Reg(middle))?
+    let carried_high = l.b.cmp_set(.I8, .Ult, high, .Reg(carried))?
+    var flag = l.b.binary(.Or, both, .Reg(past_a))?
+    flag = l.b.binary(.Or, flag, .Reg(past_b))?
+    flag = l.b.binary(.Or, flag, .Reg(carried_middle))?
+    flag = l.b.binary(.Or, flag, .Reg(carried_high))?
+    Ok((Words { low, high }, flag))
+}
+
+// 0 - `a`.
+fn negated(l: &mut Lower, a: Words) Stop!Words {
+    let zero = l.b.iconst(.I64, 0)?
+    chained(l, .SubBorrow, Words { low: zero, high: zero }, a)
+}
+
+// The wrapped product of `a` and `b`, 1 when it did not fit, and 1 when it is negative.  A signed
+// product multiplies the magnitudes as unsigned values; they must stay below 2^127 (2^127
+// itself when the product is negative), and the sign is put back.
+fn product(l: &mut Lower, a: Words, b: Words, signed: bool) Stop!(Words, VReg, VReg) {
+    if not signed {
+        let (result, flag) = unsigned_product(l, a, b)?
+        return Ok((result, flag, l.b.iconst(.I8, 0)?))
+    }
+    let a_negative = negative(l, a)?
+    let b_negative = negative(l, b)?
+    let sign = l.b.binary(.Xor, a_negative, .Reg(b_negative))?
+    let a_magnitude = choose(l, a_negative, negated(l, a)?, a)?
+    let b_magnitude = choose(l, b_negative, negated(l, b)?, b)?
+    let (magnitude, wrapped) = unsigned_product(l, a_magnitude, b_magnitude)?
+    let top = l.b.cmp_set(.I8, .Slt, magnitude.high, .Imm(0))?
+    let low_zero = l.b.cmp_set(.I8, .Eq, magnitude.low, .Imm(0))?
+    let lowest_high = l.b.iconst(.I64, i64.MIN)?
+    let high_lowest = l.b.cmp_set(.I8, .Eq, magnitude.high, .Reg(lowest_high))?
+    let at_lowest = l.b.binary(.And, low_zero, .Reg(high_lowest))?
+    let allowed = l.b.binary(.And, sign, .Reg(at_lowest))?
+    let not_allowed = l.b.binary(.Xor, allowed, .Imm(1))?
+    let past = l.b.binary(.And, top, .Reg(not_allowed))?
+    let flag = l.b.binary(.Or, wrapped, .Reg(past))?
+    Ok((choose(l, sign, negated(l, magnitude)?, magnitude)?, flag, sign))
+}
+
+/// Lowers an integer method of CIR's second intrinsic table on 128-bit integers.
+pub fn int_op(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let a_operand = lower_intrinsic.arg(ctx, v, 0)?
+    let signed = signed_of(l, ctx, lower_mem.operand_type(l, ctx, a_operand)?)?
+    let a = words(l, ctx, a_operand)?
+    let b = words(l, ctx, lower_intrinsic.arg(ctx, v, 1)?)?
+    let out = lower_intrinsic.dst(ctx, v)?
+    match v.op {
+        .IntAddUnchecked => store_words(l, ctx, out, chained(l, .AddCarry, a, b)?),
+        .IntSubUnchecked => store_words(l, ctx, out, chained(l, .SubBorrow, a, b)?),
+        .IntMulUnchecked => store_words(l, ctx, out, multiply(l, a, b)?),
+        .IntMin | .IntMax => {
+            let below = less(l, a, b, signed)?
+            let (then, otherwise) = if v.op == .IntMin { (a, b) } else { (b, a) }
+            store_words(l, ctx, out, choose(l, below, then, otherwise)?)
+        },
+        .IntCheckedAdd | .IntCheckedSub | .IntSaturatingAdd | .IntSaturatingSub => {
+            let add = v.op == .IntCheckedAdd or v.op == .IntSaturatingAdd
+            let result = chained(l, if add { CarryOp.AddCarry } else { CarryOp.SubBorrow }, a, b)?
+            let flag = overflowed_sum(l, add, a, b, result, signed)?
+            if v.op == .IntCheckedAdd or v.op == .IntCheckedSub {
+                return stored_option(l, ctx, out, result, flag)
+            }
+            let past = sum_bound(l, add, signed, a)?
+            store_words(l, ctx, out, choose(l, flag, past, result)?)
+        },
+        .IntCheckedMul | .IntSaturatingMul => {
+            let (result, flag, negative_product) = product(l, a, b, signed)?
+            if v.op == .IntCheckedMul { return stored_option(l, ctx, out, result, flag) }
+            let past = if signed {
+                choose(l, negative_product, lowest_words(l, true)?, highest_words(l, true)?)?
+            } else {
+                highest_words(l, false)?
+            }
+            store_words(l, ctx, out, choose(l, flag, past, result)?)
+        },
+        .IntCheckedDiv | .IntCheckedRem => Err(
+            ctx.unimplemented("lir.lower: a checked 128-bit division or remainder"),
+        ),
+        _ => Err(ctx.bug("lir.lower: an intrinsic that is no integer method")),
+    }
+}
+
+// Writes `Some(result)`, or `None` when `flag` is 1, to the option `out`.
+fn stored_option(l: &mut Lower, ctx: &Ctx, out: PlaceId, result: Words, flag: VReg) Stop!void {
+    let payload = lower_checked.write_tag(l, ctx, out, flag)?
+    l.b.store(.I64, payload, .Reg(result.low))?
+    l.b.store(.I64, lower_mem.plus(l, payload, HIGH_OFFSET)?, .Reg(result.high))
 }

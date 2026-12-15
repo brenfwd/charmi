@@ -486,3 +486,29 @@ whole-result and nested `@from` lifts.  `diag`, `source` (but P0001) and `jobs` 
 | free `error.Name` | not reproduced inside charmc2 (every use is `Err(error.X)`); the oracle gives T0002 without a context |
 | bare variant before a closure | the `generic_call.check_before_closure` stub is not hit by any charmc2 source so far |
 | `Str == "lit"` | fixed: `Str` is exempt from the own-`eql` rule (the oracle accepts it) and a literal beside a `Str` converts (`ops.str_peers`) |
+
+## rw-sw14: jobs and cir to the back end
+
+Fixed, each with a test (`driver/build/compile_test` / `build_test`, `analysis/ranges/terms`):
+- The "native back end for a generic instance" stop was a missing instance: `T.variants[0].payload` as a type argument
+  failed silently (`block.is_value_path` walks field and index chains; `place.element_place` folds a constant slice read
+  in a region).  The object phase now says `an instance the program calls has no code` (a bug), not a stub.
+- `(if a {1} else {0}) + (if b {1} else {0})` takes the wanted number type (`ops.shared_result`).
+- `T.has("eql")` is false for the derived `eql` and true for a field (`reflect.declares`).
+- `row.annotation(A)` on `std.meta` field and variant rows (`body/annotations.charmi`), literal arguments only.
+- A pattern `S.Item(x)` names a variant of a local `const S = F(..)`; a name an `|` alternative binds again is the same
+  local (types must agree), and alternatives must bind the same names (`pattern/check`).
+- A struct holding a linear field derives its release without being declared `linear` (4.9), so `defer var` of it works.
+- A copy beside a mutable borrow of another field of the same object is not B0003 (`lower/walk.apart`).
+- `u64.MAX.shl_wrapping(n)`: an integer limit is its own type as a method receiver (`Expect.stored`).
+- 128-bit `checked_*`, `saturating_*`, `min`, `max` and the unchecked sums (`lir/lower_wide.int_op`); the checked division
+  and remainder of 128-bit values still stop as not implemented.
+- The range analysis' copy-mirroring of keys grew exponentially (`Keys.mirror`): bounded by `PATH_STEPS`, no duplicates.
+
+Stops now:
+
+| dir | stop |
+|---|---|
+| `jobs` | P0001 range proofs (`jobserver.charmi:85`, `std/mem.charmi:183`; rw-sw11b) and L0204 at `jobserver_test.charmi:181` (`errdefer foreign.close()`: examine) |
+| `cir` | front end clean; `charmc test` of `inst.charmi` and `parse.charmi` still grows to 8 GiB in `analysis.flow.solve` / `Fact.join_diffs` (the range solver; rw-sw11b) |
+| `annotation` | literal arguments only: a non-literal argument, a field with a default, `of_type` / `of_field` rows (no host answer) and enum-literal arguments (`std.wire`) are not implemented |

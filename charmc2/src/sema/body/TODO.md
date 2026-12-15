@@ -418,3 +418,11 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "variants and associated items on a value": not handled yet (method); owner: `sema/body`.
 - "a test with a parameter of no known type": not handled yet (job); owner: `sema/body`.
 - "`expect` without std.testing in the program": not handled yet (expect: N0001 at the keyword, specification 7.5); owner: `sema/body`.
+- "an annotation type that is not a struct": not handled yet (annotations); owner: `sema/body`.
+- "an annotation argument that fills no field": not handled yet (annotations); owner: `sema/body`.
+- "an annotation argument beyond its fields": not handled yet (annotations); owner: `sema/body`.
+- "an annotation field with a default": not handled yet (annotations); owner: `sema/body`.
+- "an annotation without a field that has no default": not handled yet (annotations); owner: `sema/body`.
+- "an annotation text that is not plain": not handled yet (annotations); owner: `sema/body`.
+- "a large annotation number": not handled yet (annotations); owner: `sema/body`.
+- "an annotation argument that is not a literal": not handled yet (annotations); owner: `sema/body`.

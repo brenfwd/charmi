@@ -142,3 +142,4 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "lir.lower: a 128-bit product that traps": not handled yet (lower_wide); owner: `backend/lir`.
 - "lir.lower: an enum's number as a 128-bit integer": not handled yet (lower_wide); owner: `backend/lir`.
 - "the native back end for a target with 32-bit pointers": not handled yet (lower); owner: `backend/lir`.
+- "lir.lower: a checked 128-bit division or remainder": not handled yet (`lower_wide.int_op`); owner: `backend/lir`.
