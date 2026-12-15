@@ -58,6 +58,7 @@ import sema.closure.literal.closure_against
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
+import sema.generic.infer.Inference
 import sema.generic.infer.Source
 import sema.generic.infer.TypeParams
 import sema.generic.infer.infer_types
@@ -115,6 +116,8 @@ const Kind = enum {
 // The arguments of an instance and the written arguments that go to its run-time parameters.
 const Planned = struct {
     values: List(ValueId),
+    /// The leading entries in `values` that belong to enclosing type functions.
+    enclosing: usize,
     /// The written run-time arguments, in order.
     runtime: List(Node),
     /// Those of them already checked (the omitted form).
@@ -125,6 +128,7 @@ const Planned = struct {
     fn init(alloc: Allocator) Planned {
         Planned {
             values: List(ValueId).init(alloc),
+            enclosing: 0,
             runtime: List(Node).init(alloc),
             checked: List(NodeId).init(alloc),
             deferred: false
@@ -142,7 +146,7 @@ const Planned = struct {
     }
 
     fn deinit(self: Planned) void {
-        let Planned { values, runtime, checked, deferred: _ } = self
+        let Planned { values, enclosing: _, runtime, checked, deferred: _ } = self
         values.deinit()
         runtime.deinit()
         checked.deinit()
@@ -178,6 +182,7 @@ pub fn generic_call(
     }
     defer var plan = Planned.init(site.alloc)
     if not enclosing_arguments(cx, &site, receiver, owner, &mut plan)? { return cx.error_node(at) }
+    plan.enclosing = plan.values.len()
     let planned = if is_explicit(cx, &site)? {
         if is_without_bounds(cx, &site)? {
             explicit_without_bounds(cx, &site, &mut plan)?
@@ -565,13 +570,34 @@ fn bound_closure(@noescape cx: &mut Cx, site: &Site, bound: usize, plan: &mut Pl
                 if not check_before_closure(cx, site, bound, j, plan)? {
                     return cx.error_node(site.at)
                 }
-                return omitted_argument(cx, site, plan.values.as_slice(), runtime, arg, None)
+                return omitted_argument(
+                    cx,
+                    site,
+                    bound,
+                    plan.enclosing,
+                    plan.values.as_slice(),
+                    &[],
+                    &[],
+                    runtime,
+                    arg,
+                    None,
+                )
             }
             runtime += 1
         }
         written += 1
     }
     Err(cx.ctx().bug("sema.body.generic_call: a closure bound that types no parameter"))
+}
+
+// How many compile-time parameters `site` has before parameter index `until`.
+fn comptime_before(site: &Site, until: usize) usize {
+    var count: usize = 0
+    for (k, kind) in site.kinds.enumerate() {
+        if k >= until { break }
+        if not (kind is .Runtime) { count += 1 }
+    }
+    count
 }
 
 // Checks the written arguments of the run-time parameters before parameter `until`, pushing them
@@ -591,7 +617,15 @@ fn check_before_closure(
         let arg = *(site.args.get(written) ?? return Ok(true))
         written += 1
         if not (kind is .Runtime) { continue }
-        let known = before_type(cx, site, bound, m, runtime, plan.values.as_slice())?
+        let known = before_type(
+            cx,
+            site,
+            plan.enclosing,
+            bound,
+            m,
+            runtime,
+            plan.values.as_slice(),
+        )?
         runtime += 1
         if known is None and is_untyped(cx, arg) {
             return Err(
@@ -613,18 +647,21 @@ fn check_before_closure(
 fn before_type(
     @noescape cx: &mut Cx,
     site: &Site,
+    enclosing: usize,
     bound: usize,
     m: usize,
     n: usize,
     values: []ValueId,
 ) Stop!?TypeId {
     if independent_type(site, n) is Some(ty) { return Ok(Some(ty)) }
-    var after: usize = 0
-    for k in m..bound {
-        if site.kinds.get(k) is Some(kind) and not (*kind is .Runtime) { after += 1 }
+    if m > bound {
+        for k in bound..m {
+            if site.kinds.get(k) is Some(kind) and not (*kind is .Runtime) { return Ok(None) }
+        }
     }
-    if after > values.len { return Ok(None) }
-    let known = values.slice(0, values.len - after) ?? return Ok(None)
+    let needed = enclosing + comptime_before(site, m)
+    if values.len < needed { return Ok(None) }
+    let known = values.slice(0, needed) ?? return Ok(None)
     let ty = comptime_param_type(cx.db(), site.decl, known, m + site.skip)?
     Ok(if ty == ERROR { None } else { Some(ty) })
 }
@@ -660,6 +697,8 @@ fn argument_value(
         .Value(ty) => value_argument(cx, arg, ty, later),
         .Dependent => {
             let at = i + site.skip
+            let needed = plan.enclosing + comptime_before(site, i)
+            if plan.values.len() < needed { return Ok(.Failed) }
             let ty = comptime_param_type(cx.db(), site.decl, plan.values.as_slice(), at)?
             if ty == ERROR { return Ok(.Failed) }
             if cx.pool().type_key(ty) is .Nominal(n) and n.kind == .Interface {
@@ -919,7 +958,18 @@ fn omitted_from(
             types.push(None)?
             continue
         }
-        let node = omitted_argument(cx, site, plan.values.as_slice(), types.len(), arg, known)?
+        let node = omitted_argument(
+            cx,
+            site,
+            explicit_prefix,
+            plan.enclosing,
+            plan.values.as_slice(),
+            fixed.as_slice(),
+            types.as_slice(),
+            types.len(),
+            arg,
+            known,
+        )?
         let ty = cx.tree().ty(node)
         if ty == ERROR { return Ok(false) }
         plan.checked.push(node)?
@@ -936,15 +986,27 @@ fn omitted_from(
 fn omitted_argument(
     @noescape cx: &mut Cx,
     site: &Site,
+    explicit_prefix: usize,
+    enclosing: usize,
     values: []ValueId,
+    fixed: []Given,
+    types: []?TypeId,
     n: usize,
     arg: Node,
     known: ?TypeId,
 ) Stop!NodeId {
     if cx.source().syntax.kind(arg) == .Closure {
-        if closure_bound_type(cx, site, values, n)? is Some(fn_type) {
-            return closure_against(cx, arg, Some(fn_type))
-        }
+        let bound_ty = closure_bound_type(
+            cx,
+            site,
+            explicit_prefix,
+            enclosing,
+            values,
+            fixed,
+            types,
+            n,
+        )?
+        if bound_ty is Some(fn_type) { return closure_against(cx, arg, Some(fn_type)) }
     }
     let want = if known is Some(ty) { Expect.init(ty, Why.rule(.Arg)) } else { Expect.infer() }
     argument(cx, arg, want)
@@ -981,12 +1043,16 @@ fn independent_type(site: &Site, n: usize) ?TypeId {
 }
 
 // The `fn` type of the closure bound of the `n`th run-time parameter, when it has one.  A bound that
-// names a type parameter of the enclosing type (`comptime F: fn(&T) bool`) is read with the arguments
-// known so far, `values`.
+// names an earlier compile-time parameter (`comptime F: fn(&T) bool`) is read with the enclosing
+// arguments, explicit prefix, `fixed` value arguments, and type parameters inferred from `types` so far.
 fn closure_bound_type(
     @noescape cx: &mut Cx,
     site: &Site,
+    explicit_prefix: usize,
+    enclosing: usize,
     values: []ValueId,
+    fixed: []Given,
+    types: []?TypeId,
     n: usize,
 ) Stop!?TypeId {
     var seen: usize = 0
@@ -999,10 +1065,84 @@ fn closure_bound_type(
         let bound = closure_bound_of(cx.db(), site.decl, i + site.skip)? ?? return Ok(None)
         let param = site.params.get(bound - site.skip) ?? return Ok(None)
         if param.ty is Some(_) { return Ok(param.ty) }
-        let read = comptime_param_type(cx.db(), site.decl, values, bound)?
+        defer var known = List(ValueId).init(site.alloc)
+        if not closure_known_values(
+            cx,
+            site,
+            explicit_prefix,
+            enclosing,
+            values,
+            fixed,
+            types,
+            bound,
+            &mut known,
+        )? {
+            return Ok(None)
+        }
+        let read = comptime_param_type(cx.db(), site.decl, known.as_slice(), bound)?
         return Ok(if read == ERROR { None } else { Some(read) })
     }
     Ok(None)
+}
+
+// Fills `out` with the compile-time arguments before parameter `bound` (the enclosing type function's
+// first, then the call's own up to `bound`).  Returns false when any required argument before `bound`
+// is not yet known (e.g. a type parameter not yet inferred from earlier arguments).
+fn closure_known_values(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    explicit_prefix: usize,
+    enclosing: usize,
+    values: []ValueId,
+    fixed: []Given,
+    types: []?TypeId,
+    bound: usize,
+    out: &mut List(ValueId),
+) Stop!bool {
+    let target = bound - site.skip
+    let needed = enclosing + comptime_before(site, target)
+    if target <= explicit_prefix {
+        if values.len < needed { return Ok(false) }
+        out.extend_from_slice(values.slice(0, needed) ?? return Ok(false))?
+        return Ok(true)
+    }
+    let prefix = enclosing + comptime_before(site, explicit_prefix)
+    if values.len < prefix { return Ok(false) }
+    out.extend_from_slice(values.slice(0, prefix) ?? return Ok(false))?
+    defer var inferred = List(?TypeId).init(site.alloc)
+    if types.len > 0 {
+        let .Types(found) = run_inference(cx, site, types)? else { return Ok(false) }
+        inferred.extend_from_slice(found)?
+    }
+    let host = cx.host()
+    var ct_idx: usize = 0
+    var val_idx: usize = 0
+    for (k, kind) in site.kinds.enumerate() {
+        if k >= target { break }
+        if kind is .Runtime { continue }
+        if k < explicit_prefix {
+            if kind is .Value(_) { val_idx += 1 }
+            ct_idx += 1
+            continue
+        }
+        match kind {
+            .Type | .Bounded(_) => {
+                let Some(slot) = inferred.as_slice().get(ct_idx) else { return Ok(false) }
+                let Some(ty) = *slot else { return Ok(false) }
+                out.push(host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?)?
+            },
+            .Value(_) => {
+                let Some(given) = fixed.get(val_idx) else { return Ok(false) }
+                val_idx += 1
+                let .Known(val) = *given else { return Ok(false) }
+                out.push(val)?
+            },
+            .Dependent => return Ok(false),
+            .Runtime => {},
+        }
+        ct_idx += 1
+    }
+    Ok(out.len() == needed)
 }
 
 // Whether `arg` has no type of its own: the built-in `None` written by name, or a shorthand `.Name`.
@@ -1019,13 +1159,8 @@ fn is_untyped(@noescape cx: &mut Cx, arg: Node) bool {
         syn.token_text(syn.main_token(arg)) == "None"
 }
 
-// The inference over the argument types into `out`; false after a report.
-fn read_types(
-    @noescape cx: &mut Cx,
-    site: &Site,
-    types: []?TypeId,
-    out: &mut List(?TypeId),
-) Stop!bool {
+// Runs `infer_types` over `types` without reporting diagnostics.
+fn run_inference(@noescape cx: &mut Cx, site: &Site, types: []?TypeId) Stop!Inference {
     let db = cx.db()
     let host = cx.host()
     let found = syntax_of(db, site.decl)?
@@ -1054,7 +1189,17 @@ fn read_types(
         }
     }
     let params = TypeParams { syn, names: names.as_slice(), written: written.as_slice() }
-    match infer_types(site.alloc, host.pool, &params, types)? {
+    infer_types(site.alloc, host.pool, &params, types)
+}
+
+// The inference over the argument types into `out`; false after a report.
+fn read_types(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    types: []?TypeId,
+    out: &mut List(?TypeId),
+) Stop!bool {
+    match run_inference(cx, site, types)? {
         .Types(found) => {
             out.extend_from_slice(found)?
             Ok(true)
