@@ -13,10 +13,14 @@ import base.ctx.Ctx
 import base.stop.Stop
 import cir.inst.BinaryOp
 import cir.inst.UnaryOp
+import interp.arith
 import interp.arith.Failed
 import interp.repr.Env
+import interp.repr.Scalar
 import types.key.BigValue
+import types.key.COMPTIME_FLOAT
 import types.key.COMPTIME_INT
+import types.key.FloatValue
 import types.key.IntValue
 import types.key.ValueId
 
@@ -35,11 +39,25 @@ const Num = enum {
 
 // The shift amounts a `comptime_int` of 128 bits can take.
 const MAX_SHIFT: i128 = 127
+const F64_SCALAR: Scalar = Scalar { kind: .F64, bytes: 8 }
 
 /// `a op b` for the handles `a` and `b`: integers of `comptime_int`, or the other compile-time
 /// values, which only compare for equality.
 pub fn binary(ctx: &Ctx, env: Env, op: BinaryOp, a: u128, b: u128) Stop!Outcome {
-    // The other handles (types, floats, code) are interned too: equal values are equal handles.
+    if (read_float(env, a), read_float(env, b)) is (Some(fa), Some(fb)) {
+        if op.is_comparison() {
+            return Ok(
+                .Bits(if arith.compare(op, F64_SCALAR, fa as u128, fb as u128) { 1 } else { 0 }),
+            )
+        }
+        return Ok(
+            match arith.binary(op, F64_SCALAR, fa as u128, fb as u128) {
+                Ok(bits) => .Bits(intern_float(ctx, env, bits.truncate(u64))?),
+                Err(why) => .Refused(why),
+            },
+        )
+    }
+    // The other handles (types, code) are interned too: equal values are equal handles.
     let (Some(x), Some(y)) = (read(env, a), read(env, b)) else {
         return Ok(
             match op {
@@ -59,6 +77,15 @@ pub fn binary(ctx: &Ctx, env: Env, op: BinaryOp, a: u128, b: u128) Stop!Outcome 
 
 /// `-a` or `~a` for the handle `a`.
 pub fn negate(ctx: &Ctx, env: Env, op: UnaryOp, a: u128) Stop!Outcome {
+    if read_float(env, a) is Some(fa) {
+        if op != .Neg { return Ok(.Refused(.Kind)) }
+        return Ok(
+            match arith.unary(op, F64_SCALAR, fa as u128) {
+                Ok(bits) => .Bits(intern_float(ctx, env, bits.truncate(u64))?),
+                Err(why) => .Refused(why),
+            },
+        )
+    }
     let Some(number) = read(env, a) else { return Ok(.Refused(.Kind)) }
     let .Small(x) = number else { return Ok(.Refused(.Overflow)) }
     let result = match op {
@@ -66,6 +93,74 @@ pub fn negate(ctx: &Ctx, env: Env, op: UnaryOp, a: u128) Stop!Outcome {
         _ => ~x,
     }
     Ok(.Bits(intern(ctx, env, result)?))
+}
+
+/// Interns a machine integer as a `comptime_int` handle.
+pub fn from_int(ctx: &Ctx, env: Env, source: Scalar, bits: u128) Stop!u128 {
+    if source.kind == .Uint and bits > (i128.MAX as u128) {
+        let limbs = [bits.truncate(u64), (bits >> 64).truncate(u64)]
+        let id = env.types.pool.intern_value(ctx, env.types.decls, .Big(BigValue {
+            negative: false,
+            limbs: &limbs
+        }))?
+        return Ok(id.raw() as u128)
+    }
+    let id = env.types.pool.intern_value(ctx, env.types.decls, .Int(IntValue {
+        ty: COMPTIME_INT,
+        bits
+    }))?
+    Ok(id.raw() as u128)
+}
+
+/// Converts a `comptime_int` handle to a machine integer `target`, checking range unless `truncate`.
+pub fn to_int(env: Env, target: Scalar, handle: u128, truncate: bool) Outcome {
+    let Some(number) = read(env, handle) else { return .Refused(.Kind) }
+    match number {
+        .Small(v) => {
+            let bits = v.bit_cast(u128)
+            if truncate { return .Bits(arith.wrap(target, bits)) }
+            if target.kind == .Uint and v < 0 { return .Refused(.Overflow) }
+            if not arith.fits(target, bits) { return .Refused(.Overflow) }
+            return .Bits(bits)
+        },
+        .Large(big) => {
+            if big.as_u128() is Some(u) and target.kind == .Uint {
+                if truncate { return .Bits(arith.wrap(target, u)) }
+                if arith.fits(target, u) { return .Bits(u) }
+                return .Refused(.Overflow)
+            }
+            if not truncate { return .Refused(.Overflow) }
+            let low = (*(big.limbs.get(0) ?? &0) as u128) |
+                ((*(big.limbs.get(1) ?? &0) as u128).shl_wrapping(64))
+            let bits = if big.negative { (0u128) -% low } else { low }
+            return .Bits(arith.wrap(target, bits))
+        },
+    }
+}
+
+/// Interns a machine float as a `comptime_float` handle.
+pub fn from_float(ctx: &Ctx, env: Env, source: Scalar, bits: u128) Stop!u128 {
+    let f64_bits = arith.to_f64(source, bits).bit_cast(u64)
+    intern_float(ctx, env, f64_bits)
+}
+
+/// Converts a `comptime_float` handle to a machine float `target`.
+pub fn to_float(env: Env, target: Scalar, handle: u128) ?u128 {
+    let f64_bits = read_float(env, handle) ?? return None
+    Some(arith.of_f64(target, f64_bits.bit_cast(f64)))
+}
+
+fn read_float(env: Env, handle: u128) ?u64 {
+    let id = ValueId.try_from(handle.truncate(u32))?
+    if env.types.pool.value_key(id) is .Float(f) { Some(f.bits) } else { None }
+}
+
+fn intern_float(ctx: &Ctx, env: Env, bits: u64) Stop!u128 {
+    let id = env.types.pool.intern_value(ctx, env.types.decls, .Float(FloatValue {
+        ty: COMPTIME_FLOAT,
+        bits
+    }))?
+    Ok(id.raw() as u128)
 }
 
 // The value `handle` names, when it is an integer.
