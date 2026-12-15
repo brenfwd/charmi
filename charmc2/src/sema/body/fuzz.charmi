@@ -1,0 +1,287 @@
+// sema.body.fuzz: checking a `fuzz "name" (params) { body }` block (spec 7.5).
+//
+// Exports, each imported by name (`import sema.body.fuzz.fuzz_body`): `fuzz_body`.
+//
+// Expands to `std.testing.fuzz_run("name", fn (__fuzz_st: &mut Fuzz) !void { let p = __fuzz_st.arg("p", T); .. body })?`,
+// keeping `params` isolated from any generated names and returning the block's inferred error set.
+
+import base.decl.DeclId
+import base.decl.Segment
+import base.id.Run
+import base.stop.Stop
+import sema.body.block.type_of
+import sema.closure.identity.closure_type
+import sema.closure.identity.define_closure
+import sema.consteval.frozen.freeze_text
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.ctx.frames.BodyFrame
+import sema.ctx.frames.ResultForm
+import sema.decl.sig.inferred
+import sema.queries.instance.Instance
+import sema.queries.key.InstanceKey
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.node.Aggregate
+import sema.tt.node.Block
+import sema.tt.node.Call
+import sema.tt.node.Const
+import sema.tt.node.Deref
+import sema.tt.node.Let
+import sema.tt.node.Load
+import sema.tt.node.Use
+import sema.tt.tree.Body
+import sema.tt.tree.Local
+import sema.tyexpr.declared.declared_type
+import syntax.tree.Node
+import syntax.view.ParamView
+import syntax.view.TestView
+import types.key.ERROR
+import types.key.FnValue
+import types.key.InstanceKey as PoolInstanceKey
+import types.key.Param
+import types.key.TypeId
+import types.key.U8
+import types.key.VOID
+import types.key.ValueId
+
+const FUZZ_RUN_PATH: []u8 = "std.testing::fuzz_run"
+const FUZZ_TYPE_PATH: []u8 = "std.testing.fuzz_gen::Fuzz"
+const FUZZ_ARG_PATH: []u8 = "std.testing.fuzz_gen::Fuzz.arg"
+
+/// Checks a `fuzz` block into a `Body` calling `std.testing.fuzz_run`.
+pub fn fuzz_body(@noescape cx: &mut Cx, decl: DeclId, core: Node, fn_value: ValueId) Stop!Body {
+    let (body, name_const) = {
+        let syn = cx.source().syntax
+        let Some(view) = TestView.from(syn, core) else {
+            return Err(cx.ctx().bug("body: a fuzz block without its node"))
+        }
+        let Some(body) = view.body() else {
+            return Err(cx.ctx().bug("body: a fuzz block without its body"))
+        }
+        let quoted = syn.token_text(view.name())
+        let name_str = quoted.slice(1, quoted.len - 1) ?? quoted
+        let host = cx.host()
+        let value = freeze_text(host.pool, host.decls, cx.ctx(), name_str)?
+        (body, value)
+    }
+    let result = inferred(cx.db(), decl, &[], VOID)?
+    let (Some(fuzz_run_decl), Some(fuzz_ty_decl), Some(fuzz_arg_decl)) = (
+        cx.host().decls.parse_path(FUZZ_RUN_PATH, cx.host().symbols)?,
+        cx.host().decls.parse_path(FUZZ_TYPE_PATH, cx.host().symbols)?,
+        cx.host().decls.parse_path(FUZZ_ARG_PATH, cx.host().symbols)?,
+    ) else {
+        return Err(cx.ctx().bug("body: `fuzz` without std.testing in the program"))
+    }
+    let Some(fuzz_ty) = declared_type(cx.db(), fuzz_ty_decl)? else {
+        return Err(cx.ctx().bug("body: std.testing.Fuzz has no type"))
+    }
+    let (c_ty, closure_val) = build_prop_closure(
+        cx,
+        decl,
+        core,
+        body,
+        fuzz_ty,
+        fuzz_arg_decl,
+        result,
+    )?
+    let slice_ty = cx.pool().slice_of(U8, false)?
+    let name_node = cx.node(slice_ty, core, .Const(Const { value: name_const, decl: None }))?
+    let outer_want = Expect.init(result, Why.rule(.Tail))
+    cx.enter_body(BodyFrame.init(outer_want, ResultForm.InferredSet, None))?
+    let root = call_fuzz_run(cx, core, fuzz_run_decl, c_ty, name_node, closure_val, outer_want)?
+    _ = cx.leave_body()?
+    Ok(Body {
+        name: fn_value,
+        params: Run(LocalId).empty(),
+        result,
+        root,
+        closure: None,
+    })
+}
+
+fn build_prop_closure(
+    @noescape cx: &mut Cx,
+    decl: DeclId,
+    core: Node,
+    body: Node,
+    fuzz_ty: TypeId,
+    fuzz_arg_decl: DeclId,
+    result: TypeId,
+) Stop!(TypeId, NodeId) {
+    let ref_fuzz_ty = cx.pool().ref_to(fuzz_ty, true)?
+    let c_decl = cx
+        .host().decls
+        .intern(
+            cx.ctx().symbols,
+            Some(decl),
+            Segment.unnamed(cx.ctx().symbols.intern("closure")?, 0),
+        )?
+    let c_ty = closure_type(cx, c_decl)?
+    let st_local = cx.local(Local {
+        name: None,
+        ty: ref_fuzz_ty,
+        syntax: None,
+        source: cx.source().id,
+        kind: .Param,
+        mutable: false,
+    })?
+    let prop_want = Expect.init(result, Why.rule(.Tail))
+    cx.enter_body(BodyFrame.init(prop_want, ResultForm.InferredSet, Some(c_ty)))?
+    let c_root = build_prop_body(cx, core, body, st_local, fuzz_ty, fuzz_arg_decl, prop_want)?
+    _ = cx.leave_body()?
+    let c_fn = define_closure(
+        cx,
+        c_ty,
+        c_decl,
+        &[],
+        &[Param { ty: ref_fuzz_ty, escape: .May }],
+        result,
+        .Value,
+    )?
+    let c_body = Body {
+        name: c_fn,
+        params: Run(LocalId).init(st_local, 1),
+        result,
+        root: c_root,
+        closure: Some(c_ty),
+    }
+    let body_id = cx.closure_body(c_body)?
+    let closure_val = cx.node(c_ty, core, .Aggregate(Aggregate {
+        kind: .Closure(body_id),
+        parts: &[]
+    }))?
+    Ok((c_ty, closure_val))
+}
+
+fn build_prop_body(
+    @noescape cx: &mut Cx,
+    core: Node,
+    body: Node,
+    st_local: LocalId,
+    fuzz_ty: TypeId,
+    fuzz_arg_decl: DeclId,
+    want: Expect,
+) Stop!NodeId {
+    defer var param_nodes = List(Node).init(cx.scratch())
+    if TestView.from(cx.source().syntax, core) is Some(view) {
+        if view.params() is Some(list) {
+            var each = list.iter()
+            while each.next() is Some(p) { param_nodes.push(p)? }
+        }
+    }
+    defer var stmts = List(NodeId).init(cx.scratch())
+    for param_node in param_nodes.as_slice() {
+        let (ty_node, name_sym, name_val) = {
+            let syn = cx.source().syntax
+            let Some(param) = ParamView.from(syn, param_node) else { continue }
+            let Some(ty_node) = param.ty() else { continue }
+            let text = syn.token_text(param.name())
+            let sym = cx.ctx().symbols.intern(text)?
+            let host = cx.host()
+            let val = freeze_text(host.pool, host.decls, cx.ctx(), text)?
+            (ty_node, sym, val)
+        }
+        let param_ty = type_of(cx, ty_node)?
+        if param_ty == ERROR { continue }
+        let init = call_fuzz_arg(
+            cx,
+            param_node,
+            st_local,
+            fuzz_ty,
+            fuzz_arg_decl,
+            name_val,
+            param_ty,
+        )?
+        let Some(index_local) = cx.declared(param_node) else {
+            return Err(cx.ctx().bug("body: a fuzz parameter the index did not declare"))
+        }
+        let origin = cx.origin(param_node)
+        let local = cx.local(Local {
+            name: Some(name_sym),
+            ty: param_ty,
+            syntax: origin.syntax,
+            source: origin.source,
+            kind: .Named,
+            mutable: false,
+        })?
+        cx.bind(index_local, .Local(local))?
+        stmts.push(cx.node(VOID, param_node, .Let(Let { local, init }))?)?
+    }
+    let tail = cx.block(body, want)?
+    if stmts.len() == 0 { return Ok(tail) }
+    cx.node(cx.tree().ty(tail), body, .Block(Block {
+        stmts: stmts.as_slice(),
+        tail: Some(tail),
+        is_unsafe: false,
+    }))
+}
+
+fn call_fuzz_arg(
+    @noescape cx: &mut Cx,
+    at: Node,
+    st_local: LocalId,
+    fuzz_ty: TypeId,
+    fuzz_arg_decl: DeclId,
+    name_val: ValueId,
+    param_ty: TypeId,
+) Stop!NodeId {
+    let host = cx.host()
+    let ty_val = host.pool.intern_value(cx.ctx(), host.decls, .Type(param_ty))?
+    let (fn_val, _) = instantiate(cx, at, fuzz_arg_decl, &[ty_val])?
+    let st_place = cx.node(cx.tree().local(st_local).ty, at, .Local(st_local))?
+    let deref = cx.node(fuzz_ty, at, .Deref(Deref { base: st_place, implicit: true }))?
+    let st_val = cx.node(fuzz_ty, at, .Load(Load { place: deref, mode: Use.Copy }))?
+    let slice_ty = cx.pool().slice_of(U8, false)?
+    let name_node = cx.node(slice_ty, at, .Const(Const { value: name_val, decl: None }))?
+    cx.node(param_ty, at, .Call(Call {
+        callee: .Fn(fn_val),
+        args: &[st_val, name_node],
+        spawn: None,
+    }))
+}
+
+fn call_fuzz_run(
+    @noescape cx: &mut Cx,
+    at: Node,
+    fuzz_run_decl: DeclId,
+    closure_ty: TypeId,
+    name_const: NodeId,
+    closure_val: NodeId,
+    want: Expect,
+) Stop!NodeId {
+    let host = cx.host()
+    let ty_val = host.pool.intern_value(cx.ctx(), host.decls, .Type(closure_ty))?
+    let (fn_val, res_ty) = instantiate(cx, at, fuzz_run_decl, &[ty_val])?
+    let call = cx.node(res_ty, at, .Call(Call {
+        callee: .Fn(fn_val),
+        args: &[name_const, closure_val],
+        spawn: None,
+    }))?
+    cx.convert(call, want)
+}
+
+fn instantiate(@noescape cx: &mut Cx, at: Node, template: DeclId, args: []ValueId) Stop!(
+    ValueId,
+    TypeId,
+) {
+    let host = cx.host()
+    let id = host.pool.intern_instance(host.decls, PoolInstanceKey { template, args })?
+    host.pending.record_site(id, cx.item(), cx.pos(at))?
+    let found = cx.db().get(Instance, InstanceKey.from(id))?
+    let fn_ty = found.sig.fn_type(host, cx.ctx())?
+        ?? return Err(cx.ctx().bug("body: fuzz helper instance has no fn type"))
+    let fn_val = host.pool.intern_value(cx.ctx(), host.decls, .Fn(FnValue {
+        ty: fn_ty,
+        target: .Instance(id),
+    }))?
+    Ok((fn_val, found.sig.result ?? VOID))
+}
+
+fn text_node(@noescape cx: &mut Cx, at: Node, text: []u8) Stop!NodeId {
+    let host = cx.host()
+    let slice_ty = host.pool.slice_of(U8, false)?
+    let value = freeze_text(host.pool, host.decls, cx.ctx(), text)?
+    cx.node(slice_ty, at, .Const(Const { value, decl: None }))
+}
