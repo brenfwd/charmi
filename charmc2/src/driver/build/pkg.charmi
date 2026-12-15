@@ -15,6 +15,7 @@ import diag.place.Locator
 import diag.place.NoDecls
 import diag.sink.Levels
 import diag.sink.Sink
+import driver.build.paths.dir_of
 import driver.build.runtime.MODULE as RUNTIME_MODULE
 import driver.build.runtime.PACKAGE as RUNTIME_PACKAGE
 import driver.build.runtime.ROOT as RUNTIME_ROOT
@@ -29,6 +30,7 @@ import project.graph.NodeId
 import project.graph.PackageGraph
 import project.graph.Resolver
 import project.load.join
+import project.manifest.Dependency
 import project.manifest.Manifest
 import project.manifest.Role
 import project.parse.parse as parse_manifest
@@ -106,6 +108,7 @@ pub fn has_manifest(env: &Env, alloc: Allocator, dir: []u8) bool {
 // One preloaded manifest on disk, keyed by its normalized package directory.
 const LoadedToml = struct {
     dir: []u8,
+    toolchain_name: ?[]u8,
     file: FileId,
     text: []u8,
     role: Role,
@@ -152,9 +155,15 @@ const MapResolver = @satisfies(Resolver) struct {
     }
 
     pub fn toolchain_manifest(self: &Self, alloc: Allocator, name: []u8) Stop!?Found {
-        _ = self
-        _ = alloc
-        _ = name
+        for e in self.entries {
+            if e.toolchain_name == Some(name) {
+                var quiet = Reporter.init(alloc, e.file)
+                let parsed = parse_manifest(alloc, e.text, e.role, &mut quiet)
+                quiet.deinit()
+                let m = parsed?
+                return Ok(Some(Found { manifest: m, file: e.file }))
+            }
+        }
         Ok(None)
     }
 }
@@ -191,13 +200,23 @@ fn build_from_dir(
     format_kind: u8,
 ) Stop!?BuiltParts {
     let root_dir = normalize(a, raw_dir)?.leak()
+    let pkg_root = toolchain_pkg_root(env, a, std_dir)?
     var files = Files.init(alloc, Anchors.init(alloc))
     defer files.deinit()
     var entries = List(LoadedToml).init(a)
     defer entries.deinit()
     let first_file = FileId.try_from(0u32) ?? return Err(.Bug)
     var rep = Reporter.init(a, first_file)
-    let collected = collect_manifests(env, a, a, root_dir, &mut files, &mut rep, &mut entries)
+    let collected = collect_manifests(
+        env,
+        a,
+        a,
+        root_dir,
+        pkg_root,
+        &mut files,
+        &mut rep,
+        &mut entries,
+    )
     if collected is Err(e) {
         rep.deinit()
         return Err(e)
@@ -207,8 +226,47 @@ fn build_from_dir(
         return Ok(None)
     }
     let resolver = MapResolver { entries: entries.as_slice() }
-    let resolved = resolve_graph(a, dyn Resolver(&resolver), root_dir, "", &mut rep)
-    let manifest_buf = rep.finish()
+    let Some(graph) = resolve_checked_graph(
+        env,
+        a,
+        alloc,
+        root_dir,
+        &files,
+        &resolver,
+        rep,
+        format_kind,
+    )? else {
+        return Ok(None)
+    }
+    defer graph.deinit()
+    assemble_parts(
+        env,
+        a,
+        alloc,
+        root_dir,
+        pkg_root,
+        &files,
+        &graph,
+        for_tests,
+        std_dir,
+        overrides,
+        format_kind,
+    )
+}
+
+fn resolve_checked_graph(
+    env: &Env,
+    a: Allocator,
+    alloc: Allocator,
+    root_dir: []u8,
+    files: &Files,
+    resolver: &MapResolver,
+    rep: Reporter,
+    format_kind: u8,
+) Stop!?PackageGraph {
+    var r = rep
+    let resolved = resolve_graph(a, dyn Resolver(resolver), root_dir, "", &mut r)
+    let manifest_buf = r.finish()
     let graph = match resolved {
         Ok(g) => g,
         Err(e) => {
@@ -217,7 +275,7 @@ fn build_from_dir(
         },
     }
     let manifest_errors = manifest_buf.error_count() > 0
-    let printed = match print_buf(env, alloc, &files, manifest_buf, format_kind) {
+    let printed = match print_buf(env, alloc, files, manifest_buf, format_kind) {
         Ok(p) => p,
         Err(e) => {
             if graph is Some(g) { g.deinit() }
@@ -228,20 +286,17 @@ fn build_from_dir(
         if graph is Some(g) { g.deinit() }
         return Ok(None)
     }
-    let Some(graph) = graph else { return Ok(None) }
-    defer graph.deinit()
-    assemble_parts(
-        env,
-        a,
-        alloc,
-        root_dir,
-        &files,
-        &graph,
-        for_tests,
-        std_dir,
-        overrides,
-        format_kind,
-    )
+    Ok(graph)
+}
+
+fn toolchain_pkg_root(env: &Env, a: Allocator, std_dir: ?[]u8) Stop!?[]u8 {
+    if std_dir is Some(sdir) {
+        let norm = normalize(a, sdir)?.leak()
+        let candidate = join(a, dir_of(norm), "pkg")?.leak()
+        if is_dir(env, candidate) { return Ok(Some(candidate)) }
+    }
+    if is_dir(env, "pkg") { return Ok(Some("pkg")) }
+    Ok(None)
 }
 
 fn assemble_parts(
@@ -249,6 +304,7 @@ fn assemble_parts(
     a: Allocator,
     alloc: Allocator,
     root_dir: []u8,
+    pkg_root: ?[]u8,
     files: &Files,
     graph: &PackageGraph,
     for_tests: bool,
@@ -278,7 +334,17 @@ fn assemble_parts(
     var modules = List(Start).init(alloc)
     errdefer modules.deinit()
 
-    build_packages(a, alloc, graph, root_dir, &settings, for_tests, std_dir, &mut packages)?
+    build_packages(
+        a,
+        alloc,
+        graph,
+        root_dir,
+        pkg_root,
+        &settings,
+        for_tests,
+        std_dir,
+        &mut packages,
+    )?
     collect_starts(env, a, root_manifest, packages.get(0), for_tests, &mut starts)?
     if std_dir is Some(sdir) {
         add_std_and_runtime(a, sdir, &mut packages, &mut modules)?
@@ -319,26 +385,32 @@ fn resolve_checked_settings(
     Ok(Some(settings))
 }
 
-// Walks local path dependencies breadth-first so every reachable `charmi.toml` enters `files` and
-// `rep` once before `resolve_graph` runs.
+const QueueItem = struct {
+    dir: []u8,
+    toolchain_name: ?[]u8,
+}
+
+// Walks local path and toolchain dependencies breadth-first so every reachable `charmi.toml`
+// enters `files` and `rep` once before `resolve_graph` runs.
 fn collect_manifests(
     env: &Env,
     a: Allocator,
     alloc: Allocator,
     root_dir: []u8,
+    pkg_root: ?[]u8,
     files: &mut Files,
     rep: &mut Reporter,
     entries: &mut List(LoadedToml),
 ) Stop!void {
-    var queue = List([]u8).init(a)
+    var queue = List(QueueItem).init(a)
     defer queue.deinit()
-    queue.push(root_dir)?
+    queue.push(QueueItem { dir: root_dir, toolchain_name: None })?
     var i: usize = 0
     while i < queue.len() {
-        let dir = queue[i]
+        let item = queue[i]
         let is_root = i == 0
         i += 1
-        let toml_path = join(a, dir, "charmi.toml")?.leak()
+        let toml_path = join(a, item.dir, "charmi.toml")?.leak()
         let bytes = match env.fs().read_file(a, toml_path) {
             Ok(b) => b.leak(),
             Err(_) => continue,
@@ -348,8 +420,14 @@ fn collect_manifests(
         rep.switch_file(id)
         let m = parse_manifest(alloc, bytes, role, rep)?
         defer m.deinit()
-        entries.push(LoadedToml { dir, file: id, text: bytes, role })?
-        enqueue_manifest_deps(a, dir, &m, is_root, &mut queue)?
+        entries.push(LoadedToml {
+            dir: item.dir,
+            toolchain_name: item.toolchain_name,
+            file: id,
+            text: bytes,
+            role,
+        })?
+        enqueue_manifest_deps(a, item.dir, pkg_root, &m, is_root, &mut queue)?
     }
     Ok()
 }
@@ -357,25 +435,56 @@ fn collect_manifests(
 fn enqueue_manifest_deps(
     a: Allocator,
     dir: []u8,
+    pkg_root: ?[]u8,
     m: &Manifest,
     is_root: bool,
-    queue: &mut List([]u8),
+    queue: &mut List(QueueItem),
 ) Stop!void {
-    for dep in m.dependency_list() {
-        if dep.source is .Path(t) { enqueue_dep(a, dir, m.bytes(t), queue)? }
-    }
+    for dep in m.dependency_list() { enqueue_one_dep(a, dir, pkg_root, m, &dep, queue)? }
     if not is_root { return Ok() }
-    for dep in m.dev_dependency_list() {
-        if dep.source is .Path(t) { enqueue_dep(a, dir, m.bytes(t), queue)? }
-    }
-    for patch in m.patch_list() { enqueue_dep(a, dir, m.bytes(patch.path), queue)? }
+    for dep in m.dev_dependency_list() { enqueue_one_dep(a, dir, pkg_root, m, &dep, queue)? }
+    for patch in m.patch_list() { enqueue_dep(a, dir, m.bytes(patch.path), None, queue)? }
     Ok()
 }
 
-fn enqueue_dep(a: Allocator, base_dir: []u8, rel: []u8, queue: &mut List([]u8)) Stop!void {
+fn enqueue_one_dep(
+    a: Allocator,
+    dir: []u8,
+    pkg_root: ?[]u8,
+    m: &Manifest,
+    dep: &Dependency,
+    queue: &mut List(QueueItem),
+) Stop!void {
+    match dep.source {
+        .Path(t) => enqueue_dep(a, dir, m.bytes(t), None, queue),
+        .Toolchain => match pkg_root {
+            Some(proot) => {
+                let name = dupe(a, m.bytes(dep.name))?
+                enqueue_dep(a, proot, name, Some(name), queue)
+            },
+            None => Ok(),
+        },
+        .Git(_) => Ok(),
+    }
+}
+
+fn enqueue_dep(
+    a: Allocator,
+    base_dir: []u8,
+    rel: []u8,
+    toolchain_name: ?[]u8,
+    queue: &mut List(QueueItem),
+) Stop!void {
     let path = join(a, base_dir, rel)?.leak()
-    for existing in queue.as_slice() { if existing == path { return Ok() } }
-    queue.push(path)
+    for (idx, existing) in queue.as_slice().enumerate() {
+        if existing.dir == path {
+            if existing.toolchain_name is None and toolchain_name is Some(name) {
+                if queue.get_mut(idx) is Some(slot) { slot.toolchain_name = Some(name) }
+            }
+            return Ok()
+        }
+    }
+    queue.push(QueueItem { dir: path, toolchain_name })
 }
 
 // Prints `buf` to standard error if it has diagnostics; true when it held any.
@@ -427,6 +536,7 @@ fn build_packages(
     alloc: Allocator,
     graph: &PackageGraph,
     root_dir: []u8,
+    pkg_root: ?[]u8,
     settings: &Settings,
     for_tests: bool,
     std_dir: ?[]u8,
@@ -434,7 +544,17 @@ fn build_packages(
 ) Stop!void {
     let n = graph.list().len
     for i in 0..n {
-        let pkg = build_one_package(a, alloc, graph, root_dir, settings, for_tests, std_dir, i)?
+        let pkg = build_one_package(
+            a,
+            alloc,
+            graph,
+            root_dir,
+            pkg_root,
+            settings,
+            for_tests,
+            std_dir,
+            i,
+        )?
         out.push(pkg)?
     }
     Ok()
@@ -445,6 +565,7 @@ fn build_one_package(
     alloc: Allocator,
     graph: &PackageGraph,
     root_dir: []u8,
+    pkg_root: ?[]u8,
     settings: &Settings,
     for_tests: bool,
     std_dir: ?[]u8,
@@ -453,7 +574,7 @@ fn build_one_package(
     let id = NodeId.try_from(i.truncate(u32)) ?? return Err(.Bug)
     let node = graph.node(id) ?? return Err(.Bug)
     let m = graph.manifest_of(id) ?? return Err(.Bug)
-    let dir = node_dir(graph, node, root_dir)?
+    let dir = node_dir(a, pkg_root, graph, node, root_dir)?
     var deps = List(DepRoot).init(alloc)
     defer deps.deinit()
     var dev_names = List([]u8).init(a)
@@ -466,7 +587,7 @@ fn build_one_package(
         }
         let dep_node = graph.node(edge.to) ?? return Err(.Bug)
         let dep_m = graph.manifest_of(edge.to) ?? return Err(.Bug)
-        let dep_dir = node_dir(graph, dep_node, root_dir)?
+        let dep_dir = node_dir(a, pkg_root, graph, dep_node, root_dir)?
         let dep_id = match dep_m.pkg.id {
             Some(t) => Some(dep_m.bytes(t)),
             None => None,
@@ -492,11 +613,21 @@ fn build_one_package(
     })
 }
 
-fn node_dir(graph: &PackageGraph, node: &Node, root_dir: []u8) Stop![]u8 {
+fn node_dir(
+    a: Allocator,
+    pkg_root: ?[]u8,
+    graph: &PackageGraph,
+    node: &Node,
+    root_dir: []u8,
+) Stop![]u8 {
     match node.source {
         .Root => Ok(root_dir),
         .Path(t) => Ok(graph.bytes(t)),
-        .Git(_) | .Toolchain => Err(.Unimplemented),
+        .Toolchain => match pkg_root {
+            Some(proot) => Ok(join(a, proot, graph.bytes(node.name))?.leak()),
+            None => Err(.Unimplemented),
+        },
+        .Git(_) => Err(.Unimplemented),
     }
 }
 
