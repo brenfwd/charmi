@@ -42,9 +42,11 @@ import sema.queries.error_set.ErrorSet
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
 import sema.queries.key.Item
+import sema.queries.key.TypeKey as QueryType
 import sema.queries.member.Member
 import sema.queries.member.MemberKey
 import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
 import types.key.BytesValue
 import types.key.ERR_CASE
@@ -111,6 +113,63 @@ pub(package) fn prepare_error_formats(db: &Db(Host), decl: DeclId) Stop!bool {
         }
     }
     Ok(found)
+}
+
+fn documented_variant_text(db: &Db(Host), ty: TypeId, variant: Sym, out: &mut List(u8)) Stop!bool {
+    let .Nominal(nom) = db.host().pool.type_key(ty) else { return Ok(false) }
+    if nom.kind != .Enum { return Ok(false) }
+    let decl = db.get(TypeOfDecl, QueryType.from(ty))?
+    let .Enum(enum_shape) = decl.shape else { return Ok(false) }
+    if enum_shape.cases.len == 0 or decl.fields.len != enum_shape.cases.len { return Ok(false) }
+    let syms = db.host().symbols
+    var found_doc: ?[]u8 = None
+    for (i, case) in enum_shape.cases.enumerate() {
+        let info = decl.fields.get(i) ?? return Ok(false)
+        let doc_sym = info.doc ?? return Ok(false)
+        let doc = syms.text(doc_sym)
+        if doc.len == 0 { return Ok(false) }
+        if case.name == variant { found_doc = Some(doc) }
+    }
+    let Some(raw) = found_doc else { return Ok(false) }
+    join_doc_lines(raw, out)
+}
+
+fn join_doc_lines(raw: []u8, out: &mut List(u8)) Stop!bool {
+    var first = true
+    var i: usize = 0
+    while i < raw.len {
+        while i < raw.len and
+            (raw[i] == b' ' or raw[i] == b'\t' or raw[i] == b'\n' or raw[i] == b'\r') {
+            i += 1
+        }
+        let start = i
+        while i < raw.len and raw[i] != b'\n' and raw[i] != b'\r' { i += 1 }
+        var end = i
+        while end > start and (raw[end - 1] == b' ' or raw[end - 1] == b'\t') { end -= 1 }
+        if end > start {
+            if not first { out.push(b' ')? }
+            first = false
+            out.extend_from_slice(raw.slice(start, end) ?? "")?
+        }
+    }
+    Ok(out.len() > 0)
+}
+
+fn variant_error_text(
+    w: &Writer,
+    err_ty: TypeId,
+    index: usize,
+    name: Sym,
+    members: []ErrorMember,
+    out: &mut List(u8),
+) Stop![]u8 {
+    let source_ty = if w.types.key(err_ty) is .Nominal(nom) and nom.kind == .ErrorSet {
+        if members.get(index) is Some(m) { m.source } else { err_ty }
+    } else {
+        err_ty
+    }
+    if documented_variant_text(w.db, source_ty, name, out)? { return Ok(out.as_slice()) }
+    Ok(w.db.host().symbols.text(name))
 }
 
 fn format_method(db: &Db(Host), ty: TypeId) Stop!?DeclId {
@@ -273,6 +332,34 @@ pub(package) const Writer = struct {
         self.leave()
     }
 
+    fn emit_variant_error(
+        self: &mut Writer,
+        err_ty: TypeId,
+        failure: PlaceId,
+        index: usize,
+        name: Sym,
+        members: []ErrorMember,
+        start_err: Startup,
+    ) Stop!void {
+        if format_member(
+            self,
+            err_ty,
+            failure,
+            index,
+            name,
+            members,
+            .EnvStartErrOut,
+            .EnvStartErrDone,
+            Some(self.status),
+        )? {
+            return Ok()
+        }
+        defer var doc_buf = List(u8).init(self.db.ctx().alloc())
+        let msg = variant_error_text(self, err_ty, index, name, members, &mut doc_buf)?
+        let text = self.text(msg)?
+        self.call(start_err.callee, Some(self.status), &[Operand.Move(text)], false)
+    }
+
     // A switch on the variant the error holds, one block per variant calling `start_err` with its
     // name.
     fn fail(self: &mut Writer, main: MainFn, failure: PlaceId) Stop!void {
@@ -310,20 +397,7 @@ pub(package) const Writer = struct {
         for (index, name) in names.enumerate() {
             let arm = arms.get(index) ?? return Err(ctx.bug("start-up: a missing arm"))
             self.b.switch_to(arm.target)?
-            if not format_member(
-                self,
-                sides.err,
-                failure,
-                index,
-                name,
-                raised.members,
-                .EnvStartErrOut,
-                .EnvStartErrDone,
-                Some(self.status),
-            )? {
-                let text = self.text(self.db.host().symbols.text(name))?
-                self.call(start_err.callee, Some(self.status), &[Operand.Move(text)], false)?
-            }
+            self.emit_variant_error(sides.err, failure, index, name, raised.members, start_err)?
             self.leave()?
         }
         Ok()

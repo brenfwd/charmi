@@ -35,6 +35,7 @@ import driver.build.thunks.is_consuming_slot
 import driver.build.thunks.plan_unbox_thunk
 import driver.session.report.Report
 import driver.session.session.Session
+import index.entry.EntryId
 import jobs.job.Job
 import jobs.pool.Pool
 import project.manifest.OptLevel
@@ -42,6 +43,8 @@ import sema.consteval.builtin_ops.op_of as builtin_op_of
 import sema.consteval.machine_ops.op_of as machine_op_of
 import sema.consteval.tables.default_instance
 import sema.consteval.tables.fillers as table_fillers
+import sema.decl.attrs.export_name_of
+import sema.decl.written.entry_decl
 import sema.entry.main.CEntry
 import sema.entry.main.Main
 import sema.entry.main.Program
@@ -146,6 +149,7 @@ pub fn compile(
         goal,
         tests.as_slice(),
         start_up,
+        alloc,
         &mut reached,
     )
     if found is Err(_) {
@@ -291,11 +295,16 @@ fn find_and_reach(
     goal: Goal,
     tests: []DeclId,
     start_up: bool,
+    alloc: Allocator,
     reached: &mut Reached,
 ) Stop!Found {
     let engine = session.engine()
     let host = session.host()
-    pool.run(Found, fn |engine, &host, module, goal, tests, start_up, reached| (
+    var modules = List(DeclId).init(alloc)
+    defer modules.deinit()
+    session.module_decls(&mut modules)?
+    let module_list = modules.as_slice()
+    pool.run(Found, fn |engine, &host, module, module_list, goal, tests, start_up, reached| (
         job: &Job,
     ) Stop!Found {
         let db = Db(Host).init(engine, &host, job)?
@@ -308,10 +317,10 @@ fn find_and_reach(
             None
         }
         let Some(program) = program else { return Ok(Found.Missing) }
-        job.grow_stack_sized(OBJECT_STACK, void, fn |&db, program, start_up, reached| (
+        job.grow_stack_sized(OBJECT_STACK, void, fn |&db, program, module_list, start_up, reached| (
             _,
         ) Stop!void {
-            reachable(&db, program, start_up, reached)
+            reachable(&db, program, module_list, start_up, reached)
         })?
         Ok(
             match program {
@@ -440,7 +449,46 @@ const Reached = linear struct {
 }
 
 // The functions `main` reaches, in discovery order, `main` first.
-fn reachable(db: &Db(Host), program: Program, start_up: bool, out: &mut Reached) Stop!void {
+fn root_exports(
+    db: &Db(Host),
+    modules: []DeclId,
+    seen: &mut Set(Item),
+    out: &mut Reached,
+) Stop!void {
+    let host = db.host()
+    for module in modules {
+        let Some(index) = host.modules.index_of(module) else { continue }
+        for (i, entry) in index.entries().enumerate() {
+            if entry.kind != .Fn or entry.parent is Some(_) or entry.duplicate { continue }
+            let id = EntryId.try_from(i.truncate(u32))
+                ?? return Err(db.ctx().bug("an entry number"))
+            let decl = entry_decl(host, db.ctx(), index, module, id)?
+            if export_name_of(db, decl)? is Some(name) and name != "charmi_entry" {
+                root_decl(decl, seen, out)?
+            }
+        }
+    }
+    Ok()
+}
+
+fn seed_extra_roots(
+    db: &Db(Host),
+    modules: []DeclId,
+    start_up: bool,
+    seen: &mut Set(Item),
+    out: &mut Reached,
+) Stop!void {
+    if start_up { root_item(db, ENTRY_POINT, seen, out)? }
+    root_exports(db, modules, seen, out)
+}
+
+fn reachable(
+    db: &Db(Host),
+    program: Program,
+    modules: []DeclId,
+    start_up: bool,
+    out: &mut Reached,
+) Stop!void {
     var seen = Set(Item).init(db.ctx().alloc())
     defer seen.deinit()
     if program is .Tests(tests) {
@@ -476,7 +524,7 @@ fn reachable(db: &Db(Host), program: Program, start_up: bool, out: &mut Reached)
         out,
         &mut wanted,
     )?
-    if start_up { root_item(db, ENTRY_POINT, &mut seen, out)? }
+    seed_extra_roots(db, modules, start_up, &mut seen, out)?
     var next: usize = 0
     var next_table: usize = 0
     loop {
