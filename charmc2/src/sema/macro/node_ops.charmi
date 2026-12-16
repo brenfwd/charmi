@@ -12,10 +12,14 @@
 
 import base.ctx.Ctx
 import base.decl.Decls
+import base.once.Once
 import base.stop.Stop
+import diag.buf.Buf
 import index.hygiene.Mark
 import jobs.job.Job
+import sema.consteval.frozen.freeze_text
 import sema.macro.code.Code
+import sema.macro.fragment.read_text
 import sema.macro.nodes.Node
 import sema.macro.nodes.Part
 import sema.macro.nodes.Piece
@@ -25,11 +29,17 @@ import sema.macro.nodes.read
 import sema.macro.values.freeze
 import sema.macro.values.span_of
 import sema.macro.values.thaw
+import syntax.lexer.scan
+import syntax.parser.Fragment
+import syntax.parser.PARSE_STACK
+import syntax.token.TokenKind as LexTokenKind
 import types.key.AggregateValue
 import types.key.CaseValue
 import types.key.CodeKind
+import types.key.ERR_CASE
 import types.key.IntValue
 import types.key.NONE_CASE
+import types.key.OK_CASE
 import types.key.SOME_CASE
 import types.key.SliceValue
 import types.key.TypeId
@@ -77,7 +87,7 @@ pub fn as_binary(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
     }
     let code = code_arg(env, ctx, args)?
     let fields = [
-        part_value(env, ctx, &code, op, .Tokens)?,
+        part_value(env, ctx, &code, op, .Token)?,
         part_value(env, ctx, &code, lhs.part, .Expr)?,
         part_value(env, ctx, &code, rhs.part, .Expr)?,
     ]
@@ -176,7 +186,7 @@ fn piece_value(
             case(env, ctx, tree_ty, GROUP, Some(group))
         },
         None => {
-            let token = part_value(env, ctx, code, piece.part, .Tokens)?
+            let token = part_value(env, ctx, code, piece.part, .Token)?
             case(env, ctx, tree_ty, TOKEN, Some(token))
         },
     }
@@ -269,4 +279,142 @@ fn slice_of(env: &Env, ctx: &Ctx, elem: TypeId, items: []ValueId) Stop!ValueId {
         offset: 0,
         len: items.len as u64,
     }))
+}
+
+/// `tok.kind`: a case of `TokenKind` (argument 1 is `TokenKind`).
+pub fn token_kind(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
+    let code = code_arg(env, ctx, args)?
+    let variant: u32 = if code.text == "\\{" or code.text == "\\}" {
+        6
+    } else {
+        token_kind_index(scan(code.text, 0, false).kind)
+    }
+    case(env, ctx, type_arg(env, ctx, args, 1)?, variant, None)
+}
+
+/// `tok.escaped`: true when `tok` is an escaped brace (`\{` or `\}`).
+pub fn token_escaped(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
+    let code = code_arg(env, ctx, args)?
+    let escaped = code.text == "\\{" or code.text == "\\}"
+    env.pool.intern_value(ctx, env.decls, .Bool(escaped))
+}
+
+/// `tokens.parse(K)`: `ParseError!Ast(K)` (args: code, `AstKind` value, `ParseError` type).
+pub fn parse_tokens(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
+    let code = code_arg(env, ctx, args)?
+    let kind_val = *(args.get(1) ?? return Err(ctx.bug("meta: parse without AstKind")))
+    let .Case(kind_case) = env.pool.value_key(kind_val) else {
+        return Err(ctx.bug("meta: parse without AstKind case"))
+    }
+    let (frag, code_kind) = ast_kind_of(kind_case.index)
+    let err_ty = type_arg(env, ctx, args, 2)?
+    let ast_ty = env.pool.intern_type(ctx, env.decls, .Code(code_kind))?
+    let res_ty = env.pool.error_union(err_ty, ast_ty)?
+    match read_problem(env.job, ctx, ctx.alloc(), code.text, frag)? {
+        None => {
+            let parsed = freeze(
+                env.pool,
+                env.decls,
+                ctx,
+                &Code { text: code.text, segs: code.segs, expr: code_kind == .Expr },
+                code_kind,
+            )?
+            case(env, ctx, res_ty, OK_CASE, Some(parsed))
+        },
+        Some(err_msg) => {
+            let span = span_value(env, ctx, &code)?
+            let msg = freeze_text(env.pool, env.decls, ctx, err_msg)?
+            let err_val = aggregate(env, ctx, err_ty, &[span, msg])?
+            case(env, ctx, res_ty, ERR_CASE, Some(err_val))
+        },
+    }
+}
+
+fn token_kind_index(kind: LexTokenKind) u32 {
+    match kind {
+        .Ident => 0,
+        .KwFn |
+            .KwStruct |
+            .KwEnum |
+            .KwUnion |
+            .KwInterface |
+            .KwType |
+            .KwConst |
+            .KwLet |
+            .KwVar |
+            .KwMut |
+            .KwIf |
+            .KwElse |
+            .KwWhile |
+            .KwFor |
+            .KwIn |
+            .KwLoop |
+            .KwBreak |
+            .KwContinue |
+            .KwReturn |
+            .KwMatch |
+            .KwComptime |
+            .KwPub |
+            .KwImport |
+            .KwPackage |
+            .KwExtern |
+            .KwUnsafe |
+            .KwLinear |
+            .KwDyn |
+            .KwAnd |
+            .KwOr |
+            .KwNot |
+            .KwTrue |
+            .KwFalse |
+            .KwNull |
+            .KwDefer |
+            .KwErrdefer |
+            .KwTry |
+            .KwAs |
+            .KwQuote => 1,
+        .Int | .Index => 2,
+        .Float => 3,
+        .Str | .RawLine | .HexStr => 4,
+        .Char | .ByteChar => 5,
+        .Builtin => 7,
+        _ => 6,
+    }
+}
+
+fn ast_kind_of(index: u32) (Fragment, CodeKind) {
+    match index {
+        0 => (.Expr, .Expr),
+        1 => (.Stmt, .Stmt),
+        2 => (.Block, .Block),
+        3 => (.Item, .Item),
+        4 => (.Type, .Type),
+        _ => (.Pattern, .Pattern),
+    }
+}
+
+fn read_problem(job: ?&Job, ctx: &Ctx, alloc: Allocator, text: []u8, frag: Fragment) Stop!?[]u8 {
+    let Some(running) = job else { return read_problem_here(ctx, alloc, text, frag) }
+    var slot = Once(?[]u8).init()
+    let ran = running.grow_stack_sized(PARSE_STACK, void, fn |&mut slot, alloc, text, frag| (
+        job,
+    ) Stop!void {
+        let msg = read_problem_here(&job.ctx, alloc, text, frag)?
+        if slot.set(msg) is Some(_) { return Err(Stop.Bug) }
+        Ok()
+    })
+    let msg = slot.into_inner()
+    if ran is Err(stop) { return Err(stop) }
+    Ok(msg ?? return Err(Stop.Bug))
+}
+
+fn read_problem_here(ctx: &Ctx, alloc: Allocator, text: []u8, frag: Fragment) Stop!?[]u8 {
+    var problems = Buf.for_file(alloc)
+    defer problems.deinit()
+    let tree = read_text(ctx, alloc, text, frag, &mut problems)?
+    tree.deinit()
+    let Some(first) = problems.as_slice().get(0) else { return Ok(None) }
+    var copy = List(u8).init(alloc)
+    errdefer copy.deinit()
+    copy.extend_from_slice(first.message)?
+    Ok(Some(copy.leak()))
 }
