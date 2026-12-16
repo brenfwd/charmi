@@ -30,6 +30,7 @@
 
 import base.stop.Stop
 import cir.inst.BinaryOp
+import cir.inst.IntrinsicOp
 import cir.inst.UnaryOp
 import diag.diagnostic.formatted_message
 import sema.body.convert.fold_float
@@ -73,6 +74,7 @@ import sema.tt.ids.NodeId
 import sema.tt.node.Binary
 import sema.tt.node.Block
 import sema.tt.node.Both
+import sema.tt.node.Call
 import sema.tt.node.Const
 import sema.tt.node.Let
 import sema.tt.node.Unary
@@ -463,7 +465,74 @@ fn typed(
     let Some(ty) = typed_result(cx, o, operands, lhs, rhs)? else { return cx.error_node(o.at) }
     if fold_sized(cx, o, lhs, rhs, ty)? is Some(folded) { return Ok(folded) }
     if fold_types(cx, o, lhs, rhs)? is Some(folded) { return Ok(folded) }
+    if exact_equality(cx, o, lhs, rhs)? is Some(exact) { return Ok(exact) }
     cx.node(ty, o.at, .Binary(Binary { op: o.op, lhs, rhs }))
+}
+
+// `m.len == rows * cols`: an unsigned `+` or `*` that is an operand of `==` or `!=` is exact, so
+// one that overflows is unequal, never a trap (5).  `a + b == c` is checked as
+// `a.checked_add(b) == Some(c) and a +% b == c`: the wrapping equality, which holds whenever the
+// first does, keeps the plain fact for the prover (`xs.len == k + 1` proves `xs[k]`).  Only for
+// operands read twice without effect (constants and loads of places); `None` otherwise.
+fn exact_equality(@noescape cx: &mut Cx, o: Operation, lhs: NodeId, rhs: NodeId) Stop!?NodeId {
+    if o.op != .Eq and o.op != .Ne { return Ok(None) }
+    let on_left = checked_form(cx, lhs) is Some(_)
+    let (sum, other) = if on_left { (lhs, rhs) } else { (rhs, lhs) }
+    let Some((op, wrap)) = checked_form(cx, sum) else { return Ok(None) }
+    let .Binary(b) = cx.tree().node(sum) else { return Ok(None) }
+    if not (rereadable(cx, b.lhs) and rereadable(cx, b.rhs) and rereadable(cx, other)) {
+        return Ok(None)
+    }
+    let ty = cx.tree().ty(sum)
+    let option = cx.host().pool.option_of(ty)?
+    let at = cx.syntax_of(sum) ?? return Ok(None)
+    let made = cx.node(option, at, .Call(Call {
+        callee: .Op(op),
+        args: &[b.lhs, b.rhs],
+        spawn: None
+    }))?
+    let some = cx.convert(other, operand_as(option))?
+    let wrapped = cx.node(ty, at, .Binary(Binary { op: wrap, lhs: b.lhs, rhs: b.rhs }))?
+    let pairs = if on_left {
+        ((made, some), (wrapped, other))
+    } else {
+        ((some, made), (other, wrapped))
+    }
+    let checked = cx.node(BOOL, o.at, .Binary(Binary { op: o.op, lhs: pairs.0.0, rhs: pairs.0.1 }))?
+    let plain = cx.node(BOOL, o.at, .Binary(Binary { op: o.op, lhs: pairs.1.0, rhs: pairs.1.1 }))?
+    let both = Both { lhs: checked, rhs: plain }
+    Ok(Some(cx.node(BOOL, o.at, if o.op == .Eq { .And(both) } else { .Or(both) })?))
+}
+
+// The checked and the wrapping operation an unsigned integer `a + b` or `a * b` at `node` is
+// made of.
+fn checked_form(cx: &Cx, node: NodeId) ?(IntrinsicOp, BinaryOp) {
+    let .Binary(b) = cx.tree().node(node) else { return None }
+    let .Int(kind) = cx.pool().type_key(cx.tree().ty(node)) else { return None }
+    if kind.signed() { return None }
+    match b.op {
+        .Add => Some((IntrinsicOp.IntCheckedAdd, BinaryOp.AddWrap)),
+        .Mul => Some((IntrinsicOp.IntCheckedMul, BinaryOp.MulWrap)),
+        _ => None,
+    }
+}
+
+// Whether `node` gives the same value read twice, with no effect: a constant, or a load or the
+// length of a local, a capture, a static or a field of one.
+fn rereadable(cx: &Cx, node: NodeId) bool {
+    var at = match cx.tree().node(node) {
+        .Const(_) => return true,
+        .Load(ld) => ld.place,
+        .Len(of) => of,
+        _ => return false,
+    }
+    loop {
+        match cx.tree().node(at) {
+            .Local(_) | .Capture(_) | .Static(_) => return true,
+            .Field(f) => { at = f.base },
+            _ => return false,
+        }
+    }
 }
 
 // The constant `a op b` of two constants of one sized integer type, `None` when either is no
