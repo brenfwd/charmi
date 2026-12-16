@@ -7,7 +7,9 @@
 // `sema.macro.meta` answers the code operations) and gives the text it returned with a hygiene mark
 // and an origin for each token the parser reads in it.  A macro that reaches `@compile_error` fails
 // its own check (C0005 at that call in the macro's source) and gives a failed, empty expansion; a
-// run that traps gives its diagnostic at the macro.
+// run that traps gives its diagnostic at the macro.  Code larger than the compile-time memory bound
+// (6.1) is not written out: the expansion is `oversize`, and the caller reports C0002 at its call
+// (`oversize_message`), the outermost call of a macro that grows at each level.
 //
 // Hygiene.  The bytes a `quote` wrote carry one mark of this expansion, `own`; each `gensym` a
 // further mark of its own, `own + n`; bytes of the arguments keep the marks they had in the
@@ -21,9 +23,11 @@ import base.ctx.Ctx
 import base.decl.DeclId
 import base.hash.Hasher
 import base.stop.Stop
+import cir.scan.push_u128
 import diag.buf.Buf
 import diag.diagnostic.Diagnostic
 import index.hygiene.Mark
+import interp.trap.Quotas
 import sema.consteval.answers.Answers
 import sema.consteval.eval.evaluate_call
 import sema.macro.args.Args
@@ -92,7 +96,18 @@ pub fn expansion(db: &Db(Host), key: &CallKey) Stop!Expanded {
     let frozen = frozen_args(&meta, ctx, &shape, &args, instantiated)?
     let entry = function_ref(db, key.macro)?
     match evaluate_call(db, decl, entry, frozen, dyn Answers(&answers))? {
-        .Value(code) => finish(db, &meta.thaw(ctx, code)?, args.wanted, own),
+        .Value(code) => {
+            if host.pool.code_size(code) as u64 > Quotas.STANDARD.memory {
+                return Ok(Expanded {
+                    text: "",
+                    marks: &[],
+                    origins: &[],
+                    failed: true,
+                    oversize: true
+                })
+            }
+            finish(db, &meta.thaw(ctx, code)?, args.wanted, own)
+        },
         .Failed(reported) => {
             if reported is Some(diagnostic) { report_failure(db, decl, diagnostic)? }
             Ok(failed_expansion())
@@ -207,7 +222,22 @@ pub fn own_mark(@noescape host: &Host, key: &CallKey) Mark {
 }
 
 // An expansion that failed: empty.
-fn failed_expansion() Expanded { Expanded { text: "", marks: &[], origins: &[], failed: true } }
+fn failed_expansion() Expanded {
+    Expanded { text: "", marks: &[], origins: &[], failed: true, oversize: false }
+}
+
+/// The label of C0002 at a call whose expansion is `oversize`.
+pub const OVERSIZE_LABEL: []u8 = "this call expands to more code than that"
+
+/// The header of C0002 at a call whose expansion is `oversize`, in `alloc`.
+pub fn oversize_message(alloc: Allocator) Stop![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    out.extend_from_slice("the expansion is larger than the compile-time memory bound of ")?
+    push_u128(&mut out, Quotas.STANDARD.memory as u128)?
+    out.extend_from_slice(" bytes")?
+    Ok(out.leak())
+}
 
 // The expansion of `code`: the text the call is parsed as, with the marks of its tokens.
 fn finish(db: &Db(Host), code: &CodeValue, wanted: Wanted, own: Mark) Stop!Expanded {
@@ -228,6 +258,7 @@ fn finish(db: &Db(Host), code: &CodeValue, wanted: Wanted, own: Mark) Stop!Expan
         marks: kept(Mark, keep, read.marks)?,
         origins: kept(Origin, keep, read.origins)?,
         failed: false,
+        oversize: false,
     })
 }
 
