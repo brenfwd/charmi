@@ -42,7 +42,6 @@ import diag.buf.Buf
 import diag.codes.Code
 import diag.diagnostic
 import diag.diagnostic.Diagnostic
-import diag.diagnostic.LineAt
 import diag.diagnostic.formatted_message
 import diag.diagnostic.message_of
 import index.hygiene.Mark
@@ -53,7 +52,9 @@ import index.scope.ItemScopes
 import sema.ctx.diag.RegionKey
 import sema.ctx.diag.copy_buf
 import sema.ctx.diag.copy_diagnostic
+import sema.ctx.diag.explain_expectation
 import sema.ctx.diag.init_region_builders
+import sema.ctx.diag.is_free_param
 import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Mode
@@ -298,28 +299,6 @@ pub const Expansion = struct {
 pub const Found = enum {
     Type(TypeId),
     Text([]u8),
-}
-
-// A copy of the diagnostics of `from` in `alloc`, which borrows nothing of `from`.
-// Whether `ty` is the opaque type of a parameter whose position is in the set `free`, or a tuple or
-// option of such types.
-fn is_free_param(pool: &Pool, free: u64, ty: TypeId) bool {
-    if free == 0 { return false }
-    match pool.type_key(ty) {
-        .Param(key) => free.shr_wrapping(key.index as u64) & 1 == 1,
-        .Option(inner) => is_free_leaf(pool, free, inner),
-        .Tuple(parts) => {
-            for part in parts { if not is_free_leaf(pool, free, part) { return false } }
-            true
-        },
-        _ => false,
-    }
-}
-
-// Whether `ty` is the opaque type of a parameter whose position is in the set `free`.
-fn is_free_leaf(pool: &Pool, free: u64, ty: TypeId) bool {
-    let .Param(key) = pool.type_key(ty) else { return false }
-    free.shr_wrapping(key.index as u64) & 1 == 1
 }
 
 // One nested step of the checker.
@@ -1379,28 +1358,10 @@ pub const Cx = linear struct {
             fmt("mismatched types: expected `{}`, found {}", shown, found_text),
         )
         var made = self.diag(.TypeMismatch, at, label, message)?
-        self.explain_expectation(&mut made, want)
+        explain_expectation(&self.sources, self.temp, &mut made, want)
         if help is Some(text) { made.help(text) }
         self.report(made.finish())
         self.error_node(at)
-    }
-
-    // Says where an expected type came from: a label in this item, a note naming another
-    // declaration's line.
-    fn explain_expectation(self: &Cx, made: &mut diagnostic.Builder, want: Expect) void {
-        match want.why.from {
-            .Here(origin) => {
-                if origin.source != self.sources.top().id { return }
-                let syn = origin.syntax ?? return
-                let source_node = self.sources.node_at(syn.raw()) ?? return
-                made.label(self.sources.pos(source_node), "expected because of this")
-            },
-            .Decl(key, offset) => {
-                let line = made.line(LineAt.Decl(key, offset))
-                made.note(formatted_message(self.temp, fmt("expected because of line {}", line)))
-            },
-            .Nowhere => {},
-        }
     }
 
     /// Stops the compile: the construct `what` is not implemented yet.
@@ -1446,20 +1407,17 @@ pub const Cx = linear struct {
 
     /// Appends the spelling of `ty` to `out`, its facts ensured first.
     pub fn write_type(@noescape self: &mut Cx, @noescape out: &mut List(u8), ty: TypeId) Stop!void {
-        self.write_type_in(out, ty, Some(self.module()))
+        self.write_type_with(out, ty, self.spelling.root, Some(self.module()))
     }
 
+    /// Appends the spelling of `ty` to `out`, shortened relative to `home`.
     pub fn write_type_in(
         @noescape self: &mut Cx,
         @noescape out: &mut List(u8),
         ty: TypeId,
         home: ?DeclId,
     ) Stop!void {
-        self.ensure_facts(ty)?
-        let host = self.queries.host()
-        let Spelling { target, layouts: kept, sites, root } = self.spelling
-        let layouts = Layouts.init(Types.init(host.pool, &self.nominal), target, kept)
-        Display.init(self.ctx(), host.decls, &layouts, sites, root, home).write_type(out, ty)
+        self.write_type_with(out, ty, self.spelling.root, home)
     }
 
     /// Formats `ty` for `T.name`: keeps package roots (like `std.`) while shortening the current module.
@@ -1468,13 +1426,21 @@ pub const Cx = linear struct {
         @noescape out: &mut List(u8),
         ty: TypeId,
     ) Stop!void {
+        self.write_type_with(out, ty, self.module(), Some(self.module()))
+    }
+
+    fn write_type_with(
+        @noescape self: &mut Cx,
+        @noescape out: &mut List(u8),
+        ty: TypeId,
+        root: DeclId,
+        home: ?DeclId,
+    ) Stop!void {
         self.ensure_facts(ty)?
         let host = self.queries.host()
         let Spelling { target, layouts: kept, sites, root: _ } = self.spelling
         let layouts = Layouts.init(Types.init(host.pool, &self.nominal), target, kept)
-        Display
-            .init(self.ctx(), host.decls, &layouts, sites, self.module(), Some(self.module()))
-            .write_type(out, ty)
+        Display.init(self.ctx(), host.decls, &layouts, sites, root, home).write_type(out, ty)
     }
 
     /// Treats the opaque parameter type `ty` as free of linear values (`comptime assert_free(T)`,
