@@ -36,6 +36,7 @@ import sema.ctx.expect.Mode
 import sema.ctx.expect.Why
 import sema.ctx.frames.BodyFrame
 import sema.ctx.regions.Subject
+import sema.errset.shape.case_node
 import sema.pattern.site.condition
 import sema.tt.ids.LabelId
 import sema.tt.ids.LocalId
@@ -53,6 +54,7 @@ import syntax.view.PairView
 import types.key.BOOL
 import types.key.COMPTIME_INT
 import types.key.ERROR
+import types.key.ErrorUnionKey
 import types.key.FnKey
 import types.key.FnValue
 import types.key.I128
@@ -61,6 +63,7 @@ import types.key.InstanceKey
 import types.key.IntKind
 import types.key.IntValue
 import types.key.NEVER
+import types.key.OK_CASE
 import types.key.TypeId
 import types.key.USIZE
 import types.key.VOID
@@ -92,8 +95,79 @@ fn block_value(@noescape cx: &mut Cx, at: Node, inner: Node, want: Expect) Stop!
     if cx.in_region() or cx.mode() == Mode.Const or in_macro_body(cx)? or in_compile_time_fn(cx)? {
         return cx.value(inner, want)
     }
+    if want.ty is Some(ty) and holds_return(cx, inner)? {
+        let outer = cx.body_frame()?.result
+        if outer.ty is Some(left) { return escaping_block(cx, at, inner, want, ty, outer, left) }
+    }
     let Some(found) = run_region(cx, at, inner, want, .Block)? else { return cx.error_node(at) }
     let made = cx.node(found.ty, at, .Const(Const { value: found.value, decl: None }))?
+    cx.convert(made, want)
+}
+
+// Whether the block `inner` writes a `return`: of the function, unless it is in a closure.
+fn holds_return(@noescape cx: &Cx, inner: Node) Stop!bool {
+    let syn = cx.source().syntax
+    defer var pending = List(Node).init(cx.scratch())
+    pending.push(inner)?
+    while pending.pop() is Some(at) {
+        match syn.kind(at) {
+            .Return => return Ok(true),
+            .Closure => continue,
+            _ => {},
+        }
+        for child in syn.children(at) { pending.push(child)? }
+    }
+    Ok(false)
+}
+
+// `comptime { .. }` whose `return` leaves the function (6.1): the region's result is `R!T`, `T` the
+// block's value and `R` the function's result `left`; a `return x` in it is `Err(x)`
+// (`block.return_value`), and the code around the block then returns `x` (Zig's `return` in a
+// `comptime` block likewise ends the function).
+fn escaping_block(
+    @noescape cx: &mut Cx,
+    at: Node,
+    inner: Node,
+    want: Expect,
+    ty: TypeId,
+    outer: Expect,
+    left: TypeId,
+) Stop!NodeId {
+    let host = cx.host()
+    let both = host.pool.intern_type(cx.ctx(), host.decls, .ErrorUnion(ErrorUnionKey {
+        err: left,
+        ok: ty
+    }))?
+    cx.enter_region(.Block)?
+    var frame = BodyFrame.init(Expect.init(both, want.why), .Plain, None)
+    frame.escape = Some(outer)
+    cx.enter_body(frame)?
+    let value = cx.value(inner, want)?
+    let root = case_node(cx, both, Some(inner), OK_CASE, Some(value))?
+    _ = cx.leave_body()?
+    let main = Body {
+        name: region_name(cx, at, both)?,
+        params: Run(LocalId).empty(),
+        result: both,
+        root,
+        closure: None,
+    }
+    let .Value(found) = cx.leave_region(at, main)? else { return cx.error_node(at) }
+    let .Case(case) = cx.pool().value_key(found) else {
+        return Err(cx.ctx().bug("body: a `comptime` block's result is no case"))
+    }
+    let payload = case.payload
+        ?? return Err(cx.ctx().bug("body: a `comptime` block without a value"))
+    if case.index == OK_CASE {
+        let made = cx.node(ty, at, .Const(Const { value: payload, decl: None }))?
+        return cx.convert(made, want)
+    }
+    let returned: ?NodeId = if left == VOID {
+        None
+    } else {
+        Some(cx.node(left, at, .Const(Const { value: payload, decl: None }))?)
+    }
+    let made = cx.node(NEVER, at, .Return(returned))?
     cx.convert(made, want)
 }
 
