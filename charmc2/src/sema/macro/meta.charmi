@@ -42,6 +42,8 @@ import sema.consteval.builtin_ops.CALLER_SPAN_MARKER
 import sema.consteval.builtin_ops.path_of
 import sema.consteval.frozen.freeze_text
 import sema.consteval.frozen.text_of
+import sema.macro.ast_build.push_binary
+import sema.macro.ast_build.push_field
 import sema.macro.code.Code
 import sema.macro.code.CodeBuilder
 import sema.macro.node_ops.Env
@@ -122,10 +124,19 @@ pub const MetaOp = enum(u8) {
     Parse,
     TokenKind,
     TokenEscaped,
+    /// `std.meta.ast.lit`, `binary` and `field`: an `Ast(.Expr)` made of the arguments, or M0004.
+    AstLit,
+    AstBinary,
+    AstField,
 
     /// Whether the operation keeps its code arguments as parts of its result instead of writing
     /// them out (`concat`, the splice of `Tokens` or of a long expression).
     pub fn joins(self: MetaOp) bool { self == .Concat or self == .Splice }
+
+    /// Whether the operation answers M0004 for some arguments instead of a value.
+    pub fn may_reject(self: MetaOp) bool {
+        self == .Lit or self == .AstLit or self == .AstBinary or self == .AstField
+    }
 
     /// Whether the operation reads the code as a syntax tree or as tokens (`sema.macro.node_ops`).
     pub fn is_node_operation(self: MetaOp) bool {
@@ -161,6 +172,9 @@ const HOST_FUNCTIONS: [_]HostFunction = [
     HostFunction { path: "std.meta::ident_at", op: .IdentAt },
     HostFunction { path: "std.meta::gensym", op: .Gensym },
     HostFunction { path: "std.meta::lit", op: .Lit },
+    HostFunction { path: "std.meta.ast::lit", op: .AstLit },
+    HostFunction { path: "std.meta.ast::binary", op: .AstBinary },
+    HostFunction { path: "std.meta.ast::field", op: .AstField },
     HostFunction { path: path_of(.CodeSpan), op: .Span },
     HostFunction { path: path_of(.CodeToText), op: .ToText },
     HostFunction { path: path_of(.CallerSpan), op: .CallerSpan },
@@ -323,15 +337,34 @@ pub const MetaHost = struct {
         budget: u64,
     ) Stop!Answered {
         if not op.joins() and self.written_size(args) > budget { return Ok(.OverMemory) }
-        if op != .Lit { return Ok(.Value(self.perform(ctx, op, args)?)) }
-        let first = *(args.get(0) ?? return Err(ctx.bug("meta: a lit of nothing")))
+        if not op.may_reject() { return Ok(.Value(self.perform(ctx, op, args)?)) }
         var b = CodeBuilder.init(ctx.alloc())
         errdefer b.deinit()
-        if push_literal(&mut b, self.own, self.pool, ctx, first)? is Some(why) {
+        if self.checked_code(ctx, op, args, &mut b)? is Some(why) {
             b.deinit()
             return Ok(.Rejected(why))
         }
-        Ok(.Value(self.freeze(ctx, &b.finish(false), CodeKind.Tokens)?))
+        let kind = if op == .Lit { CodeKind.Tokens } else { CodeKind.Expr }
+        Ok(.Value(self.freeze(ctx, &b.finish(kind == .Expr), kind)?))
+    }
+
+    // Pushes the code of `meta.lit` or of `ast.lit`, `binary` or `field` into `b`: `None`, or why
+    // the arguments make no such code (M0004).
+    fn checked_code(
+        self: &MetaHost,
+        ctx: &Ctx,
+        op: MetaOp,
+        args: []ValueId,
+        b: &mut CodeBuilder,
+    ) Stop!?[]u8 {
+        let first = *(args.get(0) ?? return Err(ctx.bug("meta: a checked operation of nothing")))
+        if op == .Lit or op == .AstLit { return push_literal(b, self.own, self.pool, ctx, first) }
+        let second_arg = *(args.get(1) ?? return Err(ctx.bug("meta: a binary or field of one")))
+        let second = self.thaw(ctx, second_arg)?
+        if op == .AstField { return push_field(b, self.own, &self.thaw(ctx, first)?, &second) }
+        if op != .AstBinary { return Err(ctx.bug("meta: no checked operation")) }
+        let third = *(args.get(2) ?? return Err(ctx.bug("meta: a binary of two")))
+        push_binary(b, self.own, self.text_of(ctx, first)?, &second, &self.thaw(ctx, third)?)
     }
 
     pub fn perform(self: &MetaHost, ctx: &Ctx, op: MetaOp, args: []ValueId) Stop!ValueId {
@@ -474,7 +507,10 @@ pub const MetaHost = struct {
                 .Slice |
                 .Parse |
                 .TokenKind |
-                .TokenEscaped => return Err(ctx.bug("meta: an operation answered before")),
+                .TokenEscaped |
+                .AstLit |
+                .AstBinary |
+                .AstField => return Err(ctx.bug("meta: an operation answered before")),
         }
         Ok(kind)
     }
