@@ -27,7 +27,10 @@ import base.ctx.Ctx
 import base.decl.DeclId
 import base.stop.Stop
 import cir.inst.CastKind
+import diag.diagnostic.Pos
+import diag.diagnostic.formatted_message
 import diag.diagnostic.message_of
+import sema.body.code_ops.op_call
 import sema.body.flow.counter_help
 import sema.body.foreach.called
 import sema.body.impl_fn.convert_impl_return
@@ -54,19 +57,26 @@ import sema.ctx.cx.Found
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
 import sema.errset.coerce.coerce_error
+import sema.macro.code.Code
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.type_of_decl.TypeOfDecl
 import sema.resolve.lookup.prelude_decl
+import sema.resolve.near.Nearest
 import sema.tt.ids.NodeId
 import sema.tt.node.Block
 import sema.tt.node.Const
 import sema.tt.node.Conv
 import sema.tt.node.Convert
+import source.span.Span
 import std.str.format.FormatError
 import syntax.tree.Node
 import syntax.tree.NodeKind
+import types.facts.EnumShape
 import types.key.BOOL
 import types.key.BigValue
 import types.key.COMPTIME_FLOAT
 import types.key.COMPTIME_INT
+import types.key.CaseValue
 import types.key.ERROR
 import types.key.F32
 import types.key.F64
@@ -76,6 +86,7 @@ import types.key.IntKind
 import types.key.IntValue
 import types.key.NEVER
 import types.key.RangeKey
+import types.key.TYPE
 import types.key.TypeId
 import types.key.U32
 import types.key.U8
@@ -142,7 +153,94 @@ fn row(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: TypeId) Stop!?
         return Ok(Some(implicit(cx, target, .Cast(kind), node)?))
     }
     if slice_of_owner(cx, node, have, target)? is Some(made) { return Ok(Some(made)) }
+    if cx.pool().type_key(have) == .Code(.EnumLiteral) {
+        if enum_literal_row(cx, node, target)? is Some(made) { return Ok(Some(made)) }
+    }
     string_into_str(cx, node, have, target)
+}
+
+// Coercion of an `EnumLiteral` value into a unit variant of enum `target`.
+fn enum_literal_row(@noescape cx: &mut Cx, node: NodeId, target: TypeId) Stop!?NodeId {
+    let .Nominal(nom) = cx.pool().type_key(target) else { return Ok(None) }
+    if nom.kind != .Enum { return Ok(None) }
+    if cx.tree().node(node) is .Const(held) {
+        let .Code(bytes) = cx.host().pool.value_key(held.value) else { return Ok(None) }
+        let Some(code) = Code.decode(bytes.bytes, false, cx.scratch())? else { return Ok(None) }
+        cx.ensure_facts(target)?
+        let decl = cx.db().get(TypeOfDecl, QueryType.from(target))?
+        let .Enum(shape) = decl.shape else { return Ok(None) }
+        for (i, c) in shape.cases.enumerate() {
+            if cx.ctx().symbols.text(c.name) == code.text and c.payload is None {
+                let host = cx.host()
+                let case_val = host.pool.intern_value(cx.ctx(), host.decls, .Case(CaseValue {
+                    ty: target,
+                    index: i.truncate(u32),
+                    payload: None,
+                }))?
+                return Ok(Some(cx.made(target, .Const(Const { value: case_val, decl: None }))?))
+            }
+        }
+        return Ok(Some(report_unknown_enum_variant(cx, node, target, &code, &shape)?))
+    }
+    let at = syntax_of(cx, node) ?? Node.from(0)
+    let host = cx.host()
+    let target_val = host.pool.intern_value(cx.ctx(), host.decls, .Type(target))?
+    let target_node = cx.made(TYPE, .Const(Const { value: target_val, decl: None }))?
+    Ok(Some(op_call(cx, at, .EnumFromLiteral, &[node, target_node], target)?))
+}
+
+fn report_unknown_enum_variant(
+    @noescape cx: &mut Cx,
+    node: NodeId,
+    target: TypeId,
+    code: &Code,
+    shape: &EnumShape,
+) Stop!NodeId {
+    let alloc = cx.scratch()
+    defer var shown = List(u8).init(alloc)
+    cx.write_type(&mut shown, target)?
+    let at = syntax_of(cx, node) ?? Node.from(0)
+    let decl = match cx.item() {
+        .Decl(d) => d,
+        .Instance(inst) => cx.host().pool.instance_key(inst).template,
+    }
+    let pos = match (cx.host().decl_map.find(decl), code.seg_at(0)) {
+        (Some(found), Some((seg, _))) => if seg.at > 0 {
+            Pos.Abs(Span {
+                file: found.file,
+                lo: seg.at - 1,
+                hi: seg.at + code.text.len.truncate(u32)
+            })
+        } else {
+            cx.pos(at)
+        },
+        _ => cx.pos(at),
+    }
+    let msg = formatted_message(
+        alloc,
+        fmt("no variant named `{}` in `{}`", code.text, shown.as_slice()),
+    )
+    var near = Nearest.init(code.text)
+    let symbols = cx.ctx().symbols
+    for c in shape.cases { near.offer(c.name, symbols.text(c.name)) }
+    defer var help = List(u8).init(alloc)
+    if near.found() is Some(found) {
+        help.extend_from_slice("did you mean `.")?
+        help.extend_from_slice(symbols.text(found))?
+        help.extend_from_slice("`? ")?
+    }
+    help.extend_from_slice("the variants of `")?
+    help.extend_from_slice(shown.as_slice())?
+    help.extend_from_slice("` are ")?
+    for (i, c) in shape.cases.enumerate() {
+        if i > 0 { help.extend_from_slice(", ")? }
+        help.push(b'.')?
+        help.extend_from_slice(symbols.text(c.name))?
+    }
+    var made = cx.diag_at(.UnknownMember, pos, "unknown variant", msg)?
+    made.help(formatted_message(alloc, fmt("{}", help.as_slice())))
+    cx.report(made.finish())
+    cx.error_node(at)
 }
 
 // Coercion of a `comptime_int`, `comptime_float`, or character literal into `target`.
