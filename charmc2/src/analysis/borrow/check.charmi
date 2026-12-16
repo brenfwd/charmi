@@ -17,6 +17,7 @@
 import analysis.borrow.alive.Alive
 import analysis.borrow.alive.Reservations
 import analysis.borrow.alive.State
+import analysis.borrow.env.BorrowEnv
 import analysis.borrow.env.Promise
 import analysis.borrow.fact.Fact
 import analysis.borrow.fact.Holders
@@ -28,6 +29,8 @@ import analysis.borrow.report.Access
 import analysis.borrow.report.Conflict
 import analysis.borrow.report.Holding
 import analysis.borrow.report.Reporter
+import analysis.borrow.shapes.counted_fits_own
+import analysis.borrow.shapes.owns_without_borrows
 import analysis.borrow.summary.Reach
 import analysis.borrow.summary.Summary
 import analysis.borrow.tables.Loanset
@@ -74,6 +77,7 @@ pub const Scope = struct {
             loans: &self.setup.loans,
             holders: Holders.from(self.function),
             carrying: &self.setup.carrying,
+            owned_through_raw: &self.setup.owned_through_raw,
         }
     }
 
@@ -193,13 +197,14 @@ pub fn check_before(
     inst: &Inst,
     fact: &Fact,
     live: &BitSet,
+    dying: []u32,
 ) Stop!void {
     let activates = inst is .Call(_) and scope.reservations.activates(id)
     defer var places = List(PlaceId).init(scope.ctx.alloc())
     inst.places(&mut places)?
     if activates or scope.meets_loans(fact, places.as_slice()) {
         defer var alive = scope.alive(fact, live)?
-        check_operands(scope, pass, id, inst, &alive)?
+        check_operands(scope, pass, id, inst, fact, live, dying, &alive)?
         if activates { activate(scope, pass, id, &alive)? }
     }
     if inst.dst() is Some(dst) { self_reference(scope, pass, id, inst, dst, fact)? }
@@ -403,6 +408,8 @@ pub fn check_after(
 /// parameter's loans reaching a holder that outlives the call, a borrow of the frame stored into
 /// a counted handle's cell.  Needed only where `Scope.watches_changes`.
 pub fn check_changes(
+    comptime E: BorrowEnv,
+    env: &E,
     scope: &Scope,
     pass: &mut Pass,
     id: InstId,
@@ -411,13 +418,15 @@ pub fn check_changes(
     after: &Fact,
 ) Stop!void {
     kept_promises(scope, pass, before, after, pass.reporter.inst_pos(id))?
-    cell_stores(scope, pass, id, inst, before, after)
+    cell_stores(E, env, scope, pass, id, inst, before, after)
 }
 
 // `B0101` where a store puts a borrow of the frame into a counted handle's cell that the handle
 // did not hold already (4.8: the other handles of the cell reach the value without its loan).
 // Making the handle (a whole write of the local) is where it borrows what it may.
 fn cell_stores(
+    comptime E: BorrowEnv,
+    env: &E,
     scope: &Scope,
     pass: &mut Pass,
     id: InstId,
@@ -432,11 +441,24 @@ fn cell_stores(
             let view = scope.function.place(dst)
             if view.local == local and view.path.len == 0 { continue }
         }
+        let local_ty = scope.function.local(local).ty
         defer var held = Loanset.init(scope.ctx.alloc())
         after.held(holders.local(local), &mut held)?
         for loan in held.as_slice() {
             if before.holds(holders.local(local), loan) { continue }
             let borrowed = scope.setup.loans.frame_borrow(&scope.setup.places, loan) ?? continue
+            if scope.setup.place_type(borrowed.place) is Some(target_ty) and
+                not counted_fits_own(
+                    E,
+                    env,
+                    scope.ctx,
+                    scope.types,
+                    scope.ctx.alloc(),
+                    local_ty,
+                    target_ty,
+                )? {
+                continue
+            }
             pass.reporter.cell_store(
                 local,
                 pass.reporter.inst_pos(id),
@@ -455,6 +477,9 @@ fn check_operands(
     pass: &mut Pass,
     id: InstId,
     inst: &Inst,
+    fact: &Fact,
+    live: &BitSet,
+    dying: []u32,
     alive: &Alive,
 ) Stop!void {
     match *inst {
@@ -475,15 +500,85 @@ fn check_operands(
     }
     defer var operands = List(Operand).init(scope.ctx.alloc())
     inst.operands(&mut operands)?
-    for (index, operand) in operands.as_slice().enumerate() {
+    let ops = operands.as_slice()
+    for (index, operand) in ops.enumerate() {
         let n = Some(index.truncate(u32))
-        match operand {
-            .Copy(place) => access(scope, pass, id, n, place, .Read, alive)?,
-            .Move(place) => access(scope, pass, id, n, place, .Move, alive)?,
-            .Const(_) => {},
+        let kind: ?Access = match operand {
+            .Copy(_) => Some(.Read),
+            .Move(_) => Some(.Move),
+            .Const(_) => None,
+        }
+        let what = kind ?? continue
+        let place = operand.place() ?? continue
+        if index > 0 and dying.len > 0 and has_dead_earlier_deref(scope, ops, index, live, dying) {
+            defer var trimmed = live.clone(scope.ctx.alloc())?
+            drop_dead_earlier_derefs(scope, ops, index, dying, &mut trimmed)
+            defer var stepped = scope.alive(fact, &trimmed)?
+            access(scope, pass, id, n, place, what, &stepped)?
+        } else {
+            access(scope, pass, id, n, place, what, alive)?
         }
     }
     Ok()
+}
+
+// True when some operand before `index` dereferenced a local into a non-borrowing value and
+// that local dies at this instruction with no remaining operand using it.
+fn has_dead_earlier_deref(
+    scope: &Scope,
+    ops: []Operand,
+    index: usize,
+    live: &BitSet,
+    dying: []u32,
+) bool {
+    for prev in 0..index {
+        let Some(op) = ops.get(prev) else { break }
+        let Some(place) = op.place() else { continue }
+        if scope.setup.places.pointers(place) == 0 { continue }
+        if scope.setup.carrying.contains(place.raw() as usize) { continue }
+        let local = scope.function.place(place).local
+        if not live.contains(local.raw() as usize) or not in_u32_slice(dying, local.raw()) {
+            continue
+        }
+        if not local_kept_by_operands(scope, ops, index, local) { return true }
+    }
+    false
+}
+
+fn drop_dead_earlier_derefs(
+    scope: &Scope,
+    ops: []Operand,
+    index: usize,
+    dying: []u32,
+    trimmed: &mut BitSet,
+) void {
+    for prev in 0..index {
+        let Some(op) = ops.get(prev) else { break }
+        let Some(place) = op.place() else { continue }
+        if scope.setup.places.pointers(place) == 0 { continue }
+        if scope.setup.carrying.contains(place.raw() as usize) { continue }
+        let local = scope.function.place(place).local
+        if not in_u32_slice(dying, local.raw()) { continue }
+        if not local_kept_by_operands(scope, ops, index, local) {
+            _ = trimmed.remove(local.raw() as usize)
+        }
+    }
+}
+
+fn in_u32_slice(slice: []u32, target: u32) bool {
+    for item in slice { if item == target { return true } }
+    false
+}
+
+// True when `local` is still needed at or after operand `index`, or was passed directly (without
+// dereference) by an earlier operand and thus stays live through the instruction.
+fn local_kept_by_operands(scope: &Scope, ops: []Operand, index: usize, local: LocalId) bool {
+    for (k, op) in ops.enumerate() {
+        let Some(place) = op.place() else { continue }
+        if scope.function.place(place).local != local { continue }
+        if k >= index or scope.setup.places.pointers(place) == 0 { return true }
+    }
+    false
 }
 
 /// Checks the terminator of `block`: what it reads, and at a `Return` the loans that leave the
@@ -848,10 +943,24 @@ pub fn check_return(scope: &Scope, pass: &mut Pass, fact: &Fact, pos: Pos) Stop!
         _ = pass.found.outlived.insert(local.raw() as usize)
         pass.reporter.outlived(local, pos, made, true)
     }
+    let result_ty = scope.function.local(scope.function.result()).ty
+    var result_owned_checked = false
+    var result_is_owned = false
     for promise in scope.promises {
         let (own, deep) = kept_loans(scope, &pass.found, &promise) ?? continue
-        if held.contains(&own) or held.contains(&deep) {
+        if held.contains(&own) {
             broke(scope, pass, &promise, pos, true)
+        } else if held.contains(&deep) {
+            if not result_owned_checked {
+                result_is_owned = owns_without_borrows(
+                    scope.ctx,
+                    scope.types,
+                    scope.ctx.alloc(),
+                    result_ty,
+                )?
+                result_owned_checked = true
+            }
+            if not result_is_owned { broke(scope, pass, &promise, pos, true) }
         }
     }
     summarize(scope, pass, fact, held.as_slice())

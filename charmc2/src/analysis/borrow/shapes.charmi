@@ -233,6 +233,57 @@ pub fn fits(ctx: &Ctx, types: &Types, alloc: Allocator, holder: TypeId, arg: Typ
     Ok(false)
 }
 
+/// True when some `@counted` part reachable by value from `holder` can hold a borrow of `target`.
+pub fn counted_fits_own(
+    comptime E: BorrowEnv,
+    env: &E,
+    ctx: &Ctx,
+    types: &Types,
+    alloc: Allocator,
+    holder: TypeId,
+    target: TypeId,
+) Stop!bool {
+    defer var walk = Walk.init(alloc)
+    _ = walk.push(holder)?
+    while walk.next() is Some(at) {
+        if types.key(at) is .Nominal(_) and types.facts.marks(ctx, at)?.counted {
+            if holes_match_own(E, env, ctx, types, alloc, at, target)? { return Ok(true) }
+            continue
+        }
+        defer var found = List(Part).init(alloc)
+        parts(ctx, types, at, &mut found)?
+        for part in found.as_slice() { if part is .Inline(inner) { _ = walk.push(inner)? } }
+        if walk.exhausted() { return Ok(true) }
+    }
+    Ok(false)
+}
+
+/// True when `ty` contains an `OWNS_POINTEE` owner and carries no borrows other than
+/// `std.mem::Allocator` (e.g. `List(u8)`, `String`, `?List(u8)`): moving one whole out of a
+/// container through a raw pointer is not a borrow of the container itself.
+pub fn owns_without_borrows(ctx: &Ctx, types: &Types, alloc: Allocator, ty: TypeId) Stop!bool {
+    let alloc_decl = types.decls.parse_path("std.mem::Allocator", ctx.symbols)?
+    defer var walk = Walk.init(alloc)
+    _ = walk.push(ty)?
+    var saw_owned = false
+    while walk.next() is Some(at) {
+        if types.key(at) is .Nominal(nom) {
+            if alloc_decl == Some(nom.decl) { continue }
+            if types.facts.marks(ctx, at)?.owns_pointee { saw_owned = true }
+        }
+        defer var found = List(Part).init(alloc)
+        parts(ctx, types, at, &mut found)?
+        for part in found.as_slice() {
+            match part {
+                .Inline(inner) => { _ = walk.push(inner)? },
+                .Points(_, _) | .View(_, _) | .Raw(_) | .Unknown => return Ok(false),
+            }
+        }
+        if walk.exhausted() { return Ok(false) }
+    }
+    Ok(saw_owned)
+}
+
 /// True when a value of `holder` can hold a reference/slice/view pointing into `target`'s own
 /// memory (its inline types, stopping at `SEALED_FIELDS`), using `env.implements` for `dyn` views.
 pub fn holes_match_own(
@@ -278,7 +329,9 @@ fn record_hole_part(
         .Unknown => { out.any = true },
         .Raw(pointee) => {
             out.add(pointee)?
-            if pointee_is_unknown(ctx, types, pointee)? { out.any = true }
+            if pointee_is_unknown(ctx, types, pointee)? or is_sealed(ctx, types, pointee)? {
+                out.any = true
+            }
         },
     }
     Ok()
