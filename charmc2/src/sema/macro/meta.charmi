@@ -36,8 +36,8 @@ import base.stop.Stop
 import base.symbols.Symbols
 import index.hygiene.Mark
 import index.hygiene.USER
-import interp.host.Answer
 import jobs.job.Job
+import sema.consteval.answers.Answered
 import sema.consteval.builtin_ops.CALLER_SPAN_MARKER
 import sema.consteval.builtin_ops.path_of
 import sema.consteval.frozen.freeze_text
@@ -61,10 +61,8 @@ import sema.macro.node_ops.to_tokens
 import sema.macro.node_ops.token_escaped
 import sema.macro.node_ops.token_kind
 import sema.macro.node_ops.trees
-import sema.macro.splice.push_bool_literal
-import sema.macro.splice.push_int_literal
+import sema.macro.splice.push_literal
 import sema.macro.splice.push_operand
-import sema.macro.splice.push_str_literal
 import sema.macro.values.FLAT_BYTES
 import sema.macro.values.concat
 import sema.macro.values.freeze
@@ -235,10 +233,9 @@ pub const MetaAnswers = struct {
         decl: DeclId,
         args: []ValueId,
         budget: u64,
-    ) Stop!Answer {
+    ) Stop!Answered {
         let op = self.ops.op_of(decl) ?? return Err(ctx.bug("meta: an answer for no operation"))
-        if not op.joins() and self.meta.written_size(args) > budget { return Ok(.OverMemory) }
-        Ok(.Value(self.meta.perform(ctx, op, args)?))
+        self.meta.answer(ctx, op, args, budget)
     }
 }
 
@@ -315,6 +312,27 @@ pub const MetaHost = struct {
     }
 
     /// The result of `op` on the frozen `args`.
+    /// The result of `op` on `args`: `OverMemory` when it would write out more code than `budget`
+    /// bytes, `Rejected` for a value `meta.lit` has no literal for (M0004).
+    pub fn answer(
+        self: &MetaHost,
+        ctx: &Ctx,
+        op: MetaOp,
+        args: []ValueId,
+        budget: u64,
+    ) Stop!Answered {
+        if not op.joins() and self.written_size(args) > budget { return Ok(.OverMemory) }
+        if op != .Lit { return Ok(.Value(self.perform(ctx, op, args)?)) }
+        let first = *(args.get(0) ?? return Err(ctx.bug("meta: a lit of nothing")))
+        var b = CodeBuilder.init(ctx.alloc())
+        errdefer b.deinit()
+        if push_literal(&mut b, self.own, self.pool, ctx, first)? is Some(why) {
+            b.deinit()
+            return Ok(.Rejected(why))
+        }
+        Ok(.Value(self.freeze(ctx, &b.finish(false), CodeKind.Tokens)?))
+    }
+
     pub fn perform(self: &MetaHost, ctx: &Ctx, op: MetaOp, args: []ValueId) Stop!ValueId {
         if op == .CallerSpan {
             return span_at(
@@ -427,11 +445,8 @@ pub const MetaHost = struct {
                 b.push_text(self.text_of(ctx, first)?, mark, false, 0)?
                 CodeKind.Token
             },
-            .Lit => {
-                self.push_literal(ctx, b, first)?
-                CodeKind.Tokens
-            },
-            .Splice |
+            .Lit |
+                .Splice |
                 .Concat |
                 .Span |
                 .ToText |
@@ -486,15 +501,6 @@ pub const MetaHost = struct {
 
     /// The code a frozen code value holds, in the job's memory.
     pub fn thaw(self: &MetaHost, ctx: &Ctx, id: ValueId) Stop!Code { thaw(self.pool, ctx, id) }
-
-    // `meta.lit(value)`: the literal of a string, an integer or a bool.
-    fn push_literal(self: &MetaHost, ctx: &Ctx, b: &mut CodeBuilder, value: ValueId) Stop!void {
-        match self.pool.value_key(value) {
-            .Int(int) => push_int_literal(b, self.own, int.bits.bit_cast(i128).truncate(i64)),
-            .Bool(yes) => push_bool_literal(b, self.own, yes),
-            _ => push_str_literal(b, self.own, self.text_of(ctx, value)?),
-        }
-    }
 
     // The integer `value` holds, as an offset.
     fn number_of(self: &MetaHost, ctx: &Ctx, value: ValueId) Stop!u32 {
