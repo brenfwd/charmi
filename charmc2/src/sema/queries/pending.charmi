@@ -1,6 +1,7 @@
 // sema.queries.pending: typed trees between the check of a body and its lowering.
 //
-// Exports, each imported by name (`import sema.queries.pending.Pending`): `Pending`.
+// Exports, each imported by name (`import sema.queries.pending.Pending`): `Pending`, `InstSite`,
+// `MacroSite`, `MAX_INSTANCE_DEPTH`, `instantiation_too_deep`.
 //
 // A function is checked once per revision: `checked(item)` makes the typed tree, keeps the small
 // result, and parks the tree here; `body(item)` takes it and lowers it.  When the tree is not
@@ -13,6 +14,9 @@
 
 import base.decl.DeclId
 import base.stop.Stop
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Diagnostic
 import diag.diagnostic.Pos
 import sema.queries.expansion.CallKey
 import sema.queries.key.Item
@@ -35,6 +39,24 @@ pub const InstSite = struct {
     pub caller: Item,
     /// Where in `caller` the call or type expression was written.
     pub at: Pos,
+}
+
+/// The most instantiations that nest, each made by checking the one before (C0002 past it).
+pub const MAX_INSTANCE_DEPTH: u32 = 128
+
+/// C0002 at `at`, the call or type expression that would nest one instantiation too many.
+pub fn instantiation_too_deep(alloc: Allocator, at: Pos) Diagnostic {
+    var made = Builder.init(
+        alloc,
+        Code.ComptimeQuotaExceeded,
+        at,
+        "one instantiation too many",
+        "this instantiation exceeds the limit of 128 nested instantiations",
+    )
+    made.help(
+        "checking an instance (or evaluating a type constructor) created another one, and so on; make the recursion end at a comptime argument the chain reaches",
+    )
+    made.finish()
 }
 
 /// One place where `caller` invoked a macro expansion.
@@ -104,6 +126,27 @@ pub const Pending = linear struct {
         fresh.push(InstSite { caller, at })?
         if held.get_mut().insert(callee, fresh)? is Some(older) { older.deinit() }
         Ok()
+    }
+
+    /// Whether code of `caller` may instantiate one more generic function or type function: no
+    /// when `caller` is an instance made at the end of a chain of `MAX_INSTANCE_DEPTH` nested
+    /// instantiations, each by the code of the one before it (C0002, `instantiation_too_deep`).
+    /// The chain follows each instance's first recorded site.  rustc bounds the same unending
+    /// monomorphization by its `recursion_limit`.
+    pub fn may_instantiate(self: &Pending, caller: Item) bool {
+        let .Instance(first) = caller else { return true }
+        var held = self.sites.lock()
+        defer held.unlock()
+        var depth: u32 = 1
+        var at = first
+        while depth < MAX_INSTANCE_DEPTH {
+            let Some(list) = held.get_mut().get(&at) else { return true }
+            let Some(site) = list.get(0) else { return true }
+            let .Instance(maker) = site.caller else { return true }
+            at = maker
+            depth += 1
+        }
+        false
     }
 
     fn copy_list(
@@ -342,4 +385,28 @@ test "a parked tree is taken once; one not taken is freed at the end of the gene
         kept.deinit()
         return Err(.Bug)
     }
+}
+
+test "the code of an instance at the end of 128 nested instantiations may make no further one" (
+    alloc: Allocator,
+) {
+    defer let pending = Pending.init(alloc)
+    let at = Pos.rel(0, 1)
+    // Instance 1 is made by a declaration; instance n + 1 by the code of instance n.
+    pending.record_site(InstanceId.from(1), Item.Decl(DeclId.from(1)), at)?
+    for n in 1..MAX_INSTANCE_DEPTH {
+        let (Some(made), Some(maker)) = (InstanceId.try_from(n + 1), InstanceId.try_from(n)) else {
+            return Err(.Bug)
+        }
+        pending.record_site(made, Item.Instance(maker), at)?
+    }
+    let (Some(inside), Some(last)) = (
+        InstanceId.try_from(MAX_INSTANCE_DEPTH - 1),
+        InstanceId.try_from(MAX_INSTANCE_DEPTH),
+    ) else {
+        return Err(.Bug)
+    }
+    testing.expect(pending.may_instantiate(Item.Decl(DeclId.from(1))))?
+    testing.expect(pending.may_instantiate(Item.Instance(inside)))?
+    testing.expect(not pending.may_instantiate(Item.Instance(last)))?
 }

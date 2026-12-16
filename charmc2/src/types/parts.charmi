@@ -1,0 +1,203 @@
+// types.parts: how many parts a type has, counted as a tree.
+//
+// Exports, each imported by name (`import types.parts.exceeds_parts`): `MAX_PARTS`,
+// `exceeds_parts`, `too_large_type`, `only_run_time_parts`.
+//
+// A type is bounded so that compile time stays bounded: a type argument that doubles at every
+// level of a recursion (`(T, T)`) is a small graph in the pool but a tree of 2^n parts to anything
+// that walks it as written (its text, its mangled name, its display).  The count is the size of
+// that tree: a part that appears twice counts twice.  It is computed over the pool's graph, each
+// distinct type once, so asking costs the number of distinct types it reaches, not the tree's
+// size; counts stop growing at `MAX_PARTS + 1`.  rustc bounds the same blow-up with its type
+// length limit (`type_length_limit`), counted the same way over the walk of a type.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Pos
+import std.testing
+import types.key.BOOL
+import types.key.COMPTIME_INT
+import types.key.FnKey
+import types.key.Param
+import types.key.TypeId
+import types.key.U8
+import types.kit.Kit
+import types.pool.Pool
+
+/// The most parts a type may have, counted as a tree (C0002 past it).
+pub const MAX_PARTS: u32 = 4096
+
+/// Whether `ty` has more than `MAX_PARTS` parts counted as a tree.  A nominal type is one part
+/// plus the parts of the types among its arguments; its fields are not its parts.
+pub fn exceeds_parts(pool: &Pool, alloc: Allocator, ty: TypeId) Stop!bool {
+    defer var counted = Map(TypeId, u32).init(alloc)
+    defer var work = List((TypeId, bool)).init(alloc)
+    defer var children = List(TypeId).init(alloc)
+    work.push((ty, false))?
+    while work.pop() is Some((at, expanded)) {
+        if counted.contains(&at) { continue }
+        children.clear()
+        parts_of(pool, at, &mut children)?
+        if expanded {
+            var total: u32 = 1
+            for child in children.as_slice() {
+                total = total.saturating_add(count_of(&counted, child)).min(MAX_PARTS + 1)
+            }
+            _ = counted.insert(at, total)?
+            continue
+        }
+        work.push((at, true))?
+        for child in children.as_slice() {
+            if not counted.contains(&child) { work.push((child, false))? }
+        }
+    }
+    Ok(count_of(&counted, ty) > MAX_PARTS)
+}
+
+// The parts counted for `ty` so far; none before it is counted.
+fn count_of(counted: &Map(TypeId, u32), ty: TypeId) u32 {
+    match counted.get(&ty) {
+        Some(size) => *size,
+        None => 0,
+    }
+}
+
+/// Whether no part of `ty` is a type only compile-time code has (`comptime_int`, `type`, a code
+/// type, ..), a template's parameter or the error type: whether `ty` can have a layout.
+pub fn only_run_time_parts(pool: &Pool, alloc: Allocator, ty: TypeId) Stop!bool {
+    defer var seen = Set(TypeId).init(alloc)
+    defer var work = List(TypeId).init(alloc)
+    work.push(ty)?
+    while work.pop() is Some(at) {
+        if not seen.insert(at)? { continue }
+        if is_compile_time_only(pool, at) { return Ok(false) }
+        parts_of(pool, at, &mut work)?
+    }
+    Ok(true)
+}
+
+// Whether `ty` itself is a type no run-time value has.
+fn is_compile_time_only(pool: &Pool, ty: TypeId) bool {
+    match pool.type_key(ty) {
+        .Type | .ComptimeInt | .ComptimeFloat | .Code(_) | .SelfType | .Param(_) | .Error => true,
+        _ => false,
+    }
+}
+
+/// C0002 at `at`, where a type with more than `MAX_PARTS` parts is made.
+pub fn too_large_type(alloc: Allocator, at: Pos) Diagnostic {
+    var made = Builder.init(
+        alloc,
+        Code.ComptimeQuotaExceeded,
+        at,
+        "too large a type",
+        "a type has more than 4096 parts",
+    )
+    made.help(
+        "a type may have at most 4096 parts counted as a tree (a type that contains a part twice counts it twice), so that compile time stays bounded; a type argument that doubles at every level of a recursion reaches it quickly",
+    )
+    made.finish()
+}
+
+// The types `ty` is written with, once per place it is written.
+fn parts_of(pool: &Pool, ty: TypeId, out: &mut List(TypeId)) Stop!void {
+    match pool.type_key(ty) {
+        .Ref(key) => out.push(key.to)?,
+        .Ptr(key) => out.push(key.to)?,
+        .Slice(key) => out.push(key.of)?,
+        .Array(key) => out.push(key.of)?,
+        .Tuple(elems) => out.extend_from_slice(elems)?,
+        .Option(of) => out.push(of)?,
+        .ErrorUnion(key) => {
+            out.push(key.err)?
+            out.push(key.ok)?
+        },
+        .Fn(key) => {
+            for param in key.params { out.push(param.ty)? }
+            out.push(key.result)?
+        },
+        .Vector(key) => out.push(key.of)?,
+        .Range(key) => out.push(key.of)?,
+        .Dyn(key) => out.push(key.iface)?,
+        .Nominal(key) => {
+            for arg in key.args {
+                if pool.value_key(arg) is .Type(held) { out.push(held)? }
+            }
+        },
+        .Units(key) => {
+            out.push(key.number)?
+            for factor in key.factors { out.push(factor.unit)? }
+        },
+        .Bool |
+            .Void |
+            .Never |
+            .Type |
+            .ComptimeInt |
+            .ComptimeFloat |
+            .Int(_) |
+            .Float(_) |
+            .Code(_) |
+            .SelfType |
+            .Param(_) |
+            .Error => {},
+    }
+    Ok()
+}
+
+test "a type that doubles twelve times has more than 4096 parts; one level less does not" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let made = doubled(&kit, &ctx)
+    _ = ctx.finish()
+    let (eleven, twelve) = made?
+    testing.expect(not exceeds_parts(&kit.pool, alloc, eleven)?)?
+    testing.expect(exceeds_parts(&kit.pool, alloc, twelve)?)?
+}
+
+test "a function type counts its parameters and its result" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let made = kit.pool.intern_type(&ctx, &kit.decls, .Fn(FnKey {
+        params: &[Param { ty: U8, escape: .May }, Param { ty: BOOL, escape: .May }],
+        result: U8,
+        conv: .Charmi,
+        variadic: false,
+    }))
+    _ = ctx.finish()
+    testing.expect(not exceeds_parts(&kit.pool, alloc, made?)?)?
+}
+
+// `(u8, u8)` doubled: the types of 2^11 and of 2^12 `u8`s (4095 and 8191 parts).
+fn doubled(kit: &Kit, ctx: &Ctx) Stop!(TypeId, TypeId) {
+    var ty = U8
+    var previous = U8
+    for _ in 0..12 {
+        previous = ty
+        ty = kit.tuple(ctx, &[ty, ty])?
+    }
+    Ok((previous, ty))
+}
+
+test "a type with a compile-time-only part, however deep, has no run-time parts only" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let made = mixed(&kit, &ctx)
+    _ = ctx.finish()
+    let (plain, mixed_in) = made?
+    testing.expect(only_run_time_parts(&kit.pool, alloc, plain)?)?
+    testing.expect(not only_run_time_parts(&kit.pool, alloc, mixed_in)?)?
+}
+
+// `(u8, [2]bool)` and `(u8, ?[2]comptime_int)`.
+fn mixed(kit: &Kit, ctx: &Ctx) Stop!(TypeId, TypeId) {
+    let plain = kit.tuple(ctx, &[U8, kit.pool.array_of(BOOL, 2)?])?
+    let deep = kit.pool.option_of(kit.pool.array_of(COMPTIME_INT, 2)?)?
+    Ok((plain, kit.tuple(ctx, &[U8, deep])?))
+}
