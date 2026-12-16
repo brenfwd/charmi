@@ -1,11 +1,15 @@
 // sema.macro.values: code values as the frozen values the interpreter passes around.
 //
-// Exports, each imported by name (`import sema.macro.values.thaw`): `thaw`, `freeze`, `span_of`,
-// `span_at`.
+// Exports, each imported by name (`import sema.macro.values.thaw`): `thaw`, `freeze`, `concat`,
+// `FLAT_BYTES`, `span_of`, `span_at`.
 //
 // A code value (`Tokens`, `Ast(K)`, `Span`) is a `ValueKey.Code` of its type and the bytes of its
-// encoding (`sema.macro.code`); the pool treats the bytes as opaque.  These are the one place that
-// reads and writes that form, for `MetaHost` and the node operations (`sema.macro.node_ops`).
+// encoding (`sema.macro.code`); the pool treats the bytes as opaque.  A long one made by `concat`
+// is a `ValueKey.CodeJoin` of its parts instead, so that building code in a loop or doubling it
+// does not copy it each time: `quote { ( $t ) ( $t ) }` forty times over is forty joins, not 2^40
+// tokens.  Writing a value out (`thaw`) is what costs its size, and the caller checks that size
+// against what the evaluation may still use first (`MetaAnswers`).  These are the one place that
+// reads and writes those forms, for `MetaHost` and the node operations (`sema.macro.node_ops`).
 
 import base.ctx.Ctx
 import base.decl.Decls
@@ -26,14 +30,51 @@ pub fn freeze(pool: &Pool, decls: &Decls, ctx: &Ctx, code: &Code, kind: CodeKind
     pool.intern_value(ctx, decls, .Code(BytesValue { ty, bytes }))
 }
 
-/// The code a frozen code value holds, in the job's memory.
+/// The size of the encoding up to which `concat` writes code out instead of joining it: code of a
+/// few lines stays one value that reads without walking parts, and a join is only made of values
+/// that are long already, so a loop that adds a token at a time makes one join per this many bytes.
+pub const FLAT_BYTES: u32 = 4096
+
+/// The code a frozen code value holds, in the job's memory; a joined value is written out part by
+/// part.
 pub fn thaw(pool: &Pool, ctx: &Ctx, id: ValueId) Stop!Code {
-    let .Code(held) = pool.value_key(id) else {
-        return Err(ctx.bug("meta: an argument that is no code value"))
+    let expr = pool.type_key(pool.type_of(id)) == TypeKey.Code(.Expr)
+    var b = CodeBuilder.init(ctx.alloc())
+    errdefer b.deinit()
+    // The parts left to write, the next one last: a work list, for a join can be deeper than the
+    // stack (10,000 `concat`s in a loop nest 10,000 deep).
+    defer var left = List(ValueId).init(ctx.alloc())
+    left.push(id)?
+    while left.pop() is Some(next) {
+        match pool.value_key(next) {
+            .Code(held) => if not b.push_encoded(held.bytes)? {
+                return Err(ctx.bug("meta: a code value that is no code"))
+            },
+            .CodeJoin(join) => {
+                var i = join.parts.len
+                while i > 0 {
+                    i -= 1
+                    left.push(join.parts[i])?
+                }
+            },
+            _ => return Err(ctx.bug("meta: an argument that is no code value")),
+        }
     }
-    let expr = pool.type_key(held.ty) == TypeKey.Code(.Expr)
-    let made = Code.decode(held.bytes, expr, ctx.alloc())?
-    Ok(made ?? return Err(ctx.bug("meta: a code value that is no code")))
+    Ok(b.finish(expr))
+}
+
+/// The `Tokens` that is `first` then `second`: written out as one value when the two are small
+/// (`FLAT_BYTES`), else a join of the two, which copies neither.
+pub fn concat(pool: &Pool, decls: &Decls, ctx: &Ctx, first: ValueId, second: ValueId) Stop!ValueId {
+    if pool.code_size(first).saturating_add(pool.code_size(second)) > FLAT_BYTES {
+        let ty = pool.intern_type(ctx, decls, .Code(.Tokens))?
+        return pool.join_code(ctx, decls, ty, &[first, second])
+    }
+    var b = CodeBuilder.init(ctx.alloc())
+    errdefer b.deinit()
+    b.push_code(&thaw(pool, ctx, first)?)?
+    b.push_code(&thaw(pool, ctx, second)?)?
+    freeze(pool, decls, ctx, &b.finish(false), .Tokens)
 }
 
 /// `code.span`: the bytes of the call's text the code's first byte and last byte stand at, as a

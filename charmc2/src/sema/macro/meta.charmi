@@ -11,7 +11,8 @@
 //                    piece's offset in the macro's declaration, for diagnostics
 //   splice(code)     a `$x` of a `quote`: the code as it is, an expression of more than one operand
 //                    in parentheses (`sema.macro.splice`)
-//   concat(a, b)     the code `a` then the code `b`, runs kept
+//   concat(a, b)     the code `a` then the code `b`, runs kept; long code is joined, not copied
+//                    (`sema.macro.values.concat`)
 //   ident(name)      a name written in the caller's context (`meta.ident`)
 //   ident_at(name, like)  a name in the context of `like`'s first token (`meta.ident_at`)
 //   gensym(prefix)   a name no other has: the macro's context, numbered by the run (`meta.gensym`)
@@ -21,6 +22,10 @@
 // `$( .. )*` into a loop over the repeated slices, so a macro may use any construct of the
 // language: loops, helper functions, `comptime if`.  The tokens of a macro's argument arrive
 // frozen with `MetaHost.freeze`; its result is read back with `MetaHost.thaw`.
+//
+// Memory.  `concat` and `splice` join long code without copying it; every other operation writes
+// its code arguments out first, so `MetaAnswers` refuses it (C0002, the memory bound of 6.1) when
+// their size is more than the evaluation has left, before anything is copied.
 // Precedent: Zig's `std.meta` and Rust's proc-macro `TokenStream::extend`: the macro is a program
 // over opaque code values, whose operations the compiler provides.
 
@@ -31,6 +36,7 @@ import base.stop.Stop
 import base.symbols.Symbols
 import index.hygiene.Mark
 import index.hygiene.USER
+import interp.host.Answer
 import jobs.job.Job
 import sema.consteval.builtin_ops.CALLER_SPAN_MARKER
 import sema.consteval.builtin_ops.path_of
@@ -59,6 +65,8 @@ import sema.macro.splice.push_bool_literal
 import sema.macro.splice.push_int_literal
 import sema.macro.splice.push_operand
 import sema.macro.splice.push_str_literal
+import sema.macro.values.FLAT_BYTES
+import sema.macro.values.concat
 import sema.macro.values.freeze
 import sema.macro.values.span_at
 import sema.macro.values.span_of
@@ -115,6 +123,10 @@ pub const MetaOp = enum(u8) {
     Parse,
     TokenKind,
     TokenEscaped,
+
+    /// Whether the operation keeps its code arguments as parts of its result instead of writing
+    /// them out (`concat`, the splice of `Tokens` or of a long expression).
+    pub fn joins(self: MetaOp) bool { self == .Concat or self == .Splice }
 
     /// Whether the operation reads the code as a syntax tree or as tokens (`sema.macro.node_ops`).
     pub fn is_node_operation(self: MetaOp) bool {
@@ -215,9 +227,18 @@ pub const MetaAnswers = struct {
 
     pub fn answers(self: &MetaAnswers, decl: DeclId) bool { self.ops.op_of(decl) is Some(_) }
 
-    pub fn answer(self: &MetaAnswers, ctx: &Ctx, decl: DeclId, args: []ValueId) Stop!ValueId {
+    /// The result of the operation `decl` on `args`, or `OverMemory` when it would write out more
+    /// code than `budget` bytes.
+    pub fn answer(
+        self: &MetaAnswers,
+        ctx: &Ctx,
+        decl: DeclId,
+        args: []ValueId,
+        budget: u64,
+    ) Stop!Answer {
         let op = self.ops.op_of(decl) ?? return Err(ctx.bug("meta: an answer for no operation"))
-        self.meta.perform(ctx, op, args)
+        if not op.joins() and self.meta.written_size(args) > budget { return Ok(.OverMemory) }
+        Ok(.Value(self.meta.perform(ctx, op, args)?))
     }
 }
 
@@ -286,6 +307,13 @@ pub const MetaHost = struct {
         _ = gensyms.into_inner()
     }
 
+    /// The bytes the code values among `args` take written out.
+    pub fn written_size(self: &MetaHost, args: []ValueId) u64 {
+        var size: u64 = 0
+        for arg in args { size += self.pool.code_size(arg) as u64 }
+        size
+    }
+
     /// The result of `op` on the frozen `args`.
     pub fn perform(self: &MetaHost, ctx: &Ctx, op: MetaOp, args: []ValueId) Stop!ValueId {
         if op == .CallerSpan {
@@ -308,10 +336,43 @@ pub const MetaHost = struct {
         if op.is_node_operation() { return self.node_operation(ctx, op, args) }
         if op == .ToText { return self.freeze_text(ctx, self.thaw(ctx, first)?.text) }
         if op == .TextConcat { return self.text_concat(ctx, args) }
+        if op == .Concat {
+            let second = *(args.get(1) ?? return Err(ctx.bug("meta: a concat of one")))
+            return concat(self.pool, self.decls, ctx, first, second)
+        }
+        if op == .Splice { return self.splice(ctx, first) }
         var b = CodeBuilder.init(ctx.alloc())
         errdefer b.deinit()
         let kind = self.build_code(ctx, op, first, args, &mut b)?
         self.freeze(ctx, &b.finish(false), kind)
+    }
+
+    // `$code` in a `quote`, as `Tokens` (`sema.macro.splice.push_operand`).  `Tokens` are spliced
+    // as they are, and a long expression is joined between parentheses: neither is copied.
+    fn splice(self: &MetaHost, ctx: &Ctx, code: ValueId) Stop!ValueId {
+        let kind = match self.pool.type_key(self.pool.type_of(code)) {
+            .Code(kind) => kind,
+            _ => return Err(ctx.bug("meta: a splice of no code value")),
+        }
+        if kind == .Tokens { return Ok(code) }
+        if kind == .Expr and self.pool.code_size(code) > FLAT_BYTES {
+            let open = self.own_text(ctx, "(")?
+            let close = self.own_text(ctx, ")")?
+            let ty = self.pool.intern_type(ctx, self.decls, .Code(.Tokens))?
+            return self.pool.join_code(ctx, self.decls, ty, &[open, code, close])
+        }
+        var b = CodeBuilder.init(ctx.alloc())
+        errdefer b.deinit()
+        push_operand(&mut b, self.own, &self.thaw(ctx, code)?)?
+        self.freeze(ctx, &b.finish(false), .Tokens)
+    }
+
+    // `text` written by the macro's context, as frozen `Tokens`.
+    fn own_text(self: &MetaHost, ctx: &Ctx, text: []u8) Stop!ValueId {
+        var b = CodeBuilder.init(ctx.alloc())
+        errdefer b.deinit()
+        b.push_text(text, self.own, false, 0)?
+        self.freeze(ctx, &b.finish(false), .Tokens)
     }
 
     fn span_position(self: &MetaHost, ctx: &Ctx, arg: ValueId, is_col: bool) Stop!ValueId {
@@ -351,16 +412,6 @@ pub const MetaHost = struct {
                 b.push_text(self.text_of(ctx, first)?, self.own, false, at)?
                 CodeKind.Tokens
             },
-            .Splice => {
-                push_operand(b, self.own, &self.thaw(ctx, first)?)?
-                CodeKind.Tokens
-            },
-            .Concat => {
-                let second = *(args.get(1) ?? return Err(ctx.bug("meta: a concat of one")))
-                b.push_code(&self.thaw(ctx, first)?)?
-                b.push_code(&self.thaw(ctx, second)?)?
-                CodeKind.Tokens
-            },
             .Ident => {
                 b.push_text(self.text_of(ctx, first)?, USER, false, 0)?
                 CodeKind.Token
@@ -380,7 +431,9 @@ pub const MetaHost = struct {
                 self.push_literal(ctx, b, first)?
                 CodeKind.Tokens
             },
-            .Span |
+            .Splice |
+                .Concat |
+                .Span |
                 .ToText |
                 .CallerSpan |
                 .SpanLine |
