@@ -4,6 +4,7 @@
 // Exports, each imported by name (`import base.ctx.Ctx`): `Ctx`, `Scratch`, `StopReason`.
 
 import base.stop.Stop
+import base.sym.Sym
 import base.symbols.Symbols
 import base.testctx.TestCtx
 import std.heap
@@ -21,12 +22,15 @@ pub const Scratch = linear struct {
     // the `Ctx`; the installed compiler counts its `lock()` as keeping the context, so `bug`
     // could not promise `@noescape self`, and an atomic field in the `Ctx` itself makes every
     // result of a function that takes `&Ctx` borrow it.  The reason is kept here, lock-free:
-    // `state` says whether one is (`EMPTY`, `WRITING`, `SET`); `stop` and the static text
-    // `what` (its address and length) are what it is.
+    // `state` says whether one is (`EMPTY`, `WRITING`, `SET`); `stop` and what it says are what
+    // it is: a `comptime` text by its address and length (`what_at`, `what_len`), or, when
+    // `interned`, the symbol `what_sym`, whose text is looked up when the reason is taken.
     state: Atomic(u8),
     stop: Atomic(u8),
     what_at: Atomic(usize),
     what_len: Atomic(usize),
+    interned: Atomic(bool),
+    what_sym: Atomic(Sym),
 
     /// An empty arena that takes its chunks from `backing`.
     pub fn init(backing: Allocator) Stop!Scratch {
@@ -36,33 +40,51 @@ pub const Scratch = linear struct {
             stop: Atomic(u8).init(0),
             what_at: Atomic(usize).init(0),
             what_len: Atomic(usize).init(0),
+            interned: Atomic(bool).init(false),
+            what_sym: Atomic(Sym).init(Sym.from(0)),
         })
     }
 
     /// Frees everything allocated from it.
     pub fn deinit(self: Scratch) void {
-        let Scratch { arena, state, stop, what_at, what_len } = self
+        let Scratch { arena, state, stop, what_at, what_len, interned, what_sym } = self
         arena.deinit()
         _ = state.into_inner()
         _ = stop.into_inner()
         _ = what_at.into_inner()
         _ = what_len.into_inner()
+        _ = interned.into_inner()
+        _ = what_sym.into_inner()
     }
 
-    // Keeps `stop` and `what` unless a reason is already kept; `stop`, to return.
-    fn record(@noescape self: &Scratch, stop: Stop, what: []u8) Stop {
+    // Keeps `stop` and what `said` unless a reason is already kept; `stop`, to return.
+    fn record(@noescape self: &Scratch, stop: Stop, said: Said) Stop {
         if self.state.compare_exchange(EMPTY, WRITING, .AcqRel) is Err(_) { return stop }
         self.stop.store(code_of(stop), .Relaxed)
-        self.what_at.store(address_of(what), .Relaxed)
-        self.what_len.store(what.len, .Relaxed)
+        match said {
+            .Static(what) => {
+                self.interned.store(false, .Relaxed)
+                self.what_at.store(address_of(what), .Relaxed)
+                self.what_len.store(what.len, .Relaxed)
+            },
+            .Interned(sym) => {
+                self.interned.store(true, .Relaxed)
+                self.what_sym.store(sym, .Relaxed)
+            },
+        }
         self.state.store(SET, .Release)
         stop
     }
 
-    // The reason kept, if any, and none kept afterwards: the next job starts without one.
-    fn take_reason(@noescape self: &Scratch) ?StopReason {
+    // The reason kept, if any, and none kept afterwards: the next job starts without one.  An
+    // interned reason's text is the one `symbols` holds.
+    fn take_reason(@noescape self: &Scratch, symbols: &Symbols) ?StopReason {
         if self.state.load(.Acquire) != SET { return None }
-        let what = static_text(self.what_at.load(.Relaxed), self.what_len.load(.Relaxed))
+        let what = if self.interned.load(.Relaxed) {
+            symbols.text(self.what_sym.load(.Relaxed))
+        } else {
+            static_text(self.what_at.load(.Relaxed), self.what_len.load(.Relaxed))
+        }
         let reason = StopReason { stop: stop_of(self.stop.load(.Relaxed)), what }
         self.state.store(EMPTY, .Release)
         Some(reason)
@@ -87,8 +109,18 @@ pub const Scratch = linear struct {
 pub const StopReason = struct {
     /// `Bug`, `Unimplemented` or `Exhausted`.
     pub stop: Stop,
-    /// The static description given where the job stopped.
+    /// The description given where the job stopped: a `comptime` text, or the text of a symbol
+    /// of the session (`Ctx.bug_kept`); either outlives the job.
     pub what: []u8,
+}
+
+// What a reason says, as `Scratch.record` keeps it.
+const Said = enum {
+    /// A text that lives as long as the program: a `comptime` text, or a reason's text
+    /// forwarded from another job (`Ctx.forward`), which is one of the two kinds itself.
+    Static([]u8),
+    /// A symbol of the session, made at run time (`Ctx.bug_kept`).
+    Interned(Sym),
 }
 
 /// What every stage receives besides its inputs.  One per job, made by the job runner and passed
@@ -107,8 +139,8 @@ pub const Ctx = linear struct {
 
     /// Ends the job's context; the reason it stopped for, when a stage recorded one.
     pub fn finish(self: Ctx) ?StopReason {
-        let Ctx { scratch, symbols: _, cancelled: _ } = self
-        scratch.take_reason()
+        let Ctx { scratch, symbols, cancelled: _ } = self
+        scratch.take_reason(symbols)
     }
 
     /// The job's scratch allocator.
@@ -124,32 +156,33 @@ pub const Ctx = linear struct {
     /// An internal inconsistency: `return Err(ctx.bug("a block without a terminator"))`.  `what`
     /// names the broken invariant; the first reason of a job is the one kept.
     pub fn bug(@noescape self: &Ctx, comptime what: []u8) Stop {
-        self.scratch.record(.Bug, what)
+        self.scratch.record(.Bug, .Static(what))
     }
 
-    /// `bug` with a text made at run time (a message of a library the stage called): `what` must
-    /// outlive the job, as the text of an interned symbol does.
-    pub fn bug_kept(@noescape self: &Ctx, what: []u8) Stop {
-        self.scratch.record(.Bug, what)
+    /// `bug` with a text made at run time (a message of a library the stage called, a
+    /// declaration's path), interned so it outlives the bytes it was built in:
+    /// `return Err(ctx.bug_kept(ctx.symbols.intern(text.as_slice())?))`.
+    pub fn bug_kept(@noescape self: &Ctx, what: Sym) Stop {
+        self.scratch.record(.Bug, .Interned(what))
     }
 
     /// Keeps `reason`, taken from the context of a nested job (`Ctx.finish`), as this job's own, so
     /// the stop that travels up still says why: `return Err(ctx.forward(reason))`.  Its text is
     /// static already.
     pub fn forward(@noescape self: &Ctx, reason: StopReason) Stop {
-        self.scratch.record(reason.stop, reason.what)
+        self.scratch.record(reason.stop, .Static(reason.what))
     }
 
     /// A construct this compiler does not handle yet: `return Err(ctx.unimplemented("select"))`.
     pub fn unimplemented(@noescape self: &Ctx, comptime what: []u8) Stop {
-        self.scratch.record(.Unimplemented, what)
+        self.scratch.record(.Unimplemented, .Static(what))
     }
 
     /// A resource limit was reached: `return Err(ctx.exhausted("query depth"))`.  `what` names the
     /// limit; the program is not wrong and neither is the compiler, so the driver reports a fatal
     /// error that says which limit and how to raise it.
     pub fn exhausted(@noescape self: &Ctx, comptime what: []u8) Stop {
-        self.scratch.record(.Exhausted, what)
+        self.scratch.record(.Exhausted, .Static(what))
     }
 }
 
@@ -190,7 +223,7 @@ fn stop_of(code: u8) Stop {
     }
 }
 
-// The address of the static text `what`.
+// The address of the text `what` of `Said.Static`.
 fn address_of(what: []u8) usize {
     // SAFETY: reading a pointer's bits; nothing is dereferenced.
     unsafe { @bit_cast(usize, what.ptr) }
@@ -198,8 +231,11 @@ fn address_of(what: []u8) usize {
 
 // The static text at `address`, `len` bytes long.
 fn static_text(address: usize, len: usize) []u8 {
-    // SAFETY: `address` and `len` are those of a `comptime` text given to `Scratch.record`
-    // (`address_of`): text of the program image, which lives, unchanged, as long as the program.
+    // SAFETY: `address` and `len` are those of a `Said.Static` text given to `Scratch.record`
+    // (`address_of`): a `comptime` text of the program image, which lives, unchanged, as long as
+    // the program, or a forwarded reason's text, which is such a text or a symbol's text of the
+    // session's append-only `Symbols` (never moved or freed while the session lives; every reason
+    // is read within it).  Run-time texts are kept as symbols (`Said.Interned`), never by address.
     unsafe { mem.from_raw_parts(u8, @bit_cast(*u8, address), len) }
 }
 
@@ -253,6 +289,30 @@ fn stop_recorded(alloc: Allocator, comptime expected: Stop, comptime what: []u8)
     let reason = ctx.finish() ?? return Err(testing.fail("no reason was kept"))
     testing.expect(stop == expected)?
     testing.expect(reason.stop == expected and reason.what == what)?
+}
+
+const BUILT_REASON: []u8 = "a path: app.main::f"
+
+// Builds a reason in scratch memory and keeps it with `bug_kept`, then overwrites the bytes, as
+// reusing them once the text is freed would.
+fn keep_built_reason(ctx: &Ctx) Stop!Stop {
+    defer var text = List(u8).init(ctx.alloc())
+    text.extend_from_slice(BUILT_REASON)?
+    let stop = ctx.bug_kept(ctx.symbols.intern(text.as_slice())?)
+    text.clear()
+    for _ in 0..BUILT_REASON.len { text.push(b'x')? }
+    Ok(stop)
+}
+
+test "a reason made at run time is the interned text, not the bytes it was built in" (
+    alloc: Allocator,
+) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    let stop = keep_built_reason(&ctx)
+    let reason = ctx.finish() ?? return Err(testing.fail("no reason was kept"))
+    expect stop is Ok(Stop.Bug)
+    testing.expect_eq([]u8, BUILT_REASON, reason.what)?
 }
 
 test "check stops a cancelled job" (alloc: Allocator) {
