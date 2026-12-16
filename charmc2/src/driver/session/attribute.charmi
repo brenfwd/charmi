@@ -125,7 +125,9 @@ pub const Attributor = linear struct {
     ) Stop!void {
         if not has_user_compile_diag(&buf) { return sink.merge(buf, places) }
         let owner = owner_of(self.engine, slot, key_num)
-        if owner is .None { return sink.merge(buf, places) }
+        if owner is .None {
+            if not has_std_primary(self, &buf, places) { return sink.merge(buf, places) }
+        }
         let anchor = match buf.key() {
             Some(key) => places.anchor(key),
             None => None,
@@ -221,8 +223,33 @@ pub const Attributor = linear struct {
                 anchor,
                 places,
             ),
-            .None => Ok(.Pass),
+            .None => self.remap_unowned(d, &primary.at, anchor, places),
         }
+    }
+
+    // Remaps a C0005/C0006 from a non-instance query (e.g. a user `const`) whose primary span is
+    // in `std/` and has a label outside `std/`.
+    fn remap_unowned(
+        self: &Attributor,
+        @noescape d: &Diagnostic,
+        @noescape primary_pos: &Pos,
+        anchor: ?DeclStart,
+        places: dyn &Locator,
+    ) Stop!Action {
+        let Some(orig) = resolve_pos(primary_pos, anchor) else { return Ok(.Pass) }
+        if not self.std_files.contains(&orig.file) { return Ok(.Pass) }
+        var target: ?Span = None
+        for label in d.labels {
+            let Some(span) = resolve_pos(&label.at, anchor) else { continue }
+            if not self.std_files.contains(&span.file) {
+                target = Some(span)
+                break
+            }
+        }
+        let Some(user_span) = target else { return Ok(.Pass) }
+        let note = self.std_origin_note(orig, None)?
+        let rebuilt = rebuild_at_call(self.alloc, d, user_span, orig, anchor, places, note)
+        Ok(.Direct(rebuilt))
     }
 
     // Remaps a macro expansion's C0005 (`@compile_error_at(tok.span, ..)` or `@compile_error` in std).
@@ -399,8 +426,18 @@ pub const Attributor = linear struct {
             .Abs(span) => Some(span),
             .Rel(_) => {
                 let key = self.host.decls.fingerprint(caller_decl)
-                let anchor = places.anchor(key)?
-                resolve_pos(at, Some(anchor))
+                if places.anchor(key) is Some(anchor) {
+                    return resolve_pos(at, Some(anchor))
+                }
+                if self.host.items.derived_of(caller_decl) is Some(_) {
+                    if self.host.decls.parent(caller_decl) is Some(owner) {
+                        let owner_key = self.host.decls.fingerprint(owner)
+                        if places.anchor(owner_key) is Some(anchor) {
+                            return Some(Span.init(anchor.file, anchor.start, anchor.start))
+                        }
+                    }
+                }
+                None
             },
         }
     }
@@ -521,6 +558,21 @@ const Action = enum {
 fn has_user_compile_diag(buf: &Buf) bool {
     for d in buf.as_slice() {
         if d.code == .UserCompileError or d.code == .UserCompileWarning { return true }
+    }
+    false
+}
+
+// Whether `buf` holds any C0005 or C0006 diagnostic whose primary span resolves into `std/`.
+fn has_std_primary(self: &Attributor, buf: &Buf, places: dyn &Locator) bool {
+    let anchor = match buf.key() {
+        Some(key) => places.anchor(key),
+        None => None,
+    }
+    for d in buf.as_slice() {
+        if d.code != .UserCompileError and d.code != .UserCompileWarning { continue }
+        let Some(primary) = d.primary else { continue }
+        let Some(orig) = resolve_pos(&primary.at, anchor) else { continue }
+        if self.std_files.contains(&orig.file) { return true }
     }
     false
 }
