@@ -520,7 +520,7 @@ pub(package) const RegAlloc = struct {
         let prefer_keep = self.crosses_call(walk.ctx, held, walk.at)?
         var target = self.pick_free(bank, avoid, prefer_keep)
         if target is None and used {
-            target = Some(self.take(M, walk, bank, avoid, prefer_keep)?)
+            target = self.try_take(M, walk, bank, avoid, prefer_keep)?
         }
         match target {
             Some(to) => {
@@ -608,11 +608,21 @@ pub(package) const RegAlloc = struct {
         if self.value(walk.ctx, value)?.home is Some(reg) { return Ok(.Reg(reg)) }
         if want is .RegOrStack { return Ok(.Stack(self.spill_slot(walk.ctx, value)?)) }
         let class = walk.f.class_of(value)
-        let avoid = self.busy.join(self.locked())
+        let bank = Bank.from(class)
+        let locked = self.locked()
         let prefer_keep = self.crosses_call(walk.ctx, value, walk.at)?
-        let reg = self.take(M, walk, Bank.from(class), avoid, prefer_keep)?
+        if self.try_take(M, walk, bank, self.busy.join(locked), prefer_keep)? is Some(reg) {
+            self.reload(M, walk, class, reg, value)?
+            self.assign(walk.ctx, value, reg)?
+            self.pinned = self.pinned.with(reg)
+            return Ok(.Reg(reg))
+        }
+        let avoid = self.fixed_uses.join(self.cons.early).join(locked)
+        let reg = self.take(M, walk, bank, avoid, false)?
         self.reload(M, walk, class, reg, value)?
-        self.assign(walk.ctx, value, reg)?
+        self.written = self.written.with(reg)
+        self.copies = self.copies.with(reg)
+        self.free = self.free.without(reg)
         self.pinned = self.pinned.with(reg)
         Ok(.Reg(reg))
     }
@@ -798,16 +808,16 @@ pub(package) const RegAlloc = struct {
     }
 
     // A register of `bank` outside `avoid`: a free one, or one emptied by evicting the value
-    // used furthest ahead.
-    fn take(
+    // used furthest ahead.  `None` when every register of `bank` is avoided or locked.
+    fn try_take(
         self: &mut RegAlloc,
         comptime M: type,
         walk: &mut BlockWalk(M),
         bank: Bank,
         avoid: RegSet,
         prefer_keep: bool,
-    ) Stop!PReg {
-        if self.pick_free(bank, avoid, prefer_keep) is Some(reg) { return Ok(reg) }
+    ) Stop!?PReg {
+        if self.pick_free(bank, avoid, prefer_keep) is Some(reg) { return Ok(Some(reg)) }
         var victim: ?PReg = None
         var furthest: u32 = 0
         for reg in self.file.order(bank) {
@@ -819,15 +829,28 @@ pub(package) const RegAlloc = struct {
                 furthest = next
             }
         }
-        let reg = victim
-            ?? return Err(
-                walk.ctx.bug("native: an instruction needs more registers than the machine has"),
-            )
+        let Some(reg) = victim else { return Ok(None) }
         let held = self.holder.get(reg)
             ?? return Err(walk.ctx.bug("native: an evicted register holds nothing"))
         self.spill_value(M, walk, held, reg)?
         self.set_home(walk.ctx, held, None)?
         self.release(reg)
+        Ok(Some(reg))
+    }
+
+    // Like `try_take`, or a bug when no register of `bank` is available.
+    fn take(
+        self: &mut RegAlloc,
+        comptime M: type,
+        walk: &mut BlockWalk(M),
+        bank: Bank,
+        avoid: RegSet,
+        prefer_keep: bool,
+    ) Stop!PReg {
+        let reg = self.try_take(M, walk, bank, avoid, prefer_keep)?
+            ?? return Err(
+                walk.ctx.bug("native: an instruction needs more registers than the machine has"),
+            )
         Ok(reg)
     }
 
