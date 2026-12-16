@@ -46,14 +46,23 @@
 //              | type "{" [ value { "," value } ] "}"          an aggregate; `T{}` is the `Zst`
 //              | type string                                   a byte string, `base.text` escapes
 //              | type "::" case [ "(" value ")" ]
-//              | type "@frozen(" value "," digits ")"          a pointer into a frozen object
+//              | type "@frozen(" object "," digits ")"         a pointer into a frozen object
 //              | type "@code(" value "," digits ")"            a pointer to a function's code
-//              | type "@slice(" value "," digits "," digits ")"
+//              | type "@slice(" object "," digits "," digits ")"
 //                                                              a slice into a frozen object: the
 //                                                              bytes to its first element, then
 //                                                              the number of elements
+//     object   = value | "^" digits                            `^k`: the k-th frozen object (from
+//                                                              0) whose text ended earlier in the
+//                                                              same text
 //     case     = "Some" | "None" | "Ok" | "Err" | digits       an index for an enum or error set
 //     target   = path [ "(" [ value { "," value } ] ")" ]      with `(..)`: an instance
+//
+// A frozen object is written once per text and named by `^k` after that, so a graph of frozen
+// objects that share parts (each pointing twice at the one below) is written in the size of the
+// graph, not of the tree it unfolds to (as YAML's anchors, or the back-references of a
+// serializer of object graphs).  Objects are counted as their texts end, so the inner ones of a
+// nesting first; the reader counts them the same way.
 //
 // A number with a `.` or an exponent and no suffix is a `comptime_float`.  The printer writes a
 // float in decimal when that reads back as the same bits, and by its bits otherwise.
@@ -604,6 +613,10 @@ const Piece = enum {
     Bare(TypeId),
     Value(ValueId),
     Target(FnRef),
+    // The object a frozen pointer or slice points into: whole, or `^k` once written.
+    Object(ValueId),
+    // The end of the text of a frozen object: from here it is written as `^k`.
+    Written(ValueId),
 }
 
 /// Writes the text form.  It reads the pool and the declarations and keeps nothing; its scratch
@@ -668,10 +681,15 @@ pub const Printer = struct {
     fn write(self: &Printer, out: &mut List(u8), first: Piece) Stop!void {
         defer var todo = List(Piece).init(self.ctx.alloc())
         defer var plan = List(Piece).init(self.ctx.alloc())
+        defer var written = Map(ValueId, u64).init(self.ctx.alloc())
         todo.push(first)?
         while todo.pop() is Some(piece) {
             self.ctx.check()?
-            self.step(out, &mut plan, piece)?
+            match piece {
+                .Object(object) => self.plan_object(out, &mut plan, &written, object)?,
+                .Written(object) => { _ = written.insert(object, written.len() as u64)? },
+                _ => self.step(out, &mut plan, piece)?,
+            }
             // The pieces of `piece` come before what was waiting: the first on top.
             while plan.pop() is Some(next) { todo.push(next)? }
         }
@@ -691,7 +709,29 @@ pub const Printer = struct {
             .Bare(ty) => self.plan_bare(plan, ty)?,
             .Value(value) => self.plan_value(out, plan, value)?,
             .Target(target) => self.plan_target(plan, target)?,
+            .Object(_) | .Written(_) => return Err(
+                self.ctx.bug("types.text: a piece `write` takes"),
+            ),
         }
+        Ok()
+    }
+
+    // A frozen object: `^k` when its text was written earlier in this text, else the object
+    // followed by the mark that counts it.
+    fn plan_object(
+        self: &Printer,
+        out: &mut List(u8),
+        plan: &mut List(Piece),
+        written: &Map(ValueId, u64),
+        object: ValueId,
+    ) Stop!void {
+        _ = self
+        if written.get(&object) is Some(index) {
+            out.push(b'^')?
+            push_u64_decimal(out, *index)?
+            return Ok()
+        }
+        plan.extend_from_slice(&[.Value(object), .Written(object)])?
         Ok()
     }
 
@@ -821,7 +861,7 @@ pub const Printer = struct {
                 plan.extend_from_slice(&[
                     .Type(slice.ty),
                     .Text("@slice("),
-                    .Value(object),
+                    .Object(object),
                     .Text(", "),
                     .Number(slice.offset as u64),
                     .Text(", "),
@@ -830,14 +870,14 @@ pub const Printer = struct {
                 ])?
             },
             .Pointer(pointer) => {
-                let (mark, base): ([]u8, ValueId) = match pointer.base {
-                    .Frozen(object) => ("@frozen(", object),
-                    .Function(function) => ("@code(", function),
+                let (mark, base): ([]u8, Piece) = match pointer.base {
+                    .Frozen(object) => ("@frozen(", .Object(object)),
+                    .Function(function) => ("@code(", .Value(function)),
                 }
                 plan.extend_from_slice(&[
                     .Type(pointer.ty),
                     .Text(mark),
-                    .Value(base),
+                    base,
                     .Text(", "),
                     .Number(pointer.offset as u64),
                     .Text(")"),

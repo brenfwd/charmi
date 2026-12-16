@@ -78,6 +78,9 @@ import types.text.word_at
 /// deeper is refused.  The printer has no limit.
 pub const NESTING: u32 = 96
 
+// The room for frozen objects a reader makes when it reads its first.
+const FROZEN_FIRST: usize = 8
+
 const DECIMAL: u128 = 10
 const LIMB_BITS: u32 = 64
 
@@ -142,15 +145,31 @@ pub const Reader = struct {
     pub scan: Scanner,
     /// True while the members of an interface item are read: `Self` is a type there.
     pub(package) in_interface: bool,
+    // The frozen objects read so far, in the order their texts ended (`^k` names the k-th): the
+    // first `frozen_len` slots of `frozen`, a block of the job's arena.
+    frozen: []mut ValueId,
+    frozen_len: usize,
 
     /// A reader at the start of `text`, interning into the session's pool and declarations.
     pub fn init(ctx: &Ctx, pool: &Pool, decls: &Decls, text: []u8) Reader {
-        Reader { ctx, pool, decls, scan: Scanner.init(text), in_interface: false }
+        Reader.at_start(ctx, pool, decls, text, false)
     }
 
     /// A reader of the text of an interface member's types, where `Self` is a type.
     pub fn of_member(ctx: &Ctx, pool: &Pool, decls: &Decls, text: []u8) Reader {
-        Reader { ctx, pool, decls, scan: Scanner.init(text), in_interface: true }
+        Reader.at_start(ctx, pool, decls, text, true)
+    }
+
+    fn at_start(ctx: &Ctx, pool: &Pool, decls: &Decls, text: []u8, in_interface: bool) Reader {
+        Reader {
+            ctx,
+            pool,
+            decls,
+            scan: Scanner.init(text),
+            in_interface,
+            frozen: List(ValueId).init(ctx.alloc()).leak(),
+            frozen_len: 0,
+        }
     }
 
     /// Why the last reading function gave `None`.
@@ -572,8 +591,9 @@ pub const Reader = struct {
     }
 
     // The object a pointer or a slice points into and the bytes from its start: `object, offset`.
-    fn object_and_offset(self: &mut Reader) Fail!(ValueId, u32) {
-        let object = self.any_value()?
+    // A frozen object may be `^k`, one read before.
+    fn object_and_offset(self: &mut Reader, is_frozen: bool) Fail!(ValueId, u32) {
+        let object = if is_frozen { self.frozen_object()? } else { self.any_value()? }
         self.scan.expect_token(",", "expected `,`")?
         let at = self.scan.at
         let number = self.scan.number()?
@@ -585,11 +605,46 @@ pub const Reader = struct {
     // After `@frozen(` or `@code(`: the base and the offset of a pointer of type `ty`.
     fn pointer(self: &mut Reader, ty: TypeId, is_frozen: bool) Fail!ValueId {
         self.scan.skip()
-        let (object, offset) = self.object_and_offset()?
+        let (object, offset) = self.object_and_offset(is_frozen)?
         self.scan.close(")", "expected `)`")?
         let base: PointerBase = if is_frozen { .Frozen(object) } else { .Function(object) }
         let key = PointerValue { ty, base, offset }
         Ok(self.pool.intern_value(self.ctx, self.decls, .Pointer(key))?)
+    }
+
+    // A frozen object: `^k`, the k-th read before, or one written whole, which is counted.
+    fn frozen_object(self: &mut Reader) Fail!ValueId {
+        if self.scan.take("^") {
+            let at = self.scan.at
+            let index = self.scan.number()?
+            let Some(slot) = usize.try_from(index) else {
+                return Err(self.scan.fail_at(at, "a frozen object not read before"))
+            }
+            if slot >= self.frozen_len {
+                return Err(self.scan.fail_at(at, "a frozen object not read before"))
+            }
+            let Some(object) = self.frozen.get(slot) else {
+                return Err(self.scan.fail_at(at, "a frozen object not read before"))
+            }
+            return Ok(*object)
+        }
+        let object = self.any_value()?
+        self.count_frozen(object)?
+        Ok(object)
+    }
+
+    // Appends `object` to the frozen objects read, doubling their block when it is full.
+    fn count_frozen(self: &mut Reader, object: ValueId) AllocError!void {
+        if self.frozen_len == self.frozen.len {
+            var grown = List(ValueId).init(self.ctx.alloc())
+            errdefer grown.deinit()
+            grown.extend_from_slice(self.frozen)?
+            grown.resize((self.frozen.len * 2).max(FROZEN_FIRST), object)?
+            self.frozen = grown.leak()
+        }
+        if self.frozen.get_mut(self.frozen_len) is Some(slot) { *slot = object }
+        self.frozen_len += 1
+        Ok()
     }
 
     // At `@slice(`: the frozen object, the bytes to the first element and the number of elements
@@ -600,7 +655,7 @@ pub const Reader = struct {
         }
         self.scan.at += "@slice(".len
         self.scan.skip()
-        let (object, offset) = self.object_and_offset()?
+        let (object, offset) = self.object_and_offset(true)?
         self.scan.expect_token(",", "expected `,`")?
         let len = self.scan.number()?
         self.scan.close(")", "expected `)`")?
