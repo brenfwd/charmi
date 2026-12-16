@@ -91,6 +91,9 @@ first version (`./x next lint`), which this replaces:
   and is not flagged.  The first version is in `charmc2/tests/patterns.py`.
 - `duplicate-import` (syntactic; slop review 2026-12-15): an `import` line repeated verbatim in the same file.
   Help: remove the duplicate import.  Fix: delete the repeated line.  The first version is in `charmc2/tests/patterns.py`.
+- `file-too-long` (syntactic): warns above 1,000 lines and errors above 1,500 lines on hand-written `.charmi` files,
+  suggesting splitting into modules or helpers and searching broadly for existing helpers before adding new ones.
+  The first version is in `charmc2/tests/sizes.py`.
 Add them to the documentation's rule tables with this lane.
 
 ## Acceptance

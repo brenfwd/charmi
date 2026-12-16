@@ -7,12 +7,24 @@
 // nothing else.  Help and the faults are the installed compiler's, status 0 for help and
 // version, 2 for a fault.
 
+import base.ctx.Ctx
+import base.ctx.Scratch
+import base.stop.Stop
+import base.symbols.Symbols
 import cli.args.Fault
 import cli.args.parse_for_project
+import diag.buf.Buf
 import driver.build.build.Mode
 import driver.build.build.execute
 import driver.test.run.run_tests
+import source.anchor.Anchors
+import source.files.Files
 import std.mem
+import std.sync.Atomic
+import std.testing
+import syntax.dump.write_dump
+import syntax.parser.parse
+import syntax.tree.Syntax
 
 /// The version line.
 const VERSION: []u8 = "charmc2 0.0.0 (clean-room rewrite)"
@@ -21,7 +33,7 @@ const USAGE_STATUS: u8 = 2
 
 /// The commands the new compiler has so far.
 const HELP: []u8 =
-    "charmc: the Charmi compiler\n\nusage: charmc <command> [options]\n\n  check FILE            report the errors of FILE and what it imports\n  build FILE [-o OUT]   compile FILE to an executable (./STEM by default)\n  run FILE [-- ARGS]    build FILE and run it with ARGS\n  test PATH             run the test blocks of a file, or of the files of a directory\n  version               print the version\n\noptions of build, run and test:\n  --release             the release profile (-O2)\n  --profile NAME        the profile NAME (dev, release, small)\n  -O0 -O1 -O2 -O3 -Os   the optimization level\n  --backend native|llvm the back end: native at -O0 by default (development profile), LLVM at every\n                        other level; native builds at -O0 only\n  --leak-check[=all]    check for leaks\n  -g                    debug information: line tables and functions (native back end)\n  --debug-prefix-map FROM=TO\n                        write paths that start with FROM as starting with TO (repeatable)\n\noptions of check, build, run and test:\n  --no-cache            read and write no cache entry\n  --verify-cache        compute again what the cache answered and fail on a difference\n  --explain-cache       print to stderr, per cache entry, `cache: KIND NAME: hit` or `miss: WHY`\n"
+    "charmc: the Charmi compiler\n\nusage: charmc <command> [options]\n\n  check FILE            report the errors of FILE and what it imports\n  build FILE [-o OUT]   compile FILE to an executable (./STEM by default)\n  run FILE [-- ARGS]    build FILE and run it with ARGS\n  test PATH             run the test blocks of a file, or of the files of a directory\n  dump-syntax FILE      print the lossless syntax tree dump of FILE\n  version               print the version\n\noptions of build, run and test:\n  --release             the release profile (-O2)\n  --profile NAME        the profile NAME (dev, release, small)\n  -O0 -O1 -O2 -O3 -Os   the optimization level\n  --backend native|llvm the back end: native at -O0 by default (development profile), LLVM at every\n                        other level; native builds at -O0 only\n  --leak-check[=all]    check for leaks\n  -g                    debug information: line tables and functions (native back end)\n  --debug-prefix-map FROM=TO\n                        write paths that start with FROM as starting with TO (repeatable)\n\noptions of check, build, run and test:\n  --no-cache            read and write no cache entry\n  --verify-cache        compute again what the cache answered and fail on a difference\n  --explain-cache       print to stderr, per cache entry, `cache: KIND NAME: hit` or `miss: WHY`\n"
 
 /// Runs the command the environment's arguments spell; the exit status.
 pub fn run(env: &Env) u8 {
@@ -39,6 +51,7 @@ pub fn run(env: &Env) u8 {
         .Task(task) => {
             if task.mode == Mode.Test { run_tests(env, &task) } else { execute(env, &task) }
         },
+        .DumpSyntax(path) => dump_syntax(env, path),
         .Help => {
             env.print("{}", HELP)
             0
@@ -52,6 +65,49 @@ pub fn run(env: &Env) u8 {
             USAGE_STATUS
         },
     }
+}
+
+// Parses `path` and writes its lossless `syntax.dump` text to stdout.
+fn dump_syntax(env: &Env, path: []u8) u8 {
+    let alloc = env.allocator()
+    let Ok(bytes) = env.fs().read_file(alloc, path) else {
+        env.eprintln("error: cannot read `{}`", path)
+        return 1
+    }
+    defer bytes.deinit()
+    let Ok(out) = dump_source(alloc, path, bytes.as_slice()) else {
+        env.eprintln("error: failed to dump syntax of `{}`", path)
+        return 1
+    }
+    defer out.deinit()
+    env.print("{}", out.as_slice())
+    0
+}
+
+fn dump_source(alloc: Allocator, path: []u8, source: []u8) Stop!List(u8) {
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    let file = files.add(path, source)?
+    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    var diagnostics = Buf.for_file(scratch.allocator())
+    let parsed = parse(&ctx, alloc, &files, file, &mut diagnostics)
+    diagnostics.deinit()
+    _ = ctx.finish()
+    let tree = parsed?
+    defer tree.deinit()
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    if write_dump(Syntax.from(&tree, &files), &mut out).is_err() { return Err(Stop.OutOfMemory) }
+    Ok(out)
+}
+
+test "dump_source prints the lossless syntax dump" (alloc: Allocator) {
+    let dumped = dump_source(alloc, "a.charmi", "fn add(a: i32) i32 { a + 1 }\n")?
+    defer dumped.deinit()
+    testing.expect(mem.index_of_slice(u8, dumped.as_slice(), "Fn \"fn\" \"add\"") is Some(_))?
+    testing.expect(mem.index_of_slice(u8, dumped.as_slice(), "Binary . \"+\" .") is Some(_))?
 }
 
 // The line a refused command line gets.
