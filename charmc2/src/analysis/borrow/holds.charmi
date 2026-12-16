@@ -16,6 +16,7 @@ import analysis.borrow.loans.Loans
 import analysis.borrow.loans.Places
 import analysis.borrow.shapes.Shapes
 import analysis.borrow.shapes.holes_match_own
+import analysis.borrow.shapes.owns_without_borrows
 import analysis.borrow.summary.ParamFlow
 import analysis.borrow.summary.Stored
 import analysis.borrow.summary.Summary
@@ -59,8 +60,11 @@ import types.key.TypeId
 import types.key.VOID
 
 /// The per-function tables the problem is built from.
-// True when reading `place` (of type `found`) can carry a borrow.  A raw pointer field of an
-// `OWNS_POINTEE` type (e.g. `List(u8).ptr`) carries only what its pointee type carries (7.4).
+// True when reading `place` (of type `found`) can carry a borrow.
+// - A raw pointer to an opaque foreign type (a field-less `@repr(c)` struct) read from a struct
+//   field is a copy of the handle, not a borrow of the holder.
+// - A raw pointer field of an `OWNS_POINTEE` type (e.g. `List(u8).ptr`) carries only what its
+//   pointee type carries (7.4).
 fn place_carries(
     ctx: &Ctx,
     function: &Function,
@@ -73,6 +77,13 @@ fn place_carries(
     let view = function.place(place)
     if view.path.len == 0 or not (view.path[view.path.len - 1] is .Field(_)) {
         return shapes.carries(ctx, types, found)
+    }
+    if types.key(pointer.to) is .Nominal(nom) and nom.kind == .Struct {
+        if types.facts.shape(ctx, pointer.to)? is .Struct(shape) and
+            shape.fields.len == 0 and
+            shape.repr == .C {
+            return Ok(false)
+        }
     }
     var ty = function.local(view.local).ty
     for i in 0..(view.path.len - 1) {
@@ -93,6 +104,8 @@ pub const Setup = linear struct {
     pub shapes: Shapes,
     /// Per place: its type can carry a borrow.
     pub carrying: BitSet,
+    /// Per place: read through a raw pointer, owning its pointee without borrows (no `MadeUp`).
+    pub owned_through_raw: BitSet,
     /// Per place: its type, when its path applies.
     pub place_types: List(?TypeId),
     /// Per local: its value holds a counted handle (4.8), whose cell other handles share.
@@ -110,14 +123,21 @@ pub const Setup = linear struct {
         errdefer loans.deinit()
         var carrying = BitSet.init(ctx.alloc(), function.places().len as usize)?
         errdefer carrying.deinit()
+        var owned_through_raw = BitSet.init(ctx.alloc(), function.places().len as usize)?
+        errdefer owned_through_raw.deinit()
         var place_types = List(?TypeId).init(ctx.alloc())
         errdefer place_types.deinit()
         for place in function.places().iter() {
             let ty = typing.place_type(ctx, function, types, place)?
             place_types.push(ty)?
-            if ty is Some(found) and
-                place_carries(ctx, function, types, &mut shapes, place, found)? {
-                _ = carrying.insert(place.raw() as usize)
+            if ty is Some(found) {
+                if place_carries(ctx, function, types, &mut shapes, place, found)? {
+                    _ = carrying.insert(place.raw() as usize)
+                }
+                if places.through_raw(place) and
+                    owns_without_borrows(ctx, types, ctx.alloc(), found)? {
+                    _ = owned_through_raw.insert(place.raw() as usize)
+                }
             }
         }
         var cells = BitSet.init(ctx.alloc(), function.locals().len as usize)?
@@ -128,15 +148,34 @@ pub const Setup = linear struct {
             }
         }
         let skipped = skipped_by(ctx.alloc(), function, defers)?
-        Ok(Setup { places, loans, shapes, carrying, place_types, cells, skipped })
+        Ok(Setup {
+            places,
+            loans,
+            shapes,
+            carrying,
+            owned_through_raw,
+            place_types,
+            cells,
+            skipped,
+        })
     }
 
     /// Frees the tables.
     pub fn deinit(self: Setup) void {
-        let Setup { places, loans, shapes, carrying, place_types, cells, skipped } = self
+        let Setup {
+            places,
+            loans,
+            shapes,
+            carrying,
+            owned_through_raw,
+            place_types,
+            cells,
+            skipped,
+        } = self
         skipped.deinit()
         cells.deinit()
         place_types.deinit()
+        owned_through_raw.deinit()
         carrying.deinit()
         shapes.deinit()
         loans.deinit()
@@ -243,6 +282,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 loans: &self.setup.loans,
                 holders: self.holders,
                 carrying: &self.setup.carrying,
+                owned_through_raw: &self.setup.owned_through_raw,
             }
         }
 
@@ -429,7 +469,9 @@ pub fn Holds(comptime E: BorrowEnv) type {
             let place = self.function.place(dst)
             let holder = self.holders.local(place.local)
             if self.setup.places.pointers(dst) == 0 {
-                if place.path.len == 0 { return fact.set(holder, loans) }
+                if place.path.len == 0 or self.is_sole_carrying_path(dst)? {
+                    return fact.set(holder, loans)
+                }
                 return fact.add(holder, loans)
             }
             if loans.len == 0 { return Ok() }
@@ -438,6 +480,65 @@ pub fn Holds(comptime E: BorrowEnv) type {
             let _ = self.tables().place_targets(fact, dst, &mut targets)?
             for target in targets.as_slice() { fact.add(target, loans)? }
             Ok()
+        }
+
+        // True when writing `dst` (a field path with no pointer steps) overwrites the only
+        // borrow-carrying field at every enclosing struct/tuple level, so no earlier loan of the
+        // local can survive.
+        fn is_sole_carrying_path(self: &mut Self, dst: PlaceId) Stop!bool {
+            let place = self.function.place(dst)
+            var ty = self.function.local(place.local).ty
+            for step in place.path {
+                let .Field(field_index) = step else { return Ok(false) }
+                if self.other_field_carries(ty, field_index)? { return Ok(false) }
+                let Some(next) = typing.step_type(self.ctx, self.types, ty, &step)? else {
+                    return Ok(false)
+                }
+                ty = next
+            }
+            Ok(true)
+        }
+
+        // True when any field/element of `ty` other than `field_index` can carry a borrow, or
+        // when `ty` is neither a struct nor a tuple.
+        fn other_field_carries(self: &mut Self, ty: TypeId, field_index: u32) Stop!bool {
+            match self.types.key(ty) {
+                .Nominal(nom) => self.other_struct_field_carries(
+                    ty,
+                    nom.kind == .Struct,
+                    field_index,
+                ),
+                .Tuple(elems) => self.other_tuple_elem_carries(elems, field_index as usize),
+                _ => Ok(true),
+            }
+        }
+
+        fn other_struct_field_carries(
+            self: &mut Self,
+            ty: TypeId,
+            is_struct: bool,
+            field_index: u32,
+        ) Stop!bool {
+            if not is_struct { return Ok(true) }
+            let count = self.types.field_count(self.ctx, ty)? ?? return Ok(true)
+            for idx in 0..count {
+                if idx == field_index { continue }
+                let other = self.types.field_type(self.ctx, ty, idx)? ?? return Ok(true)
+                if self.shapes.carries(self.ctx, self.types, other)? { return Ok(true) }
+            }
+            Ok(false)
+        }
+
+        fn other_tuple_elem_carries(
+            self: &mut Self,
+            elems: []TypeId,
+            field_index: usize,
+        ) Stop!bool {
+            for (idx, other) in elems.enumerate() {
+                if idx == field_index { continue }
+                if self.shapes.carries(self.ctx, self.types, other)? { return Ok(true) }
+            }
+            Ok(false)
         }
 
         /// Gives the loans `loans` to the memory behind the loans `through`.
@@ -515,6 +616,11 @@ pub fn Holds(comptime E: BorrowEnv) type {
         // What the result of call `v` holds, and the stores the call makes behind its arguments.
         fn call_flow(self: &mut Self, fact: &mut Fact, v: &Call, out: &mut Loanset) Stop!void {
             defer var args = self.arg_sets(fact, v.args)?
+            if v.spawn is Some(_) {
+                self.spawned(fact, v, &args, out)?
+                normalize(out)
+                return Ok()
+            }
             let env = self.env
             match v.callee {
                 .Direct(callee) => {
@@ -542,7 +648,6 @@ pub fn Holds(comptime E: BorrowEnv) type {
                     }
                 },
             }
-            self.spawned(fact, v, &args, out)?
             normalize(out)
             Ok()
         }
@@ -652,15 +757,18 @@ pub fn Holds(comptime E: BorrowEnv) type {
             Ok()
         }
 
-        // True when a deep loan behind a receiver argument can be written through (mutable borrow,
-        // interior-mutable target, or parameter of a receiving type).
+        // True when a deep loan behind a receiver argument can be written through to store a
+        // borrow (mutable borrow or interior-mutable target whose pointee can carry borrows, or a
+        // parameter of a receiving type).
         fn deep_writable_target(self: &mut Self, loan: LoanId) Stop!bool {
             let found = self.setup.loans.get(loan)
-            if found.kind != .Shared { return Ok(true) }
             if found.borrowed() is Some(borrowed) {
                 let ty = self.place_type(borrowed.place) ?? return Ok(false)
+                if not self.shapes.carries(self.ctx, self.types, ty)? { return Ok(false) }
+                if found.kind != .Shared { return Ok(true) }
                 return self.shapes.holds(self.ctx, self.types, ty, .InteriorMut)
             }
+            if found.kind != .Shared { return Ok(true) }
             if found.source is .Own(index) | .Deep(index) {
                 let param = LocalId.try_from(index) ?? return Ok(false)
                 return Ok(self.receiving_type(self.function.local(param).ty)? is Some(_))
@@ -845,20 +953,36 @@ pub fn Holds(comptime E: BorrowEnv) type {
             out: &mut Loanset,
         ) Stop!void {
             let spawn = v.spawn ?? return Ok()
-            match spawn.kind {
-                .Thread => {
-                    for k in 0..args.count() { fact.add(self.holders.kept(), args.both(k))? }
-                },
-                .Scoped | .Fiber => {
-                    if v.dst is Some(dst) and self.place_type(dst) is Some(ty) and ty != VOID {
-                        for k in 1..args.count() { out.extend_from_slice(args.both(k))? }
-                    } else if not (spawn.kind == .Scoped and
-                        Self.is_pool_spawn(self.types, spawn)) {
-                        for k in 1..args.count() {
-                            self.store_through(fact, args.own(0), args.both(k))?
-                        }
-                    }
-                },
+            if spawn.kind == .Thread {
+                for k in 0..args.count() { fact.add(self.holders.kept(), args.both(k))? }
+                return Ok()
+            }
+            if spawn.kind == .Scoped and Self.is_pool_spawn(self.types, spawn) {
+                return self.pool_spawn_result(v, args, out)
+            }
+            if v.dst is Some(dst) and self.place_type(dst) is Some(ty) and ty != VOID {
+                for k in 0..args.count() { out.extend_from_slice(args.both(k))? }
+                return Ok()
+            }
+            for k in 1..args.count() { self.store_through(fact, args.own(0), args.both(k))? }
+            Ok()
+        }
+
+        // A pool spawn joins before returning; only arguments whose borrows fit the result type
+        // (such as an allocator for `Pool.map`) flow into `out`.
+        fn pool_spawn_result(
+            self: &mut Self,
+            v: &Call,
+            args: &ArgSets,
+            out: &mut Loanset,
+        ) Stop!void {
+            let dst = v.dst ?? return Ok()
+            let result = self.place_type(dst) ?? return Ok()
+            if result == VOID { return Ok() }
+            for k in 0..args.count() {
+                let arg = v.args.get(k) ?? continue
+                let arg_ty = self.operand_type(arg) ?? continue
+                if self.fits(result, arg_ty)? { self.extend_matching(result, args.both(k), out)? }
             }
             Ok()
         }
