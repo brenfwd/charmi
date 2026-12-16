@@ -20,8 +20,11 @@
 
 import cir.ids.BlockId
 import cir.ids.PlaceId
+import cir.inst.Assign
+import cir.inst.BorrowKind
 import cir.inst.Callee
 import cir.inst.Operand
+import cir.inst.Ref
 import sema.lower.expr
 import sema.lower.inline
 import sema.lower.inline_kit as kit
@@ -94,9 +97,10 @@ fn finish(l: &mut Lowerer, join: BlockId) Deep!void {
     Ok(l.open(join)?)
 }
 
-// A function value applied to a payload, and the type of its result.
+// A function value and its type, applied to a payload, and the type of its result.
 const Apply = struct {
-    callee: Callee,
+    f: Operand,
+    ty: TypeId,
     result: TypeId,
 }
 
@@ -157,7 +161,7 @@ fn begin_with_argument(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Dee
 // written as case `arm.to` of the result.
 fn carry(l: &mut Lowerer, n: NodeId, r: Receiver, arm: Arm, apply: ?Apply) Deep!void {
     var value = open_arm(l, n, r, arm.block, arm.from)?
-    if apply is Some(f) { value = kit.call_value(l, n, f.callee, l.one(value)?, f.result)? }
+    if apply is Some(f) { value = call_function(l, n, f.f, f.ty, l.one(value)?, f.result)? }
     kit.build_case(l, n, arm.at, arm.result, arm.to, value)?
     leave(l, n, r, arm.join)
 }
@@ -171,7 +175,8 @@ fn otherwise(l: &mut Lowerer, n: NodeId, m: &Method, case: u32, value: Operand) 
 /// `o.map(f)`.
 pub fn option_map(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
     let (m, f) = begin_with_argument(l, n, args, dst)?
-    let apply = Apply { callee: .Indirect(f), result: kit.option_payload(l, m.result)? }
+    let ty = l.tree.ty(kit.arg(l, args, 1)?)
+    let apply = Apply { f, ty, result: kit.option_payload(l, m.result)? }
     carry(l, n, m.r, m.arm(m.first, SOME_CASE, SOME_CASE), Some(apply))?
     open_empty(l, n, m.r, m.second)?
     otherwise(l, n, &m, NONE_CASE, Operand.Const(l.void_value()?))
@@ -183,7 +188,8 @@ pub fn option_ok_or(l: &mut Lowerer, n: NodeId, args: []NodeId, lazy: bool, dst:
     carry(l, n, m.r, m.arm(m.first, SOME_CASE, OK_CASE), None)?
     open_empty(l, n, m.r, m.second)?
     let error = if lazy {
-        kit.call_value(l, n, .Indirect(other), &[], result_sides(l, m.result)?.1)?
+        let ty = l.tree.ty(kit.arg(l, args, 1)?)
+        call_function(l, n, other, ty, &[], result_sides(l, m.result)?.1)?
     } else {
         other
     }
@@ -196,7 +202,7 @@ pub fn option_consume(l: &mut Lowerer, n: NodeId, args: []NodeId) Deep!void {
     let f = kit.value_at(l, evaluated, 1)?
     let (blocks, join) = two_blocks(l, n, r)?
     let x = open_arm(l, n, r, blocks.first, SOME_CASE)?
-    _ = kit.call_value(l, n, .Indirect(f), l.one(x)?, VOID)?
+    _ = call_function(l, n, f, l.tree.ty(kit.arg(l, args, 1)?), l.one(x)?, VOID)?
     leave(l, n, r, join)?
     open_empty(l, n, r, blocks.second)?
     finish(l, join)
@@ -213,7 +219,7 @@ pub fn result_map(l: &mut Lowerer, n: NodeId, args: []NodeId, mapped: u32, dst: 
             (m.second, err_type)
         }
         let apply = if case == mapped {
-            Some(Apply { callee: .Indirect(f), result: side_type })
+            Some(Apply { f, ty: l.tree.ty(kit.arg(l, args, 1)?), result: side_type })
         } else {
             None
         }
@@ -238,7 +244,7 @@ pub fn or_else_back(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!v
 fn hand_back(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
     let m = begin(l, n, args, dst)?
     let callee = if args.len > 1 {
-        Some(callee_of(l, kit.value_at(l, m.evaluated, 1)?))
+        Some((kit.value_at(l, m.evaluated, 1)?, l.tree.ty(kit.arg(l, args, 1)?)))
     } else {
         None
     }
@@ -246,8 +252,8 @@ fn hand_back(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
     l.open(m.second)?
     let error = err_part(l, m.r, 0)?
     let held = err_part(l, m.r, 1)?
-    if callee is Some(function) {
-        _ = kit.call_value(l, n, function, l.one(held)?, VOID)?
+    if callee is Some((function, ty)) {
+        _ = call_function(l, n, function, ty, l.one(held)?, VOID)?
     } else if l.types.is_linear(l.ctx, err_type(l, m.r, 1)?)? {
         return Err(l.bug("lower: or_dispose of a linear part without its deinit"))
     }
@@ -268,10 +274,39 @@ fn err_part(l: &mut Lowerer, r: Receiver, index: u32) Deep!Operand {
     Ok(l.read(held, ty)?)
 }
 
-// What calls the function value `f`: the function itself when constant, else `f`.
-fn callee_of(l: &Lowerer, f: Operand) Callee {
+// Calls the function value `f` of type `ty` with `args`, as a call `f(..)` in the source does.
+fn call_function(
+    l: &mut Lowerer,
+    n: NodeId,
+    f: Operand,
+    ty: TypeId,
+    args: []Operand,
+    result: TypeId,
+) Deep!Operand {
+    let callee = callee_of(l, n, f, ty)?
+    kit.call_value(l, n, callee, args, result)
+}
+
+// What calls the function value `f` of type `ty`: the function itself when constant; for a closure
+// whose function takes it by reference (`&` or `&mut`), a reference to a temporary holding it,
+// since an `Indirect` call passes its callee as that function's first argument; else `f`.
+fn callee_of(l: &mut Lowerer, n: NodeId, f: Operand, ty: TypeId) Deep!Callee {
     if f is .Const(value) and l.types.pool.value_key(value) is .Fn(_) {
-        return Callee.Direct(value)
+        return Ok(Callee.Direct(value))
     }
-    Callee.Indirect(f)
+    if l.types.key(ty) is .Ref(_) { return Ok(Callee.Indirect(f)) }
+    let closure = l.types.closure_of(l.ctx, ty)? ?? return Ok(Callee.Indirect(f))
+    let .Fn(function) = l.types.key(l.types.type_of(closure.function)) else {
+        return Err(l.bug("lower: a closure function of no function type"))
+    }
+    let first = function.params.get(0)
+        ?? return Err(l.bug("lower: a closure function without the closure"))
+    let .Ref(reference) = l.types.key(first.ty) else { return Ok(Callee.Indirect(f)) }
+    let span = l.span(n)?
+    let held = l.temp_place(ty)?
+    _ = l.push(.Assign(Assign { dst: held, src: f }), span)?
+    let at = l.temp_place(first.ty)?
+    let kind: BorrowKind = if reference.exclusive { .Exclusive } else { .Shared }
+    _ = l.push(.Ref(Ref { dst: at, of: held, kind }), span)?
+    Ok(Callee.Indirect(l.read(at, first.ty)?))
 }
