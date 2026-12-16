@@ -1,0 +1,175 @@
+// sema.ctx.type_facts: type-spelling and nominal-facts helpers for `sema.ctx.cx`.
+//
+// Exports: `Spelling`, `Ends`, `Finished`, `define_nominal`, `ensure_facts`, `write_type_with`, `write_type_name`, `is_copyable`, `is_linear`.
+
+import base.decl.DeclId
+import base.stop.Stop
+import base.store.Store
+import diag.buf.Buf
+import sema.ctx.diag.is_free_param
+import sema.queries.checked.Check
+import sema.queries.checked.Shapes
+import sema.queries.facts.ensure_check_facts
+import sema.queries.host.Host
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.tt.tree.Tree
+import std.mem.Allocator
+import targets.target.Target as Machine
+import types.classify.Types
+import types.display.Display
+import types.display.Sites
+import types.facts.EnumShape
+import types.facts.Marks
+import types.facts.Shape
+import types.facts.Table
+import types.key.TypeId
+import types.layout.Layouts
+import types.pool.Pool
+
+/// What the spelling of types in messages reads beyond the session.
+pub const Spelling = struct {
+    pub target: &Machine,
+    pub layouts: &Store,
+    pub sites: dyn &Sites,
+    pub root: DeclId,
+}
+
+/// Where what a check leaves is put (`Cx.finish`).
+pub const Ends = struct {
+    pub tree: Allocator,
+    pub notes: Allocator,
+    pub keep: Allocator,
+
+    pub fn from(db: &Db(Host)) Ends {
+        Ends { tree: db.host().backing, notes: db.ctx().alloc(), keep: db.keep() }
+    }
+}
+
+/// What a check leaves.
+pub const Finished = pub destructure linear struct {
+    pub tree: ?Tree,
+    pub buf: Buf,
+    pub check: Check,
+}
+
+/// Records the facts of a nominal type this check made itself (a closure's type).
+pub fn define_nominal(
+    host: &Host,
+    @noescape shapes: &mut Shapes,
+    @noescape nominal: &mut Table,
+    ty: TypeId,
+    @noescape shape: Shape,
+    marks: Marks,
+) Stop!void {
+    if shape is .Closure(closure) {
+        shapes.push_closure(ty, &closure)?
+        host.pending.note_closure(ty, &closure)?
+    }
+    nominal.define(ty, shape, marks)
+}
+
+/// Ensures the nominal facts of `ty` are known.
+pub fn ensure_facts(
+    queries: &Db(Host),
+    @noescape nominal: &mut Table,
+    ty: TypeId,
+    temp: Allocator,
+) Stop!void {
+    ensure_check_facts(queries, nominal, ty, temp)
+}
+
+/// Appends the spelling of `ty` to `out`, relative to `root` and `home`.
+pub fn write_type_with(
+    queries: &Db(Host),
+    @noescape nominal: &mut Table,
+    spelling: &Spelling,
+    @noescape out: &mut List(u8),
+    ty: TypeId,
+    root: DeclId,
+    home: ?DeclId,
+    temp: Allocator,
+) Stop!void {
+    ensure_check_facts(queries, nominal, ty, temp)?
+    let host = queries.host()
+    let layouts = Layouts.init(Types.init(host.pool, nominal), spelling.target, spelling.layouts)
+    Display
+        .init(queries.ctx(), host.decls, &layouts, spelling.sites, root, home)
+        .write_type(out, ty)
+}
+
+/// Formats `ty` for `T.name`: spells relative to the compilation's root package and module.
+pub fn write_type_name(
+    queries: &Db(Host),
+    @noescape nominal: &mut Table,
+    spelling: &Spelling,
+    current_module: DeclId,
+    @noescape out: &mut List(u8),
+    ty: TypeId,
+    temp: Allocator,
+) Stop!void {
+    let host = queries.host()
+    let (root, home) = match host.graph.root_module() {
+        Some(root_mod) => {
+            var pkg = root_mod
+            while host.decls.parent(pkg) is Some(outer) { pkg = outer }
+            (pkg, Some(root_mod))
+        },
+        None => (spelling.root, Some(current_module)),
+    }
+    write_type_with(queries, nominal, spelling, out, ty, root, home, temp)
+}
+
+/// Whether a by-value use of `ty` copies it; its facts ensured first.
+pub fn is_copyable(
+    queries: &Db(Host),
+    @noescape nominal: &mut Table,
+    free: u64,
+    ty: TypeId,
+    temp: Allocator,
+) Stop!bool {
+    let pool = queries.host().pool
+    if is_free_param(pool, free, ty) { return Ok(true) }
+    ensure_check_facts(queries, nominal, ty, temp)?
+    Types.init(pool, nominal).is_copyable(queries.ctx(), ty)
+}
+
+/// Whether a value of `ty` must be consumed exactly once; its facts ensured first.
+pub fn is_linear(
+    queries: &Db(Host),
+    @noescape nominal: &mut Table,
+    free: u64,
+    ty: TypeId,
+    temp: Allocator,
+) Stop!bool {
+    let pool = queries.host().pool
+    if is_free_param(pool, free, ty) { return Ok(false) }
+    ensure_check_facts(queries, nominal, ty, temp)?
+    Types.init(pool, nominal).is_linear(queries.ctx(), ty)
+}
+
+/// True when `a` and `b` are `fn` types with the same parameter and result types.
+pub fn same_fn_sig(pool: &Pool, a: TypeId, b: TypeId) bool {
+    let (.Fn(left), .Fn(right)) = (pool.type_key(a), pool.type_key(b)) else { return false }
+    if left.params.len != right.params.len or left.result != right.result { return false }
+    for (i, param) in left.params.enumerate() {
+        if param.ty != right.params[i].ty { return false }
+    }
+    true
+}
+
+/// The `EnumShape` of `ty` when it is a nominal enum type, or `None`.
+pub fn enum_shape(
+    queries: &Db(Host),
+    @noescape nominal: &mut Table,
+    ty: TypeId,
+    temp: Allocator,
+) Stop!?EnumShape {
+    let .Nominal(key) = queries.host().pool.type_key(ty) else { return Ok(None) }
+    if key.kind != .Enum { return Ok(None) }
+    ensure_facts(queries, nominal, ty, temp)?
+    let decl = queries.get(TypeOfDecl, QueryType.from(ty))?
+    let .Enum(shape) = decl.shape else { return Ok(None) }
+    Ok(Some(shape))
+}

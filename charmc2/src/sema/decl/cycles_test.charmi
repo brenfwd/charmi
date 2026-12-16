@@ -20,21 +20,14 @@ import sema.queries.const_value.Constant
 import sema.queries.cycles.item_decl
 import sema.queries.host.Host
 import sema.queries.key.TypeKey
-import sema.queries.kit_test.Parsed
-import sema.queries.kit_test.Session
 import sema.queries.kit_test.Source
-import sema.queries.kit_test.provide_inputs
-import sema.queries.kit_test.run
+import sema.queries.kit_test.with_session_files
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
-import sema.query.decl.Limits
-import sema.query.engine.Engine
 import sema.resolve.provide.provide as provide_resolve
 import sema.tyexpr.declared.declared_type
 import source.files.Files
 import std.str
-import std.testing
-import types.kit.Kit
 
 const HOLDERS: []u8 = "const A = struct { x: i32, b: B }\nconst B = struct { a: ?A }\n"
 const SELF: []u8 = "const A: i32 = A + 1\n"
@@ -46,20 +39,24 @@ const Ask = enum { TypeOf, ValueOf }
 // The lines of the diagnostics reported when `entry` of `text` (the module `app.main`) is asked
 // for first.
 fn reported(alloc: Allocator, text: []u8, entry: []u8, ask: Ask, out: &mut List(u8)) Stop!void {
-    defer let base = Kit.init(alloc)?
-    defer let parsed = Parsed.init(alloc, &base, &[Source { module: "app.main", text }])?
-    defer let session = Session.init(alloc, &base, &parsed)?
-    defer let items = session.items(alloc, &base, &parsed)?
-    let host = session.host(&base, &parsed, &items)
-    defer var engine = Engine(Host).init(Limits {})?
-    provide_inputs(&mut engine)?
-    provide(&mut engine)?
-    provide_resolve(&mut engine)?
-    engine.provide(ConstValue, chase)?
-    let decl = Session.decl(&base, entry)?
-    run(void, alloc, &base, &engine, &host, fn |decl, ask| (db) Stop!void { enter(db, decl, ask) })?
-    let files = &parsed.files
-    engine.diagnostics(alloc, fn |files, out| (buf) Stop!void { describe(files, buf, out) })
+    with_session_files(
+        void,
+        alloc,
+        &[Source { module: "app.main", text }],
+        fn (engine) Stop!void {
+            provide(engine)?
+            provide_resolve(engine)?
+            engine.provide(ConstValue, chase)
+        },
+        fn |entry, ask| (db) Stop!void {
+            let host = db.host()
+            let decl = host.decls.parse_path(entry, host.symbols)? ?? return Err(.Bug)
+            enter(db, decl, ask)
+        },
+        fn |alloc, out| (engine, files, _) Stop!void {
+            engine.diagnostics(alloc, fn |files, out| (buf) Stop!void { describe(files, buf, out) })
+        },
+    )
 }
 
 fn enter(db: &Db(Host), decl: DeclId, ask: Ask) Stop!void {
@@ -125,43 +122,41 @@ fn describe(files: &Files, buf: Buf, out: &mut List(u8)) Stop!void {
 }
 
 // What each of the two entries reports, as `describe` writes it.
-fn from_both(
-    alloc: Allocator,
-    text: []u8,
-    entries: [2][]u8,
-    ask: Ask,
-    first: &mut List(u8),
-    second: &mut List(u8),
-) Stop!void {
-    reported(alloc, text, entries[0], ask, first)?
-    reported(alloc, text, entries[1], ask, second)
+fn from_both(alloc: Allocator, text: []u8, entries: [2][]u8, ask: Ask, expected: []u8) Stop!void {
+    defer var first = List(u8).init(alloc)
+    defer var second = List(u8).init(alloc)
+    reported(alloc, text, entries[0], ask, &mut first)?
+    reported(alloc, text, entries[1], ask, &mut second)?
+    if first.as_slice() != expected or second.as_slice() != expected { return Err(.Bug) }
+    Ok()
 }
 
 test "a struct that holds itself by value is one T0502, from either type" (alloc: Allocator) {
-    defer var first = List(u8).init(alloc)
-    defer var second = List(u8).init(alloc)
-    from_both(alloc, HOLDERS, ["app.main::A", "app.main::B"], .TypeOf, &mut first, &mut second)?
-    let expected: []u8 =
-        "T0502 1:28 recursive struct `A` has infinite size; `A.b` stores `B` by value; `B.a` stores `A` by value\n"
-    testing.expect_eq(expected, first.as_slice())?
-    testing.expect_eq(expected, second.as_slice())?
+    from_both(
+        alloc,
+        HOLDERS,
+        ["app.main::A", "app.main::B"],
+        .TypeOf,
+        "T0502 1:28 recursive struct `A` has infinite size; `A.b` stores `B` by value; `B.a` stores `A` by value\n",
+    )
 }
 
 test "a constant defined by itself is one T0002" (alloc: Allocator) {
-    defer var first = List(u8).init(alloc)
-    defer var second = List(u8).init(alloc)
-    from_both(alloc, SELF, ["app.main::A", "app.main::A"], .ValueOf, &mut first, &mut second)?
-    let expected: []u8 = "T0002 1:7 the value of `A` depends on itself; the cycle: `A` -> `A`\n"
-    testing.expect_eq(expected, first.as_slice())?
-    testing.expect_eq(expected, second.as_slice())?
+    from_both(
+        alloc,
+        SELF,
+        ["app.main::A", "app.main::A"],
+        .ValueOf,
+        "T0002 1:7 the value of `A` depends on itself; the cycle: `A` -> `A`\n",
+    )
 }
 
 test "two type functions that call each other are one T0002, from either" (alloc: Allocator) {
-    defer var first = List(u8).init(alloc)
-    defer var second = List(u8).init(alloc)
-    from_both(alloc, CALLERS, ["app.main::F", "app.main::G"], .ValueOf, &mut first, &mut second)?
-    let expected: []u8 =
-        "T0002 1:4 the value of `F` depends on itself; the cycle: `F` -> `G` -> `F`\n"
-    testing.expect_eq(expected, first.as_slice())?
-    testing.expect_eq(expected, second.as_slice())?
+    from_both(
+        alloc,
+        CALLERS,
+        ["app.main::F", "app.main::G"],
+        .ValueOf,
+        "T0002 1:4 the value of `F` depends on itself; the cycle: `F` -> `G` -> `F`\n",
+    )
 }

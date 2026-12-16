@@ -27,10 +27,12 @@
 // passed to `item` (through `Host.item`), so the driver may change them between generations while
 // the trees stay.
 
+import base.ctx.Ctx
 import base.decl.DeclId
 import base.once.Once
 import base.slots.Slots
 import base.stop.Stop
+import base.sym.Sym
 import diag.buf.Buf
 import index.decls.DeclMap
 import index.entry.EntryId
@@ -44,10 +46,17 @@ import std.mem
 import std.sync.Atomic
 import syntax.parser.PARSE_STACK
 import syntax.parser.parse
+import syntax.token.Tok
 import syntax.tree.ItemId
 import syntax.tree.Node
+import syntax.tree.NodeKind
 import syntax.tree.Syntax
 import syntax.tree.Tree
+import syntax.view.BodyView
+import syntax.view.CallView
+import syntax.view.Decl
+import syntax.view.FieldView
+import syntax.view.MemberView
 
 /// The syntax of one declaration: its file's tree, its item and its outermost node.  Borrowed from
 /// the `ItemSource`.
@@ -365,5 +374,90 @@ fn keep(fresh: (&Slots(Once(Held)), &Slots(Atomic(u32))), held: Held, at: u32) S
         return Err(.Bug)
     }
     place.store(at + 1, .Release)
+    Ok()
+}
+
+/// The name token of the member named `name` inside `body_node`, or `None`.
+pub fn member_name_tok(syn: Syntax, body_node: Node, name: []u8) ?Tok {
+    let body = BodyView.from(syn, body_node)?
+    for each in body.members() {
+        let Some(member) = MemberView.from(syn, Decl.from(syn, each).core) else { continue }
+        let tok = member.name()
+        if syn.token_text(tok) == name { return Some(tok) }
+    }
+    None
+}
+
+/// Extracts the callee and pushes all argument nodes of `CallView` `at` into `args`.
+pub fn collect_call_args(syn: Syntax, at: Node, args: &mut List(Node)) Stop!?Node {
+    let Some(view) = CallView.from(syn, at) else { return Ok(None) }
+    let Some(callee) = view.callee() else { return Ok(None) }
+    for each in view.args() { args.push(each)? }
+    Ok(Some(callee))
+}
+
+/// Walks a `.Field` chain from `at` (outer to inner), pushing each `.Field` node into `fields`,
+/// and returns the terminating `.Name` node, or `None` if malformed or not ending in `.Name`.
+pub fn field_chain_nodes(syn: Syntax, at: Node, fields: &mut List(Node)) Stop!?Node {
+    var cur = at
+    while syn.kind(cur) == .Field {
+        let Some(view) = FieldView.from(syn, cur) else { return Ok(None) }
+        fields.push(cur)?
+        cur = view.base() ?? return Ok(None)
+    }
+    if syn.kind(cur) != .Name { return Ok(None) }
+    Ok(Some(cur))
+}
+
+/// Whether `node` has kind `direct`, or kind `wrapper` whose first child has kind `direct`.
+pub fn is_or_wrapped(syn: Syntax, node: Node, direct: NodeKind, wrapper: NodeKind) bool {
+    if syn.kind(node) == direct { return true }
+    if syn.kind(node) == wrapper and syn.child(node, 0) is Some(inner) {
+        return syn.kind(inner) == direct
+    }
+    false
+}
+
+/// Whether `arg` is a bare `.Name` or `.Name(..)` shorthand.
+pub fn is_dot_name(syn: Syntax, arg: Node) bool {
+    is_or_wrapped(syn, arg, .DotName, .Call)
+}
+
+/// Returns `(name_tok, base_node)` for a `FieldView` at `at`, or `None` if malformed or missing base.
+pub fn field_base(syn: Syntax, at: Node) ?(Tok, Node) {
+    let view = FieldView.from(syn, at)?
+    Some((view.name(), view.base()?))
+}
+
+/// Collects the field-chain segment symbols at `at` into `out`, returning `(root, root_sym)`.
+pub fn field_chain_syms(syn: Syntax, at: Node, ctx: &Ctx, out: &mut List(Sym)) Stop!?(Node, Sym) {
+    defer var fields = List(Node).init(ctx.alloc())
+    let Some(root) = field_chain_nodes(syn, at, &mut fields)? else { return Ok(None) }
+    for seg in fields.as_slice() {
+        let Some(view) = FieldView.from(syn, seg) else { return Ok(None) }
+        out.push(ctx.symbols.intern(syn.token_text(view.name()))?)?
+    }
+    let root_sym = ctx.symbols.intern(syn.token_text(syn.main_token(root)))?
+    Ok(Some((root, root_sym)))
+}
+
+/// Like `field_base`, but also requires `base_node` to be a `.Name`.
+pub fn field_of_name(syn: Syntax, at: Node) ?(Tok, Node) {
+    let (tok, base) = field_base(syn, at)?
+    if syn.kind(base) != .Name { return None }
+    Some((tok, base))
+}
+
+/// Pushes `cur`'s children and list items onto `stack` in reverse order for depth-first traversal.
+pub fn push_children_rev(
+    alloc: std.mem.Allocator,
+    syn: Syntax,
+    cur: Node,
+    stack: &mut List(Node),
+) Stop!void {
+    defer var kids = List(Node).init(alloc)
+    for child in syn.children(cur) { kids.push(child)? }
+    for child in syn.list(cur) { kids.push(child)? }
+    while kids.pop() is Some(child) { stack.push(child)? }
     Ok()
 }

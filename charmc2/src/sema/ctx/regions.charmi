@@ -1,0 +1,217 @@
+// sema.ctx.regions: compile-time region builders and nesting state for `sema.ctx.cx`.
+//
+// Exports: `MAX_REGION_DEPTH`, `Subject`, `Evaluated`, `Regions`, `init_region_builders`.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import diag.diagnostic.Pos
+import sema.ctx.diag.RegionKey
+import sema.ctx.sources.BoundSlot
+import sema.ctx.sources.Sources
+import sema.tt.build.Builder as TreeBuilder
+import sema.tt.ids.Origin
+import sema.tt.ids.SourceId
+import sema.tt.tree.Body
+import sema.tt.tree.Tree
+import std.mem.Allocator
+import types.key.ValueId
+
+/// Maximum nesting depth of compile-time regions inside one item check.
+pub const MAX_REGION_DEPTH: usize = 3
+
+/// What a compile-time region is for: how a failed evaluation of it is labelled.
+pub const Subject = enum(u8) {
+    Block,
+    IfCondition,
+    ArrayLength,
+    RepeatCount,
+    Expression,
+
+    pub fn words(self: Subject) []u8 {
+        match self {
+            .Block => "evaluating this `comptime` block",
+            .IfCondition => "evaluating this `comptime if` condition",
+            .ArrayLength => "evaluating this array length",
+            .RepeatCount => "evaluating this array repetition count",
+            .Expression => "evaluating this compile-time expression",
+        }
+    }
+}
+
+/// What a compile-time region evaluated to.
+pub const Evaluated = enum { Value(ValueId), Failed, Halted }
+
+/// The three region builders of a `Cx`, abandoned cleanly if any allocation fails.
+pub fn init_region_builders(ctx: &Ctx, tree: Allocator) Stop!(
+    TreeBuilder,
+    TreeBuilder,
+    TreeBuilder,
+) {
+    let r0 = TreeBuilder.init(ctx, tree, false)?
+    let r1 = TreeBuilder.init(ctx, tree, false) else |stop| {
+        r0.abandon()
+        return Err(stop)
+    }
+    let r2 = TreeBuilder.init(ctx, tree, false) else |stop| {
+        r1.abandon()
+        r0.abandon()
+        return Err(stop)
+    }
+    Ok((r0, r1, r2))
+}
+
+/// Nested compile-time region builders and saved binding marks.
+pub const Regions = linear struct {
+    b0: TreeBuilder,
+    b1: TreeBuilder,
+    b2: TreeBuilder,
+    pub mut depth: usize,
+    pub mut bound: List((usize, ?BoundSlot)),
+    pub mut marks: [MAX_REGION_DEPTH]usize,
+    pub mut subjects: [MAX_REGION_DEPTH]Subject,
+    pub mut subject: Subject,
+    pub mut at: ?Pos,
+    evaluated: Map(RegionKey, Evaluated),
+
+    pub fn init(ctx: &Ctx, tree: Allocator, scratch: Allocator) Stop!Regions {
+        let (b0, b1, b2) = init_region_builders(ctx, tree)?
+        Ok(Regions {
+            b0,
+            b1,
+            b2,
+            depth: 0,
+            bound: List((usize, ?BoundSlot)).init(scratch),
+            marks: [0] ** MAX_REGION_DEPTH,
+            subjects: [Subject.Block] ** MAX_REGION_DEPTH,
+            subject: .Block,
+            at: None,
+            evaluated: Map(RegionKey, Evaluated).init(scratch),
+        })
+    }
+
+    pub fn abandon(self: Regions) void {
+        let Regions {
+            b0,
+            b1,
+            b2,
+            depth: _,
+            bound,
+            marks: _,
+            subjects: _,
+            subject: _,
+            at: _,
+            evaluated,
+        } = self
+        b0.abandon()
+        b1.abandon()
+        b2.abandon()
+        bound.deinit()
+        evaluated.deinit()
+    }
+
+    pub fn get_evaluated(self: &Regions, origin: Origin, generation: u32) ?Evaluated {
+        let key = RegionKey { source: origin.source, syntax: origin.syntax, generation }
+        *(self.evaluated.get(&key) ?? return None)
+    }
+
+    pub fn record_evaluated(
+        self: &mut Regions,
+        origin: Origin,
+        generation: u32,
+        outcome: Evaluated,
+    ) Stop!void {
+        let key = RegionKey { source: origin.source, syntax: origin.syntax, generation }
+        self.evaluated.insert(key, outcome)?
+        Ok()
+    }
+
+    pub fn enter_eval(self: &mut Regions, at: Pos, slot: usize) (?Pos, Subject) {
+        let prev = (self.at, self.subject)
+        self.at = Some(at)
+        if slot < MAX_REGION_DEPTH { self.subject = self.subjects[slot] }
+        prev
+    }
+
+    pub fn leave_eval(self: &mut Regions, prev_at: ?Pos, prev_subject: Subject) void {
+        self.at = prev_at
+        self.subject = prev_subject
+    }
+
+    /// The active region builder when `depth` is 1..=3.
+    pub fn builder(self: &mut Regions) ?&mut TreeBuilder {
+        match self.depth {
+            1 => Some(&mut self.b0),
+            2 => Some(&mut self.b1),
+            3 => Some(&mut self.b2),
+            _ => None,
+        }
+    }
+
+    /// The active region tree when `depth` is 1..=3.
+    pub fn tree(self: &Regions) ?&Tree {
+        self.tree_at(self.depth.truncate(u8))
+    }
+
+    /// The region tree for `region` (1..=3), or `None` for 0.
+    pub fn tree_at(self: &Regions, region: u8) ?&Tree {
+        match region {
+            1 => Some(self.b0.tree()),
+            2 => Some(self.b1.tree()),
+            3 => Some(self.b2.tree()),
+            _ => None,
+        }
+    }
+
+    /// Starts a nested region, copying expansion sources from `main_tree`.
+    pub fn enter(self: &mut Regions, ctx: &Ctx, main_tree: &Tree, subject: Subject) Stop!void {
+        if self.depth >= MAX_REGION_DEPTH {
+            return Err(ctx.bug("ctx: compile-time regions nested past the limit"))
+        }
+        let slot = self.depth
+        self.marks[slot] = self.bound.len()
+        self.subjects[slot] = subject
+        self.depth += 1
+        for raw in 1..main_tree.source_count() {
+            let id = SourceId.try_from(raw.truncate(u16))
+                ?? return Err(ctx.bug("ctx: a source number past the limit"))
+            let source = *(main_tree.source(id)
+                ?? return Err(ctx.bug("ctx: a source the tree lacks")))
+            let active = self.builder() ?? return Err(ctx.bug("ctx: missing region builder"))
+            active.expansion(source)?
+        }
+        Ok()
+    }
+
+    /// Leaves the active region, restoring bindings and finishing its tree.
+    /// Returns `(slot, lowerable, tree)`.
+    pub fn finish_leave(
+        self: &mut Regions,
+        ctx: &Ctx,
+        sources: &mut Sources,
+        main: Body,
+        tree_memory: Allocator,
+    ) Stop!(usize, bool, Tree) {
+        if self.depth == 0 or self.depth > MAX_REGION_DEPTH {
+            return Err(ctx.bug("ctx: no region to leave"))
+        }
+        let slot = self.depth - 1
+        self.depth = slot
+        let mark = self.marks[slot]
+        while self.bound.len() > mark {
+            if self.bound.pop() is Some((at_slot, prev)) {
+                sources.restore(at_slot, prev)
+            }
+        }
+        let lowerable = match slot {
+            0 => self.b0.tree().lowerable(),
+            1 => self.b1.tree().lowerable(),
+            _ => self.b2.tree().lowerable(),
+        }
+        let tree = match slot {
+            0 => self.b0.finish_next(main, tree_memory)?,
+            1 => self.b1.finish_next(main, tree_memory)?,
+            _ => self.b2.finish_next(main, tree_memory)?,
+        }
+        Ok((slot, lowerable, tree))
+    }
+}

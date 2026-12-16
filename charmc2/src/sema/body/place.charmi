@@ -53,7 +53,6 @@ import sema.body.code_ops.is_enum_literal
 import sema.body.code_ops.is_span
 import sema.body.code_ops.literal_field
 import sema.body.code_ops.span_position
-import sema.body.convert.syntax_of
 import sema.body.foreach.called
 import sema.body.literal.array_ref
 import sema.body.literal.field_type_path
@@ -72,14 +71,17 @@ import sema.body.region.leaf_value
 import sema.body.typevalue.is_type_operand
 import sema.body.typevalue.type_value
 import sema.body.words.Report
+import sema.body.words.bytes_slice_node
+import sema.body.words.const_node
 import sema.body.words.copied
 import sema.body.words.source_text
 import sema.body.words.token_pos
-import sema.body.words.type_text
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
+import sema.queries.items.field_base
+import sema.queries.items.field_of_name
 import sema.queries.member.MemberKey
 import sema.queries.member.Step
 import sema.resolve.lookup.prelude_decl
@@ -106,16 +108,14 @@ import syntax.tree.Node
 import syntax.tree.Syntax
 import syntax.view.FieldView
 import syntax.view.PairView
-import types.key.BytesValue
 import types.key.COMPTIME_INT
 import types.key.ERROR
 import types.key.IntValue
 import types.key.NEVER
 import types.key.PointerBase
-import types.key.PointerValue
 import types.key.TYPE
 import types.key.TypeId
-import types.key.U8
+import types.key.TypeKey
 import types.key.USIZE
 import types.key.ValueId
 import types.key.ValueKey
@@ -158,25 +158,20 @@ pub fn field_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
 // own `!T`, which `sema.errset.construct` handles): looks up `Name` in that resolved error set.
 fn error_set_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!?NodeId {
     let syn = cx.source().syntax
-    let Some(view) = FieldView.from(syn, at) else { return Ok(None) }
-    let Some(base) = view.base() else { return Ok(None) }
-    if syn.kind(base) != .Name or syn.token_text(syn.main_token(base)) != "error" {
-        return Ok(None)
-    }
+    let Some((tok, base)) = field_of_name(syn, at) else { return Ok(None) }
+    if syn.token_text(syn.main_token(base)) != "error" { return Ok(None) }
     if cx.binding(base) is Some(_) { return Ok(None) }
     var ty = want.ty ?? return Ok(None)
     while cx.pool().type_key(ty) is .Option(inner) { ty = inner }
     let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(None) }
     if nominal.kind != .ErrorSet { return Ok(None) }
-    Ok(Some(type_member(cx, at, ty, view.name(), want)?))
+    Ok(Some(type_member(cx, at, ty, tok, want)?))
 }
 
 // A dotted type path (`parse.Error`, `Lexer.next.Error`) read as a `type` value.
 fn field_type_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!?NodeId {
     let Some(ty) = field_type_path(cx, at)? else { return Ok(None) }
-    let host = cx.host()
-    let value = host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?
-    let made = cx.node(TYPE, at, .Const(Const { value, decl: None }))?
+    let made = const_node(cx, at, TYPE, .Type(ty))?
     Ok(Some(cx.convert(made, want)?))
 }
 
@@ -198,12 +193,15 @@ fn place_value(@noescape cx: &mut Cx, at: Node, place: NodeId, want: Expect) Sto
     cx.convert(read, want)
 }
 
+fn place_expect_keys(cx: &Cx, place: NodeId, want: Expect) ?(TypeKey, TypeKey) {
+    let target = want.ty?
+    Some((cx.pool().type_key(cx.tree().ty(place)), cx.pool().type_key(target)))
+}
+
 // Whether `place` is a borrowed `dyn` view or `[]mut T` slice read where a matching view/slice is
 // wanted (reborrowed rather than moved out from behind a reference).
 fn reborrows_view(@noescape cx: &Cx, place: NodeId, want: Expect) bool {
-    let Some(target) = want.ty else { return false }
-    let held = cx.pool().type_key(cx.tree().ty(place))
-    let wanted = cx.pool().type_key(target)
+    let Some((held, wanted)) = place_expect_keys(cx, place, want) else { return false }
     if held is .Dyn(h) and wanted is .Dyn(w) { return h.mode != .Linear and w.mode != .Linear }
     if held is .Slice(h) and wanted is .Slice(w) { return h.mutable and h.of == w.of }
     false
@@ -212,9 +210,7 @@ fn reborrows_view(@noescape cx: &Cx, place: NodeId, want: Expect) bool {
 // Whether the field or element `place`, a `&mut`, is read where a `&mut` is wanted: it is reborrowed
 // (`push(self.s, b)`), not moved out from behind its owner (spec 4.4).
 fn reborrows(@noescape cx: &Cx, place: NodeId, want: Expect) bool {
-    let Some(target) = want.ty else { return false }
-    let held = cx.pool().type_key(cx.tree().ty(place))
-    let wanted = cx.pool().type_key(target)
+    let Some((held, wanted)) = place_expect_keys(cx, place, want) else { return false }
     if held is .Ref(h) and wanted is .Ref(w) { return h.exclusive and w.exclusive }
     false
 }
@@ -245,11 +241,9 @@ pub fn temp(@noescape cx: &mut Cx, at: Node, value: NodeId) Stop!NodeId {
 // selects.
 fn field_of(@noescape cx: &mut Cx, at: Node, access: Access) Stop!Projected {
     let syn = cx.source().syntax
-    let Some(view) = FieldView.from(syn, at) else {
+    let Some((name_tok, base_at)) = field_base(syn, at) else {
         return Err(cx.ctx().bug("body: a field expression that is not one"))
     }
-    let name_tok = view.name()
-    let Some(base_at) = view.base() else { return Ok(.Value(cx.error_node(at)?)) }
     let name = FieldName {
         tok: name_tok,
         text: copied(cx.scratch(), syn.token_text(name_tok)),
@@ -262,21 +256,7 @@ fn field_of(@noescape cx: &mut Cx, at: Node, access: Access) Stop!Projected {
 /// `len` and `ptr` of a sequence.  `@field(x, "name")` reaches it with the string literal's token.
 // The line or column of a `Span`: 0, as the span is not placed in its file.
 // The file of a `Span`: empty text, as `line` and `col` read 0, until spans are placed in their files.
-fn span_file(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
-    let host = cx.host()
-    let ctx = cx.ctx()
-    let array = host.pool.array_of(U8, 0)?
-    let frozen = host.pool.intern_value(ctx, host.decls, .Bytes(BytesValue {
-        ty: array,
-        bytes: ""
-    }))?
-    let reference = host.pool.ref_to(array, false)?
-    let pointer = PointerValue { ty: reference, base: .Frozen(frozen), offset: 0 }
-    let value = host.pool.intern_value(ctx, host.decls, .Pointer(pointer))?
-    let made = cx.node(reference, at, .Const(Const { value, decl: None }))?
-    let slice = host.pool.slice_of(U8, false)?
-    cx.convert(made, Expect.init(slice, Why.rule(.Arg)))
-}
+fn span_file(@noescape cx: &mut Cx, at: Node) Stop!NodeId { bytes_slice_node(cx, at, "") }
 
 // `Boxed(T).VALUE_AT`: a member of the type a call made.  Its value when the type is known or can
 // be computed; in a definition check, where the type stands for any, an unknown value.
@@ -406,7 +386,7 @@ fn len_property_fallback(
 }
 
 // The number of `Deref` steps before the first other one.
-fn leading_derefs(steps: []Step) u32 {
+pub fn leading_derefs(steps: []Step) u32 {
     var count: u32 = 0
     for step in steps {
         if step != .Deref { break }
@@ -582,7 +562,7 @@ fn report_no_field(@noescape cx: &mut Cx, at: Node, name: FieldName, base_ty: Ty
     let level = pointee_of(cx, base_ty)
     let name_tok = name.tok
     let name = name.text
-    let shown = type_text(cx, alloc, level)?
+    let shown = cx.type_text(alloc, level)?
     let fielded = match cx.pool().type_key(level) {
         .Tuple(elems) => Some(elems.len),
         .Nominal(nominal) => if nominal.kind == .Struct or nominal.kind == .Union {
@@ -647,7 +627,7 @@ fn report_hidden_field(
     test_only: bool,
 ) Stop!void {
     let alloc = cx.scratch()
-    let shown = type_text(cx, alloc, owner)?
+    let shown = cx.type_text(alloc, owner)?
     let (name, file) = field_home(cx, alloc, owner, index)?
     let second = declared_here(cx, alloc, owner, name)?
     let report = if test_only {
@@ -726,10 +706,7 @@ fn is_slicing(cx: &Cx, at: Node) bool {
 
 // The element `a[i]`.
 fn element_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId {
-    let syn = cx.source().syntax
-    let (Some(base_at), Some(index_at)) = (syn.child(at, 0), syn.child(at, 1)) else {
-        return cx.error_node(at)
-    }
+    let Some((base_at, index_at)) = cx.two_children(at) else { return cx.error_node(at) }
     let base = cx.place(base_at, .Read)?
     let index = index_operand(cx, index_at)?
     let Some(sequence) = sequence_of(cx, at, base_at, base, access.needs_mut(), true)? else {
@@ -771,9 +748,7 @@ fn opt_diverges(@noescape cx: &Cx, opt: ?NodeId) bool {
 // `a[lo..hi]`, `a[lo..=hi]`, `a[lo..]`, `a[..hi]`: a borrow of the elements.
 fn slice_value(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
     let syn = cx.source().syntax
-    let (Some(base_at), Some(range_at)) = (syn.child(at, 0), syn.child(at, 1)) else {
-        return cx.error_node(at)
-    }
+    let Some((base_at, range_at)) = cx.two_children(at) else { return cx.error_node(at) }
     let Some(range) = PairView.from(syn, range_at, .Range) else { return cx.error_node(at) }
     let (lo_at, hi_at, inclusive) = (range.left(), range.right(), range.is_inclusive())
     let base = cx.place(base_at, .Read)?
@@ -870,18 +845,28 @@ fn is_mut_borrow(cx: &Cx, at: Node) bool {
     syn.kind(node) == .RefMut
 }
 
-// T0006: an index of a value that is no array or slice.
-fn report_not_indexable(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
+fn report_not_type_kind(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    label: []u8,
+    verb: []u8,
+) Stop!void {
     let alloc = cx.scratch()
-    let shown = type_text(cx, alloc, ty)?
+    let shown = cx.type_text(alloc, ty)?
     let report = Report {
         code: .InvalidOperandTypes,
         at: cx.pos(at),
-        label: "not an array or slice",
-        message: formatted_message(alloc, fmt("type `{}` cannot be indexed", shown)),
+        label,
+        message: formatted_message(alloc, fmt("type `{}` cannot be {}", shown, verb)),
     }
     report.send(cx)
     Ok()
+}
+
+// T0006: an index of a value that is no array or slice.
+fn report_not_indexable(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
+    report_not_type_kind(cx, at, ty, "not an array or slice", "indexed")
 }
 
 // An index or slice bound: a `usize`, which a compile-time integer and a range of `usize` convert
@@ -906,7 +891,7 @@ pub fn index_operand(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
 // T0001: an index that is not a `usize`, with the help 05:36 asks for.
 fn report_index_type(@noescape cx: &mut Cx, at: Node, have: TypeId) Stop!void {
     let alloc = cx.scratch()
-    let shown = type_text(cx, alloc, have)?
+    let shown = cx.type_text(alloc, have)?
     let text = source_text(cx, alloc, at)
     let local = cx.source().syntax.kind(at) == .Name and cx.binding(at) is Some(.Local(_))
     let help = if local {
@@ -969,16 +954,7 @@ pub fn deref_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
 
 // T0006: a dereference of a value that is no reference or pointer.
 fn report_not_pointer(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
-    let alloc = cx.scratch()
-    let shown = type_text(cx, alloc, ty)?
-    let report = Report {
-        code: .InvalidOperandTypes,
-        at: cx.pos(at),
-        label: "not a reference or pointer",
-        message: formatted_message(alloc, fmt("type `{}` cannot be dereferenced", shown)),
-    }
-    report.send(cx)
-    Ok()
+    report_not_type_kind(cx, at, ty, "not a reference or pointer", "dereferenced")
 }
 
 /// `&p` and `&mut p` (`exclusive`), converted to `want`; `&[..]` is an array literal's borrow.
@@ -1109,7 +1085,7 @@ fn frozen(@noescape cx: &mut Cx, place: NodeId) Stop!NodeId {
             },
             _ => return Ok(place),
         }
-        rebuilt = match syntax_of(cx, step) {
+        rebuilt = match cx.syntax_of(step) {
             Some(at) => cx.node(ty, at, next)?,
             None => cx.made(ty, next)?,
         }
@@ -1125,7 +1101,7 @@ fn freeze_temp(@noescape cx: &mut Cx, place: NodeId) Stop!NodeId {
     let ty = cx.tree().ty(settled)
     if ty == ERROR { return Ok(settled) }
     let made = Static { value: constant.value, decl: constant.decl }
-    match syntax_of(cx, place) {
+    match cx.syntax_of(place) {
         Some(at) => cx.node(ty, at, .Static(made)),
         None => cx.made(ty, .Static(made)),
     }

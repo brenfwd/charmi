@@ -22,25 +22,24 @@ import sema.body.numbers.Num
 import sema.body.numbers.fits
 import sema.body.numbers.read_float
 import sema.body.numbers.read_int
+import sema.body.words.bool_const
+import sema.body.words.bytes_ref_node
+import sema.body.words.float_const
+import sema.body.words.int_const
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.tt.ids.NodeId
 import sema.tt.node.Const
 import std.ascii
 import syntax.tree.Node
-import types.key.BOOL
 import types.key.BigValue
-import types.key.BytesValue
-import types.key.COMPTIME_FLOAT
 import types.key.COMPTIME_INT
 import types.key.CaseValue
 import types.key.ERROR
 import types.key.FloatKind
-import types.key.FloatValue
 import types.key.IntKind
 import types.key.IntValue
 import types.key.NONE_CASE
-import types.key.PointerValue
 import types.key.TypeId
 import types.key.U32
 import types.key.U8
@@ -140,19 +139,18 @@ pub fn float_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId 
         let folded = fold_float(cx, at, number, kind, None)?
         return cx.convert(folded, want)
     }
-    let host = cx.host()
-    let key = ValueKey.Float(FloatValue { ty: COMPTIME_FLOAT, bits: number.bit_cast(u64) })
-    let value = host.pool.intern_value(cx.ctx(), host.decls, key)?
-    let made = cx.node(COMPTIME_FLOAT, at, .Const(Const { value, decl: None }))?
+    let made = float_const(cx, at, number)?
     cx.convert(made, want)
+}
+
+fn char_code(@noescape cx: &Cx, at: Node, prefix: usize) ?u32 {
+    let text = token_text(cx, at)
+    char_value(text.slice(prefix, text.len - 1) ?? "")
 }
 
 /// A character literal: a `u32` that an expected integer type holding it takes (T0401).
 pub fn char_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
-    let text = token_text(cx, at)
-    let Some(point) = char_value(text.slice(1, text.len - 1) ?? "") else {
-        return cx.error_node(at)
-    }
+    let Some(point) = char_code(cx, at, 1) else { return cx.error_node(at) }
     let value = int_value(cx, U32, point as u128)?
     if int_goal(cx, want) is Some(kind) {
         let folded = fold_int(cx, at, value, kind, None, .Char)?
@@ -162,23 +160,43 @@ pub fn char_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     cx.convert(made, want)
 }
 
+const BYTE_MAX: u32 = 0xFF
+const ESCAPE_LF: u32 = 0x0A
+const ESCAPE_TAB: u32 = 0x09
+const ESCAPE_CR: u32 = 0x0D
+const HEX_SHIFT: u32 = 4
+const UTF8_ASCII_LIMIT: u32 = 0x80
+const UTF8_TWO_BYTE_LIMIT: u32 = 0x800
+const UTF8_THREE_BYTE_LIMIT: u32 = 0x10000
+const UTF8_TWO_PREFIX: u32 = 0b110
+const UTF8_THREE_PREFIX: u32 = 0b1110
+const UTF8_TWO_LEAD: u32 = 0xC0
+const UTF8_THREE_LEAD: u32 = 0xE0
+const UTF8_FOUR_LEAD: u32 = 0xF0
+const UTF8_CONT_LEAD: u32 = 0x80
+const UTF8_TWO_MASK: u32 = 0x1F
+const UTF8_THREE_MASK: u32 = 0x0F
+const UTF8_FOUR_MASK: u32 = 0x07
+const UTF8_CONT_MASK: u32 = 0x3F
+const UTF8_SHIFT_1: u32 = 6
+const UTF8_SHIFT_2: u32 = 12
+const UTF8_SHIFT_3: u32 = 18
+const UTF8_LEAD2_SHIFT: u32 = 5
+const UTF8_LEAD3_SHIFT: u32 = 4
+const UTF8_LEN_3: usize = 3
+const UTF8_LEN_4: usize = 4
+
 /// A byte literal `b'a'`: a `u8`.
 pub fn byte_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
-    let text = token_text(cx, at)
-    let Some(point) = char_value(text.slice(2, text.len - 1) ?? "") else {
-        return cx.error_node(at)
-    }
-    if point > 0xFF { return cx.error_node(at) }
-    let value = int_value(cx, U8, point as u128)?
-    let made = cx.node(U8, at, .Const(Const { value, decl: None }))?
+    let Some(point) = char_code(cx, at, 2) else { return cx.error_node(at) }
+    if point > BYTE_MAX { return cx.error_node(at) }
+    let made = int_const(cx, at, U8, point as u128)?
     cx.convert(made, want)
 }
 
 /// `true` or `false`.
 pub fn bool_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
-    let host = cx.host()
-    let value = host.pool.intern_value(cx.ctx(), host.decls, .Bool(token_text(cx, at) == "true"))?
-    let made = cx.node(BOOL, at, .Const(Const { value, decl: None }))?
+    let made = bool_const(cx, at, token_text(cx, at) == "true")?
     cx.convert(made, want)
 }
 
@@ -199,17 +217,7 @@ pub fn string_literal(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId
         _ => unescape(inner_of(token_text(cx, at)), &mut bytes),
     }
     if not read? { return cx.error_node(at) }
-    let host = cx.host()
-    let ctx = cx.ctx()
-    let array = host.pool.array_of(U8, bytes.len() as u64)?
-    let frozen = host.pool.intern_value(ctx, host.decls, .Bytes(BytesValue {
-        ty: array,
-        bytes: bytes.as_slice()
-    }))?
-    let reference = host.pool.ref_to(array, false)?
-    let pointer = PointerValue { ty: reference, base: .Frozen(frozen), offset: 0 }
-    let value = host.pool.intern_value(ctx, host.decls, .Pointer(pointer))?
-    let made = cx.node(reference, at, .Const(Const { value, decl: None }))?
+    let made = bytes_ref_node(cx, at, bytes.as_slice())?
     cx.convert(made, want)
 }
 
@@ -291,16 +299,16 @@ fn next_char(text: []u8, at: &mut usize) ?u32 {
     let kind = *(text.get(*at + 1) ?? return None)
     *at += 2
     match kind {
-        b'n' => Some(0x0A),
-        b't' => Some(0x09),
-        b'r' => Some(0x0D),
+        b'n' => Some(ESCAPE_LF),
+        b't' => Some(ESCAPE_TAB),
+        b'r' => Some(ESCAPE_CR),
         b'0' => Some(0),
         b'\\' | b'\'' | b'"' | b'{' | b'}' => Some(kind as u32),
         b'x' => {
             let high = ascii.hex_value(*(text.get(*at) ?? return None))? as u32
             let low = ascii.hex_value(*(text.get(*at + 1) ?? return None))? as u32
             *at += 2
-            Some(high << 4 | low)
+            Some(high << HEX_SHIFT | low)
         },
         b'u' => unicode_escape(text, at),
         _ => None,
@@ -318,7 +326,7 @@ fn unicode_escape(text: []u8, at: &mut usize) ?u32 {
         *at += 1
         if c == b'}' { break }
         if digits == MAX_ESCAPE_DIGITS { return None }
-        point = point << 4 | (ascii.hex_value(c)? as u32)
+        point = point << HEX_SHIFT | (ascii.hex_value(c)? as u32)
         digits += 1
     }
     if digits == 0 or point > MAX_CODE_POINT { return None }
@@ -332,17 +340,20 @@ const MAX_CODE_POINT: u32 = 0x10FFFF
 // The UTF-8 character at `at`, which moves past it.
 fn decode_utf8(text: []u8, at: &mut usize) ?u32 {
     let first = *(text.get(*at) ?? return None) as u32
-    let (len, lead) = if first < 0x80 {
+    let (len, lead) = if first < UTF8_ASCII_LIMIT {
         (1usize, first)
-    } else if first >> 5 == 0b110 {
-        (2usize, first & 0x1F)
-    } else if first >> 4 == 0b1110 {
-        (3usize, first & 0x0F)
+    } else if first >> UTF8_LEAD2_SHIFT == UTF8_TWO_PREFIX {
+        (2usize, first & UTF8_TWO_MASK)
+    } else if first >> UTF8_LEAD3_SHIFT == UTF8_THREE_PREFIX {
+        (UTF8_LEN_3, first & UTF8_THREE_MASK)
     } else {
-        (4usize, first & 0x07)
+        (UTF8_LEN_4, first & UTF8_FOUR_MASK)
     }
     var point = lead
-    for i in 1..len { point = point << 6 | (*(text.get(*at + i) ?? return None) as u32 & 0x3F) }
+    for i in 1..len {
+        point = point << UTF8_SHIFT_1 |
+            (*(text.get(*at + i) ?? return None) as u32 & UTF8_CONT_MASK)
+    }
     *at += len
     Some(point)
 }
@@ -365,18 +376,18 @@ fn unescape(text: []u8, out: &mut List(u8)) Stop!bool {
 
 // Appends the UTF-8 encoding of `point`.
 fn push_utf8(out: &mut List(u8), point: u32) Stop!void {
-    if point < 0x80 { return Ok(out.push(point.truncate(u8))?) }
-    if point < 0x800 {
-        out.push((0xC0 | point >> 6).truncate(u8))?
-    } else if point < 0x10000 {
-        out.push((0xE0 | point >> 12).truncate(u8))?
-        out.push((0x80 | point >> 6 & 0x3F).truncate(u8))?
+    if point < UTF8_ASCII_LIMIT { return Ok(out.push(point.truncate(u8))?) }
+    if point < UTF8_TWO_BYTE_LIMIT {
+        out.push((UTF8_TWO_LEAD | point >> UTF8_SHIFT_1).truncate(u8))?
+    } else if point < UTF8_THREE_BYTE_LIMIT {
+        out.push((UTF8_THREE_LEAD | point >> UTF8_SHIFT_2).truncate(u8))?
+        out.push((UTF8_CONT_LEAD | point >> UTF8_SHIFT_1 & UTF8_CONT_MASK).truncate(u8))?
     } else {
-        out.push((0xF0 | point >> 18).truncate(u8))?
-        out.push((0x80 | point >> 12 & 0x3F).truncate(u8))?
-        out.push((0x80 | point >> 6 & 0x3F).truncate(u8))?
+        out.push((UTF8_FOUR_LEAD | point >> UTF8_SHIFT_3).truncate(u8))?
+        out.push((UTF8_CONT_LEAD | point >> UTF8_SHIFT_2 & UTF8_CONT_MASK).truncate(u8))?
+        out.push((UTF8_CONT_LEAD | point >> UTF8_SHIFT_1 & UTF8_CONT_MASK).truncate(u8))?
     }
-    Ok(out.push((0x80 | point & 0x3F).truncate(u8))?)
+    Ok(out.push((UTF8_CONT_LEAD | point & UTF8_CONT_MASK).truncate(u8))?)
 }
 
 // The bytes of `x"de ad"`: hex-digit pairs, blanks between them.
@@ -390,7 +401,7 @@ fn hex_bytes(text: []u8, out: &mut List(u8)) Stop!bool {
         }
         let digit = (ascii.hex_value(c) ?? return Ok(false)) as u32
         if high is Some(first) {
-            out.push((first << 4 | digit).truncate(u8))?
+            out.push((first << HEX_SHIFT | digit).truncate(u8))?
             high = None
         } else {
             high = Some(digit)

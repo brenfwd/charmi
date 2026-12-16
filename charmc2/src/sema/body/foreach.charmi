@@ -37,7 +37,7 @@ import sema.body.place.borrow_of
 import sema.body.place.load
 import sema.body.place.through_derefs
 import sema.body.words.Report
-import sema.body.words.type_text
+import sema.body.words.int_const
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
@@ -55,7 +55,6 @@ import sema.tt.node.Assign
 import sema.tt.node.AssignOp
 import sema.tt.node.Block
 import sema.tt.node.Break
-import sema.tt.node.Const
 import sema.tt.node.Field
 import sema.tt.node.ForRange
 import sema.tt.node.Index
@@ -75,7 +74,6 @@ import types.key.COMPTIME_INT
 import types.key.ERROR
 import types.key.F64
 import types.key.I32
-import types.key.IntValue
 import types.key.NEVER
 import types.key.TypeId
 import types.key.USIZE
@@ -178,10 +176,12 @@ fn each(@noescape cx: &mut Cx, at: Node, p: &Parts) Stop!NodeId {
     let looped = match cx.pool().type_key(target) {
         .Array(array) => {
             let holder = anchor(cx, p.source, place, derefs, &mut stmts)?
+            const MAX_UNROLL_LINEAR_ARRAY: u64 = 64
+
             if p.access == .Read and
                 cx.is_linear(array.of)? and
                 cx.tree().node(holder) is .Local(_) and
-                array.len <= 64 {
+                array.len <= MAX_UNROLL_LINEAR_ARRAY {
                 unroll_linear_array(cx, at, p, holder, array.of, array.len, &mut stmts)?
             } else {
                 sequence(cx, at, p, holder, array.of, &mut stmts)?
@@ -380,11 +380,7 @@ fn read_local(@noescape cx: &mut Cx, at: Node, local: LocalId) Stop!NodeId {
 }
 
 // The `usize` constant `n`.
-fn usize_node(@noescape cx: &mut Cx, at: Node, n: u128) Stop!NodeId {
-    let host = cx.host()
-    let value = host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty: USIZE, bits: n }))?
-    cx.node(USIZE, at, .Const(Const { value, decl: None }))
-}
+fn usize_node(@noescape cx: &mut Cx, at: Node, n: u128) Stop!NodeId { int_const(cx, at, USIZE, n) }
 
 // The loop over something that is no array or slice: an iterator, a list, a value with `iter()`.
 fn iterable(
@@ -523,6 +519,24 @@ const Begun = enum {
 
 // Everything before the body: the hidden cursor and counter, the next item and the binding of the
 // pattern.  Kept out of the frame that recurses into the body.
+fn init_cursor_and_counter(
+    @noescape cx: &mut Cx,
+    at: Node,
+    p: &Parts,
+    init: NodeId,
+    ty: TypeId,
+    stmts: &mut List(NodeId),
+) Stop!(LocalId, LocalId) {
+    let cursor = hidden(cx, at, ty, true)?
+    stmts.push(cx.made(VOID, .Let(Let { local: cursor, init }))?)?
+    let counter = hidden(cx, at, USIZE, true)?
+    if p.counted {
+        let zero = usize_node(cx, at, 0)?
+        stmts.push(cx.made(VOID, .Let(Let { local: counter, init: zero }))?)?
+    }
+    Ok((cursor, counter))
+}
+
 fn begin_loop(
     @noescape cx: &mut Cx,
     at: Node,
@@ -533,13 +547,7 @@ fn begin_loop(
 ) Stop!Begun {
     let ty = cx.tree().ty(init)
     if ty == ERROR { return Ok(.Failed(init)) }
-    let cursor = hidden(cx, at, ty, true)?
-    stmts.push(cx.made(VOID, .Let(Let { local: cursor, init }))?)?
-    let counter = hidden(cx, at, USIZE, true)?
-    if p.counted {
-        let zero = usize_node(cx, at, 0)?
-        stmts.push(cx.made(VOID, .Let(Let { local: counter, init: zero }))?)?
-    }
+    let (cursor, counter) = init_cursor_and_counter(cx, at, p, init, ty, stmts)?
     let label = cx.enter_loop(.For, at, Expect.infer())?
     let item = next_item(cx, at, p, cursor, label)?
     if cx.tree().ty(item) == ERROR {
@@ -572,6 +580,21 @@ fn end_loop(
 
 // The next item of the iterator in the local `cursor`: `cursor.next() ?? break`.  T0001 for a type
 // whose `next` fits no protocol.
+fn call_next_method(
+    @noescape cx: &mut Cx,
+    at: Node,
+    p: &Parts,
+    cursor: LocalId,
+    ty: TypeId,
+) Stop!?NodeId {
+    let place = cx.node(ty, at, .Local(cursor))?
+    let Some(found) = called(cx, p.source, place, "next")? else {
+        _ = not_iterable(cx, at, p, ty)?
+        return Ok(None)
+    }
+    Ok(Some(found.call))
+}
+
 fn next_item(
     @noescape cx: &mut Cx,
     at: Node,
@@ -580,14 +603,11 @@ fn next_item(
     label: LabelId,
 ) Stop!NodeId {
     let ty = cx.tree().local(cursor).ty
-    let place = cx.node(ty, at, .Local(cursor))?
-    let Some(found) = called(cx, p.source, place, "next")? else {
-        return not_iterable(cx, at, p, ty)
-    }
-    let result = cx.tree().ty(found.call)
+    let Some(call) = call_next_method(cx, at, p, cursor, ty)? else { return cx.error_node(at) }
+    let result = cx.tree().ty(call)
     let .Option(item_ty) = cx.pool().type_key(result) else { return not_iterable(cx, at, p, ty) }
     let leave = cx.made(NEVER, .Break(Break { label, value: None }))?
-    cx.node(item_ty, at, .OrElse(OrElse { operand: found.call, alt: leave }))
+    cx.node(item_ty, at, .OrElse(OrElse { operand: call, alt: leave }))
 }
 
 // The round number of an iterator loop: a copy of the counter, which then goes up by one.
@@ -720,7 +740,7 @@ fn with_default_type(ty: TypeId) TypeId {
 // T0001: the iterated value fits no form.
 fn not_iterable(@noescape cx: &mut Cx, at: Node, p: &Parts, ty: TypeId) Stop!NodeId {
     let alloc = cx.scratch()
-    let shown = type_text(cx, alloc, with_default_type(ty))?
+    let shown = cx.type_text(alloc, with_default_type(ty))?
     let message = formatted_message(alloc, fmt("cannot iterate over a value of type `{}`", shown))
     let report = Report {
         code: .TypeMismatch,
@@ -745,24 +765,15 @@ fn drain(
 ) Stop!NodeId {
     let ty = cx.tree().ty(init)
     if ty == ERROR { return Ok(init) }
-    let cursor = hidden(cx, at, ty, true)?
-    stmts.push(cx.made(VOID, .Let(Let { local: cursor, init }))?)?
-    let counter = hidden(cx, at, USIZE, true)?
-    if p.counted {
-        let zero = usize_node(cx, at, 0)?
-        stmts.push(cx.made(VOID, .Let(Let { local: counter, init: zero }))?)?
-    }
-    let cursor_place = cx.node(ty, at, .Local(cursor))?
-    let Some(found) = called(cx, p.source, cursor_place, "next")? else {
-        return not_iterable(cx, at, p, ty)
-    }
-    let step = cx.tree().ty(found.call)
+    let (cursor, counter) = init_cursor_and_counter(cx, at, p, init, ty, stmts)?
+    let Some(call) = call_next_method(cx, at, p, cursor, ty)? else { return cx.error_node(at) }
+    let step = cx.tree().ty(call)
     let Some(shape) = drain_shape(cx, step, ty)? else { return not_iterable(cx, at, p, ty) }
     let label = cx.enter_loop(.For, at, Expect.infer())?
     let round = drain_round(cx, at, p, &shape, cursor, counter, label)
     _ = cx.leave_loop()?
     let (on_item, on_done, locals) = round?
-    let matched = step_match(cx, at, found.call, &shape, &locals, on_item, on_done)?
+    let matched = step_match(cx, at, call, &shape, &locals, on_item, on_done)?
     let inner = cx.made(VOID, .Block(Block { stmts: &[matched], tail: None, is_unsafe: false }))?
     cx.node(shape.done ?? VOID, at, .Loop(Loop { label, body: inner }))
 }

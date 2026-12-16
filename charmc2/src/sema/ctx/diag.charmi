@@ -1,24 +1,37 @@
 // sema.ctx.diag: diagnostic buffer copying and region helpers for `sema.ctx.cx`.
 //
-// Exports: `RegionKey`, `copy_buf`, `copy_diagnostic`, `explain_expectation`, `init_region_builders`, `is_free_param`.
+// Exports: `Found`, `RegionKey`, `copy_buf`, `copy_diagnostic`, `expansion_note_for`, `explain_expectation`, `finish_mismatch`, `is_free_param`, `token_pos_in`.
 
 import base.ctx.Ctx
 import base.hash.Fingerprint
 import base.stop.Stop
 import diag.buf.Buf
+import diag.codes.Code
 import diag.diagnostic
 import diag.diagnostic.Diagnostic
 import diag.diagnostic.LineAt
+import diag.diagnostic.Pos
 import diag.diagnostic.formatted_message
+import diag.diagnostic.message_of
 import sema.ctx.expect.Expect
+import sema.ctx.sources.SourceFrame
 import sema.ctx.sources.Sources
-import sema.tt.build.Builder as TreeBuilder
+import sema.queries.host.Host
 import sema.tt.ids.SourceId
 import sema.tt.ids.Syn
 import std.mem.Allocator
 import std.str.fmt
+import syntax.token.Tok
 import types.key.TypeId
 import types.pool.Pool
+
+const NO_SYNTAX: u64 = 0xFFFF_FFFF
+
+pub const COMPTIME_ONLY_HELP =
+    "a value of this type exists only at compile time; give it a run-time type such as `i64`, or compute it in a `comptime` block"
+
+/// What a type-mismatch diagnostic says was found.
+pub const Found = enum { Type(TypeId), Text([]u8) }
 
 /// A region checked under one generation of the compile-time bindings.
 pub const RegionKey = struct {
@@ -27,7 +40,7 @@ pub const RegionKey = struct {
     pub generation: u32,
 
     pub fn hash(self: &RegionKey) u64 {
-        let syn = if self.syntax is Some(s) { s.raw() as u64 } else { 0xFFFF_FFFF }
+        let syn = if self.syntax is Some(s) { s.raw() as u64 } else { NO_SYNTAX }
         (self.source.raw() as u64) << 48 ^ syn << 16 ^ self.generation as u64
     }
 
@@ -64,25 +77,6 @@ pub fn copy_diagnostic(alloc: Allocator, @noescape d: &Diagnostic) Diagnostic {
     for fix in d.fixes { made.fix(fix.title, fix.safety, fix.edits) }
     for at in d.lines { _ = made.line(at) }
     made.finish()
-}
-
-/// The three region builders of a `Cx`, abandoned cleanly if any allocation fails.
-pub fn init_region_builders(ctx: &Ctx, tree: Allocator) Stop!(
-    TreeBuilder,
-    TreeBuilder,
-    TreeBuilder,
-) {
-    let r0 = TreeBuilder.init(ctx, tree, false)?
-    let r1 = TreeBuilder.init(ctx, tree, false) else |stop| {
-        r0.abandon()
-        return Err(stop)
-    }
-    let r2 = TreeBuilder.init(ctx, tree, false) else |stop| {
-        r1.abandon()
-        r0.abandon()
-        return Err(stop)
-    }
-    Ok((r0, r1, r2))
 }
 
 /// Whether `ty` is the opaque type of a parameter whose position is in `free`, or a tuple or
@@ -126,4 +120,44 @@ pub fn explain_expectation(
         },
         .Nowhere => {},
     }
+}
+
+/// Where `tok` of `top` is: in an expansion, its call; otherwise bytes relative to the item.
+pub fn token_pos_in(top: &SourceFrame, tok: Tok) Pos {
+    if top.site is Some(site) { return site }
+    let span = top.syntax.token_span(tok)
+    Pos.rel(span.lo.saturating_sub(top.base), span.hi.saturating_sub(top.base))
+}
+
+/// In an expansion, the note that names its macro.
+pub fn expansion_note_for(host: &Host, ctx: &Ctx, temp: Allocator, top: &SourceFrame) Stop!?[]u8 {
+    let macro_decl = top.macro_decl ?? return Ok(None)
+    var path = List(u8).init(temp)
+    defer path.deinit()
+    host.decls.write_path(macro_decl, ctx.symbols, &mut path)?
+    let text = fmt("in this expansion of `{}`", path.as_slice()).to_string(temp)
+    Ok(Some(message_of(temp, text)))
+}
+
+/// Builds a T0001 diagnostic for `shown` vs `found_text` at `at`.
+pub fn finish_mismatch(
+    sources: &Sources,
+    temp: Allocator,
+    at: Pos,
+    note: ?[]u8,
+    shown: []u8,
+    found_text: []u8,
+    want: Expect,
+    help: ?[]u8,
+) Diagnostic {
+    let label = formatted_message(temp, fmt("expected `{}`", shown))
+    let message = formatted_message(
+        temp,
+        fmt("mismatched types: expected `{}`, found {}", shown, found_text),
+    )
+    var made = diagnostic.Builder.init(temp, Code.TypeMismatch, at, label, message)
+    if note is Some(text) { made.note(text) }
+    explain_expectation(sources, temp, &mut made, want)
+    if help is Some(text) { made.help(text) }
+    made.finish()
 }

@@ -211,44 +211,56 @@ fn check_thread_or_scoped(
     Ok()
 }
 
-fn report_pool_mut(@noescape cx: &mut Cx, at: Node, shown: []u8, name: Sym) Stop!void {
+fn report_capture_issue(
+    @noescape cx: &mut Cx,
+    at: Node,
+    shown: []u8,
+    name: Sym,
+    comptime mid: []u8,
+    comptime tail: []u8,
+) Stop!void {
     var msg = List(u8).init(cx.scratch())
     defer msg.deinit()
     msg.push('`')?
     msg.extend_from_slice(shown)?
-    msg.extend_from_slice("` needs a `Sync` closure, but the capture `")?
+    msg.extend_from_slice(mid)?
     msg.extend_from_slice(cx.host().symbols.text(name))?
-    msg.extend_from_slice(
-        "` is not `Sync`: it holds a `&mut` borrow, which several threads would write at once",
-    )?
+    msg.extend_from_slice(tail)?
     report_c0005(cx, at, msg.as_slice())
     Ok()
+}
+
+fn report_pool_mut(@noescape cx: &mut Cx, at: Node, shown: []u8, name: Sym) Stop!void {
+    report_capture_issue(
+        cx,
+        at,
+        shown,
+        name,
+        "` needs a `Sync` closure, but the capture `",
+        "` is not `Sync`: it holds a `&mut` borrow, which several threads would write at once",
+    )
 }
 
 fn report_pool_keeps_borrow(@noescape cx: &mut Cx, at: Node, shown: []u8, name: Sym) Stop!void {
-    var msg = List(u8).init(cx.scratch())
-    defer msg.deinit()
-    msg.push('`')?
-    msg.extend_from_slice(shown)?
-    msg.extend_from_slice("` closure captures `")?
-    msg.extend_from_slice(cx.host().symbols.text(name))?
-    msg.extend_from_slice(
+    report_capture_issue(
+        cx,
+        at,
+        shown,
+        name,
+        "` closure captures `",
         "`, whose interior-mutable reference could keep a borrowed parameter past the call",
-    )?
-    report_c0005(cx, at, msg.as_slice())
-    Ok()
+    )
 }
 
 fn report_thread_borrow(@noescape cx: &mut Cx, at: Node, shown: []u8, name: Sym) Stop!void {
-    var msg = List(u8).init(cx.scratch())
-    defer msg.deinit()
-    msg.push('`')?
-    msg.extend_from_slice(shown)?
-    msg.extend_from_slice("` needs a closure with no loans, but the capture `")?
-    msg.extend_from_slice(cx.host().symbols.text(name))?
-    msg.extend_from_slice("` holds a borrow")?
-    report_c0005(cx, at, msg.as_slice())
-    Ok()
+    report_capture_issue(
+        cx,
+        at,
+        shown,
+        name,
+        "` needs a closure with no loans, but the capture `",
+        "` holds a borrow",
+    )
 }
 
 fn report_not_send_or_sync(
@@ -289,14 +301,36 @@ fn report_not_send_or_sync(
     Ok()
 }
 
+const TypeWalk = linear struct {
+    todo: List(TypeId),
+    seen: Set(TypeId),
+
+    fn init(alloc: Allocator, root: TypeId) Stop!TypeWalk {
+        var todo = List(TypeId).init(alloc)
+        errdefer todo.deinit()
+        todo.push(root)?
+        Ok(TypeWalk { todo, seen: Set(TypeId).init(alloc) })
+    }
+
+    fn deinit(self: TypeWalk) void {
+        let TypeWalk { todo, seen } = self
+        todo.deinit()
+        seen.deinit()
+    }
+
+    fn next(self: &mut TypeWalk) Stop!?TypeId {
+        while self.todo.pop() is Some(ty) {
+            if self.seen.insert(ty)? { return Ok(Some(ty)) }
+        }
+        Ok(None)
+    }
+}
+
 // Walks `root` to find a leaf nominal type responsible for `!Send` or `!Sync` (e.g. a linear
 // handle like `Poller` inside `Shared(Payload)`).
 fn find_leaf_blocker(@noescape cx: &mut Cx, root: TypeId, want_sync: bool) Stop!?(TypeId, bool) {
-    defer var todo = List(TypeId).init(cx.scratch())
-    defer var seen = Set(TypeId).init(cx.scratch())
-    todo.push(root)?
-    while todo.pop() is Some(ty) {
-        if not seen.insert(ty)? { continue }
+    defer var walk = TypeWalk.init(cx.scratch(), root)?
+    while walk.next()? is Some(ty) {
         if ty != root {
             let ok = if want_sync {
                 cx.types().is_sync(cx.ctx(), ty)?
@@ -305,9 +339,9 @@ fn find_leaf_blocker(@noescape cx: &mut Cx, root: TypeId, want_sync: bool) Stop!
             }
             if ok { continue }
         }
-        let before = todo.len()
-        push_blocker_children(cx, ty, &mut todo)?
-        if todo.len() == before and ty != root {
+        let before = walk.todo.len()
+        push_blocker_children(cx, ty, &mut walk.todo)?
+        if walk.todo.len() == before and ty != root {
             let linear_not_sync = cx.is_linear(ty)? and not cx.types().is_sync(cx.ctx(), ty)?
             return Ok(Some((ty, linear_not_sync)))
         }
@@ -339,39 +373,43 @@ pub fn holds_scoped_handle(@noescape cx: &mut Cx, root: TypeId) Stop!bool {
     let Some(handle_decl) = host.decls.parse_path(SCOPED_HANDLE_PATH, host.symbols)? else {
         return Ok(false)
     }
-    defer var todo = List(TypeId).init(cx.scratch())
-    defer var seen = Set(TypeId).init(cx.scratch())
-    todo.push(root)?
-    while todo.pop() is Some(ty) {
-        if not seen.insert(ty)? { continue }
+    defer var walk = TypeWalk.init(cx.scratch(), root)?
+    while walk.next()? is Some(ty) {
         if cx.pool().type_key(ty) is .Nominal(nom) and nom.decl == handle_decl {
             return Ok(true)
         }
-        push_children(cx, ty, &mut todo)?
+        push_children(cx, ty, &mut walk.todo)?
+    }
+    Ok(false)
+}
+
+fn walk_types(
+    @noescape cx: &mut Cx,
+    root: TypeId,
+    comptime F: fn(&mut Cx, TypeId, &mut List(TypeId)) Stop!bool,
+    step: F,
+) Stop!bool {
+    defer var walk = TypeWalk.init(cx.scratch(), root)?
+    while walk.next()? is Some(ty) {
+        if step(cx, ty, &mut walk.todo)? { return Ok(true) }
     }
     Ok(false)
 }
 
 fn holds_reference(@noescape cx: &mut Cx, root: TypeId) Stop!bool {
-    defer var todo = List(TypeId).init(cx.scratch())
-    defer var seen = Set(TypeId).init(cx.scratch())
-    todo.push(root)?
-    while todo.pop() is Some(ty) {
-        if not seen.insert(ty)? { continue }
+    walk_types(cx, root, fn (cx, ty, todo) Stop!bool {
         match cx.pool().type_key(ty) {
-            .Ref(_) | .Slice(_) => return Ok(true),
-            _ => push_children(cx, ty, &mut todo)?,
+            .Ref(_) | .Slice(_) => Ok(true),
+            _ => {
+                push_children(cx, ty, todo)?
+                Ok(false)
+            },
         }
-    }
-    Ok(false)
+    })
 }
 
 fn holds_mut_ref(@noescape cx: &mut Cx, root: TypeId) Stop!bool {
-    defer var todo = List(TypeId).init(cx.scratch())
-    defer var seen = Set(TypeId).init(cx.scratch())
-    todo.push(root)?
-    while todo.pop() is Some(ty) {
-        if not seen.insert(ty)? { continue }
+    walk_types(cx, root, fn (cx, ty, todo) Stop!bool {
         match cx.pool().type_key(ty) {
             .Ref(r) => {
                 if r.exclusive { return Ok(true) }
@@ -383,23 +421,20 @@ fn holds_mut_ref(@noescape cx: &mut Cx, root: TypeId) Stop!bool {
             },
             .Nominal(_) => {
                 cx.ensure_facts(ty)?
-                if cx.types().facts.marks(cx.ctx(), ty)?.interior_mut { continue }
-                push_nominal_fields(cx, ty, &mut todo)?
+                if cx.types().facts.marks(cx.ctx(), ty)?.interior_mut { return Ok(false) }
+                push_nominal_fields(cx, ty, todo)?
             },
-            _ => push_children(cx, ty, &mut todo)?,
+            _ => push_children(cx, ty, todo)?,
         }
-    }
-    Ok(false)
+        Ok(false)
+    })
 }
 
 fn holds_interior_mut_ref(@noescape cx: &mut Cx, root: TypeId) Stop!bool {
-    defer var todo = List(TypeId).init(cx.scratch())
-    defer var seen = Set(TypeId).init(cx.scratch())
-    todo.push(root)?
-    while todo.pop() is Some(ty) {
-        if not seen.insert(ty)? { continue }
+    defer var walk = TypeWalk.init(cx.scratch(), root)?
+    while walk.next()? is Some(ty) {
         match cx.pool().type_key(ty) {
-            .Ref(r) => todo.push(r.to)?,
+            .Ref(r) => walk.todo.push(r.to)?,
             .Nominal(nom) => {
                 cx.ensure_facts(ty)?
                 let marks = cx.types().facts.marks(cx.ctx(), ty)?
@@ -411,9 +446,9 @@ fn holds_interior_mut_ref(@noescape cx: &mut Cx, root: TypeId) Stop!bool {
                         }
                     }
                 }
-                push_nominal_fields(cx, ty, &mut todo)?
+                push_nominal_fields(cx, ty, &mut walk.todo)?
             },
-            _ => push_children(cx, ty, &mut todo)?,
+            _ => push_children(cx, ty, &mut walk.todo)?,
         }
     }
     Ok(false)

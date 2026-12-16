@@ -12,7 +12,6 @@
 
 import base.ctx.Ctx
 import base.decl.Decls
-import base.once.Once
 import base.stop.Stop
 import diag.buf.Buf
 import index.hygiene.Mark
@@ -25,6 +24,7 @@ import sema.macro.nodes.Node
 import sema.macro.nodes.Part
 import sema.macro.nodes.Piece
 import sema.macro.nodes.Role
+import sema.macro.nodes.on_parse_stack
 import sema.macro.nodes.pieces
 import sema.macro.nodes.read
 import sema.macro.values.freeze
@@ -32,7 +32,6 @@ import sema.macro.values.span_of
 import sema.macro.values.thaw
 import syntax.lexer.scan
 import syntax.parser.Fragment
-import syntax.parser.PARSE_STACK
 import syntax.token.TokenKind as LexTokenKind
 import types.key.AggregateValue
 import types.key.CaseValue
@@ -96,11 +95,55 @@ pub fn as_binary(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
     some(env, ctx, option, made)
 }
 
+fn node_token_if(env: &Env, ctx: &Ctx, args: []ValueId, op: ?Part, ok: bool) Stop!ValueId {
+    let tok_ty = env.pool.intern_type(ctx, env.decls, .Code(.Token))?
+    let option = option_of(env, ctx, tok_ty)?
+    if not ok { return none(env, ctx, option) }
+    let code = code_arg(env, ctx, args)?
+    let part = op ?? Part { lo: 0, hi: code.text.len.truncate(u32) }
+    some(env, ctx, option, part_value(env, ctx, &code, part, .Token)?)
+}
+
+fn int_arg_at(env: &Env, ctx: &Ctx, args: []ValueId, i: usize, comptime what: []u8) Stop!u128 {
+    let val = *(args.get(i) ?? return Err(ctx.bug(what)))
+    let .Int(iv) = env.pool.value_key(val) else { return Err(ctx.bug(what)) }
+    Ok(iv.bits)
+}
+
+fn some_aggregate(
+    env: &Env,
+    ctx: &Ctx,
+    struct_ty: TypeId,
+    option: TypeId,
+    fields: []ValueId,
+) Stop!ValueId {
+    let value = aggregate(env, ctx, struct_ty, fields)?
+    some(env, ctx, option, value)
+}
+
+fn case_arg(
+    env: &Env,
+    ctx: &Ctx,
+    args: []ValueId,
+    i: usize,
+    comptime missing_msg: []u8,
+    comptime kind_msg: []u8,
+) Stop!CaseValue {
+    let val = *(args.get(i) ?? return Err(ctx.bug(missing_msg)))
+    let .Case(c) = env.pool.value_key(val) else { return Err(ctx.bug(kind_msg)) }
+    Ok(c)
+}
+
+fn node_option(env: &Env, ctx: &Ctx, args: []ValueId) Stop!(Node, TypeId, TypeId) {
+    let node = node_of(env, ctx, args)?
+    let ty = type_arg(env, ctx, args, 1)?
+    let option = option_of(env, ctx, ty)?
+    Ok((node, ty, option))
+}
+
 /// `ast.as_call()`: a `?CallNode` (the type is argument 1): the callee, then the arguments.
 pub fn as_call(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
-    let node = node_of(env, ctx, args)?
-    let call_ty = type_arg(env, ctx, args, 1)?
-    let option = option_of(env, ctx, call_ty)?
+    let (node, call_ty, option) = node_option(env, ctx, args)?
     if node.syntax != .Call or node.children.len == 0 { return none(env, ctx, option) }
     let code = code_arg(env, ctx, args)?
     defer var made = List(ValueId).init(ctx.alloc())
@@ -109,15 +152,12 @@ pub fn as_call(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
     let arg_ty = env.pool.intern_type(ctx, env.decls, .Code(.Expr))?
     let rest = made.as_slice().slice(1, made.len()) ?? return Err(ctx.bug("meta: a call"))
     let fields = [callee, slice_of(env, ctx, arg_ty, rest)?]
-    let value = aggregate(env, ctx, call_ty, fields[..])?
-    some(env, ctx, option, value)
+    some_aggregate(env, ctx, call_ty, option, fields[..])
 }
 
 /// `ast.as_field()`: a `?FieldNode` (the type is argument 1): the base, then the field name token.
 pub fn as_field(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
-    let node = node_of(env, ctx, args)?
-    let field_ty = type_arg(env, ctx, args, 1)?
-    let option = option_of(env, ctx, field_ty)?
+    let (node, field_ty, option) = node_option(env, ctx, args)?
     if node.syntax != .Field { return none(env, ctx, option) }
     let (Some(base), Some(op)) = (node.children.get(0), node.op) else {
         return none(env, ctx, option)
@@ -127,26 +167,18 @@ pub fn as_field(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
         part_value(env, ctx, &code, base.part, .Expr)?,
         part_value(env, ctx, &code, op, .Token)?,
     ]
-    let value = aggregate(env, ctx, field_ty, fields[..])?
-    some(env, ctx, option, value)
+    some_aggregate(env, ctx, field_ty, option, fields[..])
 }
 
 /// `ast.as_ident()`: a `?Token` when `ast` is an identifier.
 pub fn as_ident(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
     let node = node_of(env, ctx, args)?
-    let tok_ty = env.pool.intern_type(ctx, env.decls, .Code(.Token))?
-    let option = option_of(env, ctx, tok_ty)?
-    if node.syntax != .Name { return none(env, ctx, option) }
-    let code = code_arg(env, ctx, args)?
-    let part = node.op ?? Part { lo: 0, hi: code.text.len.truncate(u32) }
-    some(env, ctx, option, part_value(env, ctx, &code, part, .Token)?)
+    node_token_if(env, ctx, args, node.op, node.syntax == .Name)
 }
 
 /// `ast.as_lit()`: a `?Token` when `ast` is a literal.
 pub fn as_lit(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
     let node = node_of(env, ctx, args)?
-    let tok_ty = env.pool.intern_type(ctx, env.decls, .Code(.Token))?
-    let option = option_of(env, ctx, tok_ty)?
     let is_lit = match node.syntax {
         .IntLit |
             .FloatLit |
@@ -159,10 +191,7 @@ pub fn as_lit(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
             .NullLit => true,
         _ => false,
     }
-    if not is_lit { return none(env, ctx, option) }
-    let code = code_arg(env, ctx, args)?
-    let part = node.op ?? Part { lo: 0, hi: code.text.len.truncate(u32) }
-    some(env, ctx, option, part_value(env, ctx, &code, part, .Token)?)
+    node_token_if(env, ctx, args, node.op, is_lit)
 }
 
 /// `ast.children`: a `[]AstChild` (the type is argument 1), one case per child.
@@ -179,12 +208,26 @@ pub fn children(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
     slice_of(env, ctx, child_ty, made.as_slice())
 }
 
+const TREE_TYPE_ARG: usize = 1
+const GROUP_TYPE_ARG: usize = 2
+const DELIM_TYPE_ARG: usize = 3
+const GET_TREE_TYPE_ARG: usize = 2
+const GET_GROUP_TYPE_ARG: usize = 3
+const GET_DELIM_TYPE_ARG: usize = 4
+const TOK_KIND_FLOAT: u32 = 3
+const TOK_KIND_STR: u32 = 4
+const TOK_KIND_CHAR: u32 = 5
+const TOK_KIND_PUNCT: u32 = 6
+const TOK_KIND_BUILTIN: u32 = 7
+const AST_KIND_ITEM: u32 = 3
+const AST_KIND_TYPE: u32 = 4
+
 /// The `[]TokenTree` of `Tokens` (the types are arguments 1 to 3: `TokenTree`, `Group`, `Delim`).
 pub fn trees(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
     let code = code_arg(env, ctx, args)?
-    let tree_ty = type_arg(env, ctx, args, 1)?
-    let group_ty = type_arg(env, ctx, args, 2)?
-    let delim_ty = type_arg(env, ctx, args, 3)?
+    let tree_ty = type_arg(env, ctx, args, TREE_TYPE_ARG)?
+    let group_ty = type_arg(env, ctx, args, GROUP_TYPE_ARG)?
+    let delim_ty = type_arg(env, ctx, args, DELIM_TYPE_ARG)?
     defer var made = List(ValueId).init(ctx.alloc())
     for piece in pieces(ctx.alloc(), code.text)? {
         made.push(piece_value(env, ctx, &code, &piece, tree_ty, group_ty, delim_ty)?)?
@@ -202,17 +245,14 @@ pub fn len(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
 /// `tokens.get(i)`: `?TokenTree` (args: code, index, `TokenTree`, `Group`, `Delim`).
 pub fn get(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
     let code = code_arg(env, ctx, args)?
-    let idx_val = *(args.get(1) ?? return Err(ctx.bug("meta: tokens.get without index")))
-    let .Int(iv) = env.pool.value_key(idx_val) else {
-        return Err(ctx.bug("meta: tokens.get index is not an integer"))
-    }
-    let tree_ty = type_arg(env, ctx, args, 2)?
-    let group_ty = type_arg(env, ctx, args, 3)?
-    let delim_ty = type_arg(env, ctx, args, 4)?
+    let idx = int_arg_at(env, ctx, args, 1, "meta: tokens.get index")?
+    let tree_ty = type_arg(env, ctx, args, GET_TREE_TYPE_ARG)?
+    let group_ty = type_arg(env, ctx, args, GET_GROUP_TYPE_ARG)?
+    let delim_ty = type_arg(env, ctx, args, GET_DELIM_TYPE_ARG)?
     let option = option_of(env, ctx, tree_ty)?
     let all = pieces(ctx.alloc(), code.text)?
-    if iv.bits >= (all.len as u128) { return none(env, ctx, option) }
-    let Some(piece) = all.get(iv.bits.truncate(usize)) else { return none(env, ctx, option) }
+    if idx >= (all.len as u128) { return none(env, ctx, option) }
+    let Some(piece) = all.get(idx.truncate(usize)) else { return none(env, ctx, option) }
     let value = piece_value(env, ctx, &code, piece, tree_ty, group_ty, delim_ty)?
     some(env, ctx, option, value)
 }
@@ -220,10 +260,14 @@ pub fn get(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
 /// `tokens.push(tt)`: appends a `TokenTree` to `tokens` and returns the new `Tokens`.
 pub fn push_tokens(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
     let code = code_arg(env, ctx, args)?
-    let tt_val = *(args.get(1) ?? return Err(ctx.bug("meta: tokens.push without element")))
-    let .Case(c) = env.pool.value_key(tt_val) else {
-        return Err(ctx.bug("meta: tokens.push element is not a TokenTree"))
-    }
+    let c = case_arg(
+        env,
+        ctx,
+        args,
+        1,
+        "meta: tokens.push without element",
+        "meta: tokens.push element is not a TokenTree",
+    )?
     defer var b = CodeBuilder.init(ctx.alloc())
     b.push_code(&code)?
     if code.text.len > 0 { b.push_text(" ", Mark.from(0), false, 0)? }
@@ -262,21 +306,18 @@ pub fn push_tokens(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
 /// `tokens.slice(lo, hi)`: `?Tokens` of top-level elements `lo..hi`.
 pub fn slice_tokens(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
     let code = code_arg(env, ctx, args)?
-    let start_val = *(args.get(1) ?? return Err(ctx.bug("meta: tokens.slice without start")))
-    let end_val = *(args.get(2) ?? return Err(ctx.bug("meta: tokens.slice without end")))
-    let (.Int(sv), .Int(ev)) = (env.pool.value_key(start_val), env.pool.value_key(end_val)) else {
-        return Err(ctx.bug("meta: tokens.slice bounds are not integers"))
-    }
+    let start = int_arg_at(env, ctx, args, 1, "meta: tokens.slice start")?
+    let end = int_arg_at(env, ctx, args, 2, "meta: tokens.slice end")?
     let tokens_ty = env.pool.intern_type(ctx, env.decls, .Code(.Tokens))?
     let option = option_of(env, ctx, tokens_ty)?
     let all = pieces(ctx.alloc(), code.text)?
-    if sv.bits > ev.bits or ev.bits > (all.len as u128) { return none(env, ctx, option) }
-    if sv.bits == ev.bits {
+    if start > end or end > (all.len as u128) { return none(env, ctx, option) }
+    if start == end {
         let empty = freeze(env.pool, env.decls, ctx, &Code.empty(), .Tokens)?
         return some(env, ctx, option, empty)
     }
-    let Some(first) = all.get(sv.bits.truncate(usize)) else { return none(env, ctx, option) }
-    let Some(last) = all.get((ev.bits - 1).truncate(usize)) else { return none(env, ctx, option) }
+    let Some(first) = all.get(start.truncate(usize)) else { return none(env, ctx, option) }
+    let Some(last) = all.get((end - 1).truncate(usize)) else { return none(env, ctx, option) }
     let sliced = code.range(first.part.lo, last.part.hi, false, ctx.alloc())?
     let value = freeze(env.pool, env.decls, ctx, &sliced, .Tokens)?
     some(env, ctx, option, value)
@@ -350,10 +391,10 @@ fn node_of(env: &Env, ctx: &Ctx, args: []ValueId) Stop!Node {
 // The type argument `i` names.
 fn type_arg(env: &Env, ctx: &Ctx, args: []ValueId, i: usize) Stop!TypeId {
     let given = *(args.get(i) ?? return Err(ctx.bug("meta: a node operation without its type")))
-    let .Type(ty) = env.pool.value_key(given) else {
-        return Err(ctx.bug("meta: a node operation whose type argument is no type"))
+    match env.pool.value_key(given) {
+        .Type(ty) => Ok(ty),
+        _ => Err(ctx.bug("meta: a node operation whose type argument is no type")),
     }
-    Ok(ty)
 }
 
 // The part of `code` as a frozen value of the code type `kind`.
@@ -403,7 +444,7 @@ fn slice_of(env: &Env, ctx: &Ctx, elem: TypeId, items: []ValueId) Stop!ValueId {
 pub fn token_kind(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
     let code = code_arg(env, ctx, args)?
     let variant: u32 = if code.text == "\\{" or code.text == "\\}" {
-        6
+        TOK_KIND_PUNCT
     } else {
         token_kind_index(scan(code.text, 0, false).kind)
     }
@@ -420,10 +461,14 @@ pub fn token_escaped(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
 /// `tokens.parse(K)`: `ParseError!Ast(K)` (args: code, `AstKind` value, `ParseError` type).
 pub fn parse_tokens(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
     let code = code_arg(env, ctx, args)?
-    let kind_val = *(args.get(1) ?? return Err(ctx.bug("meta: parse without AstKind")))
-    let .Case(kind_case) = env.pool.value_key(kind_val) else {
-        return Err(ctx.bug("meta: parse without AstKind case"))
-    }
+    let kind_case = case_arg(
+        env,
+        ctx,
+        args,
+        1,
+        "meta: parse without AstKind",
+        "meta: parse without AstKind case",
+    )?
     let (frag, code_kind) = ast_kind_of(kind_case.index)
     let err_ty = type_arg(env, ctx, args, 2)?
     let ast_ty = env.pool.intern_type(ctx, env.decls, .Code(code_kind))?
@@ -491,11 +536,11 @@ fn token_kind_index(kind: LexTokenKind) u32 {
             .KwAs |
             .KwQuote => 1,
         .Int | .Index => 2,
-        .Float => 3,
-        .Str | .RawLine | .HexStr => 4,
-        .Char | .ByteChar => 5,
-        .Builtin => 7,
-        _ => 6,
+        .Float => TOK_KIND_FLOAT,
+        .Str | .RawLine | .HexStr => TOK_KIND_STR,
+        .Char | .ByteChar => TOK_KIND_CHAR,
+        .Builtin => TOK_KIND_BUILTIN,
+        _ => TOK_KIND_PUNCT,
     }
 }
 
@@ -504,25 +549,14 @@ fn ast_kind_of(index: u32) (Fragment, CodeKind) {
         0 => (.Expr, .Expr),
         1 => (.Stmt, .Stmt),
         2 => (.Block, .Block),
-        3 => (.Item, .Item),
-        4 => (.Type, .Type),
+        AST_KIND_ITEM => (.Item, .Item),
+        AST_KIND_TYPE => (.Type, .Type),
         _ => (.Pattern, .Pattern),
     }
 }
 
 fn read_problem(job: ?&Job, ctx: &Ctx, alloc: Allocator, text: []u8, frag: Fragment) Stop!?[]u8 {
-    let Some(running) = job else { return read_problem_here(ctx, alloc, text, frag) }
-    var slot = Once(?[]u8).init()
-    let ran = running.grow_stack_sized(PARSE_STACK, void, fn |&mut slot, alloc, text, frag| (
-        job,
-    ) Stop!void {
-        let msg = read_problem_here(&job.ctx, alloc, text, frag)?
-        if slot.set(msg) is Some(_) { return Err(Stop.Bug) }
-        Ok()
-    })
-    let msg = slot.into_inner()
-    if ran is Err(stop) { return Err(stop) }
-    Ok(msg ?? return Err(Stop.Bug))
+    on_parse_stack(?[]u8, job, ctx, alloc, text, frag, read_problem_here)
 }
 
 fn read_problem_here(ctx: &Ctx, alloc: Allocator, text: []u8, frag: Fragment) Stop!?[]u8 {

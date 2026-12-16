@@ -37,9 +37,9 @@ import sema.body.callee.check_loosely
 import sema.body.callee.finish_call
 import sema.body.callee.function_label
 import sema.body.convert.push_text
-import sema.body.convert.syntax_of
 import sema.body.method.Invocation
 import sema.body.method.adjusted
+import sema.body.place.leading_derefs
 import sema.body.place.load
 import sema.body.place.through_derefs
 import sema.body.spawn.holds_scoped_handle
@@ -49,7 +49,6 @@ import sema.body.words.Report
 import sema.body.words.copied
 import sema.body.words.source_text
 import sema.body.words.token_pos
-import sema.body.words.type_text
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
@@ -91,7 +90,7 @@ pub fn make_view(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: Type
     if view.mode == .Linear or (view.mode == .Exclusive and not source.exclusive) {
         return Ok(None)
     }
-    let Some(site) = syntax_of(cx, node) else { return Ok(None) }
+    let Some(site) = cx.syntax_of(node) else { return Ok(None) }
     if require_unsatisfied(cx, cx.pos(site), source.to, view)? {
         return Ok(Some(cx.error_node(site)?))
     }
@@ -246,17 +245,15 @@ fn is_interface(pool: &Pool, ty: TypeId) bool {
 // N0005 for `dyn T(x)` when `T` is not an interface.
 fn report_not_interface(@noescape cx: &mut Cx, written: Node, ty: TypeId) Stop!void {
     let alloc = cx.scratch()
-    let shown = type_text(cx, alloc, ty)?
+    let shown = cx.type_text(alloc, ty)?
     let message = formatted_message(alloc, fmt("`{}` is not an interface", shown))
-    let made = Builder.init(alloc, Code.ExpectedType, cx.pos(written), "not an interface", message)
-    cx.report(made.finish())
-    Ok()
+    cx.report_at(Code.ExpectedType, cx.pos(written), "not an interface", message, None)
 }
 
 // T0303 for `linear dyn I(b)` when `I` has no consuming `self: Self` method.
 fn report_no_consumer(@noescape cx: &mut Cx, written: Node, iface: TypeId) Stop!void {
     let alloc = cx.scratch()
-    let shown = type_text(cx, alloc, iface)?
+    let shown = cx.type_text(alloc, iface)?
     let message = formatted_message(
         alloc,
         fmt(
@@ -285,8 +282,8 @@ fn require_boxed_satisfies(
     iface: TypeId,
 ) Stop!bool {
     let alloc = cx.scratch()
-    let shown = type_text(cx, alloc, concrete)?
-    let wanted = type_text(cx, alloc, iface)?
+    let shown = cx.type_text(alloc, concrete)?
+    let wanted = cx.type_text(alloc, iface)?
     let label = formatted_message(
         alloc,
         fmt("the boxed type (`{}`) must satisfy `{}`", shown, wanted),
@@ -297,8 +294,8 @@ fn require_boxed_satisfies(
 // T0301 for the type behind the reference when it does not satisfy the view's interface.
 fn require_unsatisfied(@noescape cx: &mut Cx, at: Pos, concrete: TypeId, view: DynKey) Stop!bool {
     let alloc = cx.scratch()
-    let shown = type_text(cx, alloc, concrete)?
-    let wanted = type_text(cx, alloc, view.iface)?
+    let shown = cx.type_text(alloc, concrete)?
+    let wanted = cx.type_text(alloc, view.iface)?
     let label = formatted_message(
         alloc,
         fmt("the type behind the reference (`{}`) must satisfy `{}`", shown, wanted),
@@ -321,36 +318,41 @@ pub fn view_call(
         return bound_call(cx, call, owner, number, want)
     }
     defer var slots = List(Slot).init(cx.scratch())
-    slots_of(cx.db(), view.iface, &mut slots)?
-    let Some(slot) = slots.as_slice().get(number as usize) else {
-        return Err(cx.ctx().bug("body: a slot number beyond the interface's members"))
-    }
-    if slot.kind == .Const { return Err(cx.unimplemented("calling an associated constant")) }
+    let slot = slot_at(
+        cx,
+        view.iface,
+        number,
+        "body: a slot number beyond the interface's members",
+        &mut slots,
+    )?
     let rule = call_rule(view.mode, slot.receiver)
     if rule != .Allowed {
-        report_not_callable(cx, call, slot, ty, rule)?
+        report_not_callable(cx, call, &slot, ty, rule)?
         check_loosely(cx, call.args)?
         return cx.error_node(call.at)
     }
-    let receiver = view_receiver(cx, call, owner, slot, view.mode)?
+    let receiver = view_receiver(cx, call, owner, &slot, view.mode)?
     let sig = view_sig(cx, slot.sig, ty)?
-    slot_call(cx, call, slot, receiver, sig, false, want)
-}
-
-// How many dereferences `steps` starts with: the rest is the receiver's borrow.
-fn leading_derefs(steps: []Step) u32 {
-    var derefs: u32 = 0
-    for step in steps {
-        if step != .Deref { break }
-        derefs += 1
-    }
-    derefs
+    slot_call(cx, call, &slot, receiver, sig, false, want)
 }
 
 // `x.name(args)` with `x` of a type parameter bounded by an interface, in a template's check: the
 // member is the bound's slot `number`, the receiver is borrowed or loaded as the method takes it,
 // and the signature has the parameter for `Self`.  The call is `Callee.Bound`, which only a
 // template's tree holds (rustc checks a generic body against its where-clauses the same way).
+fn slot_at(
+    @noescape cx: &mut Cx,
+    iface: TypeId,
+    number: u32,
+    comptime msg: []u8,
+    slots: &mut List(Slot),
+) Stop!Slot {
+    slots_of(cx.db(), iface, slots)?
+    let Some(slot) = slots.as_slice().get(number as usize) else { return Err(cx.bug(msg)) }
+    if slot.kind == .Const { return Err(cx.unimplemented("calling an associated constant")) }
+    Ok(*slot)
+}
+
 fn bound_call(
     @noescape cx: &mut Cx,
     call: &Invocation,
@@ -369,11 +371,13 @@ fn bound_call(
     let bound = param.bound
         ?? return Err(cx.ctx().bug("body: a slot of an unbounded type parameter"))
     defer var slots = List(Slot).init(cx.scratch())
-    slots_of(cx.db(), bound, &mut slots)?
-    let Some(slot) = slots.as_slice().get(number as usize) else {
-        return Err(cx.ctx().bug("body: a slot number beyond the bound's members"))
-    }
-    if slot.kind == .Const { return Err(cx.unimplemented("calling an associated constant")) }
+    let slot = slot_at(
+        cx,
+        bound,
+        number,
+        "body: a slot number beyond the bound's members",
+        &mut slots,
+    )?
     let name = cx.source().syntax.token_text(call.name)
     let receiver = match slot.receiver {
         .Shared => adjusted(cx, call.base_at, owner, .Borrow, name)?,
@@ -385,7 +389,7 @@ fn bound_call(
         return Ok(receiver)
     }
     let sig = with_self(cx.db(), slot.sig, Some(ty))?
-    slot_call(cx, call, slot, receiver, sig, true, want)
+    slot_call(cx, call, &slot, receiver, sig, true, want)
 }
 
 // The call of the interface member `slot` with `receiver` first and the signature `sig`: through a
@@ -480,11 +484,11 @@ fn report_not_callable(
 ) Stop!void {
     let alloc = cx.scratch()
     let name = copied(alloc, cx.host().symbols.text(slot.name))
-    let shown = type_text(cx, alloc, view)?
+    let shown = cx.type_text(alloc, view)?
     let at = token_pos(cx, call.name)
     let report = match rule {
         .NeedsExclusive => {
-            let iface = type_text(cx, alloc, slot_interface(cx, view))?
+            let iface = cx.type_text(alloc, slot_interface(cx, view))?
             needs_exclusive(alloc, at, name, shown, iface)
         },
         .Consuming => consuming(alloc, at, name, shown),
@@ -574,7 +578,7 @@ pub fn view_help(
     let Some(operand) = syn.child(at, 0) else { return Ok(false) }
     if syn.kind(at) != .Ref { return Ok(false) }
     let alloc = cx.scratch()
-    let iface = type_text(cx, alloc, view.iface)?
+    let iface = cx.type_text(alloc, view.iface)?
     let name = source_text(cx, alloc, operand)
     push_text(
         alloc,
@@ -592,7 +596,7 @@ pub fn view_help(
 /// N0004 for a name that is no member of the interface a view shows.
 pub fn report_not_in_view(@noescape cx: &mut Cx, call: &Invocation, view: DynKey) Stop!void {
     let alloc = cx.scratch()
-    let iface = type_text(cx, alloc, view.iface)?
+    let iface = cx.type_text(alloc, view.iface)?
     let name = cx.source().syntax.token_text(call.name)
     let report = Report {
         code: .UnknownMember,

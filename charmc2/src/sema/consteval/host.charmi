@@ -43,11 +43,13 @@ import sema.consteval.meta_text.Namer
 import sema.consteval.reach.Reach
 import sema.consteval.reach.declaration_of
 import sema.consteval.reflect.reflect_answer
+import sema.consteval.reflect.unit_variant_value
 import sema.consteval.target_facts.fact_of
 import sema.consteval.target_facts.feature_fact
 import sema.consteval.target_facts.feature_help
 import sema.queries.host.Host
 import sema.queries.instance.Instance
+import sema.queries.items.member_name_tok
 import sema.queries.key.DeclKey
 import sema.queries.key.InstanceKey
 import sema.queries.key.Item
@@ -55,7 +57,6 @@ import sema.queries.key.TypeKey
 import sema.queries.layout_of.LayoutOf
 import sema.queries.signature.FnSig
 import sema.queries.signature.Signature
-import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
 import source.span.Span
 import std.str.fmt
@@ -64,9 +65,7 @@ import syntax.tree.Syntax
 import syntax.view.BodyView
 import syntax.view.ConstView
 import syntax.view.Decl
-import syntax.view.MemberView
 import types.key.CallConv
-import types.key.CaseValue
 import types.key.CodeKind
 import types.key.Escape
 import types.key.FnKey
@@ -379,15 +378,25 @@ pub const QueryHost = struct {
         pool.intern_value(ctx, host.decls, .Type(ty))
     }
 
-    fn reflect_op(self: &QueryHost, ctx: &Ctx, args: []ValueId) Stop!Answer {
+    fn type_name_type_args(
+        self: &QueryHost,
+        ctx: &Ctx,
+        args: []ValueId,
+        comptime missing_msg: []u8,
+    ) Stop!(TypeId, []u8, TypeId) {
         let pool = self.db.host().pool
-        let ty = type_arg(ctx, pool, args, 0)?
-        let member = text_of(
-            pool,
+        let first = type_arg(ctx, pool, args, 0)?
+        let name = text_of(pool, ctx, *(args.get(1) ?? return Err(ctx.bug(missing_msg))))?
+        let last = type_arg(ctx, pool, args, 2)?
+        Ok((first, name, last))
+    }
+
+    fn reflect_op(self: &QueryHost, ctx: &Ctx, args: []ValueId) Stop!Answer {
+        let (ty, member, result_ty) = self.type_name_type_args(
             ctx,
-            *(args.get(1) ?? return Err(ctx.bug("consteval.reflect: missing member name"))),
+            args,
+            "consteval.reflect: missing member name",
         )?
-        let result_ty = type_arg(ctx, pool, args, 2)?
         Ok(.Value(reflect_answer(self.db, ctx, self.home, ty, member, result_ty)?))
     }
 
@@ -405,42 +414,34 @@ pub const QueryHost = struct {
         let .Code(held) = pool.value_key(lit_val) else {
             return Err(ctx.bug("consteval.enum: expected EnumLiteral value"))
         }
-        if held.bytes.len < 4 {
+        let Some(raw_len) = le_u32(held.bytes, 0) else {
             return Err(ctx.bug("consteval.enum: malformed EnumLiteral bytes"))
         }
-        let name_len = (held.bytes[0] as usize) |
-            ((held.bytes[1] as usize) << 8) |
-            ((held.bytes[2] as usize) << 16) |
-            ((held.bytes[3] as usize) << 24)
-        let Some(name) = held.bytes.slice(4, 4 + name_len) else {
+        let name_len = raw_len as usize
+        let Some(name) = held.bytes.slice(ENUM_LEN_BYTES, ENUM_LEN_BYTES + name_len) else {
             return Err(ctx.bug("consteval.enum: malformed EnumLiteral bytes"))
         }
         let target = type_arg(ctx, pool, args, 1)?
-        let decl = self.db.get(TypeOfDecl, TypeKey.from(target))?
-        let .Enum(shape) = decl.shape else {
-            return Err(ctx.bug("consteval.enum: target is not an enum"))
-        }
-        for (i, c) in shape.cases.enumerate() {
-            if host.symbols.text(c.name) == name and c.payload is None {
-                return Ok(.Value(pool.intern_value(ctx, host.decls, .Case(CaseValue {
-                            ty: target,
-                            index: i.truncate(u32),
-                            payload: None,
-                        }))?))
-            }
-        }
-        Err(ctx.bug("consteval.enum: enum has no matching unit variant"))
+        Ok(
+            .Value(
+                unit_variant_value(
+                    self.db,
+                    ctx,
+                    target,
+                    name,
+                    "consteval.enum: target is not an enum",
+                    "consteval.enum: enum has no matching unit variant",
+                )?,
+            ),
+        )
     }
 
     fn annotation_of_field_op(self: &QueryHost, ctx: &Ctx, args: []ValueId) Stop!Answer {
-        let pool = self.db.host().pool
-        let owner = type_arg(ctx, pool, args, 0)?
-        let field_name = text_of(
-            pool,
+        let (owner, field_name, wanted) = self.type_name_type_args(
             ctx,
-            *(args.get(1) ?? return Err(ctx.bug("consteval.annotations: missing field name"))),
+            args,
+            "consteval.annotations: missing field name",
         )?
-        let wanted = type_arg(ctx, pool, args, 2)?
         Ok(.Value(annotation_of_field_answer(self.db, ctx, owner, field_name, wanted)?))
     }
 
@@ -479,8 +480,8 @@ pub const QueryHost = struct {
             0 => .Struct,
             1 => .Enum,
             2 => .Union,
-            3 => .Interface,
-            4 => .Distinct,
+            NOMINAL_TAG_INTERFACE => .Interface,
+            NOMINAL_TAG_DISTINCT => .Distinct,
             _ => key.kind,
         }
         defer var all = List(ValueId).init(ctx.alloc())
@@ -606,9 +607,9 @@ pub const QueryHost = struct {
         let .Nominal(row_nom) = pool.type_key(row_ty) else { return Ok(None) }
         let row_name = host.symbols.text(host.decls.segment(row_nom.decl).name)
         let owner_slot: usize = if row_name == "Field" {
-            3
+            FIELD_OWNER_SLOT
         } else if row_name == "Variant" {
-            4
+            VARIANT_OWNER_SLOT
         } else {
             return Ok(None)
         }
@@ -621,15 +622,10 @@ pub const QueryHost = struct {
         let syn = found.syntax
         let decl_span = syn.span(found.node)
         let body_node = type_body_node(syn, found.node) ?? return self.type_pos(owner_ty)
-        let Some(body) = BodyView.from(syn, body_node) else { return self.type_pos(owner_ty) }
-        for member in body.members() {
-            let Some(mv) = MemberView.from(syn, Decl.from(syn, member).core) else { continue }
-            let tok = mv.name()
-            if syn.token_text(tok) == member_name {
-                return Ok(Some(self.pos_in_decl(owner_nom.decl, decl_span, syn.token_span(tok))))
-            }
+        let Some(tok) = member_name_tok(syn, body_node, member_name) else {
+            return self.type_pos(owner_ty)
         }
-        self.type_pos(owner_ty)
+        Ok(Some(self.pos_in_decl(owner_nom.decl, decl_span, syn.token_span(tok))))
     }
 
     // `span` as a `Pos`: relative when inside `self.home`, absolute otherwise.
@@ -745,18 +741,29 @@ fn type_body_node(syn: Syntax, node: Node) ?Node {
     None
 }
 
+const ENUM_LEN_BYTES: usize = 4
+const NOMINAL_TAG_INTERFACE: u64 = 3
+const NOMINAL_TAG_DISTINCT: u64 = 4
+const FIELD_OWNER_SLOT: usize = 3
+const VARIANT_OWNER_SLOT: usize = 4
+const SPAN_RECORD_BYTES: usize = 12
+const SPAN_PAYLOAD_LEN: u32 = 8
+const SPAN_LO_OFFSET: usize = 4
+const SPAN_HI_OFFSET: usize = 8
+const BYTE2_INDEX: usize = 3
+
 // Decodes `(lo, hi)` from the encoded bytes of a `Code(.Span)` value (`Code.encode` of 8 bytes).
 fn decode_span_bytes(bytes: []u8) ?(u32, u32) {
-    if bytes.len < 12 { return None }
-    if le_u32(bytes, 0)? != 8 { return None }
-    Some((le_u32(bytes, 4)?, le_u32(bytes, 8)?))
+    if bytes.len < SPAN_RECORD_BYTES { return None }
+    if le_u32(bytes, 0)? != SPAN_PAYLOAD_LEN { return None }
+    Some((le_u32(bytes, SPAN_LO_OFFSET)?, le_u32(bytes, SPAN_HI_OFFSET)?))
 }
 
 fn le_u32(bytes: []u8, at: usize) ?u32 {
     let b0 = *(bytes.get(at)?) as u32
     let b1 = *(bytes.get(at + 1)?) as u32
     let b2 = *(bytes.get(at + 2)?) as u32
-    let b3 = *(bytes.get(at + 3)?) as u32
+    let b3 = *(bytes.get(at + BYTE2_INDEX)?) as u32
     Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
 }
 

@@ -99,23 +99,40 @@ fn name_of(db: &Db(Host), ctx: &Ctx, home: DeclId, ty: TypeId) Stop!ValueId {
     freeze_text(host.pool, host.decls, ctx, text)
 }
 
-fn kind_of(db: &Db(Host), ctx: &Ctx, ty: TypeId, result_ty: TypeId) Stop!ValueId {
+/// Interns a unit enum variant `name` of `target`, or returns a bug error with `not_enum_msg`/`missing_msg`.
+pub fn unit_variant_value(
+    db: &Db(Host),
+    ctx: &Ctx,
+    target: TypeId,
+    name: []u8,
+    comptime not_enum_msg: []u8,
+    comptime missing_msg: []u8,
+) Stop!ValueId {
     let host = db.host()
-    let kind_name = kind_name_of(db, ty)?
-    let decl = db.get(TypeOfDecl, QueryType.from(result_ty))?
-    let .Enum(shape) = decl.shape else {
-        return Err(ctx.bug("consteval.reflect: TypeKind is not an enum"))
-    }
+    let decl = db.get(TypeOfDecl, QueryType.from(target))?
+    let .Enum(shape) = decl.shape else { return Err(ctx.bug(not_enum_msg)) }
     for (i, c) in shape.cases.enumerate() {
-        if host.symbols.text(c.name) == kind_name {
+        if host.symbols.text(c.name) == name and c.payload is None {
             return host.pool.intern_value(ctx, host.decls, .Case(CaseValue {
-                ty: result_ty,
+                ty: target,
                 index: i.truncate(u32),
                 payload: None,
             }))
         }
     }
-    Err(ctx.bug("consteval.reflect: unknown TypeKind variant"))
+    Err(ctx.bug(missing_msg))
+}
+
+fn kind_of(db: &Db(Host), ctx: &Ctx, ty: TypeId, result_ty: TypeId) Stop!ValueId {
+    let kind_name = kind_name_of(db, ty)?
+    unit_variant_value(
+        db,
+        ctx,
+        result_ty,
+        kind_name,
+        "consteval.reflect: TypeKind is not an enum",
+        "consteval.reflect: unknown TypeKind variant",
+    )
 }
 
 fn kind_name_of(db: &Db(Host), ty: TypeId) Stop![]u8 {
@@ -247,12 +264,15 @@ fn int_kind_of(db: &Db(Host), ty: TypeId) Stop!?IntKind {
     }
 }
 
+const BITS_PER_BYTE: u32 = 8
+const U128_BITS: u32 = 128
+
 fn int_member(db: &Db(Host), ctx: &Ctx, ty: TypeId, member: []u8) Stop!ValueId {
     let host = db.host()
     let Some(kind) = int_kind_of(db, ty)? else {
         return Err(ctx.bug("consteval.reflect: int member on non-int type"))
     }
-    let ptr_bits = (session_target(db)?.pointer_bytes() as u32) * 8
+    let ptr_bits = (session_target(db)?.pointer_bytes() as u32) * BITS_PER_BYTE
     let bits: u32 = match kind {
         .Usize | .Isize => ptr_bits,
         _ => kind.bits() as u32,
@@ -265,7 +285,7 @@ fn int_member(db: &Db(Host), ctx: &Ctx, ty: TypeId, member: []u8) Stop!ValueId {
     }
     if member == "MAX" {
         let shift: u32 = if kind.signed() { bits - 1 } else { bits }
-        let max_val: u128 = if shift >= 128 { u128.MAX } else { (1u128 << shift) - 1 }
+        let max_val: u128 = if shift >= U128_BITS { u128.MAX } else { (1u128 << shift) - 1 }
         return host.pool.intern_value(ctx, host.decls, .Int(IntValue {
             ty: COMPTIME_INT,
             bits: max_val,
@@ -284,13 +304,23 @@ fn int_member(db: &Db(Host), ctx: &Ctx, ty: TypeId, member: []u8) Stop!ValueId {
     }
 }
 
+fn slice_rows(ctx: &Ctx, host: &Host, slice_ty: TypeId, comptime msg: []u8) Stop!(
+    TypeId,
+    List(ValueId),
+) {
+    let .Slice(slice) = host.pool.type_key(slice_ty) else { return Err(ctx.bug(msg)) }
+    Ok((slice.of, List(ValueId).init(ctx.alloc())))
+}
+
 fn fields_of(db: &Db(Host), ctx: &Ctx, ty: TypeId, slice_ty: TypeId) Stop!ValueId {
     let host = db.host()
-    let .Slice(slice) = host.pool.type_key(slice_ty) else {
-        return Err(ctx.bug("consteval.reflect: fields result is not a slice"))
-    }
-    let row_ty = slice.of
-    defer var rows = List(ValueId).init(ctx.alloc())
+    let (row_ty, var rows) = slice_rows(
+        ctx,
+        host,
+        slice_ty,
+        "consteval.reflect: fields result is not a slice",
+    )?
+    defer rows.deinit()
     if host.pool.type_key(ty) is .Tuple(parts) {
         for (i, part) in parts.enumerate() {
             let name = formatted_message(ctx.alloc(), fmt("{}", i))
@@ -360,11 +390,13 @@ fn field_offset(db: &Db(Host), owner: TypeId, index: usize) Stop!u128 {
 
 fn variants_of(db: &Db(Host), ctx: &Ctx, ty: TypeId, slice_ty: TypeId) Stop!ValueId {
     let host = db.host()
-    let .Slice(slice) = host.pool.type_key(slice_ty) else {
-        return Err(ctx.bug("consteval.reflect: variants result is not a slice"))
-    }
-    let row_ty = slice.of
-    defer var rows = List(ValueId).init(ctx.alloc())
+    let (row_ty, var rows) = slice_rows(
+        ctx,
+        host,
+        slice_ty,
+        "consteval.reflect: variants result is not a slice",
+    )?
+    defer rows.deinit()
     match host.pool.type_key(ty) {
         .Option(of) => {
             rows.push(variant_row(host, ctx, row_ty, ty, "Some", Some(of), 0)?)?

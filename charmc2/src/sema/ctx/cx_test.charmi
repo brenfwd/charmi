@@ -12,31 +12,28 @@ import base.stop.Stop
 import base.store.Store
 import index.hygiene.Marks
 import index.hygiene.USER
-import jobs.pool.Config
-import jobs.pool.Pool
+import index.scope.ItemScopes
 import sema.ctx.cx.CHECK_STACK
 import sema.ctx.cx.Checker
 import sema.ctx.cx.Cx
-import sema.ctx.cx.Ends
-import sema.ctx.cx.Evaluated
 import sema.ctx.cx.Evaluator
-import sema.ctx.cx.Expansion
-import sema.ctx.cx.Finished
 import sema.ctx.cx.Parts
-import sema.ctx.cx.Spelling
 import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
 import sema.ctx.expect.From
 import sema.ctx.expect.Why
 import sema.ctx.frames.BodyFrame
+import sema.ctx.regions.Evaluated
+import sema.ctx.sources.Expansion
+import sema.ctx.type_facts.Ends
+import sema.ctx.type_facts.Finished
+import sema.ctx.type_facts.Spelling
 import sema.queries.error_set.ErrorMember
 import sema.queries.host.Host
-import sema.queries.kit_test.Parsed
-import sema.queries.kit_test.Session
+import sema.queries.items.ItemSyntax
 import sema.queries.kit_test.Source
+import sema.queries.kit_test.with_session_files
 import sema.query.db.Db
-import sema.query.decl.Limits
-import sema.query.engine.Engine
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
 import sema.tt.ids.OWN_SOURCE
@@ -45,7 +42,6 @@ import sema.tt.tree.Body
 import sema.tt.tree.Local
 import sema.tt.tree.Tree
 import std.testing
-import std.time
 import syntax.tree.Node
 import targets.arch.Platform
 import targets.target.Target
@@ -54,7 +50,6 @@ import types.display.Sites
 import types.key.BOOL
 import types.key.I32
 import types.key.ValueId
-import types.kit.Kit
 
 const TEXT: []u8 =
     "fn f(a: i32) i32 {\n    let b = a\n    (((b)))\n}\n\nfn g() bool { true }\n\nfn h(c: i32) i32 { c }\n"
@@ -313,28 +308,20 @@ fn loads(cx: &Cx, node: NodeId, local: LocalId) bool {
 
 // Runs the checks of `f`, `g` and `h` over a session of `TEXT`.
 fn in_session(alloc: Allocator) Stop!Seen {
-    defer let base = Kit.init(alloc)?
-    defer let parsed = Parsed.init(alloc, &base, &[Source { module: "app.m", text: TEXT }])?
-    defer let session = Session.init(alloc, &base, &parsed)?
-    defer let items = session.items(alloc, &base, &parsed)?
-    let host = session.host(&base, &parsed, &items)
-    defer let clock = time.manual_clock()
-    defer var pool = Pool.init(
+    var out = Seen.init()
+    let out_ref = &mut out
+    with_session_files(
+        Seen,
         alloc,
-        Config.for_threads(1),
-        &base.symbols,
-        &base.cancelled,
-        &clock,
-        None,
+        &[Source { module: "app.m", text: TEXT }],
+        fn (_engine) Stop!void { Ok() },
+        fn |alloc| (db) Stop!Seen { on_check_stack(db, alloc) },
+        fn |out_ref| (_engine, _files, seen) Stop!void {
+            *out_ref = seen
+            Ok()
+        },
     )?
-    defer var engine = Engine(Host).init(Limits {})?
-    let shared = &engine
-    let host_ref = &host
-    pool.run(Seen, fn |shared, host_ref, alloc| (job) Stop!Seen {
-        let db = Db(Host).init(shared, host_ref, job)?
-        defer db.finish()
-        on_check_stack(&db, alloc)
-    })
+    Ok(out)
 }
 
 // The declaration at `path`.
@@ -375,13 +362,7 @@ fn with_checks(db: &Db(Host), alloc: Allocator) Stop!Seen {
     defer var sites = SiteTable.init(alloc)
     defer let store = Store.init()
     let target = Target.init(Platform.X86_64Linux)
-    let host = db.host()
-    let spelling = Spelling {
-        target: &target,
-        layouts: &store,
-        sites: dyn Sites(&sites),
-        root: decl_at(host, "app")?
-    }
+    let spelling = make_spelling(&target, &store, &mut sites, db.host())?
     let constant = Constant { value: ValueId.MIN }
     var seen = Seen.init()
     check_f(parts(db, "app.m::f", scratch.allocator(), alloc, spelling, &constant)?, &mut seen)?
@@ -391,8 +372,19 @@ fn with_checks(db: &Db(Host), alloc: Allocator) Stop!Seen {
         expansion,
         &mut seen,
     )?
-    seen.per_source = with_h(db, alloc)?
+    seen.per_source = with_h(
+        parts(db, "app.m::h", scratch.allocator(), alloc, spelling, &constant)?,
+    )?
     Ok(seen)
+}
+
+fn make_spelling(target: &Target, store: &Store, sites: &mut SiteTable, host: &Host) Stop!Spelling {
+    Ok(Spelling {
+        target,
+        layouts: store,
+        sites: dyn Sites(sites),
+        root: decl_at(host, "app")?,
+    })
 }
 
 // The check of `g`, which enters the expansion of `expansion`, in a frame of its own.
@@ -431,21 +423,9 @@ fn check_g(g_parts: Parts, expansion: Expansion, seen: &mut Seen) Stop!void {
 
 // Runs `run_h` in a check of `h`: whether every binding read its own source's local and nothing
 // was reported.
-fn with_h(db: &Db(Host), alloc: Allocator) Stop!bool {
-    defer let scratch = Scratch.init(alloc)?
-    defer var sites = SiteTable.init(alloc)
-    defer let store = Store.init()
-    let target = Target.init(Platform.X86_64Linux)
-    let host = db.host()
-    let spelling = Spelling {
-        target: &target,
-        layouts: &store,
-        sites: dyn Sites(&sites),
-        root: decl_at(host, "app")?
-    }
-    let constant = Constant { value: ValueId.MIN }
+fn with_h(h_parts: Parts) Stop!bool {
+    let db = h_parts.db
     let expansion = expansion_of(db, "app.m::f")?
-    let h_parts = parts(db, "app.m::h", scratch.allocator(), alloc, spelling, &constant)?
     var h = Cx.init(h_parts)?
     let ran = run_h(&mut h, expansion)
     let (root, own) = if ran is Ok(made) { made } else { (NodeId.MIN, false) }
@@ -459,22 +439,34 @@ fn with_h(db: &Db(Host), alloc: Allocator) Stop!bool {
     Ok(own and clean)
 }
 
-// An expansion whose syntax is that of the function at `path`, called at its first node.
-fn expansion_of(db: &Db(Host), path: []u8) Stop!Expansion {
+const ItemAt = struct {
+    decl: DeclId,
+    module: DeclId,
+    found: ItemSyntax,
+    scopes: ItemScopes,
+}
+
+fn item_at(db: &Db(Host), path: []u8) Stop!ItemAt {
     let host = db.host()
     let decl = decl_at(host, path)?
     let module = host.decls.parent(decl) ?? return Err(.Bug)
     let found = host.item(db.job(), decl)? ?? return Err(.Bug)
     let index = host.modules.index_of(module) ?? return Err(.Bug)
+    Ok(ItemAt { decl, module, found, scopes: index.scopes(found.item) })
+}
+
+// An expansion whose syntax is that of the function at `path`, called at its first node.
+fn expansion_of(db: &Db(Host), path: []u8) Stop!Expansion {
+    let at = item_at(db, path)?
     Ok(Expansion {
-        syntax: found.syntax,
-        item: found.item,
-        scopes: index.scopes(found.item),
-        call: found.syntax.node_in_item(found.item, 0) ?? return Err(.Bug),
-        macro_decl: module,
+        syntax: at.found.syntax,
+        item: at.found.item,
+        scopes: at.scopes,
+        call: at.found.syntax.node_in_item(at.found.item, 0) ?? return Err(.Bug),
+        macro_decl: at.module,
         marks: Marks.user(),
         own: USER,
-        module,
+        module: at.module,
         number: 0,
     })
 }
@@ -488,18 +480,14 @@ fn parts(
     spelling: Spelling,
     evaluator: &Constant,
 ) Stop!Parts {
-    let host = db.host()
-    let decl = decl_at(host, path)?
-    let module = host.decls.parent(decl) ?? return Err(.Bug)
-    let found = host.item(db.job(), decl)? ?? return Err(.Bug)
-    let index = host.modules.index_of(module) ?? return Err(.Bug)
+    let at = item_at(db, path)?
     Ok(Parts {
         db,
-        item: .Decl(decl),
-        key: host.decls.fingerprint(decl),
-        syntax: found,
-        scopes: index.scopes(found.item),
-        module,
+        item: .Decl(at.decl),
+        key: db.host().decls.fingerprint(at.decl),
+        syntax: at.found,
+        scopes: at.scopes,
+        module: at.module,
         mode: .Code,
         checker: dyn Checker(&FAKE),
         evaluator: dyn Evaluator(evaluator),

@@ -58,7 +58,6 @@ import sema.body.spawn.check_spawn_call
 import sema.body.words.Report
 import sema.body.words.source_text
 import sema.body.words.span_pos
-import sema.body.words.type_text
 import sema.builtin.intrinsic_rows.row as intrinsic_row
 import sema.builtin.intrinsics.Intrinsic
 import sema.builtin.intrinsics.IntrinsicRow
@@ -150,6 +149,11 @@ fn build_fact_call(
 // Whether `decl` is written inside a type function: its code reads the arguments of the type it
 // was named on, so a call makes the instance they give, even when its signature names no parameter.
 
+fn loose_error(@noescape cx: &mut Cx, at: Node, args: []Node) Stop!NodeId {
+    check_loosely(cx, args)?
+    cx.error_node(at)
+}
+
 /// `decl(args..)`: the function `decl`, with `receiver` as its first argument for a method written
 /// `x.m(..)` (already converted to the form the method takes).  `owner` is the type a member was
 /// named on (`Self.init(..)`); a method call takes it from the receiver.
@@ -180,10 +184,7 @@ pub fn direct_call(
         report_brace_after_non_macro(cx, at, decl, receiver)?
         return cx.error_node(at)
     }
-    if sig.failed {
-        check_loosely(cx, args)?
-        return cx.error_node(at)
-    }
+    if sig.failed { return loose_error(cx, at, args) }
     if default_method_of(cx, decl)? is Some(iface) {
         return default_call(cx, at, decl, iface, receiver, owner, args, want)
     }
@@ -206,18 +207,28 @@ pub fn direct_call(
         }
         return generic_call(cx, at, decl, receiver, owner, args, want)
     }
+    let result = sig.result ?? ERROR
+    finish_decl_call(cx, at, decl, sig, shown, named, receiver, args, &[], function, result, want)
+}
+
+fn finish_decl_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    decl: DeclId,
+    sig: &FnSig,
+    shown: []u8,
+    named: ?Intrinsic,
+    receiver: ?NodeId,
+    args: []Node,
+    checked: []NodeId,
+    function: ValueId,
+    result: TypeId,
+    want: Expect,
+) Stop!NodeId {
     if sig.is_unsafe or sig.is_extern { report_unsafe_call(cx, at, shown, sig.is_extern)? }
-    let site = CallSite {
-        at,
-        shown,
-        args,
-        owner: Some(decl),
-        variadic: sig.variadic,
-        checked: &[]
-    }
+    let site = CallSite { at, shown, args, owner: Some(decl), variadic: sig.variadic, checked }
     defer var formals = List(Formal).init(cx.scratch())
     push_formals(sig, receiver is Some(_), &mut formals)?
-    let result = sig.result ?? ERROR
     finish_call(cx, &site, formals.as_slice(), receiver, callee_of(named, function), result, want)
 }
 
@@ -245,7 +256,7 @@ fn report_brace_after_non_macro(
     let msg = if receiver is Some(recv) {
         var rty = cx.tree().ty(recv)
         if cx.pool().type_key(rty) is .Ref(r) { rty = r.to }
-        let tname = type_text(cx, alloc, rty)?
+        let tname = cx.type_text(alloc, rty)?
         formatted_message(
             alloc,
             fmt(
@@ -301,18 +312,21 @@ pub fn direct_call_checked(
     }
     defer var dummy_args = List(Node).init(cx.scratch())
     for _ in checked { dummy_args.push(at)? }
-    let site = CallSite {
-        at,
-        shown,
-        args: dummy_args.as_slice(),
-        owner: Some(decl),
-        variadic: sig.variadic,
-        checked,
-    }
-    defer var formals = List(Formal).init(cx.scratch())
-    push_formals(sig, receiver is Some(_), &mut formals)?
     let result = sig.result ?? ERROR
-    finish_call(cx, &site, formals.as_slice(), receiver, callee_of(None, function), result, want)
+    finish_decl_call(
+        cx,
+        at,
+        decl,
+        sig,
+        shown,
+        None,
+        receiver,
+        dummy_args.as_slice(),
+        checked,
+        function,
+        result,
+        want,
+    )
 }
 
 // Whether the expected type is a code value (`Tokens` or `Ast(K)`), so a call returning code
@@ -345,34 +359,18 @@ fn impl_direct_call(
     want: Expect,
 ) Stop!NodeId {
     let Some(result) = resolve_impl_result(cx, at, .Decl(decl), shown)? else {
-        check_loosely(cx, args)?
-        return cx.error_node(at)
+        return loose_error(cx, at, args)
     }
-    if result == ERROR {
-        check_loosely(cx, args)?
-        return cx.error_node(at)
-    }
+    if result == ERROR { return loose_error(cx, at, args) }
     let host = cx.host()
     let Some(fn_ty) = fn_type_with_result(cx.ctx(), host.decls, host.pool, sig, result)? else {
-        check_loosely(cx, args)?
-        return cx.error_node(at)
+        return loose_error(cx, at, args)
     }
     let function = host.pool.intern_value(cx.ctx(), host.decls, .Fn(FnValue {
         ty: fn_ty,
         target: .Decl(decl)
     }))?
-    if sig.is_unsafe or sig.is_extern { report_unsafe_call(cx, at, shown, sig.is_extern)? }
-    let site = CallSite {
-        at,
-        shown,
-        args,
-        owner: Some(decl),
-        variadic: sig.variadic,
-        checked: &[]
-    }
-    defer var formals = List(Formal).init(cx.scratch())
-    push_formals(sig, receiver is Some(_), &mut formals)?
-    finish_call(cx, &site, formals.as_slice(), receiver, callee_of(named, function), result, want)
+    finish_decl_call(cx, at, decl, sig, shown, named, receiver, args, &[], function, result, want)
 }
 
 // The formals of `sig` a call's arguments fill: all of them, less the receiver a method call supplies.
@@ -583,7 +581,7 @@ fn closure_borrow(
 /// T0102: the value `callee` of type `ty` is no function.
 pub fn report_not_callable(@noescape cx: &mut Cx, callee: Node, ty: TypeId) Stop!void {
     let alloc = cx.scratch()
-    let shown = type_text(cx, alloc, ty)?
+    let shown = cx.type_text(alloc, ty)?
     let report = Report {
         code: .NotCallable,
         at: cx.pos(callee),
@@ -781,7 +779,7 @@ fn promote_variadic(@noescape cx: &mut Cx, node: NodeId, ty: TypeId) Stop!NodeId
             operand: cur,
             implicit: true
         })),
-        .Int(kind) => if kind.bits() < 32 {
+        .Int(kind) => if kind.bits() < C_PROMOTE_BITS {
             cx.made(I32, .Convert(Convert { conv: .Cast(.IntWiden), operand: cur, implicit: true }))
         } else {
             Ok(cur)
@@ -790,10 +788,12 @@ fn promote_variadic(@noescape cx: &mut Cx, node: NodeId, ty: TypeId) Stop!NodeId
     }
 }
 
+const C_PROMOTE_BITS: u32 = 32
+
 fn needs_c_promotion(class: &Class) bool {
     match *class {
         .Bool | .Float(.F32) => true,
-        .Int(kind) => kind.bits() < 32,
+        .Int(kind) => kind.bits() < C_PROMOTE_BITS,
         _ => false,
     }
 }
@@ -872,7 +872,7 @@ fn missing_help(
     let Some(next) = formals.get(given) else { return Ok(one_or_many(missing)) }
     let Some(name) = next.name else { return Ok(one_or_many(missing)) }
     if missing != 1 { return Ok("pass the missing arguments") }
-    let ty = type_text(cx, alloc, next.ty)?
+    let ty = cx.type_text(alloc, next.ty)?
     let word = cx.ctx().symbols.text(name)
     defer var shown = List(u8).init(alloc)
     for arg in site.args {

@@ -47,6 +47,8 @@ import source.anchor.Anchors
 import source.embeds.Embeds
 import source.files.FileId
 import source.files.Files
+import std.mem
+import std.meta
 import std.time
 import std.time.Clock
 import syntax.parser.parse
@@ -416,6 +418,119 @@ pub fn run_why(
         why.push(b'\n')?
     }
     Ok(why)
+}
+
+/// Runs `ask` with `state` in a fresh test session over `sources`, optionally registering input queries, then runs `post`.
+pub fn with_session_raw(
+    comptime S: type,
+    comptime P: fn(&mut Engine(Host)) Stop!void,
+    comptime F: fn(&Db(Host), &mut S) Stop!void,
+    comptime A: fn(&Engine(Host), &Files, &mut S) Stop!void,
+    alloc: Allocator,
+    sources: []Source,
+    state: &mut S,
+    with_inputs: bool,
+    provide: P,
+    ask: F,
+    post: A,
+) Stop!void {
+    comptime if F.linear { @compile_error("kit.with_session_raw: the closure must be free") }
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, sources)?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    defer var engine = Engine(Host).init(Limits {})?
+    if with_inputs { provide_inputs(&mut engine)? }
+    var provide_fn = provide
+    provide_fn(&mut engine)?
+    run(void, alloc, &base, &engine, &host, fn |state, var ask| (db) Stop!void {
+        ask(db, state)
+    })?
+    var post_fn = post
+    post_fn(&engine, &parsed.files, state)
+}
+
+/// Runs `ask` with `state` in a fresh test session over `sources`, then runs `post`.
+pub fn with_session_state(
+    comptime S: type,
+    comptime P: fn(&mut Engine(Host)) Stop!void,
+    comptime F: fn(&Db(Host), &mut S) Stop!void,
+    comptime A: fn(&Engine(Host), &Files, &mut S) Stop!void,
+    alloc: Allocator,
+    sources: []Source,
+    state: &mut S,
+    provide: P,
+    ask: F,
+    post: A,
+) Stop!void {
+    with_session_raw(S, alloc, sources, state, true, provide, ask, post)
+}
+
+/// Runs `ask` in a fresh test session over `sources`, with input queries and `provide` registered,
+/// then runs `post` on the finished engine and parsed files.
+pub fn with_session_files(
+    comptime T: type,
+    comptime P: fn(&mut Engine(Host)) Stop!void,
+    comptime F: fn(&Db(Host)) Stop!T,
+    comptime A: fn(&Engine(Host), &Files, T) Stop!void,
+    alloc: Allocator,
+    sources: []Source,
+    provide: P,
+    ask: F,
+    post: A,
+) Stop!void {
+    comptime if F.linear { @compile_error("kit.with_session_files: the closure must be free") }
+    var out: ?T = None
+    defer meta.release_value(?T, out)
+    with_session_state(
+        ?T,
+        alloc,
+        sources,
+        &mut out,
+        provide,
+        fn |var ask| (db, st) Stop!void {
+            *st = Some(ask(db)?)
+            Ok()
+        },
+        fn |var post| (engine, files, st) Stop!void {
+            let val = mem.replace(st, None) ?? return Err(.Bug)
+            post(engine, files, val)
+        },
+    )
+}
+
+/// Runs `ask` in a fresh test session over `sources`, passing the first module's `DeclId`.
+pub fn with_session(
+    comptime T: type,
+    comptime P: fn(&mut Engine(Host)) Stop!void,
+    comptime F: fn(DeclId, &Db(Host)) Stop!T,
+    alloc: Allocator,
+    sources: []Source,
+    provide: P,
+    ask: F,
+) Stop!T {
+    comptime if F.linear { @compile_error("kit.with_session: the closure must be free") }
+    let first = sources.get(0) ?? return Err(.Bug)
+    let first_module = first.module
+    var out: ?T = None
+    let out_ref = &mut out
+    with_session_files(
+        T,
+        alloc,
+        sources,
+        provide,
+        fn |first_module, var ask| (db) Stop!T {
+            let host = db.host()
+            let module = host.decls.parse_path(first_module, host.symbols)? ?? return Err(.Bug)
+            ask(module, db)
+        },
+        fn |out_ref| (_engine, _files, val) Stop!void {
+            *out_ref = Some(val)
+            Ok()
+        },
+    )?
+    Ok(out ?? return Err(.Bug))
 }
 
 /// Registers the computes of the input queries `item_head`, `item_body` and `module_index` that a

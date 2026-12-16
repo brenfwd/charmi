@@ -9,6 +9,7 @@
 // index or call is inferred, and is a `?T` exactly when its type is the operand's.  On an `E!T` the
 // operator is T0901 (it would discard the error); a reference to an option is a later part.
 
+import base.decl.DeclId
 import base.stop.Stop
 import base.sym.Sym
 import diag.codes.Code
@@ -20,9 +21,9 @@ import sema.ctx.expect.Why
 import sema.errset.construct.none_value
 import sema.errset.construct.some_value
 import sema.errset.shape.case_node
+import sema.errset.shape.checked_case_node
 import sema.errset.shape.option_payload
 import sema.errset.shape.result_of
-import sema.errset.words.type_text
 import sema.queries.const_value.ConstKey
 import sema.queries.const_value.ConstValue
 import sema.queries.key.DeclKey
@@ -46,10 +47,7 @@ import types.key.TypeId
 
 /// The `??` expression `at`, converted to `want`.
 pub fn or_else(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
-    let syn = cx.source().syntax
-    let (Some(left), Some(right)) = (syn.child(at, 0), syn.child(at, 1)) else {
-        return cx.error_node(at)
-    }
+    let Some((left, right)) = cx.two_children(at) else { return cx.error_node(at) }
     let operand = cx.value(left, Expect.infer())?
     let ty = cx.tree().ty(operand)
     if ty == ERROR {
@@ -127,30 +125,26 @@ fn unparen(syn: Syntax, node: Node) Node {
     cur
 }
 
-// True when `node` is the built-in `None` constructor (not shadowed by a local or item).
-fn is_builtin_none(@noescape cx: &mut Cx, node: Node) Stop!bool {
+fn is_builtin_name(@noescape cx: &mut Cx, node: Node, name: []u8) Stop!bool {
     let is_plain = {
         let syn = cx.source().syntax
-        syn.kind(node) == .Name and syn.token_text(syn.main_token(node)) == "None"
+        syn.kind(node) == .Name and syn.token_text(syn.main_token(node)) == name
     }
     if not is_plain or cx.binding(node) is Some(_) { return Ok(false) }
     let tok = cx.source().syntax.main_token(node)
-    let sym = cx.ctx().symbols.intern("None")?
+    let sym = cx.ctx().symbols.intern(name)?
     let module = cx.module_of(tok)?
     Ok(cx.lookup(module, sym)? is .Builtin(_))
 }
 
+// True when `node` is the built-in `None` constructor (not shadowed by a local or item).
+fn is_builtin_none(@noescape cx: &mut Cx, node: Node) Stop!bool {
+    is_builtin_name(cx, node, "None")
+}
+
 // True when `node` is the built-in `Some` name (not shadowed by a local or item).
 fn is_builtin_some(@noescape cx: &mut Cx, node: Node) Stop!bool {
-    let is_plain = {
-        let syn = cx.source().syntax
-        syn.kind(node) == .Name and syn.token_text(syn.main_token(node)) == "Some"
-    }
-    if not is_plain or cx.binding(node) is Some(_) { return Ok(false) }
-    let tok = cx.source().syntax.main_token(node)
-    let sym = cx.ctx().symbols.intern("Some")?
-    let module = cx.module_of(tok)?
-    Ok(cx.lookup(module, sym)? is .Builtin(_))
+    is_builtin_name(cx, node, "Some")
 }
 
 // Variant name text if `node` is `.Name`.
@@ -240,8 +234,7 @@ fn check_some_alt(
             return case_node(cx, option, Some(call_node), SOME_CASE, Some(val))
         }
         let conv = cx.convert(val, Expect.init(inner_p, Why.rule(.Payload)))?
-        if cx.tree().ty(conv) == ERROR { return cx.error_node(call_node) }
-        return case_node(cx, payload, Some(call_node), SOME_CASE, Some(conv))
+        return checked_case_node(cx, payload, call_node, SOME_CASE, conv)
     }
     let want = Expect.init(payload, Why.rule(.Operand))
     if is_dot { some_value(cx, call_node, slice, want) } else { cx.value(call_node, want) }
@@ -499,17 +492,22 @@ const Peel = enum {
     Done(?TypeId),
 }
 
+fn peel_field(@noescape cx: &mut Cx, node: Node, cur: &mut Node) Stop!?Sym {
+    let syn = cx.source().syntax
+    let Some(view) = FieldView.from(syn, node) else { return Ok(None) }
+    let Some(base) = view.base() else { return Ok(None) }
+    let sym = cx.ctx().symbols.intern(syn.token_text(view.name()))?
+    *cur = base
+    Ok(Some(sym))
+}
+
 fn peel_hint_step(@noescape cx: &mut Cx, cur: &mut Node) Stop!Peel {
     let syn = cx.source().syntax
     let node = unparen(syn, *cur)
     match syn.kind(node) {
         .Name => Ok(.Done(name_type_hint(cx, node)?)),
         .Field => {
-            let Some(view) = FieldView.from(syn, node) else { return Ok(.Done(None)) }
-            let Some(base) = view.base() else { return Ok(.Done(None)) }
-            let name_tok = view.name()
-            let sym = cx.ctx().symbols.intern(syn.token_text(name_tok))?
-            *cur = base
+            let Some(sym) = peel_field(cx, node, cur)? else { return Ok(.Done(None)) }
             Ok(.Push(.Field(sym)))
         },
         .Index => {
@@ -546,12 +544,7 @@ fn peel_call_step(@noescape cx: &mut Cx, node: Node, cur: &mut Node) Stop!Peel {
         return Ok(.Done(direct_call_hint(cx, callee)?))
     }
     if callee_kind == .Field {
-        let syn = cx.source().syntax
-        let Some(fv) = FieldView.from(syn, callee) else { return Ok(.Done(None)) }
-        let Some(base) = fv.base() else { return Ok(.Done(None)) }
-        let name_tok = fv.name()
-        let sym = cx.ctx().symbols.intern(syn.token_text(name_tok))?
-        *cur = base
+        let Some(sym) = peel_field(cx, callee, cur)? else { return Ok(.Done(None)) }
         return Ok(.Push(.CallMethod(sym)))
     }
     *cur = callee
@@ -610,16 +603,21 @@ fn peel_refs(cx: &Cx, ty: TypeId) TypeId {
     cur
 }
 
+fn lookup_decl_of(@noescape cx: &mut Cx, node: Node) Stop!?DeclId {
+    let tok = cx.source().syntax.main_token(node)
+    let sym = cx.ctx().symbols.intern(cx.source().syntax.token_text(tok))?
+    let module = cx.module_of(tok)?
+    let .Decl(decl) = cx.lookup(module, sym)? else { return Ok(None) }
+    Ok(Some(decl))
+}
+
 fn name_type_hint(@noescape cx: &mut Cx, node: Node) Stop!?TypeId {
     match cx.binding(node) {
         Some(.Local(local)) => Ok(Some(cx.tree().local(local).ty)),
         Some(.Const(value)) => Ok(Some(cx.pool().type_of(value))),
         Some(.Capture(_)) | Some(.Failed) => Ok(None),
         None => {
-            let tok = cx.source().syntax.main_token(node)
-            let sym = cx.ctx().symbols.intern(cx.source().syntax.token_text(tok))?
-            let module = cx.module_of(tok)?
-            let .Decl(decl) = cx.lookup(module, sym)? else { return Ok(None) }
+            let Some(decl) = lookup_decl_of(cx, node)? else { return Ok(None) }
             let host = cx.host()
             match host.decl_map.kind(decl) {
                 Some(.Const) => {
@@ -641,10 +639,7 @@ fn name_type_hint(@noescape cx: &mut Cx, node: Node) Stop!?TypeId {
 }
 
 fn direct_call_hint(@noescape cx: &mut Cx, callee: Node) Stop!?TypeId {
-    let tok = cx.source().syntax.main_token(callee)
-    let sym = cx.ctx().symbols.intern(cx.source().syntax.token_text(tok))?
-    let module = cx.module_of(tok)?
-    let .Decl(decl) = cx.lookup(module, sym)? else { return Ok(None) }
+    let Some(decl) = lookup_decl_of(cx, callee)? else { return Ok(None) }
     let kind = cx.host().decl_map.kind(decl)
     if kind != Some(.Fn) and kind != Some(.ExternFn) { return Ok(None) }
     let sig = cx.db().get(Signature, DeclKey.from(decl))?
@@ -666,8 +661,8 @@ fn alt_as_payload(
     if have == ERROR or have == payload { return cx.convert(alt, want) }
     if cx.pool().type_key(have) is .Option(_) {
         let alloc = cx.scratch()
-        let shown = type_text(cx, alloc, payload)?
-        let option_text = type_text(cx, alloc, option)?
+        let shown = cx.type_text(alloc, payload)?
+        let option_text = cx.type_text(alloc, option)?
         let help = fmt(
             "the right-hand side of `??` on a `{}` is a `{}`, a `{}` (the result is then an option too), or leaves with `return`, `break` or `continue` (spec 5.1)",
             option_text,
@@ -698,7 +693,7 @@ fn is_typed_by_itself(syn: Syntax, node: Node) bool {
 // T0901: the left operand `left` is not an option.
 fn report_not_option(@noescape cx: &mut Cx, at: Node, left: Node, ty: TypeId) Stop!void {
     let alloc = cx.scratch()
-    let shown = type_text(cx, alloc, ty)?
+    let shown = cx.type_text(alloc, ty)?
     if result_of(cx, ty) is Some(_) {
         let message = fmt(
             "`??` needs an option `?T` on its left, found the error union `{}`",
