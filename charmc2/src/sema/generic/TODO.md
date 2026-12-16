@@ -68,7 +68,8 @@ Left, each named `unimplemented` or a TODO (the owners are the later pieces):
   Members of type functions are definition-checked: a `pub` member of a `pub` type function is the instance whose arguments
   are the type function's parameters, then its own (`body/template.charmi` `function_chain`); `Self` is `applied_type`,
   `T` binds as an argument (`bind_enclosing_params`).  Not definition-checked yet (the check is empty, `Code.Bodiless`): templates with a value parameter (`comptime N:
-  usize`, needs an opaque value), results written as `comptime if` (`std.math.isqrt`),
+  usize`, needs an opaque value; also a code one of a function that returns no code: the names of its quotes
+  are not checked until a call, reject/n0001_quote_splice_name line 16), results written as `comptime if` (`std.math.isqrt`),
   and the rest of the duck-typed operations: members, operators and indexing of an unconstrained parameter's values
   still report (only calls are unknown); L0006 (`analysis/linearity` reads the tree through `sema/wire`).
   An instance whose arguments contain a parameter type is checked in `Mode.Template` (`has_parameter_argument`).

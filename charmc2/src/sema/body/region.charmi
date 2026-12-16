@@ -37,6 +37,8 @@ import sema.ctx.expect.Why
 import sema.ctx.frames.BodyFrame
 import sema.ctx.regions.Subject
 import sema.pattern.site.condition
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.layout_of.LayoutOf
 import sema.tt.ids.LabelId
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
@@ -57,10 +59,12 @@ import types.key.FnKey
 import types.key.FnValue
 import types.key.I128
 import types.key.I32
+import types.key.I8
 import types.key.InstanceKey
 import types.key.IntKind
 import types.key.IntValue
 import types.key.NEVER
+import types.key.SliceValue
 import types.key.TypeId
 import types.key.USIZE
 import types.key.VOID
@@ -809,17 +813,67 @@ fn elements_of(@noescape cx: &mut Cx, items: ValueId, out: &mut List(ValueId)) S
             out.extend_from_slice(array.elems)?
             Ok(true)
         },
-        .Slice(slice) => {
-            let .Frozen(object) = slice.base else { return Ok(false) }
-            if slice.offset != 0 { return Ok(false) }
-            if host.pool.value_key(object) is .Zst(_) { return Ok(slice.len == 0) }
-            let .Aggregate(array) = host.pool.value_key(object) else { return Ok(false) }
-            let held = array.elems.slice(0, slice.len as usize) ?? return Ok(false)
+        .Bytes(held) => {
+            let .Array(array) = host.pool.type_key(held.ty) else { return Ok(false) }
+            bytes_elements(cx, array.of, held.bytes, out)
+        },
+        .Slice(slice) => slice_elements(cx, slice, out),
+        _ => Ok(false),
+    }
+}
+
+// The elements a slice of frozen memory views: a window of a frozen array, `offset` bytes in.
+fn slice_elements(@noescape cx: &mut Cx, slice: SliceValue, out: &mut List(ValueId)) Stop!bool {
+    if slice.len == 0 { return Ok(true) }
+    let host = cx.host()
+    let .Frozen(object) = slice.base else { return Ok(false) }
+    let .Slice(key) = host.pool.type_key(slice.ty) else {
+        return Err(cx.ctx().bug("body: a slice value whose type is no slice"))
+    }
+    let first = if slice.offset == 0 {
+        0
+    } else {
+        element_index(cx, key.of, slice.offset)? ?? return Ok(false)
+    }
+    let end = first + slice.len as usize
+    match host.pool.value_key(object) {
+        .Aggregate(array) => {
+            let held = array.elems.slice(first, end) ?? return Ok(false)
             out.extend_from_slice(held)?
             Ok(true)
         },
+        .Bytes(held) => {
+            let window = held.bytes.slice(first, end) ?? return Ok(false)
+            bytes_elements(cx, key.of, window, out)
+        },
         _ => Ok(false),
     }
+}
+
+// The bytes of a frozen byte array, each an integer of type `elem` (`u8` or `i8`).
+fn bytes_elements(
+    @noescape cx: &mut Cx,
+    elem: TypeId,
+    bytes: []u8,
+    out: &mut List(ValueId),
+) Stop!bool {
+    let host = cx.host()
+    for byte in bytes {
+        var bits = byte as u128
+        // An `i8` is sign-extended to 128 bits (`IntValue.bits`): all ones above a set top bit.
+        if elem == I8 and byte >= 0x80 { bits |= 0u128 -% 0x100 }
+        out.push(host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty: elem, bits }))?)?
+    }
+    Ok(true)
+}
+
+// The index of the element of type `elem` that starts `offset` bytes into an array; `None` when no
+// element starts there.  Only a type with a run-time layout is asked (a slice into a frozen
+// `[]type` starts at its first element).
+fn element_index(@noescape cx: &mut Cx, elem: TypeId, offset: u32) Stop!?usize {
+    let .Fits(layout) = cx.db().get(LayoutOf, QueryType.from(elem))? else { return Ok(None) }
+    if layout.size == 0 or offset as u64 % layout.size != 0 { return Ok(None) }
+    Ok(Some((offset as u64 / layout.size) as usize))
 }
 
 // C0103: no arm of the `comptime match` names `subject`.

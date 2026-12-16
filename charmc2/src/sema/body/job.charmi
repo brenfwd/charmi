@@ -206,7 +206,6 @@ import sema.queries.signature.FnSig
 import sema.queries.signature.Param
 import sema.queries.signature.ResultForm as SigResultForm
 import sema.queries.signature.Signature
-import sema.queries.signature.is_code_type
 import sema.queries.target.session_target
 import sema.query.db.Db
 import sema.query.engine.Engine
@@ -385,11 +384,11 @@ fn check_in(db: &Db(Host), item: Item, decl: DeclId, start: &Start) Stop!Check {
 }
 
 // The fingerprint of the typed tree's content: its text form (`sema.tt.dump`), which shows every
-// type, constant and callee the tree names and no position.
+// type and callee the tree names, each constant by its stable hash, and no position.
 fn tree_print(db: &Db(Host), tree: &Tree) Stop!Fingerprint {
     defer var text = List(u8).init(db.ctx().alloc())
     let host = db.host()
-    dump(db.ctx(), host.pool, host.decls, tree, Options {}, &mut text)?
+    dump(db.ctx(), host.pool, host.decls, tree, Options { value_hashes: true }, &mut text)?
     var hasher = Hasher.init()
     hasher.update_bytes(text.as_slice())
     Ok(hasher.finish())
@@ -544,7 +543,7 @@ fn bind_item_params(@noescape cx: &mut Cx, core: Node) Stop!void {
     if cx.item() is .Decl(_) {
         for param in params.as_slice() { if is_comptime(cx, param)? { return Ok() } }
     }
-    _ = bind_params(cx, params.as_slice(), false, false, false, outer)?
+    _ = bind_params(cx, params.as_slice(), None, false, false, outer)?
     Ok()
 }
 
@@ -723,7 +722,7 @@ fn function_code(db: &Db(Host), decl: DeclId, core: Node) Stop!Code {
     // A member of a type function stands for the type its parameters make (`Self`).
     if is_member_of_type_function(host, decl) { return template_code(db, decl) }
     if sig.form.is_impl() {
-        if has_comptime_params(sig) { return template_code(db, decl) }
+        if sig.is_template(host.pool) { return template_code(db, decl) }
         let result = sig.result ?? return template_code(db, decl)
         if has_value_template(db, decl)? { return Ok(.Bodiless) }
         return Ok(.ImplFunction(core, result, sig.form))
@@ -734,13 +733,6 @@ fn function_code(db: &Db(Host), decl: DeclId, core: Node) Stop!Code {
     let result = sig.result ?? return template_code(db, decl)
     if has_value_template(db, decl)? { return Ok(.Bodiless) }
     Ok(.Function(core, result, ty))
-}
-
-fn has_comptime_params(sig: &FnSig) bool {
-    for param in sig.params {
-        if (param.is_comptime and not sig.is_macro) or param.ty is None { return true }
-    }
-    false
 }
 
 // Whether a type function's body holds `decl`.
@@ -820,7 +812,7 @@ fn prepare_fn_body(cx: &mut Cx, decl: DeclId, core: Node) Stop!(Node, Run(LocalI
     let sig = cx.db().get(Signature, DeclKey.from(decl))?
     var outer = bind_enclosing_params(cx, decl)?
     outer = bind_family_name(cx, core, outer)?
-    let bound = bind_params(cx, params.as_slice(), sig.is_macro, true, false, outer)?
+    let bound = bind_params(cx, params.as_slice(), Some(sig), true, false, outer)?
     if cx.mode().is_template() { assume_asserted_free(cx, body)? }
     Ok((body, bound, sig))
 }
@@ -999,20 +991,23 @@ fn bind_enclosing_params(@noescape cx: &mut Cx, decl: DeclId) Stop!usize {
     Ok(taken)
 }
 
-fn macro_param_is_code(@noescape pool: &Pool, params: []Param, idx: usize) bool {
-    let Some(sp) = params.get(idx) else { return false }
-    let Some(wty) = sp.ty else { return false }
-    is_code_type(pool, wty)
+// True when the parameter `index` of `sig` is code the expansion takes as a value
+// (`FnSig.passes_code`).
+fn passes_code_at(@noescape pool: &Pool, sig: ?&FnSig, index: usize) bool {
+    let Some(sig) = sig else { return false }
+    let Some(param) = sig.params.get(index) else { return false }
+    sig.passes_code(pool, *param)
 }
 
 // Binds each parameter to a local of the tree, of the type its signature gives.  `typed` is false for
 // a compile-time expression check, which may be part of the signature itself (`[N]u8` in a
 // parameter's type): its run-time parameters are only there to be rejected (C0003), their types are
-// never read, and asking `signature` for them would be a cycle.
+// never read, and asking `signature` for them would be a cycle.  `sig` is the function's signature
+// when it may pass code parameters (`FnSig.passes_code`).
 fn bind_params(
     @noescape cx: &mut Cx,
     params: []Node,
-    is_macro: bool,
+    sig: ?&FnSig,
     typed: bool,
     mutable_fixtures: bool,
     first_argument: usize,
@@ -1020,21 +1015,12 @@ fn bind_params(
     var first: ?LocalId = None
     var count: u32 = 0
     var comptime_seen = first_argument
-    let sig_params: []Param = if is_macro {
-        let decl = match cx.item() {
-            .Decl(d) => d,
-            .Instance(id) => cx.pool().instance_key(id).template,
-        }
-        cx.db().get(Signature, DeclKey.from(decl))?.params
-    } else {
-        &[]
-    }
     for (param_idx, param) in params.enumerate() {
         // The index binds the `Param` itself, inside any attribute (`@noescape`) around it.
         let named = Decl.from(cx.source().syntax, param).core
         // A macro's code parameters (`Ast`, `Tokens`) are passed as values at expansion; its
         // non-code `comptime` parameters (e.g. `comptime T: type`) are instantiated as constants.
-        let is_code_param = is_macro and macro_param_is_code(cx.pool(), sig_params, param_idx)
+        let is_code_param = passes_code_at(cx.pool(), sig, param_idx)
         let is_comptime = is_comptime(cx, param)? and not is_code_param
         let declared = cx.declared(named)
         if is_comptime {
@@ -1300,7 +1286,7 @@ fn test_body(@noescape cx: &mut Cx, decl: DeclId, core: Node) Stop!Body {
     let result = inferred(cx.db(), decl, &[], VOID)?
     defer var nodes = List(Node).init(cx.scratch())
     if view.params() is Some(written) { for param in written.iter() { nodes.push(param)? } }
-    let params = bind_params(cx, nodes.as_slice(), false, true, true, 0)?
+    let params = bind_params(cx, nodes.as_slice(), None, true, true, 0)?
     let root = test_root(cx, body, result, nodes.as_slice(), params)?
     let Some(ty) = decl_fn_type(cx, decl)? else {
         return Err(cx.unimplemented("a test with a parameter of no known type"))
