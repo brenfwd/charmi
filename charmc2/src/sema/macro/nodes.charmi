@@ -2,7 +2,7 @@
 // and the elements of `Tokens`).
 //
 // Exports, each imported by name (`import sema.macro.nodes.read`): `Part`, `Role`, `Child`,
-// `Node`, `read`, `Piece`, `pieces`, `UNARY`.
+// `Node`, `read`, `Piece`, `pieces`.
 //
 // Code is held as text (`sema.macro.code`).  `read` parses it as the form its type names, on the
 // parser's stack segment, and answers the byte ranges of the node's parts, so the caller slices the
@@ -24,13 +24,11 @@ import syntax.parser.PARSE_STACK
 import syntax.token.TokenKind
 import syntax.tree.Node as SyntaxNode
 import syntax.tree.NodeKind
+import syntax.tree.ServedNodeKind
 import syntax.tree.Syntax
+import syntax.view.FieldView
 import syntax.view.PairView
 import types.key.CodeKind
-
-/// The `NodeKind` the prefix operations (`-x`, `not x`, `~x`, `&x`, `&mut x`, `*x`) are reported as:
-/// one past the last variant of the syntax's, where `sema.builtin.meta_types` serves it.
-pub const UNARY: usize = NodeKind.variants.len
 
 /// A range of the code's bytes.
 pub const Part = struct {
@@ -105,9 +103,14 @@ fn read_here(ctx: &Ctx, alloc: Allocator, text: []u8, fragment: Fragment) Stop!N
     defer tree.deinit()
     let syn = Syntax { tree: &tree, bytes: text }
     let Some(item) = tree.items().get(0) else {
-        return Ok(Node { syntax: .Error, kind: NodeKind.Error as usize, op: None, children: &[] })
+        return Ok(Node {
+            syntax: .Error,
+            kind: ServedNodeKind.ExprStmt as usize,
+            op: None,
+            children: &[],
+        })
     }
-    node_of(&syn, declared(&syn, item.root), alloc)
+    node_of(&syn, declared(&syn, item.root), fragment, alloc)
 }
 
 // The declaration under the attributes and visibility written before it: `pub fn f` and
@@ -128,7 +131,7 @@ fn declared(syn: &Syntax, root: SyntaxNode) SyntaxNode {
 }
 
 // The node `root` and its children's ranges.
-fn node_of(syn: &Syntax, root: SyntaxNode, alloc: Allocator) Stop!Node {
+fn node_of(syn: &Syntax, root: SyntaxNode, fragment: Fragment, alloc: Allocator) Stop!Node {
     let kind = syn.kind(root)
     var children = List(Child).init(alloc)
     errdefer children.deinit()
@@ -142,16 +145,116 @@ fn node_of(syn: &Syntax, root: SyntaxNode, alloc: Allocator) Stop!Node {
             let span = syn.token_span(pair.op_token())
             Some(Part { lo: span.lo, hi: span.hi })
         },
-        None => None,
+        None => match FieldView.from(*syn, root) {
+            Some(field) => {
+                let span = syn.token_span(field.name())
+                Some(Part { lo: span.lo, hi: span.hi })
+            },
+            None => match kind {
+                .Name |
+                    .IntLit |
+                    .FloatLit |
+                    .StrLit |
+                    .RawStrLit |
+                    .HexLit |
+                    .CharLit |
+                    .ByteLit |
+                    .BoolLit |
+                    .NullLit => {
+                    let span = syn.span(root)
+                    Some(Part { lo: span.lo, hi: span.hi })
+                },
+                _ => None,
+            },
+        },
     }
-    Ok(Node { syntax: kind, kind: served_kind(kind), op, children: children.leak() })
+    Ok(Node { syntax: kind, kind: served_kind(kind, fragment), op, children: children.leak() })
 }
 
 // The index of `kind` in the served `NodeKind`.
-fn served_kind(kind: NodeKind) usize {
+// fmt-allow: too-long-fn dispatch
+fn served_kind(kind: NodeKind, fragment: Fragment) usize {
+    if fragment == .Pattern { return served_pattern_kind(kind) as usize }
+    let out: ServedNodeKind = match kind {
+        .IntLit => .IntLit,
+        .FloatLit => .FloatLit,
+        .StrLit | .RawStrLit | .HexLit => .StrLit,
+        .CharLit | .ByteLit => .CharLit,
+        .BoolLit => .BoolLit,
+        .NullLit => .NullLit,
+        .Name => .Name,
+        .DotName => .DotName,
+        .Field => .Field,
+        .Index => .Index,
+        .Call | .BraceCall => .Call,
+        .BuiltinCall => .BuiltinCall,
+        .Neg | .Not | .BitNot | .Ref | .RefMut => .Unary,
+        .Deref | .PtrMut => if fragment == .Type { .PtrType } else { .Unary },
+        .Try | .Propagate => .Try,
+        .Binary | .Range => .Binary,
+        .As => .Cast,
+        .Is => .Is,
+        .StructLit => .StructLit,
+        .ArrayLit => .ArrayLit,
+        .Tuple => .Tuple,
+        .Paren => .Paren,
+        .Block | .Unsafe => .Block,
+        .If => .If,
+        .Match => .Match,
+        .While => .While,
+        .For => .For,
+        .Loop => .Loop,
+        .Break => .Break,
+        .Continue => .Continue,
+        .Return => .Return,
+        .Closure => .Closure,
+        .Quote => .Quote,
+        .StructType => .StructType,
+        .EnumType => .EnumType,
+        .UnionType => .UnionType,
+        .ArrayType => .ArrayType,
+        .SliceType => .SliceType,
+        .Opt => .OptionalType,
+        .ErrUnion => .ErrorUnionType,
+        .FnType => .FnType,
+        .InterfaceType => .InterfaceType,
+        .Dyn => .DynType,
+        .Let => .Let,
+        .Var => .Var,
+        .Assign => .Assign,
+        .Defer => .Defer,
+        .Errdefer => .ErrDefer,
+        .Const => if fragment == .Stmt { .ConstStmt } else { .ConstDecl },
+        .Fn | .Family => .FnDecl,
+        .Import => .ImportDecl,
+        .ExternBlock => .ExternBlock,
+        .Test | .Bench | .Fuzz => .TestDecl,
+        .Comptime => if fragment == .Item { .ComptimeItem } else { .Block },
+        .Measure => .Measure,
+        _ => .ExprStmt,
+    }
+    out as usize
+}
+
+fn served_pattern_kind(kind: NodeKind) ServedNodeKind {
     match kind {
-        .Neg | .Not | .BitNot | .Ref | .RefMut | .Deref => UNARY,
-        _ => kind as usize,
+        .Underscore => .WildPat,
+        .Name | .VarPat => .BindPat,
+        .IntLit |
+            .FloatLit |
+            .StrLit |
+            .RawStrLit |
+            .HexLit |
+            .CharLit |
+            .ByteLit |
+            .BoolLit |
+            .NullLit => .LitPat,
+        .Range => .RangePat,
+        .Call | .DotName | .Field => .EnumPat,
+        .StructPat | .StructLit => .StructPat,
+        .Tuple => .TuplePat,
+        .OrPat => .OrPat,
+        _ => .WildPat,
     }
 }
 

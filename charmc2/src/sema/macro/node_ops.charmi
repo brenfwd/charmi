@@ -19,6 +19,7 @@ import index.hygiene.Mark
 import jobs.job.Job
 import sema.consteval.frozen.freeze_text
 import sema.macro.code.Code
+import sema.macro.code.CodeBuilder
 import sema.macro.fragment.read_text
 import sema.macro.nodes.Node
 import sema.macro.nodes.Part
@@ -112,6 +113,58 @@ pub fn as_call(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
     some(env, ctx, option, value)
 }
 
+/// `ast.as_field()`: a `?FieldNode` (the type is argument 1): the base, then the field name token.
+pub fn as_field(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
+    let node = node_of(env, ctx, args)?
+    let field_ty = type_arg(env, ctx, args, 1)?
+    let option = option_of(env, ctx, field_ty)?
+    if node.syntax != .Field { return none(env, ctx, option) }
+    let (Some(base), Some(op)) = (node.children.get(0), node.op) else {
+        return none(env, ctx, option)
+    }
+    let code = code_arg(env, ctx, args)?
+    let fields = [
+        part_value(env, ctx, &code, base.part, .Expr)?,
+        part_value(env, ctx, &code, op, .Token)?,
+    ]
+    let value = aggregate(env, ctx, field_ty, fields[..])?
+    some(env, ctx, option, value)
+}
+
+/// `ast.as_ident()`: a `?Token` when `ast` is an identifier.
+pub fn as_ident(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
+    let node = node_of(env, ctx, args)?
+    let tok_ty = env.pool.intern_type(ctx, env.decls, .Code(.Token))?
+    let option = option_of(env, ctx, tok_ty)?
+    if node.syntax != .Name { return none(env, ctx, option) }
+    let code = code_arg(env, ctx, args)?
+    let part = node.op ?? Part { lo: 0, hi: code.text.len.truncate(u32) }
+    some(env, ctx, option, part_value(env, ctx, &code, part, .Token)?)
+}
+
+/// `ast.as_lit()`: a `?Token` when `ast` is a literal.
+pub fn as_lit(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
+    let node = node_of(env, ctx, args)?
+    let tok_ty = env.pool.intern_type(ctx, env.decls, .Code(.Token))?
+    let option = option_of(env, ctx, tok_ty)?
+    let is_lit = match node.syntax {
+        .IntLit |
+            .FloatLit |
+            .StrLit |
+            .RawStrLit |
+            .HexLit |
+            .CharLit |
+            .ByteLit |
+            .BoolLit |
+            .NullLit => true,
+        _ => false,
+    }
+    if not is_lit { return none(env, ctx, option) }
+    let code = code_arg(env, ctx, args)?
+    let part = node.op ?? Part { lo: 0, hi: code.text.len.truncate(u32) }
+    some(env, ctx, option, part_value(env, ctx, &code, part, .Token)?)
+}
+
 /// `ast.children`: a `[]AstChild` (the type is argument 1), one case per child.
 pub fn children(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
     let node = node_of(env, ctx, args)?
@@ -161,6 +214,71 @@ pub fn get(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
     if iv.bits >= (all.len as u128) { return none(env, ctx, option) }
     let Some(piece) = all.get(iv.bits.truncate(usize)) else { return none(env, ctx, option) }
     let value = piece_value(env, ctx, &code, piece, tree_ty, group_ty, delim_ty)?
+    some(env, ctx, option, value)
+}
+
+/// `tokens.push(tt)`: appends a `TokenTree` to `tokens` and returns the new `Tokens`.
+pub fn push_tokens(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
+    let code = code_arg(env, ctx, args)?
+    let tt_val = *(args.get(1) ?? return Err(ctx.bug("meta: tokens.push without element")))
+    let .Case(c) = env.pool.value_key(tt_val) else {
+        return Err(ctx.bug("meta: tokens.push element is not a TokenTree"))
+    }
+    defer var b = CodeBuilder.init(ctx.alloc())
+    b.push_code(&code)?
+    if code.text.len > 0 { b.push_text(" ", Mark.from(0), false, 0)? }
+    if c.index == TOKEN {
+        let tok_val = c.payload ?? return Err(ctx.bug("meta: Token without payload"))
+        let tok_code = thaw(env.pool, ctx, tok_val)?
+        b.push_code(&tok_code)?
+    } else {
+        let grp_val = c.payload ?? return Err(ctx.bug("meta: Group without payload"))
+        let .Aggregate(agg) = env.pool.value_key(grp_val) else {
+            return Err(ctx.bug("meta: Group is not an aggregate"))
+        }
+        let delim_val = *(agg.elems.get(0) ?? return Err(ctx.bug("meta: Group without delim")))
+        let inner_val = *(agg.elems.get(1) ?? return Err(ctx.bug("meta: Group without tokens")))
+        let .Case(d) = env.pool.value_key(delim_val) else {
+            return Err(ctx.bug("meta: Delim is not an enum case"))
+        }
+        let (open, close) = match d.index {
+            0 => ("{", "}"),
+            1 => ("(", ")"),
+            _ => ("[", "]"),
+        }
+        let inner_code = thaw(env.pool, ctx, inner_val)?
+        b.push_text(open, Mark.from(0), false, 0)?
+        if inner_code.text.len > 0 {
+            b.push_text(" ", Mark.from(0), false, 0)?
+            b.push_code(&inner_code)?
+            b.push_text(" ", Mark.from(0), false, 0)?
+        }
+        b.push_text(close, Mark.from(0), false, 0)?
+    }
+    let built = b.finish(false)
+    freeze(env.pool, env.decls, ctx, &built, .Tokens)
+}
+
+/// `tokens.slice(lo, hi)`: `?Tokens` of top-level elements `lo..hi`.
+pub fn slice_tokens(env: &Env, ctx: &Ctx, args: []ValueId) Stop!ValueId {
+    let code = code_arg(env, ctx, args)?
+    let start_val = *(args.get(1) ?? return Err(ctx.bug("meta: tokens.slice without start")))
+    let end_val = *(args.get(2) ?? return Err(ctx.bug("meta: tokens.slice without end")))
+    let (.Int(sv), .Int(ev)) = (env.pool.value_key(start_val), env.pool.value_key(end_val)) else {
+        return Err(ctx.bug("meta: tokens.slice bounds are not integers"))
+    }
+    let tokens_ty = env.pool.intern_type(ctx, env.decls, .Code(.Tokens))?
+    let option = option_of(env, ctx, tokens_ty)?
+    let all = pieces(ctx.alloc(), code.text)?
+    if sv.bits > ev.bits or ev.bits > (all.len as u128) { return none(env, ctx, option) }
+    if sv.bits == ev.bits {
+        let empty = freeze(env.pool, env.decls, ctx, &Code.empty(), .Tokens)?
+        return some(env, ctx, option, empty)
+    }
+    let Some(first) = all.get(sv.bits.truncate(usize)) else { return none(env, ctx, option) }
+    let Some(last) = all.get((ev.bits - 1).truncate(usize)) else { return none(env, ctx, option) }
+    let sliced = code.range(first.part.lo, last.part.hi, false, ctx.alloc())?
+    let value = freeze(env.pool, env.decls, ctx, &sliced, .Tokens)?
     some(env, ctx, option, value)
 }
 

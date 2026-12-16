@@ -507,15 +507,23 @@ fn check_arms_two_pass(
 ) Stop!bool {
     defer var results = List(?CheckedArm).init(heap.page())
     for _ in 0..arms_at.len { results.push(None)? }
-    for pass in 0..2 {
-        for i in 0..arms_at.len {
-            let is_deferred = if i < deferred.len { deferred[i] } else { false }
-            if (pass == 0 and is_deferred) or (pass == 1 and not is_deferred) { continue }
-            let Some(done) = check_one_arm(cx, arms_at[i], ty, want, is_deferred, known)? else {
-                return Ok(false)
-            }
-            if results.get_mut(i) is Some(slot) { *slot = Some(done) }
+    for i in 0..arms_at.len {
+        let is_deferred = if i < deferred.len { deferred[i] } else { false }
+        if is_deferred { continue }
+        let Some(done) = check_one_arm(cx, arms_at[i], ty, want, false, known)? else {
+            return Ok(false)
         }
+        if results.get_mut(i) is Some(slot) { *slot = Some(done) }
+    }
+    if *known is None {
+        if not infer_result_arms(cx, arms_at, ty, want, known, &mut results)? { return Ok(false) }
+    }
+    for i in 0..arms_at.len {
+        if results.get(i) is Some(slot) and *slot is Some(_) { continue }
+        let Some(done) = check_one_arm(cx, arms_at[i], ty, want, true, known)? else {
+            return Ok(false)
+        }
+        if results.get_mut(i) is Some(slot) { *slot = Some(done) }
     }
     for item in results.as_slice() {
         let Some(done) = item else { return Ok(false) }
@@ -524,6 +532,56 @@ fn check_arms_two_pass(
         bodies.push(done.body)?
     }
     Ok(true)
+}
+
+fn infer_result_arms(
+    @noescape cx: &mut Cx,
+    arms_at: []Node,
+    ty: TypeId,
+    want: Expect,
+    known: &mut ?TypeId,
+    results: &mut List(?CheckedArm),
+) Stop!bool {
+    var known_ok: ?TypeId = None
+    var known_err: ?TypeId = None
+    for i in 0..arms_at.len {
+        if results.get(i) is Some(slot) and *slot is Some(_) { continue }
+        let Some(body_at) = child_of(cx, arms_at[i], 1) else { return Ok(false) }
+        if has_untyped_result_payload(cx.source().syntax, body_at) { continue }
+        let Some(done) = check_one_arm(cx, arms_at[i], ty, want, true, known)? else {
+            return Ok(false)
+        }
+        record_result_sides(cx, cx.tree().ty(done.body), &mut known_ok, &mut known_err)
+        if results.get_mut(i) is Some(slot) { *slot = Some(done) }
+    }
+    if known_ok is Some(ok_ty) {
+        *known = Some(cx.host().pool.error_union(known_err ?? NEVER, ok_ty)?)
+    }
+    Ok(true)
+}
+
+fn record_result_sides(cx: &Cx, ty: TypeId, known_ok: &mut ?TypeId, known_err: &mut ?TypeId) void {
+    let .ErrorUnion(pair) = cx.pool().type_key(ty) else { return }
+    if *known_ok is None and is_concrete(pair.ok) { *known_ok = Some(pair.ok) }
+    if *known_err is None and is_concrete(pair.err) { *known_err = Some(pair.err) }
+}
+
+fn has_untyped_result_payload(syn: Syntax, at: Node) bool {
+    var tail = at
+    if syn.kind(at) == .Block {
+        var each = syn.children(at)
+        while each.next() is Some(child) { tail = child }
+    }
+    if not is_bare_result(syn, tail) { return false }
+    let Some(arg) = syn.child(tail, 1) else { return false }
+    let kind = syn.kind(arg)
+    if kind != .IntLit and kind != .FloatLit { return false }
+    let text = syn.token_text(syn.main_token(arg))
+    for b in text {
+        if kind == .IntLit and (b == b'i' or b == b'u') { return false }
+        if kind == .FloatLit and b == b'f' { return false }
+    }
+    true
 }
 
 // Whether `ty` is a type an arm can hand its siblings: not a failure, a diverging arm or a literal.
@@ -689,7 +747,10 @@ fn fixed_type(cx: &Cx, bodies: []NodeId) Stop!Fixed {
             target = Some(ty)
         }
     }
-    if target is Some(ty) { return Ok(.Known(ty)) }
+    if target is Some(ty) {
+        if number is Some(_) and cx.pool().type_key(ty) is .Range(r) { return Ok(.Known(r.of)) }
+        return Ok(.Known(ty))
+    }
     Ok(
         match number {
             Some(COMPTIME_INT) => .Known(I32),
@@ -703,6 +764,8 @@ fn fixed_type(cx: &Cx, bodies: []NodeId) Stop!Fixed {
 fn join_arm_types(cx: &Cx, a: TypeId, b: TypeId) Stop!TypeId {
     if a == b { return Ok(a) }
     let pool = cx.pool()
+    if pool.type_key(a) is .Range(r) { return Ok(r.of) }
+    if pool.type_key(b) is .Range(r) { return Ok(r.of) }
     let Some((a_elem, a_mut)) = array_ref_or_slice(pool, a) else { return Ok(a) }
     let Some((b_elem, b_mut)) = array_ref_or_slice(pool, b) else { return Ok(a) }
     if a_elem != b_elem or a_mut or b_mut { return Ok(a) }
