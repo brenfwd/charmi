@@ -24,6 +24,7 @@ OUT_DIR = os.path.join(ROOT, "build", "next")
 BINARY = os.path.join(OUT_DIR, "charmc")
 RESULTS = os.path.join(OUT_DIR, "corpus.json")
 CHECKS = ("layers.py", "clean.py", "foundations.py", "sizes.py", "workarounds.py", "tables.py", "fallbacks.py", "patterns.py", "encodings.py", "testonly.py", "pinned_deps.py")
+SOURCE_CHECKS = ("clones.py", "magic_numbers.py")  # under tools/, given the source directory
 USAGE = "usage: ./x next check | build | test [DIR...] | corpus [-k PATTERN]... [-j N] | lint | fmt [--write]"
 
 ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
@@ -138,9 +139,10 @@ def cmd_fmt(argv: list[str]) -> int:
 
 def cmd_lint(argv: list[str]) -> int:
     """The tests that need no compiler: layering, clean room, `unsafe` only in the foundations, file sizes, test-only
-    modules named `*_test`, no silent fallback on a lookup that cannot miss, and the table, pattern and encoding
-    lints."""
+    modules named `*_test`, no silent fallback on a lookup that cannot miss, the table, pattern and encoding
+    lints, and the source checks (duplicated code, magic numbers)."""
     failed = [name for name in CHECKS if run([sys.executable, os.path.join(PACKAGE, "tests", name), *argv]) != 0]
+    failed += [name for name in SOURCE_CHECKS if run([sys.executable, os.path.join(ROOT, "tools", name), SOURCES]) != 0]
     print("x next lint: " + ("FAILED: " + ", ".join(failed) if failed else "ok"))
     return 1 if failed else 0
 
