@@ -124,17 +124,27 @@ fn number_of(ctx: &Ctx, s: &Scope, v: Value) Stop!u32 {
     }
 }
 
-// Appends `v` relative to the instruction numbered `at`.
-fn push_value(ctx: &Ctx, s: &Scope, v: Value, at: u32, fields: &mut List(u64)) Stop!void {
+const I32_BITS: u32 = 32
+const ALLOCA_EXPLICIT_TYPE_BIT: u64 = 1 << 6
+const FAILURE_ORDER_MASK: u32 = 0xff
+const WEAK_FLAG_BIT: u32 = 0x100
+
+// Appends `v` relative to the instruction numbered `at`, returning `v`'s number.
+fn push_relative(ctx: &Ctx, s: &Scope, v: Value, at: u32, fields: &mut List(u64)) Stop!u32 {
     let n = number_of(ctx, s, v)?
     fields.push((at -% n) as u64)?
+    Ok(n)
+}
+
+// Appends `v` relative to the instruction numbered `at`.
+fn push_value(ctx: &Ctx, s: &Scope, v: Value, at: u32, fields: &mut List(u64)) Stop!void {
+    _ = push_relative(ctx, s, v, at, fields)?
     Ok()
 }
 
 // Appends `v` relative to `at`, and its type when it is defined at or after `at`.
 fn push_typed(ctx: &Ctx, s: &Scope, v: Value, at: u32, fields: &mut List(u64)) Stop!void {
-    let n = number_of(ctx, s, v)?
-    fields.push((at -% n) as u64)?
+    let n = push_relative(ctx, s, v, at, fields)?
     if n >= at {
         let ty = match v {
             .Inst(i) => (s.body.insts.get(i as usize)
@@ -146,6 +156,28 @@ fn push_typed(ctx: &Ctx, s: &Scope, v: Value, at: u32, fields: &mut List(u64)) S
         fields.push(ty.raw() as u64)?
     }
     Ok()
+}
+
+fn push_op(
+    ctx: &Ctx,
+    s: &Scope,
+    ops: []Value,
+    k: usize,
+    at: u32,
+    fields: &mut List(u64),
+) Stop!void {
+    push_value(ctx, s, nth(ctx, ops, k)?, at, fields)
+}
+
+fn push_typed_op(
+    ctx: &Ctx,
+    s: &Scope,
+    ops: []Value,
+    k: usize,
+    at: u32,
+    fields: &mut List(u64),
+) Stop!void {
+    push_typed(ctx, s, nth(ctx, ops, k)?, at, fields)
 }
 
 // Operand `k` of `ops`.
@@ -189,13 +221,14 @@ fn memory_record(
     match inst.op {
         .Alloca => {
             let count = number_of(ctx, s, nth(ctx, ops, 0)?)?
-            let i32 = s.m.find_int(ctx, 32)? ?? return Err(ctx.bug("bitcode: no i32 for an alloca"))
+            let i32 = s.m.find_int(ctx, I32_BITS)?
+                ?? return Err(ctx.bug("bitcode: no i32 for an alloca"))
             // The alignment, and bit 6: the type given is the allocated type, not a pointer.
             fields.extend_from_slice(&[
                 inst.extra as u64,
                 i32.raw() as u64,
                 count as u64,
-                align(inst.sub) | (1 << 6),
+                align(inst.sub) | ALLOCA_EXPLICIT_TYPE_BIT,
             ])?
             Ok(codes.INST_ALLOCA)
         },
@@ -253,8 +286,8 @@ fn value_record(
             Ok(codes.INST_CAST)
         },
         .Select => {
-            push_value(ctx, s, nth(ctx, ops, 2)?, at, fields)?
-            push_typed(ctx, s, nth(ctx, ops, 0)?, at, fields)?
+            push_op(ctx, s, ops, 2, at, fields)?
+            push_typed_op(ctx, s, ops, 0, at, fields)?
             Ok(codes.INST_VSELECT)
         },
         _ => Ok(codes.INST_FREEZE),
@@ -270,20 +303,20 @@ fn part_record(
     at: u32,
     fields: &mut List(u64),
 ) Stop!u32 {
-    push_typed(ctx, s, nth(ctx, ops, 0)?, at, fields)?
+    push_typed_op(ctx, s, ops, 0, at, fields)?
     match inst.op {
         .ExtractElement => {
-            push_typed(ctx, s, nth(ctx, ops, 1)?, at, fields)?
+            push_typed_op(ctx, s, ops, 1, at, fields)?
             Ok(codes.INST_EXTRACTELT)
         },
         .InsertElement => {
-            push_value(ctx, s, nth(ctx, ops, 1)?, at, fields)?
-            push_typed(ctx, s, nth(ctx, ops, 2)?, at, fields)?
+            push_op(ctx, s, ops, 1, at, fields)?
+            push_typed_op(ctx, s, ops, 2, at, fields)?
             Ok(codes.INST_INSERTELT)
         },
         .Shuffle => {
-            push_value(ctx, s, nth(ctx, ops, 1)?, at, fields)?
-            push_value(ctx, s, nth(ctx, ops, 2)?, at, fields)?
+            push_op(ctx, s, ops, 1, at, fields)?
+            push_op(ctx, s, ops, 2, at, fields)?
             Ok(codes.INST_SHUFFLEVEC)
         },
         .ExtractValue => {
@@ -291,7 +324,7 @@ fn part_record(
             Ok(codes.INST_EXTRACTVAL)
         },
         _ => {
-            push_typed(ctx, s, nth(ctx, ops, 1)?, at, fields)?
+            push_typed_op(ctx, s, ops, 1, at, fields)?
             fields.push(inst.extra as u64)?
             Ok(codes.INST_INSERTVAL)
         },
@@ -323,8 +356,8 @@ fn atomic_record(
             push_typed(ctx, s, nth(ctx, ops, 0)?, at, fields)?
             push_typed(ctx, s, nth(ctx, ops, 1)?, at, fields)?
             push_value(ctx, s, nth(ctx, ops, 2)?, at, fields)?
-            let failure = (inst.aux & 0xff) as u64
-            let weak = if inst.aux & 0x100 != 0 { 1u64 } else { 0 }
+            let failure = (inst.aux & FAILURE_ORDER_MASK) as u64
+            let weak = if inst.aux & WEAK_FLAG_BIT != 0 { 1u64 } else { 0 }
             fields.extend_from_slice(&[
                 0,
                 inst.flags as u64,

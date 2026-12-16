@@ -14,6 +14,7 @@ import base.decl.DeclId
 import base.stop.Stop
 import sema.decl.provide.provide
 import sema.queries.host.Host
+import sema.queries.items.ItemSource
 import sema.queries.key.DeclKey
 import sema.queries.key.TypeKey
 import sema.queries.kit_test.Parsed
@@ -60,8 +61,7 @@ const Corpus = struct {
     }
 }
 
-fn load(env: &Env) !Corpus {
-    let alloc = env.allocator()
+fn load(env: &Env, alloc: Allocator) !Corpus {
     defer var paths = Paths.init(alloc)
     walk(env.fs(), alloc, &STD, &mut paths)?
     var corpus = Corpus {
@@ -83,18 +83,20 @@ fn load(env: &Env) !Corpus {
     Ok(corpus)
 }
 
-// The sources of `corpus`, viewing its bytes.
-fn sources(alloc: Allocator, corpus: &Corpus) Stop!List(Source) {
-    var out = List(Source).init(alloc)
-    errdefer out.deinit()
-    let all = corpus.bytes.as_slice()
-    for (name_lo, name_hi, text_lo, text_hi) in corpus.ranges.as_slice() {
-        out.push(Source {
-            module: all.slice(name_lo, name_hi) ?? "",
-            text: all.slice(text_lo, text_hi) ?? ""
+// Every file of std as `Source`s backed by `a`.
+fn std_sources(env: &Env, a: Allocator) ![]Source {
+    let Corpus { bytes: byte_list, ranges } = load(env, a)?
+    defer ranges.deinit()
+    let bytes = byte_list.leak()
+    var listed = List(Source).init(a)
+    errdefer listed.deinit()
+    for (name_lo, name_hi, text_lo, text_hi) in ranges.as_slice() {
+        listed.push(Source {
+            module: bytes.slice(name_lo, name_hi) ?? "",
+            text: bytes.slice(text_lo, text_hi) ?? "",
         })?
     }
-    Ok(out)
+    Ok(listed.leak())
 }
 
 // One pass to `depth` over `modules`, on a fresh engine.
@@ -166,56 +168,71 @@ fn print_counts(env: &Env, modules: usize, counts: Counts) void {
     )
 }
 
-// The benches repeat their setup: a `measure` block is written in its `bench`, and the setup's
-// tables borrow one another.
-
 bench "module_items of std" (env: &Env) {
-    let alloc = env.allocator()
-    defer let corpus = load(env)?
-    defer var listed = sources(alloc, &corpus)?
-    defer let base = Kit.init(alloc)?
-    defer let parsed = Parsed.init(alloc, &base, listed.as_slice())?
-    defer let session = Session.init(alloc, &base, &parsed)?
-    defer let items = session.items(alloc, &base, &parsed)?
-    let host = session.host(&base, &parsed, &items)
-    defer var modules = List(DeclId).init(alloc)
-    for source in listed.as_slice() { modules.push(Session.decl(&base, source.module)?)? }
-    print_counts(env, modules.len(), pass(alloc, &base, &host, modules.as_slice(), .Items)?)
-    measure {
-        _ = bench.keep(pass(alloc, &base, &host, modules.as_slice(), .Items)?)
-    }
+    defer let b = Kit.init(env.allocator())?
+    defer let s = StdBench.init(env, &b, .Items)?
+    measure { _ = bench.keep(s.run(&b)?) }
+}
+
+fn bench_modules(
+    env: &Env,
+    alloc: Allocator,
+    base: &Kit,
+    host: &Host,
+    listed: []Source,
+    mode: Depth,
+) Stop!List(DeclId) {
+    var modules = List(DeclId).init(alloc)
+    errdefer modules.deinit()
+    for source in listed { modules.push(Session.decl(base, source.module)?)? }
+    print_counts(env, modules.len(), pass(alloc, base, host, modules.as_slice(), mode)?)
+    Ok(modules)
 }
 
 bench "signatures of std" (env: &Env) {
-    let alloc = env.allocator()
-    defer let corpus = load(env)?
-    defer var listed = sources(alloc, &corpus)?
-    defer let base = Kit.init(alloc)?
-    defer let parsed = Parsed.init(alloc, &base, listed.as_slice())?
-    defer let session = Session.init(alloc, &base, &parsed)?
-    defer let items = session.items(alloc, &base, &parsed)?
-    let host = session.host(&base, &parsed, &items)
-    defer var modules = List(DeclId).init(alloc)
-    for source in listed.as_slice() { modules.push(Session.decl(&base, source.module)?)? }
-    print_counts(env, modules.len(), pass(alloc, &base, &host, modules.as_slice(), .Signatures)?)
-    measure {
-        _ = bench.keep(pass(alloc, &base, &host, modules.as_slice(), .Signatures)?)
+    defer let b = Kit.init(env.allocator())?
+    defer let s = StdBench.init(env, &b, .Signatures)?
+    measure { _ = bench.keep(s.run(&b)?) }
+}
+
+const StdBench = linear struct {
+    alloc: Allocator,
+    mode: Depth,
+    parsed: Parsed,
+    session: Session,
+    items: ItemSource,
+    modules: List(DeclId),
+
+    fn init(env: &Env, base: &Kit, mode: Depth) !StdBench {
+        let alloc = env.allocator()
+        let listed = std_sources(env, alloc)?
+        var parsed = Parsed.init(alloc, base, listed)?
+        errdefer parsed.deinit()
+        var session = Session.init(alloc, base, &parsed)?
+        errdefer session.deinit()
+        var items = session.items(alloc, base, &parsed)?
+        errdefer items.deinit()
+        let host = session.host(base, &parsed, &items)
+        let modules = bench_modules(env, alloc, base, &host, listed, mode)?
+        Ok(StdBench { alloc, mode, parsed, session, items, modules })
+    }
+
+    fn deinit(self: StdBench) void {
+        let StdBench { alloc: _, mode: _, parsed, session, items, modules } = self
+        modules.deinit()
+        items.deinit()
+        session.deinit()
+        parsed.deinit()
+    }
+
+    fn run(self: &StdBench, base: &Kit) Stop!Counts {
+        let h = self.session.host(base, &self.parsed, &self.items)
+        pass(self.alloc, base, &h, self.modules.as_slice(), self.mode)
     }
 }
 
 bench "types of std" (env: &Env) {
-    let alloc = env.allocator()
-    defer let corpus = load(env)?
-    defer var listed = sources(alloc, &corpus)?
-    defer let base = Kit.init(alloc)?
-    defer let parsed = Parsed.init(alloc, &base, listed.as_slice())?
-    defer let session = Session.init(alloc, &base, &parsed)?
-    defer let items = session.items(alloc, &base, &parsed)?
-    let host = session.host(&base, &parsed, &items)
-    defer var modules = List(DeclId).init(alloc)
-    for source in listed.as_slice() { modules.push(Session.decl(&base, source.module)?)? }
-    print_counts(env, modules.len(), pass(alloc, &base, &host, modules.as_slice(), .Types)?)
-    measure {
-        _ = bench.keep(pass(alloc, &base, &host, modules.as_slice(), .Types)?)
-    }
+    defer let b = Kit.init(env.allocator())?
+    defer let s = StdBench.init(env, &b, .Types)?
+    measure { _ = bench.keep(s.run(&b)?) }
 }

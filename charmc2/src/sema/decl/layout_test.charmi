@@ -29,7 +29,6 @@ import sema.resolve.provide.provide as provide_resolve
 import sema.tyexpr.declared.declared_type
 import sema.tyexpr.stand_in_test.provide_const_value
 import std.str
-import std.testing
 import types.classify.Types
 import types.facts.Table
 import types.key.TypeId
@@ -105,22 +104,38 @@ fn with_engine() Stop!Engine(Host) {
     Ok(engine)
 }
 
-test "layout_of answers what Layouts.layout answers, for scalars, aggregates, enums, options and niches" (
+fn expect_eq_stop(comptime T: type, want: T, got: T) Stop!void {
+    if want != got { return Err(.Bug) }
+    Ok()
+}
+
+fn run_layout_test(
     alloc: Allocator,
-) {
+    text: []u8,
+    comptime F: fn(&Kit, &Host, &mut Engine(Host)) Stop!void,
+    body: F,
+) Stop!void {
     defer let base = Kit.init(alloc)?
-    defer let parsed = Parsed.init(alloc, &base, &[Source { module: "app.main", text: MIXED }])?
+    defer let parsed = Parsed.init(alloc, &base, &[Source { module: "app.main", text }])?
     defer let session = Session.init(alloc, &base, &parsed)?
     defer let items = session.items(alloc, &base, &parsed)?
     let host = session.host(&base, &parsed, &items)
     defer var engine = with_engine()?
-    defer var entries = List(DeclId).init(alloc)
-    for name in NAMES { entries.push(declaration(alloc, &base, name)?)? }
-    let wanted = entries.as_slice()
-    let agreeing = run(usize, alloc, &base, &engine, &host, fn |wanted| (db) Stop!usize {
-        compare(db, wanted)
+    body(&base, &host, &mut engine)
+}
+
+test "layout_of answers what Layouts.layout answers, for scalars, aggregates, enums, options and niches" (
+    alloc: Allocator,
+) {
+    run_layout_test(alloc, MIXED, fn |alloc| (base, host, engine) Stop!void {
+        defer var entries = List(DeclId).init(alloc)
+        for name in NAMES { entries.push(declaration(alloc, base, name)?)? }
+        let wanted = entries.as_slice()
+        let agreeing = run(usize, alloc, base, engine, host, fn |wanted| (db) Stop!usize {
+            compare(db, wanted)
+        })?
+        expect_eq_stop(usize, NAMES.len, agreeing)
     })?
-    testing.expect_eq(NAMES.len, agreeing)?
 }
 
 // The declaration of the constant `name` of `app.main`.
@@ -170,59 +185,48 @@ test "a chain of nested types costs one layout compute per type, and none the se
     alloc: Allocator,
 ) {
     defer let text = chain_text(alloc, CHAIN)?
-    defer let base = Kit.init(alloc)?
-    defer let parsed = Parsed.init(alloc, &base, &[
-        Source {
-            module: "app.main",
-            text: text.as_slice()
+    run_layout_test(alloc, text.as_slice(), fn |alloc| (base, host, engine) Stop!void {
+        defer var entries = List(DeclId).init(alloc)
+        var digits: [20]u8 = [0] ** 20
+        for k in 0..CHAIN + 1 {
+            defer var name = List(u8).init(alloc)
+            name.push(b'S')?
+            name.extend_from_slice(str.fmt_u64(&mut digits, k as u64))?
+            entries.push(declaration(alloc, base, name.as_slice())?)?
         }
-    ])?
-    defer let session = Session.init(alloc, &base, &parsed)?
-    defer let items = session.items(alloc, &base, &parsed)?
-    let host = session.host(&base, &parsed, &items)
-    defer var engine = with_engine()?
-    defer var entries = List(DeclId).init(alloc)
-    var digits: [20]u8 = [0] ** 20
-    for k in 0..CHAIN + 1 {
-        defer var name = List(u8).init(alloc)
-        name.push(b'S')?
-        name.extend_from_slice(str.fmt_u64(&mut digits, k as u64))?
-        entries.push(declaration(alloc, &base, name.as_slice())?)?
-    }
-    let wanted = entries.as_slice()
-    run(void, alloc, &base, &engine, &host, fn |wanted| (db) Stop!void { know_types(db, wanted) })?
-    let known = engine.stats().computed
-    // Outermost first: every part is asked for through the query, once.
-    let outer = wanted.get(CHAIN) ?? return Err(.Bug)
-    let size = run(usize, alloc, &base, &engine, &host, fn |outer| (db) Stop!usize {
-        ask_layout(db, *outer)
+        let wanted = entries.as_slice()
+        run(void, alloc, base, engine, host, fn |wanted| (db) Stop!void {
+            know_types(db, wanted)
+        })?
+        let known = engine.stats().computed
+        // Outermost first: every part is asked for through the query, once.
+        let outer = wanted.get(CHAIN) ?? return Err(.Bug)
+        let size = run(usize, alloc, base, engine, host, fn |outer| (db) Stop!usize {
+            ask_layout(db, *outer)
+        })?
+        expect_eq_stop(u64, (CHAIN + 1) as u64, engine.stats().computed - known)?
+        // Each level adds a `u8` to a 4-aligned struct: 4 bytes more.
+        expect_eq_stop(usize, 4 * (CHAIN + 1), size)?
+        let again = engine.stats().computed
+        run(usize, alloc, base, engine, host, fn |wanted| (db) Stop!usize {
+            ask_layout(db, *(wanted.get(0) ?? return Err(.Bug)))
+        })?
+        expect_eq_stop(u64, again, engine.stats().computed)
     })?
-    testing.expect_eq((CHAIN + 1) as u64, engine.stats().computed - known)?
-    // Each level adds a `u8` to a 4-aligned struct: 4 bytes more.
-    testing.expect_eq(4 * (CHAIN + 1), size)?
-    let again = engine.stats().computed
-    run(usize, alloc, &base, &engine, &host, fn |wanted| (db) Stop!usize {
-        ask_layout(db, *(wanted.get(0) ?? return Err(.Bug)))
-    })?
-    testing.expect_eq(again, engine.stats().computed)?
 }
 
 test "a type on a cycle gets an answer: the query is cycle-safe" (alloc: Allocator) {
     let text: []u8 = "const A = struct { x: i32, b: B }\nconst B = struct { a: ?A }\n"
-    defer let base = Kit.init(alloc)?
-    defer let parsed = Parsed.init(alloc, &base, &[Source { module: "app.main", text }])?
-    defer let session = Session.init(alloc, &base, &parsed)?
-    defer let items = session.items(alloc, &base, &parsed)?
-    let host = session.host(&base, &parsed, &items)
-    defer var engine = with_engine()?
-    let a = declaration(alloc, &base, "A")?
-    let b = declaration(alloc, &base, "B")?
-    let sizes = run((usize, usize), alloc, &base, &engine, &host, fn |a, b| (db) Stop!(
-        usize,
-        usize,
-    ) {
-        Ok((ask_layout(db, a)?, ask_layout(db, b)?))
+    run_layout_test(alloc, text, fn |alloc| (base, host, engine) Stop!void {
+        let a = declaration(alloc, base, "A")?
+        let b = declaration(alloc, base, "B")?
+        let sizes = run((usize, usize), alloc, base, engine, host, fn |a, b| (db) Stop!(
+            usize,
+            usize,
+        ) {
+            Ok((ask_layout(db, a)?, ask_layout(db, b)?))
+        })?
+        let (from_a, from_b) = sizes
+        expect_eq_stop(usize, from_a, from_b)
     })?
-    let (from_a, from_b) = sizes
-    testing.expect_eq(from_a, from_b)?
 }

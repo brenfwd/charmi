@@ -114,32 +114,61 @@ test "a check reports what the stand-in finds, in source order" (alloc: Allocato
     testing.expect(mem.index_of_slice(u8, text, "src/util.charmi:3:1") is Some(_))?
 }
 
+fn test_pool(alloc: Allocator, threads: u32, base: &Base, clock: &time.Clock) Stop!Pool {
+    Pool.init(alloc, Config.for_threads(threads), &base.symbols, &base.cancel, clock, None)
+}
+
+fn want(ok: bool) Stop!void {
+    if not ok { return Err(.Bug) }
+    Ok()
+}
+
+fn want_eq(comptime T: type, a: T, b: T) Stop!void {
+    if a != b { return Err(.Bug) }
+    Ok()
+}
+
+fn with_loaded_session(
+    alloc: Allocator,
+    threads: u32,
+    inputs: &Inputs,
+    loader: &EditableFiles,
+    body: fn(Allocator, &mut Session, &mut Pool, &EditableFiles, &Base, &Inputs) Stop!void,
+) Stop!void {
+    defer let base = Base.init()?
+    defer let clock = time.manual_clock()
+    defer var pool = test_pool(alloc, threads, &base, &clock)?
+    let cache = NullCache.init()
+    var session = open_session(alloc, &base, inputs, &mut pool, loader, &cache)?
+    defer session.deinit()
+    body(alloc, &mut session, &mut pool, loader, &base, inputs)
+}
+
+fn with_session(
+    alloc: Allocator,
+    threads: u32,
+    extra: ?[]u8,
+    body: fn(Allocator, &mut Session, &mut Pool, &EditableFiles, &Base, &Inputs) Stop!void,
+) Stop!void {
+    defer let loader = EditableFiles.init(alloc)?
+    if extra is Some(text) { loader.put("src/extra.charmi", text)? }
+    defer let fixture = Fixture.init(alloc)?
+    let inputs = fixture.inputs()
+    with_loaded_session(alloc, threads, &inputs, &loader, body)
+}
+
 test "a file with a syntax error makes the session syntax_failed until it is fixed" (
     alloc: Allocator,
 ) {
-    defer let loader = EditableFiles.init(alloc)?
-    defer let fixture = Fixture.init(alloc)?
-    let inputs = fixture.inputs()
-    defer let base = Base.init()?
-    defer let clock = time.manual_clock()
-    defer var pool = Pool.init(
-        alloc,
-        Config.for_threads(2),
-        &base.symbols,
-        &base.cancel,
-        &clock,
-        None,
-    )?
-    let cache = NullCache.init()
-    var session = open_session(alloc, &base, &inputs, &mut pool, &loader, &cache)?
-    defer session.deinit()
-    testing.expect(not session.syntax_failed())?
-    loader.put("src/util.charmi", "pub fn helper( {\n")?
-    session.update(&mut pool, &loader, &["src/util.charmi"])?
-    testing.expect(session.syntax_failed())?
-    loader.put("src/util.charmi", "pub fn helper() void {}\n")?
-    session.update(&mut pool, &loader, &["src/util.charmi"])?
-    testing.expect(not session.syntax_failed())?
+    with_session(alloc, 2, None, fn (_, session, pool, loader, _, _) {
+        want(not session.syntax_failed())?
+        loader.put("src/util.charmi", "pub fn helper( {\n")?
+        session.update(pool, loader, &["src/util.charmi"])?
+        want(session.syntax_failed())?
+        loader.put("src/util.charmi", "pub fn helper() void {}\n")?
+        session.update(pool, loader, &["src/util.charmi"])?
+        want(not session.syntax_failed())
+    })?
 }
 
 test "the report is the same on 1 and 16 threads" (alloc: Allocator) {
@@ -204,74 +233,48 @@ fn open_session(
 }
 
 test "a revision computes again only the body that was edited" (alloc: Allocator) {
-    defer let loader = EditableFiles.init(alloc)?
-    defer let fixture = Fixture.init(alloc)?
-    let inputs = fixture.inputs()
-    defer let base = Base.init()?
-    defer let clock = time.manual_clock()
-    defer var pool = Pool.init(
-        alloc,
-        Config.for_threads(4),
-        &base.symbols,
-        &base.cancel,
-        &clock,
-        None,
-    )?
-    let cache = NullCache.init()
-    var session = open_session(alloc, &base, &inputs, &mut pool, &loader, &cache)?
-    defer session.deinit()
-    defer var out = List(u8).init(alloc)
-    // Cold: each function's two inputs (head and body) and its `body`.
-    testing.expect_eq(3 * FUNCTIONS, check_into(&mut session, &mut pool, alloc, &mut out)?)?
-    // Counts are the revision's: a second check adds nothing.
-    testing.expect_eq(3 * FUNCTIONS, check_into(&mut session, &mut pool, alloc, &mut out)?)?
-    // A revision with no edit reads every input again (inputs are compared, not trusted) and
-    // computes no `body`.
-    session.update(&mut pool, &loader, &[])?
-    testing.expect_eq(2 * FUNCTIONS, check_into(&mut session, &mut pool, alloc, &mut out)?)?
-    loader.put(
-        "src/util.charmi",
-        "pub fn helper() void {}\n\npub fn bad_two() void {}\n\nfn three() i32 { 4 }\n",
-    )?
-    session.update(&mut pool, &loader, &["src/util.charmi"])?
-    // The inputs again, and the `body` of `three` alone.
-    testing.expect_eq(2 * FUNCTIONS + 1, check_into(&mut session, &mut pool, alloc, &mut out)?)?
+    with_session(alloc, 4, None, fn (alloc, session, pool, loader, _, _) {
+        defer var out = List(u8).init(alloc)
+        // Cold: each function's two inputs (head and body) and its `body`.
+        want_eq(u64, 3 * FUNCTIONS, check_into(session, pool, alloc, &mut out)?)?
+        // Counts are the revision's: a second check adds nothing.
+        want_eq(u64, 3 * FUNCTIONS, check_into(session, pool, alloc, &mut out)?)?
+        // A revision with no edit reads every input again (inputs are compared, not trusted) and
+        // computes no `body`.
+        let empty: [][]u8 = &[]
+        session.update(pool, loader, empty)?
+        want_eq(u64, 2 * FUNCTIONS, check_into(session, pool, alloc, &mut out)?)?
+        loader.put(
+            "src/util.charmi",
+            "pub fn helper() void {}\n\npub fn bad_two() void {}\n\nfn three() i32 { 4 }\n",
+        )?
+        session.update(pool, loader, &["src/util.charmi"])?
+        // The inputs again, and the `body` of `three` alone.
+        want_eq(u64, 2 * FUNCTIONS + 1, check_into(session, pool, alloc, &mut out)?)
+    })?
 }
 
 test "after each of 100 random edits the report is a fresh session's" (alloc: Allocator) {
-    defer let loader = EditableFiles.init(alloc)?
-    defer let fixture = Fixture.init(alloc)?
-    let inputs = fixture.inputs()
-    defer let base = Base.init()?
-    defer let clock = time.manual_clock()
-    defer var pool = Pool.init(
-        alloc,
-        Config.for_threads(4),
-        &base.symbols,
-        &base.cancel,
-        &clock,
-        None,
-    )?
-    let cache = NullCache.init()
-    var session = open_session(alloc, &base, &inputs, &mut pool, &loader, &cache)?
-    defer session.deinit()
-    defer var warm = List(u8).init(alloc)
-    defer var fresh = List(u8).init(alloc)
-    var seed: u64 = 0x9e3779b97f4a7c15
-    for step in 0u32..100 {
-        seed = seed *% 6364136223846793005 +% 1442695040888963407
-        let file = ((seed >> 33) % FILES.len as u64) as usize
-        let text = edit_text(alloc, file, seed >> 40)?
-        let (path, _) = FILES[file]
-        let put = loader.put(path, text.as_slice())
-        text.deinit()
-        put?
-        session.update(&mut pool, &loader, &[path])?
-        _ = check_into(&mut session, &mut pool, alloc, &mut warm)?
-        fresh_beside(alloc, &base, &inputs, &mut pool, &loader, &mut fresh)?
-        testing.expect_eq(step + 1, session.revision())?
-        testing.expect_eq(fresh.as_slice(), warm.as_slice())?
-    }
+    with_session(alloc, 4, None, fn (alloc, session, pool, loader, base, inputs) {
+        defer var warm = List(u8).init(alloc)
+        defer var fresh = List(u8).init(alloc)
+        var seed: u64 = 0x9e3779b97f4a7c15
+        for step in 0u32..100 {
+            seed = seed *% 6364136223846793005 +% 1442695040888963407
+            let file = ((seed >> 33) % FILES.len as u64) as usize
+            let text = edit_text(alloc, file, seed >> 40)?
+            let (path, _) = FILES[file]
+            let put = loader.put(path, text.as_slice())
+            text.deinit()
+            put?
+            session.update(pool, loader, &[path])?
+            _ = check_into(session, pool, alloc, &mut warm)?
+            fresh_beside(alloc, base, inputs, pool, loader, &mut fresh)?
+            want_eq(u32, step + 1, session.revision())?
+            want_eq([]u8, fresh.as_slice(), warm.as_slice())?
+        }
+        Ok()
+    })?
 }
 
 test "a session from a saved table reports the same, and says why it missed one" (
@@ -282,14 +285,7 @@ test "a session from a saved table reports the same, and says why it missed one"
     let inputs = fixture.inputs()
     defer let base = Base.init()?
     defer let clock = time.manual_clock()
-    defer var pool = Pool.init(
-        alloc,
-        Config.for_threads(4),
-        &base.symbols,
-        &base.cancel,
-        &clock,
-        None,
-    )?
+    defer var pool = test_pool(alloc, 4, &base, &clock)?
     defer let cache = MemCache.init(alloc)
     defer var warm = List(u8).init(alloc)
     defer var cold = List(u8).init(alloc)
@@ -320,35 +316,27 @@ test "a session from a saved table reports the same, and says why it missed one"
 test "a root that stops cancels the others; once fixed, the session checks again" (
     alloc: Allocator,
 ) {
-    defer let loader = EditableFiles.init(alloc)?
-    loader.put("src/extra.charmi", "fn alone() void {}\n\nfn broken() void {}\n")?
-    defer let fixture = Fixture.init(alloc)?
-    let inputs = fixture.inputs()
-    defer let base = Base.init()?
-    defer let clock = time.manual_clock()
-    defer var pool = Pool.init(
+    with_session(alloc, 4, Some("fn alone() void {}\n\nfn broken() void {}\n"), fn (
         alloc,
-        Config.for_threads(4),
-        &base.symbols,
-        &base.cancel,
-        &clock,
-        None,
-    )?
-    let cache = NullCache.init()
-    var session = open_session(alloc, &base, &inputs, &mut pool, &loader, &cache)?
-    defer session.deinit()
-    defer var out = List(u8).init(alloc)
-    let stopped = check_into(&mut session, &mut pool, alloc, &mut out)
-    testing.expect(stopped is Err(.Bug))?
-    testing.expect(base.cancelled())?
-    let why: ?StopReason = Session.reason(&pool)
-    testing.expect(why is Some(_))?
-    loader.put("src/extra.charmi", "fn alone() void {}\n")?
-    session.update(&mut pool, &loader, &["src/extra.charmi"])?
-    _ = check_into(&mut session, &mut pool, alloc, &mut out)?
-    defer var fresh = List(u8).init(alloc)
-    fresh_beside(alloc, &base, &inputs, &mut pool, &loader, &mut fresh)?
-    testing.expect_eq(fresh.as_slice(), out.as_slice())?
+        session,
+        pool,
+        loader,
+        base,
+        inputs,
+    ) {
+        defer var out = List(u8).init(alloc)
+        let stopped = check_into(session, pool, alloc, &mut out)
+        want(stopped is Err(.Bug))?
+        want(base.cancelled())?
+        let why: ?StopReason = Session.reason(pool)
+        want(why is Some(_))?
+        loader.put("src/extra.charmi", "fn alone() void {}\n")?
+        session.update(pool, loader, &["src/extra.charmi"])?
+        _ = check_into(session, pool, alloc, &mut out)?
+        defer var fresh = List(u8).init(alloc)
+        fresh_beside(alloc, base, inputs, pool, loader, &mut fresh)?
+        want_eq([]u8, fresh.as_slice(), out.as_slice())
+    })?
 }
 
 // The fixture's files, through a loader that cancels the session when it reads `at`.
@@ -385,14 +373,7 @@ test "an update cancelled while it loads new modules loads them on the next upda
     let inputs = fixture.inputs()
     defer let base = Base.init()?
     defer let clock = time.manual_clock()
-    defer var pool = Pool.init(
-        alloc,
-        Config.for_threads(4),
-        &base.symbols,
-        &base.cancel,
-        &clock,
-        None,
-    )?
+    defer var pool = test_pool(alloc, 4, &base, &clock)?
     let cache = NullCache.init()
     // The session keeps a borrow of every loader it read through.
     let cancelling = CancellingFiles {
@@ -431,21 +412,17 @@ test "a check fails with the first root's real stop, on any number of threads" (
     let inputs = fixture.inputs()
     for threads in [1u32, 4, 16] {
         for _ in 0..5 {
-            defer let base = Base.init()?
-            defer let clock = time.manual_clock()
-            defer var pool = Pool.init(
+            with_loaded_session(alloc, threads, &inputs, &loader, fn (
                 alloc,
-                Config.for_threads(threads),
-                &base.symbols,
-                &base.cancel,
-                &clock,
-                None,
-            )?
-            let cache = NullCache.init()
-            var session = open_session(alloc, &base, &inputs, &mut pool, &loader, &cache)?
-            defer session.deinit()
-            defer var out = List(u8).init(alloc)
-            testing.expect(check_into(&mut session, &mut pool, alloc, &mut out) is Err(.Exhausted))?
+                session,
+                pool,
+                _,
+                _,
+                _,
+            ) {
+                defer var out = List(u8).init(alloc)
+                want(check_into(session, pool, alloc, &mut out) is Err(.Exhausted))
+            })?
         }
     }
 }

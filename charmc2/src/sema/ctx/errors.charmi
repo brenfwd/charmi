@@ -1,0 +1,237 @@
+// sema.ctx.errors: raised-error and callee-flow accounting for `sema.ctx.cx`.
+//
+// Exports: `ErrorLedger`.
+
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.Sym
+import sema.queries.checked.Check
+import sema.queries.checked.ClosureCallee
+import sema.queries.checked.ClosureRaise
+import sema.queries.checked.Shapes
+import sema.queries.checked.no_tree
+import sema.queries.error_set.ErrorMember
+import sema.queries.error_set.ErrorSet
+import sema.queries.error_set.check_item
+import sema.queries.error_set.set_item
+import sema.queries.facts.closure_set_cases
+import sema.queries.facts.closure_set_members
+import sema.queries.facts.set_runs_check
+import sema.queries.host.Host
+import sema.queries.key.Item
+import sema.queries.lookup.Lookup
+import sema.queries.lookup.Meaning
+import sema.queries.lookup.Named
+import sema.queries.member.Member
+import sema.queries.member.MemberKey
+import sema.queries.member.Resolved
+import sema.query.db.Db
+import std.mem.Allocator
+import types.facts.Marks
+import types.facts.Table
+import types.key.TypeId
+
+/// Raised errors and callee flows for one checked item and its closure literals.
+pub const ErrorLedger = linear struct {
+    raised: List(ErrorMember),
+    raised_keys: Set((TypeId, Sym)),
+    callees: List(Item),
+    callee_set: Set(Item),
+    closure_raised: List(ClosureRaise),
+    closure_callees: List(ClosureCallee),
+
+    pub fn init(scratch: Allocator) ErrorLedger {
+        ErrorLedger {
+            raised: List(ErrorMember).init(scratch),
+            raised_keys: Set((TypeId, Sym)).init(scratch),
+            callees: List(Item).init(scratch),
+            callee_set: Set(Item).init(scratch),
+            closure_raised: List(ClosureRaise).init(scratch),
+            closure_callees: List(ClosureCallee).init(scratch),
+        }
+    }
+
+    pub fn deinit(self: ErrorLedger) void {
+        let ErrorLedger {
+            raised,
+            raised_keys,
+            callees,
+            callee_set,
+            closure_raised,
+            closure_callees,
+        } = self
+        raised.deinit()
+        raised_keys.deinit()
+        callees.deinit()
+        callee_set.deinit()
+        closure_raised.deinit()
+        closure_callees.deinit()
+    }
+
+    pub fn named_members(self: &ErrorLedger, owner: ?DeclId, name: Sym) (usize, ?ErrorMember) {
+        var count: usize = 0
+        var first: ?ErrorMember = None
+        if owner is Some(closure) {
+            for held in self.closure_raised.as_slice() {
+                if held.closure != closure or held.variant != name { continue }
+                count += 1
+                if first is None { first = Some(held.member()) }
+            }
+            return (count, first)
+        }
+        for member in self.raised.as_slice() {
+            if member.variant != name { continue }
+            count += 1
+            if first is None { first = Some(member) }
+        }
+        (count, first)
+    }
+
+    pub fn raise(self: &mut ErrorLedger, owner: ?DeclId, member: ErrorMember) Stop!void {
+        if owner is Some(closure) {
+            for held in self.closure_raised.as_slice() {
+                if held.closure == closure and
+                    held.source == member.source and
+                    held.variant == member.variant {
+                    return Ok()
+                }
+            }
+            let ErrorMember { source, variant, payload } = member
+            return Ok(self.closure_raised.push(ClosureRaise { closure, source, variant, payload })?)
+        }
+        if not self.raised_keys.insert((member.source, member.variant))? { return Ok() }
+        Ok(self.raised.push(member)?)
+    }
+
+    pub fn flows_from(self: &mut ErrorLedger, owner: ?DeclId, callee: Item) Stop!void {
+        if owner is Some(closure) {
+            for held in self.closure_callees.as_slice() {
+                if held.closure == closure and held.callee.eql(&callee) { return Ok() }
+            }
+            return Ok(self.closure_callees.push(ClosureCallee { closure, callee })?)
+        }
+        if not self.callee_set.insert(callee)? { return Ok() }
+        Ok(self.callees.push(callee)?)
+    }
+
+    pub fn settle_closure_set(
+        self: &ErrorLedger,
+        queries: &Db(Host),
+        @noescape nominal: &mut Table,
+        set: TypeId,
+        closure: DeclId,
+        temp: Allocator,
+    ) Stop!void {
+        let cases = closure_set_cases(
+            queries,
+            closure,
+            self.closure_raised.as_slice(),
+            self.closure_callees.as_slice(),
+            temp,
+        )?
+        nominal.define(set, .ErrorSet(cases), Marks.PLAIN)
+    }
+
+    pub fn error_set_members(
+        self: &ErrorLedger,
+        queries: &Db(Host),
+        self_item: Item,
+        has_open_set: bool,
+        ty: TypeId,
+        temp: Allocator,
+    ) Stop!?[]ErrorMember {
+        let host = queries.host()
+        let .Nominal(nominal) = host.pool.type_key(ty) else { return Ok(None) }
+        if nominal.kind != .ErrorSet { return Ok(None) }
+        let item = set_item(host, &nominal)?
+        let owner = check_item(host, item)?
+        if owner.eql(&self_item) and not item.eql(&self_item) {
+            if has_open_set { return Ok(None) }
+            let members = closure_set_members(
+                queries,
+                nominal.decl,
+                self.closure_raised.as_slice(),
+                self.closure_callees.as_slice(),
+                temp,
+            )?
+            return Ok(Some(members))
+        }
+        if set_runs_check(queries, item, temp)? { return Ok(None) }
+        Ok(Some(queries.get(ErrorSet, item)?.members))
+    }
+
+    pub fn check_result(
+        @noescape self: &ErrorLedger,
+        keep: Allocator,
+        failed: bool,
+        @noescape shapes: &Shapes,
+        impl_result: ?TypeId,
+    ) Stop!Check {
+        var raised = List(ErrorMember).init(keep)
+        errdefer raised.deinit()
+        for member in self.raised.as_slice() {
+            let ErrorMember { source, variant, payload } = member
+            raised.push(ErrorMember { source, variant, payload })?
+        }
+        var callees = List(Item).init(keep)
+        errdefer callees.deinit()
+        for callee in self.callees.as_slice() {
+            callees.push(
+                match callee {
+                    .Decl(decl) => Item.Decl(decl),
+                    .Instance(instance) => Item.Instance(instance),
+                },
+            )?
+        }
+        let (closures, captures) = shapes.keep(keep)?
+        Ok(Check {
+            raised: raised.leak(),
+            callees: callees.leak(),
+            failed,
+            closures,
+            captures,
+            closure_raised: List(ClosureRaise)
+                .from_slice(keep, self.closure_raised.as_slice())?
+                .leak(),
+            closure_callees: List(ClosureCallee)
+                .from_slice(keep, self.closure_callees.as_slice())?
+                .leak(),
+            impl_result,
+            tree: no_tree()
+        })
+    }
+}
+
+/// Job-local memos of `lookup` and `member` queries for one check.
+pub const Memo = linear struct {
+    lookups: Map(Named, Meaning),
+    members: Map(MemberKey, Resolved),
+
+    pub fn init(scratch: Allocator) Memo {
+        Memo {
+            lookups: Map(Named, Meaning).init(scratch),
+            members: Map(MemberKey, Resolved).init(scratch),
+        }
+    }
+
+    pub fn deinit(self: Memo) void {
+        let Memo { lookups, members } = self
+        lookups.deinit()
+        members.deinit()
+    }
+
+    pub fn lookup(self: &mut Memo, queries: &Db(Host), scope_decl: DeclId, name: Sym) Stop!Meaning {
+        let key = Named { scope: scope_decl, name }
+        if self.lookups.get(&key) is Some(known) { return Ok(*known) }
+        let found = *queries.get(Lookup, key)?
+        self.lookups.insert(key, found)?
+        Ok(found)
+    }
+
+    pub fn member(self: &mut Memo, queries: &Db(Host), key: MemberKey) Stop!Resolved {
+        if self.members.get(&key) is Some(known) { return Ok(*known) }
+        let found = *queries.get(Member, key)?
+        self.members.insert(key, found)?
+        Ok(found)
+    }
+}

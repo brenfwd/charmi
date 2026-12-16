@@ -24,16 +24,12 @@ import sema.decl.written.Written
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
 import sema.queries.key.TypeKey
-import sema.queries.kit_test.Parsed
-import sema.queries.kit_test.Session
 import sema.queries.kit_test.Source
-import sema.queries.kit_test.provide_inputs
-import sema.queries.kit_test.run
+import sema.queries.kit_test.with_session_state
 import sema.queries.module_items.ModuleItems
 import sema.queries.signature.Signature
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
-import sema.query.decl.Limits
 import sema.query.engine.Engine
 import sema.resolve.provide.provide as provide_resolve
 import sema.tyexpr.declared.declared_type
@@ -45,7 +41,6 @@ import std.mem
 import std.str
 import std.testing
 import types.key.TypeId
-import types.kit.Kit
 
 const FIXTURES = @embed_dir("fixtures")
 
@@ -61,32 +56,58 @@ pub const Place = struct {
     pub base: u32,
 }
 
+/// Resolves each `Source.module` in `sources` to its `DeclId`.
+pub fn source_modules(db: &Db(Host), sources: []Source) Stop!List(DeclId) {
+    let host = db.host()
+    var modules = List(DeclId).init(db.ctx().alloc())
+    errdefer modules.deinit()
+    for source in sources {
+        let decl = host.decls.parse_path(source.module, host.symbols)? ?? return Err(.Bug)
+        modules.push(decl)?
+    }
+    Ok(modules)
+}
+
+/// Renders `bytes` using `provide_fn` and `ask_fn` in a fresh `Dumped` session.
+pub fn render_fixture_with(
+    comptime P: fn(&mut Engine(Host)) Stop!void,
+    comptime F: fn(&Db(Host), &mut Dumped, []Source) Stop!void,
+    alloc: Allocator,
+    bytes: []u8,
+    provide_fn: P,
+    ask_fn: F,
+) Stop!List(u8) {
+    defer var sources = split(alloc, bytes)?
+    let source_slice = sources.as_slice()
+    var state = Dumped.init(alloc)
+    errdefer state.deinit()
+    with_session_state(
+        Dumped,
+        alloc,
+        source_slice,
+        &mut state,
+        provide_fn,
+        fn |source_slice, var ask_fn| (db, st) Stop!void { ask_fn(db, st, source_slice) },
+        fn |alloc| (engine, files, st) Stop!void { st.write_diags(alloc, engine, files) },
+    )?
+    Ok(state.into_text())
+}
+
 /// The rendering of the fixture `bytes`.
 pub fn render(alloc: Allocator, bytes: []u8) Stop!List(u8) {
-    defer var sources = split(alloc, bytes)?
-    defer let base = Kit.init(alloc)?
-    defer let parsed = Parsed.init(alloc, &base, sources.as_slice())?
-    defer let session = Session.init(alloc, &base, &parsed)?
-    defer let items = session.items(alloc, &base, &parsed)?
-    let host = session.host(&base, &parsed, &items)
-    defer var engine = Engine(Host).init(Limits {})?
-    provide_inputs(&mut engine)?
-    provide(&mut engine)?
-    provide_resolve(&mut engine)?
-    provide_const_value(&mut engine)?
-    defer var modules = List(DeclId).init(alloc)
-    for source in sources.as_slice() { modules.push(Session.decl(&base, source.module)?)? }
-    let wanted = modules.as_slice()
-    var dumped = Dumped.init()
-    let into = &mut dumped
-    run(void, alloc, &base, &engine, &host, fn |into, wanted| (db) Stop!void {
-        walk(db, into, wanted)
-    })?
-    var out = List(u8).init(alloc)
-    errdefer out.deinit()
-    out.extend_from_slice(dumped.text())?
-    write_diagnostics(alloc, &engine, &parsed.files, dumped.held(), &mut out)?
-    Ok(out)
+    render_fixture_with(
+        alloc,
+        bytes,
+        fn (engine) Stop!void {
+            provide(engine)?
+            provide_resolve(engine)?
+            provide_const_value(engine)
+        },
+        fn (db, st, source_slice) Stop!void {
+            defer var modules = source_modules(db, source_slice)?
+            walk(db, st, modules.as_slice())
+        },
+    )
 }
 
 /// A blank line, then every diagnostic the queries of `engine` reported, sorted by place: a line
@@ -169,54 +190,48 @@ const Rendered = struct {
     into: &mut Dumped,
 }
 
-// The bytes a dump may have, and the declarations it may place.
-const DUMP_BYTES: usize = 65536
-const MAX_PLACES: usize = 512
-
-/// The dump and the places of its declarations, in memory that holds no reference, so that the job
-/// that makes them can hand them back.
-pub const Dumped = struct {
-    bytes: [DUMP_BYTES]u8,
-    len: usize,
-    places: [MAX_PLACES]Place,
-    place_count: usize,
+/// The dump and the places of its declarations.
+pub const Dumped = linear struct {
+    bytes: List(u8),
+    places: List(Place),
 
     /// Nothing dumped, nothing placed.
-    pub fn init() Dumped {
-        Dumped {
-            bytes: [0] ** DUMP_BYTES,
-            len: 0,
-            places: [no_place()] ** MAX_PLACES,
-            place_count: 0
-        }
+    pub fn init(alloc: Allocator) Dumped {
+        Dumped { bytes: List(u8).init(alloc), places: List(Place).init(alloc) }
     }
 
     /// Keeps `text` as the dump.
     pub fn keep(self: &mut Dumped, text: []u8) Stop!void {
-        if text.len > DUMP_BYTES { return Err(.Exhausted) }
-        for (i, b) in text.enumerate() { self.bytes[i] = b }
-        self.len = text.len
-        Ok()
+        self.bytes.extend_from_slice(text)
     }
-
-    /// The dump.
-    pub fn text(self: &Dumped) []u8 { self.bytes.slice(0, self.len) ?? "" }
-
-    /// The places recorded.
-    pub fn held(self: &Dumped) []Place { self.places.slice(0, self.place_count) ?? &[] }
 
     /// Records where a declaration's diagnostics are placed.
     pub fn place(self: &mut Dumped, place: Place) Stop!void {
-        if self.place_count >= MAX_PLACES { return Err(.Exhausted) }
-        self.places[self.place_count] = place
-        self.place_count += 1
-        Ok()
+        self.places.push(place)
     }
-}
 
-// An unused slot of `Dumped.places`.
-fn no_place() Place {
-    Place { key: Fingerprint.from_bytes(&([0] ** 16)), file: FileId.from(0), base: 0 }
+    /// Appends diagnostics for `self.places` to `self.bytes`.
+    pub fn write_diags(
+        self: &mut Dumped,
+        alloc: Allocator,
+        engine: &Engine(Host),
+        files: &Files,
+    ) Stop!void {
+        write_diagnostics(alloc, engine, files, self.places.as_slice(), &mut self.bytes)
+    }
+
+    /// Consumes `self` and returns the rendered text.
+    pub fn into_text(self: Dumped) List(u8) {
+        let Dumped { bytes, places } = self
+        places.deinit()
+        bytes
+    }
+
+    pub fn deinit(self: Dumped) void {
+        let Dumped { bytes, places } = self
+        places.deinit()
+        bytes.deinit()
+    }
 }
 
 fn function(db: &Db(Host), dump: &Dump, rendered: &mut Rendered, decl: DeclId) Stop!void {

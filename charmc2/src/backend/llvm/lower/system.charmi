@@ -21,9 +21,12 @@ import backend.abi.runtime.HEAP_TLS_STRIPE
 import backend.abi.runtime.STACK_LOW
 import backend.abi.runtime.STACK_RESERVE
 import backend.llvm.ir.body.Flags
+import backend.llvm.ir.ids.ConstId
+import backend.llvm.ir.ids.GlobalId
 import backend.llvm.ir.ids.Ty
 import backend.llvm.ir.ids.Value
 import backend.llvm.lower.intrinsics.arg
+import backend.llvm.lower.intrinsics.call_pair_result
 import backend.llvm.lower.intrinsics.result
 import backend.llvm.lower.state.In
 import backend.llvm.lower.state.Lower
@@ -103,15 +106,38 @@ pub fn system_op(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
 fn state(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic, st: State) Stop!void {
     let i8 = l.int(ctx, 8)?
     let ty = l.m.array(ctx, st.bytes, i8)?
-    let g = l.m.global(ctx, st.name, .Variable(ty))?
-    let zero = l.m.zero(ctx, ty)?
+    let g = define_linkonce_global(
+        l,
+        ctx,
+        st.name,
+        ty,
+        l.m.zero(ctx, ty)?,
+        st.align,
+        false,
+        st.thread_local,
+    )?
+    result(l, ctx, x, i, Value.Global(g))
+}
+
+fn define_linkonce_global(
+    l: &mut Lower,
+    ctx: &Ctx,
+    name: []u8,
+    ty: Ty,
+    init: ConstId,
+    align: u32,
+    constant: bool,
+    thread_local: bool,
+) Stop!GlobalId {
+    let g = l.m.global(ctx, name, .Variable(ty))?
     let info = l.m.global_mut(ctx, g)?
     info.linkage = .LinkOnceOdr
     info.hidden = true
-    info.thread_local = st.thread_local
-    info.align = st.align
-    info.init = Some(zero)
-    result(l, ctx, x, i, Value.Global(g))
+    info.constant = constant
+    info.thread_local = thread_local
+    info.align = align
+    info.init = Some(init)
+    Ok(g)
 }
 
 // `bench.keep_addr(p)`: `p` stored with sequentially consistent ordering into a word only this
@@ -154,7 +180,7 @@ fn call_with_pointers(
 }
 
 fn usize_result(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic, n: u128) Stop!void {
-    let t = l.int(ctx, x.s.layouts.target.pointer_bytes() * 8)?
+    let t = l.usize_ty(ctx, x)?
     let v = l.const_int(ctx, t, n)?
     result(l, ctx, x, i, v)
 }
@@ -162,40 +188,37 @@ fn usize_result(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic, n: u128) Stop!v
 // `sys.spawn_addchdir(fa, path)`: the C library's `posix_spawn_file_actions_addchdir`, `_np` on
 // macOS.
 fn spawn_addchdir(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
-    let fa = arg(l, ctx, x, i, 0)?
-    let path = arg(l, ctx, x, i, 1)?
     let name = if x.s.target.os == .Macos {
         "posix_spawn_file_actions_addchdir_np"
     } else {
         "posix_spawn_file_actions_addchdir"
     }
     let ptr = l.m.ptr(ctx)?
-    let i32 = l.int(ctx, 32)?
-    let status = l.call_named(ctx, name, i32, &[ptr, ptr], &[fa, path])?
-    result(l, ctx, x, i, status)
+    let i32 = l.i32_ty(ctx)?
+    call_pair_result(l, ctx, x, i, name, i32, ptr)
 }
 
 // `sys.c_layout()`: the address of the target's six words, a constant every object defines the
 // same; on a target without a C library an object nothing defines.
 fn c_layout(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
     let word = x.s.layouts.target.pointer_bytes()
-    let usize_ty = l.int(ctx, word * 8)?
+    let usize_ty = l.usize_ty(ctx, x)?
     let ty = l.m.array(ctx, 6, usize_ty)?
-    let g = l.m.global(ctx, C_LAYOUT, .Variable(ty))?
     let words = match x.s.target.os {
         .Linux => &LINUX_C_LAYOUT,
         .Macos => &MACOS_C_LAYOUT,
-        .Wasi => return result(l, ctx, x, i, Value.Global(g)),
+        .Wasi => return result(
+            l,
+            ctx,
+            x,
+            i,
+            Value.Global(l.m.global(ctx, C_LAYOUT, .Variable(ty))?),
+        ),
     }
     defer var elems = List(Value).init(ctx.alloc())
     for w in words { elems.push(l.const_int(ctx, usize_ty, w as u128)?)? }
     let init = l.m.aggregate(ctx, ty, elems.as_slice())?
-    let info = l.m.global_mut(ctx, g)?
-    info.linkage = .LinkOnceOdr
-    info.hidden = true
-    info.constant = true
-    info.align = word
-    info.init = Some(init)
+    let g = define_linkonce_global(l, ctx, C_LAYOUT, ty, init, word, true, false)?
     result(l, ctx, x, i, Value.Global(g))
 }
 
@@ -203,7 +226,7 @@ fn c_layout(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
 fn set_stack_low(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
     let lo = arg(l, ctx, x, i, 0)?
     let word = x.s.layouts.target.pointer_bytes()
-    let usize_ty = l.int(ctx, word * 8)?
+    let usize_ty = l.usize_ty(ctx, x)?
     let reserve = l.const_int(ctx, usize_ty, STACK_RESERVE as u128)?
     let limit = l.b.binary(ctx, &mut l.m, .Add, lo, reserve, Flags.NONE)?
     let ptr = l.m.ptr(ctx)?

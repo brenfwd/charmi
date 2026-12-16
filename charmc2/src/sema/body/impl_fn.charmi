@@ -17,21 +17,17 @@ import base.decl.Decls
 import base.stop.Stop
 import diag.diagnostic.Pos
 import diag.diagnostic.formatted_message
+import sema.body.names.fn_type_with_result as build_fn_type
 import sema.body.words.Report
-import sema.body.words.type_text
 import sema.closure.identity.call_shape
 import sema.closure.identity.is_closure_type
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.frames.ImplReturn
+import sema.errset.coerce.lift_error_return
 import sema.errset.lift.find_lift
-import sema.errset.lift.lift_node
-import sema.errset.shape.case_node
-import sema.errset.shape.hidden_local
 import sema.errset.shape.is_inferred_set
-import sema.errset.shape.load_local
 import sema.errset.shape.result_of
-import sema.errset.shape.syntax_of
 import sema.errset.widen.take_in
 import sema.errset.widen.widen_result
 import sema.queries.checked.Checked
@@ -39,15 +35,10 @@ import sema.queries.key.Item
 import sema.queries.signature.FnSig
 import sema.tt.ids.NodeId
 import sema.tt.node.Convert
-import sema.tt.node.Try
 import std.str.fmt
 import syntax.tree.Node
 import types.key.ERROR
-import types.key.ERR_CASE
-import types.key.FnKey
 import types.key.NEVER
-import types.key.OK_CASE
-import types.key.Param
 import types.key.TypeId
 import types.pool.Pool
 
@@ -74,7 +65,7 @@ pub fn convert_impl_return(
     let Some(dst_err) = ret.err_ty else { return Ok(None) }
     let Some(src) = result_of(cx, have) else {
         let unmasked = Expect { ty: Some(ret.display_ty), why: want.why }
-        let Some(at) = syntax_of(cx, node) else { return Ok(Some(cx.made(ERROR, .Error)?)) }
+        let Some(at) = cx.syntax_of(node) else { return Ok(Some(cx.made(ERROR, .Error)?)) }
         return Ok(Some(cx.mismatch(at, have, unmasked)?))
     }
     let Some(settled_result) = settle_type(cx, node, src.ok, &ret)? else {
@@ -86,22 +77,26 @@ pub fn convert_impl_return(
     }
     if not is_inferred_set(cx, dst_err) and not is_inferred_set(cx, src.err) {
         if find_lift(cx, dst_err, src.err)? is Some(lifting) {
-            if syntax_of(cx, node) is Some(at) {
-                let failure = hidden_local(cx, at, src.err)?
-                let error = lift_node(cx, dst_err, lifting, load_local(cx, failure)?)?
-                let wrapped = case_node(cx, settled_result, None, ERR_CASE, Some(error))?
-                let exit = cx.made(NEVER, .Return(Some(wrapped)))?
-                let ok = cx.node(src.ok, at, .Try(Try {
-                    operand: node,
-                    failure: Some(failure),
-                    exit
-                }))?
-                return Ok(Some(case_node(cx, settled_result, None, OK_CASE, Some(ok))?))
+            if cx.syntax_of(node) is Some(at) {
+                return Ok(
+                    Some(
+                        lift_error_return(
+                            cx,
+                            at,
+                            node,
+                            src.ok,
+                            src.err,
+                            dst_err,
+                            settled_result,
+                            lifting,
+                        )?,
+                    ),
+                )
             }
         }
     }
     let unmasked = Expect { ty: Some(ret.display_ty), why: want.why }
-    let Some(at) = syntax_of(cx, node) else { return Ok(Some(cx.made(ERROR, .Error)?)) }
+    let Some(at) = cx.syntax_of(node) else { return Ok(Some(cx.made(ERROR, .Error)?)) }
     Ok(Some(cx.mismatch(at, have, unmasked)?))
 }
 
@@ -136,21 +131,14 @@ pub fn fn_type_with_result(
     sig: &FnSig,
     result: TypeId,
 ) Stop!?TypeId {
-    defer var params = List(Param).init(ctx.alloc())
-    for param in sig.params {
-        if param.is_comptime and not sig.is_macro { return Ok(None) }
-        let Some(ty) = param.ty else { return Ok(None) }
-        params.push(Param { ty, escape: param.escape })?
-    }
-    let key = FnKey { params: params.as_slice(), result, conv: sig.conv, variadic: sig.variadic }
-    Ok(Some(pool.intern_type(ctx, decls, .Fn(key))?))
+    build_fn_type(ctx, decls, pool, sig, result, false)
 }
 
 /// T0002 when an `impl fn` body finishes without ever settling its concrete return type.
 pub fn report_unsettled_impl(@noescape cx: &mut Cx, body_at: Node, fn_ty: TypeId) Stop!void {
     let alloc = cx.scratch()
     let name = own_fn_name(cx)
-    let want = type_text(cx, alloc, fn_ty)?
+    let want = cx.type_text(alloc, fn_ty)?
     let report = Report {
         code: .TypeNotInferred,
         at: cx.pos(body_at),
@@ -187,7 +175,7 @@ fn settle_type(@noescape cx: &mut Cx, node: NodeId, ok_ty: TypeId, ret: &ImplRet
         Some(err_ty) => cx.pool().error_union(err_ty, ok_ty)?,
         None => ok_ty,
     }
-    let settled_at = syntax_of(cx, node)
+    let settled_at = cx.syntax_of(node)
     let frame = cx.body_frame()?
     if frame.impl_ret is Some(held) {
         var next = held
@@ -203,27 +191,15 @@ fn settle_type(@noescape cx: &mut Cx, node: NodeId, ok_ty: TypeId, ret: &ImplRet
 fn matches_impl_fn(@noescape cx: &mut Cx, node: NodeId, ok_ty: TypeId, ret: &ImplReturn) Stop!bool {
     if is_closure_type(cx, ok_ty) {
         let Some(shape) = call_shape(cx, ok_ty)? else { return Ok(false) }
-        if same_fn_sig(cx, shape.call, ret.fn_ty) { return Ok(true) }
+        if cx.same_fn_sig(shape.call, ret.fn_ty) { return Ok(true) }
         report_closure_mismatch(cx, node, shape.call, ret.fn_ty)?
         return Ok(false)
     }
-    if cx.pool().type_key(ok_ty) is .Fn(_) and same_fn_sig(cx, ok_ty, ret.fn_ty) {
+    if cx.pool().type_key(ok_ty) is .Fn(_) and cx.same_fn_sig(ok_ty, ret.fn_ty) {
         return Ok(true)
     }
     report_type_mismatch(cx, node, ok_ty, ret.fn_ty)?
     Ok(false)
-}
-
-// True when `a` and `b` are `fn` types with the same parameter and result types.
-fn same_fn_sig(cx: &Cx, a: TypeId, b: TypeId) bool {
-    let (.Fn(left), .Fn(right)) = (cx.pool().type_key(a), cx.pool().type_key(b)) else {
-        return false
-    }
-    if left.params.len != right.params.len or left.result != right.result { return false }
-    for (i, param) in left.params.enumerate() {
-        if param.ty != right.params[i].ty { return false }
-    }
-    true
 }
 
 // T0001: a closure literal whose signature does not match `impl fn(..)`.
@@ -233,30 +209,27 @@ fn report_closure_mismatch(
     have_sig: TypeId,
     want_sig: TypeId,
 ) Stop!void {
-    let Some(at) = syntax_of(cx, node) else { return Ok() }
     let alloc = cx.scratch()
+    let have = cx.type_text(alloc, have_sig)?
+    let want = cx.type_text(alloc, want_sig)?
     let name = own_fn_name(cx)
-    let have = type_text(cx, alloc, have_sig)?
-    let want = type_text(cx, alloc, want_sig)?
-    let report = Report {
-        code: .TypeMismatch,
-        at: cx.pos(at),
-        label: formatted_message(alloc, fmt("closure has signature `{}`", have)),
-        message: formatted_message(
+    report_impl_mismatch(
+        cx,
+        node,
+        formatted_message(alloc, fmt("closure has signature `{}`", have)),
+        formatted_message(
             alloc,
             fmt(
                 "this closure's signature `{}` does not match the result of `{}`, `impl {}`",
                 have,
                 name,
-                want
+                want,
             ),
         ),
-        help: Some(
+        Some(
             "leave the closure's types out (`fn |..| (x) { .. }`) to take them from the result type",
         ),
-    }
-    report.send(cx)
-    Ok()
+    )
 }
 
 // T0001: a non-closure value whose type does not match `impl fn(..)`.
@@ -266,28 +239,36 @@ fn report_type_mismatch(
     have_ty: TypeId,
     want_sig: TypeId,
 ) Stop!void {
-    let Some(at) = syntax_of(cx, node) else { return Ok() }
     let alloc = cx.scratch()
+    let have = cx.type_text(alloc, have_ty)?
+    let want = cx.type_text(alloc, want_sig)?
     let name = own_fn_name(cx)
-    let have = type_text(cx, alloc, have_ty)?
-    let want = type_text(cx, alloc, want_sig)?
-    let report = Report {
-        code: .TypeMismatch,
-        at: cx.pos(at),
-        label: formatted_message(alloc, fmt("expected `impl {}`", want)),
-        message: formatted_message(
+    report_impl_mismatch(
+        cx,
+        node,
+        formatted_message(alloc, fmt("expected `impl {}`", want)),
+        formatted_message(
             alloc,
             fmt("the type `{}` does not match the result of `{}`, `impl {}`", have, name, want),
         ),
-        help: None,
-    }
-    report.send(cx)
-    Ok()
+        None,
+    )
+}
+
+fn report_impl_mismatch(
+    @noescape cx: &mut Cx,
+    node: NodeId,
+    label: []u8,
+    message: []u8,
+    help: ?[]u8,
+) Stop!void {
+    let Some(at) = cx.syntax_of(node) else { return Ok() }
+    cx.report_node(.TypeMismatch, at, label, message, help)
 }
 
 // T0001: two different closure literals returned from one `impl fn` function.
 fn report_different_closures(@noescape cx: &mut Cx, node: NodeId, first: ?Node) Stop!void {
-    let Some(at) = syntax_of(cx, node) else { return Ok() }
+    let Some(at) = cx.syntax_of(node) else { return Ok() }
     let alloc = cx.scratch()
     let name = own_fn_name(cx)
     let second: ?(Pos, []u8) = match first {
@@ -339,7 +320,7 @@ fn mark_impl_failed(@noescape cx: &mut Cx) Stop!void {
 }
 
 fn error_at(@noescape cx: &mut Cx, node: NodeId) Stop!NodeId {
-    match syntax_of(cx, node) {
+    match cx.syntax_of(node) {
         Some(at) => cx.error_node(at),
         None => cx.made(ERROR, .Error),
     }

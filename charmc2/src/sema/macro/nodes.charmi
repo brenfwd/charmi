@@ -17,7 +17,7 @@ import diag.buf.Buf
 import jobs.job.Job
 import sema.macro.fragment.read_text
 import std.heap
-import std.testing.expect
+import syntax.lexer.Lexed
 import syntax.lexer.scan
 import syntax.parser.Fragment
 import syntax.parser.PARSE_STACK
@@ -66,21 +66,34 @@ pub const Node = struct {
 
 /// The node `text` reads as when it is a code value of the type `what`, in `alloc`.  `job` gives the
 /// parser a stack segment; without one the parse runs on the caller's stack.
-pub fn read(job: ?&Job, ctx: &Ctx, alloc: Allocator, text: []u8, what: CodeKind) Stop!Node {
-    let fragment = fragment_of(what)
-        ?? return Err(ctx.bug("meta: a node operation on code that has no syntax of its own"))
-    let Some(running) = job else { return read_here(ctx, alloc, text, fragment) }
-    var slot = Once(Node).init()
+/// Runs `f` on `PARSE_STACK` when `job` is present, else directly on the current stack.
+pub fn on_parse_stack(
+    comptime R: type,
+    job: ?&Job,
+    ctx: &Ctx,
+    alloc: Allocator,
+    text: []u8,
+    fragment: Fragment,
+    comptime f: fn(&Ctx, Allocator, []u8, Fragment) Stop!R,
+) Stop!R {
+    let Some(running) = job else { return f(ctx, alloc, text, fragment) }
+    var slot = Once(R).init()
     let ran = running.grow_stack_sized(PARSE_STACK, void, fn |&mut slot, alloc, text, fragment| (
-        job,
+        j,
     ) Stop!void {
-        let made = read_here(&job.ctx, alloc, text, fragment)?
+        let made = f(&j.ctx, alloc, text, fragment)?
         if slot.set(made) is Some(_) { return Err(Stop.Bug) }
         Ok()
     })
     let made = slot.into_inner()
     if ran is Err(stop) { return Err(stop) }
     Ok(made ?? return Err(Stop.Bug))
+}
+
+pub fn read(job: ?&Job, ctx: &Ctx, alloc: Allocator, text: []u8, what: CodeKind) Stop!Node {
+    let fragment = fragment_of(what)
+        ?? return Err(ctx.bug("meta: a node operation on code that has no syntax of its own"))
+    on_parse_stack(Node, job, ctx, alloc, text, fragment, read_here)
 }
 
 // The fragment a code type reads as; `None` for `Tokens` and the values that are no syntax.
@@ -297,16 +310,24 @@ pub const Piece = struct {
 }
 
 /// The top-level tokens and groups of `text`, in `alloc`.
+const LexCursor = struct {
+    pos: u32,
+    after_dot: bool,
+
+    fn step(self: &mut LexCursor, text: []u8) ?Lexed {
+        let lexed = scan(text, self.pos, self.after_dot)
+        if lexed.kind == .Eof { return None }
+        self.pos = lexed.end
+        self.after_dot = lexed.kind == .Dot
+        Some(lexed)
+    }
+}
+
 pub fn pieces(alloc: Allocator, text: []u8) Stop![]Piece {
     var out = List(Piece).init(alloc)
     errdefer out.deinit()
-    var from: u32 = 0
-    var after_dot = false
-    while true {
-        let lexed = scan(text, from, after_dot)
-        if lexed.kind == .Eof { break }
-        from = lexed.end
-        after_dot = lexed.kind == .Dot
+    var cursor = LexCursor { pos: 0, after_dot: false }
+    while cursor.step(text) is Some(lexed) {
         if opener(lexed.kind) is Some(delim) {
             let close = matching(text, lexed.end)
             let whole = Part { lo: lexed.start, hi: close.hi }
@@ -315,8 +336,8 @@ pub fn pieces(alloc: Allocator, text: []u8) Stop![]Piece {
                 delim: Some(delim),
                 inside: Part { lo: lexed.end, hi: close.lo }
             })?
-            from = close.hi
-            after_dot = false
+            cursor.pos = close.hi
+            cursor.after_dot = false
         } else {
             out.push(Piece {
                 part: Part { lo: lexed.start, hi: lexed.end },
@@ -341,14 +362,9 @@ fn opener(kind: TokenKind) ?usize {
 // The closer that matches the opener ending at `from`: the closer's own range, or the end of
 // the text when it is missing.
 fn matching(text: []u8, from: u32) Part {
-    var at = from
+    var cursor = LexCursor { pos: from, after_dot: false }
     var depth: u32 = 1
-    var after_dot = false
-    while true {
-        let lexed = scan(text, at, after_dot)
-        if lexed.kind == .Eof { break }
-        at = lexed.end
-        after_dot = lexed.kind == .Dot
+    while cursor.step(text) is Some(lexed) {
         if opener(lexed.kind) is Some(_) {
             depth += 1
         } else if closes(lexed.kind) {
@@ -364,24 +380,35 @@ fn closes(kind: TokenKind) bool {
     kind == .RParen or kind == .RBracket or kind == .RBrace
 }
 
-test "the top level of tokens is its tokens and its groups" (alloc: Allocator) {
+fn with_pieces(
+    alloc: Allocator,
+    text: []u8,
+    want_len: usize,
+    body: fn([]Piece) Stop!void,
+) Stop!void {
     var arena = heap.Arena.init(alloc)?
     defer arena.deinit()
-    let found = pieces(arena.allocator(), "f(a, [b]) + {c}")?
-    expect found.len == 4
-    let group = *(found.get(1) ?? return Err(.Bug))
-    expect (found.get(0) ?? return Err(.Bug)).delim is None
-    expect group.delim == Some(0)
-    expect group.part.lo == 1 and group.part.hi == 9
-    expect group.inside.lo == 2 and group.inside.hi == 8
-    expect (found.get(3) ?? return Err(.Bug)).delim == Some(2)
+    let found = pieces(arena.allocator(), text)?
+    if found.len != want_len { return Err(.Bug) }
+    body(found)
+}
+
+fn expect_piece(ok: bool) Stop!void { if not ok { Err(.Bug) } else { Ok() } }
+
+test "the top level of tokens is its tokens and its groups" (alloc: Allocator) {
+    with_pieces(alloc, "f(a, [b]) + {c}", 4, fn (found) Stop!void {
+        let group = *(found.get(1) ?? return Err(.Bug))
+        expect_piece((found.get(0) ?? return Err(.Bug)).delim is None)?
+        expect_piece(group.delim == Some(0))?
+        expect_piece(group.part.lo == 1 and group.part.hi == 9)?
+        expect_piece(group.inside.lo == 2 and group.inside.hi == 8)?
+        expect_piece((found.get(3) ?? return Err(.Bug)).delim == Some(2))
+    })?
 }
 
 test "an unclosed group runs to the end of the text" (alloc: Allocator) {
-    var arena = heap.Arena.init(alloc)?
-    defer arena.deinit()
-    let found = pieces(arena.allocator(), "(a b")?
-    expect found.len == 1
-    let group = *(found.get(0) ?? return Err(.Bug))
-    expect group.part.hi == 4 and group.inside.hi == 4
+    with_pieces(alloc, "(a b", 1, fn (found) Stop!void {
+        let group = *(found.get(0) ?? return Err(.Bug))
+        expect_piece(group.part.hi == 4 and group.inside.hi == 4)
+    })?
 }

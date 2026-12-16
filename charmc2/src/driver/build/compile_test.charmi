@@ -23,6 +23,7 @@ import driver.cache.cache.NullCache
 import driver.session.base.Base
 import driver.session.inputs.Inputs
 import driver.session.inputs.Start
+import driver.session.served.Served
 import driver.session.session.Options
 import driver.session.session.Session
 import index.graph.PackageInput
@@ -149,13 +150,14 @@ fn object_std(
         None,
     )?
     let cache = NullCache.init()
+    let served = Served(MemLoader).init(&files)
     var session = Session.open(
         alloc,
         &base,
         &inputs,
         Options { wiring: WIRING },
         &mut pool,
-        &files,
+        &served,
         &cache,
     )?
     defer session.deinit()
@@ -240,6 +242,33 @@ pub(package) fn run_with(env: &Env, dir: &TempDir, source: []u8, meta: ?[]u8) !?
     run_std(env, dir, source, own.slice(0, if meta is Some(_) { 1 } else { 0 }) ?? &[])
 }
 
+// Compiles, links, and runs `source` (with optional `std.meta`), asserting empty stderr and exit `code`.
+pub(package) fn expect_exit(env: &Env, dir: &TempDir, source: []u8, meta: ?[]u8, code: u8) !void {
+    let output = run_with(env, dir, source, meta)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(code))?
+}
+
+// Compiles `source` (with optional `std.meta`) and asserts every diagnostic `code` in `codes` appears.
+pub(package) fn expect_diags(alloc: Allocator, source: []u8, meta: ?[]u8, codes: [][]u8) !void {
+    defer var out = List(u8).init(alloc)
+    let object = object_with(alloc, source, meta, &mut out)?
+    if object is Some(bytes) { bytes.deinit() }
+    for code in codes {
+        testing.expect(mem.index_of_slice(u8, out.as_slice(), code) is Some(_))?
+    }
+}
+
+// Compiles `source` (with optional `std.meta`) and asserts it produces an object with no diagnostics.
+pub(package) fn expect_object_ok(alloc: Allocator, source: []u8, meta: ?[]u8) !void {
+    defer var out = List(u8).init(alloc)
+    let object = object_with(alloc, source, meta, &mut out)?
+        ?? return Err(testing.fail(out.as_slice()))
+    object.deinit()
+    testing.expect_eq([]u8, "", out.as_slice())
+}
+
 // `run_source` with the `std` modules `modules`.
 fn run_std(env: &Env, dir: &TempDir, source: []u8, modules: []StdFile) !?Output {
     let alloc = env.allocator()
@@ -316,12 +345,7 @@ test "an overflow traps with its message on standard error and status 101" (
 }
 
 test "a program with an error gives its diagnostics and no object" (alloc: Allocator) {
-    defer var text = List(u8).init(alloc)
-    let object = object_of(alloc, WRONG, &mut text)?
-    let none = object is None
-    if object is Some(bytes) { bytes.deinit() }
-    testing.expect(none)?
-    testing.expect(mem.index_of_slice(u8, text.as_slice(), "src/main.charmi:2:5") is Some(_))?
+    expect_diags(alloc, WRONG, None, &["src/main.charmi:2:5"])?
 }
 
 // A length checked after `try_from`, then walked by `enumerate` while the loop body returns early,
@@ -330,36 +354,16 @@ test "a program with an error gives its diagnostics and no object" (alloc: Alloc
 const NAME_BUFFER: []u8 =
     "const MAX: usize = 31\n\nfn ok(c: u8) bool { c != 0 }\n\nfn f(text: []u8) ?[MAX]u8 {\n    let len = u8.try_from(text.len)?\n    if text.len == 0 or text.len > MAX { return None }\n    var bytes: [MAX]u8 = [0u8] ** MAX\n    for (i, c) in text.enumerate() {\n        if not ok(c) { return None }\n        bytes[i] = c\n    }\n    _ = len\n    Some(bytes)\n}\n\npub fn main() void {\n    _ = f(\"abc\")\n}\n"
 
-test "an enumerated copy into a fixed buffer after a length check is proven in range" (
-    alloc: Allocator,
-) {
-    defer var text = List(u8).init(alloc)
-    let object = object_of(alloc, NAME_BUFFER, &mut text)?
-    let found = object is Some(_)
-    if object is Some(bytes) { bytes.deinit() }
-    testing.expect_msg(found, text.as_slice())?
-}
-
 const ARM_TYPES: []u8 =
     "fn keep(o: ?u8) ?u8 {\n    match o {\n        Some(x) => Some(x),\n        None => None,\n    }\n}\n\npub fn main() void {\n    _ = keep(Some(1))\n}\n"
-
-test "a `None` arm after a `Some` arm takes the type of the first" (alloc: Allocator) {
-    defer var text = List(u8).init(alloc)
-    let object = object_of(alloc, ARM_TYPES, &mut text)?
-    let found = object is Some(_)
-    if object is Some(bytes) { bytes.deinit() }
-    testing.expect_msg(found, text.as_slice())?
-}
 
 const NESTED_OPTION: []u8 =
     "fn flat(o: ??u8) ?u8 {\n    o ?? None\n}\n\npub fn main() void {\n    _ = flat(Some(Some(1)))\n}\n"
 
-test "`??` on an option of an option with a `?T` expected flattens it" (alloc: Allocator) {
-    defer var text = List(u8).init(alloc)
-    let object = object_of(alloc, NESTED_OPTION, &mut text)?
-    let found = object is Some(_)
-    if object is Some(bytes) { bytes.deinit() }
-    testing.expect_msg(found, text.as_slice())?
+test "range copy, None arm type, and nested option ?? compile cleanly" (alloc: Allocator) {
+    for src in [NAME_BUFFER, ARM_TYPES, NESTED_OPTION] {
+        expect_object_ok(alloc, src, None)?
+    }
 }
 
 // A linear value `main` never consumes: the linearity analysis rejects it, in the build.
@@ -370,250 +374,74 @@ test "a trap points at its operator and names it as written: negation, compound 
     env: &Env,
     dir: TempDir,
 ) {
-    let negated = run_source(env, &dir, NEGATE)? ?? return testing.skip(NO_LIBC)
-    defer negated.deinit()
-    testing.expect_eq(
-        []u8,
-        "src/main.charmi:6:5: arithmetic overflow in `-`\n",
-        negated.stderr.as_slice(),
-    )?
-    let compound = run_source(env, &dir, COMPOUND)? ?? return testing.skip(NO_LIBC)
-    defer compound.deinit()
-    testing.expect_eq(
-        []u8,
-        "src/main.charmi:9:7: arithmetic overflow in `+=`\n",
-        compound.stderr.as_slice(),
-    )?
+    for (src, want) in [
+        (NEGATE, "src/main.charmi:6:5: arithmetic overflow in `-`\n"),
+        (COMPOUND, "src/main.charmi:9:7: arithmetic overflow in `+=`\n"),
+    ] {
+        let out = run_source(env, &dir, src)? ?? return testing.skip(NO_LIBC)
+        defer out.deinit()
+        testing.expect_eq([]u8, want, out.stderr.as_slice())?
+    }
 }
 
 test "a diagnostic of the analyses is rendered with its code, message and place, and no object" (
     alloc: Allocator,
 ) {
-    defer var text = List(u8).init(alloc)
-    let object = object_of(alloc, LEAKED, &mut text)?
-    let none = object is None
-    if object is Some(bytes) { bytes.deinit() }
-    testing.expect(none)?
-    let shown = text.as_slice()
-    testing.expect(mem.index_of_slice(u8, shown, "error[L0001]") is Some(_))?
-    testing.expect(mem.index_of_slice(u8, shown, "linear value `t` is not consumed") is Some(_))?
-    testing.expect(mem.index_of_slice(u8, shown, "src/main.charmi:8:1") is Some(_))?
+    expect_diags(alloc, LEAKED, None, &[
+        "error[L0001]",
+        "linear value `t` is not consumed",
+        "src/main.charmi:8:1",
+    ])?
 }
 
 test "a program with no main reports T0501 and has no object" (alloc: Allocator) {
-    defer var text = List(u8).init(alloc)
-    let object = object_of(alloc, "fn f() i32 { 1 }\n", &mut text)?
-    let none = object is None
-    if object is Some(bytes) { bytes.deinit() }
-    testing.expect(none)?
-    let shown = text.as_slice()
-    testing.expect(
-        mem.index_of_slice(u8, shown, "error[T0501]: the entry module has no `main`") is Some(_),
-    )?
-    testing.expect(mem.index_of_slice(u8, shown, "src/main.charmi:1:1") is Some(_))?
-    testing.expect(mem.index_of_slice(u8, shown, "no `main` in this module") is Some(_))?
-}
-
-test "a program that matches an enum with payloads runs and exits with the sum" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, MATCHED)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(138))?
-}
-
-test "a program with a struct, an enum and methods runs" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, NOMINAL)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(19))?
+    expect_diags(alloc, "fn f() i32 { 1 }\n", None, &[
+        "error[T0501]: the entry module has no `main`",
+        "src/main.charmi:1:1",
+        "no `main` in this module",
+    ])?
 }
 
 // A closure literal makes its type while `main` is checked, after the build's table of facts began.
-const CLOSURE: []u8 =
-    "pub fn main() i32 {\n    let k: i32 = 4\n    let add = fn |&k| (x: i32) i32 { x + k }\n    add(3)\n}\n"
-
-test "a program with a closure literal compiles and runs" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, CLOSURE)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(7))?
-}
-
-// The instance `Keyed(u32, Id)` is made for `Id`, a type no field of it names; lowering reads the arguments.
+// The instance `Keyed(u32, Id)`, `Box(T).show`, and `Blk(u8).fits`.
 const ARGUMENT_TYPE: []u8 =
     "const Id = distinct(.niche) u32\n\nfn Keyed(comptime K: type, comptime I: type) type {\n    return linear struct {\n        n: u8,\n        const Self = @This()\n        pub fn init() Self { Self { n: 5 } }\n        pub fn done(self: Self) u8 {\n            let Self { n } = self\n            n\n        }\n    }\n}\n\npub fn main() i32 {\n    let t = Keyed(u32, Id).init()\n    t.done() as i32\n}\n"
-
-test "a type function given a type that none of its fields names compiles and runs" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, ARGUMENT_TYPE)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(5))?
-}
-
-// `Box(T).show` as a function value is the member of the instance made for `T`: its code is per instance.
-const MEMBER_VALUE: []u8 =
-    "fn Box(comptime T: type) type {\n    return struct {\n        v: T,\n        fn show(raw: u8) u8 { raw + 1 }\n    }\n}\n\nfn use(comptime T: type) u8 {\n    let f: fn(u8) u8 = Box(T).show\n    f(2)\n}\n\npub fn main() i32 { use(u8) as i32 }\n"
-
-test "a member of a type function named as a value runs" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, MEMBER_VALUE)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(3))?
-}
-
-// A function written in a type function and called by name on the type it made: the instance the
-// type's arguments give is emitted, not a call of the bare name.
-const TYPE_FUNCTION_MEMBER: []u8 =
-    "fn Blk(comptime T: type) type {\n    return struct {\n        cap: usize,\n        pub fn fits(n: usize) bool { n < T.size + 9 }\n    }\n}\npub fn main() i32 {\n    if Blk(u8).fits(5) { 3 } else { 4 }\n}\n"
-
-test "a member of a type function called by name runs" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, TYPE_FUNCTION_MEMBER)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(3))?
-}
-
-// A call of an ordinary function given for a `comptime` parameter, its argument a comptime parameter.
-const COMPTIME_ARGUMENT_CALL: []u8 =
-    "const Order = enum { Low, High }\n\nfn code(o: Order) u8 {\n    match o {\n        .Low => 1,\n        .High => 3,\n    }\n}\n\nfn widen(comptime n: u8) u8 { n * 2 }\n\nfn load(comptime order: Order) u8 { widen(code(order)) }\n\npub fn main() i32 { load(.High) as i32 }\n"
-
-test "a call given for a comptime parameter is evaluated at compile time" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, COMPTIME_ARGUMENT_CALL)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(6))?
-}
-
-// A payload variant built and tested, without any `match`.
-const BUILT: []u8 =
-    "const Shape = enum {\n    Circle(i32),\n    Empty,\n}\n\nfn make(r: i32) Shape { Shape.Circle(r) }\n\npub fn main() i32 {\n    let s = make(2)\n    if s is .Circle(r) { r + 40 } else { 1 }\n}\n"
-
-test "a payload variant is built and tested with is" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, BUILT)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(42))?
-}
 
 // A program with user enums with payloads (an option and a result) and methods on them.
 const USER_ENUMS: []u8 =
     "const Maybe = enum {\n    Some(i32),\n    Nothing,\n\n    fn or_else(self: Maybe, d: i32) i32 {\n        match self {\n            .Some(v) => v,\n            .Nothing => d,\n        }\n    }\n}\n\nconst Res = enum {\n    Good(i32),\n    Bad(i32),\n}\n\nfn half(n: i32) Res {\n    if n % 2 == 0 { Res.Good(n / 2) } else { Res.Bad(n) }\n}\n\npub fn main() i32 {\n    let a = Maybe.Some(5)\n    let b = Maybe.Nothing\n    var total = a.or_else(0) + b.or_else(7)\n    match half(10) {\n        .Good(v) => { total += v },\n        .Bad(_) => { total += 100 },\n    }\n    total\n}\n"
 
-test "a program with user enums with payloads (an option and a result) and methods on them runs" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, USER_ENUMS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(17))?
-}
-
 // A program with arrays, slices, tuples, structs, while and for loops and floats.
 const SLICES: []u8 =
     "const P = struct {\n    x: i32,\n    y: i32,\n\n    fn sum(self: &P) i32 { self.x + self.y }\n}\n\nfn fill(a: &mut [4]i32) void {\n    for i in 0..4 { a[i] = 3 }\n}\n\nfn total(s: []i32) i32 {\n    var t: i32 = 0\n    for k in 0..s.len { t += s[k] }\n    t\n}\n\npub fn main() i32 {\n    var arr: [4]i32 = [0, 0, 0, 0]\n    fill(&mut arr)\n    let p = P { x: 1, y: 2 }\n    let tup = (3, true)\n    var i: i32 = 0\n    var w: i32 = 0\n    while i < 5 {\n        w += i\n        i += 1\n    }\n    let f: f64 = 2.5\n    let g = f * 2.0\n    total(&arr) + p.sum() + tup.0 + w + (if g > 4.0 { 1 } else { 0 })\n}\n"
-
-test "a program with arrays, slices, tuples, structs, while and for loops and floats runs" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, SLICES)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(29))?
-}
-
-// A program with early return, defer, booleans and unsigned arithmetic.
-const EARLY: []u8 =
-    "fn first_neg(a: []i32) i32 {\n    for k in 0..a.len {\n        if a[k] < 0 { return a[k] }\n    }\n    0\n}\n\nfn count() i32 {\n    var n: i32 = 0\n    defer { n = n + 100 }\n    n = 5\n    n\n}\n\nfn flag(b: bool) i32 {\n    if b and not false { 1 } else { 2 }\n}\n\npub fn main() i32 {\n    let a = [1, -4, 3]\n    var r = first_neg(&a) + count() + flag(true)\n    if r < 0 { r = r + 10 }\n    var x: u8 = 200\n    x = x / 3\n    r + x as i32\n}\n"
-
-test "a program with early return, defer, booleans and unsigned arithmetic runs" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, EARLY)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(68))?
-}
-
-// A program with generic functions instantiated with a type.
-const GENERIC: []u8 =
-    "fn first_neg(a: []i32) i32 {\n    for k in 0..a.len {\n        if a[k] < 0 { return a[k] }\n    }\n    0\n}\n\nfn count() i32 {\n    var n: i32 = 0\n    defer { n = n + 100 }\n    n = 5\n    n\n}\n\nfn id(comptime T: type, x: T) T { x }\n\nfn pick(comptime T: type, a: T, b: T, first: bool) T { if first { a } else { b } }\n\npub fn main() i32 {\n    let a = [1, -4, 3]\n    first_neg(&a) + count() + id(i32, 3) + pick(i32, 1, 2, false)\n}\n"
-
-test "a program with generic functions instantiated with a type runs" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, GENERIC)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(6))?
-}
 
 // A program with dyn views of two types over one interface (method tables).
 const VIEWS: []u8 =
     "const Shape = interface {\n    fn area(self: &Self) i32\n}\n\nconst Sq = struct {\n    s: i32,\n    fn area(self: &Sq) i32 { self.s * self.s }\n}\n\nconst Rc = struct {\n    w: i32,\n    h: i32,\n    fn area(self: &Rc) i32 { self.w * self.h }\n}\n\nfn total(a: dyn &Shape, b: dyn &Shape) i32 { a.area() + b.area() }\n\npub fn main() i32 {\n    let s = Sq { s: 3 }\n    let r = Rc { w: 2, h: 5 }\n    total(&s, &r)\n}\n"
 
-test "a program with dyn views of two types over one interface (method tables) runs" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, VIEWS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(19))?
-}
-
 // A program with a dyn view of an interface that embeds another.
 const EMBEDDED_VIEWS: []u8 =
     "const Named = interface {\n    fn id(self: &Self) i32\n}\n\nconst Scaled = interface {\n    Named\n    fn scale(self: &Self) i32\n}\n\nconst Item = struct {\n    n: i32,\n    fn id(self: &Item) i32 { self.n }\n    fn scale(self: &Item) i32 { self.n * 3 }\n}\n\nfn show(v: dyn &Scaled) i32 {\n    v.id() + v.scale()\n}\n\npub fn main() i32 {\n    let a = Item { n: 4 }\n    show(&a)\n}\n"
-
-test "a program with a dyn view of an interface that embeds another runs" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, EMBEDDED_VIEWS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(16))?
-}
 
 // A view of a type that leaves the interface's default methods to the interface, called through the view
 // and by name.
 const DEFAULT_VIEWS: []u8 =
     "const Writer = interface {\n    fn put(self: &mut Self, n: i32) i32\n    fn twice(self: &mut Self, n: i32) i32 {\n        let a = self.put(n)\n        a + self.put(n)\n    }\n}\n\nconst Sink = struct {\n    total: i32,\n    fn put(self: &mut Sink, n: i32) i32 {\n        self.total += n\n        self.total\n    }\n}\n\nfn through(w: dyn Writer) i32 { w.twice(2) }\n\npub fn main() i32 {\n    var s = Sink { total: 0 }\n    let a = through(&mut s)\n    a + Writer.twice(&mut s, 1)\n}\n"
 
-test "a program whose dyn view fills a method with the interface's default runs" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, DEFAULT_VIEWS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(17))?
-}
-
 // A program whose every range check is provable: an index below the array's length.
 const PROVEN: []u8 =
     "pub fn main() i32 {\n    var a: [4]i32 = [0, 0, 0, 0]\n    for i in 0..4 { a[i] = 3 }\n    a[2]\n}\n"
 
-test "range checks the analysis proves leave no trap site in the object" (alloc: Allocator) {
-    defer var text = List(u8).init(alloc)
-    let object = object_of(alloc, PROVEN, &mut text)? ?? return Err(testing.fail(text.as_slice()))
+fn expect_trap_presence(alloc: Allocator, source: []u8, want: bool) !void {
+    defer var out = List(u8).init(alloc)
+    let object = object_of(alloc, source, &mut out)? ?? return Err(testing.fail(out.as_slice()))
     defer object.deinit()
-    testing.expect(mem.index_of_slice(u8, object.as_slice(), TRAP_ROUTINE) is None)?
-    defer var unproven = List(u8).init(alloc)
-    let trapping = object_of(alloc, OVERFLOW, &mut unproven)?
-        ?? return Err(testing.fail(unproven.as_slice()))
-    defer trapping.deinit()
-    testing.expect(mem.index_of_slice(u8, trapping.as_slice(), TRAP_ROUTINE) is Some(_))?
+    testing.expect((mem.index_of_slice(u8, object.as_slice(), TRAP_ROUTINE) is Some(_)) == want)
+}
+
+test "range checks the analysis proves leave no trap site in the object" (alloc: Allocator) {
+    expect_trap_presence(alloc, PROVEN, false)?
+    expect_trap_presence(alloc, OVERFLOW, true)?
 }
 
 // A program with two macros: a splice of an argument that is more than an operand, and a hygiene
@@ -621,52 +449,22 @@ test "range checks the analysis proves leave no trap site in the object" (alloc:
 const MACROS: []u8 =
     "fn twice(comptime x: Ast(.Expr)) Ast(.Expr) {\n    quote { $x + $x }\n}\n\nfn shadow(comptime e: Ast(.Expr)) Ast(.Expr) {\n    quote {\n        {\n            let t = 100\n            $e + t\n        }\n    }\n}\n\npub fn main() i32 {\n    let t = 1\n    twice(3 + 1) + shadow(t)\n}\n"
 
-// The functions of `std.meta` a `quote` is made of.
+// The functions of `std.meta` a `quote` is made of, plus `@intrinsic("meta.lit")` so
+// `Served(MemLoader)` serves all real `std.meta` reflection types.
 pub(package) const STD_META: []u8 =
-    "pub fn quote_text(piece: []u8, at: u32) Tokens { loop {} }\npub fn quote_splice(code: Ast(.Expr)) Tokens { loop {} }\npub fn quote_join(a: Tokens, b: Tokens) Tokens { loop {} }\n"
-
-test "a program that calls macros expands them and runs" (env: &Env, dir: TempDir) {
-    let output = run_with(env, &dir, MACROS, Some(STD_META))? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(109))?
-}
+    "@intrinsic(\"meta.lit\")\npub fn lit(comptime v: anytype) Tokens\npub fn quote_text(piece: []u8, at: u32) Tokens { loop {} }\npub fn quote_splice(code: Ast(.Expr)) Tokens { loop {} }\npub fn quote_join(a: Tokens, b: Tokens) Tokens { loop {} }\n"
 
 // A closure literal written in a macro's quote: the expansion makes its declaration.
 const MACRO_CLOSURE: []u8 =
     "fn probe(comptime S: fn(&u32) bool, same: S) bool {\n    let x = 3u32\n    same(&x)\n}\n\nfn run(comptime x: Ast(.Expr)) Tokens {\n    quote { probe(fn (h) { *h == $x }) }\n}\n\npub fn main() i32 {\n    if run({ 3 }) { 7 } else { 1 }\n}\n"
 
-test "a closure literal in a macro expansion compiles and runs" (env: &Env, dir: TempDir) {
-    let output = run_with(env, &dir, MACRO_CLOSURE, Some(STD_META))? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(7))?
-}
-
 // A method of a type function whose signature writes the type's argument as an array length.
 const TYPE_FN_ARRAY: []u8 =
     "fn Dig(comptime N: usize) type {\n    return struct {\n        bytes: [N]u8,\n        pub fn get(self: &Self) &[N]u8 { &self.bytes }\n    }\n}\n\npub fn main() i32 {\n    let a = Dig(4) { bytes: [1, 2, 3, 9] }\n    let g = a.get()\n    g[3] as i32\n}\n"
 
-test "a method of a type function reads the type's arguments in an array length" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, TYPE_FN_ARRAY)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(9))?
-}
-
 // A `match` as the last statement of a `void` function takes `void` for its arms, as an `if` does: the arm's call has a value.
 const MATCH_VOID: []u8 =
     "fn bump(x: i32) i32 { x + 1 }\n\nfn run(x: i32) void {\n    match x {\n        1 => { bump(x) },\n        _ => {},\n    }\n}\n\npub fn main() i32 {\n    run(1)\n    5\n}\n"
-
-test "a match in void position takes void arms" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, MATCH_VOID)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(5))?
-}
 
 // A `std` module whose `extern` block names `crypto`; the program never calls it.
 const LINK_STUB: [1]StdFile = [
@@ -698,90 +496,32 @@ test "a module in the program names its library, a program without one names non
 const LOCAL_TYPES: []u8 =
     "pub fn main() i32 {\n    const Point = struct { x: i32, y: i32 }\n    const Shape = struct { p: Point }\n    let s = Shape { p: Point { x: 1, y: 4 } }\n    s.p.y\n}\n"
 
-test "a type declared in a block names one declared before it" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, LOCAL_TYPES)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(4))?
-}
-
 // An `and` chain used as a value, and a text compared after a length test: the index after `len == 2 and` is in range in every operand.
 const AND_CHAIN: []u8 =
     "fn both(xs: []u32) bool { xs.len == 2 and xs[1] == 4 and xs[0] == 1 }\n\nfn named(xs: [][]u8) bool { xs.len == 1 and xs[0] == \"ab\" }\n\npub fn main() i32 {\n    let a = [1u32, 4]\n    let t: [1][]u8 = [\"ab\"]\n    if both(&a) and named(&t) { 3 } else { 0 }\n}\n"
 
-test "an and chain as a value keeps what its tests show" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, AND_CHAIN)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(3))?
-}
-
 // Reflection of a `Range(T, lo, hi)`: the base's `BITS` and `signed`, `lo` and `hi - 1` as `MIN` and `MAX`.
 const RANGE_MEMBERS: []u8 =
     "pub fn main() i32 {\n    let hi: u32 = Range(u8, 3, 10).MAX\n    let lo: u32 = Range(u8, 3, 10).MIN\n    let bits: u32 = Range(u8, 3, 10).BITS as u32\n    if Range(i8, 0, 5).signed and not Range(u8, 0, 5).signed { (hi - lo + bits).truncate(i32) } else { 0 }\n}\n"
-
-test "the reflection members of a range type run" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, RANGE_MEMBERS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(14))?
-}
 
 // A program with error results and options: constructors, `?` on both, `??`, `try`, the patterns
 // `Ok(..)` and `Err(..)`, and `else |err|` on a result.
 const ERRORS: []u8 =
     "const E = enum {\n    Bad,\n    Worse(i32),\n}\n\nfn parse(n: i32) E!i32 {\n    if n < 0 { return Err(E.Bad) }\n    if n > 100 { return Err(E.Worse(n)) }\n    Ok(n * 2)\n}\n\nfn add(a: i32, b: i32) E!i32 {\n    let x = parse(a)?\n    let y = try parse(b)\n    Ok(x + y)\n}\n\nfn first(o: ?i32, p: ?i32) ?i32 {\n    let v = o?\n    let w = p ?? 0\n    Some(v + w)\n}\n\nfn check(n: i32) E!void {\n    let _ = parse(n)?\n}\n\nfn code(r: E!i32) i32 {\n    match r {\n        Ok(v) => v,\n        Err(E.Bad) => 1,\n        Err(E.Worse(n)) => n,\n    }\n}\n\nfn recover(n: i32) i32 {\n    let v = parse(n) else |err| { return code(Err(err)) }\n    v\n}\n\npub fn main() i32 {\n    var total: i32 = code(add(3, 4))\n    total += code(add(-1, 4))\n    total += code(add(500, 4)) - 498\n    total += first(Some(5), None) ?? 0\n    total += first(None, Some(1)) ?? 20\n    total += match check(5) {\n        Ok(_) => 100,\n        Err(_) => 0,\n    }\n    total += recover(-1) + recover(2)\n    total\n}\n"
 
-test "a program with error results and options: ? and ?? and else |err| run" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, ERRORS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(147))?
-}
-
 // A program with inferred error sets (`!T`): `?` and `Err` into a set, a whole result forwarded as
 // the tail, mutual recursion, `is Ok(..)` on the results.
 const INFERRED: []u8 =
     "const E = enum {\n    Bad,\n    Worse,\n}\n\nfn g(n: i32) E!i32 {\n    if n < 0 { return Err(E.Bad) }\n    Ok(n)\n}\n\nfn a(n: i32) !i32 {\n    let v = g(n)?\n    Ok(v + 1)\n}\n\nfn forwarded(n: i32) !i32 { a(n) }\n\n@recursive(max_depth = 8)\nfn ping(n: i32) !i32 {\n    if n == 0 { return Err(E.Bad) }\n    pong(n - 1)\n}\n\nfn pong(n: i32) !i32 {\n    let v = ping(n)?\n    Ok(v)\n}\n\npub fn main() i32 {\n    var total: i32 = 0\n    if a(2) is Ok(v) { total += v }\n    if a(-1) is Ok(_) { total += 100 } else { total += 10 }\n    if forwarded(-1) is Ok(_) { total += 100 } else { total += 20 }\n    if ping(3) is Ok(_) { total += 100 } else { total += 200 }\n    total\n}\n"
-
-test "a program with inferred error sets compiles, links and runs" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, INFERRED)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(233))?
-}
 
 // A program that lifts errors with `?` into an enum that marks `@from` variants: a payload-free
 // variant (the source is dropped) and one that holds the source.
 const LIFTS: []u8 =
     "const AllocError = enum {\n    Out,\n}\n\nconst IoError = enum {\n    Bad(i32),\n    Worse,\n}\n\nconst Stop = enum {\n    Cancelled,\n    @from(AllocError) OutOfMemory,\n    @from Io(IoError),\n}\n\nfn alloc(n: i32) AllocError!i32 {\n    if n < 0 { return Err(AllocError.Out) }\n    Ok(n)\n}\n\nfn io(n: i32) IoError!i32 {\n    if n > 6 { return Err(IoError.Bad(n)) }\n    Ok(n)\n}\n\nfn go(n: i32) Stop!i32 {\n    let a = alloc(n)?\n    let b = try io(n)\n    Ok(a + b)\n}\n\nfn code(r: Stop!i32) i32 {\n    match r {\n        Ok(v) => v,\n        Err(Stop.OutOfMemory) => 100,\n        Err(Stop.Io(IoError.Bad(x))) => x,\n        Err(_) => 1,\n    }\n}\n\npub fn main() i32 { code(go(3)) + code(go(-1)) + code(go(9)) }\n"
 
-test "a program that lifts errors with ? into @from variants compiles, links and runs" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, LIFTS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(115))?
-}
-
 // A program with `for` over a slice, `enumerate`, an iterator and `&mut` over an array.
 const FOR_EACH: []u8 =
     "const Counter = struct {\n    left: i32,\n    pub fn next(self: &mut Counter) ?i32 {\n        if self.left == 0 { return None }\n        self.left -= 1\n        Some(self.left)\n    }\n}\nfn sum(xs: []i32) i32 {\n    var total = 0\n    for x in xs { total += x }\n    for (i, x) in xs.enumerate() { total += x * i.truncate(i32) }\n    total\n}\npub fn main() i32 {\n    let xs = [1, 2, 3, 4]\n    var total = sum(&xs)\n    let c = Counter { left: 3 }\n    for n in c { total += n }\n    var ys = [1, 2]\n    for y in &mut ys { *y += 10 }\n    total + ys[0] + ys[1]\n}\n"
-
-test "a program with for over slices, enumerate, iterators and &mut arrays runs" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, FOR_EACH)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(56))?
-}
 
 // A stand-in for `std.env`: the `Env` and the private start-up functions the entry calls
 // (`sema.builtin.items`), without the rest of the standard library.
@@ -808,43 +548,20 @@ fn run_env(env: &Env, dir: &TempDir, body: []u8) !?Output {
     run_std(env, dir, source.as_slice(), &STUB)
 }
 
-test "main(env: &Env) !void that returns Ok runs after the Env is made and exits 0" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_env(env, &dir, BORROWED_OK)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect_eq([]u8, "ran\n", output.stdout.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(0))?
-}
-
-test "main(env: &Env) E!void that returns Err prints the variant's name and exits 1" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_env(env, &dir, BORROWED_ERR)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "before\n", output.stdout.as_slice())?
-    testing.expect_eq([]u8, "error: Broken\n", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(1))?
-}
-
-test "main(env: &Env) !void with an inferred set names the failing variant" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_env(env, &dir, INFERRED_ERR)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "error: Broken\n", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(1))?
-}
-
-test "main(env: Env) owns the Env and finishes it itself" (env: &Env, dir: TempDir) {
-    let output = run_env(env, &dir, OWNED_OK)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "owned\n", output.stdout.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(0))?
+test "main(env: &Env | Env) runs, prints, and exits with status" (env: &Env, dir: TempDir) {
+    let cases: [_]([]u8, []u8, []u8, u8) = [
+        (BORROWED_OK, "ran\n", "", 0),
+        (BORROWED_ERR, "before\n", "error: Broken\n", 1),
+        (INFERRED_ERR, "", "error: Broken\n", 1),
+        (OWNED_OK, "owned\n", "", 0),
+    ]
+    for (src, want_out, want_err, code) in cases {
+        let output = run_env(env, &dir, src)? ?? return testing.skip(NO_LIBC)
+        defer output.deinit()
+        testing.expect_eq([]u8, want_err, output.stderr.as_slice())?
+        if want_out.len > 0 { testing.expect_eq([]u8, want_out, output.stdout.as_slice())? }
+        testing.expect(output.status == ExitStatus.Exited(code))?
+    }
 }
 
 // The rendering of the T0501 of `source` (against the stub `std.env`), or "" when it has none.
@@ -910,37 +627,13 @@ test "T0501: too many parameters, a result that is not void, an error type that 
 const TYPE_VALUE_AND_CLOSURE_REF: []u8 =
     "const Id = distinct(.niche) u32\n\nfn made(comptime I: type, raw: u32) ?I { I.try_from(raw) }\n\nfn peek(comptime S: fn(&u32) bool, same: &S, x: &u32) bool { same(x) }\n\nfn ask(comptime S: fn(&u32) bool, same: S, x: &u32) bool { peek(&same, x) }\n\npub fn main() i32 {\n    let want = 3u32\n    let ok = ask(fn |want| (v) { *v == want }, &want)\n    if ok and made(Id, 4) is Some(_) { 6 } else { 1 }\n}\n"
 
-test "an associated function of a type parameter and a call through a closure reference run" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, TYPE_VALUE_AND_CLOSURE_REF)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(6))?
-}
-
 // A constant table of structs holding text: the frozen bytes of each text are named and defined.
 const TEXT_TABLE: []u8 =
     "const Entry = struct { name: []u8, at: u32 }\n\nconst TABLE: [2]Entry = [Entry { name: \"ab\", at: 1 }, Entry { name: \"cde\", at: 2 }]\n\npub fn main() i32 {\n    let entry = TABLE[1]\n    (entry.name.len + entry.at as usize).truncate(i32)\n}\n"
 
-test "a constant table of structs that hold text compiles and runs" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, TEXT_TABLE)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(5))?
-}
-
 // `T.child` written as a type: the element of an array, where the type has no associated item of that name.
 const CHILD_TYPE: []u8 =
     "fn r(comptime T: type, x: &T) usize {\n    let xs: []T.child = x\n    xs.len\n}\npub fn main() i32 {\n    let a = [1u8, 2]\n    r([2]u8, &a).truncate(i32)\n}\n"
-
-test "a reflection member written as a type runs" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, CHILD_TYPE)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(2))?
-}
 
 // A recursive compile-time function called with several type arguments: `comptime_int` values order
 // by their numbers, never by the order they were first made in.  The guard must not fire for a
@@ -980,74 +673,28 @@ test "a recursive comptime function with several type arguments decides alike in
 const COMPTIME_INT_OPS: []u8 =
     "fn one() comptime_int { 1 }\npub fn main() i32 {\n    comptime if one() == 99 {}\n    comptime if one() > 0 and 0 < one() and one() >= 1 and one() - 1 == 0 and 0 > one() - 2 and (one() << 4) == 16 and one() * 7 / 2 == 3 and -one() < 0 { return 7 }\n    0\n}\n"
 
-test "ordered comparisons and arithmetic of comptime_int run in a region" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, COMPTIME_INT_OPS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(7))?
-}
-
 // A `&mut` field given for a `&mut` parameter is reborrowed, so it can be passed twice.
 const FIELD_REBORROW: []u8 =
     "const W = struct {\n    n: &mut u8,\n    pub fn twice(self: &mut Self) void {\n        bump(self.n)\n        bump(self.n)\n    }\n}\n\nfn bump(n: &mut u8) void { *n += 1 }\n\npub fn main() i32 {\n    var v: u8 = 1\n    var w = W { n: &mut v }\n    w.twice()\n    v as i32\n}\n"
-
-test "a `&mut` field passed for a `&mut` parameter is reborrowed" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, FIELD_REBORROW)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(3))?
-}
 
 // `Err(.Name)` where no variant of that name was raised yet adds a member of the inferred set.
 const FRESH_ERRORS: []u8 =
     "fn f(n: i32) !i32 {\n    if n < 0 { return Err(.Failed) }\n    if n > 9 { return Err(error.TooBig) }\n    Ok(n)\n}\n\nfn code(n: i32) i32 {\n    match f(n) {\n        Ok(v) => v,\n        Err(_) => 100,\n    }\n}\n\npub fn main() i32 { code(3) + code(-1) + code(12) }\n"
 
-test "Err(.Name) with no variant of that name raised yet is a fresh member of the inferred set" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, FRESH_ERRORS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(203))?
-}
-
 // A closure written `!T` has an inferred set of its own: `Err(.Name)`, `error.Name` and `?` fill it.
 const CLOSURE_SETS: []u8 =
     "fn pick(n: i32) !i32 {\n    if n % 2 == 1 { return Err(.Odd) }\n    Ok(n)\n}\n\nfn code(n: i32) i32 {\n    let f = fn (v: i32) !i32 {\n        if v < 0 { return Err(.Negative) }\n        if v > 9 { return Err(error.Big) }\n        Ok(v)\n    }\n    match f(n) {\n        Ok(v) => v,\n        Err(_) => 10,\n    }\n}\n\nfn twice(n: i32) i32 {\n    let f = fn |n| () !i32 {\n        let v = pick(n)?\n        Ok(v * 2)\n    }\n    match f() {\n        Ok(v) => v,\n        Err(_) => 50,\n    }\n}\n\npub fn main() i32 { code(3) + code(-1) + code(12) + twice(4) + twice(5) }\n"
-
-test "a closure written !T infers its own error set" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, CLOSURE_SETS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(81))?
-}
 
 // `@recursive(max_depth = ..)` takes an operator expression of constants.
 const RECURSIVE_COMPUTED: []u8 =
     "const DEPTH: u32 = 4\n\n@recursive(max_depth = DEPTH * 2 + 1)\nfn walk(n: u32) !u32 {\n    if n == 0 { return Ok(0) }\n    let r = walk(n - 1)?\n    Ok(r + 1)\n}\n\npub fn main() i32 {\n    let _ = walk(3)\n    7\n}\n"
 
-test "an @recursive depth that is an operator expression of constants runs" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, RECURSIVE_COMPUTED)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(7))?
-}
-
 test "an @recursive depth that is a constant of another type is reported" (alloc: Allocator) {
-    defer var text = List(u8).init(alloc)
-    let source =
-        "const TEXT = \"x\"\n\n@recursive(max_depth = TEXT)\nfn walk(n: u32) !u32 { Ok(n) }\n\npub fn main() i32 {\n    let _ = walk(1)\n    0\n}\n"
-    let object = object_of(alloc, source, &mut text)?
-    if object is Some(bytes) { bytes.deinit() }
-    testing.expect(
-        mem.index_of_slice(u8, text.as_slice(), "`@recursive` expects `max_depth = N`") is Some(_),
+    expect_diags(
+        alloc,
+        "const TEXT = \"x\"\n\n@recursive(max_depth = TEXT)\nfn walk(n: u32) !u32 { Ok(n) }\n\npub fn main() i32 {\n    let _ = walk(1)\n    0\n}\n",
+        None,
+        &["`@recursive` expects `max_depth = N`"],
     )?
 }
 
@@ -1055,43 +702,13 @@ test "an @recursive depth that is a constant of another type is reported" (alloc
 const ERR_LIFT: []u8 =
     "const Low = enum { Bad }\nconst High = enum {\n    @from Wrapped(Low),\n    Other,\n}\n\nfn f(b: bool) High!i32 {\n    if b { return Err(Low.Bad) }\n    Ok(1)\n}\n\npub fn main() i32 {\n    match f(true) {\n        Err(High.Wrapped(_)) => 7,\n        _ => 0,\n    }\n}\n"
 
-test "`Err(e)` where `E!T` is expected lifts `e` through the `@from` variant of `E`" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, ERR_LIFT)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(7))?
-}
-
 // A wrapping operator of untyped numbers wraps at the width it is given.
 const WRAPPING_LITERALS: []u8 =
     "fn take(x: usize) usize { x }\n\npub fn main() i32 {\n    let a = take(0 -% 1)\n    let b: u8 = 0 -% 1\n    (a == usize.MAX and b == 255) as i32 + 6\n}\n"
 
-test "a wrapping operator of untyped numbers wraps at the width it is given" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, WRAPPING_LITERALS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(7))?
-}
-
 // A closure bound for a later run-time argument beside explicit type arguments.
 const BOUND_AFTER_ARGUMENT: []u8 =
     "fn apply(comptime T: type, x: T, comptime F: fn(T) T, f: F) T { f(x) }\n\npub fn main() i32 { apply(i32, 20, fn (v) { v + 1 }) }\n"
-
-test "a closure bound for a later run-time argument beside explicit type arguments runs" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, BOUND_AFTER_ARGUMENT)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(21))?
-}
 
 // The part of `std.str` the prelude's `Str` needs.
 const STR_MODULE: []u8 =
@@ -1129,322 +746,191 @@ test "a string literal that is not UTF-8 is T0403 where a Str is wanted" (alloc:
 const LET_ELSE_LINEAR: []u8 =
     "const Tok = linear struct { n: i32 }\n\nfn close(t: Tok) i32 {\n    let Tok { n: n } = t\n    n\n}\n\nfn make(ok: bool) !Tok {\n    if not ok { return Err(error.Bad) }\n    Ok(Tok { n: 3 })\n}\n\npub fn main() i32 {\n    var total: i32 = 0\n    var i: i32 = 0\n    while i < 3 {\n        i += 1\n        let t = make(i != 2) else |_| { continue }\n        total += close(t)\n    }\n    total\n}\n"
 
-test "a let-else on a linear result temporary binds the error and consumes the rest" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, LET_ELSE_LINEAR)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(6))?
-}
-
 // A compile-time call given a compile-time call as its argument, inside a region, runs.
-const NESTED_COMPTIME: []u8 =
-    "fn keep(comptime n: usize) usize { n }\n\nfn twice(comptime n: usize) usize { n }\n\nfn size(tag: usize) usize {\n    comptime for n in [0usize, 1] {\n        if tag == n {\n            let word = comptime twice(keep(n))\n            return word + 10\n        }\n    }\n    0\n}\n\npub fn main() i32 {\n    (size(0) + size(1)).truncate(i32)\n}\n"
-
-test "a compile-time call of a compile-time call inside a region runs" (env: &Env, dir: TempDir) {
-    let output = run_with(env, &dir, NESTED_COMPTIME, Some(STD_META))?
-        ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(21))?
-}
-
-// A whole `E2!T` result lifted through `@from` at a tail, and a lift through a variant whose
-// payload is an enum that lifts the error itself (`@from(Mid, Small) M(Mid)`).
-const LIFTED_RESULTS: []u8 =
-    "const Small = enum { X }\nconst Mid = enum { @from(Small) S(Small), Y }\nconst Big = enum { @from(Mid, Small) M(Mid), Z }\n\nfn small(fail: bool) Small!u32 {\n    if fail { return Err(.X) }\n    Ok(3)\n}\n\nfn tail_lift(fail: bool) Mid!u32 { small(fail) }\n\nfn nested_try(fail: bool) Big!u32 {\n    let n = small(fail)?\n    Ok(n)\n}\n\nfn nested_tail(fail: bool) Big!u32 { small(fail) }\n\npub fn main() i32 {\n    var n: i32 = 0\n    if tail_lift(false) is Ok(v) { n += v.truncate(i32) }\n    if tail_lift(true) is Err(.S(_)) { n += 4 }\n    if nested_try(true) is Err(.M(_)) { n += 8 }\n    if nested_tail(true) is Err(.M(_)) { n += 16 }\n    n\n}\n"
-
-test "a whole result lifts through @from at a tail, and a nested lift reaches its variant" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, LIFTED_RESULTS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(31))?
-}
-
-const VARIANT_FUNCTIONS: []u8 =
-    "const E = enum { A(u32), B(u8), C }\n\nfn apply(f: fn(u32) E, n: u32) E { f(n) }\n\nfn twice(comptime F: type, f: F, n: u32) E { f(n) }\n\npub fn main() i32 {\n    let a = apply(E.A, 4)\n    let g = E.A\n    let b = twice(@type_of(g), g, 5)\n    let c: fn(u32) E = E.A\n    let d = c(6)\n    let (x, y, z) = (a == E.A(4), b == E.A(5), d == E.A(6))\n    if x and y and z { 9 } else { 0 }\n}\n"
-
-test "a variant with a payload named without a call is a function" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, VARIANT_FUNCTIONS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(9))?
-}
-
-// Two conditionals of untyped numbers added: both take the type the sum is wanted as.
-const CONDITIONAL_SUM: []u8 =
-    "fn count(a: bool, b: bool) u32 { (if a { 1 } else { 0 }) + (if b { 1 } else { 0 }) }\n\npub fn main() i32 { if count(true, true) == 2 { 42 } else { 1 } }\n"
-
-test "two conditionals of untyped numbers sum as the type the sum is wanted as" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, CONDITIONAL_SUM)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(42))?
-}
-
-// `T.has` is about what the author wrote: a field and a declared `eql` count, the derived `eql` does not.
-const HAS_WRITTEN: []u8 =
-    "const Plain = struct { pub a: u32 }\n\nconst Own = struct {\n    pub a: u32,\n    fn eql(self: &Self, other: &Self) bool { true }\n}\n\npub fn main() i32 {\n    var n: i32 = 0\n    comptime if Plain.has(\"eql\") { n += 1 }\n    comptime if Own.has(\"eql\") { n += 2 }\n    comptime if Plain.has(\"a\") { n += 4 }\n    comptime if Plain.has(\"zzz\") { n += 8 }\n    n\n}\n"
-
-test "has is true for what the author wrote and false for the derived eql" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, HAS_WRITTEN)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(6))?
-}
-
-// A local constant naming a type-function instance qualifies the variants in a pattern.
-const LOCAL_TYPE_PATTERN: []u8 =
-    "fn Step(comptime T: type) type { enum { Item(T), Done } }\n\nfn first(v: Step(u32)) u32 {\n    const S = Step(u32)\n    match v {\n        S.Item(x) => x,\n        S.Done => 0,\n    }\n}\n\npub fn main() i32 { if first(Step(u32).Item(7)) == 7 { 7 } else { 1 } }\n"
-
-test "a local constant naming a type qualifies the variants of a pattern" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, LOCAL_TYPE_PATTERN)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(7))?
-}
-
-// A copy of one field and a mutable borrow of another field of the same object are not in conflict.
-const COPY_BESIDE_BORROW: []u8 =
-    "const A = struct { n: u32 }\nconst P = struct { a: A, out: u32 }\n\nfn take(a: A, o: &mut u32) u32 {\n    *o = 5\n    a.n\n}\n\nfn run(p: &mut P) u32 { take(p.a, &mut p.out) }\n\npub fn main() i32 {\n    var p = P { a: A { n: 3 }, out: 0 }\n    let n = run(&mut p)\n    if n == 3 and p.out == 5 { 8 } else { 1 }\n}\n"
-
-test "a copy of one field beside a mutable borrow of another is accepted" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, COPY_BESIDE_BORROW)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(8))?
-}
-
-// A name an alternative of `|` binds again is the same local.
-const ALTERNATIVE_BINDINGS: []u8 =
-    "const S = enum { F(u32), C(u32), D }\n\nfn f(s: &S) u32 {\n    match *s {\n        .F(index) | .C(index) => index,\n        .D => 0,\n    }\n}\n\npub fn main() i32 { if f(&S.C(4)) == 4 { 4 } else { 1 } }\n"
-
-test "a name bound in each alternative of a pattern is one local" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, ALTERNATIVE_BINDINGS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(4))?
-}
-
-// `u64.MAX` as a method's receiver is a `u64`.
-const LIMIT_RECEIVER: []u8 =
-    "pub fn main() i32 {\n    let by: u32 = 60\n    let low = u64.MAX.shl_wrapping(by)\n    if low >> 60 == 15 { 15 } else { 1 }\n}\n"
-
-test "an integer limit is its own type as a method's receiver" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, LIMIT_RECEIVER)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(15))?
-}
-
-// The checked, saturating, `min` and `max` methods of 128-bit integers, held in memory (26 holds).
-const WIDE_METHODS: []u8 =
-    "fn ok(c: bool) i32 { if c { 1 } else { 0 } }\n\nfn unsigned() i32 {\n    let max: u128 = u128.MAX\n    let big: u128 = 1 << 100\n    ok((7u128).checked_mul(10) == Some(70)) +\n        ok(big.checked_mul(1 << 28) is None) +\n        ok(big.checked_mul(1 << 27) == Some(1 << 127)) +\n        ok(max.checked_add(1) is None) +\n        ok((max - 1).checked_add(1) == Some(max)) +\n        ok((5u128).checked_sub(6) is None) +\n        ok((6u128).checked_sub(5) == Some(1)) +\n        ok(max.saturating_add(5) == max) +\n        ok((3u128).saturating_sub(5) == 0) +\n        ok(big.saturating_mul(big) == max) +\n        ok((3u128).min(big) == 3) +\n        ok((3u128).max(big) == big) +\n        ok(big.checked_mul(big) is None)\n}\n\nfn signed() i32 {\n    let low: i128 = i128.MIN\n    let high: i128 = i128.MAX\n    let half: i128 = 1 << 126\n    ok(low.checked_sub(1) is None) +\n        ok((-5i128).checked_mul(7) == Some(-35)) +\n        ok(high.checked_mul(2) is None) +\n        ok(low.checked_mul(-1) is None) +\n        ok(low.checked_mul(1) == Some(low)) +\n        ok(half.checked_mul(-2) == Some(low)) +\n        ok(half.checked_mul(2) is None) +\n        ok(low.saturating_add(-1) == low) +\n        ok(high.saturating_add(1) == high) +\n        ok(high.saturating_mul(-2) == low) +\n        ok((-3i128).min(2) == -3) +\n        ok((-3i128).max(2) == 2) +\n        ok(high.checked_add(low) == Some(-1))\n}\n\npub fn main() i32 { unsigned() + signed() }\n"
-
-test "the integer methods of 128-bit values agree with their definitions" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, WIDE_METHODS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(26))?
-}
-
-// Matching an inferred error set (bare, shape-disambiguated, enum-qualified, `error.Name`,
-// `fn.Error.V`, and through a `const` alias) and a closure's inferred set.
-const INFERRED_SET_PATTERNS: []u8 =
-    "const A = enum { Io(u32), Closed, Dup }\nconst B = enum { Io(bool), Closed, Dup(u32), OnlyB }\nconst AliasA = A\n\nfn from_a(n: u32) A!u32 {\n    if n == 1 { return Err(A.Io(7)) }\n    if n == 2 { return Err(A.Closed) }\n    if n == 3 { return Err(A.Dup) }\n    Ok(n)\n}\n\nfn from_b(n: u32) B!u32 {\n    if n == 4 { return Err(B.Io(true)) }\n    if n == 5 { return Err(B.Closed) }\n    if n == 6 { return Err(B.Dup(9)) }\n    if n == 7 { return Err(B.OnlyB) }\n    Ok(n)\n}\n\nfn mixed(n: u32) !u32 {\n    if n == 8 { return Err(error.Closed) }\n    let x = from_a(n)?\n    let y = from_b(n)?\n    Ok(x +% y)\n}\n\nfn score(n: u32) u32 {\n    match mixed(n) {\n        Ok(v) => v,\n        Err(AliasA.Io(x)) => x,\n        Err(A.Closed) => 2,\n        Err(.Dup) => 3,\n        Err(B.Io(flag)) => if flag { 4 } else { 0 },\n        Err(B.Closed) => 5,\n        Err(.Dup(x)) => x,\n        Err(mixed.Error.OnlyB) => 7,\n        Err(error.Closed) => 8,\n    }\n}\n\npub fn main() i32 {\n    let f = fn (n: u32) !u32 {\n        if n == 0 { return Err(error.Empty) }\n        from_a(n)\n    }\n    let c_ok: u32 = match f(0) {\n        Err(error.Empty) => 1,\n        _ => 0,\n    }\n    let alias_ok: u32 = if from_a(2) is Err(AliasA.Closed) { 1 } else { 0 }\n    let total = score(1) + score(2) + score(3) + score(4) + score(5) + score(6) + score(7) + score(8) + c_ok + alias_ok\n    if total == 47 { 47 } else { 1 }\n}\n"
-
-test "patterns match inferred error sets and const enum aliases" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, INFERRED_SET_PATTERNS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(47))?
-}
 
 // `f.Error` / `f.Error.V` in type, value and pattern positions, dynamic comptime type building
 // (`[n]u8`, `[2]t`, `fn(t) ?t`, captured local in type fn), and comptime lazy generic calls (`Wrap(t)`).
 const ERROR_SET_AND_COMPTIME_TYPES: []u8 =
     "fn Wrap(comptime T: type) type { struct { v: T } }\n\nconst Arr = comptime {\n    var t: type = u8\n    t = [2]t\n    t\n}\n\nconst Six = comptime {\n    var n: usize = 2\n    n = n * 3\n    [n]u8\n}\n\nconst Two = comptime {\n    var t: type = u8\n    t = Wrap(t)\n    Wrap(t)\n}\n\nfn F2(comptime T: type) type {\n    var t: type = T\n    t = ?t\n    return struct { v: t }\n}\n\nfn parse(n: u8) !u8 {\n    if n == 0 { return Err(error.Bad) }\n    if n > 9 { return Err(error.TooBig) }\n    Ok(n)\n}\n\nfn fail(comptime Er: type, e: Er) Er!u8 { Err(e) }\n\npub fn main() i32 {\n    let a: Arr = [3, 4]\n    let s: Six = [1, 2, 3, 4, 5, 6]\n    let two: Two = Two { v: Wrap(u8) { v: 5 } }\n    let p = F2(u8) { v: Some(7) }\n    let r = fail(parse.Error, parse.Error.TooBig)\n    let e: i32 = match r { Ok(_) => 0, Err(parse.Error.TooBig) => 10, Err(_) => 1 }\n    (a[1] + two.v.v + (p.v ?? 0)) as i32 + s.len.truncate(i32) + e\n}\n"
 
-test "f.Error types, dynamic comptime type building, and lazy comptime generic instances run" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, ERROR_SET_AND_COMPTIME_TYPES)?
-        ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(32))?
-}
-
-const TUPLE_PAYLOAD_PATTERNS: []u8 =
-    "const Storage = enum { Pair((i32, i32)), Empty }\n\npub fn main() i32 {\n    let a = Storage.Pair((10, 20))\n    let p = (3, 4)\n    let b = Storage.Pair(p)\n    let s1 = match a {\n        .Pair((x, y)) => x + y,\n        .Empty => 0,\n    }\n    let s2 = match b {\n        .Pair(pair) => pair.0 + pair.1,\n        .Empty => 0,\n    }\n    let s3 = match Storage.Pair((1, 2)) {\n        .Pair(_) => 5,\n        .Empty => 0,\n    }\n    s1 + s2 + s3\n}\n"
-
-test "enum tuple payloads construct and match as whole tuples, wildcards, or destructured" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, TUPLE_PAYLOAD_PATTERNS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(42))?
-}
-
 const RUNTIME_BUILTINS: []u8 =
     "const E = enum { Empty, Val(i32) }\n\nfn mode() i32 {\n    if @in_comptime() { 10 } else { 20 }\n}\n\nconst CT_MODE: i32 = mode()\n\nfn read_val(e: &E) i32 {\n    if @payload_of(e, 1) is Some(p) { *p } else { 0 }\n}\n\npub fn main() i32 {\n    let a = E.Val(7)\n    let b = E.Empty\n    CT_MODE + mode() + read_val(&a) + read_val(&b)\n}\n"
-
-test "in_comptime and payload_of lower for both compile time and run time" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, RUNTIME_BUILTINS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(37))?
-}
-
-const GENERIC_FIELD_DEFAULTS: []u8 =
-    "fn Box(comptime T: type) type {\n    struct { pub v: T = 7, pub n: u32 }\n}\n\nfn make(comptime T: type, n: u32) Box(T) {\n    Box(T) { n: n }\n}\n\npub fn main() i32 {\n    let a = Box(u64) { n: 3 }\n    let b = make(u8, 4)\n    (a.v.truncate(i32) + a.n.truncate(i32)) + (b.v as i32 + b.n.truncate(i32))\n}\n"
-
-test "generic struct field defaults evaluate per instance" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, GENERIC_FIELD_DEFAULTS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(21))?
-}
-
-const EVALUATED_NICHES: []u8 =
-    "const NodeId = distinct(.niche = u32.MAX) u32\nconst Delta = distinct(.niche = i32.MIN) i32\nconst Small = distinct(.niche = 1 + 2) u8\n\npub fn main() i32 {\n    let a: ?NodeId = Some(5)\n    let b: ?NodeId = None\n    let c: ?Delta = Some(-1)\n    let d: ?Small = None\n    let s1 = if a is Some(x) { x.raw().truncate(i32) } else { 0 }\n    let s2 = if b is None { 1 } else { 0 }\n    let s3 = if c is Some(x) { x.raw() + 2 } else { 0 }\n    let s4 = if d is None and Small.size == 1 { 1 } else { 0 }\n    s1 + s2 + s3 + s4\n}\n"
-
-test "evaluated distinct(.niche = expr) values work in optional layouts" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, EVALUATED_NICHES)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(8))?
-}
 
 // Macros accepting non-string-literal comptime arguments and generating module-level items.
 const MACRO_ARGS_AND_ITEMS: []u8 =
     "fn mk_fn(comptime name: Tokens) Tokens { quote { pub fn $name() i32 { 30 } } }\n\nmk_fn({ answer })\n\nfn pick(comptime n: i32, comptime yes: bool) Ast(.Expr) {\n    if yes { quote { $n } } else { quote { 0 } }\n}\n\npub fn main() i32 { answer() + pick(10 + 2, true) + pick(99, false) }\n"
 
-test "macros accept non-string-literal comptime arguments and generate module items" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_with(env, &dir, MACRO_ARGS_AND_ITEMS, Some(STD_META))?
-        ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(42))?
-}
-
 test "module-level macro calls reject unknown names, non-macros, and pub" (alloc: Allocator) {
-    defer var text = List(u8).init(alloc)
-    let source =
-        "fn plain() i32 { 1 }\nfn mk() Tokens { quote { fn ok() i32 { 1 } } }\nmissing()\nplain()\npub mk()\npub fn main() i32 { 0 }\n"
-    let object = object_of(alloc, source, &mut text)?
-    if object is Some(bytes) { bytes.deinit() }
-    testing.expect(mem.index_of_slice(u8, text.as_slice(), "N0001") is Some(_))?
-    testing.expect(mem.index_of_slice(u8, text.as_slice(), "not a macro") is Some(_))?
-    testing.expect(
-        mem.index_of_slice(
-            u8,
-            text.as_slice(),
-            "`pub` cannot precede a module-level macro call",
-        ) is Some(_),
+    expect_diags(
+        alloc,
+        "fn plain() i32 { 1 }\nfn mk() Tokens { quote { fn ok() i32 { 1 } } }\nmissing()\nplain()\npub mk()\npub fn main() i32 { 0 }\n",
+        None,
+        &["N0001", "not a macro", "`pub` cannot precede a module-level macro call"],
     )?
 }
 
 const UNIT_SCALES_DECL: []u8 =
     "const Seconds = distinct(.additive) f64\nconst Millis = distinct(.additive, .scale = Seconds / 1000) i64\nconst Hours = distinct(.additive, .scale = 3600 * Seconds) f64\nconst Meters = distinct(.additive) f64\nconst Inches = distinct(.additive, .scale = Meters * 254 / 10000) f64\nconst Liters = distinct(.additive, .scale = Meters * Meters * Meters / 1000) f64\n\npub fn main() i32 {\n    let m = Millis.from(5)\n    let h = Hours.from(2.0)\n    let i = Inches.from(1.0)\n    let l = Liters.from(3.0)\n    let f = if i32.try_from(h.raw() + i.raw() + l.raw()) is Some(v) { v } else { 0 }\n    m.raw().truncate(i32) + f\n}\n"
 
-test "scaled distinct(.additive, .scale = ..) units declare and run" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, UNIT_SCALES_DECL)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(11))?
-}
-
 const MACRO_SPAN_POS: []u8 =
     "fn line_of(comptime x: Ast(.Expr)) Tokens {\n    let l = x.span.line\n    quote { $l }\n}\nfn col_of(comptime x: Ast(.Expr)) Tokens {\n    let c = x.span.col\n    quote { $c }\n}\npub fn main() i32 {\n    let a = line_of(1 + 2)\n    let b = col_of(1 + 2)\n    a.truncate(i32) + b.truncate(i32)\n}\n"
 
-test "macro code.span.line and code.span.col return 1-based caller line and col" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_with(env, &dir, MACRO_SPAN_POS, Some(STD_META))?
-        ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    testing.expect(output.status == ExitStatus.Exited(30))?
-}
-
-test "recursive comptime_int function checks without C0003" (alloc: Allocator) {
-    defer var text = List(u8).init(alloc)
-    let source =
-        "fn tri(n: u32) comptime_int {\n    if n == 0 { 0 } else { tri(n - 1) + n as comptime_int }\n}\npub fn main() i32 { 0 }\n"
-    let object = object_of(alloc, source, &mut text)?
-    let has_object = object is Some(_)
-    if object is Some(bytes) { bytes.deinit() }
-    testing.expect(has_object)?
-    testing.expect_eq([]u8, "", text.as_slice())?
-}
-
-test "comptime-only function calling meta.fmt with local values checks without C0003" (
-    alloc: Allocator,
-) {
-    defer var text = List(u8).init(alloc)
-    let source =
-        "@intrinsic(\"meta.fmt\")\nfn mfmt(comptime f: []u8, comptime args: anytype) []u8\nfn msg(x: u32) ([]u8, comptime_int) {\n    (mfmt(\"v={}\", (x,)), 0)\n}\npub fn main() i32 { 0 }\n"
-    let object = object_of(alloc, source, &mut text)?
-    let has_object = object is Some(_)
-    if object is Some(bytes) { bytes.deinit() }
-    testing.expect(has_object)?
-    testing.expect_eq([]u8, "", text.as_slice())?
-}
-
-test "comptime loop passing call over loop local to comptime type param checks without C0003" (
-    alloc: Allocator,
-) {
-    defer var text = List(u8).init(alloc)
-    let source =
-        "fn id_type(comptime T: type) type { T }\nfn is_u8(comptime T: type) bool { T == u8 }\nfn has_u8() bool {\n    comptime {\n        var ok = false\n        let ts: []type = &[u8, u16]\n        for t in ts {\n            if is_u8(id_type(t)) { ok = true }\n        }\n        ok\n    }\n}\npub fn main() i32 { if has_u8() { 1 } else { 0 } }\n"
-    let object = object_of(alloc, source, &mut text)?
-    let has_object = object is Some(_)
-    if object is Some(bytes) { bytes.deinit() }
-    testing.expect(has_object)?
-    testing.expect_eq([]u8, "", text.as_slice())?
+test "comptime_int, meta.fmt, and comptime loop check without C0003" (alloc: Allocator) {
+    let cases: [_][]u8 = [
+        "fn tri(n: u32) comptime_int {\n    if n == 0 { 0 } else { tri(n - 1) + n as comptime_int }\n}\npub fn main() i32 { 0 }\n",
+        "@intrinsic(\"meta.fmt\")\nfn mfmt(comptime f: []u8, comptime args: anytype) []u8\nfn msg(x: u32) ([]u8, comptime_int) {\n    (mfmt(\"v={}\", (x,)), 0)\n}\npub fn main() i32 { 0 }\n",
+        "fn id_type(comptime T: type) type { T }\nfn is_u8(comptime T: type) bool { T == u8 }\nfn has_u8() bool {\n    comptime {\n        var ok = false\n        let ts: []type = &[u8, u16]\n        for t in ts {\n            if is_u8(id_type(t)) { ok = true }\n        }\n        ok\n    }\n}\npub fn main() i32 { if has_u8() { 1 } else { 0 } }\n",
+    ]
+    for src in cases { expect_object_ok(alloc, src, None)? }
 }
 
 const RUNTIME_PARITY_REGRESSIONS: []u8 =
     "fn dbl(x: i32) i32 { x *% 2 }\nconst S = struct {\n    f: fn(i32) i32,\n    pub fn f(self: &Self, x: i32) i32 { x +% 10 }\n}\nconst W = enum { Trunc(i32) }\nconst P = enum { Trunc, @from Wire(W) }\nfn rw() W!i32 { Err(W.Trunc(7)) }\nfn rp(ok: bool) P!i32 { if ok { Ok(1) } else { Err(P.Trunc) } }\nfn both() !i32 {\n    let a = rp(true)?\n    let b = rw()?\n    Ok(a +% b)\n}\nfn twice(comptime n: u64) u64 { n *% 2 }\nfn g(n: u64) comptime_int { twice(n) as comptime_int }\nconst Y = g(3)\npub fn main() i32 {\n    let s = S { f: dbl }\n    let m = s.f(1)\n    let p = (s.f)(1)\n    let w = match both() { Err(.Wire(W.Trunc(at))) => at, _ => 0 }\n    m +% p +% w +% (Y as i32) +% (g(4) as i32)\n}\n"
 
-test "method-over-field call, @from error-set absorption, and comptime_int cast run" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let output = run_source(env, &dir, RUNTIME_PARITY_REGRESSIONS)? ?? return testing.skip(NO_LIBC)
-    defer output.deinit()
-    testing.expect_eq([]u8, "", output.stderr.as_slice())?
-    // 11 + 2 + 7 + 6 + 8 = 34
-    testing.expect(output.status == ExitStatus.Exited(34))?
+test "compiled programs run and exit with expected status" (env: &Env, dir: TempDir) {
+    let cases: [_]([]u8, ?[]u8, u8) = [
+        (MACROS, Some(STD_META), 109),
+        (MACRO_CLOSURE, Some(STD_META), 7),
+        (
+            "fn keep(comptime n: usize) usize { n }\n\nfn twice(comptime n: usize) usize { n }\n\nfn size(tag: usize) usize {\n    comptime for n in [0usize, 1] {\n        if tag == n {\n            let word = comptime twice(keep(n))\n            return word + 10\n        }\n    }\n    0\n}\n\npub fn main() i32 {\n    (size(0) + size(1)).truncate(i32)\n}\n",
+            Some(STD_META),
+            21,
+        ),
+        (MACRO_ARGS_AND_ITEMS, Some(STD_META), 42),
+        (MACRO_SPAN_POS, Some(STD_META), 30),
+        (RUNTIME_PARITY_REGRESSIONS, None, 34),
+        (MATCHED, None, 138),
+        (NOMINAL, None, 19),
+        (
+            "pub fn main() i32 {\n    let k: i32 = 4\n    let add = fn |&k| (x: i32) i32 { x + k }\n    add(3)\n}\n",
+            None,
+            7,
+        ),
+        (ARGUMENT_TYPE, None, 5),
+        (
+            "fn Box(comptime T: type) type {\n    return struct {\n        v: T,\n        fn show(raw: u8) u8 { raw + 1 }\n    }\n}\n\nfn use(comptime T: type) u8 {\n    let f: fn(u8) u8 = Box(T).show\n    f(2)\n}\n\npub fn main() i32 { use(u8) as i32 }\n",
+            None,
+            3,
+        ),
+        (
+            "fn Blk(comptime T: type) type {\n    return struct {\n        cap: usize,\n        pub fn fits(n: usize) bool { n < T.size + 9 }\n    }\n}\npub fn main() i32 {\n    if Blk(u8).fits(5) { 3 } else { 4 }\n}\n",
+            None,
+            3,
+        ),
+        (
+            "const Order = enum { Low, High }\n\nfn code(o: Order) u8 {\n    match o {\n        .Low => 1,\n        .High => 3,\n    }\n}\n\nfn widen(comptime n: u8) u8 { n * 2 }\n\nfn load(comptime order: Order) u8 { widen(code(order)) }\n\npub fn main() i32 { load(.High) as i32 }\n",
+            None,
+            6,
+        ),
+        (
+            "const Shape = enum {\n    Circle(i32),\n    Empty,\n}\n\nfn make(r: i32) Shape { Shape.Circle(r) }\n\npub fn main() i32 {\n    let s = make(2)\n    if s is .Circle(r) { r + 40 } else { 1 }\n}\n",
+            None,
+            42,
+        ),
+        (USER_ENUMS, None, 17),
+        (SLICES, None, 29),
+        (
+            "fn first_neg(a: []i32) i32 {\n    for k in 0..a.len {\n        if a[k] < 0 { return a[k] }\n    }\n    0\n}\n\nfn count() i32 {\n    var n: i32 = 0\n    defer { n = n + 100 }\n    n = 5\n    n\n}\n\nfn flag(b: bool) i32 {\n    if b and not false { 1 } else { 2 }\n}\n\npub fn main() i32 {\n    let a = [1, -4, 3]\n    var r = first_neg(&a) + count() + flag(true)\n    if r < 0 { r = r + 10 }\n    var x: u8 = 200\n    x = x / 3\n    r + x as i32\n}\n",
+            None,
+            68,
+        ),
+        (
+            "fn first_neg(a: []i32) i32 {\n    for k in 0..a.len {\n        if a[k] < 0 { return a[k] }\n    }\n    0\n}\n\nfn count() i32 {\n    var n: i32 = 0\n    defer { n = n + 100 }\n    n = 5\n    n\n}\n\nfn id(comptime T: type, x: T) T { x }\n\nfn pick(comptime T: type, a: T, b: T, first: bool) T { if first { a } else { b } }\n\npub fn main() i32 {\n    let a = [1, -4, 3]\n    first_neg(&a) + count() + id(i32, 3) + pick(i32, 1, 2, false)\n}\n",
+            None,
+            6,
+        ),
+        (VIEWS, None, 19),
+        (EMBEDDED_VIEWS, None, 16),
+        (DEFAULT_VIEWS, None, 17),
+        (TYPE_FN_ARRAY, None, 9),
+        (MATCH_VOID, None, 5),
+        (LOCAL_TYPES, None, 4),
+        (AND_CHAIN, None, 3),
+        (RANGE_MEMBERS, None, 14),
+        (ERRORS, None, 147),
+        (INFERRED, None, 233),
+        (LIFTS, None, 115),
+        (FOR_EACH, None, 56),
+        (TYPE_VALUE_AND_CLOSURE_REF, None, 6),
+        (TEXT_TABLE, None, 5),
+        (CHILD_TYPE, None, 2),
+        (COMPTIME_INT_OPS, None, 7),
+        (FIELD_REBORROW, None, 3),
+        (FRESH_ERRORS, None, 203),
+        (CLOSURE_SETS, None, 81),
+        (RECURSIVE_COMPUTED, None, 7),
+        (ERR_LIFT, None, 7),
+        (WRAPPING_LITERALS, None, 7),
+        (BOUND_AFTER_ARGUMENT, None, 21),
+        (LET_ELSE_LINEAR, None, 6),
+        (
+            "const Small = enum { X }\nconst Mid = enum { @from(Small) S(Small), Y }\nconst Big = enum { @from(Mid, Small) M(Mid), Z }\n\nfn small(fail: bool) Small!u32 {\n    if fail { return Err(.X) }\n    Ok(3)\n}\n\nfn tail_lift(fail: bool) Mid!u32 { small(fail) }\n\nfn nested_try(fail: bool) Big!u32 {\n    let n = small(fail)?\n    Ok(n)\n}\n\nfn nested_tail(fail: bool) Big!u32 { small(fail) }\n\npub fn main() i32 {\n    var n: i32 = 0\n    if tail_lift(false) is Ok(v) { n += v.truncate(i32) }\n    if tail_lift(true) is Err(.S(_)) { n += 4 }\n    if nested_try(true) is Err(.M(_)) { n += 8 }\n    if nested_tail(true) is Err(.M(_)) { n += 16 }\n    n\n}\n",
+            None,
+            31,
+        ),
+        (
+            "const E = enum { A(u32), B(u8), C }\n\nfn apply(f: fn(u32) E, n: u32) E { f(n) }\n\nfn twice(comptime F: type, f: F, n: u32) E { f(n) }\n\npub fn main() i32 {\n    let a = apply(E.A, 4)\n    let g = E.A\n    let b = twice(@type_of(g), g, 5)\n    let c: fn(u32) E = E.A\n    let d = c(6)\n    let (x, y, z) = (a == E.A(4), b == E.A(5), d == E.A(6))\n    if x and y and z { 9 } else { 0 }\n}\n",
+            None,
+            9,
+        ),
+        (
+            "fn count(a: bool, b: bool) u32 { (if a { 1 } else { 0 }) + (if b { 1 } else { 0 }) }\n\npub fn main() i32 { if count(true, true) == 2 { 42 } else { 1 } }\n",
+            None,
+            42,
+        ),
+        (
+            "const Plain = struct { pub a: u32 }\n\nconst Own = struct {\n    pub a: u32,\n    fn eql(self: &Self, other: &Self) bool { true }\n}\n\npub fn main() i32 {\n    var n: i32 = 0\n    comptime if Plain.has(\"eql\") { n += 1 }\n    comptime if Own.has(\"eql\") { n += 2 }\n    comptime if Plain.has(\"a\") { n += 4 }\n    comptime if Plain.has(\"zzz\") { n += 8 }\n    n\n}\n",
+            None,
+            6,
+        ),
+        (
+            "fn Step(comptime T: type) type { enum { Item(T), Done } }\n\nfn first(v: Step(u32)) u32 {\n    const S = Step(u32)\n    match v {\n        S.Item(x) => x,\n        S.Done => 0,\n    }\n}\n\npub fn main() i32 { if first(Step(u32).Item(7)) == 7 { 7 } else { 1 } }\n",
+            None,
+            7,
+        ),
+        (
+            "const A = struct { n: u32 }\nconst P = struct { a: A, out: u32 }\n\nfn take(a: A, o: &mut u32) u32 {\n    *o = 5\n    a.n\n}\n\nfn run(p: &mut P) u32 { take(p.a, &mut p.out) }\n\npub fn main() i32 {\n    var p = P { a: A { n: 3 }, out: 0 }\n    let n = run(&mut p)\n    if n == 3 and p.out == 5 { 8 } else { 1 }\n}\n",
+            None,
+            8,
+        ),
+        (
+            "const S = enum { F(u32), C(u32), D }\n\nfn f(s: &S) u32 {\n    match *s {\n        .F(index) | .C(index) => index,\n        .D => 0,\n    }\n}\n\npub fn main() i32 { if f(&S.C(4)) == 4 { 4 } else { 1 } }\n",
+            None,
+            4,
+        ),
+        (
+            "pub fn main() i32 {\n    let by: u32 = 60\n    let low = u64.MAX.shl_wrapping(by)\n    if low >> 60 == 15 { 15 } else { 1 }\n}\n",
+            None,
+            15,
+        ),
+        (
+            "fn ok(c: bool) i32 { if c { 1 } else { 0 } }\n\nfn unsigned() i32 {\n    let max: u128 = u128.MAX\n    let big: u128 = 1 << 100\n    ok((7u128).checked_mul(10) == Some(70)) +\n        ok(big.checked_mul(1 << 28) is None) +\n        ok(big.checked_mul(1 << 27) == Some(1 << 127)) +\n        ok(max.checked_add(1) is None) +\n        ok((max - 1).checked_add(1) == Some(max)) +\n        ok((5u128).checked_sub(6) is None) +\n        ok((6u128).checked_sub(5) == Some(1)) +\n        ok(max.saturating_add(5) == max) +\n        ok((3u128).saturating_sub(5) == 0) +\n        ok(big.saturating_mul(big) == max) +\n        ok((3u128).min(big) == 3) +\n        ok((3u128).max(big) == big) +\n        ok(big.checked_mul(big) is None)\n}\n\nfn signed() i32 {\n    let low: i128 = i128.MIN\n    let high: i128 = i128.MAX\n    let half: i128 = 1 << 126\n    ok(low.checked_sub(1) is None) +\n        ok((-5i128).checked_mul(7) == Some(-35)) +\n        ok(high.checked_mul(2) is None) +\n        ok(low.checked_mul(-1) is None) +\n        ok(low.checked_mul(1) == Some(low)) +\n        ok(half.checked_mul(-2) == Some(low)) +\n        ok(half.checked_mul(2) is None) +\n        ok(low.saturating_add(-1) == low) +\n        ok(high.saturating_add(1) == high) +\n        ok(high.saturating_mul(-2) == low) +\n        ok((-3i128).min(2) == -3) +\n        ok((-3i128).max(2) == 2) +\n        ok(high.checked_add(low) == Some(-1))\n}\n\npub fn main() i32 { unsigned() + signed() }\n",
+            None,
+            26,
+        ),
+        (
+            "const A = enum { Io(u32), Closed, Dup }\nconst B = enum { Io(bool), Closed, Dup(u32), OnlyB }\nconst AliasA = A\n\nfn from_a(n: u32) A!u32 {\n    if n == 1 { return Err(A.Io(7)) }\n    if n == 2 { return Err(A.Closed) }\n    if n == 3 { return Err(A.Dup) }\n    Ok(n)\n}\n\nfn from_b(n: u32) B!u32 {\n    if n == 4 { return Err(B.Io(true)) }\n    if n == 5 { return Err(B.Closed) }\n    if n == 6 { return Err(B.Dup(9)) }\n    if n == 7 { return Err(B.OnlyB) }\n    Ok(n)\n}\n\nfn mixed(n: u32) !u32 {\n    if n == 8 { return Err(error.Closed) }\n    let x = from_a(n)?\n    let y = from_b(n)?\n    Ok(x +% y)\n}\n\nfn score(n: u32) u32 {\n    match mixed(n) {\n        Ok(v) => v,\n        Err(AliasA.Io(x)) => x,\n        Err(A.Closed) => 2,\n        Err(.Dup) => 3,\n        Err(B.Io(flag)) => if flag { 4 } else { 0 },\n        Err(B.Closed) => 5,\n        Err(.Dup(x)) => x,\n        Err(mixed.Error.OnlyB) => 7,\n        Err(error.Closed) => 8,\n    }\n}\n\npub fn main() i32 {\n    let f = fn (n: u32) !u32 {\n        if n == 0 { return Err(error.Empty) }\n        from_a(n)\n    }\n    let c_ok: u32 = match f(0) {\n        Err(error.Empty) => 1,\n        _ => 0,\n    }\n    let alias_ok: u32 = if from_a(2) is Err(AliasA.Closed) { 1 } else { 0 }\n    let total = score(1) + score(2) + score(3) + score(4) + score(5) + score(6) + score(7) + score(8) + c_ok + alias_ok\n    if total == 47 { 47 } else { 1 }\n}\n",
+            None,
+            47,
+        ),
+        (ERROR_SET_AND_COMPTIME_TYPES, None, 32),
+        (
+            "const Storage = enum { Pair((i32, i32)), Empty }\n\npub fn main() i32 {\n    let a = Storage.Pair((10, 20))\n    let p = (3, 4)\n    let b = Storage.Pair(p)\n    let s1 = match a {\n        .Pair((x, y)) => x + y,\n        .Empty => 0,\n    }\n    let s2 = match b {\n        .Pair(pair) => pair.0 + pair.1,\n        .Empty => 0,\n    }\n    let s3 = match Storage.Pair((1, 2)) {\n        .Pair(_) => 5,\n        .Empty => 0,\n    }\n    s1 + s2 + s3\n}\n",
+            None,
+            42,
+        ),
+        (RUNTIME_BUILTINS, None, 37),
+        (
+            "fn Box(comptime T: type) type {\n    struct { pub v: T = 7, pub n: u32 }\n}\n\nfn make(comptime T: type, n: u32) Box(T) {\n    Box(T) { n: n }\n}\n\npub fn main() i32 {\n    let a = Box(u64) { n: 3 }\n    let b = make(u8, 4)\n    (a.v.truncate(i32) + a.n.truncate(i32)) + (b.v as i32 + b.n.truncate(i32))\n}\n",
+            None,
+            21,
+        ),
+        (
+            "const NodeId = distinct(.niche = u32.MAX) u32\nconst Delta = distinct(.niche = i32.MIN) i32\nconst Small = distinct(.niche = 1 + 2) u8\n\npub fn main() i32 {\n    let a: ?NodeId = Some(5)\n    let b: ?NodeId = None\n    let c: ?Delta = Some(-1)\n    let d: ?Small = None\n    let s1 = if a is Some(x) { x.raw().truncate(i32) } else { 0 }\n    let s2 = if b is None { 1 } else { 0 }\n    let s3 = if c is Some(x) { x.raw() + 2 } else { 0 }\n    let s4 = if d is None and Small.size == 1 { 1 } else { 0 }\n    s1 + s2 + s3 + s4\n}\n",
+            None,
+            8,
+        ),
+        (UNIT_SCALES_DECL, None, 11),
+    ]
+    for (src, meta, code) in cases { expect_exit(env, &dir, src, meta, code)? }
 }

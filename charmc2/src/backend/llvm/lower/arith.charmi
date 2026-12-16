@@ -18,6 +18,8 @@ import backend.llvm.ir.ids.Ty
 import backend.llvm.ir.ids.Value
 import backend.llvm.lower.place.check
 import backend.llvm.lower.place.proof_of
+import backend.llvm.lower.state.BITS_PER_BYTE
+import backend.llvm.lower.state.I128_BITS
 import backend.llvm.lower.state.In
 import backend.llvm.lower.state.Lower
 import base.ctx.Ctx
@@ -51,7 +53,7 @@ pub fn scalar_kind(ctx: &Ctx, x: &In, ty: TypeId) Stop!Scalar {
         _ => {
             let l = x.s.layouts.layout(ctx, base)?
             if l is .Fits(fit) and fit.parts is .Scalar(p) {
-                let bits = x.s.layouts.target.prim_layout(p).size * 8
+                let bits = x.s.layouts.target.prim_layout(p).size * BITS_PER_BYTE
                 return Ok(.Int(bits, false))
             }
             Err(ctx.bug("llvm lower: arithmetic on a type without a scalar"))
@@ -165,6 +167,24 @@ fn trapping(l: &mut Lower, ctx: &Ctx, name: []u8, a: Value, b: Value, kind: Trap
     Ok(v)
 }
 
+pub fn signed_div_overflow_check(
+    l: &mut Lower,
+    ctx: &Ctx,
+    t: Ty,
+    bits: u32,
+    a: Value,
+    b: Value,
+    want_ok: bool,
+) Stop!Value {
+    let min = l.const_int(ctx, t, 1u128.shl_wrapping((bits - 1) as u128))?
+    let minus_one = l.const_int(ctx, t, u128.MAX)?
+    let cmp = if want_ok { Pred.Ne } else { Pred.Eq }
+    let lhs = l.b.cmp(ctx, &mut l.m, cmp, a, min)?
+    let rhs = l.b.cmp(ctx, &mut l.m, cmp, b, minus_one)?
+    let combine = if want_ok { BinOp.Or } else { BinOp.And }
+    l.b.binary(ctx, &mut l.m, combine, lhs, rhs, Flags.NONE)
+}
+
 fn divide(
     l: &mut Lower,
     ctx: &Ctx,
@@ -183,11 +203,7 @@ fn divide(
         check(l, ctx, ok, .DivisionByZero)?
     }
     if signed and not is_vector and proof_of(l, x, .DivisionOverflow, None, 0) != .Proven {
-        let min = l.const_int(ctx, t, 1u128.shl_wrapping((bits - 1) as u128))?
-        let minus_one = l.const_int(ctx, t, u128.MAX)?
-        let is_min = l.b.cmp(ctx, &mut l.m, .Ne, a, min)?
-        let not_minus_one = l.b.cmp(ctx, &mut l.m, .Ne, b, minus_one)?
-        let ok = l.b.binary(ctx, &mut l.m, .Or, is_min, not_minus_one, Flags.NONE)?
+        let ok = signed_div_overflow_check(l, ctx, t, bits, a, b, true)?
         check(l, ctx, ok, .DivisionOverflow)?
     }
     let code = match (op, signed) {
@@ -247,7 +263,7 @@ pub fn splat_value(l: &mut Lower, ctx: &Ctx, lanes: u32, v: Value) Stop!Value {
     let lane = l.b.type_of(ctx, &mut l.m, v)?
     let t = l.m.vector(ctx, lanes, lane)?
     let poison = Value.Const(l.m.poison(ctx, t)?)
-    let i32 = l.int(ctx, 32)?
+    let i32 = l.i32_ty(ctx)?
     let first = l.const_int(ctx, i32, 0)?
     let one = l.b.insert_element(ctx, &mut l.m, poison, v, first)?
     let mask_ty = l.m.vector(ctx, lanes, i32)?
@@ -390,9 +406,9 @@ pub fn cast(
 // A conversion of the same bits between register types.
 fn bit_cast(l: &mut Lower, ctx: &Ctx, a: Value, to: Ty) Stop!Value {
     let from = l.b.type_of(ctx, &mut l.m, a)?
-    if from == to { return Ok(a) }
     let from_ptr = l.m.type_view(ctx, from)? is .Ptr
     let to_ptr = l.m.type_view(ctx, to)? is .Ptr
+    if from == to { return Ok(a) }
     if from_ptr and not to_ptr { return l.b.cast(ctx, .PtrToInt, a, to) }
     if to_ptr and not from_ptr { return l.b.cast(ctx, .IntToPtr, a, to) }
     l.b.cast(ctx, .BitCast, a, to)
@@ -461,7 +477,7 @@ fn range_bound(ctx: &Ctx, x: &In, bound: ValueId, signed: bool) Stop!?u128 {
 
 // True when the 128-bit value `v` (sign-extended when `signed`) fits `bits` bits.
 fn fits(v: u128, bits: u32, signed: bool) bool {
-    if bits >= 128 { return true }
+    if bits >= I128_BITS { return true }
     if not signed { return v.shr_wrapping(bits as u128) == 0 }
     let shift = (bits - 1) as u128
     let top = v.bit_cast(i128).shr_wrapping(shift.bit_cast(i128))

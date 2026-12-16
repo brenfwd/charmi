@@ -44,6 +44,7 @@ import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
 import sema.pattern.awaiting.awaits_arm
 import sema.pattern.site.condition
+import sema.tt.ids.LabelId
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
 import sema.tt.node.Break
@@ -85,15 +86,9 @@ pub fn if_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     let else_waits = awaits_arm(cx, else_at)
     let arm_infer = Expect { ty: None, why: Why.rule(.Arm) }
     let (first, second) = if then_waits and not else_waits {
-        let second = cx.value(else_at, arm_infer)?
-        let arm_ty = widen_arm_range(cx, cx.tree().ty(second))
-        let first = cx.value(then_at, Expect.init(arm_ty, Why.rule(.Arm)))?
-        (first, second)
+        ordered_arms(cx, then_at, else_at, arm_infer, false)?
     } else if else_waits and not then_waits {
-        let first = cx.value(then_at, arm_infer)?
-        let arm_ty = widen_arm_range(cx, cx.tree().ty(first))
-        let second = cx.value(else_at, Expect.init(arm_ty, Why.rule(.Arm)))?
-        (first, second)
+        ordered_arms(cx, else_at, then_at, arm_infer, true)?
     } else {
         let first = cx.value(then_at, arm_infer)?
         (first, cx.value(else_at, arm_infer)?)
@@ -103,6 +98,19 @@ pub fn if_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     cx.node(ty, at, .If(If { cond, then, otherwise: Some(otherwise) }))
 }
 
+fn ordered_arms(
+    @noescape cx: &mut Cx,
+    waiting_at: Node,
+    other_at: Node,
+    arm_infer: Expect,
+    swap: bool,
+) Stop!(NodeId, NodeId) {
+    let other = cx.value(other_at, arm_infer)?
+    let arm_ty = widen_arm_range(cx, cx.tree().ty(other))
+    let waiting = cx.value(waiting_at, Expect.init(arm_ty, Why.rule(.Arm)))?
+    Ok(if swap { (other, waiting) } else { (waiting, other) })
+}
+
 fn widen_arm_range(cx: &Cx, ty: TypeId) TypeId {
     match cx.pool().type_key(ty) {
         .Range(r) => r.of,
@@ -110,8 +118,8 @@ fn widen_arm_range(cx: &Cx, ty: TypeId) TypeId {
     }
 }
 
-// The condition, the block and the `else` of the `if` at `at`.
-fn if_parts(cx: &Cx, at: Node) ?(Node, Node, ?Node) {
+/// The condition, the block and the `else` of the `if` at `at`.
+pub fn if_parts(cx: &Cx, at: Node) ?(Node, Node, ?Node) {
     let view = IfView.from(cx.source().syntax, at)?
     Some((view.condition()?, view.then()?, view.otherwise()))
 }
@@ -141,15 +149,18 @@ fn if_without_else(
 // T0801: an `if` without `else` whose block has the type `ty`.
 fn report_if_without_else(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
     let alloc = cx.scratch()
-    let shown = type_text(cx, alloc, default_of(ty))?
+    let shown = cx.type_text(alloc, default_of(ty))?
     let message = formatted_message(
         alloc,
         fmt("`if` without `else` must have type `void`, but its block has type `{}`", shown),
     )
-    var made = cx.diag(.IfWithoutElseHasValue, at, "missing `else` branch", message)?
-    made.help("add an `else` branch, or use the `if` as a statement")
-    cx.report(made.finish())
-    Ok()
+    cx.report_node(
+        .IfWithoutElseHasValue,
+        at,
+        "missing `else` branch",
+        message,
+        Some("add an `else` branch, or use the `if` as a statement"),
+    )
 }
 
 // True for a checked arm that does not finish: of type `never`, or converted from it.
@@ -255,18 +266,27 @@ pub fn loop_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
 
 /// `while cond { .. }`: a `Loop` of `If(cond, body, else Break)`, converted to `want`.
 pub fn while_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
-    let syn = cx.source().syntax
-    let (Some(cond_at), Some(body_at)) = (syn.child(at, 0), syn.child(at, 1)) else {
-        return cx.error_node(at)
-    }
+    let Some((cond_at, body_at)) = cx.two_children(at) else { return cx.error_node(at) }
     let label = cx.enter_loop(.While, at, Expect.infer())?
     set_in_condition(cx, true)
     let cond = condition(cx, cond_at)
     set_in_condition(cx, false)
     let body = cx.block(body_at, statements())
     _ = cx.leave_loop()?
+    while_loop(cx, at, label, cond?, body?, want)
+}
+
+/// Builds a `while`-style `Loop(If(cond, body, else Break))` node and converts it to `want`.
+pub fn while_loop(
+    @noescape cx: &mut Cx,
+    at: Node,
+    label: LabelId,
+    cond: NodeId,
+    body: NodeId,
+    want: Expect,
+) Stop!NodeId {
     let leave = cx.made(NEVER, .Break(Break { label, value: None }))?
-    let test = cx.made(VOID, .If(If { cond: cond?, then: body?, otherwise: Some(leave) }))?
+    let test = cx.made(VOID, .If(If { cond, then: body, otherwise: Some(leave) }))?
     let made = cx.node(VOID, at, .Loop(Loop { label, body: test }))?
     cx.convert(made, want)
 }
@@ -403,8 +423,8 @@ pub fn base_of(cx: &Cx, ty: TypeId) TypeId {
 // T0006: the bounds of a counted loop have two different types.
 pub fn report_bound_types(@noescape cx: &mut Cx, range: Node, a: TypeId, b: TypeId) Stop!void {
     let alloc = cx.scratch()
-    let first = type_text(cx, alloc, a)?
-    let second = type_text(cx, alloc, b)?
+    let first = cx.type_text(alloc, a)?
+    let second = cx.type_text(alloc, b)?
     let message = formatted_message(
         alloc,
         fmt("mismatched operand types for `..`: `{}` and `{}`", first, second),
@@ -425,7 +445,7 @@ pub fn report_bound_types(@noescape cx: &mut Cx, range: Node, a: TypeId, b: Type
 // T0006: the bounds of a counted loop are no integers.
 pub fn report_not_integers(@noescape cx: &mut Cx, range: Node, found: TypeId) Stop!void {
     let alloc = cx.scratch()
-    let shown = type_text(cx, alloc, found)?
+    let shown = cx.type_text(alloc, found)?
     let message = formatted_message(
         alloc,
         fmt("the bounds of a `for` range must be integers, found `{}`", shown),
@@ -562,8 +582,9 @@ pub fn indexes_with(cx: &Cx, body: Node, counter: scope.LocalId) Stop!bool {
 }
 
 // Whether the index expression `at` is the counter or arithmetic on it.
-fn names_counter(cx: &Cx, at: Node, counter: scope.LocalId) Stop!bool {
+pub fn names_counter(cx: &Cx, at: Node, counter: scope.LocalId) Stop!bool {
     let syn = cx.source().syntax
+    if syn.kind(at) == .Name { return Ok(cx.local_of(at) == Some(counter)) }
     defer var pending = List(Node).init(cx.scratch())
     pending.push(at)?
     while pending.pop() is Some(next) {
@@ -592,7 +613,7 @@ pub fn counter_help(
     if have != I32 and have != USIZE { return Ok(false) }
     let Some(bounds) = literal_bounds_of(cx, at) else { return Ok(false) }
     let alloc = cx.scratch()
-    let wanted = type_text(cx, alloc, target)?
+    let wanted = cx.type_text(alloc, target)?
     let name = cx.source().syntax.token_text(cx.source().syntax.main_token(at))
     let line = if have == I32 {
         fmt(
@@ -714,7 +735,7 @@ fn loop_result(@noescape cx: &mut Cx, written: Node, wanted: Expect, first: ?Typ
 // T0001: a plain `break` out of a `loop` whose value has the type `ty`.
 fn report_break_without_value(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
     let alloc = cx.scratch()
-    let shown = type_text(cx, alloc, ty)?
+    let shown = cx.type_text(alloc, ty)?
     let message = formatted_message(
         alloc,
         fmt("`break` without a value in a `loop` of type `{}`", shown),
@@ -780,12 +801,4 @@ fn in_while_condition(@noescape cx: &mut Cx, at: Node, comptime word: []u8) Stop
     )
     cx.report(made.finish())
     cx.error_node(at)
-}
-
-// `ty` as a diagnostic writes it, in `alloc`.
-fn type_text(@noescape cx: &mut Cx, alloc: Allocator, ty: TypeId) Stop![]u8 {
-    var out = List(u8).init(alloc)
-    errdefer out.deinit()
-    cx.write_type(&mut out, ty)?
-    Ok(out.leak())
 }

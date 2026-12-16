@@ -156,6 +156,7 @@ import sema.body.derived.names_module
 import sema.body.derived.syntax_of
 import sema.body.dispatch.BodyChecker
 import sema.body.fuzz.fuzz_body
+import sema.body.fuzz.test_view_body
 import sema.body.impl_fn.fn_type_with_result
 import sema.body.impl_fn.report_unsettled_impl
 import sema.body.names.fn_type
@@ -169,18 +170,18 @@ import sema.closure.written.type_of_initialized
 import sema.ctx.cx.CHECK_STACK
 import sema.ctx.cx.Checker
 import sema.ctx.cx.Cx
-import sema.ctx.cx.Ends
-import sema.ctx.cx.Evaluated
 import sema.ctx.cx.Evaluator
-import sema.ctx.cx.Finished
 import sema.ctx.cx.Parts
-import sema.ctx.cx.Spelling
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Mode
 import sema.ctx.expect.Why
 import sema.ctx.frames.BodyFrame
 import sema.ctx.frames.ImplReturn
 import sema.ctx.frames.ResultForm
+import sema.ctx.regions.Evaluated
+import sema.ctx.type_facts.Ends
+import sema.ctx.type_facts.Finished
+import sema.ctx.type_facts.Spelling
 import sema.decl.sig.inferred
 import sema.decl.sites.DeclSites
 import sema.decl.test_fixture.fixture_of
@@ -224,7 +225,6 @@ import syntax.view.ConstView
 import syntax.view.Decl
 import syntax.view.FnView
 import syntax.view.ParamView
-import syntax.view.TestView
 import targets.target.Target as Machine
 import types.display.Sites
 import types.key.ERROR
@@ -790,8 +790,7 @@ fn walk(@noescape cx: &mut Cx, decl: DeclId, code: Code) Stop!Body {
         .Constant(core) => constant_body(cx, decl, core),
         .Test(core) => test_body(cx, decl, core),
         .Fuzz(core) => {
-            let sig = cx.db().get(Signature, DeclKey.from(decl))?
-            let Some(ty) = fn_type(cx.ctx(), cx.host().decls, cx.host().pool, sig)? else {
+            let Some(ty) = decl_fn_type(cx, decl)? else {
                 return Err(cx.ctx().bug("body: a fuzz block without its fn type"))
             }
             fuzz_body(cx, decl, core, function_value(cx, decl, ty)?)
@@ -803,16 +802,12 @@ fn walk(@noescape cx: &mut Cx, decl: DeclId, code: Code) Stop!Body {
     }
 }
 
-// A function returning `impl fn(..)`, `E!impl fn(..)` or `!impl fn(..)`: checks the body with a
-// unique placeholder result, settles the concrete closure type, rewrites placeholder nodes to it,
-// and records `impl_result` on the check.
-fn impl_function_body(
-    @noescape cx: &mut Cx,
-    decl: DeclId,
-    core: Node,
-    constraint: TypeId,
-    sig_form: SigResultForm,
-) Stop!Body {
+fn decl_fn_type(@noescape cx: &Cx, decl: DeclId) Stop!?TypeId {
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    fn_type(cx.ctx(), cx.host().decls, cx.host().pool, sig)
+}
+
+fn prepare_fn_body(cx: &mut Cx, decl: DeclId, core: Node) Stop!(Node, Run(LocalId), &FnSig) {
     let syn = cx.source().syntax
     let Some(view) = FnView.from(syn, core) else {
         return Err(cx.ctx().bug("body: a function without its node"))
@@ -825,8 +820,22 @@ fn impl_function_body(
     let sig = cx.db().get(Signature, DeclKey.from(decl))?
     var outer = bind_enclosing_params(cx, decl)?
     outer = bind_family_name(cx, core, outer)?
-    let params = bind_params(cx, params.as_slice(), sig.is_macro, true, false, outer)?
+    let bound = bind_params(cx, params.as_slice(), sig.is_macro, true, false, outer)?
     if cx.mode().is_template() { assume_asserted_free(cx, body)? }
+    Ok((body, bound, sig))
+}
+
+// A function returning `impl fn(..)`, `E!impl fn(..)` or `!impl fn(..)`: checks the body with a
+// unique placeholder result, settles the concrete closure type, rewrites placeholder nodes to it,
+// and records `impl_result` on the check.
+fn impl_function_body(
+    @noescape cx: &mut Cx,
+    decl: DeclId,
+    core: Node,
+    constraint: TypeId,
+    sig_form: SigResultForm,
+) Stop!Body {
+    let (body, params, sig) = prepare_fn_body(cx, decl, core)?
     if constraint == ERROR {
         let root = body_root(cx, body, ERROR, .Plain)?
         cx.set_impl_result(ERROR)
@@ -940,20 +949,7 @@ fn function_body(
     result: TypeId,
     ty: TypeId,
 ) Stop!Body {
-    let syn = cx.source().syntax
-    let Some(view) = FnView.from(syn, core) else {
-        return Err(cx.ctx().bug("body: a function without its node"))
-    }
-    let Some(body) = view.body() else {
-        return Err(cx.ctx().bug("body: a function without its body"))
-    }
-    defer var params = List(Node).init(cx.scratch())
-    if view.params() is Some(written) { for param in written.iter() { params.push(param)? } }
-    let sig = cx.db().get(Signature, DeclKey.from(decl))?
-    var outer = bind_enclosing_params(cx, decl)?
-    outer = bind_family_name(cx, core, outer)?
-    let params = bind_params(cx, params.as_slice(), sig.is_macro, true, false, outer)?
-    if cx.mode().is_template() { assume_asserted_free(cx, body)? }
+    let (body, params, _) = prepare_fn_body(cx, decl, core)?
     let root = body_root(cx, body, result, result_form(cx, result))?
     Ok(Body { name: function_value(cx, decl, ty)?, params, result, root, closure: None })
 }
@@ -1299,19 +1295,14 @@ fn report_non_fixture(@noescape cx: &mut Cx, param: Node, ty: TypeId) Stop!void 
 
 // A test block: its parameters and its body, of type `!void`.
 fn test_body(@noescape cx: &mut Cx, decl: DeclId, core: Node) Stop!Body {
-    let syn = cx.source().syntax
-    let Some(view) = TestView.from(syn, core) else {
-        return Err(cx.ctx().bug("body: a test without its node"))
-    }
-    let Some(body) = view.body() else { return Err(cx.ctx().bug("body: a test without its body")) }
+    let (view, body) = test_view_body(cx, core, "body: a test without its node/body")?
     // A test is `!void`: its error set is inferred from its body (specification 7.5).
     let result = inferred(cx.db(), decl, &[], VOID)?
     defer var nodes = List(Node).init(cx.scratch())
     if view.params() is Some(written) { for param in written.iter() { nodes.push(param)? } }
     let params = bind_params(cx, nodes.as_slice(), false, true, true, 0)?
     let root = test_root(cx, body, result, nodes.as_slice(), params)?
-    let sig = cx.db().get(Signature, DeclKey.from(decl))?
-    let Some(ty) = fn_type(cx.ctx(), cx.host().decls, cx.host().pool, sig)? else {
+    let Some(ty) = decl_fn_type(cx, decl)? else {
         return Err(cx.unimplemented("a test with a parameter of no known type"))
     }
     Ok(Body {

@@ -19,8 +19,8 @@ import index.entry.EntryId
 import sema.body.job.provide
 import sema.decl.fixtures_test.Dumped
 import sema.decl.fixtures_test.Place
+import sema.decl.fixtures_test.source_modules
 import sema.decl.fixtures_test.split
-import sema.decl.fixtures_test.write_diagnostics
 import sema.decl.layout.layout_of
 import sema.decl.sig.signature
 import sema.decl.typedecl.type_of_decl
@@ -34,17 +34,14 @@ import sema.queries.error_set.ErrorSet
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
 import sema.queries.key.Item
-import sema.queries.kit_test.Parsed
-import sema.queries.kit_test.Session
-import sema.queries.kit_test.provide_inputs
-import sema.queries.kit_test.run
+import sema.queries.kit_test.with_session_files
+import sema.queries.kit_test.with_session_state
 import sema.queries.layout_of.LayoutOf
 import sema.queries.module_items.ModuleItems
 import sema.queries.module_items.NamedItem
 import sema.queries.signature.Signature
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
-import sema.query.decl.Limits
 import sema.query.engine.Engine
 import sema.resolve.kit_test.indexed_items
 import sema.resolve.provide.provide as provide_resolve
@@ -53,50 +50,51 @@ import sema.tt.dump.dump
 import sema.tyexpr.declared.declared_type
 import sema.tyexpr.declared.entry_decl
 import sema.tyexpr.stand_in_test.provide_const_value
+import std.embed.Entries
 import std.mem
-import std.testing
 import types.key.InstanceId
 import types.key.NAMED_ERROR_SOURCE
-import types.kit.Kit
 import types.text.Printer
 
 const FIXTURES = @embed_dir("fixtures")
 
-/// The rendering of the fixture `bytes`.
-pub fn render(alloc: Allocator, bytes: []u8) Stop!List(u8) {
-    defer var sources = split(alloc, bytes)?
-    defer let base = Kit.init(alloc)?
-    defer let parsed = Parsed.init(alloc, &base, sources.as_slice())?
-    defer let session = Session.init(alloc, &base, &parsed)?
-    defer let items = session.items(alloc, &base, &parsed)?
-    let host = session.host(&base, &parsed, &items)
-    defer var engine = Engine(Host).init(Limits {})?
-    provide_inputs(&mut engine)?
+/// Registers all standard body-test query providers on `engine`.
+pub fn provide_body_test(engine: &mut Engine(Host)) Stop!void {
     engine.provide(ModuleItems, indexed_items)?
     engine.provide(Signature, signature)?
     engine.provide(TypeOfDecl, type_of_decl)?
     engine.provide(LayoutOf, layout_of)?
-    provide_resolve(&mut engine)?
-    provide_const_value(&mut engine)?
-    provide(&mut engine)?
-    provide_errset(&mut engine)?
-    provide_instances(&mut engine)?
-    provide_iface(&mut engine)?
-    provide_macro(&mut engine)?
-    defer var modules = List(DeclId).init(alloc)
-    for source in sources.as_slice() { modules.push(Session.decl(&base, source.module)?)? }
-    let wanted = modules.as_slice()
+    provide_resolve(engine)?
+    provide_const_value(engine)?
+    provide(engine)?
+    provide_errset(engine)?
+    provide_instances(engine)?
+    provide_iface(engine)?
+    provide_macro(engine)
+}
+
+/// The rendering of the fixture `bytes`.
+pub fn render(alloc: Allocator, bytes: []u8) Stop!List(u8) {
+    defer var sources = split(alloc, bytes)?
+    let source_slice = sources.as_slice()
     let options = Options { origins: mem.starts_with(bytes, ORIGINS) }
-    var dumped = Dumped.init()
-    let into = &mut dumped
-    run(void, alloc, &base, &engine, &host, fn |into, wanted, options| (db) Stop!void {
-        check_all(db, into, wanted, options)
-    })?
-    var out = List(u8).init(alloc)
-    errdefer out.deinit()
-    out.extend_from_slice(dumped.text())?
-    write_diagnostics(alloc, &engine, &parsed.files, dumped.held(), &mut out)?
-    Ok(out)
+    var state = Dumped.init(alloc)
+    errdefer state.deinit()
+    with_session_state(
+        Dumped,
+        alloc,
+        source_slice,
+        &mut state,
+        fn (engine) Stop!void { provide_body_test(engine) },
+        fn |source_slice, options| (db, st) Stop!void {
+            defer var modules = source_modules(db, source_slice)?
+            check_all(db, st, modules.as_slice(), options)
+        },
+        fn |alloc| (engine, files, st) Stop!void {
+            st.write_diags(alloc, engine, files)
+        },
+    )?
+    Ok(state.into_text())
 }
 
 // The first line of a fixture whose dumps show the syntax node of every node.
@@ -211,6 +209,12 @@ fn dump_checked(
         },
         None => text.extend_from_slice(": no tree\n")?,
     }
+    place_of(db, into, decl)
+}
+
+/// Records the source place of `decl`'s syntax item in `into` for fixture diagnostics.
+pub fn place_of(db: &Db(Host), into: &mut Dumped, decl: DeclId) Stop!void {
+    let host = db.host()
     let Some(syntax) = host.item(db.job(), decl)? else { return Ok() }
     let span = syntax.syntax.span(syntax.node)
     into.place(Place { key: host.decls.fingerprint(decl), file: span.file, base: span.lo })
@@ -238,8 +242,8 @@ fn write_errors(db: &Db(Host), text: &mut List(u8), item: Item) Stop!void {
     Ok()
 }
 
-// The name of `stop`, for a check that stopped.
-fn stop_name(stop: Stop) []u8 {
+/// The name of `stop`, for a check that stopped.
+pub fn stop_name(stop: Stop) []u8 {
     match stop {
         .OutOfMemory => "out of memory",
         .Cancelled => "cancelled",
@@ -250,18 +254,24 @@ fn stop_name(stop: Stop) []u8 {
     }
 }
 
-test "every body fixture renders as its expectation" (env: &Env) {
+/// Runs all `.src` fixtures in `entries` against their `.expect` counterparts via `lookup` and `render_fn`.
+pub fn check_fixture_loop(
+    env: &Env,
+    comptime lookup: fn([]u8) ?[]u8,
+    comptime render_fn: fn(Allocator, []u8) Stop!List(u8),
+    entries: Entries,
+) Stop!void {
     let alloc = env.allocator()
     var failed: usize = 0
     var checked: usize = 0
-    for e in FIXTURES.entries() {
+    for e in entries {
         if not mem.ends_with(e.path, ".src") { continue }
         let name = e.path.slice(0, e.path.len - 4) ?? continue
         defer var want_path = List(u8).init(alloc)
         want_path.extend_from_slice(name)?
         want_path.extend_from_slice(".expect")?
-        let want = FIXTURES.get(want_path.as_slice()) ?? ""
-        let got = render(alloc, e.bytes)?
+        let want = lookup(want_path.as_slice()) ?? ""
+        let got = render_fn(alloc, e.bytes)?
         defer got.deinit()
         checked += 1
         if got.as_slice() != want {
@@ -269,6 +279,85 @@ test "every body fixture renders as its expectation" (env: &Env) {
             env.eprintln("=== {}\n{}=== end", name, got.as_slice())
         }
     }
-    testing.expect_eq(0usize, failed)?
-    testing.expect(checked >= 1)?
+    if failed > 0 or checked < 1 { return Err(.Bug) }
+    Ok()
+}
+
+test "every body fixture renders as its expectation" (env: &Env) {
+    check_fixture_loop(
+        env,
+        fn (p) ?[]u8 { FIXTURES.get(p) },
+        fn (a, b) Stop!List(u8) { render(a, b) },
+        FIXTURES.entries(),
+    )
+}
+
+/// What checking generated callers in a module cost.
+pub const Work = struct {
+    pub computed: u64,
+    pub instances: usize,
+}
+
+fn push_caller_suffix(out: &mut List(u8), n: usize) Stop!void {
+    out.push(b'a' + (n / 26).truncate(u8))?
+    out.push(b'a' + (n % 26).truncate(u8))?
+    Ok()
+}
+
+/// Generates `callers` functions from `prelude` and `caller_body`, checks them, and returns work.
+pub fn callers_work(
+    comptime P: fn(&mut Engine(Host)) Stop!void,
+    alloc: Allocator,
+    callers: usize,
+    prelude: []u8,
+    caller_body: []u8,
+    also_instances: bool,
+    provide_fn: P,
+) Stop!Work {
+    defer var text = List(u8).init(alloc)
+    text.extend_from_slice(prelude)?
+    for i in 0..callers {
+        text.extend_from_slice("fn caller")?
+        push_caller_suffix(&mut text, i)?
+        text.extend_from_slice(caller_body)?
+    }
+    defer var sources = split(alloc, text.as_slice())?
+    let source_slice = sources.as_slice()
+    let first = source_slice.get(0) ?? return Err(.Bug)
+    let first_module = first.module
+    var computed: u64 = 0
+    var instances: usize = 0
+    let computed_ref = &mut computed
+    let instances_ref = &mut instances
+    with_session_files(
+        usize,
+        alloc,
+        source_slice,
+        provide_fn,
+        fn |first_module, also_instances| (db) Stop!usize {
+            let host = db.host()
+            let module = host.decls.parse_path(first_module, host.symbols)? ?? return Err(.Bug)
+            for named in db.get(ModuleItems, DeclKey.from(module))?.names {
+                if mem.starts_with(host.symbols.text(named.name), "caller") {
+                    _ = db.get(Checked, .Decl(named.decl))?
+                }
+            }
+            if also_instances {
+                var n: usize = 0
+                while n < host.pool.instance_count() {
+                    let id = InstanceId.try_from(n.truncate(u32))
+                        ?? return Err(db.ctx().bug("an instance number"))
+                    _ = db.get(Checked, .Instance(id))?
+                    n += 1
+                }
+            }
+            Ok(host.pool.instance_count())
+        },
+        fn |computed_ref, instances_ref| (engine, _files, count) Stop!void {
+            *computed_ref = engine.stats().computed
+            *instances_ref = count
+            Ok()
+        },
+    )?
+    Ok(Work { computed, instances })
 }

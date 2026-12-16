@@ -2,33 +2,53 @@
 //
 // Exports nothing.
 
+import driver.build.build.ErrorFormat
 import driver.build.build.Task
 import driver.build.build.execute
 import driver.build.build_test.check_status
 import std.fs.TempDir
 import std.testing
 
-test "generic type-function method macro expands and reports C0005" (env: &Env, dir: TempDir) {
+fn check_cached(env: &Env, file: []u8, cache: []u8, verify: bool, fmt: ErrorFormat) u8 {
+    let task = Task {
+        mode: .Check,
+        file,
+        output: None,
+        args: &[],
+        cache_dir: Some(cache),
+        verify_cache: verify,
+        no_cache: Some(false),
+        error_format: fmt,
+    }
+    execute(env, &task)
+}
+
+fn check_cases(env: &Env, dir: &TempDir, require_std: bool, cases: []([]u8, []u8, u8)) !void {
+    if require_std and env.vars().get("CHARMI_STDLIB") is None {
+        return testing.skip("no $CHARMI_STDLIB")
+    }
+    for (name, src, want) in cases {
+        testing.expect_eq(want, check_status(env, dir, name, src)?)?
+    }
+}
+
+test "generic type-fn macro, unreferenced const, and test blocks check" (env: &Env, dir: TempDir) {
     let ok_src =
         "fn Box(comptime N: i32) type {\n    struct {\n        pub const VAL: i32 = N\n        pub fn get(comptime self: Ast(.Expr)) Tokens {\n            _ = self\n            let _ = Self.VAL\n            quote { 42 }\n        }\n    }\n}\npub fn main() i32 {\n    let b = Box(7) {}\n    b.get()\n}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "tf_macro_ok.charmi", ok_src)?)?
     let err_src =
         "fn Box(comptime N: i32) type {\n    struct {\n        pub const VAL: i32 = N\n        pub fn check_val(comptime self: Ast(.Expr)) Tokens {\n            _ = self\n            if Self.VAL == 0 { @compile_error(\"zero\") }\n            quote { 1 }\n        }\n    }\n}\npub fn main() i32 {\n    let b = Box(0) {}\n    b.check_val()\n}\n"
-    testing.expect_eq(1u8, check_status(env, &dir, "tf_macro_err.charmi", err_src)?)?
-}
-
-test "check evaluates unreferenced top-level const initializers" (env: &Env, dir: TempDir) {
-    let source =
+    let unused =
         "fn boom() i32 { @compile_error(\"bad const\") }\npub const UNUSED: i32 = boom()\npub fn main() void {}\n"
-    testing.expect_eq(1u8, check_status(env, &dir, "unused_const.charmi", source)?)?
-}
-
-test "check checks test blocks and rejects non-fixture test parameters" (env: &Env, dir: TempDir) {
     let body_err =
         "fn boom(comptime T: type) void {\n    _ = T\n    @compile_error(\"in test\")\n}\ntest \"fails\" { boom(i32) }\npub fn main() void {}\n"
-    testing.expect_eq(1u8, check_status(env, &dir, "test_body_err.charmi", body_err)?)?
     let param_err = "test \"bad param\" (n: u32) { _ = n }\npub fn main() void {}\n"
-    testing.expect_eq(1u8, check_status(env, &dir, "test_param_err.charmi", param_err)?)?
+    check_cases(env, &dir, false, &[
+        ("tf_macro_ok.charmi", ok_src, 0),
+        ("tf_macro_err.charmi", err_src, 1),
+        ("unused_const.charmi", unused, 1),
+        ("test_body_err.charmi", body_err, 1),
+        ("test_param_err.charmi", param_err, 1),
+    ])?
 }
 
 test "module path through untyped const struct accesses its field without T0007" (
@@ -72,288 +92,169 @@ test "comptime_int and comptime_float casts and operators evaluate in interp" (
     testing.expect_eq(0u8, check_status(env, &dir, "ct_num_casts.charmi", COMPTIME_NUM_CASTS)?)?
 }
 
-test "T.name and std.meta.text.name use short nominal names across modules" (
+test "T.name, thread_spawn, builtin test params, error-field layout, and synthetic builtins" (
     env: &Env,
     dir: TempDir,
 ) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let source =
+    let short_name =
         "import std.meta.text\nconst BadKey = struct { pub val: f64 }\nfn check_name(comptime T: type) void {\n    comptime if T.name != \"BadKey\" { @compile_error(T.name) }\n    comptime if text.name(T) != \"BadKey\" { @compile_error(text.name(T)) }\n}\npub fn main() void { check_name(BadKey) }\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "short_name.charmi", source)?)?
-}
-
-test "thread_spawn enforces fiber stack size, Send/Sync, and scoped loan rules" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
     let fiber_bad =
         "import std.fiber.Scheduler\nfn run(env: &Env) !void {\n    let s = Scheduler.init(env.allocator(), env.clock())?\n    match s.spawn(1024, fn () u32 { 1 }) { Ok(h) => { _ = h.join() }, Err((_, f)) => { _ = f() } }\n    s.close()\n}\npub fn main() void {}\n"
-    testing.expect_eq(1u8, check_status(env, &dir, "fiber_stack_bad.charmi", fiber_bad)?)?
     let pool_mut =
         "import std.heap\nimport std.thread\npub fn main() void {\n    defer let pool = thread.Pool.init_threads(heap.page(), 2)\n    let xs = [1u64, 2, 3]\n    var total: u64 = 0\n    let t = &mut total\n    pool.for_each(&xs, fn |t| (x) { *t += *x })\n}\n"
-    testing.expect_eq(1u8, check_status(env, &dir, "pool_mut_bad.charmi", pool_mut)?)?
     let scope_ok =
         "import std.heap\nimport std.mem.Allocator\nimport std.sync.Atomic\nimport std.thread\nfn run(alloc: Allocator, total: &Atomic(u64)) void {\n    _ = alloc\n    thread.scope(heap.page(), fn |total| (g) {\n        let stop = g.cancel_signal()\n        g.spawn(fn |stop, total| () { if not stop.is_cancelled() { _ = total.fetch_add(1, .Relaxed) } })\n    })\n}\npub fn main() void {}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "scope_sync_ok.charmi", scope_ok)?)?
-}
-
-test "builtin test parameters Env, &Env, and Allocator are accepted without fixture" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let src =
+    let test_params =
         "test \"by value\" (e: Env) { e.finish() }\ntest \"by ref\" (e: &Env) { _ = e }\ntest \"alloc\" (a: Allocator) { _ = a }\npub fn main() void {}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "builtin_test_params.charmi", src)?)?
-}
-
-test "struct with error field does not ICE layout_of on T.size and T.fields[i].offset" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let src =
+    let layout_err =
         "const S = @repr(c) struct {\n    a: ?*mut Missing,\n    b: i32,\n}\ncomptime {\n    comptime if S.size != 16 { @compile_error(\"bad size\") }\n    comptime if S.fields[1].offset != 8 { @compile_error(\"bad offset\") }\n}\npub fn main() void {}\n"
-    testing.expect_eq(1u8, check_status(env, &dir, "layout_err_no_ice.charmi", src)?)?
-}
-
-test "check skips synthetic host builtins, machine ops, and resolves std.testing::none_failed" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let source =
+    let synth_src =
         "import std.testing\nfn line_of(at: Span) u32 { at.line }\nfn make_one(_: Span) []u32 {\n    let p = @comptime_alloc(u32, 1)\n    unsafe {\n        *p = 7\n        @comptime_slice(p, 1)\n    }\n}\nconst XS: []u32 = comptime { make_one(@caller_span()) }\nfn maybe_first(xs: []u32) ?u32 { if xs.len > 0 { Some(xs[0]) } else { None } }\ntest \"opt try\" {\n    let v = maybe_first(XS)?\n    testing.expect_eq(7u32, v)?\n}\npub fn main() i32 {\n    let _ = comptime { line_of(@caller_span()) }\n    0\n}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "synthetic_callees.charmi", source)?)?
+    check_cases(env, &dir, true, &[
+        ("short_name.charmi", short_name, 0),
+        ("fiber_stack_bad.charmi", fiber_bad, 1),
+        ("pool_mut_bad.charmi", pool_mut, 1),
+        ("scope_sync_ok.charmi", scope_ok, 0),
+        ("builtin_test_params.charmi", test_params, 0),
+        ("layout_err_no_ice.charmi", layout_err, 1),
+        ("synthetic_callees.charmi", synth_src, 0),
+    ])?
 }
 
-test "macros with comptime type/value parameters and comptime self methods" (
+test "macros, method family, dynamic comptime, Token ops, and deferred C0005" (
     env: &Env,
     dir: TempDir,
 ) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
     let generic_macro =
         "import std.meta\nconst S = struct { pub a: i32 }\nfn gen_inner(comptime T: type, comptime flag: bool) Tokens {\n    let TT = meta.ident(\"T\")\n    comptime for f in T.fields {\n        let _ = f.name\n    }\n    comptime if flag { quote { $TT { a: 7 } } } else { quote { $TT { a: 0 } } }\n}\nfn gen_outer(comptime T: type) Tokens { gen_inner(T, true) }\nfn build_s(comptime T: type) T { gen_outer(T) }\nfn mix_helper(comptime tag: []u8, comptime args: []Ast(.Expr), comptime flag: bool) Tokens {\n    comptime if args.len != 1 { return quote { 0 } }\n    let _ = tag\n    let a = args[0]\n    let s = meta.lit(flag)\n    quote { if $s { $a } else { $a + 1 } }\n}\nfn mix(comptime args: ..Ast(.Expr)) Tokens { mix_helper(\"mix\", args, false) }\npub fn main() i32 {\n    let s = build_s(S)\n    let y: i32 = mix(s.a)\n    y\n}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "generic_macro_ok.charmi", generic_macro)?)?
     let comptime_self =
         "import std.meta\nconst S = struct { pub a: i32 }\nfn check_seen(comptime T: type, comptime seen: meta.TypeSet) bool {\n    comptime if seen.has(T) { true } else { seen.with(T).has(T) }\n}\npub fn main() i32 {\n    if check_seen(S, meta.TypeSet.EMPTY) { 1 } else { 0 }\n}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "comptime_self_ok.charmi", comptime_self)?)?
-}
-
-test "method family expands fields, checks arity, and suggests family names" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
     let ok_src =
         "const Svc = struct {\n    pub ping: fn() u32,\n    pub get: fn(u32) u32,\n    pub put: fn(u32, u32) u32,\n}\nfn Args(comptime S: type, comptime name: []u8) type { S.fields[index_of(S, name)].ty.params }\nfn Result(comptime S: type, comptime name: []u8) type { S.fields[index_of(S, name)].ty.result }\nfn index_of(comptime S: type, comptime name: []u8) usize { index_from(S, name, 0) }\nfn index_from(comptime S: type, comptime name: []u8, comptime i: usize) usize {\n    comptime if i >= S.fields.len {\n        @compile_error(\"no such method\")\n    } else if S.fields[i].name == name {\n        i\n    } else {\n        index_from(S, name, i + 1)\n    }\n}\nfn Client(comptime S: type) type {\n    return struct {\n        base: u32,\n        pub fn [name in S](self: &Self, args: ..Args(S, name)) Result(S, name) {\n            _ = args\n            if name == \"ping\" { self.base } else { self.base + 1 }\n        }\n        pub fn ping(self: &Self) u32 { self.base + 10 }\n    }\n}\npub fn main() void {\n    let c = Client(Svc) { base: 5 }\n    let _ = c.ping() + c.get(1) + c.put(2, 3)\n}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "method_family_ok.charmi", ok_src)?)?
     let bad_arity =
         "const Svc = struct { pub put: fn(u32, u32) u32 }\nfn Args(comptime S: type, comptime name: []u8) type { S.fields[0].ty.params }\nfn Result(comptime S: type, comptime name: []u8) type { S.fields[0].ty.result }\nconst C = struct {\n    n: u32,\n    pub fn [name in Svc](self: &Self, args: ..Args(Svc, name)) Result(Svc, name) { self.n }\n}\npub fn main() void {\n    let c = C { n: 1 }\n    let _ = c.put(1)\n}\n"
-    testing.expect_eq(1u8, check_status(env, &dir, "method_family_arity.charmi", bad_arity)?)?
-}
-
-test "type-function .has and interface default Self calls check cleanly" (env: &Env, dir: TempDir) {
-    let source =
-        "const Tagged = struct { pub const TAG: i32 = 1 }\nfn id_type(comptime T: type) type { T }\nfn check_has(comptime T: type) bool {\n    comptime if id_type(T).has(\"TAG\") { true } else { false }\n}\nconst Sink = interface {\n    fn save(self: &mut Self, x: i32) i32\n    fn twice(self: &mut Self, x: i32) i32 { self.save(x) +% self.save(x) }\n}\nconst Box = @satisfies(Sink) struct {\n    pub mut last: i32,\n    pub fn save(self: &mut Self, x: i32) i32 {\n        self.last = x\n        x\n    }\n}\npub fn main() i32 {\n    let _ = check_has(Tagged)\n    let _ = check_has([]u8)\n    var b = Box { last: 0 }\n    let d = dyn Sink(&mut b)\n    d.twice(2)\n}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "n0004_parity.charmi", source)?)?
-}
-
-test "generic assoc type aliases and tuple-of-types consts resolve without N0005" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let source =
-        "fn Pair(comptime T: type) type {\n    struct {\n        pub val: T,\n        pub const Twice = (T, T)\n        pub fn dup(self: Self) Self.Twice { (self.val, self.val) }\n    }\n}\nconst Tup = (u8, u16)\nfn take_tup(t: Tup) u8 { t.0 }\npub fn main() i32 {\n    let p = Pair(i32) { val: 7 }\n    let d = p.dup()\n    let _ = take_tup((1, 2))\n    d.0 +% d.1\n}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "n0005_assoc_tuple_ok.charmi", source)?)?
-}
-
-test "dynamic comptime reflection, type-fn comptime blocks, @field comptime param, and dynamic annotations" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let src =
+    let dyn_ct =
         "import std.meta.annotation\nconst Tag = struct { pub label: []u8 }\n@Tag(\"outer\")\nconst S = struct {\n    @Tag(\"first\") pub a: i32,\n    pub b: u64,\n}\nfn inspect(comptime T: type) usize {\n    comptime {\n        var n: usize = 0\n        for f in T.fields {\n            if f.ty.kind_of == .Int { n += f.ty.size }\n            if annotation.of_field(T, f.name, Tag).is_some() { n += 1 }\n        }\n        if annotation.of_type(T, Tag).is_some() { n += 1 }\n        n\n    }\n}\nfn Stack(comptime T: type) type {\n    let A = comptime T.size\n    let B = comptime A + 1\n    let F = comptime T.fields[0].ty\n    let _ = F\n    struct { pub n: [B]u8 }\n}\nfn get_field(comptime T: type, comptime name: []u8, x: T) i32 { @field(x, name) }\npub fn main() i32 {\n    let k = inspect(S)\n    let _ = Stack(S) { n: [0u8] ** 17 }\n    let v = get_field(S, \"a\", S { a: 3, b: 4 })\n    k.truncate(i32) + v\n}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "c0003_dynamic_comptime.charmi", src)?)?
-}
-
-test "error-typed local in closure capture, borrow, raw address, and load does not ICE tt" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let src =
-        "fn take(f: fn() bool) void { _ = f }\npub fn main() void {\n    var x = nonexistent()\n    take(fn |&mut x| () bool { true })\n    let _ = &x\n    let _ = &mut x\n    let _ = &x as *i32\n    let _ = x\n}\n"
-    testing.expect_eq(1u8, check_status(env, &dir, "err_place_no_tt_ice.charmi", src)?)?
-}
-
-test "Token fields kind, text, span, escaped and Tokens.parse work without T0007 or N0004" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let src =
+    let tok_api =
         "import std.meta\nfn check_tok(comptime t: Tokens) Tokens {\n    for tt in t {\n        match tt {\n            .Token(tok) => {\n                if tok.kind == .Ident or tok.kind == .Int or tok.escaped {\n                    let _ = tok.span\n                    let _ = tok.text\n                    return quote { 1 }\n                }\n            },\n            .Group(_) => {},\n        }\n    }\n    quote { 0 }\n}\nfn parses(comptime t: Tokens) Tokens {\n    match t.parse(.Expr) {\n        Ok(e) => quote { $e },\n        Err(e) => meta.lit(e.message),\n    }\n}\npub fn main() void {\n    let _ = check_tok({ foo })\n    let _ = parses({ 1 + 2 })\n    let _ = parses({ 1 + })\n}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "tokens_api_ok.charmi", src)?)?
-}
-
-test "variadic Ast(.Expr) macro accepts named struct literal and bare block expression without M0001" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let src =
+    let variadic_src =
         "const Tag = struct { pub text: []u8 }\nfn take_var(comptime xs: ..Ast(.Expr)) Tokens {\n    let _ = xs\n    quote { 1 }\n}\npub fn main() i32 {\n    let a = take_var(Tag { text: \"ok\" }, { let x = 2  x * 3 })\n    a\n}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "macro_variadic_struct_block_ok.charmi", src)?)?
-}
-
-test "comptime-only function defers @compile_error to evaluation" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
     let list_ok =
         "import std.meta.list\npub fn main() i32 {\n    comptime {\n        var xs = list.List(i32).init()\n        xs.push(42)\n        xs.at(0)\n    }\n}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "comptime_only_ok.charmi", list_ok)?)?
-}
-
-test "user const std C0005 attributes to user const site" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
     let cipher_err =
         "import std.pipe.cipher\nconst Seal = cipher.Rekeyed(.ChaCha20Poly1305, .Client, cipher.Rekey { frames: 0, bytes: 1 << 20 })\npub fn main() void {\n    let _ = Seal.NAME\n}\n"
-    testing.expect_eq(1u8, check_status(env, &dir, "cipher_rekey_c0005.charmi", cipher_err)?)?
+    let wire_err =
+        "import std.env.Env\nimport std.wire\nconst P = wire.Protocol {\n    endian: .Little,\n    varint: wire.VarKind.LEB,\n    bools: .Strict,\n    prefix: .Varint,\n    max_len: 100,\n    id: u16,\n}\n@wire.packet(70000)\nconst Big = struct { pub n: u8 }\nfn send(out: &mut wire.Out) wire.Error!void {\n    wire.encode_packet(P, Big, &Big { n: 1 }, out, wire.Ctx.LATEST)\n}\npub fn main(env: Env) !void {\n    defer env.finish()\n    var out = wire.Out.init(env.allocator())\n    defer out.deinit()\n    send(&mut out)?\n}\n"
+    check_cases(env, &dir, true, &[
+        ("generic_macro_ok.charmi", generic_macro, 0),
+        ("comptime_self_ok.charmi", comptime_self, 0),
+        ("method_family_ok.charmi", ok_src, 0),
+        ("method_family_arity.charmi", bad_arity, 1),
+        ("c0003_dynamic_comptime.charmi", dyn_ct, 0),
+        ("tokens_api_ok.charmi", tok_api, 0),
+        ("macro_variadic_struct_block_ok.charmi", variadic_src, 0),
+        ("comptime_only_ok.charmi", list_ok, 0),
+        ("cipher_rekey_c0005.charmi", cipher_err, 1),
+        ("wire_id_c0005.charmi", wire_err, 1),
+    ])?
 }
 
-test "deferred comptime generic call std C0005 attributes to user call site" (
+test "type-function .has, assoc type aliases, and error-typed closure do not ICE" (
     env: &Env,
     dir: TempDir,
 ) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let wire_err =
-        "import std.env.Env\nimport std.wire\nconst P = wire.Protocol {\n    endian: .Little,\n    varint: wire.VarKind.LEB,\n    bools: .Strict,\n    prefix: .Varint,\n    max_len: 100,\n    id: u16,\n}\n@wire.packet(70000)\nconst Big = struct { pub n: u8 }\nfn send(out: &mut wire.Out) wire.Error!void {\n    wire.encode_packet(P, Big, &Big { n: 1 }, out, wire.Ctx.LATEST)\n}\npub fn main(env: Env) !void {\n    defer env.finish()\n    var out = wire.Out.init(env.allocator())\n    defer out.deinit()\n    send(&mut out)?\n}\n"
-    testing.expect_eq(1u8, check_status(env, &dir, "wire_id_c0005.charmi", wire_err)?)?
+    let n0004 =
+        "const Tagged = struct { pub const TAG: i32 = 1 }\nfn id_type(comptime T: type) type { T }\nfn check_has(comptime T: type) bool {\n    comptime if id_type(T).has(\"TAG\") { true } else { false }\n}\nconst Sink = interface {\n    fn save(self: &mut Self, x: i32) i32\n    fn twice(self: &mut Self, x: i32) i32 { self.save(x) +% self.save(x) }\n}\nconst Box = @satisfies(Sink) struct {\n    pub mut last: i32,\n    pub fn save(self: &mut Self, x: i32) i32 {\n        self.last = x\n        x\n    }\n}\npub fn main() i32 {\n    let _ = check_has(Tagged)\n    let _ = check_has([]u8)\n    var b = Box { last: 0 }\n    let d = dyn Sink(&mut b)\n    d.twice(2)\n}\n"
+    let n0005 =
+        "fn Pair(comptime T: type) type {\n    struct {\n        pub val: T,\n        pub const Twice = (T, T)\n        pub fn dup(self: Self) Self.Twice { (self.val, self.val) }\n    }\n}\nconst Tup = (u8, u16)\nfn take_tup(t: Tup) u8 { t.0 }\npub fn main() i32 {\n    let p = Pair(i32) { val: 7 }\n    let d = p.dup()\n    let _ = take_tup((1, 2))\n    d.0 +% d.1\n}\n"
+    let err_place =
+        "fn take(f: fn() bool) void { _ = f }\npub fn main() void {\n    var x = nonexistent()\n    take(fn |&mut x| () bool { true })\n    let _ = &x\n    let _ = &mut x\n    let _ = &x as *i32\n    let _ = x\n}\n"
+    check_cases(env, &dir, false, &[
+        ("n0004_parity.charmi", n0004, 0),
+        ("n0005_assoc_tuple_ok.charmi", n0005, 0),
+        ("err_place_no_tt_ice.charmi", err_place, 1),
+    ])?
+}
+
+fn run_warm_cache_check(
+    env: &Env,
+    dir: &TempDir,
+    mod_name: ?[]u8,
+    mod_src: []u8,
+    main_name: []u8,
+    main_src: []u8,
+    extra_short: bool,
+) !void {
+    let alloc = env.allocator()
+    if mod_name is Some(name) {
+        if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+        let mod_path = dir.join(alloc, name)?
+        defer mod_path.deinit()
+        env.fs().write_file(mod_path.as_slice(), mod_src)?
+    }
+    let main = dir.join(alloc, main_name)?
+    defer main.deinit()
+    let cache = dir.join(alloc, "cache")?
+    defer cache.deinit()
+    env.fs().write_file(main.as_slice(), main_src)?
+    testing.expect_eq(0u8, check_cached(env, main.as_slice(), cache.as_slice(), false, .Human))?
+    // A different error format bypasses the whole-compile replay cache so the saved query table
+    // is loaded and verified.
+    testing.expect_eq(0u8, check_cached(env, main.as_slice(), cache.as_slice(), true, .Json))?
+    if extra_short {
+        testing.expect_eq(0u8, check_cached(env, main.as_slice(), cache.as_slice(), true, .Short))?
+    }
 }
 
 test "warm query cache keeps macro hygiene across sessions without body ICE" (
     env: &Env,
     dir: TempDir,
 ) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let alloc = env.allocator()
-    let hyg = dir.join(alloc, "hyg.charmi")?
-    defer hyg.deinit()
-    let main = dir.join(alloc, "main.charmi")?
-    defer main.deinit()
-    let cache = dir.join(alloc, "cache")?
-    defer cache.deinit()
     let hyg_src =
         "fn secret(comptime s: []u8) i32 {\n    comptime { s.len.truncate(i32) }\n}\npub fn make(comptime tag: []u8, comptime x: Ast(.Expr)) Tokens {\n    let _ = secret(tag)\n    quote { secret(\"ok\") + $x }\n}\n"
     let main_src =
         "import hyg\npub fn main() i32 {\n    let a = hyg.make(\"a\", 1)\n    let b = hyg.make(\"bb\", 2)\n    a + b\n}\n"
-    env.fs().write_file(hyg.as_slice(), hyg_src)?
-    env.fs().write_file(main.as_slice(), main_src)?
-    let cold = Task {
-        mode: .Check,
-        file: main.as_slice(),
-        output: None,
-        args: &[],
-        cache_dir: Some(cache.as_slice()),
-        no_cache: Some(false),
-    }
-    testing.expect_eq(0u8, execute(env, &cold))?
-    // A different error format bypasses the whole-compile replay cache so the warm query table is
-    // actually loaded and `body` is recomputed against the cached macro expansions.
-    let warm = Task {
-        mode: .Check,
-        file: main.as_slice(),
-        output: None,
-        args: &[],
-        cache_dir: Some(cache.as_slice()),
-        verify_cache: true,
-        no_cache: Some(false),
-        error_format: .Json,
-    }
-    testing.expect_eq(0u8, execute(env, &warm))?
-}
-
-test "T.name preserves std package prefix" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let src =
-        "import std.collections.List\npub fn main() void {\n    comptime {\n        if List(u32).name != \"std.collections.List(u32)\" {\n            @compile_error(List(u32).name)\n        }\n    }\n}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "std_type_name_prefix.charmi", src)?)?
+    run_warm_cache_check(env, &dir, Some("hyg.charmi"), hyg_src, "main.charmi", main_src, false)
 }
 
 test "warm query cache skips stand-in closure types in pool facts without exit 70" (
     env: &Env,
     dir: TempDir,
 ) {
-    let alloc = env.allocator()
-    let main = dir.join(alloc, "closure_warm.charmi")?
-    defer main.deinit()
-    let cache = dir.join(alloc, "cache")?
-    defer cache.deinit()
     let src =
         "fn apply(comptime F: type, f: F) i32 {\n    let _ = comptime { 1i32 + 2i32 }\n    f()\n}\npub fn main() i32 {\n    let x: i32 = 40\n    apply(fn |x| () i32 { x + 2 })\n}\n"
-    env.fs().write_file(main.as_slice(), src)?
-    let cold = Task {
-        mode: .Check,
-        file: main.as_slice(),
-        output: None,
-        args: &[],
-        cache_dir: Some(cache.as_slice()),
-        no_cache: Some(false),
-    }
-    testing.expect_eq(0u8, execute(env, &cold))?
-    // A different error format bypasses the whole-compile replay cache so the saved query table
-    // loads the cached closure `TypeOfDecl` (interning the stand-in `.Closure` type) before
-    // `cover_pool` sweeps `host.pool`.
-    let warm = Task {
-        mode: .Check,
-        file: main.as_slice(),
-        output: None,
-        args: &[],
-        cache_dir: Some(cache.as_slice()),
-        verify_cache: true,
-        no_cache: Some(false),
-        error_format: .Json,
-    }
-    testing.expect_eq(0u8, execute(env, &warm))?
+    run_warm_cache_check(env, &dir, None, "", "closure_warm.charmi", src, false)
 }
 
-test "T.name of user type in std uses short name and text.name keeps std prefix" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+test "T.name std prefix, @from(None), &str.String, and std.meta ops" (env: &Env, dir: TempDir) {
+    let std_prefix =
+        "import std.collections.List\npub fn main() void {\n    comptime {\n        if List(u32).name != \"std.collections.List(u32)\" {\n            @compile_error(List(u32).name)\n        }\n    }\n}\n"
     let ok_src =
         "import std.collections.List\nimport std.meta.text\npub fn main() void {\n    comptime {\n        if text.name(List(u32)) != \"std.collections.List(u32)\" {\n            @compile_error(text.name(List(u32)))\n        }\n    }\n}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "std_text_name_prefix.charmi", ok_src)?)?
     let err_src =
         "import std.collections.Map\nimport std.heap\nconst Hidden = struct { pub a: u32, b: u32 }\npub fn main() void {\n    _ = Map(Hidden, u8).init(heap.page())\n}\n"
-    testing.expect_eq(1u8, check_status(env, &dir, "std_user_short_name.charmi", err_src)?)?
-}
-
-test "@from(None) lifts ?T into E!void and EnumLiteral converts to Enum" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let src =
+    let enum_lit =
         "import std.meta.annotation\n@annotation\nconst req = struct { role: EnumLiteral }\nconst Role = enum { Reader, Writer }\nconst Svc = struct { @req(.Writer) pub put: u32 }\nconst E = enum { @from(None) Missing }\nfn check_none(o: ?u32) E!u32 {\n    let v = o?\n    Ok(v)\n}\nfn get_role() Role {\n    comptime {\n        const a = annotation.of_field(Svc, \"put\", req) ?? req { role: .Reader }\n        const r: Role = a.role\n        r\n    }\n}\npub fn main() void {\n    _ = check_none(Some(1))\n    _ = get_role()\n}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "from_none_and_enum_lit.charmi", src)?)?
-}
-
-test "module-qualified type operand &str.String compares equal to type param" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let src =
+    let ref_mod =
         "import std.str\nfn is_ref_str(comptime T: type) bool { T == &str.String }\npub fn main() void {\n    comptime {\n        if not is_ref_str(&str.String) { @compile_error(\"mismatch\") }\n    }\n}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "ref_mod_type_ok.charmi", src)?)?
+    let meta_ops =
+        "import std.meta\nfn meta_ok() ParseError!bool {\n    let f = quote { fn g() {} }.parse(.Item)?.kind_of == NodeKind.FnDecl\n    var t = quote { a }\n    for tt in (quote { b c }) { t.push(tt) }\n    let sl = t.slice(1, 3) ?? return Ok(false)\n    let fl = quote { x.y }.parse(.Expr)?.as_field() ?? return Ok(false)\n    let id = quote { foo }.parse(.Expr)?.as_ident() ?? return Ok(false)\n    let lt = quote { 42 }.parse(.Expr)?.as_lit() ?? return Ok(false)\n    Ok(f and sl.len() == 2 and fl.name.text == \"y\" and id.text == \"foo\" and lt.text == \"42\")\n}\npub fn main() void {\n    comptime {\n        let ok = match meta_ok() { Ok(v) => v, Err(_) => false }\n        if not ok { @compile_error(\"meta_ok failed\") }\n    }\n}\n"
+    check_cases(env, &dir, true, &[
+        ("std_type_name_prefix.charmi", std_prefix, 0),
+        ("std_text_name_prefix.charmi", ok_src, 0),
+        ("std_user_short_name.charmi", err_src, 1),
+        ("from_none_and_enum_lit.charmi", enum_lit, 0),
+        ("ref_mod_type_ok.charmi", ref_mod, 0),
+        ("meta_ops_ok.charmi", meta_ops, 0),
+    ])?
 }
 
-test "std.meta NodeKind, Tokens.push/slice, and as_field/as_ident/as_lit check" (
+test "multi-session warm cache with verify_cache handles macros, closures, and std generics" (
     env: &Env,
     dir: TempDir,
 ) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let src =
-        "import std.meta\nfn meta_ok() ParseError!bool {\n    let f = quote { fn g() {} }.parse(.Item)?.kind_of == NodeKind.FnDecl\n    var t = quote { a }\n    for tt in (quote { b c }) { t.push(tt) }\n    let sl = t.slice(1, 3) ?? return Ok(false)\n    let fl = quote { x.y }.parse(.Expr)?.as_field() ?? return Ok(false)\n    let id = quote { foo }.parse(.Expr)?.as_ident() ?? return Ok(false)\n    let lt = quote { 42 }.parse(.Expr)?.as_lit() ?? return Ok(false)\n    Ok(f and sl.len() == 2 and fl.name.text == \"y\" and id.text == \"foo\" and lt.text == \"42\")\n}\npub fn main() void {\n    comptime {\n        let ok = match meta_ok() { Ok(v) => v, Err(_) => false }\n        if not ok { @compile_error(\"meta_ok failed\") }\n    }\n}\n"
-    testing.expect_eq(0u8, check_status(env, &dir, "meta_ops_ok.charmi", src)?)?
+    let mac_src = "pub fn bump(comptime x: Ast(.Expr)) Tokens {\n    quote { ($x) + 1 }\n}\n"
+    let main_src =
+        "import mac\nimport std.collections.List\nimport std.heap\nfn apply(comptime F: type, f: F, n: i32) i32 { f(n) }\npub fn main() i32 {\n    var xs = List(i32).init(heap.page())\n    defer xs.deinit()\n    _ = xs.push(mac.bump(4))\n    let first = match xs.get(0) { Some(p) => *p, None => 0 }\n    let base: i32 = 10\n    apply(fn |base| (v: i32) i32 { base + v }, first)\n}\n"
+    run_warm_cache_check(env, &dir, Some("mac.charmi"), mac_src, "main.charmi", main_src, true)
 }

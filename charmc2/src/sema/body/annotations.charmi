@@ -23,13 +23,17 @@ import sema.body.macro_body.in_compile_time_fn
 import sema.body.macro_body.in_macro_body
 import sema.body.reflect_rows.meta_type
 import sema.body.typevalue.uses_local
+import sema.body.words.const_node
 import sema.builtin.attributes.find
+import sema.consteval.annotations.body_tail_node
 import sema.consteval.frozen.freeze_text
 import sema.consteval.frozen.text_of
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
+import sema.decl.parts.Given
 import sema.decl.parts.member_attrs
+import sema.decl.parts.place_attr_args
 import sema.decl.written.Written
 import sema.queries.const_value.ConstKey
 import sema.queries.const_value.ConstValue
@@ -45,11 +49,8 @@ import syntax.tree.Node
 import syntax.tree.Syntax
 import syntax.view.AttrView
 import syntax.view.Attrs
-import syntax.view.ConstView
 import syntax.view.Decl
 import syntax.view.FieldView
-import syntax.view.FnView
-import syntax.view.PairView
 import types.facts.Field
 import types.key.AggregateValue
 import types.key.CaseValue
@@ -79,12 +80,6 @@ const Found = enum {
     Absent,
     Built(ValueId),
     Failed,
-}
-
-// How one field of an annotation was supplied.
-const Given = enum {
-    Arg(Node),
-    Flag,
 }
 
 /// `row.annotation(A)` at `at` (`callee` is `row.annotation`, `args` is `A`), converted to `want`,
@@ -203,9 +198,7 @@ fn is_comptime_ctx(@noescape cx: &Cx) Stop!bool {
 }
 
 fn type_const_node(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!NodeId {
-    let host = cx.host()
-    let val = host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?
-    cx.node(TYPE, at, .Const(Const { value: val, decl: None }))
+    const_node(cx, at, TYPE, .Type(ty))
 }
 
 fn finish_annotation(
@@ -244,20 +237,6 @@ fn find_in_attrs(
         }
     }
     Ok(.Absent)
-}
-
-fn body_tail_node(written: &Written) ?Node {
-    let syn = written.syn()
-    if ConstView.from(syn, written.view.core) is Some(cv) { return cv.value() }
-    if FnView.from(syn, written.view.core) is Some(fv) {
-        let body = fv.body() ?? return None
-        if syn.kind(body) != .Block { return Some(body) }
-        var it = syn.list(body)
-        var last: ?Node = None
-        while it.next() is Some(item) { last = Some(item) }
-        return last
-    }
-    None
 }
 
 fn type_annotation_value(@noescape cx: &mut Cx, owner: TypeId, wanted: TypeId) Stop!Found {
@@ -367,7 +346,19 @@ fn build(
     }
     defer var given = List(?Given).init(cx.scratch())
     for _ in shape.fields { given.push(None)? }
-    place_arguments(cx, syn, view, shape.fields, given.as_mut_slice())?
+    match place_attr_args(
+        cx.ctx(),
+        cx.pool(),
+        syn,
+        view,
+        shape.fields,
+        given.as_mut_slice(),
+        true,
+    )? {
+        .Ok => {},
+        .UnknownField => return Err(cx.unimplemented("an annotation argument that fills no field")),
+        .OutOfBounds => return Err(cx.unimplemented("an annotation argument beyond its fields")),
+    }
     defer var elems = List(ValueId).init(cx.scratch())
     for (i, field) in shape.fields.enumerate() {
         let written = if given.get(i) is Some(slot) { *slot } else { None }
@@ -384,61 +375,6 @@ fn build(
                 ty: wanted,
                 elems: elems.as_slice()
             }))?))
-}
-
-// Records which argument fills which field: the first positional one the first field, `k = v` the
-// field `k` (its value `v`), a bare name the `bool` field it spells (the name).
-fn place_arguments(
-    @noescape cx: &mut Cx,
-    syn: Syntax,
-    view: &AttrView,
-    fields: []Field,
-    given: []mut ?Given,
-) Stop!void {
-    let Some(list) = view.args() else { return Ok() }
-    var each = list
-    var first = true
-    while each.next() is Some(node) {
-        let assign = PairView.from(syn, node, .Assign)
-        let (slot, value) = if assign is Some(pair) {
-            let right = pair.right()
-            (
-                slot_named(cx, syn, fields, pair.left())?,
-                if right is Some(n) { Some(Given.Arg(n)) } else { None },
-            )
-        } else if is_flag(cx, syn, fields, node)? {
-            (slot_named(cx, syn, fields, Some(node))?, Some(Given.Flag))
-        } else {
-            (if first { Some(0) } else { None }, Some(Given.Arg(node)))
-        }
-        if assign is None { first = false }
-        let (Some(at), Some(written)) = (slot, value) else {
-            return Err(cx.unimplemented("an annotation argument that fills no field"))
-        }
-        if at >= given.len {
-            return Err(cx.unimplemented("an annotation argument beyond its fields"))
-        }
-        given[at] = Some(written)
-    }
-    Ok()
-}
-
-// Whether the bare name `node` spells a `bool` field.
-fn is_flag(@noescape cx: &mut Cx, syn: Syntax, fields: []Field, node: Node) Stop!bool {
-    let Some(at) = slot_named(cx, syn, fields, Some(node))? else { return Ok(false) }
-    let Some(field) = fields.get(at) else { return Ok(false) }
-    Ok(cx.pool().type_key(field.ty) is .Bool)
-}
-
-// The index of the field `name` spells.
-fn slot_named(@noescape cx: &mut Cx, syn: Syntax, fields: []Field, name: ?Node) Stop!?usize {
-    let Some(node) = name else { return Ok(None) }
-    if syn.kind(node) != .Name { return Ok(None) }
-    let sym = cx.ctx().symbols.intern(syn.token_text(syn.main_token(node)))?
-    for (i, field) in fields.enumerate() {
-        if field.name == sym { return Ok(Some(i)) }
-    }
-    Ok(None)
 }
 
 // Whether field `i` has a default in the annotation type's declaration.
@@ -561,8 +497,16 @@ fn constant(@noescape cx: &mut Cx, key: ValueKey) Stop!ValueId {
     host.pool.intern_value(cx.ctx(), host.decls, key)
 }
 
+const BYTE_CHAR_PREFIX_LEN: usize = 3
+
 fn char_bits(text: []u8) ?u128 {
-    let start: usize = if text.len >= 3 and text[0] == b'b' and text[1] == b'\'' { 2 } else { 1 }
+    let start: usize = if text.len >= BYTE_CHAR_PREFIX_LEN and
+        text[0] == b'b' and
+        text[1] == b'\'' {
+        2
+    } else {
+        1
+    }
     if text.len < start + 2 or text[text.len - 1] != b'\'' { return None }
     let inner = text.slice(start, text.len - 1)?
     if inner.len == 1 and inner[0] != b'\\' { return Some(inner[0] as u128) }

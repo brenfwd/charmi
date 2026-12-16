@@ -31,11 +31,11 @@
 import base.stop.Stop
 import cir.inst.BinaryOp
 import cir.inst.UnaryOp
+import diag.diagnostic.formatted_message
 import sema.body.convert.fold_float
 import sema.body.convert.fold_int
 import sema.body.convert.is_number_constant
 import sema.body.convert.num_of
-import sema.body.convert.syntax_of
 import sema.body.fold.fold_floats
 import sema.body.fold.fold_ints
 import sema.body.fold.fold_wide
@@ -59,11 +59,15 @@ import sema.body.region.run_region
 import sema.body.scalars.integer_constant
 import sema.body.str_literal.string_into_str
 import sema.body.words.Report
+import sema.body.words.bool_const
+import sema.body.words.float_const
+import sema.body.words.int_const
 import sema.ctx.cx.Cx
-import sema.ctx.cx.Topic
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
+import sema.ctx.frames.Topic
 import sema.errset.or_else.or_else
+import sema.queries.items.is_or_wrapped
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
 import sema.tt.node.Binary
@@ -207,11 +211,7 @@ fn awaits_peer(syn: Syntax, op: BinaryOp, at: Node) ?Waits {
 }
 
 fn is_array_literal(syn: Syntax, at: Node) bool {
-    if syn.kind(at) == .ArrayLit { return true }
-    if syn.kind(at) == .Ref and syn.child(at, 0) is Some(inner) {
-        return syn.kind(inner) == .ArrayLit
-    }
-    false
+    is_or_wrapped(syn, at, .ArrayLit, .Ref)
 }
 
 // What an operand that waits is checked against: the peer's type.  A conditional takes only a plain
@@ -411,7 +411,7 @@ fn wrong_constant_help(
         )
     }
     if have != COMPTIME_INT { return Ok() }
-    let Some(at) = syntax_of(cx, constant) else { return Ok() }
+    let Some(at) = cx.syntax_of(constant) else { return Ok() }
     let syn = cx.source().syntax
     if syn.kind(at) != .IntLit { return Ok() }
     let class = classify(cx, other)?
@@ -546,10 +546,7 @@ fn float_constants(
     }
     match fold_floats(o.op, a, b) {
         Some(.Value(v)) => {
-            let host = cx.host()
-            let key = ValueKey.Float(FloatValue { ty: COMPTIME_FLOAT, bits: v.bit_cast(u64) })
-            let value = host.pool.intern_value(cx.ctx(), host.decls, key)?
-            let made = cx.node(COMPTIME_FLOAT, o.at, .Const(Const { value, decl: None }))?
+            let made = float_const(cx, o.at, v)?
             settle(cx, made, want)
         },
         Some(.Truth(t)) => cx.convert(bool_node(cx, o.at, t)?, want),
@@ -634,25 +631,20 @@ fn constant_float(cx: &Cx, node: NodeId) ?f64 {
 
 // A folded integer: a `comptime_int` or a value of a sized integer type `ty`.
 fn int_node(@noescape cx: &mut Cx, at: Node, ty: TypeId, value: i128) Stop!NodeId {
-    let host = cx.host()
     // `IntValue` keeps a signed value sign-extended; an unsigned one folded here is never negative.
-    let key = ValueKey.Int(IntValue { ty, bits: value.bit_cast(u128) })
-    let made = host.pool.intern_value(cx.ctx(), host.decls, key)?
-    cx.node(ty, at, .Const(Const { value: made, decl: None }))
+    int_const(cx, at, ty, value.bit_cast(u128))
 }
 
 // A folded `bool`.
 fn bool_node(@noescape cx: &mut Cx, at: Node, truth: bool) Stop!NodeId {
-    let host = cx.host()
-    let value = host.pool.intern_value(cx.ctx(), host.decls, .Bool(truth))?
-    cx.node(BOOL, at, .Const(Const { value, decl: None }))
+    bool_const(cx, at, truth)
 }
 
 // A folded constant number converted as a literal is: to the expected type, or to `i32` / `f64`
 // at a binding without a type.
 fn settle(@noescape cx: &mut Cx, node: NodeId, want: Expect) Stop!NodeId {
     if want.ty is Some(_) or want.why.site != .Let { return cx.convert(node, want) }
-    let Some(at) = syntax_of(cx, node) else {
+    let Some(at) = cx.syntax_of(node) else {
         return Err(cx.ctx().bug("body: a folded constant without syntax"))
     }
     let .Const(c) = cx.tree().node(node) else { return Ok(node) }
@@ -882,26 +874,49 @@ fn negated_min_int(@noescape cx: &mut Cx, at: Node, inner: Node, want: Expect) S
     Ok(Some(cx.convert(int_node(cx, at, ty, value)?, want)?))
 }
 
+const BITS_128: u8 = 128
+const BITS_64: u8 = 64
+const BITS_32: u8 = 32
+const BITS_16: u8 = 16
+const BITS_8: u8 = 8
+const RADIX_HEX: u128 = 16
+const RADIX_OCT: u128 = 8
+const RADIX_DEC: u128 = 10
+
+const SignedMinSuffix = struct {
+    suffix: []u8,
+    ty: TypeId,
+    bits: u8,
+}
+
+const SIGNED_MIN_SUFFIXES: [6]SignedMinSuffix = [
+    SignedMinSuffix { suffix: "i128", ty: I128, bits: BITS_128 },
+    SignedMinSuffix { suffix: "isize", ty: ISIZE, bits: BITS_64 },
+    SignedMinSuffix { suffix: "i64", ty: I64, bits: BITS_64 },
+    SignedMinSuffix { suffix: "i32", ty: I32, bits: BITS_32 },
+    SignedMinSuffix { suffix: "i16", ty: I16, bits: BITS_16 },
+    SignedMinSuffix { suffix: "i8", ty: I8, bits: BITS_8 },
+]
+
 fn signed_min_literal(raw: []u8) ?(TypeId, i128) {
-    let (digits, ty, bits): ([]u8, TypeId, u8) = if ends_with(raw, "i128") {
-        (raw.slice(0, raw.len - 4)?, I128, 128)
-    } else if ends_with(raw, "isize") {
-        (raw.slice(0, raw.len - 5)?, ISIZE, 64)
-    } else if ends_with(raw, "i64") {
-        (raw.slice(0, raw.len - 3)?, I64, 64)
-    } else if ends_with(raw, "i32") {
-        (raw.slice(0, raw.len - 3)?, I32, 32)
-    } else if ends_with(raw, "i16") {
-        (raw.slice(0, raw.len - 3)?, I16, 16)
-    } else if ends_with(raw, "i8") {
-        (raw.slice(0, raw.len - 2)?, I8, 8)
-    } else {
-        return None
+    var digits: []u8 = ""
+    var ty = ERROR
+    var bits: u8 = 0
+    var matched = false
+    for entry in SIGNED_MIN_SUFFIXES {
+        if ends_with(raw, entry.suffix) {
+            digits = raw.slice(0, raw.len - entry.suffix.len)?
+            ty = entry.ty
+            bits = entry.bits
+            matched = true
+            break
+        }
     }
+    if not matched or bits == 0 or bits > BITS_128 { return None }
     let mag = parse_u128_lit(digits)?
     let min_mag: u128 = 1u128 << (bits - 1)
     if mag != min_mag { return None }
-    let value: i128 = if bits == 128 { i128.MIN } else { -(mag.truncate(i128)) }
+    let value: i128 = if bits == BITS_128 { i128.MIN } else { -(mag.truncate(i128)) }
     Some((ty, value))
 }
 
@@ -914,13 +929,13 @@ fn parse_u128_lit(raw: []u8) ?u128 {
     let (base, body): (u128, []u8) = if raw.len >= 2 and
         raw[0] == b'0' and
         (raw[1] == b'x' or raw[1] == b'X') {
-        (16, raw.slice(2, raw.len)?)
+        (RADIX_HEX, raw.slice(2, raw.len)?)
     } else if raw.len >= 2 and raw[0] == b'0' and (raw[1] == b'b' or raw[1] == b'B') {
         (2, raw.slice(2, raw.len)?)
     } else if raw.len >= 2 and raw[0] == b'0' and (raw[1] == b'o' or raw[1] == b'O') {
-        (8, raw.slice(2, raw.len)?)
+        (RADIX_OCT, raw.slice(2, raw.len)?)
     } else {
-        (10, raw)
+        (RADIX_DEC, raw)
     }
     var acc: u128 = 0
     var any = false
@@ -928,10 +943,10 @@ fn parse_u128_lit(raw: []u8) ?u128 {
         if b == b'_' { continue }
         let d: u128 = if b >= b'0' and b <= b'9' {
             (b - b'0') as u128
-        } else if base == 16 and b >= b'a' and b <= b'f' {
-            (b - b'a' + 10) as u128
-        } else if base == 16 and b >= b'A' and b <= b'F' {
-            (b - b'A' + 10) as u128
+        } else if base == RADIX_HEX and b >= b'a' and b <= b'f' {
+            (b - b'a') as u128 + RADIX_DEC
+        } else if base == RADIX_HEX and b >= b'A' and b <= b'F' {
+            (b - b'A') as u128 + RADIX_DEC
         } else {
             return None
         }
@@ -1008,43 +1023,32 @@ fn repeat_count(@noescape cx: &mut Cx, right: Node) Stop!NodeId {
 // T0006: `**` of a value that is no array.
 fn report_not_array(@noescape cx: &mut Cx, o: Operation, ty: TypeId) Stop!void {
     let alloc = cx.scratch()
-    defer var shown = List(u8).init(alloc)
-    cx.write_type(&mut shown, ty)?
-    defer var message = List(u8).init(alloc)
-    message.extend_from_slice("`**` repeats an array, found `")?
-    message.extend_from_slice(shown.as_slice())?
-    message.push(b'`')?
-    var made = cx.diag_at(
+    let shown = cx.type_text(alloc, ty)?
+    cx.report_at(
         .InvalidOperandTypes,
         cx.token_pos(o.tok),
         "not an array",
-        message.as_slice(),
-    )?
-    made.help("write `[x] ** N`")
-    cx.report(made.finish())
-    Ok()
+        formatted_message(alloc, fmt("`**` repeats an array, found `{}`", shown)),
+        Some("write `[x] ** N`"),
+    )
 }
 
 // T0001: `**` of an array whose elements cannot be copied.
 fn report_not_copyable(@noescape cx: &mut Cx, o: Operation, element: TypeId) Stop!void {
     let alloc = cx.scratch()
-    defer var shown = List(u8).init(alloc)
-    cx.write_type(&mut shown, element)?
-    defer var message = List(u8).init(alloc)
-    message.extend_from_slice("array repetition copies its element, but `")?
-    message.extend_from_slice(shown.as_slice())?
-    message.extend_from_slice("` cannot be copied")?
-    var made = cx.diag_at(
+    let shown = cx.type_text(alloc, element)?
+    cx.report_at(
         .TypeMismatch,
         cx.token_pos(o.tok),
         "element is not copyable",
-        message.as_slice(),
-    )?
-    made.help(
-        "repeat only free, copyable values or empty values like `None`; write each linear element out",
+        formatted_message(
+            alloc,
+            fmt("array repetition copies its element, but `{}` cannot be copied", shown),
+        ),
+        Some(
+            "repeat only free, copyable values or empty values like `None`; write each linear element out",
+        ),
     )
-    cx.report(made.finish())
-    Ok()
 }
 
 test "every operator token has one meaning" {

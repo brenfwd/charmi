@@ -23,6 +23,7 @@ import sema.body.generic_call.report_not_comptime
 import sema.body.host_call.call_host
 import sema.body.host_call.report_arity
 import sema.body.reflect_rows.meta_type
+import sema.body.words.const_node
 import sema.consteval.builtin_ops.HostBuiltin
 import sema.consteval.builtin_ops.decl_of
 import sema.ctx.cx.Cx
@@ -70,14 +71,46 @@ pub fn literal_field(@noescape cx: &mut Cx, at: Node, base_at: Node, name: []u8)
     Ok(None)
 }
 
+fn check_arity(@noescape cx: &mut Cx, at: Node, args: []Node, want: usize) bool {
+    if args.len == want { return true }
+    report_arity(cx, at)
+    false
+}
+
+fn require_meta_type(@noescape cx: &mut Cx, name: []u8) Stop!TypeId {
+    let ty = meta_type(cx, name)?
+        ?? return Err(cx.unimplemented("the operations of code in a build without `std.meta`"))
+    Ok(ty)
+}
+
+fn push_meta_type_nodes(
+    @noescape cx: &mut Cx,
+    at: Node,
+    names: [][]u8,
+    nodes: &mut List(NodeId),
+) Stop!TypeId {
+    var first: ?TypeId = None
+    for name in names {
+        let ty = require_meta_type(cx, name)?
+        if first is None { first = Some(ty) }
+        let host = cx.host()
+        let value = host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?
+        nodes.push(cx.node(TYPE, at, .Const(Const { value, decl: None }))?)?
+    }
+    let ty = first ?? return Err(cx.ctx().bug("code_ops: a structured answer of no type"))
+    Ok(ty)
+}
+
+/// A `TYPE`-typed constant node holding `ty`.
+pub fn type_const(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!NodeId {
+    const_node(cx, at, TYPE, .Type(ty))
+}
+
 /// The call `at` of `code.to_text()` on the code expression `base_at`; `args` are its arguments.
 pub fn code_to_text(@noescape cx: &mut Cx, at: Node, base_at: Node, args: []Node) Stop!NodeId {
-    if args.len != 0 {
-        report_arity(cx, at)
-        return cx.error_node(at)
-    }
-    let base = cx.value(base_at, Expect.infer())?
+    if not check_arity(cx, at, args, 0) { return cx.error_node(at) }
     let text = cx.host().pool.slice_of(U8, false)?
+    let base = cx.value(base_at, Expect.infer())?
     op_call(cx, at, .CodeToText, &[base], text)
 }
 
@@ -105,10 +138,7 @@ pub fn code_method(
         name == "span" or
         name == "len"
     if not known { return Ok(None) }
-    if args.len != 0 {
-        report_arity(cx, at)
-        return Ok(Some(cx.error_node(at)?))
-    }
+    if not check_arity(cx, at, args, 0) { return Ok(Some(cx.error_node(at)?)) }
     Ok(Some(code_nullary(cx, at, base_at, name)?))
 }
 
@@ -139,79 +169,78 @@ fn code_nullary(@noescape cx: &mut Cx, at: Node, base_at: Node, name: []u8) Stop
     structured(cx, at, base_at, .CodeAsCall, .Option, &["CallNode"])
 }
 
+fn base_and_arg(
+    @noescape cx: &mut Cx,
+    at: Node,
+    base_at: Node,
+    args: []Node,
+    arg_ty: TypeId,
+) Stop!?(NodeId, NodeId) {
+    if not check_arity(cx, at, args, 1) { return Ok(None) }
+    let base = cx.value(base_at, Expect.infer())?
+    let arg = arg_checked(cx, args, 0, arg_ty)?
+    if any_error(cx, &[base, arg]) { return Ok(None) }
+    Ok(Some((base, arg)))
+}
+
 fn code_concat(@noescape cx: &mut Cx, at: Node, base_at: Node, args: []Node) Stop!NodeId {
-    if args.len != 1 {
-        report_arity(cx, at)
+    let tokens = tokens_type(cx)?
+    let Some((base, other)) = base_and_arg(cx, at, base_at, args, tokens)? else {
         return cx.error_node(at)
     }
-    let tokens = tokens_type(cx)?
-    let base = cx.value(base_at, Expect.infer())?
-    let other = cx.value(nth(cx, args, 0)?, Expect.init(tokens, Why.rule(.Arg)))?
     op_call(cx, at, .CodeConcat, &[base, other], tokens)
 }
 
 fn code_get(@noescape cx: &mut Cx, at: Node, base_at: Node, args: []Node) Stop!NodeId {
-    if args.len != 1 {
-        report_arity(cx, at)
+    let Some((base, index)) = base_and_arg(cx, at, base_at, args, USIZE)? else {
         return cx.error_node(at)
     }
-    let base = cx.value(base_at, Expect.infer())?
-    let index = cx.value(nth(cx, args, 0)?, Expect.init(USIZE, Why.rule(.Arg)))?
-    if cx.tree().ty(base) == ERROR or cx.tree().ty(index) == ERROR { return cx.error_node(at) }
     defer var nodes = List(NodeId).init(cx.scratch())
     nodes.push(base)?
     nodes.push(index)?
-    let names: [_][]u8 = ["TokenTree", "Group", "Delim"]
-    var first: ?TypeId = None
-    for name in names {
-        let ty = meta_type(cx, name)?
-            ?? return Err(cx.unimplemented("the operations of code in a build without `std.meta`"))
-        if first is None { first = Some(ty) }
-        let host = cx.host()
-        let value = host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?
-        nodes.push(cx.node(TYPE, at, .Const(Const { value, decl: None }))?)?
-    }
-    let of = first ?? return Err(cx.ctx().bug("code_ops: a structured answer of no type"))
+    let of = push_meta_type_nodes(cx, at, &["TokenTree", "Group", "Delim"], &mut nodes)?
     let result = cx.host().pool.option_of(of)?
     op_call(cx, at, .CodeGet, nodes.as_slice(), result)
 }
 
 fn code_push(@noescape cx: &mut Cx, at: Node, base_at: Node, args: []Node) Stop!NodeId {
-    if args.len != 1 {
-        report_arity(cx, at)
-        return cx.error_node(at)
-    }
-    let tree_ty = meta_type(cx, "TokenTree")?
-        ?? return Err(cx.unimplemented("the operations of code in a build without `std.meta`"))
+    if not check_arity(cx, at, args, 1) { return cx.error_node(at) }
+    let tree_ty = require_meta_type(cx, "TokenTree")?
     let tokens = tokens_type(cx)?
     var place = cx.place(base_at, .Write)?
     let place_ty = cx.tree().ty(place)
     if place_ty == ERROR {
-        _ = cx.value(nth(cx, args, 0)?, Expect.init(tree_ty, Why.rule(.Arg)))?
+        _ = arg_checked(cx, args, 0, tree_ty)?
         return cx.error_node(at)
     }
     if cx.pool().type_key(place_ty) is .Ref(key) {
         place = cx.made(key.to, .Deref(Deref { base: place, implicit: true }))?
     }
-    let elem = cx.value(nth(cx, args, 0)?, Expect.init(tree_ty, Why.rule(.Arg)))?
+    let elem = arg_checked(cx, args, 0, tree_ty)?
     if cx.tree().ty(elem) == ERROR { return cx.error_node(at) }
     let current = cx.made(tokens, .Load(Load { place, mode: .Copy }))?
     let pushed = op_call(cx, at, .CodePush, &[current, elem], tokens)?
     cx.node(VOID, at, .Assign(Assign { place, value: pushed }))
 }
 
+fn arg_checked(@noescape cx: &mut Cx, args: []Node, index: usize, ty: TypeId) Stop!NodeId {
+    cx.value(nth(cx, args, index)?, Expect.init(ty, Why.rule(.Arg)))
+}
+
+fn any_error(cx: &Cx, nodes: []NodeId) bool {
+    for n in nodes {
+        if cx.tree().ty(n) == ERROR { return true }
+    }
+    false
+}
+
 fn code_slice(@noescape cx: &mut Cx, at: Node, base_at: Node, args: []Node) Stop!NodeId {
-    if args.len != 2 {
-        report_arity(cx, at)
-        return cx.error_node(at)
-    }
-    let tokens = tokens_type(cx)?
+    if not check_arity(cx, at, args, 2) { return cx.error_node(at) }
     let base = cx.value(base_at, Expect.infer())?
-    let start = cx.value(nth(cx, args, 0)?, Expect.init(USIZE, Why.rule(.Arg)))?
-    let end = cx.value(nth(cx, args, 1)?, Expect.init(USIZE, Why.rule(.Arg)))?
-    if cx.tree().ty(base) == ERROR or cx.tree().ty(start) == ERROR or cx.tree().ty(end) == ERROR {
-        return cx.error_node(at)
-    }
+    let tokens = tokens_type(cx)?
+    let start = arg_checked(cx, args, 0, USIZE)?
+    let end = arg_checked(cx, args, 1, USIZE)?
+    if any_error(cx, &[base, start, end]) { return cx.error_node(at) }
     let result = cx.host().pool.option_of(tokens)?
     op_call(cx, at, .CodeSlice, &[base, start, end], result)
 }
@@ -239,17 +268,9 @@ pub fn code_field(@noescape cx: &mut Cx, at: Node, base_at: Node, name: []u8) St
 }
 
 fn code_parse(@noescape cx: &mut Cx, at: Node, base_at: Node, args: []Node) Stop!NodeId {
-    if args.len != 1 {
-        report_arity(cx, at)
-        return cx.error_node(at)
-    }
-    let kind_ty = meta_type(cx, "AstKind")?
-        ?? return Err(cx.unimplemented("the operations of code in a build without `std.meta`"))
-    let err_ty = meta_type(cx, "ParseError")?
-        ?? return Err(cx.unimplemented("the operations of code in a build without `std.meta`"))
-    let base = cx.value(base_at, Expect.infer())?
-    let kind_node = cx.value(nth(cx, args, 0)?, Expect.init(kind_ty, Why.rule(.Arg)))?
-    if cx.tree().ty(base) == ERROR or cx.tree().ty(kind_node) == ERROR {
+    let kind_ty = require_meta_type(cx, "AstKind")?
+    let err_ty = require_meta_type(cx, "ParseError")?
+    let Some((base, kind_node)) = base_and_arg(cx, at, base_at, args, kind_ty)? else {
         return cx.error_node(at)
     }
     let code_kind = match cx.tree().node(kind_node) {
@@ -265,21 +286,23 @@ fn code_parse(@noescape cx: &mut Cx, at: Node, base_at: Node, args: []Node) Stop
             return cx.error_node(at)
         },
     }
+    let err_const = type_const(cx, at, err_ty)?
     let host = cx.host()
-    let err_val = host.pool.intern_value(cx.ctx(), host.decls, .Type(err_ty))?
-    let err_const = cx.node(TYPE, at, .Const(Const { value: err_val, decl: None }))?
     let ast_ty = host.pool.intern_type(cx.ctx(), host.decls, .Code(code_kind))?
     let result = host.pool.error_union(err_ty, ast_ty)?
     op_call(cx, at, .CodeParse, &[base, kind_node, err_const], result)
 }
+
+const AST_KIND_ITEM: u32 = 3
+const AST_KIND_TYPE: u32 = 4
 
 fn ast_kind_from_index(index: u32) CodeKind {
     match index {
         0 => .Expr,
         1 => .Stmt,
         2 => .Block,
-        3 => .Item,
-        4 => .Type,
+        AST_KIND_ITEM => .Item,
+        AST_KIND_TYPE => .Type,
         _ => .Pattern,
     }
 }
@@ -366,16 +389,7 @@ fn structured_of(
     if cx.tree().ty(base) == ERROR { return cx.error_node(at) }
     defer var nodes = List(NodeId).init(cx.scratch())
     nodes.push(base)?
-    var first: ?TypeId = None
-    for name in names {
-        let ty = meta_type(cx, name)?
-            ?? return Err(cx.unimplemented("the operations of code in a build without `std.meta`"))
-        if first is None { first = Some(ty) }
-        let host = cx.host()
-        let value = host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?
-        nodes.push(cx.node(TYPE, at, .Const(Const { value, decl: None }))?)?
-    }
-    let of = first ?? return Err(cx.ctx().bug("code_ops: a structured answer of no type"))
+    let of = push_meta_type_nodes(cx, at, names, &mut nodes)?
     let pool = cx.host().pool
     let result = match wrap {
         .Plain => of,

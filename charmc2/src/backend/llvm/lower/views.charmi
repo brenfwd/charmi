@@ -95,11 +95,38 @@ pub fn vtable(
     l.m.global(ctx, name.as_slice(), .Variable(ptr))
 }
 
+fn typed_operand_addr(l: &mut Lower, ctx: &Ctx, x: &In, op: &Operand) Stop!(TypeId, Val) {
+    let ty = operand_type(ctx, x.f, x.s.types, op)?
+        ?? return Err(ctx.bug("llvm lower: an operand without a type"))
+    let val = operand(l, ctx, x, op)?
+    Ok((ty, val))
+}
+
+fn load_vtable_slot(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    view: Value,
+    view_ty: TypeId,
+    slot: u32,
+    is_const: bool,
+) Stop!(TypeId, DynMode, Value) {
+    let (iface, mode) = dyn_of(ctx, x, view_ty)?
+    let lay = l.shapes.layout(ctx, x.s.layouts, view_ty)?
+    let word = x.s.layouts.target.pointer_bytes()
+    let ptr = l.m.ptr(ctx)?
+    let table_at = l.offset(ctx, view, table_offset(ctx, &lay)?)?
+    let table = l.b.load(ctx, ptr, table_at, word, .NotAtomic)?
+    let shape = table_layout(ctx, x.s, iface)?
+    let offset = if is_const { shape.const_offset(slot) } else { shape.method_offset(slot) }
+    let slot_at = l.offset(ctx, table, offset)?
+    let loaded = l.b.load(ctx, ptr, slot_at, word, .NotAtomic)?
+    Ok((iface, mode, loaded))
+}
+
 /// `d` = a view of `a`, whose referent has type `concrete`.
 pub fn make_view(l: &mut Lower, ctx: &Ctx, x: &In, v: &MakeView) Stop!void {
-    let arg_ty = operand_type(ctx, x.f, x.s.types, &v.arg)?
-        ?? return Err(ctx.bug("llvm lower: an operand without a type"))
-    let data = operand(l, ctx, x, &v.arg)?
+    let (arg_ty, data) = typed_operand_addr(l, ctx, x, &v.arg)?
     let (dst, ty) = address(l, ctx, x, v.dst)?
     let (iface, _) = dyn_of(ctx, x, ty)?
     l.store(ctx, x, arg_ty, dst, data)?
@@ -111,9 +138,8 @@ pub fn make_view(l: &mut Lower, ctx: &Ctx, x: &In, v: &MakeView) Stop!void {
 
 /// `d` = the view `a` as a view of an interface `a`'s interface embeds.
 pub fn upcast(l: &mut Lower, ctx: &Ctx, x: &In, v: &ViewUpcast) Stop!void {
-    let src_ty = operand_type(ctx, x.f, x.s.types, &v.arg)?
-        ?? return Err(ctx.bug("llvm lower: an operand without a type"))
-    let .Mem(src) = operand(l, ctx, x, &v.arg)? else {
+    let (src_ty, src_val) = typed_operand_addr(l, ctx, x, &v.arg)?
+    let .Mem(src) = src_val else {
         return Err(ctx.bug("llvm lower: a view in a register"))
     }
     let (dst, dst_ty) = address(l, ctx, x, v.dst)?
@@ -178,15 +204,7 @@ fn embed_path(
 /// `d` = the associated constant `slot` of the view's interface.
 pub fn view_const(l: &mut Lower, ctx: &Ctx, x: &In, v: &ViewConst) Stop!void {
     let (view, view_ty) = address(l, ctx, x, v.view)?
-    let (iface, _) = dyn_of(ctx, x, view_ty)?
-    let lay = l.shapes.layout(ctx, x.s.layouts, view_ty)?
-    let word = x.s.layouts.target.pointer_bytes()
-    let ptr = l.m.ptr(ctx)?
-    let at = l.offset(ctx, view, table_offset(ctx, &lay)?)?
-    let table = l.b.load(ctx, ptr, at, word, .NotAtomic)?
-    let shape = table_layout(ctx, x.s, iface)?
-    let const_at = l.offset(ctx, table, shape.const_offset(v.slot))?
-    let value_at = l.b.load(ctx, ptr, const_at, word, .NotAtomic)?
+    let (_, _, value_at) = load_vtable_slot(l, ctx, x, view, view_ty, v.slot, true)?
     let (dst, ty) = address(l, ctx, x, v.dst)?
     let value = l.load(ctx, x, ty, value_at)?
     l.store(ctx, x, ty, dst, value)
@@ -212,15 +230,7 @@ pub fn method(l: &mut Lower, ctx: &Ctx, x: &In, m: &Method, view: &Operand) Stop
     let .Mem(at) = operand(l, ctx, x, view)? else {
         return Err(ctx.bug("llvm lower: a view in a register"))
     }
-    let (iface, mode) = dyn_of(ctx, x, view_ty)?
-    let lay = l.shapes.layout(ctx, x.s.layouts, view_ty)?
-    let word = x.s.layouts.target.pointer_bytes()
-    let ptr = l.m.ptr(ctx)?
-    let table_at = l.offset(ctx, at, table_offset(ctx, &lay)?)?
-    let table = l.b.load(ctx, ptr, table_at, word, .NotAtomic)?
-    let shape = table_layout(ctx, x.s, iface)?
-    let slot_at = l.offset(ctx, table, shape.method_offset(m.slot))?
-    let callee = l.b.load(ctx, ptr, slot_at, word, .NotAtomic)?
+    let (iface, mode, callee) = load_vtable_slot(l, ctx, x, at, view_ty, m.slot, false)?
     defer var members = Members.init(ctx.alloc())
     x.s.types.members(ctx, iface, &mut members)?
     let member = members.methods().get(m.slot as usize)
@@ -234,11 +244,14 @@ pub fn method(l: &mut Lower, ctx: &Ctx, x: &In, m: &Method, view: &Operand) Stop
         _ => false,
     }
     if mode == .Linear and by_value {
+        let lay = l.shapes.layout(ctx, x.s.layouts, view_ty)?
         let box_size = table_offset(ctx, &lay)?
         let box_bytes_ty = x.s.types.pool.array_of(U8, box_size)?
         let fn_type = box_receiver_sig(ctx, x.s, m.sig, box_bytes_ty)?
         return Ok(Receiver { callee, fn_type, data: .Mem(at) })
     }
+    let ptr = l.m.ptr(ctx)?
+    let word = x.s.layouts.target.pointer_bytes()
     let referent = l.b.load(ctx, ptr, at, word, .NotAtomic)?
     Ok(Receiver { callee, fn_type: member.sig, data: .Reg(referent) })
 }

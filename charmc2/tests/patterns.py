@@ -42,6 +42,9 @@
   function's name: `/// The body.` on `fn body`, `/// The type of `place`.` on `fn place_type`.  Say what the name does
   not: the form it returns, when it is `None`, what a caller may rely on.  A doc that begins with a backtick
   (a syntax form, ``jump to``) is not prose and is not flagged.
+- session-local-hash: `.hash()` on a query `CallKey` or session-local ID (`key`, `call_key`, `decl`, `instance`,
+  `value`, `ty`, `*_id`, `macro`, `item`) inside `sema/macro/` or `driver/cache/`: use a stable fingerprint
+  instead so persisted marks and cache keys survive across sessions.
 
 Each rule is precise enough that every hit is a real fix: there is no baseline and no allowlist.
 `charmc2/src/lint/TODO.md` has the matching `charmi lint` rules.
@@ -88,6 +91,9 @@ WILDCARD_ARM = re.compile(r"^(\s*)_\s*=>")
 WRAPPER = re.compile(r"^fn\s+(\w+)\s*\(([^)]*)\)[^{=]*\{\s*(?:return\s+)?(\w+)\(([^()]*)\)\s*\}\s*$")
 FN_NAME = re.compile(r"^\s*(?:pub(?:\([a-z]+\))?\s+)?fn\s+(\w+)")
 DOC_STOP = frozenset("the a an of for to in is on and or with by from its this that it as at".split())
+SESSION_LOCAL_HASH = re.compile(
+    r"\b(?:[a-z_]\w*\.)*(?:key|call_key|decl|decl_id|instance|instance_id|value|value_id|ty|type_id|macro|item)\.hash\("
+)
 PRIMITIVES = {"u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64"}
 
 
@@ -345,6 +351,11 @@ def duplicate_imports(lines: list[str]) -> list[int]:
     return hits
 
 
+def session_local_hashes(lines: list[str]) -> list[int]:
+    """The line numbers of `.hash()` on a query `CallKey` or session-local ID."""
+    return [number for number, line in enumerate(lines, 1) if SESSION_LOCAL_HASH.search(line.split("//", 1)[0])]
+
+
 RULES = {
     "vacuous-test": vacuous_tests,
     "typed-variant-names": typed_variant_names,
@@ -359,6 +370,7 @@ RULES = {
     "forwarding-wrapper": forwarding_wrappers,
     "restating-doc": restating_docs,
     "duplicate-import": duplicate_imports,
+    "session-local-hash": session_local_hashes,
 }
 
 
@@ -380,6 +392,10 @@ def findings(root: str) -> list[str]:
                         continue
                     check = functools.partial(check, todo=todo_rows(folder, root))
                 if name == ASCII_HOME and rule == "byte-helper-copy":
+                    continue
+                if rule == "session-local-hash" and not rel.replace(os.sep, "/").startswith(
+                    ("sema/macro/", "driver/cache/")
+                ):
                     continue
                 out += [f"{rel}:{number}: {rule}" for number in check(lines)]
     return out
@@ -603,6 +619,16 @@ class Detection(unittest.TestCase):
             "import std.mem as m",
         ]
         self.assertEqual(duplicate_imports(text), [3])
+
+    def test_session_local_hash(self) -> None:
+        text = [
+            "    let h = key.hash()",
+            "    let m = call_key.macro.hash()",
+            "    let d = decl_id.hash()",
+            "    let f = hasher.finish().hash()",
+            "    // key.hash() in a comment",
+        ]
+        self.assertEqual(session_local_hashes(text), [1, 2, 3])
 
 if __name__ == "__main__":
     unittest.main()

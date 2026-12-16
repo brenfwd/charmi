@@ -76,6 +76,7 @@ import types.facts.Declared
 import types.facts.Repr
 import types.key.ERROR
 import types.key.TypeId
+import types.key.ValueId
 import types.key.ValueKey
 
 /// What the attributes of one place say.
@@ -155,16 +156,22 @@ fn intrinsic_name(args: &Arguments) ?[]u8 {
     quoted.slice(1, quoted.len - 1)
 }
 
-/// The intrinsic `decl` is declared as (`@intrinsic("NAME")`), when it is one.
-pub fn intrinsic_of(db: &Db(Host), decl: DeclId) Stop!?Intrinsic {
+fn find_attr_args(db: &Db(Host), decl: DeclId, kind: Attribute) Stop!?(Written, Arguments) {
     let Some(written) = Written.find(db, decl)? else { return Ok(None) }
+    let syn = written.syn()
     var attrs = written.view.attrs()
     while attrs.next() is Some(view) {
-        if find(bare_name(&view)) != Some(.Intrinsic) { continue }
-        let args = Arguments.of(written.syn(), &view)
-        return Ok(find_intrinsic(intrinsic_name(&args) ?? return Ok(None)))
+        if find(bare_name(&view)) == Some(kind) {
+            return Ok(Some((written, Arguments.of(syn, &view))))
+        }
     }
     Ok(None)
+}
+
+/// The intrinsic `decl` is declared as (`@intrinsic("NAME")`), when it is one.
+pub fn intrinsic_of(db: &Db(Host), decl: DeclId) Stop!?Intrinsic {
+    let Some((_, args)) = find_attr_args(db, decl, .Intrinsic)? else { return Ok(None) }
+    Ok(find_intrinsic(intrinsic_name(&args) ?? return Ok(None)))
 }
 
 /// What `@thread_spawn(KIND, STACK, CLOSURE)` says a function starts.
@@ -183,22 +190,16 @@ pub const ThreadSpawnAttr = struct {
 
 /// The `@thread_spawn(...)` attribute of `decl`, when it has one.
 pub fn thread_spawn_of(db: &Db(Host), decl: DeclId) Stop!?ThreadSpawnAttr {
-    let Some(written) = Written.find(db, decl)? else { return Ok(None) }
-    var attrs = written.view.attrs()
-    while attrs.next() is Some(view) {
-        if find(bare_name(&view)) != Some(.ThreadSpawn) { continue }
-        let args = Arguments.of(written.syn(), &view)
-        let kind = match args.word(0) ?? return Ok(None) {
-            "thread" => SpawnAttrKind.Thread,
-            "scoped" => SpawnAttrKind.Scoped,
-            "fiber" => SpawnAttrKind.Fiber,
-            _ => return Ok(None),
-        }
-        let stack = db.host().symbols.intern(args.word(1) ?? return Ok(None))?
-        let closure = db.host().symbols.intern(args.word(2) ?? return Ok(None))?
-        return Ok(Some(ThreadSpawnAttr { kind, stack, closure }))
+    let Some((_, args)) = find_attr_args(db, decl, .ThreadSpawn)? else { return Ok(None) }
+    let kind = match args.word(0) ?? return Ok(None) {
+        "thread" => SpawnAttrKind.Thread,
+        "scoped" => SpawnAttrKind.Scoped,
+        "fiber" => SpawnAttrKind.Fiber,
+        _ => return Ok(None),
     }
-    Ok(None)
+    let stack = db.host().symbols.intern(args.word(1) ?? return Ok(None))?
+    let closure = db.host().symbols.intern(args.word(2) ?? return Ok(None))?
+    Ok(Some(ThreadSpawnAttr { kind, stack, closure }))
 }
 
 /// The linker name `@export("NAME")` gives `decl`, when it has one.  The text is the source's.
@@ -233,14 +234,8 @@ pub fn recursion_of(db: &Db(Host), decl: DeclId) Stop!RecursiveAttr {
 }
 
 pub fn export_name_of(db: &Db(Host), decl: DeclId) Stop!?[]u8 {
-    let Some(written) = Written.find(db, decl)? else { return Ok(None) }
-    var attrs = written.view.attrs()
-    while attrs.next() is Some(view) {
-        if find(bare_name(&view)) != Some(.Export) { continue }
-        let args = Arguments.of(written.syn(), &view)
-        return Ok(intrinsic_name(&args))
-    }
-    Ok(None)
+    let Some((_, args)) = find_attr_args(db, decl, .Export)? else { return Ok(None) }
+    Ok(intrinsic_name(&args))
 }
 
 /// The library `@link("NAME")` names before the `extern` block that declares the function `decl`;
@@ -871,7 +866,9 @@ fn check_spawn(
     args: &Arguments,
     said: &mut Said,
 ) Stop!void {
-    if args.count != 3 {
+    const THREAD_SPAWN_ARG_COUNT: usize = 3
+
+    if args.count != THREAD_SPAWN_ARG_COUNT {
         malformed(
             db,
             written,
@@ -987,10 +984,15 @@ fn condition_holds(db: &Db(Host), syn: Syntax, spot: Spot, node: Node) Stop!bool
         ?? return Err(
             db.ctx().unimplemented("an `@send` or `@sync` condition that needs evaluating"),
         )
-    let offset = syn.offset_in_item(node)
-        ?? return Err(db.ctx().bug("sema.decl.attrs: a condition outside its item"))
-    let found = db.get(ConstValue, ConstKey { item: env, slot: .Expr(offset) })?
-    let Some(value) = found.value else { return Ok(false) }
+    let Some(value) = eval_attr_expr(
+        db,
+        syn,
+        env,
+        node,
+        "sema.decl.attrs: a condition outside its item",
+    )? else {
+        return Ok(false)
+    }
     Ok(db.host().pool.value_key(value) == ValueKey.Bool(true))
 }
 
@@ -1248,10 +1250,15 @@ fn depth_of(db: &Db(Host), syn: Syntax, spot: Spot, value: Node) Stop!Depth {
         return Ok(.Number(if most > i128.MAX as u128 { i128.MAX } else { most.truncate(i128) }))
     }
     let env = spot.env ?? return Err(db.ctx().bug("sema.decl.attrs: a depth without its item"))
-    let offset = syn.offset_in_item(value)
-        ?? return Err(db.ctx().bug("sema.decl.attrs: a depth outside its item"))
-    let found = db.get(ConstValue, ConstKey { item: env, slot: .Expr(offset) })?
-    let Some(id) = found.value else { return Ok(.Failed) }
+    let Some(id) = eval_attr_expr(
+        db,
+        syn,
+        env,
+        value,
+        "sema.decl.attrs: a depth outside its item",
+    )? else {
+        return Ok(.Failed)
+    }
     let .Int(int) = db.host().pool.value_key(id) else { return Ok(.NotNumber) }
     Ok(.Number(int.bits.truncate(i128)))
 }
@@ -1354,6 +1361,38 @@ fn check_promise(
     }
     if attribute == .Noescape { said.noescape = true } else { said.escapes = true }
     said.promise = Some(view.node)
+}
+
+fn eval_attr_expr(
+    db: &Db(Host),
+    syn: Syntax,
+    env: Item,
+    node: Node,
+    comptime outside_msg: []u8,
+) Stop!?ValueId {
+    let offset = syn.offset_in_item(node) ?? return Err(db.ctx().bug(outside_msg))
+    let found = db.get(ConstValue, ConstKey { item: env, slot: .Expr(offset) })?
+    Ok(found.value)
+}
+
+/// Checks the attributes of `node` as `place` and returns its `MemberView` when valid.
+pub fn checked_member_view(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    node: ?Node,
+    attrs: Attrs,
+    place: Place,
+) Stop!?MemberView {
+    let syn = written.syn()
+    let Some(core) = node else { return Ok(None) }
+    let Some(view) = MemberView.from(syn, core) else { return Ok(None) }
+    _ = check_attrs(db, written, out, attrs, Spot {
+        place,
+        name: syn.token_text(view.name()),
+        env: None,
+    })?
+    Ok(Some(view))
 }
 
 test "the start-up module is in the package only the compiler supplies" {

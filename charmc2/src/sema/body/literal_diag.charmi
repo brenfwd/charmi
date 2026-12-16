@@ -1,0 +1,511 @@
+// sema.body.literal_diag: diagnostics for struct, tuple, array and enum-case literals.
+//
+// Exports: `FieldFact`, `Init`, `report_not_struct`, `report_hidden_fields`, `report_member_count`,
+// `report_unknown_member`, `report_unknown_field`, `report_repeated_field`,
+// `report_missing_fields`, `report_empty_array`, `report_length`, `report_unknown_enum`,
+// `report_no_variant`, `report_payload_missing`, `report_unit_called`, `report_payload_count`.
+
+import base.stop.Stop
+import base.sym.Sym
+import diag.diagnostic.Pos
+import diag.diagnostic.formatted_message
+import index.entry.Vis
+import sema.body.words.Report
+import sema.body.words.copied
+import sema.body.words.token_pos
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.resolve.near.Nearest
+import sema.resolve.report.REFLECTION_HELP
+import sema.tt.ids.NodeId
+import syntax.token.Tok
+import syntax.tree.Node
+import types.key.TypeId
+
+/// A field of the struct a literal builds: what the literal needs to know of it.
+pub const FieldFact = struct {
+    pub name: Sym,
+    pub ty: TypeId,
+    pub vis: Vis,
+    pub has_default: bool,
+}
+
+/// A written `name: value` of a struct literal.
+pub const Init = struct {
+    pub node: Node,
+    pub name: Tok,
+}
+
+/// T0405: a struct literal of a type that is no struct.
+pub fn report_not_struct(@noescape cx: &mut Cx, head: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let report = Report {
+        code: .NotAStruct,
+        at: cx.pos(head),
+        label: "not a struct",
+        message: formatted_message(alloc, fmt("`{}` is not a struct type", shown)),
+        help: Some("name a struct type before the braces, e.g. `Point { x: 1, y: 2 }`"),
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// N0102 at `head`, or N0103 when the hidden field `name` is `pub(test)` (`test_only`).
+pub fn report_hidden_fields(
+    @noescape cx: &mut Cx,
+    head: Node,
+    ty: TypeId,
+    name: Sym,
+    test_only: bool,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let field = copied(alloc, cx.ctx().symbols.text(name))
+    let report = if test_only {
+        Report {
+            code: .TestOnly,
+            at: cx.pos(head),
+            label: "has test-only fields",
+            message: formatted_message(
+                alloc,
+                fmt(
+                    "cannot construct `{}` outside test code: field `{}` is test-only (`pub(test)`)",
+                    shown,
+                    field
+                )
+            ),
+            help: Some(
+                formatted_message(
+                    alloc,
+                    fmt(
+                        "construct `{}` inside a `test` block, a `*_test.charmi` file, a `tests/` module or a `pub(test)` declaration, or call a constructor function of `{}`",
+                        shown,
+                        shown
+                    )
+                )
+            ),
+        }
+    } else {
+        Report {
+            code: .PrivateField,
+            at: cx.pos(head),
+            label: "has private fields",
+            message: formatted_message(
+                alloc,
+                fmt("cannot construct `{}` outside its module: field `{}` is private", shown, field)
+            ),
+            help: Some(
+                formatted_message(
+                    alloc,
+                    fmt("call a constructor function of `{}`, or declare every field `pub`", shown)
+                )
+            ),
+        }
+    }
+    report.send(cx)
+}
+
+/// T0404: a union literal of no member (at the literal) or of several (at the second).
+pub fn report_member_count(@noescape cx: &mut Cx, at: Node, ty: TypeId, inits: []Init) Stop!void {
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let report = if inits.get(1) is Some(second) {
+        Report {
+            code: .StructLiteralFields,
+            at: token_pos(cx, second.name),
+            label: "a second member",
+            message: formatted_message(
+                alloc,
+                fmt(
+                    "a literal of the union `{}` names {} members; a union holds one",
+                    shown,
+                    inits.len
+                )
+            ),
+            help: Some(
+                formatted_message(
+                    alloc,
+                    fmt(
+                        "every member of a union shares the same memory: name one member, e.g. `{} {{ member: value }}`",
+                        shown
+                    )
+                )
+            ),
+        }
+    } else {
+        Report {
+            code: .StructLiteralFields,
+            at: cx.pos(at),
+            label: "no member given",
+            message: formatted_message(
+                alloc,
+                fmt("a literal of the union `{}` must name one member", shown)
+            ),
+            help: Some(
+                formatted_message(
+                    alloc,
+                    fmt("write `{} {{ member: value }}` with one member of `{}`", shown, shown)
+                )
+            ),
+        }
+    }
+    report.send(cx)
+}
+
+/// T0404: a union literal's member the union does not have.
+pub fn report_unknown_member(@noescape cx: &mut Cx, name_tok: Tok, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    let report = Report {
+        code: .StructLiteralFields,
+        at: token_pos(cx, name_tok),
+        label: "unknown member",
+        message: formatted_message(alloc, fmt("union `{}` has no member named `{}`", shown, name)),
+        help: Some(
+            formatted_message(
+                alloc,
+                fmt("name a member of the union `{}`, as in `{} {{ member: value }}`", shown, shown)
+            )
+        ),
+    }
+    report.send(cx)
+}
+
+/// T0404: a field the struct does not have, with the nearest one as the help.
+pub fn report_unknown_field(
+    @noescape cx: &mut Cx,
+    name_tok: Tok,
+    ty: TypeId,
+    facts: []FieldFact,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    var near = Nearest.init(name)
+    let symbols = cx.ctx().symbols
+    for fact in facts { near.offer(fact.name, symbols.text(fact.name)) }
+    let help: ?[]u8 = if near.found() is Some(found) {
+        Some(formatted_message(alloc, fmt("did you mean `{}`?", symbols.text(found))))
+    } else {
+        None
+    }
+    let report = Report {
+        code: .StructLiteralFields,
+        at: token_pos(cx, name_tok),
+        label: "unknown field",
+        message: formatted_message(alloc, fmt("struct `{}` has no field named `{}`", shown, name)),
+        help,
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// T0404: a field written twice.
+pub fn report_repeated_field(@noescape cx: &mut Cx, name_tok: Tok) Stop!void {
+    let alloc = cx.scratch()
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    let report = Report {
+        code: .StructLiteralFields,
+        at: token_pos(cx, name_tok),
+        label: "duplicate field",
+        message: formatted_message(alloc, fmt("field `{}` is specified more than once", name)),
+        help: Some(
+            formatted_message(
+                alloc,
+                fmt("remove the repeated `{}: ...` and give the field one value", name)
+            )
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// T0404: fields left out that have no default; the help shows the first.
+pub fn report_missing_fields(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    facts: []FieldFact,
+    missing: []usize,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    defer var names = List(u8).init(alloc)
+    for (n, i) in missing.enumerate() {
+        let Some(fact) = facts.get(i) else { continue }
+        if n > 0 { names.extend_from_slice(", ")? }
+        names.push(b'`')?
+        names.extend_from_slice(cx.ctx().symbols.text(fact.name))?
+        names.push(b'`')?
+    }
+    let Some(first_at) = missing.get(0) else { return Ok() }
+    let Some(found) = facts.get(*first_at) else { return Ok() }
+    let first = *found
+    let first_name = copied(alloc, cx.ctx().symbols.text(first.name))
+    let first_ty = cx.type_text(alloc, first.ty)?
+    let plural = if missing.len > 1 { "s" } else { "" }
+    let report = Report {
+        code: .StructLiteralFields,
+        at: cx.pos(at),
+        label: formatted_message(alloc, fmt("missing {}", names.as_slice())),
+        message: formatted_message(
+            alloc,
+            fmt("missing field{} {} in literal of `{}`", plural, names.as_slice(), shown)
+        ),
+        help: Some(
+            formatted_message(
+                alloc,
+                fmt(
+                    "write `{}: <value>` in the literal, or give the field a default in the declaration of `{}`: `{}: {} = <value>`",
+                    first_name,
+                    shown,
+                    first_name,
+                    first_ty
+                )
+            )
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// T0002: an empty array literal with nothing to say its element type.
+pub fn report_empty_array(@noescape cx: &mut Cx, at: Node) Stop!void {
+    let report = Report {
+        code: .TypeNotInferred,
+        at: cx.pos(at),
+        label: "type unknown",
+        message: "cannot infer the element type of the empty array `[]`",
+        help: Some(
+            "write `&[]` where a `[]T` is expected, or give it a type: `let xs: []u32 = &[]`"
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// T0001: an array literal of `count` elements where an array of another length is expected.
+pub fn report_length(
+    @noescape cx: &mut Cx,
+    at: Node,
+    count: usize,
+    want: Expect,
+    target: TypeId,
+) Stop!NodeId {
+    let alloc = cx.scratch()
+    let .Array(array) = cx.pool().type_key(target) else { return cx.error_node(at) }
+    defer var example = List(u8).init(alloc)
+    for n in 1..array.len + 1 {
+        if n > 1 { example.extend_from_slice(", ")? }
+        example.extend_from_slice(formatted_message(alloc, fmt("{}", n)))?
+    }
+    let found = formatted_message(alloc, fmt("an array literal with {} elements", count))
+    let help = formatted_message(
+        alloc,
+        fmt(
+            "give the array exactly the expected number of elements, or change the length in the type: `let xs: [{}]u32 = [{}]`",
+            array.len,
+            example.as_slice(),
+        ),
+    )
+    cx.mismatch_with(at, .Text(found), want, Some(help))
+}
+
+/// T0002: `.V` where no enum is expected.
+pub fn report_unknown_enum(@noescape cx: &mut Cx, at: Node, name_tok: Tok) Stop!void {
+    let alloc = cx.scratch()
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    let report = Report {
+        code: .TypeNotInferred,
+        at: cx.pos(at),
+        label: "type unknown",
+        message: formatted_message(alloc, fmt("cannot infer the enum type of `.{}`", name)),
+        help: Some(
+            formatted_message(
+                alloc,
+                fmt("write `Type.{}`, or use it where an enum value is expected", name)
+            )
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// N0004: a variant or associated item the type does not have.
+pub fn report_no_variant(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    name_tok: Tok,
+    shorthand: bool,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    if not shorthand {
+        let report = Report {
+            code: .UnknownMember,
+            at: token_pos(cx, name_tok),
+            label: "not found",
+            message: formatted_message(
+                alloc,
+                fmt("no associated item named `{}` in `{}`", name, shown)
+            ),
+            help: Some(REFLECTION_HELP),
+        }
+        report.send(cx)
+        return Ok()
+    }
+    let near = nearest_variant(cx, alloc, ty, name)?
+    let help: ?[]u8 = if near.len > 0 {
+        Some(formatted_message(alloc, fmt("did you mean `.{}`?", near)))
+    } else {
+        None
+    }
+    let report = Report {
+        code: .UnknownMember,
+        at: cx.pos(at),
+        label: "unknown variant",
+        message: formatted_message(alloc, fmt("no variant named `{}` in `{}`", name, shown)),
+        help,
+    }
+    report.send(cx)
+    Ok()
+}
+
+// The name of the variant of `ty` nearest to `name`, in `alloc`; empty when none is near.
+fn nearest_variant(@noescape cx: &mut Cx, alloc: Allocator, ty: TypeId, name: []u8) Stop![]u8 {
+    cx.ensure_facts(ty)?
+    let shape = cx.types().facts.shape(cx.ctx(), ty)?
+    let .Enum(cases) = shape else { return Ok("") }
+    var near = Nearest.init(name)
+    let symbols = cx.ctx().symbols
+    for case in cases.cases { near.offer(case.name, symbols.text(case.name)) }
+    let Some(found) = near.found() else { return Ok("") }
+    Ok(copied(alloc, symbols.text(found)))
+}
+
+/// The payload types of a variant: a tuple's elements for several, else the one type.
+pub fn payload_types(cx: &Cx, payload: TypeId, out: &mut List(TypeId)) Stop!void {
+    match cx.pool().type_key(payload) {
+        .Tuple(types) => out.extend_from_slice(types)?,
+        _ => out.push(payload)?,
+    }
+    Ok()
+}
+
+/// T0101: a variant that takes a payload, named without one.
+pub fn report_payload_missing(
+    @noescape cx: &mut Cx,
+    pos: Pos,
+    ty: TypeId,
+    name_tok: Tok,
+    payload: TypeId,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    let payload_text = cx.type_text(alloc, payload)?
+    defer var types = List(TypeId).init(alloc)
+    payload_types(cx, payload, &mut types)?
+    defer var params = List(u8).init(alloc)
+    for (i, each) in types.as_slice().enumerate() {
+        if i > 0 { params.extend_from_slice(", ")? }
+        params.extend_from_slice(cx.type_text(alloc, each)?)?
+    }
+    let report = Report {
+        code: .WrongArgumentCount,
+        at: pos,
+        label: "payload missing",
+        message: formatted_message(
+            alloc,
+            fmt("`{}.{}` takes a payload of type `{}`", shown, name, payload_text)
+        ),
+        help: Some(
+            formatted_message(
+                alloc,
+                fmt(
+                    "write `{}.{}(..)`, or use it where a function `fn({}) {}` is expected",
+                    shown,
+                    name,
+                    params.as_slice(),
+                    shown
+                )
+            )
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// T0102: a variant without a payload called.
+pub fn report_unit_called(
+    @noescape cx: &mut Cx,
+    callee: Node,
+    ty: TypeId,
+    name_tok: Tok,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    let report = Report {
+        code: .NotCallable,
+        at: cx.pos(callee),
+        label: "unit variant",
+        message: formatted_message(
+            alloc,
+            fmt("`{}.{}` has no payload and cannot be called", shown, name)
+        ),
+        help: Some(formatted_message(alloc, fmt("write `{}.{}` without parentheses", shown, name))),
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// T0101: a case called with another number of payload values than its variant takes.
+pub fn report_payload_count(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    name_tok: Tok,
+    types: []TypeId,
+    given: usize,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let name = copied(alloc, cx.source().syntax.token_text(name_tok))
+    defer var listed = List(u8).init(alloc)
+    for (i, each) in types.enumerate() {
+        if i > 0 { listed.extend_from_slice("`, `")? }
+        listed.extend_from_slice(cx.type_text(alloc, each)?)?
+    }
+    let values = if given == 1 { "value was" } else { "values were" }
+    let one = types.len == 1
+    let takes = if one {
+        formatted_message(alloc, fmt("takes one payload of type `{}`", listed.as_slice()))
+    } else {
+        formatted_message(
+            alloc,
+            fmt("takes {} payloads of types `{}`", types.len, listed.as_slice()),
+        )
+    }
+    let help: []u8 = if one {
+        "pass exactly one value: `Variant(x)`"
+    } else {
+        formatted_message(alloc, fmt("pass exactly {} values", types.len))
+    }
+    let report = Report {
+        code: .WrongArgumentCount,
+        at: cx.pos(at),
+        label: "wrong payload",
+        message: formatted_message(
+            alloc,
+            fmt("`{}.{}` {}, but {} {} given", shown, name, takes, given, values)
+        ),
+        help: Some(help),
+    }
+    report.send(cx)
+    Ok()
+}
