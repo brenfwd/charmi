@@ -8,14 +8,15 @@
 
 import backend.llvm.ir.ids.Ty
 import backend.llvm.ir.ids.Value
-import backend.llvm.lower.arith.fit_int
 import backend.llvm.lower.arith.scalar_kind
 import backend.llvm.lower.arith.splat_value
-import backend.llvm.lower.inst.put
 import backend.llvm.lower.intrinsics.arg
+import backend.llvm.lower.intrinsics.arg_pair
 import backend.llvm.lower.intrinsics.arg_type
+import backend.llvm.lower.intrinsics.arg_typed
 import backend.llvm.lower.intrinsics.llvm
 import backend.llvm.lower.intrinsics.result
+import backend.llvm.lower.intrinsics.result_fitted
 import backend.llvm.lower.place.address
 import backend.llvm.lower.place.check
 import backend.llvm.lower.place.operand
@@ -109,6 +110,10 @@ fn is_mask(ctx: &Ctx, x: &In, ty: TypeId) Stop!bool {
     Ok(scalar_kind(ctx, x, ty)? is .Int(1, false))
 }
 
+fn mask_bytes_ty(l: &mut Lower, ctx: &Ctx, lanes: u32) Stop!Ty {
+    l.m.vector(ctx, lanes, l.i8_ty(ctx)?)
+}
+
 fn from_array(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
     let .Mem(at) = operand(
         l,
@@ -123,33 +128,34 @@ fn from_array(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
         let v = l.b.load(ctx, t, at, 1, .NotAtomic)?
         return result(l, ctx, x, i, v)
     }
-    let i8 = l.int(ctx, 8)?
-    let bytes_ty = l.m.vector(ctx, n, i8)?
+    let bytes_ty = mask_bytes_ty(l, ctx, n)?
     let bytes = l.b.load(ctx, bytes_ty, at, 1, .NotAtomic)?
     let v = l.b.cast(ctx, .Trunc, bytes, t)?
     result(l, ctx, x, i, v)
 }
 
+fn arg_vec_lanes(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!(Value, Ty, u32) {
+    let (v, t) = arg_typed(l, ctx, x, i, 0)?
+    let (n, _) = lanes_of(ctx, l, t)?
+    Ok((v, t, n))
+}
+
 fn to_array(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
-    let v = arg(l, ctx, x, i, 0)?
-    let ty = arg_type(ctx, x, i, 0)?
     let Some(dst) = i.dst else { return Ok() }
     let (at, _) = address(l, ctx, x, dst)?
-    if not is_mask(ctx, x, ty)? { return l.b.store(ctx, at, v, 1, .NotAtomic) }
-    let t = l.b.type_of(ctx, &mut l.m, v)?
-    let (n, _) = lanes_of(ctx, l, t)?
-    let i8 = l.int(ctx, 8)?
-    let bytes_ty = l.m.vector(ctx, n, i8)?
+    let (v, t, n) = arg_vec_lanes(l, ctx, x, i)?
+    if not is_mask(ctx, x, arg_type(ctx, x, i, 0)?)? {
+        return l.b.store(ctx, at, v, 1, .NotAtomic)
+    }
+    let bytes_ty = mask_bytes_ty(l, ctx, n)?
     let bytes = l.b.cast(ctx, .ZExt, v, bytes_ty)?
     l.b.store(ctx, at, bytes, 1, .NotAtomic)
 }
 
 // `vec.lane(v, k)` and `vec.with_lane(v, k, e)`, `k` checked against the lane count.
 fn lane(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
-    let v = arg(l, ctx, x, i, 0)?
+    let (v, _, n) = arg_vec_lanes(l, ctx, x, i)?
     let k = arg(l, ctx, x, i, 1)?
-    let t = l.b.type_of(ctx, &mut l.m, v)?
-    let (n, _) = lanes_of(ctx, l, t)?
     if proof_of(l, x, .Index, None, 0) != .Proven {
         let kt = l.b.type_of(ctx, &mut l.m, k)?
         let count = l.const_int(ctx, kt, n as u128)?
@@ -167,22 +173,16 @@ fn lane(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
 
 // `vec.count(m)` and `vec.to_bits(m)`: the mask's lanes as the bits of an integer.
 fn bits(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
-    let m = arg(l, ctx, x, i, 0)?
-    let t = l.b.type_of(ctx, &mut l.m, m)?
-    let (n, _) = lanes_of(ctx, l, t)?
+    let (m, _, n) = arg_vec_lanes(l, ctx, x, i)?
     let word = l.int(ctx, n)?
     let packed = l.b.cast(ctx, .BitCast, m, word)?
     let v = if i.op == .VecCount { llvm(l, ctx, "ctpop", word, word, &[packed])? } else { packed }
-    let want = dst_reg(l, ctx, x, i)?
-    let fitted = fit_int(l, ctx, v, want)?
-    let Some(dst) = i.dst else { return Ok() }
-    put(l, ctx, x, dst, .Reg(fitted))
+    result_fitted(l, ctx, x, i, v)
 }
 
 // `vec.shuffle(a, b, const [K]u32)`.
 fn shuffle(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
-    let a = arg(l, ctx, x, i, 0)?
-    let b = arg(l, ctx, x, i, 1)?
+    let (a, b) = arg_pair(l, ctx, x, i)?
     let .Const(order) = *(i.args.get(2)
         ?? return Err(ctx.bug("llvm lower: a shuffle without its lanes"))) else {
         return Err(ctx.bug("llvm lower: a shuffle whose lanes are no constant"))
@@ -190,7 +190,7 @@ fn shuffle(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
     let .Aggregate(lanes) = x.s.types.pool.value_key(order) else {
         return Err(ctx.bug("llvm lower: a shuffle whose lanes are no array"))
     }
-    let i32 = l.int(ctx, 32)?
+    let i32 = l.i32_ty(ctx)?
     defer var picks = List(Value).init(ctx.alloc())
     for v in lanes.elems {
         let .Int(k) = x.s.types.pool.value_key(v) else {

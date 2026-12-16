@@ -17,9 +17,11 @@ import backend.llvm.ir.ids.Ty
 import backend.llvm.ir.ids.Value
 import backend.llvm.lower.arith.fit_int
 import backend.llvm.lower.arith.scalar_kind
+import backend.llvm.lower.arith.signed_div_overflow_check
 import backend.llvm.lower.enums.write_case
 import backend.llvm.lower.inst.operand_type
 import backend.llvm.lower.inst.put
+import backend.llvm.lower.inst.slice_stride
 import backend.llvm.lower.inst.slice_words
 import backend.llvm.lower.inst.write_slice
 import backend.llvm.lower.machine
@@ -30,6 +32,8 @@ import backend.llvm.lower.place.place_type
 import backend.llvm.lower.place.proof_of
 import backend.llvm.lower.runtime.runtime_op
 import backend.llvm.lower.startup.startup_op
+import backend.llvm.lower.state.BITS_PER_BYTE
+import backend.llvm.lower.state.I8_BITS
 import backend.llvm.lower.state.In
 import backend.llvm.lower.state.Lower
 import backend.llvm.lower.system
@@ -39,7 +43,6 @@ import base.stop.Stop
 import cir.ids.PlaceId
 import cir.inst.Intrinsic
 import cir.inst.IntrinsicOp
-import cir.typing.elem_type
 import types.key.TypeId
 
 // The LLVM orderings of the orderings 0 to 4 of 10.1: Relaxed, Acquire, Release, AcqRel, SeqCst.
@@ -225,13 +228,65 @@ pub fn llvm(l: &mut Lower, ctx: &Ctx, name: []u8, over: Ty, result: Ty, args: []
 // registers hold 64 bits (wasm32's `i64` locals too).
 const BARRIER_WORD_BITS: u32 = 64
 
+const SAT_SIGNED_SHIFT_BASE: u32 = 129
+const PREFETCH_WRITE_ARG: usize = 2
+const PREFETCH_LOCALITY_ARG: usize = 3
+const PREFETCH_MAX_LOCALITY: u128 = 3
+const CMPXCHG_SUCCESS_ORDER: usize = 3
+const CMPXCHG_FAILURE_ORDER: usize = 4
+
+pub fn arg_pair(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!(Value, Value) {
+    Ok((arg(l, ctx, x, i, 0)?, arg(l, ctx, x, i, 1)?))
+}
+
+pub fn call_result(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    i: &Intrinsic,
+    name: []u8,
+    ret: Ty,
+    params: []Ty,
+    args: []Value,
+) Stop!void {
+    let v = l.call_named(ctx, name, ret, params, args)?
+    result(l, ctx, x, i, v)
+}
+
+pub fn call_pair_result(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    i: &Intrinsic,
+    name: []u8,
+    ret: Ty,
+    param: Ty,
+) Stop!void {
+    let (a, b) = arg_pair(l, ctx, x, i)?
+    call_result(l, ctx, x, i, name, ret, &[param, param], &[a, b])
+}
+
+pub fn arg_typed(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic, k: usize) Stop!(Value, Ty) {
+    let v = arg(l, ctx, x, i, k)?
+    let t = l.b.type_of(ctx, &mut l.m, v)?
+    Ok((v, t))
+}
+
+pub fn result_fitted(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic, v: Value) Stop!void {
+    let Some(dst) = i.dst else { return Ok() }
+    let .Reg(want) = l.form(ctx, x, place_type(ctx, x, dst)?)? else {
+        return Err(ctx.bug("llvm lower: a count in memory"))
+    }
+    let fitted = if l.m.type_view(ctx, want)? is .Int(_) { fit_int(l, ctx, v, want)? } else { v }
+    put(l, ctx, x, dst, .Reg(fitted))
+}
+
 // `value_barrier(T, x)` (10.1 `math`): `x` through an empty `asm sideeffect` that ties it to a
 // register (`"=r,0"`), so the optimizer knows nothing of the result and cannot turn a
 // constant-time selection into a branch.  The precedent is BoringSSL's `value_barrier_w`
 // (`__asm__("" : "+r"(a))`).  A wider integer passes one 64-bit word at a time.
 fn value_barrier(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
-    let v = arg(l, ctx, x, i, 0)?
-    let t = l.b.type_of(ctx, &mut l.m, v)?
+    let (v, t) = arg_typed(l, ctx, x, i, 0)?
     let bits = l.m.int_bits(ctx, t)?
     if bits <= BARRIER_WORD_BITS { return result(l, ctx, x, i, opaque(l, ctx, v, t)?) }
     let word = l.int(ctx, BARRIER_WORD_BITS)?
@@ -281,9 +336,9 @@ fn atomic(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
         arg_type(ctx, x, i, 1)?
     }
     let (size, _) = l.size_align(ctx, x, ty)?
-    let bits = u32.try_from(size * 8)
+    let bits = u32.try_from(size * BITS_PER_BYTE as u64)
         ?? return Err(ctx.bug("llvm lower: an atomic wider than 2^32 bits"))
-    let align = (bits / 8).max(1)
+    let align = (bits / BITS_PER_BYTE).max(1)
     let mem_ty = l.int(ctx, bits)?
     let is_pointer = scalar_kind(ctx, x, ty)? is .Pointer
     let word = if is_pointer { l.m.ptr(ctx)? } else { mem_ty }
@@ -299,7 +354,10 @@ fn atomic(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
         .AtomicCmpxchg | .AtomicCmpxchgWeak => {
             let expected = to_word(l, ctx, x, ty, arg(l, ctx, x, i, 1)?, word)?
             let new = to_word(l, ctx, x, ty, arg(l, ctx, x, i, 2)?, word)?
-            let orders = (ordering(ctx, x, i, 3)?, ordering(ctx, x, i, 4)?)
+            let orders = (
+                ordering(ctx, x, i, CMPXCHG_SUCCESS_ORDER)?,
+                ordering(ctx, x, i, CMPXCHG_FAILURE_ORDER)?,
+            )
             let pair = l.b.cmpxchg(
                 ctx,
                 &mut l.m,
@@ -377,27 +435,21 @@ fn float_op(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
 }
 
 fn bits_op(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
-    let a = arg(l, ctx, x, i, 0)?
-    let t = l.b.type_of(ctx, &mut l.m, a)?
+    let (a, t) = arg_typed(l, ctx, x, i, 0)?
     let no = l.i1(ctx, false)?
     let v = match i.op {
         .MathCountOnes => llvm(l, ctx, "ctpop", t, t, &[a])?,
         .MathLeadingZeros => llvm(l, ctx, "ctlz", t, t, &[a, no])?,
         .MathTrailingZeros => llvm(l, ctx, "cttz", t, t, &[a, no])?,
-        .MathByteSwap => if l.m.int_bits(ctx, t)? == 8 {
+        .MathByteSwap => if l.m.int_bits(ctx, t)? == I8_BITS {
             a
         } else {
             llvm(l, ctx, "bswap", t, t, &[a])?
         },
         _ => llvm(l, ctx, "bitreverse", t, t, &[a])?,
     }
-    let Some(dst) = i.dst else { return Ok() }
-    let .Reg(want) = l.form(ctx, x, place_type(ctx, x, dst)?)? else {
-        return Err(ctx.bug("llvm lower: a count in memory"))
-    }
     // The counts are `u32` (or the operand's vector type).
-    let fitted = if l.m.type_view(ctx, want)? is .Int(_) { fit_int(l, ctx, v, want)? } else { v }
-    put(l, ctx, x, dst, .Reg(fitted))
+    result_fitted(l, ctx, x, i, v)
 }
 
 // `(T, T) ?T`: `None` where the operation overflows or divides by zero.
@@ -446,11 +498,7 @@ fn checked_divide(
     let zero = Value.Const(l.m.zero(ctx, t)?)
     var fails = l.b.cmp(ctx, &mut l.m, .Eq, b, zero)?
     if signed {
-        let min = l.const_int(ctx, t, 1u128.shl_wrapping((bits - 1) as u128))?
-        let minus_one = l.const_int(ctx, t, u128.MAX)?
-        let is_min = l.b.cmp(ctx, &mut l.m, .Eq, a, min)?
-        let is_minus_one = l.b.cmp(ctx, &mut l.m, .Eq, b, minus_one)?
-        let both = l.b.binary(ctx, &mut l.m, .And, is_min, is_minus_one, Flags.NONE)?
+        let both = signed_div_overflow_check(l, ctx, t, bits, a, b, false)?
         fails = l.b.binary(ctx, &mut l.m, .Or, fails, both, Flags.NONE)?
     }
     // A divisor of 1 where the operation fails keeps the division defined.
@@ -533,7 +581,7 @@ fn saturating_mul(l: &mut Lower, ctx: &Ctx, signed: bool, a: Value, b: Value, t:
     let bits = l.m.int_bits(ctx, t)?
     let all = l.const_int(ctx, t, u128.MAX)?
     if not signed { return l.b.select(ctx, &mut l.m, over, all, product) }
-    let max = l.const_int(ctx, t, u128.MAX.shr_wrapping((129 - bits) as u128))?
+    let max = l.const_int(ctx, t, u128.MAX.shr_wrapping((SAT_SIGNED_SHIFT_BASE - bits) as u128))?
     let min = l.const_int(ctx, t, 1u128.shl_wrapping((bits - 1) as u128))?
     let signs = l.b.binary(ctx, &mut l.m, .Xor, a, b, Flags.NONE)?
     let zero = Value.Const(l.m.zero(ctx, t)?)
@@ -560,14 +608,8 @@ fn memory_op(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
             l.fill(ctx, dst, byte, n)
         },
         .CryptoSecureZero => {
-            let .Mem(at) = operand(
-                l,
-                ctx,
-                x,
-                i.args.get(0) ?? return Err(ctx.bug("llvm lower: no buffer")),
-            )? else { return Err(ctx.bug("llvm lower: a slice in a register")) }
-            let (data, len) = slice_words(l, ctx, x, at, arg_type(ctx, x, i, 0)?)?
-            let i8 = l.int(ctx, 8)?
+            let (data, len, _) = slice_arg(l, ctx, x, i, 0)?
+            let i8 = l.i8_ty(ctx)?
             let zero = l.const_int(ctx, i8, 0)?
             let volatile = l.i1(ctx, true)?
             _ = l.intrinsic_call(ctx, "llvm.memset.p0.i64", &[data, zero, len, volatile])?
@@ -591,7 +633,7 @@ fn memory_op(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
             } else {
                 bytes
             }
-            let i8 = l.int(ctx, 8)?
+            let i8 = l.i8_ty(ctx)?
             let v = l.b.gep(ctx, i8, p, &[moved], false)?
             result(l, ctx, x, i, v)
         },
@@ -610,32 +652,29 @@ fn scaled(l: &mut Lower, ctx: &Ctx, x: &In, ptr_ty: TypeId, n: Value) Stop!Value
     l.b.binary(ctx, &mut l.m, .Mul, n, k, Flags.NONE)
 }
 
+fn slice_arg(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic, k: usize) Stop!(
+    Value,
+    Value,
+    TypeId,
+) {
+    let op = i.args.get(k) ?? return Err(ctx.bug("llvm lower: no slice"))
+    let .Mem(at) = operand(l, ctx, x, op)? else {
+        return Err(ctx.bug("llvm lower: a slice in a register"))
+    }
+    let ty = arg_type(ctx, x, i, k)?
+    let (data, len) = slice_words(l, ctx, x, at, ty)?
+    Ok((data, len, ty))
+}
 // `dst.copy_from(src)`: the lengths must agree.
 fn copy_from(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
-    let dst_ty = arg_type(ctx, x, i, 0)?
-    let src_ty = arg_type(ctx, x, i, 1)?
-    let .Mem(dst_at) = operand(
-        l,
-        ctx,
-        x,
-        i.args.get(0) ?? return Err(ctx.bug("llvm lower: no slice")),
-    )? else { return Err(ctx.bug("llvm lower: a slice in a register")) }
-    let .Mem(src_at) = operand(
-        l,
-        ctx,
-        x,
-        i.args.get(1) ?? return Err(ctx.bug("llvm lower: no slice")),
-    )? else { return Err(ctx.bug("llvm lower: a slice in a register")) }
-    let (dst, dst_len) = slice_words(l, ctx, x, dst_at, dst_ty)?
-    let (src, src_len) = slice_words(l, ctx, x, src_at, src_ty)?
+    let (dst, dst_len, dst_ty) = slice_arg(l, ctx, x, i, 0)?
+    let (src, src_len, _) = slice_arg(l, ctx, x, i, 1)?
     if proof_of(l, x, .LenEq, None, 0) != .Proven {
         let ok = l.b.cmp(ctx, &mut l.m, .Eq, dst_len, src_len)?
         check(l, ctx, ok, .Length)?
     }
-    let elem = elem_type(x.s.types, dst_ty) ?? return Err(ctx.bug("llvm lower: a copy of no slice"))
-    let (size, _) = l.size_align(ctx, x, elem)?
-    let k = l.i64(ctx, size)?
-    let bytes = l.b.binary(ctx, &mut l.m, .Mul, dst_len, k, Flags.NUW)?
+    let size = slice_stride(l, ctx, x, dst_ty)?
+    let bytes = l.scale_u64(ctx, dst_len, size, Flags.NUW)?
     let no = l.i1(ctx, false)?
     _ = l.intrinsic_call(ctx, "llvm.memmove.p0.p0.i64", &[dst, src, bytes, no])?
     Ok()
@@ -645,11 +684,15 @@ fn copy_from(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
 fn prefetch(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
     let p = arg(l, ctx, x, i, 0)?
     let offset = arg(l, ctx, x, i, 1)?
-    let i8 = l.int(ctx, 8)?
+    let i8 = l.i8_ty(ctx)?
     let at = l.b.gep(ctx, i8, p, &[offset], false)?
-    let i32 = l.int(ctx, 32)?
-    let write = l.const_int(ctx, i32, const_arg(ctx, x, i, 2)?)?
-    let locality = l.const_int(ctx, i32, const_arg(ctx, x, i, 3)?.min(3))?
+    let i32 = l.i32_ty(ctx)?
+    let write = l.const_int(ctx, i32, const_arg(ctx, x, i, PREFETCH_WRITE_ARG)?)?
+    let locality = l.const_int(
+        ctx,
+        i32,
+        const_arg(ctx, x, i, PREFETCH_LOCALITY_ARG)?.min(PREFETCH_MAX_LOCALITY),
+    )?
     // The data cache.
     let data = l.const_int(ctx, i32, 1)?
     let void = l.m.void(ctx)?

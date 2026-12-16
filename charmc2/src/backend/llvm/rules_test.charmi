@@ -10,7 +10,6 @@
 
 import backend.llvm.fixture.Fixture
 import backend.llvm.lower.func.LoweredFn
-import backend.llvm.lower.func.lower_function
 import backend.llvm.lower.session.Options
 import backend.llvm.lower.session.Session
 import backend.llvm.run.compile_shard
@@ -19,13 +18,12 @@ import backend.llvm.tools.Tools
 import backend.llvm.tools.run
 import base.ctx.Ctx
 import cir.program.Program
-import cir.side.Defers
 import cir.side.Proof
-import cir.side.Proofs
 import std.fs.TempDir
 import std.mem
 import std.str.String
 import std.testing
+import targets.arch.Platform
 import targets.features.Feature
 import targets.target.Target
 import types.kit.Kit
@@ -163,12 +161,9 @@ fn optimized(env: &Env, dir: &TempDir, text: []u8, target: &Target, fill: Proof,
     defer tools.deinit()
     defer var kit = Kit.init(alloc)?
     defer var fx = Fixture.read_for(&kit, text, *target)?
-    let types = fx.types()
-    let layouts = fx.layouts(&types)
-    let s = fx.session(&types, &layouts, Options { level: .O0, debug: false })
     let ctx = kit.ctx()
     defer _ = ctx.finish()
-    defer let bitcode = fx.bitcode(&ctx, &s, fill)?
+    defer let bitcode = fx.bitcode_with(&ctx, fill, Options { level: .O0, debug: false })?
     opt_text(env, dir, &tools, bitcode.as_slice(), level, &mut out)?
     Ok(out)
 }
@@ -201,9 +196,7 @@ fn opt_text(
 // Function `index` of `program` (in the order of its text), lowered with its obligations trapping.
 fn lowered_at(ctx: &Ctx, s: &Session, program: &Program, index: usize) !LoweredFn {
     let f = program.function(index) ?? return Err(error.NoFunction)
-    defer let proofs = Proofs.init(ctx.alloc(), f, .Traps)?
-    defer let defers = Defers.init(ctx.alloc(), f, .Run)?
-    Ok(lower_function(ctx, s, f, &proofs, &defers)?)
+    Ok(Fixture.lower_one(ctx, s, f, .Traps)?)
 }
 
 // The functions of `CALLS`.
@@ -217,6 +210,27 @@ fn expect_text(text: []u8, part: []u8, present: bool) !void {
     testing.expect_eq([]u8, part, if present { text } else { "(present)" })
 }
 
+fn expect_checks(text: []u8, checks: []([]u8, bool)) !void {
+    for (part, present) in checks { expect_text(text, part, present)? }
+}
+
+fn expect_present(text: []u8, parts: [][]u8) !void {
+    for part in parts { expect_text(text, part, true)? }
+}
+
+fn disassemble_checked(
+    env: &Env,
+    dir: &TempDir,
+    text: []u8,
+    arch: Platform,
+    checks: []([]u8, bool),
+) !void {
+    let target = Target.init(arch)
+    defer let ir = disassembly(env, dir, text, &target, .Traps)?
+    if ir.len() == 0 { return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG") }
+    expect_checks(ir.as_slice(), checks)
+}
+
 test "a proven operation carries its flag and no check; an unproven one traps" (
     env: &Env,
     dir: TempDir,
@@ -224,50 +238,47 @@ test "a proven operation carries its flag and no check; an unproven one traps" (
     let target = Target.init(.X86_64Linux)
     defer let proven = disassembly(env, &dir, ARITHMETIC, &target, .Proven)?
     if proven.len() == 0 { return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG") }
-    let p = proven.as_slice()
-    expect_text(p, "add nuw i32", true)?
-    expect_text(p, "sub nsw i64", true)?
-    expect_text(p, "with.overflow", false)?
-    expect_text(p, "charmi.trap", false)?
-    // A proven shift amount is used as it is: no mask, no comparison.
-    expect_text(p, "icmp", false)?
+    expect_checks(proven.as_slice(), &[
+        ("add nuw i32", true),
+        ("sub nsw i64", true),
+        ("with.overflow", false),
+        ("charmi.trap", false),
+        // A proven shift amount is used as it is: no mask, no comparison.
+        ("icmp", false),
+    ])?
     defer let traps = disassembly(env, &dir, ARITHMETIC, &target, .Traps)?
-    let t = traps.as_slice()
-    expect_text(t, "@llvm.uadd.with.overflow.i32", true)?
-    expect_text(t, "@llvm.ssub.with.overflow.i64", true)?
-    expect_text(t, "add nuw", false)?
-    expect_text(t, "icmp ult i32", true)?
-    expect_text(t, "call void @charmi.trap", true)?
+    expect_checks(traps.as_slice(), &[
+        ("@llvm.uadd.with.overflow.i32", true),
+        ("@llvm.ssub.with.overflow.i64", true),
+        ("add nuw", false),
+        ("icmp ult i32", true),
+        ("call void @charmi.trap", true),
+    ])
 }
 
 test "the state std keeps outside declarations is defined once per program; C's facts are called" (
     env: &Env,
     dir: TempDir,
 ) {
-    let target = Target.init(.X86_64Linux)
-    defer let ir = disassembly(env, &dir, SYSTEM, &target, .Traps)?
-    if ir.len() == 0 { return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG") }
-    let t = ir.as_slice()
-    expect_text(
-        t,
-        "@charmi.bench.state = linkonce_odr hidden global [1024 x i8] zeroinitializer, align 16",
-        true,
-    )?
-    expect_text(t, "store atomic ptr %", true)?
-    expect_text(
-        t,
-        "@charmi.heap.tls_stripe = linkonce_odr hidden thread_local(localexec) global [8 x i8]",
-        true,
-    )?
-    expect_text(
-        t,
-        "@charmi.c_layout = linkonce_odr hidden constant [6 x i64] [i64 16, i64 48, i64 72, i64 80, i64 24, i64 24]",
-        true,
-    )?
-    expect_text(t, "call ptr @__llvm_libc_errno()", true)?
-    expect_text(t, "call void @free(ptr", true)?
-    expect_text(t, "add i64 %", true)?
-    expect_text(t, "@charmi.stack_low", true)?
+    disassemble_checked(env, &dir, SYSTEM, .X86_64Linux, &[
+        (
+            "@charmi.bench.state = linkonce_odr hidden global [1024 x i8] zeroinitializer, align 16",
+            true,
+        ),
+        ("store atomic ptr %", true),
+        (
+            "@charmi.heap.tls_stripe = linkonce_odr hidden thread_local(localexec) global [8 x i8]",
+            true,
+        ),
+        (
+            "@charmi.c_layout = linkonce_odr hidden constant [6 x i64] [i64 16, i64 48, i64 72, i64 80, i64 24, i64 24]",
+            true,
+        ),
+        ("call ptr @__llvm_libc_errno()", true),
+        ("call void @free(ptr", true),
+        ("add i64 %", true),
+        ("@charmi.stack_low", true),
+    ])
 }
 
 test "a target feature given to the build reaches instruction selection" (alloc: Allocator) {
@@ -276,11 +287,11 @@ test "a target feature given to the build reaches instruction selection" (alloc:
     let target = generic.with_cpu(generic.cpu, generic.features.with(crc32))
     defer var kit = Kit.init(alloc)?
     defer var fx = Fixture.read_for(&kit, CRC, target)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
     let types = fx.types()
     let layouts = fx.layouts(&types)
     let s = fx.session(&types, &layouts, Options { level: .O2, debug: false })
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
     defer let bitcode = fx.bitcode(&ctx, &s, .Traps)?
     var msg = String.init(alloc)
     defer msg.deinit()
@@ -297,6 +308,22 @@ test "a target feature given to the build reaches instruction selection" (alloc:
     testing.expect(size > 0)?
 }
 
+fn check_shard_ir(
+    env: &Env,
+    dir: &TempDir,
+    tools: &Tools,
+    ctx: &Ctx,
+    s: &Session,
+    shard: &Shard,
+    checks: []([]u8, bool),
+) !void {
+    let alloc = env.allocator()
+    defer var ir = List(u8).init(alloc)
+    defer let bc = shard.write_bitcode(ctx, s, "rules")?
+    opt_text(env, dir, tools, bc.as_slice(), "-O0", &mut ir)?
+    expect_checks(ir.as_slice(), checks)
+}
+
 test "a function of another shard is imported available_externally until its definition comes" (
     env: &Env,
     dir: TempDir,
@@ -307,30 +334,24 @@ test "a function of another shard is imported available_externally until its def
     defer tools.deinit()
     defer var kit = Kit.init(alloc)?
     defer var fx = Fixture.read(&kit, CALLS, .X86_64Linux)?
+    let program = &fx.parsed.program
+    defer var shard = Shard.init(alloc)
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
     let types = fx.types()
     let layouts = fx.layouts(&types)
     let s = fx.session(&types, &layouts, Options { level: .O2, debug: false })
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    let program = &fx.parsed.program
-    defer var shard = Shard.init(alloc)
     shard.push(&ctx, lowered_at(&ctx, &s, program, CALLER)?)?
     shard.push_import(&ctx, lowered_at(&ctx, &s, program, CALLEE)?)?
-    defer var imported = List(u8).init(alloc)
-    defer let first = shard.write_bitcode(&ctx, &s, "rules")?
-    opt_text(env, &dir, &tools, first.as_slice(), "-O0", &mut imported)?
-    expect_text(
-        imported.as_slice(),
-        "define available_externally hidden i32 @\"charmi.r:r.callee\"",
-        true,
-    )?
+    check_shard_ir(env, &dir, &tools, &ctx, &s, &shard, &[
+        ("define available_externally hidden i32 @\"charmi.r:r.callee\"", true)
+    ])?
     // The definition replaces the copy.
     shard.push(&ctx, lowered_at(&ctx, &s, program, CALLEE)?)?
-    defer var defined = List(u8).init(alloc)
-    defer let second = shard.write_bitcode(&ctx, &s, "rules")?
-    opt_text(env, &dir, &tools, second.as_slice(), "-O0", &mut defined)?
-    expect_text(defined.as_slice(), "available_externally", false)?
-    expect_text(defined.as_slice(), "define hidden i32 @\"charmi.r:r.callee\"", true)?
+    check_shard_ir(env, &dir, &tools, &ctx, &s, &shard, &[
+        ("available_externally", false),
+        ("define hidden i32 @\"charmi.r:r.callee\"", true),
+    ])
 }
 
 test "a value barrier is an empty asm the optimizer cannot see through, a word at a time" (
@@ -340,37 +361,32 @@ test "a value barrier is an empty asm the optimizer cannot see through, a word a
     let target = Target.init(.X86_64Linux)
     defer let ir = optimized(env, &dir, BARRIER, &target, .Traps, "-O2")?
     if ir.len() == 0 { return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG") }
-    let t = ir.as_slice()
-    expect_text(t, "call i32 asm sideeffect \"\", \"=r,0\"(i32 0)", true)?
-    // The comparison of the barrier's result stays: LLVM does not know the result is 0.
-    expect_text(t, "icmp eq i32", true)?
-    expect_text(t, "ret i1 true", false)?
-    // A `u128` passes as two 64-bit words.
-    expect_text(t, "call i64 asm sideeffect", true)?
-    expect_text(t, "asm sideeffect \"\", \"=r,0\"(i128", false)?
+    expect_checks(ir.as_slice(), &[
+        ("call i32 asm sideeffect \"\", \"=r,0\"(i32 0)", true),
+        // The comparison of the barrier's result stays: LLVM does not know the result is 0.
+        ("icmp eq i32", true),
+        ("ret i1 true", false),
+        // A `u128` passes as two 64-bit words.
+        ("call i64 asm sideeffect", true),
+        ("asm sideeffect \"\", \"=r,0\"(i128", false),
+    ])
 }
 
 test "checked additions on two vector types call each type's reduction" (env: &Env, dir: TempDir) {
-    let target = Target.init(.X86_64Linux)
-    defer let ir = disassembly(env, &dir, CHECKED_VECTORS, &target, .Traps)?
-    if ir.len() == 0 { return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG") }
-    expect_text(ir.as_slice(), "@llvm.vector.reduce.or.v4i1(", true)?
-    expect_text(ir.as_slice(), "@llvm.vector.reduce.or.v8i1(", true)?
+    disassemble_checked(env, &dir, CHECKED_VECTORS, .X86_64Linux, &[
+        ("@llvm.vector.reduce.or.v4i1(", true),
+        ("@llvm.vector.reduce.or.v8i1(", true),
+    ])
 }
 
 test "the trap routine calls write with the target's size_t" (env: &Env, dir: TempDir) {
-    let x86 = Target.init(.X86_64Linux)
-    defer let wide = disassembly(env, &dir, ARITHMETIC, &x86, .Traps)?
-    if wide.len() == 0 { return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG") }
-    expect_text(wide.as_slice(), "declare i64 @write(i32, ptr, i64)", true)?
-    let wasm = Target.init(.Wasm32Wasi)
-    defer let narrow = disassembly(env, &dir, ARITHMETIC, &wasm, .Traps)?
-    expect_text(narrow.as_slice(), "declare i32 @write(i32, ptr, i32)", true)?
-    expect_text(
-        narrow.as_slice(),
-        "define linkonce_odr hidden void @charmi.trap(ptr %0, i32 %1)",
-        true,
-    )?
+    disassemble_checked(env, &dir, ARITHMETIC, .X86_64Linux, &[
+        ("declare i64 @write(i32, ptr, i64)", true)
+    ])?
+    disassemble_checked(env, &dir, ARITHMETIC, .Wasm32Wasi, &[
+        ("declare i32 @write(i32, ptr, i32)", true),
+        ("define linkonce_odr hidden void @charmi.trap(ptr %0, i32 %1)", true),
+    ])
 }
 
 test "debug information is refused as not implemented, not silently left out" (alloc: Allocator) {
@@ -396,34 +412,29 @@ test "the start-up's operations are an entry without prologue, state words, a pc
     env: &Env,
     dir: TempDir,
 ) {
-    let target = Target.init(.X86_64Linux)
-    defer let ir = disassembly(env, &dir, STARTUP, &target, .Traps)?
-    if ir.len() == 0 { return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG") }
-    let t = ir.as_slice()
-    expect_text(t, "naked", true)?
-    expect_text(t, "call void asm sideeffect \"xorl %ebp, %ebp", true)?
-    expect_text(t, "\"s,s\"(ptr @prepare, ptr @_start)", true)?
-    expect_text(t, "@charmi.cpu_features = linkonce_odr hidden global i64 0, align 8", true)?
-    expect_text(
-        t,
-        "@charmi.stack_low = linkonce_odr hidden thread_local(localexec) global ptr null, align 8",
-        true,
-    )?
-    expect_text(t, "@__ehdr_start = external hidden global i8", true)?
-    expect_text(t, "ptrtoint ptr @__ehdr_start to i64", true)?
-    expect_text(t, "asm sideeffect \"cpuid\", \"={ax},={bx},={cx},={dx},{ax},{cx}\"", true)?
-    expect_text(t, "asm sideeffect \"xgetbv\", \"={ax},={dx},{cx}\"", true)?
+    disassemble_checked(env, &dir, STARTUP, .X86_64Linux, &[
+        ("naked", true),
+        ("call void asm sideeffect \"xorl %ebp, %ebp", true),
+        ("\"s,s\"(ptr @prepare, ptr @_start)", true),
+        ("@charmi.cpu_features = linkonce_odr hidden global i64 0, align 8", true),
+        (
+            "@charmi.stack_low = linkonce_odr hidden thread_local(localexec) global ptr null, align 8",
+            true,
+        ),
+        ("@__ehdr_start = external hidden global i8", true),
+        ("ptrtoint ptr @__ehdr_start to i64", true),
+        ("asm sideeffect \"cpuid\", \"={ax},={bx},={cx},={dx},{ax},{cx}\"", true),
+        ("asm sideeffect \"xgetbv\", \"={ax},={dx},{cx}\"", true),
+    ])
 }
 
 test "the start-up's entry on AArch64 keeps the stack pointer and the finalizer register" (
     env: &Env,
     dir: TempDir,
 ) {
-    let target = Target.init(.Aarch64Linux)
-    defer let ir = disassembly(env, &dir, STARTUP, &target, .Traps)?
-    if ir.len() == 0 { return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG") }
-    let t = ir.as_slice()
-    expect_text(t, "naked", true)?
-    expect_text(t, "mov x19, sp", true)?
-    expect_text(t, "\"S,S\"(ptr @prepare, ptr @_start)", true)?
+    disassemble_checked(env, &dir, STARTUP, .Aarch64Linux, &[
+        ("naked", true),
+        ("mov x19, sp", true),
+        ("\"S,S\"(ptr @prepare, ptr @_start)", true),
+    ])
 }

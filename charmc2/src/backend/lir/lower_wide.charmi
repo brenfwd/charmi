@@ -154,10 +154,13 @@ pub fn cast(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
     }
 }
 
+fn cast_types(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!(TypeId, TypeId) {
+    Ok((lower_mem.operand_type(l, ctx, &v.arg)?, lower_mem.place_type(l, ctx, v.dst)?))
+}
+
 // `IntWiden` and `IntTruncate` where one side has 128 bits.
 fn resize(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
-    let from_ty = lower_mem.operand_type(l, ctx, &v.arg)?
-    let to_ty = lower_mem.place_type(l, ctx, v.dst)?
+    let (from_ty, to_ty) = cast_types(l, ctx, v)?
     let from = lower_mem.info(l, ctx, from_ty)?
     let to = lower_mem.info(l, ctx, to_ty)?
     let signs = (signed_kind(from.int), signed_kind(to.int))
@@ -190,6 +193,45 @@ fn resize(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
     store_words(l, ctx, v.dst, Words { low, high })
 }
 
+const HIGH_WORD_OFFSET: u64 = 8
+const I128_MAGNITUDE_EXP: u32 = 127
+const U128_LIMIT_EXP: u32 = 128
+
+const F32_EXP_BIAS: u64 = 127
+const F32_FRAC_BITS: u32 = 23
+const F32_EXP_INF: u64 = 0xFF
+const F32_SIGN_SHIFT: u32 = 31
+
+const F64_EXP_BIAS: u64 = 1023
+const F64_FRAC_BITS: u32 = 52
+const F64_EXP_INF: u64 = 0x7FF
+const F64_SIGN_SHIFT: u32 = 63
+
+fn check_range_bound(
+    l: &mut Lower,
+    ctx: &Ctx,
+    value: Words,
+    key: ValueKey,
+    signed: bool,
+    cond: Cond,
+) Stop!void {
+    if bound(key, signed) is Some(b) {
+        let below = less(l, value, constant(l, b)?, signed)?
+        lower_check.check(l, ctx, .RangeFit, cond, below, .Imm(0))?
+    }
+    Ok()
+}
+
+fn float_support_name(
+    class: Class,
+    signed: bool,
+    signed_names: &[2][]u8,
+    unsigned_names: &[2][]u8,
+) []u8 {
+    let float: usize = if class == .F32 { 1 } else { 0 }
+    (if signed { signed_names } else { unsigned_names })[float]
+}
+
 /// `ToRange` of a 128-bit integer: the value is copied, after the check that it lies in the
 /// `Range` type's `[lo, hi)` when the instruction left that to a trap.  A bound past the 128-bit
 /// type (`hi` of 2^128 for a `u128`) holds for every value and is not checked.
@@ -198,26 +240,18 @@ pub fn to_range(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
     let to_ty = lower_mem.place_type(l, ctx, v.dst)?
     if lower_check.traps_here(l, ctx, .RangeFit)? and l.env.types.key(to_ty) is .Range(range) {
         let signed = signed_of(l, ctx, lower_mem.operand_type(l, ctx, &v.arg)?)?
-        if bound(l.env.types.pool.value_key(range.lo), signed) is Some(lo) {
-            let below = less(l, value, constant(l, lo)?, signed)?
-            lower_check.check(l, ctx, .RangeFit, .Ne, below, .Imm(0))?
-        }
-        if bound(l.env.types.pool.value_key(range.hi), signed) is Some(hi) {
-            let below = less(l, value, constant(l, hi)?, signed)?
-            lower_check.check(l, ctx, .RangeFit, .Eq, below, .Imm(0))?
-        }
+        check_range_bound(l, ctx, value, l.env.types.pool.value_key(range.lo), signed, .Ne)?
+        check_range_bound(l, ctx, value, l.env.types.pool.value_key(range.hi), signed, .Eq)?
     }
     store_words(l, ctx, v.dst, value)
 }
 
 // A 128-bit integer to a float, rounded to nearest by the support library.
 fn int_to_float(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
-    let from_ty = lower_mem.operand_type(l, ctx, &v.arg)?
-    let to_ty = lower_mem.place_type(l, ctx, v.dst)?
+    let (from_ty, to_ty) = cast_types(l, ctx, v)?
     let signed = signed_of(l, ctx, from_ty)?
     let class = lower_mem.reg_class(l, ctx, to_ty)?
-    let float: usize = if class == .F32 { 1 } else { 0 }
-    let name = (if signed { &runtime.I128_TO_FLOAT } else { &runtime.U128_TO_FLOAT })[float]
+    let name = float_support_name(class, signed, &runtime.I128_TO_FLOAT, &runtime.U128_TO_FLOAT)
     let at = lower_mem.temp(l, ctx, to_ty)?
     let arg = lower_mem.read(l, ctx, &v.arg)?
     support_call(l, ctx, name, from_ty, to_ty, arg, at)?
@@ -227,26 +261,30 @@ fn int_to_float(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
 // A float to a 128-bit integer: rounded toward zero by the support library, then clamped to the
 // type's bounds, NaN giving 0.
 fn float_to_int(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
-    let from_ty = lower_mem.operand_type(l, ctx, &v.arg)?
-    let to_ty = lower_mem.place_type(l, ctx, v.dst)?
-    let signed = signed_of(l, ctx, to_ty)?
+    let (from_ty, to_ty) = cast_types(l, ctx, v)?
     let a = lower_mem.read_reg(l, ctx, &v.arg)?
     let class = l.b.class_of(a)
-    let float: usize = if class == .F32 { 1 } else { 0 }
-    let name = (if signed { &runtime.FLOAT_TO_I128 } else { &runtime.FLOAT_TO_U128 })[float]
+    let signed = signed_of(l, ctx, to_ty)?
+    let name = float_support_name(class, signed, &runtime.FLOAT_TO_I128, &runtime.FLOAT_TO_U128)
     let at = lower_mem.dest(l, ctx, v.dst)? ?? lower_mem.temp(l, ctx, to_ty)?
     support_call(l, ctx, name, from_ty, to_ty, .Reg(a), at)?
     let converted = Words {
         low: l.b.load(.I64, .I64, .Zero, at)?,
-        high: l.b.load(.I64, .I64, .Zero, lower_mem.plus(l, at, 8)?)?,
+        high: l.b.load(.I64, .I64, .Zero, lower_mem.plus(l, at, HIGH_WORD_OFFSET)?)?,
     }
     // [lowest, highest]: [-2^127, 2^127 - 1] or [0, 2^128 - 1]; both 2^127 and 2^128 are floats.
     let zero = l.b.iconst(.I64, 0)?
     let ones = l.b.iconst(.I64, -1)?
     let lowest = Words { low: zero, high: if signed { l.b.iconst(.I64, i64.MIN)? } else { zero } }
     let highest = Words { low: ones, high: if signed { l.b.iconst(.I64, i64.MAX)? } else { ones } }
-    let below = l.b.fconst(class, if signed { power_of_two(class, 127, true) } else { 0 })?
-    let above = l.b.fconst(class, power_of_two(class, if signed { 127 } else { 128 }, false))?
+    let below = l.b.fconst(
+        class,
+        if signed { power_of_two(class, I128_MAGNITUDE_EXP, true) } else { 0 },
+    )?
+    let above = l.b.fconst(
+        class,
+        power_of_two(class, if signed { I128_MAGNITUDE_EXP } else { U128_LIMIT_EXP }, false),
+    )?
     let too_low = l.b.cmp_set(.I8, .Flt, a, .Reg(below))?
     let too_high = l.b.cmp_set(.I8, .Fge, a, .Reg(above))?
     let nan = l.b.cmp_set(.I8, .Fne, a, .Reg(a))?
@@ -262,9 +300,9 @@ fn power_of_two(class: Class, exponent: u32, negative: bool) u64 {
     // IEEE 754 binary32 and binary64: the exponent's bias, the fraction's bits, the exponent of
     // infinity, the sign bit.
     let (bias, fraction, infinity, sign) = if class == .F32 {
-        (127u64, 23u32, 0xFFu64, 1u64 << 31)
+        (F32_EXP_BIAS, F32_FRAC_BITS, F32_EXP_INF, 1u64 << F32_SIGN_SHIFT)
     } else {
-        (1023u64, 52u32, 0x7FFu64, 1u64 << 63)
+        (F64_EXP_BIAS, F64_FRAC_BITS, F64_EXP_INF, 1u64 << F64_SIGN_SHIFT)
     }
     let biased = (bias + exponent as u64).min(infinity)
     (if negative { sign } else { 0 }) | (biased << fraction)
@@ -278,8 +316,20 @@ fn choose(l: &mut Lower, when: VReg, then: Words, otherwise: Words) Stop!Words {
     })
 }
 
-// A call of the support library routine `name`, from `from_ty` to `to_ty`, by the C convention;
-// its result is written at `at`.
+fn call_foreign(
+    l: &mut Lower,
+    ctx: &Ctx,
+    name: []u8,
+    params: []Param,
+    ret_ty: TypeId,
+    args: []Val,
+    at: Addr,
+) Stop!void {
+    let fn_ty = lower_call.c_fn_type(l, ctx, params, ret_ty)?
+    let named = Named { name: ctx.symbols.intern(name)?, linkage: .Foreign }
+    lower_call.call_values(l, ctx, named, fn_ty, args, at)
+}
+
 fn support_call(
     l: &mut Lower,
     ctx: &Ctx,
@@ -290,9 +340,7 @@ fn support_call(
     at: Addr,
 ) Stop!void {
     let params = [Param { ty: from_ty, escape: Escape.May }]
-    let fn_ty = lower_call.c_fn_type(l, ctx, &params, to_ty)?
-    let named = Named { name: ctx.symbols.intern(name)?, linkage: .Foreign }
-    lower_call.call_values(l, ctx, named, fn_ty, &[arg], at)
+    call_foreign(l, ctx, name, &params, to_ty, &[arg], at)
 }
 
 // -- 128-bit integers ---------------------------------------------------------------------
@@ -488,19 +536,21 @@ fn crossed(
 
 // A quotient or remainder: a call of the support library.
 fn divide(l: &mut Lower, ctx: &Ctx, v: &Binary, ty: TypeId, signed: bool) Stop!void {
-    let name = match (v.op == .Div, signed) {
+    let name = div_rem_name(v.op == .Div, signed)
+    let a = lower_mem.read(l, ctx, &v.lhs)?
+    let b = lower_mem.read(l, ctx, &v.rhs)?
+    let params = [Param { ty, escape: Escape.May }, Param { ty, escape: Escape.May }]
+    let to = lower_mem.dest(l, ctx, v.dst)? ?? return Ok()
+    call_foreign(l, ctx, name, &params, ty, &[a, b], to)
+}
+
+fn div_rem_name(is_div: bool, signed: bool) []u8 {
+    match (is_div, signed) {
         (true, true) => runtime.DIV_I128,
         (true, false) => runtime.DIV_U128,
         (false, true) => runtime.REM_I128,
         (false, false) => runtime.REM_U128,
     }
-    let a = lower_mem.read(l, ctx, &v.lhs)?
-    let b = lower_mem.read(l, ctx, &v.rhs)?
-    let params = [Param { ty, escape: Escape.May }, Param { ty, escape: Escape.May }]
-    let fn_ty = lower_call.c_fn_type(l, ctx, &params, ty)?
-    let named = Named { name: ctx.symbols.intern(name)?, linkage: .Foreign }
-    let to = lower_mem.dest(l, ctx, v.dst)? ?? return Ok()
-    lower_call.call_values(l, ctx, named, fn_ty, &[a, b], to)
 }
 
 // -- the integer methods ------------------------------------------------------------------
@@ -542,6 +592,19 @@ fn overflowed_sum(
     if add { less(l, result, a, false) } else { less(l, a, b, false) }
 }
 
+fn add_with_carry(l: &mut Lower, a: VReg, b: VReg) Stop!(VReg, VReg) {
+    let sum = l.b.binary(.Add, a, .Reg(b))?
+    let carry = l.b.cmp_set(.I8, .Ult, sum, .Reg(a))?
+    Ok((sum, carry))
+}
+
+fn is_signed_min(l: &mut Lower, w: Words) Stop!VReg {
+    let low_zero = l.b.cmp_set(.I8, .Eq, w.low, .Imm(0))?
+    let min_high = l.b.iconst(.I64, i64.MIN)?
+    let high_min = l.b.cmp_set(.I8, .Eq, w.high, .Reg(min_high))?
+    l.b.binary(.And, low_zero, .Reg(high_min))
+}
+
 // The product of two unsigned values, and 1 when it did not fit in 128 bits: a high word in both
 // operands, a cross product past 64 bits, or a carry out of adding the parts.
 fn unsigned_product(l: &mut Lower, a: Words, b: Words) Stop!(Words, VReg) {
@@ -554,12 +617,10 @@ fn unsigned_product(l: &mut Lower, a: Words, b: Words) Stop!(Words, VReg) {
     let past_b = l.b.cmp_set(.I8, .Ne, wide_b, .Imm(0))?
     let cross_a = l.b.binary(.Mul, a.low, .Reg(b.high))?
     let cross_b = l.b.binary(.Mul, a.high, .Reg(b.low))?
-    let middle = l.b.binary(.Add, cross_a, .Reg(cross_b))?
-    let carried_middle = l.b.cmp_set(.I8, .Ult, middle, .Reg(cross_a))?
+    let (middle, carried_middle) = add_with_carry(l, cross_a, cross_b)?
     let low = l.b.binary(.Mul, a.low, .Reg(b.low))?
     let carried = l.b.binary(.Umulh, a.low, .Reg(b.low))?
-    let high = l.b.binary(.Add, carried, .Reg(middle))?
-    let carried_high = l.b.cmp_set(.I8, .Ult, high, .Reg(carried))?
+    let (high, carried_high) = add_with_carry(l, carried, middle)?
     var flag = l.b.binary(.Or, both, .Reg(past_a))?
     flag = l.b.binary(.Or, flag, .Reg(past_b))?
     flag = l.b.binary(.Or, flag, .Reg(carried_middle))?
@@ -588,10 +649,7 @@ fn product(l: &mut Lower, a: Words, b: Words, signed: bool) Stop!(Words, VReg, V
     let b_magnitude = choose(l, b_negative, negated(l, b)?, b)?
     let (magnitude, wrapped) = unsigned_product(l, a_magnitude, b_magnitude)?
     let top = l.b.cmp_set(.I8, .Slt, magnitude.high, .Imm(0))?
-    let low_zero = l.b.cmp_set(.I8, .Eq, magnitude.low, .Imm(0))?
-    let lowest_high = l.b.iconst(.I64, i64.MIN)?
-    let high_lowest = l.b.cmp_set(.I8, .Eq, magnitude.high, .Reg(lowest_high))?
-    let at_lowest = l.b.binary(.And, low_zero, .Reg(high_lowest))?
+    let at_lowest = is_signed_min(l, magnitude)?
     let allowed = l.b.binary(.And, sign, .Reg(at_lowest))?
     let not_allowed = l.b.binary(.Xor, allowed, .Imm(1))?
     let past = l.b.binary(.And, top, .Reg(not_allowed))?
@@ -670,10 +728,7 @@ fn checked_divide(
     let b_or = l.b.binary(.Or, b.low, .Reg(b.high))?
     let zero_div = l.b.cmp_set(.I8, .Eq, b_or, .Imm(0))?
     let bad = if signed {
-        let low_min = l.b.cmp_set(.I8, .Eq, a.low, .Imm(0))?
-        let min_hi = l.b.iconst(.I64, i64.MIN)?
-        let high_min = l.b.cmp_set(.I8, .Eq, a.high, .Reg(min_hi))?
-        let a_min = l.b.binary(.And, low_min, .Reg(high_min))?
+        let a_min = is_signed_min(l, a)?
         let low_neg1 = l.b.cmp_set(.I8, .Eq, b.low, .Imm(-1))?
         let high_neg1 = l.b.cmp_set(.I8, .Eq, b.high, .Imm(-1))?
         let b_neg1 = l.b.binary(.And, low_neg1, .Reg(high_neg1))?
@@ -693,18 +748,11 @@ fn checked_divide(
     l.b.begin(ok_block)?
     let zero = l.b.iconst(.I8, 0)?
     let payload = lower_checked.write_tag(l, ctx, out, zero)?
-    let name = match (is_div, signed) {
-        (true, true) => runtime.DIV_I128,
-        (true, false) => runtime.DIV_U128,
-        (false, true) => runtime.REM_I128,
-        (false, false) => runtime.REM_U128,
-    }
+    let name = div_rem_name(is_div, signed)
     let a_val = lower_mem.read(l, ctx, a_operand)?
     let b_val = lower_mem.read(l, ctx, b_operand)?
     let params = [Param { ty, escape: Escape.May }, Param { ty, escape: Escape.May }]
-    let fn_ty = lower_call.c_fn_type(l, ctx, &params, ty)?
-    let named = Named { name: ctx.symbols.intern(name)?, linkage: .Foreign }
-    lower_call.call_values(l, ctx, named, fn_ty, &[a_val, b_val], payload)?
+    call_foreign(l, ctx, name, &params, ty, &[a_val, b_val], payload)?
     l.b.jump(done_block)?
     l.b.begin(done_block)
 }
