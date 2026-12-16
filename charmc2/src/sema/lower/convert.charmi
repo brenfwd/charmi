@@ -19,7 +19,9 @@
 import base.sym.Sym
 import cir.ids.BlockId
 import cir.ids.PlaceId
+import cir.ids.SpanId
 import cir.inst.Aggregate
+import cir.inst.AggregateKind
 import cir.inst.CaseArm
 import cir.inst.Cast
 import cir.inst.CastKind
@@ -190,18 +192,17 @@ fn widen(
     for i in 0..sources.len() {
         let source = *(sources.get(i) ?? continue)
         l.open(*(blocks.get(i) ?? continue))?
-        let member = member_index(target, source)
-            ?? return Err(l.bug("lower: an error the inferred set lacks"))
         defer var args = List(Operand).init(l.ctx.alloc())
         if source.payload is Some(payload_ty) {
             let payload = l.project(from, .Payload(i.truncate(u32), 0))?
             args.push(l.read(payload, payload_ty)?)?
         }
-        _ = l.push(.Aggregate(Aggregate {
-                dst: at,
-                kind: .Case(member),
-                args: l.keep_operands(args.as_slice())?
-            }), span)?
+        let kept = l.keep_operands(args.as_slice())?
+        if member_index(target, source) is Some(member) {
+            _ = l.push(.Aggregate(Aggregate { dst: at, kind: .Case(member), args: kept }), span)?
+        } else {
+            lift_into(l, target, source, kept, at, span)?
+        }
         // What is left of a linear source after its payload moved out.
         inline.destructure(l, from, from_ty, n)?
         l.goto(join, None)?
@@ -234,10 +235,43 @@ fn variants_of(l: &Lowerer, ty: TypeId, out: &mut List(ErrorMember)) Deep!void {
     Ok()
 }
 
+const LACKS = "lower: an error the inferred set lacks"
+
 fn not_error(l: &Lowerer) Deep { l.bug("lower: an error widened from a type that is no error") }
 
+// The member of `target` that lifts the whole error enum `from_ty`, when the set holds no member of
+// `from_ty` itself (`error_set` absorbed them).
 fn absorbed_lift(l: &Lowerer, target: []ErrorMember, from_ty: TypeId) Deep!?u32 {
     for member in target { if member.source == from_ty { return Ok(None) } }
+    lifting_member(l, target, from_ty)
+}
+
+// `source` (its payload in `args`) into `at` through the member of `target` that lifts its enum: a
+// member of a callee's set whose enum the set absorbed into an `@from` variant.
+fn lift_into(
+    l: &mut Lowerer,
+    target: []ErrorMember,
+    source: ErrorMember,
+    args: []Operand,
+    at: PlaceId,
+    span: ?SpanId,
+) Deep!void {
+    let member = lifting_member(l, target, source.source)? ?? return Err(l.bug(LACKS))
+    let Some(.Enum(shape)) = l.types.shape(l.ctx, source.source)? else { return Err(l.bug(LACKS)) }
+    var case: ?u32 = None
+    for (i, each) in shape.cases.enumerate() {
+        if each.name == source.variant { case = Some(i.truncate(u32)) }
+    }
+    let inner = l.temp_place(source.source)?
+    let kind = AggregateKind.Case(case ?? return Err(l.bug(LACKS)))
+    _ = l.push(.Aggregate(Aggregate { dst: inner, kind, args }), span)?
+    let wrapped = l.one(l.read(inner, source.source)?)?
+    _ = l.push(.Aggregate(Aggregate { dst: at, kind: .Case(member), args: wrapped }), span)?
+    Ok()
+}
+
+// The member of `target` that is an `@from` variant lifting the error enum `from_ty`.
+fn lifting_member(l: &Lowerer, target: []ErrorMember, from_ty: TypeId) Deep!?u32 {
     for (i, member) in target.enumerate() {
         if member.payload != Some(from_ty) { continue }
         let Some(.Enum(shape)) = l.types.shape(l.ctx, member.source)? else { continue }
