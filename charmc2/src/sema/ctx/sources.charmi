@@ -12,6 +12,7 @@ import base.decl.DeclId
 import base.stop.Stop
 import base.stop.fatal_bug
 import base.sym.Sym
+import base.symbols.Symbols
 import diag.diagnostic.Pos
 import index.hygiene.Mark
 import index.hygiene.Marks
@@ -56,14 +57,20 @@ pub const SourceFrame = struct {
     pub(package) first: u32,
 }
 
+/// A binding and the compile-time region depth (`0` for the item's own tree) where it was bound.
+pub const BoundSlot = struct {
+    pub binding: Binding,
+    pub region: u8,
+}
+
 /// The stack of sources and the bindings of their locals.
 pub const Sources = linear struct {
     frames: List(SourceFrame),
-    bindings: List(?Binding),
+    bindings: List(?BoundSlot),
 
     /// No source yet; memory from `alloc`.
     pub fn init(alloc: Allocator) Sources {
-        Sources { frames: List(SourceFrame).init(alloc), bindings: List(?Binding).init(alloc) }
+        Sources { frames: List(SourceFrame).init(alloc), bindings: List(?BoundSlot).init(alloc) }
     }
 
     /// Frees the stacks.
@@ -110,26 +117,56 @@ pub const Sources = linear struct {
     /// call is in, and so on outwards.  `None` when no source of the stack has such a local, or it
     /// is not bound yet.
     pub fn outer_binding(self: &Sources, at: Node, name: Sym, mark: Mark) ?Binding {
+        Some((self.outer_binding_slot(at, name, mark)?).binding)
+    }
+
+    /// Like `outer_binding`, keeping the region depth at which the binding was recorded.
+    pub fn outer_binding_slot(self: &Sources, at: Node, name: Sym, mark: Mark) ?BoundSlot {
         let offset = self.top().syntax.offset_in_item(at) ?? return None
-        self.binding_from(self.frames.len(), offset, name, mark)
+        self.binding_slot_from(self.frames.len(), offset, name, mark)
     }
 
     /// What the name `name` written with `mark` at the call of the innermost expansion means in
     /// the sources outside it: a capture's name is a use in the code around the closure, which
     /// the closure's own capture local must not answer.
     pub fn caller_binding(self: &Sources, name: Sym, mark: Mark) ?Binding {
-        self.binding_from(self.frames.len() - 1, self.top().call_offset, name, mark)
+        Some((self.caller_binding_slot(name, mark)?).binding)
     }
 
-    // The binding of `name` looked up from the frame below `index`, at `offset` in its item, then
-    // in the sources that called it.
-    fn binding_from(
+    /// Like `caller_binding`, keeping the region depth at which the binding was recorded.
+    pub fn caller_binding_slot(self: &Sources, name: Sym, mark: Mark) ?BoundSlot {
+        self.binding_slot_from(self.frames.len() - 1, self.top().call_offset, name, mark)
+    }
+
+    /// What an expansion's name `at` means in the source the expansion was called from: a name the
+    /// call's arguments brought in carries that source's mark.  `None` outside an expansion.
+    pub fn outer_name_binding_slot(self: &Sources, symbols: &Symbols, at: Node) ?BoundSlot {
+        let top = self.top()
+        let kind = top.syntax.kind(at)
+        let shorthand = kind == .FieldInit and top.syntax.child(at, 0) is None
+        if top.site is None or (kind != .Name and kind != .Capture and not shorthand) {
+            return None
+        }
+        let tok = if kind == .Capture {
+            top.syntax.tree.last_token(at)
+        } else {
+            top.syntax.main_token(at)
+        }
+        let Ok(mark) = self.mark_of(tok) else { return None }
+        let Ok(name) = symbols.intern(top.syntax.token_text(tok)) else { return None }
+        if kind == .Capture { return self.caller_binding_slot(name, mark) }
+        self.outer_binding_slot(at, name, mark)
+    }
+
+    // The binding slot of `name` looked up from the frame below `index`, at `offset` in its item,
+    // then in the sources that called it.
+    fn binding_slot_from(
         self: &Sources,
         start: usize,
         start_offset: u32,
         name: Sym,
         mark: Mark,
-    ) ?Binding {
+    ) ?BoundSlot {
         var index = start
         var offset = start_offset
         while index > 0 {
@@ -212,17 +249,31 @@ pub const Sources = linear struct {
 
     /// What the local `local` of the innermost source is bound to; `None` before it is bound.
     pub fn binding(self: &Sources, local: scope.LocalId) ?Binding {
+        Some((self.binding_slot(local)?).binding)
+    }
+
+    /// Like `binding`, keeping the region depth at which the binding was recorded.
+    pub fn binding_slot(self: &Sources, local: scope.LocalId) ?BoundSlot {
         let at = self.top().first as usize + local.raw() as usize
         // The list grows on first bind: a slot past its end is unbound.
         if self.bindings.get(at) is Some(bound) { *bound } else { None }
     }
 
-    /// Binds `local` of the innermost source.
-    pub fn bind(self: &mut Sources, local: scope.LocalId, binding: Binding) Stop!void {
+    /// Binds `local` of the innermost source at `region`, returning its slot index and prior value.
+    pub fn bind(self: &mut Sources, local: scope.LocalId, binding: Binding, region: u8) Stop!(
+        usize,
+        ?BoundSlot,
+    ) {
         let at = self.top().first as usize + local.raw() as usize
         let slot = self.bindings.get_mut(at) ?? return Err(.Bug)
-        *slot = Some(binding)
-        Ok()
+        let prev = *slot
+        *slot = Some(BoundSlot { binding, region })
+        Ok((at, prev))
+    }
+
+    /// Restores a binding slot saved when entering a compile-time region.
+    pub fn restore(self: &mut Sources, at: usize, prev: ?BoundSlot) void {
+        if self.bindings.get_mut(at) is Some(slot) { *slot = prev }
     }
 }
 

@@ -67,6 +67,7 @@ import sema.ctx.frames.ImplReturn
 import sema.ctx.frames.LoopFrame
 import sema.ctx.frames.LoopKind
 import sema.ctx.frames.UnrollStep
+import sema.ctx.sources.BoundSlot
 import sema.ctx.sources.SourceFrame
 import sema.ctx.sources.Sources
 import sema.queries.checked.Check
@@ -367,9 +368,8 @@ pub const Cx = linear struct {
     region1: Builder,
     region2: Builder,
     region_depth: usize,
-    // The locals of the current source bound while regions are checked, with `region_marks[d]`
-    // holding the start index for nesting depth `d`.
-    region_bound: List(scope.LocalId),
+    // Saved `(slot, prev)` bindings overwritten while regions are checked, restored on leave.
+    region_bound: List((usize, ?BoundSlot)),
     region_marks: [MAX_REGION_DEPTH]usize,
     // What each nested region is for, and where the currently evaluating region is.
     region_subjects: [MAX_REGION_DEPTH]Subject,
@@ -436,7 +436,7 @@ pub const Cx = linear struct {
             region1,
             region2,
             region_depth: 0,
-            region_bound: List(scope.LocalId).init(scratch),
+            region_bound: List((usize, ?BoundSlot)).init(scratch),
             region_marks: [0] ** MAX_REGION_DEPTH,
             region_subjects: [Subject.Block] ** MAX_REGION_DEPTH,
             region_subject: .Block,
@@ -644,8 +644,18 @@ pub const Cx = linear struct {
         self.run(.Convert(node, want))
     }
 
-    /// The type of a local of the code around the region being checked (the item's own tree).
-    pub fn outer_local_type(self: &Cx, local: LocalId) TypeId { self.main.tree().local(local).ty }
+    /// The type of a local issued by the tree at compile-time region depth `region`.
+    pub fn local_type_at(self: &Cx, region: u8, local: LocalId) TypeId {
+        match region {
+            0 => self.main.tree().local(local).ty,
+            1 => self.region.tree().local(local).ty,
+            2 => self.region1.tree().local(local).ty,
+            _ => self.region2.tree().local(local).ty,
+        }
+    }
+
+    /// The current compile-time region nesting depth (`0` for the item's own tree).
+    pub fn region_depth_now(self: &Cx) usize { self.region_depth }
 
     /// The compile-time value of the expression `at` of the current source, run as a region with
     /// the body's locals in scope; `None` when it failed (reported).
@@ -818,35 +828,22 @@ pub const Cx = linear struct {
         if self.sources.local_of(at) is Some(local) {
             return Some(self.sources.binding(local) ?? .Failed)
         }
-        self.outer_name_binding(at)
+        Some((self.sources.outer_name_binding_slot(self.ctx().symbols, at)?).binding)
     }
 
-    // What an expansion's name `at` means in the source the expansion was called from: a name the
-    // call's arguments brought in carries that source's mark.  `None` outside an expansion.
-    fn outer_name_binding(self: &Cx, at: Node) ?Binding {
-        let top = self.sources.top()
-        let kind = top.syntax.kind(at)
-        let shorthand = kind == .FieldInit and top.syntax.child(at, 0) is None
-        if top.site is None or (kind != .Name and kind != .Capture and not shorthand) {
-            return None
-        }
-        let tok = if kind == .Capture {
-            top.syntax.tree.last_token(at)
-        } else {
-            top.syntax.main_token(at)
-        }
-        let Ok(mark) = self.sources.mark_of(tok) else { return None }
-        let Ok(name) = self.ctx().symbols.intern(top.syntax.token_text(tok)) else { return None }
-        if kind == .Capture { return self.sources.caller_binding(name, mark) }
-        self.sources.outer_binding(at, name, mark)
+    /// Like `binding`, keeping the region depth where the binding was recorded (`None` if unbound).
+    pub fn binding_slot(self: &Cx, at: Node) ?BoundSlot {
+        if self.sources.local_of(at) is Some(local) { return self.sources.binding_slot(local) }
+        self.sources.outer_name_binding_slot(self.ctx().symbols, at)
     }
 
     /// Binds the local `local` of the current source.  A compile-time binding starts a new
     /// generation of the regions' memo.
     pub fn bind(self: &mut Cx, local: scope.LocalId, binding: Binding) Stop!void {
         if binding is .Const(_) { self.generation +%= 1 }
-        if self.region_depth > 0 { self.region_bound.push(local)? }
-        self.sources.bind(local, binding)
+        let (slot, prev) = self.sources.bind(local, binding, self.region_depth.truncate(u8))?
+        if self.region_depth > 0 { self.region_bound.push((slot, prev))? }
+        Ok()
     }
 
     /// The index's local that the name at `at` refers to.
@@ -874,6 +871,11 @@ pub const Cx = linear struct {
     /// source or of the sources its expansions were called from (`Sources.outer_binding`).
     pub fn outer_binding(self: &Cx, at: Node, name: Sym, mark: Mark) ?Binding {
         self.sources.outer_binding(at, name, mark)
+    }
+
+    /// Like `outer_binding`, keeping the region depth where the binding was recorded.
+    pub fn outer_binding_slot(self: &Cx, at: Node, name: Sym, mark: Mark) ?BoundSlot {
+        self.sources.outer_binding_slot(at, name, mark)
     }
 
     /// How many expansions deep the check is.
@@ -1149,15 +1151,15 @@ pub const Cx = linear struct {
         Some((at, self.region_subject.words()))
     }
 
-    /// True when the local `local` of the current source belongs to the code around the region being
+    /// True when the name at `at` resolves to a local or capture bound outside the region being
     /// checked: to the region it is a run-time value.
-    pub fn is_outside_region(self: &Cx, local: scope.LocalId) bool {
-        if self.region_depth == 0 or self.region_depth > MAX_REGION_DEPTH { return false }
-        let start = self.region_marks[self.region_depth - 1]
-        let slice = self.region_bound.as_slice()
-        let bound = slice.slice(start, slice.len) ?? return true
-        for each in bound { if each == local { return false } }
-        true
+    pub fn is_outside_region(self: &Cx, at: Node) bool {
+        if self.region_depth == 0 { return false }
+        let Some(found) = self.binding_slot(at) else { return false }
+        match found.binding {
+            .Local(_) | .Capture(_) => (found.region as usize) < self.region_depth,
+            .Const(_) | .Failed => false,
+        }
     }
 
     /// Finishes the region at `at` with `main` as its body and evaluates it.  A region whose
@@ -1168,7 +1170,12 @@ pub const Cx = linear struct {
         }
         let slot = self.region_depth - 1
         self.region_depth = slot
-        self.region_bound.truncate(self.region_marks[slot])
+        let mark = self.region_marks[slot]
+        while self.region_bound.len() > mark {
+            if self.region_bound.pop() is Some((at_slot, prev)) {
+                self.sources.restore(at_slot, prev)
+            }
+        }
         let lowerable = match slot {
             0 => self.region.tree().lowerable(),
             1 => self.region1.tree().lowerable(),
