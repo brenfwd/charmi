@@ -216,6 +216,7 @@ Observed (`tok` takes `Tokens`, `d.m` is a method macro, `P` is a struct):
 **Getting code out: splicing.** A call to a comptime function returning `Tokens` or `Ast(K)` in a position that expects code is expanded in place:
 
 - In expression position, the result is parsed as `Expr`; in statement position as `Stmt`(s); at module level as `Item`(s); in type position as `Type`.
+- A position expects code unless its expected type is `Tokens` or `Ast(K)`, or it is compile-time code (a constant's initializer, a `comptime` region) with no expected type and the call passes no brace argument. There the call's value is the code itself: `const X = must(quote { x })`, `build().to_text()`. A brace call (`rec({ 1 })`, `m { .. }`) is a macro use and is expanded in compile-time code too.
 - Expanded code is then name-resolved, type-checked, linearity-checked, and no-panic-checked like handwritten code. Macros cannot bypass any safety rule; `unsafe` in expanded code is attributed to the macro definition for audit (`charmc audit` lists it at the call and counts it for the package that defines the macro; 7.1).
 - A diagnostic in expanded code is reported at the caller's own tokens where they came from the call; code the macro made is reported at the outermost call, with a label at the macro's token that made it and the note "in this expansion of `m`".
 - A macro whose parameters are all code (`Tokens`, `Ast(K)`) has its body checked once where it is written, whether or not anything calls it.
