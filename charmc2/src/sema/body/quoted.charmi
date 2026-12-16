@@ -20,9 +20,11 @@ import base.decl.DeclId
 import base.stop.Stop
 import base.sym.Sym
 import diag.codes.Code
+import diag.diagnostic.formatted_message
 import index.hygiene.USER
 import sema.body.host_call.call_host
 import sema.body.names.function_value
+import sema.body.words.Report
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
@@ -361,6 +363,7 @@ fn splice_name(@noescape cx: &mut Cx, q: &Quoter, name: GroupToken, reps: []Repe
         },
     }
     let ty = cx.tree().ty(value)
+    if cx.is_error(ty) { return Ok(value) }
     match cx.pool().type_key(ty) {
         .Code(.Tokens) => Ok(value),
         .Code(_) => call(cx, q, q.splice, &[value]),
@@ -399,16 +402,49 @@ fn walked(reps: []Repeated, name: Sym) ?Repeated {
 
 // The read of the local `name` is, `None` when it is no local of the macro.
 fn name_value(@noescape cx: &mut Cx, q: &Quoter, name: Sym) Stop!?NodeId {
-    match cx.outer_binding(q.at, name, USER) {
-        Some(.Local(local)) => Ok(Some(load_local(cx, q, local)?)),
-        Some(.Const(value)) => {
-            let ty = cx.pool().type_of(value)
-            Ok(Some(cx.node(ty, q.at, .Const(Const { value, decl: None }))?))
+    match cx.outer_binding_slot(q.at, name, USER) {
+        Some(found) => match found.binding {
+            .Local(local) => {
+                if (found.region as usize) < cx.region_depth_now() {
+                    report_runtime_splice(cx, q.at, name)?
+                    return Ok(Some(cx.error_node(q.at)?))
+                }
+                Ok(Some(load_local(cx, q, local)?))
+            },
+            .Const(value) => {
+                let ty = cx.pool().type_of(value)
+                Ok(Some(cx.node(ty, q.at, .Const(Const { value, decl: None }))?))
+            },
+            .Capture(_) => {
+                if (found.region as usize) < cx.region_depth_now() {
+                    report_runtime_splice(cx, q.at, name)?
+                    return Ok(Some(cx.error_node(q.at)?))
+                }
+                Err(cx.unimplemented("a splice of a capture"))
+            },
+            .Failed => Ok(Some(cx.error_node(q.at)?)),
         },
-        Some(.Capture(_)) => Err(cx.unimplemented("a splice of a capture")),
-        Some(.Failed) => Ok(Some(cx.error_node(q.at)?)),
         None => Ok(None),
     }
+}
+
+fn report_runtime_splice(@noescape cx: &mut Cx, at: Node, name: Sym) Stop!void {
+    let text = cx.host().symbols.text(name)
+    let report = Report {
+        code: Code.NotComptimeEvaluable,
+        at: cx.pos(at),
+        label: "not known at compile time",
+        message: formatted_message(
+            cx.scratch(),
+            fmt("`{}` is a run-time value; it is not known at compile time", text)
+        ),
+        help: Some(
+            "compile-time code can use constants, comptime parameters and its own locals; pass the value as an argument at run time instead",
+        ),
+        second: None,
+    }
+    report.send(cx)
+    Ok()
 }
 
 // A read of the local `local`.
@@ -508,9 +544,11 @@ fn collect(
         if tok.kind != .Dollar or next.kind != .Ident { continue }
         let sym = cx.ctx().symbols.intern(spelling(cx, q, next)?)?
         if walked(names.as_slice(), sym) is Some(_) { continue }
-        if cx.outer_binding(q.at, sym, USER) is Some(.Local(slice)) {
-            let element = element_type(cx, cx.tree().local(slice).ty) ?? continue
-            names.push(Repeated { name: sym, slice, counter, element })?
+        if cx.outer_binding_slot(q.at, sym, USER) is Some(found) {
+            if found.binding is .Local(slice) and (found.region as usize) == cx.region_depth_now() {
+                let element = element_type(cx, cx.tree().local(slice).ty) ?? continue
+                names.push(Repeated { name: sym, slice, counter, element })?
+            }
         }
     }
     Ok()
