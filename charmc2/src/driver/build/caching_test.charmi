@@ -5,6 +5,7 @@
 
 import driver.build.build.Task
 import driver.build.build.execute_observed
+import driver.build.build_test.write_file_at as write_in
 import driver.build.caching.Observed
 import driver.build.toolchain.find_libc
 import sema.query.decl.Stats
@@ -41,12 +42,29 @@ fn same_text(a: &Observed, b: &Observed) bool {
     a.text_len == b.text_len and a.text_print.eql(&b.text_print)
 }
 
-// Writes `text` to `name` in `dir`.
-fn write_in(env: &Env, dir: &TempDir, name: []u8, text: []u8) !List(u8) {
-    let path = dir.join(env.allocator(), name)?
-    errdefer path.deinit()
-    env.fs().write_file(path.as_slice(), text)?
-    Ok(path)
+fn require_libc(env: &Env) !void {
+    let libc = find_libc(env, env.allocator())?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    libc.deinit()
+}
+
+fn run_cold_warm_verified(
+    env: &Env,
+    file: []u8,
+    cache: []u8,
+    cold: &mut Observed,
+    warm: &mut Observed,
+    checked: &mut Observed,
+) !(u8, u8, u8) {
+    let cold_status = check_once(env, file, cache, false, cold)
+    let warm_status = check_once(env, file, cache, false, warm)
+    let verified = check_once(env, file, cache, true, checked)
+    testing.expect_msg(not cold.loaded, "the cold run started from a table")?
+    testing.expect_msg(warm.loaded and checked.loaded, "a warm run did not find the saved table")?
+    testing.expect_msg(cold_status == warm_status and cold_status == verified, "statuses differ")?
+    testing.expect_msg(same_text(cold, warm) and same_text(cold, checked), "diagnostics differ")?
+    testing.expect_msg(checked.verified and not warm.verified, "the verified run did not verify")?
+    Ok((cold_status, warm_status, verified))
 }
 
 test "a warm check reuses the saved table, and a cold, a warm and a verified run agree" (
@@ -60,25 +78,13 @@ test "a warm check reuses the saved table, and a cold, a warm and a verified run
         var cold = Observed.init()
         var warm = Observed.init()
         var checked = Observed.init()
-        let cold_status = check_once(env, file.as_slice(), cache.as_slice(), false, &mut cold)
-        let warm_status = check_once(env, file.as_slice(), cache.as_slice(), false, &mut warm)
-        let verified = check_once(env, file.as_slice(), cache.as_slice(), true, &mut checked)
-        testing.expect_msg(not cold.loaded, "the cold run started from a table")?
-        testing.expect_msg(
-            warm.loaded and checked.loaded,
-            "a warm run did not find the saved table",
-        )?
-        testing.expect_msg(
-            cold_status == warm_status and cold_status == verified,
-            "statuses differ",
-        )?
-        testing.expect_msg(
-            same_text(&cold, &warm) and same_text(&cold, &checked),
-            "diagnostics differ",
-        )?
-        testing.expect_msg(
-            checked.verified and not warm.verified,
-            "the verified run did not verify",
+        _ = run_cold_warm_verified(
+            env,
+            file.as_slice(),
+            cache.as_slice(),
+            &mut cold,
+            &mut warm,
+            &mut checked,
         )?
         let first = testing.expect_some(Stats, cold.stats)?
         let second = testing.expect_some(Stats, warm.stats)?
@@ -249,26 +255,37 @@ fn warm_build_matches(env: &Env, dir: &TempDir, named: []u8, source: []u8) !void
 const EMBEDDING: []u8 =
     "const DATA: []u8 = @embed_file(\"data.txt\")\n\nconst THREE: [DATA.len]u8 = [0u8, 0u8, 0u8]\n\npub fn main() void {\n    _ = THREE\n}\n"
 
+fn expect_cold_then_warm_replay(env: &Env, f: []u8, c: []u8, msg: []u8) !void {
+    var cold = Observed.init()
+    testing.expect_msg(check_once(env, f, c, false, &mut cold) == 0, msg)?
+    var warm = Observed.init()
+    testing.expect(check_once(env, f, c, false, &mut warm) == 0)?
+    testing.expect_msg(warm.tally.hits_of(.Build) == 1, "a warm check did not replay")
+}
+
+fn expect_edit_misses_and_matches_fresh(env: &Env, f: []u8, c: []u8, msg: []u8) !void {
+    var edited = Observed.init()
+    let status = check_once(env, f, c, false, &mut edited)
+    testing.expect_msg(status != 0, msg)?
+    testing.expect_msg(edited.tally.hits_of(.Build) == 0, "an edit replayed the old compile")?
+    var fresh = Observed.init()
+    testing.expect(fresh_check(env, f, &mut fresh) == status and same_text(&edited, &fresh))
+}
+
 // The warm entry records the files `@embed_file` names: editing one is a miss, and the new answer
 // is the one a compile without the cache gives (the installed compiler replays the old one).
 test "an edit of an embedded file is a miss and changes the answer" (env: &Env, dir: TempDir) {
-    let alloc = env.allocator()
-    defer let cache = dir.join(alloc, "cache")?
+    defer let cache = dir.join(env.allocator(), "cache")?
     defer let data = write_in(env, &dir, "data.txt", "abc")?
     defer let file = write_in(env, &dir, "embedding.charmi", EMBEDDING)?
-    let (f, c) = (file.as_slice(), cache.as_slice())
-    var cold = Observed.init()
-    testing.expect_msg(check_once(env, f, c, false, &mut cold) == 0, "three bytes fill [3]u8")?
-    var warm = Observed.init()
-    testing.expect(check_once(env, f, c, false, &mut warm) == 0)?
-    testing.expect_msg(warm.tally.hits_of(.Build) == 1, "a warm check did not replay")?
+    expect_cold_then_warm_replay(env, file.as_slice(), cache.as_slice(), "three bytes fill [3]u8")?
     env.fs().write_file(data.as_slice(), "abcd")?
-    var edited = Observed.init()
-    let status = check_once(env, f, c, false, &mut edited)
-    testing.expect_msg(status != 0, "four bytes still fill [3]u8")?
-    testing.expect_msg(edited.tally.hits_of(.Build) == 0, "an edit replayed the old compile")?
-    var fresh = Observed.init()
-    testing.expect(fresh_check(env, f, &mut fresh) == status and same_text(&edited, &fresh))?
+    expect_edit_misses_and_matches_fresh(
+        env,
+        file.as_slice(),
+        cache.as_slice(),
+        "four bytes still fill [3]u8",
+    )?
 }
 
 const DIR_EMBEDDING: []u8 =
@@ -285,11 +302,7 @@ test "an edit of an embedded directory is a miss and changes the answer" (env: &
     defer let two = write_in(env, &dir, "site/b.txt", "abc")?
     defer let file = write_in(env, &dir, "dir_embedding.charmi", DIR_EMBEDDING)?
     let (f, c) = (file.as_slice(), cache.as_slice())
-    var cold = Observed.init()
-    testing.expect_msg(check_once(env, f, c, false, &mut cold) == 0, "two files fill [2]u8")?
-    var warm = Observed.init()
-    testing.expect(check_once(env, f, c, false, &mut warm) == 0)?
-    testing.expect_msg(warm.tally.hits_of(.Build) == 1, "a warm check did not replay")?
+    expect_cold_then_warm_replay(env, f, c, "two files fill [2]u8")?
     env.fs().write_file(two.as_slice(), "abcd")?
     var edited = Observed.init()
     testing.expect_msg(
@@ -298,12 +311,7 @@ test "an edit of an embedded directory is a miss and changes the answer" (env: &
     )?
     testing.expect_msg(edited.tally.hits_of(.Build) == 0, "an edit replayed the old compile")?
     defer let third = write_in(env, &dir, "site/c.txt", "x")?
-    var added = Observed.init()
-    let status = check_once(env, f, c, false, &mut added)
-    testing.expect_msg(status != 0, "three files still fill [2]u8")?
-    testing.expect_msg(added.tally.hits_of(.Build) == 0, "a new file replayed the old compile")?
-    var fresh = Observed.init()
-    testing.expect(fresh_check(env, f, &mut fresh) == status and same_text(&added, &fresh))?
+    expect_edit_misses_and_matches_fresh(env, f, c, "three files still fill [2]u8")?
 }
 
 const WIDTH_U32: []u8 =
@@ -411,16 +419,36 @@ fn entries(seen: &Observed) u32 {
     seen.tally.hits_of(.Function) + seen.tally.hits_of(.Code) + seen.tally.hits_of(.Build)
 }
 
+fn expect_same_exe(env: &Env, a: []u8, b: []u8, msg: []u8) !void {
+    defer let want = bytes_of(env, a)?
+    defer let got = bytes_of(env, b)?
+    testing.expect_msg(want.as_slice() == got.as_slice(), msg)
+}
+
+fn setup_build_pair(env: &Env, dir: &TempDir, file_name: []u8, out_name: []u8) !(
+    List(u8),
+    List(u8),
+    List(u8),
+) {
+    require_libc(env)?
+    let alloc = env.allocator()
+    let cache = dir.join(alloc, "cache")?
+    errdefer cache.deinit()
+    let file = write_in(env, dir, file_name, CLEAN)?
+    errdefer file.deinit()
+    let out = dir.join(alloc, out_name)?
+    Ok((cache, file, out))
+}
+
 test "a one-function edit recompiles only that function's code and relinks" (
     env: &Env,
     dir: TempDir,
 ) {
+    let (cache, file, cold_exe) = setup_build_pair(env, &dir, "inc.charmi", "cold")?
+    defer cache.deinit()
+    defer file.deinit()
+    defer cold_exe.deinit()
     let alloc = env.allocator()
-    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    libc.deinit()
-    defer let cache = dir.join(alloc, "cache")?
-    defer let file = write_in(env, &dir, "inc.charmi", CLEAN)?
-    defer let cold_exe = dir.join(alloc, "cold")?
     defer let warm_exe = dir.join(alloc, "warm")?
     defer let edit_exe = dir.join(alloc, "edit")?
     defer let fresh_exe = dir.join(alloc, "fresh")?
@@ -458,10 +486,10 @@ test "a one-function edit recompiles only that function's code and relinks" (
     var fresh = Observed.init()
     testing.expect(build_once(e, f, fresh_exe.as_slice(), c, OFF, &mut fresh) == 0)?
     testing.expect_msg(entries(&fresh) == 0, "--no-cache used an entry")?
-    defer let want = bytes_of(env, fresh_exe.as_slice())?
-    defer let got = bytes_of(env, edit_exe.as_slice())?
-    testing.expect_msg(
-        want.as_slice() == got.as_slice(),
+    expect_same_exe(
+        env,
+        fresh_exe.as_slice(),
+        edit_exe.as_slice(),
         "the executable of the edit differs from a fresh build",
     )?
 }
@@ -501,30 +529,35 @@ test "--explain-cache says per entry why it was a hit or a miss, the same way ev
     testing.expect_msg(not has(cold.as_slice(), ": hit\n"), "a cold build explains a hit")?
     // The same program in the cache the first build filled: the whole compile is one hit.
     defer let cache = dir.join(alloc, "cache-a")?
-    var warm = Observed.init()
-    testing.expect(build_once(env, f, o, cache.as_slice(), explaining, &mut warm) == 0)?
-    defer let hit = bytes_of(env, lines.as_slice())?
+    let hit = build_explained(env, f, o, cache.as_slice(), explaining, lines.as_slice())?
+    defer hit.deinit()
     testing.expect(has(hit.as_slice(), "cache: build "))?
     testing.expect(has(hit.as_slice(), ": hit\n"))?
     testing.expect_msg(not has(hit.as_slice(), "miss"), "a replay explains a miss")?
     // One body changes: the build names the file, the function says its code changed, the rest hit.
     env.fs().write_file(f, EDITED)?
-    var edited = Observed.init()
-    testing.expect(build_once(env, f, o, cache.as_slice(), explaining, &mut edited) == 0)?
-    defer let changed = bytes_of(env, lines.as_slice())?
+    let changed = build_explained(env, f, o, cache.as_slice(), explaining, lines.as_slice())?
+    defer changed.deinit()
     testing.expect(has(changed.as_slice(), ": miss: changed: the file `"))?
     testing.expect(has(changed.as_slice(), "thrice: miss: changed: the function's code\n"))?
     testing.expect(has(changed.as_slice(), "twice: hit\n"))?
     testing.expect(has(changed.as_slice(), "cache: code "))?
 }
 
+fn build_explained(env: &Env, f: []u8, o: []u8, c: []u8, explaining: Switches, lines: []u8) !List(
+    u8,
+) {
+    var obs = Observed.init()
+    testing.expect(build_once(env, f, o, c, explaining, &mut obs) == 0)?
+    bytes_of(env, lines)
+}
+
 test "damaged function, code and build entries are refused and recomputed" (
     env: &Env,
     dir: TempDir,
 ) {
+    require_libc(env)?
     let alloc = env.allocator()
-    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    libc.deinit()
     defer let cache = dir.join(alloc, "cache")?
     defer let file = write_in(env, &dir, "dmg.charmi", CLEAN)?
     defer let first = dir.join(alloc, "first")?
@@ -532,7 +565,6 @@ test "damaged function, code and build entries are refused and recomputed" (
     let (f, c) = (file.as_slice(), cache.as_slice())
     var cold = Observed.init()
     testing.expect(build_once(env, f, first.as_slice(), c, PLAIN, &mut cold) == 0)?
-    defer let want = bytes_of(env, first.as_slice())?
     for flip in [false, true] {
         for kind in ["build", "code", "function"] {
             testing.expect_msg(damage_kind(env, c, kind, flip)? > 0, "no entry to damage")?
@@ -540,21 +572,20 @@ test "damaged function, code and build entries are refused and recomputed" (
         var after = Observed.init()
         testing.expect(build_once(env, f, again.as_slice(), c, VERIFIED, &mut after) == 0)?
         testing.expect_msg(entries(&after) == 0, "a damaged entry was used")?
-        defer let got = bytes_of(env, again.as_slice())?
-        testing.expect_msg(
-            want.as_slice() == got.as_slice(),
+        expect_same_exe(
+            env,
+            first.as_slice(),
+            again.as_slice(),
             "a damaged entry changed the executable",
         )?
     }
 }
 
 test "a cache that is off keeps and finds nothing" (env: &Env, dir: TempDir) {
-    let alloc = env.allocator()
-    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    libc.deinit()
-    defer let cache = dir.join(alloc, "cache")?
-    defer let file = write_in(env, &dir, "off.charmi", CLEAN)?
-    defer let out = dir.join(alloc, "out")?
+    let (cache, file, out) = setup_build_pair(env, &dir, "off.charmi", "out")?
+    defer cache.deinit()
+    defer file.deinit()
+    defer out.deinit()
     for _ in 0..2 {
         var seen = Observed.init()
         testing.expect(
@@ -583,21 +614,20 @@ test "a table saved with an interface member's `Self` in it is read back and ver
     var cold = Observed.init()
     var warm = Observed.init()
     var checked = Observed.init()
-    let cold_status = check_once(env, file.as_slice(), cache.as_slice(), false, &mut cold)
-    let warm_status = check_once(env, file.as_slice(), cache.as_slice(), false, &mut warm)
-    let verified = check_once(env, file.as_slice(), cache.as_slice(), true, &mut checked)
-    testing.expect_msg(cold_status == 0 and warm_status == 0 and verified == 0, "a run failed")?
-    testing.expect_msg(warm.loaded and checked.verified, "the table was not read back")?
-    testing.expect_msg(
-        same_text(&cold, &warm) and same_text(&cold, &checked),
-        "diagnostics differ",
+    let (cold_status, warm_status, verified) = run_cold_warm_verified(
+        env,
+        file.as_slice(),
+        cache.as_slice(),
+        &mut cold,
+        &mut warm,
+        &mut checked,
     )?
+    testing.expect_msg(cold_status == 0 and warm_status == 0 and verified == 0, "a run failed")?
 }
 
 test "a warm run is verified against a fresh compile of its own" (env: &Env, dir: TempDir) {
+    require_libc(env)?
     let alloc = env.allocator()
-    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    libc.deinit()
     defer let cache = dir.join(alloc, "cache-run")?
     defer let file = write_in(env, &dir, "prog.charmi", HELLO)?
     for verify in [false, true, true] {
@@ -641,12 +671,10 @@ test "a variant's doc edit is seen through a warm table" (env: &Env, dir: TempDi
 }
 
 test "a build entry follows the contents of the file, never its name" (env: &Env, dir: TempDir) {
-    let alloc = env.allocator()
-    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    libc.deinit()
-    defer let cache = dir.join(alloc, "cache")?
-    defer let file = write_in(env, &dir, "same.charmi", CLEAN)?
-    defer let out = dir.join(alloc, "out")?
+    let (cache, file, out) = setup_build_pair(env, &dir, "same.charmi", "out")?
+    defer cache.deinit()
+    defer file.deinit()
+    defer out.deinit()
     let (f, o, c) = (file.as_slice(), out.as_slice(), cache.as_slice())
     // The first sight of each content computes; the second sight replays, whatever came between.
     var clean = Observed.init()

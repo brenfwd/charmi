@@ -135,6 +135,16 @@ pub const Summaries = linear struct {
         Ok()
     }
 
+    fn push_borrow(self: &mut Summaries, function: ValueId, summary: BorrowSummary) Stop!void {
+        let index = self.borrows.len()
+        if self.borrows.try_push(summary) is Err((_, rejected)) {
+            rejected.deinit()
+            return Err(.OutOfMemory)
+        }
+        _ = self.borrow_at.insert(function, index)?
+        Ok()
+    }
+
     /// Seeds an empty borrow summary for `function` (for fixed-point iteration over a recursive SCC).
     pub fn seed_borrow(
         self: &mut Summaries,
@@ -144,13 +154,7 @@ pub const Summaries = linear struct {
     ) Stop!void {
         if self.borrow_at.get(&function) is Some(_) { return Ok() }
         let fresh = BorrowSummary.init(alloc, params)?
-        let index = self.borrows.len()
-        if self.borrows.try_push(fresh) is Err((_, rejected)) {
-            rejected.deinit()
-            return Err(.OutOfMemory)
-        }
-        _ = self.borrow_at.insert(function, index)?
-        Ok()
+        self.push_borrow(function, fresh)
     }
 
     /// Joins `fresh` into `function`'s borrow summary and any interface member it implements;
@@ -201,13 +205,7 @@ pub const Summaries = linear struct {
                 return Ok()
             }
         }
-        let index = self.borrows.len()
-        if self.borrows.try_push(summary) is Err((_, rejected)) {
-            rejected.deinit()
-            return Err(.OutOfMemory)
-        }
-        _ = self.borrow_at.insert(function, index)?
-        Ok()
+        self.push_borrow(function, summary)
     }
 
     /// The borrow summary of `callee`, when made so far.
@@ -307,19 +305,30 @@ fn all_callees(
     Ok()
 }
 
-/// The indices of `functions` in an order that puts each function after the functions it calls
-/// directly (those a cycle lets it), appended to `out`.
-pub fn callee_first(ctx: &Ctx, functions: []&Function, out: &mut List(usize)) Stop!void {
+fn free_call_graph(calls: List(List(usize))) void {
+    let rest = for targets in calls.drain() { targets.deinit() }
+    rest.free_empty()
+}
+
+fn build_call_graph(
+    ctx: &Ctx,
+    functions: []&Function,
+    types: ?&Types,
+    summaries: ?&Summaries,
+    calls: &mut List(List(usize)),
+) Stop!void {
     let alloc = ctx.alloc()
     var position = Map(ValueId, usize).init(alloc)
     defer position.deinit()
     for (at, function) in functions.enumerate() { _ = position.insert(function.name, at)? }
-    var calls = List(List(usize)).init(alloc)
-    defer calls.deinit()
     for function in functions {
         var named = List(ValueId).init(alloc)
         defer named.deinit()
-        direct_callees(function, &mut named)?
+        if types is Some(ts) and summaries is Some(ss) {
+            all_callees(ctx, function, ts, ss, &mut named)?
+        } else {
+            direct_callees(function, &mut named)?
+        }
         var targets = List(usize).init(alloc)
         errdefer targets.deinit()
         for callee in named.as_slice() {
@@ -327,9 +336,19 @@ pub fn callee_first(ctx: &Ctx, functions: []&Function, out: &mut List(usize)) St
         }
         calls.push(targets)?
     }
+    Ok()
+}
+
+/// The indices of `functions` in an order that puts each function after the functions it calls
+/// directly (those a cycle lets it), appended to `out`.
+pub fn callee_first(ctx: &Ctx, functions: []&Function, out: &mut List(usize)) Stop!void {
+    var calls = List(List(usize)).init(ctx.alloc())
+    if build_call_graph(ctx, functions, None, None, &mut calls) is Err(stop) {
+        free_call_graph(calls)
+        return Err(stop)
+    }
     let walked = walk(ctx, calls.as_slice(), out)
-    let rest = for targets in calls.drain() { targets.deinit() }
-    rest.free_empty()
+    free_call_graph(calls)
     walked
 }
 
@@ -371,26 +390,13 @@ pub fn callee_sccs_with_members(
     types: &Types,
     summaries: &Summaries,
 ) Stop!Sccs {
-    let alloc = ctx.alloc()
-    var position = Map(ValueId, usize).init(alloc)
-    defer position.deinit()
-    for (at, function) in functions.enumerate() { _ = position.insert(function.name, at)? }
-    var calls = List(List(usize)).init(alloc)
-    defer calls.deinit()
-    for function in functions {
-        var named = List(ValueId).init(alloc)
-        defer named.deinit()
-        all_callees(ctx, function, types, summaries, &mut named)?
-        var targets = List(usize).init(alloc)
-        errdefer targets.deinit()
-        for callee in named.as_slice() {
-            if position.get(&callee) is Some(at) { targets.push(*at)? }
-        }
-        calls.push(targets)?
+    var calls = List(List(usize)).init(ctx.alloc())
+    if build_call_graph(ctx, functions, Some(types), Some(summaries), &mut calls) is Err(stop) {
+        free_call_graph(calls)
+        return Err(stop)
     }
     let result = tarjan_sccs(ctx, calls.as_slice())
-    let rest = for targets in calls.drain() { targets.deinit() }
-    rest.free_empty()
+    free_call_graph(calls)
     result
 }
 
@@ -532,26 +538,13 @@ pub fn callee_first_with_members(
     summaries: &Summaries,
     out: &mut List(usize),
 ) Stop!void {
-    let alloc = ctx.alloc()
-    var position = Map(ValueId, usize).init(alloc)
-    defer position.deinit()
-    for (at, function) in functions.enumerate() { _ = position.insert(function.name, at)? }
-    var calls = List(List(usize)).init(alloc)
-    defer calls.deinit()
-    for function in functions {
-        var named = List(ValueId).init(alloc)
-        defer named.deinit()
-        all_callees(ctx, function, types, summaries, &mut named)?
-        var targets = List(usize).init(alloc)
-        errdefer targets.deinit()
-        for callee in named.as_slice() {
-            if position.get(&callee) is Some(at) { targets.push(*at)? }
-        }
-        calls.push(targets)?
+    var calls = List(List(usize)).init(ctx.alloc())
+    if build_call_graph(ctx, functions, Some(types), Some(summaries), &mut calls) is Err(stop) {
+        free_call_graph(calls)
+        return Err(stop)
     }
     let walked = walk(ctx, calls.as_slice(), out)
-    let rest = for targets in calls.drain() { targets.deinit() }
-    rest.free_empty()
+    free_call_graph(calls)
     walked
 }
 

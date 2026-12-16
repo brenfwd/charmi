@@ -13,6 +13,7 @@ import std.heap
 import std.mem
 import std.process.Command
 import std.process.ExitStatus
+import std.process.Output
 import std.testing
 
 const PROGRAM: []u8 = "pub fn main() i32 {\n    5\n}\n"
@@ -21,40 +22,51 @@ const INFERRED_MAIN: []u8 =
     "const E = enum {\n    Bad,\n}\n\nfn parse(n: i32) E!i32 {\n    if n < 0 { return Err(E.Bad) }\n    Ok(n)\n}\n\nfn twice(n: i32) !i32 {\n    let v = parse(n)?\n    Ok(v * 2)\n}\n\nfn run() !void {\n    let _ = twice(4)?\n    return Err(E.Bad)\n}\n\npub fn main() i32 {\n    if run() is Err(_) { 1 } else { 0 }\n}\n"
 const WRONG: []u8 = "pub fn main() i32 {\n    \"text\"\n}\n"
 
+pub(package) fn write_file_at(env: &Env, dir: &TempDir, name: []u8, source: []u8) !List(u8) {
+    let path = dir.join(env.allocator(), name)?
+    errdefer path.deinit()
+    env.fs().write_file(path.as_slice(), source)?
+    Ok(path)
+}
+
+fn check_at(env: &Env, file: []u8) u8 {
+    execute(env, &Task { mode: .Check, file, output: None, args: &[], no_cache: Some(true) })
+}
+
+fn build_at(env: &Env, file: []u8, out: []u8) u8 {
+    execute(env, &Task { mode: .Build, file, output: Some(out), args: &[], no_cache: Some(true) })
+}
+
+fn expect_run_zero(env: &Env, dir: &TempDir, name: []u8, source: []u8) !void {
+    let libc = find_libc(env, env.allocator())?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    libc.deinit()
+    let file = write_file_at(env, dir, name, source)?
+    defer file.deinit()
+    testing.expect_eq(
+        0u8,
+        execute(
+            env,
+            &Task {
+                mode: .Run,
+                file: file.as_slice(),
+                output: None,
+                args: &[],
+                no_cache: Some(true)
+            },
+        ),
+    )
+}
+
+fn expect_built(env: &Env, dir: &TempDir, name: []u8, source: []u8, code: u8) !void {
+    let status = built_status(env, dir, name, source)?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    testing.expect(status == ExitStatus.Exited(code))
+}
+
 test "check reports an error with status 1 and a clean file with 0" (env: &Env, dir: TempDir) {
-    let alloc = env.allocator()
-    let good = dir.join(alloc, "good.charmi")?
-    defer good.deinit()
-    let bad = dir.join(alloc, "bad.charmi")?
-    defer bad.deinit()
-    env.fs().write_file(good.as_slice(), PROGRAM)?
-    env.fs().write_file(bad.as_slice(), WRONG)?
-    testing.expect(
-        execute(
-            env,
-            &Task {
-                mode: .Check,
-                file: good.as_slice(),
-                output: None,
-                args: &[],
-                no_cache: Some(true)
-            },
-        ) ==
-            0,
-    )?
-    testing.expect(
-        execute(
-            env,
-            &Task {
-                mode: .Check,
-                file: bad.as_slice(),
-                output: None,
-                args: &[],
-                no_cache: Some(true)
-            },
-        ) ==
-            1,
-    )?
+    testing.expect_eq(0u8, check_status(env, &dir, "good.charmi", PROGRAM)?)?
+    testing.expect_eq(1u8, check_status(env, &dir, "bad.charmi", WRONG)?)?
 }
 
 // A syntax error in one file stops the run: the type error of the other is not reported.
@@ -62,69 +74,31 @@ test "check stops after a syntax error: status 1, the other file is not checked"
     env: &Env,
     dir: TempDir,
 ) {
-    let alloc = env.allocator()
-    let main = dir.join(alloc, "main.charmi")?
+    let main = write_file_at(
+        env,
+        &dir,
+        "main.charmi",
+        "import other.f\n\npub fn main() i32 {\n    \"text\"\n}\n",
+    )?
     defer main.deinit()
-    let other = dir.join(alloc, "other.charmi")?
+    let other = write_file_at(
+        env,
+        &dir,
+        "other.charmi",
+        "pub fn f(t: i32) void {\n    let x = dyn &Sized(&t)\n}\n",
+    )?
     defer other.deinit()
-    env
-        .fs()
-        .write_file(main.as_slice(), "import other.f\n\npub fn main() i32 {\n    \"text\"\n}\n")?
-    env
-        .fs()
-        .write_file(other.as_slice(), "pub fn f(t: i32) void {\n    let x = dyn &Sized(&t)\n}\n")?
-    let task = Task {
-        mode: .Check,
-        file: main.as_slice(),
-        output: None,
-        args: &[],
-        no_cache: Some(true)
-    }
-    testing.expect_eq(1u8, execute(env, &task))?
+    testing.expect_eq(1u8, check_at(env, main.as_slice()))?
 }
 
 test "check accepts an inferred error set, and rejects an error that cannot widen" (
     env: &Env,
     dir: TempDir,
 ) {
-    let alloc = env.allocator()
-    let good = dir.join(alloc, "inferred.charmi")?
-    defer good.deinit()
-    let bad = dir.join(alloc, "integer.charmi")?
-    defer bad.deinit()
-    env.fs().write_file(good.as_slice(), INFERRED_MAIN)?
-    env
-        .fs()
-        .write_file(
-            bad.as_slice(),
-            "fn number() i32!i32 { Ok(1) }\n\nfn run() !void {\n    let _ = number()?\n}\n\npub fn main() i32 { 0 }\n",
-        )?
-    testing.expect(
-        execute(
-            env,
-            &Task {
-                mode: .Check,
-                file: good.as_slice(),
-                output: None,
-                args: &[],
-                no_cache: Some(true)
-            },
-        ) ==
-            0,
-    )?
-    testing.expect(
-        execute(
-            env,
-            &Task {
-                mode: .Check,
-                file: bad.as_slice(),
-                output: None,
-                args: &[],
-                no_cache: Some(true)
-            },
-        ) ==
-            1,
-    )?
+    testing.expect_eq(0u8, check_status(env, &dir, "inferred.charmi", INFERRED_MAIN)?)?
+    let bad =
+        "fn number() i32!i32 { Ok(1) }\n\nfn run() !void {\n    let _ = number()?\n}\n\npub fn main() i32 { 0 }\n"
+    testing.expect_eq(1u8, check_status(env, &dir, "integer.charmi", bad)?)?
 }
 
 test "build writes the executable named by -o, and run returns the program's status" (
@@ -169,25 +143,7 @@ const SLICE_EQUALITY: []u8 =
     "fn eq(s: []u8, t: []u8) bool { s == t }\nfn ne(s: []u8) bool { s != \"two\" }\npub fn main() i32 {\n    var code: i32 = 0\n    if not eq(\"two\", \"two\") { code += 1 }\n    if eq(\"two\", \"twp\") { code += 2 }\n    if eq(\"two\", \"tw\") { code += 4 }\n    if ne(\"two\") { code += 8 }\n    if not ne(\"tho\") { code += 16 }\n    code\n}\n"
 
 test "slices compare element by element, also against a string literal" (env: &Env, dir: TempDir) {
-    let alloc = env.allocator()
-    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    libc.deinit()
-    let source = dir.join(alloc, "slices.charmi")?
-    defer source.deinit()
-    env.fs().write_file(source.as_slice(), SLICE_EQUALITY)?
-    testing.expect(
-        execute(
-            env,
-            &Task {
-                mode: .Run,
-                file: source.as_slice(),
-                output: None,
-                args: &[],
-                no_cache: Some(true)
-            },
-        ) ==
-            0,
-    )?
+    expect_run_zero(env, &dir, "slices.charmi", SLICE_EQUALITY)?
 }
 
 // A function whose own error set is inferred runs code at compile time: the evaluator covers the
@@ -195,25 +151,27 @@ test "slices compare element by element, also against a string literal" (env: &E
 const COMPTIME_IN_INFERRED: []u8 =
     "fn size() usize {\n    4\n}\n\nfn outer() !void {\n    let n = comptime size()\n    Ok()\n}\n\npub fn main() i32 {\n    5\n}\n"
 
-test "check accepts compile-time code in a function with an inferred error set" (
-    env: &Env,
-    dir: TempDir,
-) {
+fn require_std_libc(env: &Env) !void {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    let libc = find_libc(env, env.allocator())?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    libc.deinit()
+}
+
+fn check_std(env: &Env, dir: &TempDir, name: []u8, source: []u8, want: u8) !void {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    testing.expect_eq(want, check_status(env, dir, name, source)?)
+}
+
+fn build_and_run_output(env: &Env, dir: &TempDir, name: []u8, source: []u8) !Output {
+    require_std_libc(env)?
     let alloc = env.allocator()
-    let file = dir.join(alloc, "comptime_inferred.charmi")?
-    defer file.deinit()
-    env.fs().write_file(file.as_slice(), COMPTIME_IN_INFERRED)?
-    let status = execute(
-        env,
-        &Task {
-            mode: .Check,
-            file: file.as_slice(),
-            output: None,
-            args: &[],
-            no_cache: Some(true)
-        },
-    )
-    testing.expect_eq(0u8, status)?
+    let src = write_file_at(env, dir, name, source)?
+    defer src.deinit()
+    let out = dir.join(alloc, "run-out")?
+    defer out.deinit()
+    testing.expect_eq(0u8, build_at(env, src.as_slice(), out.as_slice()))?
+    env.spawner().output(alloc, &Command.init(&[out.as_slice()]))
 }
 
 const USES_STD: []u8 = "import std.mem\n\npub fn main() i32 {\n    5\n}\n"
@@ -222,62 +180,16 @@ test "check loads the standard library from CHARMI_STDLIB: an import of std is f
     env: &Env,
     dir: TempDir,
 ) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let alloc = env.allocator()
-    let file = dir.join(alloc, "uses_std.charmi")?
-    defer file.deinit()
-    env.fs().write_file(file.as_slice(), USES_STD)?
-    let status = execute(
-        env,
-        &Task {
-            mode: .Check,
-            file: file.as_slice(),
-            output: None,
-            args: &[],
-            no_cache: Some(true)
-        },
-    )
     // 1 would be `std.mem` not found; the program's own functions check clean.
-    testing.expect_eq(0u8, status)?
+    check_std(env, &dir, "uses_std.charmi", USES_STD, 0)?
 }
 
 test "check reports T0501 for a main that is not pub or returns !void without an Env" (
     env: &Env,
     dir: TempDir,
 ) {
-    let alloc = env.allocator()
-    let private = dir.join(alloc, "private.charmi")?
-    defer private.deinit()
-    let errors = dir.join(alloc, "errors.charmi")?
-    defer errors.deinit()
-    env.fs().write_file(private.as_slice(), "fn main() i32 { 0 }\n")?
-    env.fs().write_file(errors.as_slice(), "pub fn main() !void {}\n")?
-    testing.expect(
-        execute(
-            env,
-            &Task {
-                mode: .Check,
-                file: private.as_slice(),
-                output: None,
-                args: &[],
-                no_cache: Some(true)
-            },
-        ) ==
-            1,
-    )?
-    testing.expect(
-        execute(
-            env,
-            &Task {
-                mode: .Check,
-                file: errors.as_slice(),
-                output: None,
-                args: &[],
-                no_cache: Some(true)
-            },
-        ) ==
-            1,
-    )?
+    testing.expect_eq(1u8, check_status(env, &dir, "private.charmi", "fn main() i32 { 0 }\n")?)?
+    testing.expect_eq(1u8, check_status(env, &dir, "errors.charmi", "pub fn main() !void {}\n")?)?
 }
 
 // `TargetArch` is no declaration of `std/target.charmi`: the session's loader appends it.
@@ -288,22 +200,7 @@ test "check finds TargetArch in std.target, which the compiler declares for the 
     env: &Env,
     dir: TempDir,
 ) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let alloc = env.allocator()
-    let file = dir.join(alloc, "target_arch.charmi")?
-    defer file.deinit()
-    env.fs().write_file(file.as_slice(), NAMES_TARGET_ARCH)?
-    let status = execute(
-        env,
-        &Task {
-            mode: .Check,
-            file: file.as_slice(),
-            output: None,
-            args: &[],
-            no_cache: Some(true)
-        },
-    )
-    testing.expect_eq(0u8, status)?
+    check_std(env, &dir, "target_arch.charmi", NAMES_TARGET_ARCH, 0)?
 }
 
 // A program of a standard library: it runs on the start-up module's main stack, as a position
@@ -312,23 +209,13 @@ test "with std, the program runs through the start-up module and returns its sta
     env: &Env,
     dir: TempDir,
 ) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    require_std_libc(env)?
     let alloc = env.allocator()
-    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    libc.deinit()
-    let source = dir.join(alloc, "started.charmi")?
+    let source = write_file_at(env, &dir, "started.charmi", PROGRAM)?
     defer source.deinit()
     let out = dir.join(alloc, "started-out")?
     defer out.deinit()
-    env.fs().write_file(source.as_slice(), PROGRAM)?
-    let built = Task {
-        mode: .Build,
-        file: source.as_slice(),
-        output: Some(out.as_slice()),
-        args: &[],
-        no_cache: Some(true)
-    }
-    testing.expect_eq(0u8, execute(env, &built))?
+    testing.expect_eq(0u8, build_at(env, source.as_slice(), out.as_slice()))?
     let image = env.fs().read_file(alloc, out.as_slice())?
     defer image.deinit()
     // The symbol table keeps the start-up module's entry and its `start_up`.
@@ -362,56 +249,22 @@ fn built_status(env: &Env, dir: &TempDir, name: []u8, source: []u8) !?ExitStatus
 const INFERRED_LENGTHS: []u8 =
     "const ROWS: [_](u32, u32, u32) = [(1, 2, 3), (4, 5, 6)]\nconst NUMS: [_]u32 = [7, 8, 9]\n\npub fn main() i32 {\n    let local: [_]u32 = [100, 200]\n    var sum: u32 = 0\n    for (a, b, c) in ROWS { sum += a + b + c }\n    for n in NUMS { sum += n }\n    for n in local { sum += n }\n    (sum % 256).truncate(i32)\n}\n"
 
-test "a [_] length is the count of the initialising array literal" (env: &Env, dir: TempDir) {
-    let status = built_status(env, &dir, "lengths.charmi", INFERRED_LENGTHS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(89))?
-}
-
 // A struct literal that writes its fields in another order than the declaration gives them.
 const UNORDERED_FIELDS: []u8 =
     "const P = struct {\n    a: i32,\n    b: i32,\n    c: i32,\n}\n\npub fn main() i32 {\n    let p = P { c: 3, a: 1, b: 2 }\n    p.a + p.b * 10 + p.c * 3\n}\n"
 
-test "a struct literal written out of declaration order builds" (env: &Env, dir: TempDir) {
-    let status = built_status(env, &dir, "unordered.charmi", UNORDERED_FIELDS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(30))?
-}
-
 // A bare `.Variant` takes the type of the other operand, on either side.
 const BARE_VARIANTS: []u8 =
     "const Color = enum { Red, Green }\n\nfn pick() Color { .Green }\n\npub fn main() i32 {\n    let c = pick()\n    let right = if c == .Green { 1 } else { 0 }\n    let left = if .Red != c { 2 } else { 0 }\n    right + left\n}\n"
-
-test "a bare variant beside an operand of an enum type is of that enum" (env: &Env, dir: TempDir) {
-    let status = built_status(env, &dir, "variants.charmi", BARE_VARIANTS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(3))?
-}
 
 // The build's facts fold in a `comptime if`: the target's features (x86-64 has `sse2`, aarch64 `neon`,
 // neither has the other's), and its architecture.
 const BUILD_FACTS: []u8 =
     "import std.target\n\npub fn main() i32 {\n    let features: i32 = comptime if target.has_feature(\"sse2\") or target.has_feature(\"neon\") { 4 } else { 0 }\n    let other: i32 = comptime if target.has_feature(\"sse2\") and target.has_feature(\"neon\") { 8 } else { 0 }\n    let arch: i32 = comptime if target.is_x86_64() or target.is_aarch64() { 1 } else { 0 }\n    features + other + arch\n}\n"
 
-test "the target's facts fold in a comptime if" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "facts.charmi", BUILD_FACTS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(5))?
-}
-
 // A `let` that destructures a linear struct consumes it, though every field is a wildcard.
 const LINEAR_WILDCARD: []u8 =
     "pub const Token = pub destructure linear struct {\n    unused: u8,\n}\n\nfn retire(t: Token) void {\n    let Token { unused: _ } = t\n}\n\npub fn main() i32 {\n    retire(Token { unused: 0 })\n    6\n}\n"
-
-test "a let destructuring a linear struct with wildcard fields consumes it" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let status = built_status(env, &dir, "linear_wild.charmi", LINEAR_WILDCARD)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(6))?
-}
 
 // A real-std `main(env: &Env) !void` writing through `env.stdout()`: the program reaches std's
 // intrinsics with a `comptime T: type` parameter (`sys.atomic_load`), the extern functions of a
@@ -421,24 +274,7 @@ const HELLO_STD: []u8 =
     "pub fn main(env: &Env) !void {\n    env.stdout().write_all(\"Hello\\n\")?\n}\n"
 
 test "a real-std main writes Hello to standard output" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let alloc = env.allocator()
-    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    libc.deinit()
-    let source = dir.join(alloc, "hello_std.charmi")?
-    defer source.deinit()
-    let out = dir.join(alloc, "hello-std-out")?
-    defer out.deinit()
-    env.fs().write_file(source.as_slice(), HELLO_STD)?
-    let built = Task {
-        mode: .Build,
-        file: source.as_slice(),
-        output: Some(out.as_slice()),
-        args: &[],
-        no_cache: Some(true)
-    }
-    testing.expect_eq(0u8, execute(env, &built))?
-    let got = env.spawner().output(alloc, &Command.init(&[out.as_slice()]))?
+    let got = build_and_run_output(env, &dir, "hello_std.charmi", HELLO_STD)?
     defer got.deinit()
     testing.expect(got.status == ExitStatus.Exited(0))?
     testing.expect(mem.eql(u8, got.stdout.as_slice(), "Hello\n"))?
@@ -448,24 +284,7 @@ const MAIN_ERROR_FORMAT: []u8 =
     "import std.io\nimport std.str.fmt\n\nconst AppErr = enum {\n    Bad(u32),\n    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {\n        match *self {\n            .Bad(n) => w.print(\"bad {}\", n),\n        }\n    }\n}\n\npub fn main(env: Env) AppErr!void {\n    env.finish()\n    Err(AppErr.Bad(7))\n}\n"
 
 test "a real-std main formats Format errors to stderr and exits 1" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let alloc = env.allocator()
-    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    libc.deinit()
-    let source = dir.join(alloc, "main_err_fmt.charmi")?
-    defer source.deinit()
-    let out = dir.join(alloc, "main-err-fmt-out")?
-    defer out.deinit()
-    env.fs().write_file(source.as_slice(), MAIN_ERROR_FORMAT)?
-    let built = Task {
-        mode: .Build,
-        file: source.as_slice(),
-        output: Some(out.as_slice()),
-        args: &[],
-        no_cache: Some(true),
-    }
-    testing.expect_eq(0u8, execute(env, &built))?
-    let got = env.spawner().output(alloc, &Command.init(&[out.as_slice()]))?
+    let got = build_and_run_output(env, &dir, "main_err_fmt.charmi", MAIN_ERROR_FORMAT)?
     defer got.deinit()
     testing.expect(got.status == ExitStatus.Exited(1))?
     testing.expect_eq([]u8, "error: bad 7\n", got.stderr.as_slice())?
@@ -476,24 +295,10 @@ test "a real-std main formats Format errors to stderr and exits 1" (env: &Env, d
 const PAYLOAD_ARGUMENTS: []u8 =
     "fn kind(comptime T: type) comptime_int {\n    comptime if T == u32 or T == u8 { return 1 }\n    comptime if kind(T.variants[0].payload) > 0 { return 7 }\n    0\n}\n\nfn one(comptime T: type) comptime_int { 1 }\n\nfn first(comptime T: type) comptime_int { one(T.variants[0].payload) }\n\npub fn main() i32 { kind(?u32) + first(?u8) }\n"
 
-test "a variant's payload type is a type argument" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "payload_arguments.charmi", PAYLOAD_ARGUMENTS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(8))?
-}
-
 // `row.annotation(A)` of `comptime for` rows: the arguments are positional, named, a flag by name and
 // left out (`None`, `false`); real std for `std.meta`'s rows.
 const ANNOTATIONS: []u8 =
     "@annotation\nconst rename = struct { text: []u8 }\n\n@annotation\nconst shape = struct { operands: u8, no_result: bool, note: ?[]u8 }\n\nconst Op = enum {\n    Add,\n    @rename(\"sext\") SignExtend,\n    @shape(2) Plain,\n    @shape(3, no_result) Store,\n    @shape(1, note = \"n\") Noted,\n}\n\nconst Wide = struct {\n    @rename(\"w\") pub x: u32,\n    pub y: u32,\n}\n\nfn pick(comptime v: Variant) i32 {\n    comptime {\n        let r = v.annotation(rename)\n        match r {\n            Some(a) => a.text.len.truncate(i32),\n            None => 0,\n        }\n    }\n}\n\nfn ops(comptime v: Variant) i32 {\n    comptime {\n        match v.annotation(shape) {\n            Some(s) => s.operands as i32 * 10 + (if s.no_result { 1 } else { 0 }) + (if s.note is Some(_) { 100 } else { 0 }),\n            None => 0,\n        }\n    }\n}\n\npub fn main() i32 {\n    var n: i32 = 0\n    comptime for v in Op.variants { n += pick(v) + ops(v) }\n    comptime for f in Wide.fields {\n        match f.annotation(rename) {\n            Some(a) => { n += a.text.len.truncate(i32) },\n            None => { n += 1000 },\n        }\n    }\n    n\n}\n"
-
-test "an annotation is read from a variant and a field row" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "annotations.charmi", ANNOTATIONS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(142))?
-}
 
 const ANNOTATIONS_EVAL: []u8 =
     "const BASE: u32 = 4\n\n@annotation\nconst cfg = struct {\n    val: ?i32 = None,\n    step: u32 = 40,\n    items: []u8 = &[],\n}\n\nconst S = struct {\n    @cfg(-2, items = &[10u8, 20u8]) pub a: u32,\n    @cfg(step = BASE + 1) pub b: u32,\n}\n\npub fn main() i32 {\n    var total: i32 = 0\n    comptime for f in S.fields {\n        if f.annotation(cfg) is Some(c) {\n            total += (c.val ?? 0) + c.step.truncate(i32) + c.items.len.truncate(i32)\n        }\n    }\n    total\n}\n"
@@ -514,114 +319,36 @@ test "annotation arguments evaluate non-literals and left-out fields take defaul
 const PAYLOAD_SETS: []u8 =
     "const E = enum { Bad, Os(i32) }\n\nfn f(n: i32) E!void {\n    if n > 0 { return Err(E.Os(n)) }\n}\n\nfn h(n: i32) !void { f(n)? }\n\nfn g(n: i32) !void { h(n)? }\n\nfn k(n: i32) !void { f(n) }\n\npub fn main() i32 {\n    let a: i32 = if g(0) is Err(_) { 1 } else { 0 }\n    let b: i32 = if g(3) is Err(_) { 10 } else { 0 }\n    let c: i32 = if k(0) is Err(_) { 1 } else { 0 }\n    let d: i32 = if k(7) is Err(_) { 100 } else { 0 }\n    a + b + c + d\n}\n"
 
-test "an error with a payload widens through inferred sets, a void result at a tail" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let status = built_status(env, &dir, "payload_sets.charmi", PAYLOAD_SETS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(110))?
-}
-
 // An integer constant inside the bounds of a `Range` is a value of it, as an argument and as an initialiser.
 const RANGE_CONSTANTS: []u8 =
     "fn base(b: Range(u32, 2, 37)) u32 { b as u32 }\npub fn main() i32 {\n    let x = base(10)\n    let y: Range(u8, 0, 4) = 3\n    if x == 10 and (y as u8) == 3 { 0 } else { 1 }\n}\n"
 
-test "an integer constant converts to a Range type that holds it" (env: &Env, dir: TempDir) {
-    let status = built_status(env, &dir, "range_constants.charmi", RANGE_CONSTANTS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(0))?
-}
-
 // A literal argument of a type function takes the parameter's type: `Box(5)` and `Box(5usize)` are one type.
 const TYPED_ARGUMENTS: []u8 =
     "fn Box(comptime K: usize) type {\n    struct { n: [K]u8 }\n}\nfn mk() Box(5) { Box(5usize) { n: [1, 2, 3, 4, 5] } }\nfn take(b: Box(5usize)) usize { b.n.len }\npub fn main() i32 {\n    if take(mk()) == 5 { 0 } else { 1 }\n}\n"
-
-test "an integer literal argument of a type function is converted to the parameter's type" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let status = built_status(env, &dir, "typed_arguments.charmi", TYPED_ARGUMENTS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(0))?
-}
 
 // A payload-free enum compares at compile time: `target.arch == .X86_64` is a tag comparison in
 // the interpreter.  The host of these tests is x86-64 (4) or aarch64 (2).
 const ARCH_COMPARE: []u8 =
     "import std.target\n\npub fn main() i32 {\n    let x86: i32 = comptime if target.arch == .X86_64 { 4 } else { 0 }\n    let arm: i32 = comptime if target.arch != .Aarch64 { 0 } else { 2 }\n    x86 + arm\n}\n"
 
-test "a compile-time comparison of the target's architecture runs" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "arch.charmi", ARCH_COMPARE)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(4))?
-}
-
-// A variant written through a module name (`target.TargetArch.X86_64`) is a value.
-const MODULE_VARIANT: []u8 =
-    "import std.target\n\npub fn main() i32 {\n    let arch = target.TargetArch.Aarch64\n    if arch == target.TargetArch.X86_64 { 1 } else { 7 }\n}\n"
-
-test "a variant written through a module name is a value" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "module_variant.charmi", MODULE_VARIANT)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(7))?
-}
-
 // A module constant in a pattern is compared, not bound: both arms are reachable and `B` is 2.
 const CONSTANT_PATTERNS: []u8 =
     "const A: u8 = 1\nconst B: u8 = 2\n\nfn pick(x: u8) i32 {\n    match x {\n        A => 10,\n        B => 20,\n        _ => 30,\n    }\n}\n\npub fn main() i32 {\n    pick(1) + pick(2) + pick(3) - 55\n}\n"
-
-test "a module constant in a match pattern is compared with the scrutinee" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let status = built_status(env, &dir, "constant_patterns.charmi", CONSTANT_PATTERNS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(5))?
-}
 
 // A constant of a `distinct` type in a pattern is compared, so the arm after it is reachable; a tuple
 // in an option is matched by its parts; `u64.MAX` as a receiver is a `u64`; `has` skips a derived `eql`.
 const DISTINCT_PATTERNS: []u8 =
     "const Slot = distinct(.niche) u32\nconst FIRST: Slot = 1\n\nfn rank(found: ?Slot) i32 {\n    match found {\n        Some(FIRST) => 10,\n        Some(_) => 20,\n        None => 30,\n    }\n}\n\nfn side(found: ?(u8, bool)) i32 {\n    match found {\n        Some((_, true)) => 1,\n        Some((_, false)) => 2,\n        None => 0,\n    }\n}\n\nfn mask(n: u32) u64 { u64.MAX.shl_wrapping(n) }\n\nconst Plain = struct { pub n: i32 }\n\nfn Probe(comptime T: type) type {\n    comptime if T.has(\"eql\") { @compile_error(\"a derived eql is no declared one\") }\n    return struct { pub x: T }\n}\n\nfn probed() i32 { let p = Probe(Plain) { x: Plain { n: 0 } } p.x.n }\n\npub fn main() i32 {\n    let low = mask(4) != 0 and mask(4) < u64.MAX\n    let sum = probed() + rank(Some(FIRST)) + rank(None) + side(Some((1, false))) + side(None)\n    if low { sum - 42 } else { 1 }\n}\n"
 
-test "distinct constants and options of tuples in patterns, a limit as a receiver" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let status = built_status(env, &dir, "distinct_patterns.charmi", DISTINCT_PATTERNS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(0))?
-}
-
 // A constant of a type function's type reads the function's arguments: `Self.N` is 5 for `Box(5)`.
 const TYPE_FUNCTION_CONSTANT: []u8 =
     "fn Box(comptime K: usize) type {\n    struct {\n        v: usize,\n        const Self = @This()\n        const N: usize = K\n        pub fn run(self: &Self) usize { self.v + Self.N }\n    }\n}\n\npub fn main() i32 {\n    let b = Box(5usize) { v: 2 }\n    b.run().truncate(i32)\n}\n"
-
-test "a constant of a type function's type reads the function's arguments" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let status = built_status(env, &dir, "type_function_constant.charmi", TYPE_FUNCTION_CONSTANT)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(7))?
-}
 
 // `@field` takes a name computed at compile time, and a field of a `comptime for` variable is a
 // compile-time value: the fields' values (3 + 4) and the steps' constants (5 + 6) add up to 18.
 const COMPUTED_FIELD_NAMES: []u8 =
     "const Pair = struct { a: u32, b: u32 }\nconst Step = struct { k: u32 }\nconst STEPS: [2]Step = [Step { k: 5 }, Step { k: 6 }]\n\nfn add(comptime n: u32, total: u32) u32 { total + n }\n\nfn sum(comptime T: type, v: &T) u32 {\n    var total: u32 = 0\n    comptime for f in T.fields { total += @field(*v, f.name) }\n    comptime for s in STEPS { total = add(s.k, total) }\n    total\n}\n\npub fn main() i32 {\n    let p = Pair { a: 3, b: 4 }\n    (sum(Pair, &p) - 11).truncate(i32)\n}\n"
-
-test "a computed @field name and a field of a comptime for variable are compile-time" (
-    env: &Env,
-    dir: TempDir,
-) {
-    let status = built_status(env, &dir, "computed_fields.charmi", COMPUTED_FIELD_NAMES)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(7))?
-}
 
 test "check resolves an item imported under an alias" (env: &Env, dir: TempDir) {
     let alloc = env.allocator()
@@ -669,38 +396,17 @@ test "a module constant is a value in a macro's argument" (env: &Env, dir: TempD
 const COMPTIME_VIEW: []u8 =
     "const Counter = interface {\n    fn size(self: &Self) i32\n}\nconst Tally = struct {\n    n: i32,\n    pub fn size(self: &Tally) i32 { self.n }\n}\nfn read(c: dyn &Counter) i32 { c.size() }\nfn through() i32 {\n    let t = Tally { n: 7 }\n    read(&t)\n}\npub fn main() i32 {\n    let n: i32 = comptime through()\n    n\n}\n"
 
-test "a view made by compile-time code calls the method of its type" (env: &Env, dir: TempDir) {
-    let status = built_status(env, &dir, "comptime_view.charmi", COMPTIME_VIEW)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(7))?
-}
-
 // A closure literal for a parameter typed by a closure bound takes the bound's parameter types.
 const CLOSURE_BOUND: []u8 =
     "const S = struct {\n    w: u64,\n    fn combine(self: &mut S, comptime Op: fn(u64, u64) u64, op: Op) void {\n        self.w = op(self.w, 1)\n    }\n    pub fn go(self: &mut S) void { self.combine(fn (a, b) { a | b }) }\n}\npub fn main() void {\n    var s = S { w: 0 }\n    s.go()\n}\n"
-
-test "a closure literal takes its parameter types from the closure bound of its parameter" (
-    env: &Env,
-    dir: TempDir,
-) {
-    testing.expect_eq(0u8, check_status(env, &dir, "closure_bound.charmi", CLOSURE_BOUND)?)?
-}
 
 // A `_` closure parameter declares no name.
 const CLOSURE_WILDCARD: []u8 =
     "fn apply(comptime Op: fn(u64, u64) u64, op: Op) u64 { op(1, 2) }\npub fn main() void {\n    let n = apply(fn (_, theirs) { theirs })\n    _ = n\n}\n"
 
-test "a closure parameter named _ is accepted" (env: &Env, dir: TempDir) {
-    testing.expect_eq(0u8, check_status(env, &dir, "closure_wildcard.charmi", CLOSURE_WILDCARD)?)?
-}
-
 // A `let` pattern with a written type: the value is converted to it.
 const TYPED_LET_PATTERN: []u8 =
     "fn pair() (u8, u8) { (1, 2) }\npub fn main() i32 {\n    let (a, b): (u8, u8) = pair()\n    let (c, d): (u16, u16) = (3, 4)\n    (a as i32) + (b as i32) + (c as i32) + (d as i32) - 10\n}\n"
-
-test "a let pattern with a written type takes its value as that type" (env: &Env, dir: TempDir) {
-    testing.expect_eq(0u8, check_status(env, &dir, "typed_let_pattern.charmi", TYPED_LET_PATTERN)?)?
-}
 
 // A function with an inferred error set whose result holds a standard-library type: the cover of
 // the pool that evaluates the type function must not ask for the set of the signature being read.
@@ -719,39 +425,47 @@ test "an inferred error set with a std type in the result does not close a cycle
 const INTERFACE_FROM_FN: []u8 =
     "fn Lat() type {\n    return interface {\n        fn bottom(self: &mut Self) u8\n    }\n}\nconst C = struct {\n    a: u8,\n    pub fn bottom(self: &mut C) u8 { self.a }\n}\nfn gen(comptime P: Lat(), p: &mut P) u8 { p.bottom() }\npub fn main() void {\n    var c = C { a: 1 }\n    _ = gen(C, &mut c)\n}\n"
 
-test "an interface returned by a type function bounds a type parameter" (env: &Env, dir: TempDir) {
-    testing.expect_eq(0u8, check_status(env, &dir, "interface_fn.charmi", INTERFACE_FROM_FN)?)?
-}
-
 // A test file whose expectations return a linear `TestError`: `?` widens it into the test's
 // inferred set, and the test entry consumes the outcome (the analyses accept both).
 const LINEAR_TESTS: []u8 =
     "import std.testing\n\ntest \"expect\" {\n    testing.expect(true)?\n}\n\ntest \"expect_eq\" {\n    testing.expect_eq(i32, 3, 3)?\n}\n"
 
-test "charmc test builds a file whose expectations widen a linear error with ?" (
+fn build_test_table(
     env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    dir: &TempDir,
+    src_name: []u8,
+    out_name: []u8,
+    cache_dir: ?[]u8,
+) !List(u8) {
+    require_std_libc(env)?
     let alloc = env.allocator()
-    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    libc.deinit()
-    let source = dir.join(alloc, "linear_tests.charmi")?
+    let source = write_file_at(env, dir, src_name, LINEAR_TESTS)?
     defer source.deinit()
-    let out = dir.join(alloc, "linear-tests-out")?
+    let out = dir.join(alloc, out_name)?
     defer out.deinit()
-    env.fs().write_file(source.as_slice(), LINEAR_TESTS)?
     let built = Task {
         mode: .Test,
         file: source.as_slice(),
         output: Some(out.as_slice()),
         args: &[],
-        no_cache: Some(true)
+        cache_dir,
+        no_cache: Some(cache_dir is None),
     }
     testing.expect_eq(0u8, execute(env, &built))?
-    let table = dir.join(alloc, "linear-tests-out.tests")?
+    var table_name = List(u8).init(alloc)
+    defer table_name.deinit()
+    table_name.extend_from_slice(out_name)?
+    table_name.extend_from_slice(".tests")?
+    dir.join(alloc, table_name.as_slice())
+}
+
+test "charmc test builds a file whose expectations widen a linear error with ?" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let table = build_test_table(env, &dir, "linear_tests.charmi", "linear-tests-out", None)?
     defer table.deinit()
-    let names = env.fs().read_file(alloc, table.as_slice())?
+    let names = env.fs().read_file(env.allocator(), table.as_slice())?
     defer names.deinit()
     testing.expect(mem.index_of_slice(u8, names.as_slice(), "expect_eq") is Some(_))?
 }
@@ -760,19 +474,22 @@ test "charmc test builds a file whose expectations widen a linear error with ?" 
 // lowering that follows it (a missing or wrong `CHARMI_STDLIB` is this case for `std`).
 // A second test build under a warm cache still writes the table the test run reads.
 test "charmc test builds a table under a warm cache" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
     let alloc = env.allocator()
-    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    libc.deinit()
+    let cache = dir.join(alloc, "cache")?
+    defer cache.deinit()
+    let table = build_test_table(
+        env,
+        &dir,
+        "warm_tests.charmi",
+        "warm-tests-out",
+        Some(cache.as_slice()),
+    )?
+    defer table.deinit()
+    env.fs().remove_file(table.as_slice())?
     let source = dir.join(alloc, "warm_tests.charmi")?
     defer source.deinit()
     let out = dir.join(alloc, "warm-tests-out")?
     defer out.deinit()
-    let cache = dir.join(alloc, "cache")?
-    defer cache.deinit()
-    let table = dir.join(alloc, "warm-tests-out.tests")?
-    defer table.deinit()
-    env.fs().write_file(source.as_slice(), LINEAR_TESTS)?
     let built = Task {
         mode: .Test,
         file: source.as_slice(),
@@ -782,7 +499,6 @@ test "charmc test builds a table under a warm cache" (env: &Env, dir: TempDir) {
         no_cache: Some(false),
     }
     testing.expect_eq(0u8, execute(env, &built))?
-    env.fs().remove_file(table.as_slice())?
     testing.expect_eq(0u8, execute(env, &built))?
     testing.expect(env.fs().exists(table.as_slice()))?
 }
@@ -855,54 +571,14 @@ test "charmc test names a missing path (status 1) and a directory with no file o
 const TYPE_FUNCTION_VARIANT: []u8 =
     "fn Step(comptime X: type) type {\n    return enum { Item(X), Done }\n}\nfn pick(n: u32) Step(u32) {\n    Step(u32).Item(n)\n}\npub fn main() void {}\n"
 
-test "check builds a variant named through a type function's call" (env: &Env, dir: TempDir) {
-    let alloc = env.allocator()
-    let source = dir.join(alloc, "variant.charmi")?
-    defer source.deinit()
-    env.fs().write_file(source.as_slice(), TYPE_FUNCTION_VARIANT)?
-    let task = Task {
-        mode: .Check,
-        file: source.as_slice(),
-        output: None,
-        args: &[],
-        no_cache: Some(true)
-    }
-    testing.expect_eq(0u8, execute(env, &task))?
-}
-
 // A closure has no cases: a pattern that binds one is irrefutable, not unreachable.
 const CLOSURE_IN_PATTERN: []u8 =
     "fn go(comptime F: type, f: F) u8 {\n    let (a, g) = (1u8, f)\n    _ = g\n    a\n}\npub fn main() void {\n    _ = go(fn () void { })\n}\n"
-
-test "check accepts a tuple pattern that binds a closure" (env: &Env, dir: TempDir) {
-    let alloc = env.allocator()
-    let source = dir.join(alloc, "closure_pattern.charmi")?
-    defer source.deinit()
-    env.fs().write_file(source.as_slice(), CLOSURE_IN_PATTERN)?
-    let task = Task {
-        mode: .Check,
-        file: source.as_slice(),
-        output: None,
-        args: &[],
-        no_cache: Some(true)
-    }
-    testing.expect_eq(0u8, execute(env, &task))?
-}
 
 // The process allocator reaches std.sys's futex, a `match target.os` of which only the taken arm is lowered,
 // so the other systems' symbols are never linked.
 const PROCESS_ALLOCATOR: []u8 =
     "pub fn main(env: &Env) !void {\n    let alloc = env.allocator()\n    let _ = alloc\n}\n"
-
-test "a match on target.os lowers only the taken arm, so the other systems' symbols are not linked" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "process_allocator.charmi", PROCESS_ALLOCATOR)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(0))?
-}
 
 // An integer limit with nothing to adapt to keeps its type, and a closure given for a `fn(A) _` bound
 // takes the bound's parameter types, its result being the closure's own (`B.result`).
@@ -931,13 +607,6 @@ test "a limit keeps its integer type and a closure bound with an inferred result
 const METHOD_BOUND: []u8 =
     "const Env = interface {\n    fn name(self: &Self) u8\n}\nconst S = struct {\n    a: u8,\n    pub fn warn(self: &S, comptime E: Env) u8 { 1 }\n}\npub fn main() void {}\n"
 
-test "a method with a receiver and an interface-bounded parameter checks" (
-    env: &Env,
-    dir: TempDir,
-) {
-    testing.expect_eq(0u8, check_status(env, &dir, "method_bound.charmi", METHOD_BOUND)?)?
-}
-
 // One program of the shapes the standard library's fixtures need to run: a constant slice indexed by
 // a masked value, a slice's pointer beside `get_mut`, a type function's static member that names its
 // parameter, a linear result passed on through an inferred error set, `Some({})`, an integer into a
@@ -946,25 +615,7 @@ const FIXTURE_SHAPES: []u8 =
     "const HEX: []u8 = \"0123456789abcdef\"\nconst Bad = enum { Bad }\nconst Held = linear struct {\n    n: u64,\n\n    fn take(self: Held) u64 {\n        let Held { n } = self\n        n\n    }\n}\nconst Level = struct { n: Range(u32, 0, 1000) }\n\nfn B(comptime T: type) type {\n    return struct {\n        n: usize,\n\n        fn fits(n: usize) bool { n < T.size * 4 }\n\n        fn grow(self: &mut Self, n: usize) bool {\n            self.n = n\n            Self.fits(n)\n        }\n    }\n}\n\nfn rewrap(comptime T: type, r: Bad!T) Bad!T {\n    match r {\n        Ok(v) => Ok(v),\n        Err(e) => Err(e),\n    }\n}\n\nfn make(n: u64) !Held {\n    if n > 5 { return Err(Bad.Bad) }\n    Ok(Held { n })\n}\n\nfn pass(n: u64) !Held {\n    let r = make(n)\n    r\n}\n\nfn digit(v: u64) u8 { HEX[(v & 15) as usize] }\n\nfn zero_after(path: []u8, buf: []mut u8) i32 {\n    if path.len >= buf.len { return 1 }\n    match buf.get_mut(path.len) {\n        Some(p) => { *p = 0 },\n        None => return 2,\n    }\n    let start = buf.ptr as *u8\n    if start != start { return 3 }\n    0\n}\n\nfn level(n: u32) ?Level {\n    if n < 1000 { return Some(Level { n: n }) }\n    None\n}\n\nfn nothing() ?void { Some({}) }\n\npub fn main() i32 {\n    var code: i32 = 0\n    var bytes: [8]u8 = [0u8] ** 8\n    if digit(11) != b'b' { code += 1 }\n    if zero_after(\"ab\", &mut bytes) != 0 { code += 2 }\n    var b = B(u32) { n: 0 }\n    if not b.grow(5) { code += 4 }\n    if level(5) is None { code += 8 }\n    if nothing() is None { code += 16 }\n    if rewrap(void, Ok()) is Err(_) { code += 32 }\n    match pass(3) {\n        Ok(h) => { if h.take() != 3 { code += 64 } },\n        Err(_) => { code += 128 },\n    }\n    code\n}\n"
 
 test "the shapes the standard library fixtures use build and run" (env: &Env, dir: TempDir) {
-    let alloc = env.allocator()
-    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    libc.deinit()
-    let source = dir.join(alloc, "shapes.charmi")?
-    defer source.deinit()
-    env.fs().write_file(source.as_slice(), FIXTURE_SHAPES)?
-    testing.expect(
-        execute(
-            env,
-            &Task {
-                mode: .Run,
-                file: source.as_slice(),
-                output: None,
-                args: &[],
-                no_cache: Some(true)
-            },
-        ) ==
-            0,
-    )?
+    expect_run_zero(env, &dir, "shapes.charmi", FIXTURE_SHAPES)?
 }
 
 // `==` of an option, a struct, an enum with payloads, a tuple and an option of a slice, part by part.
@@ -972,25 +623,7 @@ const PART_EQUALITY: []u8 =
     "const P = struct { a: u32, b: ?u8 }\nconst E = enum { A, B(u32), C(u8, bool) }\nfn eq_opt(a: ?u32, b: ?u32) bool { a == b }\nfn ne_opt(a: ?u32, b: ?u32) bool { a != b }\nfn eq_p(a: P, b: P) bool { a == b }\nfn eq_e(a: E, b: E) bool { a == b }\nfn eq_t(a: (u32, ?u8), b: (u32, ?u8)) bool { a == b }\nfn eq_s(a: ?[]u8, b: ?[]u8) bool { a == b }\npub fn main() i32 {\n    var c: i32 = 0\n    if not eq_opt(Some(1), Some(1)) { c += 1 }\n    if eq_opt(Some(1), Some(2)) { c += 2 }\n    if eq_opt(Some(1), None) { c += 4 }\n    if not eq_opt(None, None) { c += 8 }\n    if not ne_opt(Some(1), None) { c += 16 }\n    if not eq_p(P { a: 1, b: Some(2) }, P { a: 1, b: Some(2) }) { c += 32 }\n    if eq_p(P { a: 1, b: Some(2) }, P { a: 1, b: None }) { c += 64 }\n    if not eq_e(E.C(1, true), E.C(1, true)) { c += 128 }\n    if eq_e(E.C(1, true), E.C(1, false)) { c += 256 }\n    if eq_e(E.B(1), E.A) { c += 512 }\n    if not eq_t((1, Some(2)), (1, Some(2))) { c += 1024 }\n    if not eq_s(Some(\"ab\"), Some(\"ab\")) { c += 2048 }\n    if eq_s(Some(\"ab\"), Some(\"ac\")) { c += 4096 }\n    c\n}\n"
 
 test "values made of parts compare part by part" (env: &Env, dir: TempDir) {
-    let alloc = env.allocator()
-    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    libc.deinit()
-    let source = dir.join(alloc, "equality.charmi")?
-    defer source.deinit()
-    env.fs().write_file(source.as_slice(), PART_EQUALITY)?
-    testing.expect(
-        execute(
-            env,
-            &Task {
-                mode: .Run,
-                file: source.as_slice(),
-                output: None,
-                args: &[],
-                no_cache: Some(true)
-            },
-        ) ==
-            0,
-    )?
+    expect_run_zero(env, &dir, "equality.charmi", PART_EQUALITY)?
 }
 
 // A macro in a generic method writes types over its arguments (`@type_of(name)`); the checker
@@ -1009,40 +642,17 @@ test "a macro that formats a run-time argument checks inside a generic method" (
 const MATCH_LITERAL_ARM: []u8 =
     "fn pick(p: bool, x: u8) u64 {\n    let a = match p {\n        false => 0,\n        true => x as u64,\n    }\n    a\n}\n\npub fn main() void { _ = pick(true, 1) }\n"
 
-test "a literal match arm takes the type of the other arm in a let" (env: &Env, dir: TempDir) {
-    testing.expect_eq(0u8, check_status(env, &dir, "arm.charmi", MATCH_LITERAL_ARM)?)?
-}
-
 const RANGE_TRY_FROM: []u8 =
     "const COUNT: usize = 4\n\npub fn main() void {\n    for n in 0..COUNT {\n        let _x = u8.try_from(n)\n    }\n}\n"
-
-test "try_from converts a loop index over a constant range" (env: &Env, dir: TempDir) {
-    testing.expect_eq(0u8, check_status(env, &dir, "range.charmi", RANGE_TRY_FROM)?)?
-}
 
 const SLICE_MUT: []u8 =
     "pub fn main() void {\n    var bytes = [1u8, 2, 3]\n    let view: []mut u8 = &mut bytes\n    if view.slice_mut(1, 3) is Some(tail) and tail.len > 0 { tail[0] = 9 }\n}\n"
 
-test "slice_mut views a range of a mutable slice" (env: &Env, dir: TempDir) {
-    testing.expect_eq(0u8, check_status(env, &dir, "slice_mut.charmi", SLICE_MUT)?)?
-}
-
 const CHECK_BORROW_CONFLICT: []u8 =
     "pub fn main() void {\n    var x: i32 = 1\n    let r = &mut x\n    let y = x\n    *r = y\n}\n"
 
-test "check reports borrow conflicts" (env: &Env, dir: TempDir) {
-    testing.expect_eq(
-        1u8,
-        check_status(env, &dir, "borrow_conflict.charmi", CHECK_BORROW_CONFLICT)?,
-    )?
-}
-
 const CHECK_RECURSION: []u8 =
     "fn fact(n: u32) u32 {\n    if n == 0 { return 1 }\n    n * fact(n - 1)\n}\npub fn main() void {\n    _ = fact(4)\n}\n"
-
-test "check reports safe recursion as P0201" (env: &Env, dir: TempDir) {
-    testing.expect_eq(1u8, check_status(env, &dir, "safe_recursion.charmi", CHECK_RECURSION)?)?
-}
 
 const DYN_WRITER_PRINT: []u8 =
     "import std.io\nfn write_it(w: dyn io.Writer) void {\n    let _ = w.print(\"n={}\\n\", 42)\n}\npub fn main(env: &Env) void {\n    var out = env.stdout()\n    write_it(dyn io.Writer(&mut out))\n}\n"
@@ -1074,59 +684,18 @@ const STRUCT_ARGUMENT: []u8 =
 const FUNCTION_LINEAR: []u8 =
     "import std.collections.List\nimport std.heap\nimport std.process\n\nfn Cell(comptime T: type) type {\n    return linear struct { v: T }\n}\n\nconst Owner = linear struct { l: List(u8) }\n\ncomptime {\n    if not Cell(u8).linear { @compile_error(\"Cell is free\") }\n}\n\npub fn main() void {\n    comptime {\n        if not List(u8).send or not List(u8).sync { @compile_error(\"List is not Send and Sync\") }\n    }\n    let alloc = heap.page()\n    defer var owner = Owner { l: List(u8).init(alloc) }\n    process.exit(3)\n}\n"
 
-test "a type function's linear struct is linear and derives its release" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "linear.charmi", FUNCTION_LINEAR)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(3))?
-}
-
 const RUNTIME_REFLECT_AND_VARARGS: []u8 =
     "extern \"c\" { fn snprintf(buf: *mut u8, n: usize, fmt: *u8, ...) i32 }\nconst Pair = @repr(c) struct { a: u32, b: u32 }\nconst Kind = enum { One, Two }\npub fn main() i32 {\n    var buf: [16]u8 = [0u8] ** 16\n    let _ = unsafe { snprintf(&mut buf[0] as *mut u8, 16, \"%d\".ptr, 4) }\n    let off = Pair.fields[1].offset\n    let tag = Kind.variants[1].tag\n    (off + tag + (buf[0] - b'0') as usize).truncate(i32)\n}\n"
-
-test "runtime reflection fields and variadic integer literals compile and run" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "reflect_varargs.charmi", RUNTIME_REFLECT_AND_VARARGS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(9))?
-}
 
 // A shorthand `.Name` is checked against the instance's parameter, and `has` and `satisfies` answer
 // for a type constant reached through a compile-time parameter.
 const UNTYPED_ARGUMENTS: []u8 =
     "import std.collections.List\nimport std.mem.Allocator\nimport std.heap\nimport std.process\n\nconst Step = enum(u8) { Deref, Borrow }\nconst Hashable = interface { fn hash(self: &Self) u64 }\nfn Id(comptime T: type) type {\n    return struct { x: T, pub fn hash(self: &Self) u64 { self.x as u64 } }\n}\n\nfn Query() type {\n    return struct { pub const Key = Id(u8) }\n}\n\nfn check(comptime Q: type) void {\n    comptime {\n        if not Q.Key.satisfies(Hashable) { @compile_error(\"no hash\") }\n    }\n}\n\nfn steps(alloc: Allocator, n: ?u32) !?u32 {\n    var list = List(Step).init(alloc)\n    defer list.deinit()\n    list.push(.Deref)?\n    let held = if n is Some(k) { Some(k) } else { None }\n    Ok(held)\n}\n\npub fn main() void {\n    check(Query())\n    _ = steps(heap.page(), None)\n    process.exit(4)\n}\n"
 
-test "a shorthand argument, an else None and a type constant's satisfies check" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "untyped.charmi", UNTYPED_ARGUMENTS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(4))?
-}
-
 // A closure bound left out beside written type arguments: `run(bytes, T, closure)` for
 // `comptime bytes, comptime T, comptime F: fn(&J) T, f: F`.
 const BOUND_LEFT_OUT: []u8 =
     "import std.process\n\nconst J = struct { n: u32 }\n\nfn run(comptime bytes: usize, comptime T: type, comptime F: fn(&J) T, f: F, j: &J) T {\n    f(j)\n}\n\npub fn main() void {\n    let j = J { n: 1 }\n    let k: u32 = 4\n    let r = run(8, u32, fn |k| (job) u32 { job.n + k }, &j)\n    process.exit(r.truncate(u8))\n}\n"
-
-test "a closure bound is left out beside explicit type arguments" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "bound_out.charmi", BOUND_LEFT_OUT)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(5))?
-}
-
-test "a struct literal is a compile-time argument" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "struct_arg.charmi", STRUCT_ARGUMENT)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(2))?
-}
 
 // A documented enum printed with `{}`: the format check reads each variant's `///` text.
 const FMT_DOCUMENTED_ENUM: []u8 =
@@ -1137,84 +706,26 @@ const FMT_DOCUMENTED_ENUM: []u8 =
 const META_TEXT: []u8 =
     "import std.meta.text\nimport std.process\n\nconst Point = struct { x: u8 }\n\nconst SHOWN: []u8 = text.fmt(\"{}:{:>4}|{:02x}|{}\", (text.name(?Point), 7, 10, text.concat(\"a\", \"b\")))\n\npub fn main(env: &Env) void {\n    comptime if SHOWN.len != 17 { @compile_error(text.fmt(\"got {}\", SHOWN)) }\n    var items = List(u8).init(env.allocator())\n    items.deinit()\n    process.exit(5)\n}\n"
 
-test "std.meta.text builds names and formatted text at compile time" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "meta_text.charmi", META_TEXT)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(5))?
-}
-
-test "a documented enum prints with {}, and variant and field docs reach reflection" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "documented.charmi", FMT_DOCUMENTED_ENUM)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(7))?
-}
-
 // A derived release is a function: it destructures the struct and releases the linear fields, one of which exits.
 const DERIVED_RELEASE: []u8 =
     "import std.process\n\nconst Inner = linear struct {\n    n: u8,\n\n    fn deinit(self: Inner) void {\n        let Inner { n } = self\n        process.exit(n)\n    }\n}\n\nconst Outer = linear struct { a: u8, inner: Inner }\n\npub fn main() void {\n    let outer = Outer { a: 1, inner: Inner { n: 5 } }\n    outer.deinit()\n    process.exit(9)\n}\n"
-
-test "a derived release destructures the struct and releases its linear fields" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "derived.charmi", DERIVED_RELEASE)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(5))?
-}
 
 // `T.decls` rows carry the name, `is_method` and the `fn` type, whose `params` and `result` are read.
 const DECLS_ROWS: []u8 =
     "import std.mem\nimport std.process\n\nconst A = struct {\n    pub fn close(self: A) void { _ = self }\n}\n\nconst B = struct {\n    pub fn close(self: &B) void { _ = self }\n}\n\nconst C = struct { x: u8 }\n\nfn Boxed(comptime T: type) type {\n    return linear struct {\n        v: T,\n\n        pub fn close(self: Self) void {\n            let Self { v: _ } = self\n        }\n    }\n}\n\npub fn main() void {\n    comptime {\n        if not mem.has_close(A) or not mem.has_close(Boxed(u8)) { @compile_error(\"A and Boxed have a close\") }\n        if mem.has_close(B) or mem.has_close(C) { @compile_error(\"only A has a close\") }\n    }\n    process.exit(7)\n}\n"
 
-test "T.decls lists a type's functions with their fn types" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "decls.charmi", DECLS_ROWS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(7))?
-}
-
 // A type function's owning struct has a derived release too, and an option field of a linear type is released when `Some`.
 const DERIVED_FUNCTION_RELEASE: []u8 =
     "import std.collections.List\nimport std.heap\nimport std.process\n\nfn Cell(comptime T: type) type {\n    return linear struct { v: T, n: ?List(u8) }\n}\n\nconst Pair = linear struct { a: Cell(List(u8)), b: List(u32) }\n\npub fn main() void {\n    let alloc = heap.page()\n    let p = Pair { a: Cell(List(u8)) { v: List(u8).init(alloc), n: None }, b: List(u32).init(alloc) }\n    p.deinit()\n    let c = Cell(List(u8)) { v: List(u8).init(alloc), n: Some(List(u8).init(alloc)) }\n    c.deinit()\n    process.exit(4)\n}\n"
-
-test "a derived release of a type function's struct is called with its fields released" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "derived_function.charmi", DERIVED_FUNCTION_RELEASE)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(4))?
-}
 
 // A loop over a sequence of linear elements lends each one.
 const LINEAR_ITEMS: []u8 =
     "import std.collections.List\nimport std.heap\nconst R = linear struct {\n    n: u32,\n    pub const DISPOSABLE = true\n    pub fn deinit(self: R) void {\n        let R { n } = self\n        _ = n\n    }\n}\nconst H = struct {\n    roots: List(R),\n    pub fn total(self: &Self) u32 {\n        var t: u32 = 0\n        for r in &self.roots { t += r.n }\n        t\n    }\n}\npub fn main() i32 {\n    var l = List(R).init(heap.page())\n    match l.try_push(R { n: 4 }) { Ok(_) => {}, Err((_, r)) => r.deinit() }\n    let h = H { roots: l }\n    let t = h.total()\n    let H { roots } = h\n    roots.deinit()\n    t.truncate(i32)\n}\n"
 
-test "a loop over linear elements lends them" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "linear_items.charmi", LINEAR_ITEMS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(4))?
-}
-
 // The range analysis reads the summary of a callee: `xs.len()` is the length of `xs`, so the loop's
 // index is proven below it (without the summary it is P0001).
 const LEN_SUMMARY: []u8 =
     "import std.collections.List\nimport std.heap\n\nfn total(xs: &List(u32)) u32 {\n    var t: u32 = 0\n    for i in 0..xs.len() { t += xs[i] }\n    t\n}\n\npub fn main() i32 {\n    var l = List(u32).init(heap.page())\n    defer l.deinit()\n    _ = l.try_push(5)\n    total(&l).truncate(i32)\n}\n"
-
-test "a callee's summary proves a loop over 0..xs.len() in range" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "len_summary.charmi", LEN_SUMMARY)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(5))?
-}
 
 // Forms that std and charmc2 use: bare variants beside typed ones (tuples, an `else` arm, a
 // method argument, a leftover type parameter), an `if` as an index, tuples of strings of
@@ -1222,62 +733,13 @@ test "a callee's summary proves a loop over 0..xs.len() in range" (env: &Env, di
 const SWEEP_FORMS: []u8 =
     "import std.collections.List\nimport std.heap\nimport std.str\n\nconst K = enum { A, B(u32) }\nconst Part = enum { Token(u32), Gap }\nconst Box = struct {\n    v: ?Part,\n    pub fn put(self: &mut Self, x: Part) void { self.v = Some(x) }\n}\n\nfn each(comptime F: fn(u32) u32, f: F) u32 { var g = f g(1) }\nfn run(s: K, comptime F: type, body: F) u32 {\n    var b = body\n    match s { .A => b(1), .B(n) => b(n) }\n}\nfn kind(n: u32) K { if n == 0 { K.A } else { K.B(n) } }\nfn sum(s: []u32) u32 { var t: u32 = 0 for x in s { t += x } t }\nfn via(xs: &List(u32)) u32 { sum(&xs) }\n\npub fn main() i32 {\n    var out: u32 = 0\n    // a tuple with a bare variant beside a typed one\n    let pairs = [(K.A, 1u32), (.B(2), 2)]\n    for (k, n) in pairs { out += n _ = k }\n    // an `if` as an index; a bare variant in an `else` arm\n    let own = \"abc\"\n    out += (own.slice(0, if out > 1 { 2 } else { 0 }) ?? \"\").len.truncate(u32)\n    let k2 = if out > 100 { kind(1) } else { .A }\n    _ = k2\n    // tuples of strings of different lengths\n    let names = [(\"a\", \"bb\"), (\"ccc\", \"d\")]\n    for (a, b) in names { out += a.len.truncate(u32) + b.len.truncate(u32) }\n    // a bare variant with a payload for a method\n    var bx = Box { v: None }\n    bx.put(.Token(7))\n    // a type parameter left out beside a bare variant\n    out += run(.B(3), fn (n: u32) u32 { n + 1 })\n    // a captured name given to a macro in a closure\n    let word = \"hey\"\n    out += each(fn |word| (d) {\n        let s = str.fmt(\"{}\", word)\n        d + 1\n    })\n    var l = List(u32).init(heap.page())\n    defer l.deinit()\n    _ = l.try_push(5)\n    out += via(&l)\n    out.truncate(i32)\n}\n"
 
-test "forms the sweep of charmc2's own sources needs compile and run" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "sweep_forms.charmi", SWEEP_FORMS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(23))?
-}
-
 // `build_variant(v)` and `build_variant(v, payload)` make the enum value of a variant row.
 const BUILD_VARIANT: []u8 =
     "import std.meta.build.build_variant\n\nconst E = enum { A, B(u32), C }\n\nfn make(word: []u8) ?E {\n    comptime for v in E.variants {\n        if word == v.name {\n            return comptime if v.has_payload { Some(build_variant(v, 5u32)) } else { Some(build_variant(v)) }\n        }\n    }\n    None\n}\n\npub fn main() i32 {\n    let b = make(\"B\") ?? E.C\n    let c = make(\"C\") ?? E.A\n    let n = match b { E.B(n) => n, _ => 0 }\n    let m = match c { E.C => 10u32, _ => 0 }\n    (n + m).truncate(i32)\n}\n"
 
-test "build_variant makes a value of the variant a row names" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "build_variant.charmi", BUILD_VARIANT)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(15))?
-}
-
-// An untyped `if` argument takes the type its member parameter has.
-const IF_ARGUMENT: []u8 =
-    "import std.sync.Atomic\n\nfn flag() bool { true }\n\npub fn main() i32 {\n    let a = Atomic(u32).init(0)\n    defer a.deinit()\n    a.store(if flag() { 7 } else { 0 }, .SeqCst)\n    a.load(.SeqCst).truncate(i32)\n}\n"
-
-test "an untyped `if` argument takes the type its member parameter has" (env: &Env, dir: TempDir) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "if_argument.charmi", IF_ARGUMENT)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(7))?
-}
-
-// A struct whose linear field releases through `close` derives its release.
-const CLOSE_FIELD: []u8 =
-    "import std.fiber\nimport std.mem\n\nconst Holder = linear struct { s: ?fiber.Scheduler }\n\npub fn main() i32 {\n    if mem.disposable(Holder) { 7 } else { 0 }\n}\n"
-
-test "a struct whose linear field releases through `close` derives its release" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "close_field.charmi", CLOSE_FIELD)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(7))?
-}
-
 // A struct not declared `linear` that holds a linear field derives its release too (4.9), so `defer var` releases it.
 const DERIVED_UNDECLARED: []u8 =
     "const Token = linear struct {\n    n: u32,\n\n    fn deinit(self: Token) void {\n        let Token { n: _ } = self\n    }\n}\n\nconst Holder = struct { t: Token, n: u32 }\n\npub fn main() i32 {\n    defer var h = Holder { t: Token { n: 1 }, n: 5 }\n    if h.n == 5 { 5 } else { 1 }\n}\n"
-
-test "a struct holding a linear field derives its release without being declared linear" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "derived.charmi", DERIVED_UNDECLARED)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(5))?
-}
 
 // Regression: `&CONST[i]` borrows frozen read-only data (not a stack copy), runtime `E.variants.len`
 // folds without freezing `[]std.meta.Variant`, two-pass `match` resolves an awaiting `None` first
@@ -1285,14 +747,11 @@ test "a struct holding a linear field derives its release without being declared
 const STAGE1_REGRESSIONS: []u8 =
     "const Row = struct { name: []u8, code: i32 }\nconst ROWS: [2]Row = [Row { name: \"first\", code: 3 }, Row { name: \"second\", code: 7 }]\nconst Tag = enum(u8) { A, B, C }\n\nfn row_of(i: usize) &Row { &ROWS[i % ROWS.len] }\n\nfn opt_void(ok: bool) ?void { if ok { Some() } else { None } }\n\nfn pick(flag: bool) ?i32 {\n    match flag {\n        false => None,\n        true => Some(4),\n    }\n}\n\npub fn main() i32 {\n    let r = row_of(1)\n    var n: i32 = r.code + Tag.variants.len.truncate(i32)\n    if opt_void(true) is Some(_) { n += 1 }\n    n += pick(true) ?? 0\n    n += u8.BITS.truncate(i32)\n    let a: i128 = 100\n    let b: i128 = 7\n    let q = (a / b).truncate(i32)\n    let rem = (a % b).truncate(i32)\n    let prod = (b * 2).truncate(i32)\n    n + q + rem + prod\n}\n"
 
-test "stage1 regressions: frozen &CONST[i], runtime variants.len, two-pass match, i128 ops" (
-    env: &Env,
-    dir: TempDir,
-) {
-    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
-    let status = built_status(env, &dir, "stage1_reg.charmi", STAGE1_REGRESSIONS)?
-        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
-    testing.expect(status == ExitStatus.Exited(53))?
+fn write_files(env: &Env, dir: &TempDir, files: []([]u8, []u8)) !void {
+    for (rel, text) in files {
+        let p = write_file_at(env, dir, rel, text)?
+        p.deinit()
+    }
 }
 
 test "package directory check, build and test resolve charmi.toml, roots, main and path deps" (
@@ -1305,41 +764,25 @@ test "package directory check, build and test resolve charmi.toml, roots, main a
     defer app.deinit()
     let dep = dir.join(alloc, "dep")?
     defer dep.deinit()
-    let app_src = dir.join(alloc, "app/src/app")?
-    defer app_src.deinit()
-    let app_gen = dir.join(alloc, "app/gen")?
-    defer app_gen.deinit()
-    let app_tests = dir.join(alloc, "app/tests")?
-    defer app_tests.deinit()
-    let dep_src = dir.join(alloc, "dep/src")?
-    defer dep_src.deinit()
-    fs.create_dir_all(app_src.as_slice())?
-    fs.create_dir_all(app_gen.as_slice())?
-    fs.create_dir_all(app_tests.as_slice())?
-    fs.create_dir_all(dep_src.as_slice())?
+    for sub in ["app/src/app", "app/gen", "app/tests", "dep/src"] {
+        let sub_dir = dir.join(alloc, sub)?
+        defer sub_dir.deinit()
+        fs.create_dir_all(sub_dir.as_slice())?
+    }
 
-    let dep_toml = dir.join(alloc, "dep/charmi.toml")?
-    defer dep_toml.deinit()
-    fs.write_file(dep_toml.as_slice(), "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n")?
-    let dep_lib = dir.join(alloc, "dep/src/val.charmi")?
-    defer dep_lib.deinit()
-    fs.write_file(dep_lib.as_slice(), "pub fn base() i32 {\n    10\n}\n")?
-
-    let app_toml = dir.join(alloc, "app/charmi.toml")?
-    defer app_toml.deinit()
-    fs.write_file(
-        app_toml.as_slice(),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nmain = \"app.cli\"\n\n[source]\nroots = [\"src\", \"gen\"]\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
-    )?
-    let app_cli = dir.join(alloc, "app/src/app/cli.charmi")?
-    defer app_cli.deinit()
-    fs.write_file(
-        app_cli.as_slice(),
-        "import dep.val\nimport extra\n\npub fn main() i32 {\n    val.base() + extra.bump()\n}\n",
-    )?
-    let app_extra = dir.join(alloc, "app/gen/extra.charmi")?
-    defer app_extra.deinit()
-    fs.write_file(app_extra.as_slice(), "pub fn bump() i32 {\n    7\n}\n")?
+    write_files(env, &dir, &[
+        ("dep/charmi.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n"),
+        ("dep/src/val.charmi", "pub fn base() i32 {\n    10\n}\n"),
+        (
+            "app/charmi.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nmain = \"app.cli\"\n\n[source]\nroots = [\"src\", \"gen\"]\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        ),
+        (
+            "app/src/app/cli.charmi",
+            "import dep.val\nimport extra\n\npub fn main() i32 {\n    val.base() + extra.bump()\n}\n",
+        ),
+        ("app/gen/extra.charmi", "pub fn bump() i32 {\n    7\n}\n"),
+    ])?
     let bad = dir.join(alloc, "bad")?
     defer bad.deinit()
     fs.create_dir_all(bad.as_slice())?
@@ -1398,25 +841,21 @@ test "package directory check, build and test resolve charmi.toml, roots, main a
 test "toolchain dependencies resolve from pkg/ beside --stdlib" (env: &Env, dir: TempDir) {
     let alloc = env.allocator()
     let fs = env.fs()
+    for sub in ["pkg/web/src", "app/src"] {
+        let sub_dir = dir.join(alloc, sub)?
+        defer sub_dir.deinit()
+        fs.create_dir_all(sub_dir.as_slice())?
+    }
     let std_dir = dir.join(alloc, "std")?
     defer std_dir.deinit()
-    let web_src = dir.join(alloc, "pkg/web/src")?
-    defer web_src.deinit()
-    let app_src = dir.join(alloc, "app/src")?
-    defer app_src.deinit()
     fs.create_dir_all(std_dir.as_slice())?
-    fs.create_dir_all(web_src.as_slice())?
-    fs.create_dir_all(app_src.as_slice())?
-
-    let web_toml = dir.join(alloc, "pkg/web/charmi.toml")?
-    defer web_toml.deinit()
-    fs.write_file(web_toml.as_slice(), "[package]\nname = \"web\"\nversion = \"0.1.0\"\n")?
-    let app_toml = dir.join(alloc, "app/charmi.toml")?
-    defer app_toml.deinit()
-    fs.write_file(
-        app_toml.as_slice(),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nweb = \"toolchain\"\n",
-    )?
+    write_files(env, &dir, &[
+        ("pkg/web/charmi.toml", "[package]\nname = \"web\"\nversion = \"0.1.0\"\n"),
+        (
+            "app/charmi.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nweb = \"toolchain\"\n",
+        ),
+    ])?
     let app = dir.join(alloc, "app")?
     defer app.deinit()
     var arena = heap.Arena.init(alloc)?
@@ -1476,4 +915,84 @@ test "linear dyn vtable unbox thunks and deferred nested calls run on native and
         defer out.deinit()
         testing.expect(out.status == ExitStatus.Exited(14))?
     }
+}
+
+test "built programs run and exit with expected status" (env: &Env, dir: TempDir) {
+    let cases: [_]([]u8, []u8, u8) = [
+        ("lengths.charmi", INFERRED_LENGTHS, 89),
+        ("unordered.charmi", UNORDERED_FIELDS, 30),
+        ("variants.charmi", BARE_VARIANTS, 3),
+        ("linear_wild.charmi", LINEAR_WILDCARD, 6),
+        ("payload_sets.charmi", PAYLOAD_SETS, 110),
+        ("range_constants.charmi", RANGE_CONSTANTS, 0),
+        ("typed_arguments.charmi", TYPED_ARGUMENTS, 0),
+        ("constant_patterns.charmi", CONSTANT_PATTERNS, 5),
+        ("distinct_patterns.charmi", DISTINCT_PATTERNS, 0),
+        ("type_function_constant.charmi", TYPE_FUNCTION_CONSTANT, 7),
+        ("computed_fields.charmi", COMPUTED_FIELD_NAMES, 7),
+        ("comptime_view.charmi", COMPTIME_VIEW, 7),
+    ]
+    for (name, src, code) in cases { expect_built(env, &dir, name, src, code)? }
+}
+
+test "std-dependent built programs run and exit with expected status" (env: &Env, dir: TempDir) {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    let cases: [_]([]u8, []u8, u8) = [
+        ("facts.charmi", BUILD_FACTS, 5),
+        ("payload_arguments.charmi", PAYLOAD_ARGUMENTS, 8),
+        ("annotations.charmi", ANNOTATIONS, 142),
+        ("arch.charmi", ARCH_COMPARE, 4),
+        (
+            "module_variant.charmi",
+            "import std.target\n\npub fn main() i32 {\n    let arch = target.TargetArch.Aarch64\n    if arch == target.TargetArch.X86_64 { 1 } else { 7 }\n}\n",
+            7,
+        ),
+        ("process_allocator.charmi", PROCESS_ALLOCATOR, 0),
+        ("linear.charmi", FUNCTION_LINEAR, 3),
+        ("reflect_varargs.charmi", RUNTIME_REFLECT_AND_VARARGS, 9),
+        ("untyped.charmi", UNTYPED_ARGUMENTS, 4),
+        ("bound_out.charmi", BOUND_LEFT_OUT, 5),
+        ("struct_arg.charmi", STRUCT_ARGUMENT, 2),
+        ("meta_text.charmi", META_TEXT, 5),
+        ("documented.charmi", FMT_DOCUMENTED_ENUM, 7),
+        ("derived.charmi", DERIVED_RELEASE, 5),
+        ("decls.charmi", DECLS_ROWS, 7),
+        ("derived_function.charmi", DERIVED_FUNCTION_RELEASE, 4),
+        ("linear_items.charmi", LINEAR_ITEMS, 4),
+        ("len_summary.charmi", LEN_SUMMARY, 5),
+        ("sweep_forms.charmi", SWEEP_FORMS, 23),
+        ("build_variant.charmi", BUILD_VARIANT, 15),
+        (
+            "if_argument.charmi",
+            "import std.sync.Atomic\n\nfn flag() bool { true }\n\npub fn main() i32 {\n    let a = Atomic(u32).init(0)\n    defer a.deinit()\n    a.store(if flag() { 7 } else { 0 }, .SeqCst)\n    a.load(.SeqCst).truncate(i32)\n}\n",
+            7,
+        ),
+        (
+            "close_field.charmi",
+            "import std.fiber\nimport std.mem\n\nconst Holder = linear struct { s: ?fiber.Scheduler }\n\npub fn main() i32 {\n    if mem.disposable(Holder) { 7 } else { 0 }\n}\n",
+            7,
+        ),
+        ("derived.charmi", DERIVED_UNDECLARED, 5),
+        ("stage1_reg.charmi", STAGE1_REGRESSIONS, 53),
+    ]
+    for (name, src, code) in cases { expect_built(env, &dir, name, src, code)? }
+}
+
+test "checked programs report expected status" (env: &Env, dir: TempDir) {
+    let cases: [_]([]u8, []u8, u8) = [
+        ("borrow_conflict.charmi", CHECK_BORROW_CONFLICT, 1),
+        ("variant.charmi", TYPE_FUNCTION_VARIANT, 0),
+        ("closure_pattern.charmi", CLOSURE_IN_PATTERN, 0),
+        ("comptime_inferred.charmi", COMPTIME_IN_INFERRED, 0),
+        ("closure_bound.charmi", CLOSURE_BOUND, 0),
+        ("closure_wildcard.charmi", CLOSURE_WILDCARD, 0),
+        ("typed_let_pattern.charmi", TYPED_LET_PATTERN, 0),
+        ("interface_fn.charmi", INTERFACE_FROM_FN, 0),
+        ("method_bound.charmi", METHOD_BOUND, 0),
+        ("arm.charmi", MATCH_LITERAL_ARM, 0),
+        ("range.charmi", RANGE_TRY_FROM, 0),
+        ("slice_mut.charmi", SLICE_MUT, 0),
+        ("safe_recursion.charmi", CHECK_RECURSION, 1),
+    ]
+    for (name, src, want) in cases { testing.expect_eq(want, check_status(env, &dir, name, src)?)? }
 }
