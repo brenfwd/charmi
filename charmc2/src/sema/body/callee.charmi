@@ -29,6 +29,7 @@ import diag.diagnostic.Pos
 import diag.diagnostic.formatted_message
 import sema.body.access.require_mutable_call
 import sema.body.access.require_unsafe
+import sema.body.access.use_site
 import sema.body.early.guard_operands
 import sema.body.family_call.family_call
 import sema.body.family_call.is_family_member
@@ -44,6 +45,7 @@ import sema.body.macro_body.in_code_fn
 import sema.body.macro_body.in_compile_time_fn
 import sema.body.macro_body.in_macro_body
 import sema.body.macro_call.macro_call
+import sema.body.method.receiver_node
 import sema.body.names.function_value
 import sema.body.names.is_type_function_member
 import sema.body.operand.Class
@@ -62,7 +64,6 @@ import sema.builtin.intrinsics.Intrinsic
 import sema.builtin.intrinsics.IntrinsicRow
 import sema.closure.identity.CallShape
 import sema.closure.identity.call_shape
-import sema.closure.identity.is_closure_type
 import sema.consteval.build_facts.build_fact_of
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
@@ -74,8 +75,11 @@ import sema.queries.const_value.ConstKey
 import sema.queries.const_value.ConstValue
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
+import sema.queries.member.MemberKey
 import sema.queries.signature.FnSig
 import sema.queries.signature.Signature
+import sema.resolve.visible.module_of
+import sema.resolve.visible.visible
 import sema.tt.ids.NodeId
 import sema.tt.node.Block
 import sema.tt.node.Borrow
@@ -428,8 +432,11 @@ pub fn value_call(
     want: Expect,
 ) Stop!NodeId {
     var place = cx.place(callee, .Read)?
-    // A reference to a closure calls the closure (`same: &Same`, `same(x)`).
-    if cx.pool().type_key(cx.tree().ty(place)) is .Ref(held) and is_closure_type(cx, held.to) {
+    // A reference to a function or callable struct/closure calls through the reference.
+    while cx.pool().type_key(cx.tree().ty(place)) is .Ref(held) {
+        if not (cx.pool().type_key(held.to) is .Fn(_)) and call_shape(cx, held.to)? is None {
+            break
+        }
         place = through_derefs(cx, callee, place, 1)?
     }
     let ty = cx.tree().ty(place)
@@ -444,11 +451,16 @@ pub fn value_call(
     if call_shape(cx, ty)? is Some(shape) {
         return closure_call(cx, at, callee, place, shape, args, want)
     }
-    let value = read_place(cx, callee, place)?
-    let .Fn(key) = cx.pool().type_key(ty) else {
+    if not (cx.pool().type_key(ty) is .Fn(_)) {
+        let called = callable_struct_call(cx, at, callee, place, ty, args, want)?
+        if called is Some(node) { return Ok(node) }
         report_not_callable(cx, callee, ty)?
         check_loosely(cx, args)?
         return cx.error_node(at)
+    }
+    let value = read_place(cx, callee, place)?
+    let .Fn(key) = cx.pool().type_key(ty) else {
+        return Err(cx.ctx().bug("callee: expected a function type"))
     }
     let site = CallSite {
         at,
@@ -468,6 +480,27 @@ pub fn value_call(
         })?
     }
     finish_call(cx, &site, formals.as_slice(), None, .Value(value), key.result, want)
+}
+
+// A hand-written struct (or reference to one) with a visible `call` method: `s(x)` calls `s.call(x)`.
+fn callable_struct_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    callee: Node,
+    place: NodeId,
+    ty: TypeId,
+    args: []Node,
+    want: Expect,
+) Stop!?NodeId {
+    let call_sym = cx.ctx().symbols.intern("call")?
+    let found = cx.member(MemberKey { ty, name: call_sym, on_type: false, called: true })?
+    let .Method(decl) = found.found else { return Ok(None) }
+    let site = use_site(cx)
+    let host = cx.host()
+    if visible(host, found.vis, module_of(host, decl), &site) != .Allowed { return Ok(None) }
+    let receiver = receiver_node(cx, callee, place, found.steps, "call")?
+    if cx.tree().ty(receiver) == ERROR { return Ok(Some(receiver)) }
+    Ok(Some(direct_call(cx, at, decl, Some(receiver), None, args, want)?))
 }
 
 // The value held in `place`: the value itself when `place` only gives it storage, else a read.
