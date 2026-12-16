@@ -6,9 +6,11 @@
 
 import base.ctx.Ctx
 import base.ctx.Scratch
+import base.stop.Stop
 import base.symbols.Symbols
 import diag.buf.Buf
 import source.anchor.Anchors
+import source.files.FileId
 import source.files.Files
 import std.fs.Fs
 import std.mem.AllocError
@@ -19,8 +21,44 @@ import syntax.dump.Malformed
 import syntax.dump.read_dump
 import syntax.dump.same_tree
 import syntax.dump.write_dump
+import syntax.parser.Fragment
 import syntax.parser.parse
+import syntax.parser.parse_fragment
 import syntax.tree.Syntax
+import syntax.tree.Tree
+
+/// Parses `file` (or a `fragment` of `len` bytes) in a temporary session, optionally recording
+/// diagnostic codes into `codes_out`.
+pub fn parse_for_test(
+    alloc: Allocator,
+    @noescape files: &Files,
+    file: FileId,
+    fragment: ?Fragment,
+    len: u32,
+    codes_out: ?&mut List(u8),
+) Stop!(?Tree, usize) {
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    var diagnostics = Buf.for_file(scratch.allocator())
+    let result = match fragment {
+        Some(what) => parse_fragment(&ctx, alloc, files, file, 0, len, what, &mut diagnostics),
+        None => parse(&ctx, alloc, files, file, &mut diagnostics),
+    }
+    let count = diagnostics.len()
+    if codes_out is Some(out) {
+        let listed = list_codes(&diagnostics, out)
+        diagnostics.deinit()
+        _ = ctx.finish()
+        if result is Ok(tree) { tree.deinit() }
+        listed?
+        return Ok((None, count))
+    }
+    diagnostics.deinit()
+    _ = ctx.finish()
+    Ok((Some(result?), count))
+}
 
 // Parses `source` as a file of a session made for the call and gives its reader to `check`;
 // with `clean`, a diagnostic fails the test first.
@@ -31,18 +69,10 @@ fn run(
     comptime F: fn(Syntax) TestError!void,
     check: F,
 ) !void {
-    defer var scratch = Scratch.init(alloc)?
-    defer let symbols = Symbols.init()?
-    defer let cancelled = Atomic(bool).init(false)
     defer var files = Files.init(alloc, Anchors.init(alloc))
     let file = files.add("test.charmi", source)?
-    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
-    var diagnostics = Buf.for_file(scratch.allocator())
-    let result = parse(&ctx, alloc, &files, file, &mut diagnostics)
-    let count = diagnostics.len()
-    diagnostics.deinit()
-    _ = ctx.finish()
-    let tree = result?
+    let (maybe_tree, count) = parse_for_test(alloc, &files, file, None, 0, None)?
+    let Some(tree) = maybe_tree else { return Ok() }
     defer tree.deinit()
     if clean and count > 0 { return Err(testing.fail("the source has a syntax problem")) }
     var checker = check
@@ -51,21 +81,12 @@ fn run(
 
 /// The codes of the diagnostics of parsing `source`, each followed by a space.
 pub fn codes_of(alloc: Allocator, source: []u8) !List(u8) {
-    defer var scratch = Scratch.init(alloc)?
-    defer let symbols = Symbols.init()?
-    defer let cancelled = Atomic(bool).init(false)
     defer var files = Files.init(alloc, Anchors.init(alloc))
     let file = files.add("test.charmi", source)?
-    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
-    var diagnostics = Buf.for_file(scratch.allocator())
-    let parsed = parse(&ctx, alloc, &files, file, &mut diagnostics)
     var codes = List(u8).init(alloc)
     errdefer codes.deinit()
-    let listed = list_codes(&diagnostics, &mut codes)
-    diagnostics.deinit()
-    _ = ctx.finish()
-    parsed?.deinit()
-    listed?
+    let (maybe_tree, _) = parse_for_test(alloc, &files, file, None, 0, Some(&mut codes))?
+    if maybe_tree is Some(tree) { tree.deinit() }
     Ok(codes)
 }
 
