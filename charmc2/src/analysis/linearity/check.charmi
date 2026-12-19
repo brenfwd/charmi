@@ -96,11 +96,10 @@ pub const Checker = linear struct {
                     others.push(other.at)?
                 }
             }
-            let root = walk.flow.paths().root(first.local)
             self.reporter.leak(
                 E,
                 env,
-                &subject(walk, root),
+                &subject(walk, first.path),
                 first.at,
                 first.partly,
                 others.as_slice(),
@@ -182,8 +181,11 @@ pub const Checker = linear struct {
             },
             .Write(path) => self.write(fact, path, at, walk),
             .StorageDead(path) => {
-                let pos = self.reporter.pos(walk.function.inst_span(at.id))
-                self.leak(fact, walk.flow.paths().local(path), pos, walk)
+                // A scope end lowering wrote without syntax (a loop's binding, at the end of
+                // each turn) is placed at the local's declaration.
+                let local = walk.flow.paths().local(path)
+                let span = walk.function.inst_span(at.id) ?? walk.function.local(local).span
+                self.leak(fact, local, self.reporter.pos(span), walk)
             },
             .StorageLive(_) => Ok(),
         }
@@ -199,6 +201,9 @@ pub const Checker = linear struct {
         inst: &Inst,
         walk: &Walk,
     ) Stop!void {
+        if self.reporter.is_closure(&subject(walk, path))? {
+            self.captures_left(fact, path, at, walk)?
+        }
         let slot = walk.tracked.linear_slot(path) ?? return Ok()
         if fact.state(slot) != .Dead { return Ok() }
         if not self.used.insert(walk.flow.paths().local(path).raw() as usize) { return Ok() }
@@ -209,6 +214,27 @@ pub const Checker = linear struct {
             moved,
             false,
         )
+    }
+
+    // L0001: a linear closure's function ends (`path`, the closure, is taken apart at each exit)
+    // while one of its captures is live: the body owns its captures and consumes each one (3.3).
+    fn captures_left(
+        self: &mut Checker,
+        fact: &Fact,
+        path: PathId,
+        at: &Point,
+        walk: &Walk,
+    ) Stop!void {
+        let paths = walk.flow.paths()
+        let slots = walk.tracked.linear_of(paths, path)
+        for slot in slots.first..slots.end {
+            let part = walk.tracked.linear_path(slot)
+            if part == path or fact.state(slot) != .Live { continue }
+            let at = self.reporter.pos(walk.function.inst_span(at.id))
+            self.leaks.push(Leak { local: paths.local(path), path: part, at, partly: false })?
+            return Ok()
+        }
+        Ok()
     }
 
     // L0101 / L0105: a use of `path` where it, a part of it or what holds it is consumed.
@@ -269,7 +295,7 @@ pub const Checker = linear struct {
         if fact.any(slots, .Mixed) or not fact.any(slots, .Live) { return Ok() }
         if walk.tracked.option_slot(root) is Some(slot) and fact.is_none(slot) { return Ok() }
         let partly = fact.any(slots, .Dead)
-        Ok(self.leaks.push(Leak { local, at, partly })?)
+        Ok(self.leaks.push(Leak { local, path: root, at, partly })?)
     }
 
     // L0002 / L0102 at `block`: a value live on one incoming edge and consumed on another.
@@ -399,9 +425,11 @@ pub const Checker = linear struct {
     }
 }
 
-// A local that leaves the function or its scope at `at` holding a live value.
+// A local that leaves the function or its scope at `at` holding a live value: the whole of it,
+// or the part `path` (a linear closure's capture).
 const Leak = struct {
     local: LocalId,
+    path: PathId,
     at: Pos,
     partly: bool,
 }
