@@ -8,10 +8,11 @@
 //     quote { a $x b }   quote_join(quote_join(quote_text("a "), quote_splice(x)), quote_text(" b"))
 //
 // `$x` splices the parameter or `let` named `x` (code as it is, an expression of more than one operand
-// in parentheses); `$$` is a `$`; `$( .. )*` repeats its inside once for each element of the slices
-// of code it splices, in step, as a counted loop over the first of them.  A name written in the quote
-// that is no splice is never looked at here: the expansion is parsed and checked where it is called,
-// where it means what its hygiene mark says.  A `quote` has the type `Tokens`, or the `Ast(K)` the
+// in parentheses), and `$x.a.b` its field `a.b` (written without spaces); `$$` is a `$`; `$( .. )*`
+// repeats its inside once for each element of the slices it splices (of code, or of values whose
+// fields it splices), in step, as a counted loop over the first of them.  A name written in the
+// quote that is no splice is never looked at here: the expansion is parsed and checked where it is
+// called, where it means what its hygiene mark says.  A `quote` has the type `Tokens`, or the `Ast(K)` the
 // context expects.
 // Precedent: Rust's `quote!` of `proc_macro2` and Zig's `std.zig` templates both build the text by
 // concatenation; the repetition is `macro_rules!`'s transcriber.
@@ -26,6 +27,7 @@ import index.hygiene.USER
 import sema.body.host_call.call_host
 import sema.body.names.decl_value
 import sema.body.names.function_value
+import sema.body.place.temp
 import sema.body.words.Report
 import sema.body.words.bytes_slice_node
 import sema.body.words.int_const
@@ -33,13 +35,18 @@ import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.macro.meta.HostOps
 import sema.macro.meta.MetaOp
+import sema.macro.splice.OPERAND
+import sema.macro.splice.after_token
 import sema.macro.splice.is_text_type
+import sema.macro.splice.left_of
+import sema.queries.member.MemberKey
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
 import sema.tt.node.Assign
 import sema.tt.node.Block
 import sema.tt.node.Call
 import sema.tt.node.Const
+import sema.tt.node.Field
 import sema.tt.node.ForRange
 import sema.tt.node.Index
 import sema.tt.node.Let
@@ -52,6 +59,7 @@ import syntax.view.GroupView
 import types.key.TypeId
 import types.key.TypeKey
 import types.key.U32
+import types.key.U8
 import types.key.USIZE
 import types.key.VOID
 import types.key.ValueId
@@ -147,10 +155,23 @@ fn host_function(@noescape cx: &mut Cx, ops: &HostOps, op: MetaOp) Stop!ValueId 
 const Segment = enum {
     /// The bytes `[lo, hi)` as written.
     Text(Span),
-    /// `$name`.
-    Name(GroupToken),
+    /// `$name` or `$name.field.field`.
+    Name(SplicePath),
     /// `$( inner )*`: the tokens inside, and the bytes between the parentheses.
     Repeat(Group),
+}
+
+// The tokens of a `$` splice after the `$`: the name, then the `.field` steps read from it, as
+// pairs of a `.` and a field name.
+const SplicePath = struct {
+    name: GroupToken,
+    steps: []GroupToken,
+    /// One past the last byte of the path.
+    hi: u32,
+    /// The binding the place of the splice needs of code it holds (`sema.macro.splice`): 0 for a
+    /// place alone in a list or group (`( $x )`, `f($a, $b)`), where code goes in without
+    /// parentheses.
+    needs: u8,
 }
 
 const Span = struct {
@@ -164,12 +185,15 @@ const Group = struct {
     hi: u32,
 }
 
-// The segments of the tokens `toks` over the bytes `[lo, hi)`, in order.
+// The segments of the tokens `toks` over the bytes `[lo, hi)`, in order.  `edges` says whether the
+// start and the end of `toks` delimit a splice there (the whole quote) or not (a repetition's inside,
+// which the text of the round before or after may touch).
 fn segments(
     @noescape cx: &mut Cx,
     toks: []GroupToken,
     lo: u32,
     hi: u32,
+    edges: bool,
     out: &mut List(Segment),
 ) Stop!void {
     var copied = lo
@@ -189,9 +213,16 @@ fn segments(
                 i += 2
             },
             .Ident => {
-                out.push(.Name(next))?
-                copied = next.hi
-                i += 2
+                var path = splice_path(toks, i + 1, next)
+                let before = if i == 0 { edge_needs(edges) } else { needs_after(toks.get(i - 1)) }
+                let after = match toks.get(i + 2 + path.steps.len) {
+                    Some(tok) => needs_before(tok),
+                    None => edge_needs(edges),
+                }
+                path.needs = if before > after { before } else { after }
+                out.push(.Name(path))?
+                copied = path.hi
+                i += 2 + path.steps.len
             },
             .LParen => {
                 let close = matching(cx, toks, i + 1)?
@@ -210,6 +241,46 @@ fn segments(
     Ok()
 }
 
+// The splice whose name is `toks[at]`: the name and the `.field` steps written right after it, each
+// `.` and field name touching what is before it (`$b.lhs`, not `$b .lhs`).
+fn splice_path(toks: []GroupToken, at: usize, name: GroupToken) SplicePath {
+    var end = at + 1
+    var reached = name.hi
+    while toks.get(end) is Some(dot) and dot.kind == .Dot and dot.lo == reached {
+        let Some(field) = toks.get(end + 1) else { break }
+        if field.kind != .Ident or field.lo != dot.hi { break }
+        reached = field.hi
+        end += 2
+    }
+    SplicePath { name, steps: toks.slice(at + 1, end) ?? &[], hi: reached, needs: OPERAND }
+}
+
+// What a place at the start or the end of the tokens needs: nothing at an edge of the whole quote,
+// one operand at an edge of a repetition's inside, which the text of the round before or after
+// may touch.
+fn edge_needs(edges: bool) u8 { if edges { 0 } else { OPERAND } }
+
+// What a splice right after `tok` needs: nothing after `(`, `[`, `{` or `,`, what the operator
+// needs of its right operand after an operator, one operand after anything else.
+fn needs_after(tok: ?&GroupToken) u8 {
+    let Some(t) = tok else { return OPERAND }
+    if t.escaped { return OPERAND }
+    match t.kind {
+        .LParen | .LBracket | .LBrace | .Comma => 0,
+        kind => after_token(kind),
+    }
+}
+
+// What a splice right before `tok` needs: nothing before `)`, `]`, `}` or `,`, what the operator
+// needs of its left operand before an operator, one operand before anything else.
+fn needs_before(tok: &GroupToken) u8 {
+    if tok.escaped { return OPERAND }
+    match tok.kind {
+        .RParen | .RBracket | .RBrace | .Comma => 0,
+        kind => left_of(kind),
+    }
+}
+
 // The tokens `toks` over the bytes `[lo, hi)` as one `Tokens` expression: the text between splices
 // as written, each splice replaced, each repetition a loop.
 fn emit(
@@ -221,7 +292,7 @@ fn emit(
     reps: []Repeated,
 ) Stop!NodeId {
     defer var found = List(Segment).init(cx.scratch())
-    segments(cx, toks, lo, hi, &mut found)?
+    segments(cx, toks, lo, hi, true, &mut found)?
     defer var parts = List(NodeId).init(cx.scratch())
     for segment in found.as_slice() {
         match segment {
@@ -235,7 +306,7 @@ fn emit(
 // `emit` inside a repetition, where a further repetition is not supported.
 fn emit_inside(@noescape cx: &mut Cx, q: &Quoter, group: Group, reps: []Repeated) Stop!NodeId {
     defer var found = List(Segment).init(cx.scratch())
-    segments(cx, group.inner, group.lo, group.hi, &mut found)?
+    segments(cx, group.inner, group.lo, group.hi, false, &mut found)?
     defer var parts = List(NodeId).init(cx.scratch())
     for segment in found.as_slice() {
         if segment is .Repeat(_) { return Err(cx.unimplemented("nested repetitions in a quote")) }
@@ -254,7 +325,7 @@ fn push_leaf(
 ) Stop!void {
     match segment {
         .Text(span) => push_text(cx, q, parts, span.lo, span.hi),
-        .Name(tok) => Ok(parts.push(splice_name(cx, q, tok, reps)?)?),
+        .Name(path) => Ok(parts.push(splice_name(cx, q, path, reps)?)?),
         .Repeat(_) => Err(cx.ctx().bug("quote: a repetition is no leaf")),
     }
 }
@@ -330,9 +401,9 @@ fn join(@noescape cx: &mut Cx, q: &Quoter, a: NodeId, b: NodeId) Stop!NodeId {
 
 // `$name`: the value of the parameter or `let` `name`, or the element of the slice a repetition
 // walks, as a `Tokens` part.
-fn splice_name(@noescape cx: &mut Cx, q: &Quoter, name: GroupToken, reps: []Repeated) Stop!NodeId {
-    let sym = cx.ctx().symbols.intern(spelling(cx, q, name)?)?
-    let value = match walked(reps, sym) {
+fn splice_name(@noescape cx: &mut Cx, q: &Quoter, path: SplicePath, reps: []Repeated) Stop!NodeId {
+    let sym = cx.ctx().symbols.intern(spelling(cx, q, path.name)?)?
+    let named = match walked(reps, sym) {
         Some(each) => element(cx, q, each)?,
         None => {
             let Some(found) = name_value(cx, q, sym)? else {
@@ -348,11 +419,12 @@ fn splice_name(@noescape cx: &mut Cx, q: &Quoter, name: GroupToken, reps: []Repe
             found
         },
     }
+    let value = read_fields(cx, q, named, path.steps)?
     let ty = cx.tree().ty(value)
     if cx.is_error(ty) { return Ok(value) }
     match cx.pool().type_key(ty) {
         .Code(.Tokens) => Ok(value),
-        .Code(_) => call(cx, q, q.splice, &[value]),
+        .Code(_) => call(cx, q, q.splice, &[value, int_const(cx, q.at, U8, path.needs as u128)?]),
         _ => {
             if q.lit is Some(lit) and is_literal_type(cx, ty) {
                 return call_host(cx, q.at, lit, &[value], q.tokens)
@@ -367,6 +439,60 @@ fn splice_name(@noescape cx: &mut Cx, q: &Quoter, name: GroupToken, reps: []Repe
             cx.error_node(q.at)
         },
     }
+}
+
+// The field `steps` name (pairs of a `.` and a name) read in turn from `value`, as `value.a.b` reads.
+fn read_fields(@noescape cx: &mut Cx, q: &Quoter, value: NodeId, steps: []GroupToken) Stop!NodeId {
+    var made = value
+    var at: usize = 1
+    while steps.get(at) is Some(field) {
+        at += STEP_TOKENS
+        let ty = cx.tree().ty(made)
+        if cx.is_error(ty) { return Ok(made) }
+        let name = cx.ctx().symbols.intern(spelling(cx, q, *field)?)?
+        let found = cx.member(MemberKey { ty, name, on_type: false, called: false })?
+        let (.Field(index), Some(field_ty), 0) = (found.found, found.ty, found.steps.len) else {
+            let built = cx.diag(
+                .InvalidQuoteSplice,
+                q.at,
+                "no such field",
+                "a `$` reads fields of the spliced value only: `$x.name` with `name` a field of `x`'s type",
+            )?
+            cx.report(built.finish())
+            return cx.error_node(q.at)
+        }
+        made = field_value(cx, q, made, index, field_ty)?
+    }
+    Ok(made)
+}
+
+// The tokens of one `.field` step of a splice.
+const STEP_TOKENS: usize = 2
+
+// Field number `index` of `owner`: of the constant it is, of the place it reads, or of a temporary
+// that holds it.
+fn field_value(
+    @noescape cx: &mut Cx,
+    q: &Quoter,
+    owner: NodeId,
+    index: u32,
+    ty: TypeId,
+) Stop!NodeId {
+    let base = match cx.tree().node(owner) {
+        .Const(held) => {
+            let .Aggregate(aggregate) = cx.pool().value_key(held.value) else {
+                return Err(cx.ctx().bug("quote: a constant struct that is no aggregate"))
+            }
+            let value = *(aggregate.elems.get(index as usize)
+                ?? return Err(cx.ctx().bug("quote: a field beyond its aggregate")))
+            return cx.node(ty, q.at, .Const(Const { value, decl: None }))
+        },
+        .Load(load) => load.place,
+        _ => temp(cx, q.at, owner)?,
+    }
+    let place = cx.node(ty, q.at, .Field(Field { base, index }))?
+    let mode = if cx.is_copyable(ty)? { Use.Copy } else { Use.Move }
+    cx.node(ty, q.at, .Load(Load { place, mode }))
 }
 
 // Whether a `$` of a value of type `ty` writes it as a literal (`std.meta.lit`): text, a number
@@ -466,7 +592,8 @@ fn repeat(@noescape cx: &mut Cx, q: &Quoter, group: Group, reps: []Repeated) Sto
     defer var names = List(Repeated).init(cx.scratch())
     names.extend_from_slice(reps)?
     let outer = names.len()
-    collect(cx, q, inner, counter, &mut names)?
+    defer var stmts = List(NodeId).init(cx.scratch())
+    collect(cx, q, inner, counter, &mut names, &mut stmts)?
     let Some(first) = names.get(outer) else {
         return Err(cx.unimplemented("a repetition over no slice of code"))
     }
@@ -492,10 +619,11 @@ fn repeat(@noescape cx: &mut Cx, q: &Quoter, group: Group, reps: []Repeated) Sto
         inclusive: false
     }))?
     let init = text_call(cx, q, "", 0)?
-    let made = cx.made(VOID, .Let(Let { local: acc, init }))?
+    stmts.push(cx.made(VOID, .Let(Let { local: acc, init }))?)?
+    stmts.push(walk)?
     let tail = load_local(cx, q, acc)?
     cx.node(q.result, q.at, .Block(Block {
-        stmts: &[made, walk],
+        stmts: stmts.as_slice(),
         tail: Some(tail),
         is_unsafe: false
     }))
@@ -519,13 +647,17 @@ fn hidden(@noescape cx: &mut Cx, q: &Quoter, ty: TypeId, mutable: bool) Stop!Loc
     })
 }
 
-// Adds to `names` each slice of code that `inner` splices and no repetition around walks yet.
+// Adds to `names` each slice that `inner` splices and no repetition around walks yet: a slice of code,
+// or a slice of any type whose elements the splice reads a field of (`$fields.name`, 6.4).  A slice
+// that is a compile-time constant (a `comptime` parameter of an instance) is held in a local first:
+// the `let` goes to `lets`.
 fn collect(
     @noescape cx: &mut Cx,
     q: &Quoter,
     inner: []GroupToken,
     counter: LocalId,
     names: &mut List(Repeated),
+    lets: &mut List(NodeId),
 ) Stop!void {
     var at: usize = 0
     while at + 1 < inner.len {
@@ -533,20 +665,32 @@ fn collect(
         let next = *(inner.get(at + 1) ?? break)
         at += 1
         if tok.kind != .Dollar or next.kind != .Ident { continue }
+        let reads_field = splice_path(inner, at, next).steps.len > 0
         let sym = cx.ctx().symbols.intern(spelling(cx, q, next)?)?
         if walked(names.as_slice(), sym) is Some(_) { continue }
-        if cx.outer_binding_slot(q.at, sym, USER) is Some(found) {
-            if found.binding is .Local(slice) and (found.region as usize) == cx.region_depth_now() {
-                let element = element_type(cx, cx.tree().local(slice).ty) ?? continue
+        let Some(found) = cx.outer_binding_slot(q.at, sym, USER) else { continue }
+        match found.binding {
+            .Local(slice) => {
+                if (found.region as usize) != cx.region_depth_now() { continue }
+                let element = element_type(cx, cx.tree().local(slice).ty, reads_field) ?? continue
                 names.push(Repeated { name: sym, slice, counter, element })?
-            }
+            },
+            .Const(value) => {
+                let ty = cx.pool().type_of(value)
+                let element = element_type(cx, ty, reads_field) ?? continue
+                let slice = hidden(cx, q, ty, false)?
+                let init = cx.node(ty, q.at, .Const(Const { value, decl: None }))?
+                lets.push(cx.made(VOID, .Let(Let { local: slice, init }))?)?
+                names.push(Repeated { name: sym, slice, counter, element })?
+            },
+            _ => {},
         }
     }
     Ok()
 }
 
-// The element type of a slice of code.
-fn element_type(@noescape cx: &Cx, ty: TypeId) ?TypeId {
+// The element type of a slice a repetition walks: of code, or of any type when `reads_field`.
+fn element_type(@noescape cx: &Cx, ty: TypeId, reads_field: bool) ?TypeId {
     let TypeKey.Slice(key) = cx.pool().type_key(ty) else { return None }
-    if cx.pool().type_key(key.of) is .Code(_) { Some(key.of) } else { None }
+    if reads_field or cx.pool().type_key(key.of) is .Code(_) { Some(key.of) } else { None }
 }
