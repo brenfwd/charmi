@@ -63,7 +63,7 @@ node and reports nothing; otherwise the first row of this table whose sites hold
 | `&[N]T` | `[]T` | all | `Cast` |
 | string literal, `@embed_file` | `Str` | all | `Const` (T0403) |
 | `&mut T` | `&T` | all | `Cast` |
-| `dyn I` | `dyn &I` | all | `ViewUpcast` |
+| `dyn I` | `dyn &I` | all | `Cast(MutToShared)` |
 | `Range(T, a, b)` | `T`, a wider range | all | `Cast` |
 | `T` | `?T` | all | `ToOption` |
 | `&List(T)`, `&mut List(T)`, `&String` | `[]T`, `[]mut T`, `[]u8` | all | a `Call` of `as_slice`, `as_mut_slice`, `as_bytes` |
@@ -351,7 +351,7 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "a default method called with no argument to take `Self` from": not handled yet (generic_call); owner: `sema/body`.
 - "a macro argument that is a list of code": not handled yet (macro_call); owner: `sema/body`.
 - "a macro that no file writes": not handled yet (macro_call); owner: `sema/body`.
-- "a method named without a call": not handled yet (method, place); owner: `sema/body`.
+- "a method named without a call": not handled yet (method, place, view); owner: `sema/body`.
 - "a module called": not handled yet (call); owner: `sema/body`.
 - "a module named as a value": not handled yet (names); owner: `sema/body`.
 - "a module or a built-in name called": not handled yet (call); owner: `sema/body`.
@@ -368,10 +368,10 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "a tuple pattern of another length": not handled yet (foreach); owner: `sema/body`.
 - "a tuple pattern over an item that is no tuple": not handled yet (foreach); owner: `sema/body`.
 - "a variant number written in another base": not handled yet (builtin_enums); owner: `sema/body`.
-- "a view made from another view": not handled yet (view); owner: `sema/body`.
 - "an array longer than 2^64 elements": not handled yet (ops); owner: `sema/body`.
 - "an associated item named as a value": not handled yet (literal); owner: `sema/body`.
 - "an associated item named without a call": not handled yet (place); owner: `sema/body`.
+- "an associated constant of type `Self` read through a view": not handled yet (view); owner: `sema/body`.
 - "an enumerated `for` whose pattern is no pair": not handled yet (foreach); owner: `sema/body`.
 - "an intrinsic call with this parameter": not handled yet (host_call); owner: `sema/body`.
 - "an intrinsic call with this result": not handled yet (host_call); owner: `sema/body`.
@@ -394,7 +394,6 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "`@embed_dir` in a program that does not import `std.embed`": the `Dir` type is looked up in the loaded `std.embed` (autoloaded; reached only if it is missing); owner: `sema/body`.
 - "an `@embed_dir` the load stage did not find": the call came from a spliced path the scan did not see (embedded_dir); owner: `sema/body`.
 - "an `@embed_file` the load stage did not find": the load-stage scan sees literal paths only (embedscan); owner: `sema/body`.
-- "for try": not handled yet (flow); owner: `sema/body`.
 - "generic functions as values": not handled yet (names); owner: `sema/body`.
 - "inline for": not handled yet (flow); owner: `sema/body`.
 - "items without syntax": not handled yet (job); owner: `sema/body`.

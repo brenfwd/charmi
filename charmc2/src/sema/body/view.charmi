@@ -1,6 +1,7 @@
 // sema.body.view: values of `dyn` types, made and called (spec 3.5).
 //
-// Exports, each imported by name (`import sema.body.view.make_view`): `make_view`, `view_call`.
+// Exports, each imported by name (`import sema.body.view.make_view`): `make_view`, `view_call`,
+// `view_const`.
 //
 // MAKING (`make_view`).  A call argument of reference type passed for a parameter declared `dyn I`,
 // `dyn &I` or `?dyn I` is made into the view (3.5, "Implicit views"); nowhere else is a view made
@@ -60,11 +61,13 @@ import sema.queries.key.DeclKey
 import sema.queries.member.Step
 import sema.queries.signature.Param as Declared
 import sema.queries.signature.Signature
+import sema.resolve.member.view_order
 import sema.resolve.member.with_self
 import sema.tt.ids.NodeId
 import sema.tt.node.Callee
 import sema.tt.node.Convert
 import sema.tt.node.Load
+import sema.tt.node.ViewConst
 import std.str.fmt
 import syntax.tree.Node
 import types.key.DynKey
@@ -72,6 +75,7 @@ import types.key.DynMode
 import types.key.ERROR
 import types.key.FnKey
 import types.key.Param
+import types.key.SELF
 import types.key.TypeId
 import types.key.TypeKey
 import types.pool.Pool
@@ -143,10 +147,7 @@ pub fn view_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     } else {
         match pool.type_key(have) {
             .Dyn(held) => {
-                if held.iface != iface {
-                    return Err(cx.unimplemented("a view made from another view"))
-                }
-                node
+                if held.iface == iface { node } else { upcast(cx, at, written, node, held, iface)? }
             },
             .Ref(source) => {
                 let mode = if source.exclusive { DynMode.Exclusive } else { DynMode.Shared }
@@ -167,6 +168,49 @@ pub fn view_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
         }
     }
     cx.convert(made, want)
+}
+
+// `dyn I(v)` with `v` a view of another interface (3.5, "Upcasts"): a view of the same value with
+// the same mode, whose table is the one `held`'s table embeds.  T0301 at `written` when `held`'s
+// interface does not embed `iface`, directly or through another embedded interface.
+fn upcast(
+    @noescape cx: &mut Cx,
+    at: Node,
+    written: Node,
+    node: NodeId,
+    held: DynKey,
+    iface: TypeId,
+) Stop!NodeId {
+    defer var order = List(TypeId).init(cx.scratch())
+    view_order(cx.db(), held.iface, &mut order)?
+    var embedded = false
+    for each in order.as_slice() { if each == iface { embedded = true } }
+    if not embedded {
+        report_not_embedded(cx, written, held.iface, iface)?
+        return cx.error_node(at)
+    }
+    let pool = cx.pool()
+    let goal = pool.intern_type(cx.ctx(), cx.host().decls, .Dyn(DynKey { iface, mode: held.mode }))?
+    cx.node(goal, at, .Convert(Convert { conv: .ViewUpcast, operand: node, implicit: false }))
+}
+
+// T0301: a view of `from` made into a view of `to`, which `from` does not embed.
+fn report_not_embedded(@noescape cx: &mut Cx, written: Node, from: TypeId, to: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let (shown_from, shown_to) = (cx.type_text(alloc, from)?, cx.type_text(alloc, to)?)
+    let message = formatted_message(
+        alloc,
+        fmt("a view of `{}` cannot be made into a view of `{}`", shown_from, shown_to),
+    )
+    let help = formatted_message(
+        alloc,
+        fmt(
+            "only a view of an interface `{}` embeds converts: `{}` does not",
+            shown_from,
+            shown_to,
+        ),
+    )
+    cx.report_at(Code.InterfaceNotSatisfied, cx.pos(written), "not embedded", message, Some(help))
 }
 
 // `linear dyn I(b)`: `I` must declare at least one `self: Self` method (T0303), and `b` must be
@@ -351,6 +395,25 @@ fn slot_at(
     let Some(slot) = slots.as_slice().get(number as usize) else { return Err(cx.bug(msg)) }
     if slot.kind == .Const { return Err(cx.unimplemented("calling an associated constant")) }
     Ok(*slot)
+}
+
+/// `v.NAME` with `v` a view (`owner`, the view place) and `NAME` the associated constant at slot
+/// `number` of its interface: the constant of the value behind the view, read from its table
+/// (`ViewConst`, 3.5).  A method named without a call is not implemented.
+pub fn view_const(@noescape cx: &mut Cx, at: Node, owner: NodeId, number: u32) Stop!NodeId {
+    let .Dyn(view) = cx.pool().type_key(cx.tree().ty(owner)) else {
+        return Err(cx.unimplemented("a method named without a call"))
+    }
+    defer var slots = List(Slot).init(cx.scratch())
+    slots_of(cx.db(), view.iface, &mut slots)?
+    let Some(slot) = slots.as_slice().get(number as usize) else {
+        return Err(cx.bug("body: a slot number beyond the interface's members"))
+    }
+    if slot.kind != .Const { return Err(cx.unimplemented("a method named without a call")) }
+    if slot.sig == SELF {
+        return Err(cx.unimplemented("an associated constant of type `Self` read through a view"))
+    }
+    cx.node(slot.sig, at, .ViewConst(ViewConst { view: owner, slot: slot.ordinal }))
 }
 
 fn bound_call(

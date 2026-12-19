@@ -4,7 +4,8 @@ The package is built by the installed compiler (`$CHARMC`, build/dev/charmc or t
 as `./x check`).  Its binary is build/next/charmc.  `corpus` runs tests/run_tests.py with that binary and counts a
 case as not yet supported when the compiler says so (`charmc: not implemented: WHAT`, exit status 70: charmc2/PLAN.md
 section 1) or does not exist, as a failure for any other wrong result.  Results are kept in build/next/corpus.json so
-the next run can name the cases that started or stopped passing."""
+the next run can name the cases that started or stopped passing; build/corpus/last.log keeps the last run per case,
+and `--diff OLDLOG` names the cases that fail or pass now against such a log.  `gate` and `selfhost` are in next_gate."""
 
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ import subprocess
 import sys
 
 from xcli.build import find_fast_charmc, llvm_link_words
+from xcli import next_gate
 from xcli.common import ROOT
 
 PACKAGE = os.path.join(ROOT, "charmc2")
@@ -27,7 +29,10 @@ RESULTS = os.path.join(OUT_DIR, "corpus.json")
 CHECKS = ("layers.py", "clean.py", "foundations.py", "sizes.py", "workarounds.py", "tables.py", "fallbacks.py", "patterns.py", "encodings.py", "testonly.py", "pinned_deps.py", "exports_header.py", "pub_doc.py",
           "stub_rows.py", "module_state.py", "no_catch_all.py", "cli_flags.py", "diag_codes.py")
 SOURCE_CHECKS = ("clones.py", "magic_numbers.py")  # under tools/, given the source directory
-USAGE = "usage: ./x next check | build | test [DIR...] | corpus [-k PATTERN]... [-j N] | lint | fmt [--write]"
+CORPUS_DIR = os.path.join(ROOT, "build", "corpus")
+LAST_LOG = os.path.join(CORPUS_DIR, "last.log")  # one `verdict<TAB>case` line per case of the last run
+USAGE = ("usage: ./x next check | build | test [DIR...] | corpus [-k PATTERN]... [-j N] [--diff OLDLOG] | lint | "
+         "fmt [--write] | gate [--push] | selfhost [--backend native|llvm]")
 
 ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
 TEST_BLOCK = re.compile(r'^\s*test\s+"', re.MULTILINE)
@@ -154,20 +159,26 @@ def binary_is_current() -> bool:
     return True
 
 
+def current_binary() -> bool:
+    """Makes build/next/charmc this tree's compiler: rebuilt first when a source file is newer.  Building uses the
+    build cache even under CHARMI_NO_CACHE (the gate's uncached test run is about test results, not this binary).
+    False when it could not be built."""
+    if binary_is_current():
+        return True
+    env = {k: v for k, v in own_std_env().items() if k != "CHARMI_NO_CACHE"}
+    step = [find_fast_charmc(), "build", "--bin", "charmc", "-o", BINARY, *llvm_link_words()]
+    os.makedirs(OUT_DIR, exist_ok=True)
+    job = subprocess.run(step, cwd=PACKAGE, env=env, capture_output=True, text=True, check=False)
+    return not (job.returncode or ERROR_LINE.search(job.stdout + job.stderr)) and os.path.exists(BINARY)
+
+
 def fmt_compiler() -> str:
-    """The formatter the tree is judged by: build/next/charmc (the new compiler's own `fmt`), rebuilt first when a
-    source file is newer.  Building uses the build cache even under CHARMI_NO_CACHE (the gate's uncached test run
-    is about test results, not this binary).  Only when it cannot be built is the installed compiler's `fmt` used,
-    and that is said."""
-    if not binary_is_current():
-        env = {k: v for k, v in own_std_env().items() if k != "CHARMI_NO_CACHE"}
-        step = [find_fast_charmc(), "build", "--bin", "charmc", "-o", BINARY, *llvm_link_words()]
-        os.makedirs(OUT_DIR, exist_ok=True)
-        job = subprocess.run(step, cwd=PACKAGE, env=env, capture_output=True, text=True, check=False)
-        if job.returncode or ERROR_LINE.search(job.stdout + job.stderr) or not os.path.exists(BINARY):
-            print("x next fmt: build/next/charmc could not be built; using the installed compiler's fmt",
-                  file=sys.stderr)
-            return find_fast_charmc()
+    """The formatter the tree is judged by: build/next/charmc (the new compiler's own `fmt`), made current first.
+    Only when it cannot be built is the installed compiler's `fmt` used, and that is said."""
+    if not current_binary():
+        print("x next fmt: build/next/charmc could not be built; using the installed compiler's fmt",
+              file=sys.stderr)
+        return find_fast_charmc()
     return BINARY
 
 
@@ -191,16 +202,59 @@ def cmd_lint(argv: list[str]) -> int:
     return 1 if failed else 0
 
 
-def parse_corpus_args(argv: list[str]) -> tuple[list[str], list[str]]:
-    """(the runner's `-k` and `-j` words, the rest): only those two options are forwarded."""
+def parse_corpus_args(argv: list[str]) -> tuple[list[str], str, list[str]]:
+    """(the runner's `-k` and `-j` words, the `--diff` log or "", the rest): `-k` and `-j` are forwarded."""
     forwarded: list[str] = []
+    diff = ""
     rest = list(argv)
-    while rest and rest[0] in ("-k", "-j"):
+    while rest and rest[0] in ("-k", "-j", "--diff"):
         if len(rest) < 2:
             sys.exit(f"x next corpus: {rest[0]} needs a value")
-        forwarded += rest[:2]
+        if rest[0] == "--diff":
+            diff = rest[1]
+        else:
+            forwarded += rest[:2]
         rest = rest[2:]
-    return forwarded, rest
+    return forwarded, diff, rest
+
+
+def format_log(results: dict[str, str]) -> str:
+    return "".join(f"{v}\t{n}\n" for n, v in sorted(results.items()))
+
+
+def read_log(path: str) -> dict[str, str]:
+    """case -> verdict from a corpus log; exits when the file is missing."""
+    try:
+        text = read_text(path)
+    except OSError as e:
+        sys.exit(f"x next corpus: cannot read {path}: {e.strerror}")
+    return {name: verdict for verdict, _, name in (line.partition("\t") for line in text.splitlines()) if name}
+
+
+def diff_logs(old: dict[str, str], new: dict[str, str]) -> tuple[list[str], list[str]]:
+    """(newly failing, newly passing) case names; a case missing from `old` was not passing, one missing from `new` is ignored."""
+    failing = [n for n, v in sorted(new.items()) if v != PASS and old.get(n) == PASS]
+    passing = [n for n, v in sorted(new.items()) if v == PASS and old.get(n, NOT_YET) != PASS]
+    return failing, passing
+
+
+def show_diff(old: dict[str, str], new: dict[str, str]) -> None:
+    failing, passing = diff_logs(old, new)
+    for label, names in (("newly failing", failing), ("newly passing", passing)):
+        print(f"{label}: {len(names)}")
+        for n in names:
+            print("  " + n)
+
+
+def binary_problem() -> str:
+    """Why build/next/charmc cannot be trusted ("" when it can): missing, or older than a source of charmc2/src."""
+    if not os.access(BINARY, os.X_OK):
+        return f"no {os.path.relpath(BINARY, ROOT)} (run `./x next build`)"
+    built = os.path.getmtime(BINARY)
+    newest = max((os.path.getmtime(os.path.join(d, f)) for d, _, names in os.walk(SOURCES) for f in names), default=0.0)
+    if newest > built:
+        return f"{os.path.relpath(BINARY, ROOT)} is older than charmc2/src (run `./x next build`)"
+    return ""
 
 
 def runner_command(extra: list[str]) -> list[str]:
@@ -265,26 +319,31 @@ def show_changes(before: dict[str, str], now: dict[str, str]) -> None:
 
 
 def cmd_corpus(argv: list[str]) -> int:
-    forwarded, rest = parse_corpus_args(argv)
+    forwarded, diff, rest = parse_corpus_args(argv)
     if rest:
         sys.exit(f"x next corpus: unexpected {rest[0]!r}\n{USAGE}")
-    env = own_std_env()
-    if os.access(BINARY, os.X_OK):
-        results = classify(runner_lines(["--compiler", shlex.quote(BINARY), *forwarded], env))
-    else:
-        print(f"x next corpus: no {os.path.relpath(BINARY, ROOT)} (run `./x next build`): every case is not yet supported")
-        results = {n: NOT_YET for n in classify(runner_lines(["--lint", *forwarded], env))}
+    problem = binary_problem()
+    if problem:
+        print(f"x next corpus: {problem}", file=sys.stderr)
+        return 1
+    results = classify(runner_lines(["--compiler", shlex.quote(BINARY), *forwarded], own_std_env()))
     before = load_results()
     counts = {v: sum(1 for r in results.values() if r == v) for v in (PASS, FAIL, NOT_YET)}
     show_changes(before, results)
+    if diff:
+        show_diff(read_log(diff), results)
     for name in (n for n, v in results.items() if v == FAIL):
         print(f"FAIL {name}")
     print(f"{counts[PASS]} passed, {counts[FAIL]} failed, {counts[NOT_YET]} not yet supported (of {len(results)})")
     store_results({**before, **results})
+    os.makedirs(CORPUS_DIR, exist_ok=True)
+    with open(LAST_LOG, "w", encoding="utf-8") as f:
+        f.write(format_log(results))
     return 0 if counts[FAIL] == 0 else 1
 
 
-COMMANDS = {"check": cmd_check, "build": cmd_build, "test": cmd_test, "corpus": cmd_corpus, "lint": cmd_lint, "fmt": cmd_fmt}
+COMMANDS = {"check": cmd_check, "build": cmd_build, "test": cmd_test, "corpus": cmd_corpus, "lint": cmd_lint, "fmt": cmd_fmt,
+            "gate": next_gate.cmd_gate, "selfhost": next_gate.cmd_selfhost}
 
 
 def main(cmd: str, argv: list[str]) -> int:

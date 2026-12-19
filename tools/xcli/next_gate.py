@@ -1,0 +1,231 @@
+"""./x next gate and ./x next selfhost: the landing gate and the stage 1-3 fixed point of charmc2.
+
+`gate` runs every stage the rewrite lands through, writes its logs to build/gate/<UTC stamp>/ and one summary line to
+build/gate/last; `gate --push` pushes HEAD to origin/rewrite only when that line is all zeros, HEAD's tree is the one
+the gate ran on, and the HEAD commit message carries the line.  `selfhost` builds charmc2 with itself three times and
+compares the second and third binaries byte for byte."""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from xcli.common import ROOT
+
+BRANCH = "rewrite"  # the integration branch every lane lands on
+GATE_DIR = os.path.join(ROOT, "build", "gate")
+LAST = os.path.join(GATE_DIR, "last")
+SELFHOST_DIR = os.path.join(ROOT, "build", "selfhost")
+STAGE0 = os.path.join(ROOT, "build", "next", "charmc")
+PACKAGE = os.path.join(ROOT, "charmc2")
+SELFHOST_TIMEOUT = 3000  # seconds for one stage build
+GATE_STEP_TIMEOUT = 300  # seconds for one run of the hello example
+STAGES = ("CHECK", "FMT", "DRIFT", "LINT", "PRE", "TEST")  # the summary line's order, then WARM, SELFHOST
+TEST_RESULT = re.compile(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) (?:skipped|ignored)")
+GATE_LINE = re.compile(
+    r"^Gate: " + " ".join(rf"{s}=(\d+)" for s in STAGES) + r" \((\d+) passed, (\d+) failed, (\d+) skipped\)"
+    r" WARM=(\d+) SELFHOST=(\d+)$", re.MULTILINE)
+GATE_USAGE = "usage: ./x next gate [--push]"
+SELFHOST_USAGE = "usage: ./x next selfhost [--backend native|llvm]"
+
+
+def parse_test_counts(text: str) -> tuple[int, int, int]:
+    """(passed, failed, skipped), summed over every `test result:` line of a test log."""
+    found = [tuple(int(n) for n in m.groups()) for m in TEST_RESULT.finditer(text)]
+    return (sum(f[0] for f in found), sum(f[1] for f in found), sum(f[2] for f in found))
+
+
+def summary_line(codes: dict[str, int], counts: tuple[int, int, int]) -> str:
+    stages = " ".join(f"{s}={codes[s]}" for s in STAGES)
+    passed, failed, skipped = counts
+    return f"Gate: {stages} ({passed} passed, {failed} failed, {skipped} skipped) WARM={codes['WARM']} SELFHOST={codes['SELFHOST']}"
+
+
+def parse_summary(line: str) -> dict[str, int] | None:
+    """The stage codes of a Gate line, or None when `line` holds no well-formed one."""
+    m = GATE_LINE.search(line)
+    if not m:
+        return None
+    nums = [int(g) for g in m.groups()]
+    codes = dict(zip(STAGES, nums))
+    codes["WARM"], codes["SELFHOST"] = nums[-2], nums[-1]
+    return codes
+
+
+def stamp() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def git(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=ROOT, text=True, capture_output=True, check=False)
+
+
+def head_tree() -> str:
+    return git("rev-parse", "HEAD^{tree}").stdout.strip()
+
+
+def run_logged(argv: list[str], log: str, env: dict[str, str] | None = None) -> int:
+    """Runs `argv` in the checkout with its output appended to `log`; returns its exit status."""
+    with open(log, "a", encoding="utf-8") as f:
+        return subprocess.run(argv, cwd=ROOT, env=env, stdout=f, stderr=subprocess.STDOUT, check=False).returncode
+
+
+def x(*words: str) -> list[str]:
+    return [os.path.join(ROOT, "x"), *words]
+
+
+def warm_stage(directory: str) -> int:
+    """The cached whole-package test, the build, and examples/01_hello.charmi cold, warm and verified, in a private cache."""
+    log = os.path.join(directory, "warm.log")
+    env = {k: v for k, v in os.environ.items() if k != "CHARMI_NO_CACHE"}
+    for argv in (x("next", "test"), x("next", "build")):
+        if run_logged(argv, log, env) != 0:
+            return 1
+    private = os.path.join(directory, "xdg")
+    os.makedirs(private, exist_ok=True)
+    cache = os.path.join(os.path.expanduser("~"), ".cache")
+    for name in sorted(os.listdir(cache)) if os.path.isdir(cache) else []:
+        if name != "charmi" and not os.path.lexists(os.path.join(private, name)):
+            os.symlink(os.path.join(cache, name), os.path.join(private, name))
+    env = {**env, "XDG_CACHE_HOME": private, "CHARMI_STDLIB": os.path.join(ROOT, "std")}
+    for flag in ([], [], ["--verify-cache"]):
+        hello = x("q", "-t", str(GATE_STEP_TIMEOUT), "--", STAGE0, "run", *flag, "examples/01_hello.charmi")
+        if run_logged(hello, log, env) != 0:
+            return 1
+    return 0
+
+
+def parallel_stages(directory: str) -> dict[str, int]:
+    """lint, fmt, preflight, doc drift and the uncached whole-package test, side by side."""
+    uncached = {**os.environ, "CHARMI_NO_CACHE": "1"}
+    jobs = {
+        "LINT": (x("next", "lint"), "lint.log", None),
+        "FMT": (x("next", "fmt"), "fmt.log", None),
+        "PRE": (x("preflight"), "pre.log", None),
+        "DRIFT": (["python3", os.path.join(ROOT, "tools", "doc_drift.py")], "drift.log", None),
+        "TEST": (x("next", "test"), "test.log", uncached),
+    }
+    with ThreadPoolExecutor(len(jobs)) as pool:
+        futures = {s: pool.submit(run_logged, argv, os.path.join(directory, log), env) for s, (argv, log, env) in jobs.items()}
+        return {s: f.result() for s, f in futures.items()}
+
+
+def cmd_gate(argv: list[str]) -> int:
+    if argv not in ([], ["--push"]):
+        sys.exit(GATE_USAGE)
+    started_tree = head_tree()
+    directory = os.path.join(GATE_DIR, stamp())
+    os.makedirs(directory)
+    codes = {"CHECK": run_logged(x("next", "check"), os.path.join(directory, "check.log"))}
+    codes.update(parallel_stages(directory))
+    codes["WARM"] = warm_stage(directory)
+    selfhost_log = os.path.join(directory, "selfhost.log")
+    codes["SELFHOST"] = run_logged(x("next", "selfhost"), selfhost_log)
+    test_log = os.path.join(directory, "test.log")
+    counts = parse_test_counts(open(test_log, encoding="utf-8").read() if os.path.exists(test_log) else "")
+    line = summary_line(codes, counts)
+    with open(LAST, "w", encoding="utf-8") as f:
+        f.write(line + "\n")
+    print(line)
+    print(f"logs: {os.path.relpath(directory, ROOT)}")
+    status = 1 if any(codes.values()) else 0
+    if status == 0 and argv == ["--push"]:
+        return push(line, started_tree)
+    return status
+
+
+def push_refusal(line: str, started_tree: str, runner=git) -> str | None:
+    """Why HEAD may not be pushed to origin/rewrite (None when it may): a stage failed, the tree changed after the gate
+    started, the HEAD message lacks the Gate line, or origin/rewrite is not an ancestor of HEAD."""
+    codes = parse_summary(line)
+    if codes is None:
+        return "the gate line is malformed"
+    bad = [s for s, c in codes.items() if c != 0]
+    if bad:
+        return "stage failed: " + ", ".join(bad)
+    if runner("rev-parse", "HEAD^{tree}").stdout.strip() != started_tree:
+        return "HEAD's tree changed since the gate started"
+    if line not in runner("log", "-1", "--format=%B", "HEAD").stdout.splitlines():
+        return "the HEAD commit message does not contain the Gate line"
+    runner("fetch", "-q", "origin", BRANCH)
+    if runner("merge-base", "--is-ancestor", f"origin/{BRANCH}", "HEAD").returncode != 0:
+        return f"origin/{BRANCH} is not an ancestor of HEAD (rebase on it and gate again)"
+    return None
+
+
+def push(line: str, started_tree: str, runner=git) -> int:
+    refusal = push_refusal(line, started_tree, runner)
+    if refusal:
+        print(f"x next gate: not pushing: {refusal}", file=sys.stderr)
+        return 1
+    done = runner("push", "origin", f"HEAD:{BRANCH}")  # fast-forward only: never --force
+    sys.stderr.write(done.stderr)
+    return done.returncode
+
+
+def sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def build_stage(compiler: str, out: str, backend: str, log: str) -> tuple[int, float]:
+    """`compiler build src/main.charmi -o out` in charmc2/ under `./x q -t`; (exit status, seconds)."""
+    argv = x("q", "-t", str(SELFHOST_TIMEOUT), "--", compiler, "build", "src/main.charmi", "-o", out,
+             "--backend", backend, "--link-arg=--threads=1")
+    env = {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std")}
+    began = time.monotonic()
+    with open(log, "w", encoding="utf-8") as f:
+        status = subprocess.run(argv, cwd=PACKAGE, env=env, stdout=f, stderr=subprocess.STDOUT, check=False).returncode
+    return status, time.monotonic() - began
+
+
+def first_difference(a: str, b: str) -> int:
+    """The offset of the first differing byte of two files (the shorter's length when one is a prefix of the other)."""
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        offset = 0
+        while True:
+            ba, bb = fa.read(1 << 20), fb.read(1 << 20)
+            if ba != bb:
+                return offset + next((i for i, (p, q) in enumerate(zip(ba, bb)) if p != q), min(len(ba), len(bb)))
+            if not ba:
+                return offset
+            offset += len(ba)
+
+
+def cmd_selfhost(argv: list[str]) -> int:
+    backend = "native"
+    if argv[:1] == ["--backend"] and len(argv) == 2 and argv[1] in ("native", "llvm"):
+        backend = argv[1]
+    elif argv:
+        sys.exit(SELFHOST_USAGE)
+    from xcli import next as xnext  # next imports this module: not at the top
+
+    if not xnext.current_binary():
+        print("x next selfhost: build/next/charmc could not be built (run `./x next build`)", file=sys.stderr)
+        return 1
+    os.makedirs(SELFHOST_DIR, exist_ok=True)
+    compiler, built = STAGE0, []
+    for n in (1, 2, 3):
+        out = os.path.join(SELFHOST_DIR, f"stage{n}-{backend}")
+        status, seconds = build_stage(compiler, out, backend, out + ".log")
+        if status != 0 or not os.path.exists(out):
+            print(f"stage{n}: FAILED (exit {status}, {seconds:.0f} s); log {os.path.relpath(out, ROOT)}.log")
+            return 1
+        print(f"stage{n}: {os.path.getsize(out)} bytes, {seconds:.0f} s, sha256 {sha256(out)}")
+        built.append(out)
+        compiler = out
+    first, second = built[1], built[2]
+    if sha256(first) == sha256(second):
+        print(f"stage2 == stage3 ({backend}): identical")
+        return 0
+    print(f"stage2 != stage3 ({backend}): first difference at byte {first_difference(first, second)}")
+    return 1

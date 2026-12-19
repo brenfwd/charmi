@@ -1,7 +1,7 @@
 // sema.body.foreach: `for pattern in iterable { .. }` over arrays, slices, lists and iterators.
 //
 // Exports, each imported by name (`import sema.body.foreach.foreach_value`): `foreach_value`,
-// `iterates_values`.
+// `iterates_values`, `refuse_try`.
 //
 // The forms of 05:37-39, each written with the nodes of `sema.tt` (the precedent is rustc's
 // desugaring of `for` over `IntoIterator`, done here on typed nodes instead of syntax):
@@ -21,6 +21,11 @@
 //                     rest; body }, Done(d) => break d } }` runs the body; the `for` has the value `d`.
 //                     Leaving the loop early keeps the rest of the drain alive: L0001 when its type is
 //                     linear (a drain of a non-linear type is not diagnosed).
+//
+//   `for try`         an iterator whose `next` returns `E!?X`: each round's `it.next()` is the `Try`
+//                     node `try it.next()` makes (`sema.errset.propagate`), so an `Err` leaves the
+//                     function as `?` does; T0001 for a plain `for` over such an iterator and for
+//                     `for try` over what cannot fail (5.1)
 //
 // A pattern is a name, `_`, or a tuple of them over a tuple item.  Any other pattern is not
 // implemented yet.  A value that fits no form is T0001 with the
@@ -42,6 +47,7 @@ import sema.ctx.cx.Cx
 import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
+import sema.errset.propagate.propagate_checked
 import sema.pattern.drain.Drain
 import sema.pattern.drain.DrainLocals
 import sema.pattern.drain.drain_shape
@@ -93,6 +99,8 @@ const Parts = struct {
     access: Access,
     /// `.enumerate()`: the pattern is `(round, item)`.
     counted: bool,
+    /// `for try`: each `next()` is an `E!?X` whose error leaves the function.
+    fallible: bool,
 }
 
 // The item and the round number a loop's body sees, as the nodes that produce them.
@@ -113,7 +121,7 @@ pub const Called = struct {
 pub fn iterates_values(cx: &Cx, at: Node) bool {
     let syn = cx.source().syntax
     let Some(view) = ForView.from(syn, at) else { return false }
-    if view.is_inline() or view.is_try() { return false }
+    if view.is_inline() { return false }
     let Some(iterable) = view.iterable() else { return false }
     syn.kind(unparen(cx, iterable)) != .Range
 }
@@ -144,7 +152,7 @@ fn parts_of(cx: &Cx, at: Node) ?Parts {
     } else if syn.kind(source) == .Ref {
         source = unparen(cx, syn.child(source, 0)?)
     }
-    Some(Parts { pattern, body, source, access, counted })
+    Some(Parts { pattern, body, source, access, counted, fallible: view.is_try() })
 }
 
 // The `xs` of `xs.enumerate()`.
@@ -289,6 +297,7 @@ fn unroll_linear_array(
     len: u64,
     stmts: &mut List(NodeId),
 ) Stop!NodeId {
+    if p.fallible { return refuse_try(cx, at, p.source, SEQUENCE) }
     for i in 0..len {
         let index = usize_node(cx, p.source, i as u128)?
         let slot = cx.node(element, p.source, .Index(Index { base: holder, index }))?
@@ -313,6 +322,7 @@ fn sequence(
     element: TypeId,
     stmts: &mut List(NodeId),
 ) Stop!NodeId {
+    if p.fallible { return refuse_try(cx, at, p.source, SEQUENCE) }
     let counter = hidden(cx, at, USIZE, false)?
     let label = cx.enter_loop(.For, at, Expect.infer())?
     defer var round = List(NodeId).init(cx.scratch())
@@ -429,7 +439,10 @@ fn stepped(
         return iterator(cx, at, p, cursor, stmts)
     }
     let start = starting_value(cx, p.source, place)?
-    if consumes(cx, cx.tree().ty(place))? { return drain(cx, at, p, start, stmts) }
+    if consumes(cx, cx.tree().ty(place))? {
+        if p.fallible { return refuse_try(cx, at, p.source, "a drain") }
+        return drain(cx, at, p, start, stmts)
+    }
     iterator(cx, at, p, start, stmts)
 }
 
@@ -604,10 +617,72 @@ fn next_item(
 ) Stop!NodeId {
     let ty = cx.tree().local(cursor).ty
     let Some(call) = call_next_method(cx, at, p, cursor, ty)? else { return cx.error_node(at) }
-    let result = cx.tree().ty(call)
+    let step = stepped_option(cx, at, p, call, ty)?
+    let result = cx.tree().ty(step)
+    if result == ERROR { return Ok(step) }
     let .Option(item_ty) = cx.pool().type_key(result) else { return not_iterable(cx, at, p, ty) }
     let leave = cx.made(NEVER, .Break(Break { label, value: None }))?
-    cx.node(item_ty, at, .OrElse(OrElse { operand: call, alt: leave }))
+    cx.node(item_ty, at, .OrElse(OrElse { operand: step, alt: leave }))
+}
+
+// The `?X` of a round, from `call`, the `next()` of the iterator type `ty`: the call itself, or
+// for `for try` the `try` of its `E!?X`.  An error node after T0001 for a `next` that returns
+// `E!?X` under a plain `for`, or `?X` under `for try`.
+fn stepped_option(
+    @noescape cx: &mut Cx,
+    at: Node,
+    p: &Parts,
+    call: NodeId,
+    ty: TypeId,
+) Stop!NodeId {
+    let result = cx.tree().ty(call)
+    let fails = match cx.pool().type_key(result) {
+        .ErrorUnion(sides) => cx.pool().type_key(sides.ok) is .Option(_),
+        _ => false,
+    }
+    if fails == p.fallible {
+        if fails { return propagate_checked(cx, at, call) }
+        return Ok(call)
+    }
+    if p.fallible { return refuse_try(cx, at, p.source, "an iterator whose `next` returns `?X`") }
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, with_default_type(ty))?
+    let returns = cx.type_text(alloc, result)?
+    let message = formatted_message(
+        alloc,
+        fmt("cannot iterate over `{}` without `try`: its `next` returns `{}`", shown, returns),
+    )
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(p.source),
+        label: "its `next` can fail",
+        message,
+        help: Some(
+            "write `for try x in it` to propagate the error like `?`, or handle it in a `while it.next()? is Some(x)` loop",
+        ),
+    }
+    report.send(cx)
+    cx.error_node(at)
+}
+
+// What `for try` over an array, a slice or a list iterates.
+const SEQUENCE = "an array, slice or list"
+
+/// T0001 at `source`: `for try` over `what`, which cannot fail (5.1).  The error node for the
+/// `for` at `at`.
+pub fn refuse_try(@noescape cx: &mut Cx, at: Node, source: Node, what: []u8) Stop!NodeId {
+    let alloc = cx.scratch()
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(source),
+        label: "nothing to propagate",
+        message: formatted_message(alloc, fmt("`for try` over {}, which cannot fail", what)),
+        help: Some(
+            "remove `try`; `for try x in it` is for an iterator whose `next` returns `E!?X`"
+        ),
+    }
+    report.send(cx)
+    cx.error_node(at)
 }
 
 // The round number of an iterator loop: a copy of the counter, which then goes up by one.

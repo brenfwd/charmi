@@ -10,6 +10,7 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 from xcli import next as xnext  # noqa: E402
+from xcli import next_gate  # noqa: E402
 
 BORROW_ERROR = "error[B0001]: cannot mutably borrow `plant` while it is mutably borrowed\n"
 
@@ -114,6 +115,28 @@ class FmtCompilerTest(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual("/installed/charmc", xnext.fmt_compiler())
         self.assertIn("installed compiler's fmt", err.getvalue())
+
+
+class SelfhostStageZeroTest(unittest.TestCase):
+    """`./x next selfhost` starts from a current build/next/charmc, the same one `./x next fmt` uses."""
+
+    def test_a_stage0_that_cannot_be_made_current_stops_selfhost_before_any_stage(self):
+        err = io.StringIO()
+        with mock.patch.object(xnext, "current_binary", return_value=False) as current, \
+                mock.patch.object(next_gate, "build_stage") as stage, \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(1, next_gate.cmd_selfhost([]))
+        current.assert_called_once_with()
+        stage.assert_not_called()
+        self.assertIn("could not be built", err.getvalue())
+
+    def test_a_current_stage0_is_the_first_stage_compiler(self):
+        with mock.patch.object(xnext, "current_binary", return_value=True), \
+                mock.patch.object(next_gate.os, "makedirs"), \
+                mock.patch.object(next_gate, "build_stage", return_value=(1, 0.0)) as stage, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(1, next_gate.cmd_selfhost([]))
+        self.assertEqual(next_gate.STAGE0, stage.call_args.args[0])
 
 
 if __name__ == "__main__":

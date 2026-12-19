@@ -103,3 +103,7 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "compile-time builtins and reflection": not handled yet (host); owner: `sema/consteval`.
 - "compile-time calls of generic instances made at run time": not handled yet (host); owner: `sema/consteval`.
 - "compile-time calls through values the code computes": not handled yet (host); owner: `sema/consteval`.
+- "compile-time calls of a closure another item wrote": a closure (or its thunk) given to a compile-time
+  parameter and called from the instance's own `comptime` block; its code is in the caller's tree, which
+  the instance's region cannot reach until a closure can be checked as an item (`body/job.charmi`
+  `code_of`, `.Closure`) (host); owner: `sema/consteval`.
