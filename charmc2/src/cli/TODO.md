@@ -53,4 +53,6 @@ text of `run.charmi` are the same set (`--leak-check=all` and `--flag=VALUE` for
 - `--debug-prefix-map`: rewrite a path prefix in debug information (repeatable).
 - `--link-arg`: pass a word to the linker (repeatable).
 - `-o`: the output file of build and test.
+- `--check`: `fmt` writes nothing, prints a diff of each file that would change and exits 1.
+- `--fix`: `lint` applies the findings' fixes and writes the files back.
 - `--dry-run`: `cache clean` only reports what it would remove.

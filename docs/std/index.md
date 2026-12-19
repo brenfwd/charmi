@@ -42,4 +42,5 @@ by topic.  [Modules](04-modules.md) lists every module of `std/` with a line on 
 - [URLs: `std.url`](32-urls.md)
 - [Bluetooth serial links: `net.RfcommStream`](33-bluetooth-serial.md)
 - [File watching: `std.fs.watch`](34-file-watching.md)
+- [Line differences: `std.diff`](35-diff.md)
 <!-- /split-docs:toc -->

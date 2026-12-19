@@ -143,12 +143,40 @@ def cmd_test(argv: list[str]) -> int:
     return run([charmc, "test", *llvm, *files], cwd=PACKAGE)
 
 
+def binary_is_current() -> bool:
+    """Is build/next/charmc newer than every source file of the package (so it is this tree's compiler)?"""
+    if not os.path.exists(BINARY):
+        return False
+    built = os.path.getmtime(BINARY)
+    for folder, _, names in os.walk(SOURCES):
+        if any(n.endswith(".charmi") and os.path.getmtime(os.path.join(folder, n)) > built for n in names):
+            return False
+    return True
+
+
+def fmt_compiler() -> str:
+    """The formatter the tree is judged by: build/next/charmc (the new compiler's own `fmt`), rebuilt first when a
+    source file is newer.  Building uses the build cache even under CHARMI_NO_CACHE (the gate's uncached test run
+    is about test results, not this binary).  Only when it cannot be built is the installed compiler's `fmt` used,
+    and that is said."""
+    if not binary_is_current():
+        env = {k: v for k, v in own_std_env().items() if k != "CHARMI_NO_CACHE"}
+        step = [find_fast_charmc(), "build", "--bin", "charmc", "-o", BINARY, *llvm_link_words()]
+        os.makedirs(OUT_DIR, exist_ok=True)
+        job = subprocess.run(step, cwd=PACKAGE, env=env, capture_output=True, text=True, check=False)
+        if job.returncode or ERROR_LINE.search(job.stdout + job.stderr) or not os.path.exists(BINARY):
+            print("x next fmt: build/next/charmc could not be built; using the installed compiler's fmt",
+                  file=sys.stderr)
+            return find_fast_charmc()
+    return BINARY
+
+
 def cmd_fmt(argv: list[str]) -> int:
-    """Is every source file of the new tree formatted?  `--write` formats them instead."""
+    """Is every source file of the new tree formatted, by the new compiler's `fmt`?  `--write` formats them."""
     mode = [] if argv == ["--write"] else ["--check"]
     if argv not in ([], ["--write"]):
         sys.exit(f"x next fmt: unexpected {argv[0]!r}\n{USAGE}")
-    status = run([find_fast_charmc(), "fmt", *mode, SOURCES], cwd=PACKAGE)
+    status = run([fmt_compiler(), "fmt", *mode, SOURCES], cwd=PACKAGE)
     print("x next fmt: " + ("ok" if status == 0 else "FAILED (run `./x next fmt --write`)"))
     return status
 

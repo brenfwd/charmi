@@ -53,9 +53,18 @@ def parsed_flags(args_text: str) -> set[str]:
     for tok in outside_tests(ct.tokenize(args_text)):
         if tok.kind == ct.STRING and re.match(r'"-', tok.text):
             word = tok.text[1:-1].split("=")[0]
-            if word != "--":
+            if word not in ("--", "-"):
                 found.add(word)
     return found
+
+
+def parser_files(files: Files) -> list[str]:
+    """`cli/args.charmi` and the sub-command parsers beside it (`cli/fmt.charmi`, ...), not the dispatch."""
+    return [ARGS] + sorted(
+        rel for rel in files
+        if rel.startswith("cli/") and rel.endswith(".charmi") and "/" not in rel[4:]
+        and rel not in (ARGS, RUN) and not srckit.is_test_file(rel)
+    )
 
 
 def help_flags(run_text: str) -> set[str]:
@@ -90,7 +99,9 @@ def todo_flags(todo_text: str) -> set[str]:
 
 
 def flag_findings(files: Files) -> list[str]:
-    parsed = parsed_flags(files[ARGS])
+    parsed = set()
+    for rel in parser_files(files):
+        parsed |= parsed_flags(files[rel])
     helped = help_flags(files[RUN])
     todo = todo_flags(files[CLI_TODO])
     found = []
