@@ -68,7 +68,6 @@ import driver.session.inputs.Inputs
 import driver.session.inputs.Start
 import driver.session.inputs.Wiring
 import driver.session.report.Report
-import driver.session.served.Served
 import driver.session.session.Options
 import driver.session.session.Session
 import driver.session.timings.Timings
@@ -89,6 +88,8 @@ import sema.queries.key.Item
 import sema.query.decl.Stats
 import sema.query.engine.Engine
 import sema.wire.register.register
+import source.embedpath.below
+import source.embedpath.package_dir
 import source.fsloader.FsLoader
 import source.loader.normalize
 import std.fs.File
@@ -229,12 +230,15 @@ pub fn execute_observed(env: &Env, task: &Task, seen: &mut Observed) u8 {
     let alloc = env.allocator()
     if is_dir(env, task.file) {
         if has_manifest(env, alloc, task.file) {
-            return execute_package(env, task, alloc, seen)
+            return execute_package(env, task, task.file, None, alloc, seen) ?? FAILED
         }
         if task.mode != .Test {
             env.eprintln("error[K0301]: cannot read manifest in `{}`: no `charmi.toml`", task.file)
             return FAILED
         }
+    }
+    if task.mode == .Check and check_in_package(env, task, alloc, seen) is Some(code) {
+        return code
     }
     let raw_stem = stem_of(task.file)
     let stem = if task.mode == .Test and (raw_stem == "." or raw_stem == "") {
@@ -272,19 +276,51 @@ fn check_backend(env: &Env, task: &Task, settings: &Settings) ?u8 {
     None
 }
 
-fn execute_package(env: &Env, task: &Task, alloc: Allocator, seen: &mut Observed) u8 {
+// `charmi check FILE` of a file below a source root of a package (the nearest directory above it
+// with `charmi.toml`) checks it in that package, as `charmi check` of the package would, started
+// from FILE alone.  `None` for a file of no package, which is a package of its own.
+fn check_in_package(env: &Env, task: &Task, alloc: Allocator, seen: &mut Observed) ?u8 {
+    let Ok(file) = absolute_path(env, alloc, task.file) else { return Some(INTERNAL_ERROR) }
+    defer file.deinit()
+    let disk = FsLoader.init(env.fs())
+    let Ok(dir) = package_dir(alloc, &disk, file.as_slice()) else { return Some(INTERNAL_ERROR) }
+    defer dir.deinit()
+    if not has_manifest(env, alloc, dir.as_slice()) { return None }
+    execute_package(env, task, dir.as_slice(), Some(file.as_slice()), alloc, seen)
+}
+
+// `path` from the root of the file system, normalized.
+fn absolute_path(env: &Env, alloc: Allocator, path: []u8) AllocError!List(u8) {
+    if path.len > 0 and path[0] == b'/' { return normalize(alloc, path) }
+    let Ok(here) = env.current_dir(alloc) else { return normalize(alloc, path) }
+    defer here.deinit()
+    below(alloc, here.as_slice(), path)
+}
+
+// Checks, builds or tests the package in `dir`; with `only`, from that file alone.  `None` when
+// `only` is below none of the package's own source roots.
+fn execute_package(
+    env: &Env,
+    task: &Task,
+    dir: []u8,
+    only: ?[]u8,
+    alloc: Allocator,
+    seen: &mut Observed,
+) ?u8 {
     var arena = match heap.Arena.init(alloc) {
         Ok(a) => a,
-        Err(_) => return INTERNAL_ERROR,
+        Err(_) => return Some(INTERNAL_ERROR),
     }
     defer arena.deinit()
-    let Ok(std_dir_text) = std_dir_of(env, task, arena.allocator()) else { return INTERNAL_ERROR }
+    let Ok(std_dir_text) = std_dir_of(env, task, arena.allocator()) else {
+        return Some(INTERNAL_ERROR)
+    }
     let std_dir: ?[]u8 = Some(std_dir_text.leak())
     let overrides = overrides_of(task)
-    let prepared = match prepare_package(
+    var prepared = match prepare_package(
         env,
         arena.allocator(),
-        task.file,
+        dir,
         task.mode == .Test,
         std_dir,
         &overrides,
@@ -292,19 +328,26 @@ fn execute_package(env: &Env, task: &Task, alloc: Allocator, seen: &mut Observed
         alloc,
     ) {
         Ok(Some(p)) => p,
-        Ok(None) => return FAILED,
-        Err(stop) => return report_stop(env, stop, None),
+        Ok(None) => return Some(FAILED),
+        Err(stop) => return Some(report_stop(env, stop, None)),
     }
     defer prepared.deinit()
+    if only is Some(file) {
+        match prepared.start_from(file) {
+            Ok(true) => {},
+            Ok(false) => return None,
+            Err(_) => return Some(INTERNAL_ERROR),
+        }
+    }
     let inputs = prepared.inputs()
-    if check_backend(env, task, inputs.settings) is Some(code) { return code }
-    if task.mode == .Test and inputs.files.len == 0 { return refuse_empty_test(env, task) }
-    run_inputs(env, task, prepared.pkg_name, &inputs, alloc, seen)
+    if check_backend(env, task, inputs.settings) is Some(code) { return Some(code) }
+    if task.mode == .Test and inputs.files.len == 0 { return Some(refuse_empty_test(env, task)) }
+    Some(run_inputs(env, task, prepared.pkg_name, &inputs, alloc, seen))
 }
 
-// The loader of a session: the disk, the compiler's own `std` below `STD_ROOT`, the declarations the
-// compiler provides in `std.target` and `std.meta`, and the start-up module's directory.
-const SessionLoader = Runtime(Served(EmbeddedStd(FsLoader)))
+// The loader of a session: the disk, the compiler's own `std` below `STD_ROOT` and the start-up
+// module's directory.
+const SessionLoader = Runtime(EmbeddedStd(FsLoader))
 
 // The target builds are made for: the host's.
 const HOST: Target = Target.init(.X86_64Linux)
@@ -551,8 +594,7 @@ fn in_session(
 ) Stop!u8 {
     let disk = FsLoader.init(env.fs())
     let embedded = EmbeddedStd(FsLoader).init(&disk)
-    let served = Served(EmbeddedStd(FsLoader)).init(&embedded)
-    let loader = SessionLoader.init(&served)
+    let loader = SessionLoader.init(&embedded)
     // A survey is a debugging aid over every loaded function: never cached.
     let surveying = env.vars().get("CHARMC_SURVEY")
     if surveying is None and open_store(env, task.cache_dir, task.no_cache, alloc) is Some(store) {

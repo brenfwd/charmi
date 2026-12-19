@@ -87,9 +87,9 @@ asks every function of every loaded package in its own run and prints the stops 
 first function of each; `CHARMC_SURVEY=TEXT` limits it to functions whose path contains TEXT and prints each.
 The survey counts a root as clean when it stops nowhere and adds no error diagnostic (the session keeps the
 diagnostics of earlier roots, so a root's own are the new ones; the first error's code is its group).
-`TargetArch` and `TargetOs` are declared for `std/target.charmi` by `driver/session/served` (the loader appends the
-text of `sema.builtin.platform.declarations()`); `charmc check` wraps its loader in it.  The benches of
-`driver/session` wrap theirs too; the language server's contract (`lsp/TODO.md`) names the wrapper.  `target.arch` / `target.os` themselves stop as "compile-time
+`TargetArch` and `TargetOs` are declared for `std.target` by `driver/session/served` (the program appends the
+text of `sema.builtin.platform.declarations()` to the module's source, by its name, so embedded data is never
+served).  `target.arch` / `target.os` themselves stop as "compile-time
 builtins and reflection" (`std.target::is_linux`, 7 roots plus `std.bench::start_batch` and one more).
 Last survey (2,550 functions of std; 1,692 clean), by owner module, most roots first.  Before this lane: 1,607
 clean, 160 internal errors "the recovery of a cycle asked for a member of the cycle" (the evaluator's whole-pool
