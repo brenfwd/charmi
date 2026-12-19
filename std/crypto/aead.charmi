@@ -4,9 +4,9 @@
 // derive counter nonces (`prefix || u64 big endian`) and end with `NonceExhausted`.
 //
 //     let key = aead.Key(.ChaCha20Poly1305).generate(env.random())?
-//     defer key.deinit()
-//     defer var s = key.sealer([0u8] ** 4)         // linear: cannot be copied to reuse nonces
-//     s.seal(&key, "header", &mut buf)?            // buf: plaintext in, ciphertext || tag out
+//     defer var s = key.sealer([0u8] ** 4)         // takes the key: no second sealer can reuse nonces
+//     s.seal("header", &mut buf)?                  // buf: plaintext in, ciphertext || tag out
+//     // the same key opening the other direction: `s.key().opener(peer_prefix)`, `o.open(s.key(), ...)`
 //
 // Which algorithm: `.XChaCha20Poly1305` (random 192-bit nonces are safe: `Nonce.random`) or
 // `.ChaCha20Poly1305` / `.Aes256Gcm` with a `Sealer` counter; `.Aes256GcmSiv` when a nonce
@@ -360,10 +360,11 @@ pub fn Key(comptime a: Algo) type {
             Ok(written)
         }
 
-        /// A counter-nonce sealer (`prefix || counter`, counter from 0).  Use one prefix per
-        /// key and direction: two sealers with the same key and prefix reuse nonces.
-        pub fn sealer(self: &Self, prefix: [prefix_len(a)]u8) Sealer(a) {
-            Sealer(a) { prefix: prefix, counter: 0 }
+        /// A counter-nonce sealer (`prefix || counter`, counter from 0) that takes the key: a
+        /// key seals one counter sequence, so a second sealer with the same key and prefix (which
+        /// would reuse every nonce) cannot be made.  The key is released with the sealer.
+        pub fn sealer(self: Self, prefix: [prefix_len(a)]u8) Sealer(a) {
+            Sealer(a) { key: self, prefix: prefix, counter: 0 }
         }
 
         /// The matching opener: expects the sealer's sequence from counter 0.
@@ -381,12 +382,17 @@ pub fn Key(comptime a: Algo) type {
     }
 }
 
-/// Seals a sequence of messages under counter nonces: linear (never copied, so no way to
-/// reuse a nonce), and `NonceExhausted` after 2^64 - 1 messages.  `Send`, not `Sync`.
+/// Seals a sequence of messages under counter nonces with the key it owns: linear (never
+/// copied, and its key never handed back, so no way to restart the counter), and
+/// `NonceExhausted` after 2^64 - 1 messages.  `Send`, not `Sync`.
 pub fn Sealer(comptime a: Algo) type {
     @send(true) linear struct {
+        key: Key(a),
         prefix: [prefix_len(a)]u8,
         counter: u64,
+
+        /// The key, to open the other direction (`s.key().opener(peer_prefix)`).
+        pub fn key(self: &Self) &Key(a) { &self.key }
 
         /// The next nonce (it moves into `Key.seal`; `bytes()` it first to send it).
         pub fn next(self: &mut Self) CryptoError!Nonce(a) {
@@ -398,23 +404,19 @@ pub fn Sealer(comptime a: Algo) type {
 
         /// Encrypts `in_out` in place under the next nonce; see `Key.seal`.  A failure of
         /// the cipher leaves the counter spent (never reused).
-        pub fn seal(
-            self: &mut Self,
-            key: &Key(a),
-            aad: []u8,
-            in_out: &mut List(u8),
-        ) CryptoError!void {
+        pub fn seal(self: &mut Self, aad: []u8, in_out: &mut List(u8)) CryptoError!void {
             let n = self.next()?
-            key.seal(n, aad, in_out)
+            self.key.seal(n, aad, in_out)
         }
 
         /// The number of messages sealed so far.
         pub fn count(self: &Self) u64 { self.counter }
 
-        /// Releases the sealer when the stream ends.
+        /// Releases the sealer and its key when the stream ends.
         @release
         pub fn finish(self: Self) void {
-            let Self { prefix: _, counter: _ } = self
+            let Self { key, prefix: _, counter: _ } = self
+            key.deinit()
         }
     }
 }
@@ -597,9 +599,8 @@ test "Sealer and Opener: a sequence, the receiver follows, replay is BadTag, exh
     errdefer random.retire_random(r)
     let made = Key(Algo.Aes256Gcm).generate(&r)
     random.retire_random(r)
-    defer let k = testing.expect_ok(Key(Algo.Aes256Gcm), CryptoError, made)?
-    defer var s = k.sealer([7u8] ** 4)
-    defer var o = k.opener([7u8] ** 4)
+    defer var s = testing.expect_ok(Key(Algo.Aes256Gcm), CryptoError, made)?.sealer([7u8] ** 4)
+    defer var o = s.key().opener([7u8] ** 4)
     defer var xs = testing.expect_ok(
         List(u8),
         mem.AllocError,
@@ -610,13 +611,13 @@ test "Sealer and Opener: a sequence, the receiver follows, replay is BadTag, exh
         mem.AllocError,
         List(u8).from_slice(heap.page(), "two"),
     )?
-    if s.seal(&k, "h", &mut xs) is Err(_) { return Err(testing.fail("seal 1")) }
-    if s.seal(&k, "h", &mut ys) is Err(_) { return Err(testing.fail("seal 2")) }
+    if s.seal("h", &mut xs) is Err(_) { return Err(testing.fail("seal 1")) }
+    if s.seal("h", &mut ys) is Err(_) { return Err(testing.fail("seal 2")) }
     let sent_two = ct.eq(&ys, &ys) and s.count() == 2
     // Message 2 first: the opener expects counter 0, so it fails and does not advance.
-    let out_of_order = o.open(&k, "h", &mut ys) is Err(CryptoError.BadTag)
+    let out_of_order = o.open(s.key(), "h", &mut ys) is Err(CryptoError.BadTag)
     testing.expect(sent_two and out_of_order and o.count() == 0)?
-    if o.open(&k, "h", &mut xs) is Err(_) { return Err(testing.fail("open 1")) }
+    if o.open(s.key(), "h", &mut xs) is Err(_) { return Err(testing.fail("open 1")) }
     testing.expect(ct.eq(&xs, "one") and o.count() == 1)?
 }
 
@@ -627,7 +628,6 @@ test "a sealer at its last counter ends with NonceExhausted, and the counter non
         CryptoError,
         Key(Algo.ChaCha20Poly1305).from_bytes(&kb),
     )?
-    defer k.deinit()
     defer var s = k.sealer([1u8, 2, 3, 4])
     s.counter = u64.MAX - 1
     let n = testing.expect_ok(Nonce(Algo.ChaCha20Poly1305), CryptoError, s.next())?
