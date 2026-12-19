@@ -5,7 +5,7 @@
 # Usage: tools/next/smoke.sh EXAMPLES_DIR OUT_TSV [NAME-PREFIX...]    (run it as `./x run -- tools/next/smoke.sh ...`)
 # Columns: example, backend, OK|DIFF against the golden, exit codes, old charmc vs golden (old=same|differs|none), first error line.
 ex=$(cd "$1" && pwd); out=$2; shift 2
-old=${OLD_CHARMC:-$HOME/source/cp-next/build/bin/charmc}; new=${CHARMI_NEXT:-$HOME/.local/bin/charmi-next}
+old=${OLD_CHARMC:-$HOME/source/cp-next/build/bin/charmc}; new=${NEW_CHARMI:-$HOME/.local/bin/charmi-next}
 here=$(cd "$(dirname "$0")/../.." && pwd); t=$(mktemp -d /tmp/smoke.XXXXXX); : > "$out"
 golden() { python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import check; g = check.expected_output_here(open(sys.argv[2]).read()); sys.stdout.write("" if g is None else g)' "$here/examples" "$1"; }
 for f in "$ex"/*.charmi; do
