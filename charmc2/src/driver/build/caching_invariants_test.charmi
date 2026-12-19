@@ -1,0 +1,184 @@
+// driver.build.caching_invariants_test: what the cache promises about itself (spec 8.7).  Every
+// kind of entry is explained by `--explain-cache` and compared by `--verify-cache` (or is named
+// below as having no producer yet); a moved cache directory still hits; the compiler's identity is
+// kept by the executable's stat and read again when the stat, or the record, changes.
+// Precedent: rustc's `-Zincremental-verify-ich` (verify), Go's GOCACHE action ids (relocatable keys).
+
+import base.hash.Fingerprint
+import driver.build.caching.Observed
+import driver.build.caching.identity_of
+import driver.build.caching_test.EDITED
+import driver.build.caching_test.PLAIN
+import driver.build.caching_test.Switches
+import driver.build.caching_test.VERIFIED
+import driver.build.caching_test.build_once
+import driver.build.caching_test.bytes_of
+import driver.build.caching_test.has
+import driver.build.caching_test.setup_build_pair
+import driver.cache.cache.Kind
+import std.fs.TempDir
+import std.testing
+
+// How `--explain-cache` and `--verify-cache` cover a kind of entry.  A new kind of entry makes this
+// `match` fail to compile: decide there how it is explained and verified.
+const Coverage = enum {
+    /// A build or a rebuild after an edit reports it.
+    Reported,
+    /// Its producer does not exist yet (`driver/cache/TODO.md`): nothing is stored, so nothing is
+    /// left unexplained.
+    NoProducer,
+    /// Only the LLVM back end makes it, and the native back end of these tests never does.
+    LlvmOnly,
+}
+
+fn coverage_of(kind: Kind) Coverage {
+    match kind {
+        .Queries | .Function | .Code | .Build => .Reported,
+        .Shard => .LlvmOnly,
+        .TestVerdict => .NoProducer,
+    }
+}
+
+// The word `--explain-cache` starts its lines of `kind` with.
+fn explained_as(kind: Kind) []u8 {
+    match kind {
+        .Queries => "cache: queries ",
+        .Function => "cache: function ",
+        .Code => "cache: code ",
+        .Shard => "cache: shard ",
+        .Build => "cache: build ",
+        .TestVerdict => "cache: test ",
+    }
+}
+
+// How many entries of `kind` a command used, from its tally.
+fn used(seen: &Observed, kind: Kind) u32 { seen.tally.hits_of(kind) + seen.tally.misses_of(kind) }
+
+test "every kind of entry is explained by --explain-cache and compared by --verify-cache" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let (cache, file, cold_exe) = setup_build_pair(env, &dir, "kinds.charmi", "cold")?
+    defer cache.deinit()
+    defer file.deinit()
+    defer cold_exe.deinit()
+    let alloc = env.allocator()
+    defer let edit_exe = dir.join(alloc, "edit")?
+    defer let lines = dir.join(alloc, "lines")?
+    let (f, c) = (file.as_slice(), cache.as_slice())
+    let explaining = Switches { off: false, verify: true, explain: lines.as_slice() }
+    var cold = Observed.init()
+    testing.expect(build_once(env, f, cold_exe.as_slice(), c, PLAIN, &mut cold) == 0)?
+    // One body changes under both switches: the build misses, its functions hit or miss.
+    env.fs().write_file(f, EDITED)?
+    var edited = Observed.init()
+    testing.expect(build_once(env, f, edit_exe.as_slice(), c, explaining, &mut edited) == 0)?
+    testing.expect_msg(
+        edited.verified and edited.tally.differences == 0,
+        "the edit was not verified",
+    )?
+    defer let text = bytes_of(env, lines.as_slice())?
+    for kind in Kind.values() {
+        match coverage_of(kind) {
+            .Reported => {
+                testing.expect_msg(has(text.as_slice(), explained_as(kind)), kind.dir())?
+                // Queries are the saved table (`loaded`); the others are counted entries.
+                let compared = if kind == .Queries {
+                    edited.loaded
+                } else {
+                    used(&edited, kind) > 0
+                }
+                testing.expect_msg(compared, kind.dir())?
+            },
+            .NoProducer | .LlvmOnly => testing.expect_msg(used(&edited, kind) == 0, kind.dir())?,
+        }
+    }
+}
+
+test "a cache directory moved elsewhere still hits" (env: &Env, dir: TempDir) {
+    let (cache, file, exe) = setup_build_pair(env, &dir, "moved.charmi", "exe")?
+    defer cache.deinit()
+    defer file.deinit()
+    defer exe.deinit()
+    let alloc = env.allocator()
+    defer let moved = dir.join(alloc, "moved-cache")?
+    var cold = Observed.init()
+    testing.expect(
+        build_once(env, file.as_slice(), exe.as_slice(), cache.as_slice(), PLAIN, &mut cold) == 0,
+    )?
+    env.fs().rename(cache.as_slice(), moved.as_slice())?
+    var warm = Observed.init()
+    testing.expect(
+        build_once(env, file.as_slice(), exe.as_slice(), moved.as_slice(), VERIFIED, &mut warm) ==
+            0,
+    )?
+    testing.expect_msg(warm.tally.hits_of(.Build) == 1 and warm.loaded, "the moved cache missed")?
+    testing.expect_msg(
+        warm.verified and warm.tally.differences == 0,
+        "the moved cache was not verified",
+    )?
+}
+
+// The executable stands in as a file of `bytes` in `dir`.
+fn write_exe(env: &Env, dir: &TempDir, bytes: []u8) !List(u8) {
+    let path = dir.join(env.allocator(), "fake-charmc")?
+    errdefer path.deinit()
+    env.fs().write_file(path.as_slice(), bytes)?
+    Ok(path)
+}
+
+// The identity of `exe` kept in `cache`.
+fn identity(env: &Env, exe: []u8, cache: []u8) !(Fingerprint, bool) {
+    let found = identity_of(env, exe, cache, env.allocator())
+        ?? return Err(testing.fail("no identity"))
+    Ok((found.print, found.hashed))
+}
+
+test "the compiler's identity is hashed once and then read from its record by the executable's stat" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    defer let exe = write_exe(env, &dir, "version one")?
+    defer let cache = dir.join(alloc, "cache")?
+    let (first, hashed_first) = identity(env, exe.as_slice(), cache.as_slice())?
+    testing.expect_msg(hashed_first, "the first identity was not hashed")?
+    let (again, hashed_again) = identity(env, exe.as_slice(), cache.as_slice())?
+    testing.expect_msg(not hashed_again, "an unchanged executable was hashed again")?
+    testing.expect_msg(first.eql(&again), "the record gave another identity")?
+    // A different size is a different stat key: hashed again, and a different identity.
+    env.fs().write_file(exe.as_slice(), "version two, longer")?
+    let (second, hashed_second) = identity(env, exe.as_slice(), cache.as_slice())?
+    testing.expect_msg(
+        hashed_second and not second.eql(&first),
+        "an edited executable kept its identity",
+    )?
+    let (kept, hashed_kept) = identity(env, exe.as_slice(), cache.as_slice())?
+    testing.expect(not hashed_kept and kept.eql(&second))?
+}
+
+test "a damaged record of the identity is ignored and replaced" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    defer let exe = write_exe(env, &dir, "version one")?
+    defer let cache = dir.join(alloc, "cache")?
+    defer let record = dir.join(alloc, "cache/compiler.id")?
+    let (want, _) = identity(env, exe.as_slice(), cache.as_slice())?
+    defer let whole = bytes_of(env, record.as_slice())?
+    // Cut short, and a bit flipped in each of the stat key, the identity and the check.
+    var damaged = List(List(u8)).init(alloc)
+    defer damaged.deinit()
+    damaged.push(List(u8).from_slice(alloc, whole.as_slice().slice(0, 20) ?? "")?)?
+    for at in [0usize, 16, 32] {
+        var flipped = List(u8).from_slice(alloc, whole.as_slice())?
+        if flipped.get_mut(at) is Some(byte) { *byte ^= 1 }
+        damaged.push(flipped)?
+    }
+    for bytes in damaged.as_slice() {
+        env.fs().write_file(record.as_slice(), bytes.as_slice())?
+        let (got, hashed) = identity(env, exe.as_slice(), cache.as_slice())?
+        testing.expect_msg(hashed, "a damaged record was trusted")?
+        testing.expect_msg(got.eql(&want), "a damaged record changed the identity")?
+        let (_, kept) = identity(env, exe.as_slice(), cache.as_slice())?
+        testing.expect_msg(not kept, "the record was not replaced")?
+    }
+}

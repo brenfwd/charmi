@@ -9,6 +9,7 @@ and `--diff OLDLOG` names the cases that fail or pass now against such a log.  `
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -25,7 +26,8 @@ SOURCES = os.path.join(PACKAGE, "src")
 OUT_DIR = os.path.join(ROOT, "build", "next")
 BINARY = os.path.join(OUT_DIR, "charmc")
 RESULTS = os.path.join(OUT_DIR, "corpus.json")
-CHECKS = ("layers.py", "clean.py", "foundations.py", "sizes.py", "workarounds.py", "tables.py", "fallbacks.py", "patterns.py", "encodings.py", "testonly.py", "pinned_deps.py")
+CHECKS = ("layers.py", "clean.py", "foundations.py", "sizes.py", "workarounds.py", "tables.py", "fallbacks.py", "patterns.py", "encodings.py", "testonly.py", "pinned_deps.py", "exports_header.py", "pub_doc.py",
+          "stub_rows.py", "module_state.py", "no_catch_all.py", "cli_flags.py", "diag_codes.py")
 SOURCE_CHECKS = ("clones.py", "magic_numbers.py")  # under tools/, given the source directory
 CORPUS_DIR = os.path.join(ROOT, "build", "corpus")
 LAST_LOG = os.path.join(CORPUS_DIR, "last.log")  # one `verdict<TAB>case` line per case of the last run
@@ -41,9 +43,23 @@ STATUS_70 = re.compile(r"(?:exit|status)[^\n]*\b70\b")
 PASS, FAIL, NOT_YET = "pass", "fail", "not yet supported"
 
 
+def std_stamp() -> str:
+    """The hash of this checkout's `std/` tree: charmc2 embeds a copy of it, which its build step makes again when
+    this value (`CHARMC2_STD_STAMP`, named in charmc2/charmi.toml) changes."""
+    digest = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(os.path.join(ROOT, "std")):
+        dirnames.sort()
+        for name in sorted(filenames):
+            path = os.path.join(dirpath, name)
+            digest.update(os.path.relpath(path, ROOT).encode() + b"\0")
+            with open(path, "rb") as f:
+                digest.update(hashlib.sha256(f.read()).digest())
+    return digest.hexdigest()
+
+
 def own_std_env() -> dict[str, str]:
     """The environment in which the installed compiler reads this checkout's `std/`, not its own copy."""
-    return {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std")}
+    return {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std"), "CHARMC2_STD_STAMP": std_stamp()}
 
 
 def run(argv: list[str], cwd: str = ROOT, env: dict[str, str] | None = None) -> int:

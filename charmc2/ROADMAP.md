@@ -7,9 +7,9 @@ files named below; this file only orders them.  State was read from `origin/rewr
 ## Try this (each command run on `rewrite`, 2026-12-14)
 
 ```
-export CHARMC=~/source/cp-next/build/bin/charmc CHARMI_STDLIB=$PWD/std CHARMI_LLVM_LIBC_CACHE=$HOME/.cache/charmc/llvm-libc
+export CHARMC=~/source/cp-next/build/bin/charmc CHARMI_LLVM_LIBC_CACHE=$HOME/.cache/charmc/llvm-libc
 C=build/next/charmc
-./x next build                                       # ok (/..../build/next/charmc), stage 0
+./x next build                                       # embeds ../std (no CHARMI_STDLIB needed to run it); ok (/..../build/next/charmc), stage 0
 ./x run -- $C run P.charmi                           # P = std-free `pub fn main() i32 { return 7 }`: exit status 7
 ./x run -- $C run examples/01_hello.charmi           # Hello, Charmi!  (native, -O0)
 ./x run -- $C run --backend llvm -O2 examples/01_hello.charmi   # Hello, Charmi!
@@ -25,11 +25,11 @@ C=build/next/charmc
 ./x run -- $C check examples/01_hello.charmi         # no output, exit 0
 ./x next check | lint | test                         # lint: `OK`; check: whole-package test build; test: all `test` blocks
 ./x next fmt; ./x preflight; python3 tools/doc_drift.py
-(cd charmc2 && CHARMI_STDLIB=$PWD/../std CHARMC_SURVEY=1 ../x run -- ../build/next/charmc check src/main.charmi)   # ~10 min; last stderr lines `survey: ROOTS roots, CLEAN clean, N reasons`
+(cd charmc2 && CHARMC_SURVEY=1 ../x run -- ../build/next/charmc check src/main.charmi)   # ~10 min; last stderr lines `survey: ROOTS roots, CLEAN clean, N reasons`
 ```
 
 Notes: without `CHARMI_LLVM_LIBC_CACHE`, a private `XDG_CACHE_HOME` hides the LLVM-libc and every build says
-`no LLVM-libc for x86-64: set $CHARMI_LLVM_LIBC`; without `CHARMI_STDLIB`, `import std..` is N0201.  `perf stat`
+`no LLVM-libc for x86-64: set $CHARMI_LLVM_LIBC`; `import std..` needs no environment: the binary carries `std/` (`driver/build/stdlib.charmi`; `--stdlib DIR`, else `$CHARMI_STDLIB`, else the embedded copy; a diagnostic names it `/charmi-std/..`).  `perf stat`
 is installed but its events are unsupported here (no result).  `-g` is for the native back end.
 
 ### Does not work yet
@@ -90,6 +90,9 @@ Standing rules (full text: `handoff/COMMON.md` in branch `coord-handoff`, never 
   only" modes: a new lint lands with zero findings.  Every bad pattern becomes a lint (`lint/TODO.md` row).
 - Every design names its precedent; a workaround is `// TODO(workaround/<id>)` + a `WORKAROUNDS.md` row + a refused
   probe in `charmc2/tests/workarounds/`.  Use std before writing a helper.  Bugs are fixed on discovery with a test.
+- New end-to-end tests go to a per-feature `driver/build/*_test.charmi` file (or `tests/run`), never to
+  `build_test.charmi` or `compile_test.charmi`, which test only the API of `build.charmi` and `compile.charmi`
+  (`api-test-name`, `tests/patterns.py`).  Helpers they share are in `build_kit_test.charmi` and `compile_kit_test.charmi`.
 - No `Claude-Session:` trailer.  Terse reports.  Python through `uv`.
 - P0202: a fiber stack is 2 MiB; deep recursion in safe code is refused, so walk with work lists, `@recursive`
   with a bound, or `job.grow_stack`.

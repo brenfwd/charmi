@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import json
 import os
 import platform
@@ -32,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 import urllib.request
 from collections.abc import Mapping
 
@@ -45,6 +47,29 @@ DEFAULT_SHELL = ["bash", "--noprofile", "--norc", "-eo", "pipefail"]
 PASSTHROUGH_ENV = frozenset({"CHARMI_X_NO_SLICE"})
 # A setup action's tool version: `0.14.1`, `v30.0.2`, `0.15.0-dev.1+abc`.
 TOOL_VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+-]*")
+# The sha256 of every tool tarball, from the upstream release (see the file's header).
+PINS = os.path.join(ROOT, "tools", "release_local_pins.toml")
+
+
+def pinned_sha256(tool: str, version: str, host: str) -> str:
+    """The pinned sha256 of TOOL VERSION's tarball for HOST (`x86_64-linux`); exits when there is none."""
+    with open(PINS, "rb") as f:
+        pins = tomllib.load(f)
+    want = pins.get(tool, {}).get(version, {}).get(host, "")
+    if not re.fullmatch(r"[0-9a-f]{64}", want):
+        raise SystemExit(f"release_local: no sha256 pin for {tool} {version} on {host} in {PINS}: add the upstream "
+                         "release's published checksum")
+    return want
+
+
+def check_sha256(path: str, want: str) -> None:
+    """Exits unless the file PATH hashes to WANT."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    if h.hexdigest() != want:
+        raise SystemExit(f"release_local: {path} has sha256 {h.hexdigest()}, the pin is {want}: refusing to unpack it")
 
 
 def unpack_stripped(tarball: str, dest: str) -> None:
@@ -184,12 +209,14 @@ class Runner:
             shutil.copyfileobj(r, f)
         os.replace(dest + ".part", dest)
 
-    def install_tarball(self, url: str, name: str) -> str:
-        """Unpacks a release tarball into DIR/tools/NAME once; returns that directory."""
+    def install_tarball(self, url: str, name: str, sha256: str) -> str:
+        """Unpacks a release tarball, checked against its pinned SHA256, into DIR/tools/NAME once; returns that
+        directory."""
         dest = os.path.join(self.tools, name)
         if not os.path.isdir(dest):
             tarball = os.path.join(self.temp, os.path.basename(url))
             self.fetch(url, tarball)
+            check_sha256(tarball, sha256)
             os.makedirs(dest + ".part", exist_ok=True)
             unpack_stripped(tarball, dest + ".part")
             os.replace(dest + ".part", dest)
@@ -217,13 +244,15 @@ class Runner:
             self.add_path(job_id, os.path.dirname(uv))
         elif name == "mlugg/setup-zig":
             v = self.tool_version(with_)
-            d = self.install_tarball(f"https://ziglang.org/download/{v}/zig-{machine}-{os_word}-{v}.tar.xz", f"zig-{v}")
+            d = self.install_tarball(f"https://ziglang.org/download/{v}/zig-{machine}-{os_word}-{v}.tar.xz", f"zig-{v}",
+                                     pinned_sha256("zig", v, f"{machine}-{os_word}"))
             self.add_path(job_id, d)
         elif name == "bytecodealliance/actions/wasmtime/setup":
             v = self.tool_version(with_)
             wt_os = "macos" if os_word == "macos" else "linux"
             d = self.install_tarball(f"https://github.com/bytecodealliance/wasmtime/releases/download/{v}/"
-                                     f"wasmtime-{v}-{machine}-{wt_os}.tar.xz", f"wasmtime-{v}")
+                                     f"wasmtime-{v}-{machine}-{wt_os}.tar.xz", f"wasmtime-{v}",
+                                     pinned_sha256("wasmtime", v, f"{machine}-{wt_os}"))
             self.add_path(job_id, d)
         elif name == "actions/cache":
             first = os.path.expanduser(with_["path"].split()[0].replace("~", self.home, 1))

@@ -43,6 +43,13 @@ Done, in `lower/startup.charmi` (what the native back end does for them is in `l
 - A body-less `declare fn` of the C convention is an `extern "c"` declaration: the lowering names it by its own
   name (`Table.mark_extern`, spec 7.2), so the C side of `start_test` defines plain `start_prepare`.
 
+## `fiber.switch` (specification 10.1 `fiber`)
+
+Done, in `lower/fiber.charmi`: a call of `charmi.fiber_switch`, which every object that switches defines
+`linkonce_odr hidden naked`, its body one inline assembly per architecture (x86-64 saves `rbp`, `rbx`,
+`r12`-`r15`, MXCSR and the x87 control word; AArch64 `x19`-`x30` and `d8`-`d15`).  Not yet: installing
+`to.limit` as the `@recursive` stack limit on a fresh start (the native back end does not either).
+
 ## Invariants
 
 - The same CIR, tables, target and options produce the same bitcode bytes on every host and thread count.

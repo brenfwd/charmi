@@ -1,0 +1,255 @@
+// backend.dwarf.type_info: the entries of types and variables (DWARF 5, 5.1 to 5.4 and 5.8).
+//
+// Exports, each imported by name (`import backend.dwarf.type_info.TypeEntries`): `TypeEntries`.
+//
+// Every type of the table is written once, as a child of the unit, before the functions; entries
+// refer to types by `DW_FORM_ref4`, an offset from the start of the unit, so a reference is a
+// placeholder until every type has its offset (`patch`).  A type that refers to a key nothing
+// defined is written without that part (a pointer to nothing, a struct without that member); a
+// variable of such a type is left out.  An enum is a structure whose tag is a member and whose
+// payloads are the variants of a `DW_TAG_variant_part` (DWARF 5, 5.7.10) that selects on it.
+
+import backend.dwarf.abbrevs
+import backend.dwarf.model.NO_TYPE
+import backend.dwarf.refs.Refs
+import backend.dwarf.strpool.Pool
+import backend.dwarf.table.Func
+import backend.dwarf.table.Member
+import backend.dwarf.table.Table
+import backend.dwarf.table.TypeRow
+import backend.dwarf.wire.patch_u32
+import backend.dwarf.wire.put_sleb
+import backend.dwarf.wire.put_u32
+import backend.dwarf.wire.put_u8
+import backend.dwarf.wire.put_uleb
+import base.stop.Stop
+
+// A reference field to patch: where it is and the key it names.
+const Fixup = struct {
+    at: usize,
+    key: u32,
+}
+
+// `DW_OP_breg0`; registers from 32 use `DW_OP_bregx`.
+const OP_BREG0: u8 = 0x70
+const OP_BREGX: u8 = 0x92
+const BREG_REGISTERS: u16 = 32
+
+/// The offsets of the type entries and the references waiting for them.
+pub const TypeEntries = struct {
+    // The offset of each defined type's entry from the unit's start; 0 until it is written.
+    at: Map(u32, u32),
+    fixups: List(Fixup),
+    scratch: List(u8),
+
+    /// Notes which types the table defines.
+    pub fn init(alloc: Allocator, table: &Table) Stop!TypeEntries {
+        var at = Map(u32, u32).init(alloc)
+        errdefer at.deinit()
+        for t in table.types.as_slice() { _ = at.insert(t.id, 0)? }
+        Ok(TypeEntries { at, fixups: List(Fixup).init(alloc), scratch: List(u8).init(alloc) })
+    }
+
+    /// Frees the entries' bookkeeping.
+    pub fn deinit(self: TypeEntries) void {
+        let TypeEntries { at, fixups, scratch } = self
+        at.deinit()
+        fixups.deinit()
+        scratch.deinit()
+    }
+
+    /// True when a type was defined under `key`.
+    pub fn defined(self: &TypeEntries, key: u32) bool { self.at.contains(&key) }
+
+    // A reference to the type `key`, patched later.
+    fn type_ref(self: &mut TypeEntries, out: &mut List(u8), key: u32) Stop!void {
+        self.fixups.push(Fixup { at: out.len(), key })?
+        put_u32(out, 0)
+    }
+
+    /// Writes every type of `table` as an entry of `out`.
+    pub fn write_types(
+        self: &mut TypeEntries,
+        table: &Table,
+        pool: &mut Pool,
+        out: &mut List(u8),
+        refs: &mut Refs,
+    ) Stop!void {
+        for t in table.types.as_slice() {
+            _ = self.at.insert(t.id, out.len().truncate(u32))?
+            self.write_type(table, &t, pool, out, refs)?
+        }
+        Ok()
+    }
+
+    fn write_type(
+        self: &mut TypeEntries,
+        table: &Table,
+        t: &TypeRow,
+        pool: &mut Pool,
+        out: &mut List(u8),
+        refs: &mut Refs,
+    ) Stop!void {
+        let name = table.str(t.name)
+        match t.shape {
+            .Base(encoding) => {
+                put_uleb(out, abbrevs.ABBREV_BASE)?
+                pool.put(out, refs, name)?
+                put_u8(out, encoding)?
+                put_uleb(out, t.size)
+            },
+            .Pointer(to) => {
+                if to != NO_TYPE and self.defined(to) {
+                    put_uleb(out, abbrevs.ABBREV_POINTER)?
+                    pool.put(out, refs, name)?
+                    put_uleb(out, t.size)?
+                    self.type_ref(out, to)
+                } else {
+                    put_uleb(out, abbrevs.ABBREV_POINTER_VOID)?
+                    pool.put(out, refs, name)?
+                    put_uleb(out, t.size)
+                }
+            },
+            .Struct => {
+                self.open_struct(t, name, pool, out, refs)?
+                for m in table.members_of(t) { self.write_member(table, &m, pool, out, refs)? }
+                put_u8(out, 0)
+            },
+            .Array(elem, count) => {
+                if not self.defined(elem) {
+                    self.open_struct(t, name, pool, out, refs)?
+                    return put_u8(out, 0)
+                }
+                put_uleb(out, abbrevs.ABBREV_ARRAY)?
+                self.type_ref(out, elem)?
+                put_uleb(out, abbrevs.ABBREV_SUBRANGE)?
+                put_uleb(out, count)?
+                put_u8(out, 0)
+            },
+            .Variants => self.write_variants(table, t, name, pool, out, refs),
+        }
+    }
+
+    fn open_struct(
+        self: &mut TypeEntries,
+        t: &TypeRow,
+        name: []u8,
+        pool: &mut Pool,
+        out: &mut List(u8),
+        refs: &mut Refs,
+    ) Stop!void {
+        put_uleb(out, abbrevs.ABBREV_STRUCT)?
+        pool.put(out, refs, name)?
+        put_uleb(out, t.size)
+    }
+
+    // A member entry; nothing for one whose type is not defined.
+    fn write_member(
+        self: &mut TypeEntries,
+        table: &Table,
+        m: &Member,
+        pool: &mut Pool,
+        out: &mut List(u8),
+        refs: &mut Refs,
+    ) Stop!void {
+        if not self.defined(m.ty) { return Ok() }
+        put_uleb(out, abbrevs.ABBREV_MEMBER)?
+        pool.put(out, refs, table.str(m.name))?
+        self.type_ref(out, m.ty)?
+        put_uleb(out, m.offset)
+    }
+
+    // The tag as a member, then the variants under a variant part that names the tag.
+    fn write_variants(
+        self: &mut TypeEntries,
+        table: &Table,
+        t: &TypeRow,
+        name: []u8,
+        pool: &mut Pool,
+        out: &mut List(u8),
+        refs: &mut Refs,
+    ) Stop!void {
+        self.open_struct(t, name, pool, out, refs)?
+        let members = table.members_of(t)
+        let tag = members.get(0)
+        if tag is Some(tag_member) and self.defined(tag_member.ty) {
+            let tag_at = out.len().truncate(u32)
+            self.write_member(table, tag_member, pool, out, refs)?
+            put_uleb(out, abbrevs.ABBREV_VARIANT_PART)?
+            put_u32(out, tag_at)?
+            for m in members.slice(1, members.len) ?? &[] {
+                self.write_variant(table, &m, pool, out, refs)?
+            }
+            put_u8(out, 0)?
+        }
+        put_u8(out, 0)
+    }
+
+    fn write_variant(
+        self: &mut TypeEntries,
+        table: &Table,
+        m: &Member,
+        pool: &mut Pool,
+        out: &mut List(u8),
+        refs: &mut Refs,
+    ) Stop!void {
+        let discr = m.discr ?? 0
+        if m.ty == NO_TYPE or not self.defined(m.ty) {
+            put_uleb(out, abbrevs.ABBREV_VARIANT_BARE)?
+            return put_uleb(out, discr)
+        }
+        put_uleb(out, abbrevs.ABBREV_VARIANT)?
+        put_uleb(out, discr)?
+        self.write_member(table, m, pool, out, refs)?
+        put_u8(out, 0)
+    }
+
+    /// How many variables of `f` are written.
+    pub fn visible(self: &TypeEntries, table: &Table, f: &Func) usize {
+        var count: usize = 0
+        for v in table.vars_of(f) { if self.defined(v.ty) { count += 1 } }
+        count
+    }
+
+    /// Writes the variables of `f`, the children of its entry, and their end.
+    pub fn write_variables(
+        self: &mut TypeEntries,
+        table: &Table,
+        f: &Func,
+        stack_reg: u16,
+        pool: &mut Pool,
+        out: &mut List(u8),
+        refs: &mut Refs,
+    ) Stop!void {
+        for v in table.vars_of(f) {
+            if not self.defined(v.ty) { continue }
+            put_uleb(out, if v.param { abbrevs.ABBREV_PARAMETER } else { abbrevs.ABBREV_VARIABLE })?
+            pool.put(out, refs, table.str(v.name))?
+            self.type_ref(out, v.ty)?
+            self.scratch.clear()
+            put_stack_location(&mut self.scratch, stack_reg, v.offset)?
+            put_uleb(out, self.scratch.len() as u64)?
+            out.extend_from_slice(self.scratch.as_slice())?
+        }
+        put_u8(out, 0)
+    }
+
+    /// Fills every reference with the offset of its type's entry.
+    pub fn patch(self: &TypeEntries, out: &mut List(u8)) void {
+        for fix in self.fixups.as_slice() {
+            let at = *(self.at.get(&fix.key) ?? &0)
+            patch_u32(out, fix.at, at)
+        }
+    }
+}
+
+// The expression "the stack pointer register plus `offset`".
+fn put_stack_location(out: &mut List(u8), reg: u16, offset: i32) Stop!void {
+    if reg < BREG_REGISTERS {
+        put_u8(out, OP_BREG0 + reg.truncate(u8))?
+    } else {
+        put_u8(out, OP_BREGX)?
+        put_uleb(out, reg as u64)?
+    }
+    put_sleb(out, offset as i64)
+}

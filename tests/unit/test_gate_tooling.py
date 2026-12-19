@@ -23,6 +23,7 @@ for _p in (ROOT, os.path.join(ROOT, "tools"), os.path.join(ROOT, "tools", "coord
 
 import affected  # noqa: E402
 import preflight  # noqa: E402
+import stage1_cache  # noqa: E402
 from xcli import common  # noqa: E402
 
 COORD = os.path.join(ROOT, "tools", "coord")
@@ -55,6 +56,12 @@ def sh(script: str, env: dict[str, str] | None = None, cwd: str | None = None) -
     return subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=60, cwd=cwd,
                           env=dict(os.environ, **(env or {})))
 
+
+
+def record_stage1_hash(path: str) -> None:
+    """Writes `path`'s sha256 beside it, as wasm_bootstrap.sh does when it caches a stage 1."""
+    with open(path + ".sha256", "w", encoding="ascii") as f:
+        f.write(stage1_cache.sha256_file(path) + "\n")
 
 class DocsOnlyTests(unittest.TestCase):
     """B1: "docs only: no CI" follows tools/affected.py, not a `^docs/` regex."""
@@ -324,14 +331,38 @@ class Stage1SeedTests(unittest.TestCase):
             with open(fake, "w", encoding="utf-8") as f:
                 f.write("#!/bin/sh\n")
             os.chmod(fake, 0o755)
+            record_stage1_hash(fake)
             newer = os.path.join(tmp, "key2", "charmc")  # a newer seed's compiler: must not be picked
             os.makedirs(os.path.dirname(newer))
             shutil.copy(fake, newer)
+            record_stage1_hash(newer)
             os.utime(newer, (2_000_000_000, 2_000_000_000))
             os.makedirs(os.path.join(tmp, "root", "bootstrap"))
             with open(os.path.join(tmp, "root", "bootstrap", "wasm_bootstrap.sh"), "w", encoding="utf-8") as f:
                 f.write(f'[ "$1" = --print-stage1 ] && echo "wasm_bootstrap: facts" >&2 && echo {fake}\n')
             self.assertEqual(preflight.find_stage1_compiler(os.path.join(tmp, "root")), fake)
+
+    def test_stage1_that_fails_its_recorded_hash_is_not_run(self) -> None:
+        # SA-04: a cached stage 1 is run only when it is the binary that was cached, in an entry of this user's.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = os.path.join(tmp, "key1", "charmc")
+            os.makedirs(os.path.dirname(fake))
+            with open(fake, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(fake, 0o755)
+            os.makedirs(os.path.join(tmp, "root", "bootstrap"))
+            with open(os.path.join(tmp, "root", "bootstrap", "wasm_bootstrap.sh"), "w", encoding="utf-8") as f:
+                f.write(f'echo {fake}\n')
+            root = os.path.join(tmp, "root")
+            self.assertEqual(preflight.find_stage1_compiler(root), "", "no recorded hash")
+            record_stage1_hash(fake)
+            self.assertEqual(preflight.find_stage1_compiler(root), fake)
+            with open(fake, "a", encoding="utf-8") as f:
+                f.write("echo planted\n")
+            self.assertEqual(preflight.find_stage1_compiler(root), "", "contents changed after caching")
+            record_stage1_hash(fake)
+            os.chmod(os.path.dirname(fake), 0o777)
+            self.assertEqual(preflight.find_stage1_compiler(root), "", "entry writable by every user")
 
     def test_uncached_seed_is_empty_not_a_newer_compiler(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -51,6 +51,7 @@ import std.net
 import std.net.Ipv4Addr
 import std.net.SocketAddr
 import std.net.policy.Policy
+import std.str
 import std.str.StrBuf
 import std.testing
 import std.time.Duration
@@ -81,8 +82,10 @@ pub const Fetch = struct {
     /// default.  A loopback or LAN target is `FetchError.Blocked`: name it, `Policy.loopback_only()` for a local
     /// service, `Policy.lan_only().ports(&[631])` for a LAN printer, `Policy.any()` for no check.
     pub allow: Policy = Policy.public_only(),
-    /// Host names (such as local mirrors) whose resolved addresses are allowed in addition to `allow`;
-    /// cloud metadata endpoints remain blocked.
+    /// Hosts (such as local mirrors) whose resolved addresses are allowed in addition to `allow`, each on its own
+    /// port only: `mirror.lan:8080`, `[fd00::5]:8080`, or a bare host for the ports of the schemes a fetch speaks
+    /// (80, 443, 631).  A redirect to another port of the same address is `FetchError.Blocked`; cloud metadata
+    /// endpoints remain blocked.  An entry with a port that is not 1 to 65535 is `FetchError.InvalidRequest`.
     pub local_hosts: [][]u8 = &[],
     /// Optional host resolver replacing `net.resolve` (for tests or custom resolution).
     pub resolve: ?ResolveFn = None,
@@ -362,13 +365,48 @@ const HopStream = enum {
     Redirect(u16, url.Url),
 }
 
-fn strip_ipv6_brackets(h: []u8) []u8 {
-    if h.len > 2 and mem.starts_with(h, "[") and mem.ends_with(h, "]") {
-        h.slice(1, h.len -% 1) ?? h
-    } else {
-        h
+/// The ports a `local_hosts` entry without one is granted: http's, https's and ipp's (ipps's).
+const LOCAL_HOST_DEFAULT_PORTS: [3]u16 = [80, 443, 631]
+
+/// A `local_hosts` entry as its host and port (0 when it names none): `mirror.lan`, `mirror.lan:8080`,
+/// `[fd00::5]`, `[fd00::5]:8080` or a bare IPv6 literal.  None when its port is not a number from 1 to 65535.
+fn split_local_host(entry: []u8) ?([]u8, u16) {
+    if mem.starts_with(entry, "[") {
+        let close = mem.index_of(entry, b']') ?? return None
+        let host = entry.slice(1, close) ?? return None
+        let rest = entry.slice(close +% 1, entry.len) ?? return None
+        if rest.len == 0 { return Some((host, 0)) }
+        if not mem.starts_with(rest, ":") { return None }
+        return Some((host, local_host_port(rest.slice(1, rest.len) ?? return None)?))
     }
+    let colon = mem.index_of(entry, b':') ?? return Some((entry, 0))
+    let rest = entry.slice(colon +% 1, entry.len) ?? return None
+    // Two colons or more: an IPv6 literal without brackets, so without a port.
+    if mem.index_of(rest, b':').is_some() { return Some((entry, 0)) }
+    Some((entry.slice(0, colon) ?? return None, local_host_port(rest)?))
 }
+
+fn local_host_port(digits: []u8) ?u16 {
+    let n = u16.try_from(str.parse_uint(digits, 10) ?? return None) ?? return None
+    if n == 0 { return None }
+    Some(n)
+}
+
+/// Adds each of `addrs` to `grants` on `port`, or on every `LOCAL_HOST_DEFAULT_PORTS` port when `port` is 0.
+fn grant_ports(grants: &mut List(SocketAddr), addrs: []SocketAddr, port: u16) FetchError!void {
+    for a in addrs {
+        if port != 0 {
+            grants.push(a.with_port(port)).map_err(out_of_memory)?
+        } else {
+            for p in LOCAL_HOST_DEFAULT_PORTS {
+                grants.push(a.with_port(p)).map_err(out_of_memory)?
+            }
+        }
+    }
+    Ok()
+}
+
+fn out_of_memory(_: mem.AllocError) FetchError { FetchError.Io(IoError.OutOfMemory) }
 
 fn resolve_host(env: &Env, alloc: Allocator, req: &Fetch, host: []u8, port: u16) FetchError!List(
     SocketAddr,
@@ -393,16 +431,14 @@ fn effective_hop_req(
     var hop = *req
     if req.local_hosts.len == 0 { return Ok(hop) }
     for raw in req.local_hosts {
-        let entry = strip_ipv6_brackets(raw)
-        if entry.len == 0 { continue }
-        if resolve_host(env, alloc, req, entry, 0) is Ok(list) {
-            for a in list.as_slice() {
-                if allow_addrs.push(a).is_err() {
-                    list.deinit()
-                    return Err(FetchError.Io(IoError.OutOfMemory))
-                }
-            }
+        let Some((host, port)) = split_local_host(raw) else {
+            return Err(FetchError.InvalidRequest)
+        }
+        if host.len == 0 { continue }
+        if resolve_host(env, alloc, req, host, 0) is Ok(list) {
+            let granted = grant_ports(allow_addrs, list.as_slice(), port)
             list.deinit()
+            granted?
         }
     }
     hop.allow = req.allow.allow_addrs(allow_addrs.as_slice())
@@ -1218,7 +1254,9 @@ test "local_hosts grants only the addresses listed hosts resolve to and never al
     let literal_hosts: [1][]u8 = ["127.0.0.1"]
     let req_lit = Fetch { local_hosts: &literal_hosts }
     let h_lit = effective_hop_req(&env, alloc, &req_lit, &mut allow_addrs)?
-    testing.expect(allowed(&h_lit, "127.0.0.1:80"))?
+    testing.expect(allowed(&h_lit, "127.0.0.1:80") and allowed(&h_lit, "127.0.0.1:443"))?
+    // SA-07: the grant is for the address on the web's ports, not every service it runs.
+    testing.expect(not allowed(&h_lit, "127.0.0.1:6379"))?
     testing.expect(not allowed(&h_lit, "127.0.0.2:80"))?
     testing.expect(not allowed(&h_lit, "[::1]:80"))?
     testing.expect(not allowed(&h_lit, "10.0.0.1:80"))?
@@ -1228,9 +1266,32 @@ test "local_hosts grants only the addresses listed hosts resolve to and never al
     let req_named = Fetch { local_hosts: &named_hosts, resolve: Some(test_fake_resolve) }
     let h_named = effective_hop_req(&env, alloc, &req_named, &mut allow_addrs)?
     testing.expect(allowed(&h_named, "10.1.2.3:80"))?
+    testing.expect(not allowed(&h_named, "10.1.2.3:22"))?
     testing.expect(not allowed(&h_named, "10.0.0.1:80"))?
     testing.expect(not allowed(&h_named, "127.0.0.1:80"))?
     testing.expect(not allowed(&h_named, "169.254.169.254:80"))?
+
+    let ported_hosts: [2][]u8 = ["mirror.test:8080", "127.0.0.5:9000"]
+    let req_ported = Fetch { local_hosts: &ported_hosts, resolve: Some(test_fake_resolve) }
+    let h_ported = effective_hop_req(&env, alloc, &req_ported, &mut allow_addrs)?
+    testing.expect(allowed(&h_ported, "10.1.2.3:8080") and not allowed(&h_ported, "10.1.2.3:80"))?
+    testing.expect(
+        allowed(&h_ported, "127.0.0.5:9000") and not allowed(&h_ported, "127.0.0.5:9001"),
+    )?
+
+    let bad_port: [1][]u8 = ["mirror.test:99999"]
+    let req_bad = Fetch { local_hosts: &bad_port, resolve: Some(test_fake_resolve) }
+    testing.expect(effective_hop_req(&env, alloc, &req_bad, &mut allow_addrs).is_err())?
+}
+
+test "split_local_host" {
+    testing.expect(split_local_host("mirror.lan") is Some(("mirror.lan", 0)))?
+    testing.expect(split_local_host("mirror.lan:8080") is Some(("mirror.lan", 8080)))?
+    testing.expect(split_local_host("[fd00::5]:631") is Some(("fd00::5", 631)))?
+    testing.expect(split_local_host("[fd00::5]") is Some(("fd00::5", 0)))?
+    testing.expect(split_local_host("fd00::5") is Some(("fd00::5", 0)))?
+    testing.expect(split_local_host("h:0") is None and split_local_host("h:x") is None)?
+    testing.expect(split_local_host("[fd00::5]x") is None and split_local_host("[fd00::5") is None)?
 }
 
 fn serve_one_test_http(listener: &mut Listener) bool {
@@ -1290,7 +1351,9 @@ test "fetch refuses hostname resolving to private address and allows only resolv
     let srv = sched.spawn_or_defer(262144, fn |&mut listener| () bool {
         serve_one_test_http(&mut listener)
     })
-    let allow_loop: [1][]u8 = ["loop.test"]
+    var loop_host = StrBuf(32).init()
+    _ = io.print(&mut loop_host, "loop.test:{}", port)
+    let allow_loop: [1][]u8 = [loop_host.as_str().as_bytes()]
     let cli = sched.spawn_or_defer(262144, fn |&env, &loop_url, &allow_loop| () FetchError!bool {
         let res = fetch(&env, loop_url.as_str().as_bytes(), Fetch {
             local_hosts: &allow_loop,

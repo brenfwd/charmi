@@ -1,7 +1,6 @@
 // driver.build.debug: what the native back end tells `backend.dwarf` about each function.
 //
-// Exports, each imported by name (`import driver.build.debug.DebugSink`): `DebugSink`,
-// `parse_rule`.
+// Exports, each imported by name (`import driver.build.debug.DebugSink`): `DebugSink`, `parse_rule`.
 //
 // The back end's own tables are turned into the debug builder's: the unwind rows of every
 // function into frame changes, and with `-g` the source positions of the function's line rows
@@ -17,13 +16,21 @@ import backend.dwarf.model.FrameRow
 import backend.dwarf.model.FunctionDebug
 import backend.dwarf.model.LineRow
 import backend.dwarf.model.PrefixRule
+import backend.dwarf.model.VariableDebug
+import backend.lir.function.Function as LirFunction
+import backend.lir.function.SlotVar
 import backend.native.compile.MachFunction
 import backend.native.sink.Unwind
 import backend.obj.builder.ObjectBuilder
+import backend.x86_64.frame.dwarf_reg
+import backend.x86_64.registers.SysV
 import base.ctx.Ctx
 import base.stop.Stop
 import base.sym.Sym
+import cir.func.Function
 import driver.build.backend.Debug
+import driver.build.debug_types.Source
+import driver.build.debug_types.TypeDescriber
 import std.mem
 import std.testing
 import targets.target.Target
@@ -57,15 +64,46 @@ pub const DebugSink = struct {
             primary: request.primary,
             producer: PRODUCER,
             prefix_map: rules,
+            stack_reg: dwarf_reg(SysV.STACK),
             debug: request.on,
         }
-        DebugSink { builder: DebugBuilder.init(alloc, config), positions, on: request.on }
+        DebugSink {
+            builder: DebugBuilder.init(alloc, config),
+            positions,
+            on: request.on,
+        }
     }
 
     /// Frees the sink.
     pub fn deinit(self: DebugSink) void {
         let DebugSink { builder, positions: _, on: _ } = self
         builder.deinit()
+    }
+
+    /// The parameters and named locals of `function`, lowered to `lir` and compiled to `code`, into
+    /// `out`, with the types they have defined in the builder.  Nothing without `-g`.
+    pub fn variables(
+        self: &mut DebugSink,
+        ctx: &Ctx,
+        describer: &mut TypeDescriber,
+        src: &Source,
+        function: &Function,
+        lir: &LirFunction,
+        code: &MachFunction,
+        out: &mut List(VariableDebug),
+    ) Stop!void {
+        if not self.on { return Ok() }
+        for variable in lir.slot_vars() {
+            let offset = *(code.slots.get(variable.slot.raw() as usize) ?? continue)
+            if not describer.describe(src, ctx, variable.ty)? { continue }
+            out.push(VariableDebug {
+                name: ctx.symbols.text(variable.name),
+                ty: variable.ty.raw(),
+                offset,
+                param: is_param(function, &variable),
+            })?
+        }
+        describer.flush(src, ctx, &mut self.builder)
     }
 
     /// Notes the function whose symbol is `name`, shown as `shown` when it has a name of its own,
@@ -76,6 +114,7 @@ pub const DebugSink = struct {
         name: Sym,
         shown: ?Sym,
         code: &MachFunction,
+        vars: []VariableDebug,
         at: u64,
     ) Stop!void {
         let size = u32.try_from(code.code.len())
@@ -94,6 +133,7 @@ pub const DebugSink = struct {
             size,
             lines: &[],
             frame: frame.as_slice(),
+            vars,
         }
         var lines = List(LineRow).init(ctx.alloc())
         defer lines.deinit()
@@ -126,6 +166,18 @@ pub const DebugSink = struct {
     pub fn finish(self: &DebugSink, ctx: &Ctx, obj: &mut ObjectBuilder, target: &Target) Stop!void {
         self.builder.finish(ctx, obj, target)
     }
+}
+
+// True when `function` has a parameter of the name and type of `variable`: a slot carries no mark of
+// being a parameter's.
+fn is_param(function: &Function, variable: &SlotVar) bool {
+    for id in function.params().iter() {
+        let local = function.local(id)
+        if local.name is Some(name) and name == variable.name and local.ty == variable.ty {
+            return true
+        }
+    }
+    false
 }
 
 // The same change in the debug builder's words.
