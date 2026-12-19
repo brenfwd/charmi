@@ -42,6 +42,10 @@
   function's name: `/// The body.` on `fn body`, `/// The type of `place`.` on `fn place_type`.  Say what the name does
   not: the form it returns, when it is `None`, what a caller may rely on.  A doc that begins with a backtick
   (a syntax form, ``jump to``) is not prose and is not flagged.
+- api-test-name: a `test` block of `driver/build/build_test.charmi` or `compile_test.charmi` whose name does not begin
+  `FN: ` with `FN` a top-level function of `build.charmi` (`compile.charmi`).  Those two files test the API of their
+  module; an end-to-end test of a feature goes to a per-feature `driver/build/*_test.charmi` file or `tests/run`
+  (ROADMAP.md, lane rules), so that lanes stop appending to one file.
 - session-local-hash: `.hash()` on a query `CallKey` or session-local ID (`key`, `call_key`, `decl`, `instance`,
   `value`, `ty`, `*_id`, `macro`, `item`) inside `sema/macro/` or `driver/cache/`: use a stable fingerprint
   instead so persisted marks and cache keys survive across sessions.
@@ -94,6 +98,9 @@ DOC_STOP = frozenset("the a an of for to in is on and or with by from its this t
 SESSION_LOCAL_HASH = re.compile(
     r"\b(?:[a-z_]\w*\.)*(?:key|call_key|decl|decl_id|instance|instance_id|value|value_id|ty|type_id|macro|item)\.hash\("
 )
+API_TESTS = {"driver/build/build_test.charmi": "build.charmi", "driver/build/compile_test.charmi": "compile.charmi"}
+TEST_NAME = re.compile(r'^test\s+"((?:[^"\\]|\\.)*)"')
+TOP_FN = re.compile(r"^(?:pub(?:\([a-z]+\))?\s+)?fn\s+(\w+)")
 PRIMITIVES = {"u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64"}
 
 
@@ -356,6 +363,22 @@ def session_local_hashes(lines: list[str]) -> list[int]:
     return [number for number, line in enumerate(lines, 1) if SESSION_LOCAL_HASH.search(line.split("//", 1)[0])]
 
 
+def api_test_names(lines: list[str], functions: frozenset[str]) -> list[int]:
+    """The line numbers of each `test "NAME"` whose NAME does not begin `FN: ` for a function in `functions`."""
+    hits: list[int] = []
+    for number, line in enumerate(lines, 1):
+        found = TEST_NAME.match(line)
+        if found and found.group(1).split(": ", 1)[0] not in functions:
+            hits.append(number)
+    return hits
+
+
+def top_level_functions(path: str) -> frozenset[str]:
+    """The names of the functions declared at the top level of the file at `path`."""
+    with open(path, encoding="utf-8") as f:
+        return frozenset(m.group(1) for line in f if (m := TOP_FN.match(line)))
+
+
 RULES = {
     "vacuous-test": vacuous_tests,
     "typed-variant-names": typed_variant_names,
@@ -371,6 +394,7 @@ RULES = {
     "restating-doc": restating_docs,
     "duplicate-import": duplicate_imports,
     "session-local-hash": session_local_hashes,
+    "api-test-name": api_test_names,
 }
 
 
@@ -393,6 +417,11 @@ def findings(root: str) -> list[str]:
                     check = functools.partial(check, todo=todo_rows(folder, root))
                 if name == ASCII_HOME and rule == "byte-helper-copy":
                     continue
+                if rule == "api-test-name":
+                    owner = API_TESTS.get(rel.replace(os.sep, "/"))
+                    if owner is None:
+                        continue
+                    check = functools.partial(check, functions=top_level_functions(os.path.join(folder, owner)))
                 if rule == "session-local-hash" and not rel.replace(os.sep, "/").startswith(
                     ("sema/macro/", "driver/cache/")
                 ):
@@ -629,6 +658,16 @@ class Detection(unittest.TestCase):
             "    // key.hash() in a comment",
         ]
         self.assertEqual(session_local_hashes(text), [1, 2, 3])
+
+    def test_api_test_name(self) -> None:
+        text = [
+            'test "execute: check reports an error" (env: &Env) {',
+            'test "check reports an error" (env: &Env) {',
+            'test "other: x" {',
+            '    test "inner" {',
+        ]
+        self.assertEqual(api_test_names(text, frozenset({"execute", "execute_observed"})), [2, 3])
+
 
 if __name__ == "__main__":
     unittest.main()

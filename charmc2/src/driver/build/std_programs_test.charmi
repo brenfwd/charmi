@@ -1,0 +1,115 @@
+// driver.build.std_programs_test: programs that use the standard library, built and run end to end.
+//
+// Exports nothing.  A test that builds or runs links against LLVM-libc as `driver.build.toolchain`
+// finds it and skips without it.
+
+import driver.build.build_kit_test.PROGRAM
+import driver.build.build_kit_test.build_and_run_output
+import driver.build.build_kit_test.build_at
+import driver.build.build_kit_test.check_std
+import driver.build.build_kit_test.require_std_libc
+import driver.build.build_kit_test.write_file_at
+import driver.build.compile_kit_test.NO_LIBC
+import driver.build.compile_kit_test.STUB
+import driver.build.compile_kit_test.run_std
+import std.fs.TempDir
+import std.mem
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Output
+import std.testing
+
+const USES_STD: []u8 = "import std.mem\n\npub fn main() i32 {\n    5\n}\n"
+
+test "check loads the standard library from CHARMI_STDLIB: an import of std is found" (
+    env: &Env,
+    dir: TempDir,
+) {
+    // 1 would be `std.mem` not found; the program's own functions check clean.
+    check_std(env, &dir, "uses_std.charmi", USES_STD, 0)?
+}
+
+// `TargetArch` is no declaration of `std/target.charmi`: the session's loader appends it.
+const NAMES_TARGET_ARCH: []u8 =
+    "import std.target\n\nfn bits(a: target.TargetArch) u8 {\n    match a {\n        .X86_64 => 64,\n        .Aarch64 => 64,\n        .Wasm32 => 32,\n    }\n}\n\npub fn main() i32 {\n    5\n}\n"
+
+test "check finds TargetArch in std.target, which the compiler declares for the program" (
+    env: &Env,
+    dir: TempDir,
+) {
+    check_std(env, &dir, "target_arch.charmi", NAMES_TARGET_ARCH, 0)?
+}
+
+// A program of a standard library: it runs on the start-up module's main stack, as a position
+// independent executable that starts at `charmi_entry`.
+test "with std, the program runs through the start-up module and returns its status" (
+    env: &Env,
+    dir: TempDir,
+) {
+    require_std_libc(env)?
+    let alloc = env.allocator()
+    let source = write_file_at(env, &dir, "started.charmi", PROGRAM)?
+    defer source.deinit()
+    let out = dir.join(alloc, "started-out")?
+    defer out.deinit()
+    testing.expect_eq(0u8, build_at(env, source.as_slice(), out.as_slice()))?
+    let image = env.fs().read_file(alloc, out.as_slice())?
+    defer image.deinit()
+    // The symbol table keeps the start-up module's entry and its `start_up`.
+    testing.expect(mem.index_of_slice(u8, image.as_slice(), "charmi_entry") is Some(_))?
+    let status = env.spawner().status(alloc, &Command.init(&[out.as_slice()]))?
+    testing.expect(status == ExitStatus.Exited(5))?
+}
+
+// A real-std `main(env: &Env) !void` writing through `env.stdout()`: the program reaches std's
+// intrinsics with a `comptime T: type` parameter (`sys.atomic_load`), the extern functions of a
+// `pub(package) extern` block, the process-state objects and a destructuring `let` of a linear
+// token.
+const HELLO_STD: []u8 =
+    "pub fn main(env: &Env) !void {\n    env.stdout().write_all(\"Hello\\n\")?\n}\n"
+
+test "a real-std main writes Hello to standard output" (env: &Env, dir: TempDir) {
+    let got = build_and_run_output(env, &dir, "hello_std.charmi", HELLO_STD)?
+    defer got.deinit()
+    testing.expect(got.status == ExitStatus.Exited(0))?
+    testing.expect(mem.eql(u8, got.stdout.as_slice(), "Hello\n"))?
+}
+
+const SAYS: []u8 =
+    "extern \"c\" {\n    fn write(fd: i32, buf: *u8, n: usize) isize\n}\n\nfn say(text: []u8) void {\n    // SAFETY: a live slice of the program's data.\n    unsafe { _ = write(1, text.ptr, text.len) }\n}\n\n"
+
+const BORROWED_OK: []u8 =
+    "const Bad = enum {\n    Broken,\n}\n\npub fn main(env: &Env) !void {\n    say(\"ran\\n\")\n}\n"
+
+const BORROWED_ERR: []u8 =
+    "const Bad = enum {\n    Fine,\n    Broken,\n}\n\nfn step(n: i32) Bad!i32 {\n    if n > 1 { return Err(Bad.Broken) }\n    Ok(n)\n}\n\npub fn main(env: &Env) Bad!void {\n    say(\"before\\n\")\n    let _ = step(2)?\n    say(\"unreachable\\n\")\n}\n"
+
+const INFERRED_ERR: []u8 =
+    "const Bad = enum {\n    Fine,\n    Broken,\n}\n\nfn step(n: i32) Bad!i32 {\n    if n > 1 { return Err(Bad.Broken) }\n    Ok(n)\n}\n\npub fn main(env: &Env) !void {\n    let _ = step(3)?\n}\n"
+
+const OWNED_OK: []u8 = "pub fn main(env: Env) void {\n    say(\"owned\\n\")\n    env.finish()\n}\n"
+
+// Compiles `body` after the shared helper `SAYS` against the stub `std.env`, links and runs it.
+fn run_env(env: &Env, dir: &TempDir, body: []u8) !?Output {
+    let alloc = env.allocator()
+    defer var source = List(u8).init(alloc)
+    source.extend_from_slice(SAYS)?
+    source.extend_from_slice(body)?
+    run_std(env, dir, source.as_slice(), &STUB)
+}
+
+test "main(env: &Env | Env) runs, prints, and exits with status" (env: &Env, dir: TempDir) {
+    let cases: [_]([]u8, []u8, []u8, u8) = [
+        (BORROWED_OK, "ran\n", "", 0),
+        (BORROWED_ERR, "before\n", "error: Broken\n", 1),
+        (INFERRED_ERR, "", "error: Broken\n", 1),
+        (OWNED_OK, "owned\n", "", 0),
+    ]
+    for (src, want_out, want_err, code) in cases {
+        let output = run_env(env, &dir, src)? ?? return testing.skip(NO_LIBC)
+        defer output.deinit()
+        testing.expect_eq([]u8, want_err, output.stderr.as_slice())?
+        if want_out.len > 0 { testing.expect_eq([]u8, want_out, output.stdout.as_slice())? }
+        testing.expect(output.status == ExitStatus.Exited(code))?
+    }
+}

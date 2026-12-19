@@ -19,7 +19,8 @@ Three kinds:
 
 What does not count, by syntax alone:
 
-- A **row line** adds nothing to a clone's size: an `import` line; a match arm whose body is one expression on the
+- A **row line** adds nothing to a clone's size: an `import` line; the head of a `const` whose value is on the
+  next line (`const TEXT: []u8 =`); a match arm whose body is one expression on the
   arm's line (`=>` on a line that does not end in `{`); and a line of data, which has no keyword but `true`,
   `false` and `null`, no assignment, and no call unless it ends in `,` (a struct literal's head and fields, a table
   row, an enum variant or field, an argument on its own line, a line of closing brackets).  Dispatch matches, data
@@ -112,6 +113,8 @@ def is_row(words: list[str], kinds: list[str]) -> bool:
         return True  # a function on one line
     if words[0] == "import" or words[:2] == ["pub", "import"]:
         return True
+    if "const" in words[:5] and words[-1] == "=" and words[0] in ("const", "pub"):
+        return True  # a constant whose value is on the next line: a table or a program text
     if "=>" in words:
         return words[-1] != "{"
     keyword = any(k == ct.KEYWORD and w not in LITERAL_WORDS for w, k in zip(words, kinds))

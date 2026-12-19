@@ -1,0 +1,314 @@
+// driver.build.compile_kit_test: helpers that the end-to-end test files of `driver.build` share.
+//
+// Exports (`pub(package)`): `ROOTS`, `PACKAGES`, `STD_ROOTS`, `WITH_STD`, `StdFile`, `NATIVE`, `MANIFEST`, `HELLO`, `object_of`, `object_with`, `put_modules`, `object_std`, `finish`, `list_links`, `run_source`, `run_with`, `expect_exit`, `expect_diags`, `expect_object_ok`, `run_std`, `NO_LIBC`, `STD_META`, `STUB_ENV`, `STUB`.
+
+import backend.link.report.Reported
+import base.stop.Stop
+import base.testctx.TestCtx
+import driver.build.backend.Backend
+import driver.build.backend.CodeOptions
+import driver.build.compile.Goal
+import driver.build.compile.Outcome
+import driver.build.compile.compile
+import driver.build.link.link_program
+import driver.build.links.link_names
+import driver.build.reuse.Reuse
+import driver.build.settings.settings_of
+import driver.build.toolchain.find_libc
+import driver.build.wire.WIRING
+import driver.cache.cache.NullCache
+import driver.session.base.Base
+import driver.session.inputs.Inputs
+import driver.session.inputs.Start
+import driver.session.served.Served
+import driver.session.session.Options
+import driver.session.session.Session
+import index.graph.PackageInput
+import index.lookup.RootSpec
+import jobs.pool.Config
+import jobs.pool.Pool
+import project.manifest.OptLevel
+import project.settings.NO_OVERRIDES
+import source.memloader.MemLoader
+import std.fs.TempDir
+import std.heap
+import std.mem
+import std.meta.text
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Output
+import std.testing
+import std.time
+
+pub(package) const ROOTS: [1]RootSpec = [RootSpec { kind: .Own, dir: "src", mount: "", id: "" }]
+
+pub(package) const PACKAGES: [1]PackageInput = [
+    PackageInput { name: "app", roots: &ROOTS, note: None, dev_dependencies: &[] },
+]
+
+pub(package) const STD_ROOTS: [1]RootSpec = [RootSpec { kind: .Own, dir: "std", mount: "", id: "" }]
+
+pub(package) const WITH_STD: [2]PackageInput = [
+    PackageInput { name: "app", roots: &ROOTS, note: None, dev_dependencies: &[] },
+    PackageInput { name: "std", roots: &STD_ROOTS, note: None, dev_dependencies: &[] },
+]
+
+// A module of the `std` package a test supplies: `std/MODULE.charmi` holds `text`.
+pub(package) const StdFile = struct {
+    pub module: []u8,
+    pub text: []u8,
+}
+
+pub(package) const NATIVE: CodeOptions = CodeOptions { backend: Backend.Native, level: OptLevel.O0 }
+
+pub(package) const MANIFEST: []u8 = "[package]\nname = \"app\"\n"
+
+// A program that writes through the C library and returns a status.
+pub(package) const HELLO: []u8 =
+    "extern \"c\" {\n    fn write(fd: i32, buf: *u8, n: usize) isize\n}\n\npub fn main() i32 {\n    let message = \"hello\\n\"\n    // SAFETY: a live slice of the program's data.\n    unsafe { write(1, message.ptr, message.len) }\n    7\n}\n"
+
+// The object of the program `source`, or `None` with its diagnostics in `text`.
+pub(package) fn object_of(alloc: Allocator, source: []u8, text: &mut List(u8)) Stop!?List(u8) {
+    object_with(alloc, source, None, text)
+}
+
+// The object of `source`; `meta` is the text of a `std` package's `meta` module when the program
+// needs one (a `quote` is made of its functions).
+pub(package) fn object_with(
+    alloc: Allocator,
+    source: []u8,
+    meta: ?[]u8,
+    text: &mut List(u8),
+) Stop!?List(u8) {
+    let own = [StdFile { module: "meta", text: meta ?? "" }]
+    defer var links = List(u8).init(alloc)
+    object_std(
+        alloc,
+        source,
+        own.slice(0, if meta is Some(_) { 1 } else { 0 }) ?? &[],
+        text,
+        &mut links,
+    )
+}
+
+// Puts each of `modules` into `files` and names it as a start file of the `std` package.  The
+// paths are in `paths`, which is not changed after it, so the starts point into it.
+pub(package) fn put_modules(
+    files: &mut MemLoader,
+    modules: []StdFile,
+    paths: &mut List(u8),
+    starts: &mut List(Start),
+) Stop!void {
+    starts.push(Start { pkg: 0, path: "src/main.charmi" })?
+    for module in modules {
+        let at = paths.len()
+        paths.extend_from_slice("std/")?
+        paths.extend_from_slice(module.module)?
+        paths.extend_from_slice(".charmi")?
+        files.put(paths.as_slice().slice(at, paths.len()) ?? "", module.text)?
+    }
+    var at: usize = 0
+    for module in modules {
+        let end = at + "std/".len + module.module.len + ".charmi".len
+        starts.push(Start { pkg: 1, path: paths.as_slice().slice(at, end) ?? "" })?
+        at = end
+    }
+    Ok()
+}
+
+// The object of `source` with the `std` modules `modules`, each one a start file of the `std`
+// package.  `links` gets each library the program's modules name, one per line.
+pub(package) fn object_std(
+    alloc: Allocator,
+    source: []u8,
+    modules: []StdFile,
+    text: &mut List(u8),
+    links: &mut List(u8),
+) Stop!?List(u8) {
+    defer var files = MemLoader.init(alloc)
+    files.put("src/main.charmi", source)?
+    defer var paths = List(u8).init(alloc)
+    defer var starts = List(Start).init(alloc)
+    put_modules(&mut files, modules, &mut paths, &mut starts)?
+    defer let settings = settings_of(alloc, MANIFEST, &NO_OVERRIDES)?
+    let inputs = Inputs {
+        packages: if modules.len > 0 { &WITH_STD } else { &PACKAGES },
+        files: starts.as_slice(),
+        modules: &[],
+        settings: &settings,
+        testing: false,
+        facts: false,
+    }
+    defer let base = Base.init()?
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(2),
+        &base.symbols,
+        &base.cancel,
+        &clock,
+        None,
+    )?
+    let cache = NullCache.init()
+    let served = Served(MemLoader).init(&files)
+    var session = Session.open(
+        alloc,
+        &base,
+        &inputs,
+        Options { wiring: WIRING },
+        &mut pool,
+        &served,
+        &cache,
+    )?
+    defer session.deinit()
+    defer var culprit = List(u8).init(alloc)
+    defer let reuse = Reuse.off(alloc)
+    let outcome = match compile(
+        &mut session,
+        &mut pool,
+        Goal.Main,
+        false,
+        NATIVE,
+        alloc,
+        &mut culprit,
+        &reuse,
+    ) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            let Some(why) = Session.reason(&pool) else { return Err(.Bug) }
+            text.extend_from_slice(why.what)?
+            return Ok(None)
+        },
+    }
+    finish(&session, &mut pool, alloc, outcome, text, links)
+}
+
+// The object of `outcome`, its diagnostics in `text` and the libraries its program names in `links`.
+pub(package) fn finish(
+    session: &Session,
+    pool: &mut Pool,
+    alloc: Allocator,
+    outcome: Outcome,
+    text: &mut List(u8),
+    links: &mut List(u8),
+) Stop!?List(u8) {
+    let told = session.render(&outcome.report, text)
+    if told is Err(stop) {
+        outcome.deinit()
+        return Err(stop)
+    }
+    let listed = list_links(session, pool, alloc, links)
+    if listed is Err(stop) {
+        outcome.deinit()
+        return Err(stop)
+    }
+    Ok(outcome.into_object())
+}
+
+// Writes the libraries the loaded program's modules name into `out`, one per line.
+pub(package) fn list_links(
+    session: &Session,
+    pool: &mut Pool,
+    alloc: Allocator,
+    out: &mut List(u8),
+) Stop!void {
+    defer var texts = heap.Arena.init(alloc)?
+    defer var names = List([]u8).init(alloc)
+    link_names(session, pool, texts.allocator(), &mut names)?
+    for name in names.as_slice() {
+        out.extend_from_slice(name)?
+        out.push(b'\n')?
+    }
+    Ok()
+}
+
+// Compiles `source`, links it in `dir` and runs it; `None` (the test skips) without LLVM-libc.
+pub(package) fn run_source(env: &Env, dir: &TempDir, source: []u8) !?Output {
+    run_with(env, dir, source, None)
+}
+
+// `run_source` with the `std.meta` module `meta`.
+pub(package) fn run_with(env: &Env, dir: &TempDir, source: []u8, meta: ?[]u8) !?Output {
+    let own = [StdFile { module: "meta", text: meta ?? "" }]
+    run_std(env, dir, source, own.slice(0, if meta is Some(_) { 1 } else { 0 }) ?? &[])
+}
+
+// Compiles, links, and runs `source` (with optional `std.meta`), asserting empty stderr and exit `code`.
+pub(package) fn expect_exit(env: &Env, dir: &TempDir, source: []u8, meta: ?[]u8, code: u8) !void {
+    let output = run_with(env, dir, source, meta)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(code))?
+}
+
+// Compiles `source` (with optional `std.meta`) and asserts every diagnostic `code` in `codes` appears.
+pub(package) fn expect_diags(alloc: Allocator, source: []u8, meta: ?[]u8, codes: [][]u8) !void {
+    defer var out = List(u8).init(alloc)
+    let object = object_with(alloc, source, meta, &mut out)?
+    if object is Some(bytes) { bytes.deinit() }
+    for code in codes {
+        testing.expect(mem.index_of_slice(u8, out.as_slice(), code) is Some(_))?
+    }
+}
+
+// Compiles `source` (with optional `std.meta`) and asserts it produces an object with no diagnostics.
+pub(package) fn expect_object_ok(alloc: Allocator, source: []u8, meta: ?[]u8) !void {
+    defer var out = List(u8).init(alloc)
+    let object = object_with(alloc, source, meta, &mut out)?
+        ?? return Err(testing.fail(out.as_slice()))
+    object.deinit()
+    testing.expect_eq([]u8, "", out.as_slice())
+}
+
+// `run_source` with the `std` modules `modules`.
+pub(package) fn run_std(env: &Env, dir: &TempDir, source: []u8, modules: []StdFile) !?Output {
+    let alloc = env.allocator()
+    let Some(libc) = find_libc(env, alloc)? else { return Ok(None) }
+    defer libc.deinit()
+    defer var text = List(u8).init(alloc)
+    defer var links = List(u8).init(alloc)
+    let object = object_std(alloc, source, modules, &mut text, &mut links)?
+        ?? return Err(testing.fail(text.as_slice()))
+    defer object.deinit()
+    let build = dir.join(alloc, "")?
+    defer build.deinit()
+    let path = dir.join(alloc, "program.o")?
+    defer path.deinit()
+    env.fs().write_file(path.as_slice(), object.as_slice())?
+    defer var reported = List(Reported).init(alloc)
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    let linked = link_program(
+        &ctx,
+        env,
+        alloc,
+        libc.as_slice(),
+        &[],
+        &[],
+        false,
+        false,
+        build.as_slice(),
+        "program.o",
+        "program",
+        &mut reported,
+    )?
+    testing.expect(linked)?
+    let exe = dir.join(alloc, "program")?
+    defer exe.deinit()
+    Ok(Some(env.spawner().output(alloc, &Command.init(&[exe.as_slice()]))?))
+}
+
+pub(package) const NO_LIBC: []u8 = "no LLVM-libc: set $CHARMI_LLVM_LIBC"
+
+// The functions of `std.meta` a `quote` is made of, plus `@intrinsic("meta.lit")` so
+// `Served(MemLoader)` serves all real `std.meta` reflection types.
+pub(package) const STD_META: []u8 =
+    "@intrinsic(\"meta.lit\")\npub fn lit(comptime v: anytype) Tokens\npub fn quote_text(piece: []u8, at: u32) Tokens { loop {} }\npub fn quote_splice(code: Ast(.Expr)) Tokens { loop {} }\npub fn quote_join(a: Tokens, b: Tokens) Tokens { loop {} }\n"
+
+// A stand-in for `std.env`: the `Env` and the private start-up functions the entry calls
+// (`sema.builtin.items`), without the rest of the standard library.
+pub(package) const STUB_ENV: []u8 =
+    "pub const Env = struct {\n    argc: i32,\n\n    pub fn finish(self: Env) void {}\n}\n\nextern \"c\" {\n    fn write(fd: i32, buf: *u8, n: usize) isize\n    fn _exit(status: i32) never\n}\n\nunsafe fn from_os(argc: i32, argv: usize, envp: usize) Env { Env { argc } }\n\nfn start_ok(check: bool) i32 { 0 }\n\nfn start_err(variant: []u8) i32 {\n    // SAFETY: plain writes of live slices.\n    unsafe {\n        _ = write(2, \"error: \".ptr, 7)\n        _ = write(2, variant.ptr, variant.len)\n        _ = write(2, \"\\n\".ptr, 1)\n        _exit(1)\n    }\n}\n"
+
+pub(package) const STUB: [1]StdFile = [StdFile { module: "env", text: STUB_ENV }]

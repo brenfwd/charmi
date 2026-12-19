@@ -90,6 +90,9 @@ Standing rules (full text: `handoff/COMMON.md` in branch `coord-handoff`, never 
   only" modes: a new lint lands with zero findings.  Every bad pattern becomes a lint (`lint/TODO.md` row).
 - Every design names its precedent; a workaround is `// TODO(workaround/<id>)` + a `WORKAROUNDS.md` row + a refused
   probe in `charmc2/tests/workarounds/`.  Use std before writing a helper.  Bugs are fixed on discovery with a test.
+- New end-to-end tests go to a per-feature `driver/build/*_test.charmi` file (or `tests/run`), never to
+  `build_test.charmi` or `compile_test.charmi`, which test only the API of `build.charmi` and `compile.charmi`
+  (`api-test-name`, `tests/patterns.py`).  Helpers they share are in `build_kit_test.charmi` and `compile_kit_test.charmi`.
 - No `Claude-Session:` trailer.  Terse reports.  Python through `uv`.
 - P0202: a fiber stack is 2 MiB; deep recursion in safe code is refused, so walk with work lists, `@recursive`
   with a bound, or `job.grow_stack`.

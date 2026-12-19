@@ -1,0 +1,158 @@
+// driver.build.errors_test: error sets, `main` signatures and error reporting, built and checked end to end.
+//
+// Exports nothing.  A test that builds or runs links against LLVM-libc as `driver.build.toolchain`
+// finds it and skips without it.
+
+import base.stop.Stop
+import driver.build.build.Task
+import driver.build.build.execute
+import driver.build.build_kit_test.build_and_run_output
+import driver.build.build_kit_test.check_status
+import driver.build.compile_kit_test.STUB
+import driver.build.compile_kit_test.expect_diags
+import driver.build.compile_kit_test.object_std
+import driver.build.compile_kit_test.object_with
+import std.fs.TempDir
+import std.mem
+import std.meta.text
+import std.process.ExitStatus
+import std.testing
+
+// A function with an inferred error set: one error enum widens into it.
+const INFERRED_MAIN: []u8 =
+    "const E = enum {\n    Bad,\n}\n\nfn parse(n: i32) E!i32 {\n    if n < 0 { return Err(E.Bad) }\n    Ok(n)\n}\n\nfn twice(n: i32) !i32 {\n    let v = parse(n)?\n    Ok(v * 2)\n}\n\nfn run() !void {\n    let _ = twice(4)?\n    return Err(E.Bad)\n}\n\npub fn main() i32 {\n    if run() is Err(_) { 1 } else { 0 }\n}\n"
+
+test "check accepts an inferred error set, and rejects an error that cannot widen" (
+    env: &Env,
+    dir: TempDir,
+) {
+    testing.expect_eq(0u8, check_status(env, &dir, "inferred.charmi", INFERRED_MAIN)?)?
+    let bad =
+        "fn number() i32!i32 { Ok(1) }\n\nfn run() !void {\n    let _ = number()?\n}\n\npub fn main() i32 { 0 }\n"
+    testing.expect_eq(1u8, check_status(env, &dir, "integer.charmi", bad)?)?
+}
+
+test "check reports T0501 for a main that is not pub or returns !void without an Env" (
+    env: &Env,
+    dir: TempDir,
+) {
+    testing.expect_eq(1u8, check_status(env, &dir, "private.charmi", "fn main() i32 { 0 }\n")?)?
+    testing.expect_eq(1u8, check_status(env, &dir, "errors.charmi", "pub fn main() !void {}\n")?)?
+}
+
+const MAIN_ERROR_FORMAT: []u8 =
+    "import std.io\nimport std.str.fmt\n\nconst AppErr = enum {\n    Bad(u32),\n    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {\n        match *self {\n            .Bad(n) => w.print(\"bad {}\", n),\n        }\n    }\n}\n\npub fn main(env: Env) AppErr!void {\n    env.finish()\n    Err(AppErr.Bad(7))\n}\n"
+
+test "a real-std main formats Format errors to stderr and exits 1" (env: &Env, dir: TempDir) {
+    let got = build_and_run_output(env, &dir, "main_err_fmt.charmi", MAIN_ERROR_FORMAT)?
+    defer got.deinit()
+    testing.expect(got.status == ExitStatus.Exited(1))?
+    testing.expect_eq([]u8, "error: bad 7\n", got.stderr.as_slice())?
+}
+
+// A function with an inferred error set whose result holds a standard-library type: the cover of
+// the pool that evaluates the type function must not ask for the set of the signature being read.
+const INFERRED_SET_STD_TYPE: []u8 =
+    "fn newest(x: Map(u8, u8)) !Map(u8, u8) {\n    Ok(x)\n}\npub fn main(env: &Env) void {\n    let m = Map(u8, u8).init(env.allocator())\n    if newest(m) is Ok(out) { out.deinit() }\n}\n"
+
+test "an inferred error set with a std type in the result does not close a cycle" (
+    env: &Env,
+    dir: TempDir,
+) {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    testing.expect_eq(0u8, check_status(env, &dir, "inferred_std.charmi", INFERRED_SET_STD_TYPE)?)?
+}
+
+test "fuzz blocks check with parameter names and inferred error sets" (env: &Env, dir: TempDir) {
+    if env.vars().get("CHARMI_STDLIB") is None { return testing.skip("no $CHARMI_STDLIB") }
+    let alloc = env.allocator()
+    let source = dir.join(alloc, "fuzz_check.charmi")?
+    defer source.deinit()
+    env
+        .fs()
+        .write_file(
+            source.as_slice(),
+            "import std.testing\n\nconst E = enum { Bad }\n\nfn check_n(n: u8) E!u8 { if n == 0 { Err(E.Bad) } else { Ok(n) } }\n\nfuzz \"ok\" (st: u8, pass: bool) {\n    _ = check_n(st)?\n    testing.expect(pass or not pass)?\n}\n",
+        )?
+    let task = Task {
+        mode: .Check,
+        file: source.as_slice(),
+        output: None,
+        args: &[],
+        no_cache: Some(true)
+    }
+    testing.expect_eq(0u8, execute(env, &task))?
+}
+
+// The rendering of the T0501 of `source` (against the stub `std.env`), or "" when it has none.
+fn refusal_of(alloc: Allocator, source: []u8, text: &mut List(u8)) Stop!bool {
+    defer var links = List(u8).init(alloc)
+    let object = object_std(alloc, source, &STUB, text, &mut links)?
+    let refused = object is None
+    if object is Some(bytes) { bytes.deinit() }
+    Ok(refused)
+}
+
+// One `main` that T0501 refuses: the notes the installed compiler writes for it.
+fn expect_refused(alloc: Allocator, source: []u8, notes: [][]u8) !void {
+    defer var text = List(u8).init(alloc)
+    testing.expect(refusal_of(alloc, source, &mut text)?)?
+    testing.expect(
+        mem.index_of_slice(u8, text.as_slice(), "error[T0501]: invalid `main` signature") is Some(
+            _
+        ),
+    )?
+    testing.expect(mem.index_of_slice(u8, text.as_slice(), "^^^^ invalid signature") is Some(_))?
+    for note in notes {
+        if mem.index_of_slice(u8, text.as_slice(), note) is None {
+            return Err(testing.fail(text.as_slice()))
+        }
+    }
+    testing.expect(
+        mem.index_of_slice(
+            u8,
+            text.as_slice(),
+            "help: use `pub fn main() i32`, `pub fn main() void` or `pub fn main(env: &Env) !void`",
+        ) is Some(_),
+    )?
+}
+
+test "T0501: a main that is not pub, takes no Env and returns !void, or takes &mut Env" (
+    alloc: Allocator,
+) {
+    expect_refused(alloc, "fn main() void {}\n", &["note: `main` must be `pub`"])?
+    expect_refused(alloc, "pub fn main() !void {}\n", &[
+        "`main` without parameters must return `i32` or `void`, not `"
+    ])?
+    expect_refused(alloc, "pub fn main(env: &mut Env) !void {}\n", &[
+        "`main`'s parameter must be std.env's `Env`, not `&mut std.env.Env` (take `env: &Env` to borrow it, or `env: Env` to own it)"
+    ])?
+}
+
+test "T0501: too many parameters, a result that is not void, an error type that is no enum" (
+    alloc: Allocator,
+) {
+    expect_refused(alloc, "pub fn main(env: &Env, n: i32) void {}\n", &[
+        "`main` takes at most one parameter, `env: Env` (it has 2)"
+    ])?
+    expect_refused(alloc, "pub fn main(env: &Env) i32 { 0 }\n", &[
+        "`main(env: Env)` returns `void`, `!void` or `E!void`, not `i32` (exit with another status through `std.process.exit`)"
+    ])?
+    expect_refused(alloc, "pub fn main(env: &Env) bool!void {}\n", &[
+        "`main`'s error type must be an error enum, not `bool` (the start-up prints the failing variant's name)"
+    ])?
+}
+
+// An `E!T` as a non-block arm of a `match` in statement position is discarded with T0905, as a `{ .. }`
+// arm's is, not a mismatch with `void`.
+const STATEMENT_MATCH_ARMS: []u8 =
+    "const E = enum { Bad }\n\nfn unit(x: u32) E!void {\n    if x > 100 { return Err(E.Bad) }\n}\n\nfn tails(n: u32) void {\n    match n {\n        0 => unit(1),\n        _ => { unit(2) },\n    }\n}\n\npub fn main() i32 {\n    tails(0)\n    0\n}\n"
+
+test "an E!T arm of a statement match warns T0905" (alloc: Allocator) {
+    expect_diags(alloc, STATEMENT_MATCH_ARMS, None, &["T0905"])?
+    defer var out = List(u8).init(alloc)
+    let object = object_with(alloc, STATEMENT_MATCH_ARMS, None, &mut out)?
+    let built = object is Some(_)
+    if object is Some(bytes) { bytes.deinit() }
+    testing.expect(built)?
+}

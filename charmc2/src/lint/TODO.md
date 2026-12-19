@@ -91,6 +91,11 @@ first version (`./x next lint`), which this replaces:
   and is not flagged.  The first version is in `charmc2/tests/patterns.py`.
 - `duplicate-import` (syntactic; slop review 2026-12-15): an `import` line repeated verbatim in the same file.
   Help: remove the duplicate import.  Fix: delete the repeated line.  The first version is in `charmc2/tests/patterns.py`.
+- `api-test-name` (syntactic; test-move 2026-12-19): a `test` block of `driver/build/build_test.charmi` or
+  `compile_test.charmi` whose name does not begin `FN: `, `FN` a top-level function of `build.charmi` (`compile.charmi`).
+  Those files test their module's API; end-to-end tests of a feature go to a per-feature test file or `tests/run`.
+  Help: move the test to the `driver/build/*_test.charmi` file of its feature.  The first version is in
+  `charmc2/tests/patterns.py`.
 - `file-too-long` (syntactic): warns above 1,000 lines and errors above 1,500 lines on hand-written `.charmi` files,
   suggesting splitting into modules or helpers and searching broadly for existing helpers before adding new ones.
   The first version is in `charmc2/tests/sizes.py`.
