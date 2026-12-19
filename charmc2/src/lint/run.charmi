@@ -1,0 +1,146 @@
+// lint.run: the built-in rules over one file: findings, their diagnostics, and the text with their
+// fixes applied.
+//
+// Exports, each imported by name (`import lint.run.lint_file`): `lint_file`, `lint_syntax`, `report`,
+// `apply_fixes`.
+//
+// A finding is silenced by `// fmt-allow: RULE REASON` on its own line or on the line above it
+// (docs/tooling.md "Lint levels"); without a reason the comment silences nothing.  Findings are in
+// rule order, then in file order, so the output is the same on every run.  Fixes are applied from
+// the start of the file on; a fix that overlaps one already applied waits for the next run, so
+// applying every fix is idempotent once a run finds nothing more to fix.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import diag.buf.Buf
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import diag.diagnostic.Safety
+import lint.rules.Rule
+import lint.scan.Finding
+import lint.scan.Findings
+import lint.scan.Scan
+import source.files.FileId
+import source.files.Files
+import source.span.Span
+import std.mem
+import std.meta.build.build_variant
+import std.str
+import syntax.parser.parse
+import syntax.tree.Syntax
+
+const ALLOW: []u8 = "// fmt-allow: "
+
+/// Parses `file` and runs every built-in rule over it; `None` when it does not parse (its syntax
+/// errors are in `diagnostics`).  The findings live in `alloc`, the tree in the job's memory.
+pub fn lint_file(
+    ctx: &Ctx,
+    alloc: Allocator,
+    files: &Files,
+    file: FileId,
+    diagnostics: &mut Buf,
+) Stop!?Findings {
+    let before = diagnostics.error_count()
+    let tree = parse(ctx, ctx.alloc(), files, file, diagnostics)?
+    defer tree.deinit()
+    if diagnostics.error_count() > before { return Ok(None) }
+    let scan = Scan { syn: Syntax.from(&tree, files), path: files.path(file) }
+    Ok(Some(lint_syntax(alloc, &scan)?))
+}
+
+/// Runs every built-in rule over `scan`; the findings not silenced by a `// fmt-allow:` comment.
+pub fn lint_syntax(alloc: Allocator, scan: &Scan) Stop!Findings {
+    var all = Findings.init(alloc)
+    errdefer all.deinit()
+    comptime for v in Rule.variants { build_variant(v).check(scan, &mut all)? }
+    var kept = Findings.init(alloc)
+    errdefer kept.deinit()
+    for finding in all.items.as_slice() {
+        if not is_allowed(scan, &finding) { kept.push(finding)? }
+    }
+    all.deinit()
+    Ok(kept)
+}
+
+// Whether the line of `finding`, or the line above it, says `// fmt-allow: RULE REASON`.
+fn is_allowed(scan: &Scan, finding: &Finding) bool {
+    let bytes = scan.bytes()
+    let own = line_around(bytes, finding.lo as usize)
+    if allows(own, finding.rule) { return true }
+    let Some(above) = scan.line_above(finding.lo) else { return false }
+    allows(above.text, finding.rule)
+}
+
+// The line that holds byte `at`, without its line break.
+fn line_around(bytes: []u8, at: usize) []u8 {
+    let before = bytes.slice(0, at) ?? ""
+    let start = match mem.last_index_of(u8, before, b'\n') {
+        Some(newline) => newline + 1,
+        None => 0,
+    }
+    let rest = bytes.slice(start, bytes.len) ?? ""
+    rest.slice(0, mem.index_of(u8, rest, b'\n') ?? rest.len) ?? ""
+}
+
+// Whether `line` holds `// fmt-allow: RULE` followed by a reason.
+fn allows(line: []u8, rule: []u8) bool {
+    let at = mem.index_of_slice(u8, line, ALLOW) ?? return false
+    let rest = line.slice(at + ALLOW.len, line.len) ?? return false
+    if not mem.starts_with(rest, rule) { return false }
+    let reason = rest.slice(rule.len, rest.len) ?? return false
+    reason.len > 1 and reason[0] == b' ' and str.trim(reason).len > 0
+}
+
+/// Writes each finding of the file `file` into `out` as a warning (X0102) naming its rule, with
+/// the rule's help and its fix.  Text is allocated from `alloc`.
+pub fn report(alloc: Allocator, file: FileId, findings: &Findings, out: &mut Buf) void {
+    for finding in findings.items.as_slice() {
+        let rule = Rule.named(finding.rule) ?? continue
+        var b = Builder.init(
+            alloc,
+            .FmtPluginLint,
+            Pos.Abs(Span.init(file, finding.lo, finding.hi)),
+            "",
+            rule.message(),
+        )
+        b.rule(rule.rule_name())
+        b.help(rule.help())
+        if finding.fix is Some(fix) {
+            b.fix_replace(
+                rule.help(),
+                Safety.MachineApplicable,
+                Pos.Abs(Span.init(file, fix.lo, fix.hi)),
+                fix.text,
+            )
+        }
+        out.report(b.finish())
+    }
+}
+
+/// Appends `bytes` with the fixes of `findings` applied to `out`; the number applied.  A fix that
+/// overlaps an earlier one is left for the next run.
+pub fn apply_fixes(
+    alloc: Allocator,
+    bytes: []u8,
+    findings: &Findings,
+    out: &mut List(u8),
+) Stop!u32 {
+    var fixes = List(Finding).init(alloc)
+    defer fixes.deinit()
+    for finding in findings.items.as_slice() {
+        if finding.fix is Some(_) { fixes.push(finding)? }
+    }
+    fixes.sort_by_key(fn (f: &Finding) u32 { f.lo })?
+    var at: u32 = 0
+    var applied: u32 = 0
+    for finding in fixes.as_slice() {
+        let fix = finding.fix ?? continue
+        if fix.lo < at { continue }
+        out.extend_from_slice(bytes.slice(at as usize, fix.lo as usize) ?? "")?
+        out.extend_from_slice(fix.text)?
+        at = fix.hi
+        applied += 1
+    }
+    out.extend_from_slice(bytes.slice(at as usize, bytes.len) ?? "")?
+    Ok(applied)
+}

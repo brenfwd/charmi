@@ -951,6 +951,12 @@ uses, like Cargo's `--locked`) refuses instead: `K0101`, naming the recorded and
 untouched.  Pinned git and path dependencies are never re-recorded: `charmi fetch --locked` fails with `K0202`
 when the lock would change.
 
+The first-party packages in the charmi repository (`pkg/NAME`) commit their own `charmi.lock`, written by
+`charmi pkg fetch --manifest-dir pkg/NAME`: it lists their toolchain dependencies (`errors` needs `web`), and the
+landing gate runs `charmi pkg verify` on each.  An app never reads those locks: it depends on `pdf = "toolchain"`
+(`charmi add pdf`), its own `charmi.lock` records the toolchain, and the package's sources come with the installed
+compiler.
+
 ## Where the time goes: `--timings`
 
 `charmi check --timings` (also `build`, `run`, `test`) prints, on stderr, where each compile's time went: the
@@ -1039,9 +1045,13 @@ elsewhere do.  Without a FILE a command works on the package around the current 
   (F0002), `--deny-audited` the same for an `@audited` function (F0004), `--require-safety` an `unsafe` without a
   `// SAFETY:` comment (F0003).  `--format=json` writes one JSON document (`version`, `ok`, `groups`, `sites`, `ffi`,
   `violations`).
-- **`charmi doc [std|DIR] [--open] [--private] [-o DIR]`** writes the package's documentation and the standard
+- **`charmi doc [std|DIR] [--open] [--private] [--text] [-o DIR] [--stdlib DIR]`** writes the package's documentation and the standard
   library's as HTML into `target/doc/` (`index.html`): every public item with its signature and its `///` comment as
-  Markdown, a module's doc being the file's leading `//` comment.  `--private` adds private items.  Code blocks in
+  Markdown, a module's doc being the file's leading `//` comment.  `--private` adds private items.  `--text` prints
+  the same as text (signatures, then the comments) to standard output instead, for a terminal or an agent.  A link
+  ``[`Name`]`` in a comment names an item of its module, an enclosing type or a full path; a link that names nothing and
+  a code block that is never closed are warnings on standard error.  Output is ordered by item name and is the same
+  bytes for the same sources.  Code blocks in
   `///` comments are compiled and run by `charmi test` (write ```` ```text ```` for one that is only shown).
 - **`charmi man [CMD] [--raw]`** builds the package with `--emit-artifacts` and shows the man page the program
   generated (`std.cli.parse` in `main` emits it); `--raw`, or output that is not a terminal, prints the roff source.
@@ -1064,6 +1074,24 @@ elsewhere do.  Without a FILE a command works on the package around the current 
   reaches.  `update [NAME...]` moves tag and branch dependencies to their current commits (`--dry-run`), `fetch
   [--locked] [--offline] [--verify]` downloads them and writes `charmi.lock`, and `vendor [DIR]` copies them into
   `vendor/`, which builds then use without the network.
+- **`charmi pkg fetch|update|verify|vendor|tree|add|remove`** is the same set under one command, with the security
+  rules written down: a package is read from `git archive` into memory, its entries are checked (no absolute path,
+  `..`, `.`, backslash or NUL in a name; no symbolic or hard link, device or FIFO; limits on files and bytes) and the
+  `sha256:` hash of its files (sorted by path: name, executable bit, bytes) must equal the lock's before one byte is
+  written, into a fresh directory renamed into place (files `0444`).  A tag that now names another commit than the
+  lock records is an error (`update` re-pins); `--locked` fails when the lock is missing or would change, `--dry-run`
+  writes nothing, and `verify` is `fetch --locked --offline --verify`: the lock and a rehash of every cached file
+  must agree.  `--offline` fails closed on anything not in the package cache (`--package-cache DIR`, default
+  `$XDG_CACHE_HOME/charmi/pkg`).  `git` is run with an argument vector (no shell), `--` before addresses, only the
+  `file`, `https` and `ssh` transports (`--insecure-transports` adds `git` and `http`), no prompts, and a credential
+  is never sent to another host after a redirect.  Only `fetch`, `update`, `add` and `remove` write `charmi.lock`
+  (and only when its bytes change).  `add DEP` takes a directory, `REPO@VERSION`, or `REPO` with `--tag`, `--rev` or
+  `--branch`; `REPO` alone takes the repository's newest release tag (`vX.Y.Z`, no pre-release) as a caret
+  requirement, `REPO@vX.Y.Z` (or `tag = "vX.Y.Z"` for an address with a scheme), as `cargo add` does; `remove NAME`
+  drops a one-line entry of `[dependencies]`.  A `rev` is a commit by its hash prefix, never a tag or branch spelled
+  like it, and a `tag` or `branch` is looked up only as that kind of ref.  First-party dependencies record the
+  running toolchain (`toolchain = "<12 hex digits>"`); a lock that differs only there is current, so `verify` and
+  `fetch --locked` pass and print the note, and `fetch` writes the new identity.
 - **`charmi toolchain show|pin`** prints this compiler's identity and the workspace's pin, or writes the identity as
   `toolchain = "..."` into the root `charmi.toml`.  A pin that is not the running compiler is a warning on every
   command, an error with `--locked-toolchain` or `CHARMI_LOCKED_TOOLCHAIN=1`.

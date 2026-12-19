@@ -272,22 +272,22 @@ describe("resolveServer", () => {
 describe("buildTestCommand", () => {
   const ctx = { workspaceFolder: "/repo", env: { HOME: "/home/u" }, home: "/home/u" };
 
-  test("the default runs charmc test on the file", () => {
-    expect(DEFAULT_TEST_COMMAND).toBe("charmc test");
+  test("the default runs charmi test on the file", () => {
+    expect(DEFAULT_TEST_COMMAND).toBe("charmi test");
     expect(buildTestCommand(undefined, "/repo/a.charmi", undefined, ctx)).toBe(
-      "charmc test /repo/a.charmi",
+      "charmi test /repo/a.charmi",
     );
     expect(buildTestCommand("  ", "/repo/a.charmi", undefined, ctx)).toBe(
-      "charmc test /repo/a.charmi",
+      "charmi test /repo/a.charmi",
     );
   });
 
   test("one test is selected with --filter NAME --exact, quoted for the shell", () => {
     expect(buildTestCommand(undefined, "/repo/a.charmi", "adds", ctx)).toBe(
-      "charmc test /repo/a.charmi --filter adds --exact",
+      "charmi test /repo/a.charmi --filter adds --exact",
     );
     expect(buildTestCommand(undefined, "/my dir/b.charmi", "it's \"odd\"", ctx)).toBe(
-      "charmc test '/my dir/b.charmi' --filter 'it'\\''s \"odd\"' --exact",
+      "charmi test '/my dir/b.charmi' --filter 'it'\\''s \"odd\"' --exact",
     );
   });
 
@@ -307,10 +307,10 @@ describe("buildTestCommand", () => {
 describe("buildAuditCommand", () => {
   const ctx = { workspaceFolder: "/repo", env: { HOME: "/home/u" }, home: "/home/u" };
 
-  test("the default runs charmc audit on the file", () => {
-    expect(DEFAULT_AUDIT_COMMAND).toBe("charmc audit");
-    expect(buildAuditCommand(undefined, "/repo/a.charmi", ctx)).toBe("charmc audit /repo/a.charmi");
-    expect(buildAuditCommand(" ", "/my dir/b.charmi", ctx)).toBe("charmc audit '/my dir/b.charmi'");
+  test("the default runs charmi audit on the file", () => {
+    expect(DEFAULT_AUDIT_COMMAND).toBe("charmi audit");
+    expect(buildAuditCommand(undefined, "/repo/a.charmi", ctx)).toBe("charmi audit /repo/a.charmi");
+    expect(buildAuditCommand(" ", "/my dir/b.charmi", ctx)).toBe("charmi audit '/my dir/b.charmi'");
   });
 
   test("the setting replaces the command and expands variables", () => {

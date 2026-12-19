@@ -53,4 +53,10 @@ text of `run.charmi` are the same set (`--leak-check=all` and `--flag=VALUE` for
 - `--debug-prefix-map`: rewrite a path prefix in debug information (repeatable).
 - `--link-arg`: pass a word to the linker (repeatable).
 - `-o`: the output file of build and test.
+- `--check`: `fmt` writes nothing, prints a diff of each file that would change and exits 1.
+- `--fix`: `lint` applies the findings' fixes and writes the files back.
+- `--locked`, `--offline`, `--verify`, `--dry-run`, `--insecure-transports`: `charmi pkg` switches: change no lock, use only the cache, hash cached files again, write nothing, allow unencrypted git transports.
+- `--package-cache`, `--manifest-dir`: `charmi pkg` directories: the package cache, the directory of `charmi.toml`.
+- `--tag`, `--rev`, `--branch`: the reference `charmi pkg add` records for a git dependency.
+- `--open`, `--private`, `--text`: `charmi doc` switches: show the page in a browser, include private items, write plain text.
 - `--dry-run`: `cache clean` only reports what it would remove.

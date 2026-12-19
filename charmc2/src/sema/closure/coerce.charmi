@@ -1,7 +1,7 @@
 // sema.closure.coerce: the function rows of the coercion table, and how a closure fails to coerce.
 //
 // Exports, each imported by name (`import sema.closure.coerce.coerce_fn`): `coerce_fn`,
-// `mismatch_words`.
+// `mismatch_words`, `SAME_SIGNATURE_HELP`.
 //
 // Rows (every site):
 //   `fn` type with a `@noescape` promise      the same without it      `Convert(DropPromise)`
@@ -11,27 +11,21 @@
 // words the T0001 for such a pair as the installed compiler does.
 
 import base.decl.Segment
-import base.id.Run
 import base.stop.Stop
 import sema.closure.identity.CallShape
 import sema.closure.identity.call_shape
 import sema.closure.identity.is_closure_type
+import sema.closure.thunk.Thunk
+import sema.closure.thunk.param_reads
+import sema.closure.thunk.start_thunk
 import sema.ctx.cx.Cx
-import sema.tt.ids.BodyId
-import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
-import sema.tt.ids.Origin
-import sema.tt.node.Aggregate
 import sema.tt.node.Block
 import sema.tt.node.Borrow
 import sema.tt.node.Call
 import sema.tt.node.Const
 import sema.tt.node.Convert
 import sema.tt.node.Kind
-import sema.tt.node.Load
-import sema.tt.node.Use
-import sema.tt.tree.Body
-import sema.tt.tree.Local
 import types.key.FnKey
 import types.key.FnRef
 import types.key.FnValue
@@ -52,25 +46,38 @@ pub fn coerce_fn(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: Type
     if not is_closure_type(cx, have) { return Ok(None) }
     let Some(shape) = call_shape(cx, have)? else { return Ok(None) }
     if shape.captures > 0 or not cx.same_fn_sig(shape.call, target) { return Ok(None) }
-    if not is_plain_read(cx.tree().kind(node)) {
-        return Err(cx.unimplemented("a computed closure without captures as a `fn` value"))
+    defer var args = List(NodeId).init(cx.scratch())
+    let value = match cx.tree().closure_body(have) {
+        Some(_) => own_thunk(cx, have, &shape)?,
+        None => {
+            let at = cx.syntax_of(node)
+                ?? return Err(
+                    cx.ctx().bug("closure: a closure value of another function without syntax"),
+                )
+            let made = start_thunk(cx, at, "thunk", shape.call, &mut args)?
+            finish_thunk(cx, made, have, &shape, args.as_slice())?
+            made.value
+        },
     }
-    let Some(body) = cx.tree().closure_body(have) else {
-        return Err(cx.unimplemented("a closure made in another function as a `fn` value"))
-    }
-    let thunk = thunk_value(cx, have, body, &shape)?
-    Ok(Some(cx.made(target, .Const(Const { value: thunk, decl: None }))?))
+    let made = cx.made(target, .Const(Const { value, decl: None }))?
+    if is_plain_read(cx.tree().kind(node)) { return Ok(Some(made)) }
+    // A computed operand is evaluated for its effects; the value it gives holds nothing.
+    let block = Block { stmts: &[node], tail: Some(made), is_unsafe: false }
+    Ok(Some(cx.made(target, .Block(block))?))
 }
 
 // True for the kinds of a capture-less closure's operand that have no effect to keep: its literal
 // or a read of a place.
 fn is_plain_read(kind: Kind) bool { kind == .Aggregate or kind == .Load }
 
-// The function reference of the thunk of the capture-less closure `have` (literal body `body`),
-// made in the tree on first use.  The thunk is a function of the closure's `fn(P..) R` type that
-// calls the closure's own function on an empty closure value, as rustc's closure shims do for a
-// closure reified to a function pointer: the closure function keeps one calling convention.
-fn thunk_value(@noescape cx: &mut Cx, have: TypeId, body: BodyId, shape: &CallShape) Stop!ValueId {
+// The function reference of the thunk of the capture-less closure `have` whose literal is in this
+// tree, made on first use as a child `thunk#0` of the closure's declaration.  The thunk is a
+// function of the closure's `fn(P..) R` type that calls the closure's own function on the closure's
+// one value (it holds nothing), as rustc's closure shims do for a closure reified to a function
+// pointer: the closure function keeps one calling convention.  A closure made in another function
+// gets a thunk of its own in each tree that converts it (`sema.closure.thunk.start_thunk`), so that
+// no two trees define one function.
+fn own_thunk(@noescape cx: &mut Cx, have: TypeId, shape: &CallShape) Stop!ValueId {
     let host = cx.host()
     let ctx = cx.ctx()
     let .Nominal(held) = cx.pool().type_key(have) else {
@@ -87,42 +94,31 @@ fn thunk_value(@noescape cx: &mut Cx, have: TypeId, body: BodyId, shape: &CallSh
         return Err(ctx.bug("closure: a closure whose call type is no function type"))
     }
     defer var args = List(NodeId).init(cx.scratch())
-    let empty = cx.made(have, .Aggregate(Aggregate { kind: .Closure(body), parts: &[] }))?
-    let storage = cx.made(have, .Temp(empty))?
-    let shared = host.pool.ref_to(have, false)?
-    args.push(cx.made(shared, .Borrow(Borrow { place: storage, kind: .Shared, implicit: true }))?)?
-    let params = thunk_params(cx, &key, &mut args)?
-    let call = Call { callee: .Fn(shape.function), args: args.as_slice(), spawn: None }
-    let result = cx.made(key.result, .Call(call))?
-    let block = Block { stmts: &[], tail: Some(result), is_unsafe: false }
-    let root = cx.made(key.result, .Block(block))?
-    _ = cx.thunk_body(Body { name: value, params, result: key.result, root, closure: None })?
+    let params = param_reads(cx, &key, &mut args)?
+    finish_thunk(cx, Thunk { value, params, result: key.result }, have, shape, args.as_slice())?
     Ok(value)
 }
 
-// Makes a parameter local for each parameter of `key` and pushes its read onto `args`.
-fn thunk_params(@noescape cx: &mut Cx, key: &FnKey, args: &mut List(NodeId)) Stop!Run(LocalId) {
-    var first: ?LocalId = None
-    for param in key.params {
-        let local = cx.local(Local {
-            name: None,
-            ty: param.ty,
-            syntax: None,
-            source: Origin.made().source,
-            kind: .Param,
-            mutable: false
-        })?
-        if first is None { first = Some(local) }
-        let place = cx.made(param.ty, .Local(local))?
-        let mode = if cx.is_copyable(param.ty)? { Use.Copy } else { Use.Move }
-        args.push(cx.made(param.ty, .Load(Load { place, mode }))?)?
-    }
-    Ok(
-        match first {
-            Some(start) => Run(LocalId).init(start, key.params.len.truncate(u32)),
-            None => Run(LocalId).empty(),
-        },
-    )
+// The body of `thunk`: the call of the closure's function on the value of `have`, with the reads of
+// the thunk's parameters `params`.
+fn finish_thunk(
+    @noescape cx: &mut Cx,
+    thunk: Thunk,
+    have: TypeId,
+    shape: &CallShape,
+    params: []NodeId,
+) Stop!void {
+    let host = cx.host()
+    let empty = host.pool.intern_value(cx.ctx(), host.decls, .Zst(have))?
+    let closure = cx.made(have, .Const(Const { value: empty, decl: None }))?
+    let storage = cx.made(have, .Temp(closure))?
+    let shared = host.pool.ref_to(have, false)?
+    defer var args = List(NodeId).init(cx.scratch())
+    args.push(cx.made(shared, .Borrow(Borrow { place: storage, kind: .Shared, implicit: true }))?)?
+    args.extend_from_slice(params)?
+    let call = Call { callee: .Fn(shape.function), args: args.as_slice(), spawn: None }
+    let result = cx.made(thunk.result, .Call(call))?
+    thunk.finish(cx, result)
 }
 
 // True when `held` is `want` with promises (`@noescape` parameters) dropped, and not equal to it.
@@ -177,13 +173,15 @@ pub fn mismatch_words(
         found.extend_from_slice("` of type `")?
         found.extend_from_slice(shown.as_slice())?
         found.push(b'`')?
-        help.extend_from_slice(
-            "make the function's parameter and return types match the expected `fn` type exactly",
-        )?
+        help.extend_from_slice(SAME_SIGNATURE_HELP)?
         return Ok(true)
     }
     Ok(false)
 }
+
+/// The help of a T0001 between two function types that differ.
+pub const SAME_SIGNATURE_HELP: []u8 =
+    "make the function's parameter and return types match the expected `fn` type exactly"
 
 const CAPTURING_HELP: []u8 =
     "only closures without captures coerce to `fn` types (spec 3.3); return a capturing closure with the result type `impl fn(..) R`, pass one to a closure bound `comptime F: fn(..) R, f: F`, or keep it in a binding without a `fn` type annotation (`let c = ..`)"

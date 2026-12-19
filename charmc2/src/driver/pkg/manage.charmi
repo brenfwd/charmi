@@ -1,0 +1,275 @@
+// driver.pkg.manage: the commands that read or change the lock and the manifest.
+//
+// Exports, each imported by name (`import driver.pkg.sync`): `sync`, `verify`, `add`, `remove`.
+//
+// `sync` is `fetch` and `update`: resolve, fetch, verify, then write `charmi.lock` only when its
+// bytes change, never with `--locked` or `--dry-run`.  `add` and `remove` edit `charmi.toml` as
+// text and finish with a `sync`; when that fails the manifest is put back as it was.  `add REPO`
+// without a version takes the repository's newest release tag, written as a caret requirement on
+// it (`REPO@v1.4.2`, as `cargo add` writes the newest version); pre-release tags are not chosen.
+
+import driver.pkg.args.Options
+import driver.pkg.edit.add_dependency
+import driver.pkg.edit.remove_dependency
+import driver.pkg.fault.PkgError
+import driver.pkg.fetch.Fetcher
+import driver.pkg.git.Tag
+import driver.pkg.locate.Pin
+import driver.pkg.lockfile.render
+import driver.pkg.plan.as_recorded
+import driver.pkg.session.Session
+import driver.pkg.session.Synced
+import driver.pkg.text.concat
+import driver.pkg.text.key_of
+import project.load.join
+import project.manifest.Role
+import project.parse.parse
+import project.report.Reporter
+import project.version.Version
+import project.version.parse_version
+import source.files.FileId
+import std.mem
+import std.toml.Text
+
+const MANIFEST_FILE: []u8 = "charmi.toml"
+const STATUS_FAILED: u8 = 1
+const GIT_SUFFIX: []u8 = ".git"
+const SCHEME_MARK: []u8 = "://"
+const SHORTHAND_SCHEME: []u8 = "https://"
+
+/// What a sync does with the lock.
+const Mode = struct {
+    /// the packages whose pins `update` drops (empty with `refresh_all`: none are kept)
+    names: [][]u8,
+    refresh: bool,
+    refresh_all: bool,
+    locked: bool,
+    dry_run: bool,
+}
+
+/// `charmi pkg fetch` (and `update` with `update` set): the lock is written when it changes.
+pub fn sync(env: &Env, s: &Session, o: &Options, update: bool) PkgError!u8 {
+    let mode = Mode {
+        names: o.words,
+        refresh: update,
+        refresh_all: update and o.words.len == 0,
+        locked: o.locked,
+        dry_run: o.dry_run,
+    }
+    run_sync(env, s, &mode)
+}
+
+/// `charmi pkg verify`: the lock exists and is what the offline, rehashed cache gives.
+pub fn verify(env: &Env, s: &Session) PkgError!u8 {
+    let mode = Mode { names: &[], refresh: false, refresh_all: false, locked: true, dry_run: false }
+    let status = run_sync(env, s, &mode)?
+    if status == 0 { env.println("verified") }
+    Ok(status)
+}
+
+fn run_sync(env: &Env, s: &Session, mode: &Mode) PkgError!u8 {
+    let old = s.read_lock()?
+    if mode.locked and old.is_none() {
+        env.eprintln("error: charmi.lock is missing and `--locked` forbids writing it")
+        return Err(.LockChange)
+    }
+    let pins = pins_for(s, old, mode)?
+    let Some(done) = s.sync(pins)? else { return Ok(STATUS_FAILED) }
+    let count = done.plan.entries.len
+    if old is Some(text) and text == done.text {
+        env.println("charmi.lock is up to date ({} packages)", count)
+        return Ok(0)
+    }
+    let followed = if old is Some(text) { follows_toolchain(env, s, text, &done)? } else { false }
+    if followed and (mode.locked or mode.dry_run) {
+        env.println("charmi.lock is up to date but for the toolchain ({} packages)", count)
+        return Ok(0)
+    }
+    if mode.locked {
+        env.eprintln("error: charmi.lock would change, and `--locked` forbids that")
+        return Err(.LockChange)
+    }
+    if mode.dry_run {
+        env.println("charmi.lock would change ({} packages); nothing was written", count)
+        return Ok(0)
+    }
+    s.write_lock(done.text)?
+    env.println("wrote charmi.lock ({} packages)", count)
+    Ok(0)
+}
+
+// Whether the lock `old` differs from what `done` needs only in the toolchain its first-party
+// packages record; then each such package is named (`note: charmi.lock: web now follows toolchain
+// ID`, specification 7.6 "First-party packages").  A toolchain dependency follows the toolchain, so
+// that difference is no change `--locked` refuses.
+fn follows_toolchain(env: &Env, s: &Session, old: []u8, done: &Synced) PkgError!bool {
+    let recorded = s.recorded(old)?
+    var text = List(u8).init(s.arena)
+    defer text.deinit()
+    render(s.arena, as_recorded(s.arena, done.plan.entries, recorded)?, &mut text)?
+    if text.as_slice() != old { return Ok(false) }
+    for e in done.plan.entries {
+        let now = e.toolchain ?? continue
+        for r in recorded {
+            if r.name == e.name and r.toolchain != now {
+                env.eprintln("note: charmi.lock: {} now follows toolchain {}", e.name, now)
+            }
+        }
+    }
+    Ok(true)
+}
+
+// What the old lock pins: all of it, except what `update` refreshes.
+fn pins_for(s: &Session, old: ?[]u8, mode: &Mode) PkgError![]Pin {
+    let none: [][]u8 = &[]
+    let text = old ?? return Ok(&[])
+    if mode.refresh_all { return Ok(&[]) }
+    s.pins(text, if mode.refresh { mode.names } else { none })
+}
+
+/// `charmi pkg add DEP`.
+pub fn add(env: &Env, s: &Session, o: &Options) PkgError!u8 {
+    let spec = o.words.get(0) ?? {
+        env.eprintln("error: `pkg add` needs a dependency: a path, or REPO@VERSION")
+        return Err(.BadArgument)
+    }
+    let (name, entry) = entry_for(env, s, o, *spec)?
+    edit_manifest(env, s, o, name, entry, true)
+}
+
+/// `charmi pkg remove NAME`.
+pub fn remove(env: &Env, s: &Session, o: &Options) PkgError!u8 {
+    let name = o.words.get(0) ?? {
+        env.eprintln("error: `pkg remove` needs the name of a dependency")
+        return Err(.BadArgument)
+    }
+    edit_manifest(env, s, o, *name, "", false)
+}
+
+// The key and the manifest line of a dependency spec: a directory is a path dependency, anything
+// else a repository.
+fn entry_for(env: &Env, s: &Session, o: &Options, spec: []u8) PkgError!([]u8, []u8) {
+    let here = join(s.arena, s.root, spec)?.leak()
+    if env.fs().exists(here) {
+        let key = key_of(s.arena, package_name(env, s, here)?)?
+        return Ok((key, concat(s.arena, &[key, " = { path = \"", spec, "\" }"])?))
+    }
+    git_entry(env, s, o, spec)
+}
+
+// `NAME = { git = "URL", tag = "T" }` (or `rev`, `branch`), or `NAME = "REPO@VERSION"`.
+fn git_entry(env: &Env, s: &Session, o: &Options, spec: []u8) PkgError!([]u8, []u8) {
+    let (repo, version) = split_version(spec)
+    let key = key_of(s.arena, repo_name(repo))?
+    if o.tag is Some(t) { return Ok((key, git_table(s.arena, key, repo, "tag", t)?)) }
+    if o.rev is Some(r) { return Ok((key, git_table(s.arena, key, repo, "rev", r)?)) }
+    if o.branch is Some(b) { return Ok((key, git_table(s.arena, key, repo, "branch", b)?)) }
+    let v = version ?? newest_tag(env, s, repo)?
+    if version is None and mem.find_bytes(repo, SCHEME_MARK) is Some(_) {
+        return Ok((key, git_table(s.arena, key, repo, "tag", v)?))
+    }
+    Ok((key, concat(s.arena, &[key, " = \"", repo, "@", v, "\""])?))
+}
+
+// The name of the newest release tag (`vX.Y.Z`, no pre-release) of `repo`, an address as `add`
+// was given it (without a scheme it is the string form's `https://` address).
+fn newest_tag(env: &Env, s: &Session, repo: []u8) PkgError![]u8 {
+    let url = if mem.find_bytes(repo, SCHEME_MARK) is Some(_) {
+        repo
+    } else {
+        concat(s.arena, &[SHORTHAND_SCHEME, repo])?
+    }
+    let fetcher = Fetcher.init(env, s.arena, s.cache, s.options)?
+    defer fetcher.deinit()
+    var tags = List(Tag).init(s.arena)
+    defer tags.drain_into(fn (t: Tag) { t.deinit() })
+    fetcher.tags(url, &mut tags)?
+    var best: ?(Version, []u8) = None
+    for t in tags.as_slice() {
+        let name = t.name.as_slice()
+        let whole = Text { start: 0, len: name.len.truncate(u32) }
+        let Some(v) = parse_version(whole, name) else { continue }
+        if v.pre is Some(_) { continue }
+        if best is Some((b, _)) and v.compare(&b, "") <= 0 { continue }
+        best = Some((v, name))
+    }
+    let Some((_, name)) = best else {
+        env.eprintln("error: {} has no release tag (`vX.Y.Z`): pass --tag, --rev or --branch", repo)
+        return Err(.BadArgument)
+    }
+    concat(s.arena, &[name])
+}
+
+fn git_table(
+    arena: Allocator,
+    key: []u8,
+    repo: []u8,
+    ref_key: []u8,
+    reference: []u8,
+) PkgError![]u8 {
+    concat(arena, &[key, " = { git = \"", repo, "\", ", ref_key, " = \"", reference, "\" }"])
+}
+
+// `repo@version` as (repo, version); the `@` of `user@host:path` addresses is not a version.
+fn split_version(spec: []u8) ([]u8, ?[]u8) {
+    let at = mem.last_index_of(u8, spec, b'@') ?? return (spec, None)
+    let tail = spec.slice(at + 1, spec.len) ?? ""
+    if mem.index_of(u8, tail, b'/') is Some(_) or mem.index_of(u8, tail, b':') is Some(_) {
+        return (spec, None)
+    }
+    (spec.slice(0, at) ?? spec, Some(tail))
+}
+
+// The last path component of a repository address without `.git`.
+fn repo_name(repo: []u8) []u8 {
+    let start = (mem.last_index_of(u8, repo, b'/') ?? 0) + 1
+    var name = repo.slice(start, repo.len) ?? repo
+    if mem.ends_with(name, GIT_SUFFIX) { name = name.slice(0, name.len - GIT_SUFFIX.len) ?? name }
+    name
+}
+
+// The `[package] name` of the package in `dir`.
+fn package_name(env: &Env, s: &Session, dir: []u8) PkgError![]u8 {
+    let path = join(s.arena, dir, MANIFEST_FILE)?.leak()
+    let text = env.fs().read_file(s.arena, path)?.leak()
+    let file = FileId.try_from(0u32) ?? return Err(.Stopped)
+    var rep = Reporter.init(s.arena, file)
+    defer rep.deinit()
+    let manifest = parse(s.arena, text, Role.Dependency, &mut rep)?
+    defer manifest.deinit()
+    let name = manifest.name()
+    if name.len == 0 {
+        env.eprintln("error: {} has no `[package] name`", path)
+        return Err(.NoPackage)
+    }
+    Ok(concat(s.arena, &[name])?)
+}
+
+// Applies the edit to `charmi.toml`, syncs, and restores the manifest when the sync fails.
+fn edit_manifest(
+    env: &Env,
+    s: &Session,
+    o: &Options,
+    name: []u8,
+    entry: []u8,
+    adding: bool,
+) PkgError!u8 {
+    let path = join(s.arena, s.root, MANIFEST_FILE)?.leak()
+    let before = env.fs().read_file(s.arena, path).ok() ?? {
+        env.eprintln("error: there is no charmi.toml in {}", s.root)
+        return Err(.NoPackage)
+    }
+    defer before.deinit()
+    let after = if adding {
+        add_dependency(s.arena, before.as_slice(), name, entry)?
+    } else {
+        remove_dependency(s.arena, before.as_slice(), name)?
+    }
+    defer after.deinit()
+    env.fs().write_file(path, after.as_slice())?
+    let status = sync(env, s, o, false)
+    if status is Ok(0) { return status }
+    env.fs().write_file(path, before.as_slice())?
+    env.eprintln("note: charmi.toml was left as it was")
+    status
+}

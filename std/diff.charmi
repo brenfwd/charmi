@@ -1,0 +1,306 @@
+// std.diff: line differences between two texts, written as a unified diff (the format of `diff -u`
+// and `git diff`).
+//
+//     import std.diff
+//
+//     var out = List(u8).init(alloc)
+//     diff.unified(alloc, before, after, diff.CONTEXT, &mut out)?   // "@@ -1 +1 @@\n-a\n+b\n"
+//
+// The edit script is the shortest one (Myers, "An O(ND) Difference Algorithm and Its Variations",
+// 1986; what GNU diff and git use): its time is O((N + M) * D) and its memory O(D * D) for texts of
+// N and M lines that differ by D lines, so two texts that are nearly equal cost little whatever
+// their size.  Only the hunks are written: a caller writes the `---` / `+++` header it wants.  A
+// last line without a line break is followed by `\ No newline at end of file`, as `diff` does.
+
+import std.collections.List
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.process
+import std.str.num
+import std.testing
+
+/// The number of unchanged lines `diff -u` shows around each change.
+pub const CONTEXT: usize = 3
+
+// What a line of the edit script does.
+const Op = enum { Keep, Delete, Insert }
+
+// One line of the edit script: what it does and the line's text (with its line break).
+const Step = struct { op: Op, text: []u8 }
+
+/// Appends to `out` the hunks that turn `old` into `new`, each change with `context` unchanged
+/// lines around it; nothing when the texts are equal.  Temporary memory comes from `alloc`.
+pub fn unified(
+    alloc: Allocator,
+    old: []u8,
+    new: []u8,
+    context: usize,
+    out: &mut List(u8),
+) AllocError!void {
+    var old_lines = List([]u8).init(alloc)
+    defer old_lines.deinit()
+    var new_lines = List([]u8).init(alloc)
+    defer new_lines.deinit()
+    split_lines(old, &mut old_lines)?
+    split_lines(new, &mut new_lines)?
+    var steps = List(Step).init(alloc)
+    defer steps.deinit()
+    edit_script(alloc, old_lines.as_slice(), new_lines.as_slice(), &mut steps)?
+    write_hunks(steps.as_slice(), context, out)
+}
+
+// The lines of `text`, each with its line break; the last one may have none.
+fn split_lines(text: []u8, lines: &mut List([]u8)) AllocError!void {
+    var rest = text
+    while mem.index_of(u8, rest, b'\n') is Some(end) {
+        lines.push(rest.slice(0, end + 1) ?? rest)?
+        rest = rest.slice(end + 1, rest.len) ?? &[]
+    }
+    if rest.len > 0 { lines.push(rest)? }
+}
+
+// The shortest edit script from `a` to `b`, in order.
+fn edit_script(alloc: Allocator, a: [][]u8, b: [][]u8, steps: &mut List(Step)) AllocError!void {
+    var trace = Trace.init(alloc)
+    defer trace.deinit()
+    let edits = trace.forward(a, b)?
+    trace.backtrack(a, b, edits, steps)?
+    steps.reverse()
+}
+
+// The furthest-reaching paths of Myers's algorithm.  After `d` edits a path ends on one of the
+// diagonals `k` in `-d, -d + 2, .., d` (`k = x - y`, `x` a position in the old text and `y` in the
+// new); `values` keeps, for each `d`, the furthest `x` on each of them, `d + 1` values from
+// `starts[d]`, the diagonal `k` at index `(k + d) / 2`.
+const Trace = linear struct {
+    values: List(usize),
+    starts: List(usize),
+
+    fn init(alloc: Allocator) Trace {
+        Trace { values: List(usize).init(alloc), starts: List(usize).init(alloc) }
+    }
+
+    fn deinit(self: Trace) void {
+        let Trace { values, starts } = self
+        values.deinit()
+        starts.deinit()
+    }
+
+    // Records the paths of every edit count until one reaches the end of both texts; that count.
+    fn forward(self: &mut Trace, a: [][]u8, b: [][]u8) AllocError!usize {
+        var d: usize = 0
+        loop {
+            self.starts.push(self.values.len())?
+            for i in 0..d + 1 {
+                let start = self.start_of(d, i)
+                let x = snake(a, b, start, start + d - 2 * i)
+                self.values.push(x)?
+                if x == a.len and x + d - 2 * i == b.len { return Ok(d) }
+            }
+            d += 1
+        }
+    }
+
+    // Where diagonal index `i` of edit count `d` starts: one step down from the diagonal above it
+    // (an insertion; index `i` of `d - 1`) or one step right from the one below (a deletion; index
+    // `i - 1`), whichever reached further.
+    fn start_of(self: &Trace, d: usize, i: usize) usize {
+        if d == 0 { return 0 }
+        if self.goes_down(d, i) { self.at(d - 1, i) } else { self.at(d - 1, i - 1) + 1 }
+    }
+
+    // Whether the path on diagonal index `i` of edit count `d` came from the diagonal above.
+    fn goes_down(self: &Trace, d: usize, i: usize) bool {
+        i == 0 or (i != d and self.at(d - 1, i - 1) < self.at(d - 1, i))
+    }
+
+    // The furthest old-text position on diagonal index `i` after `d` edits.
+    fn at(self: &Trace, d: usize, i: usize) usize {
+        let start = self.starts.as_slice().get(d) ?? fatal_trace()
+        *(self.values.as_slice().get(*start + i) ?? fatal_trace())
+    }
+
+    // Reads the script back from the end of both texts: each edit count's step, then the equal
+    // lines before it; `steps` gets them last first.
+    fn backtrack(
+        self: &Trace,
+        a: [][]u8,
+        b: [][]u8,
+        edits: usize,
+        steps: &mut List(Step),
+    ) AllocError!void {
+        var x = a.len
+        var y = b.len
+        var d = edits
+        while d > 0 {
+            let i = (x + d - y) / 2
+            let down = self.goes_down(d, i)
+            let prev_i = if down { i } else { i - 1 }
+            let prev_x = self.at(d - 1, prev_i)
+            let prev_y = prev_x + d - 1 - 2 * prev_i
+            let mid_x = if down { prev_x } else { prev_x + 1 }
+            keep_back(a, &mut x, mid_x, steps)?
+            steps.push(if down { insert_of(b, prev_y) } else { delete_of(a, prev_x) })?
+            x = prev_x
+            y = prev_y
+            d -= 1
+        }
+        keep_back(a, &mut x, 0, steps)
+    }
+}
+
+// The trace is read only at the positions it recorded.
+fn fatal_trace() never { process.fatal("std.diff: a diagonal the trace does not hold") }
+
+// Pushes the equal lines from `x` back to `to` as kept, last first.
+fn keep_back(a: [][]u8, x: &mut usize, to: usize, steps: &mut List(Step)) AllocError!void {
+    while *x > to {
+        *x -= 1
+        steps.push(Step { op: .Keep, text: *(a.get(*x) ?? fatal_trace()) })?
+    }
+}
+
+fn insert_of(b: [][]u8, y: usize) Step { Step { op: .Insert, text: *(b.get(y) ?? fatal_trace()) } }
+
+fn delete_of(a: [][]u8, x: usize) Step { Step { op: .Delete, text: *(a.get(x) ?? fatal_trace()) } }
+
+// Follows equal lines from old-text position `x` and new-text position `y` down their diagonal;
+// the old-text position where they stop.
+fn snake(a: [][]u8, b: [][]u8, x: usize, y: usize) usize {
+    var at = x
+    while a.get(at) is Some(left) and b.get(at + y - x) is Some(right) and *left == *right {
+        at += 1
+    }
+    at
+}
+
+// Writes the hunks of `steps`: each run of changes with `context` kept lines around it, runs closer
+// than twice the context joined into one hunk.
+fn write_hunks(steps: []Step, context: usize, out: &mut List(u8)) AllocError!void {
+    var from: usize = 0
+    var before = Counts { old: 0, new: 0 }
+    while next_change(steps, from) is Some(first) {
+        let begin = if first > context { first - context } else { 0 }
+        var end = first + 1
+        while next_change(steps, end) is Some(change) and change <= end + 2 * context {
+            end = change + 1
+        }
+        let stop = if end + context < steps.len { end + context } else { steps.len }
+        before.add_all(steps.slice(from, begin) ?? &[])
+        let hunk = steps.slice(begin, stop) ?? &[]
+        write_hunk(hunk, before, out)?
+        before.add_all(hunk)
+        from = stop
+    }
+}
+
+// The first step from `from` on that is not `Keep`.
+fn next_change(steps: []Step, from: usize) ?usize {
+    for i in from..steps.len {
+        if steps.get(i) is Some(step) and step.op != .Keep { return Some(i) }
+    }
+    None
+}
+
+// A number of old-text lines and of new-text lines.
+const Counts = struct {
+    old: usize,
+    new: usize,
+
+    // Counts the lines `steps` cover.
+    fn add_all(self: &mut Counts, steps: []Step) void {
+        for step in steps {
+            match step.op {
+                .Keep => {
+                    self.old += 1
+                    self.new += 1
+                },
+                .Delete => { self.old += 1 },
+                .Insert => { self.new += 1 },
+            }
+        }
+    }
+}
+
+// Writes one hunk: its `@@` header, then each line with its mark.
+fn write_hunk(steps: []Step, before: Counts, out: &mut List(u8)) AllocError!void {
+    var size = Counts { old: 0, new: 0 }
+    size.add_all(steps)
+    out.extend_from_slice("@@ -")?
+    write_range(before.old, size.old, out)?
+    out.extend_from_slice(" +")?
+    write_range(before.new, size.new, out)?
+    out.extend_from_slice(" @@\n")?
+    for step in steps {
+        out.push(
+            match step.op {
+                .Keep => b' ',
+                .Delete => b'-',
+                .Insert => b'+',
+            },
+        )?
+        out.extend_from_slice(step.text)?
+        if not mem.ends_with(u8, step.text, "\n") {
+            out.extend_from_slice("\n\\ No newline at end of file\n")?
+        }
+    }
+}
+
+// A hunk's range: `START` for one line, `START,COUNT` otherwise; an empty range starts at the line
+// before it, as `diff -u` writes it.
+fn write_range(skipped: usize, count: usize, out: &mut List(u8)) AllocError!void {
+    var buf = [0u8] ** 20
+    let start = if count == 0 { skipped } else { skipped + 1 }
+    out.extend_from_slice(num.fmt_u64(&mut buf, start as u64))?
+    if count != 1 {
+        out.push(b',')?
+        out.extend_from_slice(num.fmt_u64(&mut buf, count as u64))?
+    }
+}
+
+fn diff_of(alloc: Allocator, old: []u8, new: []u8) AllocError!List(u8) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    unified(alloc, old, new, CONTEXT, &mut out)?
+    Ok(out)
+}
+
+test "equal texts have no hunks" (alloc: Allocator) {
+    defer var out = diff_of(alloc, "a\nb\n", "a\nb\n")?
+    testing.expect_eq([]u8, "", out.as_slice())?
+}
+
+test "a changed line is a deletion and an insertion with the context around it" (alloc: Allocator) {
+    defer var out = diff_of(alloc, "1\n2\n3\n4\n5\n", "1\n2\nthree\n4\n5\n")?
+    testing.expect_eq([]u8, "@@ -1,5 +1,5 @@\n 1\n 2\n-3\n+three\n 4\n 5\n", out.as_slice())?
+}
+
+test "a one-line hunk writes its start alone" (alloc: Allocator) {
+    defer var out = diff_of(alloc, "fn g(){}\n", "fn g() {}\n")?
+    testing.expect_eq([]u8, "@@ -1 +1 @@\n-fn g(){}\n+fn g() {}\n", out.as_slice())?
+}
+
+test "changes far apart are separate hunks; close ones share one" (alloc: Allocator) {
+    let old = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n"
+    defer var far = diff_of(alloc, old, "A\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nL\n")?
+    testing.expect_eq(
+        []u8,
+        "@@ -1,4 +1,4 @@\n-a\n+A\n b\n c\n d\n@@ -9,4 +9,4 @@\n i\n j\n k\n-l\n+L\n",
+        far.as_slice(),
+    )?
+    defer var near = diff_of(alloc, old, "a\nB\nc\nd\ne\nF\ng\nh\ni\nj\nk\nl\n")?
+    testing.expect(mem.starts_with(near.as_slice(), "@@ -1,9 +1,9 @@\n"))?
+}
+
+test "insertions into and deletions from an empty text" (alloc: Allocator) {
+    defer var added = diff_of(alloc, "", "x\n")?
+    testing.expect_eq([]u8, "@@ -0,0 +1 @@\n+x\n", added.as_slice())?
+    defer var removed = diff_of(alloc, "x\ny\n", "")?
+    testing.expect_eq([]u8, "@@ -1,2 +0,0 @@\n-x\n-y\n", removed.as_slice())?
+}
+
+test "a last line without a line break says so" (alloc: Allocator) {
+    defer var out = diff_of(alloc, "a", "a\n")?
+    testing.expect_eq([]u8, "@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\n", out.as_slice())?
+}

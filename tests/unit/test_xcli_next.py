@@ -10,6 +10,7 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 from xcli import next as xnext  # noqa: E402
+from xcli import next_gate  # noqa: E402
 
 BORROW_ERROR = "error[B0001]: cannot mutably borrow `plant` while it is mutably borrowed\n"
 
@@ -57,10 +58,6 @@ class CheckTest(unittest.TestCase):
         self.assertIn("test step failed", err)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def build_with(output: str, returncode: int) -> tuple[int, str, str]:
     """Runs cmd_build with the compiler replaced; returns (status, stdout, stderr)."""
     done = mock.Mock(stdout=output, returncode=returncode)
@@ -90,3 +87,57 @@ class BuildTest(unittest.TestCase):
         status, _, err = build_with("", 3)
         self.assertEqual(status, 3)
         self.assertIn("FAILED (exit 3)", err)
+
+
+class FmtCompilerTest(unittest.TestCase):
+    """`./x next fmt` judges the tree with the new compiler's own `fmt`, built first when stale."""
+
+    def test_a_current_binary_is_used_without_a_build(self):
+        with mock.patch.object(xnext, "binary_is_current", return_value=True), \
+                mock.patch.object(xnext.subprocess, "run") as run:
+            self.assertEqual(xnext.BINARY, xnext.fmt_compiler())
+        run.assert_not_called()
+
+    def test_a_stale_binary_is_rebuilt_with_the_cache_on(self):
+        built = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(xnext, "binary_is_current", return_value=False), \
+                mock.patch.object(xnext.os.path, "exists", return_value=True), \
+                mock.patch.dict(os.environ, {"CHARMI_NO_CACHE": "1"}), \
+                mock.patch.object(xnext.subprocess, "run", return_value=built) as run:
+            self.assertEqual(xnext.BINARY, xnext.fmt_compiler())
+        self.assertNotIn("CHARMI_NO_CACHE", run.call_args.kwargs["env"])
+
+    def test_the_installed_formatter_is_the_fallback_when_the_build_fails(self):
+        failed = mock.Mock(returncode=1, stdout="error: x\n", stderr="")
+        with mock.patch.object(xnext, "binary_is_current", return_value=False), \
+                mock.patch.object(xnext, "find_fast_charmc", return_value="/installed/charmc"), \
+                mock.patch.object(xnext.subprocess, "run", return_value=failed), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual("/installed/charmc", xnext.fmt_compiler())
+        self.assertIn("installed compiler's fmt", err.getvalue())
+
+
+class SelfhostStageZeroTest(unittest.TestCase):
+    """`./x next selfhost` starts from a current build/next/charmc, the same one `./x next fmt` uses."""
+
+    def test_a_stage0_that_cannot_be_made_current_stops_selfhost_before_any_stage(self):
+        err = io.StringIO()
+        with mock.patch.object(xnext, "current_binary", return_value=False) as current, \
+                mock.patch.object(next_gate, "build_stage") as stage, \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(1, next_gate.cmd_selfhost([]))
+        current.assert_called_once_with()
+        stage.assert_not_called()
+        self.assertIn("could not be built", err.getvalue())
+
+    def test_a_current_stage0_is_the_first_stage_compiler(self):
+        with mock.patch.object(xnext, "current_binary", return_value=True), \
+                mock.patch.object(next_gate.os, "makedirs"), \
+                mock.patch.object(next_gate, "build_stage", return_value=(1, 0.0)) as stage, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(1, next_gate.cmd_selfhost([]))
+        self.assertEqual(next_gate.STAGE0, stage.call_args.args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

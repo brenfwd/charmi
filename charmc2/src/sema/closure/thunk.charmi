@@ -1,0 +1,102 @@
+// sema.closure.thunk: functions the checker makes in the tree beside the bodies it checks.
+//
+// Exports, each imported by name (`import sema.closure.thunk.Thunk`): `Thunk`, `start_thunk`,
+// `param_reads`.
+//
+// A thunk is a function of a given `fn(P..) R` type whose body the checker writes, not the user: the
+// shim that reifies a capture-less closure (`coerce`), or a built-in constructor named as a function
+// (`sema/errset`).  Its body is added with `Cx.thunk_body`; lowering lowers every body of the tree, so
+// it needs nothing new.  Precedent: rustc builds a shim body in MIR for a closure reified to a
+// function pointer and for a tuple-like constructor used as a function (`build_adt_ctor`).
+
+import base.decl.Segment
+import base.id.Run
+import base.stop.Stop
+import sema.closure.identity.function_ref
+import sema.closure.identity.owner_of
+import sema.ctx.cx.Cx
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.ids.Origin
+import sema.tt.node.Block
+import sema.tt.node.Load
+import sema.tt.node.Use
+import sema.tt.tree.Body
+import sema.tt.tree.Local
+import syntax.tree.Node
+import types.key.FnKey
+import types.key.FnValue
+import types.key.TypeId
+import types.key.ValueId
+
+/// A thunk being made: its function value and its parameter locals.
+pub const Thunk = struct {
+    pub value: ValueId,
+    pub params: Run(LocalId),
+    pub result: TypeId,
+
+    /// Adds the thunk's body, whose value is `tail`, to the tree.
+    pub fn finish(self: &Thunk, @noescape cx: &mut Cx, tail: NodeId) Stop!void {
+        let block = Block { stmts: &[], tail: Some(tail), is_unsafe: false }
+        let root = cx.made(self.result, .Block(block))?
+        let body = Body {
+            name: self.value,
+            params: self.params,
+            result: self.result,
+            root,
+            closure: None
+        }
+        _ = cx.thunk_body(body)?
+        Ok()
+    }
+}
+
+/// Starts the thunk `word#N` of the function type `fn_ty`, a child of the declaration of the code
+/// being checked (N the offset of `at` in its item, its identity): its value, and one parameter
+/// local per parameter whose reads are pushed onto `args`.
+pub fn start_thunk(
+    @noescape cx: &mut Cx,
+    at: Node,
+    word: []u8,
+    fn_ty: TypeId,
+    args: &mut List(NodeId),
+) Stop!Thunk {
+    let ctx = cx.ctx()
+    let host = cx.host()
+    let offset = cx.source().syntax.offset_in_item(at)
+        ?? return Err(ctx.bug("closure: a thunk named outside its item"))
+    let name = ctx.symbols.intern(word)?
+    let decl = host.decls.intern(ctx.symbols, Some(owner_of(cx)?), Segment.unnamed(name, offset))?
+    let target = function_ref(cx, decl)?
+    let value = host.pool.intern_value(ctx, host.decls, .Fn(FnValue { ty: fn_ty, target }))?
+    let .Fn(key) = cx.pool().type_key(fn_ty) else {
+        return Err(ctx.bug("closure: a thunk whose type is no function type"))
+    }
+    let params = param_reads(cx, &key, args)?
+    Ok(Thunk { value, params, result: key.result })
+}
+
+/// Makes a parameter local for each parameter of `key` and pushes its read onto `args`.
+pub fn param_reads(@noescape cx: &mut Cx, key: &FnKey, args: &mut List(NodeId)) Stop!Run(LocalId) {
+    var first: ?LocalId = None
+    for param in key.params {
+        let local = cx.local(Local {
+            name: None,
+            ty: param.ty,
+            syntax: None,
+            source: Origin.made().source,
+            kind: .Param,
+            mutable: false
+        })?
+        if first is None { first = Some(local) }
+        let place = cx.made(param.ty, .Local(local))?
+        let mode = if cx.is_copyable(param.ty)? { Use.Copy } else { Use.Move }
+        args.push(cx.made(param.ty, .Load(Load { place, mode }))?)?
+    }
+    Ok(
+        match first {
+            Some(start) => Run(LocalId).init(start, key.params.len.truncate(u32)),
+            None => Run(LocalId).empty(),
+        },
+    )
+}

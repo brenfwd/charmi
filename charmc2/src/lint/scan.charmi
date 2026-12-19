@@ -1,0 +1,178 @@
+// lint.scan: what a syntactic rule reads of one file, and where its findings go.
+//
+// Exports, each imported by name (`import lint.scan.Scan`): `Scan`, `Line`, `Finding`, `Fix`, `Findings`.
+//
+// A syntactic rule reads the file's tokens by index (`0 .. count()`, `Eof` excluded), its items and
+// its bytes, through `Scan`; it never re-lexes the text.  Comments are not tokens: a rule that reads
+// a doc comment reads the bytes between tokens.  A rule reports a `Finding` (a byte range and, when
+// the rule has one, a replacement for another range) into `Findings`, which `lint.run` turns into
+// diagnostics.
+
+import base.stop.Stop
+import std.mem
+import syntax.token.TokenKind
+import syntax.token.tok_at
+import syntax.tree.Item
+import syntax.tree.Syntax
+
+/// One file's tokens, items and bytes, and its path as given.
+pub const Scan = struct {
+    /// The parsed file.
+    pub syn: Syntax,
+    /// The path the file was named by.
+    pub path: []u8,
+
+    /// The number of tokens, `Eof` not counted.
+    pub fn token_count(self: &Scan) u32 {
+        let all = self.syn.tree.token_count()
+        if all == 0 { 0 } else { all - 1 }
+    }
+
+    /// The kind of token `i`; `Eof` past the last.
+    pub fn kind(self: &Scan, i: u32) TokenKind {
+        if i >= self.token_count() { return .Eof }
+        self.syn.token_kind(tok_at(i))
+    }
+
+    /// The text of token `i`; empty past the last.
+    pub fn text(self: &Scan, i: u32) []u8 {
+        if i >= self.token_count() { return "" }
+        self.syn.token_text(tok_at(i))
+    }
+
+    /// Whether token `i` is the name (or contextual keyword) `word`.
+    pub fn is_word(self: &Scan, i: u32, word: []u8) bool {
+        self.kind(i) == .Ident and self.text(i) == word
+    }
+
+    /// Whether the tokens from `at` on have the kinds `kinds`, in order.
+    pub fn follows(self: &Scan, at: u32, kinds: []TokenKind) bool {
+        for k in 0..kinds.len {
+            if self.kind(at + k.truncate(u32)) != kinds[k] { return false }
+        }
+        true
+    }
+
+    /// The first byte of token `i`.
+    pub fn start(self: &Scan, i: u32) u32 { self.syn.tree.token_start(tok_at(i)) }
+
+    /// One past the last byte of token `i`.
+    pub fn end(self: &Scan, i: u32) u32 { self.syn.token_end(tok_at(i)) }
+
+    /// The file's items in source order.
+    pub fn items(self: &Scan) []Item { self.syn.items() }
+
+    /// The file's bytes.
+    pub fn bytes(self: &Scan) []u8 { self.syn.bytes }
+
+    /// The token that closes the bracket opened at `open` (`(`, `[` or `{`); `None` when `open` is
+    /// no opening bracket or the file ends first.
+    pub fn closing(self: &Scan, open: u32) ?u32 {
+        let (left, right) = pair_of(self.kind(open)) ?? return None
+        var depth: u32 = 0
+        var i = open
+        while i < self.token_count() {
+            let k = self.kind(i)
+            if k == left { depth += 1 }
+            if k == right {
+                depth -= 1
+                if depth == 0 { return Some(i) }
+            }
+            i += 1
+        }
+        None
+    }
+
+    /// The first token of kind `k` from `from` on, before `limit`.
+    pub fn find(self: &Scan, from: u32, limit: u32, k: TokenKind) ?u32 {
+        for i in from..limit {
+            if self.kind(i) == k { return Some(i) }
+        }
+        None
+    }
+
+    /// The line above the line of byte `at`; `None` on the first line.
+    pub fn line_above(self: &Scan, at: u32) ?Line {
+        let bytes = self.bytes()
+        let this_line = line_start(bytes, at as usize)
+        if this_line == 0 { return None }
+        let above = line_start(bytes, this_line - 1)
+        Some(Line { start: above.truncate(u32), text: bytes.slice(above, this_line - 1)? })
+    }
+}
+
+/// A line of the file.
+pub const Line = struct {
+    /// Its first byte.
+    pub start: u32,
+    /// Its bytes, without the line break.
+    pub text: []u8,
+}
+
+// The opening and closing kinds of the bracket `k` opens.
+fn pair_of(k: TokenKind) ?(TokenKind, TokenKind) {
+    match k {
+        .LParen => Some((TokenKind.LParen, TokenKind.RParen)),
+        .LBracket => Some((TokenKind.LBracket, TokenKind.RBracket)),
+        .LBrace => Some((TokenKind.LBrace, TokenKind.RBrace)),
+        _ => None,
+    }
+}
+
+// The first byte of the line that holds byte `at`.
+fn line_start(bytes: []u8, at: usize) usize {
+    let before = bytes.slice(0, at) ?? return 0
+    match mem.last_index_of(u8, before, b'\n') {
+        Some(newline) => newline + 1,
+        None => 0,
+    }
+}
+
+/// What a rule found: the bytes it points at, and the fix when it has one.
+pub const Finding = struct {
+    /// The rule's name.
+    pub rule: []u8,
+    /// The first byte it points at.
+    pub lo: u32,
+    /// One past the last.
+    pub hi: u32,
+    /// The bytes the fix replaces and the text it writes, when the rule fixes this finding.
+    pub fix: ?Fix,
+}
+
+/// A replacement of the bytes `lo .. hi` by `text`.
+pub const Fix = struct {
+    /// The first byte replaced.
+    pub lo: u32,
+    /// One past the last.
+    pub hi: u32,
+    /// What is written instead.
+    pub text: []u8,
+}
+
+/// The findings of one file, in the order the rules report them.
+pub const Findings = struct {
+    /// What was found.
+    pub items: List(Finding),
+
+    /// No findings yet; the list grows in `alloc`.
+    pub fn init(alloc: Allocator) Findings { Findings { items: List(Finding).init(alloc) } }
+
+    /// Frees the list.
+    pub fn deinit(self: Findings) void {
+        let Findings { items } = self
+        items.deinit()
+    }
+
+    /// Reports the rule `rule` at tokens `first ..= last` of `scan`, without a fix.
+    pub fn at(self: &mut Findings, rule: []u8, scan: &Scan, first: u32, last: u32) Stop!void {
+        self.items.push(Finding { rule, lo: scan.start(first), hi: scan.end(last), fix: None })?
+        Ok()
+    }
+
+    /// Reports `finding` as it is.
+    pub fn push(self: &mut Findings, finding: Finding) Stop!void {
+        self.items.push(finding)?
+        Ok()
+    }
+}

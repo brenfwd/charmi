@@ -1,0 +1,210 @@
+// sema.errset.ctor: the built-in constructors by name, and `Some`, `Ok`, `Err` named as functions.
+//
+// Exports, each imported by name (`import sema.errset.ctor.Ctor`): `Ctor`, `ctor_function`.
+//
+// A constructor named without a call where a `fn(P) R` is expected is a function value (5.1) when
+// `R` has the constructor's shape and `P` its payload: `Some` as `fn(T) ?T`, `Ok` as `fn(T) E!T`,
+// `Err` as `fn(E) E!T`.  The value is a `Const` of a thunk (`sema.closure.thunk`, named after the
+// constructor) whose body builds the case from its parameter, as rustc reifies a tuple-like
+// constructor through a constructor shim.  The constructors are generic, so nothing else names
+// their type: with no expected type it is T0002, with another function type T0001 (worded as the
+// installed compiler words them, probed 2026-12-19).
+
+import base.stop.Stop
+import diag.diagnostic.formatted_message
+import sema.closure.coerce.SAME_SIGNATURE_HELP
+import sema.closure.thunk.start_thunk
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.errset.shape.case_node
+import sema.errset.shape.option_payload
+import sema.errset.shape.result_of
+import sema.errset.words.Report
+import sema.tt.ids.NodeId
+import sema.tt.node.Const
+import std.meta.variant
+import std.str.fmt
+import syntax.tree.Node
+import types.key.ERROR
+import types.key.ERR_CASE
+import types.key.FnKey
+import types.key.OK_CASE
+import types.key.Param
+import types.key.SOME_CASE
+import types.key.TypeId
+
+/// Which constructor a name spells.
+pub const Ctor = enum {
+    @variant.rename("Some") Some,
+    @variant.rename("None") None,
+    @variant.rename("Ok") Ok,
+    @variant.rename("Err") Err,
+
+    /// The constructor spelled `text`.
+    pub fn named(text: []u8) ?Ctor { variant.from_text(Ctor, text) }
+
+    /// The name as written.
+    pub fn name(self: &Ctor) []u8 { variant.text_of(Ctor, *self) }
+
+    /// How a mismatch spells a value of this constructor.
+    pub fn found(self: &Ctor) []u8 {
+        match *self {
+            .Some => "`Some(...)` (a value of `?T`)",
+            .None => "`None` (a value of `?T`)",
+            .Ok => "`Ok(...)` (a value of `E!T`)",
+            .Err => "`Err(...)` (a value of `E!T`)",
+        }
+    }
+
+    // Its function type as the words show it.
+    fn generic_type(self: &Ctor) []u8 {
+        match *self {
+            .Some | .None => "fn(T) ?T",
+            .Ok => "fn(T) E!T",
+            .Err => "fn(E) E!T",
+        }
+    }
+
+    // What its function gives, as the words say it.
+    fn gives(self: &Ctor) []u8 { if *self == .Some { "an option" } else { "a result" } }
+
+    // The result type of an example function for it.
+    fn example_result(self: &Ctor) []u8 { if *self == .Some { "?u32" } else { "MyError!u32" } }
+
+    // The variant of the option or result it builds.
+    fn variant(self: &Ctor) u32 {
+        match *self {
+            .Some | .None => SOME_CASE,
+            .Ok => OK_CASE,
+            .Err => ERR_CASE,
+        }
+    }
+}
+
+/// The constructor `ctor` (not `None`) named at `at` without a call, as a value of the `fn` type
+/// `want` expects.
+pub fn ctor_function(@noescape cx: &mut Cx, at: Node, ctor: Ctor, want: Expect) Stop!NodeId {
+    let Some(expected) = want.ty else {
+        report_generic(cx, at, ctor)?
+        return cx.error_node(at)
+    }
+    let target = cx.unmask_impl(expected)
+    let (count, param, result) = {
+        let .Fn(key) = cx.pool().type_key(target) else {
+            return cx.mismatch_with(at, .Text(ctor.found()), want, None)
+        }
+        let first = if key.params.len > 0 { key.params[0].ty } else { ERROR }
+        (key.params.len, first, key.result)
+    }
+    if result == ERROR {
+        // A result left open (a built-in method's function argument): `Some` gives `?P`.
+        if ctor != .Some or count != 1 or param == ERROR {
+            report_generic(cx, at, ctor)?
+            return cx.error_node(at)
+        }
+        let made = cx.pool().option_of(param)?
+        return made_function(cx, at, ctor, function_type(cx, param, made)?, made)
+    }
+    let Some(payload) = payload_of(cx, ctor, result) else {
+        return report_shape(cx, at, ctor, want)
+    }
+    if count != 1 { return report_shape(cx, at, ctor, want) }
+    if param != payload { return report_own_type(cx, at, ctor, payload, result, want) }
+    made_function(cx, at, ctor, target, result)
+}
+
+// `fn(param) result`.
+fn function_type(@noescape cx: &mut Cx, param: TypeId, result: TypeId) Stop!TypeId {
+    let host = cx.host()
+    let params = [Param { ty: param, escape: .May }]
+    let key = FnKey { params: &params, result, conv: .Charmi, variadic: false }
+    host.pool.intern_type(cx.ctx(), host.decls, .Fn(key))
+}
+
+// The `Const` at `at` of the thunk of type `target` that builds `result`'s case of `ctor` from
+// its one parameter.
+fn made_function(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ctor: Ctor,
+    target: TypeId,
+    result: TypeId,
+) Stop!NodeId {
+    defer var args = List(NodeId).init(cx.scratch())
+    let thunk = start_thunk(cx, at, ctor.name(), target, &mut args)?
+    let param_read = *(args.as_slice().get(0)
+        ?? return Err(cx.ctx().bug("errset: a thunk without its parameter")))
+    let made = case_node(cx, result, None, ctor.variant(), Some(param_read))?
+    thunk.finish(cx, made)?
+    cx.node(target, at, .Const(Const { value: thunk.value, decl: None }))
+}
+
+// The type the function of `ctor` takes when it gives `result`, when `result` has its shape.
+fn payload_of(cx: &Cx, ctor: Ctor, result: TypeId) ?TypeId {
+    match ctor {
+        .Some | .None => option_payload(cx, result),
+        .Ok => Some((result_of(cx, result)?).ok),
+        .Err => Some((result_of(cx, result)?).err),
+    }
+}
+
+// T0002: the generic constructor named as a function with nothing to give its type.
+fn report_generic(@noescape cx: &mut Cx, at: Node, ctor: Ctor) Stop!void {
+    let alloc = cx.scratch()
+    let name = ctor.name()
+    let example = ctor.example_result()
+    let help = fmt(
+        "`{}` is generic: give the parameter or binding a function type, e.g. `let f: fn(u32) {} = {}`, or write a closure: `fn (x: u32) {} {{ {}(x) }}`",
+        name,
+        example,
+        name,
+        example,
+        name,
+    )
+    Report {
+        code: .TypeNotInferred,
+        at,
+        label: "type unknown",
+        message: formatted_message(
+            alloc,
+            fmt("cannot infer the type of `{}` used as a function", name)
+        ),
+        help: Some(formatted_message(alloc, help)),
+    }.send(cx)
+}
+
+// T0001: a function type whose result or arity is not the constructor's.
+fn report_shape(@noescape cx: &mut Cx, at: Node, ctor: Ctor, want: Expect) Stop!NodeId {
+    let alloc = cx.scratch()
+    let shape = ctor.generic_type()
+    let found = formatted_message(alloc, fmt("`{}` used as a function, `{}`", ctor.name(), shape))
+    let help = formatted_message(
+        alloc,
+        fmt(
+            "`{}` as a function returns {}: give the function type that result (`{}`), or write a closure that converts it",
+            ctor.name(),
+            ctor.gives(),
+            shape,
+        ),
+    )
+    cx.mismatch_with(at, .Text(found), want, Some(help))
+}
+
+// T0001: a function type of the constructor's shape whose parameter is not the payload it builds.
+fn report_own_type(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ctor: Ctor,
+    payload: TypeId,
+    result: TypeId,
+    want: Expect,
+) Stop!NodeId {
+    let alloc = cx.scratch()
+    let param = cx.type_text(alloc, payload)?
+    let gives = cx.type_text(alloc, result)?
+    let found = formatted_message(
+        alloc,
+        fmt("`{}` as a function, of type `fn({}) {}`", ctor.name(), param, gives),
+    )
+    cx.mismatch_with(at, .Text(found), want, Some(SAME_SIGNATURE_HELP))
+}

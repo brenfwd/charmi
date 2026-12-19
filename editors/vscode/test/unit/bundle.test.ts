@@ -142,7 +142,7 @@ describe("bundled client with a fake server", () => {
     expect((state.rangeFormatProviders ?? []).length).toBeGreaterThan(0);
   });
 
-  test("the test lenses' commands run `charmc test` in one terminal", async () => {
+  test("the test lenses' commands run `charmi test` in one terminal", async () => {
     await waitFor("codeLens provider", () => (state.codeLensProviders ?? []).length > 0);
     const lensProvider = state.codeLensProviders![state.codeLensProviders!.length - 1];
     const lenses = await lensProvider.provideCodeLenses(fakeDocument(docPath, "test \"a\" {}\n"), new CancellationTokenSource().token);
@@ -157,8 +157,8 @@ describe("bundled client with a fake server", () => {
     await state.commands.get("charmi.runTests")!("/w/a.charmi");
     expect(state.terminals).toBe(1);
     expect(state.terminalText!.length).toBe(2);
-    expect(state.terminalText![0]).toMatch(/charmc test \/w\/a\.charmi --filter 'adds two' --exact$/);
-    expect(state.terminalText![1]).toMatch(/charmc test \/w\/a\.charmi$/);
+    expect(state.terminalText![0]).toMatch(/charmi test \/w\/a\.charmi --filter 'adds two' --exact$/);
+    expect(state.terminalText![1]).toMatch(/charmi test \/w\/a\.charmi$/);
   });
 
   test("charmi.restartServer stops the old server and starts a new one", async () => {

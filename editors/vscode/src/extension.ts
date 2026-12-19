@@ -415,12 +415,12 @@ async function stopClient(): Promise<void> {
   terminate(s.process, KILL_GRACE_MS);
 }
 
-// The terminal the test code lenses run `charmc test` in
+// The terminal the test code lenses run `charmi test` in
 // reused while it is open.
 let testTerminal: vscode.Terminal | undefined;
 
-/** `charmi.runTest` (file, name) / `charmi.runTests` (file): run `charmc test` in a terminal;
- * `charmi.runBench` (file, name): `charmc bench`. */
+/** `charmi.runTest` (file, name) / `charmi.runTests` (file): run `charmi test` in a terminal;
+ * `charmi.runBench` (file, name): `charmi bench`. */
 function runTests(file: unknown, name?: unknown, bench = false): void {
   let path = typeof file === "string" ? file : undefined;
   if (path === undefined) {
@@ -446,7 +446,7 @@ function runTests(file: unknown, name?: unknown, bench = false): void {
 // The terminal of the "N unsafe" lens.
 let auditTerminal: vscode.Terminal | undefined;
 
-/** `charmi.audit` (file): run `charmc audit FILE` in a terminal. */
+/** `charmi.audit` (file): run `charmi audit FILE` in a terminal. */
 function runAudit(file: unknown): void {
   let path = typeof file === "string" ? file : undefined;
   if (path === undefined) {

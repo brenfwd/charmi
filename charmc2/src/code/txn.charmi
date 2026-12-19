@@ -1,0 +1,376 @@
+// code.txn: the write verbs' transactions and `undo`.
+//
+// Exports, each imported by name (`import code.txn.Journal`): `Journal`, `FileEdit`, `Failure`, `Undone`,
+// `JOURNAL_DIR`.
+//
+// Behaviour (docs/tooling.md "In `charmi code fix`"): a write is planned on the files as read;
+// each file is compared with that text right before writing (a file that changed since refuses the
+// whole write, nothing written); the pre- and post-images go to `JOURNAL_DIR/ID/` with a manifest
+// whose first line is the state (`pending`, `done`, `undone`, `rolled-back`); then each file is
+// written through a temporary file and a rename, and a failed write restores the ones written.
+// A journal left `pending` by a killed process is rolled back at the next write.  `undo` restores
+// the pre-images of the last `done` transaction (or of the one named) and leaves, and lists, a file
+// that changed since.  Transaction ids are the numbers 1, 2, ... in the order of the writes.
+//
+// Precedent: a write-ahead journal with pre-images, as SQLite's rollback journal; rustfix's
+// all-or-nothing application per file set.
+
+import std.fs.FileKind
+import std.fs.Fs
+import std.fs.TempDir
+import std.mem
+import std.str.parse
+import std.testing
+
+/// Where the journals live, from the working directory.
+pub const JOURNAL_DIR: []u8 = "target/charmi-code/txn"
+
+/// One file's planned change.  Borrowed texts.
+pub const FileEdit = struct {
+    pub path: []u8,
+    /// The text the plan was made on.
+    pub before: []u8,
+    /// The text to write.
+    pub after: []u8,
+}
+
+/// Why a write did not happen.
+pub const Failure = enum {
+    /// The file changed after the plan was made: nothing was written.
+    Changed([]u8),
+    /// A file or the journal could not be read or written; the files written were restored.
+    Io([]u8),
+    /// `undo` found no transaction to restore (or not the one named).
+    NoTransaction,
+    OutOfMemory,
+}
+
+/// What `undo` did.
+pub const Undone = struct {
+    /// The transaction restored.
+    pub id: u32,
+    /// The files restored.
+    pub restored: usize,
+}
+
+const PENDING: []u8 = "pending"
+const DONE: []u8 = "done"
+const UNDONE: []u8 = "undone"
+const ROLLED_BACK: []u8 = "rolled-back"
+const MANIFEST: []u8 = "manifest"
+const DECIMAL: u32 = 10
+const TEMP_SUFFIX: []u8 = ".charmi-code.tmp"
+
+// The lines of a manifest.
+const Lines = struct {
+    text: []u8,
+    at: usize,
+
+    fn next(self: &mut Lines) ?[]u8 {
+        if self.at >= self.text.len { return None }
+        let rest = self.text.slice(self.at, self.text.len) ?? ""
+        let len = mem.index_of(u8, rest, b'\n') ?? rest.len
+        self.at += len + 1
+        rest.slice(0, len)
+    }
+}
+
+/// The journals under one directory.
+pub const Journal = struct {
+    fs: &Fs,
+    alloc: Allocator,
+    /// The directory of the transactions.
+    root: []u8,
+
+    /// The journals under `root` (usually `JOURNAL_DIR`).
+    pub fn init(fs: &Fs, alloc: Allocator, root: []u8) Journal { Journal { fs, alloc, root } }
+
+    /// Applies `edits` as one transaction; its id.
+    pub fn apply(self: &Journal, edits: []FileEdit) Failure!u32 {
+        self.recover()?
+        for edit in edits {
+            var now = List(u8).init(self.alloc)
+            defer now.deinit()
+            if self.fs.read_into(edit.path, &mut now).is_err() { return Err(.Io(edit.path)) }
+            if now.as_slice() != edit.before { return Err(.Changed(edit.path)) }
+        }
+        let id = self.next_id()?
+        var dir = self.dir_of(id)?
+        defer dir.deinit()
+        self.write_journal(dir.as_slice(), edits)?
+        var written: usize = 0
+        for edit in edits {
+            if self.replace(edit.path, edit.after) is Err(failure) {
+                for done in edits.slice(0, written) ?? &[] {
+                    _ = self.replace(done.path, done.before)
+                }
+                _ = self.set_state(dir.as_slice(), ROLLED_BACK)
+                return Err(failure)
+            }
+            written += 1
+        }
+        self.set_state(dir.as_slice(), DONE)?
+        Ok(id)
+    }
+
+    /// Restores the transaction `id`, or the last one still applied; the files that changed since
+    /// it are left alone and their paths appended to `changed`, one per line.
+    pub fn undo(self: &Journal, id: ?u32, changed: &mut List(u8)) Failure!Undone {
+        let target = id ?? self.last_with(DONE)? ?? return Err(.NoTransaction)
+        var dir = self.dir_of(target)?
+        defer dir.deinit()
+        var manifest = List(u8).init(self.alloc)
+        defer manifest.deinit()
+        if not self.read_manifest(dir.as_slice(), &mut manifest)? { return Err(.NoTransaction) }
+        let restored = self.restore(dir.as_slice(), manifest.as_slice(), changed)?
+        self.set_state(dir.as_slice(), UNDONE)?
+        Ok(Undone { id: target, restored })
+    }
+
+    // Restores each file of the `done` manifest `text` in `dir` that still has its post-image.
+    fn restore(self: &Journal, dir: []u8, text: []u8, changed: &mut List(u8)) Failure!usize {
+        var lines = Lines { text, at: 0 }
+        if lines.next() != Some(DONE) { return Err(.NoTransaction) }
+        var restored: usize = 0
+        var index: usize = 0
+        while lines.next() is Some(path) {
+            let post = self.image(dir, index, "post")?
+            var now = List(u8).init(self.alloc)
+            let same = self.fs.read_into(path, &mut now).is_ok() and
+                now.as_slice() == post.as_slice()
+            now.deinit()
+            post.deinit()
+            if same {
+                let pre = self.image(dir, index, "pre")?
+                let put = self.replace(path, pre.as_slice())
+                pre.deinit()
+                if put.is_err() { return Err(.Io(JOURNAL_DIR)) }
+                restored += 1
+            } else if changed.extend_from_slice(path).is_err() or changed.push(b'\n').is_err() {
+                return Err(.OutOfMemory)
+            }
+            index += 1
+        }
+        Ok(restored)
+    }
+
+    // Rolls back every journal left `pending`.
+    fn recover(self: &Journal) Failure!void {
+        while self.last_with(PENDING)? is Some(id) {
+            var dir = self.dir_of(id)?
+            defer dir.deinit()
+            var changed = List(u8).init(self.alloc)
+            defer changed.deinit()
+            self.set_state(dir.as_slice(), DONE)?
+            _ = self.undo(Some(id), &mut changed)
+            self.set_state(dir.as_slice(), ROLLED_BACK)?
+        }
+        Ok()
+    }
+
+    // Reads the manifest of the transaction in `dir` into `out`; false when it cannot be read.
+    fn read_manifest(self: &Journal, dir: []u8, out: &mut List(u8)) Failure!bool {
+        let path = self.join(dir, MANIFEST)?
+        let read = self.fs.read_into(path.as_slice(), out)
+        path.deinit()
+        Ok(read.is_ok())
+    }
+
+    // The highest id whose manifest is in `state`.
+    fn last_with(self: &Journal, state: []u8) Failure!?u32 {
+        var best: ?u32 = None
+        var id: u32 = self.count()?
+        while id > 0 {
+            var dir = self.dir_of(id)?
+            defer dir.deinit()
+            var manifest = List(u8).init(self.alloc)
+            defer manifest.deinit()
+            let read = self.read_manifest(dir.as_slice(), &mut manifest)?
+            if read and mem.starts_with(manifest.as_slice(), state) and best is None {
+                let rest = manifest.as_slice().slice(state.len, manifest.len()) ?? ""
+                if rest.len == 0 or rest[0] == b'\n' { best = Some(id) }
+            }
+            id -= 1
+        }
+        Ok(best)
+    }
+
+    // The number of transactions so far: the highest numbered directory.
+    fn count(self: &Journal) Failure!u32 {
+        if not self.fs.exists(self.root) { return Ok(0) }
+        var entries = self.fs
+            .read_dir(self.root)
+            .map_err(fn (_: IoError) Failure { .Io(JOURNAL_DIR) })?
+        defer _ = entries.close()
+        var most: u32 = 0
+        while entries.next() is Ok(Some(entry)) {
+            if not entry.kind().is(FileKind.Dir) { continue }
+            if parse.parse(u32, entry.name(), DECIMAL) is Some(n) and n > most { most = n }
+        }
+        Ok(most)
+    }
+
+    fn next_id(self: &Journal) Failure!u32 { Ok(self.count()? + 1) }
+
+    fn dir_of(self: &Journal, id: u32) Failure!List(u8) {
+        var dir = List(u8).init(self.alloc)
+        if fmt("{}/{}", self.root, id).append_to_bytes(&mut dir).is_err() {
+            dir.deinit()
+            return Err(.OutOfMemory)
+        }
+        Ok(dir)
+    }
+
+    fn join(self: &Journal, dir: []u8, name: []u8) Failure!List(u8) {
+        var path = List(u8).init(self.alloc)
+        if fmt("{}/{}", dir, name).append_to_bytes(&mut path).is_err() {
+            path.deinit()
+            return Err(.OutOfMemory)
+        }
+        Ok(path)
+    }
+
+    // The pre- or post-image of the file at `index`.
+    fn image(self: &Journal, dir: []u8, index: usize, kind: []u8) Failure!List(u8) {
+        var name = List(u8).init(self.alloc)
+        defer name.deinit()
+        if fmt("{}/{}.{}", dir, index, kind).append_to_bytes(&mut name).is_err() {
+            return Err(.OutOfMemory)
+        }
+        var bytes = List(u8).init(self.alloc)
+        if self.fs.read_into(name.as_slice(), &mut bytes).is_err() {
+            bytes.deinit()
+            return Err(.Io(JOURNAL_DIR))
+        }
+        Ok(bytes)
+    }
+
+    // The journal: the images, then the manifest in state `pending`.
+    fn write_journal(self: &Journal, dir: []u8, edits: []FileEdit) Failure!void {
+        if self.fs.create_dir_all(dir).is_err() { return Err(.Io(JOURNAL_DIR)) }
+        var manifest = List(u8).init(self.alloc)
+        defer manifest.deinit()
+        var name = List(u8).init(self.alloc)
+        defer name.deinit()
+        let failed = Failure.Io(JOURNAL_DIR)
+        manifest.extend_from_slice(PENDING).map_err(fn (_: AllocError) Failure { .OutOfMemory })?
+        var index: usize = 0
+        for edit in edits {
+            for (kind, bytes) in [("pre", edit.before), ("post", edit.after)] {
+                name.clear()
+                if fmt("{}/{}.{}", dir, index, kind).append_to_bytes(&mut name).is_err() {
+                    return Err(.OutOfMemory)
+                }
+                if self.fs.write_file(name.as_slice(), bytes).is_err() { return Err(failed) }
+            }
+            if fmt("\n{}", edit.path).append_to_bytes(&mut manifest).is_err() {
+                return Err(.OutOfMemory)
+            }
+            index += 1
+        }
+        let path = self.join(dir, MANIFEST)?
+        defer path.deinit()
+        if self.fs.write_file(path.as_slice(), manifest.as_slice()).is_err() { return Err(failed) }
+        Ok()
+    }
+
+    // Rewrites the first line of the manifest in `dir`.
+    fn set_state(self: &Journal, dir: []u8, state: []u8) Failure!void {
+        let path = self.join(dir, MANIFEST)?
+        defer path.deinit()
+        var manifest = List(u8).init(self.alloc)
+        defer manifest.deinit()
+        if self.fs.read_into(path.as_slice(), &mut manifest).is_err() {
+            return Err(.Io(JOURNAL_DIR))
+        }
+        let text = manifest.as_slice()
+        let rest = text.slice(mem.index_of(u8, text, b'\n') ?? text.len, text.len) ?? ""
+        var next = List(u8).init(self.alloc)
+        defer next.deinit()
+        if next.extend_from_slice(state).is_err() or next.extend_from_slice(rest).is_err() {
+            return Err(.OutOfMemory)
+        }
+        if self.replace(path.as_slice(), next.as_slice()).is_err() { return Err(.Io(JOURNAL_DIR)) }
+        Ok()
+    }
+
+    // Writes `bytes` to `path` through a temporary file and a rename.
+    fn replace(self: &Journal, path: []u8, bytes: []u8) Failure!void {
+        var temp = List(u8).init(self.alloc)
+        defer temp.deinit()
+        if fmt("{}{}", path, TEMP_SUFFIX).append_to_bytes(&mut temp).is_err() {
+            return Err(.OutOfMemory)
+        }
+        if self.fs.write_file(temp.as_slice(), bytes).is_err() { return Err(.Io(path)) }
+        if self.fs.rename(temp.as_slice(), path).is_err() {
+            _ = self.fs.remove_file(temp.as_slice())
+            return Err(.Io(path))
+        }
+        Ok()
+    }
+}
+
+// A journal in `dir` and the path of a file `name` beside it.
+fn file_in(alloc: Allocator, dir: &TempDir, name: []u8) !List(u8) { dir.join(alloc, name) }
+
+test "a write is journaled and undone" (env: &Env, dir: TempDir, alloc: Allocator) {
+    let fs = env.fs()
+    defer let root = file_in(alloc, &dir, "txn")?
+    defer let path = file_in(alloc, &dir, "a.charmi")?
+    fs.write_file(path.as_slice(), "old\n")?
+    let journal = Journal.init(fs, alloc, root.as_slice())
+    let edits = [FileEdit { path: path.as_slice(), before: "old\n", after: "new\n" }]
+    testing.expect(journal.apply(&edits) is Ok(1))?
+    defer var now = List(u8).init(alloc)
+    _ = fs.read_into(path.as_slice(), &mut now)?
+    testing.expect_eq([]u8, "new\n", now.as_slice())?
+    defer var changed = List(u8).init(alloc)
+    let Ok(undone) = journal.undo(None, &mut changed) else { return Err(testing.fail("no undo")) }
+    testing.expect(undone.id == 1 and undone.restored == 1 and changed.len() == 0)?
+    now.clear()
+    _ = fs.read_into(path.as_slice(), &mut now)?
+    testing.expect_eq([]u8, "old\n", now.as_slice())?
+    testing.expect(journal.undo(None, &mut changed) is Err(.NoTransaction))?
+}
+
+test "a file changed since the plan refuses the whole write" (
+    env: &Env,
+    dir: TempDir,
+    alloc: Allocator,
+) {
+    let fs = env.fs()
+    defer let root = file_in(alloc, &dir, "txn")?
+    defer let a = file_in(alloc, &dir, "a.charmi")?
+    defer let b = file_in(alloc, &dir, "b.charmi")?
+    fs.write_file(a.as_slice(), "a\n")?
+    fs.write_file(b.as_slice(), "edited\n")?
+    let journal = Journal.init(fs, alloc, root.as_slice())
+    let edits = [
+        FileEdit { path: a.as_slice(), before: "a\n", after: "A\n" },
+        FileEdit { path: b.as_slice(), before: "b\n", after: "B\n" },
+    ]
+    testing.expect(journal.apply(&edits) is Err(.Changed(_)))?
+    defer var now = List(u8).init(alloc)
+    _ = fs.read_into(a.as_slice(), &mut now)?
+    testing.expect_eq([]u8, "a\n", now.as_slice())?
+}
+
+test "undo leaves and lists a file edited after the write" (
+    env: &Env,
+    dir: TempDir,
+    alloc: Allocator,
+) {
+    let fs = env.fs()
+    defer let root = file_in(alloc, &dir, "txn")?
+    defer let path = file_in(alloc, &dir, "a.charmi")?
+    fs.write_file(path.as_slice(), "1\n")?
+    let journal = Journal.init(fs, alloc, root.as_slice())
+    testing.expect(
+        journal.apply(&[FileEdit { path: path.as_slice(), before: "1\n", after: "2\n" }]) is Ok(1),
+    )?
+    fs.write_file(path.as_slice(), "3\n")?
+    defer var changed = List(u8).init(alloc)
+    let Ok(undone) = journal.undo(None, &mut changed) else { return Err(testing.fail("no undo")) }
+    testing.expect(undone.restored == 0)?
+    testing.expect(mem.starts_with(changed.as_slice(), path.as_slice()))?
+}

@@ -1,6 +1,7 @@
 # backend/llvm/: the optimizing back end
 
-Layer 7.  Depends on: `base`, `source`, `targets`, `types`, `cir`, `backend/abi`.  Milestone 4.  The lowering rules
+Layer 7.  Depends on: `base`, `source`, `targets`, `types`, `cir`, `backend/abi`, `backend/dwarf` (its
+type table, path rules and constants, for `-g`).  Milestone 4.  The lowering rules
 are section 8.3 of the specification.
 
 ## Design
@@ -70,20 +71,23 @@ Done, in `lower/fiber.charmi`: a call of `charmi.fiber_switch`, which every obje
 - A function built with a target feature given on the command line (`--target-features=+crc32`) selects the
   instructions that feature gives (the installed compiler fails in instruction selection there).
 
-## Next: debug information
+## Debug information (`-g`)
 
-Not written yet: a session with `Options.debug` (`-g`) stops in `lower_function` with `Unimplemented`
-("llvm: debug information (-g)"), so no build silently gets an object without DWARF.  The item that removes that
-stop delivers, per spec 8.3 ("Debug info (DWARF 5) with `-g` ... `DICompileUnit`, line tables, local variables"):
+Done: with `Options.debug` the bitcode carries DI metadata written by `bc/metadata.charmi`, the same content
+`dwarf/` writes for the native back end (`DebugUnit` reads the type `Table` `driver/build/debug_types` fills for
+both back ends; `dwarf.paths` anchors and maps the file names, so `--debug-prefix-map` applies).
 
-- `ir/`: a metadata table (strings, nodes, distinct nodes for `DICompileUnit`/`DISubprogram`) interned like the
-  other tables, remapped by `absorb`; an instruction's `!dbg` location kept beside it in `Body`.
-- `bc/`: the METADATA_KIND, METADATA (with its own abbreviations: `DILocation` is the hot record) and
-  METADATA_ATTACHMENT blocks, `FUNC_CODE_DEBUG_LOC` / `DEBUG_LOC_AGAIN` after each located instruction, and the
-  module flags `Dwarf Version` = 5 and `Debug Info Version` = 3.
-- `lower/`: a `DICompileUnit` per shard, a `DISubprogram` per function (linkage name = its symbol), a location
-  for each instruction from `cir` spans through `backend.abi.positions`, `DILocalVariable` + `#dbg_declare` for
-  each named local's slot, and types as `dwarf/` describes them for the native back end (the same content).
-- Acceptance: `llvm-dwarfdump --verify` passes on the objects of the run corpus built with `-g` at `-O0` and `-O2`;
-  a breakpoint by file:line resolves in a test program; `-g` builds stay byte-identical across thread counts;
-  the bitcode-size and read benches (`speed.charmi`) are re-measured with `-g`.
+- Records, not DIBuilder: the METADATA_STRINGS/METADATA/METADATA_KIND/METADATA_ATTACHMENT blocks and
+  `FUNC_CODE_DEBUG_LOC`/`DEBUG_LOC_AGAIN`/`DEBUG_RECORD_DECLARE` are written like every other record, as Zig's
+  self-hosted LLVM back end does (`src/codegen/llvm/Builder.zig`, since 0.12).  The writer stays plain bytes (the
+  wasm build needs no LLVM), `std.llvm` binds nothing new, and the cost is paid only with `-g`.
+- `ir/`: `Body.sub` (the `DISubprogram`: shown name, file, line), `Body.vars` (one `DILocalVariable` per named
+  local's slot, a `#dbg_declare` after the entry block) and `Body.locs` (one location per instruction).
+- `lower/`: `Lower.locate` takes each instruction's `cir` span through `backend.abi.positions`; the entry block
+  (the parameter stores) has no location, so LLVM's `prologue_end` and a breakpoint land on the first body line.
+- One compile unit per shard (`DW_LANG_C99`, as `dwarf/` writes); no linkage name (as `dwarf/`); module flags
+  `Dwarf Version` 5 and `Debug Info Version` 3.
+- Tests: `rules_test` (the metadata LLVM reads back, then an object); `driver/build/debug_test` and
+  `debug_vars_test` run `llvm-dwarfdump --verify`, gdb and lldb on both back ends.
+
+Left: lexical scopes (none on either back end); the bitcode-size and read benches re-measured with `-g`.

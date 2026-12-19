@@ -1,0 +1,336 @@
+// driver.pkg.git: the `git` program, driven without a shell.
+//
+// Exports, each imported by name (`import driver.pkg.git.Git`): `Git`, `Reference`, `Tag`, `BASE_ARGS`,
+// `SAFE_PROTOCOLS`.
+//
+// Every call is an argument vector handed to `posix_spawnp` (no shell, no string is ever
+// interpreted by one); a repository address and a reference never start with `-` and are placed
+// after `--` or `--end-of-options`; transports are limited to `file`, `https` and `ssh` (`git`
+// and plain `http` only when `insecure` is set) through `GIT_ALLOW_PROTOCOL`, so `ext::` helpers
+// never run; prompts are off (`GIT_TERMINAL_PROMPT=0`).  Credentials, redirects and TLS are git's
+// own: it does not send a credential to another host after a redirect (`http.followRedirects`
+// is `initial`, set here), and this program reads none.
+//
+// A repository is mirrored once into a bare repository of the package cache; everything else (tags,
+// commits, archives) reads the mirror, so with `offline` set no call touches the network.
+
+import base.text.DELETE
+import driver.pkg.fault.PkgError
+import driver.pkg.store.discard
+import driver.pkg.text.trim_end
+import driver.pkg.tree.safe_path
+import std.ascii
+import std.crypto
+import std.mem
+import std.process.Command
+import std.process.Output
+import std.str
+
+/// How a dependency names the commit it wants.
+pub const Reference = enum {
+    /// a tag name
+    Tag([]u8),
+    /// a branch name
+    Branch([]u8),
+    /// a commit hash or a prefix of one (4 to 40 hex digits)
+    Rev([]u8),
+}
+
+/// The git variables a child keeps (the rest of `GIT_*` could redirect it: `GIT_DIR`, `GIT_CONFIG_*`..).
+const KEPT_GIT_VARS: [][]u8 = &["GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS"]
+/// What every git call starts with: a redirect is followed on the first request only (so a credential
+/// cannot follow one to another host), and no program is run by the repository's own config.
+pub const BASE_ARGS: [][]u8 = &[
+    "git",
+    "-c",
+    "http.followRedirects=initial",
+    "-c",
+    "core.fsmonitor=false",
+]
+/// The transports git may use, as `GIT_ALLOW_PROTOCOL` spells them.
+pub const SAFE_PROTOCOLS: []u8 = "file:https:ssh"
+const ALL_PROTOCOLS: []u8 = "file:https:ssh:git:http"
+const MIRROR_NAME_HEX: usize = 16
+/// Where branches are mirrored; tags keep their own namespace.
+const BRANCH_NS: []u8 = "refs/remotes/mirror/"
+const TAG_NS: []u8 = "refs/tags/"
+const SUBMODULE_MODE: []u8 = "160000 "
+const MIN_REV: usize = 4
+const MAX_REV: usize = 40
+
+/// A tag of a repository and the commit it names (an annotated tag's commit, not the tag object).
+pub const Tag = struct {
+    pub name: List(u8),
+    pub commit: List(u8),
+
+    /// Frees both texts.
+    pub fn deinit(self: Tag) void {
+        let Tag { name, commit } = self
+        name.deinit()
+        commit.deinit()
+    }
+}
+
+/// The `git` program, with the policy of this directory.
+pub const Git = struct {
+    env: &Env,
+    alloc: Allocator,
+    /// the directory holding the bare mirrors
+    mirrors: []u8,
+    /// allow the `git` and plain `http` transports
+    insecure: bool,
+
+    /// The program, with mirrors below the directory `mirrors`.
+    pub fn init(env: &Env, alloc: Allocator, mirrors: []u8, insecure: bool) Git {
+        Git { env, alloc, mirrors, insecure }
+    }
+
+    /// The path of the bare mirror of `url`: `MIRRORS/<first 16 hex digits of sha256(url)>`.
+    pub fn mirror_of(self: &Git, url: []u8) PkgError!List(u8) {
+        let hex = crypto.sha256(url).hex()
+        var out = List(u8).init(self.alloc)
+        errdefer out.deinit()
+        out.extend_from_slice(self.mirrors)?
+        out.push(b'/')?
+        out.extend_from_slice(hex.slice(0, MIRROR_NAME_HEX) ?? &[])?
+        Ok(out)
+    }
+
+    /// Brings the mirror of `url` up to date (creating it); the only call that uses the network.
+    pub fn update_mirror(self: &Git, url: []u8) PkgError!void {
+        if not address_ok(url) { return Err(.BadArgument) }
+        let mirror = self.mirror_of(url)?
+        defer mirror.deinit()
+        let created = not self.env.fs().exists(mirror.as_slice())
+        if created {
+            self.env.fs().create_dir_all(mirror.as_slice())?
+            self.quiet(None, &["init", "--bare", "--quiet", mirror.as_slice()])?
+        }
+        let fetched = self.fetch_into(mirror.as_slice(), url)
+        // a mirror that never fetched is not left behind: offline runs would take it for a repository
+        if created and fetched is Err(_) { discard(self.env.fs(), self.alloc, mirror.as_slice()) }
+        fetched
+    }
+
+    // `git fetch` of every branch and tag of `url` into the mirror.
+    fn fetch_into(self: &Git, mirror: []u8, url: []u8) PkgError!void {
+        let branches = "+refs/heads/*:refs/remotes/mirror/*"
+        let tags = "+refs/tags/*:refs/tags/*"
+        self.quiet(Some(mirror), &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--force",
+            "--prune",
+            "--",
+            url,
+            branches,
+            tags,
+        ])
+    }
+
+    /// Whether the mirror of `url` exists.
+    pub fn has_mirror(self: &Git, url: []u8) PkgError!bool {
+        let mirror = self.mirror_of(url)?
+        defer mirror.deinit()
+        Ok(self.env.fs().exists(mirror.as_slice()))
+    }
+
+    /// The tags of the mirror of `url`, each with its commit.
+    pub fn tags(self: &Git, url: []u8, out: &mut List(Tag)) PkgError!void {
+        let mirror = self.mirror_of(url)?
+        defer mirror.deinit()
+        let text = self.output(Some(mirror.as_slice()), &[
+            "for-each-ref",
+            "--format=%(refname)%09%(objectname)%09%(*objectname)",
+            "refs/tags",
+        ])?
+        defer text.deinit()
+        for line in str.lines(text.stdout.as_slice()) { push_tag(self.alloc, line, out)? }
+        Ok()
+    }
+
+    /// The full hash of the commit `reference` names in the mirror of `url`.
+    pub fn resolve(self: &Git, url: []u8, reference: Reference) PkgError!List(u8) {
+        let mirror = self.mirror_of(url)?
+        defer mirror.deinit()
+        var spec = List(u8).init(self.alloc)
+        defer spec.deinit()
+        match reference {
+            .Tag(name) => spec_of(&mut spec, TAG_NS, name)?,
+            .Branch(name) => spec_of(&mut spec, BRANCH_NS, name)?,
+            .Rev(hash) => {
+                if not rev_ok(hash) { return Err(.BadArgument) }
+                spec.extend_from_slice(hash)?
+            },
+        }
+        spec.extend_from_slice("^{commit}")?
+        let found = self.output(Some(mirror.as_slice()), &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            spec.as_slice(),
+        ])?
+        defer found.deinit()
+        let hash = trim_end(found.stdout.as_slice())
+        if not full_hash(hash) { return Err(.Git) }
+        // git reads a ref before a hash prefix: a tag or branch spelled like the prefix is not it.
+        if reference is .Rev(prefix) and not mem.starts_with(hash, prefix) { return Err(.Git) }
+        var out = List(u8).init(self.alloc)
+        errdefer out.deinit()
+        out.extend_from_slice(hash)?
+        Ok(out)
+    }
+
+    /// The tar archive of the tree of `commit` (or of its directory `subdir`).  A commit with a
+    /// submodule is `Git`: a package is one repository.
+    pub fn archive(self: &Git, url: []u8, commit: []u8, subdir: []u8) PkgError!Output {
+        if not full_hash(commit) or (subdir.len > 0 and not safe_path(subdir)) {
+            return Err(.BadArgument)
+        }
+        let mirror = self.mirror_of(url)?
+        defer mirror.deinit()
+        self.refuse_submodules(mirror.as_slice(), commit)?
+        var tree = List(u8).init(self.alloc)
+        defer tree.deinit()
+        tree.extend_from_slice(commit)?
+        if subdir.len > 0 {
+            tree.push(b':')?
+            tree.extend_from_slice(subdir)?
+        }
+        self.output(Some(mirror.as_slice()), &[
+            "archive",
+            "--format=tar",
+            "--end-of-options",
+            tree.as_slice(),
+        ])
+    }
+
+    // A tree entry of mode 160000 is a submodule.
+    fn refuse_submodules(self: &Git, mirror: []u8, commit: []u8) PkgError!void {
+        let listing = self.output(Some(mirror), &["ls-tree", "-r", "--end-of-options", commit])?
+        defer listing.deinit()
+        for line in str.lines(listing.stdout.as_slice()) {
+            if mem.starts_with(line, SUBMODULE_MODE) { return Err(.Git) }
+        }
+        Ok()
+    }
+
+    // Runs git for its effects.
+    fn quiet(self: &Git, cwd: ?[]u8, args: [][]u8) PkgError!void {
+        let out = self.output(cwd, args)?
+        out.deinit()
+        Ok()
+    }
+
+    // Runs git in `cwd` and returns what it wrote; a failing exit is `Git`.
+    fn output(self: &Git, cwd: ?[]u8, args: [][]u8) PkgError!Output {
+        var argv = List([]u8).init(self.alloc)
+        defer argv.deinit()
+        for fixed in BASE_ARGS { argv.push(fixed)? }
+        for a in args { argv.push(a)? }
+        var vars = List(List(u8)).init(self.alloc)
+        defer vars.drain_into(fn (v: List(u8)) { v.deinit() })
+        var entries = List([]u8).init(self.alloc)
+        defer entries.deinit()
+        self.child_env(&mut vars)?
+        for v in vars.as_slice() { entries.push(v.as_slice())? }
+        var cmd = Command.init(argv.as_slice())
+        cmd.env = Some(entries.as_slice())
+        cmd.cwd = cwd
+        let out = self.env.spawner().output(self.alloc, &cmd)?
+        if not out.status.success() {
+            out.deinit()
+            return Err(.Git)
+        }
+        Ok(out)
+    }
+
+    // The child's environment: this process's, minus the git variables that could redirect it,
+    // plus the transport allowlist and no prompts.
+    fn child_env(self: &Git, out: &mut List(List(u8))) PkgError!void {
+        var vars = self.env.vars()
+        while vars.next() is Some((name, value)) {
+            if mem.starts_with(name, "GIT_") and not kept(name) { continue }
+            push_var(self.alloc, out, name, value)?
+        }
+        push_var(self.alloc, out, "GIT_TERMINAL_PROMPT", "0")?
+        push_var(
+            self.alloc,
+            out,
+            "GIT_ALLOW_PROTOCOL",
+            if self.insecure { ALL_PROTOCOLS } else { SAFE_PROTOCOLS },
+        )?
+        Ok()
+    }
+}
+
+fn kept(name: []u8) bool {
+    for k in KEPT_GIT_VARS { if k == name { return true } }
+    false
+}
+
+fn push_var(alloc: Allocator, out: &mut List(List(u8)), name: []u8, value: []u8) PkgError!void {
+    var entry = List(u8).init(alloc)
+    errdefer entry.deinit()
+    entry.extend_from_slice(name)?
+    entry.push(b'=')?
+    entry.extend_from_slice(value)?
+    out.push(entry)?
+    Ok()
+}
+
+fn spec_of(spec: &mut List(u8), namespace: []u8, name: []u8) PkgError!void {
+    if not ref_name_ok(name) { return Err(.BadArgument) }
+    spec.extend_from_slice(namespace)?
+    spec.extend_from_slice(name)?
+    Ok()
+}
+
+// A repository address is not an option, holds no control character, and is not empty.
+fn address_ok(url: []u8) bool {
+    if url.len == 0 or url[0] == b'-' { return false }
+    for b in url { if b < b' ' or b == DELETE { return false } }
+    true
+}
+
+// A tag or branch name: non-empty, no leading `-`, no control character, space, `~^:?*[\` or `..`.
+fn ref_name_ok(name: []u8) bool {
+    if not address_ok(name) or mem.find_bytes(name, "..") is Some(_) { return false }
+    for b in name { if b == b' ' or mem.index_of(u8, "~^:?*[\\", b) is Some(_) { return false } }
+    true
+}
+
+fn rev_ok(s: []u8) bool {
+    if s.len < MIN_REV or s.len > MAX_REV { return false }
+    for b in s { if not ascii.is_hex_digit(b) or ascii.is_upper(b) { return false } }
+    true
+}
+
+fn full_hash(s: []u8) bool { s.len == MAX_REV and rev_ok(s) }
+
+// Adds the tag of a `refname TAB object TAB peeled-object` line: the peeled object, when there is
+// one, is the commit of an annotated tag.
+fn push_tag(alloc: Allocator, line: []u8, out: &mut List(Tag)) PkgError!void {
+    var fields = str.split(line, b'\t')
+    let refname = fields.next() ?? return Err(.Git)
+    let object = fields.next() ?? return Err(.Git)
+    let peeled = fields.next() ?? ""
+    if not mem.starts_with(refname, TAG_NS) { return Err(.Git) }
+    let commit = if peeled.len > 0 { peeled } else { object }
+    if not full_hash(commit) { return Err(.Git) }
+    var name = List(u8).init(alloc)
+    errdefer name.deinit()
+    name.extend_from_slice(refname.slice(TAG_NS.len, refname.len) ?? &[])?
+    var hash = List(u8).init(alloc)
+    errdefer hash.deinit()
+    hash.extend_from_slice(commit)?
+    match out.try_push(Tag { name, commit: hash }) {
+        Ok(_) => Ok(),
+        Err((_, back)) => {
+            back.deinit()
+            Err(.OutOfMemory)
+        },
+    }
+}
