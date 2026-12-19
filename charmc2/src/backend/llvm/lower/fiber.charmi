@@ -1,0 +1,171 @@
+// backend.llvm.lower.fiber: `fiber.switch(from, to)` (10.1 `fiber`) and the routine it calls.
+//
+// Exports, each imported by name (`import backend.llvm.lower.fiber.fiber_switch`): `fiber_switch`.
+//
+// The operation is a call of `backend.abi.runtime.FIBER_SWITCH`, `void(ptr from, ptr to)` in the C
+// convention, which every object that switches defines `linkonce_odr` and hidden: a `naked`
+// function whose body is one inline assembly, so the linker keeps one copy and the program needs
+// nothing else.  Being a call, it clobbers what the convention lets a callee clobber; the routine
+// saves what the convention preserves (the table of 10.1) on the stack being left, stores the
+// stack pointer into `from.sp`, and either resumes `to` (loads its stack pointer, restores and
+// returns from the `fiber.switch` call that left it) or, when `to` is fresh, clears `to.fresh` and
+// jumps to `to.run(to.arg)` on `to.sp` with a zero return address and frame pointer.  The words
+// of the context are those of std's `Context` (`sp`, `fresh`, `run`, `arg` at 0, 8, 16, 24).  The
+// precedent is Boost.Context's `jump_fcontext` and Go's `gogo`: a hand-written routine, as no
+// compiler can express a switch of stacks.
+
+import backend.abi.runtime.FIBER_SWITCH
+import backend.llvm.ir.attr
+import backend.llvm.ir.builder.Builder
+import backend.llvm.ir.ids.GlobalId
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.Value
+import backend.llvm.ir.module.Attr
+import backend.llvm.ir.module.AttrIndex
+import backend.llvm.ir.module.Module
+import backend.llvm.lower.intrinsics.arg
+import backend.llvm.lower.state.In
+import backend.llvm.lower.state.Lower
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.inst.Intrinsic
+import targets.arch.Arch
+
+// x86-64, System V: `from` in `rdi`, `to` in `rsi`.  Saved: `rbp`, `rbx`, `r12`-`r15`, then
+// MXCSR and the x87 control word in one more word.  `$$` is a literal `$`.
+const SWITCH_X86_64: []u8 =
+    \\pushq %rbp
+    \\pushq %rbx
+    \\pushq %r12
+    \\pushq %r13
+    \\pushq %r14
+    \\pushq %r15
+    \\subq $$8, %rsp
+    \\stmxcsr (%rsp)
+    \\fnstcw 4(%rsp)
+    \\movq %rsp, 0(%rdi)
+    \\cmpq $$0, 8(%rsi)
+    \\jne 1f
+    \\movq 0(%rsi), %rsp
+    \\ldmxcsr (%rsp)
+    \\fldcw 4(%rsp)
+    \\addq $$8, %rsp
+    \\popq %r15
+    \\popq %r14
+    \\popq %r13
+    \\popq %r12
+    \\popq %rbx
+    \\popq %rbp
+    \\retq
+    \\1:
+    \\movq $$0, 8(%rsi)
+    \\movq 16(%rsi), %rax
+    \\movq 0(%rsi), %rsp
+    \\movq 24(%rsi), %rdi
+    \\xorl %ebp, %ebp
+    \\pushq %rbp
+    \\jmpq *%rax
+
+// AArch64, AAPCS64: `from` in `x0`, `to` in `x1`.  Saved, in 160 bytes: `x19`-`x28`, `x29`
+// (fp), `x30` (lr) and `d8`-`d15`.
+const SWITCH_AARCH64: []u8 =
+    \\sub sp, sp, #160
+    \\stp x19, x20, [sp, #0]
+    \\stp x21, x22, [sp, #16]
+    \\stp x23, x24, [sp, #32]
+    \\stp x25, x26, [sp, #48]
+    \\stp x27, x28, [sp, #64]
+    \\stp x29, x30, [sp, #80]
+    \\stp d8, d9, [sp, #96]
+    \\stp d10, d11, [sp, #112]
+    \\stp d12, d13, [sp, #128]
+    \\stp d14, d15, [sp, #144]
+    \\mov x9, sp
+    \\str x9, [x0]
+    \\ldr x9, [x1, #8]
+    \\cbnz x9, 1f
+    \\ldr x9, [x1]
+    \\mov sp, x9
+    \\ldp x19, x20, [sp, #0]
+    \\ldp x21, x22, [sp, #16]
+    \\ldp x23, x24, [sp, #32]
+    \\ldp x25, x26, [sp, #48]
+    \\ldp x27, x28, [sp, #64]
+    \\ldp x29, x30, [sp, #80]
+    \\ldp d8, d9, [sp, #96]
+    \\ldp d10, d11, [sp, #112]
+    \\ldp d12, d13, [sp, #128]
+    \\ldp d14, d15, [sp, #144]
+    \\add sp, sp, #160
+    \\ret
+    \\1:
+    \\str xzr, [x1, #8]
+    \\ldr x9, [x1, #16]
+    \\ldr x10, [x1]
+    \\mov sp, x10
+    \\ldr x0, [x1, #24]
+    \\mov x29, xzr
+    \\mov x30, xzr
+    \\br x9
+
+// The operands of `fiber.switch`: `from` and `to`.
+const OPERANDS: usize = 2
+
+/// `fiber.switch(from, to)`: a call of the module's switch routine.
+pub fn fiber_switch(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let routine = switch_routine(ctx, &mut l.m, x.s.target.arch)?
+    let fn_ty = switch_type(ctx, &mut l.m)?
+    var args: [OPERANDS]Value = [Value.Global(routine)] ** OPERANDS
+    for k in 0..OPERANDS { args[k] = arg(l, ctx, x, i, k)? }
+    _ = l.b.call(ctx, &mut l.m, fn_ty, Value.Global(routine), &args, None)?
+    Ok()
+}
+
+// The type of the switch routine: `void(ptr from, ptr to)`.
+fn switch_type(ctx: &Ctx, m: &mut Module) Stop!Ty {
+    let ptr = m.ptr(ctx)?
+    let void = m.void(ctx)?
+    m.function(ctx, void, &[ptr, ptr], false)
+}
+
+// The switch routine of module `m`, defined in it once.
+fn switch_routine(ctx: &Ctx, m: &mut Module, arch: Arch) Stop!GlobalId {
+    let text = match arch {
+        .X86_64 => SWITCH_X86_64,
+        .Aarch64 => SWITCH_AARCH64,
+        .Wasm32 => return Err(ctx.bug("llvm lower: a fiber switch on a target without fibers")),
+    }
+    let fn_ty = switch_type(ctx, m)?
+    let g = m.global(ctx, FIBER_SWITCH, .Function(fn_ty))?
+    if m.body(g) is Some(_) { return Ok(g) }
+    let void = m.void(ctx)?
+    let asm_ty = m.function(ctx, void, &[], false)?
+    let asm = m.inline_asm(ctx, asm_ty, text, "")?
+    var b = Builder.init(ctx, m, fn_ty)?
+    let built = naked_body(&mut b, ctx, m, asm_ty, Value.Const(asm))
+    if built is Err(e) {
+        b.abandon()
+        return Err(e)
+    }
+    m.define(ctx, g, b.finish(ctx)?)?
+    let attrs = m.attrs(ctx, &[
+        (
+            AttrIndex.Function,
+            &[Attr.Flag(attr.NAKED), Attr.Flag(attr.NOUNWIND), Attr.Flag(attr.NO_INLINE)],
+        )
+    ])?
+    let info = m.global_mut(ctx, g)?
+    info.kind = .Function(fn_ty)
+    info.linkage = .LinkOnceOdr
+    info.hidden = true
+    info.attrs = attrs
+    Ok(g)
+}
+
+// The body of a naked routine: the assembly, which never falls through.
+fn naked_body(b: &mut Builder, ctx: &Ctx, m: &mut Module, asm_ty: Ty, asm: Value) Stop!void {
+    let entry = b.label()?
+    b.begin(ctx, entry)?
+    _ = b.call(ctx, m, asm_ty, asm, &[], None)?
+    b.unreachable(ctx)
+}

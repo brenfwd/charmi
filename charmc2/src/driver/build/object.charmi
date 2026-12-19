@@ -17,6 +17,7 @@
 
 import backend.abi.positions.Positions
 import backend.dwarf.model.PrefixRule
+import backend.dwarf.model.VariableDebug
 import backend.lir.function.Function as LirFunction
 import backend.lir.lower.Data
 import backend.lir.lower.Env
@@ -62,6 +63,8 @@ import driver.build.backend.Debug
 import driver.build.callgraph.check_callgraph
 import driver.build.debug.DebugSink
 import driver.build.debug.parse_rule
+import driver.build.debug_types.Source
+import driver.build.debug_types.TypeDescriber
 import driver.build.memo.analyses
 import driver.build.memo.machine_code
 import driver.build.operators.Operator
@@ -134,7 +137,7 @@ pub fn program_object(
         options: Options { level: Level.O0, debug: false },
     }
     name_tables(ctx, &session, tables, &mut names)?
-    let env = Env { types, layouts: &layouts, names: &names }
+    let env = Env { types, layouts: &layouts, names: &names, named_in_memory: debug.on }
     var facts = analyze_program(db, types, functions, tables, findings, reuse)?
     defer release_facts(facts)
     // A function the analyses reject has no code: the program is not linked, its findings are
@@ -145,6 +148,8 @@ pub fn program_object(
     defer var rules = List(PrefixRule).init(alloc)
     for word in debug.maps { if parse_rule(word) is Some(rule) { rules.push(rule)? } }
     defer var sink = DebugSink.init(alloc, debug, rules.as_slice(), &positions)
+    defer var describer = TypeDescriber.init(alloc)
+    let source = Source { types, layouts: &layouts }
     var symbols = Map(Sym, ObjSymbol).init(alloc)
     defer symbols.deinit()
     var pending = List(Pending).init(alloc)
@@ -159,6 +164,8 @@ pub fn program_object(
         &mut symbols,
         &mut pending,
         &mut sink,
+        &mut describer,
+        &source,
         &mut facts,
         findings,
         reuse,
@@ -183,7 +190,7 @@ fn add_trap_routine(
     defer let routine = trap_routine(ctx)?
     let machine = X86.init(Features.empty())
     defer let code = compile(X86, ctx, &routine, &machine)?
-    add_function(ctx, obj, symbols, pending, sink, routine.name, None, &code)
+    add_function(ctx, obj, symbols, pending, sink, routine.name, None, &code, &[])
 }
 
 // Lowers and adds every function, with its trap messages; the number of trap sites.
@@ -197,6 +204,8 @@ fn add_functions(
     symbols: &mut Map(Sym, ObjSymbol),
     pending: &mut List(Pending),
     sink: &mut DebugSink,
+    describer: &mut TypeDescriber,
+    source: &Source,
     facts: &mut List(?Analyzed),
     findings: &mut Findings,
     reuse: &Reuse,
@@ -231,7 +240,9 @@ fn add_functions(
         )?
         defer let code = machine_code(reuse, ctx, host, &machine, &lir, label.as_slice())?
         let shown = shown_name(host, function)
-        add_function(ctx, obj, symbols, pending, sink, lir.name, shown, &code)?
+        defer var vars = List(VariableDebug).init(ctx.alloc())
+        sink.variables(ctx, describer, source, function, &lir, &code, &mut vars)?
+        add_function(ctx, obj, symbols, pending, sink, lir.name, shown, &code, vars.as_slice())?
         sites += rows.len()
     }
     Ok(sites)
@@ -651,6 +662,7 @@ fn add_function(
     own: Sym,
     shown: ?Sym,
     code: &MachFunction,
+    vars: []VariableDebug,
 ) Stop!void {
     let base = obj.append(ctx, .Code, code.code.as_slice(), CODE_ALIGN)?
     let id = obj.add_symbol(ctx, SymbolDef {
@@ -661,7 +673,7 @@ fn add_function(
         kind: .Function,
     })?
     _ = symbols.insert(own, id)?
-    sink.note(ctx, own, shown, code, base)?
+    sink.note(ctx, own, shown, code, vars, base)?
     for r in code.relocs.as_slice() {
         let (name, hidden) = code.reloc_target(ctx, &r)?
         let at = base + r.offset as u64

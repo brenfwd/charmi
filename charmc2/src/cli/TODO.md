@@ -53,3 +53,4 @@ text of `run.charmi` are the same set (`--leak-check=all` and `--flag=VALUE` for
 - `--debug-prefix-map`: rewrite a path prefix in debug information (repeatable).
 - `--link-arg`: pass a word to the linker (repeatable).
 - `-o`: the output file of build and test.
+- `--dry-run`: `cache clean` only reports what it would remove.

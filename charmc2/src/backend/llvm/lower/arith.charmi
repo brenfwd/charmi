@@ -12,12 +12,14 @@
 
 import backend.abi.runtime.TrapKind
 import backend.llvm.ir.body.BinOp
+import backend.llvm.ir.body.CastOp
 import backend.llvm.ir.body.Flags
 import backend.llvm.ir.body.Pred
 import backend.llvm.ir.ids.Ty
 import backend.llvm.ir.ids.Value
 import backend.llvm.lower.place.check
 import backend.llvm.lower.place.proof_of
+import backend.llvm.lower.shapes.one_integer_bytes
 import backend.llvm.lower.state.BITS_PER_BYTE
 import backend.llvm.lower.state.I128_BITS
 import backend.llvm.lower.state.In
@@ -49,12 +51,15 @@ pub fn scalar_kind(ctx: &Ctx, x: &In, ty: TypeId) Stop!Scalar {
         .Bool => Ok(.Int(1, false)),
         .Float(_) => Ok(.Float),
         .Ref(_) | .Ptr(_) | .Fn(_) | .Option(_) => Ok(.Pointer),
-        // A payload-free enum compares its tag.
+        // A payload-free enum compares its number, or its tag.
         _ => {
             let l = x.s.layouts.layout(ctx, base)?
             if l is .Fits(fit) and fit.parts is .Scalar(p) {
                 let bits = x.s.layouts.target.prim_layout(p).size * BITS_PER_BYTE
                 return Ok(.Int(bits, false))
+            }
+            if l is .Fits(fit) and one_integer_bytes(&fit) is Some(bytes) {
+                return Ok(.Int(bytes.truncate(u32) * BITS_PER_BYTE, false))
             }
             Err(ctx.bug("llvm lower: arithmetic on a type without a scalar"))
         },
@@ -275,10 +280,24 @@ pub fn splat_value(l: &mut Lower, ctx: &Ctx, lanes: u32, v: Value) Stop!Value {
 
 /// `v` as an integer of type `t`: truncated or zero-extended.
 pub fn fit_int(l: &mut Lower, ctx: &Ctx, v: Value, t: Ty) Stop!Value {
+    resize_int(l, ctx, v, t, false)
+}
+
+// `v` as an integer of type `t`: truncated, or extended as `signed` says (`IntTruncate` takes any
+// two widths: its value wrapped to `t`).
+fn resize_int(l: &mut Lower, ctx: &Ctx, v: Value, t: Ty, signed: bool) Stop!Value {
     let from = l.b.type_of(ctx, &mut l.m, v)?
-    if from == t { return Ok(v) }
-    let wide = l.m.int_bits(ctx, from)? < l.m.int_bits(ctx, t)?
-    l.b.cast(ctx, if wide { .ZExt } else { .Trunc }, v, t)
+    let from_bits = l.m.int_bits(ctx, from)?
+    let to_bits = l.m.int_bits(ctx, t)?
+    if from_bits == to_bits { return Ok(v) }
+    let op = if from_bits > to_bits {
+        CastOp.Trunc
+    } else if signed {
+        CastOp.SExt
+    } else {
+        CastOp.ZExt
+    }
+    l.b.cast(ctx, &mut l.m, op, v, t)
 }
 
 /// The integer `bits` as a value of type `t`, in every lane of a vector.
@@ -376,17 +395,20 @@ pub fn cast(
             let signed = src is .Int(_, true)
             l.convert(ctx, if signed { .SExt } else { .ZExt }, a, to_ty)
         },
-        .IntTruncate => l.convert(ctx, .Trunc, a, to_ty),
+        .IntTruncate => {
+            let signed = scalar_kind(ctx, x, from)? is .Int(_, true)
+            resize_int(l, ctx, a, to_ty, signed)
+        },
         .BoolToInt => l.convert(ctx, .ZExt, a, to_ty),
         .IntToFloat => {
             let signed = scalar_kind(ctx, x, from)? is .Int(_, true)
-            l.b.cast(ctx, if signed { .SiToFp } else { .UiToFp }, a, to_ty)
+            l.b.cast(ctx, &mut l.m, if signed { .SiToFp } else { .UiToFp }, a, to_ty)
         },
         .FloatToInt => float_to_int(l, ctx, x, to, a, to_ty),
-        .FloatWiden => l.b.cast(ctx, .FpExt, a, to_ty),
-        .FloatNarrow => l.b.cast(ctx, .FpTrunc, a, to_ty),
-        .PtrToInt => l.b.cast(ctx, .PtrToInt, a, to_ty),
-        .IntToPtr => l.b.cast(ctx, .IntToPtr, a, to_ty),
+        .FloatWiden => l.b.cast(ctx, &mut l.m, .FpExt, a, to_ty),
+        .FloatNarrow => l.b.cast(ctx, &mut l.m, .FpTrunc, a, to_ty),
+        .PtrToInt => l.b.cast(ctx, &mut l.m, .PtrToInt, a, to_ty),
+        .IntToPtr => l.b.cast(ctx, &mut l.m, .IntToPtr, a, to_ty),
         .BitCast => bit_cast(l, ctx, a, to_ty),
         .ToRange => {
             to_range(l, ctx, x, to, a)?
@@ -411,9 +433,9 @@ fn bit_cast(l: &mut Lower, ctx: &Ctx, a: Value, to: Ty) Stop!Value {
     let from_ptr = l.m.type_view(ctx, from)? is .Ptr
     let to_ptr = l.m.type_view(ctx, to)? is .Ptr
     if from == to { return Ok(a) }
-    if from_ptr and not to_ptr { return l.b.cast(ctx, .PtrToInt, a, to) }
-    if to_ptr and not from_ptr { return l.b.cast(ctx, .IntToPtr, a, to) }
-    l.b.cast(ctx, .BitCast, a, to)
+    if from_ptr and not to_ptr { return l.b.cast(ctx, &mut l.m, .PtrToInt, a, to) }
+    if to_ptr and not from_ptr { return l.b.cast(ctx, &mut l.m, .IntToPtr, a, to) }
+    l.b.cast(ctx, &mut l.m, .BitCast, a, to)
 }
 
 // `fptosi.sat` or `fptoui.sat`: rounded toward zero, clamped to the type, NaN to 0.
