@@ -256,15 +256,31 @@ link_os="-pthread -lm"  # the host's C library: only where Linux's LLVM-libc arc
 # KEYVER names the recipe below (bump it when stage 0's or stage 1's commands change).
 KEYVER=3
 sha() { (sha256sum 2> /dev/null || shasum -a 256) | cut -d' ' -f1; }
+# ours PATH: PATH is this user's and not writable by every user (group-writable is allowed, as tools/deps.py does).
+ours() { [ -O "$1" ] && [ -z "$(find "$1" -prune -perm -0002)" ]; }
+# stage1_cached: the cached stage 1 is copied to OUT only when its entry is ours and the copy's sha256 is the one
+# recorded when it was cached (tools/stage1_cache.py checks the same before preflight or ./x runs it): a planted or
+# half-written binary is rebuilt, never run.
+stage1_cached() {
+    [ -x "$cache/charmc" ] && [ -f "$cache/charmc.sha256" ] || return 1
+    ours "$cache" && ours "$cache/charmc" && ours "$cache/charmc.sha256" || return 1
+    cp "$cache/charmc" "$out/stage1/charmc" || return 1
+    [ "$(sha < "$out/stage1/charmc")" = "$(cat "$cache/charmc.sha256")" ] && return 0
+    rm -f "$out/stage1/charmc"
+    return 1
+}
 cache=""
+cached=""
 if [ -z "$from_tree" ] && [ -n "$use_cache" ] && [ "$stop" != 0 ]; then
     key=$(printf '%s\n' "$KEYVER" "$want" "$triple" "$facts" "$($LLVM_CONFIG --version)" "$($LLVM_CONFIG --prefix)" \
         "$CLANG" "$($CLANG --version | head -1)" "$llvm_link" "$link_os" | sha | cut -c1-16)
     cache=${CHARMI_WASM_STAGE1_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/charmi-chain/wasm-stage1}/$key
     [ -n "$print_stage1" ] && { echo "$cache/charmc"; exit 0; }
-    if [ -x "$cache/charmc" ]; then
-        cp "$cache/charmc" "$out/stage1/charmc" || die "cannot copy $cache/charmc"
+    if stage1_cached; then
+        cached=1
         say "stage 0 and stage 1: cached ($cache/charmc)"
+    elif [ -e "$cache/charmc" ]; then
+        say "stage 1 cache $cache is not this user's or does not match its sha256: rebuilding"
     fi
 fi
 
@@ -289,7 +305,7 @@ stage0() {
             --env "CHARMI_C_FACTS=$facts" --env "HOME=$out" --env TZ=UTC --env LC_ALL=C "$seed" $args) ;;
     esac
 }
-if [ -z "$cache" ] || [ ! -x "$cache/charmc" ]; then
+if [ -z "$cached" ]; then
 t0=$(now)
 case "$runtime" in
 interp)
@@ -313,7 +329,7 @@ say "stage 0 (the seed, $runtime): $(( $(now) - t0 )) s"
 fi
 
 # -- stage 1: the host's clang compiles the IR, LLVM is linked in ----------------
-if [ -z "$cache" ] || [ ! -x "$cache/charmc" ]; then
+if [ -z "$cached" ]; then
 t0=$(now)
 $CLANG -c -O1 -Wno-override-module -Wno-frame-larger-than -o "$out/stage1/charmc.o" "$out/stage0/charmc.ll" \
     || die "clang cannot compile the seed's IR"
@@ -323,7 +339,10 @@ $CLANG -o "$out/stage1/charmc" "$out/stage1/charmc.o" $vendored_link $link_os $l
 say "stage 1 (clang): $(( $(now) - t0 )) s"
 if [ -n "$cache" ]; then
     # charmc.tmp.$$: two checkouts filling the cache at once each move a whole file into place.
-    mkdir -p "$cache" && cp "$out/stage1/charmc" "$cache/charmc.tmp.$$" && mv "$cache/charmc.tmp.$$" "$cache/charmc" \
+    # The hash is written before the binary: a reader between the two moves sees a mismatch and rebuilds.
+    mkdir -p "$cache" && chmod go-w "$cache" && sha < "$out/stage1/charmc" > "$cache/charmc.sha256.tmp.$$" \
+        && mv "$cache/charmc.sha256.tmp.$$" "$cache/charmc.sha256" \
+        && cp "$out/stage1/charmc" "$cache/charmc.tmp.$$" && mv "$cache/charmc.tmp.$$" "$cache/charmc" \
         || say "cannot cache stage 1 in $cache (going on)"
 fi
 fi

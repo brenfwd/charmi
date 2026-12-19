@@ -21,6 +21,7 @@
 // Each function appends to `out`, which is as it was on `Err`.  The C library is `std.lz4_raw`.
 
 import std.collections.List
+import std.heap
 import std.lz4_raw as raw
 import std.mem
 import std.testing
@@ -44,6 +45,9 @@ const FRAME_CHUNK: usize = 64 * 1024
 const PREFIX_LEN: usize = 4
 const HC_MIN_LEVEL: u8 = 3
 const HC_MAX_LEVEL: u8 = 12
+// The most bytes one byte of a block can decode to: a match's length grows by 255 per length byte (a sequence of
+// k such bytes costs 3 + k bytes and yields at most 19 + 255 k), and a literal costs a byte of its own.
+const MAX_BLOCK_RATIO: usize = 255
 
 /// The most bytes `compress_block` can append for `n` input bytes; None when LZ4 cannot take `n`.
 pub fn compress_bound(n: usize) ?usize {
@@ -101,10 +105,13 @@ unsafe fn block_encode(
     }
 }
 
-/// Appends the `size` bytes `block` decodes to.  A block that decodes to more, fewer, or is malformed is `Corrupt`.
+/// Appends the `size` bytes `block` decodes to.  A block that decodes to more, fewer, or is malformed is `Corrupt`;
+/// so is a `size` above 255 times the block's length, which no block reaches, before anything is allocated (a
+/// `size` read off the wire allocates at most 255 bytes per byte received).
 pub fn decompress_block(block: []u8, size: usize, out: &mut List(u8)) Lz4Error!void {
     let cap = i32.try_from(size) ?? return Err(Lz4Error.TooLarge)
     let n = i32.try_from(block.len) ?? return Err(Lz4Error.TooLarge)
+    if size > block.len *% MAX_BLOCK_RATIO { return Err(Lz4Error.Corrupt) }
     let start = out.len()
     out.resize(start +% size, 0)?
     // SAFETY: `out` was resized to `start + size`, and `cap` is `size`, so the decoder writes inside `out`.
@@ -339,6 +346,23 @@ test "blocks round-trip at every level, and a wrong size or cut data is Corrupt"
     compress_block("", &mut packed)?
     decompress_block(packed.as_slice(), 0, &mut back)?
     testing.expect(back.len() == 0)?
+}
+
+test "a block size no block can reach is Corrupt before it is allocated" {
+    var buf: [16384]u8 = [0u8] ** 16384
+    let fb = heap.FixedBuffer.init(&mut buf)
+    defer var out = List(u8).init(fb.allocator())
+    // One byte claiming 1 GiB: the size is refused, not allocated (OutOfMemory here before).
+    testing.expect(decompress_block(x"00", 1 << 30, &mut out) is Err(Lz4Error.Corrupt))?
+    testing.expect(decompress_block("", 1, &mut out) is Err(Lz4Error.Corrupt))?
+    // The densest block: a literal, then one match whose length bytes are all 255; it is within the bound.
+    var dense = List(u8).init(heap.page())
+    defer dense.deinit()
+    let ones: [4000]u8 = [b'a'] ** 4000
+    compress_block(&ones, &mut dense)?
+    testing.expect(dense.len() *% MAX_BLOCK_RATIO >= ones.len)?
+    decompress_block(dense.as_slice(), ones.len, &mut out)?
+    testing.expect(out.len() == ones.len)?
 }
 
 test "the prefixed form carries its size and honors the limit" (alloc: mem.Allocator) {
