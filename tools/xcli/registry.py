@@ -40,8 +40,8 @@ COMMANDS = (
     Command("test", "test [targets...]", "Run any mix of std modules, charmc/*.charmi files, unittest modules, -k/corpus names (one summary), or quick tier", INNER,
             "build",
             needs_slice=True),
-    Command("next", "next check | build | test [DIR...] | corpus [-k PAT] | lint",
-            "The new compiler, charmc2/ (build/next/charmc): check every module of it (a test build that runs nothing), build it, run the `test` blocks of source directories,\n"
+    Command("next", "next check | build | test [DIR...] | test --affected [REV] | corpus [-k PAT] | lint",
+            "The new compiler, charmc2/ (build/next/charmc): check every module of it (a test build that runs nothing), build it, run the `test` blocks of source directories (or, with --affected, of the modules a change reaches),\n"
             "run the corpus with it (pass, fail and not-yet-supported counts, changes since the last run), lint (layers, clean room)",
             INNER, "next", needs_slice=True),
     Command("golden", "golden [--fast] [-k PAT] [--dump DIR] [--update]",
