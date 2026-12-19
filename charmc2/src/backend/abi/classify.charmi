@@ -16,6 +16,7 @@ import backend.abi.parts.Conv
 import backend.abi.parts.Part
 import backend.abi.place.Builder
 import backend.abi.place.Call
+import backend.abi.place.VECTOR_IN_C
 import backend.abi.shape.CallShape
 import backend.abi.shape.Signature
 import backend.abi.sysv.SYSV_FLOATS
@@ -27,6 +28,7 @@ import base.stop.Stop
 import base.store.Store
 import std.testing
 import std.testing.expect
+import targets.arch.Platform
 import targets.target.CAbi
 import targets.target.Target
 import types.abi.AbiClass
@@ -34,8 +36,10 @@ import types.abi.abi_class
 import types.classify.Types
 import types.facts.Table
 import types.key.F32
+import types.key.I32
 import types.key.I64
 import types.key.TypeId
+import types.key.U8
 import types.key.VOID
 import types.key.VectorKey
 import types.kit.Kit
@@ -64,7 +68,7 @@ pub fn classify(ctx: &Ctx, layouts: &Layouts, signature: &Signature) Stop!CallSh
         target: layouts.target,
     }
     if signature.conv == .C and holds_vector(&call) {
-        return Err(ctx.unimplemented("abi: a vector in a C signature"))
+        return Err(ctx.bug(VECTOR_IN_C))
     }
     let abi = layouts.target.c_abi()
     defer var b = builder(ctx, abi)
@@ -88,12 +92,20 @@ fn builder(ctx: &Ctx, abi: CAbi) Builder {
     }
 }
 
-// Whether a parameter or the result of `call` is an aggregate with a vector among its leaves,
-// which no C convention here classes yet (`types.abi.Aggregate.has_vector`).
+// Whether a parameter or the result of `call` is a vector or an aggregate with a vector among
+// its leaves (`types.abi.Aggregate.has_vector`), which no C signature has (`VECTOR_IN_C`).
 fn holds_vector(call: &Call) bool {
-    if call.result is .Aggregate(a) and a.has_vector() { return true }
-    for class in call.params { if class is .Aggregate(a) and a.has_vector() { return true } }
+    if has_vector(call.result) { return true }
+    for class in call.params { if has_vector(class) { return true } }
     false
+}
+
+fn has_vector(class: AbiClass) bool {
+    match class {
+        .Vector(_) => true,
+        .Aggregate(a) => a.has_vector(),
+        .Zero | .Scalar(_) => false,
+    }
 }
 
 fn is_variadic(signature: &Signature, index: usize) bool {
@@ -123,16 +135,16 @@ const Case = enum {
     CVectorInAggregate,
 }
 
-// A kit, a store and an empty table of types, for classifying calls on x86-64 Linux.
+// A kit, a store and an empty table of types, for classifying calls on one platform.
 const Bench = linear struct {
     target: Target,
     store: Store,
     kit: Kit,
     table: Table,
 
-    fn init(alloc: Allocator) Stop!Bench {
+    fn init(alloc: Allocator, platform: Platform) Stop!Bench {
         let kit = Kit.init(alloc)?
-        let target = Target.init(.X86_64Linux)
+        let target = Target.init(platform)
         Ok(Bench { target, store: Store.init(), kit, table: Table.init(alloc) })
     }
 
@@ -148,12 +160,12 @@ const Bench = linear struct {
     }
 }
 
-// What the classifier records for a case it refuses as a bug or as not implemented.
+// What the classifier records for a case it refuses as a bug.
 fn bug_reason(case: Case) []u8 {
     match case {
         .NarrowVariadic => "abi: a variadic argument C's default promotions widen",
         .CharmiVariadic => "abi: a variadic call by Charmi's convention",
-        .CVector | .CVectorInAggregate => "abi: a vector in a C signature",
+        .CVector | .CVectorInAggregate => VECTOR_IN_C,
         .SevenInts => "",
     }
 }
@@ -173,7 +185,7 @@ fn classify_case(kit: &Kit, ctx: &Ctx, layouts: &Layouts, case: Case) Stop!CallS
 test "the seventh integer of a System V call is in the stack area, which is then 8 bytes" (
     alloc: Allocator,
 ) {
-    defer let bench = Bench.init(alloc)?
+    defer let bench = Bench.init(alloc, .X86_64Linux)?
     let kit = &bench.kit
     let layouts = bench.layouts()
     let ctx = kit.ctx()
@@ -188,10 +200,10 @@ test "the seventh integer of a System V call is in the stack area, which is then
     expect classified.result_pieces().len == 0 and classified.result_pointer is None
 }
 
-test "an unpromoted variadic argument and a variadic Charmi call are bugs; a C vector is not implemented" (
+test "an unpromoted variadic argument, a variadic Charmi call and a vector in a C signature are bugs" (
     alloc: Allocator,
 ) {
-    defer let bench = Bench.init(alloc)?
+    defer let bench = Bench.init(alloc, .X86_64Linux)?
     let kit = &bench.kit
     let layouts = bench.layouts()
     for case in [Case.NarrowVariadic, .CharmiVariadic, .CVector, .CVectorInAggregate] {
@@ -201,6 +213,60 @@ test "an unpromoted variadic argument and a variadic Charmi call are bugs; a C v
         let reason = ctx.finish()
         expect shape is Err(_)
         let Some(why) = reason else { return Err(testing.fail("no reason was recorded")) }
-        expect why.what == want
+        expect why.what == want and why.stop == .Bug
     }
+}
+
+// The bytes of an array larger than 4 GiB.
+const HUGE: u64 = 5_000_000_000
+// One more parameter than parts' numbers count: they are 0 to 255.
+const TOO_MANY: usize = 257
+
+// A call of one tuple of `HUGE` bytes by `conv`, whose result is that tuple too.
+fn classify_huge(kit: &Kit, ctx: &Ctx, layouts: &Layouts, conv: Conv) Stop!CallShape {
+    let huge = kit.tuple(ctx, &[kit.pool.array_of(U8, HUGE)?])?
+    classify(ctx, layouts, &Signature { params: &[huge], result: huge, conv, fixed: None })
+}
+
+test "a value larger than 4 GiB travels by a copy by Charmi's convention, and is a limit in a System V stack area" (
+    alloc: Allocator,
+) {
+    defer let bench = Bench.init(alloc, .X86_64Linux)?
+    let kit = &bench.kit
+    let layouts = bench.layouts()
+    let ctx = kit.ctx()
+    let own = classify_huge(kit, &ctx, &layouts, .Charmi)
+    expect ctx.finish() is None
+    let shape = own?
+    let Some(piece) = shape.param(0).get(0) else { return Err(testing.fail("no piece")) }
+    // The result's address is integer argument 0, the copy's address integer argument 1.
+    expect piece.copy and piece.part == Part.Int(1) and shape.result_pointer == Some(Part.Int(0))
+    let c = kit.ctx()
+    let refused = classify_huge(kit, &c, &layouts, .C)
+    let Some(why) = c.finish() else { return Err(testing.fail("no reason was recorded")) }
+    expect refused is Err(_) and why.stop == .Exhausted
+}
+
+test "a wasm32 call of more than 255 parameters is a limit of the compiler" (alloc: Allocator) {
+    defer let bench = Bench.init(alloc, .Wasm32Wasi)?
+    let kit = &bench.kit
+    let layouts = bench.layouts()
+    defer var params = List(TypeId).init(alloc)
+    for _ in 0..TOO_MANY { params.push(I32)? }
+    let fewer = params.as_slice().slice(0, TOO_MANY - 1) ?? return Err(testing.fail("no slice"))
+    let ctx = kit.ctx()
+    let fits = classify(
+        &ctx,
+        &layouts,
+        &Signature { params: fewer, result: VOID, conv: .C, fixed: None },
+    )
+    expect ctx.finish() is None and fits is Ok(_)
+    let c = kit.ctx()
+    let refused = classify(
+        &c,
+        &layouts,
+        &Signature { params: params.as_slice(), result: VOID, conv: .C, fixed: None },
+    )
+    let Some(why) = c.finish() else { return Err(testing.fail("no reason was recorded")) }
+    expect refused is Err(_) and why.stop == .Exhausted
 }

@@ -29,6 +29,7 @@ import backend.lir.lower.Named
 import backend.lir.lower_call
 import backend.lir.lower_check
 import backend.lir.lower_checked
+import backend.lir.lower_const.enum_number
 import backend.lir.lower_intrinsic
 import backend.lir.lower_mem
 import backend.lir.lower_mem.Val
@@ -42,7 +43,6 @@ import cir.inst.Binary
 import cir.inst.BinaryOp as CirBinaryOp
 import cir.inst.Cast
 import cir.inst.Intrinsic
-import cir.inst.ObligationKind
 import cir.inst.Operand
 import cir.inst.Unary
 import types.key.Escape
@@ -62,6 +62,11 @@ const HIGH_OFFSET: u64 = 8
 const WORD_BITS: i32 = 64
 // A shift of a 128-bit integer takes its amount modulo 128: the amount's bits under this mask.
 const AMOUNT_MASK: i32 = 127
+// The bits of a 128-bit integer, and the bits of an amount below it.
+const WIDE_BITS: u32 = 128
+const AMOUNT_BITS: i32 = 7
+// The bits of a byte, for the width of an enum's tag.
+const BYTE_BITS: u64 = 8
 
 /// `d = op a` on a value held in memory.
 pub fn unary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Unary) Stop!void {
@@ -78,7 +83,7 @@ pub fn unary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Unary) Stop!void {
                 let flag = if signed_of(l, ctx, ty)? {
                     equals_lowest(l, a)?
                 } else {
-                    nonzero(l, a)?
+                    zero_test(l, a, .Ne)?
                 }
                 l.b.cmp_trap(.Ne, flag, .Imm(0), site)?
             }
@@ -92,16 +97,10 @@ pub fn unary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Unary) Stop!void {
 /// `d = a op b` on values held in memory.
 pub fn binary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Binary) Stop!void {
     let ty = lower_mem.operand_type(l, ctx, &v.lhs)?
-    for kind in [ObligationKind.DivisorNonZero, .DivisionOverflow, .ShiftAmount] {
-        if lower_check.traps(l, ctx, id, kind)? {
-            return Err(
-                ctx.unimplemented("lir.lower: a 128-bit division or shift checked by a trap"),
-            )
-        }
-    }
     let signed = signed_of(l, ctx, ty)?
     let a = words(l, ctx, &v.lhs)?
     if v.op == .Shl or v.op == .Shr or v.op == .ShlMask or v.op == .ShrMask {
+        check_shift(l, ctx, id, &v.rhs)?
         let amount = shift_amount(l, ctx, &v.rhs)?
         let shifted = shift(l, a, amount, v.op == .Shl or v.op == .ShlMask, signed)?
         return store_words(l, ctx, v.dst, shifted)
@@ -133,7 +132,10 @@ pub fn binary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Binary) Stop!void {
         .BitAnd => per_word(l, .And, a, b)?,
         .BitOr => per_word(l, .Or, a, b)?,
         .BitXor => per_word(l, .Xor, a, b)?,
-        .Div | .Rem => return divide(l, ctx, v, ty, signed),
+        .Div | .Rem => {
+            check_division(l, ctx, id, a, b, signed)?
+            return divide(l, ctx, v, ty, signed)
+        },
         _ => return Err(ctx.bug("lir.lower: an operator 128-bit integers do not have")),
     }
     store_words(l, ctx, v.dst, result)
@@ -150,9 +152,39 @@ pub fn cast(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
         },
         .IntToFloat => int_to_float(l, ctx, v),
         .FloatToInt => float_to_int(l, ctx, v),
-        .EnumToInt => Err(ctx.unimplemented("lir.lower: an enum's number as a 128-bit integer")),
+        .EnumToInt => enum_to_int(l, ctx, v),
         _ => Err(ctx.bug("lir.lower: a 128-bit conversion that is not between numbers")),
     }
+}
+
+// A payload-free enum's number as a 128-bit integer.  A `@repr(c)` enum holds its number in its
+// tag type, another one its variant's index; either way the held value is compared with each
+// variant's and the variant's number, sign-extended from its tag type, is chosen with `select`s.
+// A `@repr(c)` enum with a 128-bit tag holds the words themselves.
+fn enum_to_int(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
+    let (from_ty, _) = cast_types(l, ctx, v)?
+    let from = lower_mem.info(l, ctx, from_ty)?
+    if from.rep is .Mem { return store_words(l, ctx, v.dst, words(l, ctx, &v.arg)?) }
+    let held = lower_ops.resize(l, lower_mem.read_reg(l, ctx, &v.arg)?, .I64, false)?
+    // The bits of the tag a `@repr(c)` enum holds its number in; 0 for one holding an index.
+    let tag_bits = if from.layout.parts is .Scalar(_) { from.layout.size * BYTE_BITS } else { 0 }
+    let zero = l.b.iconst(.I64, 0)?
+    var result = Words { low: zero, high: zero }
+    let cases = l.env.types.case_count(ctx, from_ty)? ?? 0
+    for case in 0..cases {
+        let number = enum_number(ctx, l.env.types, from_ty, case)?
+        let held_as = if tag_bits == 0 {
+            case as u64
+        } else if tag_bits >= WORD_BITS as u64 {
+            number.truncate(u64)
+        } else {
+            number.truncate(u64) & ((1u64 << tag_bits) - 1)
+        }
+        let probe = l.b.iconst(.I64, held_as.bit_cast(i64))?
+        let hit = l.b.cmp_set(.I8, .Eq, held, .Reg(probe))?
+        result = choose(l, hit, constant(l, number)?, result)?
+    }
+    store_words(l, ctx, v.dst, result)
 }
 
 fn cast_types(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!(TypeId, TypeId) {
@@ -482,10 +514,10 @@ fn equals_lowest(l: &mut Lower, a: Words) Stop!VReg {
     l.b.cmp_set(.I8, .Eq, any, .Imm(0))
 }
 
-// 1 when `a` is not 0.
-fn nonzero(l: &mut Lower, a: Words) Stop!VReg {
+// 1 when `a` compares with 0 by `cond`, `Eq` or `Ne`.
+fn zero_test(l: &mut Lower, a: Words, cond: Cond) Stop!VReg {
     let any = l.b.binary(.Or, a.low, .Reg(a.high))?
-    l.b.cmp_set(.I8, .Ne, any, .Imm(0))
+    l.b.cmp_set(.I8, cond, any, .Imm(0))
 }
 
 // `a` shifted by `amount` modulo 128: left, or right with zeros or copies of the sign.
@@ -545,6 +577,47 @@ fn divide(l: &mut Lower, ctx: &Ctx, v: &Binary, ty: TypeId, signed: bool) Stop!v
     call_foreign(l, ctx, name, &params, ty, &[a, b], to)
 }
 
+// The checks of a quotient or remainder `a / b` the instruction `id` left to a trap: a divisor of
+// 0, and a signed dividend that is the lowest value with a divisor of -1.
+fn check_division(
+    l: &mut Lower,
+    ctx: &Ctx,
+    id: CirInst,
+    a: Words,
+    b: Words,
+    signed: bool,
+) Stop!void {
+    if lower_check.traps(l, ctx, id, .DivisorNonZero)? {
+        lower_check.check(l, ctx, .DivisionByZero, .Ne, zero_test(l, b, .Eq)?, .Imm(0))?
+    }
+    if not signed or not lower_check.traps(l, ctx, id, .DivisionOverflow)? { return Ok() }
+    lower_check.check(l, ctx, .DivisionOverflow, .Ne, division_overflows(l, a, b)?, .Imm(0))
+}
+
+// 1 when the signed `a / b` does not fit: `a` is the lowest value and `b` is -1.
+fn division_overflows(l: &mut Lower, a: Words, b: Words) Stop!VReg {
+    let lowest = equals_lowest(l, a)?
+    let both = l.b.binary(.And, b.low, .Reg(b.high))?
+    let minus_one = l.b.cmp_set(.I8, .Eq, both, .Imm(-1))?
+    l.b.binary(.And, lowest, .Reg(minus_one))
+}
+
+// The check of a shift's amount the instruction `id` left to a trap: the amount, unsigned, is
+// 128 or more.  A 128-bit amount is that when its high word or its low word's bits from
+// `AMOUNT_BITS` up are not 0.
+fn check_shift(l: &mut Lower, ctx: &Ctx, id: CirInst, operand: &Operand) Stop!void {
+    if not lower_check.traps(l, ctx, id, .ShiftAmount)? { return Ok() }
+    let ty = lower_mem.operand_type(l, ctx, operand)?
+    if not (lower_mem.info(l, ctx, ty)?.rep is .Mem) {
+        let amount = lower_mem.read_reg(l, ctx, operand)?
+        return lower_check.check_shift(l, ctx, id, amount, WIDE_BITS)
+    }
+    let amount = words(l, ctx, operand)?
+    let above = l.b.binary(.Shr, amount.low, .Imm(AMOUNT_BITS))?
+    let past = l.b.binary(.Or, amount.high, .Reg(above))?
+    lower_check.check(l, ctx, .Shift, .Ne, past, .Imm(0))
+}
+
 fn div_rem_name(is_div: bool, signed: bool) []u8 {
     match (is_div, signed) {
         (true, true) => runtime.DIV_I128,
@@ -599,13 +672,6 @@ fn add_with_carry(l: &mut Lower, a: VReg, b: VReg) Stop!(VReg, VReg) {
     Ok((sum, carry))
 }
 
-fn is_signed_min(l: &mut Lower, w: Words) Stop!VReg {
-    let low_zero = l.b.cmp_set(.I8, .Eq, w.low, .Imm(0))?
-    let min_high = l.b.iconst(.I64, i64.MIN)?
-    let high_min = l.b.cmp_set(.I8, .Eq, w.high, .Reg(min_high))?
-    l.b.binary(.And, low_zero, .Reg(high_min))
-}
-
 // The product of two unsigned values, and 1 when it did not fit in 128 bits: a high word in both
 // operands, a cross product past 64 bits, or a carry out of adding the parts.
 fn unsigned_product(l: &mut Lower, a: Words, b: Words) Stop!(Words, VReg) {
@@ -650,7 +716,7 @@ fn product(l: &mut Lower, a: Words, b: Words, signed: bool) Stop!(Words, VReg, V
     let b_magnitude = choose(l, b_negative, negated(l, b)?, b)?
     let (magnitude, wrapped) = unsigned_product(l, a_magnitude, b_magnitude)?
     let top = l.b.cmp_set(.I8, .Slt, magnitude.high, .Imm(0))?
-    let at_lowest = is_signed_min(l, magnitude)?
+    let at_lowest = equals_lowest(l, magnitude)?
     let allowed = l.b.binary(.And, sign, .Reg(at_lowest))?
     let not_allowed = l.b.binary(.Xor, allowed, .Imm(1))?
     let past = l.b.binary(.And, top, .Reg(not_allowed))?
@@ -758,15 +824,9 @@ fn checked_divide(
     signed: bool,
     out: PlaceId,
 ) Stop!void {
-    let b_or = l.b.binary(.Or, b.low, .Reg(b.high))?
-    let zero_div = l.b.cmp_set(.I8, .Eq, b_or, .Imm(0))?
+    let zero_div = zero_test(l, b, .Eq)?
     let bad = if signed {
-        let a_min = is_signed_min(l, a)?
-        let low_neg1 = l.b.cmp_set(.I8, .Eq, b.low, .Imm(-1))?
-        let high_neg1 = l.b.cmp_set(.I8, .Eq, b.high, .Imm(-1))?
-        let b_neg1 = l.b.binary(.And, low_neg1, .Reg(high_neg1))?
-        let ovf = l.b.binary(.And, a_min, .Reg(b_neg1))?
-        l.b.binary(.Or, zero_div, .Reg(ovf))?
+        l.b.binary(.Or, zero_div, .Reg(division_overflows(l, a, b)?))?
     } else {
         zero_div
     }

@@ -103,7 +103,10 @@ One pass per function, in block order, reading the CIR function with its `Proofs
   `aarch64.tbl1`, `aarch64.crc32`): `lower_system`, `lower_machine`, `lower_vec` (`fixtures/lower/machine.cir`, its
   run lines under `eval` agree with the interpreter).  `sys.c_layout` stores its constants at each use (LIR data
   has no initial contents).
-- Unimplemented: a trapping 128-bit product; a 128-bit division or shift whose obligation a fixture leaves to a trap.
+- Done: a 128-bit division or shift whose obligation is left to a trap, and an enum's number as a 128-bit
+  integer (`fixtures/lower/conversions.cir`, run by `crossrun`).
+- Decided: `lower` serves only the targets `Target.supports_native` names (64-bit pointers); wasm32 goes to
+  `backend/llvm` (`driver/build/backend.charmi`), so a 32-bit target here is a `Bug`.
 
 ## Invariants
 
@@ -132,12 +135,3 @@ One pass per function, in block order, reading the CIR function with its `Proofs
   under a load of 8-16 on 16 vCPUs, minimum 41.6-53.8 ms (1.9-2.4 million a second).  The target, at least 2
   million CIR instructions per second on one core, is met by the best samples only; per-function setup (the
   type and call-shape caches are per function) is the first place to look.
-
-## Deliberate stubs (`unimplemented(..)`)
-
-Each is a named gap a program can reach today; the row names its message, files and owning directory.
-`charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
-
-- "lir.lower: a 128-bit division or shift checked by a trap": not handled yet (lower_wide); owner: `backend/lir`.
-- "lir.lower: an enum's number as a 128-bit integer": not handled yet (lower_wide); owner: `backend/lir`.
-- "the native back end for a target with 32-bit pointers": not handled yet (lower); owner: `backend/lir`.
