@@ -683,8 +683,6 @@ all of charmc2/src; its real-tree test holds the rest of the tree to zero and co
 - F0106 not-ffi-safe: no emit site
 - F0203 unknown-target: no test expects it
 - F0204 std-unsupported-target: no test expects it
-- F0205 seal-policy-underivable: no test expects it
-- F0205 seal-policy-underivable: no emit site
 - K0001 invalid-manifest: no emit site
 - K0002 invalid-feature: no test expects it
 - K0002 invalid-feature: no emit site

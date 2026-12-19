@@ -32,6 +32,7 @@ import driver.build.object.fn_target
 import driver.build.object.program_object
 import driver.build.object.release_facts
 import driver.build.reuse.Reuse
+import driver.build.seal.seal_program
 import driver.build.thunks.ThunkSpec
 import driver.build.thunks.build_unbox_thunk
 import driver.build.thunks.is_consuming_slot
@@ -68,6 +69,7 @@ import sema.query.db.Db
 import source.span.Span
 import std.collections.Set
 import std.heap
+import std.mem
 import types.facts.Table
 import types.key.FnRef
 import types.key.InstanceId
@@ -88,19 +90,28 @@ pub const Outcome = linear struct {
     pub report: Report,
     /// The ELF object, when the program has no error.
     pub object: ?List(u8),
+    /// `--seal-report`'s text (`driver.build.seal`), when the build asked for it and got as far.
+    pub seal_report: ?List(u8),
 
-    /// The object; frees the report.
+    /// The object; frees the report and the seal report.
     pub fn into_object(self: Outcome) ?List(u8) {
-        let Outcome { report, object } = self
+        let Outcome { report, object, seal_report } = self
         report.deinit()
+        if seal_report is Some(text) { text.deinit() }
         object
     }
 
-    /// Frees the report and the object.
+    /// Takes the seal report out of the outcome.
+    pub fn take_seal_report(self: &mut Outcome) ?List(u8) {
+        mem.replace(?List(u8), &mut self.seal_report, None)
+    }
+
+    /// Frees the report, the object and the seal report.
     pub fn deinit(self: Outcome) void {
-        let Outcome { report, object } = self
+        let Outcome { report, object, seal_report } = self
         report.deinit()
         if object is Some(bytes) { bytes.deinit() }
+        if seal_report is Some(text) { text.deinit() }
     }
 }
 
@@ -115,7 +126,7 @@ fn rejected_input(
     name_culprit(session, reached, culprit)?
     let why = pool.ending()
     let report = session.report(pool)?
-    if report.failed() { return Ok(Some(Outcome { report, object: None })) }
+    if report.failed() { return Ok(Some(Outcome { report, object: None, seal_report: None })) }
     report.deinit()
     pool.restore(why)
     Ok(None)
@@ -164,11 +175,11 @@ pub fn compile(
     let report = session.report(pool)?
     let Some(program) = program else {
         // An invalid `main` is already the entry query's T0501.
-        if report.failed() { return Ok(Outcome { report, object: None }) }
+        if report.failed() { return Ok(Outcome { report, object: None, seal_report: None }) }
         report.deinit()
         return missing_main(session, pool, &mut findings)
     }
-    if report.failed() { return Ok(Outcome { report, object: None }) }
+    if report.failed() { return Ok(Outcome { report, object: None, seal_report: None }) }
     var object = List(u8).init(alloc)
     if emit(
         session,
@@ -186,9 +197,12 @@ pub fn compile(
         name_lowering(session, &findings, culprit)?
         return Err(stop)
     }
-    if findings.items.len() == 0 { return Ok(Outcome { report, object: Some(object) }) }
+    let seal_report = reached.take_seal_report(code.seal_report)
+    if findings.items.len() == 0 {
+        return Ok(Outcome { report, object: Some(object), seal_report })
+    }
     report.deinit()
-    with_findings(session, pool, &findings, object, culprit)
+    with_findings(session, pool, &findings, object, seal_report, culprit)
 }
 
 // The report again, with the diagnostics the analyses found.  Warnings alone keep the object; an
@@ -198,25 +212,31 @@ fn with_findings(
     pool: &mut Pool,
     findings: &Findings,
     object: List(u8),
+    seal_report: ?List(u8),
     culprit: &mut List(u8),
 ) Stop!Outcome {
     if name_lowering(session, findings, culprit) is Err(stop) {
         object.deinit()
+        free_text(seal_report)
         return Err(stop)
     }
     let report = match session.report_with(pool, &findings.items) {
         Ok(report) => report,
         Err(stop) => {
             object.deinit()
+            free_text(seal_report)
             return Err(stop)
         },
     }
     if report.failed() {
         object.deinit()
-        return Ok(Outcome { report, object: None })
+        return Ok(Outcome { report, object: None, seal_report })
     }
-    Ok(Outcome { report, object: Some(object) })
+    Ok(Outcome { report, object: Some(object), seal_report })
 }
+
+// Frees a text the outcome would have carried.
+fn free_text(text: ?List(u8)) void { if text is Some(made) { made.deinit() } }
 
 const NO_MAIN_MESSAGE: []u8 =
     "the entry module has no `main` function, so there is no program to build"
@@ -240,7 +260,7 @@ fn missing_main(
     buf.report(b.finish())
     findings.record(None, &buf)?
     let report = session.report_with(pool, &findings.items)?
-    Ok(Outcome { report, object: None })
+    Ok(Outcome { report, object: None, seal_report: None })
 }
 
 // Writes the path of the function the object phase was lowering into `culprit`.
@@ -396,11 +416,14 @@ const Reached = linear struct {
     facts: ?Table,
     // What `facts` is made in: it lives as long as the search.
     alloc: Allocator,
+    // `--seal-report`'s text, made with the object (`driver.build.seal`).
+    seal_report: List(u8),
 
     fn init(alloc: Allocator) Reached {
         Reached {
             facts: None,
             alloc,
+            seal_report: List(u8).init(alloc),
             at: None,
             items: List(Item).init(alloc),
             tables: List(TableSpan).init(alloc),
@@ -411,6 +434,12 @@ const Reached = linear struct {
             thunks: List(Function).init(alloc),
             entry: None,
         }
+    }
+
+    // The seal report, when `wanted`; it is no longer the search's.
+    fn take_seal_report(self: &mut Reached, wanted: bool) ?List(u8) {
+        if not wanted { return None }
+        Some(mem.replace(List(u8), &mut self.seal_report, List(u8).init(self.alloc)))
     }
 
     // The tables as `TableDef`s over the lists, which must not grow afterwards.
@@ -445,7 +474,9 @@ const Reached = linear struct {
             entry,
             facts,
             alloc: _,
+            seal_report,
         } = self
+        seal_report.deinit()
         if entry is Some(made) { made.deinit() }
         thunks.drain_into(fn (function) { function.deinit() })
         if facts is Some(table) { table.deinit() }
@@ -746,6 +777,7 @@ fn llvm_bytes(
     @noescape debug: &Debug,
     findings: &mut Findings,
     reuse: &Reuse,
+    seal: ?[]u8,
 ) Stop!List(u8) {
     let ctx = db.ctx()
     defer var facts = llvm_analyses(db, types, functions, tables, findings, reuse)?
@@ -762,6 +794,7 @@ fn llvm_bytes(
         debug,
         &mut at,
         reuse,
+        seal,
         ctx.alloc(),
     )
     findings.lowering = at
@@ -799,6 +832,34 @@ fn object_of(
         })
 }
 
+// Builds the unboxing thunks `specs` plans into `thunks`, once.
+fn build_thunks(
+    db: &Db(Host),
+    types: &Types,
+    specs: []ThunkSpec,
+    thunks: &mut List(Function),
+) Stop!void {
+    if thunks.len() > 0 { return Ok() }
+    for spec in specs {
+        let thunk = build_unbox_thunk(db, types, &spec)?
+        if thunks.try_push(thunk) is Err((_, back)) {
+            back.deinit()
+            return Err(Stop.OutOfMemory)
+        }
+    }
+    Ok()
+}
+
+// Appends the code of each item of `items`.
+fn item_functions(db: &Db(Host), items: []Item, out: &mut List(&Function)) Stop!void {
+    for item in items {
+        let body = db.get(Body, item)?
+        if body.failed { return Err(failed_body_bug(db, item)?) }
+        for function in body.functions { out.push(function)? }
+    }
+    Ok()
+}
+
 // `object_of` on its own stack segment.
 fn emit_object(
     db: &Db(Host),
@@ -817,27 +878,18 @@ fn emit_object(
     let types = Types { pool: host.pool, decls: host.decls, facts }
     // TODO(workaround/llvm-lower-keeps-args): the entry is kept in `reached`, not a local.
     if reached.entry is None { reached.entry = Some(c_main(db, &types, program, start_up)?) }
-    if reached.thunks.len() == 0 {
-        for spec in reached.thunk_specs.as_slice() {
-            let thunk = build_unbox_thunk(db, &types, &spec)?
-            if reached.thunks.try_push(thunk) is Err((_, back)) {
-                back.deinit()
-                return Err(Stop.OutOfMemory)
-            }
-        }
-    }
     var functions = List(&Function).init(ctx.alloc())
     defer functions.deinit()
-    for item in reached.items.as_slice() {
-        let body = db.get(Body, item)?
-        if body.failed { return Err(failed_body_bug(db, item)?) }
-        for function in body.functions { functions.push(function)? }
-    }
+    build_thunks(db, &types, reached.thunk_specs.as_slice(), &mut reached.thunks)?
+    item_functions(db, reached.items.as_slice(), &mut functions)?
     if &reached.entry is Some(entry) { entry.parts(&mut functions)? }
     for i in 0..reached.thunks.len() {
         if reached.thunks.get(i) is Some(thunk) { functions.push(thunk)? }
     }
+    let report = if code.seal_report { Some(&mut reached.seal_report) } else { None }
+    defer let policy = seal_program(db, &types, functions.as_slice(), findings, report)?
     defer var tables = reached.defs(ctx.alloc())?
+    let seal = if policy.len() > 0 { Some(policy.as_slice()) } else { None }
     defer let bytes = match code.backend {
         .Native => program_object(
             db,
@@ -848,6 +900,7 @@ fn emit_object(
             &code.debug,
             findings,
             reuse,
+            seal,
             ctx.alloc(),
         )?,
         .Llvm => llvm_bytes(
@@ -859,6 +912,7 @@ fn emit_object(
             &code.debug,
             findings,
             reuse,
+            seal,
         )?,
     }
     out.extend_from_slice(bytes.as_slice())

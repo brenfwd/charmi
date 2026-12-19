@@ -1,0 +1,156 @@
+// driver.build.seal: `env.seal()`'s system call policy for the program being built (specification
+// 7.3, "Sealing").
+//
+// Exports, each imported by name (`import driver.build.seal.seal_program`): `seal_program`,
+// `policy_function`, `POLICY_DATA`.
+//
+// The functions the build emits are what the program's roots reach (`compile.reachable`), so the
+// C functions they call are the program's reached C functions: a callee with no code in the
+// program whose signature is an `extern "c"` declaration.  `analysis.callgraph.seal` turns them
+// into the policy, refuses what it cannot account for (`F0205`) and writes `--seal-report`.  A
+// program that reaches `POLICY_FN` gets the policy's bytes, which each back end defines the
+// function to return: `policy_function` for the native one, `backend.llvm.lower.seal` for LLVM.
+
+import analysis.callgraph.seal.CFunction
+import analysis.callgraph.seal.Policy
+import analysis.callgraph.seal.check
+import analysis.callgraph.seal.encode
+import analysis.callgraph.seal.write_report
+import backend.lir.builder.Builder
+import backend.lir.function.Function as LirFunction
+import backend.lir.inst.Addr
+import backend.lir.inst.PartReg
+import base.ctx.Ctx
+import base.stop.Stop
+import base.sym.Sym
+import cir.func.Function
+import cir.inst.Operand
+import cir.types.Types
+import cir.typing
+import diag.buf.Buf
+import driver.build.analyze.Findings
+import driver.build.callgraph.anchor_of
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.signature.Signature
+import sema.query.db.Db
+import source.span.Span
+import std.collections.Set
+import targets.arch.Platform
+import types.key.CallConv
+import types.key.FnRef
+import types.key.ValueId
+
+// The platform the object paths build for (`object.program_object`, `llvm_object.TARGET`).
+const PLATFORM: Platform = .X86_64Linux
+
+/// The symbol of the policy's bytes in a native object: local, so no other object sees it.
+pub const POLICY_DATA: []u8 = "charmi.seal_syscalls"
+
+/// The policy of the program `functions` make up, for the platform the object paths build for:
+/// the bytes the back end defines `POLICY_FN` to return, empty when the program does not seal or
+/// its policy cannot be derived (an `F0205` in `findings`).  `--seal-report`'s text goes to `report`
+/// when there is one.
+pub fn seal_program(
+    db: &Db(Host),
+    types: &Types,
+    functions: []&Function,
+    findings: &mut Findings,
+    report: ?&mut List(u8),
+) Stop!List(u8) {
+    let ctx = db.ctx()
+    let alloc = ctx.alloc()
+    var policy = List(u8).init(alloc)
+    errdefer policy.deinit()
+    defer var reached = List(CFunction).init(alloc)
+    let c_pointer_at = reached_c_functions(db, types, functions, &mut reached)?
+    let derived = Policy.derive(alloc, reached.as_slice(), c_pointer_at)?
+    defer derived.deinit()
+    if report is Some(text) { write_report(alloc, &derived, PLATFORM, text)? }
+    if not derived.seals() or PLATFORM.os() != .Linux { return Ok(policy) }
+    var found = Buf.for_file(alloc)
+    defer found.deinit()
+    check(alloc, &derived, PLATFORM, &mut found)?
+    if found.len() > 0 {
+        findings.record(None, &found)?
+        return Ok(policy)
+    }
+    encode(&derived, PLATFORM.arch(), &mut policy)?
+    Ok(policy)
+}
+
+// Appends each C function `functions` call, once, with its declaration and its first call; the
+// first call through a C function pointer, when there is one.
+fn reached_c_functions(
+    db: &Db(Host),
+    types: &Types,
+    functions: []&Function,
+    out: &mut List(CFunction),
+) Stop!?Span {
+    let ctx = db.ctx()
+    defer var defined = Set(ValueId).init(ctx.alloc())
+    for function in functions { _ = defined.insert(function.name)? }
+    defer var seen = Set(ValueId).init(ctx.alloc())
+    var c_pointer_at: ?Span = None
+    for function in functions {
+        let anchor = anchor_of(db, function.name)
+        for id in function.insts().iter() {
+            let .Call(call) = function.inst(id) else { continue }
+            let at = anchor.span_id(function, function.inst_span(id))
+            match call.callee {
+                .Direct(callee) => {
+                    if defined.contains(&callee) or seen.contains(&callee) { continue }
+                    let Some(name) = c_symbol(db, callee)? else { continue }
+                    _ = seen.insert(callee)?
+                    out.push(CFunction {
+                        name,
+                        declared_at: anchor_of(db, callee).decl_span(),
+                        called_at: at
+                    })?
+                },
+                .Indirect(target) => {
+                    if c_pointer_at is None and calls_c(ctx, function, types, &target)? {
+                        c_pointer_at = Some(at)
+                    }
+                },
+                .Method(_) => {},
+            }
+        }
+    }
+    Ok(c_pointer_at)
+}
+
+// The symbol of `callee` when it is an `extern "c"` function, whose code the C libraries have.
+fn c_symbol(db: &Db(Host), callee: ValueId) Stop!?[]u8 {
+    let host = db.host()
+    let .Fn(named) = host.pool.value_key(callee) else { return Ok(None) }
+    let FnRef.Decl(decl) = named.target else { return Ok(None) }
+    let sig = db.get(Signature, DeclKey.from(decl))?
+    if not sig.is_extern or sig.has_body or sig.conv != CallConv.C { return Ok(None) }
+    Ok(Some(db.ctx().symbols.text(host.decls.segment(decl).name)))
+}
+
+// True when a call through `target` calls a C function pointer.
+fn calls_c(ctx: &Ctx, function: &Function, types: &Types, target: &Operand) Stop!bool {
+    let Some(callee) = typing.operand_type(ctx, function, types, target)? else { return Ok(false) }
+    let .Fn(key) = types.key(callee) else { return Ok(false) }
+    Ok(key.conv == CallConv.C)
+}
+
+/// `symbol` as a native function: `fn() *u8` returning the address of the local object `data`.
+pub fn policy_function(ctx: &Ctx, symbol: Sym, data: Sym) Stop!LirFunction {
+    var b = Builder.init(ctx, symbol, .C, .I64)
+    if fill(&mut b, data) is Err(stop) {
+        b.discard()
+        return Err(stop)
+    }
+    b.finish()
+}
+
+fn fill(b: &mut Builder, data: Sym) Stop!void {
+    let object = b.symbol(data, .Program)?
+    let start = b.block()?
+    b.begin(start)?
+    let address = b.addr(Addr.at(.Symbol(object), 0))?
+    b.ret(&[PartReg { part: .Int(0), reg: address }])
+}

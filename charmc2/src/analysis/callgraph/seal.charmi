@@ -1,0 +1,356 @@
+// analysis.callgraph.seal: the system call policy of `env.seal()` (specification 7.3, "Sealing").
+//
+// Exports, each imported by name (`import analysis.callgraph.seal.Policy`): `Policy`, `CFunction`,
+// `POLICY_FN`, `MAX_ALLOWED`, `check`, `encode`, `write_report`.
+//
+// The driver hands over the C functions the program reaches, each once with its declaration and
+// its first call; `Policy.derive` turns them into the allowed system calls (`syscalls`).  What the
+// policy covers is the whole reached program, wherever a call is (code before the seal counts
+// too), and system call numbers only: no argument filters, no paths.
+//
+// A program seals when it reaches `POLICY_FN`, the C function std.sys.seccomp asks for the
+// policy: the back ends define it for such a program (`encode`'s bytes).  A sealing program whose
+// policy cannot be derived is `F0205` (`check`): a reachable C function no table knows, a call
+// through a C function pointer, or more numbers than one seccomp filter holds.  A guessed policy
+// would kill the program at its first such call instead.
+
+import analysis.callgraph.syscalls.BASELINE
+import analysis.callgraph.syscalls.NOTABLE
+import analysis.callgraph.syscalls.SYSCALLS
+import analysis.callgraph.syscalls.SyscallSet
+import analysis.callgraph.syscalls.number_of
+import analysis.callgraph.syscalls.syscalls_of
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import source.files.FileId
+import source.span.Span
+import std.mem
+import std.str
+import std.testing
+import targets.arch.Arch
+import targets.arch.Platform
+
+/// The C function std.sys.seccomp calls for the policy; the back ends define it.
+pub const POLICY_FN: []u8 = "charmi_seal_syscalls"
+
+/// The most system calls one filter holds: a BPF conditional jump reaches at most 255
+/// instructions ahead, and every allowed number jumps to the filter's end
+/// (std.sys.seccomp's `MAX_ALLOWED`).
+pub const MAX_ALLOWED: usize = 250
+
+// One past the largest number in `SYSCALLS`, on either architecture.
+const MAX_NUMBER: usize = 512
+
+/// A C function the program reaches: its symbol, where it is declared, and its first call.
+pub const CFunction = struct {
+    pub name: []u8,
+    pub declared_at: Span,
+    pub called_at: Span,
+}
+
+/// The derived policy.  Linear: freed with `deinit`.
+pub const Policy = linear struct {
+    /// What the policy allows: the run time's baseline and what the reached C functions make.
+    pub allowed: SyscallSet,
+    /// The first call of `POLICY_FN`: `env.seal()` is reached.  `None`: the program never seals.
+    pub sealed_at: ?Span,
+    /// The reached C functions no table knows.
+    pub unknown: List(CFunction),
+    /// The first call through a C function pointer, whose callee the policy cannot know.
+    pub c_pointer_at: ?Span,
+
+    /// The policy of a program that reaches the C functions `reached`, and calls through a C
+    /// function pointer first at `c_pointer_at`.
+    pub fn derive(alloc: Allocator, reached: []CFunction, c_pointer_at: ?Span) Stop!Policy {
+        var policy = Policy {
+            allowed: SyscallSet.empty(),
+            sealed_at: None,
+            unknown: List(CFunction).init(alloc),
+            c_pointer_at,
+        }
+        errdefer policy.deinit()
+        allow(&mut policy.allowed, BASELINE)?
+        for function in reached {
+            if function.name == POLICY_FN { policy.sealed_at = Some(function.called_at) }
+            match syscalls_of(function.name) {
+                Some(calls) => allow(&mut policy.allowed, calls)?,
+                None => policy.unknown.push(function)?,
+            }
+        }
+        Ok(policy)
+    }
+
+    /// True when the program reaches `env.seal()`.
+    pub fn seals(self: &Policy) bool { self.sealed_at is Some(_) }
+
+    /// Frees the policy.
+    pub fn deinit(self: Policy) void {
+        let Policy { allowed: _, sealed_at: _, unknown, c_pointer_at: _ } = self
+        unknown.deinit()
+    }
+}
+
+// Adds the system calls `words` names; a name `SYSCALLS` lacks is a bug of the tables.
+fn allow(set: &mut SyscallSet, words: []u8) Stop!void {
+    if set.add_words(words) { Ok() } else { Err(Stop.Bug) }
+}
+
+const LABEL_DECLARED: []u8 = "declared here, with no system call entry"
+const LABEL_CALLED: []u8 = "reached here; the program calls `env.seal()`"
+const HELP_UNKNOWN: []u8 =
+    "the compiler knows the system calls of LLVM-libc's functions and of the vendored libraries only, and a C function it cannot name may make any: call the C function through std, or drop `env.seal()`"
+const HELP_POINTER: []u8 =
+    "the callee's system calls are unknown: call the C function directly, or drop `env.seal()`"
+const HELP_TOO_MANY: []u8 =
+    "reach fewer C functions from the sealing program (split it into processes), or drop `env.seal()`"
+
+/// `F0205` for each reason the policy of a sealing program cannot be derived on `platform`.
+/// Nothing for a program that does not seal, or for a target where the seal does nothing.
+pub fn check(alloc: Allocator, policy: &Policy, platform: Platform, out: &mut Buf) Stop!void {
+    let Some(sealed_at) = policy.sealed_at else { return Ok() }
+    if platform.os() != .Linux { return Ok() }
+    let arch = platform.arch()
+    for function in policy.unknown.as_slice() {
+        defer var message = List(u8).init(alloc)
+        message.extend_from_slice("`env.seal()` cannot derive a system call policy: `")?
+        message.extend_from_slice(function.name)?
+        message.extend_from_slice("` is a C function with no system call entry")?
+        var builder = Builder.init(
+            alloc,
+            Code.SealPolicyUnderivable,
+            Pos.Abs(function.declared_at),
+            LABEL_DECLARED,
+            message.as_slice(),
+        )
+        builder.label(Pos.Abs(function.called_at), LABEL_CALLED)
+        builder.label(Pos.Abs(sealed_at), "the program seals here")
+        builder.help(HELP_UNKNOWN)
+        out.report(builder.finish())
+    }
+    if policy.c_pointer_at is Some(at) {
+        refuse(
+            alloc,
+            at,
+            "`env.seal()` cannot derive a system call policy: the program calls through a C function pointer",
+            HELP_POINTER,
+            out,
+        )
+    }
+    if policy.allowed.count_on(arch) > MAX_ALLOWED {
+        refuse(
+            alloc,
+            sealed_at,
+            "`env.seal()`'s allow-list is longer than one seccomp filter holds",
+            HELP_TOO_MANY,
+            out,
+        )
+    }
+    Ok()
+}
+
+// One `F0205` at `at`.
+fn refuse(alloc: Allocator, at: Span, message: []u8, help: []u8, out: &mut Buf) void {
+    var builder = Builder.init(
+        alloc,
+        Code.SealPolicyUnderivable,
+        Pos.Abs(at),
+        "in a program that calls `env.seal()`",
+        message,
+    )
+    builder.help(help)
+    out.report(builder.finish())
+}
+
+/// The allowed numbers on `arch`, as the back ends define `POLICY_FN`'s data: a little-endian
+/// `u16` count, then each number as a little-endian `u16`, ascending (std.sys.seccomp's format).
+pub fn encode(policy: &Policy, arch: Arch, out: &mut List(u8)) Stop!void {
+    var on = [false] ** MAX_NUMBER
+    var count: u16 = 0
+    for (i, call) in SYSCALLS.enumerate() {
+        if not policy.allowed.has(i) { continue }
+        let Some(n) = number_of(&call, arch) else { continue }
+        let slot = on.get_mut(n as usize) ?? return Err(Stop.Bug)
+        *slot = true
+        count += 1
+    }
+    put_u16(out, count)?
+    for (n, allowed) in on.enumerate() {
+        if allowed { put_u16(out, n.truncate(u16))? }
+    }
+    Ok()
+}
+
+fn put_u16(out: &mut List(u8), n: u16) Stop!void {
+    out.push(n.truncate(u8))?
+    out.push((n >> 8).truncate(u8))?
+    Ok()
+}
+
+/// `charmi build --seal-report`: what `env.seal()` allows on `platform`, some of what it denies,
+/// and what it cannot account for.
+pub fn write_report(
+    alloc: Allocator,
+    policy: &Policy,
+    platform: Platform,
+    out: &mut List(u8),
+) Stop!void {
+    out.extend_from_slice("seal: ")?
+    out.extend_from_slice(platform_name(platform))?
+    if platform.os() != .Linux {
+        out.extend_from_slice(", env.seal() does nothing on this target (seccomp is Linux's)\n")?
+        return Ok()
+    }
+    let arch = platform.arch()
+    out.extend_from_slice(
+        if policy.seals() {
+            ", env.seal() is reached\n"
+        } else {
+            ", env.seal() is not called (the report shows what it would allow)\n"
+        },
+    )?
+    defer var allowed = List(u8).init(alloc)
+    defer var denied = List(u8).init(alloc)
+    defer var wide = List(u8).init(alloc)
+    for (i, call) in SYSCALLS.enumerate() {
+        if number_of(&call, arch) is None { continue }
+        let notable = is_word(NOTABLE, call.name)
+        if policy.allowed.has(i) {
+            put_word(&mut allowed, call.name)?
+            if notable { put_word(&mut wide, call.name)? }
+        } else if notable {
+            put_word(&mut denied, call.name)?
+        }
+    }
+    var digits = [0u8] ** 20
+    out.extend_from_slice("  allowed (")?
+    out.extend_from_slice(str.fmt_u64(&mut digits, policy.allowed.count_on(arch) as u64))?
+    out.extend_from_slice("):")?
+    out.extend_from_slice(allowed.as_slice())?
+    out.extend_from_slice("\n  denied, among others:")?
+    out.extend_from_slice(if denied.len() == 0 { " (none of note)" } else { denied.as_slice() })?
+    out.extend_from_slice("\n")?
+    if wide.len() > 0 {
+        out.extend_from_slice(
+            "  note: allowed because the program reaches them, before the seal or after:",
+        )?
+        out.extend_from_slice(wide.as_slice())?
+        out.extend_from_slice("\n")?
+    }
+    if policy.c_pointer_at is Some(_) {
+        out.extend_from_slice(
+            "  unknown: a call through a C function pointer (its system calls are not counted)\n",
+        )?
+    }
+    for function in policy.unknown.as_slice() {
+        out.extend_from_slice("  unknown C function (no system call entry): ")?
+        out.extend_from_slice(function.name)?
+        out.extend_from_slice("\n")?
+    }
+    Ok()
+}
+
+// The platform as the report names it.
+fn platform_name(platform: Platform) []u8 {
+    match platform {
+        .X86_64Linux => "x86_64-linux",
+        .Aarch64Linux => "aarch64-linux",
+        .Aarch64Macos => "aarch64-macos",
+        .Wasm32Wasi => "wasm32-wasi",
+    }
+}
+
+fn put_word(out: &mut List(u8), word: []u8) Stop!void {
+    out.push(b' ')?
+    out.extend_from_slice(word)?
+    Ok()
+}
+
+fn is_word(words: []u8, word: []u8) bool {
+    for each in str.split(words, b' ') { if each == word { return true } }
+    false
+}
+
+// A reached C function for the tests, at no position in particular.
+fn reached(name: []u8) CFunction {
+    let nowhere = Span.init(FileId.MIN, 0, 0)
+    CFunction { name, declared_at: nowhere, called_at: nowhere }
+}
+
+test "the encoding is a little-endian count, then the numbers ascending" (alloc: Allocator) {
+    let policy = Policy.derive(alloc, &[reached("socket"), reached("read")], None)?
+    defer policy.deinit()
+    defer var bytes = List(u8).init(alloc)
+    encode(&policy, .X86_64, &mut bytes)?
+    let count = policy.allowed.count_on(.X86_64)
+    let head: []u8 = &[count.truncate(u8), (count >> 8).truncate(u8)]
+    expect mem.starts_with(u8, bytes.as_slice(), head)
+    defer let numbers = numbers_of(alloc, bytes.as_slice())?
+    testing.expect_eq(count, numbers.len())?
+    // read (0) first, then write (1) of the baseline; socket (41) among the rest.
+    let first: []u16 = &[0, 1]
+    expect mem.starts_with(u16, numbers.as_slice(), first)
+    expect mem.contains(u16, numbers.as_slice(), 41)
+    for k in 1..numbers.len() { expect numbers.as_slice()[k - 1] < numbers.as_slice()[k] }
+}
+
+// The numbers of an encoded policy, after its count.
+fn numbers_of(alloc: Allocator, bytes: []u8) Stop!List(u16) {
+    var numbers = List(u16).init(alloc)
+    errdefer numbers.deinit()
+    var k: usize = 2
+    while bytes.get(k) is Some(lo) and bytes.get(k + 1) is Some(hi) {
+        numbers.push((*lo as u16) | ((*hi as u16) << 8))?
+        k += 2
+    }
+    Ok(numbers)
+}
+
+test "aarch64 has its own numbers and leaves out the legacy calls" (alloc: Allocator) {
+    let policy = Policy.derive(alloc, &[reached("open")], None)?
+    defer policy.deinit()
+    defer var bytes = List(u8).init(alloc)
+    encode(&policy, .Aarch64, &mut bytes)?
+    // `open` is `openat` (56) on aarch64; x86-64's `open` (2) is not there.
+    defer let numbers = numbers_of(alloc, bytes.as_slice())?
+    expect mem.contains(u16, numbers.as_slice(), 56)
+    expect not mem.contains(u16, numbers.as_slice(), 2)
+}
+
+test "a program seals when it reaches the policy function; an unknown C function is kept" (
+    alloc: Allocator,
+) {
+    let quiet = Policy.derive(alloc, &[reached("write")], None)?
+    defer quiet.deinit()
+    expect not quiet.seals()
+    let sealing = Policy.derive(alloc, &[reached(POLICY_FN), reached("my_c_helper")], None)?
+    defer sealing.deinit()
+    expect sealing.seals()
+    testing.expect_eq(1usize, sealing.unknown.len())?
+    var found = Buf.for_file(alloc)
+    defer found.deinit()
+    check(alloc, &sealing, .X86_64Linux, &mut found)?
+    testing.expect_eq(1usize, found.count_of("F0205"))?
+    var elsewhere = Buf.for_file(alloc)
+    defer elsewhere.deinit()
+    check(alloc, &sealing, .Aarch64Macos, &mut elsewhere)?
+    testing.expect_eq(0usize, elsewhere.len())?
+}
+
+test "the report names the target, the allowed calls and notable denied ones" (alloc: Allocator) {
+    let policy = Policy.derive(alloc, &[reached(POLICY_FN), reached("read")], None)?
+    defer policy.deinit()
+    defer var text = List(u8).init(alloc)
+    write_report(alloc, &policy, .X86_64Linux, &mut text)?
+    let report = text.as_slice()
+    expect mem.starts_with(u8, report, "seal: x86_64-linux, env.seal() is reached\n")
+    expect mem.find_bytes(report, " read ") is Some(_)
+    expect mem.find_bytes(report, "denied, among others: execve") is Some(_)
+    text.clear()
+    write_report(alloc, &policy, .Wasm32Wasi, &mut text)?
+    let expected: []u8 =
+        "seal: wasm32-wasi, env.seal() does nothing on this target (seccomp is Linux's)\n"
+    expect text.as_slice() == expected
+}

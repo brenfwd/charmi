@@ -58,6 +58,8 @@ generated from the same structs.
 - `--debug`, `-g`: debug information.
 - `--debug-prefix-map`: rewrite a path prefix in debug information, `FROM=TO` (repeatable).
 - `--link-arg`: pass a word to the linker (repeatable).
+- `--seal-report`: `build` prints the system calls `env.seal()` allows the program, some it denies, and what it
+  cannot account for (on macOS and WASI, that the seal does nothing).
 - `--output`, `-o`: the output of build and test (the executable), doc (the site's directory) and bindgen (the module).
 - `--check`: `fmt` writes nothing, prints a diff of each file that would change and exits 1.
 - `--fix`: `lint` applies the findings' fixes and writes the files back.
