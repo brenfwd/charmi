@@ -71,6 +71,7 @@ import driver.session.report.Report
 import driver.session.served.Served
 import driver.session.session.Options
 import driver.session.session.Session
+import driver.session.timings.Timings
 import index.graph.PackageInput
 import index.lookup.RootSpec
 import jobs.pool.Config
@@ -87,7 +88,11 @@ import sema.query.decl.Stats
 import sema.query.engine.Engine
 import sema.wire.register.register
 import source.fsloader.FsLoader
+import source.loader.normalize
+import std.fs.File
+import std.fs.OpenOptions
 import std.heap
+import std.io
 import std.mem
 import std.process
 import std.process.Command
@@ -159,6 +164,8 @@ pub const Task = struct {
     pub all_features: bool = false,
     /// Build options (`--option`), each `NAME=VALUE` or `PACKAGE/NAME=VALUE`.
     pub options: [][]u8 = &[],
+    /// `--timings`: print where the compile's time went, on standard error.
+    pub timings: bool = false,
 
     /// This task as a `Test` build of the same file into `output`, with every flag kept.
     pub fn as_test_build(self: &Task, output: []u8) Task {
@@ -186,6 +193,7 @@ pub const Task = struct {
             no_default_features: self.no_default_features,
             all_features: self.all_features,
             options: self.options,
+            timings: self.timings,
         }
     }
 }
@@ -266,7 +274,8 @@ fn execute_package(env: &Env, task: &Task, alloc: Allocator, seen: &mut Observed
         Err(_) => return INTERNAL_ERROR,
     }
     defer arena.deinit()
-    let std_dir = Some(std_dir_of(env, task))
+    let Ok(std_dir_text) = std_dir_of(env, task, arena.allocator()) else { return INTERNAL_ERROR }
+    let std_dir: ?[]u8 = Some(std_dir_text.leak())
     let overrides = overrides_of(task)
     let prepared = match prepare_package(
         env,
@@ -337,9 +346,12 @@ fn build_dir_of(env: &Env, task: &Task, alloc: Allocator) List(u8) {
 }
 
 // The standard library directory: `--stdlib`, else `$CHARMI_STDLIB`, else the compiler's own copy
-// (`driver.build.stdlib`), whose virtual directory the loader serves.
-fn std_dir_of(env: &Env, task: &Task) []u8 {
-    choose_std_dir(task.stdlib, env.vars().get("CHARMI_STDLIB"))
+// (`driver.build.stdlib`), whose virtual directory the loader serves; with `.`, `..` and repeated
+// `/` resolved (`source.loader.normalize`), in `alloc`.  The directory is written into the path
+// of every standard library file a build keeps (trap messages, debug information, the cache key),
+// so two spellings of one directory, `charmc2/../std` and `std`, build the same bytes.
+fn std_dir_of(env: &Env, task: &Task, alloc: Allocator) AllocError!List(u8) {
+    normalize(alloc, choose_std_dir(task.stdlib, env.vars().get("CHARMI_STDLIB")))
 }
 
 /// The standard library directory given the `--stdlib` flag and the value of `$CHARMI_STDLIB`: the
@@ -391,6 +403,10 @@ fn run_with_std(
     alloc: Allocator,
     seen: &mut Observed,
 ) u8 {
+    // The file's spelling is in its modules' paths, as the standard library's is (`std_dir_of`).
+    let Ok(file_text) = normalize(alloc, file) else { return INTERNAL_ERROR }
+    defer file_text.deinit()
+    let file = file_text.as_slice()
     var own = [
         RootSpec {
             kind: .Own,
@@ -405,7 +421,9 @@ fn run_with_std(
     defer module_text.deinit()
     var modules = List(Start).init(alloc)
     defer modules.deinit()
-    let std_dir = std_dir_of(env, task)
+    let Ok(std_dir_text) = std_dir_of(env, task, alloc) else { return INTERNAL_ERROR }
+    defer std_dir_text.deinit()
+    let std_dir = std_dir_text.as_slice()
     own[1].dir = std_dir
     std_roots[0].dir = std_dir
     if autoload_starts(&mut module_text, &mut modules).is_err() { return INTERNAL_ERROR }
@@ -530,12 +548,13 @@ fn in_session(
     let surveying = env.vars().get("CHARMC_SURVEY")
     if surveying is None and open_store(env, task.cache_dir, task.no_cache, alloc) is Some(store) {
         defer store.deinit()
+        defer let std_dir = std_dir_of(env, task, alloc)?
         let key = table_key(
             env,
             task.cache_dir,
             inputs.settings,
             pkg_name,
-            std_dir_of(env, task),
+            std_dir.as_slice(),
             alloc,
         )
         let entries = Some(&store)
@@ -630,6 +649,7 @@ fn run_command(
         alloc,
     )?
     defer made.deinit()
+    say_timings(env, task, session.timings())
     let replay = reuse.tally().hits_of(.Build) > 0
     // A replay computed nothing: its table would replace a fuller one.  A compile whose report
     // relied on call-site attribution in `Host.pending` skips saving its query table so a warm
@@ -726,6 +746,31 @@ fn report_entries(env: &Env, lines: []u8) u8 {
     env.eprintln("charmc: cache verification failed: these entries differ from a recomputation:")
     env.eprint("{}", lines)
     INTERNAL_ERROR
+}
+
+// The stage times: the `--timings` table on standard error, and the line of `CHARMI_PHASE_TIMES`
+// appended to the file it names (`-`: the table on standard error).
+fn say_timings(env: &Env, task: &Task, timings: &Timings) void {
+    let file = env.vars().get("CHARMI_PHASE_TIMES")
+    if task.timings or file == Some("-") {
+        var err = env.stderr()
+        _ = timings.write_table(dyn io.Writer(&mut err))
+    }
+    let Some(path) = file else { return }
+    if path == "-" { return }
+    var options = OpenOptions.init()
+    options.append = true
+    options.create = true
+    let written: io.IoError!void = match File.open_with(env.fs(), path, options) {
+        Ok(f) => {
+            var out = f
+            let line = timings.write_json(dyn io.Writer(&mut out))
+            let closed = out.close()
+            if line is Err(e) { Err(e) } else { closed }
+        },
+        Err(e) => Err(e),
+    }
+    if written is Err(_) { env.eprintln("charmc: cannot write {}", path) }
 }
 
 // Gives the `--explain-cache` lines to the file the task names, else standard error.
@@ -961,8 +1006,38 @@ const Produced = struct {
     }
 }
 
-// Runs the stages `task.mode` asks for and gathers what they made.
+// `produce_stages`, its time not counted by the session (the analyses of a check, the code and
+// the link of a build) added to the session's stage times.
 fn produce(
+    env: &Env,
+    task: &Task,
+    pkg_name: []u8,
+    session: &mut Session,
+    pool: &mut Pool,
+    start_up: bool,
+    code: CodeOptions,
+    reuse: &Reuse,
+    alloc: Allocator,
+) Stop!Produced {
+    let counted = session.timings().total()
+    let started = pool.now()
+    let made = produce_stages(env, task, pkg_name, session, pool, start_up, code, reuse, alloc)?
+    let elapsed = pool.now().saturating_since(started)
+    let rest = elapsed.saturating_sub(session.timings().total().saturating_sub(counted))
+    let recorded = if task.mode == .Check {
+        session.record_time("analyses", rest)
+    } else {
+        session.record_time("code", rest)
+    }
+    if recorded is Err(stop) {
+        made.deinit()
+        return Err(stop)
+    }
+    Ok(made)
+}
+
+// Runs the stages `task.mode` asks for and gathers what they made.
+fn produce_stages(
     env: &Env,
     task: &Task,
     pkg_name: []u8,
@@ -1020,8 +1095,7 @@ fn produce_check(
     defer consts.deinit()
     session.package_consts(0, &mut consts)?
     session.check_entry(pool)?
-    session.check_consts(pool, consts.as_slice())?
-    let report = session.check(pool, roots.as_slice())?
+    let report = session.check_with_consts(pool, consts.as_slice(), roots.as_slice())?
     if report.failed() {
         report.deinit()
         defer let full = check_reached_instances(session, pool, roots.as_slice(), alloc)?

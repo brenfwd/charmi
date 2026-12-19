@@ -50,6 +50,8 @@ generated from the same structs.
 - `--no-cache`: read and write no cache entry.
 - `--verify-cache`: compute again what the cache answered and fail on a difference, for every entry kind a stage used.
 - `--explain-cache`: print per cache entry `cache: KIND NAME: hit` or `miss: WHY`.
+- `--timings`: print on stderr where the compile's time went, stage by stage, slowest first (docs/tooling.md
+  "Where the time goes"); `CHARMI_PHASE_TIMES=FILE` appends the stage times as a JSON line, `=-` prints the table.
 - `--leak-check`: check for leaks; `--leak-check=all` also counts what the program never frees (the value only
   after `=`).
 - `--release`, `--profile`: the profile of build, run and test.

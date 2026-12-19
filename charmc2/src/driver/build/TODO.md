@@ -21,7 +21,10 @@ Behaviour: section 7.6 and 8.3 of the specification, the tooling documentation, 
   compiling a probe, cached).
 - **Shard assignment** for the back ends: functions grouped by module and stable hash into a number of shards
   suited to the profile.
-- Status lines and progress on a terminal, `--verbose`, `--timings`, the JSON event stream.
+- Status lines and progress on a terminal, `--verbose`, the JSON event stream.  `--timings` prints the stages
+  (`parse`, `sema`, then `analyses` or `code`; `driver.session.timings`) and `CHARMI_PHASE_TIMES` appends their
+  JSON line; still to do from docs/tooling.md: `sema`'s steps, its ten slowest bodies and modules, and the cache
+  and work counters in the JSON line.
 - **The start-up module and the link** (specification 10.3.1 rule 11, 8.3): `charmc2/runtime/start.charmi` is
   added to the module set of every program that links (it is outside the package's `src/`, so the compiler's
   own build never compiles it) and compiled by the program's back end; its object is `Request.runtime` of
