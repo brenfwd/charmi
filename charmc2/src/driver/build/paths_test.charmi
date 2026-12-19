@@ -154,7 +154,24 @@ test "a package builds the same bytes in two checkouts, with and without -g, on 
 
 // The run of the package of `files`, checked out below `dir` and built by `backend`, which ends
 // with status 101; `None` without LLVM-libc.
-fn failed_run(env: &Env, dir: &TempDir, files: []([]u8, []u8), backend: Backend) !?Output {
+// Builds the package `files` with each back end and runs it, expecting it to fail with `stderr`.
+fn expect_failure(env: &Env, dir: &TempDir, files: []([]u8, []u8), stderr: []u8) !void {
+    for backend in BACKENDS {
+        defer let said = run_ending(env, dir, files, backend, ExitStatus.Exited(101))?
+            ?? return testing.skip(NO_LIBC)
+        testing.expect_eq([]u8, stderr, said.stderr.as_slice())?
+    }
+}
+
+// Builds the package `files` with `backend` and runs it, expecting it to end with `status`;
+// `None` without a C library to link.
+fn run_ending(
+    env: &Env,
+    dir: &TempDir,
+    files: []([]u8, []u8),
+    backend: Backend,
+    status: ExitStatus,
+) !?Output {
     let alloc = env.allocator()
     let libc = find_libc(env, alloc)? ?? return Ok(None)
     libc.deinit()
@@ -163,15 +180,12 @@ fn failed_run(env: &Env, dir: &TempDir, files: []([]u8, []u8), backend: Backend)
     built_package(env, app.as_slice(), backend, false, out.as_slice())?.deinit()
     let run = env.spawner().output(alloc, &Command.init(&[out.as_slice()]))?
     errdefer run.deinit()
-    testing.expect(run.status == ExitStatus.Exited(101))?
+    testing.expect(run.status == status)?
     Ok(Some(run))
 }
 
 test "a trap names the package's file relative to its root" (env: &Env, dir: TempDir) {
-    for backend in BACKENDS {
-        defer let said = failed_run(env, &dir, &PACKAGE, backend)? ?? return testing.skip(NO_LIBC)
-        testing.expect_eq([]u8, TRAP, said.stderr.as_slice())?
-    }
+    expect_failure(env, &dir, &PACKAGE, TRAP)?
 }
 
 // A package whose program ends through the second of two `std.process.fatal` calls with the
@@ -188,8 +202,41 @@ test "`fatal` names its call site as a trap names its operator: file, line and c
     env: &Env,
     dir: TempDir,
 ) {
-    for backend in BACKENDS {
-        defer let said = failed_run(env, &dir, &FATAL, backend)? ?? return testing.skip(NO_LIBC)
-        testing.expect_eq([]u8, "src/main.charmi:9:5: fatal: lost\n", said.stderr.as_slice())?
-    }
+    expect_failure(env, &dir, &FATAL, "src/main.charmi:9:5: fatal: lost\n")?
+}
+
+// A package whose program overflows in an instance of a generic function, at line 6, column 7.
+const GENERIC: [2]([]u8, []u8) = [
+    ("app/charmi.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"),
+    (
+        "app/src/main.charmi",
+        "extern \"c\" {\n    fn getpid() i32\n}\n\nfn add(comptime T: type, a: T, b: T) T {\n    a + b\n}\n\npub fn main() i32 {\n    // SAFETY: getpid has no preconditions.\n    let pid = unsafe { getpid() }\n    add(pid, 2147483647)\n}\n",
+    ),
+]
+
+test "a trap in a generic instance is placed at its operator in the template" (
+    env: &Env,
+    dir: TempDir,
+) {
+    expect_failure(env, &dir, &GENERIC, "src/main.charmi:6:7: arithmetic overflow in `+`\n")?
+}
+
+// A package whose macro `here` reads its caller's span through a helper it calls: twice on their
+// own lines, once inside another macro's argument (placed at that outer call).
+const HELPER_SPAN: [2]([]u8, []u8) = [
+    ("app/charmi.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"),
+    (
+        "app/src/main.charmi",
+        "import std.meta\nimport std.meta.text\n\nfn place() Span {\n    @caller_span()\n}\n\nfn here() Tokens {\n    let at = place()\n    meta.lit(text.fmt(\"{}:{}:{}\", (at.file, at.line, at.col)))\n}\n\npub fn main(env: &Env) {\n    let first = here()\n    let second = here()\n    env.println(\"{} {}\", first, second)\n    env.println(\"{}\", here())\n}\n",
+    ),
+]
+
+test "`@caller_span()` read through a helper names each call site" (env: &Env, dir: TempDir) {
+    defer let said = run_ending(env, &dir, &HELPER_SPAN, BACKENDS[0], ExitStatus.Exited(0))?
+        ?? return testing.skip(NO_LIBC)
+    testing.expect_eq(
+        []u8,
+        "src/main.charmi:14:17 src/main.charmi:15:18\nsrc/main.charmi:17:5\n",
+        said.stdout.as_slice(),
+    )?
 }
