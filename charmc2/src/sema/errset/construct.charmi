@@ -17,6 +17,8 @@ import diag.diagnostic.message_of
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
+import sema.errset.ctor.Ctor
+import sema.errset.ctor.ctor_function
 import sema.errset.lift.find_lift
 import sema.errset.lift.lift_node
 import sema.errset.shape.case_node
@@ -34,7 +36,6 @@ import sema.queries.items.is_dot_name as dot_name_syntax
 import sema.queries.member.MemberKey
 import sema.tt.ids.NodeId
 import sema.tt.node.Convert
-import std.meta.variant
 import syntax.token.Tok
 import syntax.tree.Node
 import syntax.view.CallView
@@ -53,41 +54,6 @@ import types.key.VOID
 // What the installed compiler suggests where a result's type is unknown.
 const RESULT_EXAMPLE: []u8 = "let r: MyError!u32 = Ok(1)"
 
-// Which constructor a name spells.
-const Ctor = enum {
-    @variant.rename("Some") Some,
-    @variant.rename("None") None,
-    @variant.rename("Ok") Ok,
-    @variant.rename("Err") Err,
-
-    // The constructor spelled `text`.
-    fn named(text: []u8) ?Ctor {
-        if text == "Some" { return Some(.Some) }
-        if text == "None" { return Some(.None) }
-        if text == "Ok" { return Some(.Ok) }
-        if text == "Err" { return Some(.Err) }
-        None
-    }
-
-    // The name as written.
-    fn name(self: &Ctor) []u8 {
-        if *self == .Some { return "Some" }
-        if *self == .None { return "None" }
-        if *self == .Ok { return "Ok" }
-        "Err"
-    }
-
-    // How a mismatch spells a value of this constructor.
-    fn found(self: &Ctor) []u8 {
-        match *self {
-            .Some => "`Some(...)` (a value of `?T`)",
-            .None => "`None` (a value of `?T`)",
-            .Ok => "`Ok(...)` (a value of `E!T`)",
-            .Err => "`Err(...)` (a value of `E!T`)",
-        }
-    }
-}
-
 /// The constructor at `at`: a call `Some(x)`, `Ok(x)`, `Ok()`, `Err(e)`, or the name `None`,
 /// where the name resolves to the built-in; converted to `want`.
 pub fn construct(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
@@ -95,11 +61,9 @@ pub fn construct(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     let call = if syn.kind(at) == .Call { CallView.from(syn, at) } else { None }
     let name_at = if call is Some(view) { view.callee() ?? at } else { at }
     let Some(ctor) = Ctor.named(syn.token_text(syn.main_token(name_at))) else {
-        return Err(cx.unimplemented("a built-in constructor of this name"))
+        return Err(cx.ctx().bug("errset: a built-in value that is no constructor"))
     }
-    if call is None and ctor != .None {
-        return Err(cx.unimplemented("a built-in constructor named as a function"))
-    }
+    if call is None and ctor != .None { return ctor_function(cx, at, ctor, want) }
     defer var args = List(Node).init(cx.scratch())
     if call is Some(view) {
         for each in view.args() { args.push(each)? }
@@ -110,7 +74,7 @@ pub fn construct(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     }
     let made = match ctor {
         .Some => some(cx, at, args.as_slice(), want)?,
-        .None => none(cx, at, want, call is Some(_))?,
+        .None => none(cx, at, name_at, want, call is Some(_))?,
         .Ok | .Err => result_case(cx, at, ctor, args.as_slice(), want)?,
     }
     cx.convert(made, want)
@@ -124,7 +88,7 @@ pub fn some_value(@noescape cx: &mut Cx, at: Node, args: []Node, want: Expect) S
 
 /// `None` checked against `want`, used by `.None` in `??`.
 pub fn none_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
-    let made = none(cx, at, want, false)?
+    let made = none(cx, at, at, want, false)?
     cx.convert(made, want)
 }
 
@@ -231,10 +195,17 @@ fn some(@noescape cx: &mut Cx, at: Node, args: []Node, want: Expect) Stop!NodeId
     case_node(cx, cx.pool().option_of(ty)?, Some(at), SOME_CASE, Some(value))
 }
 
-// `None`.
-fn none(@noescape cx: &mut Cx, at: Node, want: Expect, is_call: bool) Stop!NodeId {
-    if is_call { return Err(cx.unimplemented("`None` called")) }
+// `None`, or `None(..)` (named at `name_at`), which T0102 rejects where its type is known.
+fn none(@noescape cx: &mut Cx, at: Node, name_at: Node, want: Expect, is_call: bool) Stop!NodeId {
+    if is_call and want.ty is Some(_) {
+        report_none_called(cx, name_at)?
+        return cx.error_node(at)
+    }
     let Some(ty) = target(cx, want, false) else {
+        if is_call {
+            report_uninferable(cx, at, "None(...)", "let x: ?i32 = None")?
+            return cx.error_node(at)
+        }
         if want.ty is Some(_) { return cx.mismatch_with(at, .Text(Ctor.None.found()), want, None) }
         report_uninferable(cx, at, "None", "let x: ?i32 = None")?
         return cx.error_node(at)
@@ -318,6 +289,17 @@ fn open_case(@noescape cx: &mut Cx, at: Node, ctor: Ctor, arg: Node) Stop!NodeId
     } else {
         case_node(cx, cx.pool().error_union(have, NEVER)?, Some(at), ERR_CASE, Some(value))
     }
+}
+
+// T0102: `None` called.
+fn report_none_called(@noescape cx: &mut Cx, at: Node) Stop!void {
+    Report {
+        code: .NotCallable,
+        at,
+        label: "unit variant",
+        message: "`None` has no payload and cannot be called",
+        help: Some("write `None` without parentheses"),
+    }.send(cx)
 }
 
 // T0002: a constructor with no expected type to name its type.

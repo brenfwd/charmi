@@ -1,839 +1,520 @@
-// cli.args: the words of the command line as a command.
+// cli.args: the compiling commands' options as the task the driver runs.
 //
-// Exports, each imported by name (`import cli.args.parse`): `parse`, `Parsed`, `Fault`, `FaultKind`,
-// `parse_for_project`.
+// Exports, each imported by name (`import cli.args.task_of`): `task_of`, `TaskWords`.
 //
-// `check FILE`, `build FILE [-o OUT]`, `run FILE [-- ARGS]`, `help` and `version`; the other
-// commands and flags of the documentation arrive with the command table.  A word the command line
-// does not accept is a fault that names it; the faults and their statuses (2) are the installed
-// compiler's.
+// `check`, `build`, `run` and `test` become a `driver.build.build.Task`: the flag groups of
+// `cli.options` copied field by field, `--features` split at its commas, and the file the
+// package's directory (`.`) when none is given inside a package.  The tests read whole command lines
+// through `std.cli`: each command's options, the flag forms, the help and the errors.
 
-import cli.code.CodeCommand
-import cli.code.parse_code
-import cli.fmt.FmtCommand
-import cli.fmt.parse_fmt
-import cli.lint.LintCommand
-import cli.lint.parse_lint
-import doc.args.DocArgs
-import doc.args.parse_doc
+import cli.options.Build
+import cli.options.BuildFlags
+import cli.options.Charmi
+import cli.options.Command
+import cli.options.CompileFlags
+import cli.options.PackageFlags
 import driver.build.backend.Backend
-import driver.build.backend.parse_backend
-import driver.build.build.ErrorFormat
 import driver.build.build.Mode
 import driver.build.build.Task
-import driver.build.cache_command.CacheCommand
-import driver.build.debug.parse_rule
 import project.manifest.LeakCheck
 import project.manifest.OptLevel
+import std.cli
+import std.io
+import std.json.write.ListWriter
 import std.mem
+import std.str
 import std.testing
 
-/// What the command line asked for.
-pub const Parsed = enum {
-    /// Check, build or run a file.
-    Task(Task),
-    /// Parse a file and print its syntax tree dump (`syntax.dump.write_dump`).
-    DumpSyntax([]u8),
-    /// `cache dir|stats|clean`.
-    Cache(CacheCommand),
-    /// Format files (`cli.fmt`).
-    Fmt(FmtCommand),
-    /// Run the built-in lint rules (`cli.lint`).
-    Lint(LintCommand),
-    /// A `charmi code` verb (`cli.code`).
-    Code(CodeCommand),
-    /// The language server on standard input and output (`lsp.server`).
-    Lsp,
-    /// `pkg`: the package commands, which read their own words (`driver.pkg.args`).
-    Pkg,
-    /// `bindgen`: the words after the command, for `bindgen.cmd`.
-    Bindgen([][]u8),
-    /// Write the documentation (`charmi doc`).
-    Doc(DocArgs),
-    /// The list of commands.
-    Help,
-    /// The version line.
-    Version,
-    /// Something the command line does not accept.
-    Fault(Fault),
-}
+/// The words a task borrows besides the options': the features `--features` names, split at
+/// commas, and the `--debug-prefix-map` words.
+pub const TaskWords = linear struct {
+    features: List([]u8),
+    maps: List([]u8),
 
-/// Why a command line is refused.
-pub const FaultKind = enum {
-    UnknownCommand,
-    UnknownOption,
-    MissingFile,
-    MissingValue,
-    /// A flag's value that is not one it accepts (`--backend cranelift`).
-    BadValue,
-    ExtraFile,
-}
-
-/// A refused word and why.
-pub const Fault = struct {
-    pub kind: FaultKind,
-    /// The command the fault is in (`build`), or `""` before one is known.
-    pub command: []u8,
-    /// The word.
-    pub word: []u8,
-}
-
-/// The command `words` (the program's name first) spell; the task borrows `rest`: the words of
-/// each `--debug-prefix-map` first, then `--link-arg`, `--features`, `--option` and the arguments of
-/// `run`.
-pub fn parse(words: [][]u8, rest: &mut List([]u8)) Parsed {
-    parse_with(words, rest, false)
-}
-
-/// Like `parse`, but when `has_manifest` is true an omitted `FILE` defaults to `"."`.
-pub fn parse_for_project(words: [][]u8, rest: &mut List([]u8), has_manifest: bool) Parsed {
-    parse_with(words, rest, has_manifest)
-}
-
-// The commands that read their own words, parsed; `None` for the ones that take the build flags.
-fn parse_subcommand(command: []u8, words: [][]u8, rest: &mut List([]u8)) ?Parsed {
-    match command {
-        "dump-syntax" => Some(parse_dump_syntax(words)),
-        "cache" => Some(parse_cache(words)),
-        "fmt" => Some(parse_fmt(words, rest)),
-        "lint" => Some(parse_lint(words, rest)),
-        "code" => Some(parse_code(words)),
-        "lsp" => Some(Parsed.Lsp),
-        "pkg" => Some(Parsed.Pkg),
-        "bindgen" => Some(Parsed.Bindgen(words.slice(2, words.len) ?? &[])),
-        "doc" => Some(parse_doc_command(words)),
-        _ => None,
+    /// No words yet.
+    pub fn init(alloc: Allocator) TaskWords {
+        TaskWords { features: List([]u8).init(alloc), maps: List([]u8).init(alloc) }
     }
-}
 
-// fmt-allow: cognitive-complexity one flat dispatch over the command and its words
-fn parse_with(words: [][]u8, rest: &mut List([]u8), allow_cwd_manifest: bool) Parsed {
-    let command = words.get(1) ?? return Parsed.Help
-    if asks_for_help(*command, words) { return Parsed.Help }
-    if parse_subcommand(*command, words, rest) is Some(parsed) { return parsed }
-    let mode = match *command {
-        "check" => Mode.Check,
-        "build" => Mode.Build,
-        "run" => Mode.Run,
-        "test" => Mode.Test,
-        "help" | "--help" | "-h" => return Parsed.Help,
-        "version" | "--version" | "-V" => return Parsed.Version,
-        _ => return fault(.UnknownCommand, "", *command),
-    }
-    var file: ?[]u8 = None
-    var flags = Flags.init()
-    let first = rest.len()
-    var i: usize = 2
-    while i < words.len {
-        let word = words[i]
-        i += 1
-        if word == "--" {
-            if mode != .Run { return fault(.UnknownOption, *command, word) }
-            if take_rest(words, i, rest).is_err() { return fault(.MissingValue, *command, word) }
-            i = words.len
-        } else if take_flag(&mut flags, mode, word, words, &mut i, rest) == .Yes {
-            if flags.fault is Some(kind) { return fault(kind, *command, word) }
-        } else if word.len > 0 and word[0] == b'-' {
-            return fault(.UnknownOption, *command, word)
-        } else if file is Some(_) {
-            return fault(.ExtraFile, *command, word)
-        } else {
-            file = Some(word)
+    // Keeps the words of `pkg`'s features and of `build`'s debug maps.
+    fn collect(self: &mut TaskWords, pkg: &PackageFlags, build: ?&BuildFlags) AllocError!void {
+        for list in pkg.features {
+            for feature in str.split(list, b',') {
+                if feature.len > 0 { self.features.push(feature)? }
+            }
         }
+        if build is Some(flags) {
+            for map in flags.debug_prefix_map { self.maps.push(map.text)? }
+        }
+        Ok()
     }
-    let path = file
-        ?? if allow_cwd_manifest { "." } else { return fault(.MissingFile, *command, "") }
-    let maps_end = first + flags.maps
-    let link_end = maps_end + flags.link_args
-    let feat_end = link_end + flags.features
-    let opt_end = feat_end + flags.options
-    Parsed.Task(Task {
+
+    /// Frees the lists.
+    pub fn deinit(self: TaskWords) void {
+        let TaskWords { features, maps } = self
+        features.deinit()
+        maps.deinit()
+    }
+}
+
+/// The task of a compiling command (`None` for the others), borrowing `words`; its file is `.` when
+/// none is given in a package (`in_package`), else `""`.
+pub fn task_of(command: &Command, in_package: bool, words: &mut TaskWords) AllocError!?Task {
+    let task = match command {
+        .Check(c) => compiled(.Check, file_or(c.file, in_package), &c.compile, None, words)?,
+        .Build(c) => {
+            var t = compiled(
+                .Build,
+                file_or(c.file, in_package),
+                &c.compile,
+                Some(&c.build),
+                words,
+            )?
+            t.output = c.output
+            t
+        },
+        .Run(c) => {
+            var t = compiled(.Run, file_or(c.file, in_package), &c.compile, Some(&c.build), words)?
+            t.args = c.args
+            t
+        },
+        .Test(c) => {
+            var t = compiled(.Test, file_or(c.path, in_package), &c.compile, Some(&c.build), words)?
+            t.output = c.output
+            t
+        },
+        _ => return Ok(None),
+    }
+    Ok(Some(task))
+}
+
+// The file a command names, else the package's directory in a package, else `""`.
+fn file_or(given: ?[]u8, in_package: bool) []u8 { given ?? if in_package { "." } else { "" } }
+
+// The task of `mode` on `file` with the flags every compiling command takes, and `build`'s for
+// build, run and test; the words it borrows are kept in `words`.
+fn compiled(
+    mode: Mode,
+    file: []u8,
+    compile: &CompileFlags,
+    build: ?&BuildFlags,
+    words: &mut TaskWords,
+) AllocError!Task {
+    words.collect(&compile.pkg, build)?
+    var task = Task {
         mode,
-        file: path,
-        output: flags.output,
-        args: rest.as_slice().slice(opt_end, rest.len()) ?? &[],
-        leak_check: flags.leak_check,
-        release: flags.release,
-        profile: flags.profile,
-        opt_level: flags.opt_level,
-        backend: flags.backend,
-        no_cache: flags.no_cache,
-        verify_cache: flags.verify_cache,
-        explain_cache: flags.explain_cache,
-        debug: flags.debug,
-        debug_maps: rest.as_slice().slice(first, maps_end) ?? &[],
-        link_args: rest.as_slice().slice(maps_end, link_end) ?? &[],
-        error_format: flags.error_format,
-        stdlib: flags.stdlib,
-        features: rest.as_slice().slice(link_end, feat_end) ?? &[],
-        no_default_features: flags.no_default_features,
-        all_features: flags.all_features,
-        options: rest.as_slice().slice(feat_end, opt_end) ?? &[],
-    })
+        file,
+        output: None,
+        args: &[],
+        verify_cache: compile.cache.verify_cache,
+        explain_cache: compile.cache.explain_cache,
+        no_cache: if compile.cache.no_cache { Some(true) } else { None },
+        error_format: compile.global.error_format,
+        stdlib: compile.global.stdlib,
+        features: words.features.as_slice(),
+        no_default_features: compile.pkg.no_default_features,
+        all_features: compile.pkg.all_features,
+        options: compile.pkg.option,
+    }
+    if build is Some(flags) {
+        task.release = flags.release
+        task.profile = flags.profile
+        task.opt_level = flags.opt_level
+        task.backend = flags.backend
+        task.leak_check = flags.leak_check
+        task.debug = flags.debug
+        task.debug_maps = words.maps.as_slice()
+        task.link_args = flags.link_arg
+    }
+    Ok(task)
 }
 
-fn parse_doc_command(words: [][]u8) Parsed {
-    match parse_doc(words.slice(2, words.len) ?? &[]) {
-        .Args(args) => Parsed.Doc(args),
-        .Fault(found) => fault(
-            match found.kind {
-                .UnknownOption => FaultKind.UnknownOption,
-                .MissingValue => FaultKind.MissingValue,
-                .ExtraTarget => FaultKind.ExtraFile,
-            },
-            "doc",
-            found.word,
-        ),
+// `words` (`charmi` first) read as the command line reads them; the test fails when they are refused.
+fn accepted(words: [][]u8, alloc: Allocator) testing.TestError!cli.Parsed(Charmi) {
+    match cli.try_parse_from(Charmi, alloc, words) {
+        Ok(parsed) => Ok(parsed),
+        Err(e) => Err(testing.fail(e.name)),
     }
 }
 
-// Whether `--help` or `-h` is among the options of a command that has no help text of its own
-// (`code`, `pkg` and `bindgen` print theirs); the words after `--` are the program's.
-fn asks_for_help(command: []u8, words: [][]u8) bool {
-    if command == "code" or command == "pkg" or command == "bindgen" { return false }
-    var i: usize = 2
-    while i < words.len and words[i] != "--" {
-        if words[i] == "--help" or words[i] == "-h" { return true }
-        i += 1
-    }
-    false
-}
-
-fn parse_dump_syntax(words: [][]u8) Parsed {
-    var file: ?[]u8 = None
-    var i: usize = 2
-    while i < words.len {
-        let word = words[i]
-        i += 1
-        if word.len > 0 and word[0] == b'-' {
-            return fault(.UnknownOption, "dump-syntax", word)
-        } else if file is Some(_) {
-            return fault(.ExtraFile, "dump-syntax", word)
-        } else {
-            file = Some(word)
-        }
-    }
-    let path = file ?? return fault(.MissingFile, "dump-syntax", "")
-    Parsed.DumpSyntax(path)
-}
-
-// The position of the word after `cache SUB`.
-const CACHE_EXTRA: usize = 3
-
-// `cache dir|stats|clean [--dry-run]`.
-fn parse_cache(words: [][]u8) Parsed {
-    let sub = words.get(2) ?? return fault(.MissingFile, "cache", "")
-    if words.get(CACHE_EXTRA) is Some(extra) {
-        let dry = *extra == "--dry-run" and words.len == CACHE_EXTRA + 1 and *sub == "clean"
-        if dry { return Parsed.Cache(.CleanDryRun) }
-        let extra = *extra
-        let kind = if extra.len > 0 and extra[0] == b'-' {
-            FaultKind.UnknownOption
-        } else {
-            FaultKind.ExtraFile
-        }
-        return fault(kind, "cache", extra)
-    }
-    match *sub {
-        "dir" => Parsed.Cache(.Dir),
-        "stats" => Parsed.Cache(.Stats),
-        "clean" => Parsed.Cache(.Clean),
-        _ => fault(.UnknownCommand, "cache", *sub),
-    }
-}
-
-// Appends the words from `from` on to `rest`: the program's arguments.
-fn take_rest(words: [][]u8, from: usize, rest: &mut List([]u8)) AllocError!void {
-    for word in words.slice(from, words.len) ?? &[] { rest.push(word)? }
-    Ok()
-}
-
-// The flags of a command besides its file.
-const Flags = struct {
-    output: ?[]u8,
-    leak_check: ?LeakCheck,
-    no_cache: ?bool,
-    verify_cache: bool,
-    explain_cache: bool,
-    release: bool,
-    profile: ?[]u8,
-    opt_level: ?OptLevel,
-    backend: ?Backend,
-    debug: bool,
-    error_format: ErrorFormat,
-    stdlib: ?[]u8,
-    no_default_features: bool,
-    all_features: bool,
-    // The number of `--debug-prefix-map` words pushed to `rest`.
-    maps: usize,
-    // The number of `--link-arg` words pushed to `rest` right after `maps`.
-    link_args: usize,
-    // The number of `--features` items pushed to `rest` right after `link_args`.
-    features: usize,
-    // The number of `--option` words pushed to `rest` right after `features`.
-    options: usize,
-    // Set when a flag was given with a value it does not accept.
-    fault: ?FaultKind,
-
-    fn init() Flags {
-        Flags {
-            output: None,
-            leak_check: None,
-            no_cache: None,
-            verify_cache: false,
-            explain_cache: false,
-            release: false,
-            profile: None,
-            opt_level: None,
-            backend: None,
-            debug: false,
-            error_format: .Human,
-            stdlib: None,
-            no_default_features: false,
-            all_features: false,
-            maps: 0,
-            link_args: 0,
-            features: 0,
-            options: 0,
-            fault: None,
-        }
-    }
-}
-
-// Whether `word` was a build flag.
-const Taken = enum { No, Yes }
-
-// The optimization level a `-O` word names.
-fn level_of(word: []u8) ?OptLevel {
-    match word {
-        "-O0" => Some(.O0),
-        "-O1" => Some(.O1),
-        "-O2" => Some(.O2),
-        "-O3" => Some(.O3),
-        "-Os" => Some(.Os),
-        _ => None,
-    }
-}
-
-// Takes `word` (and the value after it, at `words[*i]`) when it is a flag of the command `mode`.
-fn take_flag(
-    flags: &mut Flags,
-    mode: Mode,
-    word: []u8,
+// The task `words` spell (`charmi` first) as it is run in a package (`in_package`) or not, checked by
+// `check`; the test fails when they are refused or are not a compiling command.
+fn expect_task_in(
     words: [][]u8,
-    i: &mut usize,
-    rest: &mut List([]u8),
-) Taken {
-    if take_common_flag(flags, word, words, i, rest) == .Yes { return Taken.Yes }
-    if mode == .Check { return Taken.No }
-    take_build_flag(flags, mode, word, words, i, rest)
-}
-
-fn flag_value(flags: &mut Flags, word: []u8, name: []u8, words: [][]u8, i: &mut usize) ?[]u8 {
-    if word == name { return value_after(flags, words, i) }
-    if word.len > name.len and mem.starts_with(word, name) and word[name.len] == b'=' {
-        return Some(word.slice(name.len + 1, word.len) ?? "")
-    }
-    None
-}
-
-fn take_common_flag(
-    flags: &mut Flags,
-    word: []u8,
-    words: [][]u8,
-    i: &mut usize,
-    rest: &mut List([]u8),
-) Taken {
-    if take_switch_flag(flags, word) == .Yes { return Taken.Yes }
-    if flag_value(flags, word, "--error-format", words, i) is Some(v) {
-        take_error_format(flags, Some(v))
-    } else if flag_value(flags, word, "--stdlib", words, i) is Some(v) {
-        flags.stdlib = Some(v)
-    } else if flag_value(flags, word, "--features", words, i) is Some(v) {
-        take_features(flags, Some(v), rest)
-    } else if flag_value(flags, word, "--option", words, i) is Some(v) {
-        take_option(flags, Some(v), rest)
-    } else if flags.fault is Some(_) {
-        return Taken.Yes
-    } else {
-        return Taken.No
-    }
-    Taken.Yes
-}
-
-fn take_switch_flag(flags: &mut Flags, word: []u8) Taken {
-    match word {
-        "--leak-check" => { flags.leak_check = Some(.On) },
-        "--leak-check=all" => { flags.leak_check = Some(.All) },
-        "--no-cache" => { flags.no_cache = Some(true) },
-        "--verify-cache" => { flags.verify_cache = true },
-        "--explain-cache" => { flags.explain_cache = true },
-        "--no-default-features" => { flags.no_default_features = true },
-        "--all-features" => { flags.all_features = true },
-        _ => return Taken.No,
-    }
-    Taken.Yes
-}
-
-fn take_build_flag(
-    flags: &mut Flags,
-    mode: Mode,
-    word: []u8,
-    words: [][]u8,
-    i: &mut usize,
-    rest: &mut List([]u8),
-) Taken {
-    if word == "-o" and (mode == .Build or mode == .Test) {
-        flags.output = value_after(flags, words, i)
-    } else if word == "--release" {
-        flags.release = true
-    } else if word == "-g" {
-        flags.debug = true
-    } else if level_of(word) is Some(level) {
-        flags.opt_level = Some(level)
-    } else if take_build_value_flag(flags, word, words, i, rest) == .Yes {
-        return Taken.Yes
-    } else {
-        return Taken.No
-    }
-    Taken.Yes
-}
-
-fn take_build_value_flag(
-    flags: &mut Flags,
-    word: []u8,
-    words: [][]u8,
-    i: &mut usize,
-    rest: &mut List([]u8),
-) Taken {
-    if word == "--profile" {
-        flags.profile = value_after(flags, words, i)
-    } else if flag_value(flags, word, "--backend", words, i) is Some(v) {
-        flags.backend = backend_named(flags, Some(v))
-    } else if flag_value(flags, word, "--debug-prefix-map", words, i) is Some(v) {
-        take_map(flags, Some(v), rest)
-    } else if flag_value(flags, word, "--link-arg", words, i) is Some(v) {
-        take_link_arg(flags, Some(v), rest)
-    } else if flags.fault is Some(_) {
-        return Taken.Yes
-    } else {
-        return Taken.No
-    }
-    Taken.Yes
-}
-
-// Pushes `word` before the trailing `tail` elements already in `rest`.
-fn insert_before_tail(rest: &mut List([]u8), tail: usize, word: []u8) bool {
-    if rest.push(word).is_err() { return false }
-    let items = rest.as_mut_slice()
-    if items.len > 0 {
-        var pos = items.len - 1
-        for _ in 0..tail {
-            if pos == 0 { break }
-            items[pos] = items[pos - 1]
-            pos -= 1
-        }
-        items[pos] = word
-    }
-    true
-}
-
-// Appends `word` before the last `tail` entries of `rest`, or sets a bad-value fault.
-fn push_rest(flags: &mut Flags, rest: &mut List([]u8), tail: usize, word: []u8) bool {
-    if insert_before_tail(rest, tail, word) { return true }
-    flags.fault = Some(.BadValue)
-    false
-}
-
-// Keeps the `FROM=TO` word of `--debug-prefix-map`, or sets a bad-value fault.
-fn take_map(flags: &mut Flags, text: ?[]u8, rest: &mut List([]u8)) void {
-    let Some(word) = text else { return }
-    if parse_rule(word) is None {
-        flags.fault = Some(.BadValue)
-        return
-    }
-    let tail = flags.link_args + flags.features + flags.options
-    if push_rest(flags, rest, tail, word) { flags.maps += 1 }
-}
-
-// Keeps one `--link-arg` word for the linker.
-fn take_link_arg(flags: &mut Flags, text: ?[]u8, rest: &mut List([]u8)) void {
-    let Some(word) = text else { return }
-    if push_rest(flags, rest, flags.features + flags.options, word) { flags.link_args += 1 }
-}
-
-// Splits comma-separated `--features` entries into `rest`.
-fn take_features(flags: &mut Flags, text: ?[]u8, rest: &mut List([]u8)) void {
-    let Some(word) = text else { return }
-    var start: usize = 0
-    while start <= word.len {
-        let tail_slice = word.slice(start, word.len) ?? break
-        let comma = mem.index_of(u8, tail_slice, b',')
-        let end = match comma {
-            Some(off) => start + off,
-            None => word.len,
-        }
-        let item = word.slice(start, end) ?? ""
-        if item.len > 0 {
-            if not push_rest(flags, rest, flags.options, item) { return }
-            flags.features += 1
-        }
-        let Some(off) = comma else { break }
-        start = start + off + 1
-    }
-}
-
-// Keeps one `--option NAME=VALUE` word in `rest`.
-fn take_option(flags: &mut Flags, text: ?[]u8, rest: &mut List([]u8)) void {
-    let Some(word) = text else { return }
-    if push_rest(flags, rest, 0, word) { flags.options += 1 }
-}
-
-// Parses `--error-format` (`human`, `short` or `json`), or sets a bad-value fault.
-fn take_error_format(flags: &mut Flags, text: ?[]u8) void {
-    let Some(name) = text else { return }
-    match name {
-        "human" => { flags.error_format = .Human },
-        "short" => { flags.error_format = .Short },
-        "json" => { flags.error_format = .Json },
-        _ => { flags.fault = Some(.BadValue) },
-    }
-}
-
-// The word after a flag, or a missing-value fault.
-fn value_after(flags: &mut Flags, words: [][]u8, i: &mut usize) ?[]u8 {
-    let Some(value) = words.get(*i) else {
-        flags.fault = Some(.MissingValue)
-        return None
-    }
-    *i += 1
-    Some(*value)
-}
-
-// The back end `text` names, or a bad-value fault.
-fn backend_named(flags: &mut Flags, text: ?[]u8) ?Backend {
-    let Some(name) = text else { return None }
-    let found = parse_backend(name)
-    if found is None { flags.fault = Some(.BadValue) }
-    found
-}
-
-fn fault(kind: FaultKind, command: []u8, word: []u8) Parsed {
-    Parsed.Fault(Fault { kind, command, word })
-}
-
-// The task of `words`, which must parse as one.
-fn task_of(words: [][]u8, rest: &mut List([]u8), label: []u8) testing.TestError!Task {
-    match parse(words, rest) {
-        .Task(task) => Ok(task),
-        _ => Err(testing.fail(label)),
-    }
-}
-
-// The kind of fault of `words`, which must be refused.
-fn fault_of(words: [][]u8, rest: &mut List([]u8), label: []u8) testing.TestError!Fault {
-    match parse(words, rest) {
-        .Fault(f) => Ok(f),
-        _ => Err(testing.fail(label)),
-    }
-}
-
-// Asserts that `words` is refused with `kind`.
-fn expect_fault(
-    words: [][]u8,
-    rest: &mut List([]u8),
-    kind: FaultKind,
-    label: []u8,
+    in_package: bool,
+    alloc: Allocator,
+    check: fn(&Task) bool,
 ) testing.TestError!void {
-    let f = fault_of(words, rest, label)?
-    testing.expect(f.kind == kind)
+    defer let parsed = accepted(words, alloc)?
+    let command = parsed.get().command ?? return Err(testing.fail("no command"))
+    defer var task_words = TaskWords.init(alloc)
+    let Ok(Some(task)) = task_of(&command, in_package, &mut task_words) else {
+        return Err(testing.fail("no task"))
+    }
+    testing.expect(check(&task))
 }
 
-test "check, build and run take a file; build takes -o; run takes arguments after --" (
-    alloc: Allocator,
-) {
-    var rest = List([]u8).init(alloc)
-    defer rest.deinit()
-    let check = task_of(&["charmc", "check", "a.charmi"], &mut rest, "check")?
-    testing.expect(check.mode == .Check and check.file == "a.charmi" and check.output is None)?
-    let build = task_of(&["charmc", "build", "-o", "out", "a.charmi"], &mut rest, "build")?
-    testing.expect(build.mode == .Build and build.output == Some("out"))?
-    let run = task_of(&["charmc", "run", "a.charmi", "--", "x", "-y"], &mut rest, "run")?
-    testing.expect(run.mode == .Run and run.args.len == 2 and run.args[1] == "-y")?
+// `expect_task_in` outside a package.
+fn expect_task(words: [][]u8, alloc: Allocator, check: fn(&Task) bool) testing.TestError!void {
+    expect_task_in(words, false, alloc, check)
 }
 
-test "--leak-check and --leak-check=all choose how a build checks leaks" (alloc: Allocator) {
-    var rest = List([]u8).init(alloc)
-    defer rest.deinit()
-    let plain = task_of(&["charmc", "build", "a.charmi"], &mut rest, "plain")?
-    testing.expect(plain.leak_check is None)?
-    let on = task_of(&["charmc", "run", "--leak-check", "a.charmi"], &mut rest, "on")?
-    testing.expect(on.leak_check == Some(LeakCheck.On))?
-    let all = task_of(&["charmc", "build", "a.charmi", "--leak-check=all"], &mut rest, "all")?
-    testing.expect(all.leak_check == Some(LeakCheck.All))?
-}
-
-test "--no-cache, --verify-cache and --explain-cache are switches of every command" (
-    alloc: Allocator,
-) {
-    var rest = List([]u8).init(alloc)
-    defer rest.deinit()
-    for command in ["check", "build", "run"] {
-        let plain = task_of(&["charmc", command, "a.charmi"], &mut rest, "plain")?
-        testing.expect(
-            not plain.explain_cache and not plain.verify_cache and plain.no_cache is None,
-        )?
-        let all = task_of(
-            &["charmc", command, "--explain-cache", "--verify-cache", "--no-cache", "a.charmi"],
-            &mut rest,
-            "all",
-        )?
-        testing.expect(all.explain_cache and all.verify_cache and all.no_cache == Some(true))?
+// The error `words` are refused with, written as `charmi` prints it.
+fn refusal(words: [][]u8, alloc: Allocator, out: &mut ListWriter) testing.TestError!cli.Kind {
+    match cli.try_parse_from(Charmi, alloc, words) {
+        Ok(parsed) => {
+            parsed.deinit()
+            Err(testing.fail("accepted"))
+        },
+        Err(e) => {
+            if e.write_to(dyn io.Writer(out)).is_err() { return Err(testing.fail("write")) }
+            Ok(e.kind)
+        },
     }
 }
 
-test "words the command line does not accept are faults that name them" (alloc: Allocator) {
-    var rest = List([]u8).init(alloc)
-    defer rest.deinit()
-    let unknown = fault_of(&["charmc", "frob"], &mut rest, "frob")?
-    testing.expect(unknown.kind == .UnknownCommand and unknown.word == "frob")?
-    let option = fault_of(&["charmc", "build", "--frob", "a.charmi"], &mut rest, "option")?
-    testing.expect(option.kind == .UnknownOption and option.command == "build")?
-    expect_fault(&["charmc", "check"], &mut rest, .MissingFile, "missing")?
-    let extra = fault_of(&["charmc", "check", "a", "b"], &mut rest, "extra")?
-    testing.expect(extra.kind == .ExtraFile and extra.word == "b")?
-    expect_fault(&["charmc", "build", "a.charmi", "-o"], &mut rest, .MissingValue, "value")?
+// Asserts that `words` are refused with `kind` and a message that holds `text`.
+fn expect_refused(
+    words: [][]u8,
+    kind: cli.Kind,
+    text: []u8,
+    alloc: Allocator,
+) testing.TestError!void {
+    defer var out = ListWriter.init(alloc)
+    testing.expect(refusal(words, alloc, &mut out)? == kind)?
+    testing.expect(mem.index_of_slice(u8, out.bytes(), text) is Some(_))
 }
 
-test "cache takes dir, stats or clean [--dry-run] and nothing else" (alloc: Allocator) {
-    var rest = List([]u8).init(alloc)
-    defer rest.deinit()
-    testing.expect(parse(&["charmi", "cache", "dir"], &mut rest) is .Cache(.Dir))?
-    testing.expect(parse(&["charmi", "cache", "stats"], &mut rest) is .Cache(.Stats))?
-    testing.expect(parse(&["charmi", "cache", "clean"], &mut rest) is .Cache(.Clean))?
-    testing.expect(
-        parse(&["charmi", "cache", "clean", "--dry-run"], &mut rest) is .Cache(.CleanDryRun),
+test "check, build and run take a file; build takes -o; run takes its arguments after --" (
+    alloc: Allocator,
+) {
+    expect_task(
+        &["charmi", "check", "a.charmi"],
+        alloc,
+        fn (t: &Task) bool {
+            t.mode == .Check and t.file == "a.charmi" and t.output is None
+        },
     )?
-    let refused = [
-        (&["charmi", "cache"], FaultKind.MissingFile),
-        (&["charmi", "cache", "frob"], FaultKind.UnknownCommand),
-        (&["charmi", "cache", "dir", "--dry-run"], FaultKind.UnknownOption),
-        (&["charmi", "cache", "dir", "extra"], FaultKind.ExtraFile),
-    ]
-    for (words, kind) in refused { expect_fault(words, &mut rest, kind, "cache fault")? }
+    expect_task(
+        &["charmi", "build", "-o", "out", "a.charmi"],
+        alloc,
+        fn (t: &Task) bool {
+            t.mode == .Build and t.output == Some("out")
+        },
+    )?
+    expect_task(
+        &["charmi", "run", "a.charmi", "--", "x", "-y"],
+        alloc,
+        fn (t: &Task) bool {
+            t.mode == .Run and t.args.len == 2 and t.args[1] == "-y"
+        },
+    )?
+    expect_task(
+        &["charmi", "run", "--", "--help"],
+        alloc,
+        fn (t: &Task) bool {
+            t.file.len == 0 and t.args.len == 1 and t.args[0] == "--help"
+        },
+    )?
+    expect_task(
+        &["charmi", "test", "-o", "t", "dir"],
+        alloc,
+        fn (t: &Task) bool {
+            t.mode == .Test and t.file == "dir" and t.output == Some("t")
+        },
+    )?
 }
 
-test "help and version need no file" (alloc: Allocator) {
-    var rest = List([]u8).init(alloc)
-    defer rest.deinit()
-    testing.expect(parse(&["charmc"], &mut rest) is .Help)?
-    testing.expect(parse(&["charmc", "version"], &mut rest) is .Version)?
-    testing.expect(parse(&["charmc", "--help"], &mut rest) is .Help)?
+test "in a package an omitted FILE is the package's directory" (alloc: Allocator) {
+    expect_task_in(&["charmi", "build"], true, alloc, fn (t: &Task) bool { t.file == "." })?
+}
+
+test "--leak-check, and --leak-check=all, choose how a build checks leaks" (alloc: Allocator) {
+    expect_task(
+        &["charmi", "build", "a.charmi"],
+        alloc,
+        fn (t: &Task) bool { t.leak_check is None },
+    )?
+    expect_task(
+        &["charmi", "run", "--leak-check", "a.charmi"],
+        alloc,
+        fn (t: &Task) bool {
+            t.leak_check == Some(LeakCheck.On) and t.file == "a.charmi"
+        },
+    )?
+    expect_task(
+        &["charmi", "build", "a.charmi", "--leak-check=all"],
+        alloc,
+        fn (t: &Task) bool {
+            t.leak_check == Some(LeakCheck.All)
+        },
+    )?
+}
+
+test "--no-cache, --verify-cache and --explain-cache are switches of every compiling command" (
+    alloc: Allocator,
+) {
+    for command in ["check", "build", "run", "test"] {
+        expect_task(
+            &["charmi", command, "a.charmi"],
+            alloc,
+            fn (t: &Task) bool {
+                not t.explain_cache and not t.verify_cache and t.no_cache is None
+            },
+        )?
+        expect_task(
+            &["charmi", command, "--explain-cache", "--verify-cache", "--no-cache", "a.charmi"],
+            alloc,
+            fn (t: &Task) bool { t.explain_cache and t.verify_cache and t.no_cache == Some(true) },
+        )?
+    }
 }
 
 test "--release, --profile, -O levels and --backend are the build's flags" (alloc: Allocator) {
-    var rest = List([]u8).init(alloc)
-    defer rest.deinit()
-    let plain = task_of(&["charmc", "build", "a.charmi"], &mut rest, "plain")?
-    testing.expect(not plain.release and plain.profile is None)?
-    testing.expect(plain.opt_level is None and plain.backend is None)?
-    testing.expect(
-        task_of(&["charmc", "build", "--release", "a.charmi"], &mut rest, "release")?.release,
+    expect_task(
+        &["charmi", "build", "a.charmi"],
+        alloc,
+        fn (t: &Task) bool {
+            not t.release and t.profile is None and t.opt_level is None and t.backend is None
+        },
     )?
-    let named = task_of(
-        &["charmc", "run", "--profile", "small", "-O3", "a.charmi"],
-        &mut rest,
-        "named",
+    expect_task(
+        &["charmi", "build", "--release", "a.charmi"],
+        alloc,
+        fn (t: &Task) bool { t.release },
     )?
-    testing.expect(named.profile == Some("small") and named.opt_level == Some(OptLevel.O3))?
-    testing.expect(
-        task_of(
-            &["charmc", "build", "--backend", "llvm", "a.charmi"],
-            &mut rest,
-            "llvm",
-        )?.backend ==
-            Some(Backend.Llvm),
+    expect_task(
+        &["charmi", "run", "--profile", "small", "-O3", "a.charmi"],
+        alloc,
+        fn (t: &Task) bool {
+            t.profile == Some("small") and t.opt_level == Some(OptLevel.O3)
+        },
     )?
-    testing.expect(
-        task_of(
-            &["charmc", "build", "a.charmi", "--backend=native"],
-            &mut rest,
-            "native",
-        )?.backend ==
-            Some(Backend.Native),
+    expect_task(
+        &["charmi", "build", "-Os", "--backend", "llvm", "a.charmi"],
+        alloc,
+        fn (t: &Task) bool {
+            t.opt_level == Some(OptLevel.Os) and t.backend == Some(Backend.Llvm)
+        },
+    )?
+    expect_task(
+        &["charmi", "build", "-O", "0", "--backend=native", "a.charmi"],
+        alloc,
+        fn (t: &Task) bool {
+            t.opt_level == Some(OptLevel.O0) and t.backend == Some(Backend.Native)
+        },
     )?
 }
 
-test "a back end that does not exist, or a flag without its value, is a fault" (alloc: Allocator) {
-    var rest = List([]u8).init(alloc)
-    defer rest.deinit()
-    let bad = fault_of(
-        &["charmc", "build", "--backend", "cranelift", "a.charmi"],
-        &mut rest,
-        "bad",
-    )?
-    testing.expect(bad.kind == .BadValue and bad.word == "--backend")?
-    expect_fault(&["charmc", "build", "--backend=x", "a.charmi"], &mut rest, .BadValue, "bad_eq")?
-    expect_fault(&["charmc", "run", "a.charmi", "--profile"], &mut rest, .MissingValue, "missing")?
-    expect_fault(&["charmc", "check", "-O2", "a.charmi"], &mut rest, .UnknownOption, "check")?
-}
-
-test "-g and --debug-prefix-map are build flags; a map needs FROM=TO" (alloc: Allocator) {
-    var rest = List([]u8).init(alloc)
-    defer rest.deinit()
+test "-g, --debug-prefix-map and --link-arg are build flags, kept in order" (alloc: Allocator) {
     let words = [
-        "charmc",
+        "charmi",
         "run",
         "-g",
         "--debug-prefix-map=/a=/b",
+        "--link-arg=-L/a",
         "a.charmi",
         "--debug-prefix-map",
         "/c=/d",
+        "--link-arg",
+        "-lfoo",
         "--",
         "x",
     ]
-    let task = task_of(&words, &mut rest, "maps")?
-    testing.expect(task.debug and task.debug_maps.len == 2)?
-    let first = task.debug_maps.get(0) ?? return Err(testing.fail("first"))
-    let second = task.debug_maps.get(1) ?? return Err(testing.fail("second"))
-    testing.expect(*first == "/a=/b" and *second == "/c=/d")?
-    testing.expect(task.args.len == 1 and task.args[0] == "x")?
-    let plain = task_of(&["charmc", "build", "a.charmi"], &mut rest, "plain")?
-    testing.expect(not plain.debug and plain.debug_maps.len == 0)?
-    expect_fault(
-        &["charmc", "build", "--debug-prefix-map=/a", "a.charmi"],
-        &mut rest,
-        .BadValue,
-        "bad",
-    )?
-    expect_fault(&["charmc", "check", "-g", "a.charmi"], &mut rest, .UnknownOption, "check")?
+    expect_task(&words, alloc, fn (t: &Task) bool {
+        t.debug and
+            t.debug_maps.len == 2 and
+            t.debug_maps[0] == "/a=/b" and
+            t.debug_maps[1] == "/c=/d" and
+            t.link_args.len == 2 and
+            t.link_args[0] == "-L/a" and
+            t.link_args[1] == "-lfoo" and
+            t.args.len == 1
+    })?
 }
 
-test "--link-arg forwards linker words in order even when mixed with --debug-prefix-map" (
+test "--error-format, --stdlib, features and options are flags of every compiling command" (
     alloc: Allocator,
 ) {
-    var rest = List([]u8).init(alloc)
-    defer rest.deinit()
     let words = [
-        "charmc",
-        "build",
-        "--link-arg=-L/a",
-        "--debug-prefix-map=/x=/y",
-        "--link-arg",
-        "-lfoo",
+        "charmi",
+        "check",
+        "--error-format=short",
+        "--stdlib",
+        "std",
+        "--features",
+        "tls,fast",
+        "--features=gc",
+        "--no-default-features",
+        "--all-features",
+        "--option",
+        "rounds=5",
         "a.charmi",
     ]
-    let task = task_of(&words, &mut rest, "link_args")?
-    testing.expect(task.debug_maps.len == 1 and task.debug_maps[0] == "/x=/y")?
-    testing.expect(task.link_args.len == 2)?
-    let first = task.link_args.get(0) ?? return Err(testing.fail("first"))
-    let second = task.link_args.get(1) ?? return Err(testing.fail("second"))
-    testing.expect(*first == "-L/a" and *second == "-lfoo")?
-    expect_fault(
-        &["charmc", "check", "--link-arg=-lfoo", "a.charmi"],
-        &mut rest,
-        .UnknownOption,
-        "check",
-    )?
+    expect_task(&words, alloc, fn (t: &Task) bool {
+        t.error_format == .Short and
+            t.stdlib == Some("std") and
+            t.no_default_features and
+            t.all_features and
+            t.features.len == 3 and
+            t.features[0] == "tls" and
+            t.features[2] == "gc" and
+            t.options.len == 1 and
+            t.options[0] == "rounds=5"
+    })?
 }
 
-test "--error-format accepts human, short and json on every command" (alloc: Allocator) {
-    var rest = List([]u8).init(alloc)
-    defer rest.deinit()
-    let short = task_of(
-        &["charmc", "check", "--error-format=short", "a.charmi"],
-        &mut rest,
-        "short",
+test "a word the command line does not accept is refused with what it expected" (alloc: Allocator) {
+    expect_refused(&["charmi", "frob"], .UnknownCommand, "unknown command `frob`", alloc)?
+    expect_refused(&["charmi", "buld"], .UnknownCommand, "(did you mean `build`?)", alloc)?
+    expect_refused(&["charmi", "build", "--frob", "a"], .Unknown, "unknown option `--frob`", alloc)?
+    expect_refused(
+        &["charmi", "build", "--relase"],
+        .Unknown,
+        "(did you mean `--release`?)",
+        alloc,
     )?
-    testing.expect(short.error_format == .Short)?
-    let json = task_of(
-        &["charmc", "build", "--error-format", "json", "a.charmi"],
-        &mut rest,
-        "json",
-    )?
-    testing.expect(json.error_format == .Json)?
-    expect_fault(
-        &["charmc", "check", "--error-format=xml", "a.charmi"],
-        &mut rest,
+    expect_refused(&["charmi", "check", "a", "b"], .Unexpected, "unexpected argument `b`", alloc)?
+    expect_refused(&["charmi", "run", "a", "b"], .Unexpected, "go after `--`", alloc)?
+    expect_refused(&["charmi", "build", "a", "-o"], .MissingValue, "`-o` needs a value", alloc)?
+    expect_refused(&["charmi", "check", "-O2", "a"], .Unknown, "unknown option `-O`", alloc)?
+    expect_refused(&["charmi", "check", "-g", "a"], .Unknown, "unknown option `-g`", alloc)?
+    expect_refused(&["charmi", "build", "-O4"], .BadValue, "must be 0, 1, 2, 3 or s", alloc)?
+    expect_refused(
+        &["charmi", "build", "--backend", "cranelift"],
         .BadValue,
-        "bad",
+        "must be one of: native, llvm",
+        alloc,
     )?
-}
-
-test "parse_for_project defaults omitted FILE to `.` and parses package flags" (alloc: Allocator) {
-    var rest = List([]u8).init(alloc)
-    defer rest.deinit()
-    testing.expect(parse_for_project(&["charmc", "check"], &mut rest, false) is .Fault(_))?
-    let parsed = parse_for_project(
-        &[
-            "charmc",
-            "build",
-            "--stdlib",
-            "std",
-            "--features",
-            "tls,fast",
-            "--no-default-features",
-            "--all-features",
-            "--option",
-            "rounds=5",
-            "--link-arg=-lfoo",
-            "-o",
-            "out",
-        ],
-        &mut rest,
-        true,
-    )
-    let .Task(task) = parsed else { return Err(testing.fail("task")) }
-    testing.expect_eq([]u8, ".", task.file)?
-    testing.expect(task.stdlib == Some("std") and task.output == Some("out"))?
-    testing.expect(task.no_default_features and task.all_features)?
-    testing.expect(
-        task.features.len == 2 and task.features[0] == "tls" and task.features[1] == "fast",
+    expect_refused(
+        &["charmi", "check", "--error-format=xml"],
+        .BadValue,
+        "human, short, json",
+        alloc,
     )?
-    testing.expect(task.options.len == 1 and task.options[0] == "rounds=5")?
-    testing.expect(task.link_args.len == 1 and task.link_args[0] == "-lfoo")?
+    expect_refused(
+        &["charmi", "build", "--debug-prefix-map=/a"],
+        .BadValue,
+        "must be FROM=TO",
+        alloc,
+    )?
+    expect_refused(&["charmi", "build", "--leak-check=some"], .BadValue, "off, on, all", alloc)?
+    expect_refused(
+        &["charmi", "bindgen", "--link", "-lz", "h.h"],
+        .BadValue,
+        "not a linker flag",
+        alloc,
+    )?
+    expect_refused(&["charmi", "cache"], .MissingCommand, "dir, stats, clean", alloc)?
+    expect_refused(&["charmi", "cache", "dir", "--dry-run"], .Unknown, "`--dry-run`", alloc)?
+    expect_refused(&["charmi", "dump-syntax"], .Required, "`<file>` is required", alloc)?
 }
 
-test "doc takes a target and its flags, and refuses an unknown flag" (alloc: Allocator) {
-    defer var rest = List([]u8).init(alloc)
-    let .Doc(args) = parse(&["charmi", "doc", "std", "--private"], &mut rest) else {
-        return Err(testing.fail("expected Doc"))
-    }
-    testing.expect(args.target == "std" and args.private and not args.open)?
-    let bad = fault_of(&["charmi", "doc", "--html"], &mut rest, "expected a fault")?
-    testing.expect(bad.kind == .UnknownOption and bad.command == "doc" and bad.word == "--html")?
-}
-
-test "dump-syntax parses one file and refuses missing or extra files" (alloc: Allocator) {
-    defer var rest = List([]u8).init(alloc)
-    let ok = parse(&["charmc", "dump-syntax", "src/a.charmi"], &mut rest)
-    let .DumpSyntax(path) = ok else { return Err(testing.fail("expected DumpSyntax")) }
-    testing.expect_eq([]u8, "src/a.charmi", path)?
-    let .Fault(mf) = parse(&["charmc", "dump-syntax"], &mut rest) else {
-        return Err(testing.fail("expected MissingFile"))
-    }
-    testing.expect(mf.kind == .MissingFile)?
-    let .Fault(ef) = parse(&["charmc", "dump-syntax", "a.charmi", "b.charmi"], &mut rest) else {
-        return Err(testing.fail("expected ExtraFile"))
-    }
-    testing.expect(ef.kind == .ExtraFile)?
-}
-
-test "pkg hands its words to the package commands" (alloc: Allocator) {
-    var rest = List([]u8).init(alloc)
-    defer rest.deinit()
-    testing.expect(parse(&["charmi", "pkg", "fetch", "--locked"], &mut rest) is .Pkg)?
-    testing.expect(parse(&["charmi", "pkg"], &mut rest) is .Pkg)?
-}
-
-test "--help or -h among a command's options asks for the help text, except after --" (
+test "--help and -h ask for the help of the command they follow, but not after --" (
     alloc: Allocator,
 ) {
-    var rest = List([]u8).init(alloc)
-    defer rest.deinit()
-    for command in ["fmt", "lint", "doc", "lsp", "cache", "check", "dump-syntax"] {
-        testing.expect(parse(&["charmi", command, "--help"], &mut rest) is .Help)?
+    for command in [
+        "check",
+        "build",
+        "run",
+        "test",
+        "fmt",
+        "lint",
+        "doc",
+        "bindgen",
+        "pkg",
+        "code",
+        "lsp",
+        "cache",
+        "dump-syntax",
+        "help",
+        "version",
+    ] {
+        defer var out = ListWriter.init(alloc)
+        testing.expect(refusal(&["charmi", command, "--help"], alloc, &mut out)? == .Help)?
+        testing.expect(refusal(&["charmi", command, "-h"], alloc, &mut out)? == .Help)?
     }
-    testing.expect(parse(&["charmi", "fmt", "-h"], &mut rest) is .Help)?
-    testing.expect(parse(&["charmi", "run", "a.charmi", "--", "--help"], &mut rest) is .Task(_))?
+    defer var out = ListWriter.init(alloc)
+    testing.expect(refusal(&["charmi", "--help"], alloc, &mut out)? == .Help)?
+    testing.expect(refusal(&["charmi", "pkg", "add", "--help"], alloc, &mut out)? == .Help)?
+    expect_task(
+        &["charmi", "run", "a.charmi", "--", "--help"],
+        alloc,
+        fn (t: &Task) bool {
+            t.args.len == 1 and t.args[0] == "--help"
+        },
+    )?
+}
+
+test "the help of a command lists its own flags and its groups'" (alloc: Allocator) {
+    defer var out = ListWriter.init(alloc)
+    cli.write_help(Charmi, "charmi", dyn io.Writer(&mut out))?
+    for word in ["check", "build", "dump-syntax", "--version"] {
+        testing.expect(mem.index_of_slice(u8, out.bytes(), word) is Some(_))?
+    }
+    defer var build = ListWriter.init(alloc)
+    cli.write_help(Build, "charmi build", dyn io.Writer(&mut build))?
+    for word in [
+        "-O, --opt-level <LEVEL>",
+        "--leak-check[=",
+        "--error-format",
+        "--no-cache",
+        "-o, --output",
+    ] {
+        testing.expect(mem.index_of_slice(u8, build.bytes(), word) is Some(_))?
+    }
+}
+
+test "version, --version and -V ask for the version; help takes a command" (alloc: Allocator) {
+    defer let version = accepted(&["charmi", "version"], alloc)?
+    testing.expect(version.get().command is Some(.Version))?
+    for flag in ["--version", "-V"] {
+        defer let flagged = accepted(&["charmi", flag], alloc)?
+        testing.expect(flagged.get().version and flagged.get().command is None)?
+    }
+    // `std.cli` answers `help CMD..` with the help of CMD..
+    defer var out = ListWriter.init(alloc)
+    testing.expect(refusal(&["charmi", "help", "pkg", "add"], alloc, &mut out)? == .Help)?
+}
+
+test "the other commands take their own options" (alloc: Allocator) {
+    defer let f = accepted(
+        &["charmi", "fmt", "--check", "a.charmi", "-", "--error-format=short"],
+        alloc,
+    )?
+    let Some(.Fmt(fc)) = f.get().command else { return Err(testing.fail("not fmt")) }
+    testing.expect(
+        fc.check and fc.error_format == .Short and fc.paths.len == 2 and fc.paths[1] == "-",
+    )?
+    defer let c = accepted(&["charmi", "code", "rename", "a", "b", "--dry-run"], alloc)?
+    let Some(.Code(cc)) = c.get().command else { return Err(testing.fail("not code")) }
+    testing.expect(cc.words.len == 4 and cc.words[3] == "--dry-run")?
+    defer let d = accepted(&["charmi", "doc", "std", "--private", "-o", "site"], alloc)?
+    let Some(.Doc(dc)) = d.get().command else { return Err(testing.fail("not doc")) }
+    testing.expect(dc.target == Some("std") and dc.private and dc.output == Some("site"))?
+    let bindgen = [
+        "charmi",
+        "bindgen",
+        "h.h",
+        "--clang-arg",
+        "-I/x",
+        "--allow",
+        "f.*",
+        "--pub",
+        "--link",
+        "z",
+    ]
+    defer let b = accepted(&bindgen, alloc)?
+    let Some(.Bindgen(bc)) = b.get().command else { return Err(testing.fail("not bindgen")) }
+    testing.expect(
+        bc.header == "h.h" and
+            bc.clang_arg.len == 1 and
+            bc.clang_arg[0] == "-I/x" and
+            bc.public and
+            bc.allow.len == 1,
+    )?
+    defer let k = accepted(&["charmi", "cache", "clean", "--dry-run"], alloc)?
+    let Some(.Cache(kc)) = k.get().command else { return Err(testing.fail("not cache")) }
+    let .Clean(clean) = kc.verb else { return Err(testing.fail("not clean")) }
+    testing.expect(clean.dry_run)?
 }

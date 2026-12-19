@@ -8,6 +8,13 @@
 // reads LLVM's disassembly of the bitcode (`opt -S`, which verifies it first) for the flag, the
 // check or the definition the rule asks for, or its absence.
 
+import backend.dwarf.abbrevs
+import backend.dwarf.model.Config
+import backend.dwarf.model.PrefixRule
+import backend.dwarf.model.TypeDebug
+import backend.dwarf.model.TypeShape
+import backend.dwarf.table.Table
+import backend.llvm.bc.metadata.DebugUnit
 import backend.llvm.fixture.Fixture
 import backend.llvm.lower.func.LoweredFn
 import backend.llvm.lower.session.Options
@@ -460,23 +467,77 @@ test "the trap routine calls write with the target's size_t" (env: &Env, dir: Te
     ])
 }
 
-test "debug information is refused as not implemented, not silently left out" (alloc: Allocator) {
+test "with -g each placed function has its subprogram, positions and variables, which LLVM verifies" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
     defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    let tools = Tools.find(env, alloc)? ?? return testing.skip("no LLVM tools")
+    defer tools.deinit()
     defer var fx = Fixture.read(&kit, CALLS, .X86_64Linux)?
+    fx.place(&ctx, CALLEE, "src/calls.charmi", 1, 40)?
+    fx.place(&ctx, CALLEE + 1, "src/calls.charmi", 6, 40)?
     let types = fx.types()
     let layouts = fx.layouts(&types)
     let s = fx.session(&types, &layouts, Options { level: .O0, debug: true })
-    let ctx = kit.ctx()
-    let refused = match lowered_at(&ctx, &s, &fx.parsed.program, CALLEE) {
-        Ok(f) => {
-            f.deinit()
-            false
-        },
-        Err(_) => true,
+    defer var described = Table.init(alloc)
+    describe_u32_locals(&fx.parsed.program, &mut described)?
+    let rules = [PrefixRule { from: "/work", to: "/src" }]
+    let config = Config {
+        comp_dir: "/work",
+        primary: "src/calls.charmi",
+        producer: "test",
+        prefix_map: &rules,
+        stack_reg: 0,
+        debug: true,
     }
-    let reason = ctx.finish() ?? return Err(testing.fail("no reason was recorded"))
-    testing.expect(refused and reason.stop == .Unimplemented)?
-    testing.expect_eq([]u8, "llvm: debug information (-g)", reason.what)?
+    let unit = DebugUnit { config: &config, types: &described, optimized: false }
+    defer let bitcode = fx.debug_bitcode(&ctx, &s, &unit)?
+    defer var ir = List(u8).init(alloc)
+    opt_text(env, &dir, &tools, bitcode.as_slice(), "-O0", &mut ir)?
+    expect_checks(ir.as_slice(), &[
+        ("!llvm.dbg.cu = !{", true),
+        ("distinct !DICompileUnit(language: DW_LANG_C99, file: ", true),
+        ("!DIFile(filename: \"/src/src/calls.charmi\", directory: \"/src\")", true),
+        ("!DIFile(filename: \"calls.charmi\", directory: \"/src/src\")", true),
+        ("distinct !DISubprogram(name: \"callee\"", true),
+        ("distinct !DISubprogram(name: \"caller\"", true),
+        ("line: 6, type: ", true),
+        ("#dbg_declare(ptr", true),
+        ("!DILocalVariable(name: \"a\", arg: 1", true),
+        ("!DIBasicType(name: \"u32\", size: 32, encoding: DW_ATE_unsigned)", true),
+        ("!\"Debug Info Version\", i32 3}", true),
+        ("!\"Dwarf Version\", i32 5}", true),
+        ("linkageName:", false),
+        ("/work", false),
+    ])?
+    var msg = String.init(alloc)
+    defer msg.deinit()
+    let object = compile_shard(&ctx, bitcode.as_slice(), &s, &mut msg)?
+    object.deinit()
+    testing.expect_eq([]u8, "", msg.as_str().as_bytes())
+}
+
+// Describes the type of every local of `program`, each a `u32` here, as the driver describes them.
+fn describe_u32_locals(program: &Program, table: &mut Table) !void {
+    for index in 0..program.function_count() {
+        let f = program.function(index) ?? break
+        for local in f.locals().iter() {
+            table.define(
+                &TypeDebug {
+                    id: f.local(local).ty.raw(),
+                    name: "u32",
+                    size: 4,
+                    shape: TypeShape.Base(abbrevs.ATE_UNSIGNED),
+                    members: &[],
+                },
+            )?
+        }
+    }
+    Ok()
 }
 
 test "the start-up's operations are an entry without prologue, state words, a pc-relative symbol, cpuid and xgetbv" (

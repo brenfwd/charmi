@@ -1,0 +1,179 @@
+// std.cli: the parts that place words (`last`, `remainder`, `require_equals`, a command without
+// options), `try_parse_from`, `help CMD` and the headings of nested groups.
+
+import std.cli
+import std.cli.Argv
+import std.cli.Error
+import std.cli.Kind
+import std.cli.Parsed
+import std.cli.help.CommandPath
+import std.cli.try_parse
+import std.heap
+import std.io
+import std.json.write.ListWriter
+import std.mem
+import std.testing
+
+const Leak = enum { Off, On, All }
+
+const Run = struct {
+    @cli.arg("Check leaks", require_equals, missing = "on") pub leak_check: ?Leak,
+    @cli.arg("The file", positional) pub file: ?[]u8,
+    @cli.arg("The program's arguments", positional, last) pub args: [][]u8,
+}
+
+const Code = struct {
+    @cli.arg("Talk more", short = 'v') pub verbose: bool,
+    @cli.arg("The verb and its words", positional, remainder) pub words: [][]u8,
+}
+
+test "a `last` list takes the words after `--`, and only them" {
+    let given = Argv { words: &["run", "a.charmi", "--", "x", "--help"], env: &[] }
+    defer let a = testing.expect_ok(Parsed(Run), Error, try_parse(Run, &given, heap.page()))?
+    let args = a.get().args
+    testing.expect(a.get().file == Some("a.charmi") and args.len == 2 and args[1] == "--help")?
+    // no file: every word after `--` is still the list's
+    let bare = Argv { words: &["run", "--", "x"], env: &[] }
+    defer let b = testing.expect_ok(Parsed(Run), Error, try_parse(Run, &bare, heap.page()))?
+    testing.expect(b.get().file.is_none() and b.get().args.len == 1)?
+    // a word before `--` past the other positionals says where it belongs
+    let early = Argv { words: &["run", "a.charmi", "x"], env: &[] }
+    match try_parse(Run, &early, heap.page()) {
+        Ok(p) => {
+            p.deinit()
+            return Err(testing.fail("accepted"))
+        },
+        Err(e) => testing.expect(e.kind == Kind.Unexpected and e.why.len > 0)?,
+    }
+}
+
+test "`require_equals` takes a value only after `=`" {
+    let bare = Argv { words: &["run", "--leak-check", "a.charmi"], env: &[] }
+    defer let a = testing.expect_ok(Parsed(Run), Error, try_parse(Run, &bare, heap.page()))?
+    testing.expect(a.get().leak_check == Some(Leak.On) and a.get().file == Some("a.charmi"))?
+    let eq = Argv { words: &["run", "--leak-check=all"], env: &[] }
+    defer let b = testing.expect_ok(Parsed(Run), Error, try_parse(Run, &eq, heap.page()))?
+    testing.expect(b.get().leak_check == Some(Leak.All) and b.get().file.is_none())?
+}
+
+test "a `remainder` list takes every word from its first on, options too" {
+    let words = Argv { words: &["code", "-v", "rename", "-v", "--dry-run", "--help"], env: &[] }
+    defer let a = testing.expect_ok(Parsed(Code), Error, try_parse(Code, &words, heap.page()))?
+    let taken = a.get().words
+    testing.expect(
+        a.get().verbose and taken.len == 4 and taken[0] == "rename" and taken[3] == "--help",
+    )?
+    // before the list's first word an option is the command's
+    let help = Argv { words: &["code", "--help"], env: &[] }
+    match try_parse(Code, &help, heap.page()) {
+        Ok(p) => {
+            p.deinit()
+            return Err(testing.fail("accepted"))
+        },
+        Err(e) => testing.expect(e.kind == Kind.Help and e.exit_code() == 0)?,
+    }
+}
+
+@cli.arg("Show the statistics")
+const Stats = struct {
+    @cli.arg("As JSON") pub json: bool,
+}
+
+const Verb = enum { Dir, Stats(Stats) }
+
+const Cache = struct {
+    @cli.arg("What to do", subcommand) pub verb: Verb,
+}
+
+test "a command without options calls a word that starts with `-` an unknown option" {
+    match cli.try_parse_from(Cache, heap.page(), &["cache", "dir", "--dry-run"]) {
+        Ok(p) => {
+            p.deinit()
+            return Err(testing.fail("accepted"))
+        },
+        Err(e) => testing.expect(e.kind == Kind.Unknown and e.name == "--dry-run")?,
+    }
+    // after `--` it is an operand the command does not take
+    match cli.try_parse_from(Cache, heap.page(), &["cache", "dir", "--", "--dry-run"]) {
+        Ok(p) => {
+            p.deinit()
+            return Err(testing.fail("accepted"))
+        },
+        Err(e) => testing.expect(e.kind == Kind.Unexpected)?,
+    }
+}
+
+test "`try_parse_from` reads words with no environment" {
+    defer let a = testing.expect_ok(Parsed(Cache), Error, cli.try_parse_from(Cache, heap.page(), &[
+        "cache",
+        "stats",
+    ]))?
+    testing.expect(a.get().verb is Verb.Stats(_))
+}
+
+const ToolCommand = enum { Cache(Cache) }
+
+const Tool = struct {
+    @cli.arg("The part to use", subcommand) pub command: ToolCommand,
+}
+
+test "`help CMD` asks for the help of CMD" {
+    let argv = Argv { words: &["tool", "help", "cache", "stats"], env: &[] }
+    match try_parse(Tool, &argv, heap.page()) {
+        Ok(p) => {
+            p.deinit()
+            return Err(testing.fail("accepted"))
+        },
+        Err(e) => testing.expect(e.kind == Kind.Help)?,
+    }
+    defer var out = ListWriter.init(heap.page())
+    let _ = cli.help_of(Tool, Argv, &argv, 1, CommandPath.none(), true, dyn io.Writer(&mut out))
+    testing.expect(mem.starts_with(out.bytes(), "Show the statistics"))?
+    // the usage line names every command word on the way
+    testing.expect(
+        mem.index_of_slice(u8, out.bytes(), "usage: tool cache stats [OPTIONS]") is Some(_),
+    )
+}
+
+@cli.arg("Output")
+const OutFlags = struct {
+    @cli.arg("Talk more") pub verbose: bool,
+}
+
+const AllFlags = struct {
+    @cli.arg(flatten) pub out: OutFlags,
+}
+
+const Grouped = struct {
+    @cli.arg(flatten) pub all: AllFlags,
+}
+
+test "a group of groups only has no heading of its own" {
+    defer var out = ListWriter.init(heap.page())
+    let _ = cli.write_help(Grouped, "g", dyn io.Writer(&mut out))
+    let help = out.bytes()
+    testing.expect(
+        mem.index_of_slice(u8, help, "AllFlags") is None and
+            mem.index_of_slice(u8, help, "Output (also") is Some(_),
+    )
+}
+
+const Simple = enum {
+    /// Print the version
+    Version,
+    @cli.arg("Serve on standard input") Serve,
+}
+
+const SimpleTool = struct {
+    @cli.arg("The command", subcommand) pub command: Simple,
+}
+
+test "a command without options is described by its `@cli.arg` text or its doc comment" {
+    defer var out = ListWriter.init(heap.page())
+    let _ = cli.write_help(SimpleTool, "s", dyn io.Writer(&mut out))
+    let help = out.bytes()
+    testing.expect(
+        mem.index_of_slice(u8, help, "Print the version") is Some(_) and
+            mem.index_of_slice(u8, help, "Serve on standard input") is Some(_),
+    )
+}

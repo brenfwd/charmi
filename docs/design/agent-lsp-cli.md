@@ -15,7 +15,7 @@ grammar, one transaction engine for every write, and an optional daemon.
 ## Name and tree
 
 `charmi code VERB`.  `charmi lsp` stays the editor's stdio endpoint only.  Not `lsp`: half the tree is not LSP
-(transactions, undo, batch edits).  `charmi code --help` (or `charmi help code`) lists the verbs.
+(transactions, undo, batch edits).  `charmi code help` lists the verbs.
 
 The write commands live only under `code`: there is no top-level `charmi fix`, `charmi rename` or `charmi move`, and
 no `charmi fmt --fix`; each prints an error naming `charmi code ...` instead.  `check`, `fmt`, `doc`, `audit` and

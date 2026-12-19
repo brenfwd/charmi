@@ -28,6 +28,7 @@ import std.cli.tail
 import std.cli.type_spec
 import std.cli.value_type
 import std.cli.variant_list
+import std.cli.variant_spec
 import std.cli.variant_word
 // std.cli.hel
 import std.io
@@ -38,21 +39,51 @@ import std.time.Duration
 /// The column the help texts start at.
 const HELP_COLUMN: usize = 30
 
-/// The help of `T` (`prog` is the program's name, `path` the subcommand
-/// words that lead to `T`).
-pub(package) fn write_help(comptime T: type, prog: []u8, w: dyn io.Writer) IoError!void {
-    write_help_of(T, prog, "", w)
+/// The most command words a usage line names (`prog pkg add`: 2); deeper
+/// ones are left out.
+const MAX_COMMAND_DEPTH: usize = 8
+
+/// The command words that lead from the program to a subcommand (`pkg add`).
+pub(package) const CommandPath = struct {
+    words: [MAX_COMMAND_DEPTH][]u8,
+    len: usize,
+
+    /// The program itself.
+    pub(package) fn none() CommandPath { CommandPath { words: [""] ** MAX_COMMAND_DEPTH, len: 0 } }
+
+    /// This path and then `word`.
+    pub(package) fn then(self: &Self, word: []u8) CommandPath {
+        var next = *self
+        if next.len < next.words.len {
+            next.words[next.len] = word
+            next.len +%= 1
+        }
+        next
+    }
+
+    // ` pkg add`: each word after a space.
+    fn write(self: &Self, w: dyn io.Writer) IoError!void {
+        for (i, word) in self.words.enumerate() {
+            if i < self.len { w.print(" {}", word)? }
+        }
+        Ok()
+    }
 }
 
-// The help of `T`, the subcommand `sub` of `prog` ("" for the program).
+/// The help of `T` (`prog` is the program's name).
+pub(package) fn write_help(comptime T: type, prog: []u8, w: dyn io.Writer) IoError!void {
+    write_help_of(T, prog, &CommandPath.none(), w)
+}
+
+// The help of `T`, the subcommand `path` of `prog` (none for the program).
 pub(package) fn write_help_of(
     comptime T: type,
     prog: []u8,
-    sub: []u8,
+    path: &CommandPath,
     w: dyn io.Writer,
 ) IoError!void {
     if type_spec(T).help is Some(about) { w.print("{}\n\n", about)? }
-    usage_of(T, prog, sub, w)?
+    usage_of(T, prog, path, w)?
     comptime if T.kind_of == .Enum {
         put(w, "\nCommands:\n")?
         write_commands(T, w)?
@@ -126,12 +157,18 @@ fn has_subcommand_field(comptime T: type) bool {
 
 /// The usage line of `T`: `usage: prog [OPTIONS] <file> <COMMAND>`.
 pub(package) fn write_usage(comptime T: type, prog: []u8, w: dyn io.Writer) IoError!void {
-    usage_of(T, prog, "", w)
+    usage_of(T, prog, &CommandPath.none(), w)
 }
 
-pub(package) fn usage_of(comptime T: type, prog: []u8, sub: []u8, w: dyn io.Writer) IoError!void {
+// The usage line of `T`, the subcommand `path` of `prog`.
+pub(package) fn usage_of(
+    comptime T: type,
+    prog: []u8,
+    path: &CommandPath,
+    w: dyn io.Writer,
+) IoError!void {
     w.print("usage: {}", prog)?
-    if sub.len > 0 { w.print(" {}", sub)? }
+    path.write(w)?
     comptime if T.kind_of == .Enum {
         put(w, " <COMMAND>")?
     } else {
@@ -164,7 +201,8 @@ fn write_positional_usage(
     let optional = comptime {
         is_option_type(F) or spec(T, name).default.is_some() or is_list(F)
     }
-    put(w, if optional { " [" } else { " <" })?
+    // a `last` list's words follow `--`: `[-- args]...`
+    put(w, if spec(T, name).last { " [-- " } else if optional { " [" } else { " <" })?
     put_kebab(w, name)?
     put(w, if optional { "]" } else { ">" })?
     comptime if is_list(F) { put(w, "...")? }
@@ -413,7 +451,10 @@ fn write_option(
     var width: usize = 6 +% name.len
     comptime if not no_value(F, a) {
         let value = value_name(F, field, a)
-        comptime if a.missing is Some(_) {
+        comptime if a.require_equals {
+            w.print("[=<{}>]", value)?
+            width = width +% 5 +% value.len
+        } else if a.missing is Some(_) {
             w.print(" [<{}>]", value)?
             width = width +% 5 +% value.len
         } else {
@@ -446,6 +487,15 @@ fn upper(comptime name: []u8) []u8 {
 
 const UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
+// Whether the group `G` declares an option itself, not only groups.
+fn has_own_options(comptime G: type) bool {
+    var own = false
+    comptime for f in G.fields {
+        comptime if not spec(G, f.name).flatten { own = true }
+    }
+    own
+}
+
 // Each flattened group of `T` (in the command `R`) under its own heading
 // (its type's `@cli.arg` text, else its name), recursively.  The heading names
 // the group's qualified spelling unless `R` flattens the group's struct more
@@ -458,10 +508,13 @@ fn write_groups(
 ) IoError!void {
     comptime for f in T.fields {
         comptime if spec(T, f.name).flatten {
-            put(w, "\n")?
-            write_group_heading(R, T, prefix, f.name, f.ty, w)?
-            put(w, ":\n")?
-            write_options(R, f.ty, group_prefix(prefix, T, f.name), w)?
+            // a group of groups only (no option of its own) has no heading
+            comptime if has_own_options(f.ty) {
+                put(w, "\n")?
+                write_group_heading(R, T, prefix, f.name, f.ty, w)?
+                put(w, ":\n")?
+                write_options(R, f.ty, group_prefix(prefix, T, f.name), w)?
+            }
             write_groups(R, f.ty, group_prefix(prefix, T, f.name), w)?
         }
     }
@@ -510,11 +563,15 @@ fn write_commands(comptime E: type, w: dyn io.Writer) IoError!void {
     comptime for v in E.variants {
         put(w, "  ")?
         put(w, kebab_variant(variant_word(E, v.name)))?
-        comptime if v.has_payload {
-            comptime if type_spec(v.payload).help is Some(_) {
-                pad(w, 2 +% (comptime { kebab_variant(variant_word(E, v.name)).len }))?
-                put(w, comptime { type_spec(v.payload).help ?? "" })?
-            }
+        // the variant's `@cli.arg("..")`, else its command struct's, else its doc comment
+        let about = comptime {
+            var s = v.doc
+            comptime if v.has_payload { s = type_spec(v.payload).help ?? s }
+            variant_spec(E, v.name).help ?? s
+        }
+        if about.len > 0 {
+            pad(w, 2 +% (comptime { kebab_variant(variant_word(E, v.name)).len }))?
+            put(w, about)?
         }
         put(w, "\n")?
     }

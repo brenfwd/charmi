@@ -60,6 +60,3 @@ attribute on the declaration and never by name; it must be invisible (same resul
 Each is a named gap a program can reach today; the row names its message, files and owning directory.
 `charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
 
-- "a start-up intrinsic (10.1 rt, start) in the reference interpreter": not handled yet (intrinsic); owner: `interp`.
-- "an operating-system intrinsic in the reference interpreter": not handled yet (intrinsic); owner: `interp`.
-- "compile-time evaluation for a big-endian target": not handled yet (run); owner: `interp`.

@@ -51,8 +51,10 @@ Done (files in this directory):
   the driver builds and runs an enum `match` program (`driver/build/compile_test.charmi`).
 
 Left:
-- Constant-name patterns in `check.charmi` report "unimplemented".  String patterns are done (`Pat.Bytes`, a
-  `Guard` on `==` in `compile.charmi`; fixture `body/fixtures/string_patterns`).
+- String patterns are done (`Pat.Bytes`, a `Guard` on `==` in `compile.charmi`; fixture
+  `body/fixtures/string_patterns`); constant-name patterns are done.  `null` matches the `None` of a
+  nullable pointer; a type form where a value pattern is expected is S0001 (fixture
+  `body/fixtures/pattern_form_rejects`).
 - A type annotation on a `let` pattern reports "unimplemented".  `else |err|` on a result binds the error
   (`site.charmi`, `else_part`); on another pattern `else |other|` binds the whole value that did not match.
 - Building an enum value with a payload (`Shape.Circle(2)`) stops a driver build with an internal error, with or
@@ -64,5 +66,5 @@ Left:
 Each is a named gap a program can reach today; the row names its message, files and owning directory.
 `charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
 
-- "this form of pattern": not handled yet (check); owner: `sema/pattern`.
+- "this form of pattern": not handled yet (check, the callee of a call pattern); owner: `sema/pattern`.
 - "this kind of pattern in a match": not handled yet (compile); owner: `sema/pattern`.

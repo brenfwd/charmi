@@ -48,7 +48,10 @@ Done (modules `identity`, `written`, `uses`, `literal`, `coerce`; `body/closure_
   `closure` is `None`) once per closure: it calls the closure's function on an empty closure value.  The
   closure function keeps one calling convention (the closure first), as rustc's closure shims do for a closure
   reified to a function pointer.  Lowering needs nothing new: it lowers every body of the tree, and a body
-  with no closure takes no closure parameter.  Fixture `closure_fn_values`.
+  with no closure takes no closure parameter.  The thunk passes the closure's one value (a `Zst`
+  constant), so a closure made in another function gets a thunk of this tree (`sema.closure.thunk`), and
+  a computed operand is kept as a statement before it.  Fixtures `closure_fn_values`,
+  `closure_fn_computed`.
 - The closure shapes are `checked`'s result: `Check.closures` and `Check.captures` (flat rows keyed by the
   closure's type, so that the result stays a `ValueCodec` value that is saved and fingerprinted), collected by
   `Cx.define_nominal`.  `type_of_decl` of a closure type reads the check of its owner (the nearest declaration
@@ -70,9 +73,6 @@ Done (modules `identity`, `written`, `uses`, `literal`, `coerce`; `body/closure_
 
 Left, each a named stop or missing form:
 
-- A closure without captures as a `fn` value stops as not implemented only when its literal is in another
-  tree (a closure returned from another function) or its operand is computed (a call): the thunk needs the
-  literal's body in this tree and an operand with no effect to drop.
 - `@thread_spawn` closure arguments (C0005, B0101 notes naming the called function), T0109: need `comptime` and
   `generic` calls of `comptime F: fn(..)` parameters; nothing reads the attribute.
 - Closures passed to a `comptime F` parameter, `impl fn(..) R` results, `return` and `?` with an inferred
@@ -86,7 +86,5 @@ Left, each a named stop or missing form:
 Each is a named gap a program can reach today; the row names its message, files and owning directory.
 `charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
 
-- "a closure made in another function as a `fn` value": not handled yet (coerce); owner: `sema/closure`.
-- "a computed closure without captures as a `fn` value": not handled yet (coerce); owner: `sema/closure`.
 - "a type with more than 64 compile-time expressions": not handled yet (written); owner: `sema/closure`.
 - "types that name a compile-time parameter": not handled yet (written); owner: `sema/closure`.
