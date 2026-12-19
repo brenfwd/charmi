@@ -1,0 +1,256 @@
+// analysis.borrow.rounds: whether a borrow indexed by a loop counter takes a new element on every
+// round of the loop, so the loan it made on the previous round does not conflict with it (4.4:
+// `for x in &mut xs` borrows only that round's element).
+//
+// Exports, each imported by name: `fresh_each_round`.
+//
+// A borrow instruction `at` of a place `base[k]..` is fresh each round when `k` is a copy of a
+// counter `c` that only grows, and every way from `at` back to `at` first steps `c` and then copies
+// it into `k` again.  A step is `c = c + 1` (a checked add, which cannot wrap); any other write of
+// `c` met on the way back (an outer loop that starts the counter again) makes the round not fresh.  Neither `c` nor `k` may be borrowed, so nothing writes them through a
+// reference, and when the element is reached through a pointer (`(*p)[k]`), a write of the
+// pointer's local on the way back makes the round not fresh too.
+
+import base.bitset.BitSet
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.ids.BlockId
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.Inst
+import cir.types.Types
+import std.collections.List
+
+import analysis.borrow.loans.Loans
+
+/// What the walk from the borrow back to it has seen since it left the borrow.
+const Seen = enum(u8) {
+    /// Nothing that changes the index.
+    Nothing,
+    /// The counter stepped up, and the index was not copied from it since.
+    Stepped,
+    /// The counter was started again, or the pointer the element is reached through was written:
+    /// the index may come back to a value it had.
+    Reset,
+}
+
+const SEEN_STATES: usize = 3
+
+/// One instruction's effect on the index of the borrow.
+const Effect = enum {
+    Unchanged,
+    Step,
+    Copy,
+    Reset,
+}
+
+/// The locals the borrow's place depends on.
+const Index = struct {
+    /// The local the index step reads.
+    copy: LocalId,
+    /// The counter `copy` is a copy of.
+    counter: LocalId,
+    /// The local the place starts from, when a pointer is followed before the index step.
+    moving_base: ?LocalId,
+}
+
+/// True when the borrow `at` of `place` takes an element no earlier round of its loop took.
+pub fn fresh_each_round(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    loans: &Loans,
+    at: InstId,
+    place: PlaceId,
+) Stop!bool {
+    let index = index_of(function, loans, place) ?? return Ok(false)
+    let start = block_of(function, at) ?? return Ok(false)
+    every_way_back_steps(ctx, function, types, &index, at, start)
+}
+
+// The counted index of `place`: its first `Index(k)` step whose `k` is a copy of a counter.
+fn index_of(function: &Function, loans: &Loans, place: PlaceId) ?Index {
+    let found = function.place(place)
+    var through_pointer = false
+    for step in found.path {
+        match step {
+            .Deref => { through_pointer = true },
+            .Index(copy) => {
+                let counter = copied_from(function, copy) ?? continue
+                if loans.of_local(copy).len > 0 or loans.of_local(counter).len > 0 { continue }
+                let moving_base = if through_pointer { Some(found.local) } else { None }
+                return Some(Index { copy, counter, moving_base })
+            },
+            _ => {},
+        }
+    }
+    None
+}
+
+// The local every write of `copy` copies whole, when there is one.
+fn copied_from(function: &Function, copy: LocalId) ?LocalId {
+    var source: ?LocalId = None
+    for id in function.insts().iter() {
+        let inst = function.inst(id)
+        let dst = inst.dst() ?? continue
+        if function.place(dst).local != copy { continue }
+        let from = whole_copy(function, &inst) ?? return None
+        if source is Some(seen) and seen != from { return None }
+        source = Some(from)
+    }
+    source
+}
+
+// The local `inst` copies whole into a whole local: an `Assign` of a copy, or a cast that keeps
+// the value (to a range or a distinct type).
+fn whole_copy(function: &Function, inst: &Inst) ?LocalId {
+    let (dst, src) = match *inst {
+        .Assign(v) => (v.dst, v.src),
+        .Cast(v) => {
+            if v.kind != .ToRange and v.kind != .Distinct { return None }
+            (v.dst, v.arg)
+        },
+        _ => return None,
+    }
+    if function.place(dst).path.len != 0 { return None }
+    let .Copy(from) = src else { return None }
+    let read = function.place(from)
+    if read.path.len != 0 { return None }
+    Some(read.local)
+}
+
+// True when `inst` is `counter = counter + 1`.
+fn is_step(function: &Function, types: &Types, inst: &Inst, counter: LocalId) bool {
+    let .Binary(v) = *inst else { return false }
+    if v.op != .Add { return false }
+    if not is_whole(function, v.dst, counter) { return false }
+    let .Copy(lhs) = v.lhs else { return false }
+    if not is_whole(function, lhs, counter) { return false }
+    let .Const(one) = v.rhs else { return false }
+    if types.pool.value_key(one) is .Int(int) { int.bits == 1 } else { false }
+}
+
+fn is_whole(function: &Function, place: PlaceId, local: LocalId) bool {
+    let found = function.place(place)
+    found.local == local and found.path.len == 0
+}
+
+// What `inst` does to the index of the borrow.
+fn effect(function: &Function, types: &Types, index: &Index, inst: &Inst) Effect {
+    let dst = inst.dst() ?? return .Unchanged
+    let local = function.place(dst).local
+    if local == index.counter {
+        return if is_step(function, types, inst, index.counter) { .Step } else { .Reset }
+    }
+    if local == index.copy { return .Copy }
+    if index.moving_base == Some(local) { return .Reset }
+    Effect.Unchanged
+}
+
+// The block holding instruction `at`.
+fn block_of(function: &Function, at: InstId) ?BlockId {
+    for block in function.blocks().iter() {
+        for id in function.block_insts(block).iter() {
+            if id == at { return Some(block) }
+        }
+    }
+    None
+}
+
+// One place of the walk: a block entered with what was seen on the way.
+const Visit = struct {
+    block: BlockId,
+    seen: Seen,
+}
+
+// What a scan of a block found.
+const Scan = enum {
+    /// The index was copied from a counter that stepped: this way ends well.
+    Fresh,
+    /// The borrow again, before the index changed for good.
+    Again,
+    /// The end of the block, with what was seen.
+    Left(Seen),
+}
+
+// The walk from just after `at` along every way: a way ends well where the index is copied from a
+// counter that stepped since `at`; the borrow is not fresh when a way reaches `at` again first.
+fn every_way_back_steps(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    index: &Index,
+    at: InstId,
+    start: BlockId,
+) Stop!bool {
+    let alloc = ctx.alloc()
+    let walk = Walk { function, types, index, at }
+    defer var visited = BitSet.init(alloc, (function.blocks().len as usize) * SEEN_STATES)?
+    defer var todo = List(Visit).init(alloc)
+    defer var targets = List(BlockId).init(alloc)
+    // The rest of the borrow's own block, then its successors.
+    let .Left(first) = walk.scan(start, Seen.Nothing, true) else { return Ok(true) }
+    try_targets(function, start, first, &mut targets, &mut todo)?
+    while todo.pop() is Some(visit) {
+        let key = (visit.block.raw() as usize) * SEEN_STATES + (visit.seen as usize)
+        if not visited.insert(key) { continue }
+        match walk.scan(visit.block, visit.seen, false) {
+            .Fresh => {},
+            .Again => return Ok(false),
+            .Left(seen) => try_targets(function, visit.block, seen, &mut targets, &mut todo)?,
+        }
+    }
+    Ok(true)
+}
+
+// What the walk reads.
+const Walk = struct {
+    function: &Function,
+    types: &Types,
+    index: &Index,
+    at: InstId,
+
+    // Scans `block` from its start, or from just after the borrow when `after_borrow`.
+    fn scan(self: &Walk, block: BlockId, entered: Seen, after_borrow: bool) Scan {
+        var seen = entered
+        var skipping = after_borrow
+        for id in self.function.block_insts(block).iter() {
+            if id == self.at {
+                if not skipping { return .Again }
+                skipping = false
+                continue
+            }
+            if skipping { continue }
+            let change = effect(self.function, self.types, self.index, &self.function.inst(id))
+            if seen_well(seen, change) { return .Fresh }
+            seen = advance(seen, change)
+        }
+        Scan.Left(seen)
+    }
+}
+
+// True when `change` copies a counter that stepped since the borrow into the index.
+fn seen_well(seen: Seen, change: Effect) bool { seen == .Stepped and change == .Copy }
+
+fn advance(seen: Seen, change: Effect) Seen {
+    match change {
+        .Reset => .Reset,
+        .Step => if seen == .Reset { .Reset } else { .Stepped },
+        .Copy | .Unchanged => seen,
+    }
+}
+
+fn try_targets(
+    function: &Function,
+    block: BlockId,
+    seen: Seen,
+    targets: &mut List(BlockId),
+    todo: &mut List(Visit),
+) Stop!void {
+    targets.clear()
+    function.terminator(block).targets(targets)?
+    for target in targets.as_slice() { todo.push(Visit { block: target, seen })? }
+    Ok()
+}

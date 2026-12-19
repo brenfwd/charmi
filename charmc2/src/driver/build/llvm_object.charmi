@@ -50,6 +50,7 @@ import driver.build.reuse.Reuse
 import project.manifest.OptLevel
 import sema.queries.host.Host
 import sema.query.db.Db
+import std.heap
 import std.mem
 import std.str.String
 import targets.target.Target
@@ -63,21 +64,54 @@ import types.mangle.Mangler
 const TARGET: Target = Target.init(.X86_64Linux)
 
 /// The ELF object of `functions` (each a global symbol, with its analyses' decisions in `facts`,
-/// from `llvm_analyses`) and `tables`, for x86-64 Linux, compiled by LLVM at `level` with the
-/// debug information `debug` asks for, in `out`.  `at` names the function being lowered, for a
-/// stop in it; `reuse` is where the shard's entry is.
+/// from `llvm_analyses`, in the order of `functions`) and `tables`, for x86-64 Linux, compiled by
+/// LLVM at `level` with the debug information `debug` asks for, in `out`.  `at` names the function
+/// being lowered, for a stop in it; `reuse` is where the shard's entry is.  The lowered module and
+/// `facts` are freed once the bitcode is written, before LLVM reads it: the three are the bulk of a
+/// large program's build, and LLVM's own module would come on top of them.
 pub fn llvm_program_object(
     db: &Db(Host),
     types: &Types,
     store: &Store,
     functions: []&Function,
-    facts: []Analyzed,
+    facts: List(Analyzed),
     tables: []TableDef,
     level: OptLevel,
     @noescape debug: &Debug,
     at: &mut ?ValueId,
     reuse: &Reuse,
     out: Allocator,
+) Stop!List(u8) {
+    let written = program_bitcode(
+        db,
+        types,
+        store,
+        functions,
+        facts.as_slice(),
+        tables,
+        debug,
+        at,
+        level,
+    )
+    facts.deinit()
+    defer let bitcode = written?
+    let options = Options { level: llvm_level(level), debug: debug.on }
+    object_of(db.ctx(), bitcode.as_slice(), options, level, reuse, out)
+}
+
+// The bitcode of the program's one shard: each of `functions` lowered with its `facts`, the
+// routine `fiber.switch` calls, the method tables of `tables`, and with `-g` the debug
+// information.  The shard is freed on return.
+fn program_bitcode(
+    db: &Db(Host),
+    types: &Types,
+    store: &Store,
+    functions: []&Function,
+    facts: []Analyzed,
+    tables: []TableDef,
+    @noescape debug: &Debug,
+    at: &mut ?ValueId,
+    level: OptLevel,
 ) Stop!List(u8) {
     let ctx = db.ctx()
     let alloc = ctx.alloc()
@@ -91,20 +125,23 @@ pub fn llvm_program_object(
         positions: &positions,
         options: Options { level: llvm_level(level), debug: debug.on },
     }
-    defer var shard = Shard.init(alloc)
+    // The shard keeps its own memory, so each function's lowering, in the job's scratch memory,
+    // is freed once the shard has absorbed it (`lower_all`).
+    defer var shard_memory = heap.Arena.init(heap.page())?
+    defer var shard = Shard.init(shard_memory.allocator())
     lower_all(ctx, &session, functions, facts, &mut shard, at)?
     shard.add_switch_routine(ctx, &session)?
     defer var program = Program.init(alloc)
     add_tables(db, functions, tables, &mut program)?
     if program.vtable_count() > 0 { shard.add_program_data(ctx, &session, &program)? }
-    if not debug.on { return object_of(ctx, &session, &mut shard, None, level, reuse, out) }
+    if not debug.on { return shard.write_bitcode(ctx, &session, SHARD) }
     defer var rules = List(PrefixRule).init(alloc)
     for word in debug.maps { if parse_rule(word) is Some(rule) { rules.push(rule)? } }
     let config = debug_config(true, debug.comp_dir, debug.primary, rules.as_slice())
     defer var described = Table.init(alloc)
     describe_locals(ctx, &Source { types, layouts: &layouts }, functions, &mut described)?
     let unit = DebugUnit { config: &config, types: &described, optimized: level != .O0 }
-    object_of(ctx, &session, &mut shard, Some(&unit), level, reuse, out)
+    shard.write_debug_bitcode(ctx, &session, SHARD, &unit)
 }
 
 // The types of the named locals of `functions` into `table`: the variables `-g` shows.
@@ -177,7 +214,8 @@ pub fn llvm_analyses(
 }
 
 // Lowers each function with its analyses' decisions (`facts`, in the order of `functions`) into
-// `shard`; `at` is the function being lowered.
+// `shard`, whose memory is not the job's; `at` is the function being lowered.  What lowering one
+// function allocates in the job's scratch memory is freed after it: the shard copies what it keeps.
 fn lower_all(
     ctx: &Ctx,
     session: &Session,
@@ -190,8 +228,11 @@ fn lower_all(
         let decided = facts.get(k)
             ?? return Err(ctx.bug("llvm object: a function without its analyses"))
         *at = Some(function.name)
+        let lowered_from = ctx.scratch.mark()
         let lowered = lower_function(ctx, session, function, &decided.proofs, &decided.defers)?
         shard.push(ctx, lowered)?
+        // Everything the lowering made is in the shard's memory now.
+        ctx.scratch.free_since(lowered_from)
     }
     *at = None
     Ok()
@@ -221,26 +262,21 @@ fn function_named(db: &Db(Host), functions: []&Function, target: FnRef) Stop!Val
     Err(db.ctx().bug("llvm object: a method table names a function the program lacks"))
 }
 
-// The shard compiled to an object, with the debug information of `debug`, copied into `out`; from
-// the cache when its entry is there.
+// The object of the shard whose bitcode is `bitcode`, compiled with `options`, copied into `out`;
+// from the cache when its entry is there.
 fn object_of(
     ctx: &Ctx,
-    session: &Session,
-    shard: &mut Shard,
-    debug: ?&DebugUnit,
+    @noescape bitcode: []u8,
+    options: Options,
     level: OptLevel,
     reuse: &Reuse,
     out: Allocator,
 ) Stop!List(u8) {
-    defer let bitcode = match debug {
-        Some(unit) => shard.write_debug_bitcode(ctx, session, SHARD, unit)?,
-        None => shard.write_bitcode(ctx, session, SHARD)?,
-    }
-    var entry = shard_entry(reuse, bitcode.as_slice(), level as u8, SHARD)?
+    var entry = shard_entry(reuse, bitcode, level as u8, SHARD)?
     defer entry.deinit()
     let Some(object) = found_shard(reuse, &entry, out)? else {
         reuse.miss(&entry)?
-        let made = compiled(ctx, session, bitcode.as_slice(), out)?
+        let made = compiled(ctx, bitcode, options, out)?
         let stored = kept_shard(reuse, &entry, made.as_slice())
         if stored is Err(stop) {
             made.deinit()
@@ -250,7 +286,7 @@ fn object_of(
     }
     if not reuse.verify { return Ok(object) }
     defer object.deinit()
-    let made = compiled(ctx, session, bitcode.as_slice(), out)?
+    let made = compiled(ctx, bitcode, options, out)?
     let compared = check_shard(reuse, &entry, object.as_slice(), made.as_slice())
     if compared is Err(stop) {
         made.deinit()
@@ -263,9 +299,9 @@ fn object_of(
 const SHARD: []u8 = "program"
 
 // The object LLVM makes of `bitcode`, in `out`.
-fn compiled(ctx: &Ctx, session: &Session, bitcode: []u8, out: Allocator) Stop!List(u8) {
+fn compiled(ctx: &Ctx, @noescape bitcode: []u8, options: Options, out: Allocator) Stop!List(u8) {
     defer var message = String.init(ctx.alloc())
-    defer let emitted = compile_shard(ctx, bitcode, session, &mut message)?
+    defer let emitted = compile_shard(ctx, bitcode, &TARGET, options, &mut message)?
     var object = List(u8).init(out)
     errdefer object.deinit()
     object.extend_from_slice(emitted.bytes.as_slice())?

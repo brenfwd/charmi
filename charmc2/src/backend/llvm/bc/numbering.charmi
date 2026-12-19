@@ -16,22 +16,23 @@ import backend.llvm.ir.module.Module
 import base.ctx.Ctx
 import base.stop.Stop
 import base.stop.fatal_bug
+import std.testing
+import types.kit.Kit
 
 /// The constants of one constant block, in the order they are written, and their numbers.
 pub const Consts = linear struct {
     /// The constants in writing order.
     pub order: List(ConstId),
-    // The number of each constant of the module in this block, or `None`.
-    numbers: List(?u32),
+    // The number of each constant in this block, by its id.  Sparse: a function's block holds a
+    // few of the module's constants, and a table as long as the module's would make writing a
+    // module quadratic in its functions.
+    numbers: Map(u32, u32),
     // The number the next constant gets.
     next: u32,
 
     /// An empty block whose first constant gets number `first`.
-    pub fn init(alloc: Allocator, m: &Module, first: u32) Stop!Consts {
-        var numbers = List(?u32).init(alloc)
-        errdefer numbers.deinit()
-        numbers.resize(m.const_count() as usize, None)?
-        Ok(Consts { order: List(ConstId).init(alloc), numbers, next: first })
+    pub fn init(alloc: Allocator, first: u32) Consts {
+        Consts { order: List(ConstId).init(alloc), numbers: Map(u32, u32).init(alloc), next: first }
     }
 
     /// Frees the block.
@@ -43,12 +44,15 @@ pub const Consts = linear struct {
 
     /// The number of constant `c` in this block, when it is in it.
     pub fn number(self: &Consts, c: ConstId) ?u32 {
-        let number = self.numbers.get(c.raw() as usize) ?? return None
-        *number
+        let number = self.numbers.get(&c.raw()) ?? return None
+        Some(*number)
     }
 
     /// The number after the block's last constant.
     pub fn end(self: &Consts) u32 { self.next }
+
+    // The constants the block keeps a number for.
+    pub(test) fn held(self: &Consts) usize { self.numbers.len() }
 
     /// Adds `c` and the constants it is made of, those not in `outer` or this block already.
     pub fn include(
@@ -65,7 +69,8 @@ pub const Consts = linear struct {
             if self.number(k) is Some(_) { continue }
             if outer is Some(o) and o.number(k) is Some(_) { continue }
             if expanded {
-                self.place(k)
+                _ = self.numbers.insert(k.raw(), self.next)?
+                self.next += 1
                 self.order.push(k)?
                 continue
             }
@@ -73,13 +78,6 @@ pub const Consts = linear struct {
             push_parts(ctx, m, k, &mut stack)?
         }
         Ok()
-    }
-
-    fn place(self: &mut Consts, k: ConstId) void {
-        if self.numbers.get_mut(k.raw() as usize) is Some(slot) {
-            *slot = Some(self.next)
-            self.next += 1
-        }
     }
 }
 
@@ -134,7 +132,7 @@ pub const Numbering = linear struct {
         var n: u32 = 0
         for g in variables.as_slice() { set(&mut globals, g, &mut n) }
         for g in functions.as_slice() { set(&mut globals, g, &mut n) }
-        var consts = Consts.init(alloc, m, n)?
+        var consts = Consts.init(alloc, n)
         errdefer consts.deinit()
         for g in variables.as_slice() {
             if m.global_info(ctx, g)?.init is Some(c) { consts.include(ctx, m, None, c)? }
@@ -169,4 +167,42 @@ pub const Numbering = linear struct {
 fn set(globals: &mut List(u32), g: GlobalId, n: &mut u32) void {
     if globals.get_mut(g.raw() as usize) is Some(slot) { *slot = *n }
     *n += 1
+}
+
+// A module with many constants, and the block of a function that uses one of them (twice); the
+// block, the constant it uses and one it does not.
+const MODULE_CONSTS: u32 = 1000
+const FIRST_NUMBER: u32 = 7
+const BYTE_BITS: u32 = 8
+const USED: usize = 500
+const UNUSED: usize = 3
+
+fn sparse_block(ctx: &Ctx, m: &mut Module) Stop!(Consts, ConstId, ConstId) {
+    let i8 = m.int(ctx, BYTE_BITS)?
+    defer var ids = List(ConstId).init(ctx.alloc())
+    for k in 0..MODULE_CONSTS { ids.push(m.const_int(ctx, i8, k as u128)?)? }
+    let used = *(ids.get(USED) ?? return Err(ctx.bug("numbering test: a missing constant")))
+    let unused = *(ids.get(UNUSED) ?? return Err(ctx.bug("numbering test: a missing constant")))
+    var block = Consts.init(ctx.alloc(), FIRST_NUMBER)
+    errdefer block.deinit()
+    block.include(ctx, m, None, used)?
+    block.include(ctx, m, None, used)?
+    Ok((block, used, unused))
+}
+
+test "a function's constant block holds the constants it uses, not a slot per module constant" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    var m = Module.init(alloc)
+    let got = sparse_block(&ctx, &mut m)
+    m.deinit()
+    _ = ctx.finish()
+    let (block, used, unused) = got?
+    defer block.deinit()
+    testing.expect_eq(?u32, Some(FIRST_NUMBER), block.number(used))?
+    testing.expect_eq(u32, FIRST_NUMBER + 1, block.end())?
+    testing.expect(block.number(unused) is None)?
+    testing.expect_eq(usize, 1, block.held())?
 }

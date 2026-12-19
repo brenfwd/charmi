@@ -88,6 +88,7 @@ import sema.query.decl.Stats
 import sema.query.engine.Engine
 import sema.wire.register.register
 import source.fsloader.FsLoader
+import source.loader.normalize
 import std.fs.File
 import std.fs.OpenOptions
 import std.heap
@@ -273,7 +274,8 @@ fn execute_package(env: &Env, task: &Task, alloc: Allocator, seen: &mut Observed
         Err(_) => return INTERNAL_ERROR,
     }
     defer arena.deinit()
-    let std_dir = Some(std_dir_of(env, task))
+    let Ok(std_dir_text) = std_dir_of(env, task, arena.allocator()) else { return INTERNAL_ERROR }
+    let std_dir: ?[]u8 = Some(std_dir_text.leak())
     let overrides = overrides_of(task)
     let prepared = match prepare_package(
         env,
@@ -344,9 +346,12 @@ fn build_dir_of(env: &Env, task: &Task, alloc: Allocator) List(u8) {
 }
 
 // The standard library directory: `--stdlib`, else `$CHARMI_STDLIB`, else the compiler's own copy
-// (`driver.build.stdlib`), whose virtual directory the loader serves.
-fn std_dir_of(env: &Env, task: &Task) []u8 {
-    choose_std_dir(task.stdlib, env.vars().get("CHARMI_STDLIB"))
+// (`driver.build.stdlib`), whose virtual directory the loader serves; with `.`, `..` and repeated
+// `/` resolved (`source.loader.normalize`), in `alloc`.  The directory is written into the path
+// of every standard library file a build keeps (trap messages, debug information, the cache key),
+// so two spellings of one directory, `charmc2/../std` and `std`, build the same bytes.
+fn std_dir_of(env: &Env, task: &Task, alloc: Allocator) AllocError!List(u8) {
+    normalize(alloc, choose_std_dir(task.stdlib, env.vars().get("CHARMI_STDLIB")))
 }
 
 /// The standard library directory given the `--stdlib` flag and the value of `$CHARMI_STDLIB`: the
@@ -398,6 +403,10 @@ fn run_with_std(
     alloc: Allocator,
     seen: &mut Observed,
 ) u8 {
+    // The file's spelling is in its modules' paths, as the standard library's is (`std_dir_of`).
+    let Ok(file_text) = normalize(alloc, file) else { return INTERNAL_ERROR }
+    defer file_text.deinit()
+    let file = file_text.as_slice()
     var own = [
         RootSpec {
             kind: .Own,
@@ -412,7 +421,9 @@ fn run_with_std(
     defer module_text.deinit()
     var modules = List(Start).init(alloc)
     defer modules.deinit()
-    let std_dir = std_dir_of(env, task)
+    let Ok(std_dir_text) = std_dir_of(env, task, alloc) else { return INTERNAL_ERROR }
+    defer std_dir_text.deinit()
+    let std_dir = std_dir_text.as_slice()
     own[1].dir = std_dir
     std_roots[0].dir = std_dir
     if autoload_starts(&mut module_text, &mut modules).is_err() { return INTERNAL_ERROR }
@@ -537,12 +548,13 @@ fn in_session(
     let surveying = env.vars().get("CHARMC_SURVEY")
     if surveying is None and open_store(env, task.cache_dir, task.no_cache, alloc) is Some(store) {
         defer store.deinit()
+        defer let std_dir = std_dir_of(env, task, alloc)?
         let key = table_key(
             env,
             task.cache_dir,
             inputs.settings,
             pkg_name,
-            std_dir_of(env, task),
+            std_dir.as_slice(),
             alloc,
         )
         let entries = Some(&store)
