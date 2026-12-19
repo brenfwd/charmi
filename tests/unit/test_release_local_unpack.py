@@ -4,8 +4,10 @@ directory name."""
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
+import re
 import sys
 import tarfile
 import tempfile
@@ -49,6 +51,49 @@ class UnpackTest(unittest.TestCase):
             self.assertTrue(release_local.TOOL_VERSION.fullmatch(good), good)
         for bad in ("../x", "1.0/../../y", "1.0?x=1", ""):
             self.assertFalse(release_local.TOOL_VERSION.fullmatch(bad), bad)
+
+
+class PinTest(unittest.TestCase):
+    """SA-03: a downloaded tool tarball is unpacked only when it hashes to its pin."""
+
+    def install(self, d: str, data: bytes, sha256: str) -> str:
+        runner = release_local.Runner.__new__(release_local.Runner)
+        runner.tools = os.path.join(d, "tools")
+        runner.temp = os.path.join(d, "temp")
+        os.makedirs(runner.temp, exist_ok=True)
+
+        def fetch(url: str, dest: str) -> None:
+            with open(dest, "wb") as f:
+                f.write(data)
+
+        runner.fetch = fetch
+        return runner.install_tarball("https://example.invalid/zig-1.tar.xz", "zig-1", sha256)
+
+    def test_a_tarball_that_is_not_the_pinned_one_is_not_unpacked(self):
+        with tempfile.TemporaryDirectory() as d:
+            good = os.path.join(d, "good.tar.xz")
+            make_tarball(good, [("zig-1/zig", b"bin")])
+            with open(good, "rb") as f:
+                data = f.read()
+            with self.assertRaises(SystemExit):
+                self.install(d, data + b"x", hashlib.sha256(data).hexdigest())
+            self.assertFalse(os.path.exists(os.path.join(d, "tools", "zig-1")))
+            out = self.install(d, data, hashlib.sha256(data).hexdigest())
+            self.assertEqual(os.listdir(out), ["zig"])
+
+    def test_an_unpinned_version_is_refused(self):
+        with self.assertRaises(SystemExit):
+            release_local.pinned_sha256("zig", "0.0.0-none", "x86_64-linux")
+
+    def test_release_yml_tool_versions_are_pinned_for_every_host(self):
+        with open(os.path.join(release_local.ROOT, release_local.WORKFLOW), encoding="utf-8") as f:
+            text = f.read()
+        for tool, var in (("zig", "ZIG_VERSION"), ("wasmtime", "WASMTIME_VERSION")):
+            m = re.search(rf'^\s*{var}: "([^"]+)"', text, re.M)
+            self.assertIsNotNone(m, var)
+            for host in ("x86_64-linux", "aarch64-linux", "x86_64-macos", "aarch64-macos"):
+                with self.subTest(tool=tool, host=host):
+                    self.assertRegex(release_local.pinned_sha256(tool, m.group(1), host), "^[0-9a-f]{64}$")
 
 
 if __name__ == "__main__":

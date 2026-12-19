@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 
+import stage1_cache
 from xcli.common import ROOT, exec_or_report, stale_source
 
 CHARMC_SLOT = os.path.join(ROOT, "tools", "coord", "charmc-slot")
@@ -50,10 +51,9 @@ def build_head_compiler(to_stderr: bool) -> None:
 def cached_compilers() -> list[str]:
     home = os.path.expanduser("~")
     wasm_head = os.environ.get("CHARMI_WASM_HEAD") or os.path.join(home, ".cache", "charmi-chain", "wasm-head")
-    stage1 = os.environ.get("CHARMI_WASM_STAGE1_CACHE") or os.path.join(home, ".cache", "charmi-chain", "wasm-stage1")
     found = glob.glob(os.path.join(wasm_head, "*", "charmc")) \
         + glob.glob(os.path.join(home, ".cache", "charmi-ci", "charmc-O2", "latest", "charmc")) \
-        + glob.glob(os.path.join(stage1, "*", "charmc"))
+        + stage1_cache.verified_compilers()
     return sorted(found, key=lambda p: -os.path.getmtime(p))
 
 

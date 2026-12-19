@@ -1,25 +1,29 @@
-// backend.dwarf.info: the debugging entries, abbreviations, strings and address ranges
-// (`.debug_info`, `.debug_abbrev`, `.debug_str`, `.debug_aranges`; DWARF 5, 3.1 and 7.5).
+// backend.dwarf.info: the debugging entries, strings and address ranges (`.debug_info`,
+// `.debug_str`, `.debug_aranges`; DWARF 5, 3.1 and 7.5), with the abbreviations of
+// `backend.dwarf.abbrevs`.
 //
 // Exports, each imported by name (`import backend.dwarf.info.write_info`): `write_info`.
 //
 // One compile unit for the object: the producer, the primary file, the build directory, the line
-// table and the range of the code section; its children are one subprogram per function with the
-// name, the range, the declaration's place and a frame base of the canonical frame address (the
-// native frames keep no fixed register for it).  Variables and types are not described yet.  The
-// language is `DW_LANG_C99`: Charmi has no registered code, and lldb parses the functions of a unit
-// only for a language it has a type system for (`DW_LANG_lo_user` left `break NAME` and `image
-// lookup -F` empty), gdb reads C expressions of integers and pointers right.
+// table and the range of the code section.  Its children are the described types
+// (`backend.dwarf.type_info`), then one subprogram per function with the name, the range, the
+// declaration's place and a frame base of the canonical frame address (the native frames keep no
+// fixed register for it), and under it the function's parameters and locals.  The language is
+// `DW_LANG_C99`: Charmi has no registered code, and lldb parses the functions of a unit only for a
+// language it has a type system for (`DW_LANG_lo_user` left `break NAME` and `image lookup -F`
+// empty), gdb reads C expressions of integers and pointers right.
 
+import backend.dwarf.abbrevs
 import backend.dwarf.files.Files
 import backend.dwarf.files.PRIMARY_FILE
 import backend.dwarf.model.Config
 import backend.dwarf.refs.Refs
+import backend.dwarf.strpool.Pool
 import backend.dwarf.table.Func
 import backend.dwarf.table.Table
+import backend.dwarf.type_info.TypeEntries
 import backend.dwarf.wire.pad_to_multiple
 import backend.dwarf.wire.patch_u32
-import backend.dwarf.wire.put_cstr
 import backend.dwarf.wire.put_u16
 import backend.dwarf.wire.put_u32
 import backend.dwarf.wire.put_u64
@@ -33,60 +37,11 @@ const VERSION: u16 = 5
 const UNIT_COMPILE: u8 = 1
 const ADDRESS_SIZE: u8 = 8
 const LANGUAGE: u16 = 0x000c
-// The abbreviation codes.
-const ABBREV_UNIT: u64 = 1
-const ABBREV_FUNCTION: u64 = 2
-const ABBREV_GENERATED: u64 = 3
-// Tags, attributes and forms (DWARF 5, 7.5.4 and 7.5.6).
-const TAG_COMPILE_UNIT: u64 = 0x11
-const TAG_SUBPROGRAM: u64 = 0x2e
-const AT_NAME: u64 = 0x03
-const AT_STMT_LIST: u64 = 0x10
-const AT_LOW_PC: u64 = 0x11
-const AT_HIGH_PC: u64 = 0x12
-const AT_LANGUAGE: u64 = 0x13
-const AT_COMP_DIR: u64 = 0x1b
-const AT_PRODUCER: u64 = 0x25
-const AT_DECL_COLUMN: u64 = 0x39
-const AT_DECL_FILE: u64 = 0x3a
-const AT_DECL_LINE: u64 = 0x3b
-const AT_EXTERNAL: u64 = 0x3f
-const AT_FRAME_BASE: u64 = 0x40
-const FORM_ADDR: u64 = 0x01
-const FORM_DATA2: u64 = 0x05
-const FORM_DATA8: u64 = 0x07
-const FORM_STRP: u64 = 0x0e
-const FORM_UDATA: u64 = 0x0f
-const FORM_SEC_OFFSET: u64 = 0x17
-const FORM_EXPRLOC: u64 = 0x18
-const FORM_FLAG_PRESENT: u64 = 0x19
 // `DW_OP_call_frame_cfa`.
 const OP_CALL_FRAME_CFA: u8 = 0x9c
-const CHILDREN_YES: u8 = 1
-const CHILDREN_NO: u8 = 0
 // `.debug_aranges`: its version, and the width its tuples are aligned to.
 const ARANGES_VERSION: u16 = 2
 const ARANGES_TUPLE_ALIGN: usize = 16
-
-// The strings of `.debug_str`, which are referred to before the section is in the object: the
-// section's size when it is appended, `base`, is known from the start.
-const Pool = struct {
-    text: List(u8),
-    base: u64,
-
-    // Frees the text.
-    fn free(self: Pool) void {
-        let Pool { text, base: _ } = self
-        text.deinit()
-    }
-
-    // Appends a reference to a new copy of `text`.
-    fn put(self: &mut Pool, out: &mut List(u8), refs: &mut Refs, text: []u8) Stop!void {
-        let at = self.text.len() as u64
-        put_cstr(&mut self.text, text)?
-        refs.put_offset(out, .DebugStr, self.base + at)
-    }
-}
 
 // What the entries are written from.
 const Unit = struct {
@@ -96,8 +51,8 @@ const Unit = struct {
     code_size: u64,
 }
 
-/// Writes the four sections for `table` into `obj`.  `file_of` gives each function's file number
-/// (`Files`) and `line_at` is the line table's offset in `.debug_line`.
+/// Writes the three sections and the abbreviations for `table` into `obj`.  `file_of` gives each
+/// function's file number (`Files`) and `line_at` is the line table's offset in `.debug_line`.
 pub fn write_info(
     ctx: &Ctx,
     config: &Config,
@@ -110,22 +65,26 @@ pub fn write_info(
 ) Stop!void {
     let alloc = ctx.alloc()
     var pool = Pool { text: List(u8).init(alloc), base: obj.section_size(.DebugStr) }
-    defer pool.free()
-    let abbrev_at = write_abbrevs(ctx, obj)?
+    defer pool.deinit()
+    let abbrev_at = abbrevs.write_abbrevs(ctx, obj)?
     var refs = Refs.init(alloc, relocate)
     defer refs.deinit()
     var out = List(u8).init(alloc)
     defer out.deinit()
+    var types = TypeEntries.init(alloc, table)?
+    defer types.deinit()
     let unit = Unit { config, files, line_at, code_size: obj.section_size(.Code) }
     header(&mut out, &mut refs, abbrev_at)?
     unit_entry(&unit, &mut pool, &mut out, &mut refs)?
+    types.write_types(table, &mut pool, &mut out, &mut refs)?
     var at: usize = 0
     for f in table.funcs.as_slice() {
         let file = *(file_of.get(at) ?? return Err(ctx.bug("info: a function without its file")))
         at += 1
-        subprogram(table, &f, file, &mut pool, &mut out, &mut refs)?
+        subprogram(table, &f, file, config.stack_reg, &mut types, &mut pool, &mut out, &mut refs)?
     }
     put_u8(&mut out, 0)?
+    types.patch(&mut out)
     patch_u32(&mut out, 0, (out.len() - LENGTH_FIELD_BYTES).truncate(u32))
     _ = obj.append(ctx, .DebugStr, pool.text.as_slice(), 1)?
     let base = obj.append(ctx, .DebugInfo, out.as_slice(), 1)?
@@ -146,7 +105,7 @@ fn header(out: &mut List(u8), refs: &mut Refs, abbrev_at: u64) Stop!void {
 
 // The compile unit's entry.
 fn unit_entry(unit: &Unit, pool: &mut Pool, out: &mut List(u8), refs: &mut Refs) Stop!void {
-    put_uleb(out, ABBREV_UNIT)?
+    put_uleb(out, abbrevs.ABBREV_UNIT)?
     pool.put(out, refs, unit.config.producer)?
     put_u16(out, LANGUAGE)?
     pool.put(out, refs, unit.files.path(PRIMARY_FILE as usize))?
@@ -156,17 +115,27 @@ fn unit_entry(unit: &Unit, pool: &mut Pool, out: &mut List(u8), refs: &mut Refs)
     put_u64(out, unit.code_size)
 }
 
-// One function's entry.
+// One function's entry, and under it its variables.
 fn subprogram(
     table: &Table,
     f: &Func,
     file: u32,
+    stack_reg: u16,
+    types: &mut TypeEntries,
     pool: &mut Pool,
     out: &mut List(u8),
     refs: &mut Refs,
 ) Stop!void {
     let located = f.file.len > 0
-    put_uleb(out, if located { ABBREV_FUNCTION } else { ABBREV_GENERATED })?
+    let with_vars = located and types.visible(table, f) > 0
+    let abbrev = if with_vars {
+        abbrevs.ABBREV_FUNCTION_VARS
+    } else if located {
+        abbrevs.ABBREV_FUNCTION
+    } else {
+        abbrevs.ABBREV_GENERATED
+    }
+    put_uleb(out, abbrev)?
     refs.put_code_address(out, f.code_at)?
     put_u64(out, f.size as u64)?
     put_uleb(out, 1)?
@@ -177,62 +146,8 @@ fn subprogram(
         put_uleb(out, f.line as u64)?
         put_uleb(out, f.col as u64)?
     }
+    if with_vars { types.write_variables(table, f, stack_reg, pool, out, refs)? }
     Ok()
-}
-
-// An attribute and its form.
-fn attribute(out: &mut List(u8), name: u64, form: u64) Stop!void {
-    put_uleb(out, name)?
-    put_uleb(out, form)
-}
-
-// The abbreviation of one entry: its code, tag and whether it has children; the caller lists the
-// attributes and ends it with `end_abbrev`.
-fn abbrev(out: &mut List(u8), code: u64, tag: u64, children: u8) Stop!void {
-    put_uleb(out, code)?
-    put_uleb(out, tag)?
-    put_u8(out, children)
-}
-
-fn end_abbrev(out: &mut List(u8)) Stop!void {
-    put_uleb(out, 0)?
-    put_uleb(out, 0)
-}
-
-// The attributes every subprogram has, from its range to its name.
-fn subprogram_attributes(out: &mut List(u8)) Stop!void {
-    attribute(out, AT_LOW_PC, FORM_ADDR)?
-    attribute(out, AT_HIGH_PC, FORM_DATA8)?
-    attribute(out, AT_FRAME_BASE, FORM_EXPRLOC)?
-    attribute(out, AT_NAME, FORM_STRP)
-}
-
-// Appends `.debug_abbrev`: the unit, a function with a place, a function without one.
-fn write_abbrevs(ctx: &Ctx, obj: &mut ObjectBuilder) Stop!u64 {
-    var out = List(u8).init(ctx.alloc())
-    defer out.deinit()
-    abbrev(&mut out, ABBREV_UNIT, TAG_COMPILE_UNIT, CHILDREN_YES)?
-    attribute(&mut out, AT_PRODUCER, FORM_STRP)?
-    attribute(&mut out, AT_LANGUAGE, FORM_DATA2)?
-    attribute(&mut out, AT_NAME, FORM_STRP)?
-    attribute(&mut out, AT_STMT_LIST, FORM_SEC_OFFSET)?
-    attribute(&mut out, AT_COMP_DIR, FORM_STRP)?
-    attribute(&mut out, AT_LOW_PC, FORM_ADDR)?
-    attribute(&mut out, AT_HIGH_PC, FORM_DATA8)?
-    end_abbrev(&mut out)?
-    abbrev(&mut out, ABBREV_FUNCTION, TAG_SUBPROGRAM, CHILDREN_NO)?
-    subprogram_attributes(&mut out)?
-    attribute(&mut out, AT_DECL_FILE, FORM_UDATA)?
-    attribute(&mut out, AT_DECL_LINE, FORM_UDATA)?
-    attribute(&mut out, AT_DECL_COLUMN, FORM_UDATA)?
-    attribute(&mut out, AT_EXTERNAL, FORM_FLAG_PRESENT)?
-    end_abbrev(&mut out)?
-    abbrev(&mut out, ABBREV_GENERATED, TAG_SUBPROGRAM, CHILDREN_NO)?
-    subprogram_attributes(&mut out)?
-    attribute(&mut out, AT_EXTERNAL, FORM_FLAG_PRESENT)?
-    end_abbrev(&mut out)?
-    put_uleb(&mut out, 0)?
-    obj.append(ctx, .DebugAbbrev, out.as_slice(), 1)
 }
 
 // Appends `.debug_aranges`: the code section as the range of the unit at `info_at`.
