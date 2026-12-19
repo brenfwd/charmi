@@ -182,11 +182,7 @@ fn place_value(@noescape cx: &mut Cx, at: Node, place: NodeId, want: Expect) Sto
         let borrow = borrow_of(cx, at, pointee, BorrowKind.Reserved, true)?
         return cx.convert(borrow, want)
     }
-    if reborrows_view(cx, place, want) {
-        let ty = cx.tree().ty(place)
-        let read = cx.node(ty, at, .Load(Load { place, mode: .Copy }))?
-        return cx.convert(read, want)
-    }
+    if reborrows_view(cx, place, want) { return cx.convert(reborrow_view(cx, at, place)?, want) }
     let read = load(cx, at, place)?
     cx.convert(read, want)
 }
@@ -540,11 +536,15 @@ fn sequence_field(
     cx.node(ptr_ty, at, .Convert(made))
 }
 
-// The length of the frozen slice `owner` when known at compile time: folding `E.variants.len`
-// keeps compile-time-only slices (`[]std.meta.Variant`) out of runtime CIR and lets types name it.
+// The length of `owner` when known at compile time: a constant array's, or a frozen slice's.  Folding
+// `E.variants.len` keeps compile-time-only slices (`[]std.meta.Variant`) out of runtime CIR and lets
+// types name it.
 fn constant_len(cx: &Cx, owner: NodeId) ?u64 {
     var node = owner
     while cx.tree().node(node) is .Temp(inner) { node = inner }
+    if cx.pool().type_key(cx.tree().ty(node)) is .Array(array) and rooted_at_static(cx, node) {
+        return Some(array.len)
+    }
     if cx.tree().node(node) is .Convert(widened) and widened.conv == .Cast(.ArrayToSlice) {
         if not (cx.tree().node(widened.operand) is .Const(_)) { return None }
         let .Ref(reference) = cx.pool().type_key(cx.tree().ty(widened.operand)) else { return None }
@@ -557,6 +557,19 @@ fn constant_len(cx: &Cx, owner: NodeId) ?u64 {
 }
 
 // The constant `len` of type `usize`.
+// Whether `place` is a constant, a static or a field of one: its array length (in its type) is
+// then a constant with no read to keep (`ROWS.len` for a `comptime N: usize` argument, 3 "Arrays").
+fn rooted_at_static(cx: &Cx, place: NodeId) bool {
+    var at = place
+    loop {
+        match cx.tree().node(at) {
+            .Const(_) | .Static(_) => return true,
+            .Field(f) => { at = f.base },
+            _ => return false,
+        }
+    }
+}
+
 fn constant_usize(@noescape cx: &mut Cx, at: Node, len: u64) Stop!NodeId {
     let host = cx.host()
     let key = ValueKey.Int(IntValue { ty: USIZE, bits: len as u128 })
@@ -1139,6 +1152,13 @@ pub fn raw_address(@noescape cx: &mut Cx, at: Node, operand: Node, mutable: bool
     if mutable and not require_mutable(cx, at, place, .Address(true))? { return cx.error_node(at) }
     let ptr_ty = cx.pool().ptr_to(ty, mutable)?
     cx.node(ptr_ty, at, .RawAddr(RawAddr { place, mutable }))
+}
+
+/// A fresh view of what the `[]mut T` or `dyn` view at `place` sees, for a call or a method
+/// receiver: it borrows the place for its own use and leaves the view where it was, so it is
+/// allowed behind a reference, where a move is not (4.4 "Two-phase call borrows").
+pub fn reborrow_view(@noescape cx: &mut Cx, at: Node, place: NodeId) Stop!NodeId {
+    cx.node(cx.tree().ty(place), at, .Load(Load { place, mode: .Copy }))
 }
 
 /// A read of `place`, attributed to `at`: a copy for a copyable type, else a move, which must be
