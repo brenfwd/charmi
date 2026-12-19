@@ -32,7 +32,6 @@
 // (a `Self` receiver).  The cast `&x as *T` is `raw_address` of `x`: an address, no loan.
 
 import base.stop.Stop
-import base.sym.Sym
 import cir.inst.BorrowKind
 import diag.diagnostic.formatted_message
 import index.entry.Vis
@@ -56,6 +55,7 @@ import sema.body.code_ops.span_position
 import sema.body.foreach.called
 import sema.body.generic_call.frozen_slice
 import sema.body.literal.array_ref
+import sema.body.literal.field_name
 import sema.body.literal.field_type_path
 import sema.body.literal.is_union
 import sema.body.literal.token_symbol
@@ -71,6 +71,7 @@ import sema.body.reflect.reflect_value
 import sema.body.region.leaf_value
 import sema.body.typevalue.is_type_operand
 import sema.body.typevalue.type_value
+import sema.body.words.FieldName
 import sema.body.words.Report
 import sema.body.words.bytes_slice_node
 import sema.body.words.const_node
@@ -121,13 +122,6 @@ import types.key.USIZE
 import types.key.ValueId
 import types.key.ValueKey
 
-/// A field's name as written: the token that stands for it in diagnostics, its text and its symbol.
-pub const FieldName = struct {
-    pub tok: Tok,
-    pub text: []u8,
-    pub sym: Sym,
-}
-
 /// What a field expression gives: storage, or a value that has none (`xs.len`, `xs.ptr`).
 pub const Projected = enum {
     Place(NodeId),
@@ -147,7 +141,9 @@ pub fn field_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     if module_value(cx, at, want)? is Some(value) { return Ok(value) }
     if reflect_value(cx, at, want)? is Some(value) { return Ok(value) }
     if error_set_value(cx, at, want)? is Some(value) { return Ok(value) }
-    if type_base(cx, at)? is Some((ty, name)) { return type_member(cx, at, ty, name, want) }
+    if type_base(cx, at)? is Some((ty, name)) {
+        return type_member(cx, at, ty, field_name(cx, name)?, want)
+    }
     if field_type_value(cx, at, want)? is Some(value) { return Ok(value) }
     match field_of(cx, at, .Read)? {
         .Place(place) => place_value(cx, at, place, want),
@@ -166,7 +162,7 @@ fn error_set_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!?NodeId {
     while cx.pool().type_key(ty) is .Option(inner) { ty = inner }
     let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(None) }
     if nominal.kind != .ErrorSet { return Ok(None) }
-    Ok(Some(type_member(cx, at, ty, tok, want)?))
+    Ok(Some(type_member(cx, at, ty, field_name(cx, tok)?, want)?))
 }
 
 // A dotted type path (`parse.Error`, `Lexer.next.Error`) read as a `type` value.
@@ -221,7 +217,7 @@ pub fn field_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId 
     if module_value(cx, at, Expect.infer())? is Some(value) { return temp(cx, at, value) }
     if reflect_value(cx, at, Expect.stored())? is Some(value) { return temp(cx, at, value) }
     if type_base(cx, at)? is Some((ty, name)) {
-        let value = type_member(cx, at, ty, name, Expect.infer())?
+        let value = type_member(cx, at, ty, field_name(cx, name)?, Expect.infer())?
         return temp(cx, at, value)
     }
     match field_of(cx, at, access)? {
@@ -259,6 +255,16 @@ fn field_of(@noescape cx: &mut Cx, at: Node, access: Access) Stop!Projected {
 // The file of a `Span`: empty text, as `line` and `col` read 0, until spans are placed in their files.
 fn span_file(@noescape cx: &mut Cx, at: Node) Stop!NodeId { bytes_slice_node(cx, at, "") }
 
+// The constant a place holds: a constant, or a temporary of one (a type written as a value,
+// `type` in `type.size`, which is reflected now rather than when compile-time code runs).
+fn constant_of(cx: &Cx, place: NodeId) ?ValueId {
+    match cx.tree().node(place) {
+        .Const(c) => Some(c.value),
+        .Temp(held) => if cx.tree().node(held) is .Const(c) { Some(c.value) } else { None },
+        _ => None,
+    }
+}
+
 // `Boxed(T).VALUE_AT`: a member of the type a call made.  Its value when the type is known or can
 // be computed; in a definition check, where the type stands for any, an unknown value.
 fn type_value_member(
@@ -268,8 +274,8 @@ fn type_value_member(
     base: NodeId,
     name: FieldName,
 ) Stop!?NodeId {
-    let value = if cx.tree().node(base) is .Const(c) {
-        Some(c.value)
+    let value = if constant_of(cx, base) is Some(known) {
+        Some(known)
     } else if cx.mode().is_template() {
         return Ok(Some(cx.unknown_node(at)?))
     } else if cx.in_region() or
@@ -284,10 +290,10 @@ fn type_value_member(
     }
     let Some(known) = value else { return Ok(Some(cx.error_node(at)?)) }
     let .Type(ty) = cx.pool().value_key(known) else { return Ok(None) }
-    if reflect_member(cx, at, ty, name.tok, Expect.infer())? is Some(value) {
+    if reflect_member(cx, at, ty, name, Expect.infer())? is Some(value) {
         return Ok(Some(value))
     }
-    Ok(Some(type_member(cx, at, ty, name.tok, Expect.infer())?))
+    Ok(Some(type_member(cx, at, ty, name, Expect.infer())?))
 }
 
 pub fn named_field(

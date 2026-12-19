@@ -18,6 +18,7 @@ import sema.body.block.type_of
 import sema.body.builtin_calls.frozen_text
 import sema.body.code_ops.op_call
 import sema.body.generic_args.names_a_type
+import sema.body.literal.field_name
 import sema.body.literal.token_symbol
 import sema.body.method.is_builtin_type_call
 import sema.body.method.is_type_function_call
@@ -33,9 +34,11 @@ import sema.body.reflect_rows.variants_of
 import sema.body.region.leaf_value
 import sema.body.runtime.report_runtime_value
 import sema.body.scalars.plain_string
+import sema.body.words.FieldName
 import sema.closure.identity.call_shape
 import sema.closure.identity.is_closure_type
 import sema.consteval.frozen.freeze_text
+import sema.consteval.reflect.holds_compile_time
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.queries.items.field_chain_syms
@@ -53,7 +56,6 @@ import sema.tt.ids.NodeId
 import sema.tt.node.Const
 import sema.tyexpr.declared.declared_type
 import sema.tyexpr.names.primitive
-import syntax.token.Tok
 import syntax.tree.Node
 import syntax.view.FieldView
 import types.facts.DistinctShape
@@ -87,7 +89,7 @@ pub fn reflect_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!?NodeId
         (view.base() ?? return Ok(None), view.name())
     }
     let Some(ty) = known_type(cx, base)? else { return Ok(None) }
-    reflect_member(cx, at, ty, name, want)
+    reflect_member(cx, at, ty, field_name(cx, name)?, want)
 }
 
 /// Lowers `base.<member>` on a dynamic `type` value inside compile-time code to `HostBuiltin.Reflect`.
@@ -135,12 +137,12 @@ pub fn reflect_member(
     @noescape cx: &mut Cx,
     at: Node,
     ty: TypeId,
-    name: Tok,
+    name: FieldName,
     want: Expect,
 ) Stop!?NodeId {
     if ty == ERROR { return Ok(Some(cx.error_node(at)?)) }
-    if has_associated(cx, ty, name)? { return Ok(None) }
-    let member = cx.source().syntax.token_text(name)
+    if has_associated(cx, ty, name.sym)? { return Ok(None) }
+    let member = name.text
     // A type parameter's layout and integer limits are known per instance: the definition check treats
     // them as opaque (6.2).
     if (is_per_instance(member) or
@@ -151,13 +153,17 @@ pub fn reflect_member(
         cx.pool().type_key(ty) is .Param(_) {
         return Ok(Some(cx.unknown_node(at)?))
     }
-    if (member == "size" or member == "align") and
-        *cx.db().get(LayoutOf, QueryType.from(ty))? is .Endless {
+    // A compile-time-only type (`type.size`) has no layout: no such member (N0004, 3.2).
+    let sized = member == "size" or member == "align"
+    if sized and holds_compile_time(cx.db(), ty)? { return Ok(None) }
+    if sized and *cx.db().get(LayoutOf, QueryType.from(ty))? is .Endless {
         return Ok(Some(cx.error_node(at)?))
     }
     let Some(value) = member_value(cx, ty, member)? else { return Ok(None) }
+    // A tuple of compile-time values (`(Tokens,)`) is never laid out, so it is never endless.
     if member == "fields" and
         has_fields(cx, ty) and
+        not holds_compile_time(cx.db(), ty)? and
         *cx.db().get(LayoutOf, QueryType.from(ty))? is .Endless {
         return Ok(Some(cx.error_node(at)?))
     }
@@ -251,7 +257,7 @@ fn query_of(@noescape cx: &mut Cx, ty: TypeId, callee: Node, args: []Node) Stop!
     let which = cx.source().syntax.token_text(name)
     let has = which == "has"
     if args.len != 1 or not (has or which == "satisfies") { return Ok(None) }
-    if has_associated(cx, ty, name)? { return Ok(None) }
+    if has_associated(cx, ty, token_symbol(cx, name)?)? { return Ok(None) }
     Ok(Some(Asked { ty, arg: args[0], has }))
 }
 
@@ -478,11 +484,11 @@ fn row_type(@noescape cx: &mut Cx, at: Node) Stop!?TypeId {
 }
 
 // Whether `ty` has an associated item or variant named `name`: it wins over a reflection member (3.2).
-fn has_associated(@noescape cx: &mut Cx, ty: TypeId, name: Tok) Stop!bool {
+fn has_associated(@noescape cx: &mut Cx, ty: TypeId, name: Sym) Stop!bool {
     if cx.pool().type_key(ty) is .Nominal(_) {
         let found = cx.member(MemberKey {
             ty,
-            name: token_symbol(cx, name)?,
+            name,
             on_type: true,
             called: false
         })?
@@ -532,21 +538,34 @@ fn secret_no_format(@noescape cx: &mut Cx, ty: TypeId) Stop!?Typed {
     Ok(Some(Typed { ty: host.pool.slice_of(U8, false)?, value }))
 }
 
+// `T.fields` or `T.variants` (`rows`), or, for a type that has none: no such member (N0004, 3.2)
+// in a value written for this type (`const A = i32.fields`); no rows in a `comptime` block or loop
+// that walks them (`comptime for f in u8.fields`, `comptime { u8.fields.len }`), and in an instance
+// of a generic item, whose code after a `comptime if .. { return }` on the kind is checked for
+// every `T`.
+fn rows_or_none(@noescape cx: &mut Cx, rows: ?Typed, row: []u8) Stop!?Typed {
+    if rows is Some(_) { return Ok(rows) }
+    let walked = cx.in_region() or cx.comptime_blocks > 0
+    if cx.item() is .Decl(_) and not walked { return Ok(None) }
+    no_rows(cx, row)
+}
+
+// `T.size` (`size`) or `T.align`: the layout's; `None` for a type without one, a compile-time-only
+// type (`type.size`) included.
+fn layout_member(@noescape cx: &mut Cx, ty: TypeId, size: bool) Stop!?Typed {
+    if holds_compile_time(cx.db(), ty)? { return Ok(None) }
+    let Sized.Fits(layout) = *cx.db().get(LayoutOf, QueryType.from(ty))? else { return Ok(None) }
+    let bytes = if size { layout.size as u128 } else { layout.align as u128 }
+    Ok(Some(number(cx, USIZE, bytes)?))
+}
+
 // The constant the member `name` of `ty` is, or `None` when it is not one answered here.
 fn member_value(@noescape cx: &mut Cx, ty: TypeId, name: []u8) Stop!?Typed {
     if name == "NO_FORMAT" { return secret_no_format(cx, ty) }
     if name == "name" { return Ok(Some(name_of(cx, ty)?)) }
     if name == "kind_of" { return kind_of(cx, ty) }
-    if name == "fields" {
-        return if fields_of(cx, ty)? is Some(rows) { Ok(Some(rows)) } else { no_rows(cx, "Field") }
-    }
-    if name == "variants" {
-        return if variants_of(cx, ty)? is Some(rows) {
-            Ok(Some(rows))
-        } else {
-            no_rows(cx, "Variant")
-        }
-    }
+    if name == "fields" { return rows_or_none(cx, fields_of(cx, ty)?, "Field") }
+    if name == "variants" { return rows_or_none(cx, variants_of(cx, ty)?, "Variant") }
     if name == "decls" { return decls_of(cx, ty) }
     if name == "params" or name == "result" { return fn_member(cx, ty, name) }
     if name == "private_fields" { return Ok(Some(number(cx, USIZE, private_fields_of(cx, ty)?)?)) }
@@ -554,15 +573,8 @@ fn member_value(@noescape cx: &mut Cx, ty: TypeId, name: []u8) Stop!?Typed {
     if name == "unit" { return unit_of(cx, ty) }
     if name == "linear" { return Ok(Some(flag(cx, cx.is_linear(ty)?)?)) }
     if is_trait(name) { return Ok(Some(trait_flag(cx, ty, name)?)) }
-    if name == "size" or name == "align" { return layout_member(cx, ty, name) }
+    if name == "size" or name == "align" { return layout_member(cx, ty, name == "size") }
     kind_member(cx, ty, name)
-}
-
-// `size` or `align` of `ty`, or `None` when it has no layout.
-fn layout_member(@noescape cx: &mut Cx, ty: TypeId, name: []u8) Stop!?Typed {
-    let Sized.Fits(layout) = *cx.db().get(LayoutOf, QueryType.from(ty))? else { return Ok(None) }
-    let bytes = if name == "size" { layout.size as u128 } else { layout.align as u128 }
-    Ok(Some(number(cx, USIZE, bytes)?))
 }
 
 // The members only some kinds of type have: of numbers, ranges, `distinct` types and vectors.

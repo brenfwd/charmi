@@ -30,6 +30,7 @@ import base.sym.Sym
 import diag.diagnostic.formatted_message
 import index.entry.EntryKind
 import index.scope
+import sema.ctx.cx.CHECK_STACK
 import sema.ctx.cx.Cx
 import sema.ctx.frames.Binding
 import sema.pattern.deconstruct.copy
@@ -61,10 +62,13 @@ import sema.tt.pat.ValuePat
 import sema.tt.tree.Local
 import sema.tt.tree.LocalKind
 import syntax.tree.Node
+import syntax.view.ConstView
 import syntax.view.FieldView
 import syntax.view.HeadedView
 import syntax.view.NamedView
 import types.facts.Field
+import types.key.BOOL
+import types.key.COMPTIME_INT
 import types.key.ERROR
 import types.key.ERR_CASE
 import types.key.IntKind
@@ -78,8 +82,12 @@ import types.key.TypeId
 import types.key.U8
 import types.key.ValueId
 
-/// The most nested patterns the checker follows.
+/// The most nested activations of each of the checker's recursive functions on one stack segment.
 const NESTING: u32 = 32
+
+// The levels of `pattern` on one segment before the check continues on a fresh one, so a pattern
+// may nest as deeply as memory allows (as `ctx.cx` continues a deep check).
+const LEVELS_PER_SEGMENT: u32 = NESTING / 4 * 3
 
 /// A checked pattern site.
 pub const Checked = struct {
@@ -124,8 +132,50 @@ pub fn check_name(
 
 // ---- the dispatch
 
+// The pattern `node`: here, or on a fresh stack segment once this one holds its share of levels.
 @recursive(max_depth = NESTING)
 fn pattern(
+    @noescape cx: &mut Cx,
+    names: &mut List(scope.LocalId),
+    node: Node,
+    ty: TypeId,
+    mode: BindMode,
+) Deep!PatId {
+    if cx.pattern_levels >= LEVELS_PER_SEGMENT {
+        return Ok(on_fresh_stack(cx, names, node, ty, mode)?)
+    }
+    cx.pattern_levels += 1
+    let made = one_level(cx, names, node, ty, mode)
+    cx.pattern_levels -= 1
+    made
+}
+
+// `pattern` on a fresh segment of the job, its count of levels started again.
+fn on_fresh_stack(
+    @noescape cx: &mut Cx,
+    names: &mut List(scope.LocalId),
+    node: Node,
+    ty: TypeId,
+    mode: BindMode,
+) Stop!PatId {
+    let job = cx.db().job()
+    let me = cx
+    job.grow_stack_sized(CHECK_STACK, PatId, fn |me, names, node, ty, mode| (job) Stop!PatId {
+        _ = job
+        let before = me.pattern_levels
+        me.pattern_levels = 0
+        let made = pattern(me, names, node, ty, mode)
+        me.pattern_levels = before
+        match made {
+            Ok(pat) => Ok(pat),
+            Err(.Stop(stop)) => Err(stop),
+            Err(_) => Err(me.ctx().exhausted("patterns nested too deeply")),
+        }
+    })
+}
+
+// One level of `pattern`.
+fn one_level(
     @noescape cx: &mut Cx,
     names: &mut List(scope.LocalId),
     node: Node,
@@ -259,14 +309,21 @@ fn is_distinct(cx: &Cx, ty: TypeId) bool {
     }
 }
 
-// A name that is a module's integer or `bool` constant is compared with the matched value, not
-// bound (`RAW_DEBUG => ..`); `None` for any other name.
+// A name that is an integer or `bool` constant (`named_constant`) is compared with the matched
+// value, not bound (`RAW_DEBUG => ..`); `None` for any other name.
 fn constant_pattern(@noescape cx: &mut Cx, node: Node, ty: TypeId) Stop!?PatId {
-    let name = name_symbol(cx, node)?
-    let module = cx.module_of(cx.source().syntax.main_token(node))?
-    let .Decl(decl) = cx.lookup(module, name)? else { return Ok(None) }
-    if cx.host().decl_map.kind(decl) != Some(EntryKind.Const) { return Ok(None) }
-    let (found_ty, found_value) = constant_of(cx, decl)?
+    let Some((decl, found_ty, found_value)) = named_constant(cx, node)? else { return Ok(None) }
+    if found_ty == COMPTIME_INT and int_kind(cx, ty) is Some(kind) {
+        // `const LIMIT = 10` takes the matched integer type, as the literal `10` would.
+        let Some(held) = found_value else { return Ok(Some(cx.pat(ty, node, Pat.Error)?)) }
+        let .Int(found) = cx.pool().value_key(held) else {
+            return Ok(Some(cx.pat(ty, node, Pat.Error)?))
+        }
+        let Some(value) = value_of_type(cx, node, ty, kind, found.bits)? else {
+            return Ok(Some(cx.pat(ty, node, Pat.Error)?))
+        }
+        return constant_value(cx, node, ty, value, decl)
+    }
     let comparable = int_kind(cx, found_ty) is Some(_) or
         is_distinct(cx, found_ty) or
         cx.pool().type_key(found_ty) is .Bool
@@ -276,8 +333,51 @@ fn constant_pattern(@noescape cx: &mut Cx, node: Node, ty: TypeId) Stop!?PatId {
         mismatch(cx, node, ty, "a constant of the matched type", None)?
         return Ok(Some(cx.pat(ty, node, Pat.Error)?))
     }
+    constant_value(cx, node, ty, value, decl)
+}
+
+// The pattern testing `value`; the pattern's local, if the index made one, means that value.
+fn constant_value(
+    @noescape cx: &mut Cx,
+    node: Node,
+    ty: TypeId,
+    value: ValueId,
+    decl: ?DeclId,
+) Stop!?PatId {
     if cx.declared(node) is Some(index_local) { cx.bind(index_local, Binding.Const(value))? }
-    Ok(Some(cx.pat(ty, node, Pat.Value(ValuePat { value, decl: Some(decl) }))?))
+    Ok(Some(cx.pat(ty, node, Pat.Value(ValuePat { value, decl }))?))
+}
+
+// The constant the pattern name at `node` names, with its declaration, type and value: a `const`
+// of the module or of an import, or one written in an enclosing block (`const ONE = 1` then
+// `ONE => ..`: a Rust `const` in a pattern, at any scope).  `None` when the name is a new binding.
+fn named_constant(@noescape cx: &mut Cx, node: Node) Stop!?(?DeclId, TypeId, ?ValueId) {
+    if block_constant(cx, node) is Some((value, typed)) {
+        let found_ty = match cx.pool().value_key(value) {
+            .Int(found) => if typed { found.ty } else { COMPTIME_INT },
+            .Bool(_) => BOOL,
+            _ => return Ok(None),
+        }
+        return Ok(Some((None, found_ty, Some(value))))
+    }
+    let name = name_symbol(cx, node)?
+    let module = cx.module_of(cx.source().syntax.main_token(node))?
+    let .Decl(decl) = cx.lookup(module, name)? else { return Ok(None) }
+    if cx.host().decl_map.kind(decl) != Some(EntryKind.Const) { return Ok(None) }
+    let (found_ty, found_value) = constant_of(cx, decl)?
+    Ok(Some((Some(decl), found_ty, found_value)))
+}
+
+// The value of the block's `const` that the pattern name at `node` hides, if it hides one, and
+// whether the `const` writes its type (`const ONE = 1` holds a `comptime_int`).
+fn block_constant(cx: &Cx, node: Node) ?(ValueId, bool) {
+    let source = cx.source()
+    let outer = source.scopes.local(cx.declared(node)?).outer?
+    let declared = source.scopes.local(outer)
+    if declared.kind != .LocalConst { return None }
+    let .Const(value) = cx.local_binding(outer)? else { return None }
+    let at = source.syntax.node_in_item(source.item, declared.node)?
+    Some((value, (ConstView.from(source.syntax, at)?).ty() is Some(_)))
 }
 
 // The built-in case `None` (or another name the scope does not declare) without arguments.
@@ -333,6 +433,10 @@ fn bind_name(
 ) Deep!PatId {
     if not is_var and constant_pattern(cx, node, ty)? is Some(pat) { return Ok(pat) }
     let Some(index_local) = cx.declared(node) else {
+        // `.Sq(var a) | .Line(var a)`: a later alternative names the first one's local again.
+        if again_in_alternative(cx, node)? is Some((index_local, local)) {
+            return rebind(cx, names, node, index_local, local, ty, mode)
+        }
         return Err(Deep.Stop(cx.ctx().bug("pattern: a name the index did not declare")))
     }
     let declared = *cx.source().scopes.local(index_local)
@@ -483,8 +587,18 @@ fn integer_value(@noescape cx: &mut Cx, node: Node, ty: TypeId, kind: IntKind) S
     let made = cx.infer(node)?
     let .Const(c) = cx.tree().node(made) else { return Ok(None) }
     let .Int(found) = cx.pool().value_key(c.value) else { return Ok(None) }
-    let bits = found.bits
-    let negative = found.bits > i128.MAX as u128 and kind.signed()
+    value_of_type(cx, node, ty, kind, found.bits)
+}
+
+// The integer `bits` as a value of `ty`, or `None` after reporting that it is out of range.
+fn value_of_type(
+    @noescape cx: &mut Cx,
+    node: Node,
+    ty: TypeId,
+    kind: IntKind,
+    bits: u128,
+) Stop!?ValueId {
+    let negative = bits > i128.MAX as u128 and kind.signed()
     let fits = if kind.signed() {
         fits_signed(bits, kind.bits())
     } else {
@@ -495,7 +609,15 @@ fn integer_value(@noescape cx: &mut Cx, node: Node, ty: TypeId, kind: IntKind) S
         return Ok(None)
     }
     let host = cx.host()
-    Ok(Some(host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty, bits }))?))
+    let stored = IntValue { ty: stored_type(cx, ty), bits }
+    Ok(Some(host.pool.intern_value(cx.ctx(), host.decls, .Int(stored))?))
+}
+
+// The type a value of `ty` is stored as: a `Range`'s integer type (the pool keeps no range values).
+fn stored_type(cx: &Cx, ty: TypeId) TypeId {
+    var base = ty
+    while cx.pool().type_key(base) is .Range(range) { base = range.of }
+    base
 }
 
 // True when the sign-extended `bits` is a value of a signed type of `width` bits.
@@ -589,7 +711,8 @@ fn range_pattern(@noescape cx: &mut Cx, node: Node, ty: TypeId) Stop!PatId {
         empty_range(cx, node, a, b)?
         return cx.pat(ty, node, Pat.Error)
     }
-    let top = host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty, bits: last }))?
+    let stored = IntValue { ty: stored_type(cx, ty), bits: last }
+    let top = host.pool.intern_value(cx.ctx(), host.decls, .Int(stored))?
     cx.pat(ty, node, Pat.Range(RangePat { lo, hi: top }))
 }
 
@@ -727,14 +850,15 @@ fn is_wrapper(cx: &Cx, ty: TypeId) bool {
     }
 }
 
-// The payload values of a variant: a tuple's elements for several, else the one type.
+// The payload values of a variant: a tuple's elements for several, else the one type.  A tuple
+// of one element is one value (`Square((u32,))`): several values make a tuple of two or more.
 fn payload_values(cx: &Cx, payload: ?TypeId, out: &mut List(TypeId)) Stop!void {
     let Some(type_of) = payload else { return Ok() }
-    match cx.pool().type_key(type_of) {
-        .Tuple(types) => out.extend_from_slice(types)?,
-        _ => out.push(type_of)?,
+    if cx.pool().type_key(type_of) is .Tuple(types) and types.len > 1 {
+        out.extend_from_slice(types)?
+        return Ok()
     }
-    Ok()
+    Ok(out.push(type_of)?)
 }
 
 // The outcome of resolving a variant name (regular enum, option, result, or inferred error set).
