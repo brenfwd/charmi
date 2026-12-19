@@ -5,7 +5,8 @@ as `./x check`).  Its binary is build/next/charmc.  `corpus` runs tests/run_test
 case as not yet supported when the compiler says so (`charmc: not implemented: WHAT`, exit status 70: charmc2/PLAN.md
 section 1) or does not exist, as a failure for any other wrong result.  Results are kept in build/next/corpus.json so
 the next run can name the cases that started or stopped passing; build/corpus/last.log keeps the last run per case,
-and `--diff OLDLOG` names the cases that fail or pass now against such a log.  `gate` and `selfhost` are in next_gate."""
+and `--diff OLDLOG` names the cases that fail or pass now against such a log.  build/next/corpus.jsonl keeps the
+reason of every case that did not pass (next_reasons); `corpus --reasons [-n TOP]` prints their histogram.  `gate` and `selfhost` are in next_gate."""
 
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ import subprocess
 import sys
 
 from xcli.build import find_fast_charmc, llvm_link_words
-from xcli import next_gate
+from xcli import next_gate, next_reasons
 from xcli.common import ROOT
 
 PACKAGE = os.path.join(ROOT, "charmc2")
@@ -30,8 +31,9 @@ CHECKS = ("layers.py", "clean.py", "foundations.py", "sizes.py", "workarounds.py
           "stub_rows.py", "module_state.py", "no_catch_all.py", "cli_flags.py", "diag_codes.py")
 SOURCE_CHECKS = ("clones.py", "magic_numbers.py")  # under tools/, given the source directory
 CORPUS_DIR = os.path.join(ROOT, "build", "corpus")
+REASONS = os.path.join(OUT_DIR, "corpus.jsonl")  # one JSON reason per case that did not pass (next_reasons)
 LAST_LOG = os.path.join(CORPUS_DIR, "last.log")  # one `verdict<TAB>case` line per case of the last run
-USAGE = ("usage: ./x next check | build | test [DIR...] | corpus [-k PATTERN]... [-j N] [--diff OLDLOG] | lint | "
+USAGE = ("usage: ./x next check | build | test [DIR...] | corpus [-k PATTERN]... [-j N] [--diff OLDLOG] | corpus --reasons [-n TOP] | lint | "
          "fmt [--write] | gate [--push] | selfhost [--backend native|llvm]")
 
 ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
@@ -41,6 +43,7 @@ UNSUPPORTED = re.compile(r"^\s*charmc: not implemented:", re.MULTILINE)
 STATUS_70 = re.compile(r"(?:exit|status)[^\n]*\b70\b")
 
 PASS, FAIL, NOT_YET = "pass", "fail", "not yet supported"
+DEFAULT_TOP = 30  # rows of `corpus --reasons`
 
 
 def std_stamp() -> str:
@@ -202,20 +205,42 @@ def cmd_lint(argv: list[str]) -> int:
     return 1 if failed else 0
 
 
-def parse_corpus_args(argv: list[str]) -> tuple[list[str], str, list[str]]:
-    """(the runner's `-k` and `-j` words, the `--diff` log or "", the rest): `-k` and `-j` are forwarded."""
+class CorpusArgs:
+    """The words of `corpus`: what is forwarded to the runner, the `--diff` log, `--reasons` and its `-n` row count."""
+
+    def __init__(self, forwarded: list[str], diff: str, reasons: bool, top: int, rest: list[str]):
+        self.forwarded, self.diff, self.reasons, self.top, self.rest = forwarded, diff, reasons, top, rest
+
+
+def parse_corpus_args(argv: list[str]) -> CorpusArgs:
+    """`-k` and `-j` are forwarded; `--reasons` prints the histogram of the last run's reasons (after a run when others are given)."""
     forwarded: list[str] = []
     diff = ""
+    reasons = False
+    top = DEFAULT_TOP
     rest = list(argv)
-    while rest and rest[0] in ("-k", "-j", "--diff"):
+    while rest and rest[0] in ("-k", "-j", "--diff", "--reasons", "-n"):
+        flag = rest[0]
+        if flag == "--reasons":
+            reasons = True
+            rest = rest[1:]
+            continue
         if len(rest) < 2:
-            sys.exit(f"x next corpus: {rest[0]} needs a value")
-        if rest[0] == "--diff":
+            sys.exit(f"x next corpus: {flag} needs a value")
+        if flag == "--diff":
             diff = rest[1]
+        elif flag == "-n":
+            top = parse_top(rest[1])
         else:
             forwarded += rest[:2]
         rest = rest[2:]
-    return forwarded, diff, rest
+    return CorpusArgs(forwarded, diff, reasons, top, rest)
+
+
+def parse_top(word: str) -> int:
+    if not word.isdigit() or int(word) == 0:
+        sys.exit("x next corpus: -n needs a positive number")
+    return int(word)
 
 
 def format_log(results: dict[str, str]) -> str:
@@ -267,8 +292,8 @@ def runner_lines(extra: list[str], env: dict[str, str]) -> list[str]:
     return done.stdout.splitlines()
 
 
-def classify(lines: list[str]) -> dict[str, str]:
-    """case name -> pass | fail | not yet supported, from the runner's output (a case line, then its indented detail)."""
+def split_cases(lines: list[str]) -> dict[str, tuple[str, str]]:
+    """case name -> (runner status, detail) from the runner's output (a case line, then its indented detail)."""
     detail: dict[str, list[str]] = {}
     status: dict[str, str] = {}
     current = ""
@@ -280,7 +305,37 @@ def classify(lines: list[str]) -> dict[str, str]:
             detail[current] = []
         elif current and line.startswith("    "):
             detail[current].append(line)
-    return {name: verdict(status[name], "\n".join(detail[name])) for name in sorted(status)}
+    return {name: (status[name], "\n".join(detail[name])) for name in sorted(status)}
+
+
+def classify(cases: dict[str, tuple[str, str]]) -> dict[str, str]:
+    """case name -> pass | fail | not yet supported."""
+    return {name: verdict(status, detail) for name, (status, detail) in cases.items()}
+
+
+def reason_records(cases: dict[str, tuple[str, str]], results: dict[str, str]) -> list[dict[str, str]]:
+    return [next_reasons.record(name, results[name], detail) for name, (_, detail) in cases.items() if results[name] != PASS]
+
+
+def store_reasons(cases: dict[str, tuple[str, str]], results: dict[str, str]) -> None:
+    """Writes build/next/corpus.jsonl: the reasons of this run's cases that did not pass, beside the earlier ones of cases not run now."""
+    kept = [r for r in load_reasons() if r["case"] not in results]
+    os.makedirs(OUT_DIR, exist_ok=True)
+    next_reasons.write_records(REASONS, kept + reason_records(cases, results))
+
+
+def load_reasons() -> list[dict[str, str]]:
+    try:
+        return next_reasons.read_records(REASONS)
+    except (OSError, ValueError):
+        return []
+
+
+def show_reasons(top: int) -> None:
+    records = load_reasons()
+    print(f"{len(records)} cases did not pass (build/next/corpus.jsonl); top {top} reasons:")
+    for line in next_reasons.histogram(records, top):
+        print(line)
 
 
 def verdict(runner_status: str, detail: str) -> str:
@@ -319,26 +374,33 @@ def show_changes(before: dict[str, str], now: dict[str, str]) -> None:
 
 
 def cmd_corpus(argv: list[str]) -> int:
-    forwarded, diff, rest = parse_corpus_args(argv)
-    if rest:
-        sys.exit(f"x next corpus: unexpected {rest[0]!r}\n{USAGE}")
+    args = parse_corpus_args(argv)
+    if args.rest:
+        sys.exit(f"x next corpus: unexpected {args.rest[0]!r}\n{USAGE}")
+    if args.reasons and not args.forwarded and not args.diff:
+        show_reasons(args.top)
+        return 0
     problem = binary_problem()
     if problem:
         print(f"x next corpus: {problem}", file=sys.stderr)
         return 1
-    results = classify(runner_lines(["--compiler", shlex.quote(BINARY), *forwarded], own_std_env()))
+    cases = split_cases(runner_lines(["--compiler", shlex.quote(BINARY), *args.forwarded], own_std_env()))
+    results = classify(cases)
     before = load_results()
     counts = {v: sum(1 for r in results.values() if r == v) for v in (PASS, FAIL, NOT_YET)}
     show_changes(before, results)
-    if diff:
-        show_diff(read_log(diff), results)
+    if args.diff:
+        show_diff(read_log(args.diff), results)
     for name in (n for n, v in results.items() if v == FAIL):
         print(f"FAIL {name}")
     print(f"{counts[PASS]} passed, {counts[FAIL]} failed, {counts[NOT_YET]} not yet supported (of {len(results)})")
     store_results({**before, **results})
+    store_reasons(cases, results)
     os.makedirs(CORPUS_DIR, exist_ok=True)
     with open(LAST_LOG, "w", encoding="utf-8") as f:
         f.write(format_log(results))
+    if args.reasons:
+        show_reasons(args.top)
     return 0 if counts[FAIL] == 0 else 1
 
 

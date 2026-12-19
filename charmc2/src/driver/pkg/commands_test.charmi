@@ -3,10 +3,9 @@
 // A project is a directory of the test's `TempDir` with a `charmi.toml` that depends on a repository
 // there by `file://` address; the package cache is another.  No test uses the network.
 
-import driver.pkg.args.PkgArgs
-import driver.pkg.commands.run
+import driver.pkg.commands.run_words
+import driver.pkg.session.Toolchain
 import driver.pkg.testrepo.Repo
-import std.cli
 import std.fs.TempDir
 import std.mem
 import std.testing
@@ -14,24 +13,9 @@ import std.testing
 const STATUS_OK: u8 = 0
 const STATUS_FAILED: u8 = 1
 const STATUS_USAGE: u8 = 2
-
-// The status of `charmi pkg WORDS..`: the words read by `std.cli` as the command line reads them, then
-// the command run.
-fn run_words(env: &Env, words: [][]u8) u8 {
-    var all = List([]u8).init(env.allocator())
-    defer all.deinit()
-    if all.push("pkg").is_err() or all.extend_from_slice(words).is_err() { return STATUS_USAGE }
-    match cli.try_parse_from(PkgArgs, env.allocator(), all.as_slice()) {
-        Ok(parsed) => {
-            defer parsed.deinit()
-            match parsed.get().command {
-                Some(command) => run(env, &command),
-                None => STATUS_OK,
-            }
-        },
-        Err(e) => e.exit_code(),
-    }
-}
+const NO_TOOLCHAIN: Toolchain = Toolchain { id: None, root: None }
+const OLD_TOOLCHAIN: []u8 = "aaaaaaaaaaaa"
+const NEW_TOOLCHAIN: []u8 = "bbbbbbbbbbbb"
 
 // A project `app` whose manifest depends on the repository `repo` at tag v1.0.0, and its cache.
 const Project = linear struct {
@@ -71,6 +55,11 @@ const Project = linear struct {
 
     // The status of `pkg COMMAND EXTRA..` run on this project with its cache.
     fn pkg(self: &Project, env: &Env, command: []u8, flags: [][]u8) u8 {
+        self.pkg_on(env, command, flags, NO_TOOLCHAIN)
+    }
+
+    // `pkg` run by the toolchain `toolchain`.
+    fn pkg_on(self: &Project, env: &Env, command: []u8, flags: [][]u8, toolchain: Toolchain) u8 {
         var words = List([]u8).init(env.allocator())
         defer words.deinit()
         for w in &[
@@ -83,7 +72,16 @@ const Project = linear struct {
             if words.push(w).is_err() { return STATUS_USAGE }
         }
         for f in flags { if words.push(f).is_err() { return STATUS_USAGE } }
-        run_words(env, words.as_slice())
+        run_words(env, words.as_slice(), toolchain)
+    }
+
+    // Whether the file `name` of the project holds `text`.
+    fn file_has(self: &Project, env: &Env, name: []u8, text: []u8) !bool {
+        let path = self.file(name)?
+        defer path.deinit()
+        let bytes = env.fs().read_file(env.allocator(), path.as_slice())?
+        defer bytes.deinit()
+        Ok(mem.find_bytes(bytes.as_slice(), text) is Some(_))
     }
 
     // The text of `charmi.lock`, or empty when there is none.
@@ -177,7 +175,7 @@ test "offline uses the cache and fails closed on an empty one" (env: &Env, dir: 
         "--package-cache",
         empty.as_slice(),
     ]
-    testing.expect_eq(STATUS_FAILED, run_words(env, words))?
+    testing.expect_eq(STATUS_FAILED, run_words(env, words, NO_TOOLCHAIN))?
     testing.expect(not env.fs().exists(empty.as_slice()) or true)?
 }
 
@@ -261,21 +259,73 @@ test "add records a path dependency in the manifest and the lock, remove takes i
         .fs()
         .write_file(util_manifest.as_slice(), "[package]\nname = \"util\"\nversion = \"0.2.0\"\n")?
     testing.expect_eq(STATUS_OK, p.pkg(env, "add", &["../util"]))?
-    let manifest = p.file("charmi.toml")?
-    defer manifest.deinit()
-    let text = env.fs().read_file(env.allocator(), manifest.as_slice())?
-    defer text.deinit()
-    testing.expect(mem.find_bytes(text.as_slice(), "util = { path = \"../util\" }") is Some(_))?
-    let lock = p.lock(env)?
-    defer lock.deinit()
-    testing.expect(mem.find_bytes(lock.as_slice(), "source = \"path+../util\"") is Some(_))?
+    testing.expect(p.file_has(env, "charmi.toml", "util = { path = \"../util\" }")?)?
+    testing.expect(p.file_has(env, "charmi.lock", "source = \"path+../util\"")?)?
     testing.expect_eq(STATUS_OK, p.pkg(env, "remove", &["util"]))?
     let after = p.lock(env)?
     defer after.deinit()
     testing.expect(mem.find_bytes(after.as_slice(), "util") is None)?
 }
 
+test "add REPO without a version takes the newest release tag" (env: &Env, dir: TempDir) {
+    let p = project(env, &dir)?
+    defer p.deinit()
+    let tools = Repo.init(env, &dir, "tools")?
+    defer tools.deinit()
+    tools.write("charmi.toml", "[package]\nname = \"tools\"\nversion = \"1.2.0\"\n")?
+    tools.write("src/tools.charmi", "pub fn two() i32 { 2 }\n")?
+    let first = tools.commit("one")?
+    first.deinit()
+    for tag in &["v0.9.0", "v1.2.0", "v1.10.0-rc.1", "v1.1.0", "notes"] { tools.tag(tag)? }
+    var address = List(u8).init(env.allocator())
+    defer address.deinit()
+    address.extend_from_slice("file://")?
+    address.extend_from_slice(tools.url())?
+    testing.expect_eq(STATUS_OK, p.pkg(env, "add", &[address.as_slice()]))?
+    testing.expect(p.file_has(env, "charmi.toml", "tools = { git = \"file://")?)?
+    testing.expect(p.file_has(env, "charmi.toml", "\", tag = \"v1.2.0\" }")?)?
+}
+
+test "a first-party dependency records the toolchain, and a new toolchain is no lock change" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let p = project(env, &dir)?
+    defer p.deinit()
+    let web = dir.join(env.allocator(), "toolchain/web")?
+    defer web.deinit()
+    env.fs().create_dir_all(web.as_slice())?
+    let web_manifest = dir.join(env.allocator(), "toolchain/web/charmi.toml")?
+    defer web_manifest.deinit()
+    env
+        .fs()
+        .write_file(web_manifest.as_slice(), "[package]\nname = \"web\"\nversion = \"0.1.0\"\n")?
+    let root = dir.join(env.allocator(), "toolchain")?
+    defer root.deinit()
+    let manifest = p.file("charmi.toml")?
+    defer manifest.deinit()
+    env
+        .fs()
+        .write_file(
+            manifest.as_slice(),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nweb = \"toolchain\"\n",
+        )?
+    let old = Toolchain { id: Some(OLD_TOOLCHAIN), root: Some(root.as_slice()) }
+    let new = Toolchain { id: Some(NEW_TOOLCHAIN), root: Some(root.as_slice()) }
+    testing.expect_eq(STATUS_OK, p.pkg_on(env, "fetch", &[], old))?
+    testing.expect(p.file_has(env, "charmi.lock", "toolchain = \"aaaaaaaaaaaa\"")?)?
+    let first = p.lock(env)?
+    defer first.deinit()
+    testing.expect_eq(STATUS_OK, p.pkg_on(env, "verify", &[], new))?
+    testing.expect_eq(STATUS_OK, p.pkg_on(env, "fetch", &["--locked"], new))?
+    let kept = p.lock(env)?
+    defer kept.deinit()
+    testing.expect_eq([]u8, first.as_slice(), kept.as_slice())?
+    testing.expect_eq(STATUS_OK, p.pkg_on(env, "fetch", &[], new))?
+    testing.expect(p.file_has(env, "charmi.lock", "toolchain = \"bbbbbbbbbbbb\"")?)?
+}
+
 test "an unknown package command is a usage error; --help is not" (env: &Env) {
-    testing.expect_eq(STATUS_USAGE, run_words(env, &["frob"]))?
-    testing.expect_eq(STATUS_OK, run_words(env, &["--help"]))?
+    testing.expect_eq(STATUS_USAGE, run_words(env, &["frob"], NO_TOOLCHAIN))?
+    testing.expect_eq(STATUS_OK, run_words(env, &["--help"], NO_TOOLCHAIN))?
 }

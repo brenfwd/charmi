@@ -10,8 +10,16 @@
 // carries the attributes of 8.3: `nounwind` (nothing unwinds), an asynchronous unwind table,
 // frame pointers kept, `cold`, `noinline`, `alwaysinline` and `optsize` as the function and the
 // session say.
+//
+// With `-g`, a function the places table has (`backend.abi.positions`) gets its subprogram, an
+// entry block without positions (the prologue: parameters stored into their slots), each later
+// instruction at the position of the CIR instruction or terminator it comes from, and every named local and parameter with a slot as a
+// variable at that slot (as the native back end keeps every named local in a slot).  Its types
+// are described by the driver beside the shard (`backend.llvm.bc.metadata.DebugUnit`).
 
 import backend.llvm.ir.attr
+import backend.llvm.ir.debug.DebugVar
+import backend.llvm.ir.debug.Subprogram
 import backend.llvm.ir.ids.GlobalId
 import backend.llvm.ir.ids.Label
 import backend.llvm.ir.ids.Value
@@ -22,6 +30,7 @@ import backend.llvm.lower.inst.lower_inst
 import backend.llvm.lower.names.feature_list
 import backend.llvm.lower.names.fn_type_of
 import backend.llvm.lower.names.function_symbol
+import backend.llvm.lower.names.shown_name
 import backend.llvm.lower.place.address
 import backend.llvm.lower.place.local_slot
 import backend.llvm.lower.place.operand
@@ -78,9 +87,6 @@ pub fn lower_function(
     proofs: &Proofs,
     defers: &Defers,
 ) Stop!LoweredFn {
-    // No debug metadata is written yet: a build asking for it stops rather than silently giving
-    // an object without DWARF.
-    if s.options.debug { return Err(ctx.unimplemented("llvm: debug information (-g)")) }
     let x = In { s, f, proofs, defers }
     let alloc = ctx.alloc()
     var m = Module.init(alloc)
@@ -118,8 +124,10 @@ fn prepare(ctx: &Ctx, x: &In, m: &mut Module, shapes: &mut Shapes, symbol: &mut 
 // The blocks of the function.
 fn body(l: &mut Lower, ctx: &Ctx, x: &In) Stop!void {
     let entry = l.b.label()?
+    place(l, ctx, x)?
     l.b.begin(ctx, entry)?
     receive(l, ctx, x)?
+    declare_locals(l, ctx, x)?
     for _ in x.f.blocks().iter() { l.labels.push(l.b.label()?)? }
     l.b.br(ctx, *(l.labels.get(0) ?? return Err(ctx.bug("llvm lower: a function without blocks"))))?
     var count: u32 = 0
@@ -133,16 +141,66 @@ fn body(l: &mut Lower, ctx: &Ctx, x: &In) Stop!void {
         while walk.next() is Some(i) {
             ctx.check()?
             l.at = .Inst(i)
+            l.locate(x, l.at)
             lower_inst(l, ctx, x, &x.f.inst(i))?
             count += 1
         }
         l.at = .Term(block)
+        l.locate(x, l.at)
         terminator(l, ctx, x, block)?
         count += 1
     }
     l.cir_count = count
     trap_sites(l, ctx, x)?
     l.define_frozen(ctx, x.s)
+}
+
+// Gives the body its subprogram, with `-g` and when the places table has the function; a function
+// without a place (the generated entry) gets no debug information, as in the native back end.
+fn place(l: &mut Lower, ctx: &Ctx, x: &In) Stop!void {
+    if not x.s.options.debug { return Ok() }
+    let symbol = ctx.symbols.intern(l.symbol.as_slice())?
+    let Some(decl) = x.s.positions.position(symbol, 0) else { return Ok() }
+    let name = match shown_name(ctx, x.s, x.f.name)? {
+        Some(shown) => l.m.text(ctx, ctx.symbols.text(shown))?,
+        None => l.m.text(ctx, l.symbol.as_slice())?,
+    }
+    let file = l.m.text(ctx, ctx.symbols.text(decl.file))?
+    l.b.place(Subprogram { name, file, line: decl.line })
+    l.place = Some(symbol)
+    Ok()
+}
+
+// Declares every named local and parameter that has a slot, for a placed body.
+fn declare_locals(l: &mut Lower, ctx: &Ctx, x: &In) Stop!void {
+    let Some(symbol) = l.place else { return Ok() }
+    for local in x.f.locals().iter() {
+        let info = x.f.local(local)
+        let Some(name) = info.name else { continue }
+        let Some(addr) = *(l.locals.get(local.raw() as usize) ?? continue) else { continue }
+        let line = if info.span is Some(span) and
+            x.s.positions.position(symbol, x.f.span(span).lo) is Some(at) {
+            at.line
+        } else {
+            0
+        }
+        l.b.declare(DebugVar {
+            name: l.m.text(ctx, ctx.symbols.text(name))?,
+            ty: info.ty.raw(),
+            line,
+            arg: param_number(x, local.raw()),
+            addr,
+        })?
+    }
+    Ok()
+}
+
+// The position from 1 of local `local` among the parameters; 0 for a local that is none.
+fn param_number(x: &In, local: u32) u32 {
+    for (at, param) in x.f.params().iter().enumerate() {
+        if param.raw() == local { return at.truncate(u32) + 1 }
+    }
+    0
 }
 
 // Stores each parameter into its local's slot (or takes the memory it arrives in), and gives every

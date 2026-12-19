@@ -1,0 +1,155 @@
+// driver.pkg.locked_test: a build's view of git packages, from the lock, the cache and `vendor/`.
+//
+// A project depends on a local repository by `file://` address; `pkg fetch` fills a cache of the
+// test's `TempDir`, and `Locked` reads it back without fetching.  No test uses the network.
+
+import driver.pkg.commands.run_words
+import driver.pkg.locked.Locked
+import driver.pkg.locked.Missing
+import driver.pkg.session.Toolchain
+import driver.pkg.testrepo.Repo
+import project.graph.RefKind
+import project.load.join
+import std.fs.TempDir
+import std.heap
+import std.testing
+
+const NO_TOOLCHAIN: Toolchain = Toolchain { id: None, root: None }
+const STATUS_OK: u8 = 0
+const TAG: []u8 = "v1.0.0"
+const LIB_FILE: []u8 = "src/lib.charmi"
+
+// A repository `lib` at tag v1.0.0, and a project `app` depending on it, fetched into `cache`.
+const Fetched = linear struct {
+    repo: Repo,
+    app: List(u8),
+    cache: List(u8),
+    url: List(u8),
+
+    fn deinit(self: Fetched) void {
+        let Fetched { repo, app, cache, url } = self
+        repo.deinit()
+        app.deinit()
+        cache.deinit()
+        url.deinit()
+    }
+
+    // `pkg COMMAND` on the project, over its cache.
+    fn pkg(self: &Fetched, env: &Env, command: []u8) u8 {
+        let words = [
+            command,
+            "--manifest-dir",
+            self.app.as_slice(),
+            "--package-cache",
+            self.cache.as_slice(),
+        ]
+        run_words(env, &words, NO_TOOLCHAIN)
+    }
+}
+
+fn fetched(env: &Env, dir: &TempDir) !Fetched {
+    let alloc = env.allocator()
+    let repo = Repo.library(env, dir)?
+    errdefer repo.deinit()
+    var url = List(u8).init(alloc)
+    errdefer url.deinit()
+    url.extend_from_slice("file://")?
+    url.extend_from_slice(repo.url())?
+    let app = dir.join(alloc, "app")?
+    errdefer app.deinit()
+    env.fs().create_dir(app.as_slice())?
+    let cache = dir.join(alloc, "cache")?
+    errdefer cache.deinit()
+    var manifest = List(u8).init(alloc)
+    defer manifest.deinit()
+    manifest.extend_from_slice(
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n",
+    )?
+    manifest.extend_from_slice("lib = { git = \"")?
+    manifest.extend_from_slice(url.as_slice())?
+    manifest.extend_from_slice("\", tag = \"v1.0.0\" }\n")?
+    let path = join(alloc, app.as_slice(), "charmi.toml")?
+    defer path.deinit()
+    env.fs().write_file(path.as_slice(), manifest.as_slice())?
+    let project = Fetched { repo, app, cache, url }
+    errdefer project.deinit()
+    testing.expect_eq(STATUS_OK, project.pkg(env, "fetch"))?
+    Ok(project)
+}
+
+// The directory `Locked` gives for the tag, or why it gives none.
+fn dir_or_missing(locked: &Locked, url: []u8) Missing![]u8 {
+    let pin = locked.pin_of(url, Some((TAG, RefKind.Tag)))?
+    locked.dir_of(&pin, "")
+}
+
+// Fails unless `dir` holds the library's source.
+fn expect_library(env: &Env, alloc: Allocator, dir: []u8) !void {
+    let file = join(alloc, dir, LIB_FILE)?
+    defer file.deinit()
+    testing.expect(env.fs().exists(file.as_slice()))
+}
+
+test "a locked git package is read from the package cache without fetching" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let p = fetched(env, &dir)?
+    defer p.deinit()
+    var arena = heap.Arena.init(env.allocator())?
+    defer arena.deinit()
+    let a = arena.allocator()
+    let locked = Locked.open(env, a, p.app.as_slice(), Some(p.cache.as_slice()))?
+    let found = dir_or_missing(&locked, p.url.as_slice()).ok()
+        ?? return Err(testing.fail("not found"))
+    expect_library(env, a, found)?
+    // A version-selected dependency takes the tag the lock chose.
+    let chosen = locked.pin_of(p.url.as_slice(), None).ok() ?? return Err(testing.fail("no tag"))
+    testing.expect_eq([]u8, TAG, chosen.reference)?
+}
+
+test "a reference the lock does not pin, of another kind, or without a lock is not ready" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let p = fetched(env, &dir)?
+    defer p.deinit()
+    var arena = heap.Arena.init(env.allocator())?
+    defer arena.deinit()
+    let a = arena.allocator()
+    let url = p.url.as_slice()
+    let locked = Locked.open(env, a, p.app.as_slice(), Some(p.cache.as_slice()))?
+    testing.expect(locked.pin_of(url, Some(("v2.0.0", RefKind.Tag))) is Err(.NotLocked))?
+    testing.expect(locked.pin_of(url, Some((TAG, RefKind.Branch))) is Err(.NotLocked))?
+    let unlocked = Locked.open(env, a, p.cache.as_slice(), Some(p.cache.as_slice()))?
+    testing.expect(unlocked.pin_of(url, Some((TAG, RefKind.Tag))) is Err(.NoLock))?
+    let empty = dir.join(env.allocator(), "empty-cache")?
+    defer empty.deinit()
+    let uncached = Locked.open(env, a, p.app.as_slice(), Some(empty.as_slice()))?
+    testing.expect(dir_or_missing(&uncached, url) is Err(.NotCached(_)))?
+}
+
+test "a vendored copy is read when the listing matches the lock, and refused when changed" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let p = fetched(env, &dir)?
+    defer p.deinit()
+    testing.expect_eq(STATUS_OK, p.pkg(env, "vendor"))?
+    var arena = heap.Arena.init(env.allocator())?
+    defer arena.deinit()
+    let a = arena.allocator()
+    // No package cache at all: the copy in `vendor/` is all there is.
+    let locked = Locked.open(env, a, p.app.as_slice(), None)?
+    let found = dir_or_missing(&locked, p.url.as_slice()).ok()
+        ?? return Err(testing.fail("not vendored"))
+    let vendor = join(a, p.app.as_slice(), "vendor/lib")?
+    defer vendor.deinit()
+    testing.expect_eq([]u8, vendor.as_slice(), found)?
+    expect_library(env, a, found)?
+    let file = join(a, found, LIB_FILE)?
+    defer file.deinit()
+    env.fs().remove_file(file.as_slice())?
+    env.fs().write_file(file.as_slice(), "pub fn one() i32 { 2 }\n")?
+    testing.expect(dir_or_missing(&locked, p.url.as_slice()) is Err(.VendorChanged))?
+}

@@ -9,9 +9,14 @@
 // the method tables are the program's data, and LLVM compiles the shard's bitcode at the build's
 // level.  Names are the lowering's own (`types.mangle`; an `extern "c"` function by its C name, an
 // `@export` by that name), so the start-up module's `charmi_entry` and the C `main` come out as the
-// link expects.  The shard is one for now: `driver/build/TODO.md`, "LLVM back end".
+// link expects.  The shard is one for now: `driver/build/TODO.md`, "LLVM back end".  With `-g` the
+// types of every named local are described as for the native back end (`debug_types`), and the
+// shard is written with that table and the same unit configuration (`debug.debug_config`).
 
 import backend.abi.positions.Positions
+import backend.dwarf.model.PrefixRule
+import backend.dwarf.table.Table
+import backend.llvm.bc.metadata.DebugUnit
 import backend.llvm.lower.func.lower_function
 import backend.llvm.lower.session.Level
 import backend.llvm.lower.session.Options
@@ -26,6 +31,11 @@ import cir.program.Program
 import cir.types.Types
 import driver.build.analyze.Analyzed
 import driver.build.analyze.Findings
+import driver.build.backend.Debug
+import driver.build.debug.debug_config
+import driver.build.debug.parse_rule
+import driver.build.debug_types.Source
+import driver.build.debug_types.TypeDescriber
 import driver.build.memo.analyses
 import driver.build.memo.check_shard
 import driver.build.memo.found_shard
@@ -53,8 +63,9 @@ import types.mangle.Mangler
 const TARGET: Target = Target.init(.X86_64Linux)
 
 /// The ELF object of `functions` (each a global symbol, with its analyses' decisions in `facts`,
-/// from `llvm_analyses`) and `tables`, for x86-64 Linux, compiled by LLVM at `level`, in `out`.
-/// `at` names the function being lowered, for a stop in it; `reuse` is where the shard's entry is.
+/// from `llvm_analyses`) and `tables`, for x86-64 Linux, compiled by LLVM at `level` with the
+/// debug information `debug` asks for, in `out`.  `at` names the function being lowered, for a
+/// stop in it; `reuse` is where the shard's entry is.
 pub fn llvm_program_object(
     db: &Db(Host),
     types: &Types,
@@ -63,27 +74,48 @@ pub fn llvm_program_object(
     facts: []Analyzed,
     tables: []TableDef,
     level: OptLevel,
+    @noescape debug: &Debug,
     at: &mut ?ValueId,
     reuse: &Reuse,
     out: Allocator,
 ) Stop!List(u8) {
     let ctx = db.ctx()
+    let alloc = ctx.alloc()
     let layouts = Layouts.init(ClassifyTypes.init(types.pool, types.facts), &TARGET, store)
-    defer var positions = Positions.init(ctx.alloc())
+    defer var positions = Positions.init(alloc)
     place_functions(db, functions, &mut positions)?
     let session = Session {
         target: &TARGET,
         types,
         layouts: &layouts,
         positions: &positions,
-        options: Options { level: llvm_level(level), debug: false },
+        options: Options { level: llvm_level(level), debug: debug.on },
     }
-    defer var shard = Shard.init(ctx.alloc())
+    defer var shard = Shard.init(alloc)
     lower_all(ctx, &session, functions, facts, &mut shard, at)?
-    defer var program = Program.init(ctx.alloc())
+    defer var program = Program.init(alloc)
     add_tables(db, functions, tables, &mut program)?
     if program.vtable_count() > 0 { shard.add_program_data(ctx, &session, &program)? }
-    object_of(ctx, &session, &shard, level, reuse, out)
+    if not debug.on { return object_of(ctx, &session, &mut shard, None, level, reuse, out) }
+    defer var rules = List(PrefixRule).init(alloc)
+    for word in debug.maps { if parse_rule(word) is Some(rule) { rules.push(rule)? } }
+    let config = debug_config(true, debug.comp_dir, debug.primary, rules.as_slice())
+    defer var described = Table.init(alloc)
+    describe_locals(ctx, &Source { types, layouts: &layouts }, functions, &mut described)?
+    let unit = DebugUnit { config: &config, types: &described, optimized: level != .O0 }
+    object_of(ctx, &session, &mut shard, Some(&unit), level, reuse, out)
+}
+
+// The types of the named locals of `functions` into `table`: the variables `-g` shows.
+fn describe_locals(ctx: &Ctx, src: &Source, functions: []&Function, table: &mut Table) Stop!void {
+    defer var describer = TypeDescriber.init(ctx.alloc())
+    for function in functions {
+        for local in function.locals().iter() {
+            let info = function.local(local)
+            if info.name is Some(_) { _ = describer.describe(src, ctx, info.ty)? }
+        }
+    }
+    describer.flush(src, ctx, table)
 }
 
 // LLVM's level for the build's.
@@ -188,16 +220,21 @@ fn function_named(db: &Db(Host), functions: []&Function, target: FnRef) Stop!Val
     Err(db.ctx().bug("llvm object: a method table names a function the program lacks"))
 }
 
-// The shard compiled to an object, copied into `out`; from the cache when its entry is there.
+// The shard compiled to an object, with the debug information of `debug`, copied into `out`; from
+// the cache when its entry is there.
 fn object_of(
     ctx: &Ctx,
     session: &Session,
-    shard: &Shard,
+    shard: &mut Shard,
+    debug: ?&DebugUnit,
     level: OptLevel,
     reuse: &Reuse,
     out: Allocator,
 ) Stop!List(u8) {
-    defer let bitcode = shard.write_bitcode(ctx, session, "program")?
+    defer let bitcode = match debug {
+        Some(unit) => shard.write_debug_bitcode(ctx, session, SHARD, unit)?,
+        None => shard.write_bitcode(ctx, session, SHARD)?,
+    }
     var entry = shard_entry(reuse, bitcode.as_slice(), level as u8, SHARD)?
     defer entry.deinit()
     let Some(object) = found_shard(reuse, &entry, out)? else {

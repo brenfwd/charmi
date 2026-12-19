@@ -1,0 +1,86 @@
+// driver.build.git_deps_test: the build commands read git dependencies from the lock and
+// `vendor/` (specification 7.6 "Lock and cache"), never from the network.
+//
+// A project depends on a local repository by `file://` address; `pkg fetch` and `pkg vendor` run
+// over a package cache in the test's `TempDir`, so the build finds the package in `vendor/`.
+
+import driver.build.pkg.PreparedPackage
+import driver.build.pkg.prepare_package
+import driver.pkg.commands.run_words
+import driver.pkg.session.Toolchain
+import driver.pkg.testrepo.Repo
+import project.load.join
+import project.settings.NO_OVERRIDES
+import std.fs.TempDir
+import std.heap
+import std.testing
+
+const NO_TOOLCHAIN: Toolchain = Toolchain { id: None, root: None }
+const STATUS_OK: u8 = 0
+const MAIN: []u8 = "import lib\n\npub fn main() i32 { lib.one() }\n"
+
+// The project `dir/app` depending on the repository `lib` at tag v1.0.0, with `src/main.charmi`.
+fn write_app(env: &Env, dir: &TempDir, repo: &Repo) !List(u8) {
+    let alloc = env.allocator()
+    let app = dir.join(alloc, "app")?
+    errdefer app.deinit()
+    let src = join(alloc, app.as_slice(), "src")?
+    defer src.deinit()
+    env.fs().create_dir_all(src.as_slice())?
+    var manifest = List(u8).init(alloc)
+    defer manifest.deinit()
+    manifest.extend_from_slice(
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n",
+    )?
+    manifest.extend_from_slice("lib = { git = \"file://")?
+    manifest.extend_from_slice(repo.url())?
+    manifest.extend_from_slice("\", tag = \"v1.0.0\" }\n")?
+    let path = join(alloc, app.as_slice(), "charmi.toml")?
+    defer path.deinit()
+    env.fs().write_file(path.as_slice(), manifest.as_slice())?
+    let main = join(alloc, src.as_slice(), "main.charmi")?
+    defer main.deinit()
+    env.fs().write_file(main.as_slice(), MAIN)?
+    Ok(app)
+}
+
+// `pkg COMMAND` on `app` over the cache `dir/cache`.
+fn pkg(env: &Env, dir: &TempDir, app: []u8, command: []u8) !u8 {
+    let cache = dir.join(env.allocator(), "cache")?
+    defer cache.deinit()
+    Ok(
+        run_words(
+            env,
+            &[command, "--manifest-dir", app, "--package-cache", cache.as_slice()],
+            NO_TOOLCHAIN,
+        ),
+    )
+}
+
+// The package `app` prepared for a build, or None when it reported errors.
+fn prepare(env: &Env, arena: Allocator, app: []u8) !?PreparedPackage {
+    let overrides = NO_OVERRIDES
+    prepare_package(env, arena, app, false, None, &overrides, 0, env.allocator())
+}
+
+test "a vendored git dependency is read by the build without the network" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let repo = Repo.library(env, &dir)?
+    defer repo.deinit()
+    let app = write_app(env, &dir, &repo)?
+    defer app.deinit()
+    var arena = heap.Arena.init(env.allocator())?
+    defer arena.deinit()
+    // Without a lock the dependency is not ready (`K0201`).
+    if prepare(env, arena.allocator(), app.as_slice())? is Some(p) {
+        p.deinit()
+        return Err(testing.fail("a git dependency without a lock was read"))
+    }
+    testing.expect_eq(STATUS_OK, pkg(env, &dir, app.as_slice(), "fetch")?)?
+    testing.expect_eq(STATUS_OK, pkg(env, &dir, app.as_slice(), "vendor")?)?
+    let prepared = prepare(env, arena.allocator(), app.as_slice())?
+        ?? return Err(testing.fail("the vendored dependency was not read"))
+    prepared.deinit()
+}

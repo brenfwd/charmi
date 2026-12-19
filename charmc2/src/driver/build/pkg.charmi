@@ -1,7 +1,7 @@
 // driver.build.pkg: loading a package directory (`charmi.toml`) into session `Inputs`.
 //
 // Exports, each imported by name (`import driver.build.pkg.PreparedPackage`): `PreparedPackage`, `is_dir`,
-// `has_manifest`, `prepare_package`, `print_buf`.
+// `has_manifest`, `prepare_package`, `print_buf`, `toolchain_of`.
 //
 // Resolves the package graph (`project.resolve`) over local path manifests, validates settings
 // (`project.settings`), prints manifest/resolution/settings diagnostics on failure, collects
@@ -10,11 +10,17 @@
 import base.stop.Stop
 import diag.buf.Buf
 import diag.print.render_buf
+import driver.build.build.choose_std_dir
+import driver.build.caching.compiler_identity
 import driver.build.paths.dir_of
 import driver.build.runtime.MODULE as RUNTIME_MODULE
 import driver.build.runtime.PACKAGE as RUNTIME_PACKAGE
 import driver.build.runtime.ROOT as RUNTIME_ROOT
 import driver.build.starts.sort_names
+import driver.pkg.locked.Locked
+import driver.pkg.locked.Missing
+import driver.pkg.session.Toolchain
+import driver.pkg.session.default_cache
 import driver.session.inputs.Inputs
 import driver.session.inputs.Start
 import driver.session.inputs.root_specs
@@ -24,13 +30,16 @@ import project.graph.Found
 import project.graph.Node
 import project.graph.NodeId
 import project.graph.PackageGraph
+import project.graph.RefKind
 import project.graph.Resolver
 import project.load.join
 import project.manifest.Dependency
+import project.manifest.Git
 import project.manifest.Manifest
 import project.manifest.Role
 import project.parse.parse as parse_manifest
 import project.problems.Problems
+import project.problems.Range
 import project.report.Reporter
 import project.resolve.resolve as resolve_graph
 import project.roots.DepRoot
@@ -101,42 +110,73 @@ pub fn has_manifest(env: &Env, alloc: Allocator, dir: []u8) bool {
     env.fs().exists(path.as_slice())
 }
 
+// A git package's place as the graph names it: the repository, the reference and its kind (the
+// tag the lock chose for a dependency that version selection resolves), the directory in it.
+const GitPlace = struct {
+    url: []u8,
+    reference: []u8,
+    kind: RefKind,
+    subdir: []u8,
+}
+
 // One preloaded manifest on disk, keyed by its normalized package directory.
 const LoadedToml = struct {
     dir: []u8,
     toolchain_name: ?[]u8,
+    git: ?GitPlace,
     file: FileId,
     text: []u8,
     role: Role,
+}
+
+// Where the packages of the graph are: the toolchain's first-party packages and the manifests
+// read before resolution (git packages from the lock, `vendor/` or the package cache).
+const Places = struct {
+    pkg_root: ?[]u8,
+    entries: []LoadedToml,
+
+    // The entry of the git package at `place`.
+    fn git(self: &Places, url: []u8, reference: []u8, kind: RefKind, subdir: []u8) ?LoadedToml {
+        for e in self.entries {
+            let Some(g) = e.git else { continue }
+            if g.url == url and g.reference == reference and g.kind == kind and g.subdir == subdir {
+                return Some(e)
+            }
+        }
+        None
+    }
 }
 
 // Immutable resolver over the manifests collected prior to `project.resolve`.
 const MapResolver = @satisfies(Resolver) struct {
     entries: []LoadedToml,
 
-    /// `Resolver.tags`: false; a map of loaded manifests lists no git tags.
+    /// `Resolver.tags`: the tags the lock chose for `url`; false when it chose none.
     pub fn tags(self: &Self, alloc: Allocator, url: []u8, out: &mut Names) Stop!bool {
-        _ = self
         _ = alloc
-        _ = url
-        _ = out
-        Ok(false)
+        var any = false
+        for e in self.entries {
+            let Some(g) = e.git else { continue }
+            if g.url == url and g.kind == .Tag {
+                any = true
+                if not out.contains(g.reference) { out.push(g.reference)? }
+            }
+        }
+        Ok(any)
     }
 
-    /// `Resolver.git_manifest`: the loaded manifest for the url and commit; `None` when none was loaded.
+    /// `Resolver.git_manifest`: the loaded manifest of that git package; `None` when none was loaded.
     pub fn git_manifest(
         self: &Self,
         alloc: Allocator,
         url: []u8,
         reference: []u8,
+        kind: RefKind,
         subdir: []u8,
     ) Stop!?Found {
-        _ = self
-        _ = alloc
-        _ = url
-        _ = reference
-        _ = subdir
-        Ok(None)
+        let places = Places { pkg_root: None, entries: self.entries }
+        let Some(e) = places.git(url, reference, kind, subdir) else { return Ok(None) }
+        Ok(Some(Self.parse_entry(alloc, e)?))
     }
 
     fn parse_entry(alloc: Allocator, e: LoadedToml) Stop!Found {
@@ -162,6 +202,9 @@ const MapResolver = @satisfies(Resolver) struct {
         Ok(None)
     }
 }
+
+/// The address of a git dependency written in the string form (`host/user/repo@v1`).
+const SHORTHAND_SCHEME: []u8 = "https://"
 
 const BuiltParts = (Settings, List(PackageInput), List(Start), List(Start), []u8)
 
@@ -196,6 +239,7 @@ fn build_from_dir(
 ) Stop!?BuiltParts {
     let root_dir = normalize(a, raw_dir)?.leak()
     let pkg_root = toolchain_pkg_root(env, a, std_dir)?
+    let locked = Locked.open(env, a, root_dir, default_cache(env, a).ok())?
     var files = Files.init(alloc, Anchors.init(alloc))
     defer files.deinit()
     var entries = List(LoadedToml).init(a)
@@ -208,6 +252,7 @@ fn build_from_dir(
         a,
         root_dir,
         pkg_root,
+        &locked,
         &mut files,
         &mut rep,
         &mut entries,
@@ -234,12 +279,13 @@ fn build_from_dir(
         return Ok(None)
     }
     defer graph.deinit()
+    let places = Places { pkg_root, entries: entries.as_slice() }
     assemble_parts(
         env,
         a,
         alloc,
         root_dir,
-        pkg_root,
+        &places,
         &files,
         &graph,
         for_tests,
@@ -284,6 +330,24 @@ fn resolve_checked_graph(
     Ok(graph)
 }
 
+/// The running toolchain as `charmi pkg` records it: the first `TOOLCHAIN_DIGITS` hex digits of the
+/// compiler's identity (`driver.build.caching.compiler_identity`, the hash of the executable) and
+/// the directory of its first-party packages, beside the standard library `$CHARMI_STDLIB` names
+/// (else `pkg` in the working directory).  Texts live in `a`.
+pub fn toolchain_of(env: &Env, a: Allocator) Stop!Toolchain {
+    let std_dir = choose_std_dir(None, env.vars().get("CHARMI_STDLIB"))
+    let root = toolchain_pkg_root(env, a, Some(std_dir))?
+    let Some(print) = compiler_identity(env, None, a) else {
+        return Ok(Toolchain { id: None, root })
+    }
+    let hex = print.to_hex()
+    let digits = hex[0..TOOLCHAIN_DIGITS]
+    Ok(Toolchain { id: Some(dupe(a, digits)?), root })
+}
+
+/// How many hex digits of the compiler's identity a lock records (specification 7.6).
+const TOOLCHAIN_DIGITS: usize = 12
+
 fn toolchain_pkg_root(env: &Env, a: Allocator, std_dir: ?[]u8) Stop!?[]u8 {
     if std_dir is Some(sdir) {
         let norm = normalize(a, sdir)?.leak()
@@ -299,7 +363,7 @@ fn assemble_parts(
     a: Allocator,
     alloc: Allocator,
     root_dir: []u8,
-    pkg_root: ?[]u8,
+    places: &Places,
     files: &Files,
     graph: &PackageGraph,
     for_tests: bool,
@@ -329,17 +393,7 @@ fn assemble_parts(
     var modules = List(Start).init(alloc)
     errdefer modules.deinit()
 
-    build_packages(
-        a,
-        alloc,
-        graph,
-        root_dir,
-        pkg_root,
-        &settings,
-        for_tests,
-        std_dir,
-        &mut packages,
-    )?
+    build_packages(a, alloc, graph, root_dir, places, &settings, for_tests, std_dir, &mut packages)?
     collect_starts(env, a, root_manifest, packages.get(0), for_tests, &mut starts)?
     if std_dir is Some(sdir) {
         add_std_and_runtime(a, sdir, &mut packages, &mut modules)?
@@ -383,23 +437,26 @@ fn resolve_checked_settings(
 const QueueItem = struct {
     dir: []u8,
     toolchain_name: ?[]u8,
+    git: ?GitPlace,
 }
 
-// Walks local path and toolchain dependencies breadth-first so every reachable `charmi.toml`
-// enters `files` and `rep` once before `resolve_graph` runs.
+// Walks path, toolchain and git dependencies breadth-first so every reachable `charmi.toml`
+// enters `files` and `rep` once before `resolve_graph` runs.  A git dependency is the commit the
+// lock pins (`driver.pkg.locked`); one that has no files is `K0201` at its entry.
 fn collect_manifests(
     env: &Env,
     a: Allocator,
     alloc: Allocator,
     root_dir: []u8,
     pkg_root: ?[]u8,
+    locked: &Locked,
     files: &mut Files,
     rep: &mut Reporter,
     entries: &mut List(LoadedToml),
 ) Stop!void {
     var queue = List(QueueItem).init(a)
     defer queue.deinit()
-    queue.push(QueueItem { dir: root_dir, toolchain_name: None })?
+    queue.push(QueueItem { dir: root_dir, toolchain_name: None, git: None })?
     var i: usize = 0
     while i < queue.len() {
         let item = queue[i]
@@ -418,68 +475,123 @@ fn collect_manifests(
         entries.push(LoadedToml {
             dir: item.dir,
             toolchain_name: item.toolchain_name,
+            git: item.git,
             file: id,
             text: bytes,
             role,
         })?
-        enqueue_manifest_deps(a, item.dir, pkg_root, &m, is_root, &mut queue)?
+        let walk = Walk { a, dir: item.dir, pkg_root, locked }
+        walk.enqueue_manifest_deps(&m, is_root, rep, &mut queue)?
     }
     Ok()
 }
 
-fn enqueue_manifest_deps(
+// One manifest's step of `collect_manifests`: its directory and what dependencies are read from.
+const Walk = struct {
     a: Allocator,
     dir: []u8,
     pkg_root: ?[]u8,
-    m: &Manifest,
-    is_root: bool,
-    queue: &mut List(QueueItem),
-) Stop!void {
-    for dep in m.dependency_list() { enqueue_one_dep(a, dir, pkg_root, m, &dep, queue)? }
-    if not is_root { return Ok() }
-    for dep in m.dev_dependency_list() { enqueue_one_dep(a, dir, pkg_root, m, &dep, queue)? }
-    for patch in m.patch_list() { enqueue_dep(a, dir, m.bytes(patch.path), None, queue)? }
-    Ok()
-}
+    locked: &Locked,
 
-fn enqueue_one_dep(
-    a: Allocator,
-    dir: []u8,
-    pkg_root: ?[]u8,
-    m: &Manifest,
-    dep: &Dependency,
-    queue: &mut List(QueueItem),
-) Stop!void {
-    match dep.source {
-        .Path(t) => enqueue_dep(a, dir, m.bytes(t), None, queue),
-        .Toolchain => match pkg_root {
-            Some(proot) => {
-                let name = dupe(a, m.bytes(dep.name))?
-                enqueue_dep(a, proot, name, Some(name), queue)
+    fn enqueue_manifest_deps(
+        self: &Walk,
+        m: &Manifest,
+        is_root: bool,
+        rep: &mut Reporter,
+        queue: &mut List(QueueItem),
+    ) Stop!void {
+        for dep in m.dependency_list() { self.enqueue_one_dep(m, &dep, rep, queue)? }
+        if not is_root { return Ok() }
+        for dep in m.dev_dependency_list() { self.enqueue_one_dep(m, &dep, rep, queue)? }
+        for patch in m.patch_list() {
+            enqueue_dep(join(self.a, self.dir, m.bytes(patch.path))?.leak(), None, None, queue)?
+        }
+        Ok()
+    }
+
+    fn enqueue_one_dep(
+        self: &Walk,
+        m: &Manifest,
+        dep: &Dependency,
+        rep: &mut Reporter,
+        queue: &mut List(QueueItem),
+    ) Stop!void {
+        match dep.source {
+            .Path(t) => enqueue_dep(join(self.a, self.dir, m.bytes(t))?.leak(), None, None, queue),
+            .Toolchain => match self.pkg_root {
+                Some(proot) => {
+                    let name = dupe(self.a, m.bytes(dep.name))?
+                    enqueue_dep(join(self.a, proot, name)?.leak(), Some(name), None, queue)
+                },
+                None => Ok(),
             },
-            None => Ok(),
-        },
-        .Git(_) => Ok(),
-    }
-}
-
-fn enqueue_dep(
-    a: Allocator,
-    base_dir: []u8,
-    rel: []u8,
-    toolchain_name: ?[]u8,
-    queue: &mut List(QueueItem),
-) Stop!void {
-    let path = join(a, base_dir, rel)?.leak()
-    for (idx, existing) in queue.as_slice().enumerate() {
-        if existing.dir == path {
-            if existing.toolchain_name is None and toolchain_name is Some(name) {
-                if queue.get_mut(idx) is Some(slot) { slot.toolchain_name = Some(name) }
-            }
-            return Ok()
+            .Git(g) => self.enqueue_git(m, dep, &g, rep, queue),
         }
     }
-    queue.push(QueueItem { dir: path, toolchain_name })
+
+    // The git dependency `g` at the commit the lock pins, or `K0201` at its entry.
+    fn enqueue_git(
+        self: &Walk,
+        m: &Manifest,
+        dep: &Dependency,
+        g: &Git,
+        rep: &mut Reporter,
+        queue: &mut List(QueueItem),
+    ) Stop!void {
+        var address = List(u8).init(self.a)
+        errdefer address.deinit()
+        if g.shorthand { address.extend_from_slice(SHORTHAND_SCHEME)? }
+        address.extend_from_slice(m.bytes(g.url))?
+        let url = address.leak()
+        let subdir = if g.subdir is Some(t) { dupe(self.a, m.bytes(t))? } else { "" }
+        let reference: ?([]u8, RefKind) = match g.reference {
+            .Rev(t) => Some((m.bytes(t), RefKind.Rev)),
+            .Tag(t) => Some((m.bytes(t), RefKind.Tag)),
+            .Branch(t) => Some((m.bytes(t), RefKind.Branch)),
+            .Free => None,
+        }
+        let pin = match self.locked.pin_of(url, reference) {
+            Ok(p) => p,
+            Err(why) => return report_unfetched(rep, m.bytes(dep.name), dep.range, why),
+        }
+        let dir = match self.locked.dir_of(&pin, subdir) {
+            Ok(d) => d,
+            Err(why) => return report_unfetched(rep, m.bytes(dep.name), dep.range, why),
+        }
+        let place = GitPlace { url, reference: pin.reference, kind: pin.kind, subdir }
+        enqueue_dep(dir, None, Some(place), queue)
+    }
+}
+
+// `K0201` for a git dependency `name` the build has no files of.
+fn report_unfetched(rep: &mut Reporter, name: []u8, range: Range, why: Missing) Stop!void {
+    if why is .OutOfMemory { return Err(.OutOfMemory) }
+    rep.reportf(
+        "K0201",
+        range,
+        fmt("the git dependency `{}` is not ready: {}", name, why.message()),
+    )
+    rep.add_label(fmt("not fetched"))
+    rep.add_help(fmt("run `charmi pkg fetch` to fetch it and record it in `charmi.lock`"))
+    Ok()
+}
+
+// Queues the package directory `path` unless it is queued already (a toolchain name or git place
+// learned later is kept).
+fn enqueue_dep(
+    path: []u8,
+    toolchain_name: ?[]u8,
+    git: ?GitPlace,
+    queue: &mut List(QueueItem),
+) Stop!void {
+    for i in 0..queue.len() {
+        let Some(existing) = queue.get_mut(i) else { continue }
+        if existing.dir != path { continue }
+        if existing.toolchain_name is None { existing.toolchain_name = toolchain_name }
+        if existing.git is None { existing.git = git }
+        return Ok()
+    }
+    queue.push(QueueItem { dir: path, toolchain_name, git })
 }
 
 /// Prints `buf` to standard error if it has diagnostics, as `format_kind` says (0 human, 1 short,
@@ -498,7 +610,7 @@ fn build_packages(
     alloc: Allocator,
     graph: &PackageGraph,
     root_dir: []u8,
-    pkg_root: ?[]u8,
+    places: &Places,
     settings: &Settings,
     for_tests: bool,
     std_dir: ?[]u8,
@@ -511,7 +623,7 @@ fn build_packages(
             alloc,
             graph,
             root_dir,
-            pkg_root,
+            places,
             settings,
             for_tests,
             std_dir,
@@ -527,7 +639,7 @@ fn build_one_package(
     alloc: Allocator,
     graph: &PackageGraph,
     root_dir: []u8,
-    pkg_root: ?[]u8,
+    places: &Places,
     settings: &Settings,
     for_tests: bool,
     std_dir: ?[]u8,
@@ -536,7 +648,7 @@ fn build_one_package(
     let id = NodeId.try_from(i.truncate(u32)) ?? return Err(.Bug)
     let node = graph.node(id) ?? return Err(.Bug)
     let m = graph.manifest_of(id) ?? return Err(.Bug)
-    let dir = node_dir(a, pkg_root, graph, node, root_dir)?
+    let dir = node_dir(a, places, graph, node, root_dir)?
     var deps = List(DepRoot).init(alloc)
     defer deps.deinit()
     var dev_names = List([]u8).init(a)
@@ -549,7 +661,7 @@ fn build_one_package(
         }
         let dep_node = graph.node(edge.to) ?? return Err(.Bug)
         let dep_m = graph.manifest_of(edge.to) ?? return Err(.Bug)
-        let dep_dir = node_dir(a, pkg_root, graph, dep_node, root_dir)?
+        let dep_dir = node_dir(a, places, graph, dep_node, root_dir)?
         let dep_id = match dep_m.pkg.id {
             Some(t) => Some(dep_m.bytes(t)),
             None => None,
@@ -575,9 +687,11 @@ fn build_one_package(
     })
 }
 
+// The directory of `node`'s package.  A toolchain or git package is in the graph only when its
+// manifest was read before resolution, from `places`.
 fn node_dir(
     a: Allocator,
-    pkg_root: ?[]u8,
+    places: &Places,
     graph: &PackageGraph,
     node: &Node,
     root_dir: []u8,
@@ -585,11 +699,17 @@ fn node_dir(
     match node.source {
         .Root => Ok(root_dir),
         .Path(t) => Ok(graph.bytes(t)),
-        .Toolchain => match pkg_root {
-            Some(proot) => Ok(join(a, proot, graph.bytes(node.name))?.leak()),
-            None => Err(.Unimplemented),
+        .Toolchain => {
+            let proot = places.pkg_root ?? return Err(.Bug)
+            Ok(join(a, proot, graph.bytes(node.name))?.leak())
         },
-        .Git(_) => Err(.Unimplemented),
+        .Git(pin) => {
+            let subdir = if pin.subdir is Some(t) { graph.bytes(t) } else { "" }
+            let url = graph.bytes(pin.url)
+            let reference = graph.bytes(pin.reference)
+            let found = places.git(url, reference, pin.kind, subdir) ?? return Err(.Bug)
+            Ok(found.dir)
+        },
     }
 }
 

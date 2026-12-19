@@ -1,0 +1,795 @@
+// backend.llvm.bc.metadata: a module's debug information as LLVM metadata records.
+//
+// Exports, each imported by name (`import backend.llvm.bc.metadata.Plan`): `Plan`, `DebugUnit`,
+// `FnMeta`, `VarMeta`.
+//
+// The records are written by this back end, beside its other bitcode, rather than built through
+// LLVM's `DIBuilder`: the writer stays plain bytes (the WebAssembly build of the compiler writes it
+// without LLVM) and no C++ binding is added to `std.llvm`.  Zig's self-hosted LLVM back end does
+// the same (`src/codegen/llvm/Builder.zig` writes `METADATA_*` records itself since 0.12).  The
+// content is the native back end's (`backend.dwarf`): the same described types (`dwarf.table`),
+// the same anchored and mapped paths (`dwarf.paths`), the same language code, one compile unit,
+// one subprogram per function without a linkage name, its parameters and locals.
+//
+// `Plan.build` lays out every node first: the strings, which the reader numbers first, then the
+// nodes, so a record refers to a node by its index and the number is known when it is written.
+// It interns the constants the records name (the module flags' values, the variants'
+// discriminants) in the module, which is why it takes the module mutably; the writer then puts
+// them in the module's constant block.  The records of the module are `write_module`'s; a
+// function's (the addresses of its variables, the `#dbg_declare` records, the attachment of its
+// subprogram) are `write_values`, `write_declares` and `write_attachment`'s.
+
+import backend.dwarf.abbrevs
+import backend.dwarf.model.Config
+import backend.dwarf.model.NO_TYPE
+import backend.dwarf.paths.anchored
+import backend.dwarf.paths.split
+import backend.dwarf.table.Member
+import backend.dwarf.table.Table
+import backend.dwarf.table.TypeRow
+import backend.llvm.bc.codes
+import backend.llvm.bc.consts.value_number
+import backend.llvm.bc.numbering.Numbering
+import backend.llvm.bc.stream.BitWriter
+import backend.llvm.bc.stream.Op
+import backend.llvm.ir.body.Body
+import backend.llvm.ir.debug.DebugVar
+import backend.llvm.ir.ids.ConstId
+import backend.llvm.ir.ids.GlobalId
+import backend.llvm.ir.ids.Value
+import backend.llvm.ir.ids.id_of
+import backend.llvm.ir.module.Module
+import backend.llvm.ir.words.Texts
+import base.ctx.Ctx
+import base.stop.Stop
+import std.collections.Map
+
+/// What the debug information of a module is made of beside its bodies.
+pub const DebugUnit = struct {
+    /// The build directory, the primary file, the producer and the prefix map.
+    pub config: &Config,
+    /// The described types the variables refer to by key.
+    pub types: &Table,
+    /// The code is optimized (`isOptimized` of the unit and its subprograms).
+    pub optimized: bool,
+}
+
+/// A variable a function's records declare: its index in `Body.vars` and its two nodes.
+pub const VarMeta = struct {
+    pub index: u32,
+    variable: u32,
+    loc: u32,
+}
+
+/// The nodes of one function: its subprogram, and its variables in `Plan.vars`.
+pub const FnMeta = struct {
+    sub: u32,
+    vars_first: u32,
+    vars_count: u32,
+}
+
+// One field of a planned record, resolved to a number when the record is written.
+const Field = enum {
+    /// A number as it is.
+    Raw(u64),
+    /// A string by its index among the strings, written as its number plus one.
+    Str(u32),
+    /// A node by its index, written as its number plus one (a reference that may be null).
+    Ref(u32),
+    /// A node by its index, written as its number.
+    Id(u32),
+    /// The value number of a constant of the module's block.
+    Const(ConstId),
+}
+
+// An empty reference, number or flag.
+const NONE: Field = Field.Raw(0)
+
+// The main node of a described type and its size in bits.
+const TypeNode = struct {
+    node: u32,
+    bits: u64,
+}
+
+// A planned record: its code and a run of `Plan.fields`.
+const Node = struct {
+    code: u32,
+    first: u32,
+    count: u32,
+}
+
+// The widths of abbreviation ids in the metadata blocks (LLVM's own).
+const WIDTH_METADATA: u32 = 4
+const WIDTH_KIND: u32 = 3
+const WIDTH_ATTACHMENT: u32 = 3
+// The width of the lengths in the blob of `MD_STRINGS`.
+const STRING_LENGTH_VBR: u32 = 6
+
+// Versions and flags in the first field of records (LLVM's `MetadataLoader`).
+const SUBROUTINE_NO_OLD_TYPE_REFS: u64 = 2
+const COMPOSITE_NOT_USED_IN_OLD_TYPE_REF: u64 = 2
+const EXPRESSION_VERSION: u64 = 3 << 1
+const LOCAL_VAR_HAS_ALIGNMENT: u64 = 2
+// `DISubprogram`: distinct, the unit is a field, the flags are `DISPFlags`.
+const SUBPROGRAM_DISTINCT_UNIT_SPFLAGS: u64 = 7
+const SP_DEFINITION: u64 = 1 << 3
+const SP_OPTIMIZED: u64 = 1 << 4
+// `DICompileUnit`: full debug information.
+const EMISSION_FULL: u64 = 1
+const BITS_PER_BYTE: u64 = 8
+
+// The module flags: behaviour, name, value (Clang's: `Max` for the DWARF version, `Warning` for
+// the debug metadata version, which LLVM drops debug information without).
+const BEHAVIOR_WARNING: u64 = 2
+const BEHAVIOR_MAX: u64 = 7
+const DWARF_VERSION: u64 = 5
+const DEBUG_INFO_VERSION: u64 = 3
+const DISCR_BITS: u32 = 64
+const FLAG_BITS: u32 = 32
+
+/// The metadata of one module, laid out.  Freed with `deinit`.
+pub const Plan = linear struct {
+    strings: Texts,
+    nodes: List(Node),
+    fields: List(Field),
+    // The constants the records name, for the module's constant block.
+    consts: List(ConstId),
+    fns: Map(u32, FnMeta),
+    vars: List(VarMeta),
+    // The main node and the size in bits of each described type, by its key.
+    type_nodes: Map(u32, TypeNode),
+    // The node of each file, by the index of its path among the strings.
+    files: Map(u32, u32),
+    unit: u32,
+    flags: (u32, u32),
+    expr: u32,
+    signature: u32,
+    ptr_ty: u32,
+    i64_ty: u32,
+
+    /// The metadata of `m` and `unit`; the constants the records name are interned in `m`.
+    pub fn build(ctx: &Ctx, m: &mut Module, unit: &DebugUnit) Stop!Plan {
+        let alloc = ctx.alloc()
+        var plan = Plan {
+            strings: Texts.init(alloc),
+            nodes: List(Node).init(alloc),
+            fields: List(Field).init(alloc),
+            consts: List(ConstId).init(alloc),
+            fns: Map(u32, FnMeta).init(alloc),
+            vars: List(VarMeta).init(alloc),
+            type_nodes: Map(u32, TypeNode).init(alloc),
+            files: Map(u32, u32).init(alloc),
+            unit: 0,
+            flags: (0, 0),
+            expr: 0,
+            signature: 0,
+            ptr_ty: 0,
+            i64_ty: 0,
+        }
+        if plan.lay_out(ctx, m, unit) is Err(e) {
+            plan.deinit()
+            return Err(e)
+        }
+        Ok(plan)
+    }
+
+    /// Frees the plan.
+    pub fn deinit(self: Plan) void {
+        let Plan {
+            strings,
+            nodes,
+            fields,
+            consts,
+            fns,
+            vars,
+            type_nodes,
+            files,
+            unit: _,
+            flags: _,
+            expr: _,
+            signature: _,
+            ptr_ty: _,
+            i64_ty: _,
+        } = self
+        strings.deinit()
+        nodes.deinit()
+        fields.deinit()
+        consts.deinit()
+        fns.deinit()
+        vars.deinit()
+        type_nodes.deinit()
+        files.deinit()
+    }
+
+    /// The constants the records name; the module's constant block must hold them.
+    pub fn constants(self: &Plan) []ConstId { self.consts.as_slice() }
+
+    /// The nodes of function `g`, when it has a subprogram.
+    pub fn function(self: &Plan, g: GlobalId) ?FnMeta {
+        let found = self.fns.get(&g.raw())?
+        Some(*found)
+    }
+
+    /// The variables `f` declares.
+    pub fn vars_of(self: &Plan, f: &FnMeta) []VarMeta {
+        let first = f.vars_first as usize
+        self.vars.as_slice().slice(first, first + f.vars_count as usize) ?? &[]
+    }
+
+    /// The fields of `FUNC_CODE_DEBUG_LOC` for an instruction of `f` at `line` and `col`.
+    pub fn location(self: &Plan, f: &FnMeta, line: u32, col: u32) [5]u64 {
+        [line as u64, col as u64, self.number(f.sub) as u64 + 1, 0, 0]
+    }
+
+    // The metadata number of node `node`: the strings come first.
+    fn number(self: &Plan, node: u32) u32 { self.strings.len() + node }
+
+    // The number of the module's metadata: a function's own metadata follows.
+    fn module_count(self: &Plan) u32 { self.number(self.nodes.len().truncate(u32)) }
+
+    // -- laying out -----------------------------------------------------------------------------
+
+    // Every node, in the order the records are written.
+    fn lay_out(self: &mut Plan, ctx: &Ctx, m: &mut Module, unit: &DebugUnit) Stop!void {
+        self.ptr_ty = m.ptr(ctx)?.raw()
+        self.i64_ty = m.int(ctx, DISCR_BITS)?.raw()
+        defer let discrs = self.discriminants(ctx, m, unit.types)?
+        self.flags = self.module_flags(ctx, m)?
+        let empty = self.node(codes.MD_NODE, &[])?
+        self.signature = self.node(codes.MD_SUBROUTINE_TYPE, &[
+            Field.Raw(SUBROUTINE_NO_OLD_TYPE_REFS),
+            NONE,
+            Field.Ref(empty),
+            NONE,
+        ])?
+        self.expr = self.node(codes.MD_EXPRESSION, &[Field.Raw(EXPRESSION_VERSION)])?
+        self.unit = self.compile_unit(ctx, unit)?
+        self.types(ctx, unit.types, discrs.as_slice())?
+        let module: &Module = m
+        for g in 0..module.global_count() {
+            let Some(body) = module.body(id_of(GlobalId, g)) else { continue }
+            self.subprogram(ctx, module, unit, g, body)?
+        }
+        Ok()
+    }
+
+    // The constants of the variants' discriminants, in the order of the table's members.
+    fn discriminants(self: &mut Plan, ctx: &Ctx, m: &mut Module, types: &Table) Stop!List(ConstId) {
+        var found = List(ConstId).init(ctx.alloc())
+        errdefer found.deinit()
+        let i64 = m.int(ctx, DISCR_BITS)?
+        for row in types.types.as_slice() {
+            for member in types.members_of(&row) {
+                let Some(d) = member.discr else { continue }
+                found.push(m.const_int(ctx, i64, d as u128)?)?
+            }
+        }
+        Ok(found)
+    }
+
+    // `Dwarf Version` 5 and `Debug Info Version` 3: their two tuples.
+    fn module_flags(self: &mut Plan, ctx: &Ctx, m: &mut Module) Stop!(u32, u32) {
+        let dwarf = self.flag(ctx, m, BEHAVIOR_MAX, "Dwarf Version", DWARF_VERSION)?
+        let info = self.flag(ctx, m, BEHAVIOR_WARNING, "Debug Info Version", DEBUG_INFO_VERSION)?
+        Ok((dwarf, info))
+    }
+
+    // One module flag: `!{i32 behavior, !"name", i32 value}`.
+    fn flag(
+        self: &mut Plan,
+        ctx: &Ctx,
+        m: &mut Module,
+        behavior: u64,
+        name: []u8,
+        value: u64,
+    ) Stop!u32 {
+        let i32 = m.int(ctx, FLAG_BITS)?
+        let b = self.value(m.const_int(ctx, i32, behavior as u128)?, i32.raw())?
+        let v = self.value(m.const_int(ctx, i32, value as u128)?, i32.raw())?
+        let text = self.string(ctx, name)?
+        self.node(codes.MD_NODE, &[Field.Ref(b), text, Field.Ref(v)])
+    }
+
+    // A constant of type `ty` as metadata.
+    fn value(self: &mut Plan, c: ConstId, ty: u32) Stop!u32 {
+        self.consts.push(c)?
+        self.node(codes.MD_VALUE, &[Field.Raw(ty as u64), Field.Const(c)])
+    }
+
+    // The unit and its file: the primary file's path in the anchored build directory, which
+    // LLVM writes as `DW_AT_name` and `DW_AT_comp_dir`, as `dwarf/` does.
+    fn compile_unit(self: &mut Plan, ctx: &Ctx, unit: &DebugUnit) Stop!u32 {
+        let config = unit.config
+        let alloc = ctx.alloc()
+        defer var primary = List(u8).init(alloc)
+        anchored(alloc, config.comp_dir, config.primary, config.prefix_map, &mut primary)?
+        defer var build = List(u8).init(alloc)
+        anchored(alloc, config.comp_dir, "", config.prefix_map, &mut build)?
+        let name = self.string(ctx, primary.as_slice())?
+        let directory = self.string(ctx, build.as_slice())?
+        let file = self.node(codes.MD_FILE, &[NONE, name, directory])?
+        let producer = self.string(ctx, config.producer)?
+        let optimized: u64 = if unit.optimized { 1 } else { 0 }
+        // distinct, language, file, producer, isOptimized, flags, runtime version, split file,
+        // emission kind, enums, retained types, subprograms, globals, imports, dwo id, macros,
+        // split inlining.
+        self.node(codes.MD_COMPILE_UNIT, &[
+            Field.Raw(1),
+            Field.Raw(abbrevs.LANG_C99 as u64),
+            Field.Ref(file),
+            producer,
+            Field.Raw(optimized),
+            NONE,
+            NONE,
+            NONE,
+            Field.Raw(EMISSION_FULL),
+            NONE,
+            NONE,
+            NONE,
+            NONE,
+            NONE,
+            NONE,
+            NONE,
+            Field.Raw(1),
+        ])
+    }
+
+    // The node of the file the program names `path`: its anchored, mapped path split into the
+    // directory and the name, as `dwarf/` writes its line table's file entries.
+    fn file(self: &mut Plan, ctx: &Ctx, config: &Config, path: []u8) Stop!u32 {
+        let alloc = ctx.alloc()
+        defer var full = List(u8).init(alloc)
+        anchored(alloc, config.comp_dir, path, config.prefix_map, &mut full)?
+        let key = self.strings.intern(ctx, full.as_slice())?
+        if self.files.get(&key) is Some(known) { return Ok(*known) }
+        let (dir, base) = split(full.as_slice())
+        let directory = self.string(ctx, dir)?
+        let name = self.string(ctx, base)?
+        let node = self.node(codes.MD_FILE, &[NONE, name, directory])?
+        _ = self.files.insert(key, node)?
+        Ok(node)
+    }
+
+    // The described types: a main node each, laid out first so that types may refer to each
+    // other, and to themselves, in any order.
+    fn types(self: &mut Plan, ctx: &Ctx, table: &Table, discrs: []ConstId) Stop!void {
+        let rows = table.types.as_slice()
+        let first = self.nodes.len().truncate(u32)
+        for row in rows {
+            let node = self.node(codes.MD_NODE, &[])?
+            if self.type_nodes.get(&row.id) is None {
+                _ = self.type_nodes.insert(row.id, TypeNode {
+                    node,
+                    bits: row.size * BITS_PER_BYTE
+                })?
+            }
+        }
+        var next_discr: usize = 0
+        for (at, row) in rows.enumerate() {
+            let main = first + at.truncate(u32)
+            self.define_type(ctx, table, main, &row, discrs, &mut next_discr)?
+        }
+        Ok()
+    }
+
+    // The records of the type of `row`, whose main node is `main`.
+    fn define_type(
+        self: &mut Plan,
+        ctx: &Ctx,
+        table: &Table,
+        main: u32,
+        row: &TypeRow,
+        discrs: []ConstId,
+        next_discr: &mut usize,
+    ) Stop!void {
+        let name = self.string(ctx, table.str(row.name))?
+        let size = row.size * BITS_PER_BYTE
+        let members = table.members_of(row)
+        match row.shape {
+            .Base(encoding) => self.set(main, codes.MD_BASIC_TYPE, &[
+                NONE,
+                Field.Raw(abbrevs.TAG_BASE_TYPE),
+                name,
+                Field.Raw(size),
+                NONE,
+                Field.Raw(encoding as u64),
+            ]),
+            .Pointer(to) => self.pointer(main, name, size, to),
+            .Struct => {
+                let elements = self.members(ctx, table, main, members)?
+                self.set(main, codes.MD_COMPOSITE_TYPE, &structure(name, size, elements))
+            },
+            .Array(elem, count) => self.array(main, name, size, elem, count),
+            .Variants => {
+                let part = self.variant_part(ctx, table, main, size, members, discrs, next_discr)?
+                let elements = Field.Ref(self.node(codes.MD_NODE, &[Field.Ref(part)])?)
+                self.set(main, codes.MD_COMPOSITE_TYPE, &structure(name, size, elements))
+            },
+        }
+    }
+
+    // The pointer type `main`, to the type of key `to`.
+    fn pointer(self: &mut Plan, main: u32, name: Field, size: u64, to: u32) Stop!void {
+        let fields = derived(abbrevs.TAG_POINTER_TYPE, name, NONE, self.type_ref(to), size, 0, NONE)
+        self.set(main, codes.MD_DERIVED_TYPE, &fields)
+    }
+
+    // The array type `main`: `count` elements of the type of key `elem`.
+    fn array(self: &mut Plan, main: u32, name: Field, size: u64, elem: u32, count: u64) Stop!void {
+        let range = self.node(codes.MD_SUBRANGE, &[NONE, Field.Raw(count), NONE])?
+        let elements = Field.Ref(self.node(codes.MD_NODE, &[Field.Ref(range)])?)
+        let base = self.type_ref(elem)
+        let fields = composite(abbrevs.TAG_ARRAY_TYPE, name, NONE, base, size, elements, NONE)
+        self.set(main, codes.MD_COMPOSITE_TYPE, &fields)
+    }
+
+    // The tuple of the members of a struct whose main node is `scope`.
+    fn members(
+        self: &mut Plan,
+        ctx: &Ctx,
+        table: &Table,
+        scope: u32,
+        members: []Member,
+    ) Stop!Field {
+        defer var nodes = List(Field).init(ctx.alloc())
+        for member in members {
+            nodes.push(Field.Ref(self.member(ctx, table, scope, &member, NONE)?))?
+        }
+        Ok(Field.Ref(self.node(codes.MD_NODE, nodes.as_slice())?))
+    }
+
+    // A member of the type or variant part `scope`; `extra` is a variant's discriminant.
+    fn member(
+        self: &mut Plan,
+        ctx: &Ctx,
+        table: &Table,
+        scope: u32,
+        member: &Member,
+        extra: Field,
+    ) Stop!u32 {
+        let name = self.string(ctx, table.str(member.name))?
+        let fields = derived(
+            abbrevs.TAG_MEMBER,
+            name,
+            Field.Ref(scope),
+            self.type_ref(member.ty),
+            self.size_of(member.ty),
+            member.offset * BITS_PER_BYTE,
+            extra,
+        )
+        self.node(codes.MD_DERIVED_TYPE, &fields)
+    }
+
+    // The variant part of an enum, option or result: `members[0]` is the tag (the part's
+    // discriminator), each other member a variant with its discriminant (DWARF 5, 5.7.10, as
+    // Rust's enums are described to LLVM).
+    fn variant_part(
+        self: &mut Plan,
+        ctx: &Ctx,
+        table: &Table,
+        main: u32,
+        size: u64,
+        members: []Member,
+        discrs: []ConstId,
+        next_discr: &mut usize,
+    ) Stop!u32 {
+        let part = self.node(codes.MD_NODE, &[])?
+        var tag = NONE
+        defer var variants = List(Field).init(ctx.alloc())
+        for (at, member) in members.enumerate() {
+            if at == 0 {
+                tag = Field.Ref(self.member(ctx, table, part, &member, NONE)?)
+                continue
+            }
+            var extra = NONE
+            if member.discr is Some(_) {
+                let c = *(discrs.get(*next_discr)
+                    ?? return Err(ctx.bug("llvm bc: a discriminant not interned")))
+                *next_discr += 1
+                extra = Field.Ref(self.value(c, self.i64_ty)?)
+            }
+            variants.push(Field.Ref(self.member(ctx, table, part, &member, extra)?))?
+        }
+        let elements = Field.Ref(self.node(codes.MD_NODE, variants.as_slice())?)
+        let fields = composite(
+            abbrevs.TAG_VARIANT_PART,
+            NONE,
+            Field.Ref(main),
+            NONE,
+            size,
+            elements,
+            tag,
+        )
+        self.set(part, codes.MD_COMPOSITE_TYPE, &fields)?
+        Ok(part)
+    }
+
+    // The subprogram of the function `g`, whose body is `body`, and its variables.
+    fn subprogram(
+        self: &mut Plan,
+        ctx: &Ctx,
+        m: &Module,
+        unit: &DebugUnit,
+        g: u32,
+        body: &Body,
+    ) Stop!void {
+        let Some(sub) = body.sub else { return Ok() }
+        let file = Field.Ref(self.file(ctx, unit.config, m.text_of(sub.file))?)
+        let name = self.string(ctx, m.text_of(sub.name))?
+        let line = Field.Raw(sub.line as u64)
+        let optimized = if unit.optimized { SP_OPTIMIZED } else { 0 }
+        // flags, scope, name, linkage name, file, line, type, scope line, containing type,
+        // DISPFlags, virtual index, DIFlags, unit, template parameters, declaration, retained
+        // nodes, this adjustment, thrown types.
+        let node = self.node(codes.MD_SUBPROGRAM, &[
+            Field.Raw(SUBPROGRAM_DISTINCT_UNIT_SPFLAGS),
+            file,
+            name,
+            NONE,
+            file,
+            line,
+            Field.Ref(self.signature),
+            line,
+            NONE,
+            Field.Raw(SP_DEFINITION | optimized),
+            NONE,
+            NONE,
+            Field.Ref(self.unit),
+            NONE,
+            NONE,
+            NONE,
+            NONE,
+            NONE,
+        ])?
+        let vars_first = self.vars.len().truncate(u32)
+        for (index, v) in body.vars.as_slice().enumerate() {
+            self.variable(ctx, m, node, file, index.truncate(u32), &v)?
+        }
+        let vars_count = self.vars.len().truncate(u32) - vars_first
+        _ = self.fns.insert(g, FnMeta { sub: node, vars_first, vars_count })?
+        Ok()
+    }
+
+    // The variable `v`, number `index` of the subprogram `sub`, when its type was described.
+    fn variable(
+        self: &mut Plan,
+        ctx: &Ctx,
+        m: &Module,
+        sub: u32,
+        file: Field,
+        index: u32,
+        v: &DebugVar,
+    ) Stop!void {
+        let Some(ty) = self.type_nodes.get(&v.ty) else { return Ok() }
+        let ty_node = ty.node
+        let name = self.string(ctx, m.text_of(v.name))?
+        // flags (with alignment), scope, name, file, line, type, argument, DIFlags, alignment.
+        let variable = self.node(codes.MD_LOCAL_VAR, &[
+            Field.Raw(LOCAL_VAR_HAS_ALIGNMENT),
+            Field.Ref(sub),
+            name,
+            file,
+            Field.Raw(v.line as u64),
+            Field.Ref(ty_node),
+            Field.Raw(v.arg as u64),
+            NONE,
+            NONE,
+        ])?
+        // distinct, line, column, scope, inlined at, implicit code.
+        let loc = self.node(codes.MD_LOCATION, &[
+            NONE,
+            Field.Raw(v.line as u64),
+            NONE,
+            Field.Id(sub),
+            NONE,
+            NONE,
+        ])?
+        self.vars.push(VarMeta { index, variable, loc })?
+        Ok()
+    }
+
+    // A reference to the type of key `key`; none for `NO_TYPE` or a type never described.
+    fn type_ref(self: &Plan, key: u32) Field {
+        if key == NO_TYPE { return NONE }
+        match self.type_nodes.get(&key) {
+            Some(found) => Field.Ref(found.node),
+            None => NONE,
+        }
+    }
+
+    // The size in bits of the type of key `key`; 0 for none.
+    fn size_of(self: &Plan, key: u32) u64 {
+        match self.type_nodes.get(&key) {
+            Some(found) => found.bits,
+            None => 0,
+        }
+    }
+
+    // The string `text` as a field; none for an empty one.
+    fn string(self: &mut Plan, ctx: &Ctx, text: []u8) Stop!Field {
+        if text.len == 0 { return Ok(NONE) }
+        Ok(Field.Str(self.strings.intern(ctx, text)?))
+    }
+
+    // A new node.
+    fn node(self: &mut Plan, code: u32, fields: []Field) Stop!u32 {
+        let n = self.nodes.len().truncate(u32)
+        self.nodes.push(Node { code, first: 0, count: 0 })?
+        self.set(n, code, fields)?
+        Ok(n)
+    }
+
+    // Gives node `n` its record.
+    fn set(self: &mut Plan, n: u32, code: u32, fields: []Field) Stop!void {
+        let first = self.fields.len().truncate(u32)
+        self.fields.extend_from_slice(fields)?
+        let Some(node) = self.nodes.get_mut(n as usize) else { return Ok() }
+        *node = Node { code, first, count: fields.len.truncate(u32) }
+        Ok()
+    }
+
+    // -- writing ----------------------------------------------------------------------------------
+
+    /// The METADATA_KIND block: the one kind the records attach, `dbg`.
+    pub fn write_kinds(ctx: &Ctx, w: &mut BitWriter) Stop!void {
+        w.enter(ctx, codes.METADATA_KIND_BLOCK, WIDTH_KIND)?
+        defer var fields = List(u64).init(ctx.alloc())
+        fields.push(codes.MD_KIND_DBG)?
+        for c in "dbg" { fields.push(c as u64)? }
+        w.record(codes.MD_KIND, fields.as_slice())?
+        w.end(ctx)
+    }
+
+    /// The module's METADATA block: the strings, the nodes, and the named nodes `llvm.dbg.cu`
+    /// and `llvm.module.flags`.  `numbers` holds the constants of `constants`.
+    pub fn write_module(self: &Plan, ctx: &Ctx, w: &mut BitWriter, numbers: &Numbering) Stop!void {
+        w.enter(ctx, codes.METADATA_BLOCK, WIDTH_METADATA)?
+        self.write_strings(ctx, w)?
+        defer var fields = List(u64).init(ctx.alloc())
+        for node in self.nodes.as_slice() {
+            fields.clear()
+            let planned = self.fields
+                .as_slice()
+                .slice(node.first as usize, (node.first + node.count) as usize)
+                ?? &[]
+            for f in planned { fields.push(self.resolve(ctx, numbers, &f)?)? }
+            w.record(node.code, fields.as_slice())?
+        }
+        let (dwarf, info) = self.flags
+        named(ctx, w, "llvm.dbg.cu", &[self.number(self.unit) as u64])?
+        named(ctx, w, "llvm.module.flags", &[self.number(dwarf) as u64, self.number(info) as u64])?
+        w.end(ctx)
+    }
+
+    // `MD_STRINGS`: the count, the offset of the characters in the blob, then the blob: the
+    // lengths as 6-bit VBRs up to a 32-bit boundary, then the characters.
+    fn write_strings(self: &Plan, ctx: &Ctx, w: &mut BitWriter) Stop!void {
+        let count = self.strings.len()
+        if count == 0 { return Ok() }
+        let alloc = ctx.alloc()
+        var lengths = BitWriter.init(alloc)
+        errdefer lengths.deinit()
+        for i in 0..count { lengths.vbr(self.strings.get(i).len as u64, STRING_LENGTH_VBR)? }
+        lengths.align32()?
+        defer var blob = lengths.into_bytes(ctx)?
+        let offset = blob.len() as u64
+        for i in 0..count { blob.extend_from_slice(self.strings.get(i))? }
+        let id = w.define(&[Op.Literal(codes.MD_STRINGS as u64), Op.Vbr(6), Op.Vbr(6), Op.Blob])?
+        w.abbreviated(ctx, id, codes.MD_STRINGS, &[count as u64, offset], blob.as_slice())
+    }
+
+    // The number a field is written as.
+    fn resolve(self: &Plan, ctx: &Ctx, numbers: &Numbering, f: &Field) Stop!u64 {
+        match f {
+            .Raw(n) => Ok(*n),
+            .Str(i) => Ok(*i as u64 + 1),
+            .Ref(n) => Ok(self.number(*n) as u64 + 1),
+            .Id(n) => Ok(self.number(*n) as u64),
+            .Const(c) => Ok(value_number(ctx, numbers, None, Value.Const(*c))? as u64),
+        }
+    }
+
+    /// A function's METADATA block: the address of each variable of `f` as metadata, in order;
+    /// `addrs` holds their value numbers.
+    pub fn write_values(self: &Plan, ctx: &Ctx, w: &mut BitWriter, addrs: []u32) Stop!void {
+        if addrs.len == 0 { return Ok() }
+        w.enter(ctx, codes.METADATA_BLOCK, WIDTH_METADATA)?
+        for a in addrs { w.record(codes.MD_VALUE, &[self.ptr_ty as u64, a as u64])? }
+        w.end(ctx)
+    }
+
+    /// A `#dbg_declare` record for each variable of `f`, placed before the instruction just
+    /// written: the variable lives at its address for the whole body.
+    pub fn write_declares(self: &Plan, ctx: &Ctx, w: &mut BitWriter, f: &FnMeta) Stop!void {
+        let first_value = self.module_count()
+        for (at, v) in self.vars_of(f).enumerate() {
+            w.record(codes.DEBUG_RECORD_DECLARE, &[
+                self.number(v.loc) as u64,
+                self.number(v.variable) as u64,
+                self.number(self.expr) as u64,
+                (first_value + at.truncate(u32)) as u64,
+            ])?
+        }
+        Ok()
+    }
+
+    /// The attachment of the function's subprogram (`!dbg`), which ends a function's block.
+    pub fn write_attachment(self: &Plan, ctx: &Ctx, w: &mut BitWriter, f: &FnMeta) Stop!void {
+        w.enter(ctx, codes.METADATA_ATTACHMENT_BLOCK, WIDTH_ATTACHMENT)?
+        w.record(codes.MD_ATTACHMENT, &[codes.MD_KIND_DBG, self.number(f.sub) as u64])?
+        w.end(ctx)
+    }
+}
+
+// A named node: its name, then its operands' numbers.
+fn named(ctx: &Ctx, w: &mut BitWriter, name: []u8, operands: []u64) Stop!void {
+    defer var chars = List(u64).init(ctx.alloc())
+    for c in name { chars.push(c as u64)? }
+    w.record(codes.MD_NAME, chars.as_slice())?
+    w.record(codes.MD_NAMED_NODE, operands)
+}
+
+// The fields of a `DIDerivedType`: distinct, tag, name, file, line, scope, base type, size,
+// alignment, offset, flags, extra data.
+fn derived(
+    tag: u64,
+    name: Field,
+    scope: Field,
+    base: Field,
+    size: u64,
+    offset: u64,
+    extra: Field,
+) [12]Field {
+    [
+        NONE,
+        Field.Raw(tag),
+        name,
+        NONE,
+        NONE,
+        scope,
+        base,
+        Field.Raw(size),
+        NONE,
+        Field.Raw(offset),
+        NONE,
+        extra,
+    ]
+}
+
+// A struct type's record fields: `elements` are its members, or its variant part.
+fn structure(name: Field, size: u64, elements: Field) [17]Field {
+    composite(abbrevs.TAG_STRUCTURE_TYPE, name, NONE, NONE, size, elements, NONE)
+}
+
+// The fields of a `DICompositeType`: flags, tag, name, file, line, scope, base type, size,
+// alignment, offset, flags, elements, runtime language, vtable holder, template parameters,
+// identifier, discriminator.
+fn composite(
+    tag: u64,
+    name: Field,
+    scope: Field,
+    base: Field,
+    size: u64,
+    elements: Field,
+    discriminator: Field,
+) [17]Field {
+    [
+        Field.Raw(COMPOSITE_NOT_USED_IN_OLD_TYPE_REF),
+        Field.Raw(tag),
+        name,
+        NONE,
+        NONE,
+        scope,
+        base,
+        Field.Raw(size),
+        NONE,
+        NONE,
+        NONE,
+        elements,
+        NONE,
+        NONE,
+        NONE,
+        NONE,
+        discriminator,
+    ]
+}

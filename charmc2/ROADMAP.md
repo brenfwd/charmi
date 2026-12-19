@@ -264,15 +264,15 @@ trees (`./x grep` with explicit paths: `tools`, `docs`, `tests`, `ci.sh`) into a
 
 Contract: `backend/dwarf/TODO.md` (line tables, call frame information, functions, variables, types, paths with
 `--debug-prefix-map`, zero cost when off).  Order: `.eh_frame` and line table, compile unit and subprograms
-(in progress), then variables and locations, then types; `-g` flag in `driver/build` for both back ends (the LLVM
-path stops "debug information (-g)" today); unwinding across mixed native and LLVM objects.
+(in progress), then variables and locations, then types; `-g` flag in `driver/build` for both back ends (done on
+the LLVM path: DI metadata records written by `backend/llvm/bc/metadata`); unwinding across mixed native and LLVM objects.
 
 State: **in progress** (agent `rw-dwarf`): `origin/rw-dwarf` `ead31256af` ("`.eh_frame`, line table, compile unit and
 subprogram entries, path anchoring and mapping"), 1 commit ahead of `rewrite`.  Do not start overlapping work; take
 variables/types after it lands.
 
-Precedent: Cranelift `cranelift-codegen::isa::unwind` and `gimli` write (frame table, line program); LLVM `DIBuilder`
-for the LLVM path; Go `cmd/internal/dwarf`; DWARF 5 spec section 6.2 (line program), 6.4 (CFI).
+Precedent: Cranelift `cranelift-codegen::isa::unwind` and `gimli` write (frame table, line program); Zig's
+self-hosted LLVM back end (`Builder.zig` writes the metadata records) for the LLVM path; Go `cmd/internal/dwarf`; DWARF 5 spec section 6.2 (line program), 6.4 (CFI).
 Verify: the vendored LLVM DWARF verifier accepts fixture objects; the scripted-debugger acceptance in the contract;
 the unwinding test over a deep call chain.  First step (after rw-dwarf): `-g` parsed in `driver/build/settings`.
 

@@ -6,16 +6,24 @@
 // module's block does not, and then one record per instruction in block order.  An operand is
 // written as the distance back from the instruction's own number (relative ids); an operand
 // defined later (a forward reference) is followed by its type where LLVM's reader asks for one.
+//
+// A body with a subprogram in the debug plan (`backend.llvm.bc.metadata`) also has: a METADATA
+// block with the addresses of its variables, a location record after each instruction (the
+// position again when it repeats; none for the prologue), the `#dbg_declare` records before the entry block's
+// terminator, where every slot exists, and the attachment of its subprogram at the end.
 
 import backend.llvm.bc.abbrevs.Abbrevs
 import backend.llvm.bc.codes
 import backend.llvm.bc.consts.value_number
 import backend.llvm.bc.consts.write_consts
+import backend.llvm.bc.metadata.FnMeta
+import backend.llvm.bc.metadata.Plan
 import backend.llvm.bc.numbering.Consts
 import backend.llvm.bc.numbering.Numbering
 import backend.llvm.bc.stream.BitWriter
 import backend.llvm.ir.body.Body
 import backend.llvm.ir.body.Inst
+import backend.llvm.ir.debug.Loc
 import backend.llvm.ir.ids.GlobalId
 import backend.llvm.ir.ids.Ty
 import backend.llvm.ir.ids.Value
@@ -50,6 +58,7 @@ pub fn write_function(
     abbrevs: &Abbrevs,
     g: GlobalId,
     body: &Body,
+    debug: ?&Plan,
 ) Stop!void {
     let alloc = ctx.alloc()
     let first_arg = numbers.module_values()
@@ -92,17 +101,69 @@ pub fn write_function(
         first_arg,
         params
     }
-    defer var fields = List(u64).init(alloc)
-    var number = consts.end()
-    for i in body.order.as_slice() {
-        let inst = body.insts.get(i as usize)
+    let located = located(debug, g)
+    if located is Some((plan, f)) { variable_values(ctx, w, &scope, plan, &f)? }
+    instructions(ctx, w, abbrevs, &scope, consts.end(), located)?
+    if located is Some((plan, f)) { plan.write_attachment(ctx, w, &f)? }
+    w.end(ctx)
+}
+
+// One record per instruction, the first numbered `first`, each followed by its position when the
+// body is `located`.
+fn instructions(
+    ctx: &Ctx,
+    w: &mut BitWriter,
+    abbrevs: &Abbrevs,
+    s: &Scope,
+    first: u32,
+    located: ?(&Plan, FnMeta),
+) Stop!void {
+    // The position in `order` after the entry block's terminator.
+    let entry_end = (s.body.blocks.get(0)
+        ?? return Err(ctx.bug("bitcode: a body without blocks"))).end
+    defer var fields = List(u64).init(ctx.alloc())
+    var number = first
+    var last: ?Loc = None
+    for (at, i) in s.body.order.as_slice().enumerate() {
+        let inst = s.body.insts.get(i as usize)
             ?? return Err(ctx.bug("bitcode: an order of another body"))
         fields.clear()
-        let code = inst_record(ctx, &scope, inst, number, &mut fields)?
+        let code = inst_record(ctx, s, inst, number, &mut fields)?
         w.emit(ctx, abbrevs.instruction(code, fields.len()), code, fields.as_slice())?
-        if produces_value(ctx, m, inst)? { number += 1 }
+        if produces_value(ctx, s.m, inst)? { number += 1 }
+        if located is Some((plan, f)) {
+            if s.body.loc(i) is Some(at) { debug_loc(w, plan, &f, at, &mut last)? }
+            if at + 1 == entry_end as usize { plan.write_declares(ctx, w, &f)? }
+        }
     }
-    w.end(ctx)
+    Ok()
+}
+
+// The plan and the nodes of function `g`, when it has a subprogram.
+fn located(debug: ?&Plan, g: GlobalId) ?(&Plan, FnMeta) {
+    let plan = debug?
+    Some((plan, plan.function(g)?))
+}
+
+// The METADATA block of the addresses of `f`'s variables.
+fn variable_values(ctx: &Ctx, w: &mut BitWriter, s: &Scope, plan: &Plan, f: &FnMeta) Stop!void {
+    defer var addrs = List(u32).init(ctx.alloc())
+    for v in plan.vars_of(f) {
+        let var_debug = s.body.vars.get(v.index as usize)
+            ?? return Err(ctx.bug("bitcode: a variable the body does not have"))
+        addrs.push(number_of(ctx, s, var_debug.addr)?)?
+    }
+    plan.write_values(ctx, w, addrs.as_slice())
+}
+
+// The position of the instruction just written: the same again when it repeats `last`, none for
+// an instruction without one.
+fn debug_loc(w: &mut BitWriter, plan: &Plan, f: &FnMeta, at: Loc, last: &mut ?Loc) Stop!void {
+    if *last is Some(prev) and prev.line == at.line and prev.col == at.col {
+        return w.record(codes.INST_DEBUG_LOC_AGAIN, &[])
+    }
+    *last = Some(at)
+    w.record(codes.INST_DEBUG_LOC, &plan.location(f, at.line, at.col))
 }
 
 // True when the instruction has a result: its type is not `void`.
