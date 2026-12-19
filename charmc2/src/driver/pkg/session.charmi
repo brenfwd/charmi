@@ -1,7 +1,8 @@
 // driver.pkg.session: the shared setup of the package commands: where the project and the cache
 // are, the lock read, the graph resolved and the lock text a graph needs.
 //
-// Exports, each imported by name (`import driver.pkg.session.Session`): `Session`, `Synced`.
+// Exports, each imported by name (`import driver.pkg.session.Session`): `Session`, `Synced`,
+// `Toolchain`, `default_cache`.
 
 import driver.pkg.args.Options
 import driver.pkg.fault.PkgError
@@ -10,14 +11,17 @@ import driver.pkg.fetch.Options as FetchOptions
 import driver.pkg.locate.Pin
 import driver.pkg.lockfile.render
 import driver.pkg.plan.Plan
+import driver.pkg.plan.Recorded
 import driver.pkg.plan.pins_of
 import driver.pkg.plan.plan_of
+import driver.pkg.plan.recorded_of
 import driver.pkg.report.print_problems
 import driver.pkg.resolver.PkgResolver
 import driver.pkg.text.concat
 import project.graph.PackageGraph
 import project.graph.Resolver
 import project.load.join
+import project.lock.Lock
 import project.lock.parse_lock
 import project.report.Reporter
 import project.resolve.resolve
@@ -32,6 +36,15 @@ const CACHE_DIR_VAR: []u8 = "XDG_CACHE_HOME"
 const CACHE_SUBDIR: []u8 = "charmi/pkg"
 const HOME_CACHE: []u8 = ".cache/charmi/pkg"
 const MANIFEST_FILE: []u8 = "charmi.toml"
+
+/// The running toolchain as the package commands see it: its identity (what the lock records for a
+/// first-party package: the first 12 hex digits of the compiler's) and the directory holding its
+/// first-party packages (`ROOT/<name>`).  Either is None when it is not known; the caller (the
+/// command line) knows both.
+pub const Toolchain = struct {
+    pub id: ?[]u8,
+    pub root: ?[]u8,
+}
 
 /// The graph of a project and the lock text it needs.
 pub const Synced = struct {
@@ -48,12 +61,19 @@ pub const Session = struct {
     pub root: []u8,
     pub cache: []u8,
     pub options: FetchOptions,
+    pub toolchain: Toolchain,
 
     /// The session `o` asks for; `offline` and `verify` can be forced by the command.
-    pub fn open(env: &Env, arena: Allocator, o: &Options, options: FetchOptions) PkgError!Session {
+    pub fn open(
+        env: &Env,
+        arena: Allocator,
+        o: &Options,
+        options: FetchOptions,
+        toolchain: Toolchain,
+    ) PkgError!Session {
         let root = normalize(arena, o.dir ?? ".")?.leak()
         let cache = o.cache ?? default_cache(env, arena)?
-        Ok(Session { env, arena, root, cache, options })
+        Ok(Session { env, arena, root, cache, options, toolchain })
     }
 
     /// `charmi.lock` of the project.
@@ -70,6 +90,20 @@ pub const Session = struct {
 
     /// The pins of the lock `text`, skipping the packages named in `skip`; `BadLock` when it does not read.
     pub fn pins(self: &Session, text: []u8, skip: [][]u8) PkgError![]Pin {
+        let lock = self.parse(text)?
+        defer lock.deinit()
+        Ok(pins_of(self.arena, &lock, skip)?)
+    }
+
+    /// The toolchains the lock `text` records for first-party packages; `BadLock` when it does not read.
+    pub fn recorded(self: &Session, text: []u8) PkgError![]Recorded {
+        let lock = self.parse(text)?
+        defer lock.deinit()
+        Ok(recorded_of(self.arena, &lock)?)
+    }
+
+    // The lock `text`, its problems printed; `BadLock` when it has any.
+    fn parse(self: &Session, text: []u8) PkgError!Lock {
         var files = Files.init(self.arena, Anchors.init(self.arena))
         defer files.deinit()
         let file = files.add(LOCK_FILE, text)?
@@ -83,11 +117,13 @@ pub const Session = struct {
                 return Err(.BadLock)
             },
         }
-        defer lock.deinit()
         let broken = buf.error_count() > 0
-        let _ = print_problems(self.env, self.arena, &files, buf)?
-        if broken { return Err(.BadLock) }
-        Ok(pins_of(self.arena, &lock, skip)?)
+        let printed = print_problems(self.env, self.arena, &files, buf)
+        if broken or printed is Err(_) {
+            lock.deinit()
+            return Err(.BadLock)
+        }
+        Ok(lock)
     }
 
     /// Resolves the project's dependencies against the cache and builds the lock they need.  `None`
@@ -104,11 +140,19 @@ pub const Session = struct {
             pins,
             file,
             arena: self.arena,
-            toolchain_root: None,
+            toolchain_root: self.toolchain.root,
         }
         let Some(graph) = self.graph_of(&resolver, &files, file)? else { return Ok(None) }
         defer graph.deinit()
-        let plan = plan_of(self.env, self.arena, &fetcher, pins, &graph, self.root)?
+        let plan = plan_of(
+            self.env,
+            self.arena,
+            &fetcher,
+            pins,
+            &graph,
+            self.root,
+            self.toolchain.id,
+        )?
         var text = List(u8).init(self.arena)
         errdefer text.deinit()
         render(self.arena, plan.entries, &mut text)?
@@ -152,8 +196,8 @@ pub const Session = struct {
     }
 }
 
-// `$XDG_CACHE_HOME/charmi/pkg`, else `$HOME/.cache/charmi/pkg`.
-fn default_cache(env: &Env, arena: Allocator) PkgError![]u8 {
+/// The user's package cache: `$XDG_CACHE_HOME/charmi/pkg`, else `$HOME/.cache/charmi/pkg`.
+pub fn default_cache(env: &Env, arena: Allocator) PkgError![]u8 {
     let vars = env.vars()
     if vars.get(CACHE_DIR_VAR) is Some(base) and base.len > 0 {
         return Ok(join(arena, base, CACHE_SUBDIR)?.leak())

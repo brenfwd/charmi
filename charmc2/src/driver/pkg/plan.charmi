@@ -1,7 +1,7 @@
 // driver.pkg.plan: the lock a package graph needs, and the pins an existing lock gives.
 //
 // Exports, each imported by name (`import driver.pkg.plan.pins_of`): `pins_of`, `relative`, `Plan`,
-// `plan_of`.
+// `plan_of`, `Recorded`, `recorded_of`, `as_recorded`.
 //
 // `entries_of` is where a resolved graph meets the fetcher: every git package is located (a pin of
 // the old lock, or the mirror's answer), fetched, verified, and its commit and content hash
@@ -9,13 +9,13 @@
 
 import driver.pkg.fault.PkgError
 import driver.pkg.fetch.Fetcher
-import driver.pkg.fetch.Kind
 import driver.pkg.locate.Pin
 import driver.pkg.locate.locate
 import driver.pkg.lockfile.LockEntry
 import project.graph.Node
 import project.graph.NodeId
 import project.graph.PackageGraph
+import project.graph.RefKind
 import project.lock.Lock
 import project.lock.LockSource
 import project.lock.LockedPackage
@@ -48,11 +48,51 @@ pub fn pins_of(arena: Allocator, lock: &Lock, skip: [][]u8) AllocError![]Pin {
     Ok(pins.leak())
 }
 
+/// The toolchain a lock records for one first-party package.
+pub const Recorded = struct {
+    pub name: []u8,
+    pub toolchain: []u8,
+}
+
+/// The toolchain `lock` records for each first-party package that has one.
+pub fn recorded_of(arena: Allocator, lock: &Lock) AllocError![]Recorded {
+    var out = List(Recorded).init(arena)
+    errdefer out.deinit()
+    for p in lock.packages() {
+        let LockSource.Toolchain = p.source else { continue }
+        let toolchain = p.toolchain ?? continue
+        out.push(Recorded {
+            name: keep(arena, lock.bytes(p.name))?,
+            toolchain: keep(arena, lock.bytes(toolchain))?,
+        })?
+    }
+    Ok(out.leak())
+}
+
+/// `entries` with the toolchain of each first-party package put back to what `recorded` says,
+/// when it says anything: the lock as it would be had the toolchain not changed.
+pub fn as_recorded(
+    arena: Allocator,
+    entries: []LockEntry,
+    recorded: []Recorded,
+) AllocError![]LockEntry {
+    var out = List(LockEntry).init(arena)
+    errdefer out.deinit()
+    for e in entries {
+        var copy = e
+        for r in recorded {
+            if e.kind == .Toolchain and r.name == e.name { copy.toolchain = Some(r.toolchain) }
+        }
+        out.push(copy)?
+    }
+    Ok(out.leak())
+}
+
 // The tag, rev or branch a locked package was resolved from.
-fn reference_of(lock: &Lock, p: &LockedPackage) ?([]u8, Kind) {
-    if p.tag is Some(t) { return Some((lock.bytes(t), Kind.Tag)) }
-    if p.rev is Some(r) { return Some((lock.bytes(r), Kind.Rev)) }
-    if p.branch is Some(b) { return Some((lock.bytes(b), Kind.Branch)) }
+fn reference_of(lock: &Lock, p: &LockedPackage) ?([]u8, RefKind) {
+    if p.tag is Some(t) { return Some((lock.bytes(t), RefKind.Tag)) }
+    if p.rev is Some(r) { return Some((lock.bytes(r), RefKind.Rev)) }
+    if p.branch is Some(b) { return Some((lock.bytes(b), RefKind.Branch)) }
     None
 }
 
@@ -64,7 +104,7 @@ pub const Plan = struct {
 }
 
 /// The `Plan` of `graph`.  Git packages are fetched and verified through `fetcher`; `root_dir` is
-/// the directory the lock lives in.
+/// the directory the lock lives in; first-party packages record `toolchain`, the running one.
 pub fn plan_of(
     env: &Env,
     arena: Allocator,
@@ -72,6 +112,7 @@ pub fn plan_of(
     pins: []Pin,
     graph: &PackageGraph,
     root_dir: []u8,
+    toolchain: ?[]u8,
 ) PkgError!Plan {
     var entries = List(LockEntry).init(arena)
     errdefer entries.deinit()
@@ -80,10 +121,17 @@ pub fn plan_of(
     for (i, node) in graph.list().enumerate() {
         if i == 0 { continue }
         let (entry, dir) = entry_of(env, arena, fetcher, pins, graph, root_dir, i, &node)?
-        entries.push(entry)?
+        entries.push(stamped(entry, toolchain))?
         dirs.push(dir)?
     }
     Ok(Plan { entries: entries.leak(), dirs: dirs.leak() })
+}
+
+// `entry`, recording `toolchain` when it is a first-party package.
+fn stamped(entry: LockEntry, toolchain: ?[]u8) LockEntry {
+    var out = entry
+    if out.kind == .Toolchain { out.toolchain = toolchain }
+    out
 }
 
 fn entry_of(
@@ -127,6 +175,7 @@ fn entry_of(
                 fetcher,
                 pins,
                 graph.bytes(pin.reference),
+                pin.kind,
                 subdir,
                 &mut entry,
             )?
@@ -143,15 +192,16 @@ fn pin_git(
     fetcher: &Fetcher,
     pins: []Pin,
     reference: []u8,
+    kind: RefKind,
     subdir: []u8,
     entry: &mut LockEntry,
 ) PkgError![]u8 {
-    let at = locate(env, fetcher, pins, entry.place, reference)?
+    let at = locate(env, fetcher, pins, entry.place, reference, kind)?
     defer at.deinit()
     let got = fetcher.fetch(entry.place, at.commit.as_slice(), subdir, at.expected)?
     defer got.deinit()
     let text = keep(arena, reference)?
-    match at.kind {
+    match kind {
         .Tag => {
             entry.tag = Some(text)
         },

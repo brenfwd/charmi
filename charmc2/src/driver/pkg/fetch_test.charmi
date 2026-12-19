@@ -5,11 +5,10 @@
 import driver.pkg.fault.PkgError
 import driver.pkg.fetch.Fetched
 import driver.pkg.fetch.Fetcher
-import driver.pkg.fetch.Kind
 import driver.pkg.fetch.Options
-import driver.pkg.fetch.Resolved
 import driver.pkg.tar_test.Archive
 import driver.pkg.testrepo.Repo
+import project.graph.RefKind
 import project.load.join
 import std.fs.TempDir
 import std.testing
@@ -24,6 +23,8 @@ const HASH_LEN: usize = 7 + 64
 /// How much of a commit hash makes a `rev` reference.
 const SHORT_REV: usize = 8
 const LIB_SOURCE: []u8 = "pub fn one() i32 { 1 }\n"
+/// A tag name that reads as a hash prefix but names no commit of the test repositories.
+const NOT_A_COMMIT: []u8 = "deadbeef"
 
 // A repository with a library at tag v1.0.0 and a fetcher over a cache next to it.
 const World = linear struct {
@@ -55,22 +56,22 @@ const World = linear struct {
         head.deinit()
     }
 
-    // The commit `reference` names.
-    fn resolve(self: &World, reference: []u8) !Resolved {
-        Ok(self.fetcher.commit_of(self.repo.url(), reference)?)
+    // The commit `reference`, a name of kind `kind`, names.
+    fn resolve(self: &World, reference: []u8, kind: RefKind) !List(u8) {
+        Ok(self.fetcher.commit_of(self.repo.url(), reference, kind)?)
     }
 
     // The commit of tag v1.0.0 and its files fetched into the cache.
     fn pinned(self: &World) !Pinned {
-        let commit = self.fetcher.commit_of(self.repo.url(), "v1.0.0")?
+        let commit = self.fetcher.commit_of(self.repo.url(), "v1.0.0", .Tag)?
         errdefer commit.deinit()
-        let got = self.fetcher.fetch(self.repo.url(), commit.commit.as_slice(), "", None)?
+        let got = self.fetcher.fetch(self.repo.url(), commit.as_slice(), "", None)?
         Ok(Pinned { commit, got })
     }
 
-    // The error of resolving `reference`, or None when it resolves.
-    fn resolve_error(self: &World, reference: []u8) ?PkgError {
-        resolve_error_in(&self.fetcher, self.repo.url(), reference)
+    // The error of resolving `reference` of kind `kind`, or None when it resolves.
+    fn resolve_error(self: &World, reference: []u8, kind: RefKind) ?PkgError {
+        resolve_error_in(&self.fetcher, self.repo.url(), reference, kind)
     }
 
     // The error of fetching `commit` expecting `want`, or None on success.
@@ -81,7 +82,7 @@ const World = linear struct {
 
 // A tag's commit and what was fetched for it.
 const Pinned = linear struct {
-    commit: Resolved,
+    commit: List(u8),
     got: Fetched,
 
     fn deinit(self: Pinned) void {
@@ -90,11 +91,11 @@ const Pinned = linear struct {
         got.deinit()
     }
 
-    fn commit(self: &Pinned) []u8 { self.commit.commit.as_slice() }
+    fn commit(self: &Pinned) []u8 { self.commit.as_slice() }
 }
 
-fn resolve_error_in(fetcher: &Fetcher, url: []u8, reference: []u8) ?PkgError {
-    match fetcher.commit_of(url, reference) {
+fn resolve_error_in(fetcher: &Fetcher, url: []u8, reference: []u8, kind: RefKind) ?PkgError {
+    match fetcher.commit_of(url, reference, kind) {
         Ok(r) => {
             r.deinit()
             None
@@ -140,7 +141,7 @@ test "a tag resolves to its commit and the commit's files land in the cache" (
     let pin = w.pinned()?
     defer pin.deinit()
     testing.expect_eq([]u8, w.head.as_slice(), pin.commit())?
-    testing.expect(pin.commit.kind == Kind.Tag and pin.got.hash.len() == HASH_LEN)?
+    testing.expect(pin.got.hash.len() == HASH_LEN)?
     let lib = join(env.allocator(), pin.got.dir.as_slice(), "src/lib.charmi")?
     defer lib.deinit()
     expect_file(env, lib.as_slice(), LIB_SOURCE)?
@@ -149,13 +150,33 @@ test "a tag resolves to its commit and the commit's files land in the cache" (
 test "a branch and a hash prefix resolve too" (env: &Env, dir: TempDir) {
     let w = World.open(env, &dir, ONLINE)?
     defer w.deinit()
-    let branch = w.resolve("main")?
+    let branch = w.resolve("main", .Branch)?
     defer branch.deinit()
-    let short = branch.commit.as_slice().slice(0, SHORT_REV) ?? ""
-    let rev = w.resolve(short)?
+    let short = branch.as_slice().slice(0, SHORT_REV) ?? ""
+    let rev = w.resolve(short, .Rev)?
     defer rev.deinit()
-    testing.expect(branch.kind == Kind.Branch and rev.kind == Kind.Rev)?
-    testing.expect_eq([]u8, branch.commit.as_slice(), rev.commit.as_slice())?
+    testing.expect_eq([]u8, branch.as_slice(), rev.as_slice())?
+}
+
+test "a reference resolves as the kind its entry names, never as a tag spelled like it" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let w = World.open(env, &dir, ONLINE)?
+    defer w.deinit()
+    w.repo.write("src/lib.charmi", "pub fn one() i32 { 2 }\n")?
+    let second = w.repo.commit("two")?
+    defer second.deinit()
+    // A branch named like the release tag, and a tag spelled like a hash prefix of no commit.
+    w.repo.git(&["branch", "v1.0.0"])?
+    w.repo.tag(NOT_A_COMMIT)?
+    let tag = w.resolve("v1.0.0", .Tag)?
+    defer tag.deinit()
+    let branch = w.resolve("v1.0.0", .Branch)?
+    defer branch.deinit()
+    testing.expect_eq([]u8, w.head.as_slice(), tag.as_slice())?
+    testing.expect_eq([]u8, second.as_slice(), branch.as_slice())?
+    testing.expect(w.resolve_error(NOT_A_COMMIT, .Rev) is Some(_))?
 }
 
 test "a fetched package is used again offline, with the same hash" (env: &Env, dir: TempDir) {
@@ -175,7 +196,7 @@ test "offline with nothing cached fails closed and creates nothing" (env: &Env, 
     let w = World.open(env, &dir, OFFLINE)?
     defer w.deinit()
     testing.expect(w.fetch_error(w.head.as_slice(), None) == Some(PkgError.Offline))?
-    testing.expect(w.resolve_error("v1.0.0") == Some(PkgError.Offline))?
+    testing.expect(w.resolve_error("v1.0.0", .Tag) == Some(PkgError.Offline))?
     let cache = dir.join(env.allocator(), "cache/mirrors")?
     defer cache.deinit()
     testing.expect(not env.fs().exists(cache.as_slice()))?
@@ -220,7 +241,7 @@ test "a bit flipped in an archive's file data changes the hash and nothing is wr
 test "a tag moved to another commit resolves to the new commit" (env: &Env, dir: TempDir) {
     let w = World.open(env, &dir, ONLINE)?
     defer w.deinit()
-    let before = w.resolve("v1.0.0")?
+    let before = w.resolve("v1.0.0", .Tag)?
     defer before.deinit()
     w.repo.write("src/lib.charmi", "pub fn one() i32 { 2 }\n")?
     let second = w.repo.commit("two")?
@@ -228,10 +249,10 @@ test "a tag moved to another commit resolves to the new commit" (env: &Env, dir:
     w.repo.tag("v1.0.0")?
     let later = World.fetcher_for(env, &dir, ONLINE)?
     defer later.deinit()
-    let after = later.commit_of(w.repo.url(), "v1.0.0")?
+    let after = later.commit_of(w.repo.url(), "v1.0.0", .Tag)?
     defer after.deinit()
-    testing.expect_eq([]u8, second.as_slice(), after.commit.as_slice())?
-    testing.expect(before.commit.as_slice() != after.commit.as_slice())?
+    testing.expect_eq([]u8, second.as_slice(), after.as_slice())?
+    testing.expect(before.as_slice() != after.as_slice())?
 }
 
 test "a repository holding a symbolic link or a submodule is refused" (env: &Env, dir: TempDir) {
@@ -276,9 +297,13 @@ test "a damaged cache entry is refused offline and repaired online" (env: &Env, 
 test "an address or reference that looks like an option is refused" (env: &Env, dir: TempDir) {
     let w = World.open(env, &dir, ONLINE)?
     defer w.deinit()
-    let address = resolve_error_in(&w.fetcher, "--upload-pack=touch /tmp/charmi-pwned", "v1")
+    let address = resolve_error_in(&w.fetcher, "--upload-pack=touch /tmp/charmi-pwned", "v1", .Tag)
     testing.expect(address == Some(PkgError.BadArgument))?
-    testing.expect(w.resolve_error("--output=/tmp/charmi-pwned") == Some(PkgError.BadArgument))?
+    for kind in [RefKind.Tag, RefKind.Branch, RefKind.Rev] {
+        testing.expect(
+            w.resolve_error("--output=/tmp/charmi-pwned", kind) == Some(PkgError.BadArgument),
+        )?
+    }
 }
 
 // An archive with the one library file, `source` as its text.

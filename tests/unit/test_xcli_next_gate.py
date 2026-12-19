@@ -37,6 +37,18 @@ class SummaryTest(unittest.TestCase):
         self.assertIsNone(gate.parse_summary("Gate: CHECK=0 FMT=0"))
 
 
+class FirstPartyTest(unittest.TestCase):
+    def test_the_gate_verifies_every_package_directory_with_a_manifest(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name, manifest in (("web", True), ("pdf", True), ("notes", False)):
+                os.makedirs(os.path.join(root, name))
+                if manifest:
+                    open(os.path.join(root, name, "charmi.toml"), "w").close()
+            with mock.patch.object(gate, "FIRST_PARTY", root):
+                found = [os.path.basename(p) for p in gate.first_party_packages()]
+        self.assertEqual(found, ["pdf", "web"])
+
+
 def fake_git(tree="T", message=GOOD_LINE + "\n", ancestor=True):
     """A git runner answering rev-parse, log, fetch, merge-base and push; the calls are recorded in `.calls`."""
     calls = []

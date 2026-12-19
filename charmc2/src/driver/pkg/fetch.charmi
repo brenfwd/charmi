@@ -1,7 +1,7 @@
 // driver.pkg.fetch: a package into the package cache, verified.
 //
 // Exports, each imported by name (`import driver.pkg.fetch.Fetcher`): `Fetcher`, `Options`, `Fetched`,
-// `Kind`, `Resolved`.
+// `rehashes_to`.
 //
 // The package cache is `DIR/mirrors/<url key>` (bare git mirrors, see `git`) and
 // `DIR/packages/<url key>/<commit>[+<subdir key>]` (the verified, read-only files of one commit,
@@ -28,6 +28,7 @@ import driver.pkg.store
 import driver.pkg.tar.read_archive
 import driver.pkg.text.trim_end
 import driver.pkg.tree.Limits
+import project.graph.RefKind
 import project.load.join
 import std.crypto
 import std.sync.Mutex
@@ -75,27 +76,6 @@ fn refresh_key(url: []u8) u64 {
     var key: u64 = 0
     for b in digest.as_bytes().slice(0, KEY_BYTES) ?? &[] { key = (key << 8) | (b as u64) }
     key
-}
-
-/// What kind of name a dependency's reference turned out to be.
-pub const Kind = enum { Tag, Branch, Rev }
-
-/// A reference resolved to a commit.
-pub const Resolved = linear struct {
-    pub commit: List(u8),
-    pub kind: Kind,
-
-    /// The commit text and the kind, consuming the value.
-    pub fn into_parts(self: Resolved) (List(u8), Kind) {
-        let Resolved { commit, kind } = self
-        (commit, kind)
-    }
-
-    /// Frees the commit text.
-    pub fn deinit(self: Resolved) void {
-        let Resolved { commit, kind: _ } = self
-        commit.deinit()
-    }
 }
 
 /// A package in the cache: its content hash (`sha256:..`) and directory.
@@ -174,17 +154,15 @@ pub const Fetcher = linear struct {
         self.git().tags(url, out)
     }
 
-    /// The commit `reference` names in `url`: a tag, else a branch, else a commit hash prefix.
-    pub fn commit_of(self: &Fetcher, url: []u8, reference: []u8) PkgError!Resolved {
+    /// The full hash of the commit `reference`, a name of kind `kind`, stands for in `url`.
+    pub fn commit_of(self: &Fetcher, url: []u8, reference: []u8, kind: RefKind) PkgError!List(u8) {
         self.refresh(url)?
-        let git = self.git()
-        if git.resolve(url, Reference.Tag(reference)) is Ok(c) {
-            return Ok(Resolved { commit: c, kind: .Tag })
+        let wanted = match kind {
+            .Tag => Reference.Tag(reference),
+            .Branch => Reference.Branch(reference),
+            .Rev => Reference.Rev(reference),
         }
-        if git.resolve(url, Reference.Branch(reference)) is Ok(c) {
-            return Ok(Resolved { commit: c, kind: .Branch })
-        }
-        Ok(Resolved { commit: git.resolve(url, Reference.Rev(reference))?, kind: .Rev })
+        self.git().resolve(url, wanted)
     }
 
     // Brings the mirror of `url` up to date once per run; with `offline` it must exist.
@@ -256,25 +234,13 @@ pub const Fetcher = linear struct {
         defer text.deinit()
         let recorded = trim_end(text.as_slice())
         if expected is Some(want) and want != recorded { return Ok(Entry.Damaged) }
-        if self.options.verify and not self.rehashes_to(dir, recorded)? { return Ok(Entry.Damaged) }
+        if self.options.verify and not rehashes_to(self.env, self.alloc, dir, recorded)? {
+            return Ok(Entry.Damaged)
+        }
         var hash = List(u8).init(self.alloc)
         errdefer hash.deinit()
         hash.extend_from_slice(recorded)?
         Ok(Entry.Good(hash))
-    }
-
-    // Whether the files below `dir` hash to `want`; a link or special file in it is a mismatch.
-    fn rehashes_to(self: &Fetcher, dir: []u8, want: []u8) PkgError!bool {
-        let tree = match store.read_tree(self.env.fs(), self.alloc, dir, Limits.standard()) {
-            Ok(t) => t,
-            Err(.OutOfMemory) => return Err(.OutOfMemory),
-            Err(_) => return Ok(false),
-        }
-        defer tree.deinit()
-        var got = List(u8).init(self.alloc)
-        defer got.deinit()
-        tree.hash(&mut got)?
-        Ok(got.as_slice() == want)
     }
 
     // Fetches the archive of the commit through the mirror and accepts it.
@@ -337,4 +303,19 @@ fn key_of(text: []u8) [64]u8 { crypto.sha256(text).hex() }
 fn contains(seen: &List(List(u8)), url: []u8) bool {
     for s in seen.as_slice() { if s.as_slice() == url { return true } }
     false
+}
+
+/// Whether the files below `dir` hash to `want` (`tree.Tree.hash`); a link or special file in it is
+/// a mismatch.
+pub fn rehashes_to(env: &Env, alloc: Allocator, dir: []u8, want: []u8) PkgError!bool {
+    let tree = match store.read_tree(env.fs(), alloc, dir, Limits.standard()) {
+        Ok(t) => t,
+        Err(.OutOfMemory) => return Err(.OutOfMemory),
+        Err(_) => return Ok(false),
+    }
+    defer tree.deinit()
+    var got = List(u8).init(alloc)
+    defer got.deinit()
+    tree.hash(&mut got)?
+    Ok(got.as_slice() == want)
 }

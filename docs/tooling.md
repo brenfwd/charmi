@@ -951,6 +951,12 @@ uses, like Cargo's `--locked`) refuses instead: `K0101`, naming the recorded and
 untouched.  Pinned git and path dependencies are never re-recorded: `charmi fetch --locked` fails with `K0202`
 when the lock would change.
 
+The first-party packages in the charmi repository (`pkg/NAME`) commit their own `charmi.lock`, written by
+`charmi pkg fetch --manifest-dir pkg/NAME`: it lists their toolchain dependencies (`errors` needs `web`), and the
+landing gate runs `charmi pkg verify` on each.  An app never reads those locks: it depends on `pdf = "toolchain"`
+(`charmi add pdf`), its own `charmi.lock` records the toolchain, and the package's sources come with the installed
+compiler.
+
 ## Where the time goes: `--timings`
 
 `charmi check --timings` (also `build`, `run`, `test`) prints, on stderr, where each compile's time went: the
@@ -1080,7 +1086,12 @@ elsewhere do.  Without a FILE a command works on the package around the current 
   `file`, `https` and `ssh` transports (`--insecure-transports` adds `git` and `http`), no prompts, and a credential
   is never sent to another host after a redirect.  Only `fetch`, `update`, `add` and `remove` write `charmi.lock`
   (and only when its bytes change).  `add DEP` takes a directory, `REPO@VERSION`, or `REPO` with `--tag`, `--rev` or
-  `--branch`; `remove NAME` drops a one-line entry of `[dependencies]`.
+  `--branch`; `REPO` alone takes the repository's newest release tag (`vX.Y.Z`, no pre-release) as a caret
+  requirement, `REPO@vX.Y.Z` (or `tag = "vX.Y.Z"` for an address with a scheme), as `cargo add` does; `remove NAME`
+  drops a one-line entry of `[dependencies]`.  A `rev` is a commit by its hash prefix, never a tag or branch spelled
+  like it, and a `tag` or `branch` is looked up only as that kind of ref.  First-party dependencies record the
+  running toolchain (`toolchain = "<12 hex digits>"`); a lock that differs only there is current, so `verify` and
+  `fetch --locked` pass and print the note, and `fetch` writes the new identity.
 - **`charmi toolchain show|pin`** prints this compiler's identity and the workspace's pin, or writes the identity as
   `toolchain = "..."` into the root `charmi.toml`.  A pin that is not the running compiler is a warning on every
   command, an error with `--locked-toolchain` or `CHARMI_LOCKED_TOOLCHAIN=1`.

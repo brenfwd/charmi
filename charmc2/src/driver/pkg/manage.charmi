@@ -4,26 +4,38 @@
 //
 // `sync` is `fetch` and `update`: resolve, fetch, verify, then write `charmi.lock` only when its
 // bytes change, never with `--locked` or `--dry-run`.  `add` and `remove` edit `charmi.toml` as
-// text and finish with a `sync`; when that fails the manifest is put back as it was.
+// text and finish with a `sync`; when that fails the manifest is put back as it was.  `add REPO`
+// without a version takes the repository's newest release tag, written as a caret requirement on
+// it (`REPO@v1.4.2`, as `cargo add` writes the newest version); pre-release tags are not chosen.
 
 import driver.pkg.args.Options
 import driver.pkg.edit.add_dependency
 import driver.pkg.edit.remove_dependency
 import driver.pkg.fault.PkgError
+import driver.pkg.fetch.Fetcher
+import driver.pkg.git.Tag
 import driver.pkg.locate.Pin
+import driver.pkg.lockfile.render
+import driver.pkg.plan.as_recorded
 import driver.pkg.session.Session
+import driver.pkg.session.Synced
 import driver.pkg.text.concat
 import driver.pkg.text.key_of
 import project.load.join
 import project.manifest.Role
 import project.parse.parse
 import project.report.Reporter
+import project.version.Version
+import project.version.parse_version
 import source.files.FileId
 import std.mem
+import std.toml.Text
 
 const MANIFEST_FILE: []u8 = "charmi.toml"
 const STATUS_FAILED: u8 = 1
 const GIT_SUFFIX: []u8 = ".git"
+const SCHEME_MARK: []u8 = "://"
+const SHORTHAND_SCHEME: []u8 = "https://"
 
 /// What a sync does with the lock.
 const Mode = struct {
@@ -68,6 +80,11 @@ fn run_sync(env: &Env, s: &Session, mode: &Mode) PkgError!u8 {
         env.println("charmi.lock is up to date ({} packages)", count)
         return Ok(0)
     }
+    let followed = if old is Some(text) { follows_toolchain(env, s, text, &done)? } else { false }
+    if followed and (mode.locked or mode.dry_run) {
+        env.println("charmi.lock is up to date but for the toolchain ({} packages)", count)
+        return Ok(0)
+    }
     if mode.locked {
         env.eprintln("error: charmi.lock would change, and `--locked` forbids that")
         return Err(.LockChange)
@@ -79,6 +96,27 @@ fn run_sync(env: &Env, s: &Session, mode: &Mode) PkgError!u8 {
     s.write_lock(done.text)?
     env.println("wrote charmi.lock ({} packages)", count)
     Ok(0)
+}
+
+// Whether the lock `old` differs from what `done` needs only in the toolchain its first-party
+// packages record; then each such package is named (`note: charmi.lock: web now follows toolchain
+// ID`, specification 7.6 "First-party packages").  A toolchain dependency follows the toolchain, so
+// that difference is no change `--locked` refuses.
+fn follows_toolchain(env: &Env, s: &Session, old: []u8, done: &Synced) PkgError!bool {
+    let recorded = s.recorded(old)?
+    var text = List(u8).init(s.arena)
+    defer text.deinit()
+    render(s.arena, as_recorded(s.arena, done.plan.entries, recorded)?, &mut text)?
+    if text.as_slice() != old { return Ok(false) }
+    for e in done.plan.entries {
+        let now = e.toolchain ?? continue
+        for r in recorded {
+            if r.name == e.name and r.toolchain != now {
+                env.eprintln("note: charmi.lock: {} now follows toolchain {}", e.name, now)
+            }
+        }
+    }
+    Ok(true)
 }
 
 // What the old lock pins: all of it, except what `update` refreshes.
@@ -126,15 +164,40 @@ fn git_entry(env: &Env, s: &Session, o: &Options, spec: []u8) PkgError!([]u8, []
     if o.tag is Some(t) { return Ok((key, git_table(s.arena, key, repo, "tag", t)?)) }
     if o.rev is Some(r) { return Ok((key, git_table(s.arena, key, repo, "rev", r)?)) }
     if o.branch is Some(b) { return Ok((key, git_table(s.arena, key, repo, "branch", b)?)) }
-    let v = version ?? {
-        env.eprintln(
-            "error: `{}` needs a version: write `{}@VERSION`, or pass --tag, --rev or --branch",
-            spec,
-            spec,
-        )
-        return Err(.BadArgument)
+    let v = version ?? newest_tag(env, s, repo)?
+    if version is None and mem.find_bytes(repo, SCHEME_MARK) is Some(_) {
+        return Ok((key, git_table(s.arena, key, repo, "tag", v)?))
     }
     Ok((key, concat(s.arena, &[key, " = \"", repo, "@", v, "\""])?))
+}
+
+// The name of the newest release tag (`vX.Y.Z`, no pre-release) of `repo`, an address as `add`
+// was given it (without a scheme it is the string form's `https://` address).
+fn newest_tag(env: &Env, s: &Session, repo: []u8) PkgError![]u8 {
+    let url = if mem.find_bytes(repo, SCHEME_MARK) is Some(_) {
+        repo
+    } else {
+        concat(s.arena, &[SHORTHAND_SCHEME, repo])?
+    }
+    let fetcher = Fetcher.init(env, s.arena, s.cache, s.options)?
+    defer fetcher.deinit()
+    var tags = List(Tag).init(s.arena)
+    defer tags.drain_into(fn (t: Tag) { t.deinit() })
+    fetcher.tags(url, &mut tags)?
+    var best: ?(Version, []u8) = None
+    for t in tags.as_slice() {
+        let name = t.name.as_slice()
+        let whole = Text { start: 0, len: name.len.truncate(u32) }
+        let Some(v) = parse_version(whole, name) else { continue }
+        if v.pre is Some(_) { continue }
+        if best is Some((b, _)) and v.compare(&b, "") <= 0 { continue }
+        best = Some((v, name))
+    }
+    let Some((_, name)) = best else {
+        env.eprintln("error: {} has no release tag (`vX.Y.Z`): pass --tag, --rev or --branch", repo)
+        return Err(.BadArgument)
+    }
+    concat(s.arena, &[name])
 }
 
 fn git_table(

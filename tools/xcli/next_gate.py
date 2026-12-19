@@ -80,8 +80,18 @@ def x(*words: str) -> list[str]:
     return [os.path.join(ROOT, "x"), *words]
 
 
+FIRST_PARTY = os.path.join(ROOT, "pkg")  # the first-party packages, each with its own charmi.lock
+
+
+def first_party_packages() -> list[str]:
+    """The directories of the first-party packages (pkg/NAME with a charmi.toml), in name order."""
+    names = sorted(os.listdir(FIRST_PARTY)) if os.path.isdir(FIRST_PARTY) else []
+    return [os.path.join(FIRST_PARTY, n) for n in names if os.path.isfile(os.path.join(FIRST_PARTY, n, "charmi.toml"))]
+
+
 def warm_stage(directory: str) -> int:
-    """The cached whole-package test, the build, and examples/01_hello.charmi cold, warm and verified, in a private cache."""
+    """The cached whole-package test, the build, examples/01_hello.charmi cold, warm and verified, and `pkg verify` of
+    every first-party package (its committed charmi.lock is what its manifest needs), in a private cache."""
     log = os.path.join(directory, "warm.log")
     env = {k: v for k, v in os.environ.items() if k != "CHARMI_NO_CACHE"}
     for argv in (x("next", "test"), x("next", "build")):
@@ -97,6 +107,10 @@ def warm_stage(directory: str) -> int:
     for flag in ([], [], ["--verify-cache"]):
         hello = x("q", "-t", str(GATE_STEP_TIMEOUT), "--", STAGE0, "run", *flag, "examples/01_hello.charmi")
         if run_logged(hello, log, env) != 0:
+            return 1
+    for package in first_party_packages():
+        verify = x("q", "-t", str(GATE_STEP_TIMEOUT), "--", STAGE0, "pkg", "verify", "--manifest-dir", package)
+        if run_logged(verify, log, env) != 0:
             return 1
     return 0
 
