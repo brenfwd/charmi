@@ -18,6 +18,13 @@ import shutil
 from typing import Iterator
 
 COMPLETE = "COMPLETE"
+# Marks a directory of entries as the toolchain store (static LLVM, LLVM-libc, libc++, aws-lc, the deps.toml
+# trees): rebuilding one costs minutes to hours, so `./x cache gc` never enters a directory that holds this file.
+TOOLCHAIN_MARKER = ".toolchain"
+TOOLCHAIN_NOTE = ("Toolchain store of tools/cache_entry.py: static LLVM, LLVM-libc, libc++, aws-lc and the vendored\n"
+                  "trees.  Rebuilding an entry takes up to two hours.  Do not delete entries by hand: `./x cache gc`\n"
+                  "trims the build caches and never this directory; `./x cache gc --toolchain` removes only the\n"
+                  "entries no checkout's recipe names.\n")
 
 
 def is_complete(entry: str) -> bool:
@@ -58,10 +65,20 @@ def _exchange(a: str, b: str) -> bool:
     return fn(_AT_FDCWD, a.encode(), _AT_FDCWD, b.encode(), _RENAME_EXCHANGE) == 0
 
 
+def mark_toolchain_store(store: str) -> None:
+    """Writes ``TOOLCHAIN_MARKER`` into ``store`` (once)."""
+    marker = os.path.join(store, TOOLCHAIN_MARKER)
+    if not os.path.exists(marker):
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write(TOOLCHAIN_NOTE)
+
+
 def publish(stage: str, entry: str, replace: bool = False) -> str:
     """Renames ``stage`` to ``entry``.  A complete entry already there (another process won) is kept and
     ``stage`` is discarded, unless ``replace``.  An entry that is there is swapped out atomically (renameat2), so
-    a reader never finds the name absent; without renameat2 it is moved aside, then the stage renamed in."""
+    a reader never finds the name absent; without renameat2 it is moved aside, then the stage renamed in.  The
+    directory of entries is marked as the toolchain store (``mark_toolchain_store``)."""
+    mark_toolchain_store(os.path.dirname(entry))
     if os.path.isdir(entry) and is_complete(entry) and not replace:
         shutil.rmtree(stage, ignore_errors=True)
         return entry

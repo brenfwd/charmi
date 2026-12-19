@@ -223,7 +223,7 @@ def link_words(config: str, mode: str) -> list[str]:
         raise RuntimeError("`--link dynamic` is macOS only: Linux links are static (CLAUDE.md, Fully static)")
     if not is_static_entry(config):
         raise RuntimeError(f"{config} is not tools/llvm_static_build.py's entry: Linux links are static against "
-                           "LLVM-libc (run `make vendored`)")
+                           "LLVM-libc (" + tools_import("staticlink").vendored_hint() + ")")
     words += run_config(config, ["--link-static", "--ldflags"]).split()  # -L<libdir>: the entry is not on any path
     words += [lld_shim_object(config), lld_shim_object(config, STD_LLD_SHIM, "std-lld-shim-")]
     words += clang_words(config)
@@ -264,7 +264,7 @@ def lld_shim_object(config: str, source: str = LLD_SHIM, prefix: str = "lld-shim
         staticlink = tools_import("staticlink")
         libc_dir, why = staticlink.find_libc(host_arch(), None)
         if libc_dir == "":
-            raise RuntimeError(f"no LLVM-libc for {host_arch()} ({why}): run `make vendored`")
+            raise RuntimeError(f"no LLVM-libc for {host_arch()} ({why}): {tools_import('staticlink').vendored_hint()}")
         libcxx = host_libcxx(build, libc_dir)
         clang = build.ob.find_clang()
         flags = build.compile_flags(host_arch(), libc_dir, libcxx, build.ob.clang_resource_dir(clang), False).split()
@@ -299,10 +299,10 @@ def llvm_libc_runtime_words(driver_link: bool) -> list[str]:
     arch = host_arch()
     libc_dir, why = staticlink.find_libc(arch, None)
     if libc_dir == "":
-        raise RuntimeError(f"no LLVM-libc for {arch} ({why}): run `make vendored`")
+        raise RuntimeError(f"no LLVM-libc for {arch} ({why}): {tools_import('staticlink').vendored_hint()}")
     libcxx = build.libcxx_entry_path(arch, build.cache_root(), libc_dir, build.lto_wanted())
     if not os.path.isfile(os.path.join(libcxx, "COMPLETE")):
-        raise RuntimeError(f"no libc++ entry {libcxx}: run `make vendored`")
+        raise RuntimeError(f"no libc++ entry {libcxx}: {tools_import('staticlink').vendored_hint()}")
     archives = [os.path.join(libcxx, "lib", n) for n in tools_import("libcxx_build").LIBRARIES]
     if build.lto_wanted():  # bitcode archives: lld does the full-LTO link
         archives = ["-fuse-ld=lld", "-Wl,--lto-O3"] + archives
@@ -318,7 +318,7 @@ def vendored_libc() -> str:
         return ""
     libc_dir, why = tools_import("staticlink").find_libc(host_arch(), None)
     if libc_dir == "":
-        raise RuntimeError(f"no LLVM-libc for {host_arch()} ({why}): run `make vendored`")
+        raise RuntimeError(f"no LLVM-libc for {host_arch()} ({why}): {tools_import('staticlink').vendored_hint()}")
     return libc_dir
 
 
@@ -345,13 +345,13 @@ def vendored_archives() -> list[str]:
     libc_dir = vendored_libc()
     awslc = vendored_entry(staticlink.VENDORED[0], libc_dir)
     if awslc == "":
-        raise RuntimeError(f"no aws-lc entry for {host_arch()} in {staticlink.cache_root()}: run `make vendored`")
+        raise RuntimeError(f"no aws-lc entry for {host_arch()} in {staticlink.cache_root()}: {tools_import('staticlink').vendored_hint()}")
     out = [os.path.join(awslc, "lib", "libssl.a"), os.path.join(awslc, "lib", "libcrypto.a")]
     for v in staticlink.VENDORED[1:]:
         if v.lib in CHARMC_OWN_LIBS:
             entry = vendored_entry(v, libc_dir)
             if entry == "":
-                raise RuntimeError(f"no {v.lib} entry for {host_arch()} in {staticlink.cache_root()}: run `make vendored`")
+                raise RuntimeError(f"no {v.lib} entry for {host_arch()} in {staticlink.cache_root()}: {tools_import('staticlink').vendored_hint()}")
             out.append(os.path.join(entry, "lib", f"lib{v.lib}.a"))
     return out
 
@@ -386,7 +386,7 @@ def probe_words(head: bool) -> list[str]:
     arch = host_arch()
     libc_dir, why = staticlink.find_libc(arch, None)
     if libc_dir == "":
-        raise RuntimeError(f"no LLVM-libc for {arch} ({why}): run `make vendored`")
+        raise RuntimeError(f"no LLVM-libc for {arch} ({why}): {tools_import('staticlink').vendored_hint()}")
     libcxx = host_libcxx(build, libc_dir)
     if not head:
         return build.runtime_libs(arch, libc_dir, libcxx).split()
@@ -425,7 +425,7 @@ def darwin_clang_words(config: str) -> list[str]:
             f"{libdir} has no {CLANG_ARCHIVES}: charmc's bindgen links libclang statically and Homebrew's LLVM has "
             "none.  Build it from the pinned LLVM sources: `cmake -S llvm -B build -DLLVM_ENABLE_PROJECTS=clang "
             "-DLIBCLANG_BUILD_STATIC=ON -DCMAKE_INSTALL_PREFIX=<prefix> && ninja -C build install-libclang`, then "
-            "point CHARMI_LLVM_CONFIG at <prefix>/bin/llvm-config, or run `make vendored` "
+            "point CHARMI_LLVM_CONFIG at <prefix>/bin/llvm-config, or " + tools_import("staticlink").vendored_hint() + " "
             "(tools/llvm_static_build.py's entry)")
     return archives
 
@@ -491,7 +491,7 @@ def main(argv: list[str]) -> int:
     if mode == "--libc-dir":
         libc_dir, why = tools_import("staticlink").find_libc(host_arch(), None)
         if libc_dir == "":
-            print(f"llvm_config.py: no LLVM-libc for {host_arch()} ({why}): run `make vendored`", file=sys.stderr)
+            print(f"llvm_config.py: no LLVM-libc for {host_arch()} ({why}): {tools_import('staticlink').vendored_hint()}", file=sys.stderr)
             return 1
         print(libc_dir)
         return 0

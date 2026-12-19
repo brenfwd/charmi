@@ -162,10 +162,23 @@ def find_libc(arch: str, explicit: str | None) -> tuple[str, str]:
     return "", "no complete entry of LLVM `" + (label or "?") + "` for `" + arch + "` in `" + cache_root() + "`"
 
 
+# The checkout these tools belong to: its recipe (patches, options, deps.toml pins) names the entries it looks for.
+CHECKOUT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def vendored_hint(targets: str = "") -> str:
+    """The command that builds this checkout's missing vendored entries.  An entry's name carries the recipe hash
+    of the checkout that computed it, and checkouts of different commits compute different ones: an entry another
+    checkout built may not be the one this checkout looks for, so the command names this checkout."""
+    make = "make -C " + shlex.quote(CHECKOUT) + " vendored" + (" TARGETS=" + targets if targets else "")
+    return f"run `{make}` (this checkout's recipe: an entry another checkout built can have another hash)"
+
+
 def missing_libc(name: str, arch: str) -> str:
     """Why there is no LLVM-libc: the pinned entry ``name`` is not built, and the command that builds it."""
     return (f"the LLVM-libc entry `{name}` of the pinned LLVM (third_party/deps.toml [llvm]) is not built in "
-            f"`{cache_root()}`: run `./x run -- uv run --group libcbuild python tools/deps.py build llvm-libc --arch {arch}` (about 10 minutes)")
+            f"`{cache_root()}`: run `cd {shlex.quote(CHECKOUT)} && ./x run -- uv run --group libcbuild python tools/deps.py build "
+            f"llvm-libc --arch {arch}` (about 10 minutes; this checkout's recipe: an entry another checkout built can have another hash)")
 
 
 def pinned_llvm_label() -> str:

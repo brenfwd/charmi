@@ -19,6 +19,11 @@ import cache_entry  # noqa: E402
 LIBS = ("libcrypto.a", "libssl.a")
 
 
+def entry_names(cache: str) -> list[str]:
+    """The names in ``cache`` other than lock files and the toolchain store's marker."""
+    return sorted(n for n in os.listdir(cache) if not n.endswith(".lock") and n != cache_entry.TOOLCHAIN_MARKER)
+
+
 def fake_build(entry: str, half_built: threading.Event | None = None, may_finish: threading.Event | None = None) -> bool:
     """What a builder does: returns True when it did the work (it holds the lock and finds no complete entry)."""
     with cache_entry.exclusive(entry):
@@ -92,7 +97,7 @@ class CacheEntryTest(unittest.TestCase):
             t.join()
         self.assertEqual(results.count(True), 1)
         self.assertEqual(entry_state(self.entry), "complete")
-        self.assertEqual(sorted(n for n in os.listdir(self.cache) if not n.endswith(".lock")), [os.path.basename(self.entry)])
+        self.assertEqual(entry_names(self.cache), [os.path.basename(self.entry)])
 
     def test_publish_keeps_a_complete_entry_and_discards_its_stage(self) -> None:
         fake_build(self.entry)
@@ -126,7 +131,7 @@ class CacheEntryTest(unittest.TestCase):
         self.assertTrue(all(seen), seen)
         with open(os.path.join(self.entry, cache_entry.COMPLETE), encoding="utf-8") as f:
             self.assertEqual(f.read(), "new\n")
-        self.assertEqual(sorted(n for n in os.listdir(self.cache) if not n.endswith(".lock")), [os.path.basename(self.entry)])
+        self.assertEqual(entry_names(self.cache), [os.path.basename(self.entry)])
 
     def test_publish_replaces_an_incomplete_leftover(self) -> None:
         os.makedirs(os.path.join(self.entry, "lib"))

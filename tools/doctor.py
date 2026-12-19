@@ -142,6 +142,7 @@ def collect_checks() -> list[dict]:
     _prepend_user_path()
     sys.path.insert(0, TOOLS_DIR)
     import llvm_config  # noqa: E402
+    import staticlink  # noqa: E402
 
     checks: list[dict] = []
 
@@ -169,7 +170,7 @@ def collect_checks() -> list[dict]:
     # 2. LLVM (on Linux and macOS tools/llvm_static_build.py's entry) + lld
     cfg = llvm_config.find_config()
     if cfg is None:
-        add("llvm-22", "fail", "missing LLVM (run `make vendored`: tools/llvm_static_build.py's entry; or set "
+        add("llvm-22", "fail", "missing LLVM (" + staticlink.vendored_hint() + ": tools/llvm_static_build.py's entry; or set "
             "CHARMI_LLVM_CONFIG)", required=True)
     else:
         rc, link_line = _run_line([sys.executable, "-I", os.path.join(TOOLS_DIR, "llvm_config.py"), "--link", "static"])
@@ -178,7 +179,7 @@ def collect_checks() -> list[dict]:
             add("llvm-22", "ok", f"{ver_str} ({cfg})", required=True)
             if not llvm_config.is_static_entry(cfg):
                 add("llvm-static", "warn", f"{cfg} is not tools/llvm_static_build.py's entry: a charmc linked "
-                    "against it is not fully static (run `make vendored`)")
+                    "against it is not fully static (" + staticlink.vendored_hint() + ")")
         else:
             add("llvm-22", "fail", f"{cfg}: static link flags failed ({link_line})", required=True)
         lld = llvm_config.lld_flags(cfg)
@@ -225,7 +226,7 @@ def collect_checks() -> list[dict]:
     if wasi:
         add("llvm-libc-wasm", "ok", wasi)
     else:
-        add("llvm-libc-wasm", "opt", "not built (run `make vendored TARGETS=wasm32-wasi` for wasm32-wasi / bundled LSP)")
+        add("llvm-libc-wasm", "opt", "not built (" + staticlink.vendored_hint("wasm32-wasi") + " for wasm32-wasi / bundled LSP)")
 
     # 4b. The vendored C libraries (LLVM-libc, aws-lc, SQLite) of the build host: `make vendored` builds them.
     try:
@@ -234,11 +235,11 @@ def collect_checks() -> list[dict]:
         entries = vendored.report([host], host)
         for step, found, why in entries:
             if not found:
-                add("vendored", "warn", f"{step.label}: {why}; run `make vendored`")
+                add("vendored", "warn", f"{step.label}: {why}; {staticlink.vendored_hint()}")
         if all(found for _, found, _ in entries):
             add("vendored", "ok", f"{len(entries)} entries for {host} (" + ", ".join(s.label for s, _, _ in entries) + ")")
     except (Exception, SystemExit) as e:  # a builder that cannot even compute its entry (no clang, no zig)
-        add("vendored", "warn", f"cannot check the vendored libraries ({e}); run `make vendored`")
+        add("vendored", "warn", f"cannot check the vendored libraries ({e}); {staticlink.vendored_hint()}")
 
     # 5. Linux memory safety slice
     if sys.platform.startswith("linux"):

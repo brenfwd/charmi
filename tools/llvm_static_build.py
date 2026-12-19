@@ -351,7 +351,7 @@ def build(arch: str, cache: str, jobs: int, keep: bool, lto: bool) -> str:
         return build_darwin(arch, cache, jobs, keep, lto)
     libc_dir, why = staticlink.find_libc(arch, None)
     if libc_dir == "":
-        die("no LLVM-libc for " + arch + " (" + why + "); run `make vendored`")
+        die("no LLVM-libc for " + arch + " (" + why + "); " + staticlink.vendored_hint())
     libcxx = libcxx_build.build(arch, cache, jobs, False, libc_dir, lto, LIBCXX_PROFILE)
     clang = ob.find_clang()
     lrecipe = ob.libc_recipe(libc_dir)

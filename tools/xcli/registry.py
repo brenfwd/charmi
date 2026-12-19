@@ -67,6 +67,10 @@ COMMANDS = (
     Command("seed-step", "seed-step [-m MSG]", "Refresh the bootstrap seed bootstrap/charmc.wasm.{gz,txt} and warm stage 1", COORD,
             "coord",
             needs_slice=True),
+    Command("cache", "cache gc [--dry-run] [--older-than H] [--max-size G] [--toolchain]",
+            "Trim ~/.cache/charmi build caches by last use (default: unused a week) and size; never the toolchain store\n"
+            "(static LLVM, LLVM-libc, aws-lc, ...: hours to rebuild); --toolchain drops only entries no live checkout names", COORD,
+            "cache"),
     Command("doctor", "doctor [--clean-tmp]", "Check required/optional toolchain, lld/wasmtime, slice & /tmp", COORD,
             "coord"),
     Command("deps", "deps fetch [NAME] [--link DIR] | list | add NAME URL --license ID | bind NAME | build NAME | patch NAME [--save]", "Vendored dependencies (third_party/deps.toml): fetch (sha256-checked, cached by checksum), build one, edit its patches", COORD,

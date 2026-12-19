@@ -123,6 +123,7 @@ def _is_embedded_step(step: object) -> bool:
 
 def target_entries(target: str, host: str) -> list[str]:
     """The cache entries of ``target`` that a release embeds; SystemExit names a missing one."""
+    import staticlink
     import vendored
     out: list[str] = []
     for step in vendored.steps_for(target, host):
@@ -130,7 +131,7 @@ def target_entries(target: str, host: str) -> list[str]:
             continue
         found, why = step.where()
         if not found:
-            raise SystemExit(f"embed_vendored: {target}: {step.label} is missing ({why}); run `make vendored-all`")
+            raise SystemExit(f"embed_vendored: {target}: {step.label} is missing ({why}); {staticlink.vendored_hint('all')}")
         out.append(found)
     return out
 

@@ -1117,6 +1117,21 @@ For work on Charmi itself.
 - `CHARMI_CI_JOBS` is honored everywhere a `-j` or shard count is picked (`ci.sh`, `run_tests.py`, shards);
   `-j` and `CHARMI_TEST_JOBS` still win.
 
+## Disk: `./x cache gc` and the toolchain store
+
+For work on Charmi itself.  The build caches (`~/.cache/charmi/{obj,queries,code,function,...}`, tens of GB on a
+busy host) are trimmed with `./x cache gc [--dry-run] [--older-than HOURS] [--max-size GB]`: entries unused for a
+week (or `--older-than`) go, then with `--max-size` the least recently used until the caches fit; an entry used in
+the last hour stays.  Never delete cache entries by hand.
+
+The toolchain store is never trimmed: `~/.cache/charmc/llvm-libc` (static LLVM, LLVM-libc, libc++, aws-lc, SQLite,
+...: up to two hours to rebuild) and `~/.cache/charmi/deps`, each marked by a `.toolchain` file that its builders
+(tools/cache_entry.py) write.  Its entries are named by recipe hashes, which differ between checkouts of different
+commits, so a missing-entry error names the command and the checkout: `make -C <this checkout> vendored`.
+`./x cache gc --toolchain` removes only the store's entries that no live checkout names (the checkouts beside this
+one and their git worktrees, each asked through its own `tools/vendored.py --check`); the LLVM entries of an older
+recipe stay while a checkout still uses them.
+
 ## Checking the tests: `charmc check --tests`
 
 `charmc check` checks the program; test files that nothing imports (`*_tests` files, `tests/`) are not in it, so a
