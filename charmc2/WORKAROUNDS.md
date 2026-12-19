@@ -34,7 +34,7 @@ A probe is a program (`.charmi`) or, where the limit needs the real types, a pat
 | llvm-lower-keeps-args | The borrow summary of `backend.llvm.lower.func.lower_function` keeps every argument (`@noescape` on `s`, `f`, `proofs`, `defers` is B0103, and so is `@noescape x: &In` on the lowering helpers that pass `x` to `&mut Lower` methods), so a local C entry whose functions are lowered beside `&mut Findings` is B0101/L0104.  The C entry lives in `Reached`, and the analyses (`llvm_analyses`, with the findings) are a call apart from the lowering (`llvm_program_object`, with none).  The probe is a patch of the real code. | llvm-lower-keeps-args | driver/build/compile.charmi: `Reached.entry`, `Reached.facts`, `emit_object`; driver/build/llvm_object.charmi: `llvm_analyses`, `llvm_program_object` | `lower_function` keeps nothing (the summary of the `x: &In` helpers is exact), and the entry is a local again. | |
 
 ## Ruled out
-- "the installed compiler" in comments across `charmc2/src` (messages, labels, layouts, spellings probed from it): behaviour
-  the new compiler reproduces on purpose, listed in `charmc2/tests/differences.tsv`; not a limit of the installed compiler.
-- `sema/builtin/method_rows.charmi` edges quoting I0002 on integer methods: the table records what the installed compiler says.
+- "the installed compiler" in comments across `charmc2/src` (messages, labels, layouts, spellings probed from it): where
+  the spec is silent, wording taken from it; not a limit of the installed compiler.  It is no oracle: where the spec or a
+  better diagnostic disagrees, charmc2 follows them and the corpus expectation changes.
 - std/sync (`Tx`, `Rx`, `FirstError`) borrow-checker notes, std/thread attribute docs: older than the rewrite, designs rather than limits.

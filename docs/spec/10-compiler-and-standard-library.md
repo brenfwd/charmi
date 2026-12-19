@@ -19,11 +19,11 @@ reserved for std.
 
 - `@intrinsic` takes exactly one string literal, the intrinsic's name.  A name the compiler does not know is
   `T0001` (implementation-defined until now).
-- Only std may declare one: `@intrinsic` anywhere else is `I0002` ("reserved for the standard library"), for
+- Only std may declare one: `@intrinsic` anywhere else is `T0708` ("reserved for the standard library"), for
   known and unknown names alike.  User code reaches intrinsics only
   through std's wrappers.  The exception is the start-up module (10.3.1): the compiler's own `runtime/start.charmi`,
   which the driver adds to every program.  It alone declares the `rt.*` and `start.*` names and `x86.cpuid` /
-  `x86.xgetbv`; a declaration of one of them anywhere else, std included, is `I0002` ("`NAME` is reserved for the
+  `x86.xgetbv`; a declaration of one of them anywhere else, std included, is `T0708` ("`NAME` is reserved for the
   compiler's start-up code").
 - The declaration has no body and is not a member of a type; otherwise `I0002` (implementation-defined until now).
 - One name may be declared in any number of std modules; every declaration denotes the same operation and, for
@@ -504,7 +504,7 @@ define one fully (`@compile_error`, `@caller_span`, `@embed_file`, `@call`, `@in
 `@no_trap`), this section adds nothing.
 
 **Attributes reserved for the standard library.**  `@intrinsic`, `@thread_spawn`, `@thread_start`, `@result_below`,
-`@send` and `@sync` are accepted only in a module of package `std`; anywhere else each is `I0002` ("reserved for the
+`@send` and `@sync` are accepted only in a module of package `std`; anywhere else each is `T0708` ("reserved for the
 standard library").  They are std's side of the contract in this chapter, not user features.
 
 - `@intrinsic("ns.name")` binds a body-less module-level `fn` to an operation of the compiler (10.1, "Declaring an
@@ -796,7 +796,7 @@ runs `j()`, else go to 6.
 
 #### 10.3.7 Thread and fiber spawning
 
-1. `@thread_spawn(KIND, STACK, F)` is a std-only attribute (I0002 elsewhere) on a function: `KIND` is `thread`,
+1. `@thread_spawn(KIND, STACK, F)` is a std-only attribute (T0708 elsewhere) on a function: `KIND` is `thread`,
    `scoped` or `fiber`, `STACK` names a `comptime` parameter, `F` the (run-time) closure parameter; a malformed one is
    T0001.
 2. At each call the closure argument is checked (C0005 with the reason): it is a closure; for `thread` and `scoped`

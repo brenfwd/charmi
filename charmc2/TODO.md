@@ -73,23 +73,27 @@ that reports it; if a corpus case turns out to pin the old behaviour, move the i
 - The too-large-type diagnostic names the limit the compiler has (sizes of 2^61 bytes and up are refused, on
   every target), not `isize.MAX`.
 
-## After the flip (changes of behaviour that wait until the old compiler is gone, because the corpus must pass
-on both until then)
+## Diagnostics and rules the spec or a better error decides (no longer kept for the old compiler)
 
-- Report `;`, `&&` and `||` with the foreign-syntax code and a help that names the Charmi form, instead of the
-  unexpected-token code.
-
-- The dedicated codes the table has for a std-only annotation, an intrinsic whose signature does not match and
-  a compile-time-only item used at run time replace the general codes the installed compiler reports for them
-  (the builtin tables record both).
+- Glob imports treat every built-in name the same way, one rule: today a glob-imported `Some`, `None`, `Ok` or
+  `Err` does not hide the built-in variant while a glob-imported `Vector` hides the built-in type.  Spec 7.3
+  writes the split down, so this is a language decision first.
+- A comptime-only builtin or value used in run-time code is `C0003` (spec 6.1), the code whose summary is "not
+  evaluable at compile time"; the table has `C0007` for it, which needs a spec decision and every such site at once.
 - `docs/tooling.md`'s examples of symbol names take the shape `types.mangle` writes (the package is always
   written; no braces around a closure's segment).
-- Glob imports treat every built-in name the same way, one rule: today a glob-imported `Some`, `None`, `Ok` or
-  `Err` does not hide the built-in variant while a glob-imported `Vector` hides the built-in type (spec 7.3).
 - Candidates for better spellings of types and values in messages are listed at the top of
   `charmc2/src/types/fixtures/display/shapes.txt` (the inferred error set written out in full everywhere, a
   two-value payload shown as a tuple, byte arrays against byte slices, private fields shown, enum arguments
   without their type).
+- A misplaced attribute with no words of its own is I0002 "not supported yet" (`sema/decl/attr_texts`); T0701.
+- A closure literal passed to `map`, `map_err` or `ok_or_else` gets no expected type, so an untyped parameter is
+  T0003 (`sema/body/closure_args`); spec 3.3 gives it the payload type.  Needs `closure_against` to take expected
+  parameters with the result left to inference.
+- The borrow summary of a call through `dyn` joins the implementations' summaries
+  (`analysis/borrow/fixtures/calls.cir`, `views.cir`); spec 4.4 applies the type-based rule there.
+- An `@intrinsic` declaration whose signature is not the operation's is T0001 (spec 10.1, "implementation-defined
+  until now"); the table has the dedicated T0709 for it.
 
 ## Acceptance for the package as a whole (milestone 8)
 

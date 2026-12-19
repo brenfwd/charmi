@@ -191,8 +191,8 @@ D  workaround and stub removal (7) runs throughout; the last rows go when the in
 Order: (1) stage-1 build: `charmc2 build src/main.charmi -o /tmp/stage1` (stage 0 = `build/next/charmc`);
 (2) the stage-1 binary's `test` sweep over `charmc2/src` (needs area 5's `test` command); (3) stage 2: stage 1
 builds charmc2 again; stage 2 equals stage 3 byte for byte (the fixed point), with either back end building the
-other (PLAN.md milestone 8); (4) oracle and golden comparisons: the corpus (`./x next corpus`) against the
-installed compiler's verdicts, `./x golden` hashes, `differences.tsv` for deliberate changes; (5) only then
+other (PLAN.md milestone 8); (4) golden comparisons: the corpus (`./x next corpus`) against its expectations, which follow docs/spec,
+and `./x golden` hashes; (5) only then
 retire `charmc/` (area 3).
 
 Dependencies: area 7 (every stop in the self-survey is a stage-1 stop), the LLVM and native back ends agreeing.

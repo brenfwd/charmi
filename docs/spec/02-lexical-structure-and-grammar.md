@@ -1,7 +1,7 @@
 ## 2. Lexical structure and grammar
 
 Source files are UTF-8 with extension `.charmi`; a byte order mark (U+FEFF) at the very start of a file is skipped and means nothing. One file is one module. The grammar uses braces and has no semicolons
-(a `;` is S0001).  Inside a block a statement ends where the next one starts, so line breaks matter in two places only:
+(a `;` is S0202, whose help says to delete it).  Inside a block a statement ends where the next one starts, so line breaks matter in two places only:
 a line that starts with `(` or `[` begins a new statement rather than calling or indexing the expression before it, and a
 line that starts with `-`, `*`, `**` or `&` begins a new statement (a negation, a dereference, a reference; a prefix
 `**` is two dereferences, `**pp = 7`) rather than
@@ -155,7 +155,7 @@ field_pat   = [ "var" ] IDENT [ ":" pattern ] ;
 | 13 | `\|>` (pipeline, see Pipelines below) | left |
 | 14 | `..` `..=` (range, below) | none (no chaining) |
 
-Chaining a comparison (`a < b < c`) is S0201, chaining a range (`0..2..3`) S0001.  As binary operators `&&` and `||` are S0001 with
+Chaining a comparison (`a < b < c`) is S0201, chaining a range (`0..2..3`) S0001.  As binary operators `&&` and `||` are S0202 (syntax from another language) with
 the fix (`and`, `or`).  In prefix position the tokens `&&`, `**` and `??` are each two prefix operators: `&&T` is a
 reference to a reference (`&&mut c`), `**p` two dereferences, `??T` an option of an option.  There is no prefix `!`: `!b` reads as the error-union type `!T` (3), so in a value position it
 is N0006, whose help names `not`.  A unit value `LIT in U` (3) is one operand, as a literal is, so a prefix operator
