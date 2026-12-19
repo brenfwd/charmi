@@ -19,7 +19,7 @@ import subprocess
 import sys
 
 from xcli.build import find_fast_charmc, llvm_link_words
-from xcli import next_gate, next_reasons
+from xcli import next_affected, next_gate, next_reasons
 from xcli.common import ROOT
 
 PACKAGE = os.path.join(ROOT, "charmc2")
@@ -33,7 +33,7 @@ SOURCE_CHECKS = ("clones.py", "magic_numbers.py")  # under tools/, given the sou
 CORPUS_DIR = os.path.join(ROOT, "build", "corpus")
 REASONS = os.path.join(OUT_DIR, "corpus.jsonl")  # one JSON reason per case that did not pass (next_reasons)
 LAST_LOG = os.path.join(CORPUS_DIR, "last.log")  # one `verdict<TAB>case` line per case of the last run
-USAGE = ("usage: ./x next check | build | test [DIR...] | corpus [-k PATTERN]... [-j N] [--diff OLDLOG] | corpus --reasons [-n TOP] | lint | "
+USAGE = ("usage: ./x next check | build | test [DIR...] | test --affected [REV] [--dry-run] | corpus [-k PATTERN]... [-j N] [--diff OLDLOG] | corpus --reasons [-n TOP] | lint | "
          "fmt [--write] | gate [--push] | selfhost [--backend native|llvm]")
 
 ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
@@ -138,17 +138,57 @@ def read_text(path: str) -> str:
         return f.read()
 
 
+def parse_affected(argv: list[str]) -> tuple[str, bool]:
+    """`--affected [REV] [--dry-run]`: the base revision (default rewrite@origin) and whether to only print."""
+    rest = [a for a in argv[1:] if a != "--dry-run"]
+    if len(rest) > 1 or any(a.startswith("-") for a in rest):
+        sys.exit(f"x next test: unexpected {rest[-1]!r}\n{USAGE}")
+    return (rest[0] if rest else next_affected.DEFAULT_BASE), "--dry-run" in argv
+
+
+def affected_tests(base: str) -> list[str] | None:
+    """The test modules (repository-relative paths) a change since `base` reaches, after printing what was selected and why;
+    None when the change reaches every module (run the whole package)."""
+    graph = next_affected.build_graph(ROOT)
+    changed = next_affected.changed_files(ROOT, base)
+    selection = next_affected.select(graph, changed)
+    print("\n".join(next_affected.report(selection, changed, len(graph.tests))), flush=True)
+    if selection.everything:
+        return None
+    return selection.tests
+
+
+def whole_package_test(extra: list[str]) -> int:
+    """One test executable for the whole package (`extra`: e.g. `--filter` words choosing the tests it runs).
+    The old compiler's whole-package test cache misses edits to `@embed_file` fixtures and replays stale
+    results; per-file runs are correct.  The old compiler is stage 0 only and is being retired, so this run
+    skips its cache rather than fixing it.  Goes with the old compiler at cutover."""
+    os.environ["CHARMI_NO_CACHE"] = "1"
+    return run([find_fast_charmc(), "test", *llvm_link_words(), *extra], cwd=PACKAGE)
+
+
 def cmd_test(argv: list[str]) -> int:
+    if argv and argv[0] == "--affected":
+        base, dry_run = parse_affected(argv)
+        files = affected_tests(base)
+        if dry_run:
+            return 0
+        if files is None:
+            return whole_package_test([])
+        if not files:
+            print("x next test --affected: nothing to run (no test module imports a changed file)")
+            return 0
+        if len(files) <= next_affected.PER_FILE_MAX:
+            return run([find_fast_charmc(), "test", *llvm_link_words(), *(os.path.join(ROOT, f) for f in files)],
+                       cwd=PACKAGE)
+        print(f"x next test --affected: more than {next_affected.PER_FILE_MAX} modules: one whole-package build, "
+              "running only their tests", flush=True)
+        return whole_package_test([w for f in files for w in ("--filter", next_affected.module_filter(f))])
+    if not argv:
+        return whole_package_test([])
     charmc = find_fast_charmc()
     # backend/llvm calls LLVM through std.llvm, which links it statically (tools/llvm_config.py).
     llvm = llvm_link_words()
-    if not argv:
-        # The old compiler's whole-package test cache misses edits to `@embed_file` fixtures and
-        # replays stale results; per-file runs are correct.  The old compiler is stage 0 only and is
-        # being retired, so this run skips its cache rather than fixing it.  Goes with the old
-        # compiler at cutover.
-        os.environ["CHARMI_NO_CACHE"] = "1"
-        return run([charmc, "test", *llvm], cwd=PACKAGE)
     files = [f for d in argv for f in test_files(source_dir(d))]
     if not files:
         print("0 tests (no `test` block in " + ", ".join(argv) + ")")
