@@ -61,6 +61,7 @@ Build and check (everything through `./x`; never run a compiler by hand):
 | a lane's tests: the test modules whose imports reach a changed file (default base `rewrite@origin`; prints each with its import chain; `--dry-run` only prints) | `./x next test --affected [REV]` |
 | the `test` blocks of some directories, or all (whole package, uncached) | `./x next test [DIR...]` |
 | corpus with charmc2 | `./x next corpus [-k PATTERN]` |
+| land lane bookmarks on `rewrite` in one merge and one gate run (culprits found by halving, the rest land; verdict in `build/next/land-verdict.json`); from an empty landing workspace, in a gate slot | `~/w19/gate-slot ./x next land BOOKMARK... [--dry-run] [--workspace DIR]` |
 | dependency table, clean room, workaround rows, patterns | `./x next lint` |
 | formatting, preflight, doc drift | `./x next fmt`, `./x preflight`, `python3 tools/doc_drift.py` (prints nothing) |
 | self-survey: roots charmc2 cannot check in its own sources (~10 min) | "Self-host commands" below |
