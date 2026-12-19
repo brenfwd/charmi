@@ -56,7 +56,9 @@ Left:
   nullable pointer; a type form where a value pattern is expected is S0001 (fixture
   `body/fixtures/pattern_form_rejects`).
 - A type annotation on a `let` pattern reports "unimplemented".  `else |err|` on a result binds the error
-  (`site.charmi`, `else_part`); on another pattern `else |other|` binds the whole value that did not match.
+  (`site.charmi`, `else_part`); on another pattern `else |other|` binds the whole value that did not match,
+  narrowed (`Local.narrowed`): a `match` or `let` on it leaves out what the pattern matched (T0203 for an arm of
+  those values or an `else` that never runs).  A `let .. else` whose pattern matches every value is T0203.
 - Building an enum value with a payload (`Shape.Circle(2)`) stops a driver build with an internal error, with or
   without a `match` (lowering or backend, not patterns): the end-to-end program matches `Shape.Empty` and
   integers only.

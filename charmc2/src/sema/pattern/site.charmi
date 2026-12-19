@@ -96,8 +96,10 @@ const Need = enum {
     Every,
     // A `let` without `else`: the pattern must be irrefutable (T0201).
     Irrefutable,
-    // An `is` or a `let .. else`: any pattern.
+    // An `is`: any pattern.
     Nothing,
+    // A `let .. else` (its `else` node): some value must be left for the `else` (T0203).
+    Refutable(Node),
 }
 
 const NO_NODES: []Node = &[]
@@ -241,6 +243,7 @@ fn cover(
     pats: []PatId,
     written: []Node,
     need: Need,
+    narrowed: ?Narrowed,
 ) Stop!void {
     let alloc = cx.scratch()
     // A pattern already reported would only add noise: its error stands for any value.
@@ -250,11 +253,20 @@ fn cover(
         Err(deep) => return Err(stopped(cx, deep)),
     }
     for each in found.redundant { unreachable_arm(cx, written, each)? }
-    let Some(witness) = found.missing else { return Ok() }
+    var missing = found.missing
+    if narrowed is Some(left_out) {
+        let narrow = cover_narrowed(cx, ty, pats, written, need, &found, left_out)?
+        if narrow.reported { return Ok() }
+        missing = narrow.missing
+    }
+    let Some(witness) = missing else {
+        if need is .Refutable(else_at) { return else_never_runs(cx, else_at) }
+        return Ok()
+    }
     match need {
         .Every => not_exhaustive(cx, at, ty, witness, found.opaque or pats.len == 0),
         .Irrefutable => refutable_let(cx, written, witness),
-        .Nothing => Ok(),
+        .Nothing | .Refutable(_) => Ok(),
     }
 }
 
@@ -336,6 +348,119 @@ fn refutable_let(@noescape cx: &mut Cx, written: []Node, witness: []u8) Stop!voi
     )
 }
 
+// T0203: a `let .. else` whose pattern matches every value, so that its `else` never runs.
+fn else_never_runs(@noescape cx: &mut Cx, else_at: Node) Stop!void {
+    cx.report_at(
+        .UnreachableArm,
+        cx.pos(else_at),
+        "this `else` never runs",
+        "this `else` never runs: the pattern of the `let` matches every value",
+        Some(
+            "write a plain `let` without the `else`; to test an option or a result, name the variant: `let Some(x) = e else { .. }`",
+        ),
+    )
+}
+
+// What `cover_narrowed` found: the first value left uncovered, or that it reported the site.
+const NarrowCover = struct {
+    missing: ?[]u8,
+    reported: bool,
+}
+
+// `cover` for a site on the `other` of a `let .. else`: the values `other` never holds go first,
+// as an arm the written ones follow.  T0203 for an arm only those values reach, or an `else` that
+// never runs.
+fn cover_narrowed(
+    @noescape cx: &mut Cx,
+    ty: TypeId,
+    pats: []PatId,
+    written: []Node,
+    need: Need,
+    found: &Analysis,
+    left_out: Narrowed,
+) Stop!NarrowCover {
+    let alloc = cx.scratch()
+    defer var with = List(PatId).init(alloc)
+    with.push(left_out.pat)?
+    with.extend_from_slice(pats)?
+    let narrow = match analyse(cx, alloc, ty, with.as_slice()) {
+        Ok(narrow) => narrow,
+        Err(deep) => return Err(stopped(cx, deep)),
+    }
+    let name = cx.source().syntax.token_text(cx.source().syntax.main_token(left_out.operand))
+    if need is .Every {
+        for each in narrow.redundant {
+            if each.arm == 0 or each.alt is Some(_) { continue }
+            let arm = each.arm - 1
+            if not whole_arm_listed(found.redundant, arm) { never_holds(cx, written, arm, name)? }
+        }
+    }
+    if narrow.missing is None and found.missing is Some(_) and need is .Refutable(else_at) {
+        else_never_runs_narrowed(cx, else_at, name)?
+        return Ok(NarrowCover { missing: None, reported: true })
+    }
+    Ok(NarrowCover { missing: narrow.missing, reported: false })
+}
+
+// T0203: a `let .. else` on the `other` of an earlier one, whose pattern matches every value left.
+fn else_never_runs_narrowed(@noescape cx: &mut Cx, else_at: Node, name: []u8) Stop!void {
+    let alloc = cx.scratch()
+    let message = formatted_message(
+        alloc,
+        fmt(
+            "this `else` never runs: `{}` holds only values the pattern of the `let` matches",
+            name,
+        ),
+    )
+    cx.report_at(
+        .UnreachableArm,
+        cx.pos(else_at),
+        "this `else` never runs",
+        message,
+        Some("write a plain `let` without the `else`"),
+    )
+}
+
+// T0203: an arm for values the `let .. else` that named `name` already took.
+fn never_holds(@noescape cx: &mut Cx, written: []Node, arm: u32, name: []u8) Stop!void {
+    let Some(at) = written.get(arm as usize) else { return Ok() }
+    let alloc = cx.scratch()
+    let message = formatted_message(
+        alloc,
+        fmt("unreachable `match` arm: `{}` never holds a value this pattern matches", name),
+    )
+    let help = formatted_message(
+        alloc,
+        fmt(
+            "the `let .. else` whose `else |{}|` named the value already took these values; remove this arm",
+            name,
+        ),
+    )
+    cx.report_at(.UnreachableArm, cx.pos(*at), "never matches", message, Some(help))
+}
+
+// Whether `arm` as a whole is one of `all`.
+fn whole_arm_listed(all: []Unreachable, arm: u32) bool {
+    for each in all { if each.arm == arm and each.alt is None { return true } }
+    false
+}
+
+// The `other` of a `let .. else` a pattern site tests, and the values it never holds.
+const Narrowed = struct {
+    pat: PatId,
+    // The name that reads `other`.
+    operand: Node,
+}
+
+// When `operand` names the `other` of a `let .. else`: the pattern of that `let`.
+fn narrowed_of(@noescape cx: &Cx, operand: Node) ?Narrowed {
+    let syn = cx.source().syntax
+    if syn.kind(operand) != .Name { return None }
+    let .Local(local) = cx.binding(operand)? else { return None }
+    let pat = cx.tree().local(local).narrowed?
+    Some(Narrowed { pat, operand })
+}
+
 // The decision for `pats` against the subject.
 fn decide(@noescape cx: &mut Cx, at: Node, subject: Subject, pats: []PatId) Stop!DecId {
     match compile(cx, at, subject.place, pats) {
@@ -356,7 +481,15 @@ pub fn match_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     if not check_arms(cx, at, subject.ty, want, &mut pats, &mut written, &mut bodies)? {
         return cx.error_node(at)
     }
-    cover(cx, at, subject.ty, pats.as_slice(), written.as_slice(), .Every)?
+    cover(
+        cx,
+        at,
+        subject.ty,
+        pats.as_slice(),
+        written.as_slice(),
+        .Every,
+        narrowed_of(cx, operand),
+    )?
     let decision = decide(cx, at, subject, pats.as_slice())?
     let ty = join_arms(cx, want, &mut bodies)?
     defer var arms = List(Arm).init(cx.scratch())
@@ -865,14 +998,16 @@ pub fn let_pattern(@noescape cx: &mut Cx, at: Node, written: ?TypeId) Stop!NodeI
         Some(ty) => typed_subject(cx, at, parts.value, ty)?,
         None => subject_of(cx, at, parts.value)?,
     }
-    let has_else = parts.block is Some(_)
     let checked = let_checked(cx, parts, subject.ty)?
-    let need = if has_else { Need.Nothing } else { Need.Irrefutable }
-    cover(cx, at, subject.ty, &[checked.pat], &[parts.pat], need)?
+    let need = match parts.otherwise {
+        Some(else_at) => Need.Refutable(else_at),
+        None => Need.Irrefutable,
+    }
+    cover(cx, at, subject.ty, &[checked.pat], &[parts.pat], need, narrowed_of(cx, parts.value))?
     let decision = decide(cx, at, subject, &[checked.pat])?
     let (block, other) = match parts.block {
         Some(written) => {
-            let made = else_part(cx, parts, written, subject)?
+            let made = else_part(cx, parts, written, subject, checked.pat)?
             (Some(made.block), made.other)
         },
         None => (None, None),
@@ -923,24 +1058,42 @@ const Else = struct {
 
 // The `else` of a `let`, with the name between its bars bound (spec 2, "`let .. else`"): the error
 // of an unwrapped result, the whole value that did not match for any other pattern.
-fn else_part(@noescape cx: &mut Cx, parts: LetParts, block_at: Node, subject: Subject) Stop!Else {
+fn else_part(
+    @noescape cx: &mut Cx,
+    parts: LetParts,
+    block_at: Node,
+    subject: Subject,
+    pat: PatId,
+) Stop!Else {
     let (Some(tok), Some(else_at)) = (parts.capture, parts.otherwise) else {
         return Ok(Else { block: else_block(cx, block_at)?, other: None })
     }
     if not unwraps(cx, parts, subject.ty) {
-        let other = capture_local(cx, else_at, tok, subject.ty)?
+        // `other` never holds what `pat` matches, unless it is a `&mut` a write could change.
+        let exclusive = match cx.pool().type_key(subject.ty) {
+            .Ref(r) => r.exclusive,
+            _ => false,
+        }
+        let narrowed: ?PatId = if exclusive { None } else { Some(pat) }
+        let other = capture_local(cx, else_at, tok, subject.ty, narrowed)?
         return Ok(Else { block: else_block(cx, block_at)?, other: Some(other) })
     }
     let .ErrorUnion(sides) = cx.pool().type_key(subject.ty) else {
         capture_binds_nothing(cx, tok)?
         return Ok(Else { block: else_block(cx, block_at)?, other: None })
     }
-    let error = capture_local(cx, else_at, tok, sides.err)?
+    let error = capture_local(cx, else_at, tok, sides.err, None)?
     Ok(Else { block: else_block(cx, block_at)?, other: Some(error) })
 }
 
 // The local the name `tok` between the bars of the `else` at `else_at` is bound to.
-fn capture_local(@noescape cx: &mut Cx, else_at: Node, tok: Tok, ty: TypeId) Stop!LocalId {
+fn capture_local(
+    @noescape cx: &mut Cx,
+    else_at: Node,
+    tok: Tok,
+    ty: TypeId,
+    narrowed: ?PatId,
+) Stop!LocalId {
     let Some(declared) = cx.declared(else_at) else {
         return Err(cx.ctx().bug("pattern: an `else` capture the index did not declare"))
     }
@@ -953,6 +1106,7 @@ fn capture_local(@noescape cx: &mut Cx, else_at: Node, tok: Tok, ty: TypeId) Sto
         source: origin.source,
         kind: LocalKind.Named,
         mutable: false,
+        narrowed,
     })?
     cx.bind(declared, Binding.Local(local))?
     Ok(local)

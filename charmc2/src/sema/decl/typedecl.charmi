@@ -55,6 +55,7 @@ import sema.decl.parts.field_type
 import sema.decl.parts.member_attrs
 import sema.decl.parts.member_docs
 import sema.decl.written.Written
+import sema.iface.slots.receiver_of
 import sema.queries.checked.Checked
 import sema.queries.const_value.ConstKey
 import sema.queries.const_value.ConstValue
@@ -567,47 +568,138 @@ fn interface_member(
     methods: &mut List(Method),
     out: &mut Buf,
 ) Stop!void {
-    let host = db.host()
     let syn = written.syn()
     if FnView.from(syn, decl.core) is Some(view) {
-        let Some(tok) = view.name() else { return Ok() }
-        let name = host.symbols.intern(syn.token_text(tok))?
-        let member = host.decls.intern(host.symbols, Some(written.decl), Segment.item(name))?
-        let sig = db.get(Signature, DeclKey.from(member))?
-        // A macro member is expanded where it is called: no slot of a view, nothing to fill.
-        if sig.is_macro { return Ok() }
-        var has_own_comptime = false
-        for param in sig.params { if param.is_comptime { has_own_comptime = true } }
-        let ty = if site.env is .Instance(inst) and not has_own_comptime {
-            let member_inst = host.pool.intern_instance(host.decls, InstanceKey {
-                template: member,
-                args: host.pool.instance_key(inst).args,
-            })?
-            db.get(Instance, QueryInstanceKey.from(member_inst))?.ty ?? ERROR
-        } else {
-            sig.fn_type(db.host(), db.ctx())? ?? ERROR
+        if interface_method(db, written, site, decl, view, out)? is Some(method) {
+            methods.push(method)?
         }
-        methods.push(Method { name, sig: ty, has_default: view.body() is Some(_) })?
         return Ok()
     }
     if ConstView.from(syn, decl.core) is Some(view) {
-        let Some(tok) = view.name() else { return Ok() }
-        let name = host.symbols.intern(syn.token_text(tok))?
-        let default = if view.value() is Some(_) {
-            let member = host.decls.intern(host.symbols, Some(written.decl), Segment.item(name))?
-            db.get(ConstValue, ConstKey.value_of(Item.Decl(member)))?.value
-        } else {
-            None
+        if interface_const(db, written, site, decl, view, out)? is Some(constant) {
+            consts.push(constant)?
         }
-        let ty = field_type(db, site, view.ty(), out)?
-        consts.push(AssocConst { name, ty, default })?
         return Ok()
     }
     embeds.push(field_type(db, site, Some(decl.core), out)?)?
     Ok()
 }
 
-/// The `fn` type of a signature; `ERROR` when part of it is not known.
+// A method of an interface; `None` for a macro (expanded where it is called: no slot of a view,
+// nothing to fill), and after a T0301 for a `comptime` parameter or a missing receiver.
+fn interface_method(
+    db: &Db(Host),
+    written: &Written,
+    site: &Site,
+    decl: Decl,
+    view: FnView,
+    out: &mut Buf,
+) Stop!?Method {
+    let host = db.host()
+    let syn = written.syn()
+    let Some(tok) = view.name() else { return Ok(None) }
+    let name = host.symbols.intern(syn.token_text(tok))?
+    let member = host.decls.intern(host.symbols, Some(written.decl), Segment.item(name))?
+    let sig = db.get(Signature, DeclKey.from(member))?
+    if sig.is_macro { return Ok(None) }
+    for param in sig.params {
+        if param.is_comptime {
+            member_problem(
+                db,
+                written,
+                decl.core,
+                "a `comptime` parameter",
+                "interface method `{}` takes a `comptime` parameter",
+                syn.token_text(tok),
+                "a `dyn` view cannot pass a compile-time argument: make the interface a type function (`fn Sink(comptime T: type) type { return interface { .. } }`) or move the method out of it",
+                out,
+            )
+            return Ok(None)
+        }
+    }
+    let ty = if site.env is .Instance(inst) {
+        let member_inst = host.pool.intern_instance(host.decls, InstanceKey {
+            template: member,
+            args: host.pool.instance_key(inst).args,
+        })?
+        db.get(Instance, QueryInstanceKey.from(member_inst))?.ty ?? ERROR
+    } else {
+        sig.fn_type(db.host(), db.ctx())? ?? ERROR
+    }
+    if ty != ERROR and receiver_of(host.pool, ty) == .Absent {
+        member_problem(
+            db,
+            written,
+            decl.core,
+            "no receiver",
+            "interface method `{}` has no receiver",
+            syn.token_text(tok),
+            "take the value first: `self: &Self`, `self: &mut Self` or `self: Self`",
+            out,
+        )
+        return Ok(None)
+    }
+    Ok(Some(Method { name, sig: ty, has_default: view.body() is Some(_) }))
+}
+
+// An associated constant of an interface; `None` after a T0301 for one without a type.
+fn interface_const(
+    db: &Db(Host),
+    written: &Written,
+    site: &Site,
+    decl: Decl,
+    view: ConstView,
+    out: &mut Buf,
+) Stop!?AssocConst {
+    let host = db.host()
+    let syn = written.syn()
+    let Some(tok) = view.name() else { return Ok(None) }
+    let name = host.symbols.intern(syn.token_text(tok))?
+    if view.ty() is None {
+        member_problem(
+            db,
+            written,
+            decl.core,
+            "no type",
+            "associated constant `{}` has no type",
+            syn.token_text(tok),
+            "write its type, as every type that satisfies the interface declares it: `const N: u32 = 3`",
+            out,
+        )
+        return Ok(None)
+    }
+    let default = if view.value() is Some(_) {
+        let member = host.decls.intern(host.symbols, Some(written.decl), Segment.item(name))?
+        db.get(ConstValue, ConstKey.value_of(Item.Decl(member)))?.value
+    } else {
+        None
+    }
+    let ty = field_type(db, site, view.ty(), out)?
+    Ok(Some(AssocConst { name, ty, default }))
+}
+
+// T0301 at the interface member `at`: a member no type could satisfy as written.
+fn member_problem(
+    db: &Db(Host),
+    written: &Written,
+    at: Node,
+    label: []u8,
+    comptime message: []u8,
+    name: []u8,
+    help: []u8,
+    out: &mut Buf,
+) void {
+    let alloc = db.ctx().alloc()
+    var b = Builder.init(
+        alloc,
+        Code.InterfaceNotSatisfied,
+        written.at(at),
+        label,
+        formatted_message(alloc, fmt(message, name)),
+    )
+    b.help(help)
+    out.report(b.finish())
+}
 
 // Asks for every nominal type `shape` holds by value, so that a type holding itself is a cycle of
 // `type_of_decl`.  A reference, pointer, slice, function or view holds nothing by value.
