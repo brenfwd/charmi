@@ -5,7 +5,9 @@
 // A `switch_int` whose values are close together is one `switch` on the value less the lowest
 // one; one on values far apart first computes the number of the matching arm with a `select`
 // per arm, then switches on it.  A `switch_case` switches on the variant's index.  Neither adds
-// a block, so the value tested never has to cross one.
+// a block, so the value tested never has to cross one.  A `switch_int` on a 128-bit value, held
+// in memory, compares it with each arm's value (`lower_wide.arm_number`), then switches on the
+// arm's number.
 
 import backend.lir.inst.BlockId
 import backend.lir.inst.Class
@@ -15,6 +17,7 @@ import backend.lir.lower.Lower
 import backend.lir.lower_call
 import backend.lir.lower_mem
 import backend.lir.lower_ops
+import backend.lir.lower_wide
 import base.ctx.Ctx
 import base.stop.Stop
 import base.stop.fatal_bug
@@ -22,6 +25,7 @@ import cir.ids.BlockId as CirBlock
 import cir.inst.Branch
 import cir.inst.SwitchCase
 import cir.inst.SwitchInt
+import types.key.ValueId
 
 // A switch on values spread wider than this many entries beyond its arms uses selects.
 const SPARE_ENTRIES: u128 = 16
@@ -49,15 +53,11 @@ fn branch(l: &mut Lower, ctx: &Ctx, v: &Branch) Stop!void {
 }
 
 fn switch_int(l: &mut Lower, ctx: &Ctx, v: &SwitchInt) Stop!void {
+    if lower_ops.in_memory(l, ctx, &v.value)? { return wide_switch(l, ctx, v) }
     let value = lower_mem.read_reg(l, ctx, &v.value)?
     let class = l.b.class_of(value)
     defer var values = List(i128).init(ctx.alloc())
-    for arm in v.arms {
-        let .Int(number) = l.env.types.pool.value_key(arm.value) else {
-            return Err(ctx.bug("lir.lower: a switch arm that is not an integer"))
-        }
-        values.push(number.bits.bit_cast(i128))?
-    }
+    for arm in v.arms { values.push(arm_bits(l, ctx, arm.value)?.bit_cast(i128))? }
     let default = l.block_of(v.default)
     let lowest = min_of(values.as_slice()) ?? return l.b.jump(default)
     let highest = max_of(values.as_slice()) ?? lowest
@@ -67,6 +67,22 @@ fn switch_int(l: &mut Lower, ctx: &Ctx, v: &SwitchInt) Stop!void {
     } else {
         sparse(l, ctx, v, value, class, values.as_slice())
     }
+}
+
+// The bits of the value of a switch arm.
+fn arm_bits(l: &Lower, ctx: &Ctx, value: ValueId) Stop!u128 {
+    let .Int(number) = l.env.types.pool.value_key(value) else {
+        return Err(ctx.bug("lir.lower: a switch arm that is not an integer"))
+    }
+    Ok(number.bits)
+}
+
+// A switch on a 128-bit value: on the number of its arm, past the table when none matches.
+fn wide_switch(l: &mut Lower, ctx: &Ctx, v: &SwitchInt) Stop!void {
+    defer var arms = List(u128).init(ctx.alloc())
+    for arm in v.arms { arms.push(arm_bits(l, ctx, arm.value)?)? }
+    let number = lower_wide.arm_number(l, ctx, &v.value, arms.as_slice())?
+    arm_table(l, ctx, v, number)
 }
 
 // A table indexed by the value less the lowest value of an arm.
@@ -118,9 +134,14 @@ fn sparse(
         let mine = l.b.iconst(.I32, (k as u64).bit_cast(i64))?
         index = l.b.select(.Eq, value, probe, mine, index)?
     }
+    arm_table(l, ctx, v, index)
+}
+
+// The switch on `number`, the number of the matching arm of `v` (its default past the arms).
+fn arm_table(l: &mut Lower, ctx: &Ctx, v: &SwitchInt, number: VReg) Stop!void {
     defer var table = List(BlockId).init(ctx.alloc())
     for arm in v.arms { table.push(l.block_of(arm.target))? }
-    l.b.switch_to(index, l.block_of(v.default), table.as_slice())
+    l.b.switch_to(number, l.block_of(v.default), table.as_slice())
 }
 
 // The value of an arm as the second operand of a comparison at `class`.
