@@ -40,7 +40,6 @@ is installed but its events are unsupported here (no result).  `-g` is for the n
 - Survey (command in "Self-host commands"): about 34 reasons remain: module-level `comptime` blocks, struct-valued consts, string
   patterns, `@from` lifts (`sema/errset/TODO.md`), embedded files / `assert_free`, views built from a value.
 - `charmc test`: `TempDir` fixtures do not work (`sema/entry/TODO.md`); the `src/base` files do not pass in full yet.
-- No `charmc fmt` command (formatting is `./x next fmt`); `charmc build` takes only `-o`, no link words (stage 1 note).
 - Every other area's gaps are in its `charmc2/src/DIR/TODO.md`.
 
 ## How to resume cold
@@ -280,12 +279,12 @@ the unwinding test over a deep call chain.  First step (after rw-dwarf): `-g` pa
 
 ## 5. `test` and package commands, `--target` and cross builds, parallel LLVM shards
 
-- `test` (`driver/test/TODO.md`): not in the CLI yet.  Order: select + build the test executable (`sema/entry`
-  gives the test table) + run + the text format the corpus expects; then JSON events; then `--affected` and
-  verdict caching (area 2e); then doc tests, `bench`, `fuzz`; then `charmc corpus`.  Precedent: rustc libtest
+- `test` (`driver/test/TODO.md`): `charmi test FILE|DIR` builds the test executable (`sema/entry` gives the test
+  table), runs it and prints the text format with failures, skips, leaks and the summary; it takes the build flags.
+  Next: JSON events; then `--affected` and verdict caching (area 2e); then doc tests, `bench`, `fuzz`; then
+  `charmc corpus`.  Precedent: rustc libtest
   harness; Go `go test` result caching (keyed by inputs); Zig `zig test`.  Verify: `tests/test` suite with the new
-  binary; the std tests under both back ends.  First step: a `test` command in `cli/run.charmi` taking the build
-  flags, running a one-test fixture.
+  binary; the std tests under both back ends.
 - Packages (`driver/pkg/TODO.md`): fetch, lock, verify, vendor.  Not started.  Precedent: Cargo lock + content
   hashes; Go modules `go.sum`.  Verify: local-git suites, tamper/moved-tag/offline failures.
 - Targets (`driver/build/TODO.md` "LLVM back end in the driver"): both back ends are x86-64 Linux; `--target`,

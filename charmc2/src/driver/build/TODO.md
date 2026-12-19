@@ -171,8 +171,8 @@ N0001 on `TargetOs`:
   constant of the matched type); `build.Profile.Debug` written through a module name is a value (`body/modpath`).
 - Not lowered yet by the native back end (stop "an intrinsic whose run-time symbol is not named yet"): `sys.c_layout`,
   `sys.spawn_addchdir`, `arch.cpu_has`, `bench.keep_addr` and the other `x86.*`, `aarch64.*` operations.
-- Open: the analyses' diagnostics of a function stop the build as one "not implemented" line without the diagnostic
-  or the function (`build/analyze.charmi`): render them.
+- Done: the analyses' diagnostics of a function (P0001, B0001, ...) are rendered in full, with their labels, notes
+  and help, and stop the build (`build/analyze.charmi`).
 - Open: `const ROWS: [_]T = [..]` used from a function of the body fixtures' harness reports "depends on itself" (the
   stand-in `const_value`; the driver builds it).
 - Done: a written type's expressions in region code (`@type_of(args)` as a type function's argument in a `fmt`
