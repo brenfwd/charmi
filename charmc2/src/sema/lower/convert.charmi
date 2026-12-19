@@ -167,9 +167,7 @@ fn widen(
     let target = listed.as_slice()
     let span = l.span(n)?
     if absorbed_lift(l, target, from_ty)? is Some(member) {
-        let args = l.one(l.read(from, from_ty)?)?
-        _ = l.push(.Aggregate(Aggregate { dst: at, kind: .Case(member), args }), span)?
-        return Ok()
+        return lift(l, target, member, from_ty, l.read(from, from_ty)?, at, span)
     }
     defer var sources = List(ErrorMember).init(l.ctx.alloc())
     variants_of(l, from_ty, &mut sources)?
@@ -299,12 +297,7 @@ fn lift_into(
     at: PlaceId,
     span: ?SpanId,
 ) Deep!void {
-    let Some(member) = lifting_member(l, target, source.source)? else {
-        // A payload-free `@from(E) V` drops the source value.
-        let dropping = dropping_member(l, target, source.source)? ?? return Err(l.bug(LACKS))
-        _ = l.push(.Aggregate(Aggregate { dst: at, kind: .Case(dropping), args: &[] }), span)?
-        return Ok()
-    }
+    let member = lifting_member(l, target, source.source)? ?? return Err(l.bug(LACKS))
     let Some(.Enum(shape)) = l.types.shape(l.ctx, source.source)? else { return Err(l.bug(LACKS)) }
     var case: ?u32 = None
     for (i, each) in shape.cases.enumerate() {
@@ -313,34 +306,77 @@ fn lift_into(
     let inner = l.temp_place(source.source)?
     let kind = AggregateKind.Case(case ?? return Err(l.bug(LACKS)))
     _ = l.push(.Aggregate(Aggregate { dst: inner, kind, args }), span)?
-    let wrapped = l.one(l.read(inner, source.source)?)?
-    _ = l.push(.Aggregate(Aggregate { dst: at, kind: .Case(member), args: wrapped }), span)?
+    lift(l, target, member, source.source, l.read(inner, source.source)?, at, span)
+}
+
+// The error `value` of enum `from_ty` into `at` as member `member` of `target`, an `@from` variant
+// lifting `from_ty`: `V(q)`, `V` (the source dropped), or `V(P.W(q))` when the variant's payload
+// enum `P` lifts `from_ty` itself (5.1, a lift through the payload's own `@from`).
+fn lift(
+    l: &mut Lowerer,
+    target: []ErrorMember,
+    member: u32,
+    from_ty: TypeId,
+    value: Operand,
+    at: PlaceId,
+    span: ?SpanId,
+) Deep!void {
+    let variant = *(target.get(member as usize) ?? return Err(l.bug(LACKS)))
+    let args = match variant.payload {
+        None => l.keep_operands(&[])?,
+        Some(payload) => if payload == from_ty {
+            l.one(value)?
+        } else {
+            let held = payload_lift(l, payload, from_ty, value, span)?
+            l.one(held)?
+        },
+    }
+    _ = l.push(.Aggregate(Aggregate { dst: at, kind: .Case(member), args }), span)?
     Ok()
 }
 
-// The member of `target` that is an `@from` variant lifting the error enum `from_ty`.
+// `value`, of error enum `from_ty`, as the variant of the enum `payload` that lifts it: `P.W(q)`,
+// or `P.W` dropping it.
+fn payload_lift(
+    l: &mut Lowerer,
+    payload: TypeId,
+    from_ty: TypeId,
+    value: Operand,
+    span: ?SpanId,
+) Deep!Operand {
+    let case = own_lift(l, payload, from_ty)? ?? return Err(l.bug(LACKS))
+    let Some(.Enum(shape)) = l.types.shape(l.ctx, payload)? else { return Err(l.bug(LACKS)) }
+    let holds = if shape.cases.get(case as usize) is Some(each) {
+        each.payload == Some(from_ty)
+    } else {
+        false
+    }
+    let args = if holds { l.one(value)? } else { l.keep_operands(&[])? }
+    let inner = l.temp_place(payload)?
+    _ = l.push(.Aggregate(Aggregate { dst: inner, kind: .Case(case), args }), span)?
+    Ok(l.read(inner, payload)?)
+}
+
+// The case of the enum `ty` that is an `@from` variant listing `from_ty` as a source.
+fn own_lift(l: &Lowerer, ty: TypeId, from_ty: TypeId) Deep!?u32 {
+    let Some(.Enum(shape)) = l.types.shape(l.ctx, ty)? else { return Ok(None) }
+    for each in shape.lifts { if each.source == from_ty { return Ok(Some(each.case)) } }
+    Ok(None)
+}
+
+// The member of `target` that is an `@from` variant lifting the error enum `from_ty`: holding it,
+// dropping it, or holding a payload enum that lifts it in turn.
 fn lifting_member(l: &Lowerer, target: []ErrorMember, from_ty: TypeId) Deep!?u32 {
-    from_member(l, target, from_ty, true)
-}
-
-// The member of `target` that is a payload-free `@from` variant made from the error enum `from_ty`.
-fn dropping_member(l: &Lowerer, target: []ErrorMember, from_ty: TypeId) Deep!?u32 {
-    from_member(l, target, from_ty, false)
-}
-
-// The member of `target` that is an `@from` variant made from `from_ty`: holding it, or without a
-// payload.
-fn from_member(l: &Lowerer, target: []ErrorMember, from_ty: TypeId, holding: bool) Deep!?u32 {
     for (i, member) in target.enumerate() {
-        let fits = if holding { member.payload == Some(from_ty) } else { member.payload is None }
-        if not fits { continue }
+        let Some(case) = own_lift(l, member.source, from_ty)? else { continue }
         let Some(.Enum(shape)) = l.types.shape(l.ctx, member.source)? else { continue }
-        for lift in shape.lifts {
-            if lift.source != from_ty { continue }
-            if shape.cases.get(lift.case as usize) is Some(case) and case.name == member.variant {
-                return Ok(Some(i.truncate(u32)))
-            }
+        let Some(each) = shape.cases.get(case as usize) else { continue }
+        if each.name != member.variant { continue }
+        let fits = match member.payload {
+            None => true,
+            Some(payload) => payload == from_ty or own_lift(l, payload, from_ty)? is Some(_),
         }
+        if fits { return Ok(Some(i.truncate(u32))) }
     }
     Ok(None)
 }

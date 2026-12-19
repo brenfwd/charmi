@@ -703,13 +703,20 @@ with the compiler: they change together.
 
 1. An overflowing `+`, `-`, `*` or negation (5.2) calls a routine the compiler generates into the program (no std
    function is called), which makes one `write(2, msg, len)` of the whole line `PATH:LINE:COL: arithmetic overflow in
-   `OP`\n` and then `_exit(101)`.  `PATH` is the source path as given to the compiler (absolute when it was given
-   absolute); `LINE:COL` is the operator's position; `OP` is the operator (`+`, `-`, `*`).  No
+   `OP`\n` and then `_exit(101)`.  `PATH` names the file as every path in the compiled program does, so the bytes
+   do not depend on where the checkout is (Go's `-trimpath`, rustc's `--remap-path-prefix`, as the default): a file
+   of the package being built relative to its package root (`src/main.charmi`; without a `charmi.toml`, relative
+   to the entry file's directory), a standard library file as `std/` and its path below the standard library's
+   directory (`std/diff.charmi`), a dependency's file as `ID@VERSION/` and its path below that package's root
+   (`ID` is its `[package] id`, else its name), and a file below none of these (an `-I` root outside the package)
+   by its normalized path.  Diagnostics keep the paths as read.  `LINE:COL` is the operator's position; `OP` is
+   the operator (`+`, `-`, `*`).  No
    destructor, `defer` or atexit handler runs; nothing is flushed. (implementation-defined until now)
 2. There is no run-time trap for division, remainder, shifts, indexing or slicing: their obligations are proven at
    compile time (5.2, 5.3) or the operation is a checked one returning `?T`.
 3. `std.process.fatal(fmt, args..)` is a std macro: it writes `PATH:LINE:COL: fatal: `, the formatted message and
-   `\n` to descriptor 2 and calls `_exit(101)` (5.6).
+   `\n` to descriptor 2 and calls `_exit(101)` (5.6).  Its `PATH` is the call site's comptime `span.file`, which names
+   the file as item 1 does, so `fatal` and a trap name a file alike.
 4. F0204 (an unavailable std module on wasm32, `@recursive(grow)`) is a compile-time error only; no run-time stub
    exists.
 5. Status values a program can show: 0 (success), 1 (`main`'s `Err`, a leak), 2 (a test executable run with arguments

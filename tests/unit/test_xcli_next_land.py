@@ -17,7 +17,7 @@ from xcli import next_land  # noqa: E402
 
 # A bookmark that adds a file named `bad` breaks the fake test stage; the stage prints a result line counting
 # the files of the tree, so the verdict's counts come from a real log.
-FAKE_CHECK = ("check", ["true"])
+FAKE_CHECK = (("check", ["true"]),)
 FAKE_BESIDE = (
     ("test", ["sh", "-c", 'n=$(ls *.txt | wc -l); echo "test result: ok. $n passed; 0 failed; 0 filtered out"; '
               "test ! -e bad"]),
@@ -118,6 +118,30 @@ class LandTest(unittest.TestCase):
                            "-T", 'description.first_line() ++ "\\n"')
         self.assertNotIn("land:", heads)  # red and superseded merges are abandoned
 
+    def test_a_bookmark_breaking_only_the_self_build_is_the_culprit(self):
+        self.lane_bookmark("a", {"a.txt": "a\n"})
+        self.lane_bookmark("selfbreak", {"selfbreak": "x\n"})
+        repo = next_land.Repo(self.land_dir)
+        beside = (*FAKE_BESIDE, ("selfbuild", ["sh", "-c", "test ! -e selfbreak"]))
+        status, verdict = next_land.land(repo, ["a", "selfbreak"], False, next_land.Lander(repo, FAKE_CHECK, beside))
+        self.assertEqual(status, 1)
+        self.assertEqual({b: v["result"] for b, v in verdict["bookmarks"].items()},
+                         {"a": "landed", "selfbreak": "culprit"})
+        red = next(a for a in verdict["attempts"] if a["bookmarks"] == ["selfbreak"])
+        self.assertEqual([s["name"] for s in red["stages"] if s["status"]], ["selfbuild"])
+
+    def test_a_failed_first_stage_skips_the_rest(self):
+        self.lane_bookmark("a", {"a.txt": "a\n"})
+        repo = next_land.Repo(self.land_dir)
+        first = (("check", ["false"]), ("prepare", ["true"]))
+        status, verdict = next_land.land(repo, ["a"], True, next_land.Lander(repo, first, FAKE_BESIDE))
+        self.assertEqual(status, 1)
+        self.assertEqual([s["name"] for s in verdict["attempts"][0]["stages"]], ["check"])
+
+    def test_the_real_stages_prepare_first_and_self_build_beside_the_tests(self):
+        self.assertEqual([name for name, _ in next_land.FIRST], ["check", "prepare"])
+        self.assertIn(("selfbuild", ["./x", "next", "selfbuild"]), next_land.BESIDE)
+
     def test_a_conflict_names_files_and_bookmarks_and_lands_nothing(self):
         before = self.remote_rewrite()
         self.lane_bookmark("one", {"base.txt": "one\n"})
@@ -167,7 +191,7 @@ class LandTest(unittest.TestCase):
     def test_a_stage_writing_an_unignored_file_fails_the_merge(self):
         self.lane_bookmark("a", {"a.txt": "a\n"})
         repo = next_land.Repo(self.land_dir)
-        lander = next_land.Lander(repo, ("check", ["sh", "-c", "echo x > stray.out"]), FAKE_BESIDE)
+        lander = next_land.Lander(repo, (("check", ["sh", "-c", "echo x > stray.out"]),), FAKE_BESIDE)
         status, verdict = next_land.land(repo, ["a"], False, lander)
         self.assertEqual(status, 1)
         self.assertEqual(verdict["bookmarks"]["a"]["result"], "culprit")

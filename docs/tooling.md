@@ -1030,7 +1030,12 @@ unknown command or option names the nearest known one, a usage error prints the 
 or `--flag=VALUE`, `-O2`, `-O 2` or `--opt-level 2` (levels `0`..`3` and `s`), `--leak-check` or
 `--leak-check=all` (the value only after `=`), a repeatable flag given once per value (`--link-arg`,
 `--debug-prefix-map`, `--option`, `--features A,B`), and `run [FILE] [-- ARGS]...`: the program's arguments are
-the words after `--`, and `charmi run -- ARGS` runs the package.  `charmi version`, `--version` and `-V` print
+the words after `--`, and `charmi run -- ARGS` runs the package.  A built program names its source files without
+the checkout's place, as Go's `-trimpath` does by default: `src/main.charmi` for the package's own files,
+`std/diff.charmi` for the standard library's, `ID@VERSION/src/lib.charmi` for a dependency's (in trap messages and
+`-g`'s debug information, whose compilation directory is `.`), so a build is the same bytes in any directory.
+`--debug-prefix-map FROM=TO` rewrites those names as written, the last matching rule winning: `.=DIR` names the
+package root `DIR` as the compilation directory, `std=/opt/charmi/std` the standard library's directory.  `charmi version`, `--version` and `-V` print
 the version.
 
 - **`charmi fmt [--check] [--list] [--rule FILE]... [--examples] [--error-format=human|short] [FILE|DIR|-]...`**

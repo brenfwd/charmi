@@ -29,14 +29,17 @@ VERDICT = os.path.join("build", "next", "land-verdict.json")
 LOG_DIR = os.path.join("build", "next", "land")
 USAGE = "usage: ./x next land BOOKMARK... [--dry-run] [--workspace DIR]"
 
-# Each stage: its name and command (run from the landing workspace's root, with its own `./x`).  `check` runs first: nothing else is worth
-# running when the merge does not compile.  The rest run side by side.
-FIRST = ("check", ["./x", "next", "check"])
+# Each stage: its name and command (run from the landing workspace's root, with its own `./x`).  The FIRST stages run
+# in order: nothing else is worth running when the merge does not compile, and `prepare` makes build/next/charmc and
+# target/embedded-std before the side-by-side builds read them.  The rest run side by side.
+FIRST = (("check", ["./x", "next", "check"]), ("prepare", ["./x", "next", "selfbuild", "--prepare"]))
 BESIDE = (
     ("test", ["./x", "next", "test"]),  # the whole package, uncached (cmd_test sets CHARMI_NO_CACHE)
     ("lint", ["./x", "next", "lint"]),
     ("fmt", ["./x", "next", "fmt"]),
     ("preflight", ["./x", "preflight"]),
+    # stage 1 of the self-host: the merged charmc2 builds charmc2, uncached, with no diagnostic (next_gate)
+    ("selfbuild", ["./x", "next", "selfbuild"]),
 )
 TEST_RESULT = re.compile(r"test result: \w+\. (?P<passed>\d+) passed; (?P<failed>\d+) failed;"
                          r"(?: (?P<skipped>\d+) skipped;)? (?P<filtered>\d+) filtered out")
@@ -155,6 +158,7 @@ def test_counts(log: str) -> dict[str, int]:
 
 class Lander:
     def __init__(self, repo: Repo, first: tuple | None = None, beside: tuple | None = None):
+        """`first`: the stages run in order before the `beside` ones, which run side by side."""
         self.repo, self.first, self.beside = repo, first or FIRST, beside or BESIDE
         self.attempts: list[Attempt] = []
         self.base = ""
@@ -180,9 +184,11 @@ class Lander:
     def stages(self, attempt: Attempt) -> None:
         log_dir = os.path.join(self.repo.root, LOG_DIR, attempt.change[:12])
         os.makedirs(log_dir, exist_ok=True)
-        name, argv = self.first
-        attempt.stages.append(run_stage(self.repo.root, name, argv, log_dir))
-        if attempt.stages[0].status == 0:
+        for name, argv in self.first:
+            attempt.stages.append(run_stage(self.repo.root, name, argv, log_dir))
+            if attempt.stages[-1].status:
+                break
+        else:
             with ThreadPoolExecutor(len(self.beside)) as pool:
                 attempt.stages += pool.map(lambda s: run_stage(self.repo.root, s[0], s[1], log_dir), self.beside)
         stray = self.repo.own_changes("@")

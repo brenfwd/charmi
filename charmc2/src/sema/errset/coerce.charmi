@@ -21,10 +21,12 @@ import sema.errset.lift.find_lift
 import sema.errset.lift.lift_node
 import sema.errset.narrow.closure_narrows_into
 import sema.errset.narrow.narrows_into
-import sema.errset.shape.body_result
+import sema.errset.shape.Pair
 import sema.errset.shape.case_node
+import sema.errset.shape.defaulted
 import sema.errset.shape.hidden_local
 import sema.errset.shape.is_inferred_set
+import sema.errset.shape.is_pending_ok
 import sema.errset.shape.load_local
 import sema.errset.shape.result_of
 import sema.errset.shape.unit_node
@@ -38,16 +40,33 @@ import syntax.tree.Node
 import types.key.ERROR
 import types.key.ERR_CASE
 import types.key.NEVER
+import types.key.NominalKind
 import types.key.OK_CASE
 import types.key.TypeId
 import types.key.VOID
 
 /// Whether a body or block expected to give `want` may end with no value: it is an `E!void`
-/// result at site `Tail`, and the end is `Ok()`.
+/// result at site `Tail`, and the end is `Ok()`; or the result of a closure whose success type its
+/// body decides (`pending_result`), which is then `void`.
 pub fn ends_with_ok(cx: &Cx, want: Expect) bool {
     let Some(target) = want.ty else { return false }
     let Some(sides) = result_of(cx, target) else { return false }
+    want.why.site == .Tail and (sides.ok == VOID or is_closure_pending(cx, sides))
+}
+
+// Whether a body expected to give `want` is an `E!void` one, which ends with `Ok()`.
+fn ends_with_void(cx: &Cx, want: Expect) bool {
+    let Some(target) = want.ty else { return false }
+    let Some(sides) = result_of(cx, target) else { return false }
     sides.ok == VOID and want.why.site == .Tail
+}
+
+// Whether `sides` has the shape of a pending closure result `S!P`: the inferred set and the opaque
+// placeholder of one declaration (`is_pending_ok` checks that it is the running closure's).
+fn is_closure_pending(cx: &Cx, sides: Pair) bool {
+    let .Nominal(ok) = cx.pool().type_key(sides.ok) else { return false }
+    let .Nominal(err) = cx.pool().type_key(sides.err) else { return false }
+    ok.kind == NominalKind.Opaque and err.kind == NominalKind.ErrorSet and ok.decl == err.decl
 }
 
 // Whether `have`, an `E!T`, converts to `target`, an `S!T` whose `S` is inferred: another set, the
@@ -56,22 +75,6 @@ fn widens_result(cx: &Cx, have: TypeId, target: TypeId) bool {
     let Some(from) = result_of(cx, have) else { return false }
     let Some(into) = result_of(cx, target) else { return false }
     from.ok == into.ok and from.err != into.err and is_inferred_set(cx, into.err)
-}
-
-// A whole `E2!T` at the tail or a `return` of a function returning `E!T`, where `E` lifts `E2`
-// (`@from`): `Ok(r?)`, the `?` leaving with the lifted error.
-fn lifted_result(@noescape cx: &mut Cx, node: NodeId, have: TypeId, want: Expect) Stop!?NodeId {
-    if want.why.site != .Tail and want.why.site != .Return { return Ok(None) }
-    let target = want.ty ?? return Ok(None)
-    if body_result(cx)? != Some(target) { return Ok(None) }
-    let from = result_of(cx, have) ?? return Ok(None)
-    let into = result_of(cx, target) ?? return Ok(None)
-    let named = not is_inferred_set(cx, into.err) and not is_inferred_set(cx, from.err)
-    if from.ok != into.ok or from.err == into.err or not named { return Ok(None) }
-    let lifting = find_lift(cx, into.err, from.err)? ?? return Ok(None)
-    let at = cx.syntax_of(node) ?? return Ok(None)
-    let ok = lift_error_return(cx, at, node, from.ok, from.err, into.err, target, lifting)?
-    Ok(Some(ok))
 }
 
 /// Wraps `node` (of `src_ok` / `src_err`) into `target` by lifting `src_err` into `dst_err`.
@@ -129,22 +132,64 @@ pub fn narrowed_result(
     Ok(Some(widen_result(cx, target, node)?))
 }
 
+// A value a closure whose success type its body decides gives as its result (`target` is `S!P`,
+// `P` pending; a tail, an arm of one, or a `return`): a whole `E!X` is `S!X`, its errors joining the
+// set; `void` is `Ok()`; any other value `v` is `Ok(v)`.  The closure settles `P` after the body
+// (`sema.closure.try_result`).
+fn pending_result(
+    @noescape cx: &mut Cx,
+    node: NodeId,
+    have: TypeId,
+    target: TypeId,
+    want: Expect,
+) Stop!?NodeId {
+    let site = want.why.site
+    if site != .Tail and site != .Return and site != .Arm { return Ok(None) }
+    let Some(into) = result_of(cx, target) else { return Ok(None) }
+    if not is_pending_ok(cx, into.ok)? or have == NEVER or have == ERROR { return Ok(None) }
+    if result_of(cx, have) is Some(from) {
+        if from.ok == into.ok or not take_in(cx, from.err)? { return Ok(None) }
+        let whole = cx.pool().error_union(into.err, from.ok)?
+        return Ok(Some(widen_result(cx, whole, node)?))
+    }
+    let value = defaulted(cx, node)?
+    let ok = cx.tree().ty(value)
+    let result = cx.pool().error_union(into.err, ok)?
+    if ok != VOID { return Ok(Some(case_node(cx, result, None, OK_CASE, Some(value))?)) }
+    // A body whose last statement leaves (`return Err(..)`) gives no success: it ends as `never`.
+    let (ty, tail): (TypeId, ?NodeId) = if ends_leaving(cx, value) {
+        (NEVER, None)
+    } else {
+        let unit = unit_node(cx, None)?
+        (result, Some(case_node(cx, result, None, OK_CASE, Some(unit))?))
+    }
+    Ok(Some(cx.made(ty, .Block(Block { stmts: &[value], tail, is_unsafe: false }))?))
+}
+
+// Whether `node` is a block with no tail whose last statement never ends.
+fn ends_leaving(cx: &Cx, node: NodeId) bool {
+    let tree = cx.tree()
+    let .Block(block) = tree.node(node) else { return false }
+    if block.tail is Some(_) or block.stmts.len == 0 { return false }
+    tree.ty(block.stmts[block.stmts.len - 1]) == NEVER
+}
+
 /// The node that makes the checked `node` an `Expect` of `want`'s `E!void` at the end of a body;
 /// `None` when no error row applies.
 pub fn coerce_error(@noescape cx: &mut Cx, node: NodeId, want: Expect) Stop!?NodeId {
     let target = want.ty ?? return Ok(None)
     let have = cx.tree().ty(node)
+    if pending_result(cx, node, have, target, want)? is Some(made) { return Ok(Some(made)) }
     if widens_result(cx, have, target) {
         let sides = result_of(cx, have) ?? return Ok(None)
         if not take_in(cx, sides.err)? { return Ok(None) }
         return Ok(Some(widen_result(cx, target, node)?))
     }
-    if lifted_result(cx, node, have, want)? is Some(made) { return Ok(Some(made)) }
     if narrows_result(cx, have, target)? {
         let at = cx.syntax_of(node) ?? return Ok(None)
         return narrowed_result(cx, at, node, target, false)
     }
-    if not ends_with_ok(cx, want) { return Ok(None) }
+    if not ends_with_void(cx, want) { return Ok(None) }
     if have == NEVER or have == ERROR or result_of(cx, have) is Some(_) { return Ok(None) }
     if have != VOID { return Ok(Some(report_not_result(cx, node, have)?)) }
     let unit = unit_node(cx, None)?

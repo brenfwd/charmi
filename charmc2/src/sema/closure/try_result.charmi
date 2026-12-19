@@ -1,0 +1,162 @@
+// sema.closure.try_result: the result of a closure that leaves it out and uses `?` (spec 3.3).
+//
+// Exports, each imported by name (`import sema.closure.try_result.uses_try`): `uses_try`,
+// `settle_try_result`.
+//
+// Such a closure's result is `!T` (3.3, 5.1): its error set is the closure's inferred set, filled as
+// for a written `!T`, and `T` comes from its body.  The body is checked before `T` is known, so the
+// closure's result is `S!P` meanwhile, `P` an opaque placeholder of the closure
+// (`identity.pending_ok`): `?` and `Err(..)` leave with `S!P`, `Ok(v)` keeps the type of `v`
+// (`errset.construct`), and a tail or `return` value of type `X` becomes an `S!X`
+// (`errset.coerce`).  After the body, `T` is the success type of the first of those results in
+// evaluation order, else `void`; a result with another success type is T0001; then every node of
+// type `P` or `S!P` is retyped, as the placeholder of an `impl fn` result is (`sema.body.job`,
+// `finalize_impl_return`).  Precedent: Swift infers a multi-statement closure's result from the
+// `return`s of its body (SE-0326).
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.diagnostic.formatted_message
+import sema.closure.identity.closure_result
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.tt.ids.NodeId
+import sema.tt.node.Agg
+import sema.tt.walk.children
+import syntax.tree.Node
+import types.key.NEVER
+import types.key.OK_CASE
+import types.key.TypeId
+import types.key.VOID
+
+const OTHER_RESULT_HELP: []u8 =
+    "a closure that leaves its result out returns the success type of its first `Ok(..)`, `return` or tail; write the result to return another: `fn (..) !T { .. }`"
+
+// A value the body gives as the closure's result, and its success type.
+const Success = struct {
+    node: NodeId,
+    ok: TypeId,
+}
+
+/// Whether the closure body `body` uses `?` or `try` (not counting the closures written in it).
+pub fn uses_try(cx: &Cx, body: Node) Stop!bool {
+    let syn = cx.source().syntax
+    defer var pending = List(Node).init(cx.scratch())
+    pending.push(body)?
+    while pending.pop() is Some(node) {
+        match syn.kind(node) {
+            .Propagate | .Try => return Ok(true),
+            .Closure => continue,
+            _ => {},
+        }
+        for child in syn.children(node) { pending.push(child)? }
+    }
+    Ok(false)
+}
+
+/// The closure `decl`'s result once its body `root` is checked with the success type `pending`
+/// (its `P`): `S!T`, with the tree's `P` and `S!P` retyped to `T` and `S!T`.
+pub fn settle_try_result(@noescape cx: &mut Cx, decl: DeclId, root: NodeId, pending: TypeId) Stop!(
+    NodeId,
+    TypeId,
+) {
+    let held = closure_result(cx, decl, pending)?
+    let .ErrorUnion(sides) = cx.pool().type_key(held) else {
+        return Err(cx.ctx().bug("closure: a pending result that is no error union"))
+    }
+    defer var found = List(Success).init(cx.scratch())
+    let exit = successes(cx, root, sides.err, pending, &mut found)?
+    if found.len() == 0 and ends_in_return(cx, root) and exit is Some(at) {
+        report_only_errors(cx, at)?
+    }
+    let ok = if found.get(0) is Some(first) { first.ok } else { VOID }
+    for each in found.as_slice() {
+        if each.ok != ok and cx.syntax_of(each.node) is Some(at) {
+            _ = cx.mismatch_with(
+                at,
+                .Type(each.ok),
+                Expect.init(ok, Why.rule(.Tail)),
+                Some(OTHER_RESULT_HELP),
+            )?
+        }
+    }
+    let result = closure_result(cx, decl, ok)?
+    cx.replace_node_type(pending, ok)
+    cx.replace_node_type(held, result)
+    Ok((root, result))
+}
+
+// The results of the set `set` that the tree under `root` makes, in evaluation order: an `S!X` of
+// a known `X`, and an `Ok(v)` of the pending `S!P` (`v`'s type).  Gives the first `return`.
+fn successes(
+    @noescape cx: &mut Cx,
+    root: NodeId,
+    set: TypeId,
+    pending: TypeId,
+    found: &mut List(Success),
+) Stop!?NodeId {
+    var first_return: ?NodeId = None
+    defer var stack = List(NodeId).init(cx.scratch())
+    defer var kids = List(NodeId).init(cx.scratch())
+    stack.push(root)?
+    while stack.pop() is Some(node) {
+        if success_of(cx, node, set, pending) is Some(ok) { found.push(Success { node, ok })? }
+        if first_return is None and is_written_return(cx, node) { first_return = Some(node) }
+        kids.clear()
+        children(cx.tree(), node, &mut kids)?
+        // Last child first on the stack, so the first child is taken next.
+        var i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(*(kids.get(i) ?? continue))?
+        }
+    }
+    Ok(first_return)
+}
+
+// Whether the body `root` never ends normally: its value is `never` (it ends in a `return`).
+fn ends_in_return(cx: &Cx, root: NodeId) bool {
+    var at = root
+    loop {
+        let tree = cx.tree()
+        if tree.ty(at) == NEVER { return true }
+        match tree.node(at) {
+            .Block(b) => { at = b.tail ?? return false },
+            .Convert(c) => { at = c.operand },
+            _ => return false,
+        }
+    }
+}
+
+// T0002 at the first `return`: the body gives no success value, so the closure's `T` is unknown.
+fn report_only_errors(@noescape cx: &mut Cx, exit: NodeId) Stop!void {
+    let at = cx.syntax_of(exit) ?? return Ok()
+    let message = formatted_message(
+        cx.scratch(),
+        fmt("cannot infer the success type of this closure's result: every path returns an error"),
+    )
+    var made = cx.diag(.TypeNotInferred, at, "every path returns an error", message)?
+    made.help(
+        "write the closure's result type, `fn (..) !T { .. }` with the success type `T` it has",
+    )
+    cx.report(made.finish())
+    Ok()
+}
+
+// The success type `node` gives the closure, when it is one of its results.
+fn success_of(cx: &Cx, node: NodeId, set: TypeId, pending: TypeId) ?TypeId {
+    let tree = cx.tree()
+    let .ErrorUnion(sides) = cx.pool().type_key(tree.ty(node)) else { return None }
+    if sides.err != set { return None }
+    if sides.ok != pending { return Some(sides.ok) }
+    let .Aggregate(made) = tree.node(node) else { return None }
+    if made.kind != Agg.Case(OK_CASE) { return None }
+    let part = made.parts.get(0) ?? return None
+    Some(tree.ty(part.value))
+}
+
+// Whether `node` is a `return` the body writes (not the exit of a `?`, which has no syntax).
+fn is_written_return(cx: &Cx, node: NodeId) bool {
+    cx.tree().node(node) is .Return(_) and cx.syntax_of(node) is Some(_)
+}

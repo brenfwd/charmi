@@ -34,6 +34,10 @@ GATE_LINE = re.compile(
     r" WARM=(\d+) SELFHOST=(\d+)$", re.MULTILINE)
 GATE_USAGE = "usage: ./x next gate [--push]"
 SELFHOST_USAGE = "usage: ./x next selfhost [--backend native|llvm]"
+SELFBUILD_USAGE = "usage: ./x next selfbuild [--prepare]"
+SELFBUILD_OUT = os.path.join(SELFHOST_DIR, "selfbuild-native")
+# Any diagnostic fails the self-build: charmc2's own code must compile clean under charmc2.
+DIAGNOSTIC_LINE = re.compile(r"^(?:error|warning)(?:\[\w+\])?: ", re.MULTILINE)
 
 
 def parse_test_counts(text: str) -> tuple[int, int, int]:
@@ -231,6 +235,46 @@ def cmd_selfhost(argv: list[str]) -> int:
         print("x next selfhost: build/next/charmc could not be built (run `./x next build`)", file=sys.stderr)
         return 1
     return selfhost(STAGE0, SELFHOST_DIR, backend)
+
+
+def cmd_selfbuild(argv: list[str]) -> int:
+    """Stage 1 alone: this tree's charmc2 (build/next/charmc, made current first) builds charmc2, uncached, and
+    passes only when the build exits 0, prints no diagnostic and writes its binary.  `--prepare` only makes
+    build/next/charmc current and target/embedded-std this tree's std, so a later self-build running beside
+    other builds of the package does not rewrite that directory under them."""
+    if argv not in ([], ["--prepare"]):
+        sys.exit(SELFBUILD_USAGE)
+    from xcli import next as xnext  # next imports this module: not at the top
+
+    if not xnext.current_binary():
+        print("x next selfbuild: build/next/charmc could not be built (run `./x next build`)", file=sys.stderr)
+        return 1
+    stage0.embed_std(PACKAGE, os.path.join(ROOT, "std"))
+    if argv:
+        return 0
+    os.makedirs(SELFHOST_DIR, exist_ok=True)
+    if os.path.exists(SELFBUILD_OUT):
+        os.remove(SELFBUILD_OUT)  # a binary left by an earlier run must not pass for this one's
+    log = SELFBUILD_OUT + ".log"
+    status, seconds = build_stage(STAGE0, SELFBUILD_OUT, "native", log)
+    with open(log, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    sys.stdout.write(text)
+    verdict = selfbuild_verdict(status, text, os.path.exists(SELFBUILD_OUT))
+    print(f"x next selfbuild: {verdict or 'ok'} ({seconds:.0f} s; log {os.path.relpath(log, ROOT)})")
+    return 1 if verdict else 0
+
+
+def selfbuild_verdict(status: int, log_text: str, built: bool) -> str:
+    """Why a self-build failed ("" when it passed)."""
+    if status:
+        return f"FAILED (exit {status})"
+    diagnostics = len(DIAGNOSTIC_LINE.findall(log_text))
+    if diagnostics:
+        return f"FAILED ({diagnostics} diagnostic(s) on charmc2's own code)"
+    if not built:
+        return "FAILED (no binary written: link failure?)"
+    return ""
 
 
 def selfhost(first: str, directory: str, backend: str) -> int:
