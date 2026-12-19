@@ -25,6 +25,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I does not add the script's directory
 import lint  # noqa: E402
+import stage1_cache  # noqa: E402
 import vcs  # noqa: E402  (tools/vcs.py: git or jj checkouts)
 from trunk import ORIGIN_TRUNK  # noqa: E402
 from xcli.common import stale_source  # noqa: E402
@@ -104,8 +105,8 @@ def find_cached_compiler(root: str = ROOT) -> tuple[str, bool]:
     for tier in (
         [os.path.join(root, "build", "bin", "charmc"), os.path.join(root, "build", "wasm-bin", "*", "charmc")],
         [os.path.join(home, ".cache", "charmi-ci", "charmc-O2", "latest", "charmc")],
-        [os.path.join(home, ".cache", "charmi-chain", "wasm-head", "*", "charmc"),
-         os.path.join(home, ".cache", "charmi-chain", "wasm-stage1", "*", "charmc")],
+        [os.path.join(home, ".cache", "charmi-chain", "wasm-head", "*", "charmc")]
+        + [glob.escape(p) for p in stage1_cache.verified_compilers()],
     ):
         cached = _newest_executable(tier)
         if cached:
@@ -132,7 +133,8 @@ def find_stage1_compiler(root: str = ROOT) -> str:
 
     The cache is keyed by the seed's sha256 and the host; `wasm_bootstrap.sh --print-stage1` computes the
     key, so the compiler is the one the `--stop-after head` build starts from.  Never "the newest cached
-    one": that is a newer seed's compiler after a refresh, and accepts what this seed rejects."""
+    one": that is a newer seed's compiler after a refresh, and accepts what this seed rejects.  "" too when the
+    entry fails `stage1_cache.verified` (not this user's, or not the binary that was cached)."""
     script = os.path.join(root, "bootstrap", "wasm_bootstrap.sh")
     if not os.path.isfile(script):
         return ""
@@ -140,7 +142,7 @@ def find_stage1_compiler(root: str = ROOT) -> str:
         r = subprocess.run(["sh", script, "--print-stage1", "--out", out], cwd=root,
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     path = r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else ""
-    return path if path and os.access(path, os.X_OK) else ""
+    return path if path and stage1_cache.verified(path) else ""
 
 
 def exact_wasm_head_cached(root: str) -> bool:

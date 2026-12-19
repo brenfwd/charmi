@@ -14,6 +14,7 @@ import std.io
 import std.io.ErrorKind
 import std.io.IoError
 import std.io.Op
+import std.mem
 import std.mem.Allocator
 import std.os
 import std.process
@@ -644,7 +645,7 @@ pub const TempDir = linear struct {
         let TempDir { path } = self
         var p = path
         let fs = make_fs()
-        _ = remove_tree(&fs, &mut p)
+        _ = remove_tree(&fs, &mut p, keep_entry)
         retire_fs(fs)
         p.deinit()
     }
@@ -652,40 +653,45 @@ pub const TempDir = linear struct {
 
 const HEX_DIGITS: []u8 = "0123456789abcdef"
 
-/// True when `path` itself is a directory: a symlink to one is not (`lstat`), so `remove_tree`
-/// removes the link and never descends into what it points to.
-fn is_dir_at(path: []u8) bool {
-    var sb: [256]u8 = [0u8] ** 256
-    if os.lstat_into(path, &mut sb).is_err() { return false }
-    metadata_of(&sb).kind().is(FileKind.Dir)
+/// A directory `remove_tree` has open: its descriptor, and where its `/name` starts in the walk's path.
+const OpenLevel = struct {
+    fd: i32,
+    name_at: usize,
 }
 
-/// Removes the directory `path` and everything in it, depth first; `path` is extended while it
-/// walks and is back to its value at the end.  Iterative: one open `Dir` at a time.
-// Removes the files of the open directory `path`; true when it stopped at a subdirectory
-// (`path` then names it), false when the directory holds no other entry.  The caller closes `d`.
-fn remove_files_until_dir(fs: &Fs, path: &mut List(u8), d: &mut Dir) !bool {
-    loop {
-        let next = d.next()?
-        let e = (next ?? return Ok(false))
-        let at = path.len()
-        let is_dir = e.kind().is(FileKind.Dir)
-        let unknown = e.kind().is(FileKind.Other)
-        path.push(b'/')?
-        path.extend_from_slice(e.name())?
-        if is_dir or (unknown and is_dir_at(path.as_slice())) {
-            return Ok(true)
-        }
-        fs.remove_file(path.as_slice())?
-        path.truncate(at)
-    }
+/// Removes the directory `path` and everything in it, depth first, never through a symlink: each
+/// directory is opened relative to its parent's descriptor with `O_NOFOLLOW` and each entry removed
+/// with `unlinkat`, so a directory a writer swaps for a link while the walk runs is unlinked, not
+/// entered (the CVE-2022-21658 race of a path walk).  `path` names the entry being removed (errors
+/// name it) and is back to its value at the end.  `before_descend` sees a subdirectory's path just
+/// before it is opened: a test's hook (`keep_entry` otherwise).
+fn remove_tree(fs: &Fs, path: &mut List(u8), before_descend: fn([]u8) void) !void {
+    var open = List(OpenLevel).init(heap.process())
+    let r = remove_contents(path, &mut open, before_descend)
+    for level in open.as_slice() { _ = os.close_fd(level.fd) }
+    open.deinit()
+    r?
+    fs.remove_dir(path.as_slice())
 }
 
-fn remove_tree(fs: &Fs, path: &mut List(u8)) !void {
-    let root = path.len()
+/// Empties the directory `path`; every descriptor it opens is in `open` until it is closed.
+fn remove_contents(
+    path: &mut List(u8),
+    open: &mut List(OpenLevel),
+    before_descend: fn([]u8) void,
+) !void {
+    let root = os.ctx(
+        ?i32,
+        os.open_dir_at(sys.AT_FDCWD, path.as_slice()),
+        Op.ReadDir,
+        path.as_slice(),
+    )?
+    open.push(OpenLevel { fd: root ?? return Err(IoError.Os(sys.ENOTDIR)), name_at: path.len() })?
     loop {
-        var d = fs.read_dir(path.as_slice())?
-        let descended = match remove_files_until_dir(fs, path, &mut d) {
+        let top = *(open.last() ?? return Ok())
+        let name_at = path.len()
+        var d = list_dir_at(top.fd, path.as_slice())?
+        let stopped = match remove_files_until_dir(path, top.fd, &mut d) {
             Ok(found) => found,
             Err(x) => {
                 _ = d.close()
@@ -693,15 +699,112 @@ fn remove_tree(fs: &Fs, path: &mut List(u8)) !void {
             },
         }
         d.close()?
-        if descended { continue }
-        fs.remove_dir(path.as_slice())?
-        if path.len() <= root { return Ok() }
-        // Back to the parent: drop the last `/name`.
-        let s = path.as_slice()
-        var cut = s.len
-        while cut > root and s.get(cut -% 1) is Some(c) and *c != b'/' { cut -%= 1 }
-        path.truncate(cut -% 1)
+        if stopped {
+            // `path` is `<top>/<name>`: a directory when listed, maybe a link by now.
+            before_descend(path.as_slice())
+            let name = path.as_slice().slice(name_at +% 1, path.len()) ?? return Err(IoError.Short)
+            match os.ctx(?i32, os.open_dir_at(top.fd, name), Op.ReadDir, path.as_slice())? {
+                Some(fd) => {
+                    if open.push(OpenLevel { fd: fd, name_at: name_at }) is Err(x) {
+                        _ = os.close_fd(fd)
+                        return Err(x)
+                    }
+                },
+                None => {
+                    os.ctx(void, os.unlink_at(top.fd, name, false), Op.RemoveFile, path.as_slice())?
+                    path.truncate(name_at)
+                },
+            }
+            continue
+        }
+        // `top` is empty: close it and remove it from its parent (the root is the caller's).
+        _ = open.pop()
+        os.close_fd(top.fd)?
+        let parent = *(open.last() ?? return Ok())
+        let name = path.as_slice().slice(top.name_at +% 1, path.len()) ?? return Err(IoError.Short)
+        os.ctx(void, os.unlink_at(parent.fd, name, true), Op.RemoveDir, path.as_slice())?
+        path.truncate(top.name_at)
     }
+}
+
+/// A fresh listing (from the first entry) of the open directory `dir`, whose path is `path`.
+fn list_dir_at(dir: i32, path: []u8) IoError!Dir {
+    let fd = os.ctx(?i32, os.open_dir_at(dir, "."), Op.ReadDir, path)?
+        ?? return Err(IoError.Os(sys.ENOTDIR))
+    // SAFETY: `fd` is an open directory descriptor; on success the `DIR *` owns it.
+    match unsafe { sys.fdopendir(fd) } {
+        Some(h) => Ok(Dir { handle: h }),
+        None => {
+            let e = os.last_err()
+            _ = os.close_fd(fd)
+            Err(e.at(Op.ReadDir, path))
+        },
+    }
+}
+
+/// Unlinks the files, links and other non-directories of `d`, the open directory `dir` whose path is
+/// `path`; true when it stopped at an entry that may be a directory (`path` then names it), false when
+/// none is left.  An entry whose kind the file system does not report is tried as a directory.
+fn remove_files_until_dir(path: &mut List(u8), dir: i32, d: &mut Dir) !bool {
+    loop {
+        let next = d.next()?
+        let e = (next ?? return Ok(false))
+        let at = path.len()
+        path.push(b'/')?
+        path.extend_from_slice(e.name())?
+        if e.kind().is(FileKind.Dir) or e.kind().is(FileKind.Other) { return Ok(true) }
+        os.ctx(void, os.unlink_at(dir, e.name(), false), Op.RemoveFile, path.as_slice())?
+        path.truncate(at)
+    }
+}
+
+fn keep_entry(entry: []u8) void {}
+
+// Moves the directory `entry` (`<parent>/tree/d`) to `<parent>/d-moved` and puts there a symlink to `<parent>/victim`: what a writer
+// inside the tree can do between `remove_tree`'s listing of `tree` and its removal of `d`.
+fn swap_for_link(entry: []u8) void {
+    if not mem.ends_with(entry, "/tree/d") { return }
+    let fs = make_fs()
+    var moved = List(u8).init(heap.process())
+    var victim = List(u8).init(heap.process())
+    let parent = entry.slice(0, entry.len -% "/tree/d".len) ?? ""
+    _ = moved.extend_from_slice(parent)
+    _ = moved.extend_from_slice("/d-moved")
+    _ = victim.extend_from_slice(parent)
+    _ = victim.extend_from_slice("/victim")
+    _ = fs.rename(entry, moved.as_slice())
+    _ = fs.symlink(victim.as_slice(), entry)
+    retire_fs(fs)
+    moved.deinit()
+    victim.deinit()
+}
+
+test "remove_tree removes a directory swapped for a symlink mid-walk, not what the link names" (
+    alloc: Allocator,
+    dir: TempDir,
+) {
+    let fs = make_fs()
+    errdefer retire_fs(fs)
+    let tree = dir.join(alloc, "tree")?
+    defer tree.deinit()
+    let sub = dir.join(alloc, "tree/d")?
+    defer sub.deinit()
+    let victim = dir.join(alloc, "victim")?
+    defer victim.deinit()
+    let kept = dir.join(alloc, "victim/keep")?
+    defer kept.deinit()
+    fs.create_dir_all(sub.as_slice())?
+    fs.create_dir(victim.as_slice())?
+    fs.write_file(kept.as_slice(), "x")?
+    var walk = List(u8).init(alloc)
+    defer walk.deinit()
+    walk.extend_from_slice(tree.as_slice())?
+    let removed = remove_tree(&fs, &mut walk, swap_for_link)
+    let survived = fs.exists(kept.as_slice())
+    let gone = not fs.exists(tree.as_slice())
+    retire_fs(fs)
+    testing.expect(survived)?
+    testing.expect(removed.is_ok() and gone)?
 }
 
 test "a TempDir is fresh, holds files and directories, and is removed with them" {
