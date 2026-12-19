@@ -8,7 +8,6 @@
   that is a struct, an enum with payloads, a sequence or a reference stops the build with
   `lower: `==` of options of payloads that are not scalars or tuples`.  Derived equality of structs and enums
   (3, Equality) fills it.
-- A deferred call that branches and moves a value (`?T`'s written-out `consume`) stops the build with
-  `lower: a deferred call that branches and moves a value` (`exit.run`): its named values need a
-  `Deferred` group, and a group is one block (cir/inst.charmi).  The checker makes such a call the call
-  of a thunk (`Cx.thunk_body`, sema/body/defers.charmi), so only a form it does not wrap still reaches it.
+- A deferred call that branches and moves a value, which the checker could not make the call of a
+  thunk (`sema/body/defer_thunk`: one that also borrows a linear local, or changes a copied one), is
+  I0002 at its `defer` (`exit.run`): its named values need a `Deferred` group, one block.

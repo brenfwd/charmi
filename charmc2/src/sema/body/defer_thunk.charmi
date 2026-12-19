@@ -1,0 +1,209 @@
+// sema.body.defer_thunk: a deferred call that branches and moves a value, made one call.
+//
+// Exports, each imported by name (`import sema.body.defer_thunk.outlined`): `Outer`,
+// `outer_locals`, `outlined`, `thunk_call`.
+//
+// Lowering keeps a deferred call that moves a value in one `Deferred` group, which is one block
+// (cir/inst.charmi), so a call that branches (a loop, `??`, `?`, a match, a built-in method
+// written out in place) and moves a local cannot be written as it is.  Such a call becomes the
+// call of a thunk, a function made beside the body (`Cx.thunk_body`, named `defer#N` under the
+// function, N the statement's offset), as rustc's drop glue is one function per type:
+//
+//   - a built-in method written out in place (`opt.deinit()` on a `?T`, `sema.body.defers`) takes
+//     the call's arguments, and the thunk holds the method;
+//   - any other call (`defer for each in xs.drain() { each.deinit() }.free_empty()`) is checked a
+//     second time as the thunk's body, its parameters standing for the locals of the function it
+//     names: the deferred call is then `defer#N(xs, ..)`.  A local the thunk consumes is moved
+//     into it, a copyable one it does not change is copied; for any other use (a linear local
+//     only borrowed, a copy changed) the call is left as it is, and lowering reports it at the
+//     `defer`.
+
+import base.decl.Segment
+import base.id.Run
+import base.stop.Stop
+import index.scope.LocalId as ScopeLocal
+import sema.body.words.Subtree
+import sema.closure.identity.function_ref
+import sema.closure.identity.owner_of
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.frames.BodyFrame
+import sema.errset.shape.load_local
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.ids.Origin
+import sema.tt.node.Block
+import sema.tt.node.Call
+import sema.tt.node.Load
+import sema.tt.tree.Body
+import sema.tt.tree.Local
+import sema.tt.walk.Touch
+import sema.tt.walk.branches
+import sema.tt.walk.children
+import sema.tt.walk.find_touch
+import syntax.tree.Node
+import types.key.ERROR
+import types.key.FnKey
+import types.key.FnValue
+import types.key.Param
+
+/// A local of the function that a deferred call names: its scope local and its local of the tree.
+pub const Outer = struct {
+    scope: ScopeLocal,
+    local: LocalId,
+}
+
+/// Appends the locals bound outside the call at `call_at` that it names, each once.  Called before
+/// the call is checked, when the locals it declares itself are not bound yet.
+pub fn outer_locals(@noescape cx: &mut Cx, call_at: Node, out: &mut List(Outer)) Stop!void {
+    defer var nodes = Subtree.init(cx, call_at)?
+    while nodes.next(cx)? is Some(at) {
+        if cx.source().syntax.kind(at) != .Name { continue }
+        let Some(scope) = cx.local_of(at) else { continue }
+        let Some(found) = cx.binding(at) else { continue }
+        let .Local(local) = found else { continue }
+        var seen = false
+        for each in out.as_slice() { if each.scope == scope { seen = true } }
+        if not seen { out.push(Outer { scope, local })? }
+    }
+    Ok()
+}
+
+/// `body`, the checked deferred call at `call_at` of the statement at `at`, as the call of a thunk
+/// when it branches and moves a local (the module doc); `body` itself otherwise.  `outer` are the
+/// locals the call names (`outer_locals`).
+pub fn outlined(
+    @noescape cx: &mut Cx,
+    at: Node,
+    call_at: Node,
+    outer: []Outer,
+    body: NodeId,
+) Stop!NodeId {
+    if cx.tree().ty(body) == ERROR or not branches_and_moves(cx, body)? { return Ok(body) }
+    defer var params = List(Param).init(cx.scratch())
+    defer var locals = List(LocalId).init(cx.scratch())
+    for each in outer {
+        let (name, ty, mutable) = {
+            let held = cx.tree().local(each.local)
+            (held.name, held.ty, held.mutable)
+        }
+        locals.push(cx.local(Local {
+                name,
+                ty,
+                syntax: None,
+                source: Origin.made().source,
+                kind: .Param,
+                mutable
+            })?)?
+        params.push(Param { ty, escape: .May })?
+    }
+    let root = checked_again(cx, at, call_at, outer, locals.as_slice())?
+    if cx.tree().ty(root) == ERROR or not passes_all(cx, root, locals.as_slice())? {
+        return Ok(body)
+    }
+    defer var args = List(NodeId).init(cx.scratch())
+    for each in outer { args.push(load_local(cx, each.local)?)? }
+    let run = run_of(locals.as_slice())
+    let made = thunk_call(cx, at, params.as_slice(), run, root, args.as_slice())?
+    Ok(made ?? body)
+}
+
+/// The call, at the statement `at`, of a new thunk whose parameters are `params` (the locals
+/// `locals`) and whose body is `body`, with the arguments `args`; `None` when the statement has no
+/// offset to name the thunk by.
+pub fn thunk_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    params: []Param,
+    locals: Run(LocalId),
+    body: NodeId,
+    args: []NodeId,
+) Stop!?NodeId {
+    let Some(offset) = cx.source().syntax.offset_in_item(at) else { return Ok(None) }
+    let result = cx.tree().ty(body)
+    let host = cx.host()
+    let ctx = cx.ctx()
+    let fn_ty = host.pool.intern_type(ctx, host.decls, .Fn(FnKey {
+        params,
+        result,
+        conv: .Charmi,
+        variadic: false
+    }))?
+    let word = ctx.symbols.intern("defer")?
+    let decl = host.decls.intern(ctx.symbols, Some(owner_of(cx)?), Segment.unnamed(word, offset))?
+    let value = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
+        ty: fn_ty,
+        target: function_ref(cx, decl)?
+    }))?
+    let root = cx.made(result, .Block(Block { stmts: &[], tail: Some(body), is_unsafe: false }))?
+    _ = cx.thunk_body(Body { name: value, params: locals, result, root, closure: None })?
+    Ok(Some(cx.node(result, at, .Call(Call { callee: .Fn(value), args, spawn: None }))?))
+}
+
+// Whether the checked call `body` branches and moves a local.
+fn branches_and_moves(@noescape cx: &mut Cx, body: NodeId) Stop!bool {
+    defer var stack = List(NodeId).init(cx.scratch())
+    if not branches(cx.tree(), body, &mut stack)? { return Ok(false) }
+    moves(cx, body, None, &mut stack)
+}
+
+// The call at `call_at` checked again as a thunk's body, each of `outer` bound to the parameter
+// of the same index in `locals`.
+fn checked_again(
+    @noescape cx: &mut Cx,
+    at: Node,
+    call_at: Node,
+    outer: []Outer,
+    locals: []LocalId,
+) Stop!NodeId {
+    for (index, each) in outer.enumerate() {
+        let Some(param) = locals.get(index) else { continue }
+        cx.bind(each.scope, .Local(*param))?
+    }
+    cx.enter_body(BodyFrame.init(Expect.infer(), .Plain, None))?
+    cx.enter_defer(at, .Call)?
+    let checked = cx.value(call_at, Expect.infer())
+    _ = cx.leave_defer()?
+    _ = cx.leave_body()?
+    for each in outer { cx.bind(each.scope, .Local(each.local))? }
+    checked
+}
+
+// Whether every parameter in `locals` can be passed: the thunk's body `root` consumes it, or it is
+// copyable and the body does not change it.
+fn passes_all(@noescape cx: &mut Cx, root: NodeId, locals: []LocalId) Stop!bool {
+    defer var stack = List(NodeId).init(cx.scratch())
+    for param in locals {
+        let ty = cx.tree().local(param).ty
+        if cx.is_copyable(ty)? {
+            if find_touch(cx.tree(), root, param, Touch.Changes, None, &mut stack)? is Some(_) {
+                return Ok(false)
+            }
+        } else if not moves(cx, root, Some(param), &mut stack)? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+// Whether the subtree of `root` moves the local `only`, or any local for `None`.
+fn moves(cx: &Cx, root: NodeId, only: ?LocalId, stack: &mut List(NodeId)) Stop!bool {
+    stack.clear()
+    stack.push(root)?
+    while stack.pop() is Some(n) {
+        if cx.tree().node(n) is .Load(read) and
+            read.mode == .Move and
+            cx.tree().node(read.place) is .Local(local) and
+            (only == None or only == Some(local)) {
+            return Ok(true)
+        }
+        children(cx.tree(), n, stack)?
+    }
+    Ok(false)
+}
+
+// The run of `locals`, made one after another.
+fn run_of(locals: []LocalId) Run(LocalId) {
+    let Some(first) = locals.get(0) else { return Run(LocalId).empty() }
+    Run(LocalId).init(*first, locals.len.truncate(u32))
+}
