@@ -1,0 +1,110 @@
+// driver.pkg.vendor: `charmi pkg vendor [DIR]`.
+//
+// Exports, each imported by name (`import driver.pkg.vendor`): `run`.
+//
+// Copies every locked git dependency out of the package cache into `DIR/<name>` (default
+// `vendor/` beside `charmi.lock`) and lists them in `DIR/charmi-vendor.txt`, one line per package:
+// name, repository, commit, hash, separated by tabs.  The lock must already be current (as with
+// `--locked`), so a vendor tree is always a copy of verified files.  Re-running replaces exactly
+// the directories the previous listing named; a non-empty `DIR` without a listing is refused.
+
+import driver.pkg.args.Options
+import driver.pkg.fault.PkgError
+import driver.pkg.lockfile.LockEntry
+import driver.pkg.session.Session
+import driver.pkg.store.read_tree
+import driver.pkg.store.remove_all
+import driver.pkg.store.write_tree
+import driver.pkg.tree.Limits
+import project.load.join
+import std.str
+
+const DEFAULT_DIR: []u8 = "vendor"
+const LISTING: []u8 = "charmi-vendor.txt"
+
+/// Vendors into `o.words[0]` (default `vendor`); 0 when done.
+pub fn run(env: &Env, s: &Session, o: &Options) PkgError!u8 {
+    let old = s.read_lock()?
+    let text = old ?? {
+        env.eprintln("error: charmi.lock is missing: run `charmi pkg fetch` first")
+        return Err(.LockChange)
+    }
+    let Some(done) = s.sync(s.pins(text, &[])?)? else { return Ok(1) }
+    if text != done.text {
+        env.eprintln("error: charmi.lock is out of date: run `charmi pkg fetch` first")
+        return Err(.LockChange)
+    }
+    let dir = join(
+        s.arena,
+        s.root,
+        if o.words.get(0) is Some(d) { *d } else { DEFAULT_DIR },
+    )?.leak()
+    prepare(env, s, dir)?
+    var listing = List(u8).init(s.arena)
+    defer listing.deinit()
+    var count: usize = 0
+    for (i, e) in done.plan.entries.enumerate() {
+        if e.kind != .Git { continue }
+        let cached = *(done.plan.dirs.get(i) ?? continue)
+        copy_package(env, s, dir, e.name, cached)?
+        add_line(&mut listing, &e)?
+        count += 1
+    }
+    env.fs().write_file(join(s.arena, dir, LISTING)?.leak(), listing.as_slice())?
+    env.println("vendored {} packages into {}", count, dir)
+    Ok(0)
+}
+
+// Makes `dir` ready: new, or holding only what an earlier run listed (which is removed).
+fn prepare(env: &Env, s: &Session, dir: []u8) PkgError!void {
+    let fs = env.fs()
+    if not fs.exists(dir) {
+        fs.create_dir_all(dir)?
+        return Ok()
+    }
+    let listing = join(s.arena, dir, LISTING)?.leak()
+    if not fs.exists(listing) {
+        if not is_empty(env, dir)? {
+            env.eprintln(
+                "error: {} is not empty and has no {}; refusing to write into it",
+                dir,
+                LISTING,
+            )
+            return Err(.BadArgument)
+        }
+        return Ok()
+    }
+    let old = fs.read_file(s.arena, listing)?.leak()
+    for line in str.lines(old) {
+        let name = str.split(line, b'\t').next() ?? continue
+        if name.len > 0 { remove_all(fs, s.arena, join(s.arena, dir, name)?.leak())? }
+    }
+    Ok()
+}
+
+fn is_empty(env: &Env, dir: []u8) PkgError!bool {
+    var d = env.fs().read_dir(dir)?
+    let found = match d.next() {
+        Ok(Some(_)) => true,
+        _ => false,
+    }
+    d.close()?
+    Ok(not found)
+}
+
+// One package: its verified files read back from the cache and written below `dir/name`.
+fn copy_package(env: &Env, s: &Session, dir: []u8, name: []u8, cached: []u8) PkgError!void {
+    let tree = read_tree(env.fs(), s.arena, cached, Limits.standard())?
+    defer tree.deinit()
+    write_tree(env.fs(), s.arena, join(s.arena, dir, name)?.leak(), &tree, None)
+}
+
+fn add_line(out: &mut List(u8), e: &LockEntry) PkgError!void {
+    out.extend_from_slice(e.name)?
+    for field in &[e.place, e.commit ?? "", e.hash ?? ""] {
+        out.push(b'\t')?
+        out.extend_from_slice(field)?
+    }
+    out.push(b'\n')?
+    Ok()
+}

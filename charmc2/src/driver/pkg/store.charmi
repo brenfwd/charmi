@@ -1,0 +1,273 @@
+// driver.pkg.store: a verified `Tree` on disk and back.
+//
+// Exports, each imported by name (`import driver.pkg.store.write_tree`): `MARKER`, `write_tree`,
+// `read_tree`, `remove_all`.
+//
+// `write_tree` makes a package directory the way the cache and `vendor/` need it: written beside
+// its destination under a fresh name (never into an existing directory, so no path of the tree
+// can meet a link that was already there), files created exclusively with mode 0444 (0555 when
+// executable), then renamed into place; a directory is whole or absent.  `read_tree` is the way
+// back, used to re-hash what is stored: it follows no symbolic link and refuses one (`Link`), a
+// device or a FIFO (`SpecialFile`).  The cache marker `.charmi-pkg` at the top is written by the
+// first and skipped by the second.
+
+import driver.pkg.fault.PkgError
+import driver.pkg.tree.Limits
+import driver.pkg.tree.Tree
+import project.load.join
+import std.fs.File
+import std.fs.FileKind
+import std.fs.Fs
+import std.fs.OpenOptions
+import std.mem
+import std.process
+
+/// The file at the top of a cached package that marks it as the cache's own.
+pub const MARKER: []u8 = ".charmi-pkg"
+
+const FILE_MODE: u32 = 0o444
+const EXEC_MODE: u32 = 0o555
+const OWNER_EXEC: u32 = 0o100
+const PID_DIGITS: usize = 10
+const DECIMAL: u32 = 10
+
+/// Writes `tree` and, when `marker` is given, the cache marker with that text to the new directory
+/// `dest` (its parent is made).
+/// Fails with `Io` when `dest` already exists.
+pub fn write_tree(fs: &Fs, alloc: Allocator, dest: []u8, tree: &Tree, marker: ?[]u8) PkgError!void {
+    var staging = List(u8).init(alloc)
+    defer staging.deinit()
+    staging.extend_from_slice(dest)?
+    staging.extend_from_slice(".tmp")?
+    staging.extend_from_slice(&decimal_of(process.id()))?
+    if fs.exists(staging.as_slice()) { remove_all(fs, alloc, staging.as_slice())? }
+    if fs.exists(dest) { return Err(.Io) }
+    fs.create_dir_all(staging.as_slice())?
+    errdefer discard(fs, alloc, staging.as_slice())
+    for i in 0..tree.len() {
+        write_one(fs, alloc, staging.as_slice(), tree.path_of(i), tree.data_of(i), tree.is_exec(i))?
+    }
+    if marker is Some(text) { write_new(fs, alloc, staging.as_slice(), MARKER, text, FILE_MODE)? }
+    fs.rename(staging.as_slice(), dest)?
+    Ok()
+}
+
+// Removes `path` after a failure; a failure of its own changes nothing worth reporting.
+pub fn discard(fs: &Fs, alloc: Allocator, path: []u8) void {
+    let _ = remove_all(fs, alloc, path)
+}
+
+// The process id as `PID_DIGITS` decimal digits, so a staging name is not another process's.
+fn decimal_of(n: u32) [PID_DIGITS]u8 {
+    var digits = [b'0'] ** PID_DIGITS
+    var rest = n
+    for k in 0..PID_DIGITS {
+        digits[PID_DIGITS - 1 - k] = b'0' + (rest % DECIMAL).truncate(u8)
+        rest /= DECIMAL
+    }
+    digits
+}
+
+// Writes the file `rel` below `root`, making the directories above it.
+fn write_one(
+    fs: &Fs,
+    alloc: Allocator,
+    root: []u8,
+    rel: []u8,
+    data: []u8,
+    exec: bool,
+) PkgError!void {
+    let mode = if exec { EXEC_MODE } else { FILE_MODE }
+    write_new(fs, alloc, root, rel, data, mode)
+}
+
+fn write_new(
+    fs: &Fs,
+    alloc: Allocator,
+    root: []u8,
+    rel: []u8,
+    data: []u8,
+    mode: u32,
+) PkgError!void {
+    let full = join(alloc, root, rel)?
+    defer full.deinit()
+    if not mem.starts_with(full.as_slice(), root) { return Err(.UnsafePath) }
+    let at = mem.last_index_of(u8, full.as_slice(), b'/') ?? 0
+    fs.create_dir_all(full.as_slice().slice(0, at) ?? root)?
+    var opts = OpenOptions.init()
+    opts.write = true
+    opts.create_new = true
+    opts.mode = mode
+    var file = File.open_with(fs, full.as_slice(), opts)?
+    errdefer file.close()
+    file.write_all(data)?
+    file.close()?
+    Ok()
+}
+
+/// Reads the package directory `dir` back into a sealed tree within `limits`, skipping the marker.
+pub fn read_tree(fs: &Fs, alloc: Allocator, dir: []u8, limits: Limits) PkgError!Tree {
+    var tree = Tree.init(alloc, limits)
+    errdefer tree.deinit()
+    var pending = List(List(u8)).init(alloc)
+    defer pending.drain_into(fn (p: List(u8)) { p.deinit() })
+    pending.push(List(u8).init(alloc))?
+    while pending.pop() is Some(rel) {
+        defer rel.deinit()
+        read_directory(fs, alloc, dir, rel.as_slice(), &mut pending, &mut tree)?
+    }
+    tree.seal()?
+    Ok(tree)
+}
+
+// Reads the entries of the directory `rel` below `root`: files go into `tree`, directories onto `pending`.
+fn read_directory(
+    fs: &Fs,
+    alloc: Allocator,
+    root: []u8,
+    rel: []u8,
+    pending: &mut List(List(u8)),
+    tree: &mut Tree,
+) PkgError!void {
+    let here = join(alloc, root, rel)?
+    defer here.deinit()
+    let listing = Listing.read(fs, alloc, here.as_slice())?
+    defer listing.deinit()
+    for i in 0..listing.len() {
+        take_entry(fs, alloc, root, rel, listing.name(i), listing.kind(i), pending, tree)?
+    }
+    Ok()
+}
+
+// The names and kinds of the entries of a directory, read at once, without following links.
+const Listing = linear struct {
+    // the names one after the other, `ends` the offset where each stops
+    pool: List(u8),
+    ends: List(usize),
+    kinds: List(FileKind),
+
+    fn read(fs: &Fs, alloc: Allocator, path: []u8) PkgError!Listing {
+        var l = Listing {
+            pool: List(u8).init(alloc),
+            ends: List(usize).init(alloc),
+            kinds: List(FileKind).init(alloc),
+        }
+        errdefer l.deinit()
+        var dir = fs.read_dir(path)?
+        errdefer dir.close()
+        while dir.next()? is Some(entry) {
+            l.pool.extend_from_slice(entry.name())?
+            l.ends.push(l.pool.len())?
+            l.kinds.push(entry.kind())?
+        }
+        dir.close()?
+        Ok(l)
+    }
+
+    fn deinit(self: Listing) void {
+        let Listing { pool, ends, kinds } = self
+        pool.deinit()
+        ends.deinit()
+        kinds.deinit()
+    }
+
+    fn len(self: &Listing) usize { self.ends.len() }
+
+    fn name(self: &Listing, i: usize) []u8 {
+        let end = *(self.ends.get(i) ?? return "")
+        let start = if i == 0 { 0 } else { *(self.ends.get(i - 1) ?? return "") }
+        self.pool.as_slice().slice(start, end) ?? ""
+    }
+
+    fn kind(self: &Listing, i: usize) FileKind {
+        match self.kinds.get(i) {
+            Some(k) => *k,
+            None => FileKind.Other,
+        }
+    }
+}
+
+fn take_entry(
+    fs: &Fs,
+    alloc: Allocator,
+    root: []u8,
+    rel: []u8,
+    name: []u8,
+    kind: FileKind,
+    pending: &mut List(List(u8)),
+    tree: &mut Tree,
+) PkgError!void {
+    if rel.len == 0 and name == MARKER { return Ok() }
+    let path = join(alloc, rel, name)?
+    match kind {
+        .Dir => pending.push(path)?,
+        .File => {
+            defer path.deinit()
+            let full = join(alloc, root, path.as_slice())?
+            defer full.deinit()
+            let meta = fs.stat(full.as_slice())?
+            let data = fs.read_file(alloc, full.as_slice())?
+            defer data.deinit()
+            tree.put(path.as_slice(), data.as_slice(), (meta.mode() & OWNER_EXEC) != 0)?
+        },
+        .Symlink => {
+            path.deinit()
+            Err(.Link)
+        },
+        .Other => {
+            path.deinit()
+            Err(.SpecialFile)
+        },
+    }
+}
+
+/// Removes `path` and everything below it; a symbolic link is removed, never followed.  Missing is fine.
+pub fn remove_all(fs: &Fs, alloc: Allocator, path: []u8) PkgError!void {
+    if fs.read_link(alloc, path) is Ok(link) {
+        link.deinit()
+        return Ok(fs.remove_file(path)?)
+    }
+    if not fs.exists(path) { return Ok() }
+    if not fs.stat(path)?.kind().is(FileKind.Dir) { return Ok(fs.remove_file(path)?) }
+    var stack = List(List(u8)).init(alloc)
+    defer stack.drain_into(fn (p: List(u8)) { p.deinit() })
+    var dirs = List(List(u8)).init(alloc)
+    defer dirs.drain_into(fn (p: List(u8)) { p.deinit() })
+    var first = List(u8).init(alloc)
+    errdefer first.deinit()
+    first.extend_from_slice(path)?
+    stack.push(first)?
+    while stack.pop() is Some(item) {
+        expand_for_removal(fs, alloc, item, &mut stack, &mut dirs)?
+    }
+    while dirs.pop() is Some(d) {
+        defer d.deinit()
+        fs.remove_dir(d.as_slice())?
+    }
+    Ok()
+}
+
+// Removes the files of the directory `item`; its subdirectories go onto `stack`, and `item` onto
+// `dirs` to be removed once they are gone.
+fn expand_for_removal(
+    fs: &Fs,
+    alloc: Allocator,
+    item: List(u8),
+    stack: &mut List(List(u8)),
+    dirs: &mut List(List(u8)),
+) PkgError!void {
+    errdefer item.deinit()
+    let listing = Listing.read(fs, alloc, item.as_slice())?
+    defer listing.deinit()
+    for i in 0..listing.len() {
+        let child = join(alloc, item.as_slice(), listing.name(i))?
+        if listing.kind(i).is(FileKind.Dir) {
+            stack.push(child)?
+        } else {
+            defer child.deinit()
+            fs.remove_file(child.as_slice())?
+        }
+    }
+    dirs.push(item)?
+    Ok()
+}

@@ -1,0 +1,137 @@
+// driver.pkg.store_test: a tree written to disk reads back to the same hash; links, FIFOs and an
+// existing destination are refused; removing a directory never follows a link out of it.
+
+import driver.pkg.fault.PkgError
+import driver.pkg.store.read_tree
+import driver.pkg.store.remove_all
+import driver.pkg.store.write_tree
+import driver.pkg.tree.HASH_PREFIX
+import driver.pkg.tree.Limits
+import driver.pkg.tree.Tree
+import std.fs.TempDir
+import std.mem
+import std.testing
+
+// A sealed tree of two files, one executable, written to the directory `pkg` of a `TempDir`.
+const Stored = linear struct {
+    tree: Tree,
+    dest: List(u8),
+
+    // The tree written to `dir/pkg`, without a marker.
+    fn open(env: &Env, dir: &TempDir) !Stored {
+        let tree = sample(env.allocator())?
+        errdefer tree.deinit()
+        let dest = dir.join(env.allocator(), "pkg")?
+        errdefer dest.deinit()
+        write_tree(env.fs(), env.allocator(), dest.as_slice(), &tree, None)?
+        Ok(Stored { tree, dest })
+    }
+
+    fn deinit(self: Stored) void {
+        let Stored { tree, dest } = self
+        tree.deinit()
+        dest.deinit()
+    }
+
+    // The path of `rel` inside the stored package.
+    fn at(self: &Stored, env: &Env, rel: []u8) !List(u8) {
+        var path = List(u8).init(env.allocator())
+        errdefer path.deinit()
+        path.extend_from_slice(self.dest.as_slice())?
+        path.push(b'/')?
+        path.extend_from_slice(rel)?
+        Ok(path)
+    }
+
+    // The error `read_tree` gives for the stored package, or None when it reads.
+    fn read_error(self: &Stored, env: &Env) ?PkgError {
+        match read_tree(env.fs(), env.allocator(), self.dest.as_slice(), Limits.standard()) {
+            Ok(t) => {
+                t.deinit()
+                None
+            },
+            Err(e) => Some(e),
+        }
+    }
+}
+
+fn sample(alloc: Allocator) PkgError!Tree {
+    var t = Tree.init(alloc, Limits.standard())
+    errdefer t.deinit()
+    t.put("src/main.charmi", "pub fn main() void {}\n", false)?
+    t.put("bin/run.sh", "#!/bin/sh\n", true)?
+    t.seal()?
+    Ok(t)
+}
+
+// The hash of `t` as text.
+fn hash_of(alloc: Allocator, t: &Tree) !List(u8) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    t.hash(&mut out)?
+    Ok(out)
+}
+
+test "a written tree reads back with the same hash, read-only files and a marker" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    let t = sample(alloc)?
+    defer t.deinit()
+    let dest = dir.join(alloc, "marked")?
+    defer dest.deinit()
+    write_tree(env.fs(), alloc, dest.as_slice(), &t, Some("hash\n"))?
+    let back = read_tree(env.fs(), alloc, dest.as_slice(), Limits.standard())?
+    defer back.deinit()
+    let a = hash_of(alloc, &t)?
+    defer a.deinit()
+    let b = hash_of(alloc, &back)?
+    defer b.deinit()
+    testing.expect_eq([]u8, a.as_slice(), b.as_slice())?
+    testing.expect(mem.starts_with(a.as_slice(), HASH_PREFIX))?
+    let marker = dir.join(alloc, "marked/.charmi-pkg")?
+    defer marker.deinit()
+    testing.expect(env.fs().exists(marker.as_slice()))?
+    let file = dir.join(alloc, "marked/src/main.charmi")?
+    defer file.deinit()
+    testing.expect_eq(0u32, env.fs().stat(file.as_slice())?.mode() & 0o222)?
+}
+
+test "an existing destination is never written into" (env: &Env, dir: TempDir) {
+    let s = Stored.open(env, &dir)?
+    defer s.deinit()
+    let refused = write_tree(env.fs(), env.allocator(), s.dest.as_slice(), &s.tree, None)
+    testing.expect(refused is Err(PkgError.Io))?
+}
+
+test "a symbolic link or a FIFO in a stored package is refused, not followed" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let s = Stored.open(env, &dir)?
+    defer s.deinit()
+    let link = s.at(env, "src/escape")?
+    defer link.deinit()
+    env.fs().symlink("/etc/passwd", link.as_slice())?
+    testing.expect(s.read_error(env) == Some(PkgError.Link))?
+    env.fs().remove_file(link.as_slice())?
+    let fifo = s.at(env, "pipe")?
+    defer fifo.deinit()
+    env.fs().make_fifo(fifo.as_slice(), 0o600)?
+    testing.expect(s.read_error(env) == Some(PkgError.SpecialFile))?
+}
+
+test "remove_all removes a tree and does not follow a link out of it" (env: &Env, dir: TempDir) {
+    let s = Stored.open(env, &dir)?
+    defer s.deinit()
+    let outside = dir.join(env.allocator(), "outside")?
+    defer outside.deinit()
+    env.fs().write_file(outside.as_slice(), "keep")?
+    let link = s.at(env, "out")?
+    defer link.deinit()
+    env.fs().symlink(outside.as_slice(), link.as_slice())?
+    remove_all(env.fs(), env.allocator(), s.dest.as_slice())?
+    testing.expect(not env.fs().exists(s.dest.as_slice()))?
+    testing.expect(env.fs().exists(outside.as_slice()))?
+}
