@@ -338,8 +338,8 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "`comptime for` with an empty pair": not handled yet (region); owner: `sema/body`.
 - "`comptime for` with more than a pair": not handled yet (region); owner: `sema/body`.
 - "the operations of code in a build without `std.meta`": the served `std.meta` types are absent (code_ops); owner: `sema/body`.
-- "`defer let` of a generic method": not handled yet (defers); owner: `sema/body`.
-- "`defer let` of a type whose release fails": not handled yet (defers); owner: `sema/body`.
+- "a release by a generic method": not handled yet (defers); owner: `sema/body`.
+- "a release of a type whose release fails": not handled yet (defers); owner: `sema/body`.
 - "a `$` at the end of a quote": not handled yet (quoted); owner: `sema/body`.
 - "a `$` before this in a quote": not handled yet (quoted); owner: `sema/body`.
 - "a compile-time intrinsic with this result": not handled yet (host_call); owner: `sema/body`.
@@ -386,7 +386,6 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "`@embed_file(fetch = ..)`": a fetched file is not handled yet (embedded); owner: `sema/body`.
 - "`@embed_dir` in a macro expansion": the scan reads the macro body but the table is keyed by the call site (embedded_dir); owner: `sema/body`.
 - "the build step of `@embed_dir`": `build`, `inputs` and `env` options are not run (embedded_dir); owner: `sema/body`.
-- "`@embed_dir` in a program that does not import `std.embed`": the `Dir` type is looked up in the loaded `std.embed` (autoloaded; reached only if it is missing); owner: `sema/body`.
 - "an `@embed_dir` the load stage did not find": the call came from a spliced path the scan did not see (embedded_dir); owner: `sema/body`.
 - "an `@embed_file` the load stage did not find": the load-stage scan sees literal paths only (embedscan); owner: `sema/body`.
 - "generic functions as values": not handled yet (names); owner: `sema/body`.
@@ -394,7 +393,6 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "items without syntax": not handled yet (job); owner: `sema/body`.
 - "members of a type function called by name": not handled yet (generic_call); owner: `sema/body`.
 - "nested repetitions in a quote": not handled yet (quoted); owner: `sema/body`.
-- "or_dispose of a generic type": not handled yet (builtins); owner: `sema/body`.
 - "or_dispose of a linear part that is no named type": not handled yet (builtins); owner: `sema/body`.
 - "or_dispose of a linear part without a release method": not handled yet (builtins); owner: `sema/body`.
 - "this built-in method's result": not handled yet (builtins); owner: `sema/body`.
