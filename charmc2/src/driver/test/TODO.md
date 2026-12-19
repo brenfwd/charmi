@@ -55,8 +55,8 @@ chapter of `docs/`, and the std inventory's description of the runner's interfac
 
 ## State and order (see `charmc2/ROADMAP.md` area 5)
 
-Not started: the `test` command is not in the CLI (`cli/run.charmi`).  Order: select, build and run the test
-executable with the corpus's text format; JSON events; verdict caching and `--affected` (needs cache lane 3);
-doc tests; `bench`; `fuzz`; `charmc corpus`.  It takes the build flags `build` takes (`--release`, `--profile`,
-`-O*`, `--backend`).  Precedent: Go `go test` result caching, rustc libtest.  The stage-1 test sweep
-(`ROADMAP.md` area 1 step 2) needs it.  First step: a `test` entry in the command table running a one-test fixture.
+Done: `charmi test FILE|DIR` (`cli/run.charmi`, `driver/test/run.charmi`) builds the test executable, runs every
+test and prints the text format: failures with their captured output, skips with reasons, leaks, the summary and
+the exit status.  It takes the build flags `build` takes (`--release`, `--profile`, `-O*`, `--backend`, `-o`).
+Open, in order: JSON events; verdict caching and `--affected` (needs cache lane 3); doc tests; `bench`; `fuzz`;
+`charmc corpus`.  Precedent: Go `go test` result caching, rustc libtest.

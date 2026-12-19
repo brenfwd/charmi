@@ -1,0 +1,122 @@
+// driver.session.timings: where a compile's time went, stage by stage: the table of `--timings`
+// and the line of `CHARMI_PHASE_TIMES` (docs/tooling.md, "Where the time goes").
+//
+// Exports, each imported by name (`import driver.session.timings.Timings`): `Timings`.
+//
+// The session adds each stage's wall-clock time as it ends, read from the pool's clock (a manual
+// clock in tests).  A stage met twice (a second `check` of the session) adds up.
+
+import std.collections.List
+import std.io
+import std.mem.AllocError
+import std.mem.Allocator
+import std.str.StrBuf
+import std.testing
+import std.time.Duration
+
+// One stage: its name, as the table prints it, and the time spent in it.
+const Stage = struct {
+    name: []u8,
+    took: Duration,
+}
+
+/// The stages of one compile in the order they were first met, each with its time.
+pub const Timings = linear struct {
+    stages: List(Stage),
+
+    /// No stage yet; the list is allocated from `alloc`.
+    pub fn init(alloc: Allocator) Timings { Timings { stages: List(Stage).init(alloc) } }
+
+    /// Frees the list.
+    pub fn deinit(self: Timings) void {
+        let Timings { stages } = self
+        stages.deinit()
+    }
+
+    /// Adds `took` to the stage `name`, a static text (a new stage the first time).
+    pub fn record(self: &mut Timings, name: []u8, took: Duration) AllocError!void {
+        for at in 0..self.stages.len() {
+            let Some(stage) = self.stages.get_mut(at) else { break }
+            if stage.name == name {
+                stage.took = stage.took.saturating_add(took)
+                return Ok()
+            }
+        }
+        self.stages.push(Stage { name, took })
+    }
+
+    /// The time of every stage together.
+    pub fn total(self: &Timings) Duration {
+        var sum = Duration.ZERO
+        for stage in self.stages.as_slice() { sum = sum.saturating_add(stage.took) }
+        sum
+    }
+
+    /// The `--timings` table: `timings (wall clock):`, a row per stage, slowest first, with its
+    /// seconds and its percent of the total, then the total.
+    pub fn write_table(self: &Timings, w: dyn io.Writer) io.IoError!void {
+        var slowest = self.stages.clone()?
+        defer slowest.deinit()
+        slowest.sort_with(fn (a: &Stage, b: &Stage) bool { b.took.lt(&a.took) })?
+        let total = self.total().as_secs_f64()
+        w.write_all("timings (wall clock):\n")?
+        for stage in slowest.as_slice() {
+            write_row(w, stage.name, stage.took.as_secs_f64(), total)?
+        }
+        write_row(w, "total", total, total)
+    }
+
+    /// The `CHARMI_PHASE_TIMES` line: `{"stages":{"NAME":SECS,...},"total":SECS}` and a newline,
+    /// the stages in the order met.
+    pub fn write_json(self: &Timings, w: dyn io.Writer) io.IoError!void {
+        w.write_all("{\"stages\":{")?
+        for (at, stage) in self.stages.as_slice().enumerate() {
+            if at > 0 { w.write_all(",")? }
+            w.print("\"{}\":{:.6}", stage.name, stage.took.as_secs_f64())?
+        }
+        w.print("}},\"total\":{:.6}", self.total().as_secs_f64())?
+        w.write_all("}\n")
+    }
+}
+
+// A row of the table: `name`, `secs` and their percent of `total`.
+fn write_row(w: dyn io.Writer, name: []u8, secs: f64, total: f64) io.IoError!void {
+    let percent = if total > 0.0 { secs * 100.0 / total } else { 0.0 }
+    // The name column is 50 wide, as in docs/tooling.md.
+    w.print("  {:<50}{:>8.3} s {:>5.1} %\n", name, secs, percent)
+}
+
+test "the table lists the stages slowest first with their share, then the total" (
+    alloc: Allocator,
+) {
+    defer var timings = Timings.init(alloc)
+    timings.record("parse", Duration.from_millis(250))?
+    timings.record("sema", Duration.from_millis(1500))?
+    timings.record("parse", Duration.from_millis(250))?
+    var text = StrBuf(1024).init()
+    timings.write_table(dyn io.Writer(&mut text))?
+    let table =
+        \\timings (wall clock):
+        \\  sema                                                 1.500 s  75.0 %
+        \\  parse                                                0.500 s  25.0 %
+        \\  total                                                2.000 s 100.0 %
+    // The raw literal's lines are joined without a final newline; the table ends with one.
+    let written = text.as_str().as_bytes()
+    defer var want = List(u8).init(alloc)
+    want.extend_from_slice(table)?
+    want.push(b'\n')?
+    testing.expect_eq([]u8, want.as_slice(), written)?
+}
+
+test "the JSON line has the stages in the order met and the total, in seconds" (alloc: Allocator) {
+    defer var timings = Timings.init(alloc)
+    timings.record("parse", Duration.from_millis(250))?
+    timings.record("sema", Duration.from_millis(1500))?
+    var text = StrBuf(256).init()
+    timings.write_json(dyn io.Writer(&mut text))?
+    testing.expect_eq(
+        []u8,
+        "{\"stages\":{\"parse\":0.250000,\"sema\":1.500000},\"total\":1.750000}\n",
+        text.as_str().as_bytes(),
+    )?
+}

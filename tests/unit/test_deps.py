@@ -146,6 +146,7 @@ class GitFetchTests(GitCase):
             dirs.append(d)
         env = dict(os.environ)
         env["PYTHONPATH"] = ROOT
+        env["CHARMI_ALLOW_HOSTS"] = "file"
         procs = [subprocess.Popen([*compiler.command(), "fetch", "--package-cache", self.cache], cwd=d, env=env,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) for d in dirs]
         outs = [p.communicate(timeout=120) for p in procs]
@@ -158,9 +159,11 @@ class GitFetchTests(GitCase):
                     if line.startswith("commit"):
                         commits.add(line)
         self.assertEqual(len(commits), 1)
-        names = os.listdir(os.path.join(self.cache, "git", "src"))
-        self.assertEqual([n for n in names if n.startswith(".tmp")], [])
-        self.assertEqual(len(names), 1)
+        # one verified directory per commit below one directory per repository, and no leftover temporary
+        packages = os.path.join(self.cache, "packages")
+        repos = os.listdir(packages)
+        self.assertEqual(len(repos), 1)
+        self.assertEqual(len(os.listdir(os.path.join(packages, repos[0]))), 1)
 
 
 @have_git
@@ -168,6 +171,7 @@ class CommandTests(GitCase):
     def run_cli(self, *args: str, cwd: str | None = None, env: dict[str, str] | None = None):
         e = dict(os.environ)
         e["PYTHONPATH"] = ROOT
+        e["CHARMI_ALLOW_HOSTS"] = "file"  # the repositories are file: URLs (spec 7.6)
         if env is not None:
             e.update(env)
         return subprocess.run([*compiler.command(), *args], cwd=cwd or os.path.join(self.root, "app"), env=e,
@@ -181,14 +185,14 @@ class CommandTests(GitCase):
         self.assertIn("error[K0201]", r.stderr)
         r = self.run_cli("fetch", "--package-cache", self.cache)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("locked 1 package", r.stdout)
+        self.assertIn("wrote charmi.lock (1 packages)", r.stdout)
         r = self.run_cli("run", "--package-cache", self.cache)
         self.assertEqual(r.returncode, 6, r.stderr)
         # XDG_CACHE_HOME chooses the default cache.
         xdg = os.path.join(self.root, "xdg2")
         r = self.run_cli("fetch", env={"XDG_CACHE_HOME": xdg})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(os.path.isdir(os.path.join(xdg, "charmi", "pkg", "git", "db")))
+        self.assertTrue(os.path.isdir(os.path.join(xdg, "charmi", "pkg", "mirrors")))
         r = self.run_cli("run", env={"XDG_CACHE_HOME": xdg})
         self.assertEqual(r.returncode, 6, r.stderr)
         r = self.run_cli("update", "gl", "--offline", "--package-cache", self.cache)
@@ -212,7 +216,8 @@ class CommandTests(GitCase):
         self.assertFalse(os.path.exists(os.path.join(self.root, "app", "charmi.lock")))
         os.makedirs(os.path.join(self.root, "empty"))
         r = self.run_cli("fetch", cwd=os.path.join(self.root, "empty"))
-        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("this command works on a package", r.stderr)
 
     def test_emit_deps_lists_the_lock_and_dependency_manifests(self):
         repo = self.make_repo()

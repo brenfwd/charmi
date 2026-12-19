@@ -6,7 +6,8 @@
 //
 //   1. an item of the module (`module_items`), declared anywhere in it;
 //   2. a named import (`import a.b`, `import a.b as x`, `import a.b.Item`): a module, or an item
-//      that must be visible from the module (else `NotVisible` with it as the candidate);
+//      that must be visible from the module (else `NotVisible` with it as the candidate), found
+//      through its module's `pub import`s, or `NotInModule` when its module lacks it;
 //   3. `Some`, `None`, `Ok`, `Err`: the built-in variants (a glob import does not hide them);
 //   4. the glob imports (`import a.b.*`, a module's visible items; `import a.*`, a package's
 //      modules by short name): one declaration, or `Ambiguous` with every one by path order;
@@ -33,7 +34,7 @@ import base.decl.Segment
 import base.decl.SegmentKind
 import base.stop.Stop
 import base.stop.fatal_bug
-import index.entry.Vis
+import base.sym.Sym
 import sema.builtin.index.RowId
 import sema.builtin.index.Table
 import sema.builtin.prelude.BUILTIN_TYPES
@@ -50,7 +51,6 @@ import sema.queries.module_items.Import
 import sema.queries.module_items.Items
 import sema.queries.module_items.items_of
 import sema.query.db.Db
-import sema.resolve.visible.Access
 import sema.resolve.visible.UseSite
 import sema.resolve.visible.visible
 import sema.tt.ids.BuiltinId
@@ -83,33 +83,49 @@ fn named_import(db: &Db(Host), key: &Named, items: &Items) Stop!?Meaning {
     for each in items.imports {
         if each.binds != Some(key.name) { continue }
         if is_module(db, each.target)? { return Ok(Some(.Module(each.target))) }
-        let site = UseSite { module: key.scope, test: true }
-        return Ok(
-            Some(
-                match item_access(db, each.target, &site)? {
-                    .Allowed | .TestOnly => .Decl(each.target),
-                    .Private => .None(.NotVisible, one(db, each.target)?),
-                },
-            ),
-        )
+        return Ok(Some(imported_item(db, key.scope, each.target)?))
     }
     Ok(None)
 }
 
-// Whether the item `decl` of another module may be named from `site`; an item its module does
-// not declare is allowed here and reported where it is used.
-fn item_access(db: &Db(Host), decl: DeclId, site: &UseSite) Stop!Access {
+// How many `pub import`s in a row an import of an item follows; a longer chain (a cycle of
+// re-exports) is a name the module does not declare.
+const REEXPORT_HOPS: u32 = 16
+
+// What the import of the item `target` means in the module `scope`: the declaration its module
+// declares (if `scope` may name it), what that module's own `pub import` of the name means (at
+// most `REEXPORT_HOPS` re-exports deep), or `NotInModule` with the module as the candidate.
+fn imported_item(db: &Db(Host), scope: DeclId, target: DeclId) Stop!Meaning {
     let host = db.host()
-    let Some(owner) = host.decls.parent(decl) else { return Ok(.Allowed) }
-    let vis = declared_vis(db, owner, decl)? ?? return Ok(.Allowed)
-    Ok(visible(host, vis, owner, site))
+    let site = UseSite { module: scope, test: true }
+    var decl = target
+    for _ in 0..REEXPORT_HOPS {
+        let Some(owner) = host.decls.parent(decl) else { return Ok(.Decl(decl)) }
+        let items = items_of(db, owner)?
+        for named in items.names {
+            if named.decl != decl { continue }
+            return Ok(
+                match visible(host, named.vis, owner, &site) {
+                    .Allowed | .TestOnly => .Decl(decl),
+                    .Private => .None(.NotVisible, one(db, decl)?),
+                },
+            )
+        }
+        let Some(next) = reexport(items.imports, host.decls.segment(decl).name) else {
+            return Ok(.None(.NotInModule, one(db, owner)?))
+        }
+        if is_module(db, next)? { return Ok(.Module(next)) }
+        decl = next
+    }
+    Ok(.None(.NotInModule, one(db, host.decls.parent(decl) ?? decl)?))
 }
 
-// The visibility a module's item is declared with; `None` when the module does not declare it.
-fn declared_vis(db: &Db(Host), module: DeclId, decl: DeclId) Stop!?Vis {
-    let items = items_of(db, module)?
-    for named in items.names { if named.decl == decl { return Ok(Some(named.vis)) } }
-    Ok(None)
+// The target of the `pub import` among `imports` that binds `name`.
+fn reexport(imports: []Import, name: Sym) ?DeclId {
+    for each in imports {
+        if each.binds == Some(name) and each.vis != .Private { return Some(each.target) }
+    }
+    None
 }
 
 // Step 4: what the glob imports bring under the name.

@@ -1,11 +1,13 @@
 // sema.closure.coerce: the function rows of the coercion table, and how a closure fails to coerce.
 //
 // Exports, each imported by name (`import sema.closure.coerce.coerce_fn`): `coerce_fn`,
-// `mismatch_words`, `SAME_SIGNATURE_HELP`.
+// `mismatch_words`, `SAME_SIGNATURE_HELP`, `closure_call`, `same_params`, `thunk_value`.
 //
 // Rows (every site):
 //   `fn` type with a `@noescape` promise      the same without it      `Convert(DropPromise)`
 //   closure without captures                  `fn(P..) R` it is called as   `Const` of its thunk (below)
+// A closure whose `S!T` result differs from the `fn(..) E!T` only in its errors is
+// `sema.errset.closure_lift`'s row, which reuses `closure_call`, `same_params` and `thunk_value`.
 // A closure with captures never coerces to a `fn` type (spec 3.3): it is passed where a closure
 // bound `comptime F: fn(..) R, f: F` takes it, or returned as `impl fn(..) R`.  `mismatch_words`
 // words the T0001 for such a pair as the installed compiler does.
@@ -59,11 +61,21 @@ pub fn coerce_fn(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: Type
             made.value
         },
     }
+    Ok(Some(thunk_value(cx, node, value, target)?))
+}
+
+/// The `fn` value `value` of type `target` that the closure `node` becomes.
+pub fn thunk_value(
+    @noescape cx: &mut Cx,
+    node: NodeId,
+    value: ValueId,
+    target: TypeId,
+) Stop!NodeId {
     let made = cx.made(target, .Const(Const { value, decl: None }))?
-    if is_plain_read(cx.tree().kind(node)) { return Ok(Some(made)) }
+    if is_plain_read(cx.tree().kind(node)) { return Ok(made) }
     // A computed operand is evaluated for its effects; the value it gives holds nothing.
     let block = Block { stmts: &[node], tail: Some(made), is_unsafe: false }
-    Ok(Some(cx.made(target, .Block(block))?))
+    cx.made(target, .Block(block))
 }
 
 // True for the kinds of a capture-less closure's operand that have no effect to keep: its literal
@@ -108,6 +120,20 @@ fn finish_thunk(
     shape: &CallShape,
     params: []NodeId,
 ) Stop!void {
+    let call = closure_call(cx, have, shape, params)?
+    thunk.finish(cx, call)
+}
+
+/// The call of the closure function of `have` on its one value (it holds nothing) and `params`.
+pub fn closure_call(
+    @noescape cx: &mut Cx,
+    have: TypeId,
+    shape: &CallShape,
+    params: []NodeId,
+) Stop!NodeId {
+    let .Fn(key) = cx.pool().type_key(shape.call) else {
+        return Err(cx.ctx().bug("closure: a closure whose call type is no function type"))
+    }
     let host = cx.host()
     let empty = host.pool.intern_value(cx.ctx(), host.decls, .Zst(have))?
     let closure = cx.made(have, .Const(Const { value: empty, decl: None }))?
@@ -117,8 +143,7 @@ fn finish_thunk(
     args.push(cx.made(shared, .Borrow(Borrow { place: storage, kind: .Shared, implicit: true }))?)?
     args.extend_from_slice(params)?
     let call = Call { callee: .Fn(shape.function), args: args.as_slice(), spawn: None }
-    let result = cx.made(thunk.result, .Call(call))?
-    thunk.finish(cx, result)
+    cx.made(key.result, .Call(call))
 }
 
 // True when `held` is `want` with promises (`@noescape` parameters) dropped, and not equal to it.
@@ -137,15 +162,20 @@ fn drops_promise(held: &FnKey, want: &FnKey) bool {
     dropped
 }
 
-// True when `held` and `want` have the same calling convention, variadic flag, parameter types and
-// result type (differing only in `@noescape` promises, which borrow analysis checks on a named fn).
-fn same_fn_key(held: &FnKey, want: &FnKey) bool {
-    if held.params.len != want.params.len or held.result != want.result { return false }
+/// True when `held` and `want` have the same calling convention, variadic flag and parameter types.
+pub fn same_params(held: &FnKey, want: &FnKey) bool {
+    if held.params.len != want.params.len { return false }
     if held.conv != want.conv or held.variadic != want.variadic { return false }
     for (i, param) in held.params.enumerate() {
         if param.ty != want.params[i].ty { return false }
     }
     true
+}
+
+// True when `held` and `want` have the same calling convention, variadic flag, parameter types and
+// result type (differing only in `@noescape` promises, which borrow analysis checks on a named fn).
+fn same_fn_key(held: &FnKey, want: &FnKey) bool {
+    held.result == want.result and same_params(held, want)
 }
 
 /// When `have` is a closure type and `target` a function type, writes what was found and the help

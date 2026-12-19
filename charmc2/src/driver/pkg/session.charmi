@@ -62,6 +62,10 @@ pub const Session = struct {
     pub cache: []u8,
     pub options: FetchOptions,
     pub toolchain: Toolchain,
+    /// The `--error-format` of the problems it prints (`diag.print.ErrorFormat`).
+    pub format: u8,
+    /// `--allow-host` words, joined with `CHARMI_ALLOW_HOSTS` by commas
+    pub allow_hosts: [][]u8,
 
     /// The session `o` asks for; `offline` and `verify` can be forced by the command.
     pub fn open(
@@ -73,7 +77,16 @@ pub const Session = struct {
     ) PkgError!Session {
         let root = normalize(arena, o.dir ?? ".")?.leak()
         let cache = o.cache ?? default_cache(env, arena)?
-        Ok(Session { env, arena, root, cache, options, toolchain })
+        Ok(Session {
+            env,
+            arena,
+            root,
+            cache,
+            options,
+            toolchain,
+            format: o.error_format,
+            allow_hosts: o.allow_hosts
+        })
     }
 
     /// `charmi.lock` of the project.
@@ -118,7 +131,7 @@ pub const Session = struct {
             },
         }
         let broken = buf.error_count() > 0
-        let printed = print_problems(self.env, self.arena, &files, buf)
+        let printed = print_problems(self.env, self.arena, &files, buf, self.format)
         if broken or printed is Err(_) {
             lock.deinit()
             return Err(.BadLock)
@@ -129,11 +142,17 @@ pub const Session = struct {
     /// Resolves the project's dependencies against the cache and builds the lock they need.  `None`
     /// (with the problems printed) when the graph has errors.
     pub fn sync(self: &Session, pins: []Pin) PkgError!?Synced {
+        let manifest = join(self.arena, self.root, MANIFEST_FILE)?.leak()
+        if not self.env.fs().exists(manifest) {
+            self.env.eprintln("error: there is no `{}`: this command works on a package", manifest)
+            return Ok(None)
+        }
         let fetcher = Fetcher.init(self.env, self.arena, self.cache, self.options)?
         defer fetcher.deinit()
         var files = Files.init(self.arena, Anchors.init(self.arena))
         defer files.deinit()
-        let file = files.add(MANIFEST_FILE, "")?
+        let text = self.env.fs().read_file(self.arena, manifest)?.leak()
+        let file = files.add(MANIFEST_FILE, text)?
         let resolver = PkgResolver {
             env: self.env,
             fetcher: &fetcher,
@@ -159,6 +178,18 @@ pub const Session = struct {
         Ok(Some(Synced { text: text.leak(), plan }))
     }
 
+    // `CHARMI_ALLOW_HOSTS` and the `--allow-host` words, comma separated.
+    fn allowed_hosts(self: &Session) PkgError![]u8 {
+        var out = List(u8).init(self.arena)
+        errdefer out.deinit()
+        out.extend_from_slice(self.env.vars().get(ALLOW_HOSTS_VAR) ?? "")?
+        for host in self.allow_hosts {
+            if out.len() > 0 { out.push(b',')? }
+            out.extend_from_slice(host)?
+        }
+        Ok(out.leak())
+    }
+
     // The resolved graph, printing its problems; None when it has errors.
     fn graph_of(
         self: &Session,
@@ -166,8 +197,8 @@ pub const Session = struct {
         files: &Files,
         file: FileId,
     ) PkgError!?PackageGraph {
+        let allow = self.allowed_hosts()?
         var rep = Reporter.init(self.arena, file)
-        let allow = self.env.vars().get(ALLOW_HOSTS_VAR) ?? ""
         let resolved = resolve(self.arena, dyn Resolver(resolver), self.root, allow, &mut rep)
         let buf = rep.finish()
         let broken = buf.error_count() > 0
@@ -178,7 +209,7 @@ pub const Session = struct {
                 return Err(PkgError.Stopped)
             },
         }
-        let printed = print_problems(self.env, self.arena, files, buf)
+        let printed = print_problems(self.env, self.arena, files, buf, self.format)
         if printed is Err(_) or broken {
             if graph is Some(g) { g.deinit() }
             return if broken { Ok(None) } else { Err(PkgError.Stopped) }

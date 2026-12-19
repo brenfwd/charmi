@@ -1,4 +1,4 @@
-"""./x next gate / selfhost / corpus (tools/xcli/next_gate.py, next.py): summary line, push guard, corpus checks and diff."""
+"""./x next gate / selfhost / corpus (tools/xcli/gate.py, next.py): summary line, push guard, corpus checks and diff."""
 
 import contextlib
 import io
@@ -35,6 +35,60 @@ class SummaryTest(unittest.TestCase):
 
     def test_malformed_line_is_none(self):
         self.assertIsNone(gate.parse_summary("Gate: CHECK=0 FMT=0"))
+
+
+BORROW_ERROR = "error[B0001]: cannot mutably borrow `plant` while it is mutably borrowed\n"
+
+
+class SelfbuildTest(unittest.TestCase):
+    """`./x next selfbuild`: stage 1 passes only on exit 0, no diagnostic and a written binary."""
+
+    def run_selfbuild(self, argv, status=0, log_text="", writes=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "selfbuild-native")
+            built = []
+
+            def fake_build(compiler, path, backend, log):
+                built.append((compiler, path, backend))
+                with open(log, "w", encoding="utf-8") as f:
+                    f.write(log_text)
+                if writes:
+                    open(path, "wb").close()
+                return status, 1.0
+
+            with mock.patch.object(gate, "SELFHOST_DIR", tmp), mock.patch.object(gate, "SELFBUILD_OUT", out), \
+                    mock.patch.object(gate, "build_stage", side_effect=fake_build), \
+                    mock.patch.object(gate.stage0, "embed_std") as embed, \
+                    mock.patch("xcli.next.current_binary", return_value=True), \
+                    contextlib.redirect_stdout(io.StringIO()) as shown:
+                code = gate.cmd_selfbuild(argv)
+            return code, built, embed.called, shown.getvalue()
+
+    def test_a_clean_build_passes(self):
+        code, built, embedded, shown = self.run_selfbuild([])
+        self.assertEqual(code, 0)
+        self.assertEqual(built[0][0], gate.STAGE0)
+        self.assertTrue(embedded)
+        self.assertIn("x next selfbuild: ok", shown)
+
+    def test_a_diagnostic_on_charmc2s_own_code_fails_even_with_exit_zero(self):
+        code, _, _, shown = self.run_selfbuild([], log_text=BORROW_ERROR)
+        self.assertEqual(code, 1)
+        self.assertIn(BORROW_ERROR, shown)
+        self.assertIn("1 diagnostic(s)", shown)
+
+    def test_a_warning_fails(self):
+        self.assertEqual(self.run_selfbuild([], log_text="warning[X0102]: unused\n")[0], 1)
+
+    def test_a_failed_exit_or_a_missing_binary_fails(self):
+        self.assertEqual(self.run_selfbuild([], status=1)[0], 1)
+        code, _, _, shown = self.run_selfbuild([], writes=False)
+        self.assertEqual(code, 1)
+        self.assertIn("no binary written", shown)
+
+    def test_prepare_only_embeds_std(self):
+        code, built, embedded, _ = self.run_selfbuild(["--prepare"])
+        self.assertEqual((code, built, embedded), (0, [], True))
 
 
 class FirstPartyTest(unittest.TestCase):

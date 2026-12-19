@@ -40,8 +40,8 @@ COMMANDS = (
     Command("test", "test [targets...]", "Run any mix of std modules, charmc/*.charmi files, unittest modules, -k/corpus names (one summary), or quick tier", INNER,
             "build",
             needs_slice=True),
-    Command("next", "next check | build | test [DIR...] | corpus [-k PAT] | lint",
-            "The new compiler, charmc2/ (build/next/charmc): check every module of it (a test build that runs nothing), build it, run the `test` blocks of source directories,\n"
+    Command("next", "next check | build | test [DIR...] | test --affected [REV] | corpus [-k PAT] | lint",
+            "The new compiler, charmc2/ (build/next/charmc): check every module of it (a test build that runs nothing), build it, run the `test` blocks of source directories (or, with --affected, of the modules a change reaches),\n"
             "run the corpus with it (pass, fail and not-yet-supported counts, changes since the last run), lint (layers, clean room)",
             INNER, "next", needs_slice=True),
     Command("golden", "golden [--fast] [-k PAT] [--dump DIR] [--update]",
@@ -61,8 +61,8 @@ COMMANDS = (
             needs_slice=True),
     Command("run", "run [--] <cmd...>", "Run any command inside PATH + idempotent charmi.slice 8G scope", INNER, "coord",
             needs_slice=True),
-    Command("bootstrap", "bootstrap [--verify]",
-            "Seed -> stage 0 -> stage 1 -> build/bin/charmc (HEAD, cached); --verify adds stages 2 and 3 and compares them", COORD,
+    Command("bootstrap", "bootstrap [--pin | --old | --verify]",
+            "Seed -> old compiler (pinned commit) -> its charmc2 -> this tree's charmi, stage 2 == stage 3 (cached); --pin makes stage 2 the pinned stage 0", COORD,
             "bootstrap", needs_slice=True),
     Command("seed-step", "seed-step [-m MSG]", "Refresh the bootstrap seed bootstrap/charmc.wasm.{gz,txt} and warm stage 1", COORD,
             "coord",

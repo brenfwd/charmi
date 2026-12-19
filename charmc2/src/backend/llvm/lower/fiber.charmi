@@ -1,9 +1,18 @@
 // backend.llvm.lower.fiber: `fiber.switch(from, to)` (10.1 `fiber`) and the routine it calls.
 //
-// Exports, each imported by name (`import backend.llvm.lower.fiber.fiber_switch`): `fiber_switch`.
+// Exports, each imported by name (`import backend.llvm.lower.fiber.fiber_switch`): `fiber_switch`,
+// `define_switch_keeping`.
 //
-// The operation is a call of `backend.abi.runtime.FIBER_SWITCH`, `void(ptr from, ptr to)` in the C
-// convention, which every object that switches defines `linkonce_odr` and hidden: a `naked`
+// The operation is a call of `backend.abi.runtime.FIBER_SWITCH_KEEPING`, `void(ptr from, ptr to)`
+// in the C convention, which the program's module defines once it holds every function
+// (`define_switch_keeping`): it reads the thread's stack limit and every activation counter of the
+// module, installs `to.limit` and zero counts when `to` is fresh, calls the switch routine, and
+// writes back what it read when this stack is resumed, so that each stack keeps its own state of
+// bounded recursion (10.3.8).  It is hidden with external linkage, so two objects that each made
+// one, from different counters, fail the link instead of keeping either.
+//
+// The switch routine, `backend.abi.runtime.FIBER_SWITCH`, `void(ptr from, ptr to)` in the C
+// convention, is defined `linkonce_odr` and hidden in every object that switches: a `naked`
 // function whose body is one inline assembly, so the linker keeps one copy and the program needs
 // nothing else.  Being a call, it clobbers what the convention lets a callee clobber; the routine
 // saves what the convention preserves (the table of 10.1) on the stack being left, stores the
@@ -14,12 +23,18 @@
 // precedent is Boost.Context's `jump_fcontext` and Go's `gogo`: a hand-written routine, as no
 // compiler can express a switch of stacks.
 
+import backend.abi.runtime.CONTEXT_FRESH
+import backend.abi.runtime.CONTEXT_LIMIT
+import backend.abi.runtime.DEPTH_PREFIX
 import backend.abi.runtime.FIBER_SWITCH
+import backend.abi.runtime.FIBER_SWITCH_KEEPING
+import backend.abi.runtime.STACK_LOW
 import backend.llvm.ir.attr
 import backend.llvm.ir.builder.Builder
 import backend.llvm.ir.ids.GlobalId
 import backend.llvm.ir.ids.Ty
 import backend.llvm.ir.ids.Value
+import backend.llvm.ir.ids.id_of
 import backend.llvm.ir.module.Attr
 import backend.llvm.ir.module.AttrIndex
 import backend.llvm.ir.module.Module
@@ -29,6 +44,7 @@ import backend.llvm.lower.state.Lower
 import base.ctx.Ctx
 import base.stop.Stop
 import cir.inst.Intrinsic
+import std.mem
 import targets.arch.Arch
 
 // x86-64, System V: `from` in `rdi`, `to` in `rsi`.  Saved: `rbp`, `rbx`, `r12`-`r15`, then
@@ -111,10 +127,10 @@ const SWITCH_AARCH64: []u8 =
 // The operands of `fiber.switch`: `from` and `to`.
 const OPERANDS: usize = 2
 
-/// `fiber.switch(from, to)`: a call of the module's switch routine.
+/// `fiber.switch(from, to)`: a call of the program's routine that keeps each stack's state.
 pub fn fiber_switch(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
-    let routine = switch_routine(ctx, &mut l.m, x.s.target.arch)?
     let fn_ty = switch_type(ctx, &mut l.m)?
+    let routine = l.m.global(ctx, FIBER_SWITCH_KEEPING, .Function(fn_ty))?
     var args: [OPERANDS]Value = [Value.Global(routine)] ** OPERANDS
     for k in 0..OPERANDS { args[k] = arg(l, ctx, x, i, k)? }
     _ = l.b.call(ctx, &mut l.m, fn_ty, Value.Global(routine), &args, None)?
@@ -168,4 +184,91 @@ fn naked_body(b: &mut Builder, ctx: &Ctx, m: &mut Module, asm_ty: Ty, asm: Value
     b.begin(ctx, entry)?
     _ = b.call(ctx, m, asm_ty, asm, &[], None)?
     b.unreachable(ctx)
+}
+
+// The bits and the alignment of an activation counter, a `u32`.
+const COUNT_BITS: u32 = 32
+const COUNT_ALIGN: u32 = 4
+// The bits of a fiber context's `fresh` word.
+const WORD_BITS: u32 = 64
+// The alignment of a word of a fiber context and of the stack limit, a pointer of the targets
+// with fibers.
+const WORD_ALIGN: u32 = 8
+
+/// Defines `FIBER_SWITCH_KEEPING` in `m`, which holds every function of the program, when one of
+/// them switches: see the module comment.
+pub fn define_switch_keeping(ctx: &Ctx, m: &mut Module, arch: Arch) Stop!void {
+    let Some(routine) = m.find_global(ctx, FIBER_SWITCH_KEEPING)? else { return Ok() }
+    if m.body(routine) is Some(_) { return Ok() }
+    defer var counters = List(GlobalId).init(ctx.alloc())
+    for k in 0..m.global_count() {
+        let g = id_of(GlobalId, k)
+        if mem.starts_with(m.name_of(g), DEPTH_PREFIX) { counters.push(g)? }
+    }
+    let switch = switch_routine(ctx, m, arch)?
+    let fn_ty = switch_type(ctx, m)?
+    let ptr = m.ptr(ctx)?
+    let low = m.global(ctx, STACK_LOW, .Variable(ptr))?
+    m.global_mut(ctx, low)?.thread_local = true
+    var b = Builder.init(ctx, m, fn_ty)?
+    let built = keeping_body(
+        &mut b,
+        ctx,
+        m,
+        Value.Global(switch),
+        Value.Global(low),
+        counters.as_slice(),
+    )
+    if built is Err(e) {
+        b.abandon()
+        return Err(e)
+    }
+    m.define(ctx, routine, b.finish(ctx)?)?
+    let info = m.global_mut(ctx, routine)?
+    info.kind = .Function(fn_ty)
+    info.hidden = true
+    Ok()
+}
+
+// The body of `FIBER_SWITCH_KEEPING`: read the state, install a fresh one for a fresh `to`, call
+// `switch`, write the state back.
+fn keeping_body(
+    b: &mut Builder,
+    ctx: &Ctx,
+    m: &mut Module,
+    switch: Value,
+    low: Value,
+    counters: []GlobalId,
+) Stop!void {
+    let (from, to) = (Value.Arg(0), Value.Arg(1))
+    let ptr = m.ptr(ctx)?
+    let i32 = m.int(ctx, COUNT_BITS)?
+    let i64 = m.int(ctx, WORD_BITS)?
+    let (start, fresh, switching) = (b.label()?, b.label()?, b.label()?)
+    b.begin(ctx, start)?
+    let limit = b.load(ctx, ptr, low, WORD_ALIGN, .NotAtomic)?
+    defer var counts = List(Value).init(ctx.alloc())
+    for g in counters { counts.push(b.load(ctx, i32, Value.Global(g), COUNT_ALIGN, .NotAtomic)?)? }
+    let fresh_at = b.offset(ctx, m, to, CONTEXT_FRESH as u64, true)?
+    let is_fresh = b.load(ctx, i64, fresh_at, WORD_ALIGN, .NotAtomic)?
+    let zero = Value.Const(m.const_int(ctx, i64, 0)?)
+    let starts = b.cmp(ctx, m, .Ne, is_fresh, zero)?
+    b.cond_br(ctx, starts, fresh, switching)?
+    b.begin(ctx, fresh)?
+    let limit_at = b.offset(ctx, m, to, CONTEXT_LIMIT as u64, true)?
+    let new_limit = b.load(ctx, ptr, limit_at, WORD_ALIGN, .NotAtomic)?
+    b.store(ctx, low, new_limit, WORD_ALIGN, .NotAtomic)?
+    let no_count = Value.Const(m.const_int(ctx, i32, 0)?)
+    for g in counters { b.store(ctx, Value.Global(g), no_count, COUNT_ALIGN, .NotAtomic)? }
+    b.br(ctx, switching)?
+    b.begin(ctx, switching)?
+    let fn_ty = switch_type(ctx, m)?
+    _ = b.call(ctx, m, fn_ty, switch, &[from, to], None)?
+    b.store(ctx, low, limit, WORD_ALIGN, .NotAtomic)?
+    for (k, g) in counters.enumerate() {
+        let count = *(counts.get(k)
+            ?? return Err(ctx.bug("llvm lower: a counter without its count")))
+        b.store(ctx, Value.Global(g), count, COUNT_ALIGN, .NotAtomic)?
+    }
+    b.ret(ctx, None)
 }

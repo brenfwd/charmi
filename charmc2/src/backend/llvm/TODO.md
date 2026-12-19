@@ -46,10 +46,14 @@ Done, in `lower/startup.charmi` (what the native back end does for them is in `l
 
 ## `fiber.switch` (specification 10.1 `fiber`)
 
-Done, in `lower/fiber.charmi`: a call of `charmi.fiber_switch`, which every object that switches defines
+Done, in `lower/fiber.charmi`: a call of `charmi.fiber_switch_keeping`, which the program's shard defines
+once it holds every function: it keeps the thread's `@recursive` stack limit and every activation counter
+across the switch, and installs `to.limit` and zero counts on a fresh start (10.3.8; the native back end's
+is `backend/lir/fiber.charmi`).  It calls `charmi.fiber_switch`, which every object that switches defines
 `linkonce_odr hidden naked`, its body one inline assembly per architecture (x86-64 saves `rbp`, `rbx`,
-`r12`-`r15`, MXCSR and the x87 control word; AArch64 `x19`-`x30` and `d8`-`d15`).  Not yet: installing
-`to.limit` as the `@recursive` stack limit on a fresh start (the native back end does not either).
+`r12`-`r15`, MXCSR and the x87 control word; AArch64 `x19`-`x30` and `d8`-`d15`).  With more than one
+shard, one shard must define the routine with every counter of the program (the routine is external
+and hidden, so two definitions fail the link rather than keep either).
 
 ## Invariants
 

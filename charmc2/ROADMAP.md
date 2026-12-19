@@ -40,7 +40,6 @@ is installed but its events are unsupported here (no result).  `-g` is for the n
 - Survey (command in "Self-host commands"): about 34 reasons remain: module-level `comptime` blocks, struct-valued consts, string
   patterns, `@from` lifts (`sema/errset/TODO.md`), embedded files / `assert_free`, views built from a value.
 - `charmc test`: `TempDir` fixtures do not work (`sema/entry/TODO.md`); the `src/base` files do not pass in full yet.
-- No `charmc fmt` command (formatting is `./x next fmt`); `charmc build` takes only `-o`, no link words (stage 1 note).
 - Every other area's gaps are in its `charmc2/src/DIR/TODO.md`.
 
 ## How to resume cold
@@ -58,8 +57,10 @@ Build and check (everything through `./x`; never run a compiler by hand):
 |---|---|
 | whole-package test build, runs nothing (~10 s cold); before every commit | `./x next check` |
 | build charmc2 with the installed compiler (stage 0) -> `build/next/charmc` | `./x next build` |
-| the `test` blocks of some directories, or all (~1 min) | `./x next test [DIR...]` |
+| a lane's tests: the test modules whose imports reach a changed file (default base `rewrite@origin`; prints each with its import chain; `--dry-run` only prints) | `./x next test --affected [REV]` |
+| the `test` blocks of some directories, or all (whole package, uncached) | `./x next test [DIR...]` |
 | corpus with charmc2 | `./x next corpus [-k PATTERN]` |
+| land lane bookmarks on `rewrite` in one merge and one gate run (culprits found by halving, the rest land; verdict in `build/next/land-verdict.json`); from an empty landing workspace, in a gate slot | `~/w19/gate-slot ./x next land BOOKMARK... [--dry-run] [--workspace DIR]` |
 | dependency table, clean room, workaround rows, patterns | `./x next lint` |
 | formatting, preflight, doc drift | `./x next fmt`, `./x preflight`, `python3 tools/doc_drift.py` (prints nothing) |
 | self-survey: roots charmc2 cannot check in its own sources (~10 min) | "Self-host commands" below |
@@ -278,12 +279,12 @@ the unwinding test over a deep call chain.  First step (after rw-dwarf): `-g` pa
 
 ## 5. `test` and package commands, `--target` and cross builds, parallel LLVM shards
 
-- `test` (`driver/test/TODO.md`): not in the CLI yet.  Order: select + build the test executable (`sema/entry`
-  gives the test table) + run + the text format the corpus expects; then JSON events; then `--affected` and
-  verdict caching (area 2e); then doc tests, `bench`, `fuzz`; then `charmc corpus`.  Precedent: rustc libtest
+- `test` (`driver/test/TODO.md`): `charmi test FILE|DIR` builds the test executable (`sema/entry` gives the test
+  table), runs it and prints the text format with failures, skips, leaks and the summary; it takes the build flags.
+  Next: JSON events; then `--affected` and verdict caching (area 2e); then doc tests, `bench`, `fuzz`; then
+  `charmc corpus`.  Precedent: rustc libtest
   harness; Go `go test` result caching (keyed by inputs); Zig `zig test`.  Verify: `tests/test` suite with the new
-  binary; the std tests under both back ends.  First step: a `test` command in `cli/run.charmi` taking the build
-  flags, running a one-test fixture.
+  binary; the std tests under both back ends.
 - Packages (`driver/pkg/TODO.md`): fetch, lock, verify, vendor.  Not started.  Precedent: Cargo lock + content
   hashes; Go modules `go.sum`.  Verify: local-git suites, tamper/moved-tag/offline failures.
 - Targets (`driver/build/TODO.md` "LLVM back end in the driver"): both back ends are x86-64 Linux; `--target`,

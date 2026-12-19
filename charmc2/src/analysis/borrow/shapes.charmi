@@ -1,7 +1,8 @@
 // analysis.borrow.shapes: what a type can hold of borrows, and the type-based rule of 4.4.
 //
 // Exports, each imported by name (`import analysis.borrow.shapes.Shapes`): `Shapes`, `Part`, `parts`, `fits`,
-// `Mark`, `holds_mark`, `counted_fits_own`, `owns_without_borrows`, `holes_match_own`.
+// `Mark`, `holds_mark`, `counted_fits_own`, `owns_without_borrows`, `holes_match_own`,
+// `writable_behind`.
 //
 // A type is seen as its parts (`parts`): what it holds by value, what its references, slices and
 // views point at, and its raw pointers.  A standard-library type marked `OWNS_POINTEE` (7.4)
@@ -284,6 +285,25 @@ pub fn owns_without_borrows(ctx: &Ctx, types: &Types, alloc: Allocator, ty: Type
     Ok(saw_owned)
 }
 
+/// Every type whose memory a store through a value of `ty` can reach, into `out`: what lies behind
+/// its exclusive references and slices, and behind a shared one whose pointee is changed through
+/// shared references (`INTERIOR_MUT`: a `Mutex`, a `Cell`), at any depth.  Memory behind any other
+/// shared reference is never written, so it holds nothing new.  False when one of the types stands
+/// for every type (a writable view, an opaque type, a long walk).
+pub fn writable_behind(
+    ctx: &Ctx,
+    types: &Types,
+    alloc: Allocator,
+    ty: TypeId,
+    out: &mut List(TypeId),
+) Stop!bool {
+    defer var reached = Reached.init(alloc)
+    walk_behind(ctx, types, alloc, ty, .Written, &mut reached)?
+    if reached.any { return Ok(false) }
+    out.extend_from_slice(reached.types.as_slice())?
+    Ok(true)
+}
+
 /// True when a value of `holder` can hold a reference/slice/view pointing into `target`'s own
 /// memory (its inline types, stopping at `SEALED_FIELDS`), using `env.implements` for `dyn` views.
 pub fn holes_match_own(
@@ -462,6 +482,60 @@ fn reached_by(
     arg: TypeId,
     out: &mut Reached,
 ) Stop!void {
+    walk_behind(ctx, types, alloc, arg, .Read, out)
+}
+
+// Which references a walk behind a value follows.
+const Through = enum {
+    /// Every reference, slice and view: what the value refers to.
+    Read,
+    /// Only those a store can go through: exclusive ones, and shared ones to `INTERIOR_MUT`
+    /// memory.
+    Written,
+}
+
+// One part's step in `walk_behind`: the type to walk next and whether it lies behind a
+// reference, `None` to skip it; `any` set when it stands for every type.
+fn behind_step(
+    ctx: &Ctx,
+    types: &Types,
+    alloc: Allocator,
+    part: Part,
+    recorded: bool,
+    through: Through,
+    out: &mut Reached,
+) Stop!?(TypeId, bool) {
+    match part {
+        .Inline(inner) => Ok(Some((inner, recorded))),
+        .Points(pointee, exclusive) => {
+            if through == .Written and
+                not exclusive and
+                not holds_mark(ctx, types, alloc, pointee, .InteriorMut)? {
+                return Ok(None)
+            }
+            Ok(Some((pointee, true)))
+        },
+        .View(_, writable) => {
+            if through == .Read or writable { out.any = true }
+            Ok(None)
+        },
+        .Unknown => {
+            out.any = true
+            Ok(None)
+        },
+        .Raw(_) => Ok(None),
+    }
+}
+
+// The types behind the references of `arg` that `through` follows, at any depth.
+fn walk_behind(
+    ctx: &Ctx,
+    types: &Types,
+    alloc: Allocator,
+    arg: TypeId,
+    through: Through,
+    out: &mut Reached,
+) Stop!void {
     defer var walk = Walk.init(alloc)
     _ = walk.push(arg)?
     // The parts of `arg` itself are its own memory, not memory it refers to: they are walked
@@ -477,16 +551,9 @@ fn reached_by(
         defer var found = List(Part).init(walk.alloc)
         parts(ctx, types, at, &mut found)?
         for part in found.as_slice() {
-            let pushed = match part {
-                .Inline(inner) => (inner, recorded),
-                .Points(pointee, _) => (pointee, true),
-                .View(_, _) | .Unknown => {
-                    out.any = true
-                    continue
-                },
-                .Raw(_) => continue,
-            }
-            if walk.push(pushed.0)? { behind.push(pushed.1)? }
+            let (next, deep) = behind_step(ctx, types, alloc, part, recorded, through, out)?
+                ?? continue
+            if walk.push(next)? { behind.push(deep)? }
         }
         if walk.exhausted() { out.any = true }
     }

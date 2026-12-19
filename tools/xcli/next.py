@@ -1,7 +1,8 @@
 """./x next: the new compiler's package (charmc2/): check, build, test, corpus and its own lint.
 
-The package is built by the installed compiler (`$CHARMC`, build/dev/charmc or the cached HEAD one: the same lookup
-as `./x check`).  Its binary is build/next/charmc.  `corpus` runs tests/run_tests.py with that binary and counts a
+The package's binary, build/next/charmc, is built by stage 0 (xcli/stage0.py: the pinned prebuilt `charmi`, else the
+old compiler); `check` and `test` use the installed compiler (`$CHARMC`, build/dev/charmc or the cached HEAD one: the
+same lookup as `./x check`).  `corpus` runs tests/run_tests.py with that binary and counts a
 case as not yet supported when the compiler says so (`charmc: not implemented: WHAT`, exit status 70: charmc2/PLAN.md
 section 1) or does not exist, as a failure for any other wrong result.  Results are kept in build/next/corpus.json so
 the next run can name the cases that started or stopped passing; build/corpus/last.log keeps the last run per case,
@@ -10,7 +11,6 @@ reason of every case that did not pass (next_reasons); `corpus --reasons [-n TOP
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -19,7 +19,7 @@ import subprocess
 import sys
 
 from xcli.build import find_fast_charmc, llvm_link_words
-from xcli import next_gate, next_reasons
+from xcli import next_affected, next_gate, next_land, next_reasons, stage0
 from xcli.common import ROOT
 
 PACKAGE = os.path.join(ROOT, "charmc2")
@@ -33,8 +33,8 @@ SOURCE_CHECKS = ("clones.py", "magic_numbers.py")  # under tools/, given the sou
 CORPUS_DIR = os.path.join(ROOT, "build", "corpus")
 REASONS = os.path.join(OUT_DIR, "corpus.jsonl")  # one JSON reason per case that did not pass (next_reasons)
 LAST_LOG = os.path.join(CORPUS_DIR, "last.log")  # one `verdict<TAB>case` line per case of the last run
-USAGE = ("usage: ./x next check | build | test [DIR...] | corpus [-k PATTERN]... [-j N] [--diff OLDLOG] | corpus --reasons [-n TOP] | lint | "
-         "fmt [--write] | gate [--push] | selfhost [--backend native|llvm]")
+USAGE = ("usage: ./x next check | build | test [DIR...] | test --affected [REV] [--dry-run] | corpus [-k PATTERN]... [-j N] [--diff OLDLOG] | corpus --reasons [-n TOP] | lint | "
+         "fmt [--write] | gate [--push] | selfhost [--backend native|llvm] | selfbuild [--prepare] | land BOOKMARK... [--dry-run] [--workspace DIR]")
 
 ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
 TEST_BLOCK = re.compile(r'^\s*test\s+"', re.MULTILINE)
@@ -46,23 +46,9 @@ PASS, FAIL, NOT_YET = "pass", "fail", "not yet supported"
 DEFAULT_TOP = 30  # rows of `corpus --reasons`
 
 
-def std_stamp() -> str:
-    """The hash of this checkout's `std/` tree: charmc2 embeds a copy of it, which its build step makes again when
-    this value (`CHARMC2_STD_STAMP`, named in charmc2/charmi.toml) changes."""
-    digest = hashlib.sha256()
-    for dirpath, dirnames, filenames in os.walk(os.path.join(ROOT, "std")):
-        dirnames.sort()
-        for name in sorted(filenames):
-            path = os.path.join(dirpath, name)
-            digest.update(os.path.relpath(path, ROOT).encode() + b"\0")
-            with open(path, "rb") as f:
-                digest.update(hashlib.sha256(f.read()).digest())
-    return digest.hexdigest()
-
-
 def own_std_env() -> dict[str, str]:
     """The environment in which the installed compiler reads this checkout's `std/`, not its own copy."""
-    return {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std"), "CHARMC2_STD_STAMP": std_stamp()}
+    return {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std"), "CHARMC2_STD_STAMP": stage0.std_stamp(ROOT)}
 
 
 def run(argv: list[str], cwd: str = ROOT, env: dict[str, str] | None = None) -> int:
@@ -97,12 +83,20 @@ def cmd_check(argv: list[str]) -> int:
     return status
 
 
+def build_binary(argv: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Stage 0 (xcli/stage0.py) builds build/next/charmc, `argv` passed on; its output is captured."""
+    compiler = stage0.for_next()
+    print(f"x next: stage 0 is {compiler.origin} ({compiler.path})", file=sys.stderr)
+    if compiler.kind == stage0.CHARMI:
+        stage0.embed_std(PACKAGE, os.path.join(ROOT, "std"))
+    os.makedirs(OUT_DIR, exist_ok=True)
+    return subprocess.run([*stage0.build_argv(compiler, BINARY), *argv], cwd=PACKAGE, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+
+
 def cmd_build(argv: list[str]) -> int:
     """Builds build/next/charmc and says so: a compile error fails the build and is followed by a verdict line."""
-    os.makedirs(OUT_DIR, exist_ok=True)
-    step = [find_fast_charmc(), "build", "--bin", "charmc", "-o", BINARY, *llvm_link_words(), *argv]
-    job = subprocess.run(step, cwd=PACKAGE, env=own_std_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         text=True, check=False)
+    job = build_binary(argv, own_std_env())
     sys.stdout.write(job.stdout)
     # an error line fails the build even when the compiler exits 0 for it
     if job.returncode or ERROR_LINE.search(job.stdout):
@@ -138,17 +132,57 @@ def read_text(path: str) -> str:
         return f.read()
 
 
+def parse_affected(argv: list[str]) -> tuple[str, bool]:
+    """`--affected [REV] [--dry-run]`: the base revision (default rewrite@origin) and whether to only print."""
+    rest = [a for a in argv[1:] if a != "--dry-run"]
+    if len(rest) > 1 or any(a.startswith("-") for a in rest):
+        sys.exit(f"x next test: unexpected {rest[-1]!r}\n{USAGE}")
+    return (rest[0] if rest else next_affected.DEFAULT_BASE), "--dry-run" in argv
+
+
+def affected_tests(base: str) -> list[str] | None:
+    """The test modules (repository-relative paths) a change since `base` reaches, after printing what was selected and why;
+    None when the change reaches every module (run the whole package)."""
+    graph = next_affected.build_graph(ROOT)
+    changed = next_affected.changed_files(ROOT, base)
+    selection = next_affected.select(graph, changed)
+    print("\n".join(next_affected.report(selection, changed, len(graph.tests))), flush=True)
+    if selection.everything:
+        return None
+    return selection.tests
+
+
+def whole_package_test(extra: list[str]) -> int:
+    """One test executable for the whole package (`extra`: e.g. `--filter` words choosing the tests it runs).
+    The old compiler's whole-package test cache misses edits to `@embed_file` fixtures and replays stale
+    results; per-file runs are correct.  The old compiler is stage 0 only and is being retired, so this run
+    skips its cache rather than fixing it.  Goes with the old compiler at cutover."""
+    os.environ["CHARMI_NO_CACHE"] = "1"
+    return run([find_fast_charmc(), "test", *llvm_link_words(), *extra], cwd=PACKAGE)
+
+
 def cmd_test(argv: list[str]) -> int:
+    if argv and argv[0] == "--affected":
+        base, dry_run = parse_affected(argv)
+        files = affected_tests(base)
+        if dry_run:
+            return 0
+        if files is None:
+            return whole_package_test([])
+        if not files:
+            print("x next test --affected: nothing to run (no test module imports a changed file)")
+            return 0
+        if len(files) <= next_affected.PER_FILE_MAX:
+            return run([find_fast_charmc(), "test", *llvm_link_words(), *(os.path.join(ROOT, f) for f in files)],
+                       cwd=PACKAGE)
+        print(f"x next test --affected: more than {next_affected.PER_FILE_MAX} modules: one whole-package build, "
+              "running only their tests", flush=True)
+        return whole_package_test([w for f in files for w in ("--filter", next_affected.module_filter(f))])
+    if not argv:
+        return whole_package_test([])
     charmc = find_fast_charmc()
     # backend/llvm calls LLVM through std.llvm, which links it statically (tools/llvm_config.py).
     llvm = llvm_link_words()
-    if not argv:
-        # The old compiler's whole-package test cache misses edits to `@embed_file` fixtures and
-        # replays stale results; per-file runs are correct.  The old compiler is stage 0 only and is
-        # being retired, so this run skips its cache rather than fixing it.  Goes with the old
-        # compiler at cutover.
-        os.environ["CHARMI_NO_CACHE"] = "1"
-        return run([charmc, "test", *llvm], cwd=PACKAGE)
     files = [f for d in argv for f in test_files(source_dir(d))]
     if not files:
         print("0 tests (no `test` block in " + ", ".join(argv) + ")")
@@ -174,10 +208,8 @@ def current_binary() -> bool:
     if binary_is_current():
         return True
     env = {k: v for k, v in own_std_env().items() if k != "CHARMI_NO_CACHE"}
-    step = [find_fast_charmc(), "build", "--bin", "charmc", "-o", BINARY, *llvm_link_words()]
-    os.makedirs(OUT_DIR, exist_ok=True)
-    job = subprocess.run(step, cwd=PACKAGE, env=env, capture_output=True, text=True, check=False)
-    return not (job.returncode or ERROR_LINE.search(job.stdout + job.stderr)) and os.path.exists(BINARY)
+    job = build_binary([], env)
+    return not (job.returncode or ERROR_LINE.search(job.stdout)) and os.path.exists(BINARY)
 
 
 def fmt_compiler() -> str:
@@ -410,7 +442,9 @@ def cmd_corpus(argv: list[str]) -> int:
 
 
 COMMANDS = {"check": cmd_check, "build": cmd_build, "test": cmd_test, "corpus": cmd_corpus, "lint": cmd_lint, "fmt": cmd_fmt,
-            "gate": next_gate.cmd_gate, "selfhost": next_gate.cmd_selfhost}
+            "gate": next_gate.cmd_gate, "selfhost": next_gate.cmd_selfhost,
+            "selfbuild": next_gate.cmd_selfbuild,
+            "land": lambda argv: next_land.main(argv, ROOT)}
 
 
 def main(cmd: str, argv: list[str]) -> int:

@@ -1,0 +1,84 @@
+// backend.lir.fiber: the program's routine behind `fiber.switch` (specification 10.1 `fiber`,
+// 10.3.8), which keeps each stack's state of bounded recursion.
+//
+// Exports, each imported by name (`import backend.lir.fiber.switch_keeping`): `switch_keeping`.
+//
+// `fiber.switch(from, to)` is a call of `backend.abi.runtime.FIBER_SWITCH_KEEPING`.  The routine
+// reads the thread's stack limit and every activation counter of the program into registers,
+// which the `ctx_switch` keeps on the stack being left.  When `to` is fresh, it first installs
+// `to.limit` as the limit and zeroes every counter, so the new stack starts with its own state.
+// When something switches back, the `ctx_switch` completes and the routine writes back what it
+// read: the resumed stack has its own limit and counts again.  The counters are the program's,
+// which only the emitter of the whole program knows, so the routine is made with the program's
+// object (`driver.build.object`), not with the function that switches.
+
+import backend.abi.runtime
+import backend.lir.builder.Builder
+import backend.lir.function.Function
+import backend.lir.inst.Addr
+import backend.lir.inst.Class
+import backend.lir.inst.Operand
+import backend.lir.inst.SymbolId
+import backend.lir.inst.VReg
+import base.ctx.Ctx
+import base.stop.Stop
+import base.sym.Sym
+
+/// The routine `runtime.FIBER_SWITCH_KEEPING(from, to)` of a program whose `@recursive`
+/// functions count their activations in the thread-locals `counters` (`runtime.DEPTH_PREFIX`).
+pub fn switch_keeping(ctx: &Ctx, counters: []Sym) Stop!Function {
+    var b = Builder.init(ctx, ctx.symbols.intern(runtime.FIBER_SWITCH_KEEPING)?, .C, .I64)
+    if fill(ctx, &mut b, counters) is Err(stop) {
+        b.discard()
+        return Err(stop)
+    }
+    b.finish()
+}
+
+// The body, one block (LIR values do not cross blocks): read the state, install a fresh one when
+// `to` is fresh (selects, not a branch), switch, write the state back.
+fn fill(ctx: &Ctx, b: &mut Builder, counters: []Sym) Stop!void {
+    b.begin(b.block()?)?
+    let from = b.param(.I64, .Int(0))?
+    let to = b.param(.I64, .Int(1))?
+    let low = b.symbol(ctx.symbols.intern(runtime.STACK_LOW)?, .Program)?
+    var symbols = List(SymbolId).init(ctx.alloc())
+    defer symbols.deinit()
+    for counter in counters { symbols.push(b.symbol(counter, .Program)?)? }
+    let limit = word(b, low, .I64)?
+    var counts = List(VReg).init(ctx.alloc())
+    defer counts.deinit()
+    for symbol in symbols.as_slice() { counts.push(word(b, symbol, .I32)?)? }
+    let is_fresh = b.load(.I64, .I64, .Zero, Addr.at(.Reg(to), runtime.CONTEXT_FRESH))?
+    let to_limit = b.load(.I64, .I64, .Zero, Addr.at(.Reg(to), runtime.CONTEXT_LIMIT))?
+    let start_limit = b.select(.Ne, is_fresh, .Imm(0), to_limit, limit)?
+    set_word(b, low, .I64, .Reg(start_limit))?
+    let no_count = b.iconst(.I32, 0)?
+    for (k, symbol) in symbols.as_slice().enumerate() {
+        let start_count = b.select(.Ne, is_fresh, .Imm(0), no_count, count_at(ctx, &counts, k)?)?
+        set_word(b, symbol, .I32, .Reg(start_count))?
+    }
+    b.ctx_switch(from, to)?
+    set_word(b, low, .I64, .Reg(limit))?
+    for (k, symbol) in symbols.as_slice().enumerate() {
+        set_word(b, symbol, .I32, .Reg(count_at(ctx, &counts, k)?))?
+    }
+    b.ret(&[])
+}
+
+// The count read from the `k`th counter.
+fn count_at(ctx: &Ctx, counts: &List(VReg), k: usize) Stop!VReg {
+    Ok(*(counts.get(k) ?? return Err(ctx.bug("lir.fiber: a counter without its count"))))
+}
+
+// The thread-local word `symbol`, of class `class`.
+fn word(b: &mut Builder, symbol: SymbolId, class: Class) Stop!VReg {
+    let at = b.tls_addr(symbol, 0)?
+    b.load(class, class, .Zero, Addr.at(.Reg(at), 0))
+}
+
+// Writes `value` into the thread-local word `symbol`, of class `class`.
+fn set_word(b: &mut Builder, symbol: SymbolId, class: Class, value: Operand) Stop!void {
+    let at = b.tls_addr(symbol, 0)?
+    b.store(class, Addr.at(.Reg(at), 0), value)
+}

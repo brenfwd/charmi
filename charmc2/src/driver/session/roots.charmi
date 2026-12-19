@@ -1,7 +1,7 @@
 // driver.session.roots: asking the roots of a check, in parallel.
 //
-// Exports, each imported by name (`import driver.session.roots.run_roots`): `run_roots`, `run_consts`,
-// `run_entry`.
+// Exports, each imported by name (`import driver.session.roots.run_roots`): `run_roots`,
+// `run_consts_and_roots`, `run_entry`.
 //
 // One job per root, each with its own `Db` (a compute function never hands its `get`s to jobs it
 // spawns, so a root's job is where its reads are recorded).  A root asks its item's `body`, which
@@ -37,44 +37,40 @@ pub fn run_roots(
     @noescape base: &Base,
     roots: []Item,
 ) Stop!void {
-    run_items(pool, engine, host, base, roots, false)
+    run_consts_and_roots(pool, engine, host, base, &[], roots)
 }
 
-/// Asks every constant root's `const_value` on `pool`, one job each.
-pub fn run_consts(
+/// Asks every constant root's `const_value` and every root's `body` on `pool`, one job each, in
+/// one pass: a constant's evaluation checks the bodies it calls one after the other, so the roots
+/// are checked beside it rather than after it.  The serial pass asks the constants first.
+pub fn run_consts_and_roots(
     pool: &mut Pool,
     @noescape engine: &Engine(Host),
     @noescape host: &Host,
     @noescape base: &Base,
+    consts: []Item,
     roots: []Item,
-) Stop!void {
-    run_items(pool, engine, host, base, roots, true)
-}
-
-fn run_items(
-    pool: &mut Pool,
-    @noescape engine: &Engine(Host),
-    @noescape host: &Host,
-    @noescape base: &Base,
-    roots: []Item,
-    is_const: bool,
 ) Stop!void {
     let stopped = Atomic(bool).init(false)
     // The jobs share the flag, not the base (whose scratch memory is the session thread's).
     let cancel = &base.cancel
-    let ran = pool.run(void, fn |engine, host, cancel, roots, is_const, &stopped| (
+    let ran = pool.run(void, fn |engine, host, cancel, consts, roots, &stopped| (
         job: &Job,
     ) Stop!void {
-        job.scope(fn |engine, host, cancel, roots, is_const, &stopped| (s) Stop!void {
-            for root in roots {
-                s.spawn(fn |engine, host, cancel, root, is_const, &stopped| (job: &Job) Stop!void {
-                    let asked = ask_item(engine, host, job, root, is_const)
-                    if asked is Err(stop) and is_real(stop) {
-                        stopped.store(true, .Release)
-                        cancel.store(true, .Release)
-                    }
-                    asked
-                })?
+        job.scope(fn |engine, host, cancel, consts, roots, &stopped| (s) Stop!void {
+            for (items, is_const) in [(consts, true), (roots, false)] {
+                for root in items {
+                    s.spawn(fn |engine, host, cancel, root, is_const, &stopped| (
+                        job: &Job,
+                    ) Stop!void {
+                        let asked = ask_item(engine, host, job, root, is_const)
+                        if asked is Err(stop) and is_real(stop) {
+                            stopped.store(true, .Release)
+                            cancel.store(true, .Release)
+                        }
+                        asked
+                    })?
+                }
             }
             Ok()
         })
@@ -86,8 +82,9 @@ fn run_items(
     // stop with `Exhausted` may have been cancelled first.  Asked again one after the other, with
     // no cancel, the roots stop at the first that stops for real, whatever the schedule was.
     base.rearm()
-    let serial = pool.run(void, fn |engine, host, roots, is_const| (job: &Job) Stop!void {
-        for root in roots { ask_item(engine, host, job, root, is_const)? }
+    let serial = pool.run(void, fn |engine, host, consts, roots| (job: &Job) Stop!void {
+        for root in consts { ask_item(engine, host, job, root, true)? }
+        for root in roots { ask_item(engine, host, job, root, false)? }
         Ok()
     })
     // The session ends cancelled, as after the parallel pass's stop.

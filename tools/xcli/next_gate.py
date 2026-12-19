@@ -16,7 +16,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from xcli.build import llvm_lld_words
+from xcli import stage0
 from xcli.common import ROOT
 
 BRANCH = "rewrite"  # the integration branch every lane lands on
@@ -34,6 +34,10 @@ GATE_LINE = re.compile(
     r" WARM=(\d+) SELFHOST=(\d+)$", re.MULTILINE)
 GATE_USAGE = "usage: ./x next gate [--push]"
 SELFHOST_USAGE = "usage: ./x next selfhost [--backend native|llvm]"
+SELFBUILD_USAGE = "usage: ./x next selfbuild [--prepare]"
+SELFBUILD_OUT = os.path.join(SELFHOST_DIR, "selfbuild-native")
+# Any diagnostic fails the self-build: charmc2's own code must compile clean under charmc2.
+DIAGNOSTIC_LINE = re.compile(r"^(?:error|warning)(?:\[\w+\])?: ", re.MULTILINE)
 
 
 def parse_test_counts(text: str) -> tuple[int, int, int]:
@@ -193,11 +197,13 @@ def sha256(path: str) -> str:
 
 
 def build_stage(compiler: str, out: str, backend: str, log: str) -> tuple[int, float]:
-    """`compiler build src/main.charmi -o out` in charmc2/ under `./x q -t`, linking LLVM (`llvm_lld_words`);
-    (exit status, seconds)."""
-    argv = x("q", "-t", str(SELFHOST_TIMEOUT), "--", compiler, "build", "src/main.charmi", "-o", out,
-             "--backend", backend, *llvm_lld_words(), "--link-arg=--threads=1")
-    env = {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std")}
+    """`compiler build src/main.charmi -o out` in charmc2/ under `./x q -t`, linking LLVM (`stage0.build_argv`);
+    (exit status, seconds).  The build cache is off: its key is the compiler's bytes, so once stage 2 equals stage 1
+    a cached stage 3 would replay stage 2's output and make stage 2 == stage 3 hold without compiling anything."""
+    stage0.embed_std(PACKAGE, os.path.join(ROOT, "std"))
+    argv = x("q", "-t", str(SELFHOST_TIMEOUT), "--",
+             *stage0.build_argv(stage0.Stage0(compiler, stage0.CHARMI, ""), out, backend))
+    env = {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std"), "CHARMI_NO_CACHE": "1"}
     began = time.monotonic()
     with open(log, "w", encoding="utf-8") as f:
         status = subprocess.run(argv, cwd=PACKAGE, env=env, stdout=f, stderr=subprocess.STDOUT, check=False).returncode
@@ -228,10 +234,56 @@ def cmd_selfhost(argv: list[str]) -> int:
     if not xnext.current_binary():
         print("x next selfhost: build/next/charmc could not be built (run `./x next build`)", file=sys.stderr)
         return 1
+    return selfhost(STAGE0, SELFHOST_DIR, backend)
+
+
+def cmd_selfbuild(argv: list[str]) -> int:
+    """Stage 1 alone: this tree's charmc2 (build/next/charmc, made current first) builds charmc2, uncached, and
+    passes only when the build exits 0, prints no diagnostic and writes its binary.  `--prepare` only makes
+    build/next/charmc current and target/embedded-std this tree's std, so a later self-build running beside
+    other builds of the package does not rewrite that directory under them."""
+    if argv not in ([], ["--prepare"]):
+        sys.exit(SELFBUILD_USAGE)
+    from xcli import next as xnext  # next imports this module: not at the top
+
+    if not xnext.current_binary():
+        print("x next selfbuild: build/next/charmc could not be built (run `./x next build`)", file=sys.stderr)
+        return 1
+    stage0.embed_std(PACKAGE, os.path.join(ROOT, "std"))
+    if argv:
+        return 0
     os.makedirs(SELFHOST_DIR, exist_ok=True)
-    compiler, built = STAGE0, []
+    if os.path.exists(SELFBUILD_OUT):
+        os.remove(SELFBUILD_OUT)  # a binary left by an earlier run must not pass for this one's
+    log = SELFBUILD_OUT + ".log"
+    status, seconds = build_stage(STAGE0, SELFBUILD_OUT, "native", log)
+    with open(log, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    sys.stdout.write(text)
+    verdict = selfbuild_verdict(status, text, os.path.exists(SELFBUILD_OUT))
+    print(f"x next selfbuild: {verdict or 'ok'} ({seconds:.0f} s; log {os.path.relpath(log, ROOT)})")
+    return 1 if verdict else 0
+
+
+def selfbuild_verdict(status: int, log_text: str, built: bool) -> str:
+    """Why a self-build failed ("" when it passed)."""
+    if status:
+        return f"FAILED (exit {status})"
+    diagnostics = len(DIAGNOSTIC_LINE.findall(log_text))
+    if diagnostics:
+        return f"FAILED ({diagnostics} diagnostic(s) on charmc2's own code)"
+    if not built:
+        return "FAILED (no binary written: link failure?)"
+    return ""
+
+
+def selfhost(first: str, directory: str, backend: str) -> int:
+    """`first` builds this tree's charmc2 (stage 1), which builds itself (stage 2), which builds itself again
+    (stage 3), into `directory`; 0 when stages 2 and 3 are byte-identical."""
+    os.makedirs(directory, exist_ok=True)
+    compiler, built = first, []
     for n in (1, 2, 3):
-        out = os.path.join(SELFHOST_DIR, f"stage{n}-{backend}")
+        out = os.path.join(directory, f"stage{n}-{backend}")
         status, seconds = build_stage(compiler, out, backend, out + ".log")
         if status != 0 or not os.path.exists(out):
             print(f"stage{n}: FAILED (exit {status}, {seconds:.0f} s); log {os.path.relpath(out, ROOT)}.log")
@@ -239,9 +291,9 @@ def cmd_selfhost(argv: list[str]) -> int:
         print(f"stage{n}: {os.path.getsize(out)} bytes, {seconds:.0f} s, sha256 {sha256(out)}")
         built.append(out)
         compiler = out
-    first, second = built[1], built[2]
-    if sha256(first) == sha256(second):
+    stage2, stage3 = built[1], built[2]
+    if sha256(stage2) == sha256(stage3):
         print(f"stage2 == stage3 ({backend}): identical")
         return 0
-    print(f"stage2 != stage3 ({backend}): first difference at byte {first_difference(first, second)}")
+    print(f"stage2 != stage3 ({backend}): first difference at byte {first_difference(stage2, stage3)}")
     return 1

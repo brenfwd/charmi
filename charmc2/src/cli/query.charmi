@@ -1,6 +1,6 @@
 // cli.query: the command `charmi query members|deps|rdeps|why|affected [--json]`.
 //
-// Exports, each imported by name (`import cli.query.QueryCommand`): `QueryCommand`, `QueryVerb`, `run_query`,
+// Exports, each imported by name (`import cli.query.QueryCommand`): `QueryCommand`, `QueryVerb`, `QueryPackage`, `QueryRevision`, `run_query`,
 // `query_in`, `query_text`, `Graph`.
 //
 // The workspace's package graph (docs/tooling.md, "The other commands"): its nodes are the members, an
@@ -11,8 +11,11 @@
 // `git diff`) and everything that depends on them.  Status 1 when nothing answers `why` or an
 // argument names no member.
 
-import cli.package_dir.find_roots
+import cli.files_test.put
+import cli.files_test.subdir
+import cli.package_dir.here_of
 import cli.package_dir.open_root
+import cli.package_dir.roots_of
 import project.load.join
 import project.manifest.Manifest
 import project.workspace.Opened
@@ -224,10 +227,7 @@ fn collect_needs(manifest: &Manifest, names: [][]u8, out: &mut List(usize)) Allo
 
 /// Runs `charmi query` from the current directory; the exit status.
 pub fn run_query(env: &Env, command: &QueryCommand) u8 {
-    let Ok(here) = env.current_dir(env.allocator()) else {
-        env.eprintln("error: cannot read the current directory")
-        return FAILED
-    }
+    let Some(here) = here_of(env) else { return FAILED }
     defer here.deinit()
     query_in(env, here.as_slice(), command)
 }
@@ -244,12 +244,7 @@ pub fn query_in(env: &Env, start: []u8, command: &QueryCommand) u8 {
 /// The answer of `charmi query` run from `start`, appended to `out`; the exit status.
 pub fn query_text(env: &Env, start: []u8, command: &QueryCommand, out: &mut List(u8)) u8 {
     let alloc = env.allocator()
-    let Some(roots) = find_roots(env.fs(), alloc, start) else {
-        env.eprintln(
-            "error: `charmi query` works on a package, and there is no charmi.toml here or above",
-        )
-        return FAILED
-    }
+    let Some(roots) = roots_of(env, start, "query") else { return FAILED }
     defer roots.deinit()
     var files = Files.init(alloc, Anchors.init(alloc))
     defer files.deinit()
@@ -469,7 +464,8 @@ fn names_of(graph: &Graph, seen: []usize, out: &mut List(u8)) !void {
     Ok()
 }
 
-test "deps and rdeps are transitive and keep to the members" (alloc: Allocator) {
+// Runs `check` on the graph of the sample workspace.
+fn on_sample(comptime F: type, alloc: Allocator, check: F) !void {
     var disk = MemLoader.init(alloc)
     defer disk.deinit()
     var files = Files.init(alloc, Anchors.init(alloc))
@@ -477,102 +473,86 @@ test "deps and rdeps are transitive and keep to the members" (alloc: Allocator) 
     let opened = open_sample(alloc, &mut disk, &mut files)?
     defer opened.deinit()
     defer let graph = Graph.from_workspace(alloc, &opened)?
-    let app = graph.find("app") ?? return Err(testing.fail("app"))
-    let util = graph.find("util") ?? return Err(testing.fail("util"))
-    defer let down = graph.reach(alloc, app, true)?
-    defer var text = List(u8).init(alloc)
-    names_of(&graph, down.as_slice(), &mut text)?
-    testing.expect_eq([]u8, "lib util ", text.as_slice())?
-    defer let up = graph.reach(alloc, util, false)?
-    defer var users = List(u8).init(alloc)
-    names_of(&graph, up.as_slice(), &mut users)?
-    testing.expect_eq([]u8, "app lib tool ", users.as_slice())?
+    check(alloc, &graph)?
+    Ok()
+}
+
+test "deps and rdeps are transitive and keep to the members" (alloc: Allocator) {
+    on_sample(alloc, fn (alloc: Allocator, graph: &Graph) !void {
+        let app = graph.find("app") ?? return Err(testing.fail("app"))
+        let util = graph.find("util") ?? return Err(testing.fail("util"))
+        defer let down = graph.reach(alloc, app, true)?
+        defer var text = List(u8).init(alloc)
+        names_of(graph, down.as_slice(), &mut text)?
+        testing.expect_eq([]u8, "lib util ", text.as_slice())?
+        defer let up = graph.reach(alloc, util, false)?
+        defer var users = List(u8).init(alloc)
+        names_of(graph, up.as_slice(), &mut users)?
+        testing.expect_eq([]u8, "app lib tool ", users.as_slice())?
+    })?
 }
 
 test "why is the shortest chain, empty when nothing connects" (alloc: Allocator) {
-    var disk = MemLoader.init(alloc)
-    defer disk.deinit()
-    var files = Files.init(alloc, Anchors.init(alloc))
-    defer files.deinit()
-    let opened = open_sample(alloc, &mut disk, &mut files)?
-    defer opened.deinit()
-    defer let graph = Graph.from_workspace(alloc, &opened)?
-    let app = graph.find("app") ?? return Err(testing.fail("app"))
-    let util = graph.find("util") ?? return Err(testing.fail("util"))
-    let alone = graph.find("alone") ?? return Err(testing.fail("alone"))
-    defer let chain = graph.chain(alloc, app, util)?
-    testing.expect_eq(3usize, chain.len())?
-    let middle = *(chain.get(1) ?? return Err(testing.fail("short chain")))
-    testing.expect_eq([]u8, "lib", graph.name_of(middle))?
-    defer let none = graph.chain(alloc, app, alone)?
-    testing.expect_eq(0usize, none.len())?
+    on_sample(alloc, fn (alloc: Allocator, graph: &Graph) !void {
+        let app = graph.find("app") ?? return Err(testing.fail("app"))
+        let util = graph.find("util") ?? return Err(testing.fail("util"))
+        let alone = graph.find("alone") ?? return Err(testing.fail("alone"))
+        defer let chain = graph.chain(alloc, app, util)?
+        testing.expect_eq(3usize, chain.len())?
+        let middle = *(chain.get(1) ?? return Err(testing.fail("short chain")))
+        testing.expect_eq([]u8, "lib", graph.name_of(middle))?
+        defer let none = graph.chain(alloc, app, alone)?
+        testing.expect_eq(0usize, none.len())?
+    })?
 }
 
 test "a changed file belongs to the deepest member holding it" (alloc: Allocator) {
-    var disk = MemLoader.init(alloc)
-    defer disk.deinit()
-    var files = Files.init(alloc, Anchors.init(alloc))
-    defer files.deinit()
-    let opened = open_sample(alloc, &mut disk, &mut files)?
-    defer opened.deinit()
-    defer let graph = Graph.from_workspace(alloc, &opened)?
-    let util = graph.find("util") ?? return Err(testing.fail("util"))
-    testing.expect_eq(Some(util), member_of(&graph, "crates/util/src/main.charmi"))?
-    testing.expect(member_of(&graph, "README.md") is None)?
-    testing.expect(member_of(&graph, "crates/utility/x") is None)?
+    on_sample(alloc, fn (_: Allocator, graph: &Graph) !void {
+        let util = graph.find("util") ?? return Err(testing.fail("util"))
+        testing.expect_eq(Some(util), member_of(graph, "crates/util/src/main.charmi"))?
+        testing.expect(member_of(graph, "README.md") is None)?
+        testing.expect(member_of(graph, "crates/utility/x") is None)?
+    })?
+}
+// Fails the test unless `verb` (as JSON when `as_json`) run from `start` has the status `status` and prints `want`.
+fn expect_answer(
+    env: &Env,
+    start: []u8,
+    verb: QueryVerb,
+    as_json: bool,
+    status: u8,
+    want: []u8,
+) !void {
+    defer var out = List(u8).init(env.allocator())
+    let command = QueryCommand { json: as_json, verb }
+    testing.expect_eq(status, query_text(env, start, &command, &mut out))?
+    testing.expect_eq([]u8, want, out.as_slice())?
 }
 
 test "query on a real workspace names its members, and affected follows git" (
     env: &Env,
     dir: TempDir,
 ) {
-    let alloc = env.allocator()
-    defer let util = dir.join(alloc, "util")?
-    env.fs().create_dir_all(util.as_slice())?
-    defer let app = dir.join(alloc, "app")?
-    env.fs().create_dir_all(app.as_slice())?
-    defer let root = dir.join(alloc, "charmi.toml")?
-    env.fs().write_file(root.as_slice(), "[workspace]\nmembers = [\"app\", \"util\"]\n")?
-    defer let app_toml = dir.join(alloc, "app/charmi.toml")?
-    env
-        .fs()
-        .write_file(
-            app_toml.as_slice(),
-            "[package]\nname = \"app\"\n[dependencies]\nutil = { path = \"../util\" }\n",
-        )?
-    defer let util_toml = dir.join(alloc, "util/charmi.toml")?
-    env.fs().write_file(util_toml.as_slice(), "[package]\nname = \"util\"\n")?
-    defer var out = List(u8).init(alloc)
-    let members = QueryCommand { json: true, verb: QueryVerb.Members }
-    testing.expect_eq(OK, query_text(env, app.as_slice(), &members, &mut out))?
-    testing.expect_eq([]u8, "[\"app\",\"util\"]\n", out.as_slice())?
-    out.clear()
-    let deps = QueryCommand { json: false, verb: QueryVerb.Deps(QueryPackage { name: None }) }
-    testing.expect_eq(OK, query_text(env, app.as_slice(), &deps, &mut out))?
-    testing.expect_eq([]u8, "util\n", out.as_slice())?
-    out.clear()
-    let why = QueryCommand { json: false, verb: QueryVerb.Why(QueryPackage { name: Some("util") }) }
-    testing.expect_eq(OK, query_text(env, app.as_slice(), &why, &mut out))?
-    testing.expect_eq([]u8, "app\nutil\n", out.as_slice())?
+    defer let root = put(env, &dir, "charmi.toml", "[workspace]\nmembers = [\"app\", \"util\"]\n")?
+    let uses_util = "[package]\nname = \"app\"\n[dependencies]\nutil = { path = \"../util\" }\n"
+    defer let app_toml = put(env, &dir, "app/charmi.toml", uses_util)?
+    defer let util_toml = put(env, &dir, "util/charmi.toml", "[package]\nname = \"util\"\n")?
+    defer let app = subdir(env, &dir, "app")?
+    let here = app.as_slice()
+    let util_of_app = QueryPackage { name: Some("util") }
+    expect_answer(env, here, QueryVerb.Members, true, OK, "[\"app\",\"util\"]\n")?
+    expect_answer(env, here, QueryVerb.Deps(QueryPackage { name: None }), false, OK, "util\n")?
+    expect_answer(env, here, QueryVerb.Why(util_of_app), false, OK, "app\nutil\n")?
     // after a commit, a change in util reaches app through the edge
     git(env, dir.path(), &["init", "-q"])?
     git(env, dir.path(), &["add", "-A"])?
     git(env, dir.path(), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"])?
-    let clean = QueryCommand { json: false, verb: QueryVerb.Affected(QueryRevision { rev: None }) }
-    out.clear()
-    testing.expect_eq(OK, query_text(env, app.as_slice(), &clean, &mut out))?
-    testing.expect_eq([]u8, "", out.as_slice())?
+    let since_head = QueryVerb.Affected(QueryRevision { rev: None })
+    expect_answer(env, here, since_head, false, OK, "")?
     env.fs().write_file(util_toml.as_slice(), "[package]\nname = \"util\"\nversion = \"0.2.0\"\n")?
-    testing.expect_eq(OK, query_text(env, app.as_slice(), &clean, &mut out))?
-    testing.expect_eq([]u8, "app\nutil\n", out.as_slice())?
-    let nope = QueryCommand {
-        json: false,
-        verb: QueryVerb.Rdeps(QueryPackage { name: Some("nope") })
-    }
-    testing.expect_eq(FAILED, query_in(env, app.as_slice(), &nope))?
-    let bad_rev = QueryCommand {
-        json: false,
-        verb: QueryVerb.Affected(QueryRevision { rev: Some("--output=x") })
-    }
-    testing.expect_eq(FAILED, query_in(env, app.as_slice(), &bad_rev))?
+    expect_answer(env, here, since_head, false, OK, "app\nutil\n")?
+    let unknown = QueryVerb.Rdeps(QueryPackage { name: Some("nope") })
+    expect_answer(env, here, unknown, false, FAILED, "")?
+    let option = QueryVerb.Affected(QueryRevision { rev: Some("--output=x") })
+    expect_answer(env, here, option, false, FAILED, "")?
 }
