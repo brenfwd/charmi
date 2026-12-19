@@ -1,12 +1,14 @@
 // sema.macro.splice: how a value becomes the text of code (6.4 "splicing").
 //
 // Exports, each imported by name (`import sema.macro.splice.push_operand`): `push_operand`,
-// `push_str_literal`, `push_literal`, `float_literal`, `push_spaced`, `is_text_type`, `is_atomic`.
+// `push_str_literal`, `push_literal`, `float_literal`, `push_spaced`, `is_text_type`, `binding_of`,
+// `left_of`, `right_of`, `after_token`, `OPERAND`.
 //
-// A code value is spliced as its text.  An expression that is more than one operand is put in
-// parentheses so that `$x * 2` is the product of `x`, whatever `x` was written as (the way
-// `macro_rules!`'s `$e:expr` keeps its tree); a `[]u8`, an integer, a float and a bool are spliced
-// as the literal that writes them (`meta.lit`).
+// A code value is spliced as its text.  An expression is put in parentheses when its place would
+// bind it tighter than its own top level does (spec 2, "Operator precedence"), so that `$x * 2` is
+// the product of `x` whatever `x` was written as (the way `macro_rules!`'s `$e:expr` keeps its
+// tree), while `$a | $b` with `b` = `c + d` needs none; a `[]u8`, an integer, a float and a bool
+// are spliced as the literal that writes them (`meta.lit`).
 
 import base.ctx.Ctx
 import base.stop.Stop
@@ -20,6 +22,10 @@ import std.mem.Allocator
 import std.str
 import std.str.utf8
 import std.testing.expect
+import syntax.expr.COMPARE
+import syntax.expr.DEFAULT
+import syntax.expr.binary_power
+import syntax.expr.is_range
 import syntax.lexer.scan_code
 import syntax.token.TokenKind
 import types.key.F32
@@ -33,10 +39,10 @@ import types.pool.Pool
 import types.text.int_word
 import types.text.push_limbs
 
-/// Appends the splice of the code `code`: as it is, in parentheses (written by `own`) when it is an
-/// expression of more than one operand.
-pub fn push_operand(b: &mut CodeBuilder, own: Mark, code: &Code) Stop!void {
-    let wrap = code.expr and not is_atomic(code.text)
+/// Appends the splice of the code `code` into a place that needs the binding `needs` of it: as it
+/// is, in parentheses (written by `own`) when it is an expression that binds looser.
+pub fn push_operand(b: &mut CodeBuilder, own: Mark, code: &Code, needs: u8) Stop!void {
+    let wrap = code.expr and binding_of(code.text) < needs
     if wrap { b.push_text("(", own, false, 0)? }
     b.push_code(code)?
     if wrap { b.push_text(")", own, false, 0)? }
@@ -203,15 +209,31 @@ pub fn push_spaced(out: &mut List(u8), text: []u8) AllocError!void {
     }
 }
 
-/// True when `text` reads as one operand: a name, a literal or a path, call or index chain of
-/// them.  Anything with an operator, a keyword or a prefix at its top level is not.
-pub fn is_atomic(text: []u8) bool {
+// How tightly code holds together at its top level, and how tightly the place of a splice needs it
+// to: the binding power of its loosest top-level binary operator (`syntax.expr.binary_power`, 1 for
+// `|>` up to 11 for `*`), or one of these.  Code goes in a place as it is when it binds at least as
+// tightly as the place needs.
+
+/// A range, or code with a keyword or a statement at its top level (`if`, `return`): only a place
+/// delimited on both sides (`( $x )`, `f($x, ..)`) takes it as it is.
+const LOOSEST: u8 = 0
+/// `x as T`.
+const CAST: u8 = 12
+/// A prefix operation: `-x`, `not x`, `&x`, `try f()`.
+const PREFIX: u8 = 13
+/// One operand: a name, a literal, a group, or a path, call or index chain of them.
+pub const OPERAND: u8 = 14
+
+/// How tightly the code text `text` binds at its top level.
+pub fn binding_of(text: []u8) u8 {
     var from: u32 = 0
     var depth: u32 = 0
     var after_dot = false
-    while true {
+    var after_operand = false
+    var loosest = OPERAND
+    loop {
         let lexed = scan_code(text, from, after_dot)
-        if lexed.kind == .Eof { return true }
+        if lexed.kind == .Eof { return loosest }
         from = lexed.end
         after_dot = lexed.kind == .Dot
         match lexed.kind {
@@ -219,15 +241,57 @@ pub fn is_atomic(text: []u8) bool {
                 depth += 1
             },
             .RParen | .RBracket | .RBrace => {
-                if depth == 0 { return false }
+                if depth == 0 { return LOOSEST }
                 depth -= 1
+                after_operand = true
             },
-            _ => {
-                if depth == 0 and not operand_part(lexed.kind) { return false }
+            _ => if depth == 0 {
+                let word = text.slice(lexed.start as usize, lexed.end as usize) ?? ""
+                let level = token_binding(lexed.kind, word, after_operand)
+                if level < loosest { loosest = level }
+                after_operand = operand_part(lexed.kind) and lexed.kind != .Dot
             },
         }
     }
-    true
+}
+
+// How tightly code binds that has the token `kind`, spelled `word`, at its top level, after an
+// operand or not.
+fn token_binding(kind: TokenKind, word: []u8, after_operand: bool) u8 {
+    if after_operand and kind == .Ident and word == "is" { return COMPARE }
+    if operand_part(kind) { return OPERAND }
+    if not after_operand { return if is_prefix(kind) { PREFIX } else { LOOSEST } }
+    if kind == .KwAs { return CAST }
+    let power = binary_power(kind)
+    if power == 0 { LOOSEST } else { power }
+}
+
+/// The binding a place needs of code it holds as the left operand of the binary operator `kind`
+/// (`$x * 2`); `OPERAND` when `kind` is a postfix (`$x.f`, `$x(..)`) or anything else.
+pub fn left_of(kind: TokenKind) u8 {
+    if is_range(kind) { return LOOSEST + 1 }
+    if kind == .KwAs { return CAST }
+    let power = binary_power(kind)
+    if power == 0 { return OPERAND }
+    // A comparison does not chain and `??` groups to the right: an operand of the same level goes
+    // in parentheses on the left.
+    if power == COMPARE or power == DEFAULT { power + 1 } else { power }
+}
+
+/// The binding a place needs of code it holds as the right operand of the binary operator `kind`
+/// (`2 * $x`); `OPERAND` when `kind` is no binary operator.
+pub fn right_of(kind: TokenKind) u8 {
+    if is_range(kind) { return LOOSEST + 1 }
+    let power = binary_power(kind)
+    if power == 0 { return OPERAND }
+    // Left-associative but `??`: an operand of the same level goes in parentheses on the right.
+    if power == DEFAULT { power } else { power + 1 }
+}
+
+/// The binding a place right after the token `kind` needs of the code in it, where the token may
+/// also be a prefix operator (`a - $x` or `- $x`): what the prefix needs when it may be one.
+pub fn after_token(kind: TokenKind) u8 {
+    if is_prefix(kind) { PREFIX } else { right_of(kind) }
 }
 
 // A token that may stand at the top level of one operand.
@@ -252,14 +316,56 @@ fn operand_part(kind: TokenKind) bool {
     }
 }
 
-test "an operand is atomic, an operation is not" {
-    expect is_atomic("x")
-    expect is_atomic("a.b(c + d)[1]?")
-    expect is_atomic("\"text\"")
-    expect not is_atomic("a + b")
-    expect not is_atomic("-x")
-    expect not is_atomic("not x")
-    expect not is_atomic("x as u8")
+// A token that is, or may be, a prefix operator.
+fn is_prefix(kind: TokenKind) bool {
+    match kind {
+        .Minus |
+            .KwNot |
+            .Tilde |
+            .KwTry |
+            .Question |
+            .QuestionQuestion |
+            .Bang |
+            .Star |
+            .StarStar |
+            .Amp |
+            .AmpAmp => true,
+        _ => false,
+    }
+}
+
+test "code binds as its loosest top-level operator does" {
+    expect binding_of("x") == OPERAND
+    expect binding_of("a.b(c + d)[1]?") == OPERAND
+    expect binding_of("\"text\"") == OPERAND
+    expect binding_of("( a + b )") == OPERAND
+    expect binding_of("-x") == PREFIX
+    expect binding_of("not x") == PREFIX
+    expect binding_of("x as u8") == CAST
+    expect binding_of("-x * y") == binary_power(.Star)
+    expect binding_of("a * b + c") == binary_power(.Plus)
+    expect binding_of("a + b <= c") == COMPARE
+    expect binding_of("x is .A") == COMPARE
+    expect binding_of("0 .. n") == LOOSEST
+    expect binding_of("if c { a } else { b }") == LOOSEST
+}
+
+test "a place needs its operand bound tighter where the operator does not group that way" {
+    // `a + b` is the left operand of `+` as it is, its right operand in parentheses.
+    expect binding_of("a + b") >= left_of(.Plus)
+    expect binding_of("a + b") < right_of(.Plus)
+    // `a ?? b` groups to the right; comparisons and ranges do not chain.
+    expect binding_of("a ?? b") < left_of(.QuestionQuestion)
+    expect binding_of("a ?? b") >= right_of(.QuestionQuestion)
+    expect binding_of("a < b") < left_of(.Lt)
+    expect binding_of("a < b") < right_of(.Lt)
+    expect binding_of("0 .. n") < left_of(.DotDot)
+    // After a `-` that may be a prefix only an operand or a prefix operation goes in as it is.
+    expect binding_of("a * b") < after_token(.Minus)
+    expect binding_of("-a") >= after_token(.Minus)
+    // A postfix takes an operand as it is, and parentheses around anything else.
+    expect binding_of("a.b") >= left_of(.Dot)
+    expect binding_of("-a") < left_of(.Dot)
 }
 
 test "a float literal is std.str's form, or the exponent form for padding zeros" (

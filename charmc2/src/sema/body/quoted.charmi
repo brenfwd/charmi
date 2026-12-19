@@ -27,15 +27,18 @@ import index.hygiene.USER
 import sema.body.host_call.call_host
 import sema.body.names.decl_value
 import sema.body.names.function_value
+import sema.body.place.temp
 import sema.body.words.Report
-import sema.body.words.bool_const
 import sema.body.words.bytes_slice_node
 import sema.body.words.int_const
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.macro.meta.HostOps
 import sema.macro.meta.MetaOp
+import sema.macro.splice.OPERAND
+import sema.macro.splice.after_token
 import sema.macro.splice.is_text_type
+import sema.macro.splice.left_of
 import sema.queries.member.MemberKey
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
@@ -56,6 +59,7 @@ import syntax.view.GroupView
 import types.key.TypeId
 import types.key.TypeKey
 import types.key.U32
+import types.key.U8
 import types.key.USIZE
 import types.key.VOID
 import types.key.ValueId
@@ -164,9 +168,10 @@ const SplicePath = struct {
     steps: []GroupToken,
     /// One past the last byte of the path.
     hi: u32,
-    /// The splice stands alone in a list or group (`( $x )`, `f($a, $b)`): code goes in without
+    /// The binding the place of the splice needs of code it holds (`sema.macro.splice`): 0 for a
+    /// place alone in a list or group (`( $x )`, `f($a, $b)`), where code goes in without
     /// parentheses.
-    delimited: bool,
+    needs: u8,
 }
 
 const Span = struct {
@@ -209,9 +214,12 @@ fn segments(
             },
             .Ident => {
                 var path = splice_path(toks, i + 1, next)
-                let before = if i == 0 { edges } else { opens_slot(toks.get(i - 1)) }
-                let after = toks.get(i + 2 + path.steps.len)
-                path.delimited = before and (if after is None { edges } else { closes_slot(after) })
+                let before = if i == 0 { edge_needs(edges) } else { needs_after(toks.get(i - 1)) }
+                let after = match toks.get(i + 2 + path.steps.len) {
+                    Some(tok) => needs_before(tok),
+                    None => edge_needs(edges),
+                }
+                path.needs = if before > after { before } else { after }
                 out.push(.Name(path))?
                 copied = path.hi
                 i += 2 + path.steps.len
@@ -244,21 +252,33 @@ fn splice_path(toks: []GroupToken, at: usize, name: GroupToken) SplicePath {
         reached = field.hi
         end += 2
     }
-    SplicePath { name, steps: toks.slice(at + 1, end) ?? &[], hi: reached, delimited: false }
+    SplicePath { name, steps: toks.slice(at + 1, end) ?? &[], hi: reached, needs: OPERAND }
 }
 
-// Whether `tok`, right before a splice, starts a slot of a list or group: `(`, `[`, `{` or `,`.
-fn opens_slot(tok: ?&GroupToken) bool {
-    let Some(t) = tok else { return false }
-    not t.escaped and
-        (t.kind == .LParen or t.kind == .LBracket or t.kind == .LBrace or t.kind == .Comma)
+// What a place at the start or the end of the tokens needs: nothing at an edge of the whole quote,
+// one operand at an edge of a repetition's inside, which the text of the round before or after
+// may touch.
+fn edge_needs(edges: bool) u8 { if edges { 0 } else { OPERAND } }
+
+// What a splice right after `tok` needs: nothing after `(`, `[`, `{` or `,`, what the operator
+// needs of its right operand after an operator, one operand after anything else.
+fn needs_after(tok: ?&GroupToken) u8 {
+    let Some(t) = tok else { return OPERAND }
+    if t.escaped { return OPERAND }
+    match t.kind {
+        .LParen | .LBracket | .LBrace | .Comma => 0,
+        kind => after_token(kind),
+    }
 }
 
-// Whether `tok`, right after a splice, ends a slot of a list or group: `)`, `]`, `}` or `,`.
-fn closes_slot(tok: ?&GroupToken) bool {
-    let Some(t) = tok else { return false }
-    not t.escaped and
-        (t.kind == .RParen or t.kind == .RBracket or t.kind == .RBrace or t.kind == .Comma)
+// What a splice right before `tok` needs: nothing before `)`, `]`, `}` or `,`, what the operator
+// needs of its left operand before an operator, one operand before anything else.
+fn needs_before(tok: &GroupToken) u8 {
+    if tok.escaped { return OPERAND }
+    match tok.kind {
+        .RParen | .RBracket | .RBrace | .Comma => 0,
+        kind => left_of(kind),
+    }
 }
 
 // The tokens `toks` over the bytes `[lo, hi)` as one `Tokens` expression: the text between splices
@@ -404,7 +424,7 @@ fn splice_name(@noescape cx: &mut Cx, q: &Quoter, path: SplicePath, reps: []Repe
     if cx.is_error(ty) { return Ok(value) }
     match cx.pool().type_key(ty) {
         .Code(.Tokens) => Ok(value),
-        .Code(_) => call(cx, q, q.splice, &[value, bool_const(cx, q.at, path.delimited)?]),
+        .Code(_) => call(cx, q, q.splice, &[value, int_const(cx, q.at, U8, path.needs as u128)?]),
         _ => {
             if q.lit is Some(lit) and is_literal_type(cx, ty) {
                 return call_host(cx, q.at, lit, &[value], q.tokens)
@@ -449,7 +469,8 @@ fn read_fields(@noescape cx: &mut Cx, q: &Quoter, value: NodeId, steps: []GroupT
 // The tokens of one `.field` step of a splice.
 const STEP_TOKENS: usize = 2
 
-// Field number `index` of `owner`, a read of a local or a constant.
+// Field number `index` of `owner`: of the constant it is, of the place it reads, or of a temporary
+// that holds it.
 fn field_value(
     @noescape cx: &mut Cx,
     q: &Quoter,
@@ -457,22 +478,21 @@ fn field_value(
     index: u32,
     ty: TypeId,
 ) Stop!NodeId {
-    match cx.tree().node(owner) {
-        .Load(load) => {
-            let place = cx.node(ty, q.at, .Field(Field { base: load.place, index }))?
-            let mode = if cx.is_copyable(ty)? { Use.Copy } else { Use.Move }
-            cx.node(ty, q.at, .Load(Load { place, mode }))
-        },
+    let base = match cx.tree().node(owner) {
         .Const(held) => {
             let .Aggregate(aggregate) = cx.pool().value_key(held.value) else {
                 return Err(cx.ctx().bug("quote: a constant struct that is no aggregate"))
             }
             let value = *(aggregate.elems.get(index as usize)
                 ?? return Err(cx.ctx().bug("quote: a field beyond its aggregate")))
-            cx.node(ty, q.at, .Const(Const { value, decl: None }))
+            return cx.node(ty, q.at, .Const(Const { value, decl: None }))
         },
-        _ => Err(cx.unimplemented("a field of this splice")),
+        .Load(load) => load.place,
+        _ => temp(cx, q.at, owner)?,
     }
+    let place = cx.node(ty, q.at, .Field(Field { base, index }))?
+    let mode = if cx.is_copyable(ty)? { Use.Copy } else { Use.Move }
+    cx.node(ty, q.at, .Load(Load { place, mode }))
 }
 
 // Whether a `$` of a value of type `ty` writes it as a literal (`std.meta.lit`): text, a number
