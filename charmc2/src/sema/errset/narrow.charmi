@@ -1,16 +1,20 @@
 // sema.errset.narrow: `?` out of another function's inferred error set into a named error enum (5.1).
 //
-// Exports, each imported by name (`import sema.errset.narrow.narrows_into`): `narrows_into`.
+// Exports, each imported by name (`import sema.errset.narrow.narrows_into`): `narrows_into`,
+// `closure_narrows_into`.
 //
 // An inferred set lifts into a named enum `E` variant by variant: each member becomes `E`'s variant
 // of the same name and payload, or goes through the one `@from` variant of `E` whose source enum is
 // the member's.  The tree holds an `ErrWiden` into `E`; lowering's `switch_case` over the set's
-// members makes each arm (`sema.lower.convert`).  A member that fits neither is T0001, naming it.
+// members makes each arm (`sema.lower.convert`).  A member that fits neither is T0001, naming it;
+// for a closure checked as a `fn(..) E!T`, one T0001 names every such member.
 
 import base.stop.Stop
+import base.sym.Sym
 import diag.diagnostic.message_of
 import sema.ctx.cx.Cx
 import sema.queries.error_set.ErrorMember
+import std.mem.Allocator
 import std.str.fmt
 import syntax.tree.Node
 import types.key.NAMED_ERROR_SOURCE
@@ -28,6 +32,117 @@ pub fn narrows_into(@noescape cx: &mut Cx, at: Node, set: TypeId, target: TypeId
         return Ok(false)
     }
     Ok(true)
+}
+
+/// Whether every member of the inferred set `set` of the closure at `at` fits `target`, the error
+/// enum of the `fn(..) E!T` it is converted to; otherwise one T0001 at `at` names those that do not,
+/// with a note for each variant of `target` that has the member's name but another payload.
+pub fn closure_narrows_into(
+    @noescape cx: &mut Cx,
+    at: Node,
+    set: TypeId,
+    target: TypeId,
+) Stop!bool {
+    let Some(members) = cx.error_set_members(set)? else {
+        return Err(cx.ctx().bug("errset: a closure's set narrowed before its members are known"))
+    }
+    defer var unfit = List(ErrorMember).init(cx.scratch())
+    unfit_members(cx, members, target, &mut unfit)?
+    if unfit.len() == 0 { return Ok(true) }
+    let alloc = cx.scratch()
+    defer var listed = List(u8).init(alloc)
+    for (i, member) in unfit.as_slice().enumerate() {
+        if i > 0 { listed.extend_from_slice(if i + 1 == unfit.len() { " and " } else { ", " })? }
+        listed.push(b'`')?
+        write_member(cx, &mut listed, member, true)?
+        listed.push(b'`')?
+    }
+    let to = cx.type_text(alloc, target)?
+    defer var notes = List([]u8).init(alloc)
+    payload_notes(cx, unfit.as_slice(), target, to, alloc, &mut notes)?
+    let text = fmt(
+        "mismatched types: the closure can fail with {}, which the expected error type `{}` does not have",
+        listed.as_slice(),
+        to,
+    ).to_string(alloc)
+    var made = cx.diag(.TypeMismatch, at, "this closure", message_of(alloc, text))?
+    for note in notes.as_slice() { made.note(note) }
+    made.help("add these variants to it, or convert the errors in the closure")
+    cx.report(made.finish())
+    Ok(false)
+}
+
+// The members of `members` that do not fit `target` into `out`: `error.Name`s first, then the
+// members of enums, each in the set's order.
+fn unfit_members(
+    @noescape cx: &mut Cx,
+    members: []ErrorMember,
+    target: TypeId,
+    @noescape out: &mut List(ErrorMember),
+) Stop!void {
+    for named in [true, false] {
+        for member in members {
+            if (member.source == NAMED_ERROR_SOURCE) != named { continue }
+            if not fits(cx, member, target)? { out.push(member)? }
+        }
+    }
+    Ok()
+}
+
+// A note into `notes` for each variant of `target` (spelled `to`) that has the name of a member of
+// `unfit` but another payload, in `alloc`.
+fn payload_notes(
+    @noescape cx: &mut Cx,
+    unfit: []ErrorMember,
+    target: TypeId,
+    to: []u8,
+    alloc: Allocator,
+    @noescape notes: &mut List([]u8),
+) Stop!void {
+    for member in unfit {
+        if member.source == NAMED_ERROR_SOURCE { continue }
+        let Some(shape) = cx.enum_shape(target)? else { break }
+        for case in shape.cases {
+            if case.name != member.variant { continue }
+            defer var own = List(u8).init(alloc)
+            write_variant(cx, &mut own, case.name, case.payload)?
+            defer var theirs = List(u8).init(alloc)
+            write_variant(cx, &mut theirs, member.variant, member.payload)?
+            let name = cx.ctx().symbols.text(case.name)
+            let note = fmt("`{}.{}` is `{}`, not `{}`", to, name, own.as_slice(), theirs.as_slice())
+            notes.push(message_of(alloc, note.to_string(alloc)))?
+        }
+    }
+    Ok()
+}
+
+// `member` as a message names it: `Name` for an `error.Name`, else its variant and payload type,
+// after its enum when `qualified`.
+fn write_member(
+    @noescape cx: &mut Cx,
+    @noescape out: &mut List(u8),
+    member: ErrorMember,
+    qualified: bool,
+) Stop!void {
+    if qualified and member.source != NAMED_ERROR_SOURCE {
+        cx.write_type(out, member.source)?
+        out.push(b'.')?
+    }
+    write_variant(cx, out, member.variant, member.payload)
+}
+
+// `Name` or `Name(Payload)`.
+fn write_variant(
+    @noescape cx: &mut Cx,
+    @noescape out: &mut List(u8),
+    name: Sym,
+    payload: ?TypeId,
+) Stop!void {
+    out.extend_from_slice(cx.ctx().symbols.text(name))?
+    let Some(ty) = payload else { return Ok() }
+    out.push(b'(')?
+    cx.write_type(out, ty)?
+    Ok(out.push(b')')?)
 }
 
 // Whether `member` becomes a variant of the enum `target`: by name and payload, or by the `@from`

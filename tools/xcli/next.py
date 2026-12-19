@@ -19,7 +19,7 @@ import subprocess
 import sys
 
 from xcli.build import find_fast_charmc, llvm_link_words
-from xcli import next_affected, next_gate, next_reasons, stage0
+from xcli import next_affected, next_gate, next_land, next_reasons, stage0
 from xcli.common import ROOT
 
 PACKAGE = os.path.join(ROOT, "charmc2")
@@ -34,7 +34,7 @@ CORPUS_DIR = os.path.join(ROOT, "build", "corpus")
 REASONS = os.path.join(OUT_DIR, "corpus.jsonl")  # one JSON reason per case that did not pass (next_reasons)
 LAST_LOG = os.path.join(CORPUS_DIR, "last.log")  # one `verdict<TAB>case` line per case of the last run
 USAGE = ("usage: ./x next check | build | test [DIR...] | test --affected [REV] [--dry-run] | corpus [-k PATTERN]... [-j N] [--diff OLDLOG] | corpus --reasons [-n TOP] | lint | "
-         "fmt [--write] | gate [--push] | selfhost [--backend native|llvm]")
+         "fmt [--write] | gate [--push] | selfhost [--backend native|llvm] | land BOOKMARK... [--dry-run] [--workspace DIR]")
 
 ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
 TEST_BLOCK = re.compile(r'^\s*test\s+"', re.MULTILINE)
@@ -442,7 +442,8 @@ def cmd_corpus(argv: list[str]) -> int:
 
 
 COMMANDS = {"check": cmd_check, "build": cmd_build, "test": cmd_test, "corpus": cmd_corpus, "lint": cmd_lint, "fmt": cmd_fmt,
-            "gate": next_gate.cmd_gate, "selfhost": next_gate.cmd_selfhost}
+            "gate": next_gate.cmd_gate, "selfhost": next_gate.cmd_selfhost,
+            "land": lambda argv: next_land.main(argv, ROOT)}
 
 
 def main(cmd: str, argv: list[str]) -> int:

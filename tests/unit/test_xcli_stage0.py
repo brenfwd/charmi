@@ -217,6 +217,16 @@ class SelfhostTest(TmpCase):
             status = next_gate.selfhost(first, os.path.join(self.tmp, "stages"), "native")
         return status, out.getvalue()
 
+    def test_a_stage_build_never_reads_the_build_cache(self) -> None:
+        # The cache key is the compiler's bytes: with the cache on, stage 3 (built by a stage 2 equal to stage 1)
+        # would be stage 2's entry replayed, and stage 2 == stage 3 would hold without a compile.
+        with mock.patch.object(next_gate, "stage0") as fake_stage0, \
+                mock.patch.object(next_gate.subprocess, "run", return_value=mock.Mock(returncode=0)) as run, \
+                mock.patch.dict(os.environ, {"CHARMI_NO_CACHE": ""}):
+            fake_stage0.build_argv.return_value = ["charmi", "build"]
+            next_gate.build_stage("stage2", os.path.join(self.tmp, "stage3"), "native", os.path.join(self.tmp, "log"))
+        self.assertEqual(run.call_args.kwargs["env"]["CHARMI_NO_CACHE"], "1")
+
     def test_identical_stages_pass(self) -> None:
         status, out = self.run_selfhost(b"")
         self.assertEqual(status, 0)

@@ -194,11 +194,12 @@ def sha256(path: str) -> str:
 
 def build_stage(compiler: str, out: str, backend: str, log: str) -> tuple[int, float]:
     """`compiler build src/main.charmi -o out` in charmc2/ under `./x q -t`, linking LLVM (`stage0.build_argv`);
-    (exit status, seconds)."""
+    (exit status, seconds).  The build cache is off: its key is the compiler's bytes, so once stage 2 equals stage 1
+    a cached stage 3 would replay stage 2's output and make stage 2 == stage 3 hold without compiling anything."""
     stage0.embed_std(PACKAGE, os.path.join(ROOT, "std"))
     argv = x("q", "-t", str(SELFHOST_TIMEOUT), "--",
              *stage0.build_argv(stage0.Stage0(compiler, stage0.CHARMI, ""), out, backend))
-    env = {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std")}
+    env = {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std"), "CHARMI_NO_CACHE": "1"}
     began = time.monotonic()
     with open(log, "w", encoding="utf-8") as f:
         status = subprocess.run(argv, cwd=PACKAGE, env=env, stdout=f, stderr=subprocess.STDOUT, check=False).returncode
