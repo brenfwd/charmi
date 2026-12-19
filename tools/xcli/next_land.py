@@ -38,7 +38,8 @@ BESIDE = (
     ("fmt", ["./x", "next", "fmt"]),
     ("preflight", ["./x", "preflight"]),
 )
-TEST_RESULT = re.compile(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) filtered out")
+TEST_RESULT = re.compile(r"test result: \w+\. (?P<passed>\d+) passed; (?P<failed>\d+) failed;"
+                         r"(?: (?P<skipped>\d+) skipped;)? (?P<filtered>\d+) filtered out")
 
 LANDED, CULPRIT, CONFLICT, NOT_LANDED = "landed", "culprit", "conflict", "not landed"
 
@@ -137,16 +138,18 @@ def run_stage(root: str, name: str, argv: list[str], log_dir: str) -> Stage:
 
 
 def test_counts(log: str) -> dict[str, int]:
-    """passed / failed / filtered summed over every `test result:` line of a test log."""
-    totals = {"passed": 0, "failed": 0, "filtered": 0}
+    """passed / failed / skipped / filtered summed over every `test result:` line of a test log, and `results`:
+    how many such lines there were (none means the run ended without its summary: a crash)."""
+    totals = {"passed": 0, "failed": 0, "skipped": 0, "filtered": 0, "results": 0}
     try:
         with open(log, encoding="utf-8", errors="replace") as f:
             text = f.read()
     except OSError:
         return totals
     for m in TEST_RESULT.finditer(text):
-        for key, value in zip(totals, m.groups()):
-            totals[key] += int(value)
+        for key, value in m.groupdict().items():
+            totals[key] += int(value or 0)
+        totals["results"] += 1
     return totals
 
 
@@ -188,6 +191,9 @@ class Lander:
         test = next((s for s in attempt.stages if s.name == "test"), None)
         if test:
             attempt.counts = test_counts(os.path.join(self.repo.root, test.log))
+            if test.status == 0 and not attempt.counts["results"]:
+                test.status = 1  # exit 0 without a summary line is a crash, never a pass
+                attempt.stages.append(Stage("test-summary", 1, 0.0, f"no `test result:` line in {test.log}"))
 
     def give_back(self, attempt: Attempt) -> None:
         """Drops an attempt's merge (the workspace moves to a new empty commit on its parents)."""
@@ -220,7 +226,8 @@ class Lander:
 def gate_line(attempt: Attempt) -> str:
     parts = [f"{s.name} {'ok' if s.status == 0 else 'FAILED'}" for s in attempt.stages]
     if attempt.counts:
-        parts.append(f"tests {attempt.counts['passed']} passed, {attempt.counts['failed']} failed (uncached)")
+        c = attempt.counts
+        parts.append(f"tests {c['passed']} passed, {c['failed']} failed, {c['skipped']} skipped (uncached)")
     return "Gate: " + "; ".join(parts)
 
 

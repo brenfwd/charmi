@@ -95,12 +95,12 @@ class LandTest(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(len(verdict["attempts"]), 1)
         self.assertEqual({b: v["result"] for b, v in verdict["bookmarks"].items()}, {"a": "landed", "b": "landed"})
-        self.assertEqual(verdict["counts"], {"passed": 3, "failed": 0, "filtered": 0})
+        self.assertEqual(verdict["counts"], {"passed": 3, "failed": 0, "skipped": 0, "filtered": 0, "results": 1})
         self.assertEqual(self.remote_rewrite(), verdict["pushed"])
         self.assertEqual(self.files_at_remote_rewrite(), [".gitignore", "a.txt", "b.txt", "base.txt"])
         message = subprocess.run(["git", "--git-dir", self.remote, "log", "-1", "--format=%B", "rewrite"],
                                  capture_output=True, text=True, check=True).stdout
-        self.assertIn("Gate: check ok; test ok; lint ok; tests 3 passed, 0 failed (uncached)", message)
+        self.assertIn("Gate: check ok; test ok; lint ok; tests 3 passed, 0 failed, 0 skipped (uncached)", message)
         self.assertTrue(message.rstrip().endswith(next_land.TRAILER))
         with open(os.path.join(self.land_dir, next_land.VERDICT), encoding="utf-8") as f:
             self.assertEqual(json.load(f)["pushed"], verdict["pushed"])
@@ -180,6 +180,15 @@ class LandTest(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertTrue(os.path.exists(os.path.join(self.land_dir, next_land.VERDICT)))
 
+    def test_a_test_stage_without_a_summary_fails(self):
+        self.lane_bookmark("a", {"a.txt": "a\n"})
+        repo = next_land.Repo(self.land_dir)
+        lander = next_land.Lander(repo, FAKE_CHECK, (("test", ["true"]),))
+        status, verdict = next_land.land(repo, ["a"], False, lander)
+        self.assertEqual(status, 1)
+        self.assertEqual(verdict["bookmarks"]["a"]["result"], "culprit")
+        self.assertEqual(verdict["attempts"][0]["stages"][-1]["name"], "test-summary")
+
     def test_a_dirty_working_copy_is_refused(self):
         self.lane_bookmark("a", {"a.txt": "a\n"})
         with open(os.path.join(self.land_dir, "stray.txt"), "w", encoding="utf-8") as f:
@@ -197,9 +206,11 @@ class UsageTest(unittest.TestCase):
     def test_counts_sum_every_result_line(self):
         with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as f:
             f.write("test result: ok. 3 passed; 0 failed; 1 filtered out\n"
+                    "test result: ok. 1269 passed; 0 failed; 2 skipped; 0 filtered out\n"
                     "test result: FAILED. 2 passed; 1 failed; 0 filtered out\n")
         try:
-            self.assertEqual(next_land.test_counts(f.name), {"passed": 5, "failed": 1, "filtered": 1})
+            self.assertEqual(next_land.test_counts(f.name),
+                             {"passed": 1274, "failed": 1, "skipped": 2, "filtered": 1, "results": 3})
         finally:
             os.unlink(f.name)
 
