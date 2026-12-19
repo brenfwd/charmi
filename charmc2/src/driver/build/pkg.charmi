@@ -26,6 +26,7 @@ import driver.session.inputs.Start
 import driver.session.inputs.root_specs
 import index.graph.PackageInput
 import index.lookup.RootSpec
+import index.written.std_package
 import project.graph.Found
 import project.graph.Node
 import project.graph.NodeId
@@ -684,11 +685,27 @@ fn build_one_package(
         roots: copied_specs,
         note: None,
         dev_dependencies: dev_names.leak(),
+        home: Some(dir),
+        written_as: if i == 0 { "" } else { written_as_of(a, m, pkg_name)? },
     })
 }
 
-// The directory of `node`'s package.  A toolchain or git package is in the graph only when its
-// manifest was read before resolution, from `places`.
+// What a program built with dependency `m` (named `name`) writes for its directory
+// (`index.written`): its `[package] id`, else its name, then `@` and its version.
+fn written_as_of(a: Allocator, m: &Manifest, name: []u8) Stop![]u8 {
+    var out = List(u8).init(a)
+    errdefer out.deinit()
+    out.extend_from_slice(if m.pkg.id is Some(id) { m.bytes(id) } else { name })?
+    if m.pkg.version is Some(version) {
+        out.push(b'@')?
+        out.extend_from_slice(m.bytes(version))?
+    }
+    Ok(out.leak())
+}
+
+// The directory of `node`'s package, normalized (`source.loader.normalize`): it is the home the
+// program names the package's files below.  A toolchain or git package is in the graph only when
+// its manifest was read before resolution, from `places`.
 fn node_dir(
     a: Allocator,
     places: &Places,
@@ -696,21 +713,22 @@ fn node_dir(
     node: &Node,
     root_dir: []u8,
 ) Stop![]u8 {
-    match node.source {
-        .Root => Ok(root_dir),
-        .Path(t) => Ok(graph.bytes(t)),
+    let dir = match node.source {
+        .Root => root_dir,
+        .Path(t) => graph.bytes(t),
         .Toolchain => {
             let proot = places.pkg_root ?? return Err(.Bug)
-            Ok(join(a, proot, graph.bytes(node.name))?.leak())
+            join(a, proot, graph.bytes(node.name))?.leak()
         },
         .Git(pin) => {
             let subdir = if pin.subdir is Some(t) { graph.bytes(t) } else { "" }
             let url = graph.bytes(pin.url)
             let reference = graph.bytes(pin.reference)
             let found = places.git(url, reference, pin.kind, subdir) ?? return Err(.Bug)
-            Ok(found.dir)
+            found.dir
         },
     }
+    Ok(normalize(a, dir)?.leak())
 }
 
 fn dep_enabled(settings: &Settings, name: []u8) bool {
@@ -723,9 +741,10 @@ fn copy_specs(a: Allocator, specs: []RootSpec, has_std: bool) Stop![]RootSpec {
     errdefer out.deinit()
     for r in specs {
         if r.kind == .Std and not has_std { continue }
+        // A root's directory is in the path of every file below it, which programs name.
         out.push(RootSpec {
             kind: r.kind,
-            dir: dupe(a, r.dir)?,
+            dir: normalize(a, r.dir)?.leak(),
             mount: dupe(a, r.mount)?,
             id: dupe(a, r.id)?,
         })?
@@ -748,12 +767,7 @@ fn add_std_and_runtime(
     errdefer rt_roots.deinit()
     rt_roots.push(RootSpec { kind: .Own, dir: RUNTIME_ROOT, mount: "", id: "" })?
     rt_roots.push(RootSpec { kind: .Std, dir: sdir, mount: "std", id: "" })?
-    packages.push(PackageInput {
-        name: "std",
-        roots: std_roots.leak(),
-        note: None,
-        dev_dependencies: &[],
-    })?
+    packages.push(std_package(std_roots.leak(), sdir))?
     let rt_pkg = packages.len().truncate(u32)
     packages.push(PackageInput {
         name: RUNTIME_PACKAGE,

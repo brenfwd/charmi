@@ -2,19 +2,28 @@
 //
 // Exports: nothing; the module is its tests.
 //
-// The path of every file a build compiles is in its output (trap messages, debug information),
+// The name of every file a build compiles is in its output (trap messages, debug information),
 // so the program's file and the standard library's directory are written with `.`, `..` and
 // repeated `/` resolved: `dir//./prog.charmi` builds what `dir/prog.charmi` builds, and a
-// standard library named `/charmi-std//.` what `/charmi-std` builds.
+// standard library named `/charmi-std//.` what `/charmi-std` builds.  A file is named below its
+// package (`index.written`), so a package builds the same bytes in any checkout.
 
 import driver.build.backend.Backend
 import driver.build.build.Mode
 import driver.build.build.Task
 import driver.build.build.execute
 import driver.build.build_kit_test.write_file_at
+import driver.build.compile_kit_test.NO_LIBC
+import driver.build.debug_test.BACKENDS
+import driver.build.paths.dir_of
 import driver.build.stdlib.ROOT
 import driver.build.toolchain.find_libc
+import project.load.join
 import std.fs.TempDir
+import std.mem
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Output
 import std.testing
 
 // A program that takes the standard library's start-up and its trap sites.
@@ -60,3 +69,132 @@ test "two spellings of the program's file and the standard library build the sam
 
 // The compiler's own standard library (`ROOT`), spelled with a `.` and a repeated `/`.
 const ROOT_SPELLED_AGAIN: []u8 = "/charmi-std//."
+
+// A package with a path dependency; `main` overflows at run time at line 11, column 10 of
+// `src/main.charmi`, and the dependency has a trap site of its own.
+const PACKAGE: [4]([]u8, []u8) = [
+    (
+        "app/charmi.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nhelper = { path = \"../helper\" }\n",
+    ),
+    (
+        "app/src/main.charmi",
+        "import helper.num\n\nextern \"c\" {\n    fn getpid() i32\n}\n\npub fn main() i32 {\n    // SAFETY: getpid has no preconditions.\n    let pid = unsafe { getpid() }\n    let base = pid + num.twice(0)\n    base + 2147483647\n}\n",
+    ),
+    (
+        "helper/charmi.toml",
+        "[package]\nname = \"helper\"\nid = \"com.example.helper\"\nversion = \"0.3.0\"\n",
+    ),
+    ("helper/src/num.charmi", "pub fn twice(n: i32) i32 {\n    n * 2\n}\n"),
+]
+
+// What the program prints when it traps.
+const TRAP: []u8 = "src/main.charmi:11:10: arithmetic overflow in `+`\n"
+
+// The file and line of the trap.  The LLVM back end's message has the operation's place and
+// text, not its operator's (`backend/llvm/lower/trap.charmi`).
+const TRAP_LINE: []u8 = "src/main.charmi:11:"
+
+// The checkouts the package is copied to: two directories of different depth.
+const CHECKOUTS: [2][]u8 = ["first", "second/deeper"]
+
+// Writes `files` below `dir/checkout` and returns the directory of its root package, `app`.
+fn check_out(env: &Env, dir: &TempDir, checkout: []u8, files: []([]u8, []u8)) !List(u8) {
+    let alloc = env.allocator()
+    defer let root = dir.join(alloc, checkout)?
+    for (rel, text) in files {
+        defer let file = join(alloc, root.as_slice(), rel)?
+        env.fs().create_dir_all(dir_of(file.as_slice()))?
+        env.fs().write_file(file.as_slice(), text)?
+    }
+    Ok(join(alloc, root.as_slice(), "app")?)
+}
+
+// The bytes of the package at `app` built by `backend`, with `-g` when `debug`, to `out`.
+fn built_package(env: &Env, app: []u8, backend: Backend, debug: bool, out: []u8) !List(u8) {
+    let task = Task {
+        mode: Mode.Build,
+        file: app,
+        output: Some(out),
+        args: &[],
+        no_cache: Some(true),
+        backend: Some(backend),
+        stdlib: Some(ROOT),
+        debug,
+    }
+    testing.expect_eq(0u8, execute(env, &task))?
+    Ok(env.fs().read_file(env.allocator(), out)?)
+}
+
+// Whether `bytes` holds `text`.
+fn holds(bytes: []u8, text: []u8) bool { mem.index_of_slice(u8, bytes, text) is Some(_) }
+
+test "a package builds the same bytes in two checkouts, with and without -g, on both back ends" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    libc.deinit()
+    defer let first = check_out(env, &dir, CHECKOUTS[0], &PACKAGE)?
+    defer let second = check_out(env, &dir, CHECKOUTS[1], &PACKAGE)?
+    defer let out = dir.join(alloc, "app-bin")?
+    defer let checkouts = dir.join(alloc, "")?
+    for backend in BACKENDS {
+        for debug in [false, true] {
+            defer let one = built_package(env, first.as_slice(), backend, debug, out.as_slice())?
+            defer let two = built_package(env, second.as_slice(), backend, debug, out.as_slice())?
+            testing.expect(one.as_slice() == two.as_slice())?
+            // The files are named below their packages, never where the checkout or the
+            // standard library is.
+            let bytes = one.as_slice()
+            testing.expect(holds(bytes, TRAP_LINE))?
+            testing.expect(holds(bytes, "com.example.helper@0.3.0/src/num.charmi:2:"))?
+            testing.expect(not holds(bytes, checkouts.as_slice()))?
+            testing.expect(not holds(bytes, ROOT))?
+        }
+    }
+}
+
+// The run of the package of `files`, checked out below `dir` and built by `backend`, which ends
+// with status 101; `None` without LLVM-libc.
+fn failed_run(env: &Env, dir: &TempDir, files: []([]u8, []u8), backend: Backend) !?Output {
+    let alloc = env.allocator()
+    let libc = find_libc(env, alloc)? ?? return Ok(None)
+    libc.deinit()
+    defer let app = check_out(env, dir, CHECKOUTS[0], files)?
+    defer let out = dir.join(alloc, "app-bin")?
+    built_package(env, app.as_slice(), backend, false, out.as_slice())?.deinit()
+    let run = env.spawner().output(alloc, &Command.init(&[out.as_slice()]))?
+    errdefer run.deinit()
+    testing.expect(run.status == ExitStatus.Exited(101))?
+    Ok(Some(run))
+}
+
+test "a trap names the package's file relative to its root" (env: &Env, dir: TempDir) {
+    for backend in BACKENDS {
+        defer let said = failed_run(env, &dir, &PACKAGE, backend)? ?? return testing.skip(NO_LIBC)
+        let text = said.stderr.as_slice()
+        if backend == .Native { testing.expect_eq([]u8, TRAP, text)? }
+        testing.expect(mem.starts_with(text, TRAP_LINE))?
+    }
+}
+
+// A package whose program ends through `std.process.fatal`.
+const FATAL: [2]([]u8, []u8) = [
+    ("app/charmi.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"),
+    (
+        "app/src/main.charmi",
+        "import std.process\n\npub fn main() {\n    process.fatal(\"lost\")\n}\n",
+    ),
+]
+
+test "`fatal` names the package's file as a trap does" (env: &Env, dir: TempDir) {
+    for backend in BACKENDS {
+        defer let said = failed_run(env, &dir, &FATAL, backend)? ?? return testing.skip(NO_LIBC)
+        let text = said.stderr.as_slice()
+        testing.expect(
+            mem.starts_with(text, "src/main.charmi:") and mem.ends_with(text, ": fatal: lost\n"),
+        )?
+    }
+}

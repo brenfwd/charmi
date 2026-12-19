@@ -74,6 +74,8 @@ import driver.session.session.Session
 import driver.session.timings.Timings
 import index.graph.PackageInput
 import index.lookup.RootSpec
+import index.written.std_package
+import index.written.write_path
 import jobs.pool.Config
 import jobs.pool.Pool
 import project.manifest.LeakCheck
@@ -322,28 +324,25 @@ fn overrides_of(task: &Task) Overrides {
 
 // What the object path is asked for: the settings' level on the back end the profile and the flag
 // choose (`execute` has refused a choice that cannot be honoured).
-fn code_options(task: &Task, settings: &Settings, comp_dir: []u8) CodeOptions {
+fn code_options(task: &Task, settings: &Settings, primary: []u8) CodeOptions {
     let backend = match choose(&HOST, settings.opt_level, task.backend) {
         .Use(backend) => backend,
         .Refused(_) => Backend.Llvm,
     }
     let debug = Debug {
         on: task.debug,
-        comp_dir,
-        primary: task.file,
+        comp_dir: if task.debug { COMP_DIR } else { "" },
+        primary,
         maps: task.debug_maps,
     }
     CodeOptions { backend, level: settings.opt_level, debug }
 }
 
-// The directory debug information anchors relative paths to: the working directory with `-g`;
-// empty without it, or when the system does not say.
-fn build_dir_of(env: &Env, task: &Task, alloc: Allocator) List(u8) {
-    if task.debug {
-        if env.current_dir(alloc) is Ok(dir) { return dir }
-    }
-    List(u8).init(alloc)
-}
+// The compilation directory `-g` writes (`DW_AT_comp_dir`).  The program names its files relative
+// to their packages (`index.written`), not to the directory the build ran in, so the
+// directory is `.` (Clang's `-fdebug-compilation-dir=.`) and the bytes do not depend on where the
+// checkout is; `--debug-prefix-map .=DIR` writes `DIR` instead.
+const COMP_DIR: []u8 = "."
 
 // The standard library directory: `--stdlib`, else `$CHARMI_STDLIB`, else the compiler's own copy
 // (`driver.build.stdlib`), whose virtual directory the loader serves; with `.`, `..` and repeated
@@ -394,6 +393,14 @@ fn refuse_empty_test(env: &Env, task: &Task) u8 {
     REFUSED
 }
 
+// The package of a program without a manifest, `stem`, whose own root is the first of `roots`.
+// The program names its files relative to that root, the entry file's directory
+// (`index.written`).
+fn own_package(stem: []u8, roots: []RootSpec) PackageInput {
+    let home = if roots.get(0) is Some(own) { Some(own.dir) } else { None }
+    PackageInput { name: stem, roots, note: None, dev_dependencies: &[], home }
+}
+
 fn run_with_std(
     env: &Env,
     task: &Task,
@@ -434,8 +441,8 @@ fn run_with_std(
         RootSpec { kind: .Std, dir: std_roots[0].dir, mount: "std", id: "" },
     ]
     let packages = [
-        PackageInput { name: stem, roots: &own, note: None, dev_dependencies: &[] },
-        PackageInput { name: "std", roots: &std_roots, note: None, dev_dependencies: &[] },
+        own_package(stem, &own),
+        std_package(&std_roots, std_dir),
         PackageInput {
             name: RUNTIME_PACKAGE,
             roots: &runtime_roots,
@@ -619,7 +626,6 @@ fn run_command(
     let start_up = has_runtime(inputs)
     let reuse = Reuse.init(alloc, entries, key, task.verify_cache, task.explain_cache)
     defer reuse.deinit()
-    defer var comp_dir = build_dir_of(env, task, alloc)
     var session = Session.open(
         alloc,
         base,
@@ -634,8 +640,11 @@ fn run_command(
         return survey_command(env, &mut session, pool, only, alloc)
     }
     if task.explain_cache and key is Some(table) { explain_table(&reuse, &table, alloc, cache)? }
-    let code = code_options(task, inputs.settings, comp_dir.as_slice())
     let primary = if inputs.files.len > 0 { inputs.files[0].path } else { task.file }
+    // The compile unit's name, as the program names its files.
+    defer var shown = List(u8).init(alloc)
+    write_path(alloc, inputs.packages, primary, &mut shown)?
+    let code = code_options(task, inputs.settings, shown.as_slice())
     let made = produce_cached(
         env,
         task,
@@ -668,7 +677,7 @@ fn run_command(
         &reuse,
         &session,
         &made,
-        comp_dir.as_slice(),
+        shown.as_slice(),
         alloc,
         seen,
     )?
@@ -720,7 +729,7 @@ fn verify_run(
     reuse: &Reuse,
     session: &Session,
     made: &Produced,
-    comp_dir: []u8,
+    primary: []u8,
     alloc: Allocator,
     seen: &mut Observed,
 ) Stop!?u8 {
@@ -731,7 +740,7 @@ fn verify_run(
     defer differing.deinit()
     reuse.copy_differing(&mut differing)?
     if differing.len() > 0 { return Ok(Some(report_entries(env, differing.as_slice()))) }
-    let fresh = differs_when_fresh(env, task, pkg_name, inputs, loader, made, comp_dir, alloc)?
+    let fresh = differs_when_fresh(env, task, pkg_name, inputs, loader, made, primary, alloc)?
     if fresh is Some(what) {
         env.eprintln("charmc: cache verification failed: the {} differ from a fresh compile", what)
         return Ok(Some(INTERNAL_ERROR))
@@ -871,7 +880,7 @@ fn differs_when_fresh(
     inputs: &Inputs,
     loader: &SessionLoader,
     made: &Produced,
-    comp_dir: []u8,
+    primary: []u8,
     alloc: Allocator,
 ) Stop!?[]u8 {
     let none = NullCache.init()
@@ -899,7 +908,7 @@ fn differs_when_fresh(
         &mut fresh,
         &mut pool,
         start_up,
-        code_options(task, inputs.settings, comp_dir),
+        code_options(task, inputs.settings, primary),
         &off,
         alloc,
     )?
