@@ -1,0 +1,340 @@
+// driver.pkg.fetch: a package into the package cache, verified.
+//
+// Exports, each imported by name (`import driver.pkg.fetch.Fetcher`): `Fetcher`, `Options`, `Fetched`,
+// `Kind`, `Resolved`.
+//
+// The package cache is `DIR/mirrors/<url key>` (bare git mirrors, see `git`) and
+// `DIR/packages/<url key>/<commit>[+<subdir key>]` (the verified, read-only files of one commit,
+// with the `.charmi-pkg` marker holding their hash).  A package is fetched in this order, and
+// each step is a precondition of the next:
+//
+//   1. the mirror is brought up to date (never with `offline`; a missing mirror is then `Offline`);
+//   2. the reference is resolved to a commit; a tag that now names another commit than the one the
+//      caller expects is `MovedTag`;
+//   3. the commit's archive is read into memory (`tar.read_archive`), refusing unsafe entries;
+//   4. the tree's hash is compared with the expected one: a mismatch is `HashMismatch` and
+//      nothing is written;
+//   5. only then is the tree written (`store.write_tree`), atomically.
+//
+// A directory already in the cache is trusted by its marker unless `verify` is set, then every file
+// is hashed again; a directory whose hash is not the expected one is not repaired silently when
+// `offline`, and is removed and fetched again otherwise (the new tree meets step 4 as well).
+
+import driver.pkg.fault.PkgError
+import driver.pkg.git.Git
+import driver.pkg.git.Reference
+import driver.pkg.git.Tag
+import driver.pkg.store
+import driver.pkg.tar.read_archive
+import driver.pkg.text.trim_end
+import driver.pkg.tree.Limits
+import project.load.join
+import std.crypto
+import std.sync.Mutex
+
+const KEY_HEX: usize = 16
+/// The bytes of a hash that name a repository in the refreshed set.
+const KEY_BYTES: usize = 8
+const SUBDIR_SEPARATOR: u8 = b'+'
+
+/// How a fetch behaves.
+pub const Options = struct {
+    /// Use only what the cache holds; nothing is downloaded.
+    pub offline: bool,
+    /// Hash every cached file again before using a package.
+    pub verify: bool,
+    /// Allow the `git` and plain `http` transports.
+    pub insecure: bool,
+}
+
+// The repositories one run refreshes are remembered by a number of their address; past this many a
+// repository is refreshed every time it is asked for (slower, still correct).  Plain numbers, so
+// the shared state holds no reference.
+const MAX_REFRESHED: usize = 64
+
+const Refreshed = struct {
+    keys: [MAX_REFRESHED]u64,
+    len: usize,
+
+    fn has(self: &Refreshed, key: u64) bool {
+        for k in self.keys.slice(0, self.len) ?? &[] { if k == key { return true } }
+        false
+    }
+
+    fn record(self: &mut Refreshed, key: u64) void {
+        if self.len < MAX_REFRESHED {
+            self.keys[self.len] = key
+            self.len += 1
+        }
+    }
+}
+
+// The first eight bytes of the address's sha256, as a number.
+fn refresh_key(url: []u8) u64 {
+    let digest = crypto.sha256(url)
+    var key: u64 = 0
+    for b in digest.as_bytes().slice(0, KEY_BYTES) ?? &[] { key = (key << 8) | (b as u64) }
+    key
+}
+
+/// What kind of name a dependency's reference turned out to be.
+pub const Kind = enum { Tag, Branch, Rev }
+
+/// A reference resolved to a commit.
+pub const Resolved = linear struct {
+    pub commit: List(u8),
+    pub kind: Kind,
+
+    /// The commit text and the kind, consuming the value.
+    pub fn into_parts(self: Resolved) (List(u8), Kind) {
+        let Resolved { commit, kind } = self
+        (commit, kind)
+    }
+
+    /// Frees the commit text.
+    pub fn deinit(self: Resolved) void {
+        let Resolved { commit, kind: _ } = self
+        commit.deinit()
+    }
+}
+
+/// A package in the cache: its content hash (`sha256:..`) and directory.
+pub const Fetched = linear struct {
+    pub hash: List(u8),
+    pub dir: List(u8),
+
+    /// The directory, consuming the value.
+    pub fn into_dir(self: Fetched) List(u8) {
+        let Fetched { hash, dir } = self
+        hash.deinit()
+        dir
+    }
+
+    /// Frees the texts.
+    pub fn deinit(self: Fetched) void {
+        let Fetched { hash, dir } = self
+        hash.deinit()
+        dir.deinit()
+    }
+}
+
+/// What the cache holds for a commit.
+const Entry = enum {
+    Absent,
+    /// present, but not the expected files
+    Damaged,
+    Good(List(u8)),
+}
+
+/// The package cache and the rules a fetch follows.  Linear: `deinit` frees it.
+pub const Fetcher = linear struct {
+    env: &Env,
+    alloc: Allocator,
+    mirrors: List(u8),
+    packages: List(u8),
+    options: Options,
+    /// the repositories refreshed in this run
+    refreshed: Mutex(Refreshed),
+
+    /// A fetcher over the cache directory `root`.
+    pub fn init(env: &Env, alloc: Allocator, root: []u8, options: Options) PkgError!Fetcher {
+        var mirrors = List(u8).init(alloc)
+        errdefer mirrors.deinit()
+        mirrors.extend_from_slice(root)?
+        mirrors.extend_from_slice("/mirrors")?
+        var packages = List(u8).init(alloc)
+        errdefer packages.deinit()
+        packages.extend_from_slice(root)?
+        packages.extend_from_slice("/packages")?
+        Ok(Fetcher {
+            env,
+            alloc,
+            mirrors,
+            packages,
+            options,
+            refreshed: Mutex(Refreshed).init(Refreshed { keys: [0u64] ** MAX_REFRESHED, len: 0 }),
+        })
+    }
+
+    /// Frees the fetcher.
+    pub fn deinit(self: Fetcher) void {
+        let Fetcher { env: _, alloc: _, mirrors, packages, options: _, refreshed } = self
+        mirrors.deinit()
+        packages.deinit()
+        let _ = refreshed.into_inner()
+    }
+
+    fn git(self: &Fetcher) Git {
+        Git.init(self.env, self.alloc, self.mirrors.as_slice(), self.options.insecure)
+    }
+
+    /// The tags of the repository `url` with their commits (refreshing its mirror first).
+    pub fn tags(self: &Fetcher, url: []u8, out: &mut List(Tag)) PkgError!void {
+        self.refresh(url)?
+        self.git().tags(url, out)
+    }
+
+    /// The commit `reference` names in `url`: a tag, else a branch, else a commit hash prefix.
+    pub fn commit_of(self: &Fetcher, url: []u8, reference: []u8) PkgError!Resolved {
+        self.refresh(url)?
+        let git = self.git()
+        if git.resolve(url, Reference.Tag(reference)) is Ok(c) {
+            return Ok(Resolved { commit: c, kind: .Tag })
+        }
+        if git.resolve(url, Reference.Branch(reference)) is Ok(c) {
+            return Ok(Resolved { commit: c, kind: .Branch })
+        }
+        Ok(Resolved { commit: git.resolve(url, Reference.Rev(reference))?, kind: .Rev })
+    }
+
+    // Brings the mirror of `url` up to date once per run; with `offline` it must exist.
+    fn refresh(self: &Fetcher, url: []u8) PkgError!void {
+        if self.options.offline {
+            if not self.git().has_mirror(url)? { return Err(.Offline) }
+            return Ok()
+        }
+        let key = refresh_key(url)
+        defer var guard = self.refreshed.lock()
+        if guard.get().has(key) { return Ok() }
+        self.git().update_mirror(url)?
+        guard.get_mut().record(key)
+        Ok()
+    }
+
+    /// The files of `commit` of `url` (below `subdir` when it is not empty), in the cache and
+    /// verified: against `expected` (`sha256:..`) when it is given.  See the module comment for
+    /// the order of the steps.
+    pub fn fetch(
+        self: &Fetcher,
+        url: []u8,
+        commit: []u8,
+        subdir: []u8,
+        expected: ?[]u8,
+    ) PkgError!Fetched {
+        let dir = self.package_dir(url, commit, subdir)?
+        errdefer dir.deinit()
+        match self.inspect(dir.as_slice(), expected)? {
+            .Good(hash) => return Ok(Fetched { hash, dir }),
+            .Damaged => {
+                if self.options.offline { return Err(.HashMismatch) }
+                store.remove_all(self.env.fs(), self.alloc, dir.as_slice())?
+            },
+            .Absent => {},
+        }
+        if self.options.offline { return Err(.Offline) }
+        let hash = self.download(url, commit, subdir, expected, dir.as_slice())?
+        Ok(Fetched { hash, dir })
+    }
+
+    // `DIR/packages/<url key>/<commit>[+<subdir key>]`.
+    fn package_dir(self: &Fetcher, url: []u8, commit: []u8, subdir: []u8) PkgError!List(u8) {
+        var out = List(u8).init(self.alloc)
+        errdefer out.deinit()
+        out.extend_from_slice(self.packages.as_slice())?
+        out.push(b'/')?
+        out.extend_from_slice(key_of(url).slice(0, KEY_HEX) ?? &[])?
+        out.push(b'/')?
+        out.extend_from_slice(commit)?
+        if subdir.len > 0 {
+            out.push(SUBDIR_SEPARATOR)?
+            out.extend_from_slice(key_of(subdir).slice(0, KEY_HEX) ?? &[])?
+        }
+        Ok(out)
+    }
+
+    // What the cache holds at `dir`: its marker's hash must be the expected one, and with `verify`
+    // the files must still hash to it.
+    fn inspect(self: &Fetcher, dir: []u8, expected: ?[]u8) PkgError!Entry {
+        let fs = self.env.fs()
+        let marker = join(self.alloc, dir, store.MARKER)?
+        defer marker.deinit()
+        if not fs.exists(dir) { return Ok(Entry.Absent) }
+        let text = match fs.read_file(self.alloc, marker.as_slice()) {
+            Ok(t) => t,
+            Err(_) => return Ok(Entry.Damaged),
+        }
+        defer text.deinit()
+        let recorded = trim_end(text.as_slice())
+        if expected is Some(want) and want != recorded { return Ok(Entry.Damaged) }
+        if self.options.verify and not self.rehashes_to(dir, recorded)? { return Ok(Entry.Damaged) }
+        var hash = List(u8).init(self.alloc)
+        errdefer hash.deinit()
+        hash.extend_from_slice(recorded)?
+        Ok(Entry.Good(hash))
+    }
+
+    // Whether the files below `dir` hash to `want`; a link or special file in it is a mismatch.
+    fn rehashes_to(self: &Fetcher, dir: []u8, want: []u8) PkgError!bool {
+        let tree = match store.read_tree(self.env.fs(), self.alloc, dir, Limits.standard()) {
+            Ok(t) => t,
+            Err(.OutOfMemory) => return Err(.OutOfMemory),
+            Err(_) => return Ok(false),
+        }
+        defer tree.deinit()
+        var got = List(u8).init(self.alloc)
+        defer got.deinit()
+        tree.hash(&mut got)?
+        Ok(got.as_slice() == want)
+    }
+
+    // Fetches the archive of the commit through the mirror and accepts it.
+    fn download(
+        self: &Fetcher,
+        url: []u8,
+        commit: []u8,
+        subdir: []u8,
+        expected: ?[]u8,
+        dir: []u8,
+    ) PkgError!List(u8) {
+        self.refresh(url)?
+        let archive = self.git().archive(url, commit, subdir)?
+        defer archive.deinit()
+        self.accept(archive.stdout.as_slice(), expected, dir)
+    }
+
+    // `write_tree` failed with `why`.  When another fetch won the race for `dir` and stored the same
+    // verified hash the failure is no failure; a different hash there is a `HashMismatch`; with
+    // nothing at `dir` the failure was real.
+    fn settle_lost_race(self: &Fetcher, dir: []u8, hash: []u8, why: PkgError) PkgError!void {
+        match self.inspect(dir, Some(hash))? {
+            .Good(found) => {
+                found.deinit()
+                Ok()
+            },
+            .Damaged => Err(.HashMismatch),
+            .Absent => Err(why),
+        }
+    }
+
+    /// Steps 3 to 5 of the module comment on the archive `bytes`: reads it, checks the hash of its
+    /// files against `expected` and only then writes them to the new directory `dir`.  The hash.
+    pub fn accept(self: &Fetcher, bytes: []u8, expected: ?[]u8, dir: []u8) PkgError!List(u8) {
+        let tree = read_archive(self.alloc, bytes, Limits.standard())?
+        defer tree.deinit()
+        var hash = List(u8).init(self.alloc)
+        errdefer hash.deinit()
+        tree.hash(&mut hash)?
+        if expected is Some(want) and want != hash.as_slice() { return Err(.HashMismatch) }
+        var marker = List(u8).init(self.alloc)
+        defer marker.deinit()
+        marker.extend_from_slice(hash.as_slice())?
+        marker.push(b'\n')?
+        let written = store.write_tree(
+            self.env.fs(),
+            self.alloc,
+            dir,
+            &tree,
+            Some(marker.as_slice()),
+        )
+        if written is Err(e) { self.settle_lost_race(dir, hash.as_slice(), e)? }
+        Ok(hash)
+    }
+}
+
+// The key of a repository address or directory name in cache paths: sha256, as hex.
+fn key_of(text: []u8) [64]u8 { crypto.sha256(text).hex() }
+
+fn contains(seen: &List(List(u8)), url: []u8) bool {
+    for s in seen.as_slice() { if s.as_slice() == url { return true } }
+    false
+}

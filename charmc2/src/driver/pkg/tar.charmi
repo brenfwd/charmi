@@ -1,0 +1,271 @@
+// driver.pkg.tar: a tar archive (optionally gzipped) read into a verified `Tree`.
+//
+// Exports, each imported by name (`import driver.pkg.tar.read_archive`): `read_archive`.
+//
+// Nothing is extracted: the archive's bytes are walked once and copied into a `Tree` in memory, and
+// the caller hashes the tree before a byte reaches the disk.  Accepted: ustar, pax (`x` records
+// `path` and `size`; `g` is skipped) and GNU long names (`L`); regular files and directories.
+// Refused: absolute paths, `..`, `.` and empty components, NUL and backslash, symbolic and hard
+// links (`Link`), devices, FIFOs and every other entry type (`SpecialFile`), a bad header checksum
+// or a cut-off body (`BadArchive`), repeated paths (`Conflict`) and sizes past the limits
+// (`TooBig`).  A gzip bomb is stopped by the same total limit.  Precedent: Go's `archive/tar`
+// (it too refuses nothing by itself, `go mod` refuses unsafe names) and Cargo's `unpack_in`.
+
+import driver.pkg.fault.PkgError
+import driver.pkg.tree.Limits
+import driver.pkg.tree.Tree
+import driver.pkg.tree.safe_path
+import std.compress.gzip
+import std.mem
+
+/// The first bytes of a gzip stream.
+const GZIP_MAGIC: []u8 = &[0x1f, 0x8b]
+const BLOCK: usize = 512
+/// The fields of a header, from its start.
+const NAME_AT: usize = 0
+const NAME_LEN: usize = 100
+const MODE_AT: usize = 100
+const MODE_LEN: usize = 8
+const SIZE_AT: usize = 124
+const SIZE_LEN: usize = 12
+const SUM_AT: usize = 148
+const SUM_LEN: usize = 8
+const TYPE_AT: usize = 156
+const MAGIC_AT: usize = 257
+const USTAR: []u8 = "ustar"
+const PREFIX_AT: usize = 345
+const PREFIX_LEN: usize = 155
+const OWNER_EXEC: u64 = 0o100
+const OCTAL_BITS: u64 = 3
+const OCTAL_BASE: u64 = 8
+const DECIMAL_BASE: usize = 10
+/// A pax length that fits a `usize` on every target.
+const MAX_DECIMAL_DIGITS: usize = 18
+
+/// The entry types the reader tells apart.
+const FILE: u8 = b'0'
+const FILE_OLD: u8 = 0
+const FILE_CONTIGUOUS: u8 = b'7'
+const HARD_LINK: u8 = b'1'
+const SYMLINK: u8 = b'2'
+const DIRECTORY: u8 = b'5'
+const PAX_ENTRY: u8 = b'x'
+const PAX_GLOBAL: u8 = b'g'
+const GNU_LONG_NAME: u8 = b'L'
+const GNU_LONG_LINK: u8 = b'K'
+
+/// The files of the archive `data` (tar, or gzipped tar), within `limits`.
+pub fn read_archive(alloc: Allocator, data: []u8, limits: Limits) PkgError!Tree {
+    if mem.starts_with(data, GZIP_MAGIC) {
+        var plain = List(u8).init(alloc)
+        defer plain.deinit()
+        let room = (limits.max_total_bytes as usize) + limits.max_files * 2 * BLOCK
+        if gzip.decompress(data, &mut plain, room).is_err() { return Err(.BadArchive) }
+        return read_tar(alloc, plain.as_slice(), limits)
+    }
+    read_tar(alloc, data, limits)
+}
+
+/// What the headers before a file say about it.
+const Pending = struct {
+    path: ?List(u8),
+    size: ?u64,
+
+    // Frees the path no entry took.
+    fn release(self: Pending) void {
+        let Pending { path, size: _ } = self
+        if path is Some(p) { p.deinit() }
+    }
+}
+
+fn read_tar(alloc: Allocator, data: []u8, limits: Limits) PkgError!Tree {
+    var tree = Tree.init(alloc, limits)
+    errdefer tree.deinit()
+    var long = Pending { path: None, size: None }
+    defer long.release()
+    var at: usize = 0
+    var ended = false
+    while at + BLOCK <= data.len {
+        let head = data.slice(at, at + BLOCK) ?? return Err(.BadArchive)
+        if all_zero(head) {
+            ended = true
+            break
+        }
+        if not checksum_ok(head) { return Err(.BadArchive) }
+        let declared = octal(head.slice(SIZE_AT, SIZE_AT + SIZE_LEN) ?? &[])
+            ?? return Err(.BadArchive)
+        let size = long.size ?? declared
+        if size > limits.max_total_bytes { return Err(.TooBig) }
+        let end = at + BLOCK + (size as usize)
+        let body = data.slice(at + BLOCK, end) ?? return Err(.BadArchive)
+        at = at + BLOCK + round_up(size as usize)
+        long.size = None
+        take_entry(alloc, &mut tree, &mut long, head, body)?
+    }
+    // an archive ends with a zero block, and only zeros follow it
+    if not ended or not all_zero(data.slice(at, data.len) ?? &[]) { return Err(.BadArchive) }
+    tree.seal()?
+    Ok(tree)
+}
+
+// Applies one entry: a file is added, a header entry changes what follows, the rest is judged.
+fn take_entry(
+    alloc: Allocator,
+    tree: &mut Tree,
+    long: &mut Pending,
+    head: []u8,
+    body: []u8,
+) PkgError!void {
+    let kind = *(head.get(TYPE_AT) ?? return Err(.BadArchive))
+    match kind {
+        FILE | FILE_OLD | FILE_CONTIGUOUS => {
+            let mut_path = take_path(alloc, long, head)?
+            defer mut_path.deinit()
+            let mode = octal(head.slice(MODE_AT, MODE_AT + MODE_LEN) ?? &[]) ?? 0
+            tree.put(strip_dot(mut_path.as_slice()), body, (mode & OWNER_EXEC) != 0)?
+        },
+        DIRECTORY => {
+            let dir = take_path(alloc, long, head)?
+            defer dir.deinit()
+            check_directory(dir.as_slice())?
+        },
+        HARD_LINK | SYMLINK => Err(.Link),
+        PAX_ENTRY => read_pax(alloc, long, body),
+        PAX_GLOBAL | GNU_LONG_LINK => Ok(),
+        GNU_LONG_NAME => {
+            let name = text_before_nul(body)
+            var copy = List(u8).init(alloc)
+            errdefer copy.deinit()
+            copy.extend_from_slice(name)?
+            replace_path(long, Some(copy))
+            Ok()
+        },
+        _ => Err(.SpecialFile),
+    }
+}
+
+// The path of the entry: the one a `path` record or a long name gave, else the header's.
+fn take_path(alloc: Allocator, long: &mut Pending, head: []u8) PkgError!List(u8) {
+    if mem.replace(?List(u8), &mut long.path, None) is Some(given) { return Ok(given) }
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    let name = text_before_nul(head.slice(NAME_AT, NAME_AT + NAME_LEN) ?? &[])
+    let ustar = head.slice(MAGIC_AT, MAGIC_AT + USTAR.len) == Some(USTAR)
+    let prefix = if ustar {
+        text_before_nul(head.slice(PREFIX_AT, PREFIX_AT + PREFIX_LEN) ?? &[])
+    } else {
+        ""
+    }
+    if prefix.len > 0 {
+        out.extend_from_slice(prefix)?
+        out.push(b'/')?
+    }
+    out.extend_from_slice(name)?
+    Ok(out)
+}
+
+fn replace_path(long: &mut Pending, path: ?List(u8)) void {
+    let old = mem.replace(?List(u8), &mut long.path, path)
+    if old is Some(p) { p.deinit() }
+}
+
+// A directory entry only has to name a safe place; `.` and `./` (the archive's root) are fine.
+fn check_directory(path: []u8) PkgError!void {
+    let name = strip_dot(trim_slash(path))
+    if name.len == 0 or name == "." { return Ok() }
+    if not safe_path(name) { return Err(.UnsafePath) }
+    Ok()
+}
+
+fn trim_slash(path: []u8) []u8 {
+    if path.len > 0 and path[path.len - 1] == b'/' {
+        path.slice(0, path.len - 1) ?? path
+    } else {
+        path
+    }
+}
+
+fn strip_dot(path: []u8) []u8 {
+    if mem.starts_with(path, "./") { path.slice(2, path.len) ?? path } else { path }
+}
+
+// The `path` and `size` records of a pax header: `LEN KEY=VALUE\n`, LEN counting the whole line.
+fn read_pax(alloc: Allocator, long: &mut Pending, body: []u8) PkgError!void {
+    var at: usize = 0
+    while at < body.len {
+        let rest = body.slice(at, body.len) ?? return Err(.BadArchive)
+        let space = mem.index_of(u8, rest, b' ') ?? return Err(.BadArchive)
+        let total = decimal(rest.slice(0, space) ?? &[]) ?? return Err(.BadArchive)
+        let line = rest.slice(space + 1, total) ?? return Err(.BadArchive)
+        let record = trim_newline(line)
+        let eq = mem.index_of(u8, record, b'=') ?? return Err(.BadArchive)
+        let key = record.slice(0, eq) ?? &[]
+        let value = record.slice(eq + 1, record.len) ?? &[]
+        if key == "path" {
+            var copy = List(u8).init(alloc)
+            errdefer copy.deinit()
+            copy.extend_from_slice(value)?
+            replace_path(long, Some(copy))
+        } else if key == "size" {
+            long.size = Some((decimal(value) ?? return Err(.BadArchive)) as u64)
+        }
+        at += total
+    }
+    Ok()
+}
+
+fn trim_newline(line: []u8) []u8 {
+    if line.len > 0 and line[line.len - 1] == b'\n' {
+        line.slice(0, line.len - 1) ?? line
+    } else {
+        line
+    }
+}
+
+fn text_before_nul(field: []u8) []u8 {
+    let end = mem.index_of(u8, field, 0) ?? field.len
+    field.slice(0, end) ?? field
+}
+
+fn all_zero(block: []u8) bool {
+    for b in block { if b != 0 { return false } }
+    true
+}
+
+fn round_up(n: usize) usize { (n + BLOCK - 1) / BLOCK * BLOCK }
+
+// The header's checksum: the sum of its bytes with the checksum field taken as spaces.
+fn checksum_ok(head: []u8) bool {
+    var sum: u64 = 0
+    for (i, b) in head.enumerate() {
+        sum += if i >= SUM_AT and i < SUM_AT + SUM_LEN { b' ' as u64 } else { b as u64 }
+    }
+    let stored = octal(head.slice(SUM_AT, SUM_AT + SUM_LEN) ?? &[]) ?? return false
+    stored == sum
+}
+
+// An octal field, padded with NULs or spaces; None for a byte that is not an octal digit.
+fn octal(field: []u8) ?u64 {
+    var n: u64 = 0
+    var seen = false
+    for b in field {
+        if b == 0 or b == b' ' {
+            if seen { break }
+            continue
+        }
+        if b < b'0' or b > b'7' or n > (u64.MAX >> OCTAL_BITS) { return None }
+        n = n * OCTAL_BASE + ((b - b'0') as u64)
+        seen = true
+    }
+    Some(n)
+}
+
+fn decimal(field: []u8) ?usize {
+    if field.len == 0 or field.len > MAX_DECIMAL_DIGITS { return None }
+    var n: usize = 0
+    for b in field {
+        if b < b'0' or b > b'9' { return None }
+        n = n * DECIMAL_BASE + ((b - b'0') as usize)
+    }
+    Some(n)
+}

@@ -1,0 +1,246 @@
+// driver.pkg.plan: the lock a package graph needs, and the pins an existing lock gives.
+//
+// Exports, each imported by name (`import driver.pkg.plan.pins_of`): `pins_of`, `relative`, `Plan`,
+// `plan_of`.
+//
+// `entries_of` is where a resolved graph meets the fetcher: every git package is located (a pin of
+// the old lock, or the mirror's answer), fetched, verified, and its commit and content hash
+// recorded.  Nothing here writes a file.
+
+import driver.pkg.fault.PkgError
+import driver.pkg.fetch.Fetcher
+import driver.pkg.fetch.Kind
+import driver.pkg.locate.Pin
+import driver.pkg.locate.locate
+import driver.pkg.lockfile.LockEntry
+import project.graph.Node
+import project.graph.NodeId
+import project.graph.PackageGraph
+import project.lock.Lock
+import project.lock.LockSource
+import project.lock.LockedPackage
+import std.heap
+import std.str
+import std.testing
+
+/// What `lock` records for each git package whose name is not in `skip`: the reference it was
+/// resolved from, its commit and hash.
+pub fn pins_of(arena: Allocator, lock: &Lock, skip: [][]u8) AllocError![]Pin {
+    var pins = List(Pin).init(arena)
+    errdefer pins.deinit()
+    for p in lock.packages() {
+        let LockSource.Git(url) = p.source else { continue }
+        if contains(skip, lock.bytes(p.name)) { continue }
+        let commit = p.commit ?? continue
+        let (reference, kind) = reference_of(lock, &p) ?? continue
+        let hash = match p.hash {
+            Some(h) => Some(keep(arena, lock.bytes(h))?),
+            None => None,
+        }
+        pins.push(Pin {
+            url: keep(arena, lock.bytes(url))?,
+            reference: keep(arena, reference)?,
+            kind,
+            commit: keep(arena, lock.bytes(commit))?,
+            hash,
+        })?
+    }
+    Ok(pins.leak())
+}
+
+// The tag, rev or branch a locked package was resolved from.
+fn reference_of(lock: &Lock, p: &LockedPackage) ?([]u8, Kind) {
+    if p.tag is Some(t) { return Some((lock.bytes(t), Kind.Tag)) }
+    if p.rev is Some(r) { return Some((lock.bytes(r), Kind.Rev)) }
+    if p.branch is Some(b) { return Some((lock.bytes(b), Kind.Branch)) }
+    None
+}
+
+/// What a graph needs: the lock entries of every package but the root, in graph order, and the
+/// package-cache directory of each (empty for a path or toolchain package).
+pub const Plan = struct {
+    pub entries: []LockEntry,
+    pub dirs: [][]u8,
+}
+
+/// The `Plan` of `graph`.  Git packages are fetched and verified through `fetcher`; `root_dir` is
+/// the directory the lock lives in.
+pub fn plan_of(
+    env: &Env,
+    arena: Allocator,
+    fetcher: &Fetcher,
+    pins: []Pin,
+    graph: &PackageGraph,
+    root_dir: []u8,
+) PkgError!Plan {
+    var entries = List(LockEntry).init(arena)
+    errdefer entries.deinit()
+    var dirs = List([]u8).init(arena)
+    errdefer dirs.deinit()
+    for (i, node) in graph.list().enumerate() {
+        if i == 0 { continue }
+        let (entry, dir) = entry_of(env, arena, fetcher, pins, graph, root_dir, i, &node)?
+        entries.push(entry)?
+        dirs.push(dir)?
+    }
+    Ok(Plan { entries: entries.leak(), dirs: dirs.leak() })
+}
+
+fn entry_of(
+    env: &Env,
+    arena: Allocator,
+    fetcher: &Fetcher,
+    pins: []Pin,
+    graph: &PackageGraph,
+    root_dir: []u8,
+    index: usize,
+    node: &Node,
+) PkgError!(LockEntry, []u8) {
+    var dir: []u8 = ""
+    var entry = LockEntry {
+        name: keep(arena, graph.bytes(node.name))?,
+        version: version_of(arena, graph, index)?,
+        kind: .Toolchain,
+        place: "",
+        dependencies: dependencies_of(arena, graph, node)?,
+        tag: None,
+        rev: None,
+        branch: None,
+        commit: None,
+        hash: None,
+        toolchain: None,
+    }
+    match node.source {
+        .Root => {},
+        .Toolchain => {},
+        .Path(dir) => {
+            entry.kind = .Path
+            entry.place = relative(arena, root_dir, graph.bytes(dir))?
+        },
+        .Git(pin) => {
+            entry.kind = .Git
+            entry.place = keep(arena, graph.bytes(pin.url))?
+            let subdir = if pin.subdir is Some(s) { graph.bytes(s) } else { "" }
+            dir = pin_git(
+                env,
+                arena,
+                fetcher,
+                pins,
+                graph.bytes(pin.reference),
+                subdir,
+                &mut entry,
+            )?
+        },
+    }
+    Ok((entry, dir))
+}
+
+// Fills the git fields of `entry` (whose `place` is the repository) after fetching the package;
+// the package's cache directory.
+fn pin_git(
+    env: &Env,
+    arena: Allocator,
+    fetcher: &Fetcher,
+    pins: []Pin,
+    reference: []u8,
+    subdir: []u8,
+    entry: &mut LockEntry,
+) PkgError![]u8 {
+    let at = locate(env, fetcher, pins, entry.place, reference)?
+    defer at.deinit()
+    let got = fetcher.fetch(entry.place, at.commit.as_slice(), subdir, at.expected)?
+    defer got.deinit()
+    let text = keep(arena, reference)?
+    match at.kind {
+        .Tag => {
+            entry.tag = Some(text)
+        },
+        .Rev => {
+            entry.rev = Some(text)
+        },
+        .Branch => {
+            entry.branch = Some(text)
+        },
+    }
+    entry.commit = Some(keep(arena, at.commit.as_slice())?)
+    entry.hash = Some(keep(arena, got.hash.as_slice())?)
+    keep(arena, got.dir.as_slice())
+}
+
+fn version_of(arena: Allocator, graph: &PackageGraph, index: usize) PkgError!?[]u8 {
+    let id = NodeId.try_from(index.truncate(u32)) ?? return Ok(None)
+    let m = graph.manifest_of(id) ?? return Ok(None)
+    match m.pkg.version {
+        Some(v) => Ok(Some(keep(arena, m.bytes(v))?)),
+        None => Ok(None),
+    }
+}
+
+// The names of the packages `node` depends on, sorted and without repeats.
+fn dependencies_of(arena: Allocator, graph: &PackageGraph, node: &Node) PkgError![][]u8 {
+    var names = List([]u8).init(arena)
+    errdefer names.deinit()
+    for e in graph.edges_of(node) {
+        let target = graph.node(e.to) ?? continue
+        let name = graph.bytes(target.name)
+        if not contains(names.as_slice(), name) { names.push(keep(arena, name)?)? }
+    }
+    names.sort()?
+    Ok(names.leak())
+}
+
+fn contains(names: [][]u8, name: []u8) bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+// A copy of `s` in the arena.
+fn keep(arena: Allocator, s: []u8) AllocError![]u8 {
+    var copy = List(u8).init(arena)
+    errdefer copy.deinit()
+    copy.extend_from_slice(s)?
+    Ok(copy.leak())
+}
+
+/// `to` written relative to the directory `from`, both normalized and relative to one place
+/// (`.` is the empty path): `../util` for `to = "../util"`, `from = "."`; `a/b` and `a/c` give
+/// `../c`.  The same directory is `.`.
+pub fn relative(arena: Allocator, from: []u8, to: []u8) AllocError![]u8 {
+    var out = List(u8).init(arena)
+    errdefer out.deinit()
+    let a = components(arena, from)?
+    let b = components(arena, to)?
+    var common: usize = 0
+    while common < a.len and common < b.len and a[common] == b[common] { common += 1 }
+    for _ in common..a.len {
+        if out.len() > 0 { out.push(b'/')? }
+        out.extend_from_slice("..")?
+    }
+    for part in b.slice(common, b.len) ?? &[] {
+        if out.len() > 0 { out.push(b'/')? }
+        out.extend_from_slice(part)?
+    }
+    if out.len() == 0 { out.push(b'.')? }
+    Ok(out.leak())
+}
+
+// The components of a normalized relative path; `.` and empty ones are left out.
+fn components(arena: Allocator, path: []u8) AllocError![][]u8 {
+    var out = List([]u8).init(arena)
+    errdefer out.deinit()
+    for part in str.split(path, b'/') {
+        if part.len > 0 and part != "." { out.push(part)? }
+    }
+    Ok(out.leak())
+}
+
+test "relative paths between directories" (alloc: Allocator) {
+    var arena = heap.Arena.init(alloc)?
+    defer arena.deinit()
+    let a = arena.allocator()
+    testing.expect_eq([]u8, "../util", relative(a, ".", "../util")?)?
+    testing.expect_eq([]u8, "../c", relative(a, "a/b", "a/c")?)?
+    testing.expect_eq([]u8, "deps/x", relative(a, "app", "app/deps/x")?)?
+    testing.expect_eq([]u8, ".", relative(a, "app", "app")?)?
+    testing.expect_eq([]u8, "../../x", relative(a, "a/b", "x")?)?
+}

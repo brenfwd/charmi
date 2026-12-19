@@ -1,0 +1,332 @@
+// driver.pkg.fetch_test: fetching from local git repositories, and every way a fetch must fail.
+//
+// No test uses the network: a repository is a directory of the test's `TempDir`.
+
+import driver.pkg.fault.PkgError
+import driver.pkg.fetch.Fetched
+import driver.pkg.fetch.Fetcher
+import driver.pkg.fetch.Kind
+import driver.pkg.fetch.Options
+import driver.pkg.fetch.Resolved
+import driver.pkg.tar_test.Archive
+import driver.pkg.testrepo.Repo
+import project.load.join
+import std.fs.TempDir
+import std.testing
+
+const ONLINE: Options = Options { offline: false, verify: false, insecure: false }
+const OFFLINE: Options = Options { offline: true, verify: false, insecure: false }
+const VERIFYING: Options = Options { offline: false, verify: true, insecure: false }
+const OFFLINE_VERIFYING: Options = Options { offline: true, verify: true, insecure: false }
+const WRONG_HASH: []u8 = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+/// `sha256:` and 64 hex digits.
+const HASH_LEN: usize = 7 + 64
+/// How much of a commit hash makes a `rev` reference.
+const SHORT_REV: usize = 8
+const LIB_SOURCE: []u8 = "pub fn one() i32 { 1 }\n"
+
+// A repository with a library at tag v1.0.0 and a fetcher over a cache next to it.
+const World = linear struct {
+    repo: Repo,
+    fetcher: Fetcher,
+    /// the commit the repository starts with
+    head: List(u8),
+
+    fn open(env: &Env, dir: &TempDir, options: Options) !World {
+        let repo = Repo.library(env, dir)?
+        errdefer repo.deinit()
+        let head = repo.head()?
+        errdefer head.deinit()
+        let fetcher = World.fetcher_for(env, dir, options)?
+        Ok(World { repo, fetcher, head })
+    }
+
+    // A fetcher over the cache `dir/cache` (several may share it, as successive runs do).
+    fn fetcher_for(env: &Env, dir: &TempDir, options: Options) !Fetcher {
+        let root = dir.join(env.allocator(), "cache")?
+        defer root.deinit()
+        Ok(Fetcher.init(env, env.allocator(), root.as_slice(), options)?)
+    }
+
+    fn deinit(self: World) void {
+        let World { repo, fetcher, head } = self
+        repo.deinit()
+        fetcher.deinit()
+        head.deinit()
+    }
+
+    // The commit `reference` names.
+    fn resolve(self: &World, reference: []u8) !Resolved {
+        Ok(self.fetcher.commit_of(self.repo.url(), reference)?)
+    }
+
+    // The commit of tag v1.0.0 and its files fetched into the cache.
+    fn pinned(self: &World) !Pinned {
+        let commit = self.fetcher.commit_of(self.repo.url(), "v1.0.0")?
+        errdefer commit.deinit()
+        let got = self.fetcher.fetch(self.repo.url(), commit.commit.as_slice(), "", None)?
+        Ok(Pinned { commit, got })
+    }
+
+    // The error of resolving `reference`, or None when it resolves.
+    fn resolve_error(self: &World, reference: []u8) ?PkgError {
+        resolve_error_in(&self.fetcher, self.repo.url(), reference)
+    }
+
+    // The error of fetching `commit` expecting `want`, or None on success.
+    fn fetch_error(self: &World, commit: []u8, want: ?[]u8) ?PkgError {
+        fetch_error_in(&self.fetcher, &self.repo, commit, want)
+    }
+}
+
+// A tag's commit and what was fetched for it.
+const Pinned = linear struct {
+    commit: Resolved,
+    got: Fetched,
+
+    fn deinit(self: Pinned) void {
+        let Pinned { commit, got } = self
+        commit.deinit()
+        got.deinit()
+    }
+
+    fn commit(self: &Pinned) []u8 { self.commit.commit.as_slice() }
+}
+
+fn resolve_error_in(fetcher: &Fetcher, url: []u8, reference: []u8) ?PkgError {
+    match fetcher.commit_of(url, reference) {
+        Ok(r) => {
+            r.deinit()
+            None
+        },
+        Err(e) => Some(e),
+    }
+}
+
+fn fetch_error_in(fetcher: &Fetcher, repo: &Repo, commit: []u8, want: ?[]u8) ?PkgError {
+    match fetcher.fetch(repo.url(), commit, "", want) {
+        Ok(f) => {
+            f.deinit()
+            None
+        },
+        Err(e) => Some(e),
+    }
+}
+
+// Fails the test unless the file `path` holds exactly `want`.
+fn expect_file(env: &Env, path: []u8, want: []u8) !void {
+    let text = env.fs().read_file(env.allocator(), path)?
+    defer text.deinit()
+    testing.expect_eq([]u8, want, text.as_slice())
+}
+
+// The error of accepting the archive `bytes` against `want`, or None when it is accepted.
+fn accept_error(fetcher: &Fetcher, bytes: []u8, want: ?[]u8, dir: []u8) ?PkgError {
+    match fetcher.accept(bytes, want, dir) {
+        Ok(h) => {
+            h.deinit()
+            None
+        },
+        Err(e) => Some(e),
+    }
+}
+
+test "a tag resolves to its commit and the commit's files land in the cache" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let w = World.open(env, &dir, ONLINE)?
+    defer w.deinit()
+    let pin = w.pinned()?
+    defer pin.deinit()
+    testing.expect_eq([]u8, w.head.as_slice(), pin.commit())?
+    testing.expect(pin.commit.kind == Kind.Tag and pin.got.hash.len() == HASH_LEN)?
+    let lib = join(env.allocator(), pin.got.dir.as_slice(), "src/lib.charmi")?
+    defer lib.deinit()
+    expect_file(env, lib.as_slice(), LIB_SOURCE)?
+}
+
+test "a branch and a hash prefix resolve too" (env: &Env, dir: TempDir) {
+    let w = World.open(env, &dir, ONLINE)?
+    defer w.deinit()
+    let branch = w.resolve("main")?
+    defer branch.deinit()
+    let short = branch.commit.as_slice().slice(0, SHORT_REV) ?? ""
+    let rev = w.resolve(short)?
+    defer rev.deinit()
+    testing.expect(branch.kind == Kind.Branch and rev.kind == Kind.Rev)?
+    testing.expect_eq([]u8, branch.commit.as_slice(), rev.commit.as_slice())?
+}
+
+test "a fetched package is used again offline, with the same hash" (env: &Env, dir: TempDir) {
+    let w = World.open(env, &dir, ONLINE)?
+    defer w.deinit()
+    let pin = w.pinned()?
+    defer pin.deinit()
+    let offline = World.fetcher_for(env, &dir, OFFLINE)?
+    defer offline.deinit()
+    let want = Some(pin.got.hash.as_slice())
+    let again = offline.fetch(w.repo.url(), pin.commit(), "", want)?
+    defer again.deinit()
+    testing.expect_eq([]u8, pin.got.hash.as_slice(), again.hash.as_slice())?
+}
+
+test "offline with nothing cached fails closed and creates nothing" (env: &Env, dir: TempDir) {
+    let w = World.open(env, &dir, OFFLINE)?
+    defer w.deinit()
+    testing.expect(w.fetch_error(w.head.as_slice(), None) == Some(PkgError.Offline))?
+    testing.expect(w.resolve_error("v1.0.0") == Some(PkgError.Offline))?
+    let cache = dir.join(env.allocator(), "cache/mirrors")?
+    defer cache.deinit()
+    testing.expect(not env.fs().exists(cache.as_slice()))?
+}
+
+test "a wrong expected hash is refused and leaves nothing behind" (env: &Env, dir: TempDir) {
+    let w = World.open(env, &dir, ONLINE)?
+    defer w.deinit()
+    testing.expect(
+        w.fetch_error(w.head.as_slice(), Some(WRONG_HASH)) == Some(PkgError.HashMismatch),
+    )?
+    // the refused fetch made no directory, so the same commit can be fetched now
+    testing.expect(w.fetch_error(w.head.as_slice(), None).is_none())?
+}
+
+test "a bit flipped in an archive's file data changes the hash and nothing is written" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let w = World.open(env, &dir, ONLINE)?
+    defer w.deinit()
+    let alloc = env.allocator()
+    var good = Archive.init(alloc)
+    defer good.deinit()
+    good.file("src/lib.charmi", LIB_SOURCE, false)?
+    good.finish()?
+    let target = dir.join(alloc, "ok")?
+    defer target.deinit()
+    let hash = w.fetcher.accept(good.as_slice(), None, target.as_slice())?
+    defer hash.deinit()
+    var bad = Archive.init(alloc)
+    defer bad.deinit()
+    bad.file("src/lib.charmi", "pub fn one() i32 { 0 }\n", false)?
+    bad.finish()?
+    let refused = dir.join(alloc, "refused")?
+    defer refused.deinit()
+    let got = accept_error(&w.fetcher, bad.as_slice(), Some(hash.as_slice()), refused.as_slice())
+    testing.expect(got == Some(PkgError.HashMismatch))?
+    testing.expect(not env.fs().exists(refused.as_slice()))?
+}
+
+test "a tag moved to another commit resolves to the new commit" (env: &Env, dir: TempDir) {
+    let w = World.open(env, &dir, ONLINE)?
+    defer w.deinit()
+    let before = w.resolve("v1.0.0")?
+    defer before.deinit()
+    w.repo.write("src/lib.charmi", "pub fn one() i32 { 2 }\n")?
+    let second = w.repo.commit("two")?
+    defer second.deinit()
+    w.repo.tag("v1.0.0")?
+    let later = World.fetcher_for(env, &dir, ONLINE)?
+    defer later.deinit()
+    let after = later.commit_of(w.repo.url(), "v1.0.0")?
+    defer after.deinit()
+    testing.expect_eq([]u8, second.as_slice(), after.commit.as_slice())?
+    testing.expect(before.commit.as_slice() != after.commit.as_slice())?
+}
+
+test "a repository holding a symbolic link or a submodule is refused" (env: &Env, dir: TempDir) {
+    let w = World.open(env, &dir, ONLINE)?
+    defer w.deinit()
+    w.repo.link("escape", "/etc/passwd")?
+    let linked = w.repo.commit("link")?
+    defer linked.deinit()
+    testing.expect(w.fetch_error(linked.as_slice(), None) == Some(PkgError.Link))?
+    var entry = List(u8).init(env.allocator())
+    defer entry.deinit()
+    entry.extend_from_slice("160000,")?
+    entry.extend_from_slice(w.head.as_slice())?
+    entry.extend_from_slice(",sub")?
+    w.repo.git(&["update-index", "--add", "--cacheinfo", entry.as_slice()])?
+    let with = w.repo.commit("submodule")?
+    defer with.deinit()
+    testing.expect(w.fetch_error(with.as_slice(), None) == Some(PkgError.Git))?
+}
+
+test "a damaged cache entry is refused offline and repaired online" (env: &Env, dir: TempDir) {
+    let w = World.open(env, &dir, ONLINE)?
+    defer w.deinit()
+    let pin = w.pinned()?
+    defer pin.deinit()
+    let path = join(env.allocator(), pin.got.dir.as_slice(), "src/lib.charmi")?
+    defer path.deinit()
+    env.fs().set_permissions(path.as_slice(), 0o644)?
+    env.fs().write_file(path.as_slice(), "pub fn one() i32 { 666 }\n")?
+    let strict = World.fetcher_for(env, &dir, OFFLINE_VERIFYING)?
+    defer strict.deinit()
+    let want = Some(pin.got.hash.as_slice())
+    let refused = fetch_error_in(&strict, &w.repo, pin.commit(), want)
+    testing.expect(refused == Some(PkgError.HashMismatch))?
+    let verifying = World.fetcher_for(env, &dir, VERIFYING)?
+    defer verifying.deinit()
+    let repaired = verifying.fetch(w.repo.url(), pin.commit(), "", want)?
+    defer repaired.deinit()
+    expect_file(env, path.as_slice(), LIB_SOURCE)?
+}
+
+test "an address or reference that looks like an option is refused" (env: &Env, dir: TempDir) {
+    let w = World.open(env, &dir, ONLINE)?
+    defer w.deinit()
+    let address = resolve_error_in(&w.fetcher, "--upload-pack=touch /tmp/charmi-pwned", "v1")
+    testing.expect(address == Some(PkgError.BadArgument))?
+    testing.expect(w.resolve_error("--output=/tmp/charmi-pwned") == Some(PkgError.BadArgument))?
+}
+
+// An archive with the one library file, `source` as its text.
+fn library_archive(alloc: Allocator, source: []u8) !Archive {
+    var archive = Archive.init(alloc)
+    errdefer archive.deinit()
+    archive.file("src/lib.charmi", source, false)?
+    archive.finish()?
+    Ok(archive)
+}
+
+test "a fetch that finds the same verified package already stored succeeds with the same hash" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let w = World.open(env, &dir, ONLINE)?
+    defer w.deinit()
+    let alloc = env.allocator()
+    let archive = library_archive(alloc, LIB_SOURCE)?
+    defer archive.deinit()
+    let target = dir.join(alloc, "shared")?
+    defer target.deinit()
+    // The winner stores the package; the loser's write then meets the finished directory.
+    let first = w.fetcher.accept(archive.as_slice(), None, target.as_slice())?
+    defer first.deinit()
+    let second = w.fetcher.accept(archive.as_slice(), Some(first.as_slice()), target.as_slice())?
+    defer second.deinit()
+    testing.expect_eq([]u8, first.as_slice(), second.as_slice())?
+}
+
+test "a fetch that finds another package stored under its name is a hash mismatch" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let w = World.open(env, &dir, ONLINE)?
+    defer w.deinit()
+    let alloc = env.allocator()
+    let stored = library_archive(alloc, LIB_SOURCE)?
+    defer stored.deinit()
+    let other = library_archive(alloc, "pub fn one() i32 { 2 }\n")?
+    defer other.deinit()
+    let target = dir.join(alloc, "shared")?
+    defer target.deinit()
+    let winner = w.fetcher.accept(stored.as_slice(), None, target.as_slice())?
+    defer winner.deinit()
+    let got = accept_error(&w.fetcher, other.as_slice(), None, target.as_slice())
+    testing.expect(got == Some(PkgError.HashMismatch))?
+    let file = join(alloc, target.as_slice(), "src/lib.charmi")?
+    defer file.deinit()
+    expect_file(env, file.as_slice(), LIB_SOURCE)?
+}

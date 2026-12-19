@@ -1,0 +1,81 @@
+// driver.pkg.locate: which commit a dependency's reference names, given the lock.
+//
+// Exports, each imported by name (`import driver.pkg.locate.Pin`): `Pin`, `Located`, `locate`.
+//
+// A lock records, for a git package, the repository, the reference it was resolved from, the commit
+// and the content hash.  `fetch` keeps those (a `Pin`): the commit is not looked up again, and a tag
+// that now names another commit is `MovedTag` (a tag is a promise; `update` is the command that
+// re-pins).  Without a pin, or after `update` dropped it, the reference is resolved in the mirror.
+
+import driver.pkg.fault.PkgError
+import driver.pkg.fetch.Fetcher
+import driver.pkg.fetch.Kind
+
+/// What the lock records for one reference of one repository.
+pub const Pin = struct {
+    pub url: []u8,
+    pub reference: []u8,
+    pub kind: Kind,
+    pub commit: []u8,
+    pub hash: ?[]u8,
+}
+
+/// A reference resolved: its commit and kind (the commit text is owned), and the hash the lock
+/// expects of its files when it was pinned.
+pub const Located = linear struct {
+    pub commit: List(u8),
+    pub kind: Kind,
+    pub expected: ?[]u8,
+
+    /// Frees the commit text.
+    pub fn deinit(self: Located) void {
+        let Located { commit, kind: _, expected: _ } = self
+        commit.deinit()
+    }
+}
+
+/// The commit `reference` of `url` stands for: the pin's when there is one (a tag is checked against the
+/// mirror, unless the mirror cannot be read in `offline` mode), else the
+/// mirror's.
+pub fn locate(
+    env: &Env,
+    fetcher: &Fetcher,
+    pins: []Pin,
+    url: []u8,
+    reference: []u8,
+) PkgError!Located {
+    let Some(pin) = find_pin(pins, url, reference) else {
+        let (commit, kind) = fetcher.commit_of(url, reference)?.into_parts()
+        return Ok(Located { commit, kind, expected: None })
+    }
+    if pin.kind == .Tag { check_not_moved(env, fetcher, pin)? }
+    var commit = List(u8).init(env.allocator())
+    errdefer commit.deinit()
+    commit.extend_from_slice(pin.commit)?
+    Ok(Located { commit, kind: pin.kind, expected: pin.hash })
+}
+
+fn find_pin(pins: []Pin, url: []u8, reference: []u8) ?Pin {
+    for p in pins { if p.url == url and p.reference == reference { return Some(p) } }
+    None
+}
+
+// A pinned tag must still name the pinned commit.  Offline without a mirror there is nothing to
+// compare with, and the pin stands.  (A branch moves by design and a rev is a commit.)
+fn check_not_moved(env: &Env, fetcher: &Fetcher, pin: Pin) PkgError!void {
+    let now = match fetcher.commit_of(pin.url, pin.reference) {
+        Ok(r) => r,
+        Err(.Offline) => return Ok(),
+        Err(e) => return Err(e),
+    }
+    defer now.deinit()
+    if now.commit.as_slice() == pin.commit { return Ok() }
+    env.eprintln(
+        "error: `{}` of {} now names commit {}, but charmi.lock records {}",
+        pin.reference,
+        pin.url,
+        now.commit.as_slice(),
+        pin.commit,
+    )
+    Err(.MovedTag)
+}

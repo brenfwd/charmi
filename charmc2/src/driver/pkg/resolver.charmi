@@ -1,0 +1,107 @@
+// driver.pkg.resolver: the outside world of `project.resolve`, answered from git mirrors, the
+// package cache and the file system.
+//
+// Exports, each imported by name (`import driver.pkg.resolver.PkgResolver`): `PkgResolver`,
+// `describe_failure`.
+//
+// `git_manifest` fetches (and so verifies) the package before its `charmi.toml` is read; a fetch
+// that fails is described on standard error and answers "no manifest", which the resolver reports
+// as a missing dependency.  Path dependencies are read in place.  A first-party (toolchain) package
+// is read from `toolchain_root` when there is one.
+
+import base.stop.Stop
+import driver.pkg.fault.PkgError
+import driver.pkg.fault.describe
+import driver.pkg.fetch.Fetcher
+import driver.pkg.git.Tag
+import driver.pkg.locate.Pin
+import driver.pkg.locate.locate
+import project.graph.Found
+import project.graph.Resolver
+import project.load.join
+import project.manifest.Role
+import project.parse.parse
+import project.report.Reporter
+import source.files.FileId
+import source.loader.Names
+
+/// A `Resolver` over the package cache.
+pub const PkgResolver = @satisfies(Resolver) struct {
+    pub env: &Env,
+    pub fetcher: &Fetcher,
+    /// what the lock records; empty for `update`
+    pub pins: []Pin,
+    /// a file id for the manifests read here (their own problems are not reported)
+    pub file: FileId,
+    pub arena: Allocator,
+    pub toolchain_root: ?[]u8,
+
+    /// The tag names of the repository at `url`, pushed to `out`; false (with the reason said) when it cannot be listed.
+    pub fn tags(self: &Self, alloc: Allocator, url: []u8, out: &mut Names) Stop!bool {
+        var found = List(Tag).init(alloc)
+        defer found.drain_into(fn (t: Tag) { t.deinit() })
+        if self.fetcher.tags(url, &mut found) is Err(e) {
+            describe_failure(self.env, "cannot list the tags of", url, e)
+            return Ok(false)
+        }
+        for t in found.as_slice() { out.push(t.name.as_slice())? }
+        Ok(true)
+    }
+
+    /// The manifest of the package at `subdir` of `url` at `reference`, fetched into the cache; `None` (said) when it cannot be.
+    pub fn git_manifest(
+        self: &Self,
+        alloc: Allocator,
+        url: []u8,
+        reference: []u8,
+        subdir: []u8,
+    ) Stop!?Found {
+        let dir = match self.package_dir(url, reference, subdir) {
+            Ok(d) => d,
+            Err(.OutOfMemory) => return Err(Stop.OutOfMemory),
+            Err(e) => {
+                describe_failure(self.env, "cannot fetch", url, e)
+                return Ok(None)
+            },
+        }
+        defer dir.deinit()
+        self.manifest_in(alloc, dir.as_slice())
+    }
+
+    /// The manifest of the package in the directory `dir`.
+    pub fn path_manifest(self: &Self, alloc: Allocator, dir: []u8) Stop!?Found {
+        self.manifest_in(alloc, dir)
+    }
+
+    /// The manifest of the toolchain package `name`; `None` when no toolchain root is set.
+    pub fn toolchain_manifest(self: &Self, alloc: Allocator, name: []u8) Stop!?Found {
+        let root = self.toolchain_root ?? return Ok(None)
+        let dir = join(alloc, root, name)?
+        defer dir.deinit()
+        self.manifest_in(alloc, dir.as_slice())
+    }
+
+    // The cache directory of the package `reference` of `url` names.
+    fn package_dir(self: &Self, url: []u8, reference: []u8, subdir: []u8) PkgError!List(u8) {
+        let at = locate(self.env, self.fetcher, self.pins, url, reference)?
+        defer at.deinit()
+        Ok(self.fetcher.fetch(url, at.commit.as_slice(), subdir, at.expected)?.into_dir())
+    }
+
+    // The manifest `dir/charmi.toml`, or None when there is no such file.
+    fn manifest_in(self: &Self, alloc: Allocator, dir: []u8) Stop!?Found {
+        let path = join(alloc, dir, "charmi.toml")?
+        defer path.deinit()
+        let Ok(text) = self.env.fs().read_file(alloc, path.as_slice()) else { return Ok(None) }
+        defer text.deinit()
+        var quiet = Reporter.init(self.arena, self.file)
+        defer quiet.deinit()
+        let manifest = parse(alloc, text.as_slice(), Role.Dependency, &mut quiet)?
+        Ok(Some(Found { manifest, file: self.file }))
+    }
+}
+
+/// Prints `error: WHAT URL: why` for a failed fetch.
+pub fn describe_failure(env: &Env, what: []u8, url: []u8, e: PkgError) void {
+    env.eprintln("error: {} {}: {}", what, url, describe(e))
+}
