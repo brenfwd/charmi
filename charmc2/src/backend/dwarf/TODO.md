@@ -55,13 +55,18 @@ and `gdb` on a linked program when they are installed):
   public; no `DW_AT_linkage_name` is written (gdb would name the function by it, and `break NAME` would find
   nothing).
 
+Variables (`DW_TAG_variable`/`formal_parameter`, `DW_OP_breg` from the stack pointer; `-g` keeps every named local in
+a slot), types (base, pointer, struct, array; enum, option and result as variant parts; `driver/build/debug_types`)
+and `prologue_end`/`is_stmt` rows are written; `driver/build/debug_vars_test` runs gdb and lldb (arguments, a struct
+field, `bt` through four frames, a caller's local).
+
 Left:
 
-- Variables: `DW_TAG_variable` / `DW_TAG_formal_parameter` with a frame-offset location per named local
-  (`MachFunction.slots` already holds the offsets), lexical blocks, inlined-subroutine scopes for macro
-  expansions.
-- Types: base types, pointers and references, structs with members, enums as variant parts, options, slices,
-  arrays, tuples, function pointers.
+- Lexical blocks and inlined-subroutine scopes for macro expansions; functions, closures, vectors and `dyn` views
+  are opaque structs.
+- `-g` on the LLVM path: that back end writes bitcode itself with no metadata records and `std.llvm` binds no
+  DIBuilder, so DI metadata in `backend/llvm/bc` (or bindings) comes first; `--debug-prefix-map` applies to its
+  file names then.
 - A `.debug_frame` and compact-unwind (`__unwind_info`) for Mach-O, with arm64's CFI.
-- `is_stmt` / `prologue_end` flags in the line table, `DW_AT_ranges` for functions split into parts.
+- `DW_AT_ranges` for functions split into parts.
 - The `file`/`line` of a function from a macro expansion (its `Origin`) names the call site only.

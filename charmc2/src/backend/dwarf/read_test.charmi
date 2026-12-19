@@ -111,6 +111,9 @@ pub const Row = struct {
     pub col: u32,
     /// The row ends its sequence.
     pub end: bool,
+    pub stmt: bool,
+    /// The row is where a function's prologue ends.
+    pub prologue_end: bool,
 }
 
 /// A decoded line table: its files as `DIR/NAME` and its rows.
@@ -151,10 +154,27 @@ const Machine = struct {
     file: u32,
     line: i64,
     col: u32,
+    stmt: bool,
+    prologue_end: bool,
 }
 
-fn row_of(m: &Machine, end: bool) Row {
-    Row { addr: m.addr, file: m.file, line: m.line.truncate(u32), col: m.col, end }
+fn fresh_machine() Machine {
+    Machine { addr: 0, file: 1, line: 1, col: 0, stmt: true, prologue_end: false }
+}
+
+// The row the registers say; `prologue_end` holds for that one row only.
+fn row_of(m: &mut Machine, end: bool) Row {
+    let row = Row {
+        addr: m.addr,
+        file: m.file,
+        line: m.line.truncate(u32),
+        col: m.col,
+        end,
+        stmt: m.stmt,
+        prologue_end: m.prologue_end,
+    }
+    m.prologue_end = false
+    row
 }
 
 /// Decodes the line table `line` whose names are in `strs` (`.debug_line_str`).
@@ -239,38 +259,50 @@ fn run_program(
 ) !void {
     // A zero range is refused by the caller.
     let range = if range == 0 { 1 } else { range }
-    var m = Machine { addr: 0, file: 1, line: 1, col: 0 }
+    var m = fresh_machine()
     while c.at < end and not c.failed {
         let op = c.u8()
         if op >= opcode_base {
             let adjusted = (op - opcode_base) as u64
             m.addr += adjusted / range
             m.line += base + (adjusted % range).truncate(i64)
-            rows.push(row_of(&m, false))?
+            rows.push(row_of(&mut m, false))?
         } else if op == 0 {
             let _len = c.uleb()
             let sub = c.u8()
             if sub == 1 {
-                rows.push(row_of(&m, true))?
-                m = Machine { addr: 0, file: 1, line: 1, col: 0 }
+                rows.push(row_of(&mut m, true))?
+                m = fresh_machine()
             } else if sub == 2 {
                 m.addr = c.u64()
             } else {
                 return Err(testing.fail("an extended opcode the writer does not use"))
             }
-        } else if op == 1 {
-            rows.push(row_of(&m, false))?
-        } else if op == 2 {
-            m.addr += c.uleb()
-        } else if op == 3 {
-            m.line += c.sleb()
-        } else if op == 4 {
-            m.file = c.uleb().truncate(u32)
-        } else if op == 5 {
-            m.col = c.uleb().truncate(u32)
         } else {
-            return Err(testing.fail("a standard opcode the writer does not use"))
+            standard_op(c, op, &mut m, rows)?
         }
+    }
+    Ok()
+}
+
+// One standard opcode (1 to 10) the writer uses.
+fn standard_op(c: &mut Cursor, op: u8, m: &mut Machine, rows: &mut List(Row)) !void {
+    if op == 1 {
+        rows.push(row_of(m, false))?
+    } else if op == 2 {
+        m.addr += c.uleb()
+    } else if op == 3 {
+        m.line += c.sleb()
+    } else if op == 4 {
+        m.file = c.uleb().truncate(u32)
+    } else if op == 5 {
+        m.col = c.uleb().truncate(u32)
+    } else if op == 6 {
+        m.stmt = not m.stmt
+    } else if op == 10 {
+        m.prologue_end = true
+    } else {
+        return Err(testing.fail("a standard opcode the writer does not use"))
     }
     Ok()
 }
@@ -445,6 +477,20 @@ pub const Die = struct {
     pub decl_col: u64,
     pub external: bool,
     pub frame_base: u8,
+    /// The entry's offset from the start of the unit.
+    pub at: usize,
+    /// The offset of the type entry (`DW_AT_type`).
+    pub type_at: u64,
+    pub byte_size: u64,
+    pub encoding: u64,
+    pub member_offset: u64,
+    pub count: u64,
+    pub discr_value: u64,
+    /// The offset of the entry a variant part selects on.
+    pub discr_at: u64,
+    /// The first byte of a location expression and, for `DW_OP_breg`, its offset.
+    pub location_op: u8,
+    pub location_arg: i64,
 }
 
 /// A decoded unit.
@@ -474,6 +520,10 @@ const Spec = struct {
     form: u64,
 }
 
+// `DW_OP_breg0` and how many registers have an operation of their own.
+const OP_BREG0: u8 = 0x70
+const REGISTERS: u8 = 32
+
 fn read_abbrevs(abbrev: []u8, specs: &mut List(Spec)) !void {
     var c = Cursor.init(abbrev)
     while not c.done() {
@@ -496,25 +546,30 @@ fn read_abbrevs(abbrev: []u8, specs: &mut List(Spec)) !void {
 const Value = struct {
     num: u64,
     text: []u8,
+    // The operand of a `DW_OP_breg` expression.
+    arg: i64,
 }
 
 fn read_form(c: &mut Cursor, form: u64, strs: []u8) !Value {
     match form {
-        0x01 | 0x07 => Ok(Value { num: c.u64(), text: "" }),
-        0x05 => Ok(Value { num: c.u16() as u64, text: "" }),
+        0x01 | 0x07 => Ok(Value { num: c.u64(), text: "", arg: 0 }),
+        0x05 => Ok(Value { num: c.u16() as u64, text: "", arg: 0 }),
+        0x0b => Ok(Value { num: c.u8() as u64, text: "", arg: 0 }),
         0x0e => {
             let at = c.u32() as u64
-            Ok(Value { num: at, text: cstr_at(strs, at) })
+            Ok(Value { num: at, text: cstr_at(strs, at), arg: 0 })
         },
-        0x0f => Ok(Value { num: c.uleb(), text: "" }),
-        0x17 => Ok(Value { num: c.u32() as u64, text: "" }),
+        0x0f => Ok(Value { num: c.uleb(), text: "", arg: 0 }),
+        0x13 | 0x17 => Ok(Value { num: c.u32() as u64, text: "", arg: 0 }),
         0x18 => {
             let length = c.uleb()
+            let start = c.at
             let first = c.u8()
-            c.at += length as usize - 1
-            Ok(Value { num: first as u64, text: "" })
+            let arg = if first >= OP_BREG0 and first < OP_BREG0 + REGISTERS { c.sleb() } else { 0 }
+            c.at = start + length as usize
+            Ok(Value { num: first as u64, text: "", arg })
         },
-        0x19 => Ok(Value { num: 1, text: "" }),
+        0x19 => Ok(Value { num: 1, text: "", arg: 0 }),
         _ => Err(testing.fail("a form the writer does not use")),
     }
 }
@@ -535,6 +590,17 @@ fn set_attribute(die: &mut Die, attribute: u64, v: Value) void {
         0x39 => { die.decl_col = v.num },
         0x3f => { die.external = true },
         0x40 => { die.frame_base = v.num.truncate(u8) },
+        0x49 => { die.type_at = v.num },
+        0x0b => { die.byte_size = v.num },
+        0x3e => { die.encoding = v.num },
+        0x38 => { die.member_offset = v.num },
+        0x37 => { die.count = v.num },
+        0x16 => { die.discr_value = v.num },
+        0x15 => { die.discr_at = v.num },
+        0x02 => {
+            die.location_op = v.num.truncate(u8)
+            die.location_arg = v.arg
+        },
         _ => {},
     }
 }
@@ -551,6 +617,7 @@ pub fn decode_info(alloc: Allocator, info: []u8, abbrev: []u8, strs: []u8, out: 
     out.address_size = c.u8()
     _ = c.u32()
     while c.at < end and not c.failed {
+        let entry_at = c.at
         let code = c.uleb()
         if code == 0 { continue }
         var die = Die {
@@ -568,6 +635,16 @@ pub fn decode_info(alloc: Allocator, info: []u8, abbrev: []u8, strs: []u8, out: 
             decl_col: 0,
             external: false,
             frame_base: 0,
+            at: entry_at,
+            type_at: 0,
+            byte_size: 0,
+            encoding: 0,
+            member_offset: 0,
+            count: 0,
+            discr_value: 0,
+            discr_at: 0,
+            location_op: 0,
+            location_arg: 0,
         }
         for spec in specs.as_slice() {
             if spec.code != code { continue }
