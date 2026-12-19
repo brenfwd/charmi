@@ -58,6 +58,13 @@ generated from the same structs.
 - `--debug`, `-g`: debug information.
 - `--debug-prefix-map`: rewrite a path prefix in debug information, `FROM=TO` (repeatable).
 - `--link-arg`: pass a word to the linker (repeatable).
+- `--static`: link statically (always; the negated form is F0204, as `[build] static = false`).
+- `--pie`: a position-independent executable (the default); its negated form is refused as not available
+  yet (no fixed-address start without the start-up module).
+- `--main-stack`, `--max-grow-stack`: stack sizes (`8M`); in the settings and the cache key, refused by build, run
+  and test as not available yet until the stack stage (P0202, `--stack-report`) and the generated `main` take them.
+- `--c-malloc`: `scudo` or `charmi`; `charmi` is refused as not available yet (`std.heap.cexport` is not added).
+- `--stdio`, `--log-file`: `lsp` talks over standard input and output; `--log-file PATH` records each message.
 - `--output`, `-o`: the output of build and test (the executable), doc (the site's directory) and bindgen (the module).
 - `--check`: `fmt` writes nothing, prints a diff of each file that would change and exits 1.
 - `--fix`: `lint` applies the findings' fixes and writes the files back.
