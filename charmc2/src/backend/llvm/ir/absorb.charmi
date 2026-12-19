@@ -8,8 +8,11 @@
 // either module has, and a global both define (a `linkonce_odr` routine or frozen object, which
 // every object defining it defines the same) keeps the first definition, unless that one is an
 // `available_externally` copy of another object's function, which the definition replaces.
+// Everything absorbed is copied into the other module's allocator, bodies too, so the absorbed
+// module's memory can be freed with it.
 
 import backend.llvm.ir.body.Remap
+import backend.llvm.ir.builder.Builder
 import backend.llvm.ir.ids.AttrsId
 import backend.llvm.ir.ids.ConstId
 import backend.llvm.ir.ids.GlobalId
@@ -25,6 +28,9 @@ import backend.llvm.ir.module.Module
 import base.ctx.Ctx
 import base.stop.Stop
 import base.stop.fatal_bug
+import std.heap
+import std.testing
+import types.kit.Kit
 
 // The numbers of the absorbed module's entries in the other module.
 const Maps = linear struct {
@@ -264,7 +270,11 @@ fn copy_global(ctx: &Ctx, dst: &mut Module, src: &mut Module, maps: &Maps, g: Gl
     info.attrs = attrs
     if dst.take_body(to) is Some(old) { old.deinit() }
     let Some(body) = src.take_body(g) else { return Ok() }
-    var moved = body
+    // The body is copied into the other module's memory: the absorbed module's may be a job's
+    // scratch memory, freed once the function is absorbed (`backend.llvm.shard`).
+    let copied = body.copy_to(dst.alloc)
+    body.deinit()
+    var moved = copied?
     let remap = Remap {
         types: maps.types.as_slice(),
         consts: maps.consts.as_slice(),
@@ -274,4 +284,54 @@ fn copy_global(ctx: &Ctx, dst: &mut Module, src: &mut Module, maps: &Maps, g: Gl
     }
     moved.remap(&remap)
     dst.define(ctx, to, moved)
+}
+
+// Defines `void f()` in `m`, its body one `ret void`.
+fn define_return(ctx: &Ctx, m: &mut Module) Stop!void {
+    let void = m.void(ctx)?
+    let fn_ty = m.function(ctx, void, &[], false)?
+    let g = m.global(ctx, "f", .Function(fn_ty))?
+    var b = Builder.init(ctx, m, fn_ty)?
+    if return_void(ctx, &mut b) is Err(e) {
+        b.abandon()
+        return Err(e)
+    }
+    let body = b.finish(ctx)?
+    m.define(ctx, g, body)
+}
+
+// One block, `ret void`.
+fn return_void(ctx: &Ctx, b: &mut Builder) Stop!void {
+    let entry = b.label()?
+    b.begin(ctx, entry)?
+    b.ret(ctx, None)
+}
+
+// The instruction count and the first instruction's kind of `f` in `m`.
+fn body_of_f(ctx: &Ctx, m: &Module) Stop!(usize, bool) {
+    let g = m.find_global(ctx, "f")? ?? return Err(ctx.bug("absorb test: no f"))
+    let body = m.body(g) ?? return Err(ctx.bug("absorb test: f has no body"))
+    let first = body.insts.get(0) ?? return Err(ctx.bug("absorb test: an empty body"))
+    Ok((body.insts.len(), first.op == .Ret))
+}
+
+test "an absorbed body is copied into the module's memory, so the absorbed module's can be freed" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    var memory = heap.Arena.init(heap.page())?
+    let ctx = kit.ctx()
+    var src = Module.init(memory.allocator())
+    let defined = define_return(&ctx, &mut src)
+    var dst = Module.init(alloc)
+    let absorbed = absorb(&ctx, &mut dst, src)
+    memory.deinit()
+    let read = body_of_f(&ctx, &dst)
+    dst.deinit()
+    _ = ctx.finish()
+    defined?
+    absorbed?
+    let (count, returns) = read?
+    testing.expect_eq(usize, 1, count)?
+    testing.expect(returns)?
 }
