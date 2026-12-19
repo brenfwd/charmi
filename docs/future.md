@@ -8,7 +8,7 @@ close it off.
 
 Loading Charmi code at run time from a shared object built by Charmi.
 
-- **Charmi plugins only, not arbitrary system libraries.**  A plugin is a `.so` / `.dylib` built by charmc without a
+- **Charmi plugins only, not arbitrary system libraries.**  A plugin is a `.so` / `.dylib` built by charmi without a
   libc of its own; it resolves its imports against the host program.  Loading glibc-linked libraries into a static
   (LLVM-libc) program is out of scope: two C libraries in one process disagree on `malloc`, `errno` and thread-local
   storage, and threads made by one have no TLS block for the other.
@@ -19,7 +19,7 @@ Loading Charmi code at run time from a shared object built by Charmi.
   function types, linearity, `Send`/`Sync`, compiler hash, target) before calling anything, so an ABI mismatch is an
   error value, not a crash on the first call.  A load is a linear handle; unloading consumes it.
 - **Trust.**  A plugin's summaries (stack bounds, panic-freedom, borrow effects) are claims the host cannot re-derive:
-  loading one is `unsafe`, and `charmc audit` lists plugin loads.
+  loading one is `unsafe`, and `charmi audit` lists plugin loads.
 - Considered and not chosen: third-party loaders that bridge to the system `ld.so` from a static binary, FreeBSD's
   `rtld-elf` or bionic's linker (each is tied to its own libc), static glibc's `dlopen` (needs the exact glibc at run
   time; static glibc is rejected).
@@ -38,7 +38,7 @@ source (packages are source; the build cache saves the work), which several guar
   - audit data: `unsafe` sites with their `// SAFETY:` text, externs, `@link` libraries;
   - identity: compiler hash, target and features, a hash of the source it was built from.
 - **Exact compiler version only at first** (like Rust's rlib metadata); a stable format is a separate, later decision.
-- **Summaries are trusted, not verified,** so prebuilt dependencies appear in `charmc audit` as unverified surface.
+- **Summaries are trusted, not verified,** so prebuilt dependencies appear in `charmi audit` as unverified surface.
 
 ## Live reload for `@embed_dir`
 
@@ -302,7 +302,7 @@ sockets, threads, processes), a linker path for COFF, and an LLVM-libc configura
 
 ## Plans for the standard library
 
-**`std.compat`.**  A `[compat]` table in `charmi.toml` that names the locks of a package; `charmc compat update` to
+**`std.compat`.**  A `[compat]` table in `charmi.toml` that names the locks of a package; `charmi compat update` to
 rewrite the lock files after a reviewed change; locks for rpc and db surfaces, not only `std.wire` messages; a semver
 level derived from the public API's difference between two versions; locks of deployed revisions, so a service can
 check a new revision against every revision still running.

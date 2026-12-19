@@ -16,7 +16,7 @@ import urllib.parse
 
 from tests.lsp.lsp_client import ROOT, Doc, LspClient, ResponseError, find, frame, pos_to_offset, uri_for
 
-# The reader's limits (charmc/src/lsp/jsonrpc.charmi).
+# The reader's limits (compiler/src/lsp/jsonrpc.charmi).
 MAX_HEADER_LINES = 64
 MAX_HEADER_LINE = 8192
 FAULT_ENV = "CHARMI_TEST_HOOKS"
@@ -314,7 +314,7 @@ class LongLineTest(unittest.TestCase):
     def test_hover_along_one_long_line(self):
         # Positions on one 800 KB line (a string literal with an astral
         # character in the middle).  The work bound (no whole-line scan per
-        # position) is the `test` block of charmc/src/lsp/documents.charmi.
+        # position) is the `test` block of compiler/src/lsp/documents.charmi.
         text = 'const S = "' + "x" * 400000 + "😀" + "y" * 400000 + '" const K: i32 = 1\n'
         c = LspClient()
         try:
@@ -374,7 +374,7 @@ class RenameScalingTest(unittest.TestCase):
 
 class DeepNestingTest(unittest.TestCase):
     def test_index_handles_operator_chains_the_compiler_accepts(self):
-        # charmc's parser nests each fold one level and stops at 256 (I0102)
+        # charmi's parser nests each fold one level and stops at 256 (I0102)
         # 200 terms are accepted; 2,000 are I0102, never I0001.
         n = 200
         text = ("const P = struct { a: i32, b: i32 }\n"
@@ -420,7 +420,7 @@ class DeepNestingTest(unittest.TestCase):
             self.assertLess(len(diags[0]["message"]), 10000)
             c.sync()
             logs = [n["params"]["message"] for n in c.notifications if n.get("method") == "window/logMessage"]
-            # (the Python server logged its Python `RecursionError`; charmc's stack
+            # (the Python server logged its Python `RecursionError`; charmi's stack
             # exhaustion has no exception name, only the bounds below.)
             self.assertLess(max(len(m) for m in logs), 20000)
             self.assertLess(sum(len(line) for line in c.stderr_lines), 50000)
@@ -600,7 +600,7 @@ class EmbedRobustnessTest(ServerCase):
         if hasattr(os, "mkfifo"):
             os.mkfifo(os.path.join(self.tmp, "pipe"))
             lines.append('const A = @embed_file("pipe")')
-            expected.append(("C0201", "not a regular file"))  # charmc's wording
+            expected.append(("C0201", "not a regular file"))  # charmi's wording
         os.makedirs(os.path.join(self.tmp, "dir"))
         lines.append('const B = @embed_file("dir")')
         expected.append(("C0201", "directory"))

@@ -4,7 +4,7 @@ formatter made of each.
 Run from the repository root with the previous compiler (any build whose `charmi fmt` is the
 reference):
 
-    ./x run -- python3 compiler/src/fmt/fixtures/misformat.py PATH/TO/charmc
+    ./x run -- python3 compiler/src/fmt/fixtures/misformat.py PATH/TO/charmi
 
 Each case is one file of the repository changed by a few deterministic edits that move only
 whitespace: a line re-indented, two lines joined, a line broken after a comma, spaces doubled or
@@ -81,7 +81,7 @@ def edit(text, rng):
 
 
 def main():
-    charmc = sys.argv[1]
+    charmi = sys.argv[1]
     picked = candidates()
     work = tempfile.mkdtemp()
     inputs = []
@@ -90,7 +90,7 @@ def main():
         inputs.append(changed)
         with open(os.path.join(work, f"c{n:04}.charmi"), "w", encoding="utf-8") as f:
             f.write(changed)
-    run = subprocess.run([charmc, "fmt", work], capture_output=True, text=True)
+    run = subprocess.run([charmi, "fmt", work], capture_output=True, text=True)
     out_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "misformatted.jsonl")
     with open(out_path, "w", encoding="utf-8") as out:
         out.write(HEADER)

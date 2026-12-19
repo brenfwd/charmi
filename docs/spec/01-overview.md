@@ -1,6 +1,6 @@
 ## 1. Overview
 
-Charmi is a compiled systems language with **linear types**, **types as comptime values**, and **no panics in safe code**, compiled through LLVM. The compiler, `charmc`, is written in Charmi and links LLVM through FFI; it also provides the tools (build tool, formatter, audit, binding generator, language server). It is bootstrapped from a checked-in WebAssembly build of an earlier `charmc` (8.6).
+Charmi is a compiled systems language with **linear types**, **types as comptime values**, and **no panics in safe code**, compiled through LLVM. The compiler, `charmi`, is written in Charmi and links LLVM through FFI; it also provides the tools (build tool, formatter, audit, binding generator, language server). It is bootstrapped from a checked-in WebAssembly build of an earlier `charmi` (8.6).
 
 ### Goals
 

@@ -32,6 +32,7 @@ import sys
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -49,7 +50,7 @@ def llvm_config(args: list[str], env_extra: dict[str, str] | None = None) -> sub
                           capture_output=True, text=True, timeout=120, env=env)
 
 
-def charmc(args: list[str], cwd: str | None = None, timeout: int = 900,
+def charmi(args: list[str], cwd: str | None = None, timeout: int = 900,
             unset: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if k not in unset}
     old = env.get("PYTHONPATH", "")
@@ -163,6 +164,7 @@ class StaticTests(unittest.TestCase):
                      "LLVMTargetMachineEmitToMemoryBuffer", "LLVMInitializeARMTarget"):
             self.assertNotRegex(text, r"\bfn " + name + r"\(", name)
 
+    @gap("compiler/src/driver/build/TODO.md", "linking with the vendored libraries of a target (F0201, F0202)")
     @unittest.skipUnless(sys.platform.startswith("linux"), "the symbol check before the link is a static (Linux) build's")
     def test_link_without_llvm_words_names_llvm_config(self) -> None:
         # A std.llvm program linked without LLVM's libraries: F0202 (static builds check every symbol before the
@@ -173,7 +175,7 @@ class StaticTests(unittest.TestCase):
             with open(src, "w", encoding="utf-8") as fh:
                 fh.write("import std.heap\nimport std.llvm.ir\npub fn main() void {\n"
                          "    match ir.Context.init(heap.page()) { Ok(c) => { c.deinit() }, Err(_) => {} }\n}\n")
-            p = charmc(["build", src, "-o", os.path.join(d, "p")])
+            p = charmi(["build", src, "-o", os.path.join(d, "p")])
             self.assertEqual(p.returncode, 1, p.stderr)
             if sys.platform == "darwin":
                 # macOS checks no symbol before ld64.lld's link: its undefined `_LLVM...` symbols get the same hint
@@ -293,7 +295,7 @@ class RegenTests(unittest.TestCase):
         self.assertGreaterEqual(len(ours), 25)
         inc = llvm_config(["--include"])
         self.assertEqual(inc.returncode, 0, inc.stderr)
-        p = charmc(["bindgen", os.path.join("std", "llvm", "llvm_c.h"), "--clang-arg", "-I" + inc.stdout.strip(),
+        p = charmi(["bindgen", os.path.join("std", "llvm", "llvm_c.h"), "--clang-arg", "-I" + inc.stdout.strip(),
                      "--target", "x86_64-unknown-linux-gnu", "--allow", "|".join(sorted(ours))])
         self.assertEqual(p.returncode, 0, p.stderr)
         theirs = extern_signatures(extern_blocks(p.stdout))

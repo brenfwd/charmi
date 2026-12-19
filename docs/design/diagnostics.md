@@ -1,6 +1,6 @@
 # Diagnostics
 
-Code: `charmc/src/codes.charmi` (the registry of codes), the renderer, `charmi explain`.
+Code: `compiler/data/codes.tsv` (the registry of codes), the renderer, `charmi explain`.
 
 ## The rule
 

@@ -14,7 +14,7 @@ INDENT = "    "
 SAMPLE_CASES = 4  # case names shown after each histogram row
 
 ICE_LINE = re.compile(r"internal (?:compiler )?error[^:\n]*: (.+)")
-STUB_LINE = re.compile(r"charmc: not implemented: (.+)")
+STUB_LINE = re.compile(r"charmi: not implemented: (.+)")
 MISSING_LINE = re.compile(r"^missing:\s+(\w+) at line", re.MULTILINE)
 UNEXPECTED_LINE = re.compile(r"^unexpected:\s+(\w+) at line", re.MULTILINE)
 EXPECT_MESSAGE = re.compile(r"^expect-message (\w+) at line", re.MULTILINE)

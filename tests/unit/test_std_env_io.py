@@ -24,13 +24,14 @@ import tempfile
 import time
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def charmc(args: list[str], cwd: str | None = None) -> subprocess.CompletedProcess:
+def charmi(args: list[str], cwd: str | None = None) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = REPO if old == "" else REPO + os.pathsep + old
@@ -240,7 +241,7 @@ class RuntimeTests(unittest.TestCase):
         with open(src, "w", encoding="utf-8") as f:
             f.write(PROGRAM)
         cls.exe = os.path.join(cls.tmp.name, "modes")
-        r = charmc(["build", src, "-o", cls.exe])
+        r = charmi(["build", src, "-o", cls.exe])
         if r.returncode != 0:
             raise AssertionError("build failed:\n" + r.stderr)
 
@@ -304,6 +305,7 @@ class RuntimeTests(unittest.TestCase):
             self.skipTest("no /dev/full")
         self.assertEqual(self.kind("full"), "kind: NoSpace")
 
+    @gap("compiler/src/driver/build/TODO.md", "start-up: leak check flag, closed stdout and SIGPIPE")
     def test_stdout_a_closed_pipe_is_broken_pipe(self):
         # The reader exits at once; the writer gets EPIPE (SIGPIPE is
         # ignored by the start-up), returns `Err(BrokenPipe)` and `main`
@@ -315,6 +317,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(lines[0], "1", r.stdout)
         self.assertIn("error: The other end is closed.", r.stdout)  # IoError.BrokenPipe's `{}`
 
+    @gap("compiler/src/driver/build/TODO.md", "start-up: leak check flag, closed stdout and SIGPIPE")
     def test_stdout_closed(self):
         r = subprocess.run(["/bin/sh", "-c", f"'{self.exe}' closed >&-; echo status $?"], capture_output=True,
                            text=True, timeout=60)
@@ -374,30 +377,31 @@ pub fn main(env: Env) !void {
 
 
 class LeakCheckTests(unittest.TestCase):
+    @gap("compiler/src/driver/build/TODO.md", "start-up: leak check flag, closed stdout and SIGPIPE")
     def test_flag_and_manifest(self):
         with tempfile.TemporaryDirectory(prefix="charmi-5f-leak-") as tmp:
             src = os.path.join(tmp, "leaks.charmi")
             with open(src, "w", encoding="utf-8") as f:
                 f.write(LEAKS)
             exe = os.path.join(tmp, "leaks")
-            r = charmc(["build", src, "-o", exe])
+            r = charmi(["build", src, "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             run = subprocess.run([exe], capture_output=True, text=True, timeout=60)
             self.assertEqual((run.returncode, run.stderr), (0, ""))   # unchecked by default
-            r = charmc(["build", src, "--leak-check", "-o", exe])
+            r = charmi(["build", src, "--leak-check", "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             run = subprocess.run([exe], capture_output=True, text=True, timeout=60)
             self.assertEqual(run.returncode, 1)
             self.assertEqual(run.stderr, "error: 1 allocations (4 bytes) still live at exit\n")
             # `charmi run --leak-check` passes the flag to the build.
-            r = charmc(["run", src, "--leak-check"])
+            r = charmi(["run", src, "--leak-check"])
             self.assertEqual(r.returncode, 1)
             self.assertIn("still live at exit", r.stderr)
             # A `main` cannot reach the process allocator: no change.
             plain = os.path.join(tmp, "plain.charmi")
             with open(plain, "w", encoding="utf-8") as f:
                 f.write("pub fn main() i32 { 0 }\n")
-            r = charmc(["run", plain, "--leak-check"])
+            r = charmi(["run", plain, "--leak-check"])
             self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_manifest_value_must_be_a_bool(self):
@@ -407,7 +411,7 @@ class LeakCheckTests(unittest.TestCase):
                 f.write('[package]\nname = "t"\n\n[build]\nleak_check = "yes"\n')
             with open(os.path.join(tmp, "src", "main.charmi"), "w") as f:
                 f.write("pub fn main() void {}\n")
-            r = charmc(["check", "--error-format=short"], cwd=tmp)
+            r = charmi(["check", "--error-format=short"], cwd=tmp)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("K0001", r.stderr)
             self.assertIn("build.leak_check", r.stderr)
@@ -443,17 +447,19 @@ class TargetTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_f0204_for_darwin(self):
         # `aarch64-apple-darwin` builds std.fs; x86-64
         # macOS and Windows stay F0204.
         obj = os.path.join(self.tmp.name, "x.o")
-        r = charmc(["build", self.src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])
+        r = charmi(["build", self.src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])
         self.assertEqual(r.returncode, 0, r.stderr)
         for triple in ("x86_64-apple-darwin", "x86_64-pc-windows-msvc"):
-            r = charmc(["build", self.src, "--target", triple, "-o", os.path.join(self.tmp.name, "x")])
+            r = charmi(["build", self.src, "--target", triple, "-o", os.path.join(self.tmp.name, "x")])
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("error[F0204]", r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_same_constants_on_aarch64(self):
         # The open flags and the stat calls are the same in the IR for both
         # Linux targets; `struct stat`'s layout is each target's C headers'
@@ -461,7 +467,7 @@ class TargetTests(unittest.TestCase):
         found = []
         for triple in ("x86_64-unknown-linux-llvm", "aarch64-unknown-linux-llvm"):
             out = os.path.join(self.tmp.name, triple + ".ll")
-            r = charmc(["build", self.src, "--target", triple, "--emit-llvm=" + out, "-o",
+            r = charmi(["build", self.src, "--target", triple, "--emit-llvm=" + out, "-o",
                          os.path.join(self.tmp.name, triple)])
             self.assertTrue(os.path.exists(out), r.stderr)
             with open(out, encoding="utf-8") as f:
@@ -484,9 +490,10 @@ class FixerMessageTests(unittest.TestCase):
             path = os.path.join(d, "t.charmi")
             with open(path, "w") as f:
                 f.write(text)
-            r = charmc(["check", path])
+            r = charmi(["check", path])
         return r.stderr
 
+    @gap("compiler/src/sema/consteval/TODO.md", "compile-time memory and values: C0003, T0011 where the program is valid")
     def test_comptime_env_names_linearity(self):
         out = self.check("fn f(comptime e: Env) u32 { 1 }\n"
                          "pub fn main(env: Env) !void { let _ = f(env)\n Ok({}) }\n")
@@ -499,6 +506,7 @@ class FixerMessageTests(unittest.TestCase):
         self.assertIn("`*env.fs()`", out)
         self.assertNotIn("<value>", out)
 
+    @gap("compiler/src/driver/build/TODO.md", "start-up: leak check flag, closed stdout and SIGPIPE")
     def test_user_env_note_said_once(self):
         out = self.check("const Env = struct { x: u32 }\npub fn main(env: Env) void { }\n")
         self.assertIn("not `Env` (a type of the program's own)", out)

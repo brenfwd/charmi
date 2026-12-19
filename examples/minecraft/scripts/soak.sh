@@ -25,8 +25,8 @@ mkdir -p "$OUT"
 cd "$HERE"
 
 echo "soak: $BOTS bots for $SECONDS_TOTAL s on port $PORT; log in $OUT"
-${CHARMC:-charmc} build -O2 --leak-check -o "$OUT/minecraft"
-(cd bot && ${CHARMC:-charmc} build -O2 --leak-check -o "$OUT/bot")
+${CHARMI:-charmi} build -O2 --leak-check -o "$OUT/minecraft"
+(cd bot && ${CHARMI:-charmi} build -O2 --leak-check -o "$OUT/bot")
 
 mkfifo "$OUT/console"
 "$OUT/minecraft" --port "$PORT" --world "$OUT/world" --max-players $((BOTS + 10)) < "$OUT/console" > "$OUT/server.out" 2> "$OUT/server.err" &

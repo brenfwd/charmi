@@ -19,3 +19,9 @@ record the toolchain; the build commands read git packages through `locked` (`lo
   describe them yet.
 - Licence and `unsafe` audit hooks over the package set; submodules are refused, not supported.
 - Windows and macOS file modes (the cache is written with POSIX modes).
+
+## Gaps tests/unit skips
+
+What tests/unit tests and this directory does not do yet: each row is skipped by `@gap` on the tests
+that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
+- gap: path and git dependency diagnostics (K0101, K0201)

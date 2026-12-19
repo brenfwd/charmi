@@ -82,9 +82,9 @@ Behaviour: section 7.6 and 8.3 of the specification, the tooling documentation, 
 
 `charmi check` of a program that imports std now loads `$CHARMI_STDLIB` as the `std` package (the program's
 view has the `std` root after its own; the autoloaded modules of `sema.builtin.prelude.AUTOLOAD` are started)
-and checks the program's own functions.  `CHARMC_SURVEY=1 charmi check FILE` (`driver/build/survey.charmi`)
+and checks the program's own functions.  `CHARMI_SURVEY=1 charmi check FILE` (`driver/build/survey.charmi`)
 asks every function of every loaded package in its own run and prints the stops grouped by reason, with the
-first function of each; `CHARMC_SURVEY=TEXT` limits it to functions whose path contains TEXT and prints each.
+first function of each; `CHARMI_SURVEY=TEXT` limits it to functions whose path contains TEXT and prints each.
 The survey counts a root as clean when it stops nowhere and adds no error diagnostic (the session keeps the
 diagnostics of earlier roots, so a root's own are the new ones; the first error's code is its group).
 `TargetArch` and `TargetOs` are declared for `std.target` by `driver/session/served` (the program appends the
@@ -241,3 +241,16 @@ now precedes the attribute groups (`sret(T)`), an empty byte string is `zeroinit
 - `llvm_program_object` takes the analyses (`llvm_analyses`) separately: borrow summaries are per parameter and
   `lower_function` keeps its arguments as far as they can tell (`@noescape` on `x: &In` in `backend/llvm/lower`
   fails B0103), so lowering beside `Findings` is refused; the C entry lives in `Reached` for the same reason.
+
+## Gaps tests/unit skips
+
+What tests/unit tests and this directory does not do yet: each row is skipped by `@gap` on the tests
+that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
+- gap: I0101 when the compiler runs out of memory
+- gap: ICE: a file outside every source root, or an unreadable one
+- gap: `--leak-check` with the platform allocator
+- gap: `--link-arg` and the FFI options
+- gap: linking with the vendored libraries of a target (F0201, F0202)
+- gap: package entry: `main` override, missing entry, `-I`
+- gap: start-up: leak check flag, closed stdout and SIGPIPE
+- gap: the start-up package sees `std.target`; `--stdlib` module names

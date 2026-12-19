@@ -154,3 +154,27 @@ Each is a named gap a program can reach today; the row names its message, files 
    (GHC `-fdefer-type-errors`) through `driver/build/traps`.  3. Marked holes make sema total (Hazel, POPL 2024),
    one directory at a time, every diagnostic site returning a marked result, zero findings per directory.
    Constraint-based blame (SHErrLoc) is skipped for now.  Item isolation (signature and body queries) exists.
+
+## Gaps tests/unit skips
+
+What tests/unit tests and this directory does not do yet: each row is skipped by `@gap` on the tests
+that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
+- gap: ICE: body
+- gap: ICE: classify: `Self` outside the shape of an interface
+- gap: ICE: closure: an undeclared parameter
+- gap: ICE: interp: a place without a type
+- gap: N0103 names the item a test-only member belongs to
+- gap: `@embed_dir` options, links and depfiles
+- gap: `@embed_file` options and diagnostics
+- gap: a type that names itself through `List` (false T0002)
+- gap: diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages
+- gap: docs/by-example programs and `charmi test` names
+- gap: docs/llms.md programs (T0006 on ranges)
+- gap: examples/notes (N0001 `std`)
+- gap: not implemented: `?` in a closure whose result is not written
+- gap: not implemented: `@embed_dir` in a program that does not import `std.embed`
+- gap: not implemented: a type body outside a declaration
+- gap: not implemented: or_dispose of a generic type
+- gap: std rules: SAFETY comments check of tests/unit/test_std
+- gap: std.json `Formatted.write_to` (false T0101)
+- gap: std.pipe layers of an `Io` stack (C0005)

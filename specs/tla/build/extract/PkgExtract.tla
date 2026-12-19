@@ -1,7 +1,9 @@
 ------------------------------ MODULE PkgExtract ------------------------------
-\* charmc package cache: deps/trees.charmi extract (969-1048) and
-\* install_extracted_tree (929-965), run by concurrent charmc processes for the
-\* same package and commit, and a running charmc reading the installed tree.
+\* The package cache (`charmi fetch`, docs/tooling.md; compiler/ does not
+\* extract packages yet): extracting a tree and installing it, run by concurrent
+\* charmi processes for the same package and commit, and a running charmi
+\* reading the installed tree.  The line numbers below are of the retired
+\* compiler's deps/trees.charmi, which the protocol was taken from.
 \*   "marker":  read_marker(final) + marker_is (984-993): a whole tree -> Ok
 \*   "exists":  inputs.exists(final) (997-1005) -> Fail "not this package's checkout"
 \*   "build":   create_dir(.tmp-NAME-PID-N), make_tree, marker into tmp (1007-1044, 940-950)
@@ -36,7 +38,7 @@ Install(p) == /\ pc[p] = "install"
               /\ pc' = [pc EXCEPT ![p] = "ok"]
               /\ UNCHANGED reads
 
-\* a running charmc reads the package from final
+\* a running charmi reads the package from final
 Read == /\ final # "none" /\ reads' = reads \cup {final} /\ UNCHANGED <<pc, final>>
 
 Next == \/ \E p \in Procs : Marker(p) \/ Exists(p) \/ Build(p) \/ Install(p)

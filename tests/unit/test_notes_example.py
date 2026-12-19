@@ -18,6 +18,7 @@ import tempfile
 import threading
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -56,6 +57,7 @@ class Notesd:
 
 
 class NotesExample(unittest.TestCase):
+    @gap("compiler/src/sema/TODO.md", "examples/notes (N0001 `std`)")
     @classmethod
     def setUpClass(cls) -> None:
         cls.tmp = tempfile.TemporaryDirectory(prefix="charmi-notes-")

@@ -1,6 +1,6 @@
 ---- MODULE Lifecycle ----
-\* The machine-wide build daemon's start/connect/stop protocol (docs/design/agent-lsp-cli.md "Build daemon",
-\* charmc/src/daemon/client.charmi and serve.charmi).  Clients connect; on refusal they take the start lock,
+\* The machine-wide build daemon's start/connect/stop protocol (docs/design/agent-lsp-cli.md "Build daemon";
+\* compiler/ has no daemon yet: the protocol its client and server must keep).  Clients connect; on refusal they take the start lock,
 \* re-check, remove a stale socket file and spawn a daemon, then wait for its ready line.  A stopper asks the
 \* daemon to stop; it drains, then unlinks its socket under the same lock.  A daemon may crash at any time.
 EXTENDS Naturals, FiniteSets

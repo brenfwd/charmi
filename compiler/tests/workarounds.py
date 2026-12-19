@@ -5,8 +5,8 @@ marker; each row has a probe (compiler/tests/workarounds/<id>.charmi) that the i
 refuses with the code on the probe's first line (`// refused: CODE`).  A probe that compiles fails the test:
 "limit <id> is gone: remove its workarounds".  A bare `TODO(workaround)` or an unknown id fails.
 
-Run: `python3 compiler/tests/workarounds.py` (or `./x lint`).  The compiler is `$CHARMC`, else the pinned stage 0 (`charmi`);
-a probe marked `compiler: next-check` is compiled by the compiler of `./x check` (`run_next_check`).
+Run: `python3 compiler/tests/workarounds.py` (or `./x lint`).  The compiler is `$CHARMI`, else the stage 0 charmi
+(tools/xcli/stage0.py); a probe marked `compiler: in-package` is checked inside the compiler's package.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ REFUSED = re.compile(r"^(?://\s*)?refused: ([A-Z][0-9]{4})$")
 CHECKED = re.compile(r"^check: (\S+)$", re.MULTILINE)
 COMMAND = re.compile(r"^command: (check|build)$", re.MULTILINE)
 CALLS = re.compile(r"^calls: (\S+?)\((.*)\)$", re.MULTILINE)
-NEXT_CHECK = re.compile(r"^(?://\s*)?compiler: next-check$", re.MULTILINE)
+IN_PACKAGE = re.compile(r"^(?://\s*)?compiler: in-package$", re.MULTILINE)
 SHIM = "probe_shim.charmi"  # in a patched copy's compiler/src, or at the root of a std-only one
 
 
@@ -68,15 +68,12 @@ def markers() -> list[tuple[str, int, str | None]]:
 
 
 def compiler() -> str:
-    if os.environ.get("CHARMC"):
-        return os.environ["CHARMC"]
+    if os.environ.get("CHARMI"):
+        return os.environ["CHARMI"]
     sys.path.insert(0, os.path.join(ROOT, "tools"))
-    from xcli.stage0 import pinned_stage0
+    from xcli import stage0
 
-    pinned = pinned_stage0()
-    if pinned is None:
-        raise SystemExit("workarounds: no pinned stage 0 for this host (third_party/deps.toml [stage0-HOST])")
-    return pinned
+    return stage0.find().path
 
 
 def probe_file(ident: str) -> str:
@@ -123,24 +120,21 @@ def refusal(probe: str) -> tuple[int, str]:
     """Exit status and output of the pinned stage 0 checking `probe` (a program, or a patch of the checkout through
     its shim), run through `./x run`; a program is checked against the checkout's std.  A patch whose header says
     `command: build` is built instead: stage 0 finds an unknown intrinsic only when it lowers the program.  A patch
-    whose header says `compiler: next-check` is checked as `./x check` checks charmi (`run_next_check`)."""
+    whose header says `compiler: in-package` is checked inside the compiler's package (`run_in_package`)."""
     if probe.endswith(".patch"):
         with tempfile.TemporaryDirectory() as tmp:
             checked = patched_copy(probe, tmp)
             with open(probe, encoding="utf-8") as f:
                 text = f.read()
-            if NEXT_CHECK.search(text):
-                return run_next_check(["test", "--no-run", checked], os.path.join(tmp, "std"), os.path.join(tmp, "compiler"))
+            if IN_PACKAGE.search(text):
+                return run_in_package(checked, os.path.join(tmp, "std"), os.path.join(tmp, "compiler"))
             shim, cwd = shim_for(text, checked, tmp)
             command = COMMAND.search(text)
             return run_stage0(command.group(1) if command else "check", shim, os.path.join(tmp, "std"), cwd, tmp)
     with open(probe, encoding="utf-8") as f:
-        if NEXT_CHECK.search(f.read()):
-            return run_next_check(["check", probe], STD, ROOT)
-    code, output = run_stage0("check", probe, STD, ROOT, "")
-    # charmi is compiled by stage 0 and, for `./x check` and `./x test`, by another compiler: a limit is
-    # gone only when both accept the natural form.
-    return (code, output) if code != 0 else run_next_check(["check", probe], STD, ROOT)
+        if IN_PACKAGE.search(f.read()):
+            return run_in_package(probe, STD, PACKAGE)
+    return run_stage0("check", probe, STD, ROOT, "")
 
 
 def run_stage0(command: str, file: str, stdlib: str, cwd: str, scratch: str) -> tuple[int, str]:
@@ -152,17 +146,12 @@ def run_stage0(command: str, file: str, stdlib: str, cwd: str, scratch: str) -> 
     return done.returncode, done.stdout + done.stderr
 
 
-def run_next_check(command: list[str], stdlib: str, cwd: str) -> tuple[int, str]:
-    """Exit status and output of `command` (a test build without a run of a patched file of charmi in its package,
-    or a check of a program probe that imports charmi's modules) by the compiler `./x check` and `./x test`
-    use: the limit of a `compiler: next-check` probe is that compiler's, met where it compiles charmi and its tests
-    (stage 0 alone builds charmi without them)."""
-    sys.path.insert(0, os.path.join(ROOT, "tools"))
-    from xcli.build import find_fast_charmc, llvm_link_words
-
-    argv = [os.path.join(ROOT, "x"), "run", "--", find_fast_charmc(), *command[:-1], *llvm_link_words(), command[-1]]
+def run_in_package(file: str, stdlib: str, package: str) -> tuple[int, str]:
+    """Exit status and output of the compiler checking `file` (a patched file of the compiler, or a program probe
+    that imports its modules) inside the compiler's package `package`, as `./x check FILE` does."""
+    argv = [os.path.join(ROOT, "x"), "run", "--", compiler(), "check", file]
     env = {**os.environ, "CHARMI_STDLIB": stdlib}
-    done = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, check=False)
+    done = subprocess.run(argv, cwd=package, env=env, capture_output=True, text=True, check=False)
     return done.returncode, done.stdout + done.stderr
 
 

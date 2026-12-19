@@ -81,3 +81,9 @@ long-lived session a file's tree and index are kept by content key.  `index/` re
 | test verdicts | `TestVerdict` has its byte form (lane 1) and no producer: needs the test runner | `driver/test` |
 | input log | the `Build` key hashes the files the session loaded; reads after the load (`@embed_file`, build steps, header probes) join it when `sema` and `driver/build` read through `source.inputlog` | `driver/build` |
 | edit-suite budgets | the budgets in Acceptance, measured on the compiler's own sources | cache lane 4 |
+
+## Gaps tests/unit skips
+
+What tests/unit tests and this directory does not do yet: each row is skipped by `@gap` on the tests
+that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
+- gap: build-cache counters, store layout and invalidation of tests/unit/test_incremental

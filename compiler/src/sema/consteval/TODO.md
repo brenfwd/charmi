@@ -107,3 +107,9 @@ Each is a named gap a program can reach today; the row names its message, files 
   parameter and called from the instance's own `comptime` block; its code is in the caller's tree, which
   the instance's region cannot reach until a closure can be checked as an item (`body/job.charmi`
   `code_of`, `.Closure`) (host); owner: `sema/consteval`.
+
+## Gaps tests/unit skips
+
+What tests/unit tests and this directory does not do yet: each row is skipped by `@gap` on the tests
+that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
+- gap: compile-time memory and values: C0003, T0011 where the program is valid

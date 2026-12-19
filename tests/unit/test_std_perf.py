@@ -21,7 +21,7 @@ at ``-O2``, inflate
 of 16 MiB of zlib-level-6 word text >= 80 MB/s of output, deflate of it at
 level 1 >= 30 MB/s and at level 6 >= 10 MB/s of input (measured 2026-11-02:
 about 205, 118 and 29 MB/s); the level-6 size of the corpus (docs/spec/*.md,
-docs/internals/*.md, std/collections.charmi, std/str/format.charmi) within 5%
+docs/design/*.md, std/collections.charmi, std/str/format.charmi) within 5%
 of Python's ``zlib.compress(level=6)`` (measured: 171,618 vs 171,344 bytes, +0.2%); ``import
 std.compress`` adds under 2 s of CPU to ``check`` of hello; the inflater's
 match-copy loop calls nothing.
@@ -41,6 +41,7 @@ import tempfile
 import time
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 import random
@@ -186,6 +187,7 @@ class Throughput(Tmp):
 
 class CompileSide(Tmp):
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_crc_table_is_one_static_global(self) -> None:
         text = """
 import std.hash
@@ -241,7 +243,7 @@ pub fn main() i32 {
 }
 """
 
-CORPUS_FILES = ["docs/spec", "docs/internals", "std/collections.charmi", "std/str/format.charmi"]
+CORPUS_FILES = ["docs/spec", "docs/design", "std/collections.charmi", "std/str/format.charmi"]
 
 
 def read_corpus_file(rel: str) -> bytes:

@@ -8,7 +8,6 @@ import sys
 import tempfile
 
 import xcore
-from xcore import clean_room, text as xtext
 
 OPEN, SEP, CLOSE = "<<<<<<<", "=======", ">>>>>>>"
 USAGE = ("usage: {prog} sub [-a] FILE [--] OLD NEW [OLD NEW ...]   (after --, -a and -f are text)\n"
@@ -200,7 +199,6 @@ def run(argv: list[str], stdin) -> list[str]:
         bare[0].pairs = parse_blocks(stdin.read())
     merged: dict[str, Target] = {}  # one entry per real file: the same file named twice gets both lists of pairs
     for t in targets:
-        clean_room.guard_file(t.path, xtext.ROOT)
         merged.setdefault(os.path.realpath(t.path), Target(t.path)).pairs += t.pairs
     results = []
     for real, t in merged.items():

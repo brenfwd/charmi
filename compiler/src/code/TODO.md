@@ -75,3 +75,9 @@ language server and an MCP server in parallel; MCP is a thin adapter over the ve
   loader (unsaved editor text), updated per changed file.
 - A syntax check of one text (`parses(path, text)` and its problems as records): `code/` and `lsp/` get it from
   `cli/` through a function today because they may not import `syntax/`.
+
+## Gaps tests/unit skips
+
+What tests/unit tests and this directory does not do yet: each row is skipped by `@gap` on the tests
+that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
+- gap: `charmi code diag` of an injected error

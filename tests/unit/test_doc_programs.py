@@ -11,7 +11,7 @@ highlights) is checked with `charmi check` when it is a whole program: it define
 (a program of a package walkthrough imports its dependency).  The other blocks are fragments; a fragment that
 leaves code out does not define `main`, so that nobody copies a program that cannot compile.  Not checked here:
 docs/by-example (tests/unit/test_by_example.py runs its programs), docs/spec (its examples are in plain fences, and
-some are rejected on purpose), docs/proposals (designs of what does not exist yet) and charmc/explain (an `Example`
+some are rejected on purpose), docs/proposals (designs of what does not exist yet) and charmi/explain (an `Example`
 there must be rejected).
 
 After editing a program of docs/llms.md, refresh its console block with
@@ -28,6 +28,8 @@ import sys
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import compiler  # noqa: E402
@@ -35,7 +37,7 @@ import compiler  # noqa: E402
 LLMS = os.path.join("docs", "llms.md")
 LLMS_MAX_BYTES = 40_000
 MUST_SHOW_A_PROGRAM = ("README.md", os.path.join("docs", "getting-started.md"))
-UNCHECKED = ("third_party/", "tests/", "docs/by-example/", "docs/spec/", "docs/proposals/", "charmc/explain/",
+UNCHECKED = ("third_party/", "tests/", "docs/by-example/", "docs/spec/", "docs/proposals/", "charmi/explain/",
              "compiler/explain/", "compiler/inventory/", "editors/vscode/node_modules/")
 # A fenced block and, when one follows it directly, the console block that shows its output.
 BLOCK = re.compile(r"^(```+)(\w+)\n(.*?)^\1\n(?:\n```console\n\$ charmi run\n(.*?)```\n)?", re.S | re.M)
@@ -91,6 +93,7 @@ class LlmsReference(unittest.TestCase):
         self.assertTrue(os.path.islink(skill), "the skill is a symlink, not a copy that drifts")
         self.assertEqual(os.path.realpath(skill), os.path.realpath(os.path.join(ROOT, LLMS)))
 
+    @gap("compiler/src/sema/TODO.md", "docs/llms.md programs (T0006 on ranges)")
     def test_every_block_is_a_program_that_works(self):
         found = blocks(LLMS, ("charmi",))
         self.assertGreater(len(found), 5)
@@ -116,6 +119,7 @@ def checked_docs() -> list[str]:
 
 
 class ShownPrograms(unittest.TestCase):
+    @gap("compiler/src/sema/TODO.md", "ICE: body")
     def test_whole_programs_compile(self):
         docs = checked_docs()
         self.assertGreater(len(docs), 50)

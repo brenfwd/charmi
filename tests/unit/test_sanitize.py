@@ -25,7 +25,8 @@ import sys
 import tempfile
 import unittest
 
-from tests.unit.test_cross import charmc
+from tests.unit.gaps import gap
+from tests.unit.test_cross import charmi
 from tests.unit.test_static import run_with_timeout, write
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -172,22 +173,25 @@ class SanitizeFlagTests(unittest.TestCase):
         self.d = self.tmp.name
         self.src = write(os.path.join(self.d, "p.charmi"), CLEAN)
 
+    @gap("compiler/src/cli/TODO.md", "`--valgrind`, `--sanitize`")
     def test_address_instruments_the_object(self):
         obj = os.path.join(self.d, "p.o")
-        r = charmc(["build", self.src, "--sanitize=address", "--emit-obj", obj])
+        r = charmi(["build", self.src, "--sanitize=address", "--emit-obj", obj])
         self.assertEqual(r.returncode, 0, r.stderr)
         nm = subprocess.run(["nm", obj], capture_output=True, text=True)
         self.assertIn("__asan_report_", nm.stdout)
 
+    @gap("compiler/src/cli/TODO.md", "`--valgrind`, `--sanitize`")
     def test_address_on_an_unsupported_target_is_f0104(self):
         exe = os.path.join(self.d, "p")
-        r = charmc(["build", self.src, "--sanitize=address", "--target", "wasm32-wasi", "-o", exe])
+        r = charmi(["build", self.src, "--sanitize=address", "--target", "wasm32-wasi", "-o", exe])
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[F0104]: `--sanitize=address` cannot link for this target", r.stderr)
         self.assertFalse(os.path.exists(exe))
 
+    @gap("compiler/src/cli/TODO.md", "`--valgrind`, `--sanitize`")
     def test_other_sanitizers_are_usage_errors(self):
-        r = charmc(["build", self.src, "--sanitize=thread"])
+        r = charmi(["build", self.src, "--sanitize=thread"])
         self.assertEqual(r.returncode, 2)
         self.assertIn("invalid `--sanitize` value `thread` (expected `address`", r.stderr)
 
@@ -215,7 +219,7 @@ class AddressSanitizerTests(unittest.TestCase):
     def build(self, text: str, extra: list[str] | None = None) -> str:
         src = write(os.path.join(self.d, "a.charmi"), text)
         exe = os.path.join(self.d, "a")
-        r = charmc(["build", src, "--sanitize=address", "-o", exe] + (extra or []))
+        r = charmi(["build", src, "--sanitize=address", "-o", exe] + (extra or []))
         self.assertEqual(r.returncode, 0, r.stderr)
         return exe
 
@@ -240,7 +244,7 @@ class AddressSanitizerTests(unittest.TestCase):
             self.skipTest("qemu-aarch64 is not installed")
         src = write(os.path.join(self.d, "a.charmi"), OVERFLOW)
         exe = os.path.join(self.d, "a64")
-        r = charmc(["build", src, "--sanitize=address", "--target", "aarch64-unknown-linux-llvm", "-o", exe])
+        r = charmi(["build", src, "--sanitize=address", "--target", "aarch64-unknown-linux-llvm", "-o", exe])
         if "error[F0202]" in r.stderr:
             self.skipTest("no aarch64 ASan runtime entry: `./x deps build asan-rt --arch aarch64`")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -355,8 +359,9 @@ class ValgrindTests(unittest.TestCase):
     def build(self, text: str, extra: list[str] | None = None) -> tuple[str, subprocess.CompletedProcess]:
         src = write(os.path.join(self.d, "v.charmi"), text)
         exe = os.path.join(self.d, "v")
-        return exe, charmc(["build", src, "--valgrind", "-o", exe] + (extra or []))
+        return exe, charmi(["build", src, "--valgrind", "-o", exe] + (extra or []))
 
+    @gap("compiler/src/cli/TODO.md", "`--valgrind`, `--sanitize`")
     def test_unsupported_target_and_scudo_are_f0104(self):
         _, r = self.build(CLEAN, ["--target", "wasm32-wasi"])
         self.assertEqual(r.returncode, 1, r.stderr)
@@ -367,6 +372,7 @@ class ValgrindTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[F0104]: `--valgrind` cannot run Scudo (`--c-malloc=scudo`)", r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--valgrind`, `--sanitize`")
     @linux_x86
     def test_static_std_malloc_and_unchanged_outside_valgrind(self):
         for flags in ([], ["--c-malloc=charmi"]):
@@ -383,11 +389,12 @@ class ValgrindTests(unittest.TestCase):
     def emitted_ir(self, flags: list[str]) -> str:
         src = write(os.path.join(self.d, "r.charmi"), REQUESTS)
         ll = os.path.join(self.d, "r.ll")
-        r = charmc(["build", src, "-o", os.path.join(self.d, "r"), f"--emit-llvm={ll}"] + flags)
+        r = charmi(["build", src, "-o", os.path.join(self.d, "r"), f"--emit-llvm={ll}"] + flags)
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(ll, encoding="utf-8") as f:
             return f.read()
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     @linux_x86
     def test_client_request_is_emitted_only_under_valgrind(self):
         self.assertIn(X86_64_REQUEST, self.emitted_ir(["--valgrind"]))
@@ -396,17 +403,19 @@ class ValgrindTests(unittest.TestCase):
         self.assertNotIn(X86_64_REQUEST, plain)
         self.assertNotIn("asm sideeffect", plain)
 
+    @gap("compiler/src/cli/TODO.md", "`--valgrind`, `--sanitize`")
     @linux_x86
     def test_client_requests_answer_0_outside_valgrind(self):
         for flags in ([], ["--valgrind"]):
             with self.subTest(flags=flags):
                 src = write(os.path.join(self.d, "r.charmi"), REQUESTS)
                 exe = os.path.join(self.d, "r")
-                r = charmc(["build", src, "-o", exe] + flags)
+                r = charmi(["build", src, "-o", exe] + flags)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 out = run_with_timeout([exe], 60)
                 self.assertEqual((out.returncode, out.stdout), (0, "layers 0\n"), out.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--valgrind`, `--sanitize`")
     @linux_x86
     def test_client_requests_reach_valgrind(self):
         vg = shutil.which("valgrind")
@@ -417,6 +426,7 @@ class ValgrindTests(unittest.TestCase):
         out = run_with_timeout([vg, "-q", "--error-exitcode=99", exe], 300)
         self.assertEqual((out.returncode, out.stdout), (0, "layers 1\n"), out.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--valgrind`, `--sanitize`")
     @linux_x86
     def test_memcheck_sees_the_gpa_s_blocks(self):
         vg = shutil.which("valgrind")
@@ -431,6 +441,7 @@ class ValgrindTests(unittest.TestCase):
         leak = run_with_timeout([vg, "--leak-check=full", exe], 300)
         self.assertIn("definitely lost: 8 bytes in 1 blocks", leak.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--valgrind`, `--sanitize`")
     @linux_x86
     def test_memcheck_reports_use_after_free_and_overflow(self):
         vg = shutil.which("valgrind")

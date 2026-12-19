@@ -153,7 +153,7 @@ class SkeletonsTest(unittest.TestCase):
         )
         self.assertEqual(self.compile_check(after), [])
 
-    def test_header_skeleton_generators_and_charmc_fix_ignores_placeholders(self):
+    def test_header_skeleton_generators_and_charmi_fix_ignores_placeholders(self):
         acts = self.actions_at(PROGRAM, self.uri, "const Item", 7)
         titles = [a["title"] for a in acts]
         self.assertIn("Add `wire_decode` and `wire_encode` to `Item` (placeholder bodies)", titles)

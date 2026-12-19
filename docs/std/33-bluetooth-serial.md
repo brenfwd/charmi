@@ -175,6 +175,6 @@ fn print_job(net: &Net, stop: Cancel, addr: BtAddr, job: []u8, seed: u64) IoErro
 }
 ```
 
-Testing against a real device: `CHARMI_TEST_RFCOMM_ADDR=3A:9F:3B:3D:C4:E5/1 ./x q test tests.unit.test_net_rfcomm`
+Testing against a real device: `CHARMI_TEST_RFCOMM_ADDR=3A:9F:3B:3D:C4:E5/1 ./x test tests.unit.test_net_rfcomm`
 (the channel after `/`, 1 if left out) connects, writes `ESC @` (the ESC/POS "initialize printer" command, which
 prints nothing), closes, and reconnects at once through the `Busy` window; without the variable the test is skipped.

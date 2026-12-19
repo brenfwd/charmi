@@ -31,12 +31,12 @@ def cmd_st(args: argparse.Namespace) -> int:
         print(f"  {row}")
     if len(dirty) > 10:
         print(f"  ({len(dirty) - 10} more)")
-    dev = os.path.join(top, "build", "dev", "charmc")
-    if os.path.isfile(dev):
-        stale = newest_mtime(os.path.join(top, "charmc", "src")) > os.path.getmtime(dev)
-        print("build/dev/charmc: " + ("older than charmc/src (./x dev to rebuild)" if stale else "up to date"))
+    built = os.path.join(top, "build", "bin", "charmi")
+    if os.path.isfile(built):
+        stale = newest_mtime(os.path.join(top, "compiler", "src")) > os.path.getmtime(built)
+        print("build/bin/charmi: " + ("older than compiler/src (./x build to rebuild)" if stale else "up to date"))
     else:
-        print("build/dev/charmc: not built (./x test uses the cached HEAD compiler)")
+        print("build/bin/charmi: not built (./x build)")
     return 0
 
 
@@ -69,7 +69,7 @@ def cmd_try(args: argparse.Namespace) -> int:
         source = os.path.abspath(args.file)
     compiler, stale = pick_compiler(top)
     if not compiler:
-        sys.exit("x try: no compiler built: run ./x dev (or ./x test once, which builds HEAD's)")
+        sys.exit("x try: no compiler built: run ./x build")
     argv = [os.path.join(top, "x"), "run", "--", "timeout", str(args.t), compiler, args.mode, source,
             "--stdlib", os.path.join(top, "std"), *try_tail(args)]
     done = subprocess.run(argv, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
@@ -82,7 +82,7 @@ def cmd_try(args: argparse.Namespace) -> int:
         note = " (error: the program has no tests)"
     shown = os.path.relpath(compiler, top) if compiler.startswith(top) else compiler.replace(os.path.expanduser("~"), "~")
     print(f"exit={code}{note} {args.mode} {os.path.relpath(source, top)} with {shown}"
-          + (" (older than charmc/src: ./x dev for this tree's compiler)" if stale else ""))
+          + (" (older than compiler/src: ./x build for this tree's compiler)" if stale else ""))
     for line in lines[:TRY_OUTPUT]:
         print(line[:400])
     if len(lines) > TRY_OUTPUT:
@@ -109,7 +109,7 @@ def cmd_fmt_try(args: argparse.Namespace) -> int:
             f.write(sys.stdin.read())
     compiler, stale = pick_compiler(top)
     if not compiler:
-        sys.exit("x fmt-try: no compiler built: run ./x dev (or ./x test once, which builds HEAD's)")
+        sys.exit("x fmt-try: no compiler built: run ./x build")
     argv = [os.path.join(top, "x"), "run", "--", "timeout", str(args.t), compiler, "fmt", "--rule", rules,
             *([] if args.rewrite else ["--check"]), *args.paths]
     done = subprocess.run(argv, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
@@ -117,7 +117,7 @@ def cmd_fmt_try(args: argparse.Namespace) -> int:
     lines = (done.stderr + done.stdout).rstrip("\n").split("\n")
     mode = "rewrite" if args.rewrite else "check"
     print(f"exit={done.returncode} fmt-try {mode} {os.path.relpath(rules, top)}"
-          + (" (older than charmc/src: ./x dev for this tree's compiler)" if stale else ""))
+          + (" (older than compiler/src: ./x build for this tree's compiler)" if stale else ""))
     for line in lines[:TRY_OUTPUT]:
         print(line[:400])
     if len(lines) > TRY_OUTPUT:

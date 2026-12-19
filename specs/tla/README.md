@@ -11,7 +11,7 @@ spec) checks every `*_<model>.cfg` next to it.  Toolchain: `./x tla install` (to
 | `fiber/` | `SelectWake.tla` | std/fiber/waits.charmi `park_selected`, queues.charmi wake paths | fixed |
 | `lock/` | `LockWord.tla` | std/sys.charmi `lock_word`, `unlock_word` | three |
 | `jobs/` | `WaitProtocol.tla` | compiler/src/jobs: core.charmi `wait_for`, `sleep_on`, `chain`, `finish`, `settle`; record.charmi `running_on`; slots.charmi `grant`; job.charmi `Job.future_for` | chain, shared, one, spare, cycle, lazy, lazy_one, lazy_cycle |
-| `build/` | `BuildCache.tla` | charmc/src/build/buildcache.charmi `write_atomic`, `load_in` | procs, threads, threads-torn |
+| `build/` | `BuildCache.tla` | compiler/src/driver/cache/store.charmi (the atomic entry write and load) | procs, threads, threads-torn |
 
 A `<Spec>.<name>.cfg` (a dot, not `_`) is a model that fails by design (a bug before its fix, a known gap); `./x tla
 check` skips it unless named with `--cfg`.

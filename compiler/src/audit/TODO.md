@@ -1,12 +1,12 @@
 # audit/: what a program trusts
 
 Layer 10.  Depends on: `api`, `driver/session`, `analysis/callgraph`, `project`.  Milestone 7.
-Behaviour: sections 7.1 and the audit rules of chapter 7 of the specification, the `charmc audit` section of
+Behaviour: sections 7.1 and the audit rules of chapter 7 of the specification, the `charmi audit` section of
 the documentation and its suite (`tests/audit`), and the `[audit]` settings.
 
 ## Owns
 
-- `charmc audit`: the report of every `unsafe` block, extern declaration, unchecked promise (`@noescape` on
+- `charmi audit`: the report of every `unsafe` block, extern declaration, unchecked promise (`@noescape` on
   extern parameters) and trap site reachable from a program's roots, grouped by package, with the reason
   comment each carries; the policy checks (`deny_unsafe`, the allow list per package) as diagnostics of the
   audit family at build time.

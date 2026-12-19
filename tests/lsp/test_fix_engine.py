@@ -202,7 +202,7 @@ class FixEngineTest(unittest.TestCase):
         self.assertEqual(s["passes"], 3)
         self.assertEqual(s["analyses"], 0)
         self.assertEqual(s["rewrites"], 3)
-        # The 3 files that passed the prefilter are fixed on worker threads (native charmc).
+        # The 3 files that passed the prefilter are fixed on worker threads (native charmi).
         self.assertEqual(s["parallel"], 3 if (os.cpu_count() or 1) > 1 else 0)
         self.assertEqual(r.stdout.count("+pub fn second(b: &Bag) u32 { b.len() }"), 3)
 

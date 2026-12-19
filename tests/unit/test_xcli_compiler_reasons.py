@@ -18,11 +18,11 @@ PASS     run/ok.charmi
 FAIL     run/stubbed.charmi
     compile failed (exit status 70)
     $ charmi build run/stubbed.charmi -o a.out
-    charmc: while compiling stubbed::main
-    charmc: not implemented: this pattern in a `for` over a sequence
+    charmi: while compiling stubbed::main
+    charmi: not implemented: this pattern in a `for` over a sequence
 FAIL     run/ice.charmi
     compile failed (exit status 101)
-    charmc: internal error (internal compiler error): the recovery of a cycle asked for a member of the cycle
+    charmi: internal error (internal compiler error): the recovery of a cycle asked for a member of the cycle
 FAIL     reject/missing.charmi
     expected:   T0903 at line 16, T0001 at line 20
     reported:   T0001 at line 20
@@ -103,7 +103,7 @@ class StoreTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(xcompiler, "OUT_DIR", tmp), \
                 mock.patch.object(xcompiler, "REASONS", os.path.join(tmp, "corpus.jsonl")):
             xcompiler.store_reasons(cases, xcompiler.classify(cases))
-            later = {"run/diag.charmi": ("PASS", ""), "run/ice.charmi": ("FAIL", "    charmc: not implemented: a thing")}
+            later = {"run/diag.charmi": ("PASS", ""), "run/ice.charmi": ("FAIL", "    charmi: not implemented: a thing")}
             xcompiler.store_reasons(later, xcompiler.classify(later))
             by_case = {r["case"]: r["group"] for r in xcompiler.load_reasons()}
         self.assertNotIn("run/diag.charmi", by_case)

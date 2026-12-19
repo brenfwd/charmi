@@ -92,7 +92,7 @@ def _source_hash(pkg):
         h.update(b"static\n")
         for v in _entry_versions():
             h.update(v.encode())
-    h.update(compiler.identity().encode() + b"\n")  # charmc's path holds its sources' hash
+    h.update(compiler.identity().encode() + b"\n")  # charmi's path holds its sources' hash
     tops = [os.path.join(PKG, "src"), os.path.join(ROOT, "std")]
     if pkg != PKG:
         tops.insert(0, os.path.join(pkg, "src"))

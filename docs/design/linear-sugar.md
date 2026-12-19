@@ -180,7 +180,7 @@ entities.drain_into(fn (e) { e.burn_stored(door, receipt) })
 ## Soundness argument
 
 1. **Linearity is never weakened.**  None of `@sealed`, the `L0001`/`L0002` help, or `try_free_empty` alters
-   linearity tracking (`charmc/src/checkers/linearity/`).  Every linear value still has exact-once consumption on every
+   linearity tracking (`compiler/src/analysis/linearity/`).  Every linear value still has exact-once consumption on every
    path, including early exits via `?`, `return`, `break`, and `continue`.
 2. **Unforgeability covers every safe construction path.**  `@sealed` / `@sealed(package)` is checked at all three
    construction surfaces in sema:
@@ -188,7 +188,7 @@ entities.drain_into(fn (e) { e.burn_stored(door, receipt) })
    - enum variant expressions, constructor function values, and `@from` lifts (`sema/variants.charmi`),
    - comptime reflective construction (`std.meta.build` and `std.meta.build.build_variant`, `sema/build.charmi`).
    Generic type constructors record the declaring module, not the instantiating module, so instantiating `Token(T)`
-   from a foreign module never bypasses `@sealed`.  Only `unsafe` (tracked by `charmc audit`, spec 7.1) can fabricate
+   from a foreign module never bypasses `@sealed`.  Only `unsafe` (tracked by `charmi audit`, spec 7.1) can fabricate
    raw bits, as with every Charmi invariant.
 3. **Destructuring stays orthogonal and safe.**  `@sealed` restricts construction only.  Linear struct destructuring
    remains private to the defining module unless opened with `pub destructure` / `pub(package) destructure` /

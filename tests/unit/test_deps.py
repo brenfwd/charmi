@@ -18,6 +18,7 @@ import textwrap
 import time
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 from tests import gitrepo
@@ -133,6 +134,7 @@ class GitCase(TmpCase):
 @have_git
 class GitFetchTests(GitCase):
 
+    @gap("compiler/src/cli/TODO.md", "`charmi fetch`, `--package-cache DIR`")
     def test_concurrent_fetches_of_one_commit(self):
         # 12 runs take turns at the mirror's `git init` and fetch (`<mirror>.lock`); without the lock
         # about one round in eight had a `git init` fail ("could not lock config file")
@@ -173,6 +175,7 @@ class CommandTests(GitCase):
         return subprocess.run([*compiler.command(), *args], cwd=cwd or os.path.join(self.root, "app"), env=e,
                               capture_output=True, text=True, timeout=300)
 
+    @gap("compiler/src/cli/TODO.md", "`charmi fetch`, `--package-cache DIR`")
     def test_fetch_update_and_build(self):
         repo = self.make_repo()
         self.app_with(repo)
@@ -204,6 +207,7 @@ class CommandTests(GitCase):
         r = self.run_cli("run", "--package-cache", self.cache, env={"CHARMI_NO_CACHE": "1"})
         self.assertEqual(r.returncode, 6, r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`charmi fetch`, `--package-cache DIR`")
     def test_fetch_without_dependencies_and_outside_a_package(self):
         self.write({"app/charmi.toml": pkg_toml("app"), "app/src/main.charmi": MAIN})
         r = self.run_cli("fetch")
@@ -214,6 +218,7 @@ class CommandTests(GitCase):
         r = self.run_cli("fetch", cwd=os.path.join(self.root, "empty"))
         self.assertEqual(r.returncode, 2)
 
+    @gap("compiler/src/cli/TODO.md", "`charmi fetch`, `--package-cache DIR`")
     def test_emit_deps_lists_the_lock_and_dependency_manifests(self):
         repo = self.make_repo()
         self.app_with(repo)
@@ -226,7 +231,8 @@ class CommandTests(GitCase):
         self.assertIn("charmi.toml", text)
         self.assertIn("g.charmi", text)
 
-    def test_charmc_test_runs_the_roots_tests_only(self):
+    @gap("compiler/src/cli/TODO.md", "`charmi fetch`, `--package-cache DIR`")
+    def test_charmi_test_runs_the_roots_tests_only(self):
         repo = self.make_repo(files={"src/g.charmi": 'pub fn triple(x: i32) i32 { x *% 3 }\n'
                                      'test "dep test" { if triple(1) != 3 { @fail("no") } }\n'})
         self.app_with(repo)

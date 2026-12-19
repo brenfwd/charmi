@@ -1,7 +1,7 @@
 # Lints and fmt plugins
 
-Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API),
-`tools/lint-plugin/rules.charmi`, `tools/style_lint.py`.
+Code: `compiler/src/lint/rules.charmi` (built-in rules), `std.syntax` (plugin API),
+`tools/lint-plugin/rules.charmi`, `tools/lint.py`.
 
 ## The rule
 
@@ -23,7 +23,7 @@ Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API
 - **fmt plugins** are Charmi modules holding `pub const rules = [Rule { ... }]` of `std.syntax.Rule`: a matcher
   (`.Call("std.heap.page")`, `.Method("unwrap")`, `.Literal(.Null)`, `.Import(..)`, `.Fn(NAME)`), narrowing fields and
   an action: `.Lint` (a warning), `.Forbid` (an error: `fmt` and `fmt --check` exit 1) or `.Rewrite` (a template: `$0`
-  the match, `$1`..`$9` arguments, `$args`, `$recv`).  charmc reads `rules` as constant data; a field that is computed
+  the match, `$1`..`$9` arguments, `$args`, `$recv`).  charmi reads `rules` as constant data; a field that is computed
   is
   an error naming it.  A rule may add `where: fn(...)`; only plugins using it are built (cached by the build cache) and
   run as a child process over a versioned `std.syntax` tree.
@@ -38,25 +38,20 @@ Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API
   for all of it); an unknown name is a warning.
 - Rewrites apply outermost first on the original text, then the formatter runs; a rewrite that does not parse is an
   error naming the rule.  `charmi fmt --rule FILE` and `./x fmt-try` run one file's rules one-shot.
-- **The std and charmc style rules** split by what a rule can see: rules a function's own declaration decides are
-  plugin rules (`tools/lint-plugin/rules.charmi`); the rest are `tools/style_lint.py` on the formatted source.
-  `./x style-lint` reports both.  Existing offenders are a temporary baseline; a fixed row fails until deleted, and
-  permanent exceptions are allow rows with reasons.  The two size rules (built-in, run by `./x style-lint` over std
-  and charmc/src) are a ratchet on the measure: a baseline row holds the function's lines or score, a function
-  that grows past its row is a new finding, and one that shrank must lower its row (`./x style-lint --update`).
-
-## Why
-
+- **The std and compiler style rules** split by what a rule can see: rules a function's own declaration decides are
+  plugin rules (`tools/lint-plugin/rules.charmi`); the rest are the compiler's own lints (`compiler/src/lint/`) and
+  `tools/lint.py`.  `./x lint` reports all of them; a finding is fixed, never baselined.  The size rules measure a
+  function's lines or score against a fixed limit; a permanent exception is an allow comment with its reason.
 - **Constant data, not a comptime evaluator or a compiled plugin.**  Constant data is sandboxed (no I/O, no loops),
   deterministic, cached by content and has no wasm stack risk, without the cost per node of a comptime evaluator over a
   reflected AST, and needs no AST serialization format.  Arbitrary predicates are the compiled child-process path's
   strength, so only plugins that use one pay for it.
-- **`std.syntax` is stable; charmc's `ast` is never exposed.**  clippy and dylint compile lints against rustc's unstable
+- **`std.syntax` is stable; charmi's `ast` is never exposed.**  clippy and dylint compile lints against rustc's unstable
   internal AST, a build per toolchain.
 - **Per-rule fixes**: clippy's model (groups, `--fix`), with every finding fixable from the editor.
 - **Plugin rules and the script split** because matchers see one match at a time and no matcher sees an enum variant,
   a binding, a name prefix, a type's other methods or another function's body.  New matchers were not added, since a
-  plugin naming a matcher an older charmc does not know fails to load under every cached compiler until the next one
+  plugin naming a matcher an older charmi does not know fails to load under every cached compiler until the next one
   is built.
 - **Compared**: clang-tidy matchers are composable C++ combinators compiled into the tool; ours are the same shape as
   data.  ESLint rules are visitors with `fix` callbacks and `eslint-disable` comments; the `rewrite` template covers the

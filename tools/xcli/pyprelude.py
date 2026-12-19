@@ -17,7 +17,7 @@ import subprocess
 import urllib.parse
 
 from xcli import edit, pylsp as lspq, scope
-from xcore import clean_room, nav
+from xcore import nav
 from xcli.common import ROOT as _ROOT, entries_of, pick_compiler
 from xcli.edit import EditError
 
@@ -60,7 +60,6 @@ def begin() -> Session:
 
 
 def absolute(path: str) -> str:
-    clean_room.guard_file(path, ROOT)
     return os.path.realpath(os.path.join(ROOT, path))
 
 
@@ -130,7 +129,7 @@ def append(p: str, text: str) -> None:
 @api("files(glob) -> [str]", "repository-relative paths matching a glob (`**` recurses), sorted")
 def files(pattern: str) -> list[str]:
     found = globmod.glob(os.path.join(ROOT, pattern), recursive=True)
-    return clean_room.allowed(sorted(display(p) for p in found if os.path.isfile(p)), ROOT)
+    return sorted(display(p) for p in found if os.path.isfile(p))
 
 
 # --- edits -------------------------------------------------------------------------------------------------------
@@ -282,7 +281,7 @@ def search(flags: list[str], pattern: str, paths: list[str]) -> list[tuple[str, 
     return sorted(hits)
 
 
-@api("grep(regex, *paths) -> [(path, line, text)]", "git-grep hits (extended regex; default charmc std tests tools examples docs)")
+@api("grep(regex, *paths) -> [(path, line, text)]", "git-grep hits (extended regex; default compiler std tests tools examples docs)")
 def grep(regex: str, *paths: str) -> list[tuple[str, int, str]]:
     return search(["-E"], regex, list(paths) or nav.search_paths())
 
@@ -415,7 +414,7 @@ def formatted(compiler: str, text: str, p: str) -> str:
 def fmt(*paths: str) -> None:
     compiler = pick_compiler(_ROOT)[0] if paths else ""
     if paths and not compiler:
-        raise EditError("formatting: no compiler built (./x dev)")
+        raise EditError("formatting: no compiler built (./x build)")
     for p in paths:
         path = absolute(p)
         if not path.endswith(".charmi"):

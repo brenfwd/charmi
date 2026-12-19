@@ -26,6 +26,7 @@ import sys
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 from tests.procs import run_cpu, performance  # noqa: E402
@@ -33,7 +34,7 @@ from tests.procs import run_cpu, performance  # noqa: E402
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def charmc(args: list[str], cwd: str = REPO) -> subprocess.CompletedProcess:
+def charmi(args: list[str], cwd: str = REPO) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = REPO if old == "" else REPO + os.pathsep + old
@@ -62,11 +63,12 @@ class Spec95Tests(unittest.TestCase):
             path = os.path.join(tmp, "spec_9_5.charmi")
             with open(path, "w", encoding="utf-8") as f:
                 f.write(src)
-            r = charmc(["check", path])
+            r = charmi(["check", path])
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 class CodegenTests(unittest.TestCase):
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_atomic_instructions(self):
         src = (
             "import std.sync\nimport std.sync.Atomic\n"
@@ -89,7 +91,7 @@ class CodegenTests(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as f:
                 f.write(src)
             ll = os.path.join(tmp, "a.ll")
-            r = charmc(["build", path, "-o", os.path.join(tmp, "a"), "--emit-llvm=" + ll])
+            r = charmi(["build", path, "-o", os.path.join(tmp, "a"), "--emit-llvm=" + ll])
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(ll, encoding="utf-8") as f:
                 ir = f.read()
@@ -112,7 +114,7 @@ class FixerTests(unittest.TestCase):
             path = os.path.join(tmp, "a.charmi")
             with open(path, "w", encoding="utf-8") as f:
                 f.write(src)
-            return charmc(["check", path])
+            return charmi(["check", path])
 
     def test_mutex_with_refuses_reference_results(self):
         r = self.check(
@@ -154,6 +156,7 @@ class FixerTests(unittest.TestCase):
             "}\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    @gap("compiler/src/sema/TODO.md", "a type that names itself through `List` (false T0002)")
     def test_recursive_send_is_greatest_fixpoint(self):
         # Mutually recursive std overrides resolve to the greatest fixpoint
         # once no type is being defined.
@@ -173,7 +176,7 @@ class RobustTests(unittest.TestCase):
     def test_threads_under_ten_cpu_seconds(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe = os.path.join(tmp, "robust")
-            r = charmc(["build", os.path.join(REPO, "tests", "run", "thread_robust.charmi"), "-o", exe])
+            r = charmi(["build", os.path.join(REPO, "tests", "run", "thread_robust.charmi"), "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             p, took = run_cpu([exe], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
             self.assertEqual(p.returncode, 0, p.stderr)

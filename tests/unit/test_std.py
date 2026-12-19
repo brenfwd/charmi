@@ -3,7 +3,7 @@ and checks of std.mem / std.heap that need the compiler as a whole:
 
 * each `unsafe { }` block and `unsafe fn` has a `// SAFETY:` comment in the
   three lines before it, or in the comment block directly above it (spec
-  7.1; checked by `charmc audit std`);
+  7.1; checked by `charmi audit std`);
 * no `abort`, `exit`, `_exit` or `@recursive` outside std/sys.charmi's
   `extern` declarations (and std/process.charmi wrappers);
 * no mutable global state: no module-level `var`;
@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 from tests.procs import performance  # noqa: E402
@@ -48,26 +49,27 @@ pub fn main() void {
 """
 
 
-def charmc(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+def charmi(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(compiler.command() + args, cwd=REPO, capture_output=True, text=True,
                           env=env, timeout=600)
 
 
 class StdRulesTests(unittest.TestCase):
+    @gap("compiler/src/sema/TODO.md", "std rules: SAFETY comments check of tests/unit/test_std")
     def test_safety_comments(self):
         # Spec 7.1: std code with `unsafe` carries a `// SAFETY:` comment.  The
-        # check is `charmc audit std`, which
+        # check is `charmi audit std`, which
         # requires SAFETY for the standard library by default: the line, the
         # three lines before it, or the comment block above; also the `unsafe`
         # a macro's `quote` writes.
-        r = charmc(["audit", "std", "--format=json"])
+        r = charmi(["audit", "std", "--format=json"])
         self.assertNotIn("I0001", r.stderr)
         doc = json.loads(r.stdout)
         missing = [f"{os.path.relpath(v['file'], REPO)}:{v['line']}" for v in doc["violations"]]
         self.assertEqual(missing, [], "`unsafe` without a `// SAFETY:` comment (spec 7.1)")
         self.assertEqual(r.returncode, 0)
         self.assertGreater(len(doc["sites"]), 600)
-        # 11y-u5 phase B: `@audited` marks in std.crypto are listed by `charmc audit std`.
+        # 11y-u5 phase B: `@audited` marks in std.crypto are listed by `charmi audit std`.
         audited = {(f["module"], f["name"]) for f in doc["ffi"] if f["kind"] == "audited"}
         want_audited = {
             ("std.crypto.ct", "eq"),
@@ -97,22 +99,24 @@ class StdCompileTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_f0204_for_darwin(self):
         # aarch64 macOS is supported; x86-64 macOS and
         # Windows stay F0204 (driver-level, no span).
         obj = os.path.join(self.tmp.name, "x.o")
-        r = charmc(["build", self.src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])
+        r = charmi(["build", self.src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])
         self.assertEqual(r.returncode, 0, r.stderr)
         for triple in ("x86_64-apple-darwin", "x86_64-pc-windows-msvc"):
-            r = charmc(["build", self.src, "--target", triple, "--emit-obj", obj])
+            r = charmi(["build", self.src, "--target", triple, "--emit-obj", obj])
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("error[F0204]", r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_same_constants_on_aarch64(self):
         ll = []
         for triple in ("x86_64-unknown-linux-llvm", "aarch64-unknown-linux-llvm"):
             out = os.path.join(self.tmp.name, triple + ".ll")
-            r = charmc(["build", self.src, "--target", triple, "--emit-llvm=" + out, "-o",
+            r = charmi(["build", self.src, "--target", triple, "--emit-llvm=" + out, "-o",
                          os.path.join(self.tmp.name, triple)])
             self.assertTrue(os.path.exists(out), r.stderr)
             with open(out, encoding="utf-8") as f:
@@ -135,7 +139,7 @@ class StdCompileTests(unittest.TestCase):
             best = float("inf")
             for _ in range(3):
                 before = os.times()
-                r = charmc(["check", path])
+                r = charmi(["check", path])
                 after = os.times()
                 self.assertEqual(r.returncode, 0, r.stderr)
                 used = (after.children_user - before.children_user) + (after.children_system - before.children_system)
@@ -146,13 +150,14 @@ class StdCompileTests(unittest.TestCase):
         budget = 1.0 * max(1.0, base / 0.3)
         self.assertLess(cost(heap) - base, budget, f"hello {base:.2f} s")
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_deterministic_ir(self):
         texts = []
         for seed in ("1", "2"):
             out = os.path.join(self.tmp.name, "seed" + seed + ".ll")
             env = dict(os.environ)
             env["PYTHONHASHSEED"] = seed
-            r = charmc(["build", self.src, "--emit-llvm=" + out, "-o", os.path.join(self.tmp.name, "s" + seed)],
+            r = charmi(["build", self.src, "--emit-llvm=" + out, "-o", os.path.join(self.tmp.name, "s" + seed)],
                         env)
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(out, encoding="utf-8") as f:

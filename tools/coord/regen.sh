@@ -1,9 +1,7 @@
 #!/bin/sh
 # regen.sh [--no-commit] (cwd: a checkout/worktree):
-# Regenerate generated files (the vendored-recipe table charmc/src/backend/staticlink/recipes.charmi and the VS Code
-# spec snapshots) and commit them unless --no-commit.  Needs no charmc: charmc's dump goldens are a curated set,
-# updated by hand in the change that alters them (tests/charmc/golden.py --update).  A commit holds only regen's own
-# outputs.
+# Regenerate generated files (the VS Code spec snapshots) and commit them unless --no-commit.  Needs no compiler.
+# A commit holds only regen's own outputs.
 set -e
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$S/vcs.sh"  # git or jj checkouts (tools/vcs.py)
@@ -26,7 +24,7 @@ mkdir -p "$L"
 
 charmi_scope
 
-outputs="editors/vscode/test/grammar/spec charmc/src/backend/staticlink/recipes.charmi"
+outputs="editors/vscode/test/grammar/spec"
 
 # step_done NAME: one line with the step's seconds (30 min once went here unexplained).
 step_start=$(date +%s)
@@ -35,9 +33,6 @@ step_done() {
     echo "regen: $1 $((now - step_start)) s" >&2
     step_start=$now
 }
-
-python3 -I "$S/../cdep_build.py" recipes || { echo "regen: the vendored-recipe table failed" >&2; exit 1; }
-step_done "vendored recipes"
 
 if command -v bun >/dev/null 2>&1; then
     [ -d editors/vscode/node_modules ] || (cd editors/vscode && bun install --frozen-lockfile > /dev/null 2>&1)
@@ -56,7 +51,7 @@ if [ "$(vcs kind)" = jj ]; then  # no index: commit exactly the outputs that exi
     for g in $outputs; do [ -e "$g" ] && present="$present $g"; done
     base_short=$(vcs short $ORIGIN_TRUNK 2>/dev/null || vcs short HEAD)
     # shellcheck disable=SC2086
-    if [ -z "$present" ] || ! vcs commit "generated test data (VS Code spec examples, vendored recipes) regenerated on $base_short" $present 2>/dev/null; then
+    if [ -z "$present" ] || ! vcs commit "generated test data (VS Code spec examples) regenerated on $base_short" $present 2>/dev/null; then
         echo "regen: unchanged"
         exit 0
     fi
@@ -77,5 +72,5 @@ if [ -z "$staged" ] || git diff --cached --quiet -- $staged; then
 fi
 base_short=$(vcs git rev-parse --short $ORIGIN_TRUNK 2>/dev/null || vcs git rev-parse --short HEAD)
 # shellcheck disable=SC2086
-git commit -qm "generated test data (VS Code spec examples, vendored recipes) regenerated on $base_short" -- $staged
+git commit -qm "generated test data (VS Code spec examples) regenerated on $base_short" -- $staged
 echo "regen: committed $(vcs git rev-parse --short HEAD)"

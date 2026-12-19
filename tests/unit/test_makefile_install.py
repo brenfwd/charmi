@@ -39,8 +39,7 @@ class MakefileInstallTests(unittest.TestCase):
     def test_install_links_and_uninstall_removes_the_links(self) -> None:
         r = self.make("link-compiler")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        for n in ("charmi", "charmc"):
-            self.assertInstalledLink(n)
+        self.assertInstalledLink("charmi")
         r = self.make("uninstall")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(os.listdir(self.bin), [])
@@ -53,7 +52,6 @@ class MakefileInstallTests(unittest.TestCase):
         self.assertFalse(os.path.islink(mine))
         with open(mine, encoding="utf-8") as f:
             self.assertEqual(f.read(), "my own charmi\n")
-        self.assertFalse(os.path.lexists(os.path.join(self.bin, "charmc")))  # checked before either link is made
 
     def test_install_replaces_a_link_from_another_checkout(self) -> None:
         os.makedirs(self.bin)
@@ -62,13 +60,19 @@ class MakefileInstallTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertInstalledLink("charmi")
 
-    def test_uninstall_keeps_files_and_foreign_links(self) -> None:
+    def test_uninstall_keeps_a_file(self) -> None:
         mine = self.write("charmi", "my own charmi\n")
-        foreign = os.path.join(self.bin, "charmc")
-        os.symlink("/elsewhere/build/bin/charmc", foreign)
         r = self.make("uninstall")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(os.path.isfile(mine))
+        self.assertIn("kept", r.stdout)
+
+    def test_uninstall_keeps_a_foreign_link(self) -> None:
+        os.makedirs(self.bin)
+        foreign = os.path.join(self.bin, "charmi")
+        os.symlink("/elsewhere/build/bin/charmi", foreign)
+        r = self.make("uninstall")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(os.path.islink(foreign))
         self.assertIn("kept", r.stdout)
 

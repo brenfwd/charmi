@@ -142,7 +142,7 @@ class HumanDiag:
 
 
 def parse_human_diagnostics(text: str) -> list[HumanDiag]:
-    """The diagnostics of ``charmc``'s human rendering; a block runs from its
+    """The diagnostics of ``charmi``'s human rendering; a block runs from its
     `error[CODE]:` line to the next one; its primary span is its first `-->`."""
     out: list[HumanDiag] = []
     lines: list[str] = []

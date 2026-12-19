@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Fetches and builds the vendored libraries charmc links: LLVM-libc, aws-lc, libc++ and every `build = "c-sources"`
+"""Fetches and builds the vendored libraries charmi links: LLVM-libc, aws-lc, libc++ and every `build = "c-sources"`
 library of third_party/deps.toml (SQLite, BLAKE2, zlib, zstd: tools/cdep_build.py), and
 fetches the wasm seed the bootstrap starts from (the deps.toml `seed` entry, for the build host).
 
     uv run --group libcbuild python tools/vendored.py [--targets host|all|T,T...] [--check]
 
 `make vendored` runs it for the build host (`make install` depends on it), `make vendored-all` for every target this
-host can build.  A target is one of charmc's supported (arch, OS) pairs (tools/targets.py ``SUPPORTED``), spelled
+host can build.  A target is one of charmi's supported (arch, OS) pairs (tools/targets.py ``SUPPORTED``), spelled
 ``x86_64-linux``, ``aarch64-linux``, ``aarch64-macos``, ``wasm32-wasi``:
 
 * a Linux target: LLVM-libc (tools/llvm_libc_build.py), then aws-lc, the C++ runtime (libc++, libc++abi,
@@ -19,7 +19,7 @@ host can build.  A target is one of charmc's supported (arch, OS) pairs (tools/t
 ``all`` is every target this host can build: Linux builds both Linux targets (LLVM-libc cross-builds) and wasm32; a
 Mac builds its own target and wasm32.  Every builder is cached and idempotent, so a built target costs a few
 ``clang --version`` calls.  ``--check`` builds nothing: it lists each entry as present or missing and exits 1 when
-one is missing (``./x doctor`` reports the same list).  charmc itself never builds these: a missing one is its F0202
+one is missing (``./x doctor`` reports the same list).  charmi itself never builds these: a missing one is its F0202
 with this command.
 """
 
@@ -147,8 +147,8 @@ def libcxx_step(target: str, arch: str) -> Step:
                          lambda: built_against_libc(libcxx_build.entry_path, arch, root))
 
 
-def charmc_llvm_steps(target: str, arch: str) -> list[Step]:
-    """The host's static charmc toolchain: libc++ with localization, then LLVM, clang and lld over it
+def charmi_llvm_steps(target: str, arch: str) -> list[Step]:
+    """The host's static charmi toolchain: libc++ with localization, then LLVM, clang and lld over it
     (tools/llvm_static_build.py; an hour on 4 jobs when cold)."""
     root = llvm_static_build.cache_root()
 
@@ -164,7 +164,7 @@ def charmc_llvm_steps(target: str, arch: str) -> list[Step]:
 
 
 def darwin_llvm_step(target: str, arch: str) -> Step:
-    """macOS: charmc's LLVM, clang and lld with their own static libc++ over libSystem (tools/llvm_static_build.py)."""
+    """macOS: charmi's LLVM, clang and lld with their own static libc++ over libSystem (tools/llvm_static_build.py)."""
     root = llvm_static_build.cache_root()
 
     def entry(_arch: str, cache: str, _libc_dir: str) -> str:
@@ -220,8 +220,8 @@ def steps_for(target: str, host: str) -> list[Step]:
     if os_of(target) == "linux":
         out.append(runtimes_step(target, "llvm-libc " + arch, "llvm-libc", ["--arch", arch], lambda: libc_entry(arch)))
         out += [awslc_step(target, arch), libcxx_step(target, arch)] + c_lib_steps(target, "linux", arch)
-        if target == host:  # charmc's own LLVM: its tablegens run on the build host
-            out += charmc_llvm_steps(target, arch)
+        if target == host:  # charmi's own LLVM: its tablegens run on the build host
+            out += charmi_llvm_steps(target, arch)
     elif target == host:  # macOS: its programs link libSystem dynamically, the libraries statically
         out += ([darwin_llvm_step(target, arch), darwin_libc_overlay_step(target), awslc_step(target, HOST)]
                 + c_lib_steps(target, "macos", HOST))
@@ -239,7 +239,7 @@ def resolve(spec: str, host: str) -> list[str]:
     out: list[str] = []
     for name in spec.replace(",", " ").split():
         if name not in TARGETS:
-            raise SystemExit("vendored: unknown target `" + name + "` (charmc supports " + ", ".join(TARGETS) + ")")
+            raise SystemExit("vendored: unknown target `" + name + "` (charmi supports " + ", ".join(TARGETS) + ")")
         if not buildable(name, host):
             raise SystemExit("vendored: " + name + " cannot be built on " + host + " (build it on that OS)")
         out.append(name)

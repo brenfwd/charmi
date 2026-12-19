@@ -4,14 +4,13 @@ frozen bootstrap").
     ./x bootstrap            the chain, each step cached (xcli/stage0.py):
                                old   the wasm seed -> stage 1 -> the old compiler of the pinned bootstrap commit
                                      (third_party/deps.toml [bootstrap]; bootstrap/wasm_bootstrap.sh --head-src)
-                               boot  the old compiler builds that commit's compiler/
-                             then boot builds this tree's charmi (stage 1), which builds itself twice (stages 2 and
-                             3, build/bootstrap/); exits 0 only when stages 2 and 3 are byte-identical
+                               boot  the old compiler builds that commit's charmc2/ (its `charmi`)
+                             then boot builds this tree's compiler/ (stage 1), which builds itself twice (stages 2
+                             and 3, build/bootstrap/); exits 0 only when stages 2 and 3 are byte-identical
     ./x bootstrap --pin      the same, then stage 2 becomes this host's pinned stage 0: build/bootstrap/charmi-HOST.gz,
                              deps.toml [stage0-HOST] (url of its release asset, sha256), adopted into the deps cache;
                              prints the command that publishes the asset
     ./x bootstrap --old      only the old compiler; prints its path
-    ./x bootstrap --verify   bootstrap/verify.sh: the old compiler's own stage 2 == stage 3 (goes with charmc/)
 
 One scope (charmi.slice); a packager without `./x` runs these steps by hand (docs/bootstrap.md)."""
 
@@ -25,34 +24,13 @@ import sys
 import time
 
 from xcli import compiler_gate, stage0
-from xcli.common import ROOT, exec_or_report
+from xcli.common import ROOT
 
 HELP = __doc__
 OUT_DIR = os.path.join(ROOT, "build", "bootstrap")
 BACKEND = "native"
 RELEASES = "https://github.com/brenfwd/charmi/releases/download"
-USAGE = "usage: ./x bootstrap [--pin | --old | --verify [--level O0|O2|Os] [-g] [--out DIR] [--stage2-only]]"
-
-
-def boot_compiler(old: str) -> str:
-    """The pinned bootstrap commit's charmi, built by `old` (that commit's old compiler) with that commit's std;
-    cached beside `old`."""
-    entry = os.path.dirname(old)
-    cached = stage0.cached_binary(entry, "charmi")
-    if cached:
-        return cached
-    source = stage0.pinned_sources(stage0.bootstrap_commit())
-    os.makedirs(OUT_DIR, exist_ok=True)
-    out, log = os.path.join(OUT_DIR, "boot"), os.path.join(OUT_DIR, "boot.log")
-    stage0.say(f"the old compiler builds the bootstrap commit's charmi (log {os.path.relpath(log, ROOT)})")
-    env = {**os.environ, "CHARMI_STDLIB": os.path.join(source, "std"), "CHARMI_STD_STAMP": stage0.std_stamp(source)}
-    with open(log, "w", encoding="utf-8") as f:
-        status = subprocess.run(stage0.build_argv(stage0.Stage0(old, stage0.OLD, ""), out),
-                                cwd=os.path.join(source, "compiler"), env=env, stdout=f, stderr=subprocess.STDOUT,
-                                check=False).returncode
-    if status != 0 or not os.path.isfile(out):
-        sys.exit(f"x bootstrap: the bootstrap commit's charmi did not build (exit {status}); log {log}")
-    return stage0.store_binary(out, entry, "charmi")
+USAGE = "usage: ./x bootstrap [--pin | --old]"
 
 
 def timed(label: str, step):  # type: ignore[no-untyped-def]
@@ -65,7 +43,7 @@ def timed(label: str, step):  # type: ignore[no-untyped-def]
 def chain() -> str | None:
     """The whole chain; the verified stage-2 `charmi`, or None when stages 2 and 3 differ or a stage failed."""
     old = timed("old compiler", stage0.old_compiler)
-    boot = timed("boot charmi", lambda: boot_compiler(old))
+    boot = timed("boot charmi", lambda: stage0.boot_compiler(old))
     if timed("stages 1-3", lambda: compiler_gate.selfhost(boot, OUT_DIR, BACKEND)) != 0:
         return None
     return os.path.join(OUT_DIR, f"stage2-{BACKEND}")
@@ -117,8 +95,6 @@ def main(cmd: str, argv: list[str]) -> int:
         print(HELP)
         return 0
     os.chdir(ROOT)
-    if argv[:1] == ["--verify"]:
-        return exec_or_report(["sh", os.path.join("bootstrap", "verify.sh"), *argv[1:]])
     if argv == ["--old"]:
         print(stage0.old_compiler())
         return 0

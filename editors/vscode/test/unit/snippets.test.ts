@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { checkoutCharmc } from "../../src/config";
+import { checkoutCharmi } from "../../src/config";
 
 const ROOT = path.resolve(import.meta.dir, "..", "..");
 const REPO = path.resolve(ROOT, "..", "..");
@@ -116,11 +116,11 @@ describe("snippets", () => {
       fs.writeFileSync(file, CASES[name].wrap(expand(sn.body)));
       files.push({ name, file, full: CASES[name].full });
     });
-    // charmc checks one file per run (CHARMC, else the checkout's build).
-    const charmc = process.env.CHARMC ?? checkoutCharmc(REPO) ?? "charmc";
+    // charmi checks one file per run (CHARMI, else the checkout's build).
+    const charmi = process.env.CHARMI ?? checkoutCharmi(REPO) ?? "charmi";
     let stderr = "";
     for (const f of files) {
-      const r = spawnSync(charmc, ["check", "--error-format=short", f.file], { cwd: REPO, encoding: "utf8", timeout: 120000 });
+      const r = spawnSync(charmi, ["check", "--error-format=short", f.file], { cwd: REPO, encoding: "utf8", timeout: 120000 });
       expect(r.error).toBeUndefined();
       stderr += r.stderr;
     }

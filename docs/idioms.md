@@ -13,11 +13,11 @@ declarations elided.
 **Verified.**  Every "after" sample compiles, and every claim that the compiler rejects a form was checked to fail with
 the code given.  Fragments elide the surrounding declarations.
 
-**Lints.**  Most rules are also lints, so a reviewer need not find them by hand: charmc's built-in rules (reported by
+**Lints.**  Most rules are also lints, so a reviewer need not find them by hand: charmi's built-in rules (reported by
 `charmi fmt`, `charmi check` and the editor; `charmi fmt --list` names each rule, its group and whether it has a fix).
 `correctness`, `style` and `complexity` are on in every package; `pedantic` and `restriction` opt in through
 `[fmt] groups` or `[lints]` in `charmi.toml`; `charmi code fix` applies the fixes of every rule that is on.  For std
-and charmc, `./x style-lint` checks the naming rules of docs/style.md "Naming in the standard library".  The index
+and the compiler, `./x lint` checks the naming rules of docs/style.md "Naming in the standard library".  The index
 below names each rule's lint; a rule without one is checked in review.
 
 **Stable anchors.**  Every rule has the anchor of its id (`docs/idioms.md#E5`), which does not change when a heading
@@ -47,7 +47,7 @@ Each id links to its rule.  *Lint*: the built-in rule that reports it, with its 
 
 | Rule | One line | Lint | Open |
 |---|---|---|---|
-| [E1](#E1) | one error enum per API boundary; lower errors as payloads; `OutOfMemory` | `./x style-lint` E1-E8 (std naming) |  |
+| [E1](#E1) | one error enum per API boundary; lower errors as payloads; `OutOfMemory` | `./x lint` E1-E8 (std naming) |  |
 | [E2](#E2) | `@from` on the variant, then `?`; `.map_err(E.V)?` for the rest | none |  |
 | [E3](#E3) | `?`, not `Err(e) => return Err(e)`; no trailing `Ok()` after a statement | `manual-try` (complexity, fix), `needless-ok` (pedantic, fix) |  |
 | [E4](#E4) | `@from(None) Internal`; callers `?` on the `?T` lookup | none |  |
@@ -98,7 +98,7 @@ Each id links to its rule.  *Lint*: the built-in rule that reports it, with its 
 | [V3](#V3) | import what you use | none |  |
 | [A1](#A1) | allocator at `init`, kept in `pub alloc` | none |  |
 | [A2](#A2) | `main(env: &Env)`, capabilities below | `lent-env` (style, fix), `process-in-library` (restriction) |  |
-| [A3](#A3) | std's names | `naming-verbs` (style), `./x style-lint` |  |
+| [A3](#A3) | std's names | `naming-verbs` (style), `./x lint` |  |
 | [A4](#A4) | receivers say ownership | none |  |
 | [A5](#A5) | return values; buffers only to save allocations | none |  |
 | [A6](#A6) | option structs / enums, not `bool` positions | none |  |
@@ -1304,7 +1304,7 @@ fn build_class() [256]bool {
 const IDENT: [256]bool = build_class()
 ```
 
-A table keyed by strings (names from a data format, command words) is a `match` on the bytes; charmc compiles the
+A table keyed by strings (names from a data format, command words) is a `match` on the bytes; charmi compiles the
 arms into a lookup, and an unknown key is one `_` arm:
 
 ```charmi
@@ -1473,7 +1473,7 @@ what is needed from `env` (`env.allocator()`,
 
 Functions and fields are `snake_case`, types `PascalCase`, constants `SCREAMING_SNAKE`.  A trailing `_` avoids a
 keyword (`mut_`, `struct_`).  docs/style.md "Naming in the standard library" is the full list; the `naming-verbs` lint
-and `./x style-lint`
+and `./x lint`
 check it.
 
 <a id="A4"></a>

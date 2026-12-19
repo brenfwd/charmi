@@ -17,7 +17,7 @@ import time
 import unittest
 import urllib.parse
 
-from tests.lsp.lsp_client import (Doc, check_code, LspClient, ResponseError, Shared, charmc_check,
+from tests.lsp.lsp_client import (Doc, check_code, LspClient, ResponseError, Shared, charmi_check,
                                   frame, offset_to_pos, pos_to_offset, uri_for)
 from tests.procs import corpus_wide, each_result
 
@@ -25,7 +25,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 
 FAULT_ENV = "CHARMI_TEST_HOOKS"
 
-# The driver's error limit (the Python diagnostics.MAX_ERRORS, charmc's
+# The driver's error limit (the Python diagnostics.MAX_ERRORS, charmi's
 # diagnostics): the analysis stops where `check` aborts.
 MAX_ERRORS = 50
 
@@ -252,7 +252,7 @@ def corpus_file_results(path: str) -> tuple[object, object]:
         entry = is_entry_module(path)
         # A fmt finding of another module is published when that module is open: only this file's are compared.
         want = sorted((os.path.realpath(os.path.join(ROOT, p)), code, line, col)
-                      for (p, line, col, sev, code, _msg) in charmc_check(path)
+                      for (p, line, col, sev, code, _msg) in charmi_check(path)
                       if sev in ("error", "warning") and (entry or code != "T0501")
                       and (code not in ("X0102", "X0101") or os.path.realpath(os.path.join(ROOT, p)) == real))
         results.append((got, want))
@@ -328,7 +328,7 @@ class PipelineCorpusTest(unittest.TestCase):
         for c, _ in _WORKER:
             c.close()
 
-    def test_same_diagnostics_as_charmc_check(self):
+    def test_same_diagnostics_as_charmi_check(self):
         """For every corpus file, the published diagnostics are exactly those
         of `charmi check` of the file (same codes, lines and columns)."""
         self.assertTrue(corpus())
@@ -466,7 +466,7 @@ class FaultInjectionTest(unittest.TestCase):
 
 
 # GenericWalkTest (an unknown AST / HIR node class is walked by the index)
-# is deleted: it patched the Python AST in-process; charmc's index
+# is deleted: it patched the Python AST in-process; charmi's index
 # walks a closed set of node kinds, which its compiler (and the corpus test
 # above) covers.
 
@@ -886,7 +886,7 @@ class GenericsTest(ServerTest):
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
-            want = sorted((code, line, col) for (_p, line, col, _s, code, _m) in charmc_check(path))
+            want = sorted((code, line, col) for (_p, line, col, _s, code, _m) in charmi_check(path))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         got = sorted((x["code"], x["range"]["start"]["line"] + 1, x["range"]["start"]["character"] + 1)

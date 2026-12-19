@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Builds libc++, libc++abi and libunwind as static archives against LLVM-libc: the C++ runtime of a
-static charmc (LLVM, clang and lld are C++, step 3) and of any C++ a static program links.
+static charmi (LLVM, clang and lld are C++, step 3) and of any C++ a static program links.
 
     uv run python tools/libcxx_build.py [--arch x86_64|aarch64|all] [--jobs N] [--cache DIR] [--libc DIR]
                                         [--lto] [--profile llvm] [--keep-build]
@@ -14,7 +14,7 @@ cache entry (in the LLVM-libc cache, as aws-lc's) is::
     libcxx-<commit12>-<arch>[-lto]-<recipe hash>/
         lib/libc++.a  lib/libc++abi.a  lib/libunwind.a  include/c++/v1/  LICENSE  VERSION  COMPLETE
 
-``--lto`` builds the archives as full-LTO bitcode (``-flto=full``) for the release's LTO link of charmc;
+``--lto`` builds the archives as full-LTO bitcode (``-flto=full``) for the release's LTO link of charmi;
 the entry name carries ``-lto``.  Without it the archives are native objects, and the undefined-symbol
 audit proves that everything they need comes from each other, the libc entry or the compiler-rt builtins.
 Run it in CLAUDE.md's memory-capped scope (``./x run -- uv run python tools/libcxx_build.py``).
@@ -49,7 +49,7 @@ RUNTIME_SRC_FILES = ("libcxx/include/__config_site.in", "libcxxabi/src/cxa_excep
 LTO_FLAG = "-flto=full"
 # The archives only ever go into executables (static, no shared libraries), so their thread-locals use the
 # initial-exec model: the PIC default (general-dynamic) calls `__tls_get_addr`, which LLVM-libc does not define and
-# charmc's `--static` link check refuses (libc++abi's exception globals).
+# charmi's `--static` link check refuses (libc++abi's exception globals).
 TLS_MODEL_FLAG = "-ftls-model=initial-exec"
 # The runtimes cmake -D options in order (a recipe input): static only, over LLVM-libc and its pthreads,
 # libc++abi and libunwind from this build, compiler-rt's builtins, no locale-dependent or

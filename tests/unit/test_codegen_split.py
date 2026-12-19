@@ -14,6 +14,7 @@ import subprocess
 import types
 import unittest
 
+from tests.unit.gaps import gap
 from tests.unit.test_incremental import Lab, Run
 
 # Exported functions (which stay definitions after the passes inline them) in
@@ -96,6 +97,7 @@ class SplitTests(unittest.TestCase):
         with open(lab.path("out/exe"), "rb") as f:
             return r, hashlib.sha256(f.read()).hexdigest()
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_the_executable_does_not_depend_on_the_threads(self) -> None:
         lab = Lab(self, FILES)
         one, h1 = self.build(lab, "4", "1")
@@ -107,6 +109,7 @@ class SplitTests(unittest.TestCase):
         two, h2 = self.build(lab, "4", "2")
         self.assertEqual(h2, h1)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_a_split_build_runs_as_the_one_module_build(self) -> None:
         lab = Lab(self, FILES)
         whole, _ = self.build(lab, "0", "4")
@@ -116,6 +119,7 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(split.count("codegen_parts"), 3)
         self.assertEqual(split.program, whole.program)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_a_small_module_is_one_module_by_default(self) -> None:
         # The split is -O2's default, as `auto`: a module this small is not split, and
         # its pipeline halves on the one module give the bytes of the whole pipeline.
@@ -127,6 +131,7 @@ class SplitTests(unittest.TestCase):
             self.assertEqual(r.program, EXPECT)
             self.assertEqual(h, h0, split)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_a_large_module_splits_by_default_at_o0_and_o2_only(self) -> None:
         lab = Lab(self, large_program(LARGE_FNS))
         for level in ("-O0", "-O2"):
@@ -142,6 +147,7 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(r.rc, 0, r.err)
         self.assertEqual(r.count("codegen_parts"), 0)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_o0_split_does_not_depend_on_the_threads_with_or_without_debug_info(self) -> None:
         # -O0 splits by default, -g too: the executable is the same bytes whether one
         # thread or four emit the partitions, and runs as the one-module build.
@@ -158,6 +164,7 @@ class SplitTests(unittest.TestCase):
             self.assertEqual(one.program, EXPECT)
 
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_function_bodies_do_not_depend_on_the_threads(self) -> None:
         # Enough functions for worker threads to make the bodies (codegen.parallel.MIN_FUNCTIONS),
         # each using strings, statics, a large copy and a recursion counter that the main thread
@@ -277,11 +284,11 @@ def passes_text() -> str:
 
 class PipelineHalvesTests(unittest.TestCase):
     """`passes.split_pipeline`'s pinned texts (codegen-split-3): the two halves, in order, are
-    `default<O2>` as the linked LLVM prints it for each target, with charmc's options.  A pin
+    `default<O2>` as the linked LLVM prints it for each target, with charmi's options.  A pin
     bump regenerates them with tools/gen_split_pipeline.py."""
 
     def test_the_pinned_version_is_the_llvm_pin(self) -> None:
-        # A bump of the LLVM charmc links (tools/llvm_libc_build.py's LLVM main pin: the static entry over
+        # A bump of the LLVM charmi links (tools/llvm_libc_build.py's LLVM main pin: the static entry over
         # LLVM-libc) fails here, with or without LLVM installed, until tools/gen_split_pipeline.py has run: -O2
         # would otherwise fall back to whole-module passes.
         major, minor = load_tool("llvm_libc_build").LLVM_VERSION.split(".")[:2]

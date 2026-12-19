@@ -1,7 +1,4 @@
-"""The compiler the test drivers run: `$CHARMC` when ci.sh exported it, else HEAD's charmc
-as the wasm route builds it (`uv run python tests/charmc/wasm_build.py`: the checked-in wasm seed's stage 1, then
-HEAD; cached host-wide by the hash of charmc/, std/, the level and the seed's manifest).  The wasm seed is the only
-seed (docs/bootstrap.md)."""
+"""The compiler the test drivers run: `$CHARMI` when set, else this checkout's build/bin/charmi (`./x build`)."""
 
 from __future__ import annotations
 
@@ -15,67 +12,28 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def _chain_hash():  # tools/chain_hash.py, which is not a package
-    sys.path.insert(0, os.path.join(ROOT, "tools"))
-    import chain_hash  # noqa: E402
-    return chain_hash
-
-
-def wasm_head_dir() -> str:
-    """Where the wasm route keeps HEAD's charmc, one directory per key, shared by every checkout on the host."""
-    d = os.environ.get("CHARMI_WASM_HEAD", "")
-    if d:
-        return d
-    cache = os.environ.get("XDG_CACHE_HOME", "") or os.path.join(os.path.expanduser("~"), ".cache")
-    return os.path.join(cache, "charmi-chain", "wasm-head")
-
-
-def wasm_binary() -> str:
-    """HEAD's charmc as the wasm route builds it (tests/charmc/wasm_build.py)."""
-    ch = _chain_hash()
-    return os.path.join(wasm_head_dir(), ch.wasm_head_hash(ch.HEAD_LEVEL), "charmc")
-
-
-def build_command() -> str:
-    """The command that builds charmi_binary()."""
-    return "uv run python tests/charmc/wasm_build.py"
-
-
-def wasm_local_binary() -> str:
-    """This checkout's link to wasm_binary() (tests/charmc/wasm_build.py places it): charmc finds the std above its
-    own executable (driver.default_stdlib), so the binary the tests run lives in the checkout, whose std it then
-    uses; the shared one in wasm_head_dir() has no std beside it."""
-    ch = _chain_hash()
-    return os.path.join(ROOT, "build", "wasm-bin", ch.wasm_head_hash(ch.HEAD_LEVEL), "charmc")
-
-
 def charmi_binary() -> str:
-    b = os.environ.get("CHARMC", "")
-    if b:
-        return b
-    wasm = wasm_local_binary()
-    dev = os.path.join(ROOT, "build", "dev", "charmc")  # `./x q dev`
-    return wasm if os.path.isfile(wasm) or not os.path.isfile(dev) else dev
+    return os.environ.get("CHARMI", "") or os.path.join(ROOT, "build", "bin", "charmi")
 
 
 def command() -> list[str]:
     """argv[0:] of the compiler (`build`, `run`, `test`, ... follow)."""
     b = charmi_binary()
     if not os.path.isfile(b):
-        raise RuntimeError(f"no charmc at {b}: set CHARMC or run ./x dev (or build it with `{build_command()}`)")
+        raise RuntimeError(f"no charmi at {b}: run ./x build (or set CHARMI)")
     return [b]
 
 
 def skip_without_charmi(case) -> None:
-    """Skips unittest ``case`` when no charmc is built, but fails it under ``CHARMI_REQUIRE_CHARMI=1`` (a run that
-    must have one), where a missing charmc is a broken run, not a reason to skip.  For a module that has other
+    """Skips unittest ``case`` when no charmi is built, but fails it under ``CHARMI_REQUIRE_CHARMI=1`` (a run that
+    must have one), where a missing charmi is a broken run, not a reason to skip.  For a module that has other
     skips (a ``performance`` test under ``CHARMI_PERF=skip``), where the ``REQUIRES_CHARMI = True`` marker of
     tests/run_tests.py would count those too."""
     if os.path.isfile(charmi_binary()):
         return
     if os.environ.get("CHARMI_REQUIRE_CHARMI", "") == "1":
-        case.fail(f"no charmc at {charmi_binary()} (CHARMI_REQUIRE_CHARMI=1)")
-    case.skipTest("no charmc built")
+        case.fail(f"no charmi at {charmi_binary()} (CHARMI_REQUIRE_CHARMI=1)")
+    case.skipTest("no charmi built")
 
 
 def pin_tool_caches() -> None:
@@ -88,7 +46,7 @@ def pin_tool_caches() -> None:
 
 
 def share_c_facts(xdg: str) -> None:
-    """Point a private ``XDG_CACHE_HOME``'s C-facts cache (``charmi/cheaders``: what charmc's clang probes of
+    """Point a private ``XDG_CACHE_HOME``'s C-facts cache (``charmi/cheaders``: what charmi's clang probes of
     errno, `struct stat` and the like found) at one directory kept below the real home, so a cold build cache
     in a test does not run clang about ten times again.  Safe to share: every entry's key names the compiler,
     its stamp and the include directories it read.  A no-op where that directory cannot be made."""
@@ -154,5 +112,5 @@ def identity() -> str:
 
 
 if __name__ == "__main__":
-    # `python tests/compiler.py`: the charmc binary the tests use (ci.sh)
+    # `python tests/compiler.py`: the charmi binary the tests use
     print(charmi_binary())

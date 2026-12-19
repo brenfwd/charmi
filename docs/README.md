@@ -23,7 +23,7 @@ one another.
 | [Tooling](tooling.md) | The formatter and its plugins, the built-in lints, `charmi code` (semantic queries, fixes, renames), build steps and generators, packaging, profiling. |
 | [Debugging](debugging.md) | lldb and gdb with Charmi's pretty-printers. |
 | [Language server](lsp.md) | What `charmi lsp` implements, for editor integrations. |
-| `charmi explain CODE` | What a diagnostic code means, with an example and the fix (the pages are in `charmc/explain/`). |
+| `charmi explain CODE` | What a diagnostic code means, with an example and the fix (the pages are in `compiler/explain/`). |
 
 ## For coding agents
 
@@ -38,7 +38,6 @@ one another.
 |---|---|
 | [Design notes](design/README.md) | One document per topic: the rule, why, the alternatives that were rejected, and what would change the answer. |
 | [Proposals](proposals/README.md) | Designs of features that are not implemented yet; each says so on its first line. |
-| [Compiler internals](internals/index.md) | The stages of `charmc` and their contracts, the diagnostic codes and where they are reported, the driver, the tests. |
-| [Bootstrap](bootstrap.md) | The WebAssembly seed, the stages, and how to check that the compiler reproduces itself. |
+| [Bootstrap](bootstrap.md) | The bootstrap chain, the stage-0 pin, and how to check that the compiler reproduces itself. |
 | [Backlog](backlog.md) and [future features](future.md) | Known bugs and agreed work; directions that are intended but not scheduled. |
 | [Contributing](../CONTRIBUTING.md) | The workflow, the test tiers and the project's rules. |

@@ -2,7 +2,7 @@
 undefined-symbol check (spec 8.3, 8.4).
 
 ``--static`` links the program with LLVM-libc built in full-build mode, the
-only libc charmc supports on Linux.  A libc
+only libc charmi supports on Linux.  A libc
 directory ("LLVM-libc install") holds::
 
     lib/libc.a  lib/libm.a  lib/crt1.o  lib/crti.o  lib/crtn.o
@@ -47,14 +47,14 @@ AWSLC_REQUIRED = ("lib/libcrypto.a", "lib/libssl.a", "include/openssl/crypto.h")
 
 
 class Vendored(NamedTuple):
-    """A vendored static library and the cache-entry prefix its builder uses (charmc's
+    """A vendored static library and the cache-entry prefix its builder uses (charmi's
     ``staticlink.VENDORED``)."""
     lib: str
     prefix: str
 
 
 VENDORED = (Vendored("crypto", "awslc-"), Vendored("sqlite3", "sqlite-"), Vendored("blake2", "blake2-"), Vendored("lz4", "lz4-"))
-# AddressSanitizer's static runtime (``tools/asan_rt_build.py``), which ``--sanitize=address`` links (charmc's
+# AddressSanitizer's static runtime (``tools/asan_rt_build.py``), which ``--sanitize=address`` links (charmi's
 # ``staticlink.ASAN_RT``).
 ASAN_RT = Vendored("clang_rt.asan", "asan-rt-")
 
@@ -201,7 +201,7 @@ def most_vendored(arch: str, libcs: list[str]) -> str:
     """Of the LLVM-libc entries ``libcs`` (newest first), the one the most ``VENDORED``
     dependencies were built against, the newest on a tie: a newer LLVM-libc built alone
     (another checkout's recipe) does not hide the one aws-lc and SQLite were built against.
-    The same rule as charmc's ``staticlink.most_vendored``."""
+    The same rule as charmi's ``staticlink.most_vendored``."""
     best, best_count = libcs[0], 0
     for libc in libcs:
         count = sum(1 for v in VENDORED if find_vendored(v, arch, libc) != "")
@@ -241,7 +241,7 @@ def check_awslc_dir(path: str) -> str:
 
 
 def entry_target(name: str) -> str:
-    """The target of a cache entry name ``<...>-<target>-<recipe>`` (charmc's ``entry_target``)."""
+    """The target of a cache entry name ``<...>-<target>-<recipe>`` (charmi's ``entry_target``)."""
     parts = name.rsplit("-", 2)
     return parts[1] if len(parts) == 3 else ""
 
@@ -280,7 +280,7 @@ def awslc_entries(arch: str) -> list[str]:
 def built_against(entry_dir: str) -> str:
     """The LLVM-libc recipe the entry's ``VERSION`` says it was built against: ``built against LLVM-libc HASH``
     (aws-lc), else ``libc HASH`` (SQLite and the other vendored entries); "" when it does not say.  The same
-    rule as charmc's ``staticlink.built_against``."""
+    rule as charmi's ``staticlink.built_against``."""
     try:
         with open(os.path.join(entry_dir, "VERSION"), encoding="utf-8") as f:
             text = f.read()
@@ -292,7 +292,7 @@ def built_against(entry_dir: str) -> str:
 
 def find_vendored(v: Vendored, arch: str, libc_dir: str) -> str:
     """The newest complete entry of ``v`` for ``arch`` built against the LLVM-libc ``libc_dir``
-    (any entry when ``libc_dir`` is ""; none when it names no recipe, as charmc's ``built_for``); "" when there
+    (any entry when ``libc_dir`` is ""; none when it names no recipe, as charmi's ``built_for``); "" when there
     is none."""
     want = libc_recipe(libc_dir) if libc_dir != "" else ""
     inputs = recipe_inputs(v, arch)
@@ -312,7 +312,7 @@ def entry_inputs(entry_dir: str) -> str:
 
 
 def recipe_inputs(v: Vendored, arch: str) -> str:
-    """The inputs digest of this tree's recipe of ``v`` for ``arch`` (charmc's ``recipes.inputs_for``); "" for a
+    """The inputs digest of this tree's recipe of ``v`` for ``arch`` (charmi's ``recipes.inputs_for``); "" for a
     dependency with another builder, which is not keyed by deps.toml."""
     import cdep_build
     lib = next((l for l in cdep_build.c_libs() if l.name + "-" == v.prefix), None)
@@ -412,7 +412,7 @@ def linker_args(args: list[str]) -> list[str]:
     return out
 
 
-# Every static link drops the sections nothing reaches (the vendored archives and charmc's objects have one per
+# Every static link drops the sections nothing reaches (the vendored archives and charmi's objects have one per
 # function and variable): the output's size.
 GC_SECTIONS = "--gc-sections"
 LLD_PIE_FLAGS = ["-static", "-pie", "--no-dynamic-linker", "-z", "text", "-z", "pack-relative-relocs", "-e", RSTART_SYMBOL,

@@ -85,7 +85,7 @@ library (third_party/deps.toml `sqlite-grammar`, public domain like the amalgama
 grammar) and `tool/mkkeywordhash.c` (the keyword table).  A generator, `tools/sql_grammar.py`, reads them and
 writes `std/db/sql/sqlite/grammar.charmi` (the keyword table with each keyword's fallback-to-identifier rule, the
 productions as data for the parser's conformance check, operator precedences from parse.y's `%left` / `%right`),
-**checked in** (std must compile with no tool run; the seed builds it), and CI checks it is current
+**checked in** (std must compile with no tool run; stage 0 builds it), and CI checks it is current
 (`tests/unit/test_sql_grammar.py`, as tests/unit/test_orm_sql_lists.py does for the editor's lists).  The parser
 itself stays hand-written (Lemon's LALR tables would be slow to drive in the comptime interpreter, and a
 hand-written recursive descent gives better errors at the token), and the conformance check proves it accepts
@@ -221,8 +221,8 @@ extension is one `with_functions` line, and its functions complete and hover in 
 Editor: completion offers the window functions with their result types, `PARTITION BY` / `ORDER BY` / `ROWS` /
 `RANGE` / `GROUPS` / `UNBOUNDED` / `PRECEDING` / `FOLLOWING` / `EXCLUDE` inside `OVER (`, the SELECT's named
 windows after `OVER `, and columns inside the window; hover on a function shows its signature and nullability
-rule.  The language server reads the dialect's tables (charmc/src/lsp/features_sql_dialect.charmi); its fallback
-`SQL_FUNCTIONS` list in charmc/src/lsp/features_sql.charmi is kept equal by tests/unit/test_orm_sql_lists.py.
+rule.  The language server reads the dialect's tables (compiler/src/lsp/); its fallback
+`SQL_FUNCTIONS` list there is kept equal by tests/unit/test_orm_sql_lists.py.
 
 ## Alternatives rejected
 

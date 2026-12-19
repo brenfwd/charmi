@@ -71,7 +71,7 @@ class ProcResult:
 
 def compiler_env() -> dict[str, str]:
     """The environment for compiler runs: ``ROOT`` on ``PYTHONPATH``, so
-    ``charmc`` works from a package test's directory."""
+    ``charmi`` works from a package test's directory."""
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = ROOT if old == "" else ROOT + os.pathsep + old

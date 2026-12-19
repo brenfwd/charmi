@@ -1,7 +1,7 @@
 # Charmi language server
 
 `charmi lsp` (also `charmi lsp`) is the language server for Charmi: LSP 3.17 over stdio, part of the compiler
-(`charmc/src/lsp/`).  It runs the compiler's front end and checkers on the text in the editor, so its diagnostics are
+(`compiler/src/lsp/`).  It runs the compiler's front end and checkers on the text in the editor, so its diagnostics are
 those of `charmi check`.  The VS Code extension in `editors/vscode/` starts it; `editors/vscode/README.md` covers
 installing the extension and its settings.  `tests/lsp/` (run by `tests/run_lsp.py`) drives the server as a process.
 
@@ -20,7 +20,7 @@ to stderr.
 | --- | --- |
 | `--stdio` | accepted for `vscode-languageclient`; stdio is the only transport |
 | `--log-file PATH` | append the server log to `PATH` (it also goes to stderr, and errors to `window/logMessage`) |
-| `--version` | print `charmc-lsp <version>` and exit |
+| `--version` | print `charmi <version>` and exit |
 
 `initializationOptions` (all optional):
 
@@ -31,7 +31,7 @@ to stderr.
 | `maxReferenceFiles` | `32` | the most other package files one `textDocument/references` request analyzes (a non-negative integer; other values are ignored); past it the answer is partial and the server logs a warning |
 | `fmtPlugins` | `true` | `false` publishes none of the findings of the package's fmt plugins (`docs/tooling.md`, "fmt plugins") |
 
-`initialize` returns `serverInfo` `{ "name": "charmc-lsp", "version": "0.1.0" }` (the compiler's version) and these
+`initialize` returns `serverInfo` `{ "name": "charmi", "version": "0.1.0" }` (the compiler's version) and these
 capabilities:
 
 | Capability | Value |
@@ -81,7 +81,7 @@ linearity, borrow, range analysis and the recursion check (P0201).  The stack bo
 not published.  `test` blocks are checked, so diagnostics inside test bodies are published.  Diagnostics are debounced
 (`diagnosticsDelayMs`) and limited to 50 errors like the command line.
 
-Each diagnostic has its `code` and `source: "charmc"`, the message with its label, notes and help, a range, and a
+Each diagnostic has its `code` and `source: "charmi"`, the message with its label, notes and help, a range, and a
 severity: errors, and warnings (N0205, T0905, ...) as Warning, notes about ignored `charmi.toml` keys as Information.
 Secondary labels, and notes that name a location (the instantiation chain of a C0005, the "created here" of an L0001),
 are `relatedInformation`.  A diagnostic whose primary span lies in another file (an imported module's syntax error) is
@@ -175,13 +175,13 @@ is the operator.
   tests" on the file's first test (`charmi.runTests`, the file); a `bench` block gets "Run bench"
   (`charmi.runBench`).
 * "N unsafe (M macro-made)" on the file's first line when it contains `unsafe` (command `charmi.audit`, the file): the
-  sites are those `charmc audit` lists.
+  sites are those `charmi audit` lists.
 
 The commands are client-side; the VS Code extension runs them in a terminal (`editors/vscode/README.md`).
 
 ### Formatting
 
-`textDocument/formatting` formats the document's current text (never the file on disk) in the one style of `charmc
+`textDocument/formatting` formats the document's current text (never the file on disk) in the one style of `charmi
 fmt`, without waiting for an analysis.  The edits are minimal whole-line `TextEdit`s, a CRLF document keeps its line
 endings, and `FormattingOptions` are ignored.  The result is `[]` for a document that is already formatted or has `//
 fmt: ignore-file`, and `null` (with one `window/logMessage`, never an error response) for a document with syntax
@@ -219,7 +219,7 @@ and the target forms; `docs/tooling.md` ("`charmi code`: semantic queries") has 
 
 ## Limitations
 
-* Positions: charmc's spans are byte offsets; the server converts them to UTF-16 positions per line.
+* Positions: charmi's spans are byte offsets; the server converts them to UTF-16 positions per line.
 * References and rename reach the package's own source roots, not `[source] path` or `-I` roots.  References outside
   the open document's analysis analyze each such file separately, which is why they are bounded.
 * Member completion and AST-level resolution know the types of annotated bindings, struct literals and calls with
@@ -240,10 +240,10 @@ a native `charmi` it runs a bundled WebAssembly build of this server (check only
 
 ## For work on the server itself
 
-The rest is for contributors to `charmc/src/lsp/`.
+The rest is for contributors to `compiler/src/lsp/`.
 
 ```
-charmc/src/lsp/
+compiler/src/lsp/
   server.charmi, server_init, server_analysis, server_watch   dispatch, lifecycle, debounce, staged analysis, watchers
   jsonrpc.charmi, io.charmi       Content-Length framing and JSON-RPC errors; stdio with poll(2), client-process check
   documents.charmi                open documents, UTF-16 <-> byte offsets (LineIndex)

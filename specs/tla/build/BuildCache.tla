@@ -1,8 +1,8 @@
 ----------------------------- MODULE BuildCache -----------------------------
 (***************************************************************************)
-(* The local build cache's entry write and read (charmc/src/build/        *)
-(* buildcache.charmi `store_in`/`write_atomic`, `load_in`/`open_entry`),  *)
-(* with the remote's `adopt`.  Writers of the same key run at once:       *)
+(* The local build cache's entry write and read                          *)
+(* (compiler/src/driver/cache/store.charmi `Store.put`/`write_entry`,     *)
+(* `Store.get`/`payload_of`).  Writers of the same key run at once:       *)
 (* processes (each its own `path.tmp-<pid>`) or threads of one process   *)
 (* (`SharedTmp`: one pid, one temporary name).  A file is a sequence of   *)
 (* the chunks written to it; an entry is whole when it is exactly one     *)

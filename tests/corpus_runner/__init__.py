@@ -1,4 +1,4 @@
-"""Test runner for charmc (spec 8.4, 10; docs/internals/20-tests.md "Tests").
+"""Test runner for charmi (spec 8.4, 10).
 
 Test kinds:
 
@@ -26,7 +26,7 @@ Test kinds:
   an error in another file of the test (``FILE`` relative to the test
   directory, e.g. ``src/util.charmi``), whose offending line carries the
   ``// <- CODE`` marker.  If the directory has a ``std`` subdirectory the
-  compiler gets ``--stdlib std``.  A ``charmc.flags`` file there holds extra compiler
+  compiler gets ``--stdlib std``.  A ``charmi.flags`` file there holds extra compiler
   words (``--features tls``, ``--option max_players=3``).
 * ``// expect-warning: CODE at line N [in FILE]`` (run and reject tests)
   expects a warning (N0205); the set of reported warnings must equal the

@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Packs the vendored cache entries a release charmc carries (docs/internals/14-standard-library.md "Embedded vendored
-libraries"), and stages them where charmc's `@embed_dir` reads them.
+"""Packs the vendored cache entries a release compiler carries, and stages them where the compiler's `@embed_dir` reads them.
 
     uv run --group libcbuild python tools/embed_vendored.py pack OUT [--targets all|host|T,T...]
-    uv run python tools/embed_vendored.py stage PACK [PACK...]     # into charmc/embedded-vendored/ (release builds)
+    uv run python tools/embed_vendored.py stage PACK [PACK...]     # into compiler/embedded-vendored/ (release builds)
     uv run python tools/embed_vendored.py clear                    # back to the empty directories of a dev build
-    uv run python tools/embed_vendored.py unpack PACK CACHE        # what charmc does, for tests and inspection
+    uv run python tools/embed_vendored.py unpack PACK CACHE        # what the compiler does, for tests and inspection
 
 A pack is a directory `<target>/` per target (``x86_64-linux``, ``aarch64-linux``, ``aarch64-macos``,
 ``wasm32-wasi``), holding each cache entry (``make vendored-all``: LLVM-libc with compiler-rt's builtins, aws-lc,
@@ -13,9 +12,9 @@ SQLite, libc++/libc++abi/libunwind, zlib/zstd) as ``<entry>.cvp.<NNN>``: one zli
 `@embed_dir`'s 16 MiB file limit.  The stream is ``CVP1\\n``, then per file (sorted, ``COMPLETE`` last) a u32le
 path length, the ``/``-separated path, a u64le size and the bytes.  Each target directory stays under `@embed_dir`'s
 64 MiB.  ``pack`` on a Mac writes ``aarch64-macos``; the release workflow merges each host's pack into one by
-``stage``-ing them together.  ``stage`` also packs ``std/`` into ``charmc/embedded-std/`` (charmc extracts it on first use).  Dev builds embed the empty directories (``.keep`` only).
+``stage``-ing them together.  ``stage`` also packs ``std/`` into ``compiler/embedded-std/`` (the compiler extracts it on first use).  Dev builds embed the empty directories (``.keep`` only).
 
-charmc reads a pack directory from ``$CHARMI_VENDORED_PACK`` instead of its embedded one (tests).
+the compiler reads a pack directory from ``$CHARMI_VENDORED_PACK`` instead of its embedded one (tests).
 """
 
 from __future__ import annotations
@@ -34,23 +33,23 @@ sys.path.insert(0, HERE)
 MAGIC = b"CVP1\n"
 MAGIC_INDEXED = b"CVP2\n"
 SUFFIX = ".cvp."
-CHUNK = 15 * 1024 * 1024  # under charmc's embed.EMBED_LIMIT (16 MiB a file)
+CHUNK = 15 * 1024 * 1024  # under the compiler's embed.EMBED_LIMIT (16 MiB a file)
 DIR_LIMIT = 64 * 1024 * 1024  # embed_dir_check.DIR_LIMIT
 COMPLETE = "COMPLETE"
-STAGE_DIR = os.path.join(ROOT, "charmc", "embedded-vendored")
-LICENSES_DIR = os.path.join(ROOT, "charmc", "embedded-licenses")  # `charmc --licenses` (charmc/src/tools/licenses.charmi)
+STAGE_DIR = os.path.join(ROOT, "compiler", "embedded-vendored")
+LICENSES_DIR = os.path.join(ROOT, "compiler", "embedded-licenses")  # `charmi --licenses`
 LICENSE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt")
 KEEP = ".keep"
 STD_SRC = os.path.join(ROOT, "std")
-STD_STAGE_DIR = os.path.join(ROOT, "charmc", "embedded-std")  # `std.cvp.000`: charmc extracts it (vendored_embed.std_dir)
+STD_STAGE_DIR = os.path.join(ROOT, "compiler", "embedded-std")  # `std.cvp.000`: the compiler extracts it (vendored_embed.std_dir)
 STD_ENTRY = "std"
-# The first-party packages (`web = "toolchain"`), packed inside the std entry as `.pkg` (charmc's
+# The first-party packages (`web = "toolchain"`), packed inside the std entry as `.pkg` (the compiler's
 # project.EMBEDDED_PKG_DIR): a release finds `std-<digest>/.pkg/web` beside its std.
 PKG_SRC = os.path.join(ROOT, "pkg")
 EMBEDDED_PKG_DIR = ".pkg"
-# The targets charmc embeds, one `@embed_dir` each (charmc/src/build/vendored_embed.charmi PACKS).
+# The targets the compiler embeds, one `@embed_dir` each.
 PACK_TARGETS = ("x86_64-linux", "aarch64-linux", "aarch64-macos", "wasm32-wasi")
-# The builders whose entries a program's link reads; charmc's own LLVM and the seed are not embedded.
+# The builders whose entries a program's link reads; the compiler's own LLVM and the seed are not embedded.
 EMBEDDED_TOOLS = ("llvm_libc_build.py", "awslc_build.py", "cdep_build.py", "libcxx_build.py")
 # `deps.py build <entry>` steps whose entries a program's link reads (vendored.runtimes_step).
 EMBEDDED_DEPS_ENTRIES = ("llvm-libc", "llvm-libc-wasm", "llvm-libc-macos", "libcxx")
@@ -111,10 +110,10 @@ def write_entry(entry: str, target_dir: str) -> int:
 
 
 def _is_embedded_step(step: object) -> bool:
-    """Whether a `vendored.Step` is packed into a release charmc (excludes charmc's own LLVM and seed)."""
+    """Whether a `vendored.Step` is packed into a release compiler (excludes the compiler's own LLVM and seed)."""
     tool = getattr(step, "tool", "")
     args = getattr(step, "args", [])
-    if "llvm" in args:  # `libc++ (llvm)` is charmc's own
+    if "llvm" in args:  # `libc++ (llvm)` is the compiler's own
         return False
     if tool in EMBEDDED_TOOLS:
         return True
@@ -233,13 +232,13 @@ def pack_std(out: str, src: str = STD_SRC, pkg_src: str = PKG_SRC) -> None:
                 f.write(data[k * CHUNK:(k + 1) * CHUNK])
 
 
-# charmc's vendored_embed.STD_DIR_PREFIX and STD_DIGEST_HEX.
+# the compiler's std-pack constants (STD_DIR_PREFIX, STD_DIGEST_HEX).
 STD_DIR_PREFIX = "std-"
 STD_DIGEST_HEX = 16
 
 
 def std_cache_name(pack_dir: str) -> str:
-    """The cache directory charmc extracts the std pack in ``pack_dir`` into: ``std-`` and the first hex digits of
+    """The cache directory the compiler extracts the std pack in ``pack_dir`` into: ``std-`` and the first hex digits of
     SHA-256 of its chunks' concatenated stream (vendored_embed.std_dir)."""
     h = hashlib.sha256()
     for f in sorted(n for n in os.listdir(pack_dir) if n.startswith(STD_ENTRY + SUFFIX)):
@@ -274,7 +273,7 @@ def clear() -> None:
 
 
 def stage_licenses() -> None:
-    """LICENSE, NOTICE and the generated THIRD_PARTY_LICENSES.txt into charmc/embedded-licenses."""
+    """LICENSE, NOTICE and the generated THIRD_PARTY_LICENSES.txt into compiler/embedded-licenses."""
     import third_party_licenses
     os.makedirs(LICENSES_DIR, exist_ok=True)
     for f in LICENSE_FILES[:2]:
@@ -289,7 +288,7 @@ def clear_licenses() -> None:
 
 
 def stage(packs: list[str]) -> int:
-    """Copies the packs into charmc/embedded-vendored and writes MANIFEST.txt, the hashes of what is embedded
+    """Copies the packs into compiler/embedded-vendored and writes MANIFEST.txt, the hashes of what is embedded
     (tools/chain_hash.py keys the release build on it)."""
     clear()
     stage_licenses()
@@ -298,7 +297,7 @@ def stage(packs: list[str]) -> int:
     for p in packs:
         for target in sorted(os.listdir(p)):
             if target not in PACK_TARGETS:
-                raise SystemExit(f"embed_vendored: {p}/{target}: not a target charmc embeds ({', '.join(PACK_TARGETS)})")
+                raise SystemExit(f"embed_vendored: {p}/{target}: not a target the compiler embeds ({', '.join(PACK_TARGETS)})")
             for f in sorted(os.listdir(os.path.join(p, target))):
                 src = os.path.join(p, target, f)
                 shutil.copyfile(src, os.path.join(STAGE_DIR, target, f))

@@ -1,5 +1,5 @@
 """`make vendored` / tools/vendored.py: `make install` builds the vendored libraries first, the target list is
-charmc's, each target's entries come in build order, and the release workflow builds the same targets."""
+charmi's, each target's entries come in build order, and the release workflow builds the same targets."""
 
 import os
 import shutil
@@ -14,7 +14,6 @@ import targets  # noqa: E402
 import vendored  # noqa: E402
 
 TIMEOUT = 60
-WORKFLOW = os.path.join(ROOT, ".github", "workflows", "release.yml")
 
 
 def dry_run(*args: str) -> str:
@@ -43,7 +42,7 @@ class MakeGraphTests(unittest.TestCase):
 
 
 class TargetTests(unittest.TestCase):
-    def test_targets_are_charmcs(self) -> None:
+    def test_targets_are_charmis(self) -> None:
         self.assertEqual(vendored.TARGETS, tuple(a + "-" + o for a, o in targets.SUPPORTED))
         self.assertIn("wasm32-wasi", vendored.TARGETS)
 
@@ -73,20 +72,6 @@ class TargetTests(unittest.TestCase):
                          ["llvm+clang+lld aarch64", "llvm-libc overlay aarch64-macos",
                           "aws-lc host", "sqlite host", "blake2 host", "lz4 host", "wasm seed"])
         self.assertEqual(self.labels("wasm32-wasi", "x86_64-linux"), ["llvm-libc wasm32", "aws-lc wasm32", "blake2 wasm32", "lz4 wasm32"])
-
-
-class WorkflowTests(unittest.TestCase):
-    def test_release_workflow_is_manual_and_builds_every_target(self) -> None:
-        try:
-            import yaml
-        except ImportError:
-            self.skipTest("PyYAML is not installed (uv run --group libcbuild)")
-        with open(WORKFLOW, encoding="utf-8") as f:
-            text = f.read()
-        doc = yaml.safe_load(text)
-        self.assertEqual(list(doc[True]), ["workflow_dispatch"])  # YAML 1.1 reads the key `on` as True
-        for t in vendored.TARGETS:
-            self.assertIn('"' + t + '":', text)
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ build. It assumes you already know a systems language (Rust, Zig, C++, Go). For 
 [Charmi by Example](by-example/README.md) next.
 
 Charmi has one program, `charmi`, for everything: it compiles, runs, tests, formats, documents and manages
-dependencies. `charmc` is the same program under the compiler's name.
+dependencies. The compiler is `charmi` too.
 
 ## 1. Build the toolchain
 
@@ -17,7 +17,7 @@ There are no binary releases yet: you build `charmi` from this repository. You n
   `llvm@22`, or through `CHARMI_LLVM_CONFIG=/path/to/llvm-config`;
 - a C compiler (`clang`, else `cc`), and on Linux [zig](https://ziglang.org) 0.14 (LLVM-libc is built with its
   kernel headers and linker);
-- git, and network access for the first build: the pinned sources and the seed are downloaded once, checked against
+- git, and network access for the first build: the pinned sources and stage 0 are downloaded once, checked against
   their sha256 and cached under `~/.cache/charmi/`;
 - about 8 GB of free memory (each build step peaks near 3 GB) and 10 GB of disk (the caches take about 7.5 GB).
 
@@ -25,28 +25,26 @@ Then, in the checkout:
 
 ```sh
 ./x doctor        # checks the prerequisites above and says what is missing
-make install      # builds the vendored libraries and the compiler; installs `charmi` and `charmc` in ~/.local/bin
+make install      # builds the vendored libraries and the compiler; installs `charmi` in ~/.local/bin
 charmi --version
 ```
 
 `make install` has two parts. `make vendored` builds the libraries that Charmi links statically, from pinned
 sources: LLVM-libc, libc++, aws-lc, SQLite and others, and LLVM itself for the compiler. That is the long step,
-about 25 minutes on a 16-core machine, and it runs once. `make compiler` then builds `charmc`: the compiler is
-written in Charmi, so the build starts from a seed (a WebAssembly build of an earlier compiler, pinned by sha256
-in `third_party/deps.toml`), which compiles a native stage 1, which compiles the current tree. That takes about 6
-minutes the first time with [wasmtime](https://wasmtime.dev) installed (about 16 without it), 2 to 3 minutes
-for a changed tree, and nothing for an unchanged one: results are cached in `~/.cache/charmi-chain/`.
-[bootstrap.md](bootstrap.md) explains the seed and how to check that the compiler reproduces itself.
+about 25 minutes on a 16-core machine, and it runs once. `make compiler` then builds `charmi`: the compiler is
+written in Charmi, so a prebuilt `charmi` (stage 0, pinned by sha256 in `third_party/deps.toml`) compiles the
+current tree into `build/bin/charmi`.
+[bootstrap.md](bootstrap.md) explains stage 0 and how to check that the compiler reproduces itself.
 
 The last command prints something like:
 
 ```text
-charmi 0.1.0 (edition 2026; charmc 22a6ddcb68a0)
+charmi 0.1.0 (edition 2026; 22a6ddcb68a0)
 ```
 
 Make sure `~/.local/bin` is on your `PATH` (`make install PREFIX=/usr/local` installs elsewhere). The install is
 a copy, not a link into the checkout: the compiler and a snapshot of `std/` go to `~/.local/share/charmi/<build>/`
-(the three latest builds are kept), and `charmi` and `charmc` in `~/.local/bin` link to it. `charmi` finds the
+(the three latest builds are kept), and `charmi` in `~/.local/bin` links to it. `charmi` finds the
 standard library beside itself; `CHARMI_STDLIB=/path/to/std` or `--stdlib DIR` names another.
 
 ## 2. Set up your editor

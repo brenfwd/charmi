@@ -365,7 +365,7 @@ and where own-line comments are.
 
 ## Lints
 
-Layout is the formatter's; the rest of the style is lints, never docs alone.  charmc's built-in rules
+Layout is the formatter's; the rest of the style is lints, never docs alone.  charmi's built-in rules
 (`charmi fmt --list` lists them) are reported by `charmi fmt`, `charmi check` (warning X0102, error X0101 under
 `forbid`) and the editor, in every package (a directory with a `charmi.toml`); code outside a package is not linted.
 Groups as clippy's: `correctness`, `style` and `complexity` are on, `pedantic` and `restriction` opt in
@@ -395,13 +395,11 @@ A rule with no fix needs a person's decision (a name, a sentence, a split); its 
 `charmi fmt` fixes the layout; these rules fix the names, so that an API can
 be guessed before it is looked up.  They bind `std/` and are the default for
 packages.  The rules are numbered (C1, A2, ...): `tools/std-renames.tsv` and
-the style lint (`./x style-lint`: `tools/lint-plugin/rules.charmi` and `tools/style_lint.py`) cite them.
+the style lint (`./x lint`: `tools/lint-plugin/rules.charmi` and `tools/lint.py`) cite them.
 Most rules have a lint there (`c1-new`, `c1-new-prefix`, `c2-with-init`, `c3-create`, `d1-deinit-void`,
 `d1-release-verb`, `d2-close-error`, `a1-len-is-empty`, `a2-count-operand`, `a4-add-operand`, `a4-add-str`,
 `a6-copy`, `p1-allocator-order`, `e1-invalid-word`, `e2-end-of-input`, `e3-too-word`, `e6-out-of-memory`,
-`e7-io-words`, `e8-bare-error`; the rest, A3, A5, E4 and E5, are checked in review); renames are fixed automatically
-(`./x style-lint --fix-script`), signature changes are report-only.  Existing offenders are listed in
-`tools/style-lint-baseline.tsv`: a new one fails, and the list only shrinks.  The lint also reports `m3-testdata`
+`e7-io-words`, `e8-bare-error`; the rest, A3, A5, E4 and E5, are checked in review); signature changes are report-only.  The lint also reports `m3-testdata`
 (test data under `tests/`, not `std/`) and the readable-code rules `n1-throwaway-name`, `n2-magic-index` (an integer
 literal as an index: name the slot) and `h1-copy-paste` (two functions with the same body), and measures
 `too-long-fn` and `cognitive-complexity`.  In packages the built-in `naming-verbs` rule covers C1-C3.
@@ -455,8 +453,7 @@ pair (`tls.types.release(handle)` decrements, it does not free); none is a destr
 | E7 | `NotFound`, `AlreadyExists`, `PermissionDenied`, `TimedOut`, `Closed`, `WouldBlock`: `io.ErrorKind`'s words | `Timeout` |
 | E8 | an error type is `<Domain>Error` (`IoError`, `WireError`): it is imported and used unqualified; a long one is shortened where wanted with `import std.io.IoError as Err` | a bare `Error` (a few std modules still have one; they are in the baseline) |
 
-**Modules**: one type family per file, under 1,500 lines (`tools/ratchet.py` counts the files over; a split lowers
-it), re-exported by the parent module (`std/collections/*.charmi` by `std.collections`); test data lives under
+**Modules**: one type family per file, under 1,500 lines (`./x lint` reports the files over), re-exported by the parent module (`std/collections/*.charmi` by `std.collections`); test data lives under
 `tests/`, not `std/`; one module per job (no second `ct`).
 
 **Compared with Rust, Zig and Go.**  Zig spells constructors `init` / `initCapacity` and destructors `deinit`

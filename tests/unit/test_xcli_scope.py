@@ -10,7 +10,6 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-from tests.charmc import wasm_build  # noqa: E402
 from xcli import scope  # noqa: E402
 
 OUTSIDE = "0::/user.slice/user-1000.slice/session-1.scope\n"
@@ -88,31 +87,6 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(scope.scope_prefix(), [])
             self.assertEqual(scope.scope_prefix(nested=True), [])
 
-    def test_wasm_build_scope_honors_no_slice_and_probes_systemd_run(self):
-        self.fake_systemd_run(0)
-        with self.env(OUTSIDE), mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("CHARMI_BOOTSTRAP_SCOPE", None)
-            prefix = wasm_build.scope()
-        self.assertEqual(prefix[0], "systemd-run")
-        self.assertIn("--slice=charmi.slice", prefix)
-        self.assertIn("MemoryMax=8G", prefix)
-
-        with self.env(OUTSIDE, CHARMI_X_NO_SLICE="1"), mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("CHARMI_BOOTSTRAP_SCOPE", None)
-            self.assertEqual(wasm_build.scope(), [])
-
-        with self.env(INSIDE), mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("CHARMI_BOOTSTRAP_SCOPE", None)
-            self.assertEqual(wasm_build.scope(), [])
-
-        # Headless / GHA runner: systemd-run exists on PATH but cannot connect to a user bus.
-        self.fake_systemd_run(1)
-        with self.env(OUTSIDE), mock.patch.dict(os.environ, {}, clear=False), mock.patch("sys.stderr") as err:
-            os.environ.pop("CHARMI_BOOTSTRAP_SCOPE", None)
-            self.assertEqual(wasm_build.scope(), [])
-        written = "".join(c.args[0] for c in err.write.call_args_list)
-        self.assertIn("WITHOUT the 8G memory cap", written)
-
     def test_lane_scopes_get_a_low_weight_and_the_train_asks_for_more(self):
         self.fake_systemd_run(0)
         with self.env(OUTSIDE, CHARMI_CPU_WEIGHT="", CHARMI_IO_WEIGHT=""):
@@ -135,13 +109,6 @@ class ScopeTests(unittest.TestCase):
                 done = subprocess.run(["/bin/sh", "-c", f'PATH="$PATH:/usr/bin:/bin"; . "{lib}"; charmi_scope; echo "$SCOPE"'],
                                       capture_output=True, text=True, check=True, timeout=60)
             self.assertIn(want, done.stdout)
-
-    def test_wasm_build_explicit_bootstrap_scope_wins(self):
-        self.fake_systemd_run(0)
-        with self.env(OUTSIDE, CHARMI_BOOTSTRAP_SCOPE=""):
-            self.assertEqual(wasm_build.scope(), [])
-        with self.env(OUTSIDE, CHARMI_X_NO_SLICE="1", CHARMI_BOOTSTRAP_SCOPE="custom --flag"):
-            self.assertEqual(wasm_build.scope(), ["custom", "--flag"])
 
 
 if __name__ == "__main__":

@@ -11,9 +11,9 @@ Usage (from the repo root):  uv run python examples/check.py
   spec 7.6): each is run without FILE from its own directory (so it builds
   its entry module, src/main.charmi), at the same optimization levels, and
   must print the `// expect-output:` block of src/main.charmi; a package with
-  an `audit.expected.txt` must also print exactly that for `charmc audit
+  an `audit.expected.txt` must also print exactly that for `charmi audit
   --deny-unsafe --require-safety` run in its directory, and a
-  package with a `test.expected.txt` must print exactly that for `charmc
+  package with a `test.expected.txt` must print exactly that for `charmi
   test` run in its directory.
 * examples/protobuf (its README.md) is two packages: `demo` is checked like
   examples/packages/*, and `charmi test` must pass in `runtime` and
@@ -56,7 +56,7 @@ Each example's builds share one front end: ``charmi build|test --variants
 flag set, writing what each set's own compile prints and exits with
 (the variants are compared exactly as before); a built
 program runs in the directory ``charmi run`` would run it in.  Every compile
-is one charmc process.
+is one charmi process.
 """
 
 import os
@@ -70,7 +70,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-COMPILER = []  # set by main: HEAD's charmc (tests/compiler.py)
+COMPILER = []  # set by main: tests/compiler.py's charmi
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import jobserver  # noqa: E402
 import run_tests  # noqa: E402
@@ -122,7 +122,7 @@ class Outcome:
 
 
 def compile(args, cwd, timeout, tmp, env=None):
-    """``charmc ARGS`` in ``cwd``: (exit status, stdout, stderr); ``env`` (a
+    """``charmi ARGS`` in ``cwd``: (exit status, stdout, stderr); ``env`` (a
     dict) is added to its environment.  A compile still running after ``timeout`` seconds
     raises ``subprocess.TimeoutExpired`` (as ``subprocess.run`` does)."""
     penv = package_env()
@@ -141,8 +141,8 @@ def read(path):
 
 
 def variant_results(cmd, target, cwd, tmp):
-    """``charmc CMD TARGET --variants VARIANTS -o DIR`` (one front end):
-    per variant, what ``charmc CMD TARGET FLAGS`` would print and exit
+    """``charmi CMD TARGET --variants VARIANTS -o DIR`` (one front end):
+    per variant, what ``charmi CMD TARGET FLAGS`` would print and exit
     with, and for ``build`` the executable (None if it was not built)."""
     out_dir = os.path.join(tmp, "variants")
     sets = ";".join(" ".join(f) for f in VARIANTS)
@@ -165,7 +165,7 @@ def variant_results(cmd, target, cwd, tmp):
     return results
 
 
-def run_like_charmc_run(comp, exe, cwd, env=None):
+def run_like_charmi_run(comp, exe, cwd, env=None):
     """What ``charmi run`` prints and exits with, given its build
     ``comp``: the compiler's diagnostics, then (if it built) the program
     run in ``cwd`` with ``run``'s exit status (128 + N for a signal),
@@ -335,7 +335,7 @@ def check_static(path):
         problem = static_problem(exe)
         if problem is not None:
             return problem
-        proc = run_like_charmc_run(comp, exe, ROOT)
+        proc = run_like_charmi_run(comp, exe, ROOT)
         if proc.returncode != 0:
             return f"[--static] exit status {proc.returncode}\n{proc.stderr}"
         if want is not None and proc.stdout != want:
@@ -358,7 +358,7 @@ def check_run(path):
         return err
     with tempfile.TemporaryDirectory(prefix="charmi-example-") as tmp:
         for flags, (comp, exe) in zip(VARIANTS, variant_results("build", [path], ROOT, tmp)):
-            proc = run_like_charmc_run(comp, exe, ROOT)
+            proc = run_like_charmi_run(comp, exe, ROOT)
             label = " ".join(flags) if flags else "-O0"
             if proc.returncode != 0:
                 return f"[{label}] exit status {proc.returncode}\n{proc.stderr}"
@@ -382,7 +382,7 @@ def check_package(pkg_dir):
         return err
     with tempfile.TemporaryDirectory(prefix="charmi-example-") as tmp:
         for flags, (comp, exe) in zip(VARIANTS, variant_results("build", [], pkg_dir, tmp)):
-            proc = run_like_charmc_run(comp, exe, pkg_dir, package_env())
+            proc = run_like_charmi_run(comp, exe, pkg_dir, package_env())
             label = " ".join(flags) if flags else "-O0"
             if proc.returncode != 0:
                 return f"[{label}] exit status {proc.returncode}\n{proc.stderr}"
@@ -547,7 +547,7 @@ def parse_cli_opts(argv):
             only = argv[i].split("=", 1)[1]
             i += 1
         else:
-            sys.exit("usage: check.py [--compiler charmc|CMD] [-j N] [--only SUBSTR]")
+            sys.exit("usage: check.py [--compiler charmi|CMD] [-j N] [--only SUBSTR]")
     try:
         n = int(raw)
     except ValueError:
@@ -559,16 +559,15 @@ def main(argv=()):
     global COMPILER
     jobserver.nested()
     argv = list(argv)
-    which = "charmc"
+    which = "charmi"
     if len(argv) >= 2 and argv[0] == "--compiler":
         which = argv[1]
         argv = argv[2:]
-    if which == "charmc":
-        # charmc is the compiler: HEAD's charmc from the wasm route.
-        import compiler as charmc_compiler
-        binary = os.environ.get("CHARMC") or charmc_compiler.charmi_binary()
+    if which == "charmi":
+        import compiler as charmi_compiler
+        binary = os.environ.get("CHARMI") or charmi_compiler.charmi_binary()
         if not os.path.isfile(binary):
-            sys.exit(f"check.py: no charmc at {binary}; build it with `{charmc_compiler.build_command()}`")
+            sys.exit(f"check.py: no charmi at {binary}; build it with `./x build`")
         COMPILER = [binary]
     else:
         COMPILER = which.split()

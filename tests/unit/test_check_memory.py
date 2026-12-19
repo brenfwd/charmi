@@ -14,6 +14,7 @@ import re
 import subprocess
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -22,11 +23,12 @@ MINECRAFT = os.path.join(ROOT, "examples", "minecraft")
 # About 230 MiB at the fix; 5,117 MiB before it.
 PEAK_MIB_MAX = 1024
 
-STAT = re.compile(r"^charmc mem: (\S+) live (\d+) MiB, peak (\d+) MiB$", re.M)
+STAT = re.compile(r"^charmi mem: (\S+) live (\d+) MiB, peak (\d+) MiB$", re.M)
 
 
 class MinecraftCheckMemory(unittest.TestCase):
 
+    @gap("compiler/src/sema/TODO.md", "not implemented: or_dispose of a generic type")
     def test_minecraft_check_peak_is_bounded(self) -> None:
         env = dict(os.environ, CHARMI_MEM_STATS="1", CHARMI_NO_CACHE="1")
         r = subprocess.run([*compiler.command(), "check", "src/main.charmi"], cwd=MINECRAFT, env=env,

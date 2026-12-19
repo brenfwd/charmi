@@ -14,12 +14,12 @@ lists the developer commands; on Linux `./x` runs every build inside a memory-ca
 
 | Where | What |
 |---|---|
-| `charmc/src/` | the compiler, written in Charmi ([docs/internals](docs/internals/index.md)) |
+| `compiler/src/` | the compiler, written in Charmi ([compiler/PLAN.md](compiler/PLAN.md)) |
 | `std/`, `pkg/` | the standard library and the first-party packages |
 | `tests/run`, `tests/reject`, `tests/test` | the corpus: programs that run and print, programs that are rejected with given codes, `test` blocks |
 | `tests/unit`, `tests/lsp`, `tests/fmt` | Python-driven tests, language-server tests, formatter fixtures |
 | `examples/`, `docs/` | programs and documentation ([docs/README.md](docs/README.md) is the map) |
-| `tools/`, `./x`, `ci.sh` | the developer tools and the test tiers |
+| `tools/`, `./x` | the developer tools and the gate |
 | `third_party/deps.toml` | every vendored dependency, pinned by sha256 |
 
 ## The loop
@@ -31,14 +31,14 @@ git checkout -b my-change main
 ./x test tests.unit.test_x      # the tests you touched (unit modules, `std.NAME`, corpus names with -k)
 ./x fmt PATHS                   # format what you touched
 ./x preflight                   # the fast checks; run before every push
-./ci.sh --quick                 # the quick tier: before pushing a compiler change
+./x lint                        # the compiler's lints and the repository checks
 git push -u origin my-change    # then open a pull request against `main`
 ```
 
-- **Test tiers.**  `./ci.sh --quick` (`make check`) is the corpus at `-O0`, the unit tests and std's tests: about
-  a minute once the compiler is built.  `./ci.sh` (`make test`) is the full tier: every optimization level, the
-  examples, cross builds, the tooling and static-link stages.  `./ci.sh --bootstrap` checks that the compiler
-  still reproduces itself.  A maintainer runs the full tier before landing.
+- **Test tiers.**  `./x test --affected` runs the tests of what you changed; `./x test` runs the compiler's
+  `test` blocks by stage 0, `./x corpus` the run/reject corpus with `build/bin/charmi`.  `./x gate` is the full
+  run: every optimization level, the examples, cross builds, the tooling and static-link stages;
+  `./x selfhost` checks that the compiler still reproduces itself.  A maintainer runs the gate before landing.
 - **Where a test goes.**  A program that must run: `tests/run/NAME.charmi` with an `// expect-output:` block.  One
   that must be rejected: `tests/reject/NAME.charmi` with `// expect-error: CODE at line N`.  `test` blocks:
   `tests/test/`, or beside the code in `std/`.  Anything that needs several processes or a build: a
@@ -65,16 +65,16 @@ These are short here; [AGENTS.md](AGENTS.md) has them in full, and they bind peo
 - **No compatibility shims before 1.0.**  Rename or move, update every caller, and give users the one-off
   `charmi code fix` rule that migrates their code.
 - **No wall-clock tests**: synchronize on events, count work, inject a clock.
-- **The compiler must keep building itself.**  `charmc/` and `std/` may use only what the bootstrap seed's commit
-  accepts; a new language feature is used there one step later, after the seed is refreshed
-  ([docs/bootstrap.md](docs/bootstrap.md)).  `./x preflight` checks this.
+- **The compiler must keep building itself.**  `compiler/` and `std/` may use only what the pinned stage 0
+  accepts; a new language feature is used there one step later, after the stage-0 re-pin
+  ([docs/bootstrap.md](docs/bootstrap.md) "Refreshing the pin").  `./x preflight` checks this.
 
 ## Working with coding agents
 
 The repository is set up for them.  [AGENTS.md](AGENTS.md) (also `CLAUDE.md`) is the ground every agent reads
 first, and [.agents/skills](.agents/skills/README.md) holds task-specific procedures: finding code without
 reading whole files, the edit-check-test loop, the definition of done for a language feature, keeping docs true,
-refreshing the seed, model checking concurrent code.  [docs/llms.md](docs/llms.md) is a compact, compiled
+model checking concurrent code.  [docs/llms.md](docs/llms.md) is a compact, compiled
 reference for writing Charmi itself; give it to an agent that works on a Charmi project of your own.  Claude Code
 also loads the hooks in `.claude/hooks`, which refuse unchecked shell edits of repository files and foreground
 waits.

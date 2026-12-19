@@ -2,7 +2,7 @@
 
 libc and libm come only from LLVM-libc; a C++ runtime only from LLVM (libc++, libc++abi, libunwind, statically over
 LLVM-libc); compiler support only from compiler-rt.  This test fails when the vendored-dependency table, the licence
-allowlist, the vendored libraries charmc links, std's `@link` names or the files that write link lines name one of
+allowlist, the vendored libraries charmi links, std's `@link` names or the files that write link lines name one of
 them.  Docs may say they are not supported; vendored upstream patches keep their upstream context lines.
 """
 import glob
@@ -21,9 +21,9 @@ FORBIDDEN = re.compile(r"musl|glibc|libstdc\+\+|-lstdc\+\+|libgcc_s|libgcc|-lgcc
 # The files that produce link lines or build the vendored archives: none may name a forbidden library at all.
 LINK_FILES = [
     "ci.sh",
-    "charmc/src/backend/staticlink.charmi",
-    "charmc/src/build/driver/ld.charmi",
-    "charmc/src/build/driver/link.charmi",
+    "compiler/src/backend/staticlink.charmi",
+    "compiler/src/build/driver/ld.charmi",
+    "compiler/src/build/driver/link.charmi",
     "tools/staticlink.py",
     "tools/llvm_config.py",
     "tools/cdep_build.py",
@@ -40,11 +40,10 @@ LINK_FILES = [
 
 # Files that may say "musl": the rule itself, the diagnostics and their tests that reject a `-musl` triple, this test,
 # decision and checklist history, vendored upstream patches and lock files.
-MUSL_EXEMPT_PREFIXES = ("docs/", "third_party/patches/", "tests/charmc/goldens/")
+MUSL_EXEMPT_PREFIXES = ("docs/", "third_party/patches/", "compiler/inventory/")
 MUSL_EXEMPT_FILES = {
-    "CLAUDE.md", "AGENTS.md", "uv.lock", "examples/README.md", "charmc/src/usage.charmi", "tests/unit/test_no_foreign_libc.py",
-    "charmc/src/build/driver/settle.charmi", "charmc/src/build/driver/static_checks.charmi",
-    "charmc/src/build/targets.charmi", "tools/targets.py", "tests/unit/test_static.py", "tests/unit/test_cross.py",
+    "CLAUDE.md", "AGENTS.md", "uv.lock", "examples/README.md", "tests/unit/test_no_foreign_libc.py",
+    "compiler/src/targets/triple.charmi", "tools/targets.py", "tests/unit/test_static.py", "tests/unit/test_cross.py",
 }
 
 

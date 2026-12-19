@@ -1,6 +1,6 @@
 """Thin Python reader for Charmi's lossless syntax tree dump (`charmi dump-syntax`).
 
-Invokes the built `charmc` binary (`build/bin/charmi` by default) to parse a `.charmi`
+Invokes the built `charmi` binary (`build/bin/charmi` by default) to parse a `.charmi`
 file with the real parser and parses the indented `syntax.dump` text into `Node` objects.
 """
 
@@ -118,9 +118,9 @@ def parse_dump(text: str) -> list[Node]:
     return roots
 
 
-def dump_file(path: str, charmc: str | None = None) -> list[Node]:
+def dump_file(path: str, charmi: str | None = None) -> list[Node]:
     """Parse `path` via `charmi dump-syntax` and return top-level AST nodes."""
-    bin_path = charmc or os.environ.get("CHARMC2") or "build/bin/charmi"
+    bin_path = charmi or os.environ.get("CHARMI") or "build/bin/charmi"
     proc = subprocess.run(
         [bin_path, "dump-syntax", path],
         check=True,
@@ -132,7 +132,7 @@ def dump_file(path: str, charmc: str | None = None) -> list[Node]:
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("usage: python3 tools/charmi_ast.py FILE [CHARMC_BIN]", file=sys.stderr)
+        print("usage: python3 tools/charmi_ast.py FILE [CHARMI_BIN]", file=sys.stderr)
         sys.exit(2)
     nodes = dump_file(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None)
     print(f"{len(nodes)} top-level items: {[n.kind for n in nodes[:12]]}")

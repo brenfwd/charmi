@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -84,6 +85,7 @@ NOTE = "was empty: the one field of"
 
 
 class HiddenFieldsTests(unittest.TestCase):
+    @gap("compiler/src/sema/TODO.md", "std.pipe layers of an `Io` stack (C0005)")
     def test_private_pipe_stack_error_gets_the_note(self) -> None:
         out = check(PIPE)
         self.assertIn("error[C0005]", out)

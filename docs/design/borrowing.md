@@ -1,6 +1,6 @@
 # Borrowing
 
-Spec: 4.4 (borrows and view types), 4.6 (`defer` and borrows).  Checker: `charmc/src/checkers/borrow.charmi` and
+Spec: 4.4 (borrows and view types), 4.6 (`defer` and borrows).  Checker: `compiler/src/analysis/borrow/borrow.charmi` and
 `borrow_fn.charmi`, on the mid-level IR, using per-function escape summaries.
 
 ## The rule

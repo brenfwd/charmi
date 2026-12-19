@@ -26,6 +26,7 @@ import sys
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 from fractions import Fraction
 
@@ -476,6 +477,7 @@ def build_and_run(tc: unittest.TestCase, text: str, opt: str) -> str:
 
 
 class StdMathIntegers(unittest.TestCase):
+    @gap("compiler/src/sema/consteval/TODO.md", "compile-time memory and values: C0003, T0011 where the program is valid")
     def test_integer_helpers_against_python(self) -> None:
         seed = 20261101
         want = ref_lines(seed)

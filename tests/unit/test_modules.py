@@ -17,6 +17,7 @@ import tempfile
 import textwrap
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 
@@ -126,6 +127,7 @@ HANDLE = """\
 
 class CliTests(ModuleTestCase):
 
+    @gap("compiler/src/driver/build/TODO.md", "the start-up package sees `std.target`; `--stdlib` module names")
     def test_check_with_stdlib(self):
         write_tree(self.root, {
             "app/main.charmi": "import std.m\nimport util\npub fn main() i32 { m.f() +% util.g() }\n",

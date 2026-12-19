@@ -1,6 +1,6 @@
 # Static linking
 
-Every binary Charmi builds or ships, `charmc` included, is statically linked against LLVM-libc on Linux and links
+Every binary Charmi builds or ships, `charmi` included, is statically linked against LLVM-libc on Linux and links
 only libSystem on macOS.  There is no dynamic linking: no `-l` of a system shared library, no glibc, no `.so`, no
 `dlopen`.
 
@@ -80,7 +80,7 @@ returns, so there pthread owns the allocation and std only asks for a size.
 
 - A C library that needs C++ (aws-lc's TLS) needs libc++, libc++abi and libunwind built against LLVM-libc.
 - Anything that wants a plugin ABI must be a process boundary or a build-time dependency.
-- `charmc` itself is built this way, so its LLVM static libraries are built from source against LLVM-libc too: the
+- `charmi` itself is built this way, so its LLVM static libraries are built from source against LLVM-libc too: the
   prebuilt release libraries are for glibc and libstdc++.
 - Hard guarantees follow from the shape: no loader means a sealed binary can derive its system-call allowlist from
   the call graph.

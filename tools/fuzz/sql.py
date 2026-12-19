@@ -8,7 +8,7 @@ The parser reads macro `Tokens`, so it only exists at compile time: inputs go th
     uv run python tools/fuzz/sql.py --seed 1 --count 5 --print            # the inputs of a campaign, no build
 
 Input N of seed S is always the same text.  Properties checked per statement:
-  agree     charmc accepts iff SQLite prepares it.  A false accept (checker accepts, SQLite refuses) is a bug; a
+  agree     charmi accepts iff SQLite prepares it.  A false accept (checker accepts, SQLite refuses) is a bug; a
             false reject (checker refuses valid SQL) is counted as a gap and listed with --gaps.
   nocrash   no internal error (I0001/I0002), panic, interpreter OOB or step-limit message in any diagnostic.
   nohang    a batch compiles within --timeout; a timed-out batch is bisected to the statement.
@@ -361,7 +361,7 @@ class Hang(Exception):
     pass
 
 
-def run_batch(stmts: list[str], charmc: list[str], timeout: int) -> tuple[list[tuple[str, str, str]], list[str]]:
+def run_batch(stmts: list[str], charmi: list[str], timeout: int) -> tuple[list[tuple[str, str, str]], list[str]]:
     """(findings, results) of a batch: findings are (kind, sql, message); results are one status word per statement."""
     build.TIMEOUT = timeout
     text = batch_text(stmts)
@@ -381,7 +381,7 @@ def run_batch(stmts: list[str], charmc: list[str], timeout: int) -> tuple[list[t
     build.build_and_run = spy
     try:
         try:
-            outcome = runner.compile_and_run(run, charmc)
+            outcome = runner.compile_and_run(run, charmi)
             runner.judge(run, outcome)
         except runner.BuildBroken as e:
             findings.append(("build-broken", "", str(e)[:300]))
@@ -409,25 +409,25 @@ def run_batch(stmts: list[str], charmc: list[str], timeout: int) -> tuple[list[t
     return findings, statuses
 
 
-def bisect_hang(stmts: list[str], charmc: list[str], timeout: int) -> str:
+def bisect_hang(stmts: list[str], charmi: list[str], timeout: int) -> str:
     """The one statement that hangs a batch (or the shortest hanging group)."""
     while len(stmts) > 1:
         half = stmts[: len(stmts) // 2]
         try:
-            run_batch(half, charmc, timeout)
+            run_batch(half, charmi, timeout)
             stmts = stmts[len(stmts) // 2:]
         except Hang:
             stmts = half
     return stmts[0]
 
 
-def minimize(sql: str, kind: str, charmc: list[str], timeout: int) -> str:
+def minimize(sql: str, kind: str, charmi: list[str], timeout: int) -> str:
     """Delete tokens while the same kind of finding stays."""
     toks = [t for t in tokens(sql) if not t.isspace()]
 
     def holds(ts: list[str]) -> bool:
         try:
-            found, _ = run_batch([" ".join(ts)], charmc, timeout)
+            found, _ = run_batch([" ".join(ts)], charmi, timeout)
         except Hang:
             return kind == "hang"
         return any(f[0] == kind for f in found)
@@ -461,7 +461,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--print", action="store_true", help="print the inputs and stop")
     ap.add_argument("--rows", action="store_true", help="report row differences (noisy: the checker's data lags SQLite's when it refused a write)")
     ap.add_argument("--gaps", action="store_true", help="list false rejects too")
-    ap.add_argument("--charmc", default=os.environ.get("CHARMC", os.path.join(ROOT, "build", "dev", "charmc")))
+    ap.add_argument("--charmi", default=os.environ.get("CHARMI", os.path.join(ROOT, "build", "dev", "charmi")))
     args = ap.parse_args(argv)
     seeds = seed_statements()
     inputs = [make_input(args.seed, i, args.kind, seeds) for i in range(args.start, args.start + args.count)]
@@ -469,7 +469,7 @@ def main(argv: list[str]) -> int:
         for i, s in enumerate(inputs, args.start):
             print(f"{i}\t{one_line(s)!r}")
         return 0
-    charmc = [args.charmc]
+    charmi = [args.charmi]
     from tests import compiler  # noqa: E402
     import cdep_build  # noqa: E402
     cdep_build.host_lib_dir("sqlite")
@@ -483,9 +483,9 @@ def main(argv: list[str]) -> int:
     real_findings = 0
     for group in groups:
         try:
-            found, statuses = run_batch(group, charmc, args.timeout)
+            found, statuses = run_batch(group, charmi, args.timeout)
         except Hang:
-            culprit = bisect_hang(group, charmc, args.timeout)
+            culprit = bisect_hang(group, charmi, args.timeout)
             print(f"HANG input {index[culprit]}: {one_line(culprit)[:200]}")
             totals["hang"] += 1
             record_finding("hang", culprit, "build timed out", args.seed, index[culprit])
@@ -502,7 +502,7 @@ def main(argv: list[str]) -> int:
             n = index.get(sql, -1)
             print(f"{kind.upper()} input {n}: {one_line(sql)[:300]}\n    {one_line(message)[:300]}", flush=True)
             if sql and kind != "false-reject":
-                small = minimize(sql, kind, charmc, args.timeout)
+                small = minimize(sql, kind, charmi, args.timeout)
                 print(f"    minimized: {small}", flush=True)
                 record_finding(kind, small, message, args.seed, n)
     agreed = totals["accept_agree"] + totals["reject_agree"]

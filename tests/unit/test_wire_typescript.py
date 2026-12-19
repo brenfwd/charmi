@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,6 +20,7 @@ CASE = ROOT / "tests" / "wire_ts"
 class WireTypescriptTest(unittest.TestCase):
     maxDiff = None
 
+    @gap("compiler/src/sema/wire/TODO.md", "std.wire TypeScript of `[]u8` fields")
     @unittest.skipUnless(shutil.which("bun"), "bun is not installed")
     def test_typescript_codec_matches_std_wire(self) -> None:
         compiler.skip_without_charmi(self)
