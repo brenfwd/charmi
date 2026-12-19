@@ -8,6 +8,7 @@
 // the differences the old `i` had (5.2 "loop counters"; "`i < xs.len` proves `xs[i]`" in the next
 // round of a loop).  A transfer of an unreached fact does nothing.
 
+import analysis.flow.live.Liveness
 import analysis.ranges.eval
 import analysis.ranges.fact.Diff
 import analysis.ranges.fact.Fact
@@ -57,10 +58,16 @@ pub const RangeProblem = struct {
     alloc: Allocator,
     function: &Function,
     terms: &Terms,
+    live: &Liveness,
 
-    /// The problem of `function`, whose terms are `terms`.
-    pub fn init(alloc: Allocator, function: &Function, terms: &Terms) RangeProblem {
-        RangeProblem { alloc, function, terms }
+    /// The problem of `function`, whose terms are `terms` and whose locals live as `live` says.
+    pub fn init(
+        alloc: Allocator,
+        function: &Function,
+        terms: &Terms,
+        live: &Liveness,
+    ) RangeProblem {
+        RangeProblem { alloc, function, terms, live }
     }
 
     // ---- the lattice
@@ -89,7 +96,25 @@ pub const RangeProblem = struct {
 
     /// The `Problem` member: what the branch's condition says on the edge.
     pub fn edge(self: &mut RangeProblem, fact: &mut Fact, from: BlockId, to: BlockId) Stop!void {
-        refine.edge(fact, self.terms, self.function, from, to)
+        refine.edge(fact, self.terms, self.function, from, to)?
+        self.drop_dead(fact, from)
+    }
+
+    // A crowded fact forgets the differences of the locals dead after `from` (I15), so a full row
+    // makes room for the differences still to be read.  The parameters and the result stay: the
+    // summary reads them at the return.
+    fn drop_dead(self: &RangeProblem, fact: &mut Fact, from: BlockId) Stop!void {
+        if not fact.crowded() { return Ok() }
+        let live = self.live.live_out(from)
+        defer var kept = live.clone(self.alloc)?
+        for local in self.function.params() { _ = kept.insert(local.raw() as usize) }
+        _ = kept.insert(self.function.result().raw() as usize)
+        for local in self.function.locals() {
+            if not live.contains(local.raw() as usize) { continue }
+            if self.terms.aliased(local) is Some(target) { _ = kept.insert(target.raw() as usize) }
+        }
+        fact.keep_diffs_of(self.terms, &kept)
+        Ok()
     }
 
     // ---- transfer
@@ -521,8 +546,11 @@ pub const RangeProblem = struct {
                 .Other => Ok(),
             },
             .Copy(place) | .Move(place) => {
-                let s = self.terms.exact(place) ?? return Ok()
-                self.copy_term(fact, d, s)
+                if self.terms.exact(place) is Some(s) { return self.copy_term(fact, d, s) }
+                match self.picked_interval(fact, place) {
+                    Some(hull) => fact.set_interval(self.terms, d, hull),
+                    None => Ok(),
+                }
             },
         }
     }
@@ -597,9 +625,20 @@ pub const RangeProblem = struct {
                 if self.operand_term(operand) is Some(t) {
                     return Some(fact.interval(self.terms, t))
                 }
-                self.terms.place_range(place)
+                self.picked_interval(fact, place) ?? self.terms.place_range(place)
             },
         }
+    }
+
+    // An element of an array of integer terms picked at run time (`for x in [a, b]`): it is one of
+    // them, so it lies in the hull of their intervals.
+    fn picked_interval(self: &RangeProblem, fact: &Fact, place: PlaceId) ?Interval {
+        var hull: ?Interval = None
+        for element in self.terms.picked_elements(place).iter() {
+            let here = fact.interval(self.terms, element)
+            hull = Some(if hull is Some(sofar) { sofar.hull(&here) } else { here })
+        }
+        hull
     }
 
     // The integer or length term an operand reads.

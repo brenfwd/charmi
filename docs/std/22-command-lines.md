@@ -146,7 +146,8 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   (a struct that is not flattened, `?[]T`, ..) is C0005 naming `Struct.field: Type` and the supported types.
 * **Errors** are values: `cli.try_parse(T, &argv, alloc)` with `argv: cli.Argv` (`words: [][]u8`, `words[0]` the program's
   name; `env: [][]u8` of `NAME=value` entries) returns `cli.Error!cli.Parsed(T)`; `cli.try_parse_from(T, alloc,
-  words)` is the same for words alone (no environment), the form of a test.  `e.kind` is a `cli.Kind` (`Help`, `Unknown`, `MissingValue`,
+  words)` is the same for words alone (no environment), the form of a test, and in a test `cli.expect_parsed(T, alloc, words)` and
+  `cli.expect_refused(T, alloc, words, kind)` (refused with an error of that kind) fail the test otherwise.  `e.kind` is a `cli.Kind` (`Help`, `Unknown`, `MissingValue`,
   `Required`, `BadValue`, `UnknownCommand`, `MissingCommand`, `Unexpected`, `PrintConfig`, `Ambiguous`, `OutOfMemory`, and for `@cli.app` structs `InvalidFlag`, `UnknownKey`, `PerInstance`), `e.write_to(w)` prints one line in the
   user's terms, `e.exit_code()` is 0 for `Help`, else 2; `cli.report(T, &argv, &e, env)` prints what `parse` would (the help of
   the command the words name on stdout, or the error, its usage line and the `--help` hint on stderr) and returns
