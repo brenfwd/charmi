@@ -106,7 +106,7 @@ Add them to the documentation's rule tables with this lane.
 
 ## Source checks of `charmc2/tests/` (decided 2026-12-19; the first versions, which these rules replace)
 
-Each runs in `./x next lint`, reads the tree through tokens and bracket matching (`tests/srckit.py`, `tools/charmi_tokens.py`)
+Each runs in `./x next lint`, reads the tree through tokens and bracket matching (`charmc2/tests/srckit.py`, `tools/charmi_tokens.py`)
 and has in-memory detection tests (also `tests/unit/test_next_source_checks.py`).  A check whose "Waiting for the sema owner" list
 below is not empty holds `sema/` to nothing yet: its real-tree test covers the rest of the tree, and `SEMA_CLEAN = True` in the check
 (the one line to change once the list is empty) puts `sema/` under it.
