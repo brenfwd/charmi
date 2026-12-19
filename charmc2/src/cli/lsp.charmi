@@ -1,0 +1,159 @@
+// cli.lsp: the command `charmi lsp`, the language server on standard input and output.
+//
+// Exports, each imported by name (`import cli.lsp.run_lsp`): `run_lsp`.
+//
+// The message loop of `lsp.server`: it reads framed messages from standard input, hands each to
+// the server and writes what the server answers; it stops at `exit` (status 0 after `shutdown`,
+// else 1, as the protocol asks) or when standard input ends.  It wires in the tools the server
+// may not import: the parser's syntax problems and the formatter.
+
+import base.ctx.Ctx
+import base.testctx.TestCtx
+import code.rpc.drop_front
+import diag.buf.Buf
+import diag.severity.Severity
+import fmt.format.Options
+import fmt.format.format
+import lsp.server.Problem
+import lsp.server.Server
+import lsp.server.Tools
+import lsp.text.frame_body
+import source.anchor.Anchors
+import source.files.Files
+import std.heap
+import std.testing
+import syntax.parser.parse
+
+// How much of standard input one read takes.
+const CHUNK: usize = 65536
+
+/// Serves the language server protocol until `exit` or the end of standard input; the status.
+pub fn run_lsp(env: &Env) u8 {
+    let alloc = env.allocator()
+    var server = Server.init(alloc, Tools { check: syntax_problems, format: formatted })
+    defer server.deinit()
+    var pending = List(u8).init(alloc)
+    defer pending.deinit()
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    var input = env.stdin()
+    var buf: [CHUNK]u8 = [0u8] ** CHUNK
+    loop {
+        while frame_body(pending.as_slice()) is Some((lo, hi)) {
+            out.clear()
+            let body = pending.as_slice().slice(lo, hi) ?? ""
+            if server.handle(body, &mut out).is_err() { return 1 }
+            _ = env.stdout().write_all(out.as_slice())
+            if server.exited { return server.exit_status() }
+            if drop_front(&mut pending, hi).is_err() { return 1 }
+        }
+        let Ok(n) = input.read(&mut buf) else { return 1 }
+        if n == 0 { return server.exit_status() }
+        if pending.extend_from_slice(buf.slice(0, n) ?? "").is_err() { return 1 }
+    }
+}
+
+// The syntax problems of `text`, the document at `path`; their messages copied into `alloc`.
+fn syntax_problems(
+    alloc: Allocator,
+    path: []u8,
+    text: []u8,
+    out: &mut List(Problem),
+) AllocError!void {
+    let Ok(kit) = TestCtx.init(alloc) else { return Err(AllocError.OutOfMemory) }
+    defer kit.deinit()
+    var files = Files.init(alloc, Anchors.init(alloc))
+    defer files.deinit()
+    // Filled here first: what borrows the context dies before it.
+    var found = List(Problem).init(alloc)
+    defer found.deinit()
+    let ctx = kit.ctx()
+    let result = problems_into(&ctx, alloc, &mut files, path, text, &mut found)
+    _ = ctx.finish()
+    result?
+    out.extend_from_slice(found.as_slice())
+}
+
+fn problems_into(
+    ctx: &Ctx,
+    alloc: Allocator,
+    files: &mut Files,
+    path: []u8,
+    text: []u8,
+    out: &mut List(Problem),
+) AllocError!void {
+    let Ok(file) = files.add(path, text) else { return Err(AllocError.OutOfMemory) }
+    var diagnostics = Buf.for_file(alloc)
+    defer diagnostics.deinit()
+    let Ok(tree) = parse(ctx, alloc, files, file, &mut diagnostics) else {
+        return Err(AllocError.OutOfMemory)
+    }
+    tree.deinit()
+    for d in diagnostics.as_slice() {
+        let (lo, hi) = if d.primary is Some(label) and label.at is .Abs(span) {
+            (span.lo, span.hi)
+        } else {
+            (0, 0)
+        }
+        let code = copy_text(alloc, d.code.text())?
+        let message = copy_text(alloc, d.message)?
+        out.push(Problem { lo, hi, error: d.severity == Severity.Error, code, message })?
+    }
+    Ok()
+}
+
+// `text` in a new allocation from `alloc`.
+fn copy_text(alloc: Allocator, text: []u8) AllocError![]u8 {
+    var copy = List(u8).init(alloc)
+    errdefer copy.deinit()
+    copy.extend_from_slice(text)?
+    Ok(copy.leak())
+}
+
+// The formatted `text`; false when the formatter left it alone.
+fn formatted(alloc: Allocator, path: []u8, text: []u8, out: &mut List(u8)) bool {
+    let Ok(kit) = TestCtx.init(alloc) else { return false }
+    defer kit.deinit()
+    var files = Files.init(alloc, Anchors.init(alloc))
+    defer files.deinit()
+    let ctx = kit.ctx()
+    let done = format_into(&ctx, alloc, &mut files, path, text, out)
+    _ = ctx.finish()
+    done
+}
+
+fn format_into(
+    ctx: &Ctx,
+    alloc: Allocator,
+    files: &mut Files,
+    path: []u8,
+    text: []u8,
+    out: &mut List(u8),
+) bool {
+    let Ok(file) = files.add(path, text) else { return false }
+    var diagnostics = Buf.for_file(alloc)
+    defer diagnostics.deinit()
+    let Ok(result) = format(ctx, alloc, files, file, Options {}, &mut diagnostics) else {
+        return false
+    }
+    match result.text_into(text, out) {
+        Ok(None) => true,
+        Ok(Some(_)) | Err(_) => false,
+    }
+}
+
+test "a syntax problem is reported with its place and code" (alloc: Allocator) {
+    defer var arena = heap.Arena.init(alloc)?
+    defer var problems = List(Problem).init(alloc)
+    syntax_problems(arena.allocator(), "a.charmi", "fn a( void {\n", &mut problems)?
+    let first = problems.get(0) ?? return Err(testing.fail("no problem"))
+    testing.expect(first.error and first.hi >= first.lo and first.code.len > 0)?
+}
+
+test "the formatter's tool formats a parsable text and leaves a broken one" (alloc: Allocator) {
+    defer var out = List(u8).init(alloc)
+    testing.expect(formatted(alloc, "a.charmi", "fn a()   void {}\n", &mut out))?
+    testing.expect_eq([]u8, "fn a() void {}\n", out.as_slice())?
+    out.clear()
+    testing.expect(not formatted(alloc, "a.charmi", "fn a( void {\n", &mut out))?
+}

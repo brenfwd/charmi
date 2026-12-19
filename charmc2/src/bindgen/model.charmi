@@ -1,0 +1,342 @@
+// bindgen.model: the C declarations `charmi bindgen` found, as plain data.
+//
+// Exports, each imported by name (`import bindgen.model.Model`): `Model`, `Ty`, `TyId`, `Decl`, `DeclId`,
+// `DeclKind`, `Status`, `Field`, `Param`, `Enumerator`, `MacroValue`, `Text`, `Span`, `PtrTy`, `ArrayTy`,
+// `FuncTy`.
+//
+// `bindgen.walk` and `bindgen.read` fill a `Model` from libclang's syntax tree; `bindgen.resolve`
+// names the declarations and decides which ones Charmi can express; `bindgen.emit` prints it.
+// Nothing here calls libclang: a `Model` is a function of the header, the configuration and the
+// target, which is what makes the output reproducible.
+//
+// The model owns all its data and hands out no long-lived borrows: a name is a `Text` (a range of
+// the model's text pool) and a run of fields, parameters or enumerators is a `Span` of the model's
+// lists.  `Model.str` and `Model.fields_of` turn them into slices for as long as they are read.
+
+import std.collections.List
+import std.mem.AllocError
+import std.mem.Allocator
+
+/// The index of a type in `Model.tys`.
+pub const TyId = u32
+
+/// The index of a declaration in `Model.decls`.
+pub const DeclId = u32
+
+/// A range of the model's text pool.
+pub const Text = struct {
+    pub start: u32,
+    pub len: u32,
+
+    /// The empty text.
+    pub const NONE: Text = Text { start: 0, len: 0 }
+
+    /// Whether there is no text.
+    pub fn is_empty(self: Text) bool { self.len == 0 }
+}
+
+/// A run of one of the model's lists.
+pub const Span = struct {
+    pub start: u32,
+    pub len: u32,
+
+    /// The empty run.
+    pub const NONE: Span = Span { start: 0, len: 0 }
+}
+
+/// A C type as Charmi will write it.
+pub const Ty = enum {
+    /// `void`: a result, or a pointee (which is written `u8`).
+    Void,
+    /// A primitive Charmi type by its spelling (`i32`, `bool`, `f64`).
+    Prim([]u8),
+    /// A data pointer.
+    Ptr(PtrTy),
+    /// A fixed-size array.
+    Array(ArrayTy),
+    /// A pointer to a function, `?extern "c" fn(..) R`.
+    Func(FuncTy),
+    /// A declaration by name: a record, an enum or a typedef.
+    Named(DeclId),
+    /// A C type Charmi cannot write; the text names it for a message (`` `long double` ``).
+    Bad(Text),
+}
+
+/// A pointer's target and how Charmi spells the pointer.
+pub const PtrTy = struct {
+    pub to: TyId,
+    /// `*mut T` rather than `*T`.
+    pub mutable: bool,
+    /// `?*T`: C may hand over null.
+    pub nullable: bool,
+}
+
+/// An array's element and length.
+pub const ArrayTy = struct {
+    pub elem: TyId,
+    pub len: u64,
+}
+
+/// A function pointer's signature: `params` is a run of `Model.type_ids`.
+pub const FuncTy = struct {
+    pub params: Span,
+    pub result: TyId,
+    pub variadic: bool,
+}
+
+/// What kind of thing a declaration is.
+pub const DeclKind = enum {
+    Struct,
+    Union,
+    Enum,
+    Typedef,
+    Func,
+    /// A global variable: never bound, listed so the skip is reported.
+    Var,
+    /// A constant: a macro's value.
+    Macro,
+}
+
+/// What became of a declaration.
+pub const Status = enum {
+    /// Emitted as it is.
+    Ok,
+    /// A record or enum emitted without its members: `reason` says why.
+    Opaque,
+    /// Not emitted: `reason` says why.
+    Skipped,
+}
+
+/// A record's field.
+pub const Field = struct {
+    /// The C name, or `anonN` for an anonymous member.
+    pub name: Text,
+    pub ty: TyId,
+    /// The offset in bytes clang reports.
+    pub offset: u64,
+    /// Why this field makes its record opaque, or empty.
+    pub flaw: Text,
+}
+
+/// A function's parameter.
+pub const Param = struct {
+    pub name: Text,
+    pub ty: TyId,
+}
+
+/// An enumerator: its name and value, signed or not as the enum's integer type is.
+pub const Enumerator = struct {
+    pub name: Text,
+    pub value: i64,
+    pub unsigned: u64,
+    /// The Charmi name, set by `bindgen.assign`, and why it is not `name` (empty when it is).
+    pub charmi: Text,
+    pub rename_reason: Text,
+}
+
+/// A macro that clang evaluated.
+pub const MacroValue = enum {
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    Str(Text),
+}
+
+/// One declaration.  Which members mean something depends on `kind`.
+pub const Decl = struct {
+    pub kind: DeclKind,
+    /// The C name; empty for an anonymous record or enum.
+    pub c_name: Text,
+    /// The Charmi name, set by `bindgen.resolve`.
+    pub name: Text,
+    /// Why `name` differs from `c_name` (empty when it does not).
+    pub rename_reason: Text,
+    /// Where it stands: the rank of its file in the order the translation unit reached them, then
+    /// the byte offset.
+    pub file_order: u32,
+    pub offset: u32,
+    pub status: Status,
+    pub reason: Text,
+    /// The name of the member of `parent` that an anonymous record or enum is.
+    pub anon_of: Text,
+    /// The enclosing record of an anonymous record or enum, if any.
+    pub parent: ?DeclId,
+    /// Whether a record or enum has a definition.
+    pub complete: bool,
+    /// A record: `@repr(c, packed)`.
+    pub packed: bool,
+    pub size: u64,
+    pub align: u64,
+    /// A record's fields: a run of `Model.fields`.
+    pub fields: Span,
+    /// An enum's integer type, a typedef's target, a function's result.
+    pub ty: TyId,
+    /// A function's parameters: a run of `Model.params`.
+    pub params: Span,
+    pub variadic: bool,
+    /// An enum's enumerators: a run of `Model.enumerators`.
+    pub enumerators: Span,
+    pub value: MacroValue,
+    /// A record or enum whose C name is a typedef's (`typedef struct { .. } name`), not a tag.
+    pub via_typedef: bool,
+
+    /// A declaration of `kind` with nothing filled in.
+    pub fn init(kind: DeclKind) Decl {
+        Decl {
+            kind,
+            c_name: Text.NONE,
+            name: Text.NONE,
+            rename_reason: Text.NONE,
+            file_order: 0,
+            offset: 0,
+            status: .Ok,
+            reason: Text.NONE,
+            anon_of: Text.NONE,
+            parent: None,
+            complete: false,
+            packed: false,
+            size: 0,
+            align: 0,
+            fields: Span.NONE,
+            ty: 0,
+            params: Span.NONE,
+            variadic: false,
+            enumerators: Span.NONE,
+            value: MacroValue.Int(0),
+            via_typedef: false,
+        }
+    }
+}
+
+// What `Model.decl` answers for an id that names nothing.
+const NOTHING: Decl = Decl.init(.Var)
+
+/// What the walk found.
+pub const Model = linear struct {
+    pub mut tys: List(Ty),
+    pub mut decls: List(Decl),
+    pub mut fields: List(Field),
+    pub mut params: List(Param),
+    pub mut enumerators: List(Enumerator),
+    pub mut type_ids: List(TyId),
+    pool: List(u8),
+
+    /// An empty model over `alloc`.
+    pub fn init(alloc: Allocator) Model {
+        Model {
+            tys: List(Ty).init(alloc),
+            decls: List(Decl).init(alloc),
+            fields: List(Field).init(alloc),
+            params: List(Param).init(alloc),
+            enumerators: List(Enumerator).init(alloc),
+            type_ids: List(TyId).init(alloc),
+            pool: List(u8).init(alloc),
+        }
+    }
+
+    /// Frees everything.
+    pub fn deinit(self: Model) void {
+        let Model { tys, decls, fields, params, enumerators, type_ids, pool } = self
+        tys.deinit()
+        decls.deinit()
+        fields.deinit()
+        params.deinit()
+        enumerators.deinit()
+        type_ids.deinit()
+        pool.deinit()
+    }
+
+    /// Adds `text` to the pool.
+    pub fn keep(self: &mut Model, text: []u8) AllocError!Text {
+        self.say4(text, "", "", "")
+    }
+
+    /// Adds the concatenation of `a`, `b` and `c` to the pool.
+    pub fn say(self: &mut Model, a: []u8, b: []u8, c: []u8) AllocError!Text {
+        self.say4(a, b, c, "")
+    }
+
+    /// Adds the concatenation of `a`, `b`, `c` and `d` to the pool.
+    pub fn say4(self: &mut Model, a: []u8, b: []u8, c: []u8, d: []u8) AllocError!Text {
+        let start = u32.try_from(self.pool.len()) ?? return Err(.OutOfMemory)
+        self.pool.extend_from_slice(a)?
+        self.pool.extend_from_slice(b)?
+        self.pool.extend_from_slice(c)?
+        self.pool.extend_from_slice(d)?
+        let end = u32.try_from(self.pool.len()) ?? return Err(.OutOfMemory)
+        Ok(Text { start, len: end - start })
+    }
+
+    /// Adds `a`, then the text `x`, then `b`, then the text `y` to the pool.
+    pub fn say_t(self: &mut Model, a: []u8, x: Text, b: []u8, y: Text) AllocError!Text {
+        let start = u32.try_from(self.pool.len()) ?? return Err(.OutOfMemory)
+        self.pool.extend_from_slice(a)?
+        self.append(x)?
+        self.pool.extend_from_slice(b)?
+        self.append(y)?
+        let end = u32.try_from(self.pool.len()) ?? return Err(.OutOfMemory)
+        Ok(Text { start, len: end - start })
+    }
+
+    // Copies the text `t` to the end of the pool.
+    fn append(self: &mut Model, t: Text) AllocError!void {
+        for i in 0..t.len {
+            let byte = *(self.pool.get((t.start + i) as usize) ?? return Ok({}))
+            self.pool.push(byte)?
+        }
+        Ok({})
+    }
+
+    /// The bytes of `t`.
+    pub fn str(self: &Model, t: Text) []u8 {
+        self.pool.as_slice().slice(t.start as usize, (t.start + t.len) as usize) ?? ""
+    }
+
+    /// Adds a type; its id.
+    pub fn add_ty(self: &mut Model, ty: Ty) AllocError!TyId {
+        let id = TyId.try_from(self.tys.len()) ?? return Err(.OutOfMemory)
+        self.tys.push(ty)?
+        Ok(id)
+    }
+
+    /// The type `id`.
+    pub fn ty(self: &Model, id: TyId) Ty { *(self.tys.get(id as usize) ?? return Ty.Void) }
+
+    /// Adds a declaration; its id.
+    pub fn add_decl(self: &mut Model, decl: Decl) AllocError!DeclId {
+        let id = DeclId.try_from(self.decls.len()) ?? return Err(.OutOfMemory)
+        self.decls.push(decl)?
+        Ok(id)
+    }
+
+    /// The declaration `id` (an empty variable for an id that names nothing).
+    pub fn decl(self: &Model, id: DeclId) &Decl {
+        if self.decls.get(id as usize) is Some(d) { return d }
+        &NOTHING
+    }
+
+    /// The fields of `d`.
+    pub fn fields_of(self: &Model, d: &Decl) []Field {
+        run(Field, self.fields.as_slice(), d.fields)
+    }
+
+    /// The parameters of `d`.
+    pub fn params_of(self: &Model, d: &Decl) []Param {
+        run(Param, self.params.as_slice(), d.params)
+    }
+
+    /// The enumerators of `d`.
+    pub fn enumerators_of(self: &Model, d: &Decl) []Enumerator {
+        run(Enumerator, self.enumerators.as_slice(), d.enumerators)
+    }
+
+    /// The parameter types of a function pointer.
+    pub fn param_types(self: &Model, f: &FuncTy) []TyId {
+        run(TyId, self.type_ids.as_slice(), f.params)
+    }
+}
+
+// The elements of `all` that `at` covers.
+fn run(comptime T: type, all: []T, at: Span) []T {
+    all.slice(at.start as usize, (at.start + at.len) as usize) ?? &[]
+}

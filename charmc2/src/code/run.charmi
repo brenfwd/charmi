@@ -1,0 +1,949 @@
+// code.run: one verb call, from its arguments to its output bytes and exit status.
+//
+// Exports, each imported by name (`import code.run.Args`): `Args`, `Host`, `Output`, `Usage`, `parse_words`,
+// `execute`, `ANSWERED`, `FINDINGS`, `USAGE`, `CHANGED_SINCE`, `NO_ANSWER`.
+//
+// Every front end (the command line, the MCP server, the daemon) builds an `Args` for a verb of
+// `code.verbs` and calls `execute`, which writes standard output and standard error into an
+// `Output` and returns the status; the front end only moves bytes.  So the three cannot disagree:
+// the same call gives the same bytes in every one of them.
+//
+// Statuses (docs/tooling.md): 0 answered, 1 findings (or `--check` with something pending), 2
+// usage or an unknown target, 4 a file changed under a write, 5 no semantic answer.
+//
+// The verbs that need the program's meaning (`find`, `refs`, `hover`, `doc`, `members`, `diag`,
+// `actions`, `imports`, `rename`, `move`) are answered by `api/`'s calls; until those exist they
+// exit 5 naming the call they wait for.  `outline`, `symbols`, `status`, `verbs`, `fix` (with
+// `--rule` or `-e`) and `undo` are answered here.
+
+import code.files.collect_charmi_files
+import code.outline.Decl
+import code.outline.scan_decls
+import code.outline.subsequence
+import code.testkit_test.contains
+import code.testkit_test.parses_always
+import code.testkit_test.parses_never
+import code.testkit_test.sample_file
+import code.txn.FileEdit
+import code.txn.Journal
+import code.verbs.Verb
+import code.verbs.verb_named
+import code.verbs.write_markdown
+import lint.plugin.Spec
+import lint.plugin.read_rules
+import lint.plugin.split_inline
+import lint.rewrite.CompileError
+import lint.rewrite.Outcome
+import lint.rewrite.Rewrite
+import lint.rewrite.rewrite_text
+import std.diff
+import std.fs.Fs
+import std.fs.TempDir
+import std.heap
+import std.json.write.ListWriter
+import std.json.write.Pretty
+import std.json.write.WriteError
+import std.json.write.Writer
+import std.mem
+import std.str.parse
+import std.testing
+
+/// Answered.
+pub const ANSWERED: u8 = 0
+/// Findings, or `--check` with a pending change.
+pub const FINDINGS: u8 = 1
+/// A call the verb does not accept.
+pub const USAGE: u8 = 2
+/// A file changed after the plan of a write; nothing written.
+pub const CHANGED_SINCE: u8 = 4
+/// No semantic answer.
+pub const NO_ANSWER: u8 = 5
+
+// The diff a dry run prints without `--full`.
+const DIFF_LIMIT: usize = 12 * 1024
+// The version of the `--json` records.
+const RECORD_VERSION: u32 = 1
+
+/// A verb's arguments, as the front ends hand them over.  Borrowed texts.
+pub const Args = linear struct {
+    /// The positional words.
+    pub words: List([]u8),
+    /// The flags with values, `(name, value)` in order; a repeated flag appears once per value.
+    pub values: List(([]u8, []u8)),
+    /// The switches given.
+    pub switches: List([]u8),
+
+    /// No arguments.
+    pub fn init(alloc: Allocator) Args {
+        Args {
+            words: List([]u8).init(alloc),
+            values: List(([]u8, []u8)).init(alloc),
+            switches: List([]u8).init(alloc)
+        }
+    }
+
+    /// Frees the lists.
+    pub fn deinit(self: Args) void {
+        let Args { words, values, switches } = self
+        words.deinit()
+        values.deinit()
+        switches.deinit()
+    }
+
+    /// Adds a positional word.
+    pub fn push_word(self: &mut Args, word: []u8) AllocError!void { self.words.push(word) }
+
+    /// Adds a value of the flag `name`.
+    pub fn push_value(self: &mut Args, name: []u8, text: []u8) AllocError!void {
+        self.values.push((name, text))
+    }
+
+    /// Gives the switch `name`.
+    pub fn push_switch(self: &mut Args, name: []u8) AllocError!void { self.switches.push(name) }
+
+    /// Whether the switch `name` was given.
+    pub fn has(self: &Args, name: []u8) bool {
+        for s in self.switches.as_slice() {
+            if s == name { return true }
+        }
+        false
+    }
+
+    /// The first value of the flag `name`.
+    pub fn value(self: &Args, name: []u8) ?[]u8 {
+        for (n, v) in self.values.as_slice() {
+            if n == name { return Some(v) }
+        }
+        None
+    }
+}
+
+/// A word the verb does not accept.
+pub const Usage = struct {
+    pub word: []u8,
+    pub message: []u8,
+}
+
+/// Reads the command-line words after the verb into `args`, by the verb's table entry.
+pub fn parse_words(verb: Verb, words: [][]u8, args: &mut Args) AllocError!?Usage {
+    var i: usize = 0
+    while words.get(i) is Some(word) {
+        i += 1
+        if word.len < 2 or not mem.starts_with(*word, "-") or *word == "--" {
+            args.words.push(*word)?
+            continue
+        }
+        let flag = mem.strip_prefix(*word, "--") ?? mem.strip_prefix(*word, "-") ?? *word
+        let eq = mem.index_of(u8, flag, b'=')
+        let name = if eq is Some(at) { flag.slice(0, at) ?? flag } else { flag }
+        let Some(param) = verb.param(name) else {
+            return Ok(Some(Usage { word: *word, message: "unknown option" }))
+        }
+        match param.kind {
+            .Switch => args.switches.push(param.name)?,
+            .Value => {
+                let text = if eq is Some(at) {
+                    flag.slice(at + 1, flag.len) ?? ""
+                } else {
+                    let next = words.get(i)
+                        ?? return Ok(Some(Usage { word: *word, message: "needs a value" }))
+                    i += 1
+                    *next
+                }
+                args.values.push((param.name, text))?
+            },
+            .Words => return Ok(Some(Usage { word: *word, message: "unknown option" })),
+        }
+    }
+    if verb.words() is Some(positional) and positional.required and args.words.len() == 0 {
+        return Ok(Some(Usage { word: positional.name, message: "is required" }))
+    }
+    Ok(None)
+}
+
+/// What a verb call may use besides its arguments.
+pub const Host = struct {
+    pub fs: &Fs,
+    pub alloc: Allocator,
+    /// Standard input's text, read by the front end when an argument is `-`; empty otherwise.
+    pub stdin: []u8 = "",
+    /// The standard library that answers (`status`).
+    pub stdlib: []u8 = "",
+    /// What answers: `one-shot in process` or the daemon's description (`status`).
+    pub answerer: []u8 = "one-shot in process",
+    /// Whether a file's text parses; the front end wires in the parser, which this directory
+    /// may not import.  Every written file is checked with it (a write never leaves a file that
+    /// does not parse).
+    pub parses: fn(Allocator, []u8, []u8) bool,
+    /// The directory of the write journals.
+    pub journal: []u8 = "target/charmi-code/txn",
+}
+
+/// A call's standard output and standard error.
+pub const Output = linear struct {
+    pub out: List(u8),
+    pub err: List(u8),
+
+    /// Empty streams.
+    pub fn init(alloc: Allocator) Output {
+        Output { out: List(u8).init(alloc), err: List(u8).init(alloc) }
+    }
+
+    /// Frees both.
+    pub fn deinit(self: Output) void {
+        let Output { out, err } = self
+        out.deinit()
+        err.deinit()
+    }
+}
+
+/// Runs `verb` with `args`; the status.
+pub fn execute(host: &Host, verb: Verb, args: &Args, output: &mut Output) u8 {
+    let ran = match verb.name {
+        "verbs" => run_verbs(output),
+        "status" => run_status(host, args, output),
+        "outline" => run_outline(host, args, output),
+        "symbols" => run_symbols(host, args, output),
+        "fix" => run_fix(host, args, output),
+        "undo" => run_undo(host, args, output),
+        _ => no_answer(verb, output),
+    }
+    match ran {
+        Ok(status) => status,
+        Err(_) => {
+            _ = output.err.extend_from_slice("charmi code: out of memory\n")
+            USAGE
+        },
+    }
+}
+
+fn no_answer(verb: Verb, output: &mut Output) AllocError!u8 {
+    say(&mut output.err, &[
+        "charmi code ",
+        verb.name,
+        ": no semantic answer: the compiler-as-a-service calls (api/) this verb needs are not available yet\n",
+    ])?
+    Ok(NO_ANSWER)
+}
+
+fn say(out: &mut List(u8), parts: [][]u8) AllocError!void {
+    for part in parts { out.extend_from_slice(part)? }
+    Ok()
+}
+
+fn run_verbs(output: &mut Output) AllocError!u8 {
+    write_markdown(&mut output.out)?
+    Ok(ANSWERED)
+}
+
+fn run_status(host: &Host, args: &Args, output: &mut Output) AllocError!u8 {
+    if args.has("json") {
+        let fields = [
+            Field { key: "answerer", value: .Text(host.answerer) },
+            Field { key: "stdlib", value: .Text(host.stdlib) },
+        ]
+        write_record(host.alloc, "status", &fields, &mut output.out)?
+    } else {
+        say(&mut output.out, &["answers: ", host.answerer, "\nstd: ", host.stdlib, "\n"])?
+    }
+    Ok(ANSWERED)
+}
+
+// ---- outline and symbols ----
+
+fn run_outline(host: &Host, args: &Args, output: &mut Output) AllocError!u8 {
+    let filter = Filter { keyword: args.value("keyword"), only_pub: args.has("pub") }
+    var count: usize = 0
+    for path in args.words.as_slice() {
+        let Some(shown) = show_file(host, args, path, &filter, output)? else {
+            say(&mut output.err, &["charmi code outline: cannot read `", path, "`\n"])?
+            return Ok(USAGE)
+        }
+        count += shown
+    }
+    write_summary(host, args, count, &mut output.out)?
+    Ok(ANSWERED)
+}
+
+fn run_symbols(host: &Host, args: &Args, output: &mut Output) AllocError!u8 {
+    let words = args.words.as_slice()
+    let query = words.get(0) ?? return Ok(USAGE)
+    let roots: [][]u8 = if words.len > 1 { words.slice(1, words.len) ?? &[] } else { &["."] }
+    let filter = Filter { query: Some(*query), kind: args.value("kind") }
+    var arena = heap.Arena.init(host.alloc)?
+    defer arena.deinit()
+    var files = List([]u8).init(host.alloc)
+    defer files.deinit()
+    for root in roots {
+        if collect_charmi_files(host.fs, arena.allocator(), root, &mut files).is_err() {
+            say(&mut output.err, &["charmi code symbols: cannot read `", root, "`\n"])?
+            return Ok(USAGE)
+        }
+    }
+    files.sort()?
+    var count: usize = 0
+    for path in files.as_slice() { count += show_file(host, args, path, &filter, output)? ?? 0 }
+    write_summary(host, args, count, &mut output.out)?
+    Ok(if count == 0 { FINDINGS } else { ANSWERED })
+}
+
+// Which declarations `outline` (`keyword`, `only_pub`) and `symbols` (`query`, `kind`) show.
+const Filter = struct {
+    keyword: ?[]u8 = None,
+    only_pub: bool = false,
+    query: ?[]u8 = None,
+    kind: ?[]u8 = None,
+
+    fn keeps(self: &Filter, d: &Decl) bool {
+        if self.only_pub and not d.public { return false }
+        if self.keyword is Some(k) and mem.index_of_slice(u8, d.name, k) is None { return false }
+        if self.kind is Some(k) and d.kind.word() != k { return false }
+        if self.query is Some(q) and not subsequence(q, d.name) { return false }
+        true
+    }
+}
+
+// Writes the declarations of the file at `path` that `filter` keeps; how many, or `None` when the
+// file cannot be read.  A file with none is not listed.
+fn show_file(
+    host: &Host,
+    args: &Args,
+    path: []u8,
+    filter: &Filter,
+    output: &mut Output,
+) AllocError!?usize {
+    var text = List(u8).init(host.alloc)
+    defer text.deinit()
+    if host.fs.read_into(path, &mut text).is_err() { return Ok(None) }
+    var decls = List(Decl).init(host.alloc)
+    defer decls.deinit()
+    scan_decls(host.alloc, text.as_slice(), &mut decls)?
+    var shown = List(Decl).init(host.alloc)
+    defer shown.deinit()
+    for d in decls.as_slice() {
+        if filter.keeps(&d) { shown.push(d)? }
+    }
+    if shown.len() > 0 { write_decls(host, args, path, shown.as_slice(), &mut output.out)? }
+    Ok(Some(shown.len()))
+}
+
+// Writes `decls` of `path`: the path, then `  FIRST-LAST KIND NAME` per declaration; or one
+// record per declaration.
+fn write_decls(
+    host: &Host,
+    args: &Args,
+    path: []u8,
+    decls: []Decl,
+    out: &mut List(u8),
+) AllocError!void {
+    if not args.has("json") {
+        say(out, &[path, "\n"])?
+        for d in decls {
+            out.extend_from_slice("  ")?
+            put_number(out, d.first)?
+            out.push(b'-')?
+            put_number(out, d.last)?
+            say(out, &[" ", d.kind.word(), " "])?
+            if d.parent.len > 0 { say(out, &[d.parent, "."])? }
+            say(out, &[d.name, "\n"])?
+        }
+        return Ok()
+    }
+    for d in decls {
+        let fields = [
+            Field { key: "path", value: .Text(path) },
+            Field { key: "line", value: .Number(d.first) },
+            Field { key: "end", value: .Number(d.last) },
+            Field { key: "kind", value: .Text(d.kind.word()) },
+            Field { key: "parent", value: .Text(d.parent) },
+            Field { key: "name", value: .Text(d.name) },
+            Field { key: "pub", value: .Flag(d.public) },
+        ]
+        write_record(host.alloc, "decl", &fields, out)?
+    }
+    Ok()
+}
+
+fn write_summary(host: &Host, args: &Args, count: usize, out: &mut List(u8)) AllocError!void {
+    if not args.has("json") { return Ok() }
+    write_record(
+        host.alloc,
+        "summary",
+        &[Field { key: "count", value: .Number(count.truncate(u32)) }],
+        out,
+    )
+}
+
+// The value of a record's field.
+const Value = enum {
+    Text([]u8),
+    Number(u32),
+    Flag(bool),
+}
+
+// A record's field.
+const Field = struct {
+    key: []u8,
+    value: Value,
+}
+
+// Writes one `--json` record, `{"v":1,"t":KIND,FIELDS...}`, and a line break.
+fn write_record(alloc: Allocator, kind: []u8, fields: []Field, out: &mut List(u8)) AllocError!void {
+    var sink = ListWriter.init(alloc)
+    let written = record_into(&mut sink, kind, fields)
+    let copied = out.extend_from_slice(sink.bytes())
+    sink.deinit()
+    if written.is_err() { return Err(AllocError.OutOfMemory) }
+    copied?
+    out.push(b'\n')
+}
+
+fn record_into(sink: &mut ListWriter, kind: []u8, fields: []Field) WriteError!void {
+    var w = Writer.init(sink, Pretty.compact())
+    w.begin_object()?
+    w.key("v")?
+    w.int(u32, RECORD_VERSION)?
+    w.key("t")?
+    w.string(kind)?
+    for field in fields {
+        w.key(field.key)?
+        match field.value {
+            .Text(text) => w.string(text)?,
+            .Number(n) => w.int(u32, n)?,
+            .Flag(b) => w.bool_value(b)?,
+        }
+    }
+    w.end_object()?
+    w.finish()
+}
+
+fn put_number(out: &mut List(u8), n: u32) AllocError!void {
+    if fmt("{}", n).append_to_bytes(out).is_err() { return Err(AllocError.OutOfMemory) }
+    Ok()
+}
+
+// ---- fix and undo ----
+
+fn run_fix(host: &Host, args: &Args, output: &mut Output) AllocError!u8 {
+    var arena = heap.Arena.init(host.alloc)?
+    defer arena.deinit()
+    // The streams are written here first: what borrows the arena dies before it.
+    var local = Output.init(host.alloc)
+    defer local.deinit()
+    let status = fix_in(host, args, arena.allocator(), &mut local)?
+    output.out.extend_from_slice(local.out.as_slice())?
+    output.err.extend_from_slice(local.err.as_slice())?
+    Ok(status)
+}
+
+// `run_fix` with the texts of the rules and the files in `arena`.
+fn fix_in(host: &Host, args: &Args, arena: Allocator, output: &mut Output) AllocError!u8 {
+    var specs = List(Spec).init(host.alloc)
+    defer specs.deinit()
+    if gather_specs(host, args, arena, &mut specs, output)? is Some(status) { return Ok(status) }
+    var rules = List(Rewrite).init(host.alloc)
+    defer rules.deinit()
+    for spec in specs.as_slice() {
+        match Rewrite.compile(host.alloc, spec.name, spec.pattern, spec.template) {
+            Ok(rule) => {
+                if rules.try_push(rule) is Err((_, lost)) {
+                    lost.deinit()
+                    return Err(AllocError.OutOfMemory)
+                }
+            },
+            Err(why) => {
+                say(&mut output.err, &[
+                    "charmi code fix: rule `",
+                    spec.name,
+                    "`: ",
+                    compile_problem(why),
+                    "\n",
+                ])?
+                return Ok(USAGE)
+            },
+        }
+    }
+    var files = List([]u8).init(host.alloc)
+    defer files.deinit()
+    let roots: [][]u8 = if args.words.len() == 0 { &["."] } else { args.words.as_slice() }
+    for root in roots {
+        if collect_charmi_files(host.fs, arena, root, &mut files).is_err() {
+            say(&mut output.err, &["charmi code fix: cannot read `", root, "`\n"])?
+            return Ok(USAGE)
+        }
+    }
+    files.sort()?
+    var plan = Plan.init(host.alloc, rules.len())?
+    defer plan.deinit()
+    for path in files.as_slice() {
+        plan_file(host, arena, rules.as_slice(), path, &mut plan, output)?
+    }
+    finish_fix(host, args, rules.as_slice(), files.len(), &plan, output)
+}
+
+fn compile_problem(why: CompileError) []u8 {
+    match why {
+        .BareDollar => "`$` must be followed by a hole's name",
+        .TypedHole => "typed holes (`$x: T`) need the type checker, which `charmi code fix` cannot ask yet",
+        .RepeatedHole => "a hole may appear once in a pattern",
+        .Empty => "a pattern needs at least one token besides its holes",
+        .OutOfMemory => "out of memory",
+    }
+}
+
+// The rules of `--rule` (a file, or `-` for standard input) and of each `-e`; a status when the
+// call cannot go on.
+fn gather_specs(
+    host: &Host,
+    args: &Args,
+    arena: Allocator,
+    specs: &mut List(Spec),
+    output: &mut Output,
+) AllocError!?u8 {
+    for (name, value) in args.values.as_slice() {
+        if name == "rewrite" {
+            let Some((pattern, template)) = split_inline(value) else {
+                say(&mut output.err, &[
+                    "charmi code fix: -e takes 'PATTERN => REPLACEMENT', not `",
+                    value,
+                    "`\n",
+                ])?
+                return Ok(Some(USAGE))
+            }
+            specs.push(Spec { name: "-e", pattern, template })?
+        } else if name == "rule" {
+            if read_rule_file(host, arena, value, specs, output)? is Some(status) {
+                return Ok(Some(status))
+            }
+        }
+    }
+    if specs.len() == 0 {
+        say(&mut output.err, &[
+            "charmi code fix: the compiler's and the built-in lints' fixes need api/ and lint/ calls that are not available yet; give --rule or -e\n"
+        ])?
+        return Ok(Some(NO_ANSWER))
+    }
+    Ok(None)
+}
+
+fn read_rule_file(
+    host: &Host,
+    arena: Allocator,
+    path: []u8,
+    specs: &mut List(Spec),
+    output: &mut Output,
+) AllocError!?u8 {
+    let text: []u8 = if path == "-" {
+        host.stdin
+    } else {
+        var bytes = List(u8).init(arena)
+        if host.fs.read_into(path, &mut bytes).is_err() {
+            bytes.deinit()
+            say(&mut output.err, &["charmi code fix: cannot read the rule `", path, "`\n"])?
+            return Ok(Some(USAGE))
+        }
+        bytes.leak()
+    }
+    if read_rules(arena, text, specs)? is Some(problem) {
+        say(&mut output.err, &[
+            "charmi code fix: rule `",
+            problem.rule,
+            "`: ",
+            problem.message,
+            "\n",
+        ])?
+        return Ok(Some(USAGE))
+    }
+    Ok(None)
+}
+
+// The files a fix will change, what each rule did, and the notes for standard error.
+const Plan = linear struct {
+    edits: List(FileEdit),
+    /// The rewrites per file, beside `edits`.
+    per_file: List(usize),
+    per_rule: List(usize),
+    notes: List(u8),
+
+    fn init(alloc: Allocator, rules: usize) AllocError!Plan {
+        var plan = Plan {
+            edits: List(FileEdit).init(alloc),
+            per_file: List(usize).init(alloc),
+            per_rule: List(usize).init(alloc),
+            notes: List(u8).init(alloc),
+        }
+        for _ in 0..rules {
+            if plan.per_rule.push(0) is Err(e) {
+                plan.deinit()
+                return Err(e)
+            }
+        }
+        Ok(plan)
+    }
+
+    fn deinit(self: Plan) void {
+        let Plan { edits, per_file, per_rule, notes } = self
+        edits.deinit()
+        per_file.deinit()
+        per_rule.deinit()
+        notes.deinit()
+    }
+
+    fn total(self: &Plan) usize {
+        var sum: usize = 0
+        for n in self.per_file.as_slice() { sum += n }
+        sum
+    }
+}
+
+// Rewrites the file at `path` to a fixed point and adds the result to `plan`, unless it no longer
+// parses.  The texts live in `arena`.
+fn plan_file(
+    host: &Host,
+    arena: Allocator,
+    rules: []Rewrite,
+    path: []u8,
+    plan: &mut Plan,
+    output: &mut Output,
+) AllocError!void {
+    var bytes = List(u8).init(arena)
+    if host.fs.read_into(path, &mut bytes).is_err() {
+        bytes.deinit()
+        return say(&mut output.err, &["charmi code fix: cannot read `", path, "`\n"])
+    }
+    let before = bytes.leak()
+    let outcome = rewrite_text(host.alloc, rules, before)?
+    let noted = note_outcome(rules, path, before, &outcome, &mut plan.notes)
+    if noted.is_err() {
+        outcome.deinit()
+        return noted
+    }
+    let count = outcome.total()
+    if count == 0 or outcome.text.as_slice() == before {
+        outcome.deinit()
+        return Ok()
+    }
+    if not (host.parses)(host.alloc, path, outcome.text.as_slice()) {
+        outcome.deinit()
+        return say(&mut plan.notes, &[path, ": skipped: the result would not parse\n"])
+    }
+    var i: usize = 0
+    for n in outcome.applied.as_slice() {
+        if plan.per_rule.get_mut(i) is Some(slot) { *slot += n }
+        i += 1
+    }
+    var after = List(u8).init(arena)
+    let copied = after.extend_from_slice(outcome.text.as_slice())
+    outcome.deinit()
+    if copied.is_err() {
+        after.deinit()
+        return Err(AllocError.OutOfMemory)
+    }
+    plan.edits.push(FileEdit { path, before, after: after.leak() })?
+    plan.per_file.push(count)
+}
+
+// Notes the matches `outcome` refused and a cycle.
+fn note_outcome(
+    rules: []Rewrite,
+    path: []u8,
+    before: []u8,
+    outcome: &Outcome,
+    notes: &mut List(u8),
+) AllocError!void {
+    for refused in outcome.refused.as_slice() {
+        let rule = rules.get(refused.rule) ?? continue
+        say(notes, &[path, ":"])?
+        put_number(notes, line_of(before, refused.lo))?
+        say(notes, &[": skipped `", rule.name, "`: ", refused.reason, "\n"])?
+    }
+    if outcome.cycle { say(notes, &[path, ": stopped: the rules undo each other\n"])? }
+    Ok()
+}
+
+// The 1-based line of byte `at`.
+fn line_of(text: []u8, at: u32) u32 {
+    var line: u32 = 1
+    for c in text.slice(0, at as usize) ?? text {
+        if c == b'\n' { line += 1 }
+    }
+    line
+}
+
+// Prints the plan (`--dry-run`, `--check`) or writes it as one transaction.
+fn finish_fix(
+    host: &Host,
+    args: &Args,
+    rules: []Rewrite,
+    files: usize,
+    plan: &Plan,
+    output: &mut Output,
+) AllocError!u8 {
+    output.err.extend_from_slice(plan.notes.as_slice())?
+    let preview = args.has("dry-run") or args.has("check")
+    if preview {
+        write_diffs(host, args.has("full"), plan.edits.as_slice(), &mut output.out)?
+    } else if plan.edits.len() > 0 {
+        let journal = Journal.init(host.fs, host.alloc, host.journal)
+        match journal.apply(plan.edits.as_slice()) {
+            Ok(id) => {
+                var i: usize = 0
+                for edit in plan.edits.as_slice() {
+                    say(&mut output.out, &["applied "])?
+                    put_number(&mut output.out, (plan.per_file.get(i) ?? &0).truncate(u32))?
+                    say(&mut output.out, &[" fixes to ", edit.path, "\n"])?
+                    i += 1
+                }
+                say(&mut output.err, &["charmi code fix: transaction "])?
+                put_number(&mut output.err, id)?
+                say(&mut output.err, &[" (`charmi code undo` restores it)\n"])?
+            },
+            Err(.Changed(path)) => {
+                say(&mut output.err, &[
+                    "charmi code fix: `",
+                    path,
+                    "` changed since it was read; nothing written\n",
+                ])?
+                return Ok(CHANGED_SINCE)
+            },
+            Err(_) => {
+                say(&mut output.err, &[
+                    "charmi code fix: the write failed; every file was restored\n"
+                ])?
+                return Ok(USAGE)
+            },
+        }
+    }
+    write_fix_summary(rules, files, plan, &mut output.err)?
+    Ok(if args.has("check") and plan.edits.len() > 0 { FINDINGS } else { ANSWERED })
+}
+
+// `charmi code fix: N rewrites in F of T files (rule N, ...)`.
+fn write_fix_summary(
+    rules: []Rewrite,
+    files: usize,
+    plan: &Plan,
+    out: &mut List(u8),
+) AllocError!void {
+    say(out, &["charmi code fix: "])?
+    put_number(out, plan.total().truncate(u32))?
+    say(out, &[" rewrites in "])?
+    put_number(out, plan.edits.len().truncate(u32))?
+    say(out, &[" of "])?
+    put_number(out, files.truncate(u32))?
+    say(out, &[" files"])?
+    var sep = " ("
+    var i: usize = 0
+    for rule in rules {
+        let n = *(plan.per_rule.get(i) ?? &0)
+        i += 1
+        if n == 0 { continue }
+        say(out, &[sep, rule.name, " "])?
+        put_number(out, n.truncate(u32))?
+        sep = ", "
+    }
+    if sep == ", " { out.push(b')')? }
+    out.push(b'\n')
+}
+
+// The unified diff of each edit, its first `DIFF_LIMIT` bytes unless `full`.
+fn write_diffs(host: &Host, full: bool, edits: []FileEdit, out: &mut List(u8)) AllocError!void {
+    var diffs = List(u8).init(host.alloc)
+    defer diffs.deinit()
+    for edit in edits {
+        say(&mut diffs, &["--- ", edit.path, "\n+++ ", edit.path, " (fixed)\n"])?
+        diff.unified(host.alloc, edit.before, edit.after, diff.CONTEXT, &mut diffs)?
+    }
+    let text = diffs.as_slice()
+    if full or text.len <= DIFF_LIMIT { return out.extend_from_slice(text) }
+    out.extend_from_slice(text.slice(0, DIFF_LIMIT) ?? text)?
+    out.extend_from_slice("\n... the diff goes on: --full prints all of it\n")
+}
+
+fn run_undo(host: &Host, args: &Args, output: &mut Output) AllocError!u8 {
+    var id: ?u32 = None
+    if args.words.get(0) is Some(word) {
+        id = parse.parse(u32, *word, 10)
+        if id is None {
+            say(&mut output.err, &[
+                "charmi code undo: `",
+                *word,
+                "` is not a transaction number\n",
+            ])?
+            return Ok(USAGE)
+        }
+    }
+    var changed = List(u8).init(host.alloc)
+    defer changed.deinit()
+    let journal = Journal.init(host.fs, host.alloc, host.journal)
+    match journal.undo(id, &mut changed) {
+        Ok(undone) => {
+            say(&mut output.out, &["restored "])?
+            put_number(&mut output.out, undone.restored.truncate(u32))?
+            say(&mut output.out, &[" files of transaction "])?
+            put_number(&mut output.out, undone.id)?
+            output.out.push(b'\n')?
+            if changed.len() > 0 {
+                say(&mut output.err, &[
+                    "charmi code undo: left alone, changed since the write:\n",
+                    changed.as_slice(),
+                ])?
+                return Ok(FINDINGS)
+            }
+            Ok(ANSWERED)
+        },
+        Err(.NoTransaction) => {
+            say(&mut output.err, &["charmi code undo: no transaction to undo\n"])?
+            Ok(USAGE)
+        },
+        Err(_) => {
+            say(&mut output.err, &[
+                "charmi code undo: the journal could not be read or a file written\n"
+            ])?
+            Ok(USAGE)
+        },
+    }
+}
+
+// ---- tests ----
+
+// A host whose standard input is `rule`.
+fn rule_host(
+    env: &Env,
+    alloc: Allocator,
+    rule: []u8,
+    parses: fn(Allocator, []u8, []u8) bool,
+    journal: []u8,
+) Host {
+    Host { fs: env.fs(), alloc, stdin: rule, parses, journal }
+}
+
+// Runs `words` (the verb first) against `host`; the status, the output in `output`.
+fn call(host: &Host, words: [][]u8, output: &mut Output) !u8 {
+    let name = words.get(0) ?? return Err(testing.fail("no verb"))
+    let verb = verb_named(*name) ?? return Err(testing.fail("no such verb"))
+    var args = Args.init(host.alloc)
+    defer args.deinit()
+    if parse_words(verb, words.slice(1, words.len) ?? &[], &mut args)? is Some(_) {
+        return Ok(USAGE)
+    }
+    Ok(execute(host, verb, &args, output))
+}
+
+test "flags are read by the verb's table" (alloc: Allocator) {
+    let fix = verb_named("fix") ?? return Err(testing.fail("no fix"))
+    var args = Args.init(alloc)
+    defer args.deinit()
+    let words = ["src", "-e", "a => b", "--rule=r.charmi", "--dry-run"]
+    testing.expect(parse_words(fix, &words, &mut args)? is None)?
+    testing.expect(args.words.len() == 1 and args.has("dry-run"))?
+    testing.expect(
+        args.value("rewrite") == Some("a => b") and args.value("rule") == Some("r.charmi"),
+    )?
+    var bad = Args.init(alloc)
+    defer bad.deinit()
+    testing.expect(parse_words(fix, &["--frob"], &mut bad)? is Some(_))?
+}
+
+test "fix -e previews, writes as a transaction, and undo restores" (
+    env: &Env,
+    dir: TempDir,
+    alloc: Allocator,
+) {
+    defer let file = dir.join(alloc, "a.charmi")?
+    defer let journal = dir.join(alloc, "txn")?
+    env.fs().write_file(file.as_slice(), "let n = Counter.size(xs)\n")?
+    let host = Host { fs: env.fs(), alloc, parses: parses_always, journal: journal.as_slice() }
+    let rewrite = "Counter.size($c) => Counter.len($c)"
+    defer var preview = Output.init(alloc)
+    testing.expect(
+        call(&host, &["fix", file.as_slice(), "-e", rewrite, "--check"], &mut preview)? == FINDINGS,
+    )?
+    testing.expect(contains(preview.out.as_slice(), "+let n = Counter.len(xs)"))?
+    defer var wrote = Output.init(alloc)
+    testing.expect(call(&host, &["fix", file.as_slice(), "-e", rewrite], &mut wrote)? == ANSWERED)?
+    defer var text = List(u8).init(alloc)
+    _ = env.fs().read_into(file.as_slice(), &mut text)?
+    testing.expect_eq([]u8, "let n = Counter.len(xs)\n", text.as_slice())?
+    defer var undone = Output.init(alloc)
+    testing.expect(call(&host, &["undo"], &mut undone)? == ANSWERED)?
+    text.clear()
+    _ = env.fs().read_into(file.as_slice(), &mut text)?
+    testing.expect_eq([]u8, "let n = Counter.size(xs)\n", text.as_slice())?
+}
+
+// `charmi code fix --rule - MODE` on a file `import util.Counter`, the rule moving it on standard
+// input, with `parses` as the parse check; the call must answer 0.
+fn fix_moved_import(
+    env: &Env,
+    dir: &TempDir,
+    alloc: Allocator,
+    parses: fn(Allocator, []u8, []u8) bool,
+    mode: []u8,
+) !Output {
+    defer let file = dir.join(alloc, "a.charmi")?
+    env.fs().write_file(file.as_slice(), "import util.Counter\n")?
+    defer let journal = dir.join(alloc, "txn")?
+    let rule =
+        "pub const rules = [Rule { name: \"moved\", on: .Code(\"import util.Counter\"), action: .Rewrite, rewrite: \"import shapes.Counter\" }]"
+    let host = rule_host(env, alloc, rule, parses, journal.as_slice())
+    var out = Output.init(alloc)
+    match call(&host, &["fix", file.as_slice(), "--rule", "-", mode], &mut out) {
+        Ok(code) => if code == ANSWERED { return Ok(out) },
+        Err(e) => {
+            out.deinit()
+            return Err(e)
+        },
+    }
+    out.deinit()
+    Err(testing.fail("fix did not answer 0"))
+}
+
+test "fix --rule - reads the plugin from standard input" (
+    env: &Env,
+    dir: TempDir,
+    alloc: Allocator,
+) {
+    defer let out = fix_moved_import(env, &dir, alloc, parses_always, "--dry-run")?
+    testing.expect(contains(out.out.as_slice(), "+import shapes.Counter"))?
+    testing.expect(contains(out.err.as_slice(), "(moved 1)"))?
+}
+
+test "a rewrite whose result does not parse is skipped" (
+    env: &Env,
+    dir: TempDir,
+    alloc: Allocator,
+) {
+    defer let out = fix_moved_import(env, &dir, alloc, parses_never, "--check")?
+    testing.expect(contains(out.err.as_slice(), "would not parse"))?
+}
+
+test "outline lists declarations with their lines; --json gives records" (
+    env: &Env,
+    dir: TempDir,
+    alloc: Allocator,
+) {
+    defer let file = sample_file(
+        env,
+        &dir,
+        alloc,
+        "a.charmi",
+        "pub fn a() void {\n}\nfn b() void {}\n",
+    )?
+    let host = Host { fs: env.fs(), alloc, parses: parses_always }
+    defer var text = Output.init(alloc)
+    testing.expect(call(&host, &["outline", file.as_slice(), "--pub"], &mut text)? == ANSWERED)?
+    testing.expect(mem.ends_with(text.out.as_slice(), "\n  1-2 fn a\n"))?
+    defer var json = Output.init(alloc)
+    testing.expect(call(&host, &["outline", file.as_slice(), "--json"], &mut json)? == ANSWERED)?
+    let records = json.out.as_slice()
+    testing.expect(contains(records, "\"t\":\"decl\""))?
+    testing.expect(mem.ends_with(records, "{\"v\":1,\"t\":\"summary\",\"count\":2}\n"))?
+}
+
+test "a verb that needs api/ answers no semantic answer" (env: &Env, alloc: Allocator) {
+    let host = Host { fs: env.fs(), alloc, parses: parses_always }
+    defer var out = Output.init(alloc)
+    testing.expect(call(&host, &["hover", "a.charmi:1"], &mut out)? == NO_ANSWER)?
+    testing.expect(call(&host, &["hover"], &mut out)? == USAGE)?
+}

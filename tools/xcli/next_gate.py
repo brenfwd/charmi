@@ -207,8 +207,10 @@ def cmd_selfhost(argv: list[str]) -> int:
         backend = argv[1]
     elif argv:
         sys.exit(SELFHOST_USAGE)
-    if not os.access(STAGE0, os.X_OK):
-        print("x next selfhost: no build/next/charmc (run `./x next build`)", file=sys.stderr)
+    from xcli import next as xnext  # next imports this module: not at the top
+
+    if not xnext.current_binary():
+        print("x next selfhost: build/next/charmc could not be built (run `./x next build`)", file=sys.stderr)
         return 1
     os.makedirs(SELFHOST_DIR, exist_ok=True)
     compiler, built = STAGE0, []

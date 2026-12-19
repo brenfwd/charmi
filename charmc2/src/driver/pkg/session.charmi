@@ -1,0 +1,163 @@
+// driver.pkg.session: the shared setup of the package commands: where the project and the cache
+// are, the lock read, the graph resolved and the lock text a graph needs.
+//
+// Exports, each imported by name (`import driver.pkg.session.Session`): `Session`, `Synced`.
+
+import driver.pkg.args.Options
+import driver.pkg.fault.PkgError
+import driver.pkg.fetch.Fetcher
+import driver.pkg.fetch.Options as FetchOptions
+import driver.pkg.locate.Pin
+import driver.pkg.lockfile.render
+import driver.pkg.plan.Plan
+import driver.pkg.plan.pins_of
+import driver.pkg.plan.plan_of
+import driver.pkg.report.print_problems
+import driver.pkg.resolver.PkgResolver
+import driver.pkg.text.concat
+import project.graph.PackageGraph
+import project.graph.Resolver
+import project.load.join
+import project.lock.parse_lock
+import project.report.Reporter
+import project.resolve.resolve
+import source.anchor.Anchors
+import source.files.FileId
+import source.files.Files
+import source.loader.normalize
+
+const LOCK_FILE: []u8 = "charmi.lock"
+const ALLOW_HOSTS_VAR: []u8 = "CHARMI_ALLOW_HOSTS"
+const CACHE_DIR_VAR: []u8 = "XDG_CACHE_HOME"
+const CACHE_SUBDIR: []u8 = "charmi/pkg"
+const HOME_CACHE: []u8 = ".cache/charmi/pkg"
+const MANIFEST_FILE: []u8 = "charmi.toml"
+
+/// The graph of a project and the lock text it needs.
+pub const Synced = struct {
+    /// the lock a build of this graph needs, as the file's bytes
+    pub text: []u8,
+    pub plan: Plan,
+}
+
+/// A package command's view of the world: the project directory, its lock and the package cache.
+/// Everything it allocates lives in `arena`.
+pub const Session = struct {
+    env: &Env,
+    pub arena: Allocator,
+    pub root: []u8,
+    pub cache: []u8,
+    pub options: FetchOptions,
+
+    /// The session `o` asks for; `offline` and `verify` can be forced by the command.
+    pub fn open(env: &Env, arena: Allocator, o: &Options, options: FetchOptions) PkgError!Session {
+        let root = normalize(arena, o.dir ?? ".")?.leak()
+        let cache = o.cache ?? default_cache(env, arena)?
+        Ok(Session { env, arena, root, cache, options })
+    }
+
+    /// `charmi.lock` of the project.
+    pub fn lock_path(self: &Session) PkgError![]u8 {
+        Ok(join(self.arena, self.root, LOCK_FILE)?.leak())
+    }
+
+    /// The bytes of the lock file, or None when there is none.
+    pub fn read_lock(self: &Session) PkgError!?[]u8 {
+        let path = self.lock_path()?
+        if not self.env.fs().exists(path) { return Ok(None) }
+        Ok(Some(self.env.fs().read_file(self.arena, path)?.leak()))
+    }
+
+    /// The pins of the lock `text`, skipping the packages named in `skip`; `BadLock` when it does not read.
+    pub fn pins(self: &Session, text: []u8, skip: [][]u8) PkgError![]Pin {
+        var files = Files.init(self.arena, Anchors.init(self.arena))
+        defer files.deinit()
+        let file = files.add(LOCK_FILE, text)?
+        var rep = Reporter.init(self.arena, file)
+        let parsed = parse_lock(self.arena, text, &mut rep)
+        let buf = rep.finish()
+        let lock = match parsed {
+            Ok(l) => l,
+            Err(_) => {
+                buf.deinit()
+                return Err(.BadLock)
+            },
+        }
+        defer lock.deinit()
+        let broken = buf.error_count() > 0
+        let _ = print_problems(self.env, self.arena, &files, buf)?
+        if broken { return Err(.BadLock) }
+        Ok(pins_of(self.arena, &lock, skip)?)
+    }
+
+    /// Resolves the project's dependencies against the cache and builds the lock they need.  `None`
+    /// (with the problems printed) when the graph has errors.
+    pub fn sync(self: &Session, pins: []Pin) PkgError!?Synced {
+        let fetcher = Fetcher.init(self.env, self.arena, self.cache, self.options)?
+        defer fetcher.deinit()
+        var files = Files.init(self.arena, Anchors.init(self.arena))
+        defer files.deinit()
+        let file = files.add(MANIFEST_FILE, "")?
+        let resolver = PkgResolver {
+            env: self.env,
+            fetcher: &fetcher,
+            pins,
+            file,
+            arena: self.arena,
+            toolchain_root: None,
+        }
+        let Some(graph) = self.graph_of(&resolver, &files, file)? else { return Ok(None) }
+        defer graph.deinit()
+        let plan = plan_of(self.env, self.arena, &fetcher, pins, &graph, self.root)?
+        var text = List(u8).init(self.arena)
+        errdefer text.deinit()
+        render(self.arena, plan.entries, &mut text)?
+        Ok(Some(Synced { text: text.leak(), plan }))
+    }
+
+    // The resolved graph, printing its problems; None when it has errors.
+    fn graph_of(
+        self: &Session,
+        resolver: &PkgResolver,
+        files: &Files,
+        file: FileId,
+    ) PkgError!?PackageGraph {
+        var rep = Reporter.init(self.arena, file)
+        let allow = self.env.vars().get(ALLOW_HOSTS_VAR) ?? ""
+        let resolved = resolve(self.arena, dyn Resolver(resolver), self.root, allow, &mut rep)
+        let buf = rep.finish()
+        let broken = buf.error_count() > 0
+        let graph = match resolved {
+            Ok(g) => g,
+            Err(e) => {
+                buf.deinit()
+                return Err(PkgError.Stopped)
+            },
+        }
+        let printed = print_problems(self.env, self.arena, files, buf)
+        if printed is Err(_) or broken {
+            if graph is Some(g) { g.deinit() }
+            return if broken { Ok(None) } else { Err(PkgError.Stopped) }
+        }
+        Ok(graph)
+    }
+
+    /// Writes `text` as the lock, through a temporary file renamed over it.
+    pub fn write_lock(self: &Session, text: []u8) PkgError!void {
+        let path = self.lock_path()?
+        let tmp = concat(self.arena, &[path, ".tmp"])?
+        self.env.fs().write_file(tmp, text)?
+        self.env.fs().rename(tmp, path)?
+        Ok()
+    }
+}
+
+// `$XDG_CACHE_HOME/charmi/pkg`, else `$HOME/.cache/charmi/pkg`.
+fn default_cache(env: &Env, arena: Allocator) PkgError![]u8 {
+    let vars = env.vars()
+    if vars.get(CACHE_DIR_VAR) is Some(base) and base.len > 0 {
+        return Ok(join(arena, base, CACHE_SUBDIR)?.leak())
+    }
+    let home = vars.get("HOME") ?? return Err(.BadArgument)
+    Ok(join(arena, home, HOME_CACHE)?.leak())
+}

@@ -1,46 +1,24 @@
 # driver/pkg/: obtaining packages
 
-Layer 8.  Depends on: `base`, `source`, `diag`, `project`, `jobs`.  Milestone 6.
-Behaviour: section 7.6 of the specification and the package chapter of `docs/`.
+Layer 8.  Depends on: `base`, `source`, `diag`, `project`, `jobs`.  Behaviour: `docs/tooling.md` (`charmi pkg`),
+section 7.6 of the specification.
 
-`project/` defines what a package graph *is* and selects versions as a pure function.  This directory performs
-the effects around it.
+Done: git fetch through bare mirrors into the package cache (verified before anything is written), the lock
+written through `lockfile`, `--locked` / `--offline` / `--verify` / `--dry-run`, vendoring, `tree`, `add`, `remove`,
+and the tar reader and the security checks (`tar_test`, `store_test`, `fetch_test`, `commands_test`).
 
-## Owns
+## Left
 
-- The commands the documentation lists for packages: adding and removing dependencies, fetching, updating,
-  vendoring, listing the tree, verifying.
-- **Fetching** from the sources the specification allows (git repositories by tag, revision or branch; local
-  paths; the registry form if one is documented), into the package cache; subdirectory packages; submodules as
-  specified.
-- **Integrity**: content hashes in the lock; a fetched tree that does not match is an error; the allowed-hosts
-  and offline settings; size limits.
-- **The lock file**: written through `project.Lock`; `--locked` and `--offline` semantics.
-- **Auditing** hooks: licences and the unsafe audit of dependencies as the documentation describes
-  (`audit/` does the analysis; this directory supplies the package set).
-- Network access uses the standard library's client with the platform's certificate store as the
-  documentation says; nothing here implements a protocol or cryptography itself.
-
-## Invariants
-
-- With a lock file and a filled package cache, no command touches the network.
-- The same lock gives the same package cache contents on every machine (content-addressed).
-
-## Acceptance
-
-- The package command suites of the test inventory, which run against local git repositories and need no
-  external network.
-- Failure tests: a tampered package, a moved tag, an unreachable host with and without `--offline`, a
-  dependency cycle, a version conflict, each with the documented diagnostic.
-
-## Handed over by `project/` (it has no fetched data; these need commits, hashes or directory listings)
-
-- A pinned git entry's `version` adds a selection requirement.
-- Tag aliases are canonicalised before comparison (the alias table is `targets.triple`).
-- The diagnostic for a locked commit that no longer matches (the lock family's last code), and writing a lock
-  from a resolved graph (commit and content hash come from the fetch).
-- A dependency name that clashes with a source-root directory is the duplicate-name diagnostic (needs the
-  directory listing).
-- `rev`, `tag` or `branch` on a path dependency has its own message, not "unknown key".
-- The lock's `rev` and `branch` fields are kept and written when present; the documentation does not describe
-  them yet: document them or drop them.
+- `charmi pkg add REPO` without a version: pick the newest tag (now `REPO@VERSION` or `--tag` is required).
+- The reference kind of a dependency (`rev` against `tag` against `branch`) is guessed in that order from the name;
+  `project.graph.Resolver` does not pass it, so a `rev` spelled like an existing tag resolves as the tag.
+- Handed over by `project/`: a pinned git entry's `version` as a requirement; tag aliases canonicalised with
+  `targets.triple`; the diagnostic for a locked commit that no longer matches (the lock family's last code, now an
+  error line); a dependency name that clashes with a source-root directory; `rev`, `tag` or `branch` on a path
+  dependency has its own message; the lock's `rev` and `branch` fields are written, the documentation does not
+  describe them yet.
+- The build commands (`check`, `build`, `run`, `test`) reading git dependencies from the lock, the package cache and
+  `vendor/` (`driver/build`'s resolver answers path dependencies only).
+- Toolchain packages record no `toolchain = ".."` identity in the lock yet; `toolchain_root` is not set.
+- Licence and `unsafe` audit hooks over the package set; submodules are refused, not supported.
+- Windows and macOS file modes (the cache is written with POSIX modes).

@@ -25,6 +25,7 @@ Every module of `std/`.  A name is imported as `import std.NAME` (`import std.fs
 | `std.units` | SI units of measure (`Meters`, `Seconds`, ...) as distinct `f64` types |
 | `std.uuid` | RFC 9562 UUIDs |
 | `std.base64` | RFC 4648 base64 |
+| `std.diff` | line differences between two texts, written as a unified diff |
 | `std.toml` | TOML text: `toml.get` on a flat config, and a parser |
 | `std.ct` | constant-time helpers for `distinct(.secret)` types |
 | `std.meta` | code values and reflection helpers for macros; `ast`, `text`, `annotation`, `build`, `keypath`, `list` |
