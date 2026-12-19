@@ -1,4 +1,4 @@
-/* Bound by `charmc bindgen --pub` into
+/* Bound by `charmi bindgen --pub` into
    vendor/src/geo/point.charmi, a path dependency of the package;
    tests/unit/test_bindgen.py checks it is up to date.  A header is
    bound once per program: two bindings of a function conflict (F0105). */

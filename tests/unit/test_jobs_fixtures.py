@@ -1,7 +1,7 @@
-"""charmc2/src/jobs/fixtures/checks: what jobs refuses, at compile time or by stopping the process.
+"""compiler/src/jobs/fixtures/checks: what jobs refuses, at compile time or by stopping the process.
 
 Each fixture is a module of the `jobs` directory, copied with `base` and `jobs` into a scratch package.
-`// expect-error: CODE` wants that error from `charmc test --no-run`, `// expect: ok` a clean build, and
+`// expect-error: CODE` wants that error from `charmi test --no-run`, `// expect: ok` a clean build, and
 `// expect-fatal: TEXT` a test run that fails with TEXT.  A scope's job may borrow what outlives the
 `scope` call but not a local of its body (B0101); a future's job owns what it captures (C0005); a scope
 whose job waits for the scope stops the process."""
@@ -16,11 +16,11 @@ import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PACKAGE = os.path.join(ROOT, "charmc2")
+PACKAGE = os.path.join(ROOT, "compiler")
 FIXTURES = os.path.join(PACKAGE, "src", "jobs", "fixtures", "checks")
 CHARMC = os.environ.get("CHARMC", "/home/bforward/source/cp-next/build/bin/charmc")
 EXPECT = re.compile(r"^// expect(-error|-fatal)?: (.+)$", re.MULTILINE)
-# The directories the fixtures compile against: `jobs` and what it imports (charmc2/tests/layers.tsv).
+# The directories the fixtures compile against: `jobs` and what it imports (compiler/tests/layers.tsv).
 DIRS = ("base", "jobs")
 
 

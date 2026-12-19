@@ -58,7 +58,7 @@ COMPONENTS = [
     "webassemblycodegen", "webassemblydesc", "webassemblyinfo",
 ]
 
-# libclang (`charmc bindgen`, charmc/src/tools/bindgen/clang.charmi) is linked statically: a static executable has no
+# libclang (`charmi bindgen`, charmc/src/tools/bindgen/clang.charmi) is linked statically: a static executable has no
 # `dlopen`.  Its archives are the entry's `libclang*.a`, grouped (they reference each other), over every
 # LLVM component (clang's front end reaches far beyond std.llvm's).  The linker takes only the members referenced.
 CLANG_ARCHIVES = "libclang*.a"

@@ -28,7 +28,7 @@ TEST_BUG = "TEST BUG"
 SKIP = "SKIP"
 # The default compiler: HEAD's charmc from the bootstrap chain.
 
-# Error codes reported only after code generation (`charmc check` stops
+# Error codes reported only after code generation (`charmi check` stops
 # before it): a reject test expecting one is built instead.
 BACKEND_CODES = ("P0202", "F0201")
 

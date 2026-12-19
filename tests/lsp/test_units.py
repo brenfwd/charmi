@@ -1,9 +1,9 @@
 """Protocol-level tests of the language server's building blocks: UTF-16
 positions and line terminators, framing, the analysis pipeline (same
-diagnostics as ``charmc check``), the index (through hover, definition,
+diagnostics as ``charmi check``), the index (through hover, definition,
 references and semantic tokens) and the hovers of operators and generics.
 
-These used to call the Python server in-process; they now drive ``charmc lsp``
+These used to call the Python server in-process; they now drive ``charmi lsp``
 over real JSON-RPC."""
 
 from __future__ import annotations
@@ -190,7 +190,7 @@ class FramingTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# The corpus: same diagnostics as `charmc check`, and an index that links
+# The corpus: same diagnostics as `charmi check`, and an index that links
 # every identifier to a definition with the same name
 
 
@@ -221,7 +221,7 @@ MAX_DEFINITIONS = 40  # definition requests per file
 
 def corpus_file_results(path: str) -> tuple[object, object]:
     """One corpus file (in a worker process, tests/procs.py): ((got, want)
-    diagnostics, the server's vs `charmc check`'s, as (code, line, column)),
+    diagnostics, the server's vs `charmi check`'s, as (code, line, column)),
     and the index failures (a list of messages); each the exception it
     raised instead if it raised."""
     try:
@@ -246,7 +246,7 @@ def corpus_file_results(path: str) -> tuple[object, object]:
                 got.append((real, check_code(x), x["range"]["start"]["line"] + 1,
                             x["range"]["start"]["character"] + 1))
         got.sort()
-        # `charmc check FILE` makes FILE the entry; the server checks `main`
+        # `charmi check FILE` makes FILE the entry; the server checks `main`
         # only in the package's entry module, so T0501 is not expected
         # of a package's other modules.
         entry = is_entry_module(path)
@@ -330,7 +330,7 @@ class PipelineCorpusTest(unittest.TestCase):
 
     def test_same_diagnostics_as_charmc_check(self):
         """For every corpus file, the published diagnostics are exactly those
-        of `charmc check` of the file (same codes, lines and columns)."""
+        of `charmi check` of the file (same codes, lines and columns)."""
         self.assertTrue(corpus())
         for path, (diag_part, _index_part) in corpus_results():
             with self.subTest(path=os.path.relpath(path, ROOT)):
@@ -388,7 +388,7 @@ class PipelineTest(ServerTest):
 
     def test_recursion_is_the_fourth_cir_checker(self):
         # P0201 comes from the call graph after
-        # the other CIR checkers, as in `charmc check`; recursion through
+        # the other CIR checkers, as in `charmi check`; recursion through
         # an `@recursive` function is accepted, and P0202 (after codegen) is
         # never published.
         text = ("fn f(n: u32) u32 {\n"

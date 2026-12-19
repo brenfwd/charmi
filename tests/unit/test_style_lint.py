@@ -259,7 +259,7 @@ def compiler() -> str:
     return preflight.find_cached_compiler(ROOT)[0]
 
 
-# rule -> (offending function, clean function); the plugin's rules, each checked with `charmc fmt --rule`.
+# rule -> (offending function, clean function); the plugin's rules, each checked with `charmi fmt --rule`.
 PLUGIN_CASES = {
     "c1-new": ("pub fn new() P { P {} }", "pub fn init() P { P {} }"),
     "c3-create": ("pub fn create(a: Allocator) P { P {} }", "pub fn init(a: Allocator) P { P {} }"),

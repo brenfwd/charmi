@@ -1,0 +1,125 @@
+// driver.build.starts: the files `charmi test` starts from, and the source root they live in.
+//
+// Exports, each imported by name (`import driver.build.starts.source_root`): `source_root`, `test_files`.
+//
+// `charmi test PATH` takes a file, or a directory whose `.charmi` files (not those of its
+// subdirectories) are the modules under test.  The files sit in the package's source root: the
+// nearest `src` directory above them, so that `import base.id.Id` of a file in `src/base` finds
+// `src/base/id.charmi`; a file outside any `src` is its own directory's root, as for `build`.
+
+import base.stop.Stop
+import driver.build.paths.dir_of
+import std.fs.FileKind
+import std.fs.TempDir
+import std.heap
+import std.mem
+import std.testing
+
+/// The directory below which `path`'s imports are looked up: the first `src` directory the path runs
+/// through, else the path's own directory.
+pub fn source_root(path: []u8) []u8 {
+    var at: usize = 0
+    var found: ?usize = None
+    while at < path.len {
+        let rest = path.slice(at, path.len) ?? break
+        let end = mem.index_of(u8, rest, b'/') ?? break
+        let part = rest.slice(0, end) ?? break
+        if part == "src" {
+            found = Some(at + end)
+            break
+        }
+        at += end + 1
+    }
+    if found is Some(end) { return path.slice(0, end) ?? dir_of(path) }
+    dir_of(path)
+}
+
+/// The `.charmi` files to test for `path`, sorted by name: the file itself, or a directory's.  Their
+/// texts live in `arena`.
+pub fn test_files(env: &Env, arena: Allocator, path: []u8, out: &mut List([]u8)) Stop!void {
+    let fs = env.fs()
+    let is_dir = match fs.stat(path) {
+        Ok(found) => found.kind().is(FileKind.Dir),
+        Err(_) => false,
+    }
+    if not is_dir {
+        out.push(path)?
+        return Ok()
+    }
+    var dir = fs.read_dir(path).ok() ?? return Err(.Unimplemented)
+    // `src/base/` and `src/base` name one directory and must give one path per file: a module's
+    // identity is its path, and `src/base//ctx.charmi` beside the `src/base/ctx.charmi` an import
+    // reaches would be a second module with types of its own.
+    let parent = if path.len > 1 and mem.ends_with(u8, path, "/") {
+        path[..(path.len - 1)]
+    } else {
+        path
+    }
+    defer _ = dir.close()
+    loop {
+        let next = dir.next().ok() ?? break
+        let entry = next ?? break
+        if not entry.kind().is(FileKind.File) or not mem.ends_with(u8, entry.name(), ".charmi") {
+            continue
+        }
+        var full = List(u8).init(arena)
+        errdefer full.deinit()
+        full.extend_from_slice(parent)?
+        full.push(b'/')?
+        full.extend_from_slice(entry.name())?
+        out.push(full.leak())?
+    }
+    sort_names(out.as_mut_slice())
+    Ok()
+}
+
+// Orders `names` by bytes (insertion sort: a directory has few files).
+pub(package) fn sort_names(names: []mut []u8) void {
+    for i in 1..names.len {
+        var at = i
+        while at > 0 and mem.compare(u8, names[at], names[at - 1]) == .Less {
+            let held = names[at]
+            names[at] = names[at - 1]
+            names[at - 1] = held
+            at -= 1
+        }
+    }
+}
+
+test "the source root is the src directory a path runs through" {
+    testing.expect_eq([]u8, "a/src", source_root("a/src/base/id.charmi"))?
+    testing.expect_eq([]u8, "./src", source_root("./src/main.charmi"))?
+    testing.expect_eq([]u8, "a/b", source_root("a/b/c.charmi"))?
+    testing.expect_eq([]u8, ".", source_root("c.charmi"))?
+    testing.expect_eq([]u8, "x/src", source_root("x/src/src/c.charmi"))?
+}
+
+test "a directory with a trailing slash lists the paths it lists without one" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    defer let sub = dir.join(alloc, "base")?
+    env.fs().create_dir_all(sub.as_slice())?
+    defer let file = dir.join(alloc, "base/ctx.charmi")?
+    env.fs().write_file(file.as_slice(), "")?
+    defer var arena = heap.Arena.init(alloc)?
+    defer var plain = List([]u8).init(alloc)
+    test_files(env, arena.allocator(), sub.as_slice(), &mut plain)?
+    defer var slashed_path = List(u8).init(alloc)
+    slashed_path.extend_from_slice(sub.as_slice())?
+    slashed_path.push(b'/')?
+    defer var slashed = List([]u8).init(alloc)
+    test_files(env, arena.allocator(), slashed_path.as_slice(), &mut slashed)?
+    testing.expect_eq(1usize, slashed.len())?
+    testing.expect_eq(
+        []u8,
+        file.as_slice(),
+        *(slashed.get(0) ?? return Err(testing.fail("no file"))),
+    )?
+    testing.expect_eq(
+        []u8,
+        file.as_slice(),
+        *(plain.get(0) ?? return Err(testing.fail("no file"))),
+    )?
+}

@@ -30,7 +30,7 @@ class ServerError(Exception):
 
 
 class Server:
-    """A `charmc lsp` process spoken to over stdio; one per invocation."""
+    """A `charmi lsp` process spoken to over stdio; one per invocation."""
 
     def __init__(self, compiler: str, top: str, root: str, diagnostics_delay_ms: int = NO_DIAGNOSTICS):
         env = dict(os.environ, CHARMI_STDLIB=os.path.join(top, "std"))

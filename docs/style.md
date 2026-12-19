@@ -1,6 +1,6 @@
 # Charmi style
 
-This is the one canonical layout of Charmi source, the layout `charmc fmt`
+This is the one canonical layout of Charmi source, the layout `charmi fmt`
 writes. There are no options and no
 configuration files: every Charmi file in the one style is easier to read,
 review and diff than a dozen house styles, and nobody has to agree on
@@ -8,18 +8,18 @@ settings. The formatter is syntax only (lexer and parser): it never changes
 what a program means, keeps every comment, and refuses a file that does not
 parse.
 
-The examples below are `charmc fmt` output:
+The examples below are `charmi fmt` output:
 each block marked "before" formats to the block that follows it, and every
 other block is already formatted.
 
 ## Running it
 
 ```
-charmc fmt FILE...           # format in place (an unchanged file is not touched)
-charmc fmt DIR               # every .charmi file below DIR
-charmc fmt                   # the package around the current directory: [source] roots and tests/
-charmc fmt -                 # stdin to stdout
-charmc fmt --check DIR       # write nothing; print a diff per file that would change; exit 1 if any
+charmi fmt FILE...           # format in place (an unchanged file is not touched)
+charmi fmt DIR               # every .charmi file below DIR
+charmi fmt                   # the package around the current directory: [source] roots and tests/
+charmi fmt -                 # stdin to stdout
+charmi fmt --check DIR       # write nothing; print a diff per file that would change; exit 1 if any
 ```
 
 `--error-format=human|short` renders the syntax errors of a file that does not
@@ -366,19 +366,19 @@ and where own-line comments are.
 ## Lints
 
 Layout is the formatter's; the rest of the style is lints, never docs alone.  charmc's built-in rules
-(`charmc fmt --list` lists them) are reported by `charmc fmt`, `charmc check` (warning X0102, error X0101 under
+(`charmi fmt --list` lists them) are reported by `charmi fmt`, `charmi check` (warning X0102, error X0101 under
 `forbid`) and the editor, in every package (a directory with a `charmi.toml`); code outside a package is not linted.
 Groups as clippy's: `correctness`, `style` and `complexity` are on, `pedantic` and `restriction` opt in
 (`[fmt] groups = ["pedantic"]`, or a group or a rule by name in `[lints]`: `needless-return = "allow"`,
 `heap-page = "forbid"`, `compound-assign = "fix"`).  `charmi code fix` (and the editor's quick fix) applies every
-rule marked "fix"; a rule set to `"fix"` is applied by every `charmc fmt`.  The manifest's `[lints] max_file_lines`
+rule marked "fix"; a rule set to `"fix"` is applied by every `charmi fmt`.  The manifest's `[lints] max_file_lines`
 (X0103) and `[audit] deny_unsafe` are checked on every compile; docs/tooling.md "Lint levels" has the settings.
 
 | Rule | Group | Fix | Rule it enforces |
 |---|---|---|---|
 | `self-assign`, `option-release`, `sort-with` | correctness | fix | idioms E5, I5 |
 | `compound-assign`, `bool-compare`, `needless-return`, `collapsible-else-if`, `empty-else`, `unused-import`, `needless-parens`, `explicit-array-length`, `let-and-return`, `ok-unit`, `errdefer-discard`, `abort-for-fatal`, `lent-env` | style | fix | idioms N1, A2, E5 |
-| `unformatted` | style | -- (`charmc fmt` rewrites the file) | this page |
+| `unformatted` | style | -- (`charmi fmt` rewrites the file) | this page |
 | `naming-verbs` | style | -- | C1-C3, D1-D2 below |
 | `needless-bool`, `manual-unwrap-or`, `single-arm-match`, `manual-try`, `manual-range-loop` | complexity | fix | idioms O1, O5, E3, I2 |
 | `too-long-fn` (60 lines), `cognitive-complexity` (25) | complexity | -- | split into helpers |
@@ -392,7 +392,7 @@ A rule with no fix needs a person's decision (a name, a sentence, a split); its 
 
 ## Naming in the standard library
 
-`charmc fmt` fixes the layout; these rules fix the names, so that an API can
+`charmi fmt` fixes the layout; these rules fix the names, so that an API can
 be guessed before it is looked up.  They bind `std/` and are the default for
 packages.  The rules are numbered (C1, A2, ...): `tools/std-renames.tsv` and
 the style lint (`./x style-lint`: `tools/lint-plugin/rules.charmi` and `tools/style_lint.py`) cite them.

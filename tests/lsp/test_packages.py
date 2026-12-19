@@ -320,7 +320,7 @@ class EmbedPackageTest(unittest.TestCase):
         diags = self.c.open(self.uri("src/lib/m.charmi"), self.texts["src/lib/m.charmi"])
         self.assertEqual([(d["code"], d["range"]["start"]["line"]) for d in diags], [("C0201", 3)], diags)
         self.assertIn("leaves the package", diags[0]["message"])
-        # The same (code, span) as `charmc check` of the package's entry.
+        # The same (code, span) as `charmi check` of the package's entry.
         cd = charmc_check(os.path.join(self.tmp, "src/main.charmi"), cwd=self.tmp)
         mine = [(code, line - 1, col - 1) for (p, line, col, sev, code, _m) in cd
                 if p.endswith("m.charmi") and sev in ("error", "warning")]
@@ -362,7 +362,7 @@ class EmbedPackageTest(unittest.TestCase):
         self.assertEqual(watchers, [{"globPattern": {"baseUri": self.uri("src/data"), "pattern": "t.txt"}}])
         self.c.open(other, self.texts["src/other.charmi"])
         # An open document of the embedded file whose text differs from the
-        # disk: the embedding is read from disk, as `charmc check` would.
+        # disk: the embedding is read from disk, as `charmi check` would.
         data_uri = self.uri("src/data/t.txt")
         self.c.notify("textDocument/didOpen", {"textDocument": {"uri": data_uri, "languageId": "plaintext",
                                                                 "version": 1, "text": "abcdef"}})

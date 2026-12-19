@@ -1,7 +1,7 @@
 """Before/after pairs through `charmi code fix`: a linear struct holding a
 `Map` of linear values gets its `deinit` generated (drained) and its `defer` added in one fix, a
 value live at an early `?` return, at a `break` and in a loop body gets `defer`; the fixed file
-then passes `charmc check`."""
+then passes `charmi check`."""
 
 from __future__ import annotations
 

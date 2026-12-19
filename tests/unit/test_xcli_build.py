@@ -188,7 +188,7 @@ class CharmcModuleTestsTests(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), unittest.mock.patch.dict(os.environ, {"CHARMI_X_DRY_RUN": "1"}):
             self.assertEqual(build.cmd_test(["charmc/src/frontend/lexer.charmi"]), 0)
-        self.assertEqual(out.getvalue().strip(), "charmc test charmc/src/frontend/lexer.charmi <llvm link words>")
+        self.assertEqual(out.getvalue().strip(), "charmi test charmc/src/frontend/lexer.charmi <llvm link words>")
 
     def test_other_arguments_keep_their_routing(self):
         for argv in ([], ["std/list.charmi"], ["charmc/src/frontend/lexer.charmi", "-k"], ["test_xcli_build"]):
@@ -203,7 +203,7 @@ class StdModuleTestsTests(unittest.TestCase):
         return out.getvalue().strip()
 
     def test_dotted_and_file_forms_run_the_modules_test_blocks_nested_ones_too(self):
-        self.assertEqual(self.dry_run("std.os.sigcap", "std/str.charmi"), "charmc test std/os/sigcap.charmi std/str.charmi")
+        self.assertEqual(self.dry_run("std.os.sigcap", "std/str.charmi"), "charmi test std/os/sigcap.charmi std/str.charmi")
 
     def test_an_unknown_module_is_one_error_line_with_the_closest_names(self):
         err = io.StringIO()
@@ -226,7 +226,7 @@ class StdModuleTestsTests(unittest.TestCase):
 
     def test_pkg_targets_name_package_test_blocks_by_path_or_module(self):
         self.assertEqual(self.dry_run("pkg/web/src/tailscale.charmi", "pkg.web.tailscale", "pkg/web/", "pkg.web"),
-                         "charmc test pkg/web/src/tailscale.charmi pkg/web/src/tailscale.charmi pkg/web pkg/web")
+                         "charmi test pkg/web/src/tailscale.charmi pkg/web/src/tailscale.charmi pkg/web pkg/web")
         self.assertEqual(build.target_kind("pkg.web.tailscale"), build.KIND_PKG)
         self.assertEqual(build.target_kind("pkg/web"), build.KIND_PKG)
 
@@ -316,8 +316,8 @@ class MixedTargetsTests(unittest.TestCase):
         with contextlib.redirect_stdout(out), unittest.mock.patch.dict(os.environ, {"CHARMI_X_DRY_RUN": "1"}):
             self.assertEqual(build.cmd_test(["std.str", "tests.unit.test_xcli_build", "charmc/src/frontend/lexer.charmi"]), 0)
         self.assertEqual(out.getvalue().splitlines(),
-                         ["charmc test std/str.charmi", "unittest tests.unit.test_xcli_build",
-                          "charmc test charmc/src/frontend/lexer.charmi <llvm link words>"])
+                         ["charmi test std/str.charmi", "unittest tests.unit.test_xcli_build",
+                          "charmi test charmc/src/frontend/lexer.charmi <llvm link words>"])
 
     def run_mixed(self, codes: list[int]):
         out = io.StringIO()

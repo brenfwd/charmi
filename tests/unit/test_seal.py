@@ -1,5 +1,5 @@
 """Sealed binaries, rung 1: `env.seal()` installs a seccomp allowlist derived from the call
-graph, `charmc build --seal-report` prints it, and F0205 refuses a sealing program that reaches a C function no table
+graph, `charmi build --seal-report` prints it, and F0205 refuses a sealing program that reaches a C function no table
 knows.  Linux only (elsewhere the seal is a no-op)."""
 
 from __future__ import annotations

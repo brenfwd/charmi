@@ -13,7 +13,7 @@ import { createVscodeMock, EventEmitter, fakeDocument, type MockState } from "./
 
 const ROOT = path.resolve(import.meta.dir, "..", "..");
 const REPO = path.resolve(ROOT, "..", "..");
-const crash = "echo 'error: charmc lsp failed to start' >&2; exit 1";
+const crash = "echo 'error: charmi lsp failed to start' >&2; exit 1";
 const script = `${process.env.CLOSE_STDIN ? "exec 0<&-; " : ""}sleep 0.3; ${crash}`;
 const state: MockState = {
   settings: { "charmi.server.command": "/bin/sh", "charmi.server.args": ["-c", script], "charmi.server.cwd": REPO },
@@ -43,7 +43,7 @@ const ext = require(path.join(ROOT, "dist", "extension.js"));
 await ext.activate({ subscriptions: [] });
 // until the failure and the server stderr are both in the output (a hang is stopped by the caller's timeout)
 const reported = (t: string) => state.output.some((l: string) => l.includes(t));
-while (!(reported("failed to start: the server exited during startup") && reported("error: charmc lsp failed to start"))) {
+while (!(reported("failed to start: the server exited during startup") && reported("error: charmi lsp failed to start"))) {
   await new Promise((r) => setTimeout(r, 25));
 }
 await ext.deactivate();

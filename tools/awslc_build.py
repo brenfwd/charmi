@@ -74,7 +74,7 @@ TARBALL_SHA256 = _PIN["sha256"]
 TRIPLE = ob.TRIPLE
 PROCESSOR = {"x86_64": "x86_64", "aarch64": "aarch64"}
 # The target of an entry built with the system compiler and C library, for programs linked dynamically
-# (`charmc run`, `charmc test` without `--static`): charmc links `<cache>/awslc-*-host-*/lib`.
+# (`charmi run`, `charmi test` without `--static`): charmc links `<cache>/awslc-*-host-*/lib`.
 HOST = "host"
 # The wasm32-wasi entry: built against LLVM-libc for wasm32 (`tools/llvm_libc_wasm_build.py`).
 WASM32 = "wasm32"

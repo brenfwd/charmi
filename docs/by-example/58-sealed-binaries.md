@@ -35,10 +35,10 @@ $ charmi run 58-sealed-binaries.charmi
 321
 ```
 
-`charmc build --seal-report` prints the policy, so it can be reviewed and checked in as a golden:
+`charmi build --seal-report` prints the policy, so it can be reviewed and checked in as a golden:
 
 ```
-$ charmc build --seal-report 58-sealed-binaries.charmi
+$ charmi build --seal-report 58-sealed-binaries.charmi
 seal: x86_64-linux, env.seal() is reached
   allowed (23): brk clock_getres clock_gettime exit exit_group futex getpid getrandom gettid madvise mmap mprotect mremap munmap restart_syscall rt_sigaction rt_sigprocmask rt_sigreturn sched_yield seccomp sigaltstack tgkill write
   denied, among others: accept4 bind clone clone3 connect execve execveat fork kill listen mkdirat open openat renameat2 socket unlinkat vfork

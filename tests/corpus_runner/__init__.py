@@ -7,18 +7,18 @@ Test kinds:
   ``// expect-exit: N`` (default 0).
 * ``tests/reject/**/*.charmi``: must fail to compile with exactly the listed
   errors, ``// expect-error: CODE at line N`` (one line per error).  The set of
-  distinct (file, code, line) triples reported by ``charmc check
+  distinct (file, code, line) triples reported by ``charmi check
   --error-format=short`` must equal the expected set.
   Offending lines carry a trailing ``// <- CODE`` marker; markers and
   ``expect-error`` lines must agree or the test is reported as a TEST BUG
 .  A reject test expecting an error only the back end
   reports (``BACKEND_CODES``: P0202, the stack bound checked after LLVM
-  codegen) is compiled with ``charmc build`` to a temporary executable
+  codegen) is compiled with ``charmi build`` to a temporary executable
   instead.
 * Package tests: a directory below ``tests/run``
   or ``tests/reject`` that contains ``charmi.toml`` is *one* test, a
   package (spec 7.6): the compiler runs in that directory without FILE
-  (``charmc build`` / ``check``), so it builds the package's entry module
+  (``charmi build`` / ``check``), so it builds the package's entry module
   (``src/main.charmi``, or ``[package] main`` in the first of ``[source]
   roots``).  Every ``.charmi`` file in that directory tree belongs to the
   test, never a test of its own.  The ``expect-*`` directives go in the
@@ -38,7 +38,7 @@ Test kinds:
   std edits above it move no test; ``at line N in <std>/FILE`` only for a line
   outside every function.  tests/anchor_std_expectations.py rewrites pinned ones.
 * ``// expect-message: CODE at line N [in FILE]: TEXT`` (run and reject tests)
-  checks wording: once the case passes, ``charmc check`` (``build`` when a backend
+  checks wording: once the case passes, ``charmi check`` (``build`` when a backend
   error is expected) renders the diagnostics in the human format and TEXT must be a substring of the
   diagnostic that has CODE at that line: its message, a label, a note or the help.  Several per case
   are allowed; each needs a matching ``expect-error`` / ``expect-warning`` line.  Keep a line's place
@@ -48,8 +48,8 @@ Test kinds:
   directive is a TEST BUG); other files are helper modules that tests
   import (``tests/run/shared/helper.charmi``), never tests of their own.
 * ``tests/test/**/*.charmi``: `test` blocks,
-  run with ``charmc test FILE --error-format=short`` (a package directory
-  below ``tests/test``: ``charmc test`` in that directory, its directives
+  run with ``charmi test FILE --error-format=short`` (a package directory
+  below ``tests/test``: ``charmi test`` in that directory, its directives
   in ``src/main.charmi``); the report on stdout must equal the ``//
   expect-output:`` block exactly and the exit status ``// expect-exit:``
   (default 0); warnings are matched as for run tests.  ``--variants``

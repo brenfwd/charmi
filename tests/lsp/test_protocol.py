@@ -30,7 +30,7 @@ class ProtocolTest(unittest.TestCase):
     def test_initialize_advertises_implemented_capabilities(self):
         result = self.c.initialize()
         caps = result["capabilities"]
-        # `charmc lsp`.
+        # `charmi lsp`.
         self.assertEqual(result["serverInfo"]["name"], "charmc-lsp")
         self.assertEqual(result["serverInfo"]["version"], "0.1.0")
         self.assertEqual(caps["positionEncoding"], "utf-16")
@@ -181,7 +181,7 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(self.c.wait_exit(), 1)
 
     def test_launch_from_another_directory(self):
-        """`charmc lsp --stdio` works from any cwd."""
+        """`charmi lsp --stdio` works from any cwd."""
         self.c.close()
         self.c = LspClient(argv=server_argv() + ["--stdio"], cwd=tempfile.gettempdir())
         self.c.initialize()

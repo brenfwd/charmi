@@ -1,5 +1,5 @@
 /* Review regressions of the bindgen: shapes common in real
-   headers that once generated bindings failing `charmc check`, linking
+   headers that once generated bindings failing `charmi check`, linking
    the wrong symbol, or crashing bindgen. */
 
 /* A struct reached through its own typedef, and a callback typedef naming

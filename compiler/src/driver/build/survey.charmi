@@ -1,0 +1,181 @@
+// driver.build.survey: every root checked alone, the stops grouped (`CHARMC_SURVEY=1 charmi check`).
+//
+// Exports, each imported by name (`import driver.build.survey.survey`): `survey`.
+//
+// A check ends at the first root that stops as not implemented; the survey asks each root in its
+// own run and prints, per distinct reason, how many roots stop on it and the first of them: the
+// list of what stands between a program and a clean check, in the order of the roots.  The value of
+// the variable is a text a root's path must contain (`1` for every root), and with a text other than
+// `1` each stopping root is printed with its reason.
+
+import base.ctx.StopReason
+import base.stop.Stop
+import driver.session.report.Report
+import driver.session.session.Session
+import jobs.pool.Pool
+import sema.queries.key.Item
+import std.mem
+
+// One distinct reason and the roots that stop on it; the first of them is `names[from..to]`.
+const Group = struct {
+    /// `None` for a root that finished with an error diagnostic: `what` is the first one's code.
+    stop: ?Stop,
+    what: []u8,
+    count: usize,
+    from: usize,
+    to: usize,
+}
+
+// The groups, and the text of the first root's path of each.
+const Groups = struct {
+    list: List(Group),
+    names: List(u8),
+
+    fn init(alloc: Allocator) Groups {
+        Groups { list: List(Group).init(alloc), names: List(u8).init(alloc) }
+    }
+
+    fn deinit(self: Groups) void {
+        let Groups { list, names } = self
+        list.deinit()
+        names.deinit()
+    }
+
+    // Counts the stop of `root` in its group, making the group when it is the first.
+    fn record(self: &mut Groups, session: &Session, stop: ?Stop, what: []u8, root: Item) Stop!void {
+        for at in 0..self.list.len() {
+            let group = self.list.get_mut(at) ?? continue
+            if group.stop == stop and group.what == what {
+                group.count += 1
+                return Ok()
+            }
+        }
+        let from = self.names.len()
+        write_item(session, root, &mut self.names)?
+        self.list.push(Group { stop, what, count: 1, from, to: self.names.len() })?
+    }
+}
+
+/// Checks each of `roots` alone and prints the groups of stops to standard error.  Status 0.
+pub fn survey(
+    env: &Env,
+    session: &mut Session,
+    pool: &mut Pool,
+    roots: []Item,
+    only: []u8,
+    alloc: Allocator,
+) Stop!u8 {
+    defer var groups = Groups.init(alloc)
+    var clean: usize = 0
+    // The session keeps the diagnostics of every root asked so far: a root's own are the new ones.
+    var seen: u32 = 0
+    for root in roots {
+        if only != "1" and not path_has(session, root, only, alloc)? { continue }
+        let one = [root]
+        match session.check(pool, &one) {
+            Ok(report) => {
+                let errors = report.diagnostics.error_count()
+                let failed = errors > seen
+                let code = first_error_code(&report, seen, alloc)
+                if failed and only != "1" { say_report(env, session, &report, root, alloc) }
+                seen = errors
+                report.deinit()
+                if failed {
+                    let code = code?
+                    groups.record(session, None, code, root)?
+                } else {
+                    clean += 1
+                }
+            },
+            Err(stop) => {
+                let why = reason_of(stop, pool)
+                if only != "1" { say_stop(env, session, stop, why, root, alloc)? }
+                groups.record(session, Some(stop), if why is Some(r) { r.what } else { "" }, root)?
+            },
+        }
+    }
+    env.eprintln("survey: {} roots, {} clean, {} reasons", roots.len, clean, groups.list.len())
+    for group in groups.list.as_slice() {
+        let first = groups.names.as_slice().slice(group.from, group.to) ?? ""
+        if group.stop is Some(stop) {
+            env.eprintln("{} x {} {}: first {}", group.count, stop, group.what, first)
+        } else {
+            env.eprintln("{} x error {}: first {}", group.count, group.what, first)
+        }
+    }
+    Ok(0)
+}
+
+// The code of the first error after the `seen` of earlier roots, in memory of `alloc` that the survey keeps.
+fn first_error_code(report: &Report, seen: u32, alloc: Allocator) Stop![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var skipped: u32 = 0
+    for d in report.diagnostics.as_slice() {
+        if d.severity != .Error { continue }
+        if skipped < seen {
+            skipped += 1
+            continue
+        }
+        out.extend_from_slice(d.code.text())?
+        return Ok(out.leak())
+    }
+    out.extend_from_slice("a lost diagnostic")?
+    Ok(out.leak())
+}
+
+// Prints one root that ends with errors: its path and the rendered diagnostics (nothing when
+// rendering runs out of memory).
+fn say_report(env: &Env, session: &Session, report: &Report, root: Item, alloc: Allocator) void {
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    if write_item(session, root, &mut text) is Err(_) { return }
+    env.eprintln("{}:", text.as_slice())
+    text.clear()
+    if session.render(report, &mut text) is Err(_) { return }
+    env.eprintln("{}", text.as_slice())
+}
+
+// The reason the last run left, when the stop is one that leaves one.
+fn reason_of(stop: Stop, pool: &Pool) ?StopReason {
+    if stop == .Bug or stop == .Unimplemented or stop == .Exhausted {
+        Session.reason(pool)
+    } else {
+        None
+    }
+}
+
+// Whether the path of `root` contains `text`.
+fn path_has(session: &Session, root: Item, text: []u8, alloc: Allocator) Stop!bool {
+    var path = List(u8).init(alloc)
+    defer path.deinit()
+    write_item(session, root, &mut path)?
+    Ok(mem.index_of_slice(u8, path.as_slice(), text) is Some(_))
+}
+
+// Prints one stopping root.
+fn say_stop(
+    env: &Env,
+    session: &Session,
+    stop: Stop,
+    why: ?StopReason,
+    root: Item,
+    alloc: Allocator,
+) Stop!void {
+    var path = List(u8).init(alloc)
+    defer path.deinit()
+    write_item(session, root, &mut path)?
+    env.eprintln("{}: {} {}", path.as_slice(), stop, if why is Some(r) { r.what } else { "" })
+    Ok()
+}
+
+// The path of the declaration `item` names.
+fn write_item(session: &Session, item: Item, out: &mut List(u8)) Stop!void {
+    let host = session.host()
+    let decl = match item {
+        .Decl(decl) => decl,
+        .Instance(instance) => host.pool.instance_key(instance).template,
+    }
+    host.decls.write_path(decl, host.symbols, out)?
+    Ok()
+}

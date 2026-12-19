@@ -93,7 +93,7 @@ test "home page renders" (alloc: Allocator) {
 ### Multi-instance services: `std.testing.service`
 
 `testing.package_binary()` returns the path to the current package's built entry binary
-(`src/main.charmi`), which `charmc test` compiles once per test session (using the build cache)
+(`src/main.charmi`), which `charmi test` compiles once per test session (using the build cache)
 when a test references it.  When unavailable (a standalone file outside a package, a library
 package with no entry binary, or a manual test run), `testing.package_binary()?` reports `SKIPPED`
 rather than passing silently.

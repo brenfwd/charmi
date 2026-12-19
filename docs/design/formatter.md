@@ -6,7 +6,7 @@ Guides: `docs/style.md`, `docs/tooling.md` "fmt plugins".
 
 ## The rule
 
-`charmc fmt` has **one canonical style and no configuration**, in the manner of `rustfmt` and `gofmt`.
+`charmi fmt` has **one canonical style and no configuration**, in the manner of `rustfmt` and `gofmt`.
 Lines are 100 columns wide.  The formatter guarantees four things:
 
 - **Every comment and doc comment is kept**, once and in order.  Raw brace-group macro arguments and `quote` bodies
@@ -32,7 +32,7 @@ all call it.  `--check` lists the files that would change and exits non-zero (`.
 - *The std and charmc style rules* are such plugin rules where a function's own declaration decides
   (`tools/lint-plugin`), plus `tools/style_lint.py` for the rest, and `tools/ratchet.py` counters that may only fall.
 
-**Every rule ships an autofix** (`charmi code fix`, `charmc fmt --rule builtin` and the editor's quick fix), unless the
+**Every rule ships an autofix** (`charmi code fix`, `charmi fmt --rule builtin` and the editor's quick fix), unless the
 fix needs a person's
 decision (a name, a doc comment, a split); then `help` says what to write.  This is a policy, not a mechanical
 guarantee: the engine accepts a lint-only rule.  A rule matches only shapes whose fix

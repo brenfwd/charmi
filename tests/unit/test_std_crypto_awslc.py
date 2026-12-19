@@ -1,6 +1,6 @@
 """The std.crypto modules over aws-lc (plan awslc-safe, slice M: mac, kdf, password): their `test`
-blocks (RFC 4231, 5869, 6070, 7914 vectors, PHC records) run with `charmc test FILE --static` against
-the vendored aws-lc, since `charmc test std` does not link it.  Skipped without an aws-lc entry and an
+blocks (RFC 4231, 5869, 6070, 7914 vectors, PHC records) run with `charmi test FILE --static` against
+the vendored aws-lc, since `charmi test std` does not link it.  Skipped without an aws-lc entry and an
 LLVM-libc entry (see tests/unit/test_awslc.py)."""
 
 from __future__ import annotations

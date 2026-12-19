@@ -1,4 +1,4 @@
-"""Stage 0 of the new compiler (`charmi`, charmc2/): the compiler that builds it, and the cached binaries of the
+"""Stage 0 of the new compiler (`charmi`, compiler/): the compiler that builds it, and the cached binaries of the
 bootstrap chain (docs/bootstrap.md "The frozen bootstrap").
 
 Day to day, stage 0 is a pinned prebuilt `charmi`: third_party/deps.toml `[stage0-HOST]`, one gzip'd binary
@@ -7,7 +7,7 @@ it is the old compiler at the pinned bootstrap commit (`[bootstrap]`, a `fetch =
 builds: bootstrap/wasm_bootstrap.sh `--head-src` over that commit's charmc/ and std/, taken with `git archive` into
 the cache (the checkout is never touched).
 
-`for_next()` is what `./x next build` and `./x next selfhost` build with: the pinned stage 0, else `$CHARMC` (an old compiler), else the bootstrap chain's old compiler (built when missing)."""
+`for_next()` is what `./x build` and `./x selfhost` build with: the pinned stage 0, else `$CHARMC` (an old compiler), else the bootstrap chain's old compiler (built when missing)."""
 
 from __future__ import annotations
 
@@ -27,13 +27,13 @@ from xcli.common import ROOT
 CHARMI = "charmi"  # the new compiler: `build src/main.charmi --backend native`, LLVM linked by ld.lld words
 OLD = "old"  # the old compiler (charmc/): `build --bin charmc`, LLVM linked by clang-driver words
 
-BOOTSTRAP_ENTRY = "bootstrap"  # deps.toml: the commit whose charmc/ the seed builds and whose charmc2/ it builds
+BOOTSTRAP_ENTRY = "bootstrap"  # deps.toml: the commit whose charmc/ the seed builds and whose compiler/ it builds
 KEYVER = "1"  # names the recipe of the cached chain binaries: bump it when a step's command changes
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"),
                      "charmi-chain", "bootstrap")
 WASM_BOOTSTRAP = os.path.join(ROOT, "bootstrap", "wasm_bootstrap.sh")
-SOURCE_PATHS = ("charmc", "charmc2", "std", "tools/lint-plugin")  # what the chain compiles from the pinned commit
-OLD_LEVEL = "O2"  # the old compiler builds charmc2 once per chain: -O2 builds it faster than an -O0 old compiler
+SOURCE_PATHS = ("charmc", "compiler", "std", "tools/lint-plugin")  # what the chain compiles from the pinned commit
+OLD_LEVEL = "O2"  # the old compiler builds charmi once per chain: -O2 builds it faster than an -O0 old compiler
 
 
 @dataclass(frozen=True)
@@ -59,8 +59,8 @@ def say(text: str) -> None:
 
 
 def std_stamp(root: str) -> str:
-    """The hash of `root`'s `std/` tree : charmc2 embeds a copy of it, which its build
-    step makes again when this value (`CHARMC2_STD_STAMP`, named in charmc2/charmi.toml) changes."""
+    """The hash of `root`'s `std/` tree : charmi embeds a copy of it, which its build
+    step makes again when this value (`CHARMI_STD_STAMP`, named in compiler/charmi.toml) changes."""
     digest = hashlib.sha256()
     for dirpath, dirnames, filenames in os.walk(os.path.join(root, "std")):
         dirnames.sort()
@@ -73,9 +73,9 @@ def std_stamp(root: str) -> str:
 
 
 def embed_std(package: str, std: str) -> None:
-    """Makes `package`/target/embedded-std a copy of `std` (charmc2/charmi.toml's `[[build.step]]`, which the old
+    """Makes `package`/target/embedded-std a copy of `std` (compiler/charmi.toml's `[[build.step]]`, which the old
     compiler runs and `charmi build` does not yet), unless its stamp says it already is."""
-    # TODO(charmc2 build steps): drop this once `charmi build` runs `[[build.step]]` itself.
+    # TODO(charmi build steps): drop this once `charmi build` runs `[[build.step]]` itself.
     target = os.path.join(package, "target", "embedded-std")
     stamp_file, stamp = target + ".stamp", std_stamp(os.path.dirname(std))
     if os.path.isdir(target) and os.path.isfile(stamp_file):
@@ -158,7 +158,7 @@ def git(*args: str, **kw) -> subprocess.CompletedProcess:  # type: ignore[no-unt
 
 
 def pinned_sources(commit: str) -> str:
-    """The pinned commit's charmc/, charmc2/, std/ and lint plugin, extracted once into the cache (`git archive`; the
+    """The pinned commit's charmc/, compiler/, std/ and lint plugin, extracted once into the cache (`git archive`; the
     commit is fetched from origin when this clone lacks it)."""
     tree = os.path.join(CACHE, f"src-{commit[:12]}")
     if os.path.isfile(os.path.join(tree, "COMPLETE")):
@@ -250,7 +250,7 @@ def pinned_stage0() -> str | None:
 
 
 def for_next() -> Stage0:
-    """The compiler `./x next build` and `./x next selfhost` build charmc2 with (the module doc gives the order)."""
+    """The compiler `./x build` and `./x selfhost` build charmi with (the module doc gives the order)."""
     pinned = pinned_stage0()
     if pinned:
         return Stage0(pinned, CHARMI, f"pinned [{pin_entry()}]")
@@ -261,7 +261,7 @@ def for_next() -> Stage0:
 
 
 def build_argv(stage0: Stage0, out: str, backend: str = "native") -> list[str]:
-    """The command, run in a charmc2/ package directory, by which `stage0` builds that package's compiler to `out`."""
+    """The command, run in a compiler/ package directory, by which `stage0` builds that package's compiler to `out`."""
     from xcli.build import llvm_link_words, llvm_lld_words  # each runs tools/llvm_config.py: only when building
 
     if stage0.kind == OLD:

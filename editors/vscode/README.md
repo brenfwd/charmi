@@ -50,8 +50,8 @@ language of this repository.  Features:
   grammar), whether a `)` closed a call (`enum(T)` and heads are handled;
   other non-call `) {` would open a region), and a head whose first `{` is a
   block inside the head (`if { a } == b {`).
-* **Language server** client for `charmc lsp` (see `docs/lsp.md`):
-  diagnostics exactly as `charmc check`
+* **Language server** client for `charmi lsp` (see `docs/lsp.md`):
+  diagnostics exactly as `charmi check`
   reports them (with error codes and related locations), hover with types and
   linear/free kinds, go to definition, references, rename, document symbols,
   completion (including members after `.`, and module paths and item names
@@ -68,11 +68,11 @@ language of this repository.  Features:
   not; `Tokens`, `Ast(K)` and the other built-in types of macros hover with
   their fields and methods, `.` after a code value completes its API, and
   `Ast(.` / `.parse(.` complete the `AstKind`s.  `test` blocks
-  are checked like `charmc check` checks them; hover on a test shows its
+  are checked like `charmi check` checks them; hover on a test shows its
   error set and docs, `testing.` completes std.testing's API, `u32.` / `T.`
   complete `MIN`, `MAX`, `BITS`, `signed` and `child`, and each test gets a
   **Run test** code lens (the first one also **Run all tests**), which runs
-  `charmc test FILE --filter NAME --exact` in a *Charmi Tests* terminal.
+  `charmi test FILE --filter NAME --exact` in a *Charmi Tests* terminal.
 * **Unsafe code lens**: a file with `unsafe` blocks, `unsafe fn`s
   or macros whose expansion makes `unsafe` gets an *N unsafe (M macro-made)*
   lens on its first line (the sites `charmc audit` lists), which runs
@@ -80,7 +80,7 @@ language of this repository.  Features:
   call names the macro and its definition.
 * **Formatting**: *Format Document*, *Format Selection* and
   format on save (on by default) through the language server, in
-  `charmc fmt`'s style -- see *Formatting* below.
+  `charmi fmt`'s style -- see *Formatting* below.
 * **Editing support**: comment toggling, bracket matching and auto-closing,
   indentation rules, `///` continuation on Enter, word selection that keeps
   `@builtin` names and suffixed literals whole.
@@ -193,7 +193,7 @@ and no charmi found, you get a notification and nothing is launched.
 | `charmi.target` | `""` | target triple (or an alias such as `aarch64-linux` or `wasm32-wasi`) the server checks for, passed as `initializationOptions.target`; empty means the host |
 | `charmi.audit.command` | `"charmc audit"` | the command line the *N unsafe* code lens types into the *Charmi Audit* terminal, followed by the file (same `${...}` variables) |
 | `charmi.fmtPlugins.enable` | `true` | show the findings of the package's fmt plugins (`[fmt] plugins` in charmi.toml) as diagnostics with quick fixes (docs/tooling.md "fmt plugins"); off: the server is started with `fmtPlugins: false` |
-| `charmi.test.command` | `"charmc test"` | the command line the test code lenses type into the *Charmi Tests* terminal, followed by the file and, for one test, `--filter NAME --exact` (same `${...}` variables) |
+| `charmi.test.command` | `"charmi test"` | the command line the test code lenses type into the *Charmi Tests* terminal, followed by the file and, for one test, `--filter NAME --exact` (same `${...}` variables) |
 
 `command`, `args`, `cwd` and `env` values may use `${workspaceFolder}`,
 `${workspaceFolderBasename}`, `${userHome}`, `${pathSeparator}` and
@@ -215,7 +215,7 @@ Examples:
 ## Formatting
 
 The language server formats Charmi in the one canonical style of
-`charmc fmt` (docs/style.md): VS Code's own **Format Document**
+`charmi fmt` (docs/style.md): VS Code's own **Format Document**
 and **Format Selection** (which formats the whole top-level items the
 selection touches) use it, and the extension turns **format on save** on
 for Charmi files by default, together with 4-space indentation:
@@ -248,7 +248,7 @@ errors is not formatted (its diagnostics already show why), and a file with
   blocks run, through `charmi.test.command`.
 * **Charmi: Run Benchmark** (`charmi.runBench`, arguments: the file and the
   benchmark's name) — what the "Run bench" code lens on a `bench` block runs:
-  `charmc bench FILE --filter NAME --exact`.
+  `charmi bench FILE --filter NAME --exact`.
 * **Charmi: Audit unsafe and FFI in File** (`charmi.audit`, the file; without
   an argument the active file) — what the unsafe code lens runs, through
   `charmi.audit.command`.
@@ -274,8 +274,8 @@ bun run test:crosscheck # grammar vs. the real charmc lexer on the spec examples
 bun run typecheck       # tsc --noEmit over src/
 bun run build           # bun build -> dist/extension.js (vscode-languageclient bundled)
 bun run test:unit       # bun test test/unit: launch settings (config.test.ts); the bundle against a
-                        # mocked vscode API with a fake server and with the real charmc lsp
-                        # (bundle.test.ts); snippets expanded and compiled by charmc check
+                        # mocked vscode API with a fake server and with the real charmi lsp
+                        # (bundle.test.ts); snippets expanded and compiled by charmi check
                         # (snippets.test.ts); manifest + language configuration (manifest.test.ts);
                         # every lexer/spec keyword highlighted (grammar-keywords.test.ts)
 bun test/tokenize.ts FILE.charmi    # print each token with its TextMate scopes

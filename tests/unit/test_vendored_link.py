@@ -101,7 +101,7 @@ class VendoredLinkTests(unittest.TestCase):
             self.assertEqual(subprocess.run([exe], timeout=RUN_TIMEOUT).returncode, 0)
 
     def build_in_cache(self, cache: str, *flags: str) -> str:
-        """charmc build of the vendored program against a hand-made cache root; its output."""
+        """charmi build of the vendored program against a hand-made cache root; its output."""
         with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as tmp:
             cmd = compiler.command() + ["build", PROGRAM, "--stdlib", os.path.join(ROOT, "std"), *flags, "-o",
                                         os.path.join(tmp, "x")]

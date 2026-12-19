@@ -292,8 +292,8 @@ describe("buildTestCommand", () => {
   });
 
   test("the setting replaces the command and expands variables", () => {
-    expect(buildTestCommand("${userHome}/bin/charmc test -O2", "x.charmi", undefined, ctx)).toBe(
-      "/home/u/bin/charmc test -O2 x.charmi",
+    expect(buildTestCommand("${userHome}/bin/charmi test -O2", "x.charmi", undefined, ctx)).toBe(
+      "/home/u/bin/charmi test -O2 x.charmi",
     );
   });
 

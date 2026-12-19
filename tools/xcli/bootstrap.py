@@ -1,11 +1,11 @@
-"""`./x bootstrap`: the new compiler (`charmi`, charmc2/) from nothing but the wasm seed (docs/bootstrap.md "The
+"""`./x bootstrap`: the new compiler (`charmi`, compiler/) from nothing but the wasm seed (docs/bootstrap.md "The
 frozen bootstrap").
 
     ./x bootstrap            the chain, each step cached (xcli/stage0.py):
                                old   the wasm seed -> stage 1 -> the old compiler of the pinned bootstrap commit
                                      (third_party/deps.toml [bootstrap]; bootstrap/wasm_bootstrap.sh --head-src)
-                               boot  the old compiler builds that commit's charmc2/
-                             then boot builds this tree's charmc2 (stage 1), which builds itself twice (stages 2 and
+                               boot  the old compiler builds that commit's compiler/
+                             then boot builds this tree's charmi (stage 1), which builds itself twice (stages 2 and
                              3, build/bootstrap/); exits 0 only when stages 2 and 3 are byte-identical
     ./x bootstrap --pin      the same, then stage 2 becomes this host's pinned stage 0: build/bootstrap/charmi-HOST.gz,
                              deps.toml [stage0-HOST] (url of its release asset, sha256), adopted into the deps cache;
@@ -24,7 +24,7 @@ import subprocess
 import sys
 import time
 
-from xcli import next_gate, stage0
+from xcli import compiler_gate, stage0
 from xcli.common import ROOT, exec_or_report
 
 HELP = __doc__
@@ -35,7 +35,7 @@ USAGE = "usage: ./x bootstrap [--pin | --old | --verify [--level O0|O2|Os] [-g] 
 
 
 def boot_compiler(old: str) -> str:
-    """The pinned bootstrap commit's charmc2, built by `old` (that commit's old compiler) with that commit's std;
+    """The pinned bootstrap commit's charmi, built by `old` (that commit's old compiler) with that commit's std;
     cached beside `old`."""
     entry = os.path.dirname(old)
     cached = stage0.cached_binary(entry, "charmi")
@@ -44,14 +44,14 @@ def boot_compiler(old: str) -> str:
     source = stage0.pinned_sources(stage0.bootstrap_commit())
     os.makedirs(OUT_DIR, exist_ok=True)
     out, log = os.path.join(OUT_DIR, "boot"), os.path.join(OUT_DIR, "boot.log")
-    stage0.say(f"the old compiler builds the bootstrap commit's charmc2 (log {os.path.relpath(log, ROOT)})")
-    env = {**os.environ, "CHARMI_STDLIB": os.path.join(source, "std"), "CHARMC2_STD_STAMP": stage0.std_stamp(source)}
+    stage0.say(f"the old compiler builds the bootstrap commit's charmi (log {os.path.relpath(log, ROOT)})")
+    env = {**os.environ, "CHARMI_STDLIB": os.path.join(source, "std"), "CHARMI_STD_STAMP": stage0.std_stamp(source)}
     with open(log, "w", encoding="utf-8") as f:
         status = subprocess.run(stage0.build_argv(stage0.Stage0(old, stage0.OLD, ""), out),
-                                cwd=os.path.join(source, "charmc2"), env=env, stdout=f, stderr=subprocess.STDOUT,
+                                cwd=os.path.join(source, "compiler"), env=env, stdout=f, stderr=subprocess.STDOUT,
                                 check=False).returncode
     if status != 0 or not os.path.isfile(out):
-        sys.exit(f"x bootstrap: the bootstrap commit's charmc2 did not build (exit {status}); log {log}")
+        sys.exit(f"x bootstrap: the bootstrap commit's charmi did not build (exit {status}); log {log}")
     return stage0.store_binary(out, entry, "charmi")
 
 
@@ -66,7 +66,7 @@ def chain() -> str | None:
     """The whole chain; the verified stage-2 `charmi`, or None when stages 2 and 3 differ or a stage failed."""
     old = timed("old compiler", stage0.old_compiler)
     boot = timed("boot charmi", lambda: boot_compiler(old))
-    if timed("stages 1-3", lambda: next_gate.selfhost(boot, OUT_DIR, BACKEND)) != 0:
+    if timed("stages 1-3", lambda: compiler_gate.selfhost(boot, OUT_DIR, BACKEND)) != 0:
         return None
     return os.path.join(OUT_DIR, f"stage2-{BACKEND}")
 
@@ -79,7 +79,7 @@ def head_version() -> str:
 
 def pin_table(name: str, version: str, url: str, sha: str) -> str:
     return (f"[{name}]   # the pinned stage 0: `charmi` for this host, gzip'd (`./x bootstrap --pin`; docs/bootstrap.md)\n"
-            f'version = "{version}"\nlicense = "Apache-2.0 WITH LLVM-exception"   # charmc2 built from this repository\n'
+            f'version = "{version}"\nlicense = "Apache-2.0 WITH LLVM-exception"   # charmi built from this repository\n'
             f'license_text = "LICENSE"\nurl = "{url}"\nsha256 = "{sha}"\nunpack = false\n')
 
 

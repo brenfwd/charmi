@@ -395,7 +395,7 @@ FMT_HANG_SECONDS = 120  # stops a hung formatter only
 
 
 def formatted(compiler: str, text: str, p: str) -> str:
-    """`text` through `charmc fmt -` (formatted text on stdout, diagnostics on stderr); a formatter error raises
+    """`text` through `charmi fmt -` (formatted text on stdout, diagnostics on stderr); a formatter error raises
     EditError with its first error line.  Line endings are kept as the formatter wrote them."""
     try:
         done = subprocess.run([compiler, "fmt", "-"], input=text.encode(), capture_output=True, check=False,
@@ -407,11 +407,11 @@ def formatted(compiler: str, text: str, p: str) -> str:
     if done.returncode != 0:
         lines = [line for line in done.stderr.decode(errors="replace").splitlines() if line.strip()]
         first = next((line for line in lines if line.startswith("error")), lines[0] if lines else "")
-        raise EditError(f"{p}: formatting: {first or f'charmc fmt exited {done.returncode}'}")
+        raise EditError(f"{p}: formatting: {first or f'charmi fmt exited {done.returncode}'}")
     return done.stdout.decode()
 
 
-@api("fmt(*paths)", "format .charmi files with `charmc fmt -`, on the staged text")
+@api("fmt(*paths)", "format .charmi files with `charmi fmt -`, on the staged text")
 def fmt(*paths: str) -> None:
     compiler = pick_compiler(_ROOT)[0] if paths else ""
     if paths and not compiler:

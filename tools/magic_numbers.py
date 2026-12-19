@@ -1,6 +1,6 @@
-"""Magic numbers in the new compiler's sources: `./x next lint` fails on any finding (no baseline, no allowlist).
+"""Magic numbers in the new compiler's sources: `./x lint` fails on any finding (no baseline, no allowlist).
 
-Run: `python3 tools/magic_numbers.py [DIR]` (default charmc2/src).  Output: `FILE:LINE: NUMBER`, one a line.
+Run: `python3 tools/magic_numbers.py [DIR]` (default compiler/src).  Output: `FILE:LINE: NUMBER`, one a line.
 
 A numeric literal (integer or float, in any base, also in a pattern) is a finding unless its value is 0, 1 or 2
 (`-1` is the literal 1 after a minus).  A number with a meaning gets a name: a `const` where it belongs, with a doc
@@ -28,7 +28,7 @@ import charmi_tokens as ct  # noqa: E402
 import clones  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_DIR = os.path.join(ROOT, "charmc2", "src")
+DEFAULT_DIR = os.path.join(ROOT, "compiler", "src")
 
 ALLOWED_VALUES = (0, 1, 2)
 TEST_FILE_ENDINGS = ("_test.charmi", "suite.charmi", "kit.charmi")

@@ -20,7 +20,7 @@ TREES = ["std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fm
 
 
 def child_cpu(args: list[str], stdin: str | None = None) -> tuple[float, float, int]:
-    """(child CPU seconds, exit status) of ``charmc fmt ARGS``."""
+    """(child CPU seconds, exit status) of ``charmi fmt ARGS``."""
     env = dict(os.environ)
     env["PYTHONPATH"] = ROOT
     before = resource.getrusage(resource.RUSAGE_CHILDREN)

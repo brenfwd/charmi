@@ -1,6 +1,6 @@
 """FFI outside the run corpus (spec 7.2).
 
-* ``EmitObjTests``: ``charmc build --emit-obj PATH`` of a library without
+* ``EmitObjTests``: ``charmi build --emit-obj PATH`` of a library without
   `main` writes an object without the start-up that a C program links and
   calls through `@export` symbols (a struct by value, a callback pointer
   handed back to C, a `@recursive` function on the C program's own thread);
@@ -195,7 +195,7 @@ class LinkTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_run_and_test_with_g_leave_no_temporary_files(self):
-        # `charmc run -g` / `charmc test -g` remove their executable's directory, the macOS .dSYM included.
+        # `charmi run -g` / `charmi test -g` remove their executable's directory, the macOS .dSYM included.
         tmp = tempfile.mkdtemp()
         try:
             path = os.path.join(tmp, "p.charmi")

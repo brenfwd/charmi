@@ -4,10 +4,10 @@ It takes real Charmi sources (tests/run, docs/by-example, examples), mutates and
 deletion and duplication, statements spliced between files, swapped literals and operators, deep nesting, unicode
 in strings and identifiers, truncation -- and runs the compiler on each input against four oracles:
 
-  check  `charmc check FILE` exits 0 or 1: no internal error (I0001, exit 2), no signal, no hang;
-  idem   on an input `charmc fmt -` accepts, fmt(fmt(x)) == fmt(x);
+  check  `charmi check FILE` exits 0 or 1: no internal error (I0001, exit 2), no signal, no hang;
+  idem   on an input `charmi fmt -` accepts, fmt(fmt(x)) == fmt(x);
   same   fmt's output still checks, with the same diagnostic codes as the input;
-  lsp    `charmc lsp --stdio` answers didOpen with diagnostics and textDocument/documentSymbol without dying.
+  lsp    `charmi lsp --stdio` answers didOpen with diagnostics and textDocument/documentSymbol without dying.
 
 A finding is deduplicated by a signature (the oracle and the normalized first line of the failure), shrunk with
 delta debugging (lines, then tokens) to a minimal input with the same signature, and written to
@@ -44,7 +44,7 @@ CORPUS_DIRS = ("tests/run", "docs/by-example", "examples")
 # stack for its pipeline thread up front -- the memory slice (`./x run --`) is what bounds resident memory.
 CHILD_TIMEOUT = 600.0
 CHILD_MEMORY = 64 << 30
-# The exit status `charmc check` gives after an internal error (diagnostics.exit_status).
+# The exit status `charmi check` gives after an internal error (diagnostics.exit_status).
 EXIT_INTERNAL = 2
 # Oracle names, used in signatures and reports.
 ORACLE_CHECK, ORACLE_IDEM, ORACLE_SAME, ORACLE_LSP = "check", "idem", "same", "lsp"
@@ -257,7 +257,7 @@ def failure_line(r: Run) -> str:
 
 
 def crash_kind(r: Run) -> str | None:
-    """Why `r` is a crash of `charmc check`/`fmt`, or None."""
+    """Why `r` is a crash of `charmi check`/`fmt`, or None."""
     if r.status is None:
         return "timeout"
     if r.status < 0:
@@ -357,7 +357,7 @@ def _first_diff(a: str, b: str) -> str:
 # --- the language server -------------------------------------------------------------------------------------------
 
 class Lsp:
-    """One long-lived `charmc lsp --stdio`; each input is opened as a new document, its diagnostics awaited and its
+    """One long-lived `charmi lsp --stdio`; each input is opened as a new document, its diagnostics awaited and its
     document symbols requested.  A dead or silent server is a finding, and a fresh server takes its place."""
 
     TIMEOUT = 600.0  # hang-only, like CHILD_TIMEOUT

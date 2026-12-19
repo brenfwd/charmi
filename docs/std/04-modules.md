@@ -29,7 +29,7 @@ Every module of `std/`.  A name is imported as `import std.NAME` (`import std.fs
 | `std.toml` | TOML text: `toml.get` on a flat config, and a parser |
 | `std.ct` | constant-time helpers for `distinct(.secret)` types |
 | `std.meta` | code values and reflection helpers for macros; `ast`, `text`, `annotation`, `build`, `keypath`, `list` |
-| `std.syntax` | the rules of `charmc fmt` plugins; `std.syntax.language`: the API of a DSL's editor support |
+| `std.syntax` | the rules of `charmi fmt` plugins; `std.syntax.language`: the API of a DSL's editor support |
 | `std.testing`, `std.bench`, `std.sim` | `test` expectations and fixtures (`fixtures`, `snapshot`, `service`, `fuzz_gen`, `fuzz_runner`, `self_tests`: its own tests), `bench` blocks, deterministic simulation (`charmi test --sim`) |
 | `std.valgrind` | Valgrind client requests |
 

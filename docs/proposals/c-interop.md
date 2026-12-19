@@ -541,8 +541,8 @@ would provide safe, zero-cost trampolines:
 
 ### Caching and lazy translation (shared between `build` and `lsp`)
 
-- **Cache namespace**: `buildcache` gains a `cimport` namespace shared by `charmc build`, `charmc check`, `charmc test`,
-  and `charmc lsp`.
+- **Cache namespace**: `buildcache` gains a `cimport` namespace shared by `charmi build`, `charmi check`, `charmi test`,
+  and `charmi lsp`.
 - **Cache key**: `(TRANSLATOR_VERSION, clang_commit, target_triple, header_list, sidecar_sha256,
   [c]_defines_flags_includes)`.
 - **Dependency validation**: Each entry stores the translated Charmi source, the `COrigin` location table (`symbol ->
@@ -550,8 +550,8 @@ would provide safe, zero-cost trampolines:
   builds and LSP re-analyses hit cache in <2 ms without invoking libclang.
 - **Lazy translation**: Headers are translated only when a module containing `@c_import` is actually loaded and
   referenced; unused declarations are dead-code eliminated by LLVM and `--gc-sections`.
-- **Targets for LSP and `charmc doc`**: Both default to the host target triple (or the configured `--target` / workspace
-  target in LSP settings) so hover sizes, integer types, and `#ifdef` branches match what `charmc build` compiles.
+- **Targets for LSP and `charmi doc`**: Both default to the host target triple (or the configured `--target` / workspace
+  target in LSP settings) so hover sizes, integer types, and `#ifdef` branches match what `charmi build` compiles.
 
 ### Editor, formatter, docs, and diagnostics
 
@@ -562,7 +562,7 @@ would provide safe, zero-cost trampolines:
     lz4.h:158`. Hovering `@c_import("lz4.h")` shows resolved header paths, sidecar path, target, and declaration count.
   - **Go-to-definition**: jumping on `c.LZ4_compressBound` opens `lz4.h` at the exact `line:col` reported by libclang
     (`clang_getExpansionLocation`). Jumping on `"lz4.h"` inside `@c_import` opens the header file directly.
-- **Formatter (`charmc fmt`)**: `@c_import(...)` uses standard builtin-call syntax — formatted idempotently with zero
+- **Formatter (`charmi fmt`)**: `@c_import(...)` uses standard builtin-call syntax — formatted idempotently with zero
   special grammar rules.
 - **Inspecting generated bindings (`charmc cimport --emit`)**: `charmc cimport --emit HEADER [--target TRIPLE] [-o
   OUT.charmi]` prints the exact Charmi module `@c_import` synthesizes (sidecar wrappers, layout asserts, C origins).

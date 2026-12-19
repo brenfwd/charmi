@@ -5,17 +5,17 @@ Docs: `docs/lsp.md`, `editors/vscode/README.md`.  Code: `charmc/src/lsp/` (`serv
 
 ## The rule
 
-The language server is a subcommand of the compiler: `charmc lsp [--stdio] [--log-file PATH] [--version]`, LSP 3.17
+The language server is a subcommand of the compiler: `charmi lsp [--stdio] [--log-file PATH] [--version]`, LSP 3.17
 over stdio, `serverInfo` `charmc-lsp`.  It has no analyzer of its own.  It runs charmc's front end (project, parse,
 resolve, sema) and the CIR checkers (lowering, linearity, borrow, ranges, call graph) on the text in the editor,
-with open documents as overlays on the files, so its diagnostics are `charmc check`'s: same codes, same lints, same
+with open documents as overlays on the files, so its diagnostics are `charmi check`'s: same codes, same lints, same
 fmt plugins and config (`"source": "charmc"`).  A document's `main` is checked only in its package's entry module.
 
 Features, from `put_capabilities`: diagnostics (with `relatedInformation` for instance notes and macro errors),
 hover (types from sema's checked program, `///` docs, borrow escape summaries), definition and declaration,
 references (package-wide), document highlight, document symbols, completion (triggered by `.`; module paths after
 `import`, members after a type or module, method families), signature help, rename with prepare, semantic tokens
-(full), code lenses (Run test), formatting and range formatting (same engine as `charmc fmt`), and code actions
+(full), code lenses (Run test), formatting and range formatting (same engine as `charmi fmt`), and code actions
 (`quickfix`, `refactor.rewrite`: the structured fixes `charmi code fix` applies, generators, idiom refactors).
 
 Analysis is **staged and cancellable**.  An analysis is a list of steps (project, parse, resolve, sema, symbol
@@ -46,10 +46,10 @@ vscode.dev / github.dev entry.
 ## Why
 
 - **One analyzer.**  An editor that disagrees with the compiler is worse than a slow one.  Running the real front
-  end and checkers on the buffer makes the editor's diagnostics equal to `charmc check`'s by construction, and a
+  end and checkers on the buffer makes the editor's diagnostics equal to `charmi check`'s by construction, and a
   new language feature or diagnostic reaches the editor without a second implementation.  Tests compare the two
   (`tests/lsp`); the lints are held to the same parity.
-- **In the compiler, in Charmi.**  Running `charmc check` as a subprocess is the alternative.  Inside the compiler
+- **In the compiler, in Charmi.**  Running `charmi check` as a subprocess is the alternative.  Inside the compiler
   the compiler's own data (HIR, the symbol index, escape summaries) answers hover and references, and the
   server is built and shipped with every charmc.
 - **Front first.**  Whole-program analysis of a large package is seconds to tens of seconds; most requests (hover,

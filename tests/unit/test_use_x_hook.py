@@ -1,4 +1,4 @@
-""".claude/hooks/use_x.py: a hand-run `charmc test` on a charmc source is refused with the ./x form; raw sed, grep,
+""".claude/hooks/use_x.py: a hand-run `charmi test` on a charmc source is refused with the ./x form; raw sed, grep,
 cat and compiler habits on repository files get one line of advice each, at most once per quiet period."""
 
 import importlib.util
@@ -51,19 +51,19 @@ class UseXTest(unittest.TestCase):
         return json.loads(out.getvalue())["hookSpecificOutput"] if out.getvalue() else {}
 
     def test_a_hand_run_charmc_test_on_a_charmc_source_is_refused_with_the_x_form(self):
-        for command in ("build/dev/charmc test charmc/src/sema/types.charmi --stdlib std",
+        for command in ("build/dev/charmi test charmc/src/sema/types.charmi --stdlib std",
                         "cd /w/lane && $CC test charmc/src/sema/core.charmi 2>&1 | tail -5",
-                        "systemd-run --user --scope -q -- ./build/dev/charmc test /w/lane/charmc/src/types.charmi"):
+                        "systemd-run --user --scope -q -- ./build/dev/charmi test /w/lane/charmc/src/types.charmi"):
             self.assertIn("./x q test charmc/src/", hook.refusal(command), command)
-        decision = self.call("build/dev/charmc test charmc/src/sema/types.charmi", event="PreToolUse")
+        decision = self.call("build/dev/charmi test charmc/src/sema/types.charmi", event="PreToolUse")
         self.assertEqual(decision["permissionDecision"], "deny")
         self.assertIn("`./x q test charmc/src/sema/types.charmi`", decision["permissionDecisionReason"])
-        self.assertEqual(self.call("build/dev/charmc test charmc/src/sema/types.charmi  # x-ok: probing the linker",
+        self.assertEqual(self.call("build/dev/charmi test charmc/src/sema/types.charmi  # x-ok: probing the linker",
                                    event="PreToolUse"), {})
 
     def test_the_x_forms_and_other_tests_are_not_refused(self):
         for command in ("./x q test charmc/src/sema/types.charmi", "./x test charmc/src/sema/types.charmi",
-                        "./x q -t 600 test charmc/src/sema/types.charmi", "build/dev/charmc test std/io.charmi",
+                        "./x q -t 600 test charmc/src/sema/types.charmi", "build/dev/charmi test std/io.charmi",
                         "./x try test tests/test/t.charmi", "git log --oneline -- charmc/src/sema/types.charmi"):
             self.assertEqual(hook.refusal(command), "", command)
 
@@ -76,7 +76,7 @@ class UseXTest(unittest.TestCase):
         self.assertEqual(self.kinds("git grep -n -E 'a|b' -- std charmc"), ["grep"])
         self.assertEqual(self.kinds("cat docs/spec.md | wc -l"), ["cat doc"])
         self.assertEqual(self.kinds("head -40 docs/notes/w1.md"), ["cat doc"])
-        self.assertEqual(self.kinds("build/dev/charmc run probe.charmi --stdlib std"), ["compiler"])
+        self.assertEqual(self.kinds("build/dev/charmi run probe.charmi --stdlib std"), ["compiler"])
         for command in ("sed -n 1,20p build/out.log", "sed -n 1,20p $F", "sed -n 1,20p /nonexistent/x.charmi",
                         "./x grep foo charmc/src", "./x at charmc/src/sema/types.charmi:10-40",
                         "./x q test t 2>&1; grep -n FAIL build/q/last.log", "git status | grep modified",

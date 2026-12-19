@@ -3,7 +3,7 @@
 `distinct T` makes a new type with the same representation as `T`. It does not mix with `T` or with other
 distinct types, so ids and units cannot be swapped by mistake.  `distinct(.secret) T` is for timing-safe code: the
 compiler refuses every operation whose time or memory access would depend on the value, and `std.ct` has the
-constant-time replacements (`charmc explain T1104`).
+constant-time replacements (`charmi explain T1104`).
 
 ```charmi
 import std.collections.Map

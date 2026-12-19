@@ -53,7 +53,7 @@ class Expectations:
         # linked through `--link-arg`.
         self.c_sources: list[str] = []
         # `// c-bindgen: HEADER [FLAGS...] -o MODULE.charmi`
-        # -- `charmc bindgen` run before the build (HEADER relative to the
+        # -- `charmi bindgen` run before the build (HEADER relative to the
         # test unless absolute), MODULE written to a directory added with
         # `-I`; skipped (reported as passing) under CHARMI_SKIP_BINDGEN=1.
         self.bindgens: list[list[str]] = []

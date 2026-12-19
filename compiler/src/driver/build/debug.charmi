@@ -1,0 +1,212 @@
+// driver.build.debug: what the native back end tells `backend.dwarf` about each function.
+//
+// Exports, each imported by name (`import driver.build.debug.DebugSink`): `DebugSink`, `parse_rule`,
+// `debug_config`.
+//
+// The back end's own tables are turned into the debug builder's: the unwind rows of every
+// function into frame changes, and with `-g` the source positions of the function's line rows
+// (byte offsets from its declaration, `backend.abi.positions`) into lines and columns of its file.
+// A function with no place in the table (the generated entry, the trap routine) gets frame
+// information and a range only.
+
+import backend.abi.positions.Positions
+import backend.dwarf.builder.DebugBuilder
+import backend.dwarf.model.Config
+import backend.dwarf.model.FrameChange
+import backend.dwarf.model.FrameRow
+import backend.dwarf.model.FunctionDebug
+import backend.dwarf.model.LineRow
+import backend.dwarf.model.PrefixRule
+import backend.dwarf.model.VariableDebug
+import backend.lir.function.Function as LirFunction
+import backend.lir.function.SlotVar
+import backend.native.compile.MachFunction
+import backend.native.sink.Unwind
+import backend.obj.builder.ObjectBuilder
+import backend.x86_64.frame.dwarf_reg
+import backend.x86_64.registers.SysV
+import base.ctx.Ctx
+import base.stop.Stop
+import base.sym.Sym
+import cir.func.Function
+import driver.build.backend.Debug
+import driver.build.debug_types.Source
+import driver.build.debug_types.TypeDescriber
+import std.mem
+import std.testing
+import targets.target.Target
+
+/// The producer string of the objects.
+const PRODUCER: []u8 = "charmi 0.0.0"
+
+/// The rule a `--debug-prefix-map` word `FROM=TO` spells, split at its first `=`; `None` for a
+/// word without one or with an empty `FROM`.
+pub fn parse_rule(word: []u8) ?PrefixRule {
+    let at = mem.index_of(u8, word, b'=')?
+    if at == 0 { return None }
+    Some(PrefixRule { from: word.slice(0, at)?, to: word.slice(at + 1, word.len)? })
+}
+
+/// The configuration of debug information (`-g` when `on`) for the primary file `primary` built
+/// in `comp_dir`, with the prefix map `rules`; both back ends write the unit it describes.  It takes the fields of
+/// a `Debug`, not the `Debug`: the unit keeps the paths, not the request.
+pub fn debug_config(on: bool, comp_dir: []u8, primary: []u8, rules: []PrefixRule) Config {
+    Config {
+        comp_dir,
+        primary,
+        producer: PRODUCER,
+        prefix_map: rules,
+        stack_reg: dwarf_reg(SysV.STACK),
+        debug: on,
+    }
+}
+
+/// The debug builder of one object and the table of places it reads.
+pub const DebugSink = struct {
+    builder: DebugBuilder,
+    positions: &Positions,
+    on: bool,
+
+    /// A sink for `request`; `rules` (its maps, parsed) outlive it.
+    pub fn init(
+        alloc: Allocator,
+        request: &Debug,
+        rules: []PrefixRule,
+        positions: &Positions,
+    ) DebugSink {
+        DebugSink {
+            builder: DebugBuilder.init(
+                alloc,
+                debug_config(request.on, request.comp_dir, request.primary, rules)
+            ),
+            positions,
+            on: request.on,
+        }
+    }
+
+    /// Frees the sink.
+    pub fn deinit(self: DebugSink) void {
+        let DebugSink { builder, positions: _, on: _ } = self
+        builder.deinit()
+    }
+
+    /// The parameters and named locals of `function`, lowered to `lir` and compiled to `code`, into
+    /// `out`, with the types they have defined in the builder.  Nothing without `-g`.
+    pub fn variables(
+        self: &mut DebugSink,
+        ctx: &Ctx,
+        describer: &mut TypeDescriber,
+        src: &Source,
+        function: &Function,
+        lir: &LirFunction,
+        code: &MachFunction,
+        out: &mut List(VariableDebug),
+    ) Stop!void {
+        if not self.on { return Ok() }
+        for variable in lir.slot_vars() {
+            let offset = *(code.slots.get(variable.slot.raw() as usize) ?? continue)
+            if not describer.describe(src, ctx, variable.ty)? { continue }
+            out.push(VariableDebug {
+                name: ctx.symbols.text(variable.name),
+                ty: variable.ty.raw(),
+                offset,
+                param: is_param(function, &variable),
+            })?
+        }
+        describer.flush(src, ctx, self.builder.types())
+    }
+
+    /// Notes the function whose symbol is `name`, shown as `shown` when it has a name of its own,
+    /// placed at `at` bytes into the code section.
+    pub fn note(
+        self: &mut DebugSink,
+        ctx: &Ctx,
+        name: Sym,
+        shown: ?Sym,
+        code: &MachFunction,
+        vars: []VariableDebug,
+        at: u64,
+    ) Stop!void {
+        let size = u32.try_from(code.code.len())
+            ?? return Err(ctx.bug("debug: a function over 4 GiB"))
+        var frame = List(FrameRow).init(ctx.alloc())
+        defer frame.deinit()
+        for row in code.unwind.as_slice() {
+            frame.push(FrameRow { offset: row.offset, change: frame_change(&row.change) })?
+        }
+        var f = FunctionDebug {
+            name: ctx.symbols.text(shown ?? name),
+            file: "",
+            line: 0,
+            col: 0,
+            code_at: at,
+            size,
+            lines: &[],
+            frame: frame.as_slice(),
+            vars,
+        }
+        var lines = List(LineRow).init(ctx.alloc())
+        defer lines.deinit()
+        if self.on { self.place(ctx, name, code, &mut f, &mut lines)? }
+        self.builder.record(&f)
+    }
+
+    // Fills `f`'s file, declaration and line rows from the places table, when it has the function.
+    fn place(
+        self: &DebugSink,
+        ctx: &Ctx,
+        name: Sym,
+        code: &MachFunction,
+        f: &mut FunctionDebug,
+        lines: &mut List(LineRow),
+    ) Stop!void {
+        let Some(decl) = self.positions.position(name, 0) else { return Ok() }
+        f.file = ctx.symbols.text(decl.file)
+        f.line = decl.line
+        f.col = decl.col
+        for row in code.lines.as_slice() {
+            let Some(at) = self.positions.position(name, row.pos) else { continue }
+            lines.push(LineRow { offset: row.offset, line: at.line, col: at.col })?
+        }
+        f.lines = lines.as_slice()
+        Ok()
+    }
+
+    /// Writes the sections into `obj`.
+    pub fn finish(self: &DebugSink, ctx: &Ctx, obj: &mut ObjectBuilder, target: &Target) Stop!void {
+        self.builder.finish(ctx, obj, target)
+    }
+}
+
+// True when `function` has a parameter of the name and type of `variable`: a slot carries no mark of
+// being a parameter's.
+fn is_param(function: &Function, variable: &SlotVar) bool {
+    for id in function.params().iter() {
+        let local = function.local(id)
+        if local.name is Some(name) and name == variable.name and local.ty == variable.ty {
+            return true
+        }
+    }
+    false
+}
+
+// The same change in the debug builder's words.
+fn frame_change(change: &Unwind) FrameChange {
+    match change {
+        .DefCfa(reg, offset) => FrameChange.DefCfa(*reg, *offset),
+        .CfaOffset(offset) => FrameChange.CfaOffset(*offset),
+        .CfaRegister(reg) => FrameChange.CfaRegister(*reg),
+        .Saved(reg, offset) => FrameChange.Saved(*reg, *offset),
+        .Restored(reg) => FrameChange.Restored(*reg),
+        .Remember => FrameChange.Remember,
+        .Restore => FrameChange.Restore,
+    }
+}
+
+test "a prefix map word splits at its first equals sign" {
+    let rule = parse_rule("/work/build=/src=x") ?? return Err(testing.fail("no rule"))
+    testing.expect(rule.from == "/work/build" and rule.to == "/src=x")?
+    let empty_to = parse_rule("/a=") ?? return Err(testing.fail("no rule"))
+    testing.expect(empty_to.from == "/a" and empty_to.to == "")?
+    testing.expect(parse_rule("/a") is None and parse_rule("=/b") is None)?
+}

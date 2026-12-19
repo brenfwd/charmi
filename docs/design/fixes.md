@@ -29,7 +29,7 @@ plugin rules), `charmc/src/build/events.charmi` (`--error-format=json`).
   re-analysing after each, and with `--dry-run` prints the diff.  It keeps a BOM, CRLF and tabs.
 - **Typed rewrites.**  `charmi code fix` also runs the `.Rewrite` rules of fmt plugins (and a built-in rule only when
   named
-  by `--rule builtin:NAME`) with sema's facts, through the same matchers as `charmc fmt`, `charmc check` and the
+  by `--rule builtin:NAME`) with sema's facts, through the same matchers as `charmi fmt`, `charmi check` and the
   editor.  It analyses one root per package entry module and takes sites only from the root package, never std or
   dependencies.  A root with errors is matched file-local with a note; with `--typed` it stops with exit 1 and writes
   nothing.

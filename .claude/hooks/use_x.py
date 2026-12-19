@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Claude Code hook (Bash, PreToolUse and PostToolUse): raw shell where `./x` does the job.
 
-PreToolUse refuses the one raw command that cannot work: a hand-run `charmc test` on a charmc source file fails to
+PreToolUse refuses the one raw command that cannot work: a hand-run `charmi test` on a charmc source file fails to
 link LLVM (it looks like "cannot link"); `./x q test charmc/src/X.charmi` links it.
 
 PostToolUse gives advice, never a refusal, with the exact replacement where it can be built, for the habits the
@@ -77,7 +77,7 @@ def refusal(command: str) -> str:
         return ""
     file = m.group("file").strip("'\"")
     file = file[file.index("charmc/src/"):]
-    return (f"A hand-run `charmc test {file}` cannot link LLVM; this is not a build problem. Run "
+    return (f"A hand-run `charmi test {file}` cannot link LLVM; this is not a build problem. Run "
             f"`./x q test {file}` (it links for you). Other files' test blocks: `./x q test std.NAME`.")
 
 
@@ -148,7 +148,7 @@ def main() -> int:
         if marker:
             log("ALLOWED-BY-MARKER", marker.group(1).strip(), command)
             return 0
-        log("DENIED", "hand-run charmc test", command)
+        log("DENIED", "hand-run charmi test", command)
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                                  "permissionDecisionReason": reason}}))
         return 0

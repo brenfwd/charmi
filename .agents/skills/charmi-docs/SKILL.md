@@ -28,7 +28,7 @@ in the source.
 | diagnostic wording quoted in docs | `tests/unit/test_diagnostic_messages.py`, `tests/reject/` | search the docs for the old wording |
 
 Formatting and lints for the programs: `./x fmt PATHS`; for an example outside a package, the lints run with
-`charmc fmt --check --rule builtin:correctness,style,complexity,pedantic FILE...`.
+`charmi fmt --check --rule builtin:correctness,style,complexity,pedantic FILE...`.
 
 ## Rules for every page
 
@@ -44,7 +44,7 @@ Formatting and lints for the programs: `./x fmt PATHS`; for an example outside a
 4. **Nothing project-internal.**  No names of branches, tasks or planning documents, no private applications as
    the reason for a feature (give the technical reason), no notes to other contributors.  A stranger reads this.
 5. **Idiomatic samples.**  `docs/idioms.md` and `docs/style.md` are the standard: the current forms (`pub fn
-   main(env: &Env) !void`, `defer var x = ..`, the plain operator unless wrapping is meant), `charmc fmt` clean,
+   main(env: &Env) !void`, `defer var x = ..`, the plain operator unless wrapping is meant), `charmi fmt` clean,
    lint-clean.
 6. **One home per fact.**  Link to the page that owns a fact instead of repeating it; `docs/README.md` is the map
    and lists every document.

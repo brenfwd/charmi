@@ -70,7 +70,7 @@ VitePWA({
 
 `web.build_id(DIST)` is 16 hex digits hashed over every file's path and sha256: it changes with any byte of the
 front end.  The client snippet remembers the first id it sees and reloads the page when a reconnect brings another
-one, so a deploy (or `charmc run` after an edit) reloads every open tab.  Set `charmi.beforeReload = () => ..` in the
+one, so a deploy (or `charmi run` after an edit) reloads every open tab.  Set `charmi.beforeReload = () => ..` in the
 page to keep a draft or a scroll position.  Under a controlling service worker a plain reload would load the old
 precached app, so the client first asks the registration to `update()`, then reloads on `controllerchange` (the new
 worker must `skipWaiting` and claim its clients: `web.pwa`'s does, workbox needs `skipWaiting: true, clientsClaim:

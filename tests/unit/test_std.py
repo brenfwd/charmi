@@ -9,7 +9,7 @@ and checks of std.mem / std.heap that need the compiler as a whole:
 * no mutable global state: no module-level `var`;
 * F0204 for an unsupported `--target` with std.sys in the module graph;
 * the mmap constants are the same in the IR for x86-64 and aarch64 Linux;
-* `import std.heap` keeps `charmc check` of a hello world fast;
+* `import std.heap` keeps `charmi check` of a hello world fast;
 * `--emit-llvm` of a std.heap program is byte-identical under two hash seeds.
 """
 
