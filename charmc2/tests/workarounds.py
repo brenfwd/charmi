@@ -5,7 +5,7 @@ marker; each row has a probe (charmc2/tests/workarounds/<id>.charmi) that the in
 refuses with the code on the probe's first line (`// refused: CODE`).  A probe that compiles fails the test:
 "limit <id> is gone: remove its workarounds".  A bare `TODO(workaround)` or an unknown id fails.
 
-Run: `python3 charmc2/tests/workarounds.py` (or `./x next lint`).  The compiler is `$CHARMC`, else the cached one.
+Run: `python3 charmc2/tests/workarounds.py` (or `./x next lint`).  The compiler is `$CHARMC`, else the pinned stage 0 (`charmi`).
 """
 
 from __future__ import annotations
@@ -66,9 +66,12 @@ def compiler() -> str:
     if os.environ.get("CHARMC"):
         return os.environ["CHARMC"]
     sys.path.insert(0, os.path.join(ROOT, "tools"))
-    from xcli.build import find_fast_charmc
+    from xcli.stage0 import pinned_stage0
 
-    return find_fast_charmc()
+    pinned = pinned_stage0()
+    if pinned is None:
+        raise SystemExit("workarounds: no pinned stage 0 for this host (third_party/deps.toml [stage0-HOST])")
+    return pinned
 
 
 def probe_file(ident: str) -> str:
