@@ -2,7 +2,7 @@
 //
 // Exports, each imported by name (`import sema.body.defers.defer_statement`): `defer_statement`,
 // `report_jump_out`, `report_dropped_error`, `Release`, `release_of`, `release_call`,
-// `optional_release_call`, `optional_release`, `forwarded_release`.
+// `optional_release_call`, `optional_release`, `forwarded_release`, `release_defer`.
 //
 // The forms (4.6, 02:80): `defer { .. }` (a `Defer` of the block), `defer <call>` and
 // `errdefer <call>` (a `Defer` of the `Call` node itself, which lowering writes once per exit),
@@ -14,9 +14,8 @@
 // `T`'s release method (4.6: `match opt { Some(v) => v.m(), None => {} }`).  What runs at each
 // exit is lowering's, from the scopes.  Lowering keeps a deferred call that moves a value in one
 // `Deferred` group, which is one block; a built-in method written out in place (that `consume`)
-// is more than one, so such a call becomes the call of a thunk, a function made beside the body
-// (`Cx.thunk_body`, `defer#N` under the function, N the statement's offset) that takes the call's
-// arguments and holds the written-out method, as rustc's drop glue is one function per type.
+// is more than one, so such a call, and any other deferred call that branches and moves a local,
+// becomes the call of a thunk made beside the body (`sema.body.defer_thunk`).
 //
 // The rules checked here: the operand of `defer` is one call or a block, of `errdefer` one call,
 // and `errdefer` stands only in a body that has error exits (`E!T`, `!T`, `?T`): T0806.  The code
@@ -37,7 +36,6 @@
 // with `defer`, and L0201 is reported at the first mention of each local.
 
 import base.decl.DeclId
-import base.decl.Segment
 import base.id.Run
 import base.stop.Stop
 import base.sym.Sym
@@ -45,14 +43,16 @@ import cir.inst.BorrowKind
 import diag.diagnostic
 import diag.diagnostic.formatted_message
 import sema.body.block.let_statement
+import sema.body.defer_thunk.Outer
+import sema.body.defer_thunk.outer_locals
+import sema.body.defer_thunk.outlined
+import sema.body.defer_thunk.thunk_call
 import sema.body.family_call.get_instance_id
 import sema.body.flow.token_pos
 import sema.body.names.function_value
 import sema.body.words.source_text
 import sema.builtin.index.RowId
 import sema.builtin.method_rows
-import sema.closure.identity.function_ref
-import sema.closure.identity.owner_of
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
@@ -76,13 +76,11 @@ import sema.tt.node.Const
 import sema.tt.node.Defer
 import sema.tt.node.Load
 import sema.tt.node.Use
-import sema.tt.tree.Body
 import sema.tt.tree.Local
 import syntax.tree.Node
 import syntax.view.FnView
 import syntax.view.LetView
 import types.key.ERROR
-import types.key.FnKey
 import types.key.FnValue
 import types.key.Param
 import types.key.TypeId
@@ -231,6 +229,29 @@ pub fn release_call(
                 args: &[receiver],
                 spawn: None
             }))?))
+}
+
+/// The `defer` that releases the hidden linear `local` at every exit of its scope (4.1 item 6, a
+/// `for` over a linear iterator by value): `local.close()` when its type has `close(self: Self)`,
+/// else its release method; `None` when it has neither, or after T0602.
+pub fn release_defer(@noescape cx: &mut Cx, at: Node, source: Node, local: LocalId) Stop!?NodeId {
+    let ty = cx.tree().local(local).ty
+    let decl = closer_of(cx, at, ty)? ?? match release_of(cx, ty)? {
+        .Method(decl) => decl,
+        .Optional(_) | .Plain | .Missing => return Ok(None),
+    }
+    let Some(call) = release_call(cx, at, source, local, decl)? else { return Ok(None) }
+    let body = as_one_call(cx, at, call)?
+    Ok(Some(cx.node(VOID, at, .Defer(Defer { body, on_error: false }))?))
+}
+
+// The method `close` of `ty` when it takes its receiver by value.
+fn closer_of(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!?DeclId {
+    let name = cx.ctx().symbols.intern("close")?
+    let found = cx.member(MemberKey { ty, name, on_type: false, called: false })?
+    let .Method(decl) = found.found else { return Ok(None) }
+    let target = release_target(cx, at, decl, ty)?
+    Ok(if target.receiver == ty { Some(decl) } else { None })
 }
 
 // The release method as called on a value of `held`: the function itself, or for a member of a
@@ -698,10 +719,13 @@ fn defer_call(
     if syn.kind(call_at) != .Call and syn.kind(call_at) != .BraceCall {
         return not_a_call(cx, at, written, "not an expression")
     }
+    defer var outer = List(Outer).init(cx.scratch())
+    outer_locals(cx, call_at, &mut outer)?
     cx.enter_defer(at, .Call)?
     let checked = cx.value(call_at, Expect.infer())
     _ = cx.leave_defer()?
-    let body = as_one_call(cx, at, checked?)?
+    let one = as_one_call(cx, at, checked?)?
+    let body = outlined(cx, at, call_at, outer.as_slice(), one)?
     let ty = cx.tree().ty(body)
     if ty != ERROR and not dropped and not on_error and cx.pool().type_key(ty) is .ErrorUnion(_) {
         report_dropped_error(cx, call_at, ty, .Call)?
@@ -719,33 +743,17 @@ fn as_one_call(@noescape cx: &mut Cx, at: Node, body: NodeId) Stop!NodeId {
     defer var args = List(NodeId).init(cx.scratch())
     args.extend_from_slice(call.args)?
     if not moves_any(cx, args.as_slice()) { return Ok(body) }
-    let Some(offset) = cx.source().syntax.offset_in_item(at) else { return Ok(body) }
     let result = cx.tree().ty(body)
     defer var params = List(Param).init(cx.scratch())
     defer var inner = List(NodeId).init(cx.scratch())
     let locals = thunk_params(cx, args.as_slice(), &mut params, &mut inner)?
-    let host = cx.host()
-    let ctx = cx.ctx()
-    let fn_ty = host.pool.intern_type(ctx, host.decls, .Fn(FnKey {
-        params: params.as_slice(),
-        result,
-        conv: .Charmi,
-        variadic: false
-    }))?
-    let word = ctx.symbols.intern("defer")?
-    let decl = host.decls.intern(ctx.symbols, Some(owner_of(cx)?), Segment.unnamed(word, offset))?
-    let value = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
-        ty: fn_ty,
-        target: function_ref(cx, decl)?
-    }))?
     let written = cx.made(result, .Call(Call {
         callee: .Inline(row),
         args: inner.as_slice(),
         spawn: None
     }))?
-    let root = cx.made(result, .Block(Block { stmts: &[], tail: Some(written), is_unsafe: false }))?
-    _ = cx.thunk_body(Body { name: value, params: locals, result, root, closure: None })?
-    cx.node(result, at, .Call(Call { callee: .Fn(value), args: args.as_slice(), spawn: None }))
+    let made = thunk_call(cx, at, params.as_slice(), locals, written, args.as_slice())?
+    Ok(made ?? body)
 }
 
 // Whether one of `args` moves a value out of a place.
