@@ -57,10 +57,6 @@ class CheckTest(unittest.TestCase):
         self.assertIn("test step failed", err)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def build_with(output: str, returncode: int) -> tuple[int, str, str]:
     """Runs cmd_build with the compiler replaced; returns (status, stdout, stderr)."""
     done = mock.Mock(stdout=output, returncode=returncode)
@@ -90,3 +86,35 @@ class BuildTest(unittest.TestCase):
         status, _, err = build_with("", 3)
         self.assertEqual(status, 3)
         self.assertIn("FAILED (exit 3)", err)
+
+
+class FmtCompilerTest(unittest.TestCase):
+    """`./x next fmt` judges the tree with the new compiler's own `fmt`, built first when stale."""
+
+    def test_a_current_binary_is_used_without_a_build(self):
+        with mock.patch.object(xnext, "binary_is_current", return_value=True), \
+                mock.patch.object(xnext.subprocess, "run") as run:
+            self.assertEqual(xnext.BINARY, xnext.fmt_compiler())
+        run.assert_not_called()
+
+    def test_a_stale_binary_is_rebuilt_with_the_cache_on(self):
+        built = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(xnext, "binary_is_current", return_value=False), \
+                mock.patch.object(xnext.os.path, "exists", return_value=True), \
+                mock.patch.dict(os.environ, {"CHARMI_NO_CACHE": "1"}), \
+                mock.patch.object(xnext.subprocess, "run", return_value=built) as run:
+            self.assertEqual(xnext.BINARY, xnext.fmt_compiler())
+        self.assertNotIn("CHARMI_NO_CACHE", run.call_args.kwargs["env"])
+
+    def test_the_installed_formatter_is_the_fallback_when_the_build_fails(self):
+        failed = mock.Mock(returncode=1, stdout="error: x\n", stderr="")
+        with mock.patch.object(xnext, "binary_is_current", return_value=False), \
+                mock.patch.object(xnext, "find_fast_charmc", return_value="/installed/charmc"), \
+                mock.patch.object(xnext.subprocess, "run", return_value=failed), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual("/installed/charmc", xnext.fmt_compiler())
+        self.assertIn("installed compiler's fmt", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
