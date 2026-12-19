@@ -1,0 +1,101 @@
+// `@recursive` inside fibers (spec 10.1 `fiber`, 10.3.8): a fiber starts with
+// its own stack limit and every activation count at 0, and each stack keeps
+// its own counts across switches; on the main thread and on another thread.
+// expect-output:
+// main: 4950
+// main thread: fresh 139, interleaved 3240 3240
+// other thread: fresh 139, interleaved 3240 3240
+// main again: 4950
+import std.fiber
+import std.fiber.Scheduler
+import std.heap
+import std.io
+import std.thread
+import std.time
+
+// The one way the recursions here fail.
+const Deep = enum { StackExhausted }
+
+// What the fibers of one thread computed.
+const Sums = struct { fresh: u64, first: u64, second: u64 }
+
+// What a thread reports when it could not run its fibers.
+const NO_SUMS = Sums { fresh: 0, first: 0, second: 0 }
+
+// The stack of each fiber, and of the other thread.
+const FIBER_STACK: usize = 65536
+const THREAD_STACK: usize = 1048576
+
+@recursive(max_depth = 100)
+fn sum(n: u64) Deep!u64 {
+    if n == 0 { return Ok(0) }
+    let s = sum(n - 1)?
+    Ok(s +% n)
+}
+
+// Recurses `n` deep, yielding to the other fibers at the bottom.
+@recursive(max_depth = 100)
+fn sum_yielding(n: u64) Deep!u64 {
+    if n == 0 {
+        fiber.yield_now()
+        return Ok(0)
+    }
+    let s = sum_yielding(n - 1)?
+    Ok(s +% n)
+}
+
+// The depth `levels` reaches below this activation: `n` levels, then, when `on_fiber`, 50 more
+// on a fresh fiber, which may only reach them when its count starts at 0.
+@recursive(max_depth = 100)
+fn levels(s: &Scheduler, n: u64, on_fiber: bool) Deep!u64 {
+    if n > 0 {
+        let below = levels(s, n - 1, on_fiber)?
+        return Ok(below +% 1)
+    }
+    if not on_fiber { return Ok(0) }
+    match s.spawn(FIBER_STACK, fn |s| () u64 { value(levels(s, 50, false)) }) {
+        Ok(h) => Ok(h.join()),
+        Err(_) => Ok(0),
+    }
+}
+
+fn value(r: Deep!u64) u64 {
+    match r { Ok(v) => v, Err(_) => 0 }
+}
+
+fn fibers(alloc: Allocator, clock: &time.Clock) Sums {
+    let Ok(s) = Scheduler.init(alloc, clock) else { return NO_SUMS }
+    let fresh = value(levels(&s, 89, true))
+    let a = s.spawn(FIBER_STACK, fn () u64 { value(sum_yielding(80)) })
+    let b = s.spawn(FIBER_STACK, fn () u64 { value(sum_yielding(80)) })
+    let first = match a { Ok(h) => h.join(), Err(_) => 0 }
+    let second = match b { Ok(h) => h.join(), Err(_) => 0 }
+    s.close()
+    Sums { fresh, first, second }
+}
+
+fn show(w: dyn io.Writer, place: []u8, sums: Sums) io.IoError!void {
+    w.print("{}: fresh {}, interleaved {} {}\n", place, sums.fresh, sums.first, sums.second)
+}
+
+pub fn main(env: &Env) !void {
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    let alloc = env.allocator()
+    let clock = env.clock()
+    w.print("main: {}\n", value(sum(99)))?
+    show(w, "main thread", fibers(alloc, clock))?
+    let spawned = thread.spawn(heap.page(), THREAD_STACK, fn () Sums {
+        let own = time.manual_clock()
+        let sums = fibers(heap.page(), &own)
+        own.retire()
+        sums
+    })
+    let other = match spawned {
+        Ok(h) => h.join(),
+        Err(_) => NO_SUMS,
+    }
+    show(w, "other thread", other)?
+    w.print("main again: {}\n", value(sum(99)))?
+    Ok({})
+}
