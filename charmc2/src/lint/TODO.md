@@ -247,9 +247,9 @@ all of charmc2/src; its real-tree test holds the rest of the tree to zero and co
 - `sema/queries/member.charmi`: 3
 - `sema/queries/module_items.charmi`: 3
 - `sema/queries/signature.charmi`: 3
-- `sema/query/bench.charmi`: 1
+- `sema/query/bench_test.charmi`: 1
 - `sema/query/stress_test.charmi`: 1
-- `sema/query/toy.charmi`: 1
+- `sema/query/toy_test.charmi`: 1
 - `sema/resolve/lookup.charmi`: 3
 - `sema/resolve/near.charmi`: 3
 - `sema/tt/node.charmi`: 3
@@ -328,10 +328,10 @@ all of charmc2/src; its real-tree test holds the rest of the tree to zero and co
 - `sema/queries/settings.charmi`: 19, 20, 21, 22, 28
 - `sema/queries/signature.charmi`: 208, 209, 210, 211, 217, 223, 227, 231
 - `sema/queries/type_of_decl.charmi`: 122, 123, 124, 125, 131, 165, 194
-- `sema/query/bench.charmi`: 48, 49, 50, 51, 57
+- `sema/query/bench_test.charmi`: 48, 49, 50, 51, 57
 - `sema/query/saved.charmi`: 170, 171
 - `sema/query/stress_test.charmi`: 33, 40
-- `sema/query/toy.charmi`: 44, 46, 91, 108, 170, 171, 218, 225, 242, 243, 244, 245, 247, 264, 272, 273, 274, 275, 281, 285, 311, 317, 324, 362, 363, 364, 365, 371, 377, 411, 421, 422, 423, 424, 430, 439, 476, 484, 495, 516, 638, 810
+- `sema/query/toy_test.charmi`: 44, 46, 91, 108, 170, 171, 218, 225, 242, 243, 244, 245, 247, 264, 272, 273, 274, 275, 281, 285, 311, 317, 324, 362, 363, 364, 365, 371, 377, 411, 421, 422, 423, 424, 430, 439, 476, 484, 495, 516, 638, 810
 - `sema/resolve/kit_test.charmi`: 300, 340
 - `sema/tyexpr/site.charmi`: 121, 135
 - `sema/tyexpr/walk.charmi`: 566
