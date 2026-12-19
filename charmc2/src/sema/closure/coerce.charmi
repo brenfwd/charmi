@@ -1,13 +1,13 @@
 // sema.closure.coerce: the function rows of the coercion table, and how a closure fails to coerce.
 //
 // Exports, each imported by name (`import sema.closure.coerce.coerce_fn`): `coerce_fn`,
-// `mismatch_words`, `SAME_SIGNATURE_HELP`.
+// `mismatch_words`, `SAME_SIGNATURE_HELP`, `closure_call`, `same_params`, `thunk_value`.
 //
 // Rows (every site):
 //   `fn` type with a `@noescape` promise      the same without it      `Convert(DropPromise)`
 //   closure without captures                  `fn(P..) R` it is called as   `Const` of its thunk (below)
-//   closure without captures, `S!T` result    `fn(P..) E!T`, `S` fits `E`   `Const` of a thunk lifting each
-//                                                                          error into `E` (5.1)
+// A closure whose `S!T` result differs from the `fn(..) E!T` only in its errors is
+// `sema.errset.closure_lift`'s row, which reuses `closure_call`, `same_params` and `thunk_value`.
 // A closure with captures never coerces to a `fn` type (spec 3.3): it is passed where a closure
 // bound `comptime F: fn(..) R, f: F` takes it, or returned as `impl fn(..) R`.  `mismatch_words`
 // words the T0001 for such a pair as the installed compiler does.
@@ -21,8 +21,6 @@ import sema.closure.thunk.Thunk
 import sema.closure.thunk.param_reads
 import sema.closure.thunk.start_thunk
 import sema.ctx.cx.Cx
-import sema.errset.coerce.narrowed_result
-import sema.errset.coerce.narrows_result
 import sema.tt.ids.NodeId
 import sema.tt.node.Block
 import sema.tt.node.Borrow
@@ -32,7 +30,6 @@ import sema.tt.node.Convert
 import sema.tt.node.Kind
 import types.key.FnKey
 import types.key.FnRef
-import types.key.ERROR
 import types.key.FnValue
 import types.key.TypeId
 import types.key.ValueId
@@ -50,8 +47,7 @@ pub fn coerce_fn(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: Type
     }
     if not is_closure_type(cx, have) { return Ok(None) }
     let Some(shape) = call_shape(cx, have)? else { return Ok(None) }
-    if shape.captures > 0 { return Ok(None) }
-    if not cx.same_fn_sig(shape.call, target) { return lifting_thunk(cx, node, have, &shape, target) }
+    if shape.captures > 0 or not cx.same_fn_sig(shape.call, target) { return Ok(None) }
     defer var args = List(NodeId).init(cx.scratch())
     let value = match cx.tree().closure_body(have) {
         Some(_) => own_thunk(cx, have, &shape)?,
@@ -68,42 +64,18 @@ pub fn coerce_fn(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: Type
     Ok(Some(thunk_value(cx, node, value, target)?))
 }
 
-// The `fn` value `value` of type `target` that the closure `node` becomes.
-fn thunk_value(@noescape cx: &mut Cx, node: NodeId, value: ValueId, target: TypeId) Stop!NodeId {
+/// The `fn` value `value` of type `target` that the closure `node` becomes.
+pub fn thunk_value(
+    @noescape cx: &mut Cx,
+    node: NodeId,
+    value: ValueId,
+    target: TypeId,
+) Stop!NodeId {
     let made = cx.made(target, .Const(Const { value, decl: None }))?
     if is_plain_read(cx.tree().kind(node)) { return Ok(made) }
     // A computed operand is evaluated for its effects; the value it gives holds nothing.
     let block = Block { stmts: &[node], tail: Some(made), is_unsafe: false }
     cx.made(target, .Block(block))
-}
-
-// A capture-less closure `node` whose result `S!T` differs from the `E!T` of the function type
-// `target` only in its errors, as a `fn` value of `target`: a thunk `lift#N` whose body calls the
-// closure and converts its whole result, each error becoming its variant of `E` (5.1: "the closure
-// is then a `fn(..) E!T` value").  An error of `S` that `E` cannot hold is T0001 at the closure.
-// `None` when the parameters differ or the results do not convert.
-fn lifting_thunk(
-    @noescape cx: &mut Cx,
-    node: NodeId,
-    have: TypeId,
-    shape: &CallShape,
-    target: TypeId,
-) Stop!?NodeId {
-    let (.Fn(held), .Fn(want)) = (cx.pool().type_key(shape.call), cx.pool().type_key(target)) else {
-        return Ok(None)
-    }
-    if not same_params(&held, &want) or not narrows_result(cx, held.result, want.result)? {
-        return Ok(None)
-    }
-    let at = cx.syntax_of(node)
-        ?? return Err(cx.ctx().bug("closure: a closure value converted without syntax"))
-    defer var args = List(NodeId).init(cx.scratch())
-    let made = start_thunk(cx, at, "lift", target, &mut args)?
-    let call = closure_call(cx, have, shape, args.as_slice())?
-    let Some(lifted) = narrowed_result(cx, at, call, want.result, true)? else { return Ok(None) }
-    if cx.tree().ty(lifted) == ERROR { return Ok(Some(lifted)) }
-    made.finish(cx, lifted)?
-    Ok(Some(thunk_value(cx, node, made.value, target)?))
 }
 
 // True for the kinds of a capture-less closure's operand that have no effect to keep: its literal
@@ -152,8 +124,8 @@ fn finish_thunk(
     thunk.finish(cx, call)
 }
 
-// The call of the closure function of `have` on its one value (it holds nothing) and `params`.
-fn closure_call(
+/// The call of the closure function of `have` on its one value (it holds nothing) and `params`.
+pub fn closure_call(
     @noescape cx: &mut Cx,
     have: TypeId,
     shape: &CallShape,
@@ -190,8 +162,8 @@ fn drops_promise(held: &FnKey, want: &FnKey) bool {
     dropped
 }
 
-// True when `held` and `want` have the same calling convention, variadic flag and parameter types.
-fn same_params(held: &FnKey, want: &FnKey) bool {
+/// True when `held` and `want` have the same calling convention, variadic flag and parameter types.
+pub fn same_params(held: &FnKey, want: &FnKey) bool {
     if held.params.len != want.params.len { return false }
     if held.conv != want.conv or held.variadic != want.variadic { return false }
     for (i, param) in held.params.enumerate() {
