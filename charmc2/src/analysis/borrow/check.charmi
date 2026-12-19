@@ -518,7 +518,9 @@ fn check_operands(
 ) Stop!void {
     match *inst {
         .Ref(v) => {
-            if v.kind != .Reserved {
+            if v.kind == .Reserved {
+                reserve(scope, pass, id, v.of, alive)?
+            } else {
                 let what: Access = if v.kind == .Shared { .Borrow } else { .BorrowMut }
                 access(scope, pass, id, None, v.of, what, alive)?
             }
@@ -703,47 +705,65 @@ fn access_at(
     what: Access,
     alive: &Alive,
 ) Stop!void {
-    let loans = &scope.setup.loans
-    for id in loans.of_local(scope.function.place(place).local) {
-        let index = id.raw() as usize
-        let state = alive.state(id)
-        if state == .Free or pass.found.conflicted.contains(index) { continue }
-        let loan = loans.get(id)
-        let borrowed = loan.borrowed() ?? continue
-        if not overlap(scope.function, place, borrowed.place) { continue }
-        if scope.setup.places.past_shared_ref(
-            scope.function,
-            place,
-            borrowed.place,
-            loan.through and loan.kind == .Shared,
-        ) {
-            continue
-        }
-        if what == .Assign and
-            not scope.setup.places.write_touches(
-                scope.function,
-                place,
-                borrowed.place,
-                loan.through,
-            ) {
-            continue
-        }
-        if not conflicts(what, state) { continue }
-        if is_earlier_round(scope, by, id, place)? { continue }
-        _ = pass.found.conflicted.insert(index)
-        let conflict = Conflict {
-            access: what,
-            place,
-            at: pos,
-            exclusive: state == .Exclusive or state == .ReadReserved,
-            loan: borrowed,
-            loan_kind: loan.kind,
-            holding: scope.holding(alive, id),
-        }
-        report_conflict(scope, pass, &conflict)?
-        return Ok()
+    for id in scope.setup.loans.of_local(scope.function.place(place).local) {
+        if check_loan(scope, pass, pos, by, place, what, alive, id)? { return Ok() }
     }
     Ok()
+}
+
+// A two-phase `&mut` (`refs.push(&mut x)`) meets the other loans at the call that activates it.
+// Its own loan is the one exception: held on from an earlier round of a loop, it is still in use
+// when this round reserves it again, a conflict here (4.4).
+fn reserve(scope: &Scope, pass: &mut Pass, id: InstId, place: PlaceId, alive: &Alive) Stop!void {
+    let own = scope.setup.loans.of_inst(id) ?? return Ok()
+    let pos = pass.reporter.operand_pos(id, None)
+    _ = check_loan(scope, pass, pos, Some(id), place, .BorrowMut, alive, own)?
+    Ok()
+}
+
+// Checks the access of `place` against loan `id`; true when it reported a conflict.
+fn check_loan(
+    scope: &Scope,
+    pass: &mut Pass,
+    pos: Pos,
+    by: ?InstId,
+    place: PlaceId,
+    what: Access,
+    alive: &Alive,
+    id: LoanId,
+) Stop!bool {
+    let index = id.raw() as usize
+    let state = alive.state(id)
+    if state == .Free or pass.found.conflicted.contains(index) { return Ok(false) }
+    let loan = scope.setup.loans.get(id)
+    let borrowed = loan.borrowed() ?? return Ok(false)
+    if not overlap(scope.function, place, borrowed.place) { return Ok(false) }
+    if scope.setup.places.past_shared_ref(
+        scope.function,
+        place,
+        borrowed.place,
+        loan.through and loan.kind == .Shared,
+    ) {
+        return Ok(false)
+    }
+    if what == .Assign and
+        not scope.setup.places.write_touches(scope.function, place, borrowed.place, loan.through) {
+        return Ok(false)
+    }
+    if not conflicts(what, state) { return Ok(false) }
+    if is_earlier_round(scope, by, id, place)? { return Ok(false) }
+    _ = pass.found.conflicted.insert(index)
+    let conflict = Conflict {
+        access: what,
+        place,
+        at: pos,
+        exclusive: state == .Exclusive or state == .ReadReserved,
+        loan: borrowed,
+        loan_kind: loan.kind,
+        holding: scope.holding(alive, id),
+    }
+    report_conflict(scope, pass, &conflict)?
+    Ok(true)
 }
 
 // True when an access of kind `what` conflicts with a loan in state `state`.
