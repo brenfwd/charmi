@@ -158,6 +158,17 @@ Order of the plan after these lanes (each lane lands with zero findings, no allo
   line); the remaining cloud-review bugs and open-bugs items; sec-audit pass 2 over the unaudited list.
 - Then: stage 1-3 fixed point on both back ends, stage-1 test parity, goldens, cutover (area 3).
 
+Sema conflict policy (57% of commits touch `sema/body` or `sema/ctx`; `Cx` has 118 pub methods):
+
+- At most one active lane edits `charmc2/src/sema/body` or `sema/ctx` at a time; the others work outside sema.
+- New end-to-end tests go to a per-feature test file or `tests/run`, not `driver/build/build_test.charmi` or
+  `compile_test.charmi` (32 and 19 test blocks today; a lint that requires their names to start with the function
+  they test waits for moving the rest out).
+- First sema lane: split `Cx` into narrow capability types (diagnostics, expectations, regions and frames, sources),
+  passed explicitly (precedent: rustc `FnCtxt` against `InferCtxt` and `DiagCtxt`), before the corpus tail.
+- After the cutover: comptime evaluation and macro expansion become queries with clear boundaries (like
+  `sema/queries/expansion`); `sema/body` asks for results instead of running them inline.
+
 Not mechanical, so not lints: precedent citations, no-history comments, diagnostics-versus-`Err`, clean room (transcript
 audit only).
 
