@@ -214,7 +214,7 @@ applies (`docs/tooling.md`).
 
 `charmi code VERB TARGET...` answers the same questions from the same engine without an editor: `find`, `refs`,
 `hover`, `doc`, `members`, `outline`, `symbols`, `diag`, `actions`, `status`, `q` (one verb per stdin line, one
-session), and the write verbs `fix`, `imports`, `rename`, `move`, `apply` and `undo`.  `charmi code --help` lists them
+session), and the write verbs `fix`, `imports`, `rename`, `move`, `apply` and `undo`.  `charmi code help` lists them
 and the target forms; `docs/tooling.md` ("`charmi code`: semantic queries") has the details.
 
 ## Limitations

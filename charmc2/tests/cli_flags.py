@@ -1,8 +1,10 @@
 """The command line's flags and the cache's entry kinds are documented, both ways.
 
-Flags: the flags `cli/args.charmi` accepts (a string literal starting with `-` outside a `test` block, the part
-before an `=`), the flags of the `HELP` text in `cli/run.charmi`, and the rows of `## Flags` in `cli/TODO.md`
-(`- `--flag`: what it does`, several flags in a row's backticks allowed) are the same set.
+Flags: the flags of the options model (every field of a `std.cli` struct annotated `@cli.arg(..)` outside a `test`
+block that is not `positional`, `flatten` or `subcommand`: `--` and its `long` name, else its name with `_` as `-`, and
+`-X` for its `short = 'X'`, plus the built-in `--help` and `-h`) and the rows of `## Flags` in `cli/TODO.md`
+(`- `--flag`: what it does`, several flags in a row's backticks allowed) are the same set.  `--help` is generated
+from the same structs, so it cannot drift from them.
 
 Cache: every `Kind` of `driver/cache/cache.charmi` is covered by `--explain-cache` and `--verify-cache`: the
 stages reach the cache through `Reuse.entry(.Kind, ..)` and `Reuse.say(.Kind, ..)`, which count, explain and verify
@@ -21,14 +23,14 @@ import unittest
 import srckit
 from srckit import Files, ct
 
-ARGS = "cli/args.charmi"
-RUN = "cli/run.charmi"
+OPTIONS = "cli/options.charmi"
 CLI_TODO = "cli/TODO.md"
 CACHE = "driver/cache/cache.charmi"
 CACHE_TODO = "driver/cache/TODO.md"
-# Commands with a parser of their own outside `cli/`, read by `charmi pkg` and `charmi doc`.
-COMMAND_ARGS = ["driver/pkg/args.charmi", "doc/args.charmi"]
-FLAG_IN_TEXT = re.compile(r"(?<![\w-])(-{1,2}[A-Za-z][\w-]*)")
+# `std.cli` answers these on every command.
+BUILT_IN = {"--help", "-h"}
+# The parts of `@cli.arg` that make a field something other than an option.
+NOT_AN_OPTION = {"positional", "flatten", "subcommand"}
 BACKTICKED = re.compile(r"`([^`]+)`")
 REUSE_CALL = re.compile(r"\b(?:entry|say)\(\s*\.(\w+)")
 NO_PRODUCER = "no producer"
@@ -49,35 +51,54 @@ def outside_tests(tokens: list[ct.Token]) -> list[ct.Token]:
     return kept
 
 
-def parsed_flags(args_text: str) -> set[str]:
-    """The flags the parser accepts, as the word before any `=`; the lone `--` that ends the options is not one."""
-    found = set()
-    for tok in outside_tests(ct.tokenize(args_text)):
-        if tok.kind == ct.STRING and re.match(r'"-', tok.text):
-            word = tok.text[1:-1].split("=")[0]
-            if word not in ("--", "-"):
-                found.add(word)
+def annotation_parts(tokens: list[ct.Token]) -> dict[str, str]:
+    """The parts of one `@cli.arg(..)`'s argument tokens: `name -> value` for `name = value`, `name -> "true"` for a
+    bare name; the unnamed help text is left out."""
+    parts: dict[str, str] = {}
+    depth = 0
+    start = 0
+    for i, tok in enumerate(tokens + [ct.Token("punct", ",", 0)]):
+        if tok.text in "([{":
+            depth += 1
+        elif tok.text in ")]}":
+            depth -= 1
+        elif tok.text == "," and depth == 0:
+            part = tokens[start:i]
+            start = i + 1
+            if len(part) == 1 and part[0].kind == "ident":
+                parts[part[0].text] = "true"
+            elif len(part) >= 3 and part[1].text == "=":
+                parts[part[0].text] = part[2].text.strip("\"'")
+    return parts
+
+
+def option_flags(text: str) -> set[str]:
+    """The flags the `@cli.arg` fields of a source text declare (see the module's doc)."""
+    tokens = outside_tests(ct.tokenize(text))
+    found: set[str] = set()
+    for i, tok in enumerate(tokens):
+        if tok.text != "@cli" or tokens[i + 1].text != "." or tokens[i + 2].text != "arg":
+            continue
+        close = srckit.closing(tokens, i + 3)
+        field = tokens[close + 1:close + 4]
+        if len(field) < 3 or field[0].text != "pub" or field[2].text != ":":
+            continue  # the annotation of a struct: its description
+        parts = annotation_parts(tokens[i + 4:close])
+        if NOT_AN_OPTION & {name for name, value in parts.items() if value == "true"}:
+            continue
+        found.add("--" + parts.get("long", field[1].text.replace("_", "-")))
+        if "short" in parts:
+            found.add("-" + parts["short"])
     return found
 
 
-def parser_files(files: Files) -> list[str]:
-    """`cli/args.charmi`, the sub-command parsers beside it (`cli/fmt.charmi`, ...) and the parsers of `charmi pkg` and
-    `charmi doc` (`COMMAND_ARGS`), not the dispatch."""
-    return [ARGS] + sorted(
-        rel for rel in files
-        if rel.startswith("cli/") and rel.endswith(".charmi") and "/" not in rel[4:]
-        and rel not in (ARGS, RUN) and not srckit.is_test_file(rel)
-    ) + [rel for rel in COMMAND_ARGS if rel in files]
-
-
-def help_flags(run_text: str) -> set[str]:
-    """The flags the string of `const HELP` mentions."""
-    tokens = ct.tokenize(run_text)
-    for i, tok in enumerate(tokens):
-        if tok.text == "HELP" and tokens[i - 1].text == "const":
-            text = next(t.text for t in tokens[i:] if t.kind == ct.STRING)
-            return set(FLAG_IN_TEXT.findall(text))
-    return set()
+def model_flags(files: Files) -> set[str]:
+    """Every flag of the options model: `cli/options.charmi` and the command structs beside the code they run."""
+    found = set(BUILT_IN)
+    for rel, text in files.items():
+        if rel.endswith(".charmi") and not srckit.is_test_file(rel) and "@cli.arg" in text:
+            found |= option_flags(text)
+    return found
 
 
 def section(text: str, heading: str) -> list[str]:
@@ -93,29 +114,22 @@ def section(text: str, heading: str) -> list[str]:
 
 
 def todo_flags(todo_text: str) -> set[str]:
-    """The flags of the `## Flags` rows: the backticked words before the row's colon."""
+    """The flags of the `## Flags` rows: the backticked words before the row's colon, without a `=VALUE`."""
     found = set()
     for line in section(todo_text, "Flags"):
         if line.startswith("- "):
-            found.update(w for w in BACKTICKED.findall(line.split(":")[0]) if w.startswith("-"))
+            found.update(w.split("=")[0] for w in BACKTICKED.findall(line.split(":")[0]) if w.startswith("-"))
     return found
 
 
 def flag_findings(files: Files) -> list[str]:
-    parsed = set()
-    for rel in parser_files(files):
-        parsed |= parsed_flags(files[rel])
-    helped = help_flags(files[RUN])
+    declared = model_flags(files)
     todo = todo_flags(files[CLI_TODO])
     found = []
-    for flag in sorted(parsed - helped):
-        found.append(f"{RUN}:1: the parser accepts `{flag}` but the HELP text does not mention it")
-    for flag in sorted(helped - parsed):
-        found.append(f"{ARGS}:1: the HELP text mentions `{flag}` but the parser does not accept it")
-    for flag in sorted(parsed - todo):
-        found.append(f"{CLI_TODO}:1: the parser accepts `{flag}` but no row of `## Flags` documents it")
-    for flag in sorted(todo - parsed):
-        found.append(f"{CLI_TODO}:1: `## Flags` documents `{flag}`, which the parser does not accept")
+    for flag in sorted(declared - todo):
+        found.append(f"{CLI_TODO}:1: the options model declares `{flag}` but no row of `## Flags` documents it")
+    for flag in sorted(todo - declared):
+        found.append(f"{CLI_TODO}:1: `## Flags` documents `{flag}`, which no options struct declares")
     return found
 
 
@@ -164,30 +178,39 @@ class RealTree(unittest.TestCase):
 
 
 class Detection(unittest.TestCase):
-    ARGS = 'fn f(w: []u8) { match w { "--a" => {}, "--b=x" => {}, "--" => {}, "-o" => {} } }\n' \
-           'test "t" { let x = "--only-test" }\n'
-    RUN = 'const HELP: []u8 = "usage\\n  --a  one\\n  --b[=x]  two\\n  -o OUT\\n"\n'
-    CLI_TODO = "## Flags\n\n- `--a`: one.\n- `--b`, `-o`: two.\n\n## Other\n"
+    OPTIONS = (
+        '@cli.arg("Tool")\npub const Tool = struct {\n'
+        '    @cli.arg("A", short = \'a\') pub all_of: bool,\n'
+        '    @cli.arg("B", long = "bee", value_name = "N") pub b: ?u8,\n'
+        '    @cli.arg(flatten) pub group: Group,\n'
+        '    @cli.arg("File", positional) pub file: []u8,\n'
+        '}\n'
+        'test "t" { @cli.arg("x") pub only_test: bool }\n'
+    )
+    CLI_TODO = "## Flags\n\n- `--all-of`, `-a`: one.\n- `--bee=N`: two.\n- `--help`, `-h`: help.\n\n## Other\n"
     CACHE = "pub const Kind = enum(u8) {\n    Queries,\n    Code,\n\n    pub fn dir(self: Kind) []u8 { \"\" }\n}\n"
     CACHE_TODO = "## Rows left\n\n| Row | What |\n|---|---|\n| code | `Code` has no producer |\n"
     STAGE = "fn g(r: &Reuse) { r.say(.Queries, a, b) }\n"
     STAGE_KEY = "driver/build/s.charmi"
 
     def files(self) -> Files:
-        return {ARGS: self.ARGS, RUN: self.RUN, CLI_TODO: self.CLI_TODO, CACHE: self.CACHE,
+        return {OPTIONS: self.OPTIONS, CLI_TODO: self.CLI_TODO, CACHE: self.CACHE,
                 CACHE_TODO: self.CACHE_TODO, self.STAGE_KEY: self.STAGE}
 
     def test_matching_sets_pass(self) -> None:
         self.assertEqual(findings(self.files()), [])
 
-    def test_a_parsed_flag_missing_from_help_and_todo_is_found(self) -> None:
-        files = self.files()
-        files[ARGS] = self.ARGS.replace('"-o" => {}', '"-o" => {}, "--new" => {}')
-        got = findings(files)
-        self.assertEqual(len(got), 2)
-        self.assertIn("`--new`", got[0])
+    def test_names_long_and_short_forms_are_read(self) -> None:
+        self.assertEqual(option_flags(self.OPTIONS), {"--all-of", "-a", "--bee"})
 
-    def test_a_documented_flag_the_parser_lacks_is_found(self) -> None:
+    def test_a_declared_flag_missing_from_the_todo_is_found(self) -> None:
+        files = self.files()
+        files[OPTIONS] = self.OPTIONS.replace("pub b: ?u8,", "pub b: ?u8,\n    @cli.arg(\"N\") pub new_one: bool,")
+        got = findings(files)
+        self.assertEqual(len(got), 1)
+        self.assertIn("`--new-one`", got[0])
+
+    def test_a_documented_flag_no_struct_declares_is_found(self) -> None:
         files = self.files()
         files[CLI_TODO] = self.CLI_TODO.replace("two.", "two.\n- `--gone`: x.")
         self.assertEqual(len(findings(files)), 1)
@@ -197,15 +220,8 @@ class Detection(unittest.TestCase):
         files[CLI_TODO] = self.CLI_TODO + "- `--gone`: x.\n"
         self.assertEqual(findings(files), [])
 
-    def test_a_flag_only_in_the_help_text_is_found(self) -> None:
-        files = self.files()
-        files[RUN] = self.RUN.replace("-o OUT", "-o OUT  --ghost")
-        got = findings(files)
-        self.assertEqual(len(got), 1)
-        self.assertIn("`--ghost`", got[0])
-
     def test_test_blocks_do_not_define_flags(self) -> None:
-        self.assertNotIn("--only-test", parsed_flags(self.ARGS))
+        self.assertNotIn("--only-test", option_flags(self.OPTIONS))
 
     def test_a_kind_no_stage_reaches_and_no_row_names_is_found(self) -> None:
         files = self.files()

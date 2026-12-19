@@ -27,7 +27,7 @@ the [spec](spec/index.md), the [standard library guide](std/index.md), [tooling]
   - `charmi code members std.str.Str`, `charmi code members "src/main.charmi:12:'xs.'"`: what a type, or the value
     on that line, offers.
   - `charmi code hover FILE:LINE`, `charmi code find NAME`, `charmi code outline FILE`, `charmi code diag` (every
-    diagnostic, compact).  `charmi code --help` lists the rest, among them `fix`, `imports` and `rename`.
+    diagnostic, compact).  `charmi code help` lists the rest, among them `fix`, `imports` and `rename`.
     A harness that speaks MCP gets the same verbs as tools from `charmi code mcp` (docs/tooling.md).
 - **Finish with** `charmi fmt` (one style, no options) and a clean `charmi check`: in a package it also reports
   lints (`warning[X0102]`, each naming its rule), and `charmi code fix` applies the fixable ones.

@@ -527,7 +527,7 @@ again).
 
 ## `charmi code`: semantic queries
 
-`charmi code --help` (or `charmi help code`) lists the verbs and targets.  `charmi code VERB TARGET...` answers
+`charmi code help` (or `charmi code` alone) lists the verbs and targets.  `charmi code VERB TARGET...` answers
 from the language server's engine (the same code as the editor), one-shot and in process, or through the build
 daemon (`charmi daemon start`, below and docs/design/agent-lsp-cli.md "Build daemon") with the same output.  The
 verbs (the write verbs are described below; `charmi code mcp` serves them all as tools, last section):
@@ -557,7 +557,7 @@ verbs (the write verbs are described below; `charmi code mcp` serves them all as
 <!-- /code-verbs -->
 
 The table is `charmi code verbs`: one list in `charmc/src/code/verbs.charmi` (a verb's name, one line, its
-parameters, whether it edits files) gives `charmi code --help`, the argument parsing of the read verbs, the MCP tools'
+parameters, whether it edits files) gives `charmi code help`, the argument parsing of the read verbs, the MCP tools'
 schemas and this table (`tests/lsp/test_code_mcp.py` compares them); a new verb is one entry there plus its
 implementation.  In the Charmi repository, `./x hover|def|sig|check FILE` forward to the verbs (`code
 hover|find|doc|diag`).
@@ -1014,8 +1014,18 @@ kebab-case name.
 
 ## The other commands
 
-`charmi help` lists every command and `charmi help CMD` its options; this is what the commands not covered
-elsewhere do.  Without a FILE a command works on the package around the current directory (the nearest `charmi.toml`).
+`charmi help` lists every command and `charmi help CMD [SUBCMD]` its options (the same as `charmi CMD --help`);
+this is what the commands not covered elsewhere do.  Without a FILE a command works on the package around the current
+directory (the nearest `charmi.toml`).
+
+Every command reads its words with `std.cli` (docs/std/22-command-lines.md), from one struct per command: an
+unknown command or option names the nearest known one, a usage error prints the error, the command's usage line and
+`For more information, try `--help`.` and exits 2, `--help` exits 0.  The forms are the library's: `--flag VALUE`
+or `--flag=VALUE`, `-O2`, `-O 2` or `--opt-level 2` (levels `0`..`3` and `s`), `--leak-check` or
+`--leak-check=all` (the value only after `=`), a repeatable flag given once per value (`--link-arg`,
+`--debug-prefix-map`, `--option`, `--features A,B`), and `run [FILE] [-- ARGS]...`: the program's arguments are
+the words after `--`, and `charmi run -- ARGS` runs the package.  `charmi version`, `--version` and `-V` print
+the version.
 
 - **`charmi fmt [--check] [--list] [--rule FILE]... [--examples] [--error-format=human|short] [FILE|DIR|-]...`**
   formats files in place (`-`: standard input to standard output), or every `.charmi` file of the package.  `--check`
