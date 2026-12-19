@@ -1,7 +1,8 @@
 // sema.body.block: blocks, statements, `let` and `var`, `unsafe` blocks and `return`.
 //
 // Exports, each imported by name (`import sema.body.block.check_block`): `check_block`,
-// `unsafe_block`, `return_value`, `type_of`, `let_statement`, `with_default`, `report_discarded`.
+// `unsafe_block`, `return_value`, `type_of`, `let_statement`, `with_default`, `report_discarded`,
+// `discarded_tail`.
 //
 // A block is a scope (`index` bound its names) and a list of statements; its last child, when
 // it is an expression, is its value (the tail), converted to what the block is expected to give.
@@ -79,7 +80,7 @@ pub fn check_block(@noescape cx: &mut Cx, at: Node, want: Expect, is_unsafe: boo
         if cx.is_halted() { break }
         let last = index + 1 == count
         if last and expression and want.ty != Some(VOID) {
-            tail = Some(cx.value(child, want)?)
+            tail = Some(cx.value(child, tail_want(cx, want))?)
             break
         }
         let made = statement(cx, child, &mut stmts)?
@@ -91,13 +92,28 @@ pub fn check_block(@noescape cx: &mut Cx, at: Node, want: Expect, is_unsafe: boo
     }
     if cx.is_halted() { return cx.error_node(at) }
     let ty = if tail is Some(value) { cx.tree().ty(value) } else if diverges { NEVER } else { VOID }
-    if tail is None and not diverges and needs_value(want) and not ends_with_ok(cx, want) {
+    if tail is None and
+        not diverges and
+        needs_value(want) and
+        not ends_with_ok(cx, tail_want(cx, want)) {
         report_no_value(cx, at, want)?
         return cx.error_node(at)
     }
     let block = cx.node(ty, at, .Block(Block { stmts: stmts.as_slice(), tail, is_unsafe }))?
     if tail is Some(_) { return Ok(block) }
-    cx.convert(block, want)
+    cx.convert(block, tail_want(cx, want))
+}
+
+// What the tail of a block expected to give `want` is checked against: a block of an `E!void`
+// anywhere (`let r: E!void = { say(env, "three") }`) ends as the body of an `E!void` function does,
+// a `void` tail or no tail being `Ok()` (3.4), so its tail is at site `Tail`; any other `want` as
+// it is.
+fn tail_want(cx: &Cx, want: Expect) Expect {
+    let Some(ty) = want.ty else { return want }
+    if want.why.site == .Tail or not ends_with_ok(cx, Expect.init(ty, Why.rule(.Tail))) {
+        return want
+    }
+    Expect { ty: want.ty, why: Why { site: .Tail, from: want.why.from } }
 }
 
 /// `unsafe { .. }`: its block, counted in the body's unsafe depth while it is checked.
@@ -167,12 +183,21 @@ fn is_expression(kind: NodeKind) bool {
 }
 
 // Whether the statement `made` never finishes: a value of type `never` (converted to the type
-// expected of it or not), or a `let` of one (`let x: i32 = return 5`).
+// expected of it or not), a block whose tail is one, or a `let` of one (`let x: i32 = return 5`,
+// `let v: u64 = { return 5 }`).
 pub fn never_ends(@noescape cx: &Cx, made: NodeId) bool {
     let tree = cx.tree()
-    let value = if tree.node(made) is .Let(bound) { bound.init } else { made }
-    if tree.node(value) is .Convert(converted) { return tree.ty(converted.operand) == NEVER }
-    tree.ty(value) == NEVER
+    var value = if tree.node(made) is .Let(bound) { bound.init } else { made }
+    loop {
+        match tree.node(value) {
+            .Convert(converted) => return tree.ty(converted.operand) == NEVER,
+            .Block(block) => {
+                let Some(tail) = block.tail else { return tree.ty(value) == NEVER }
+                value = tail
+            },
+            _ => return tree.ty(value) == NEVER,
+        }
+    }
 }
 
 // One statement of a block; a statement that makes two pushes the first to `stmts`.
@@ -204,6 +229,19 @@ fn discard(@noescape cx: &mut Cx, at: Node, made: NodeId) Stop!void {
     }
     if cx.is_linear(ty)? { return report_discarded(cx, at) }
     Ok()
+}
+
+/// An `E!T` value where a `void` tail is expected (the arm `0 => unit(1)` of a `match` in statement
+/// position): a statement, as the same value at the end of a `{ .. }` arm is (T0905, a warning), the
+/// whole a `void` block.  `None` for any other value or site.
+pub fn discarded_tail(@noescape cx: &mut Cx, node: NodeId, want: Expect) Stop!?NodeId {
+    if want.ty != Some(VOID) or want.why.site != .Tail { return Ok(None) }
+    let ty = cx.tree().ty(node)
+    if not (cx.pool().type_key(ty) is .ErrorUnion(_)) { return Ok(None) }
+    let Some(at) = cx.syntax_of(node) else { return Ok(None) }
+    discard(cx, at, node)?
+    let stmts = [node]
+    Ok(Some(cx.node(VOID, at, .Block(Block { stmts: &stmts, tail: None, is_unsafe: false }))?))
 }
 
 // T0905 (a warning): an `E!T` in statement position.

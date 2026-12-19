@@ -1,0 +1,162 @@
+// sema.body.empty_value: the constant of an element that `[x] ** N` may repeat although its type
+// cannot be copied.
+//
+// Exports, each imported by name (`import sema.body.empty_value.empty_value`): `empty_value`.
+//
+// Array repetition repeats a copyable element, or an expression that holds no linear value or
+// `&mut` reference at run time (3, Arrays): `[None] ** N` for `[N]?Linear`, `[Slot { item: None }]
+// ** N` for a struct not declared `linear` whose optional fields are empty, `[[None] ** M] ** N`.
+// Such an element is a constant: a `Const` or a payload-free variant, of a type not declared
+// `linear`, or an array, tuple or struct (not declared `linear`) of such, or a repetition of one.
+// Its value is folded here, so that the repetition copies a constant and no value of a linear type
+// is ever copied.  The precedent is
+// rustc's `[None; N]` for a non-`Copy` `Option<T>`, accepted because the operand is a constant.
+//
+// The checked tree is walked with a work list (safe code does not recurse): the nodes are listed
+// parent before child, then folded in reverse, so that a node's parts are folded before it.
+
+import base.stop.Stop
+import sema.ctx.cx.Cx
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.tt.ids.NodeId
+import sema.tt.node.Aggregate
+import types.key.AggregateValue
+import types.key.CaseValue
+import types.key.NominalKind
+import types.key.TypeId
+import types.key.ValueId
+import types.key.ValueKey
+
+// A node of the element and the value it folded to.
+const Folded = struct {
+    node: NodeId,
+    value: ValueId,
+}
+
+/// The constant value of the checked element `node` when it holds no linear value at run time;
+/// `None` when it is not such a constant.
+pub fn empty_value(@noescape cx: &mut Cx, node: NodeId) Stop!?ValueId {
+    defer var order = List(NodeId).init(cx.scratch())
+    order.push(node)?
+    var next: usize = 0
+    while next < order.len() {
+        let at = order.as_slice()[next]
+        next += 1
+        match cx.tree().node(at) {
+            .Const(_) => {},
+            .Aggregate(made) => { for part in made.parts { order.push(part.value)? } },
+            .Repeat(inner) => order.push(inner)?,
+            _ => return Ok(None),
+        }
+    }
+    defer var folded = List(Folded).init(cx.scratch())
+    var i = order.len()
+    while i > 0 {
+        i -= 1
+        let at = order.as_slice()[i]
+        let value = fold_one(cx, at, folded.as_slice())? ?? return Ok(None)
+        folded.push(Folded { node: at, value })?
+    }
+    Ok(folded.pop().map(fn (last: Folded) ValueId { last.value }))
+}
+
+// The value of `at`, whose parts are folded in `done`.
+fn fold_one(@noescape cx: &mut Cx, at: NodeId, done: []Folded) Stop!?ValueId {
+    let ty = cx.tree().ty(at)
+    match cx.tree().kind(at) {
+        .Const => {
+            let .Const(made) = cx.tree().node(at) else { return Ok(None) }
+            if declared_linear(cx, ty)? { return Ok(None) }
+            Ok(Some(made.value))
+        },
+        .Aggregate => fold_aggregate(cx, at, ty, done),
+        .Repeat => fold_repeat(cx, at, ty, done),
+        _ => Ok(None),
+    }
+}
+
+// `[x] ** N` of the folded array `x`: its elements, repeated to the length of `ty`.
+fn fold_repeat(@noescape cx: &mut Cx, at: NodeId, ty: TypeId, done: []Folded) Stop!?ValueId {
+    let .Repeat(inner) = cx.tree().node(at) else { return Ok(None) }
+    let one = value_of(done, inner) ?? return Ok(None)
+    let .Array(array) = cx.pool().type_key(ty) else { return Ok(None) }
+    defer var elems = List(ValueId).init(cx.scratch())
+    {
+        let .Aggregate(held) = cx.pool().value_key(one) else { return Ok(None) }
+        let each = held.elems.len as u64
+        if each == 0 { return Ok(None) }
+        for n in 0..array.len {
+            elems.push(*(held.elems.get((n % each) as usize) ?? return Ok(None)))?
+        }
+    }
+    Ok(Some(intern(cx, .Aggregate(AggregateValue { ty, elems: elems.as_slice() }))?))
+}
+
+// An aggregate of folded parts: a payload-free variant (of an enum not declared `linear`), or an
+// array, tuple or struct (not declared `linear`) whose every part is folded, in slot order.
+fn fold_aggregate(@noescape cx: &mut Cx, at: NodeId, ty: TypeId, done: []Folded) Stop!?ValueId {
+    let (kind, parts) = {
+        let .Aggregate(made) = cx.tree().node(at) else { return Ok(None) }
+        (made.kind, made.parts.len)
+    }
+    match kind {
+        .Case(index) => {
+            if parts != 0 or declared_linear(cx, ty)? { return Ok(None) }
+            Ok(Some(intern(cx, .Case(CaseValue { ty, index, payload: None }))?))
+        },
+        .Array | .Tuple | .Struct => {
+            if kind is .Struct and declared_linear(cx, ty)? { return Ok(None) }
+            let count = slot_count(cx, ty)? ?? return Ok(None)
+            defer var elems = List(ValueId).init(cx.scratch())
+            {
+                let .Aggregate(made) = cx.tree().node(at) else { return Ok(None) }
+                for slot in 0..count {
+                    let part = part_in_slot(made, slot.truncate(u32)) ?? return Ok(None)
+                    elems.push(value_of(done, part) ?? return Ok(None))?
+                }
+            }
+            Ok(Some(intern(cx, .Aggregate(AggregateValue { ty, elems: elems.as_slice() }))?))
+        },
+        .Union | .Closure(_) => Ok(None),
+    }
+}
+
+// How many parts a value of the array, tuple or struct type `ty` has.
+fn slot_count(@noescape cx: &mut Cx, ty: TypeId) Stop!?usize {
+    match cx.pool().type_key(ty) {
+        .Array(array) => Ok(Some(array.len as usize)),
+        .Tuple(parts) => Ok(Some(parts.len)),
+        .Nominal(_) => {
+            cx.ensure_facts(ty)?
+            Ok(Some(cx.db().get(TypeOfDecl, QueryType.from(ty))?.fields.len))
+        },
+        _ => Ok(None),
+    }
+}
+
+// The node of `made` that goes in `slot`.
+fn part_in_slot(made: Aggregate, slot: u32) ?NodeId {
+    for part in made.parts { if part.slot == slot { return Some(part.value) } }
+    None
+}
+
+// The value `node` folded to.
+fn value_of(done: []Folded, node: NodeId) ?ValueId {
+    for entry in done { if entry.node == node { return Some(entry.value) } }
+    None
+}
+
+// Whether `ty` is a struct or an enum declared `linear` (4.5): a value of it is linear even when it
+// holds nothing (`Token {}`, `LinearPermit.Granted`).
+fn declared_linear(@noescape cx: &mut Cx, ty: TypeId) Stop!bool {
+    let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(false) }
+    if nominal.kind != NominalKind.Struct and nominal.kind != NominalKind.Enum { return Ok(false) }
+    cx.ensure_facts(ty)?
+    Ok(cx.db().get(TypeOfDecl, QueryType.from(ty))?.marks.is_linear)
+}
+
+fn intern(@noescape cx: &mut Cx, key: ValueKey) Stop!ValueId {
+    let host = cx.host()
+    host.pool.intern_value(cx.ctx(), host.decls, key)
+}

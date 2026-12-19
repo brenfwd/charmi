@@ -38,6 +38,7 @@ import index.entry.Vis
 import sema.body.access.check_move
 import sema.body.access.declared_here
 import sema.body.access.field_home
+import sema.body.access.is_mutable_place
 import sema.body.access.module_text
 import sema.body.access.require_mutable
 import sema.body.access.require_unsafe
@@ -522,21 +523,21 @@ fn sequence_field(
         return cx.node(USIZE, at, .Len(owner))
     }
     let owner_ty = cx.tree().ty(owner)
-    let slice = match cx.pool().type_key(owner_ty) {
+    let (slice, ptr_ty) = match cx.pool().type_key(owner_ty) {
         .Array(array) => {
-            let slice_ty = cx.pool().slice_of(array.of, false)?
+            // The `ptr` of a mutable array place is a `*mut T` (3: "`*mut T` for a `[]mut T` or a
+            // mutable array place"), as `&mut x as *mut T` is: the borrow ends at the cast.
+            let mutable = is_mutable_place(cx, owner)?
+            let slice_ty = cx.pool().slice_of(array.of, mutable)?
             let target = frozen(cx, owner)?
-            cx.node(slice_ty, at, .SliceOf(SliceOf {
-                place: target,
-                lo: None,
-                hi: None,
-                kind: .Shared,
-                inclusive: false
-            }))?
+            let kind: BorrowKind = if mutable { .Exclusive } else { .Shared }
+            let made = SliceOf { place: target, lo: None, hi: None, kind, inclusive: false }
+            (cx.node(slice_ty, at, .SliceOf(made))?, cx.pool().ptr_to(array.of, mutable)?)
         },
-        _ => load(cx, at, owner)?,
+        _ => (load(cx, at, owner)?, ty),
     }
-    cx.node(ty, at, .Convert(Convert { conv: .Cast(.SliceToPtr), operand: slice, implicit: false }))
+    let made = Convert { conv: .Cast(.SliceToPtr), operand: slice, implicit: false }
+    cx.node(ptr_ty, at, .Convert(made))
 }
 
 // The length of the frozen slice `owner` when known at compile time: folding `E.variants.len`
@@ -715,6 +716,8 @@ fn is_slicing(cx: &Cx, at: Node) bool {
 fn element_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId {
     let Some((base_at, index_at)) = cx.two_children(at) else { return cx.error_node(at) }
     let base = cx.place(base_at, .Read)?
+    // A base that never finishes (`(return k)[0]`) is the place read, as for a field.
+    if cx.tree().ty(base) == NEVER { return Ok(base) }
     let index = index_operand(cx, index_at)?
     let Some(sequence) = sequence_of(cx, at, base_at, base, access.needs_mut(), true)? else {
         return cx.error_node(at)
@@ -759,6 +762,8 @@ fn slice_value(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
     let Some(range) = PairView.from(syn, range_at, .Range) else { return cx.error_node(at) }
     let (lo_at, hi_at, inclusive) = (range.left(), range.right(), range.is_inclusive())
     let base = cx.place(base_at, .Read)?
+    // A base that never finishes (`(return k)[0..1]`) is the value, as for a field (`named_field`).
+    if cx.tree().ty(base) == NEVER { return load(cx, at, base) }
     let lo = if lo_at is Some(bound) { Some(index_operand(cx, bound)?) } else { None }
     let hi = if hi_at is Some(bound) { Some(index_operand(cx, bound)?) } else { None }
     let Some(sequence) = sequence_of(cx, at, base_at, base, false, false)? else {
@@ -989,17 +994,22 @@ fn borrowed_place(@noescape cx: &mut Cx, operand: Node, want: Expect) Stop!NodeI
     temp(cx, operand, value)
 }
 
-// Whether `at` is code whose type comes from its context: a number or string literal, `None`, a
-// `.Name`, `Some(..)` / `Ok(..)` / `Err(..)` / `.Name(..)` or a tuple of such code, or such code under
-// parentheses, a minus or an arithmetic operator.  The arguments of a variant call are checked
+// Whether `at` is code whose type comes from its context: a number, character or string literal
+// (or a `bool` one beside them), `None`, a `.Name`, `Some(..)` / `Ok(..)` / `Err(..)` / `.Name(..)`
+// or a tuple of such code, or such code under parentheses, a minus or an arithmetic operator.  The arguments of a variant call are checked
 // against its payload, so they do not decide.
 fn takes_context_type(@noescape cx: &mut Cx, at: Node) Stop!bool {
     let syn = cx.source().syntax
+    // A tuple literal is a new value, never a place: it is checked against what the reference is
+    // wanted to point to, its elements converted one by one (`&(1, k)` for a `&(u32, []u8)`).
+    if syn.kind(at) == .Tuple { return Ok(true) }
     defer var pending = List(Node).init(cx.scratch())
     pending.push(at)?
     while pending.pop() is Some(node) {
         match syn.kind(node) {
-            .IntLit | .FloatLit | .StrLit | .DotName => {},
+            // A `true` or `false` beside them fits any context that wants a `bool` there
+            // (`&((4, 5), true)` for `&((u16, u16), bool)`); a character takes its integer type.
+            .IntLit | .FloatLit | .StrLit | .DotName | .BoolLit | .CharLit => {},
             .Name => {
                 if syn.token_text(syn.main_token(node)) != "None" { return Ok(false) }
             },

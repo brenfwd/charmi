@@ -16,6 +16,7 @@
 //   `&[N]T`, `&mut [N]T`         `[]T`          `Cast(ArrayToSlice)`; `&mut [N]T` to `[]mut T` too
 //   `&mut T`, `[]mut T`          `&T`, `[]T`    `Cast(MutToShared)`
 //   `*mut T`                     `*T`           `Cast(PtrToPtr)`
+//   `?*mut T`                    `?*T`          `Cast(BitCast)`
 //   `Range(T, a, b)`             `T`            `Cast(FromRange)`; a wider range: `Cast(ToRange)`
 //   `T`                          `Range(T, a, b)`  `Cast(ToRange)`, its fit proven by range analysis (P0002)
 //   `T`                          `?T`           `ToOption`, after a row from `T` to the payload
@@ -30,6 +31,7 @@ import cir.inst.CastKind
 import diag.diagnostic.Pos
 import diag.diagnostic.formatted_message
 import diag.diagnostic.message_of
+import sema.body.block.discarded_tail
 import sema.body.code_ops.op_call
 import sema.body.flow.counter_help
 import sema.body.foreach.called
@@ -88,6 +90,8 @@ import types.key.IntKind
 import types.key.IntValue
 import types.key.NEVER
 import types.key.RangeKey
+import types.key.RefKey
+import types.key.SliceKey
 import types.key.TYPE
 import types.key.TypeId
 import types.key.U32
@@ -122,6 +126,7 @@ pub fn convert(@noescape cx: &mut Cx, node: NodeId, want: Expect) Stop!NodeId {
     }
     if coerce_error(cx, node, want)? is Some(made) { return Ok(made) }
     if coerce(cx, node, have, target)? is Some(made) { return Ok(made) }
+    if discarded_tail(cx, node, want)? is Some(made) { return Ok(made) }
     mismatch(cx, node, have, want)
 }
 
@@ -449,14 +454,9 @@ pub fn float_of(ctx: &Ctx, pool: &Pool, value: ValueId) Stop!f64 {
 fn cast_of(cx: &Cx, have: TypeId, target: TypeId) Stop!?CastKind {
     let pool = cx.pool()
     match (pool.type_key(have), pool.type_key(target)) {
-        (.Ref(from), .Slice(to)) => {
-            if pool.type_key(from.to) is .Array(array) and
-                array.of == to.of and
-                (from.exclusive or not to.mutable) {
-                return Ok(Some(.ArrayToSlice))
-            }
-            Ok(None)
-        },
+        (.Ref(from), .Slice(to)) => Ok(
+            if array_to_slice(pool, from, to) { Some(.ArrayToSlice) } else { None },
+        ),
         (.Ref(from), .Ref(to)) => {
             if from.exclusive and not to.exclusive and from.to == to.to {
                 return Ok(Some(.MutToShared))
@@ -469,24 +469,40 @@ fn cast_of(cx: &Cx, have: TypeId, target: TypeId) Stop!?CastKind {
             }
             Ok(None)
         },
-        (.Ptr(from), .Ptr(to)) => {
-            if from.mutable and not to.mutable and from.to == to.to {
-                return Ok(Some(.PtrToPtr))
-            }
-            Ok(None)
-        },
-        (.Range(from), .Range(to)) => {
-            // Widening only: the target's bounds hold the source's.
-            if from.of == to.of and at_most(cx, to.lo, from.lo) and at_most(cx, from.hi, to.hi) {
-                return Ok(Some(.ToRange))
-            }
-            Ok(None)
-        },
+        (.Ptr(_), .Ptr(_)) => Ok(
+            if sheds_mut(pool, have, target) { Some(.PtrToPtr) } else { None },
+        ),
+        (.Option(from), .Option(to)) => Ok(
+            if sheds_mut(pool, from, to) { Some(.BitCast) } else { None },
+        ),
+        (.Range(from), .Range(to)) => Ok(if widens(cx, from, to) { Some(.ToRange) } else { None }),
         (.Range(from), _) => Ok(if from.of == target { Some(.FromRange) } else { None }),
         // The integer type itself into a range of it: the range analysis proves the fit (P0002).
         (_, .Range(to)) => Ok(if to.of == have { Some(.ToRange) } else { None }),
         _ => Ok(None),
     }
+}
+
+// Whether `&[N]T` (or `&mut [N]T`) `from` views as the slice `to`: same element type, and a
+// `[]mut T` only from an exclusive reference.
+fn array_to_slice(pool: &Pool, from: RefKey, to: SliceKey) bool {
+    let .Array(array) = pool.type_key(from.to) else { return false }
+    array.of == to.of and (from.exclusive or not to.mutable)
+}
+
+// Whether the range `from` widens to `to`: one integer type, and the target's bounds hold the
+// source's.
+fn widens(cx: &Cx, from: RangeKey, to: RangeKey) bool {
+    from.of == to.of and at_most(cx, to.lo, from.lo) and at_most(cx, from.hi, to.hi)
+}
+
+// Whether `from` is a `*mut T` and `to` the `*T`: `?*mut T` to `?*T` is then the same bits, `None`
+// the null pointer in both (as C's `T *` to `const T *`).
+fn sheds_mut(pool: &Pool, from: TypeId, to: TypeId) bool {
+    if pool.type_key(from) is .Ptr(source) and pool.type_key(to) is .Ptr(made) {
+        return source.mutable and not made.mutable and source.to == made.to
+    }
+    false
 }
 
 // `value <= bound` for two `comptime_int` bounds of ranges; false when either is wider than
