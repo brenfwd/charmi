@@ -31,3 +31,25 @@ with each tool.  Behaviour: `docs/tooling.md`, the `help` output the inventory r
 - The command-line behaviour suites (class a of the test inventory) that concern parsing, help and statuses.
 - A test that every command and flag in the documentation's reference exists in the table and the reverse.
 - Start-up cost: `charmc version` runs in under 5 ms.
+
+## Flags
+
+Every flag `args.charmi` accepts, one row each; `charmc2/tests/cli_flags.py` checks the rows, the parser and the `HELP`
+text of `run.charmi` are the same set (`--leak-check=all` and `--flag=VALUE` forms are the flag's).
+
+- `--help`, `-h`: print the help text.
+- `--version`, `-V`: print the version.
+- `--error-format`: how diagnostics print: `human`, `short` or `json`; every command.
+- `--stdlib`: read the standard library from a directory; every command.
+- `--features`, `--no-default-features`, `--all-features`: choose the package features; every command.
+- `--option`: a package option `NAME=VALUE` (repeatable); every command.
+- `--no-cache`: read and write no cache entry.
+- `--verify-cache`: compute again what the cache answered and fail on a difference, for every entry kind a stage used.
+- `--explain-cache`: print per cache entry `cache: KIND NAME: hit` or `miss: WHY`.
+- `--leak-check`: check for leaks; `--leak-check=all` also counts what the program never frees.
+- `--release`, `--profile`, `-O0`, `-O1`, `-O2`, `-O3`, `-Os`: the profile and optimization level of build, run and test.
+- `--backend`: `native` or `llvm`.
+- `-g`: debug information.
+- `--debug-prefix-map`: rewrite a path prefix in debug information (repeatable).
+- `--link-arg`: pass a word to the linker (repeatable).
+- `-o`: the output file of build and test.
