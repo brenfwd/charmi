@@ -5,8 +5,10 @@
 // One table for the object: a directory and file table (names in `.debug_line_str`) and one
 // sequence per function with a source file, starting at the function's address.  The code from
 // the function's first byte to its first source position (the prologue) is attributed to the
-// declaration's line, so a debugger that skips to the second row of a function stops after the
-// prologue.  Rows are encoded with special opcodes when the step fits one (the shape LLVM's
+// declaration's line, and the first row after it carries `prologue_end`, so a debugger that
+// breaks on a function stops there.  A row is a statement (`is_stmt`) when it is that first row or
+// its line differs from the row before it: the marks of one line's several expressions are
+// places for a stepper to stop between, not lines to break on.  Rows are encoded with special opcodes when the step fits one (the shape LLVM's
 // `MCDwarfLineAddr` writes), else with the standard opcodes.
 
 import backend.dwarf.files.Files
@@ -43,6 +45,8 @@ const LNS_ADVANCE_PC: u8 = 2
 const LNS_ADVANCE_LINE: u8 = 3
 const LNS_SET_FILE: u8 = 4
 const LNS_SET_COLUMN: u8 = 5
+const LNS_NEGATE_STMT: u8 = 6
+const LNS_SET_PROLOGUE_END: u8 = 10
 // Extended opcodes, after a zero byte and their length.
 const LNE_END_SEQUENCE: u8 = 1
 const LNE_SET_ADDRESS: u8 = 2
@@ -58,6 +62,13 @@ const Regs = struct {
     line: i64,
     col: u32,
     file: u32,
+    stmt: bool,
+}
+
+// What a row marks of the machine, besides its place.
+const Mark = struct {
+    stmt: bool,
+    prologue_end: bool,
 }
 
 // The tables' text and numbers: each directory's path and each file's directory and name.
@@ -187,16 +198,24 @@ fn sequence(table: &Table, f: &Func, file: u32, refs: &mut Refs, out: &mut List(
     put_uleb(out, SET_ADDRESS_LEN)?
     put_u8(out, LNE_SET_ADDRESS)?
     refs.put_code_address(out, f.code_at)?
-    var regs = Regs { addr: 0, line: 1, col: 0, file: 1 }
+    var regs = Regs { addr: 0, line: 1, col: 0, file: 1, stmt: true }
     let rows = table.lines_of(f)
     let first_at = if rows.get(0) is Some(row) { row.offset } else { f.size }
-    if first_at > 0 {
-        row(out, &mut regs, &LineRow { offset: 0, line: f.line, col: f.col }, file)?
+    let has_prologue = first_at > 0
+    if has_prologue {
+        let declaration = LineRow { offset: 0, line: f.line, col: f.col }
+        row(out, &mut regs, &declaration, file, Mark { stmt: true, prologue_end: false })?
     }
+    var first_body = has_prologue
     for (at, each) in rows.enumerate() {
         // A later row at the same offset replaces this one.
         if rows.get(at + 1) is Some(next) and next.offset == each.offset { continue }
-        row(out, &mut regs, &each, file)?
+        let mark = Mark {
+            stmt: first_body or each.line as i64 != regs.line,
+            prologue_end: first_body,
+        }
+        row(out, &mut regs, &each, file, mark)?
+        first_body = false
     }
     put_u8(out, LNS_ADVANCE_PC)?
     put_uleb(out, (f.size - regs.addr) as u64)?
@@ -206,7 +225,7 @@ fn sequence(table: &Table, f: &Func, file: u32, refs: &mut Refs, out: &mut List(
 }
 
 // One row: the registers it changes, then a special opcode or an advance and a copy.
-fn row(out: &mut List(u8), regs: &mut Regs, at: &LineRow, file: u32) Stop!void {
+fn row(out: &mut List(u8), regs: &mut Regs, at: &LineRow, file: u32, mark: Mark) Stop!void {
     if regs.file != file {
         put_u8(out, LNS_SET_FILE)?
         put_uleb(out, file as u64)?
@@ -217,6 +236,11 @@ fn row(out: &mut List(u8), regs: &mut Regs, at: &LineRow, file: u32) Stop!void {
         put_uleb(out, at.col as u64)?
         regs.col = at.col
     }
+    if regs.stmt != mark.stmt {
+        put_u8(out, LNS_NEGATE_STMT)?
+        regs.stmt = mark.stmt
+    }
+    if mark.prologue_end { put_u8(out, LNS_SET_PROLOGUE_END)? }
     let lines = at.line as i64 - regs.line
     let bytes = (at.offset - regs.addr) as u64
     let special = special_opcode(lines, bytes)
