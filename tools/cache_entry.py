@@ -75,26 +75,35 @@ def mark_toolchain_store(store: str) -> None:
 
 def publish(stage: str, entry: str, replace: bool = False) -> str:
     """Renames ``stage`` to ``entry``.  A complete entry already there (another process won) is kept and
-    ``stage`` is discarded, unless ``replace``.  An entry that is there is swapped out atomically (renameat2), so
-    a reader never finds the name absent; without renameat2 it is moved aside, then the stage renamed in.  The
-    directory of entries is marked as the toolchain store (``mark_toolchain_store``)."""
+    ``stage`` is discarded, unless ``replace``; one that is there is replaced by ``swap_in``.  The directory of
+    entries is marked as the toolchain store (``mark_toolchain_store``)."""
     mark_toolchain_store(os.path.dirname(entry))
     if os.path.isdir(entry) and is_complete(entry) and not replace:
         shutil.rmtree(stage, ignore_errors=True)
         return entry
-    old = f"{entry}.old-{os.getpid()}"
-    if os.path.isdir(entry) and not os.path.islink(entry) and _exchange(stage, entry):
-        # A reader sees the old entry or the new one, never neither: the old one is now ``stage``.
-        shutil.rmtree(stage, ignore_errors=True)
-        return entry
-    if os.path.lexists(entry):
-        os.rename(entry, old)
     try:
-        os.rename(stage, entry)
+        swap_in(stage, entry)
     except OSError:
         if os.path.isdir(entry) and is_complete(entry):  # a process that skipped the lock won
             shutil.rmtree(stage, ignore_errors=True)
         else:
             raise
-    shutil.rmtree(old, ignore_errors=True)
     return entry
+
+
+def swap_in(stage: str, dest: str) -> None:
+    """Makes the directory ``stage`` the directory ``dest`` and removes what ``dest`` held.  A ``dest`` that is
+    there is swapped out atomically (renameat2), so a reader never finds the name absent or half-written; without
+    renameat2 it is moved aside, then the stage renamed in.  Raises OSError when another process made ``dest``
+    between the two renames."""
+    if os.path.isdir(dest) and not os.path.islink(dest) and _exchange(stage, dest):
+        # A reader sees the old tree or the new one, never neither: the old one is now ``stage``.
+        shutil.rmtree(stage, ignore_errors=True)
+        return
+    old = f"{dest}.old-{os.getpid()}"
+    if os.path.lexists(dest):
+        os.rename(dest, old)
+    try:
+        os.rename(stage, dest)
+    finally:
+        shutil.rmtree(old, ignore_errors=True)
