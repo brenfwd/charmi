@@ -1,7 +1,14 @@
 // backend.obj.elf_read: the ELF relocatable object reader (64-bit, little-endian; x86-64 and
 // AArch64).
 //
-// Exports, each imported by name (`import backend.obj.elf_read.read_elf`): `read_elf`.
+// Exports, each imported by name (`import backend.obj.elf_read.read_elf`): `read_elf`,
+// `check_identification`.
+//
+// It reads what `write_object` and LLVM write for Charmi's targets, and refuses the rest with
+// `ReadError.Unsupported(form)` (`backend.obj.bytes.Form`), deliberately and not for want of work:
+// 32-bit and big-endian files, other file types and machines, an extended section count,
+// `SHT_REL` (the x86-64 and AArch64 psABIs use `SHT_RELA`), a second symbol table, other entry
+// sizes, other symbol bindings and visibilities, and absolute and common symbols.
 //
 // It validates as it reads: every header, table and string is checked against the file's size and
 // its table's bounds before it is used, so arbitrary bytes give a `ReadError`, never a fault.
@@ -105,23 +112,31 @@ const E_SHENTSIZE: u64 = 58
 const E_SHNUM: u64 = 60
 const E_SHSTRNDX: u64 = 62
 
-// gABI 4.2: `Elf64_Ehdr`.
-fn read_header(input: &Input) ReadError!Header {
+/// Checks the identification of an ELF file of either type: the magic, 64-bit and little-endian.
+pub fn check_identification(input: &Input) ReadError!void {
     if input.slice(0, ELF_MAGIC.len as u64).ok() != Some(ELF_MAGIC) { return Err(.NotAnObject) }
     if input.u8_at(EI_CLASS)? != ELFCLASS64 or input.u8_at(EI_DATA)? != ELFDATA2LSB {
-        return Err(.Unsupported)
+        return Err(.Unsupported(.ElfClass))
     }
-    if input.u16_at(E_TYPE)? != ET_REL { return Err(.Unsupported) }
+    Ok()
+}
+
+// gABI 4.2: `Elf64_Ehdr`.
+fn read_header(input: &Input) ReadError!Header {
+    check_identification(input)?
+    if input.u16_at(E_TYPE)? != ET_REL { return Err(.Unsupported(.ElfFileType)) }
     let arch = match input.u16_at(E_MACHINE)? {
         EM_X86_64 => Arch.X86_64,
         EM_AARCH64 => Arch.Aarch64,
-        _ => return Err(.Unsupported),
+        _ => return Err(.Unsupported(.ElfMachine)),
     }
-    if input.u16_at(E_SHENTSIZE)? as u64 != SHDR_SIZE { return Err(.Unsupported) }
+    if input.u16_at(E_SHENTSIZE)? as u64 != SHDR_SIZE {
+        return Err(.Unsupported(.ElfSectionHeaderSize))
+    }
     let shnum = input.u16_at(E_SHNUM)? as u32
     let shstrndx = input.u16_at(E_SHSTRNDX)? as u32
     // A count of 0 means the real count is in section 0 (gABI 4.3); objects that large are not read.
-    if shnum == 0 or shstrndx >= shnum { return Err(.Unsupported) }
+    if shnum == 0 or shstrndx >= shnum { return Err(.Unsupported(.ElfExtendedSectionCount)) }
     let shoff = input.u64_at(E_SHOFF)?
     _ = input.slice(shoff, shnum as u64 * SHDR_SIZE)?
     if input.data.len as u64 < EHDR_SIZE { return Err(.Truncated) }
@@ -221,9 +236,9 @@ fn list_section(
 ) ReadError!?ReadSectionId {
     match h.typ {
         SHT_NULL | SHT_RELA | SHT_STRTAB | SHT_GROUP => return Ok(None),
-        SHT_REL => return Err(.Unsupported),
+        SHT_REL => return Err(.Unsupported(.ElfRelSection)),
         SHT_SYMTAB => {
-            if r.symtab is Some(_) { return Err(.Unsupported) }
+            if r.symtab is Some(_) { return Err(.Unsupported(.ElfSecondSymbolTable)) }
             r.symtab = Some(index)
             return Ok(None)
         },
@@ -252,7 +267,9 @@ fn list_section(
 fn read_symbols(r: &mut ElfReader, file: &mut ObjectFile) ReadError!void {
     let index = r.symtab ?? return Ok()
     let h = r.header(index)?
-    if h.entsize != SYM_SIZE or h.size % SYM_SIZE != 0 { return Err(.Unsupported) }
+    if h.entsize != SYM_SIZE or h.size % SYM_SIZE != 0 {
+        return Err(.Unsupported(.ElfSymbolSize))
+    }
     let strh = r.header(h.link)?
     if strh.typ != SHT_STRTAB { return Err(.BadIndex) }
     let strtab = r.contents(&strh)?
@@ -284,7 +301,7 @@ fn read_symbol(
         STB_LOCAL => Binding.Local,
         STB_GLOBAL => Binding.Global,
         STB_WEAK => Binding.Weak,
-        _ => return Err(.Unsupported),
+        _ => return Err(.Unsupported(.ElfSymbolBinding)),
     }
     let kind = match typ {
         STT_FUNC => SymbolKind.Function,
@@ -292,7 +309,7 @@ fn read_symbol(
         STT_TLS => SymbolKind.ThreadLocal,
         _ => SymbolKind.Untyped,
     }
-    if shndx >= SHN_LORESERVE { return Err(.Unsupported) }  // absolute and common symbols
+    if shndx >= SHN_LORESERVE { return Err(.Unsupported(.ElfSpecialSymbol)) }
     let section: ?ReadSectionId = if shndx == SHN_UNDEF { None } else { Some(r.listed(shndx)?) }
     let offset = input.u64_at(at + 8)?
     if section is Some(id) and offset > (file.section(id) ?? return Err(.BadIndex)).size {
@@ -302,7 +319,7 @@ fn read_symbol(
     let visibility = match input.u8_at(at + 5)? & STV_MASK {
         STV_DEFAULT => Visibility.Default,
         STV_HIDDEN => Visibility.Hidden,
-        _ => return Err(.Unsupported),
+        _ => return Err(.Unsupported(.ElfSymbolVisibility)),
     }
     let size = input.u64_at(at + 16)?
     let shape = SymbolShape { section, offset, size, binding, kind, visibility }
@@ -316,7 +333,9 @@ fn read_relocs(r: &ElfReader, file: &mut ObjectFile) ReadError!void {
     for h in r.headers.as_slice() {
         if h.typ != SHT_RELA { continue }
         if Some(h.link) != r.symtab { return Err(.BadIndex) }
-        if h.entsize != RELA_SIZE or h.size % RELA_SIZE != 0 { return Err(.Unsupported) }
+        if h.entsize != RELA_SIZE or h.size % RELA_SIZE != 0 {
+            return Err(.Unsupported(.ElfRelocSize))
+        }
         _ = r.contents(&h)?
         let section = r.listed(u16.try_from(h.info) ?? return Err(.BadIndex))?
         let size = (file.section(section) ?? return Err(.BadIndex)).size
