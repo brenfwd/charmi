@@ -20,19 +20,14 @@
 import backend.link.plan.Kind
 import backend.obj.bytes.Input
 import backend.obj.bytes.ReadError
+import backend.obj.elf_read.check_identification
 import diag.codes.Code
 import diag.diagnostic.Builder
 import diag.diagnostic.Diagnostic
 import diag.diagnostic.formatted_message
 import targets.arch.Arch
 
-// gABI 4.2: the identification bytes this reader accepts (64-bit, little-endian) and the
-// machines (x86-64, AArch64).  `backend.obj.elf` keeps its own to its directory.
-const ELF_MAGIC: []u8 = "\x7fELF"
-const EI_CLASS: u64 = 4
-const EI_DATA: u64 = 5
-const ELFCLASS64: u8 = 2
-const ELFDATA2LSB: u8 = 1
+// gABI 4.2: the machines (x86-64, AArch64); the identification is `check_identification`'s.
 const EM_X86_64: u16 = 62
 const EM_AARCH64: u16 = 183
 // gABI 4.2: the fields of `Elf64_Ehdr` read here.
@@ -101,6 +96,37 @@ pub const Image = struct {
     pub other: ?u32,
 }
 
+// The machines of an executable this reader reads.
+const Machine = enum {
+    X86_64,
+    Aarch64,
+
+    // The machine of `e_machine` code `code`.
+    fn from_code(code: u16) ReadError!Machine {
+        match code {
+            EM_X86_64 => Ok(Machine.X86_64),
+            EM_AARCH64 => Ok(Machine.Aarch64),
+            _ => Err(.Unsupported(.ElfMachine)),
+        }
+    }
+
+    // The `Image` architecture.
+    fn arch(self: Machine) Arch {
+        match self {
+            .X86_64 => Arch.X86_64,
+            .Aarch64 => Arch.Aarch64,
+        }
+    }
+
+    // The relative and ifunc relocation types of the machine's supplement.
+    fn relocation_types(self: Machine) (u32, u32) {
+        match self {
+            .X86_64 => (R_X86_64_RELATIVE, R_X86_64_IRELATIVE),
+            .Aarch64 => (R_AARCH64_RELATIVE, R_AARCH64_IRELATIVE),
+        }
+    }
+}
+
 // Where the dynamic section's relocation tables are, as addresses.
 const Tables = struct {
     rela: ?u64,
@@ -112,23 +138,18 @@ const Tables = struct {
 /// Reads the ELF executable `data` (64-bit, little-endian, x86-64 or AArch64).
 pub fn read_image(data: []u8) ReadError!Image {
     let input = Input.init(data)
-    if input.slice(0, ELF_MAGIC.len as u64).ok() != Some(ELF_MAGIC) { return Err(.NotAnObject) }
-    if input.u8_at(EI_CLASS)? != ELFCLASS64 or input.u8_at(EI_DATA)? != ELFDATA2LSB {
-        return Err(.Unsupported)
-    }
-    let arch = match input.u16_at(E_MACHINE)? {
-        EM_X86_64 => Arch.X86_64,
-        EM_AARCH64 => Arch.Aarch64,
-        _ => return Err(.Unsupported),
-    }
+    check_identification(&input)?
+    let machine = Machine.from_code(input.u16_at(E_MACHINE)?)?
     let kind = match input.u16_at(E_TYPE)? {
         ET_EXEC => ElfKind.Fixed,
         ET_DYN => ElfKind.PositionIndependent,
-        _ => return Err(.Unsupported),
+        _ => return Err(.Unsupported(.ImageFileType)),
     }
-    if input.u16_at(E_PHENTSIZE)? as u64 != PHDR_SIZE { return Err(.Unsupported) }
+    if input.u16_at(E_PHENTSIZE)? as u64 != PHDR_SIZE {
+        return Err(.Unsupported(.ImageProgramHeaderSize))
+    }
     var image = Image {
-        arch,
+        arch: machine.arch(),
         kind,
         entry: input.u64_at(E_ENTRY)?,
         interpreter: false,
@@ -152,7 +173,9 @@ pub fn read_image(data: []u8) ReadError!Image {
             _ => {},
         }
     }
-    if dynamic is Some((offset, size)) { read_dynamic(&input, phoff, offset, size, &mut image)? }
+    if dynamic is Some((offset, size)) {
+        read_dynamic(&input, phoff, offset, size, machine, &mut image)?
+    }
     Ok(image)
 }
 
@@ -164,6 +187,7 @@ fn read_dynamic(
     phoff: u64,
     offset: u64,
     size: u64,
+    machine: Machine,
     image: &mut Image,
 ) ReadError!void {
     var tables = Tables { rela: None, rela_size: 0, jmprel: None, jmprel_size: 0 }
@@ -182,21 +206,29 @@ fn read_dynamic(
         }
     }
     if tables.rela is Some(address) {
-        count_relocs(input, file_offset(input, phoff, address)?, tables.rela_size, image)?
+        count_relocs(input, file_offset(input, phoff, address)?, tables.rela_size, machine, image)?
     }
     if tables.jmprel is Some(address) {
-        count_relocs(input, file_offset(input, phoff, address)?, tables.jmprel_size, image)?
+        count_relocs(
+            input,
+            file_offset(input, phoff, address)?,
+            tables.jmprel_size,
+            machine,
+            image,
+        )?
     }
     Ok()
 }
 
 // Counts the relocations of a RELA table by kind.
-fn count_relocs(input: &Input, offset: u64, size: u64, image: &mut Image) ReadError!void {
-    let (relative, irelative) = match image.arch {
-        .X86_64 => (R_X86_64_RELATIVE, R_X86_64_IRELATIVE),
-        .Aarch64 => (R_AARCH64_RELATIVE, R_AARCH64_IRELATIVE),
-        .Wasm32 => return Err(.Unsupported),
-    }
+fn count_relocs(
+    input: &Input,
+    offset: u64,
+    size: u64,
+    machine: Machine,
+    image: &mut Image,
+) ReadError!void {
+    let (relative, irelative) = machine.relocation_types()
     for i in 0..size / RELA_SIZE {
         let typ = input.u32_at(offset + i * RELA_SIZE + R_INFO)?
         if typ == relative {
