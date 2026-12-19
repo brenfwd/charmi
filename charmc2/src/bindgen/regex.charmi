@@ -1,0 +1,507 @@
+// bindgen.regex: the regular expressions of `--allow` and `--block`, matched against a whole name.
+//
+// Exports, each imported by name (`import bindgen.regex.Regex`): `Regex`, `RegexError`.
+//
+// The syntax is the usual one: literal bytes, `.`, classes (`[a-z_]`, `[^0-9]`; `\d \w \s` work inside
+// and outside them), groups `(..)` and `(?:..)`, alternation `|`, and the repetitions `* + ? {n} {n,}
+// {n,m}`.  `^` and `$` are accepted and mean nothing, because a match is always of the whole text.
+// The matcher runs a Thompson automaton over the bytes: time proportional to the pattern's length
+// times the text's.
+
+import std.collections.List
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.testing
+
+/// Why a pattern is refused.
+pub const RegexError = enum {
+    /// An unbalanced parenthesis or bracket, a repetition of nothing, a dangling `\`.
+    Syntax,
+    /// A repetition count above `MAX_COUNT`.
+    TooLarge,
+    /// Groups nested deeper than the parser follows.
+    StackExhausted,
+    @from(AllocError) OutOfMemory,
+}
+
+/// The largest count in `{n,m}`.
+pub const MAX_COUNT: u32 = 100
+
+// One instruction of the automaton.
+const Inst = enum {
+    Byte(u8),
+    Any,
+    // The index of a class in `Regex.classes`.
+    Class(usize),
+    // Both targets, tried together.
+    Split(usize, usize),
+    Jump(usize),
+    Match,
+}
+
+// A class is 256 bits in four words: a byte's word is its top two bits, its bit the low six.
+const CLASS_WORDS: usize = 4
+const WORD_SHIFT: u8 = 6
+const WORD_MASK: u8 = 63
+
+// A set of bytes, one bit each.
+const Class = struct {
+    bits: [CLASS_WORDS]u64,
+
+    fn empty() Class { Class { bits: [0u64, 0, 0, 0] } }
+
+    fn add(self: &mut Class, byte: u8) void {
+        let word = (byte >> WORD_SHIFT) as usize
+        self.bits[word] |= 1u64 << ((byte & WORD_MASK) as u64)
+    }
+
+    fn add_range(self: &mut Class, lo: u8, hi: u8) void {
+        var b = lo
+        loop {
+            self.add(b)
+            if b == hi { break }
+            b += 1
+        }
+    }
+
+    fn has(self: &Class, byte: u8) bool {
+        (self.bits[(byte >> WORD_SHIFT) as usize] >> ((byte & WORD_MASK) as u64)) & 1 == 1
+    }
+
+    fn negate(self: &mut Class) void {
+        for i in 0..CLASS_WORDS { self.bits[i] = ~self.bits[i] }
+    }
+}
+
+/// A compiled pattern.
+pub const Regex = linear struct {
+    prog: List(Inst),
+    classes: List(Class),
+
+    /// Compiles `pattern`.
+    pub fn compile(alloc: Allocator, pattern: []u8) RegexError!Regex {
+        var re = Regex { prog: List(Inst).init(alloc), classes: List(Class).init(alloc) }
+        var p = Parser { prog: &mut re.prog, classes: &mut re.classes, text: pattern, at: 0 }
+        let parsed = p.alternation()
+        if parsed is Err(e) {
+            re.deinit()
+            return Err(e)
+        }
+        if p.at != pattern.len {
+            re.deinit()
+            return Err(.Syntax)
+        }
+        if re.prog.push(Inst.Match) is Err(_) {
+            re.deinit()
+            return Err(.OutOfMemory)
+        }
+        Ok(re)
+    }
+
+    /// Frees the program.
+    pub fn deinit(self: Regex) void {
+        let Regex { prog, classes } = self
+        prog.deinit()
+        classes.deinit()
+    }
+
+    /// Whether the pattern matches all of `text`.
+    pub fn is_match(self: &Regex, alloc: Allocator, text: []u8) bool {
+        let n = self.prog.len()
+        var now = List(bool).init(alloc)
+        var next = List(bool).init(alloc)
+        var todo = List(usize).init(alloc)
+        let ok = self.run(&mut now, &mut next, &mut todo, text, n)
+        now.deinit()
+        next.deinit()
+        todo.deinit()
+        ok
+    }
+
+    // The simulation: `now` holds the states alive before a byte, `next` after it.
+    fn run(
+        self: &Regex,
+        now: &mut List(bool),
+        next: &mut List(bool),
+        todo: &mut List(usize),
+        text: []u8,
+        n: usize,
+    ) bool {
+        if now.resize(n, false).is_err() or next.resize(n, false).is_err() { return false }
+        if self.close(now, todo, 0).is_err() { return false }
+        for byte in text {
+            for i in 0..n {
+                let alive = now.get(i) ?? return false
+                if *alive and self.consumes(i, byte) {
+                    if self.close(next, todo, i + 1).is_err() { return false }
+                }
+            }
+            mem.swap(List(bool), now, next)
+            next.clear()
+            if next.resize(n, false).is_err() { return false }
+        }
+        *(now.get(n - 1) ?? return false)
+    }
+
+    // Marks state `from` and every state reachable from it without consuming a byte.
+    fn close(
+        self: &Regex,
+        set: &mut List(bool),
+        todo: &mut List(usize),
+        from: usize,
+    ) AllocError!void {
+        todo.clear()
+        todo.push(from)?
+        while todo.pop() is Some(i) {
+            let seen = set.get_mut(i) ?? continue
+            if *seen { continue }
+            *seen = true
+            match *(self.prog.get(i) ?? continue) {
+                .Split(a, b) => {
+                    todo.push(a)?
+                    todo.push(b)?
+                },
+                .Jump(to) => todo.push(to)?,
+                .Byte(_) | .Any | .Class(_) | .Match => {},
+            }
+        }
+        Ok({})
+    }
+
+    // Whether instruction `i` accepts `byte`.
+    fn consumes(self: &Regex, i: usize, byte: u8) bool {
+        match *(self.prog.get(i) ?? return false) {
+            .Byte(b) => b == byte,
+            .Any => true,
+            .Class(c) => (self.classes.get(c) ?? return false).has(byte),
+            .Split(_, _) | .Jump(_) | .Match => false,
+        }
+    }
+}
+
+// The recursive-descent parser: it appends instructions as it reads.
+const Parser = struct {
+    prog: &mut List(Inst),
+    classes: &mut List(Class),
+    text: []u8,
+    at: usize,
+
+    fn peek(self: &Parser) ?u8 { self.text.get(self.at).map(fn (b: &u8) u8 { *b }) }
+
+    // alternation = sequence ('|' sequence)*
+    @recursive(max_depth = 40)
+    fn alternation(self: &mut Parser) RegexError!void {
+        let start = self.prog.len()
+        self.sequence()?
+        while self.peek() == Some(b'|') {
+            self.at += 1
+            // `Split(first, second)` goes before what is already there; the first branch ends
+            // with a jump over the second.
+            let jump = self.prog.len()
+            self.prog.push(Inst.Jump(0))?
+            self.insert_at(start, Inst.Split(start + 1, jump + 2))?
+            self.sequence()?
+            let end = self.prog.len()
+            self.patch_jump(jump + 1, end)
+        }
+        Ok({})
+    }
+
+    // sequence = (atom repetition?)*
+    @recursive(max_depth = 40)
+    fn sequence(self: &mut Parser) RegexError!void {
+        loop {
+            let c = self.peek() ?? break
+            if c == b'|' or c == b')' { break }
+            let start = self.prog.len()
+            let atom_at = self.at
+            self.atom()?
+            self.repetition(start, atom_at)?
+        }
+        Ok({})
+    }
+
+    // atom = literal | '.' | class | group | escape
+    @recursive(max_depth = 40)
+    fn atom(self: &mut Parser) RegexError!void {
+        let c = self.peek() ?? return Err(.Syntax)
+        self.at += 1
+        match c {
+            b'.' => self.prog.push(Inst.Any)?,
+            b'^' | b'$' => {},
+            b'(' => {
+                if self.peek() == Some(b'?') {
+                    self.at += 1
+                    if self.peek() != Some(b':') { return Err(.Syntax) }
+                    self.at += 1
+                }
+                self.alternation()?
+                if self.peek() != Some(b')') { return Err(.Syntax) }
+                self.at += 1
+            },
+            b'[' => self.class()?,
+            b'\\' => self.escape()?,
+            b'*' | b'+' | b'?' | b')' | b']' => return Err(.Syntax),
+            _ => self.prog.push(Inst.Byte(c))?,
+        }
+        Ok({})
+    }
+
+    // After an atom: `* + ? {n,m}` wrap what was emitted from `start`; `atom_at` is where the
+    // atom's text begins, to read it again for each copy.
+    fn repetition(self: &mut Parser, start: usize, atom_at: usize) RegexError!void {
+        let c = self.peek() ?? return Ok({})
+        match c {
+            b'*' => {
+                self.at += 1
+                let end = self.prog.len()
+                self.insert_at(start, Inst.Split(start + 1, end + 2))?
+                self.prog.push(Inst.Jump(start))?
+            },
+            b'+' => {
+                self.at += 1
+                let end = self.prog.len()
+                self.prog.push(Inst.Split(start, end + 1))?
+            },
+            b'?' => {
+                self.at += 1
+                let end = self.prog.len()
+                self.insert_at(start, Inst.Split(start + 1, end + 1))?
+            },
+            b'{' => self.counted(start, atom_at)?,
+            _ => return Ok({}),
+        }
+        Ok({})
+    }
+
+    // `{n}`, `{n,}` or `{n,m}`: the atom emitted at `start` is `n` times, then optional copies.
+    fn counted(self: &mut Parser, start: usize, atom_at: usize) RegexError!void {
+        self.at += 1
+        let low = self.number()?
+        var high: ?u32 = Some(low)
+        if self.peek() == Some(b',') {
+            self.at += 1
+            high = if self.peek() == Some(b'}') { None } else { Some(self.number()?) }
+        }
+        if self.peek() != Some(b'}') { return Err(.Syntax) }
+        self.at += 1
+        let resume = self.at
+        if low > MAX_COUNT { return Err(.TooLarge) }
+        // The first copy is already emitted: drop it when zero copies are wanted.
+        if low == 0 { self.prog.truncate(start) }
+        for _ in 1..low {
+            self.at = atom_at
+            self.atom()?
+        }
+        if high is Some(h) {
+            if h < low { return Err(.Syntax) }
+            if h > MAX_COUNT { return Err(.TooLarge) }
+            var extra = h - low
+            while extra > 0 {
+                let copy = self.prog.len()
+                self.at = atom_at
+                self.atom()?
+                let end = self.prog.len()
+                self.insert_at(copy, Inst.Split(copy + 1, end + 1))?
+                extra -= 1
+            }
+        } else {
+            // `{n,}`: the last required copy repeats.
+            let copy = self.prog.len()
+            self.at = atom_at
+            self.atom()?
+            let end = self.prog.len()
+            self.insert_at(copy, Inst.Split(copy + 1, end + 2))?
+            self.prog.push(Inst.Jump(copy))?
+        }
+        self.at = resume
+        Ok({})
+    }
+
+    fn number(self: &mut Parser) RegexError!u32 {
+        var value: u32 = 0
+        var digits: u32 = 0
+        while self.peek() is Some(c) and c >= b'0' and c <= b'9' {
+            value = value * 10 + (c - b'0') as u32
+            if value > 1000 { return Err(.TooLarge) }
+            digits += 1
+            self.at += 1
+        }
+        if digits == 0 { return Err(.Syntax) }
+        Ok(value)
+    }
+
+    // The escape after a `\`: a class shorthand or a literal byte.
+    fn escape(self: &mut Parser) RegexError!void {
+        let c = self.peek() ?? return Err(.Syntax)
+        self.at += 1
+        var class = Class.empty()
+        if shorthand(c, &mut class) {
+            self.classes.push(class)?
+            self.prog.push(Inst.Class(self.classes.len() - 1))?
+        } else {
+            self.prog.push(Inst.Byte(escaped(c)))?
+        }
+        Ok({})
+    }
+
+    // A bracket class: members, ranges and shorthands, optionally negated.
+    fn class(self: &mut Parser) RegexError!void {
+        var class = Class.empty()
+        let negated = self.peek() == Some(b'^')
+        if negated { self.at += 1 }
+        var first = true
+        loop {
+            let c = self.peek() ?? return Err(.Syntax)
+            self.at += 1
+            if c == b']' and not first { break }
+            first = false
+            self.class_member(c, &mut class)?
+        }
+        if negated { class.negate() }
+        self.classes.push(class)?
+        self.prog.push(Inst.Class(self.classes.len() - 1))?
+        Ok({})
+    }
+
+    // One member of a bracket class that starts with the byte `c`: a byte, an escape or a range.
+    fn class_member(self: &mut Parser, c: u8, class: &mut Class) RegexError!void {
+        var lo = c
+        if c == b'\\' {
+            let e = self.peek() ?? return Err(.Syntax)
+            self.at += 1
+            if shorthand(e, class) { return Ok({}) }
+            lo = escaped(e)
+        }
+        let after = self.text.get(self.at + 1)
+        if self.peek() == Some(b'-') and after is Some(hi_ref) and *hi_ref != b']' {
+            self.at += 2
+            var hi = *hi_ref
+            if hi == b'\\' {
+                hi = escaped(self.peek() ?? return Err(.Syntax))
+                self.at += 1
+            }
+            if hi < lo { return Err(.Syntax) }
+            class.add_range(lo, hi)
+        } else {
+            class.add(lo)
+        }
+        Ok({})
+    }
+
+    // Inserts `inst` at `at`, moving every jump target at or after `at` along.
+    fn insert_at(self: &mut Parser, at: usize, inst: Inst) RegexError!void {
+        var i: usize = 0
+        let n = self.prog.len()
+        while i < n {
+            let slot = self.prog.get_mut(i) ?? break
+            match *slot {
+                .Split(a, b) => { *slot = Inst.Split(bump(a, at), bump(b, at)) },
+                .Jump(t) => { *slot = Inst.Jump(bump(t, at)) },
+                .Byte(_) | .Any | .Class(_) | .Match => {},
+            }
+            i += 1
+        }
+        if self.prog.insert(at, inst).is_err() { return Err(.OutOfMemory) }
+        Ok({})
+    }
+
+    // Points the `Jump` at `at` to `target`.
+    fn patch_jump(self: &mut Parser, at: usize, target: usize) void {
+        if self.prog.get_mut(at) is Some(slot) { *slot = Inst.Jump(target) }
+    }
+}
+
+// A jump target that moves when an instruction is inserted at `at`.
+fn bump(target: usize, at: usize) usize { if target >= at { target + 1 } else { target } }
+
+// The byte a `\c` stands for.
+fn escaped(c: u8) u8 {
+    match c {
+        b'n' => b'\n',
+        b't' => b'\t',
+        b'r' => b'\r',
+        _ => c,
+    }
+}
+
+// Adds `\d \w \s` (and their negations) to `class`; false for any other escape.
+fn shorthand(c: u8, class: &mut Class) bool {
+    var set = Class.empty()
+    match c {
+        b'd' | b'D' => set.add_range(b'0', b'9'),
+        b'w' | b'W' => {
+            set.add_range(b'0', b'9')
+            set.add_range(b'a', b'z')
+            set.add_range(b'A', b'Z')
+            set.add(b'_')
+        },
+        b's' | b'S' => {
+            set.add(b' ')
+            set.add(b'\t')
+            set.add(b'\n')
+            set.add(b'\r')
+            set.add(0x0c)
+            set.add(0x0b)
+        },
+        _ => return false,
+    }
+    if c == b'D' or c == b'W' or c == b'S' { set.negate() }
+    for i in 0..CLASS_WORDS { class.bits[i] |= set.bits[i] }
+    true
+}
+
+fn matches(pattern: []u8, text: []u8, alloc: Allocator) bool {
+    match Regex.compile(alloc, pattern) {
+        Ok(re) => {
+            defer re.deinit()
+            re.is_match(alloc, text)
+        },
+        Err(_) => false,
+    }
+}
+
+test "literals, dot, classes and alternation match the whole text" (alloc: Allocator) {
+    testing.expect(matches("abc", "abc", alloc))?
+    testing.expect(not matches("abc", "abcd", alloc))?
+    testing.expect(not matches("abc", "xabc", alloc))?
+    testing.expect(matches("a.c", "axc", alloc))?
+    testing.expect(matches("[a-c]x", "bx", alloc))?
+    testing.expect(not matches("[^a-c]x", "bx", alloc))?
+    testing.expect(matches("ab|cd", "cd", alloc))?
+    testing.expect(not matches("ab|cd", "abcd", alloc))?
+    testing.expect(matches("^z.*$", "zlib_version", alloc))?
+}
+
+test "repetitions, groups and shorthands" (alloc: Allocator) {
+    testing.expect(matches("a*", "", alloc))?
+    testing.expect(matches("a+b", "aaab", alloc))?
+    testing.expect(not matches("a+b", "b", alloc))?
+    testing.expect(matches("(ab)?c", "c", alloc))?
+    testing.expect(matches("(?:ab)+", "abab", alloc))?
+    testing.expect(matches("\\w+_\\d", "gz_open_1", alloc))?
+    testing.expect(matches("a{2,3}", "aaa", alloc))?
+    testing.expect(not matches("a{2,3}", "aaaa", alloc))?
+    testing.expect(matches("a{2,}", "aaaaa", alloc))?
+    testing.expect(matches("(a|b)*c", "abbac", alloc))?
+    testing.expect(matches("[\\d_]+", "1_2", alloc))?
+}
+
+fn refused(pattern: []u8, alloc: Allocator) bool {
+    match Regex.compile(alloc, pattern) {
+        Ok(re) => {
+            re.deinit()
+            false
+        },
+        Err(_) => true,
+    }
+}
+
+test "a malformed pattern is refused" (alloc: Allocator) {
+    testing.expect(refused("(", alloc))?
+    testing.expect(refused("a)", alloc))?
+    testing.expect(refused("[a", alloc))?
+    testing.expect(refused("*", alloc))?
+    testing.expect(refused("a\\", alloc))?
+}

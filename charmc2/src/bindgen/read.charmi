@@ -1,0 +1,318 @@
+// bindgen.read: the members of each registered declaration, read from libclang.
+//
+// Exports, each imported by name (`import bindgen.read.read_all`): `read_all`.
+//
+// A record's fields, an enum's enumerators and integer type, a typedef's target and a function's
+// signature are filled in here, converting each type (`bindgen.conv`) on the way, which registers the
+// declarations those types reach; `read_all` runs until none is left unread.  Whether Charmi can
+// express what was read is not decided here (`bindgen.resolve`), except for the facts only libclang
+// knows: a bitfield, a flexible array member, a `static` function, an `__asm__` label.
+
+import base.text.push_u64_decimal
+import bindgen.clang.CType
+import bindgen.clang.Cursor
+import bindgen.clang.CursorKind
+import bindgen.clang.Storage
+import bindgen.clang.TypeKind
+import bindgen.clang.children
+import bindgen.clang.clang_Cursor_getArgument
+import bindgen.clang.clang_Cursor_getMangling
+import bindgen.clang.clang_Cursor_getOffsetOfField
+import bindgen.clang.clang_Cursor_getStorageClass
+import bindgen.clang.clang_Cursor_isAnonymousRecordDecl
+import bindgen.clang.clang_Cursor_isBitField
+import bindgen.clang.clang_Cursor_isFunctionInlined
+import bindgen.clang.clang_Type_getAlignOf
+import bindgen.clang.clang_Type_getSizeOf
+import bindgen.clang.clang_getArgType
+import bindgen.clang.clang_getCursorKind
+import bindgen.clang.clang_getCursorType
+import bindgen.clang.clang_getEnumConstantDeclUnsignedValue
+import bindgen.clang.clang_getEnumConstantDeclValue
+import bindgen.clang.clang_getEnumDeclIntegerType
+import bindgen.clang.clang_getNumArgTypes
+import bindgen.clang.clang_getResultType
+import bindgen.clang.clang_getTypedefDeclUnderlyingType
+import bindgen.clang.clang_isCursorDefinition
+import bindgen.clang.clang_isFunctionTypeVariadic
+import bindgen.clang.spelling
+import bindgen.clang.take_text
+import bindgen.clang.type_spelling
+import bindgen.conv.convert
+import bindgen.model.DeclId
+import bindgen.model.DeclKind
+import bindgen.model.Enumerator
+import bindgen.model.Field
+import bindgen.model.Param
+import bindgen.model.Span
+import bindgen.model.Status
+import bindgen.model.Text
+import bindgen.model.Ty
+import bindgen.model.TyId
+import bindgen.names.fixed_width
+import bindgen.walk.BindError
+import bindgen.walk.Walk
+import std.collections.List
+import std.heap.page
+import std.mem
+
+/// Bits in a byte: libclang counts offsets in bits.
+const BITS_PER_BYTE: u64 = 8
+
+/// The offset of an unnamed member, until the resolver computes it.
+pub const UNKNOWN_OFFSET: u64 = 0xffffffffffffffff
+
+/// Reads every registered declaration, and those their types reach.
+pub fn read_all(w: &mut Walk) BindError!void {
+    while w.queue.pop() is Some(id) { read_decl(w, id)? }
+    Ok({})
+}
+
+fn read_decl(w: &mut Walk, id: DeclId) BindError!void {
+    let c = *(w.cursors.get(id as usize) ?? return Ok({}))
+    match w.model.decl(id).kind {
+        .Struct | .Union => read_record(w, id, c),
+        .Enum => read_enum(w, id, c),
+        .Typedef => read_typedef(w, id, c),
+        .Func => read_func(w, id, c),
+        .Var => skip_var(w, id),
+        .Macro => Ok({}),
+    }
+}
+
+fn skip_var(w: &mut Walk, id: DeclId) BindError!void {
+    let why = w.model.keep("global variables are not bound")?
+    let d = w.model.decls.get_mut(id as usize) ?? return Ok({})
+    d.status = Status.Skipped
+    d.reason = why
+    Ok({})
+}
+
+// Whether the type's spelling starts with a tag keyword: a tag named it, not a typedef.
+fn spelled_as_tag(w: &mut Walk, t: CType) BindError!bool {
+    let said = type_spelling(page(), t)?
+    defer said.deinit()
+    let s = said.as_slice()
+    Ok(mem.starts_with(s, "struct ") or mem.starts_with(s, "union ") or mem.starts_with(s, "enum "))
+}
+
+// A struct or union: its size and alignment, its fields, the anonymous records they hold.
+fn read_record(w: &mut Walk, id: DeclId, c: Cursor) BindError!void {
+    let complete = unsafe { clang_isCursorDefinition(c) } != 0
+    let rty = unsafe { clang_getCursorType(c) }
+    let named = not w.model.decl(id).c_name.is_empty()
+    let via_typedef = named and not spelled_as_tag(w, rty)?
+    var size: u64 = 0
+    var align: u64 = 0
+    var span = Span.NONE
+    if complete {
+        size = u64.try_from(unsafe { clang_Type_getSizeOf(rty) }) ?? return Err(.OutOfMemory)
+        align = u64.try_from(unsafe { clang_Type_getAlignOf(rty) }) ?? return Err(.OutOfMemory)
+        span = read_fields(w, id, c)?
+    }
+    let d = w.model.decls.get_mut(id as usize) ?? return Err(.OutOfMemory)
+    d.complete = complete
+    d.via_typedef = via_typedef
+    d.size = size
+    d.align = align
+    d.fields = span
+    Ok({})
+}
+
+// The fields of `c`, appended to `Model.fields`; their run.
+fn read_fields(w: &mut Walk, id: DeclId, c: Cursor) BindError!Span {
+    var members = List(Cursor).init(page())
+    defer members.deinit()
+    if not children(c, &mut members) { return Err(.OutOfMemory) }
+    var read = List(Field).init(page())
+    defer read.deinit()
+    for m in members.iter() {
+        let kind = unsafe { clang_getCursorKind(*m) }
+        if kind == CursorKind.FIELD_DECL {
+            read.push(read_field(w, id, *m)?)?
+        } else if unsafe { clang_Cursor_isAnonymousRecordDecl(*m) } != 0 {
+            read.push(read_unnamed_member(w, id, *m)?)?
+        }
+    }
+    let start = u32.try_from(w.model.fields.len()) ?? return Err(.OutOfMemory)
+    w.model.fields.extend_from_slice(read.as_slice())?
+    let len = u32.try_from(read.len()) ?? return Err(.OutOfMemory)
+    Ok(Span { start, len })
+}
+
+// One field: its type, offset and, when Charmi cannot hold it, the flaw that says why.
+fn read_field(w: &mut Walk, parent: DeclId, m: Cursor) BindError!Field {
+    let said = spelling(page(), m)?
+    defer said.deinit()
+    let name = if said.is_empty() {
+        next_anonymous(w, parent)?
+    } else {
+        w.model.keep(said.as_slice())?
+    }
+    let ty = convert(w, unsafe { clang_getCursorType(m) }, .Field)?
+    var flaw = Text.NONE
+    if unsafe { clang_Cursor_isBitField(m) } != 0 {
+        flaw = w.model.say_t("bitfield `", name, "`", Text.NONE)?
+    } else if w.model.ty(ty) is Ty.Bad(why) {
+        flaw = w.model.say_t("field `", name, "` has ", why)?
+    }
+    claim_anonymous(w, ty, parent, name)
+    let offset = u64.try_from(unsafe { clang_Cursor_getOffsetOfField(m) })
+        ?? return Err(.OutOfMemory)
+    Ok(Field { name, ty, offset: offset / BITS_PER_BYTE, flaw })
+}
+
+// A member that is an anonymous struct or union: libclang shows no field for it, only the record.
+fn read_unnamed_member(w: &mut Walk, parent: DeclId, m: Cursor) BindError!Field {
+    let name = next_anonymous(w, parent)?
+    let id = w.register(m)? ?? return Err(.OutOfMemory)
+    let ty = w.model.add_ty(Ty.Named(id))?
+    claim_anonymous(w, ty, parent, name)
+    // libclang has no offset for a member that has no field; `bindgen.resolve` fills it in.
+    Ok(Field { name, ty, offset: UNKNOWN_OFFSET, flaw: Text.NONE })
+}
+
+// The name of the parent's next unnamed member: `anon0`, `anon1`, ..
+fn next_anonymous(w: &mut Walk, parent: DeclId) BindError!Text {
+    let slot = w.anonymous.get_mut(parent as usize) ?? return Err(.OutOfMemory)
+    let n = *slot
+    *slot += 1
+    var digits = List(u8).init(page())
+    defer digits.deinit()
+    push_u64_decimal(&mut digits, n as u64)?
+    Ok(w.model.say("anon", digits.as_slice(), "")?)
+}
+
+// An anonymous record or enum that a field holds belongs to its parent, under the field's name.
+fn claim_anonymous(w: &mut Walk, ty: TyId, parent: DeclId, member: Text) void {
+    var at = ty
+    loop {
+        match w.model.ty(at) {
+            .Array(a) => { at = a.elem },
+            .Named(id) => {
+                let d = w.model.decls.get_mut(id as usize) ?? return
+                let nested = d.c_name.is_empty() and d.parent is None and d.kind != DeclKind.Typedef
+                if nested {
+                    d.parent = Some(parent)
+                    d.anon_of = member
+                }
+                return
+            },
+            _ => return,
+        }
+    }
+}
+
+// An enum: its integer type and enumerators.
+fn read_enum(w: &mut Walk, id: DeclId, c: Cursor) BindError!void {
+    let complete = unsafe { clang_isCursorDefinition(c) } != 0
+    let named = not w.model.decl(id).c_name.is_empty()
+    let via_typedef = named and not spelled_as_tag(w, unsafe { clang_getCursorType(c) })?
+    let int_ty = convert(w, unsafe { clang_getEnumDeclIntegerType(c) }, .Field)?
+    var span = Span.NONE
+    if complete { span = read_enumerators(w, c)? }
+    let d = w.model.decls.get_mut(id as usize) ?? return Err(.OutOfMemory)
+    d.complete = complete
+    d.via_typedef = via_typedef
+    d.ty = int_ty
+    d.enumerators = span
+    Ok({})
+}
+
+fn read_enumerators(w: &mut Walk, c: Cursor) BindError!Span {
+    var members = List(Cursor).init(page())
+    defer members.deinit()
+    if not children(c, &mut members) { return Err(.OutOfMemory) }
+    let start = u32.try_from(w.model.enumerators.len()) ?? return Err(.OutOfMemory)
+    var count: u32 = 0
+    for m in members.iter() {
+        if unsafe { clang_getCursorKind(*m) } != CursorKind.ENUM_CONSTANT_DECL { continue }
+        let said = spelling(page(), *m)?
+        defer said.deinit()
+        let name = w.model.keep(said.as_slice())?
+        let value = unsafe { clang_getEnumConstantDeclValue(*m) }
+        let unsigned = unsafe { clang_getEnumConstantDeclUnsignedValue(*m) }
+        w.model.enumerators.push(Enumerator {
+            name,
+            value,
+            unsigned,
+            charmi: Text.NONE,
+            rename_reason: Text.NONE
+        })?
+        count += 1
+    }
+    Ok(Span { start, len: count })
+}
+
+// A typedef: the type it names.
+fn read_typedef(w: &mut Walk, id: DeclId, c: Cursor) BindError!void {
+    let said = spelling(page(), c)?
+    defer said.deinit()
+    let target = if fixed_width(said.as_slice()) is Some(prim) {
+        w.model.add_ty(Ty.Prim(prim))?
+    } else {
+        convert(w, unsafe { clang_getTypedefDeclUnderlyingType(c) }, .Field)?
+    }
+    let d = w.model.decls.get_mut(id as usize) ?? return Err(.OutOfMemory)
+    d.ty = target
+    Ok({})
+}
+
+// A function: its signature, and the facts that keep it from being bound.
+fn read_func(w: &mut Walk, id: DeclId, c: Cursor) BindError!void {
+    let fty = unsafe { clang_getCursorType(c) }
+    var span = Span.NONE
+    var variadic = false
+    if fty.kind == TypeKind.FUNCTION_PROTO {
+        span = read_params(w, c, fty)?
+        variadic = unsafe { clang_isFunctionTypeVariadic(fty) } != 0
+    }
+    let result = convert(w, unsafe { clang_getResultType(fty) }, .Result)?
+    let why = func_flaw(w, id, c)?
+    let d = w.model.decls.get_mut(id as usize) ?? return Err(.OutOfMemory)
+    d.params = span
+    d.variadic = variadic
+    d.ty = result
+    if not why.is_empty() {
+        d.status = Status.Skipped
+        d.reason = why
+    }
+    Ok({})
+}
+
+// The parameters of the function `c`, appended to `Model.params`; their run.
+fn read_params(w: &mut Walk, c: Cursor, fty: CType) BindError!Span {
+    let count = u32.try_from(unsafe { clang_getNumArgTypes(fty) }) ?? return Err(.OutOfMemory)
+    var read = List(Param).init(page())
+    defer read.deinit()
+    for i in 0..count {
+        let arg = unsafe { clang_Cursor_getArgument(c, i) }
+        let said = spelling(page(), arg)?
+        defer said.deinit()
+        let name = w.model.keep(said.as_slice())?
+        let ty = convert(w, unsafe { clang_getArgType(fty, i) }, .Param)?
+        read.push(Param { name, ty })?
+    }
+    let start = u32.try_from(w.model.params.len()) ?? return Err(.OutOfMemory)
+    w.model.params.extend_from_slice(read.as_slice())?
+    Ok(Span { start, len: count })
+}
+
+// Why the function has no symbol to bind: `static`, `inline` or an `__asm__` label; empty if it has.
+fn func_flaw(w: &mut Walk, id: DeclId, c: Cursor) BindError!Text {
+    if unsafe { clang_Cursor_getStorageClass(c) } == Storage.STATIC {
+        return Ok(w.model.keep("a `static` function has no symbol to link")?)
+    }
+    if unsafe { clang_Cursor_isFunctionInlined(c) } != 0 {
+        return Ok(w.model.keep("an `inline` function may have no symbol to link")?)
+    }
+    let mangled = take_text(page(), unsafe { clang_Cursor_getMangling(c) })?
+    defer mangled.deinit()
+    let sym = mangled.as_slice()
+    let name = w.model.str(w.model.decl(id).c_name)
+    // macOS prefixes every symbol with `_`.
+    let prefixed = sym.len == name.len + 1 and sym[0] == b'_' and sym[1..] == name
+    if sym.len == 0 or sym == name or prefixed { return Ok(Text.NONE) }
+    let tail = "` (an `__asm__` label), and an extern's Charmi name is its C symbol"
+    Ok(w.model.say("its symbol is `", sym, tail)?)
+}

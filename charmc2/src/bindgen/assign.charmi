@@ -1,0 +1,183 @@
+// bindgen.assign: the Charmi names of the declarations.
+//
+// Exports, each imported by name (`import bindgen.assign.assign_names`): `assign_names`, `spell`.
+//
+// A function keeps its C name, because that name is its symbol: one that is not a Charmi identifier
+// is skipped.  Macros and enumerators are constants in the module's one namespace and take the next
+// free spelling.  Tags and typedefs, which C keeps apart from them, move aside: a clash with a
+// keyword or a built-in adds `_`; a byte that is not an identifier byte becomes `_`; a name already
+// taken adds `_` until it is free.  An anonymous record or enum is named after the member of its
+// parent that holds it.
+
+import bindgen.model.Decl
+import bindgen.model.DeclId
+import bindgen.model.DeclKind
+import bindgen.model.Model
+import bindgen.model.Status
+import bindgen.model.Text
+import bindgen.model.Ty
+import bindgen.names.Clash
+import bindgen.names.clash_of
+import bindgen.walk.BindError
+import std.collections.List
+import std.heap.page
+
+/// Whether `name` is among `set`.
+pub fn taken(m: &Model, set: &List(Text), name: []u8) bool {
+    for t in set.iter() {
+        if m.str(*t) == name { return true }
+    }
+    false
+}
+
+/// The spelling of the C name `c` given the names `used` already: the name and why it is not `c`
+/// (an empty text when it is).
+pub fn spell(m: &mut Model, c: Text, used: &List(Text)) BindError!(Text, Text) {
+    var bytes = List(u8).from_slice(page(), m.str(c))?
+    defer bytes.deinit()
+    var why: []u8 = ""
+    if clash_of(bytes.as_slice()) is Some(clash) {
+        why = clash.describe()
+        if clash == Clash.NotIdent { make_ident(&mut bytes) } else { bytes.push(b'_')? }
+    }
+    while taken(m, used, bytes.as_slice()) {
+        bytes.push(b'_')?
+        why = "the name is taken"
+    }
+    if why.len == 0 { return Ok((c, Text.NONE)) }
+    let name = m.keep(bytes.as_slice())?
+    Ok((name, m.keep(why)?))
+}
+
+// Replaces every byte that is not an identifier byte with `_`, and a leading digit gets one before.
+fn make_ident(bytes: &mut List(u8)) void {
+    for i in 0..bytes.len() {
+        let b = *(bytes.get(i) ?? return)
+        let word = (b >= b'a' and b <= b'z') or
+            (b >= b'A' and b <= b'Z') or
+            (b >= b'0' and b <= b'9') or
+            b == b'_'
+        if not word and bytes.get_mut(i) is Some(slot) { *slot = b'_' }
+    }
+    let first = *(bytes.get(0) ?? return)
+    if first >= b'0' and first <= b'9' { _ = bytes.insert(0, b'_') }
+}
+
+/// Names every declaration and enumerator of `m`; a function that cannot keep its name is skipped.
+pub fn assign_names(m: &mut Model) BindError!void {
+    var used = List(Text).init(page())
+    defer used.deinit()
+    name_ordinary(m, &mut used)?
+    name_tags(m, &mut used)?
+    name_silent_typedefs(m)
+}
+
+fn set_name(m: &mut Model, id: DeclId, name: Text, why: Text) void {
+    let d = m.decls.get_mut(id as usize) ?? return
+    d.name = name
+    d.rename_reason = why
+}
+
+// Declaration `i` and its id.
+fn decl_at(m: &Model, i: usize) ?(DeclId, Decl) {
+    let id = DeclId.try_from(i) ?? return None
+    Some((id, *m.decl(id)))
+}
+
+// Functions, macros and enumerators, which keep their place in the namespace before any tag.
+fn name_ordinary(m: &mut Model, used: &mut List(Text)) BindError!void {
+    for i in 0..m.decls.len() {
+        let (id, d) = decl_at(m, i) ?? return Ok({})
+        if d.status == Status.Skipped { continue }
+        match d.kind {
+            .Func => name_function(m, id, used)?,
+            .Macro => {
+                let (name, why) = spell(m, d.c_name, used)?
+                set_name(m, id, name, why)
+                used.push(name)?
+            },
+            .Enum => name_enumerators(m, id, used)?,
+            .Struct | .Union | .Typedef | .Var => {},
+        }
+    }
+    Ok({})
+}
+
+// A function's name is its symbol: it either stays as it is or the function is skipped.
+fn name_function(m: &mut Model, id: DeclId, used: &mut List(Text)) BindError!void {
+    let d = *m.decl(id)
+    if clash_of(m.str(d.c_name)) is Some(clash) {
+        let why = m.say(
+            "its name is ",
+            clash.describe(),
+            " and an extern's Charmi name is its C symbol",
+        )?
+        if m.decls.get_mut(id as usize) is Some(slot) {
+            slot.status = Status.Skipped
+            slot.reason = why
+        }
+        return Ok({})
+    }
+    set_name(m, id, d.c_name, Text.NONE)
+    used.push(d.c_name)?
+    Ok({})
+}
+
+fn name_enumerators(m: &mut Model, id: DeclId, used: &mut List(Text)) BindError!void {
+    let d = *m.decl(id)
+    let span = d.enumerators
+    for k in 0..span.len {
+        let at = (span.start + k) as usize
+        let e = *(m.enumerators.get(at) ?? return Ok({}))
+        let (name, why) = spell(m, e.name, used)?
+        if m.enumerators.get_mut(at) is Some(slot) {
+            slot.charmi = name
+            slot.rename_reason = why
+        }
+        used.push(name)?
+    }
+    Ok({})
+}
+
+// Records, enums and typedefs, in declaration order.
+fn name_tags(m: &mut Model, used: &mut List(Text)) BindError!void {
+    for i in 0..m.decls.len() {
+        let (id, d) = decl_at(m, i) ?? return Ok({})
+        let tag = d.kind == DeclKind.Struct or d.kind == DeclKind.Union or d.kind == DeclKind.Enum
+        if not (tag or d.kind == DeclKind.Typedef) { continue }
+        if d.status == Status.Skipped and d.reason.is_empty() { continue }
+        let want = tag_basis(m, id)?
+        if want.is_empty() { continue }
+        let (name, why) = spell(m, want, used)?
+        set_name(m, id, name, why)
+        used.push(name)?
+    }
+    Ok({})
+}
+
+// What the declaration is called in C, or for an anonymous one the parent's name and its member's.
+fn tag_basis(m: &mut Model, id: DeclId) BindError!Text {
+    let d = *m.decl(id)
+    if not d.c_name.is_empty() { return Ok(d.c_name) }
+    if d.kind == DeclKind.Enum { return Ok(Text.NONE) }
+    if d.parent is Some(p) {
+        let parent = *m.decl(p)
+        return Ok(m.say_t("", parent.name, "_", d.anon_of)?)
+    }
+    Ok(m.say("anon", "", "")?)
+}
+
+// A typedef dropped for sharing its tag's name is called by that name wherever it is used.
+fn name_silent_typedefs(m: &mut Model) void {
+    for i in 0..m.decls.len() {
+        let id = DeclId.try_from(i) ?? return
+        let d = *m.decl(id)
+        if d.kind != DeclKind.Typedef or d.status != Status.Skipped or not d.reason.is_empty() {
+            continue
+        }
+        if m.ty(d.ty) is Ty.Named(t) {
+            let name = m.decl(t).name
+            set_name(m, id, name, Text.NONE)
+        }
+    }
+}

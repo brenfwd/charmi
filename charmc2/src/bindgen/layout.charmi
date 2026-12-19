@@ -1,0 +1,125 @@
+// bindgen.layout: whether Charmi's `@repr(c)` struct is the layout clang chose.
+//
+// Exports, each imported by name (`import bindgen.layout.check`): `check`, `Verdict`, `size_align`.
+//
+// A struct's fields are laid out in order, each at the next multiple of its alignment, and the size is
+// the end rounded up to the largest alignment.  The sizes and alignments of the fields' Charmi
+// types come from the model (a record's from clang, since it was checked in turn).  A layout that
+// is not that, but is the same with every alignment 1 and clang says alignment 1, is `packed`.
+// Anything else (`#pragma pack(2)`, `aligned(16)`, an `aligned` typedef a field uses) cannot be
+// written, and the record is bound opaque.
+
+import bindgen.model.Decl
+import bindgen.model.DeclKind
+import bindgen.model.Model
+import bindgen.model.Text
+import bindgen.model.TyId
+
+/// What `check` found.
+pub const Verdict = enum {
+    /// Charmi's natural layout is clang's.
+    Natural,
+    /// The same with every field's alignment 1.
+    Packed,
+    /// Neither: the first field whose offset differs (or none), and clang's size and alignment.
+    Inexpressible(Mismatch),
+}
+
+/// Where a layout departs from Charmi's.
+pub const Mismatch = struct {
+    pub field: ?Text,
+    pub offset: u64,
+    pub size: u64,
+    pub align: u64,
+}
+
+/// The size and alignment of a Charmi type; `(0, 1)` for one with no size.
+pub fn size_align(m: &Model, ty: TyId, pointer_bytes: u64) (u64, u64) {
+    var at = ty
+    var count: u64 = 1
+    var steps: u32 = 0
+    while steps < MAX_STEPS {
+        steps += 1
+        match m.ty(at) {
+            .Prim(name) => {
+                let s = prim_size(name, pointer_bytes)
+                return (s * count, s)
+            },
+            .Ptr(_) | .Func(_) => return (pointer_bytes * count, pointer_bytes),
+            .Array(a) => {
+                count *%= a.len
+                at = a.elem
+            },
+            .Named(id) => {
+                let d = m.decl(id)
+                if d.kind == DeclKind.Struct or d.kind == DeclKind.Union {
+                    return (d.size * count, if d.align == 0 { 1 } else { d.align })
+                }
+                at = d.ty
+            },
+            .Void | .Bad(_) => return (0, 1),
+        }
+    }
+    (0, 1)
+}
+
+// How many typedefs and arrays `size_align` looks through, and the byte sizes of the primitives.
+const MAX_STEPS: u32 = 64
+const SIZE_16: u64 = 2
+const SIZE_32: u64 = 4
+const SIZE_64: u64 = 8
+
+// The size of a primitive Charmi type.
+fn prim_size(name: []u8, pointer_bytes: u64) u64 {
+    match name {
+        "i8" | "u8" | "bool" => 1,
+        "i16" | "u16" => SIZE_16,
+        "i32" | "u32" | "f32" => SIZE_32,
+        "i64" | "u64" | "f64" => SIZE_64,
+        "isize" | "usize" => pointer_bytes,
+        _ => 1,
+    }
+}
+
+pub fn align_up(n: u64, align: u64) u64 {
+    if align <= 1 { return n }
+    (n + align - 1) / align * align
+}
+
+/// Checks the record `d` (complete, every field expressible).
+pub fn check(m: &Model, d: &Decl, pointer_bytes: u64) Verdict {
+    let is_union = d.kind == DeclKind.Union
+    let fields = m.fields_of(d)
+    var end: u64 = 0
+    var packed_end: u64 = 0
+    var biggest: u64 = 1
+    var first_bad: ?Text = None
+    var first_offset: u64 = 0
+    var packed_ok = true
+    for f in fields {
+        let (size, align) = size_align(m, f.ty, pointer_bytes)
+        let at = if is_union { 0 } else { align_up(end, align) }
+        if at != f.offset and first_bad is None {
+            first_bad = Some(f.name)
+            first_offset = f.offset
+        }
+        let packed_at = if is_union { 0 } else { packed_end }
+        if packed_at != f.offset { packed_ok = false }
+        end = if is_union { max(end, size) } else { at + size }
+        packed_end = if is_union { max(packed_end, size) } else { packed_at + size }
+        biggest = max(biggest, align)
+    }
+    let natural_size = align_up(end, biggest)
+    if first_bad is None and natural_size == d.size and biggest == d.align {
+        return Verdict.Natural
+    }
+    if packed_ok and d.align == 1 and packed_end == d.size { return Verdict.Packed }
+    Verdict.Inexpressible(Mismatch {
+        field: first_bad,
+        offset: first_offset,
+        size: d.size,
+        align: d.align
+    })
+}
+
+fn max(a: u64, b: u64) u64 { if a > b { a } else { b } }

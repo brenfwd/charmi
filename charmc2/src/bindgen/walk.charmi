@@ -1,0 +1,315 @@
+// bindgen.walk: libclang's syntax tree of a header, read into a `bindgen.model.Model`.
+//
+// Exports, each imported by name (`import bindgen.walk.Walk`): `Walk`, `BindError`, `Target`.
+//
+// `Walk.scan` visits the translation unit's top-level declarations and registers those the filter
+// selects.  Registering a declaration queues it; `bindgen.read` takes each queued declaration, reads
+// its members and converts their types (`bindgen.conv`), which registers the declarations those
+// types reach, until the queue is empty.  Every declaration is registered once: records, enums and
+// typedefs by their canonical cursor, functions by name.  What Charmi can express is decided
+// afterwards, by `bindgen.resolve`; this file only reads.
+
+import bindgen.clang.Cursor
+import bindgen.clang.CursorKind
+import bindgen.clang.UnitHandle
+import bindgen.clang.children
+import bindgen.clang.clang_Cursor_isAnonymous
+import bindgen.clang.clang_Cursor_isMacroBuiltin
+import bindgen.clang.clang_Location_isFromMainFile
+import bindgen.clang.clang_equalCursors
+import bindgen.clang.clang_getCanonicalCursor
+import bindgen.clang.clang_getCursorDefinition
+import bindgen.clang.clang_getCursorKind
+import bindgen.clang.clang_getCursorLocation
+import bindgen.clang.clang_getFileName
+import bindgen.clang.clang_getSpellingLocation
+import bindgen.clang.clang_getTranslationUnitCursor
+import bindgen.clang.clang_hashCursor
+import bindgen.clang.spelling
+import bindgen.clang.take_text
+import bindgen.filter.Filter
+import bindgen.model.Decl
+import bindgen.model.DeclId
+import bindgen.model.DeclKind
+import bindgen.model.Model
+import std.collections.List
+import std.collections.Map
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+
+/// Why reading the tree stopped.
+pub const BindError = enum {
+    @from(AllocError) OutOfMemory,
+    /// A type nested deeper than the converter follows.
+    StackExhausted,
+}
+
+/// What the translation unit's target looks like to C.
+pub const Target = struct {
+    pub pointer_bytes: u64,
+    /// The size of `long`: 8 on LP64 targets, 4 elsewhere.
+    pub long_bytes: u64,
+}
+
+/// A source position: the file's rank in the order the unit reached files, and the byte offset.
+pub const Place = struct {
+    pub order: u32,
+    pub offset: u32,
+    pub in_header: bool,
+}
+
+/// The state of one walk over a translation unit.
+pub const Walk = linear struct {
+    pub alloc: Allocator,
+    pub mut model: Model,
+    pub unit: UnitHandle,
+    pub target: Target,
+    pub filter: &Filter,
+    // A declaration's cursor (its definition when it has one), parallel to `model.decls`.
+    pub mut cursors: List(Cursor),
+    // The next declaration with the same hash, parallel to `model.decls`.
+    pub mut chain: List(?DeclId),
+    pub mut by_hash: Map(u32, DeclId),
+    // Declarations whose members are not read yet.
+    pub mut queue: List(DeclId),
+    // The files of the unit, in the order its top-level declarations reached them.
+    pub mut files: List(?*mut u8),
+    // The number of unnamed members each declaration has had so far, parallel to `model.decls`.
+    pub mut anonymous: List(u32),
+
+    /// A walk over `unit` that selects declarations with `filter`; text goes to `alloc`.
+    pub fn init(alloc: Allocator, unit: UnitHandle, target: Target, filter: &Filter) Walk {
+        Walk {
+            alloc,
+            model: Model.init(alloc),
+            unit,
+            target,
+            filter,
+            cursors: List(Cursor).init(alloc),
+            chain: List(?DeclId).init(alloc),
+            by_hash: Map(u32, DeclId).init(alloc),
+            queue: List(DeclId).init(alloc),
+            files: List(?*mut u8).init(alloc),
+            anonymous: List(u32).init(alloc),
+        }
+    }
+
+    /// Frees the working tables and hands the model over.
+    pub fn finish(self: Walk) Model {
+        let Walk {
+            alloc: _,
+            model,
+            unit: _,
+            target: _,
+            filter: _,
+            cursors,
+            chain,
+            by_hash,
+            queue,
+            files,
+            anonymous,
+        } = self
+        cursors.deinit()
+        chain.deinit()
+        by_hash.deinit()
+        queue.deinit()
+        files.deinit()
+        anonymous.deinit()
+        model
+    }
+
+    /// Registers the top-level declarations the filter selects; `bindgen.read` reads them.
+    pub fn scan(self: &mut Walk) BindError!void {
+        let root = unsafe { clang_getTranslationUnitCursor(self.unit) }
+        var top = List(Cursor).init(self.alloc)
+        defer top.deinit()
+        if not children(root, &mut top) { return Err(.OutOfMemory) }
+        for c in top.iter() { self.top(*c)? }
+        Ok({})
+    }
+
+    // One top-level cursor: ranks its file, and registers it when selected.
+    fn top(self: &mut Walk, c: Cursor) BindError!void {
+        let kind = unsafe { clang_getCursorKind(c) }
+        let place = self.place_of(c)?
+        let wanted = kind == CursorKind.STRUCT_DECL or
+            kind == CursorKind.UNION_DECL or
+            kind == CursorKind.ENUM_DECL or
+            kind == CursorKind.TYPEDEF_DECL or
+            kind == CursorKind.FUNCTION_DECL or
+            kind == CursorKind.VAR_DECL or
+            kind == CursorKind.MACRO_DEFINITION
+        if not wanted { return Ok({}) }
+        let name = self.name_of(c)?
+        defer name.deinit()
+        if name.is_empty() and kind != CursorKind.ENUM_DECL and tag_kind(kind) is Some(_) {
+            return Ok({})
+        }
+        let path = self.path_of(c)?
+        defer path.deinit()
+        if not self.filter.selects(name.as_slice(), path.as_slice(), place.in_header) {
+            return Ok({})
+        }
+        if kind == CursorKind.MACRO_DEFINITION {
+            if unsafe { clang_Cursor_isMacroBuiltin(c) } == 0 {
+                self.register_named(c, kind, place)?
+            }
+        } else if kind == CursorKind.FUNCTION_DECL or kind == CursorKind.VAR_DECL {
+            self.register_named(c, kind, place)?
+        } else {
+            _ = self.register(c)?
+        }
+        Ok({})
+    }
+
+    /// The C name of a declaration cursor; empty for an anonymous tag.
+    pub fn name_of(self: &mut Walk, c: Cursor) BindError!List(u8) {
+        let said = spelling(self.alloc, c)?
+        if unsafe { clang_Cursor_isAnonymous(c) } != 0 and unnamed(said.as_slice()) {
+            said.deinit()
+            return Ok(List(u8).init(self.alloc))
+        }
+        Ok(said)
+    }
+
+    // The path of the file `c` is in.
+    fn path_of(self: &mut Walk, c: Cursor) BindError!List(u8) {
+        var file: ?*mut u8 = None
+        let loc = unsafe { clang_getCursorLocation(c) }
+        unsafe {
+            clang_getSpellingLocation(loc, Some((&mut file) as *mut ?*mut u8), None, None, None)
+        }
+        if file is None { return Ok(List(u8).init(self.alloc)) }
+        Ok(take_text(self.alloc, unsafe { clang_getFileName(file) })?)
+    }
+
+    /// Where `c` stands, ranking its file on first sight.
+    pub fn place_of(self: &mut Walk, c: Cursor) BindError!Place {
+        let loc = unsafe { clang_getCursorLocation(c) }
+        var file: ?*mut u8 = None
+        var offset: u32 = 0
+        unsafe {
+            clang_getSpellingLocation(
+                loc,
+                Some((&mut file) as *mut ?*mut u8),
+                None,
+                None,
+                Some((&mut offset) as *mut u32),
+            )
+        }
+        let in_header = unsafe { clang_Location_isFromMainFile(loc) } != 0
+        var order: u32 = 0
+        var found = false
+        for known in self.files.iter() {
+            if *known == file {
+                found = true
+                break
+            }
+            order += 1
+        }
+        if not found { self.files.push(file)? }
+        Ok(Place { order, offset, in_header })
+    }
+
+    /// Registers the tag or typedef `c` names, once; its id.  Anything else is `None`.
+    pub fn register(self: &mut Walk, c: Cursor) BindError!?DeclId {
+        let kind = unsafe { clang_getCursorKind(c) }
+        let decl_kind = tag_kind(kind) ?? return Ok(None)
+        let canon = self.canonical(c)
+        let hash = unsafe { clang_hashCursor(canon) }
+        if self.find_cursor(canon, hash) is Some(id) { return Ok(Some(id)) }
+        let place = self.place_of(canon)?
+        let id = self.add(decl_kind, canon, hash, place)?
+        self.queue.push(id)?
+        Ok(Some(id))
+    }
+
+    // The definition of a tag when there is one, else the first declaration.
+    fn canonical(self: &Walk, c: Cursor) Cursor {
+        let def = unsafe { clang_getCursorDefinition(c) }
+        let none = unsafe { clang_getCursorKind(def) }
+        if none == CursorKind.NO_DECL_FOUND or none == CursorKind.INVALID_FILE {
+            return unsafe { clang_getCanonicalCursor(c) }
+        }
+        def
+    }
+
+    fn find_cursor(self: &Walk, c: Cursor, hash: u32) ?DeclId {
+        var at = self.by_hash.get(&hash).map(fn (id: &DeclId) DeclId { *id })
+        while at is Some(id) {
+            let known = *(self.cursors.get(id as usize) ?? return None)
+            if unsafe { clang_equalCursors(known, c) } != 0 { return Some(id) }
+            at = *(self.chain.get(id as usize) ?? return None)
+        }
+        None
+    }
+
+    // Registers a function or variable by name; a later declaration of a function replaces an
+    // earlier one that had no prototype.
+    fn register_named(self: &mut Walk, c: Cursor, kind: i32, place: Place) BindError!void {
+        let decl_kind = if kind == CursorKind.FUNCTION_DECL {
+            DeclKind.Func
+        } else if kind == CursorKind.MACRO_DEFINITION {
+            DeclKind.Macro
+        } else {
+            DeclKind.Var
+        }
+        let name = spelling(self.alloc, c)?
+        defer name.deinit()
+        let hash = name_hash(name.as_slice())
+        var at = self.by_hash.get(&hash).map(fn (id: &DeclId) DeclId { *id })
+        while at is Some(id) {
+            let known = self.model.decl(id)
+            if known.kind == decl_kind and self.model.str(known.c_name) == name.as_slice() {
+                // The same function again: the later declaration is the one that reads best.
+                if self.cursors.get_mut(id as usize) is Some(slot) { *slot = c }
+                self.queue.push(id)?
+                return Ok({})
+            }
+            at = *(self.chain.get(id as usize) ?? return Ok({}))
+        }
+        let id = self.add(decl_kind, c, hash, place)?
+        self.queue.push(id)?
+    }
+
+    // Appends a declaration and links it into the hash index.
+    fn add(self: &mut Walk, kind: DeclKind, c: Cursor, hash: u32, place: Place) BindError!DeclId {
+        var decl = Decl.init(kind)
+        let name = self.name_of(c)?
+        defer name.deinit()
+        decl.c_name = self.model.keep(name.as_slice())?
+        decl.file_order = place.order
+        decl.offset = place.offset
+        let id = self.model.add_decl(decl)?
+        self.cursors.push(c)?
+        self.anonymous.push(0)?
+        let head = self.by_hash.get(&hash).map(fn (h: &DeclId) DeclId { *h })
+        self.chain.push(head)?
+        _ = self.by_hash.insert(hash, id)?
+        Ok(id)
+    }
+}
+
+/// A hash of a name, for the function index.
+pub fn name_hash(name: []u8) u32 {
+    var h: u32 = 2166136261
+    for b in name { h = (h ^ (b as u32)) *% 16777619 }
+    h
+}
+
+// The declaration kind a cursor kind registers, for the tags and typedefs.
+fn tag_kind(kind: i32) ?DeclKind {
+    if kind == CursorKind.STRUCT_DECL { return Some(DeclKind.Struct) }
+    if kind == CursorKind.UNION_DECL { return Some(DeclKind.Union) }
+    if kind == CursorKind.ENUM_DECL { return Some(DeclKind.Enum) }
+    if kind == CursorKind.TYPEDEF_DECL { return Some(DeclKind.Typedef) }
+    None
+}
+
+// libclang's spelling of a tag with no name: empty or `struct (unnamed at ..)`.
+fn unnamed(said: []u8) bool {
+    said.len == 0 or
+        mem.index_of_slice(u8, said, "(unnamed") is Some(_) or
+        mem.index_of_slice(u8, said, "(anonymous") is Some(_)
+}
