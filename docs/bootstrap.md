@@ -251,7 +251,7 @@ nothing in HEAD can be built by the seed directly, so the path from nothing goes
 
 Steps 1 and 2 are cached in `~/.cache/charmi-chain/bootstrap/<key>/` (`charmc`, `charmi`, each beside its sha256,
 used only when the entry is this user's and the bytes still match), keyed by the commit, the seed's stage 1 (which
-names the seed, the host's C facts and LLVM) and the recipe; stages 1-3 always run.
+names the seed, the host's C facts and LLVM) and the recipe; stages 1-3 always run, with the build cache off (its key is the compiler's bytes, so a cached stage 3 would replay stage 2).
 
 Measured on a 16-core x86-64 Linux host (2026-12-19, shared with other builds), `make vendored` done:
 
@@ -260,8 +260,8 @@ Measured on a 16-core x86-64 Linux host (2026-12-19, shared with other builds), 
 | seed stages 0 and 1 (above; cached after the first run) | about 3 min |
 | old: stage 1 builds the bootstrap commit's charmc at -O2 (cold) | 23 min |
 | boot: the old compiler builds charmc2 (cold) | 2 min |
-| stages 1, 2, 3 (stage 3 is a build-cache hit when stages 1 and 2 are identical) | 8 + 8 min + 4 s |
-| `./x bootstrap` from nothing | about 45 min; 16 min with old and boot cached |
+| stages 1, 2, 3 (each uncached: `CHARMI_NO_CACHE=1`) | 10 + 8 + 7 min |
+| `./x bootstrap` from nothing | about 53 min; 26 min with old and boot cached |
 
 **Stage 0 day to day.**  `./x next build` and `./x next selfhost` (and `./x next fmt`, which builds
 build/next/charmc first) build charmc2 with stage 0, the first of: the pinned stage 0, `third_party/deps.toml [stage0-HOST]` (`stage0-x86_64-linux`, ...: one gzip'd `charmi`, a release asset fetched and
