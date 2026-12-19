@@ -97,6 +97,7 @@ class CorpusTest(unittest.TestCase):
                 mock.patch.object(xnext, "runner_lines", return_value=list(lines)), \
                 mock.patch.object(xnext, "RESULTS", os.path.join(tmp, "corpus.json")), \
                 mock.patch.object(xnext, "OUT_DIR", tmp), \
+                mock.patch.object(xnext, "REASONS", os.path.join(tmp, "corpus.jsonl")), \
                 mock.patch.object(xnext, "CORPUS_DIR", os.path.join(tmp, "corpus")), \
                 mock.patch.object(xnext, "LAST_LOG", os.path.join(tmp, "corpus", "last.log")), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
