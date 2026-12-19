@@ -1,0 +1,441 @@
+// driver.build.debug_types: the types of a program's variables, in the words of `backend.dwarf`.
+//
+// Exports, each imported by name (`import driver.build.debug_types.TypeDescriber`):
+// `TypeDescriber`, which lives as long as the object is built, and `Source`.
+//
+// A type is described from its key and its layout (`types.layout`): numbers and booleans are base
+// types, references and raw pointers are pointers, slices, tuples, structs and unions are structs
+// with the field offsets of the layout, arrays are arrays, and enums, options and results are
+// structs whose tag and payloads are a variant part.  A type whose layout is a niche (`?&T`) has
+// the payload as its one member.  Functions, closures, interface views and vectors are structs
+// without members: a debugger shows their size and no more.  A type with no layout, and one that
+// only exists at compile time, is not described and nothing that holds it by value is shown.
+
+import backend.dwarf.abbrevs
+import backend.dwarf.builder.DebugBuilder
+import backend.dwarf.model.MemberDebug
+import backend.dwarf.model.NO_TYPE
+import backend.dwarf.model.TypeDebug
+import backend.dwarf.model.TypeShape
+import base.ctx.Ctx
+import base.stop.Stop
+import base.text.push_u64_decimal
+import cir.types.Types
+import types.facts.Case
+import types.facts.Field
+import types.key.TypeId
+import types.key.TypeKey
+import types.layout.Layout
+import types.layout.Layouts
+import types.layout.Parts
+
+// The keys of the types a described type makes up itself: a slice's pointer to its elements gets
+// its slice's key with this bit set, and `usize` this one key.
+const POINTER_TO_ELEMENT: u32 = 0x8000_0000
+const USIZE: u32 = 0xffff_fffe
+const WORD_BYTES: u64 = 8
+const TAG_NAME: []u8 = "tag"
+
+/// What the types of a program are asked of.  Kept apart from the `TypeDescriber`, which is mutated
+/// as it describes: one struct holding both would tie their borrows together.
+pub const Source = struct {
+    pub types: &Types,
+    pub layouts: &Layouts,
+}
+
+/// The types described so far.
+pub const TypeDescriber = struct {
+    // The keys visited, with whether the type was described.
+    seen: Map(u32, bool),
+    // The types found whose entries are not made yet.
+    pending: List(TypeId),
+    usize_defined: bool,
+
+    /// A describer that has described nothing.
+    pub fn init(alloc: Allocator) TypeDescriber {
+        TypeDescriber {
+            seen: Map(u32, bool).init(alloc),
+            pending: List(TypeId).init(alloc),
+            usize_defined: false,
+        }
+    }
+
+    /// Frees the describer.
+    pub fn deinit(self: TypeDescriber) void {
+        let TypeDescriber { seen, pending, usize_defined: _ } = self
+        seen.deinit()
+        pending.deinit()
+    }
+
+    /// Notes that `ty` is to be defined, with the types it holds or points to, by `flush`; false
+    /// when `ty` cannot be shown.  The key of the type in the builder is `ty.raw()`.
+    pub fn describe(self: &mut TypeDescriber, src: &Source, ctx: &Ctx, ty: TypeId) Stop!bool {
+        let id = ty.raw()
+        if self.seen.get(&id) is Some(known) { return Ok(*known) }
+        let described = if has_layout(src.types.key(ty)) {
+            match src.layouts.layout(ctx, ty)? {
+                .Fits(_) => {
+                    _ = self.seen.insert(id, true)?
+                    self.pending.push(ty)?
+                    true
+                },
+                _ => false,
+            }
+        } else {
+            false
+        }
+        if not described { _ = self.seen.insert(id, false)? }
+        Ok(described)
+    }
+
+    /// Defines every type noted so far, and those they hold or point to, in `builder`.
+    pub fn flush(
+        self: &mut TypeDescriber,
+        src: &Source,
+        ctx: &Ctx,
+        builder: &mut DebugBuilder,
+    ) Stop!void {
+        while self.pending.pop() is Some(ty) {
+            if src.layouts.layout(ctx, ty)? is .Fits(layout) {
+                self.define(src, ctx, builder, ty, &layout)?
+            }
+        }
+        Ok()
+    }
+
+    // Defines `ty`, whose layout is `layout`, from its key.
+    fn define(
+        self: &mut TypeDescriber,
+        src: &Source,
+        ctx: &Ctx,
+        builder: &mut DebugBuilder,
+        ty: TypeId,
+        layout: &Layout,
+    ) Stop!void {
+        let name = src.types.text(ctx, ty)?
+        let id = ty.raw()
+        match src.types.key(ty) {
+            .Bool => base(builder, id, name, abbrevs.ATE_BOOLEAN, layout.size),
+            .Int(kind) => {
+                let encoding = if kind.signed() { abbrevs.ATE_SIGNED } else { abbrevs.ATE_UNSIGNED }
+                base(builder, id, name, encoding, layout.size)
+            },
+            .Float(_) => base(builder, id, name, abbrevs.ATE_FLOAT, layout.size),
+            .Ref(reference) => self.pointer(src, ctx, builder, id, name, reference.to, layout.size),
+            .Ptr(pointer) => self.pointer(src, ctx, builder, id, name, pointer.to, layout.size),
+            .Fn(_) => pointer_to(builder, id, name, NO_TYPE, layout.size),
+            .Array(array) => {
+                _ = self.describe(src, ctx, array.of)?
+                builder.define_type(
+                    &TypeDebug {
+                        id,
+                        name,
+                        size: layout.size,
+                        shape: TypeShape.Array(array.of.raw(), array.len),
+                        members: &[],
+                    },
+                )
+            },
+            .Slice(slice) => self.slice(src, ctx, builder, id, name, slice.of, layout),
+            .Tuple(elems) => self.tuple(src, ctx, builder, id, name, elems, layout),
+            .Option(of) => self.option(src, ctx, builder, id, name, of, layout),
+            .ErrorUnion(result) => self.result(
+                src,
+                ctx,
+                builder,
+                id,
+                name,
+                result.ok,
+                result.err,
+                layout,
+            ),
+            .Nominal(_) => self.nominal(src, ctx, builder, ty, id, name, layout),
+            _ => opaque_struct(builder, id, name, layout.size),
+        }
+    }
+
+    // A pointer to `to`, which is described when it can be and is `void*` when it cannot.
+    fn pointer(
+        self: &mut TypeDescriber,
+        src: &Source,
+        ctx: &Ctx,
+        builder: &mut DebugBuilder,
+        id: u32,
+        name: []u8,
+        to: TypeId,
+        size: u64,
+    ) Stop!void {
+        let target = if self.describe(src, ctx, to)? { to.raw() } else { NO_TYPE }
+        pointer_to(builder, id, name, target, size)
+    }
+
+    // A slice: its pointer and its length, at the offsets of its layout.
+    fn slice(
+        self: &mut TypeDescriber,
+        src: &Source,
+        ctx: &Ctx,
+        builder: &mut DebugBuilder,
+        id: u32,
+        name: []u8,
+        elem: TypeId,
+        layout: &Layout,
+    ) Stop!void {
+        let Parts.Fields(fields) = layout.parts else {
+            return opaque_struct(builder, id, name, layout.size)
+        }
+        self.define_usize(builder)?
+        let ptr_key = id | POINTER_TO_ELEMENT
+        self.pointer(src, ctx, builder, ptr_key, name, elem, WORD_BYTES)?
+        let members = [
+            MemberDebug {
+                name: "ptr",
+                ty: ptr_key,
+                offset: offset_of(fields.offsets, 0),
+                discr: None
+            },
+            MemberDebug {
+                name: "len",
+                ty: USIZE,
+                offset: offset_of(fields.offsets, 1),
+                discr: None
+            },
+        ]
+        define_struct(builder, id, name, layout.size, &members)
+    }
+
+    // `usize`, the type of a slice's length, once.
+    fn define_usize(self: &mut TypeDescriber, builder: &mut DebugBuilder) Stop!void {
+        if self.usize_defined { return Ok() }
+        self.usize_defined = true
+        base(builder, USIZE, "usize", abbrevs.ATE_UNSIGNED, WORD_BYTES)
+    }
+
+    // A tuple: its elements as fields named by their positions.
+    fn tuple(
+        self: &mut TypeDescriber,
+        src: &Source,
+        ctx: &Ctx,
+        builder: &mut DebugBuilder,
+        id: u32,
+        name: []u8,
+        elems: []TypeId,
+        layout: &Layout,
+    ) Stop!void {
+        defer var fields = List(Field).init(ctx.alloc())
+        for (at, elem) in elems.enumerate() {
+            defer var label = List(u8).init(ctx.alloc())
+            push_u64_decimal(&mut label, at as u64)?
+            fields.push(Field { name: ctx.symbols.intern(label.as_slice())?, ty: elem })?
+        }
+        self.fields(src, ctx, builder, id, name, fields.as_slice(), layout)
+    }
+
+    // `?T`: a tag and the payload, or only the payload when `None` is a niche.
+    fn option(
+        self: &mut TypeDescriber,
+        src: &Source,
+        ctx: &Ctx,
+        builder: &mut DebugBuilder,
+        id: u32,
+        name: []u8,
+        of: TypeId,
+        layout: &Layout,
+    ) Stop!void {
+        _ = self.describe(src, ctx, of)?
+        let some = Case { name: ctx.symbols.intern("Some")?, payload: Some(of), number: None }
+        let none = Case { name: ctx.symbols.intern("None")?, payload: None, number: None }
+        self.cases(src, ctx, builder, id, name, &[some, none], layout)
+    }
+
+    // `E!T`: a tag, `Ok` with the value and `Err` with the error.
+    fn result(
+        self: &mut TypeDescriber,
+        src: &Source,
+        ctx: &Ctx,
+        builder: &mut DebugBuilder,
+        id: u32,
+        name: []u8,
+        ok: TypeId,
+        err: TypeId,
+        layout: &Layout,
+    ) Stop!void {
+        _ = self.describe(src, ctx, ok)?
+        _ = self.describe(src, ctx, err)?
+        let good = Case { name: ctx.symbols.intern("Ok")?, payload: Some(ok), number: None }
+        let bad = Case { name: ctx.symbols.intern("Err")?, payload: Some(err), number: None }
+        self.cases(src, ctx, builder, id, name, &[good, bad], layout)
+    }
+
+    // A declared type: its fields, its cases, or the scalar behind it.
+    fn nominal(
+        self: &mut TypeDescriber,
+        src: &Source,
+        ctx: &Ctx,
+        builder: &mut DebugBuilder,
+        ty: TypeId,
+        id: u32,
+        name: []u8,
+        layout: &Layout,
+    ) Stop!void {
+        let shape = src.types.shape(ctx, ty)? ?? return Ok()
+        match shape {
+            .Struct(found) => self.fields(src, ctx, builder, id, name, found.fields, layout),
+            .Union(members) => self.fields(src, ctx, builder, id, name, members, layout),
+            .Enum(found) => self.cases(src, ctx, builder, id, name, found.cases, layout),
+            .ErrorSet(found) => self.cases(src, ctx, builder, id, name, found, layout),
+            .Distinct(_) => match layout.parts {
+                .Scalar(_) => base(builder, id, name, abbrevs.ATE_UNSIGNED, layout.size),
+                _ => opaque_struct(builder, id, name, layout.size),
+            },
+            .Interface(_) | .Closure(_) | .Opaque => opaque_struct(builder, id, name, layout.size),
+        }
+    }
+
+    // A struct or union: each field at its offset.
+    fn fields(
+        self: &mut TypeDescriber,
+        src: &Source,
+        ctx: &Ctx,
+        builder: &mut DebugBuilder,
+        id: u32,
+        name: []u8,
+        fields: []Field,
+        layout: &Layout,
+    ) Stop!void {
+        let Parts.Fields(placed) = layout.parts else {
+            return opaque_struct(builder, id, name, layout.size)
+        }
+        defer var members = List(MemberDebug).init(ctx.alloc())
+        for (at, field) in fields.enumerate() {
+            _ = self.describe(src, ctx, field.ty)?
+            members.push(MemberDebug {
+                name: ctx.symbols.text(field.name),
+                ty: field.ty.raw(),
+                offset: offset_of(placed.offsets, at),
+                discr: None,
+            })?
+        }
+        define_struct(builder, id, name, layout.size, members.as_slice())
+    }
+
+    // An enum, option or result.  A tagged one is its tag and a variant per case, whose payload is
+    // at the layout's payload offset; one with a niche is its payload; a field-less one is its tag.
+    fn cases(
+        self: &mut TypeDescriber,
+        src: &Source,
+        ctx: &Ctx,
+        builder: &mut DebugBuilder,
+        id: u32,
+        name: []u8,
+        cases: []Case,
+        layout: &Layout,
+    ) Stop!void {
+        defer var members = List(MemberDebug).init(ctx.alloc())
+        match layout.parts {
+            .Tagged(tagged) => {
+                _ = self.describe(src, ctx, tagged.tag)?
+                members.push(MemberDebug {
+                    name: TAG_NAME,
+                    ty: tagged.tag.raw(),
+                    offset: 0,
+                    discr: None,
+                })?
+                for (index, case) in cases.enumerate() {
+                    let payload = self.payload(src, ctx, builder, &case)?
+                    members.push(MemberDebug {
+                        name: ctx.symbols.text(case.name),
+                        ty: payload,
+                        offset: tagged.payload,
+                        discr: Some(index as u64),
+                    })?
+                }
+                builder.define_type(
+                    &TypeDebug {
+                        id,
+                        name,
+                        size: layout.size,
+                        shape: TypeShape.Variants,
+                        members: members.as_slice(),
+                    },
+                )
+            },
+            .Scalar(_) => base(builder, id, name, abbrevs.ATE_UNSIGNED, layout.size),
+            _ => {
+                for case in cases {
+                    let payload = self.payload(src, ctx, builder, &case)?
+                    if payload == NO_TYPE { continue }
+                    members.push(MemberDebug {
+                        name: ctx.symbols.text(case.name),
+                        ty: payload,
+                        offset: 0,
+                        discr: None,
+                    })?
+                }
+                define_struct(builder, id, name, layout.size, members.as_slice())
+            },
+        }
+    }
+
+    // The key of the payload of `case`, `NO_TYPE` for none.
+    fn payload(
+        self: &mut TypeDescriber,
+        src: &Source,
+        ctx: &Ctx,
+        builder: &mut DebugBuilder,
+        case: &Case,
+    ) Stop!u32 {
+        let Some(ty) = case.payload else { return Ok(NO_TYPE) }
+        if self.describe(src, ctx, ty)? { Ok(ty.raw()) } else { Ok(NO_TYPE) }
+    }
+}
+
+// True for the keys of types a layout is asked for.  The others live at compile time only, or are
+// the places of a generic's check.
+fn has_layout(key: TypeKey) bool {
+    match key {
+        .Type | .ComptimeInt | .ComptimeFloat | .Never | .Param(_) | .SelfType | .Error => false,
+        .Void => false,
+        _ => true,
+    }
+}
+
+// The offset of field `at`; 0 for a field the layout does not place.
+fn offset_of(offsets: []u64, at: usize) u64 { *(offsets.get(at) ?? &0) }
+
+fn base(builder: &mut DebugBuilder, id: u32, name: []u8, encoding: u8, size: u64) Stop!void {
+    builder.define_type(
+        &TypeDebug {
+            id,
+            name,
+            size,
+            shape: TypeShape.Base(encoding),
+            members: &[],
+        },
+    )
+}
+
+fn pointer_to(builder: &mut DebugBuilder, id: u32, name: []u8, to: u32, size: u64) Stop!void {
+    builder.define_type(
+        &TypeDebug {
+            id,
+            name,
+            size,
+            shape: TypeShape.Pointer(to),
+            members: &[],
+        },
+    )
+}
+
+fn define_struct(
+    builder: &mut DebugBuilder,
+    id: u32,
+    name: []u8,
+    size: u64,
+    members: []MemberDebug,
+) Stop!void {
+    builder.define_type(&TypeDebug { id, name, size, shape: TypeShape.Struct, members })
+}
+
+fn opaque_struct(builder: &mut DebugBuilder, id: u32, name: []u8, size: u64) Stop!void {
+    define_struct(builder, id, name, size, &[])
+}

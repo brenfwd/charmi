@@ -64,6 +64,11 @@ long-lived session a file's tree and index are kept by content key.  `index/` re
   object, keyed by its bitcode), `Build` (status, diagnostics and object, keyed by the compiler, settings, command
   and every loaded file's path and hash).  A warm build replays; a one-body edit analyzes and compiles that one
   function and relinks; `--verify-cache` compares every kind it used, then a whole fresh compile.
+- `charmi cache dir|stats|clean [--dry-run]` (`driver/build/cache_command.charmi`, one row in `cli`).  The compiler identity is
+  kept in `DIR/compiler.id` by the executable's path, size and mtime (a record that is cut or flipped is
+  rehashed and replaced).  `driver/build/caching_invariants_test` pins: every kind is explained and
+  verified or named as without a producer, a moved cache directory still hits.  Precedent: rustc incremental
+  red-green and `-Zincremental-verify-ich` (`--verify-cache`), Go GOCACHE action ids (relocatable keys).
 - `--explain-cache` prints `cache: KIND NAME: hit` or `miss: WHY` per entry (spec 8.7; CLI help).
 
 ## Rows left
@@ -71,8 +76,6 @@ long-lived session a file's tree and index are kept by content key.  `index/` re
 | Row | What | Owner |
 |---|---|---|
 | remote store | `[cache] remote`, `CHARMI_REMOTE_CACHE`: read on a local miss, verified against the entry's hash, upload only with a flag; tests against a file store and a local HTTP server, including a wrong body | cache lane 4 |
-| `charmc cache` | `dir`, `stats` (limit, files and bytes per kind), `clean [--dry-run]`; `Store.usage` and `clear` exist | cache lane 4 |
-| compiler hash by stat | `driver.build.caching` hashes the whole executable on every command: memoize it by the executable's path, device, inode, size and times, once the no-edit budget (under 0.2 s) is measured | cache lane 4 |
 | `Function` summaries | the entry holds an empty summary and no diagnostics: store the borrow summary and the diagnostics of a function with errors once `driver/build` schedules summaries bottom-up | `driver/build` |
 | `Shard` frames | the entry holds the object only: add LLVM's frame sizes when the stack-bound check reads them; several shards when `driver/build` assigns them | `driver/build` |
 | test verdicts | `TestVerdict` has its byte form (lane 1) and no producer: needs the test runner | `driver/test` |

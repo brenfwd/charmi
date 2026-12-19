@@ -18,7 +18,8 @@ CHARMC2 = os.path.dirname(HERE)
 # Written as joined parts so that this file does not contain what it searches for.
 FORBIDDEN = ("charmc" + "/src", "docs" + "/internals")
 EXEMPT_NAMES = ("PLAN.md", "TODO.md")
-EXEMPT_DIRS = ("inventory",)
+# `target` is build output: the copy of `std/` the compiler embeds, not charmc2's own files.
+EXEMPT_DIRS = ("inventory", "target")
 SELF = os.path.abspath(__file__)
 
 

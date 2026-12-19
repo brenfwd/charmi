@@ -53,6 +53,8 @@ import driver.build.runtime.Runtime
 import driver.build.settings.settings_of
 import driver.build.starts.source_root
 import driver.build.starts.test_files
+import driver.build.stdlib.EmbeddedStd
+import driver.build.stdlib.ROOT as STD_ROOT
 import driver.build.survey.survey
 import driver.build.table.table_text
 import driver.build.toolchain.find_libc
@@ -270,7 +272,7 @@ fn execute_package(env: &Env, task: &Task, alloc: Allocator, seen: &mut Observed
         Err(_) => return INTERNAL_ERROR,
     }
     defer arena.deinit()
-    let std_dir = std_dir_of(env, task)
+    let std_dir = Some(std_dir_of(env, task))
     let overrides = overrides_of(task)
     let prepared = match prepare_package(
         env,
@@ -292,6 +294,10 @@ fn execute_package(env: &Env, task: &Task, alloc: Allocator, seen: &mut Observed
     if task.mode == .Test and inputs.files.len == 0 { return refuse_empty_test(env, task) }
     run_inputs(env, task, prepared.pkg_name, &inputs, alloc, seen)
 }
+
+// The loader of a session: the disk, the compiler's own `std` below `STD_ROOT`, the declarations the
+// compiler provides in `std.target` and `std.meta`, and the start-up module's directory.
+const SessionLoader = Runtime(Served(EmbeddedStd(FsLoader)))
 
 // The target builds are made for: the host's.
 const HOST: Target = Target.init(.X86_64Linux)
@@ -336,11 +342,18 @@ fn build_dir_of(env: &Env, task: &Task, alloc: Allocator) List(u8) {
     List(u8).init(alloc)
 }
 
-// The standard library directory: `--stdlib`, else `$CHARMI_STDLIB`, when set.
-fn std_dir_of(env: &Env, task: &Task) ?[]u8 {
-    if task.stdlib is Some(dir) and dir.len > 0 { return Some(dir) }
-    let dir = env.vars().get("CHARMI_STDLIB") ?? return None
-    if dir.len == 0 { None } else { Some(dir) }
+// The standard library directory: `--stdlib`, else `$CHARMI_STDLIB`, else the compiler's own copy
+// (`driver.build.stdlib`), whose virtual directory the loader serves.
+fn std_dir_of(env: &Env, task: &Task) []u8 {
+    choose_std_dir(task.stdlib, env.vars().get("CHARMI_STDLIB"))
+}
+
+/// The standard library directory given the `--stdlib` flag and the value of `$CHARMI_STDLIB`: the
+/// flag, else the variable, else the compiler's own (an empty one counts as not given).
+pub(package) fn choose_std_dir(flag: ?[]u8, from_env: ?[]u8) []u8 {
+    if flag is Some(dir) and dir.len > 0 { return dir }
+    if from_env is Some(dir) and dir.len > 0 { return dir }
+    STD_ROOT
 }
 
 // Writes the module path of every autoloaded module (`sema.builtin.prelude.AUTOLOAD`) into `text`,
@@ -360,9 +373,8 @@ fn autoload_starts(text: &mut List(u8), starts: &mut List(Start)) Stop!void {
     Ok()
 }
 
-// Runs the command on the program `file` of package `stem`.  With a standard library (`$CHARMI_STDLIB`)
-// the package's view has its `std` root after its own, a `std` package holds the library's modules
-// and the autoloaded ones are loaded; without, the program imports nothing from `std`.
+// Runs the command on the program `file` of package `stem`.  The package's view has its `std` root
+// after its own, a `std` package holds the library's modules and the autoloaded ones are loaded.
 fn refuse_missing_test(env: &Env, task: &Task) u8 {
     env.eprintln("error[K0301]: cannot read input file `{}`: no such file or directory", task.file)
     FAILED
@@ -400,11 +412,9 @@ fn run_with_std(
     var modules = List(Start).init(alloc)
     defer modules.deinit()
     let std_dir = std_dir_of(env, task)
-    if std_dir is Some(dir) {
-        own[1].dir = dir
-        std_roots[0].dir = dir
-        if autoload_starts(&mut module_text, &mut modules).is_err() { return INTERNAL_ERROR }
-    }
+    own[1].dir = std_dir
+    std_roots[0].dir = std_dir
+    if autoload_starts(&mut module_text, &mut modules).is_err() { return INTERNAL_ERROR }
     // The start-up module's package (specification 10.3.1 rule 11) sees `std`, so a program
     // without a standard library has none and its C entry calls `main` directly.
     var runtime_roots = [
@@ -428,13 +438,11 @@ fn run_with_std(
         return INTERNAL_ERROR
     }
     if task.mode == .Test and starts.len() == 0 { return refuse_empty_test(env, task) }
-    if std_dir is Some(_) {
-        if modules.push(Start { pkg: RUNTIME_PKG, path: RUNTIME_MODULE }).is_err() {
-            return INTERNAL_ERROR
-        }
+    if modules.push(Start { pkg: RUNTIME_PKG, path: RUNTIME_MODULE }).is_err() {
+        return INTERNAL_ERROR
     }
     let inputs = Inputs {
-        packages: if std_dir is Some(_) { &packages } else { packages.slice(0, 1) ?? &[] },
+        packages: &packages,
         files: starts.as_slice(),
         modules: modules.as_slice(),
         settings,
@@ -521,13 +529,21 @@ fn in_session(
     seen: &mut Observed,
 ) Stop!u8 {
     let disk = FsLoader.init(env.fs())
-    let served = Served(FsLoader).init(&disk)
-    let loader = Runtime(Served(FsLoader)).init(&served)
+    let embedded = EmbeddedStd(FsLoader).init(&disk)
+    let served = Served(EmbeddedStd(FsLoader)).init(&embedded)
+    let loader = SessionLoader.init(&served)
     // A survey is a debugging aid over every loaded function: never cached.
     let surveying = env.vars().get("CHARMC_SURVEY")
     if surveying is None and open_store(env, task.cache_dir, task.no_cache, alloc) is Some(store) {
         defer store.deinit()
-        let key = table_key(env, inputs.settings, pkg_name, alloc)
+        let key = table_key(
+            env,
+            task.cache_dir,
+            inputs.settings,
+            pkg_name,
+            std_dir_of(env, task),
+            alloc,
+        )
         let entries = Some(&store)
         return run_command(
             Store,
@@ -579,7 +595,7 @@ fn run_command(
     inputs: &Inputs,
     base: &Base,
     pool: &mut Pool,
-    loader: &Runtime(Served(FsLoader)),
+    loader: &SessionLoader,
     cache: &C,
     entries: ?&Store,
     key: ?TableKey,
@@ -686,7 +702,7 @@ fn verify_run(
     task: &Task,
     pkg_name: []u8,
     inputs: &Inputs,
-    loader: &Runtime(Served(FsLoader)),
+    loader: &SessionLoader,
     reuse: &Reuse,
     session: &Session,
     made: &Produced,
@@ -814,7 +830,7 @@ fn differs_when_fresh(
     task: &Task,
     pkg_name: []u8,
     inputs: &Inputs,
-    loader: &Runtime(Served(FsLoader)),
+    loader: &SessionLoader,
     made: &Produced,
     comp_dir: []u8,
     alloc: Allocator,

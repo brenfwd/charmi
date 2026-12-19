@@ -1,7 +1,7 @@
 // driver.build.caching: the build cache as a command meets it (spec 8.7).
 //
 // Exports, each imported by name (`import driver.build.caching.open_store`): `open_store`,
-// `table_key`, `Observed`.
+// `table_key`, `cache_dir`, `Observed`.
 //
 // WHERE.  `$XDG_CACHE_HOME/charmi`, else `$HOME/.cache/charmi`; a command that names a directory
 // (`Task.cache_dir`) uses that one.  `CHARMI_NO_CACHE` (anything but empty, `0`, `false`, `no`,
@@ -22,9 +22,12 @@
 //
 // EXPLAINING.  `--explain-cache` prints one line per entry asked for (`driver.build.reuse`).
 
+import base.bytes.Cursor
+import base.bytes.put_fingerprint
 import base.hash.Fingerprint
 import base.hash.Hasher
 import driver.build.reuse.Tally
+import driver.build.stdlib.identity as std_identity
 import driver.cache.store.DEFAULT_LIMIT
 import driver.cache.store.Store
 import driver.cache.table.TableKey
@@ -89,8 +92,8 @@ pub fn open_store(env: &Env, dir: ?[]u8, off: ?bool, alloc: Allocator) ?Store {
     Store.init(env.fs(), alloc, path.as_slice(), limit, process.id() as u64, env.clock()).ok()
 }
 
-// The directory of the cache: `dir`, else below `$XDG_CACHE_HOME` or `$HOME`.
-fn cache_dir(env: &Env, dir: ?[]u8, alloc: Allocator) ?List(u8) {
+/// The directory of the cache: `dir`, else below `$XDG_CACHE_HOME` or `$HOME`.
+pub fn cache_dir(env: &Env, dir: ?[]u8, alloc: Allocator) ?List(u8) {
     if dir is Some(given) { return joined(alloc, &[given]) }
     let xdg = env.vars().get("XDG_CACHE_HOME") ?? ""
     if xdg.len > 0 { return joined(alloc, &[xdg, "/charmi"]) }
@@ -111,18 +114,129 @@ fn joined(alloc: Allocator, parts: [][]u8) ?List(u8) {
     Some(out)
 }
 
-/// The key of the saved query table of the package `root` compiled with `settings`; `None` when
-/// the compiler cannot identify itself (then nothing is saved or loaded).
-pub fn table_key(env: &Env, settings: &Settings, root: []u8, alloc: Allocator) ?TableKey {
-    let compiler = compiler_identity(env, alloc)?
-    Some(TableKey { compiler, settings: settings.fingerprint().ok()?, root })
+/// The key of the saved query table of the package `root` compiled with `settings` over the
+/// standard library `std_dir`; `None` when the compiler cannot identify itself (then nothing is saved
+/// or loaded).  `dir` names the cache directory (the user's by default), where the compiler's
+/// identity is remembered.
+pub fn table_key(
+    env: &Env,
+    dir: ?[]u8,
+    settings: &Settings,
+    root: []u8,
+    std_dir: []u8,
+    alloc: Allocator,
+) ?TableKey {
+    let compiler = compiler_identity(env, dir, alloc)?
+    Some(TableKey {
+        compiler,
+        settings: settings.fingerprint().ok()?,
+        std: std_identity(std_dir),
+        root
+    })
 }
 
-// The hash of the running executable's bytes, read in blocks (a test binary is large).
-fn compiler_identity(env: &Env, alloc: Allocator) ?Fingerprint {
+// The identity of the running executable (`identity_of`), remembered in the cache directory `dir`
+// names (the user's by default).
+fn compiler_identity(env: &Env, dir: ?[]u8, alloc: Allocator) ?Fingerprint {
     let exe = env.current_exe(alloc).ok()?
     defer exe.deinit()
-    var file = File.open(env.fs(), exe.as_slice()).ok()?
+    let cache = cache_dir(env, dir, alloc)?
+    defer cache.deinit()
+    let identity = identity_of(env, exe.as_slice(), cache.as_slice(), alloc)?
+    Some(identity.print)
+}
+
+/// A compiler's identity, and whether this call had to read the executable to know it.
+pub const Identity = struct {
+    pub print: Fingerprint,
+    pub hashed: bool,
+}
+
+// The record of the identity: the stat key, the identity it names and a check over both, 16 bytes each.
+const MEMO_FILE: []u8 = "compiler.id"
+const FINGERPRINT_LEN: usize = 16
+const MEMO_BYTES: usize = 3 * FINGERPRINT_LEN
+
+/// The identity of the executable `exe`: the hash of its bytes.  Hashing a large executable costs
+/// more than a warm command, so the answer is kept in `DIR/compiler.id` beside the stat key of the
+/// file (its path, size and modification time); any change of the stat key hashes again, and a
+/// record that is not whole is ignored and replaced.  The record is a hint beside the entries, not
+/// one of them: it names this machine's path, so a cache directory copied elsewhere hashes once.
+pub fn identity_of(env: &Env, exe: []u8, dir: []u8, alloc: Allocator) ?Identity {
+    let meta = env.fs().stat(exe).ok()?
+    var stat = Hasher.init()
+    stat.update_bytes("charmi.compiler.stat")
+    stat.update_bytes(exe)
+    let modified = meta.modified()
+    stat.update_u64(meta.size())
+    // A time before 1970 is hashed as its own marker.
+    match u64.try_from(modified.unix_secs()) {
+        Some(secs) => stat.update_u64(secs),
+        None => stat.update_bytes("before-1970"),
+    }
+    stat.update_u32(modified.subsec_nanos())
+    let stat_print = stat.finish()
+    var memo = List(u8).from_slice(alloc, dir).ok()?
+    defer memo.deinit()
+    memo.push(b'/').ok()?
+    memo.extend_from_slice(MEMO_FILE).ok()?
+    if remembered(env, memo.as_slice(), &stat_print, alloc) is Some(print) {
+        return Some(Identity { print, hashed: false })
+    }
+    let print = hash_executable(env, exe)?
+    remember(env, dir, memo.as_slice(), &stat_print, &print, alloc)
+    Some(Identity { print, hashed: true })
+}
+
+// The identity recorded in `memo` for the stat key `stat_print`.
+fn remembered(env: &Env, memo: []u8, stat_print: &Fingerprint, alloc: Allocator) ?Fingerprint {
+    let bytes = env.fs().read_file(alloc, memo).ok()?
+    defer bytes.deinit()
+    if bytes.len() != MEMO_BYTES { return None }
+    var cursor = Cursor.init(bytes.as_slice())
+    let kept = cursor.fingerprint()?
+    let print = cursor.fingerprint()?
+    let check = cursor.fingerprint()?
+    if not kept.eql(stat_print) or not check.eql(&checked(stat_print, &print)) { return None }
+    Some(print)
+}
+
+// The check a record carries over its stat key and identity.
+fn checked(stat_print: &Fingerprint, print: &Fingerprint) Fingerprint {
+    var h = Hasher.init()
+    h.update_bytes("charmi.compiler.record")
+    h.update_fingerprint(*stat_print)
+    h.update_fingerprint(*print)
+    h.finish()
+}
+
+// Records that the executable with stat key `stat_print` has identity `print`; a failure is only a
+// later rehash.
+fn remember(
+    env: &Env,
+    dir: []u8,
+    memo: []u8,
+    stat_print: &Fingerprint,
+    print: &Fingerprint,
+    alloc: Allocator,
+) void {
+    var bytes = List(u8).init(alloc)
+    defer bytes.deinit()
+    let check = checked(stat_print, print)
+    for part in [*stat_print, *print, check] {
+        if put_fingerprint(&mut bytes, part).is_err() { return }
+    }
+    if env.fs().create_dir_all(dir).is_err() { return }
+    var tmp = List(u8).from_slice(alloc, memo).ok() ?? return
+    defer tmp.deinit()
+    if tmp.extend_from_slice(".tmp").is_err() { return }
+    if env.fs().write_file(tmp.as_slice(), bytes.as_slice()).is_err() { return }
+    if env.fs().rename(tmp.as_slice(), memo).is_err() { _ = env.fs().remove_file(tmp.as_slice()) }
+}
+
+// The hash of the executable's bytes, read in blocks (a test binary is large).
+fn hash_executable(env: &Env, exe: []u8) ?Fingerprint {
+    var file = File.open(env.fs(), exe).ok()?
     var h = Hasher.init()
     h.update_bytes("charmi.compiler")
     let hashed = feed_file(&mut file, &mut h)

@@ -1,0 +1,187 @@
+// driver.build.stdlib: the standard library the compiler carries.
+//
+// Exports, each imported by name (`import driver.build.stdlib.EmbeddedStd`): `EmbeddedStd`, `ROOT`,
+// `identity`.
+//
+// Without `--stdlib` and `$CHARMI_STDLIB`, `std` is the tree below, embedded when the compiler is built
+// (`[[build.step]]` of `charmi.toml` copies `../std` to `target/embedded-std`, because an embed may not
+// leave its package).  `EmbeddedStd` answers the reads of the virtual directory `ROOT` from it, so the
+// project loader reads `std` through the same `Loader` interface as a file on disk; every other path is
+// the loader below's.  Diagnostics show the path below `ROOT`: `std/<module path>.charmi`.
+
+import base.hash.Fingerprint
+import base.hash.Hasher
+import source.loader.LoadError
+import source.loader.Loader
+import source.loader.Names
+import source.loader.normalize
+import source.memloader.MemLoader
+import std.embed
+import std.testing
+
+/// The standard library's source root when the compiler's own copy is used: a directory the loader
+/// below does not have.
+pub const ROOT: []u8 = "/charmi-std"
+
+// The tree, without the files only std's own tests read.
+const TREE: embed.Dir = @embed_dir("../../../target/embedded-std", exclude = ["embed_testdata/**"])
+
+/// The part of a table key that names the standard library: the embedded tree's content, or the
+/// directory `--stdlib` / `$CHARMI_STDLIB` named.
+pub fn identity(dir: []u8) Fingerprint {
+    var h = Hasher.init()
+    h.update_bytes("charmi.std")
+    if dir == ROOT {
+        var files = TREE.entries()
+        loop {
+            let Some(file) = files.next() else { break }
+            h.update_bytes(file.path)
+            h.update_bytes(&file.hash)
+        }
+    } else {
+        h.update_bytes(dir)
+    }
+    h.finish()
+}
+
+// The path below `ROOT`: `""` for `ROOT` itself, `None` for a path outside it.
+fn below_root(path: []u8) ?[]u8 {
+    if path == ROOT { return Some("") }
+    if path.len <= ROOT.len or path.slice(0, ROOT.len) != Some(ROOT) or path[ROOT.len] != b'/' {
+        return None
+    }
+    path.slice(ROOT.len + 1, path.len)
+}
+
+// True when `file` lies below the directory `dir` (`""` is the root).
+fn is_below(file: []u8, dir: []u8) bool {
+    if dir.len == 0 { return true }
+    file.len > dir.len and file[dir.len] == b'/' and file.slice(0, dir.len) == Some(dir)
+}
+
+// True when some file of the tree lies below the directory `dir`.
+fn is_dir(dir: []u8) bool {
+    var files = TREE.entries()
+    loop {
+        let Some(file) = files.next() else { return false }
+        if is_below(file.path, dir) { return true }
+    }
+}
+
+// The index of the first `/` of `text`, its length when there is none.
+fn index_of_slash(text: []u8) usize {
+    for (i, c) in text.enumerate() {
+        if c == b'/' { return i }
+    }
+    text.len
+}
+
+/// A loader `L` that also holds the embedded standard library under `ROOT`.
+pub fn EmbeddedStd(comptime L: Loader) type {
+    return @satisfies(Loader) struct {
+        const Self = @This()
+
+        below: &L,
+
+        /// Serves over `below`.
+        pub fn init(below: &L) Self { Self { below } }
+
+        /// The embedded bytes of a file below `ROOT`; the file below otherwise.
+        pub fn read(self: &Self, alloc: Allocator, @noescape path: []u8) LoadError!List(u8) {
+            let Some(rel) = below_root(path) else { return self.below.read(alloc, path) }
+            if TREE.get(rel) is Some(bytes) { return Ok(List(u8).from_slice(alloc, bytes)?) }
+            if is_dir(rel) { Err(.WrongKind) } else { Err(.NotFound) }
+        }
+
+        /// True for an embedded file or directory.
+        pub fn exists(self: &Self, @noescape path: []u8) bool {
+            let Some(rel) = below_root(path) else { return self.below.exists(path) }
+            TREE.contains(rel) or is_dir(rel)
+        }
+
+        /// The names of an embedded directory, in byte order.
+        pub fn list(self: &Self, alloc: Allocator, @noescape dir: []u8) LoadError!Names {
+            let Some(rel) = below_root(dir) else { return self.below.list(alloc, dir) }
+            if TREE.contains(rel) { return Err(.WrongKind) }
+            if not is_dir(rel) { return Err(.NotFound) }
+            let skip = if rel.len == 0 { 0 } else { rel.len + 1 }
+            var names = Names.init(alloc)
+            errdefer names.deinit()
+            var files = TREE.entries()
+            loop {
+                let Some(file) = files.next() else { break }
+                if not is_below(file.path, rel) { continue }
+                let rest = file.path.slice(skip, file.path.len) ?? ""
+                let name = rest.slice(0, index_of_slash(rest)) ?? ""
+                if not names.contains(name) { names.push(name)? }
+            }
+            Ok(names.sorted()?)
+        }
+
+        /// A path below `ROOT` is its own canonical form once its dots are resolved.
+        pub fn canonical(self: &Self, alloc: Allocator, @noescape path: []u8) LoadError!List(u8) {
+            if below_root(path) is None { return self.below.canonical(alloc, path) }
+            Ok(normalize(alloc, path)?)
+        }
+    }
+}
+
+fn read_error_of(result: LoadError!List(u8)) ?LoadError {
+    match result {
+        Ok(bytes) => {
+            bytes.deinit()
+            None
+        },
+        Err(e) => Some(e),
+    }
+}
+
+test "the embedded tree answers below ROOT and the loader below answers elsewhere" (
+    alloc: Allocator,
+) {
+    var disk = MemLoader.init(alloc)
+    defer disk.deinit()
+    disk.put("/p/a.charmi", "x")?
+    let loader = EmbeddedStd(MemLoader).init(&disk)
+    let mem = loader.read(alloc, "/charmi-std/mem.charmi")?
+    defer mem.deinit()
+    testing.expect(mem.len() > 0)?
+    testing.expect(loader.exists("/charmi-std") and loader.exists("/charmi-std/time"))?
+    testing.expect(loader.exists("/charmi-std/time/tzdata.bin"))?
+    testing.expect(
+        not loader.exists("/charmi-std/none.charmi") and not loader.exists("/charmi-stdx"),
+    )?
+    testing.expect(not loader.exists("/charmi-std/embed_testdata"))?
+    testing.expect(
+        read_error_of(loader.read(alloc, "/charmi-std/time")) == Some(LoadError.WrongKind),
+    )?
+    testing.expect(
+        read_error_of(loader.read(alloc, "/charmi-std/zzz")) == Some(LoadError.NotFound),
+    )?
+    let below = loader.read(alloc, "/p/a.charmi")?
+    defer below.deinit()
+    testing.expect(below.as_slice() == "x")?
+}
+
+test "a directory lists each name once, in byte order" (alloc: Allocator) {
+    var disk = MemLoader.init(alloc)
+    defer disk.deinit()
+    let loader = EmbeddedStd(MemLoader).init(&disk)
+    let top = loader.list(alloc, ROOT)?
+    defer top.deinit()
+    testing.expect(
+        top.contains("mem.charmi") and top.contains("time") and top.contains("str.charmi"),
+    )?
+    let time = loader.list(alloc, "/charmi-std/time")?
+    defer time.deinit()
+    testing.expect(time.contains("tzdata.charmi") and time.contains("tzdata.bin"))?
+    for i in 1..top.len() {
+        testing.expect((top.get(i - 1) ?? "") != (top.get(i) ?? ""))?
+    }
+}
+
+test "the identity is the tree's for ROOT and the directory's otherwise" {
+    testing.expect(identity(ROOT).eql(&identity(ROOT)))?
+    testing.expect(not identity(ROOT).eql(&identity("/a/std")))?
+    testing.expect(not identity("/a/std").eql(&identity("/b/std")))?
+}
