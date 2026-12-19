@@ -1,0 +1,282 @@
+// lint.plugin: the rewrite rules a plugin module declares, read as constant data.
+//
+// Exports, each imported by name (`import lint.plugin.read_rules`): `Spec`, `Problem`,
+// `read_rules`, `split_inline`.
+//
+// A plugin (docs/tooling.md "fmt plugins") is a module with `pub const rules = [Rule { .. }, ..]`.
+// A rule whose fields are literals needs no build: its `name`, its matcher `on: .Code("..")`, its
+// `action` and its `rewrite` template are read from the tokens.  Only `.Rewrite` rules with a
+// `.Code` matcher rewrite; a `.Lint` or `.Forbid` rule is read and skipped (it reports, it does
+// not fix).  A rule with code (`fix:`, `where:`) needs the plugin built into a program and is
+// refused with its name, as is a matcher other than `.Code`.
+//
+// `split_inline` reads the `-e 'PATTERN => REPLACEMENT'` form of a one-off rewrite.
+
+import std.heap
+import std.mem
+import std.str
+import std.testing
+import syntax.lexer.Lexed
+import syntax.lexer.scan
+
+/// One rewrite rule as the plugin wrote it.  The texts live in the source or in the allocator
+/// `read_rules` was given.
+pub const Spec = struct {
+    pub name: []u8,
+    /// The `.Code` pattern.
+    pub pattern: []u8,
+    /// The `rewrite` template.
+    pub template: []u8,
+}
+
+/// Why a plugin cannot be used: the message and the rule it is about (empty for the module).
+pub const Problem = struct {
+    pub rule: []u8,
+    pub message: []u8,
+}
+
+const NOT_CODE: []u8 = "only `.Code(\"..\")` matchers can rewrite without a plugin build"
+
+// What one rule literal says.
+const Fields = struct {
+    name: []u8 = "",
+    pattern: ?[]u8 = None,
+    template: ?[]u8 = None,
+    rewrites: bool = false,
+    /// A matcher other than `.Code`: a rule that only reports may have one.
+    other_matcher: bool = false,
+    /// A field this reader cannot use: the problem it makes.
+    refused: ?[]u8 = None,
+}
+
+/// The rewrite rules of the plugin `text`, pushed to `out`; strings with escapes are decoded
+/// into `arena`.  A rule that cannot be used is the problem returned, nothing pushed after it.
+pub fn read_rules(arena: Allocator, text: []u8, out: &mut List(Spec)) AllocError!?Problem {
+    var at: u32 = 0
+    loop {
+        let tok = scan(text, at, false)
+        if tok.kind == .Eof { return Ok(None) }
+        at = tok.end
+        if tok.kind != .Ident or text_of(text, tok) != "Rule" { continue }
+        let open = scan(text, at, false)
+        if open.kind != .LBrace { continue }
+        var fields = Fields {}
+        at = read_fields(arena, text, open.end, &mut fields)?
+        if fields.refused is Some(message) {
+            return Ok(Some(Problem { rule: fields.name, message }))
+        }
+        if not fields.rewrites { continue }
+        if fields.other_matcher {
+            return Ok(Some(Problem { rule: fields.name, message: NOT_CODE }))
+        }
+        let Some(pattern) = fields.pattern else {
+            return Ok(Some(Problem {
+                rule: fields.name,
+                message: "a `.Rewrite` rule needs `on: .Code(\"..\")`"
+            }))
+        }
+        let Some(template) = fields.template else {
+            return Ok(Some(Problem {
+                rule: fields.name,
+                message: "a `.Rewrite` rule needs `rewrite: \"..\"`"
+            }))
+        }
+        out.push(Spec { name: fields.name, pattern, template })?
+    }
+}
+
+// Reads the `name: value` fields of a rule literal from `from` (after its `{`) to its `}`; the
+// offset after the `}`.
+fn read_fields(arena: Allocator, text: []u8, from: u32, fields: &mut Fields) AllocError!u32 {
+    var at = from
+    loop {
+        let key = scan(text, at, false)
+        if key.kind == .Eof or key.kind == .RBrace { return Ok(key.end) }
+        at = key.end
+        if key.kind == .Comma { continue }
+        let colon = scan(text, at, false)
+        if key.kind != .Ident or colon.kind != .Colon {
+            fields.refused = Some("a rule literal holds something other than `name: value` fields")
+            return Ok(skip_to_close(text, at))
+        }
+        at = read_value(arena, text, text_of(text, key), colon.end, fields)?
+    }
+}
+
+// Reads the value of the field `key` at `from`; the offset after it.
+fn read_value(
+    arena: Allocator,
+    text: []u8,
+    key: []u8,
+    from: u32,
+    fields: &mut Fields,
+) AllocError!u32 {
+    let first = scan(text, from, false)
+    match key {
+        "name" => {
+            fields.name = string_value(arena, text, first)? ?? ""
+            Ok(first.end)
+        },
+        "rewrite" => {
+            fields.template = string_value(arena, text, first)?
+            Ok(first.end)
+        },
+        "on" => read_matcher(arena, text, first, fields),
+        "action" => {
+            let variant = scan(text, first.end, true)
+            fields.rewrites = first.kind == .Dot and text_of(text, variant) == "Rewrite"
+            Ok(variant.end)
+        },
+        "fix" | "where" => {
+            fields.refused = Some(
+                "a rule with `fix` or `where` code needs a plugin build, which this compiler does not do yet",
+            )
+            Ok(skip_to_close(text, from))
+        },
+        _ => Ok(skip_value(text, from)),
+    }
+}
+
+// `.Code("PATTERN")`; any other matcher is refused.
+fn read_matcher(arena: Allocator, text: []u8, dot: Lexed, fields: &mut Fields) AllocError!u32 {
+    let variant = scan(text, dot.end, true)
+    let open = scan(text, variant.end, false)
+    let literal = scan(text, open.end, false)
+    let close = scan(text, literal.end, false)
+    let is_code = dot.kind == .Dot and text_of(text, variant) == "Code" and open.kind == .LParen
+    if not is_code or close.kind != .RParen {
+        fields.other_matcher = true
+        return Ok(skip_value(text, dot.start))
+    }
+    fields.pattern = string_value(arena, text, literal)?
+    Ok(close.end)
+}
+
+// The end of a field's value: the next `,` or the closing `}` at its own depth.
+fn skip_value(text: []u8, from: u32) u32 {
+    var depth: u32 = 0
+    var at = from
+    loop {
+        let tok = scan(text, at, false)
+        if tok.kind == .Eof { return tok.start }
+        if depth == 0 and (tok.kind == .Comma or tok.kind == .RBrace) { return tok.start }
+        if tok.kind == .LParen or tok.kind == .LBracket or tok.kind == .LBrace { depth += 1 }
+        if (tok.kind == .RParen or tok.kind == .RBracket or tok.kind == .RBrace) and depth > 0 {
+            depth -= 1
+        }
+        at = tok.end
+    }
+}
+
+// The offset after the `}` that closes the rule literal holding `from`.
+fn skip_to_close(text: []u8, from: u32) u32 {
+    var at = from
+    loop {
+        at = skip_value(text, at)
+        let tok = scan(text, at, false)
+        if tok.kind != .Comma { return tok.end }
+        at = tok.end
+    }
+}
+
+fn text_of(bytes: []u8, tok: Lexed) []u8 { bytes.slice(tok.start as usize, tok.end as usize) ?? "" }
+
+// The value of a string literal token: borrowed from `text` when it has no escapes, else decoded
+// into `arena`; `None` for another token or an escape this reader does not know.
+fn string_value(arena: Allocator, text: []u8, tok: Lexed) AllocError!?[]u8 {
+    if tok.kind != .Str or tok.end < tok.start + 2 { return Ok(None) }
+    let inner = text.slice(tok.start as usize + 1, tok.end as usize - 1) ?? return Ok(None)
+    if mem.index_of(u8, inner, b'\\') is None { return Ok(Some(inner)) }
+    var out = List(u8).init(arena)
+    let decoded = decode_into(inner, &mut out)
+    if not (decoded is Ok(true)) {
+        out.deinit()
+        decoded?
+        return Ok(None)
+    }
+    Ok(Some(out.leak()))
+}
+
+// Appends the bytes the escaped string body `inner` stands for; false at an escape this reader
+// does not know.
+fn decode_into(inner: []u8, out: &mut List(u8)) AllocError!bool {
+    var i: usize = 0
+    while inner.get(i) is Some(c) {
+        i += 1
+        if *c != b'\\' {
+            out.push(*c)?
+            continue
+        }
+        let escaped = inner.get(i) ?? return Ok(false)
+        i += 1
+        let byte = match *escaped {
+            b'n' => b'\n',
+            b't' => b'\t',
+            b'"' | b'\\' | b'\'' | b'$' => *escaped,
+            _ => return Ok(false),
+        }
+        out.push(byte)?
+    }
+    Ok(true)
+}
+
+/// The pattern and the replacement of `-e 'PATTERN => REPLACEMENT'`, around the first ` => `.
+pub fn split_inline(text: []u8) ?([]u8, []u8) {
+    let arrow = " => "
+    let at = mem.index_of_slice(u8, text, arrow) ?? return None
+    let pattern = str.trim(text.slice(0, at) ?? "")
+    let template = str.trim(text.slice(at + arrow.len, text.len) ?? "")
+    if pattern.len == 0 { return None }
+    Some((pattern, template))
+}
+
+const MIGRATION: []u8 =
+    \\import std.syntax.Rule
+    \\
+    \\pub const rules = [
+    \\    Rule { name: "import-counter", on: .Code("import util.Counter"), action: .Rewrite, message: "moved", rewrite: "import shapes.Counter" },
+    \\    Rule { name: "counter-len", on: .Code("Counter.size($c)"), action: .Rewrite, message: "now len", rewrite: "Counter.len($c)" },
+    \\    Rule { name: "unwrap", on: .Method("unwrap"), action: .Lint, message: "`unwrap` panics" },
+    \\]
+
+test "the documentation's inline migration reads as two rewrites" (alloc: Allocator) {
+    var specs = List(Spec).init(alloc)
+    defer specs.deinit()
+    testing.expect(read_rules(alloc, MIGRATION, &mut specs)? is None)?
+    testing.expect(specs.len() == 2)?
+    let second = specs.get(1) ?? return Err(testing.fail("no second rule"))
+    testing.expect_eq([]u8, "counter-len", second.name)?
+    testing.expect_eq([]u8, "Counter.size($c)", second.pattern)?
+    testing.expect_eq([]u8, "Counter.len($c)", second.template)?
+}
+
+test "escapes in a pattern are decoded" (alloc: Allocator) {
+    defer var arena = heap.Arena.init(alloc)?
+    var specs = List(Spec).init(alloc)
+    defer specs.deinit()
+    let text =
+        "Rule { name: \"q\", on: .Code(\"f(\\\"a\\\")\"), action: .Rewrite, rewrite: \"g()\" }"
+    testing.expect(read_rules(arena.allocator(), text, &mut specs)? is None)?
+    let only = specs.get(0) ?? return Err(testing.fail("no rule"))
+    testing.expect_eq([]u8, "f(\"a\")", only.pattern)?
+}
+
+test "rules with code or another matcher are refused by name" (alloc: Allocator) {
+    var specs = List(Spec).init(alloc)
+    defer specs.deinit()
+    let with_fix =
+        "Rule { name: \"w\", on: .Code(\"a\"), action: .Rewrite, fix: fn (n, out) { out.push(n) } }"
+    let problem = read_rules(alloc, with_fix, &mut specs)? ?? return Err(testing.fail("accepted"))
+    testing.expect_eq([]u8, "w", problem.rule)?
+    let call =
+        "Rule { name: \"c\", on: .Call(\"std.io.println\"), action: .Rewrite, rewrite: \"x\" }"
+    testing.expect(read_rules(alloc, call, &mut specs)? is Some(_))?
+}
+
+test "an inline rewrite splits at its arrow" {
+    let (pattern, template) = split_inline("Counter.size($c) => Counter.len($c)")
+        ?? return Err(testing.fail("no arrow"))
+    testing.expect_eq([]u8, "Counter.size($c)", pattern)?
+    testing.expect_eq([]u8, "Counter.len($c)", template)?
+    testing.expect(split_inline("no arrow") is None)?
+}

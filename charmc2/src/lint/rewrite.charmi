@@ -1,0 +1,602 @@
+// lint.rewrite: `.Code` rewrite rules matched by syntax, applied to a fixed point.
+//
+// Exports, each imported by name (`import lint.rewrite.Rewrite`): `Rewrite`, `Piece`,
+// `CompileError`, `Outcome`, `Refused`, `MAX_PASSES`, `rewrite_text`.
+//
+// A rule's pattern (`.Code("Counter.size($c)")`, docs/tooling.md "One-off migrations") is lexed
+// into pieces: a token's text, or a hole.  `$name` matches one expression: a run of tokens with
+// balanced brackets that holds no `,` `;` `=>` or closing bracket of its own and starts no new
+// line after its first token; `$..name` matches a list, the same but `,` included and possibly
+// empty.  Holes are matched shortest first, with backtracking.  A match never starts right after a
+// `.`, so `Counter.size($c)` does not match `m.Counter.size(x)` (the documentation's two-rules
+// form).  Typed holes (`$xs: List(_)`) need the type checker and are refused at compile time.
+//
+// `rewrite_text` makes passes over a file until one applies nothing (at most `MAX_PASSES`):
+// overlapping matches keep the outer one and the next pass rewrites the inner one; a text that
+// comes back to an earlier pass's is a cycle and stops the run; a match that would drop a comment
+// (one between its tokens outside every hole) is refused and left alone.
+//
+// Precedent: Comby and `gofmt -r` (token-level patterns with balanced holes), rustfix's
+// application to a fixed point.
+
+import std.mem
+import std.testing
+import syntax.lexer.Lexed
+import syntax.lexer.scan
+import syntax.token.TokenKind
+
+/// The most passes `rewrite_text` makes over a file.
+pub const MAX_PASSES: usize = 8
+
+/// One piece of a pattern.
+pub const Piece = enum {
+    /// A token that must be spelled the same.
+    Token([]u8),
+    /// `$name`: one expression.
+    Hole([]u8),
+    /// `$..name`: a comma-separated list, possibly empty.
+    Many([]u8),
+}
+
+/// A pattern that cannot be used, and why.
+pub const CompileError = enum {
+    /// `$` with no name after it.
+    BareDollar,
+    /// `$x: T`: a typed hole.
+    TypedHole,
+    /// The same hole twice.
+    RepeatedHole,
+    /// A pattern with no token to anchor it.
+    Empty,
+    OutOfMemory,
+}
+
+/// A compiled rewrite rule.  Its texts borrow the rule's source.
+pub const Rewrite = linear struct {
+    /// The rule's name.
+    pub name: []u8,
+    pub pieces: List(Piece),
+    /// The replacement; `$name` and `$..name` stand for what the holes matched.
+    pub template: []u8,
+
+    /// A list of rules frees each rule.
+    pub const DISPOSABLE: bool = true
+
+    /// Compiles `pattern`; the pieces borrow it.
+    pub fn compile(
+        alloc: Allocator,
+        name: []u8,
+        pattern: []u8,
+        template: []u8,
+    ) CompileError!Rewrite {
+        var pieces = List(Piece).init(alloc)
+        errdefer pieces.deinit()
+        var tokens = List(Lexed).init(alloc)
+        defer tokens.deinit()
+        if lex(pattern, &mut tokens).is_err() { return Err(.OutOfMemory) }
+        let toks = tokens.as_slice()
+        var i: usize = 0
+        while i < toks.len {
+            let tok = toks[i]
+            i += 1
+            if tok.kind != .Dollar {
+                push_piece(&mut pieces, .Token(text_of(pattern, tok)))?
+                continue
+            }
+            let many = i < toks.len and toks[i].kind == .DotDot
+            if many { i += 1 }
+            let named = toks.get(i) ?? return Err(.BareDollar)
+            if named.kind != .Ident { return Err(.BareDollar) }
+            i += 1
+            if toks.get(i) is Some(after) and after.kind == .Colon { return Err(.TypedHole) }
+            let hole = text_of(pattern, *named)
+            if has_hole(pieces.as_slice(), hole) { return Err(.RepeatedHole) }
+            let piece = if many { Piece.Many(hole) } else { Piece.Hole(hole) }
+            push_piece(&mut pieces, piece)?
+        }
+        if not has_token(pieces.as_slice()) { return Err(.Empty) }
+        Ok(Rewrite { name, pieces, template })
+    }
+
+    /// Frees the pieces.
+    pub fn deinit(self: Rewrite) void {
+        let Rewrite { name: _, pieces, template: _ } = self
+        pieces.deinit()
+    }
+}
+
+fn push_piece(pieces: &mut List(Piece), piece: Piece) CompileError!void {
+    if pieces.push(piece).is_err() { return Err(.OutOfMemory) }
+    Ok()
+}
+
+fn has_hole(pieces: []Piece, name: []u8) bool {
+    for piece in pieces {
+        match piece {
+            .Hole(n) | .Many(n) => if n == name { return true },
+            .Token(_) => {},
+        }
+    }
+    false
+}
+
+fn has_token(pieces: []Piece) bool {
+    for piece in pieces {
+        if piece is .Token(_) { return true }
+    }
+    false
+}
+
+// Every token of `bytes` but the end of the file.
+fn lex(bytes: []u8, out: &mut List(Lexed)) AllocError!void {
+    var at: u32 = 0
+    var after_dot = false
+    loop {
+        let tok = scan(bytes, at, after_dot)
+        if tok.kind == .Eof { return Ok() }
+        out.push(tok)?
+        after_dot = tok.kind == .Dot
+        at = tok.end
+    }
+}
+
+fn text_of(bytes: []u8, tok: Lexed) []u8 { bytes.slice(tok.start as usize, tok.end as usize) ?? "" }
+
+/// A match left alone, and why.
+pub const Refused = struct {
+    /// The rule's index in the list `rewrite_text` was given.
+    pub rule: usize,
+    /// The match's first byte in the text of the pass that found it.
+    pub lo: u32,
+    /// Why: it would drop a comment.
+    pub reason: []u8,
+}
+
+/// What `rewrite_text` did to one file.
+pub const Outcome = linear struct {
+    /// The text after the last pass.
+    pub text: List(u8),
+    /// The rewrites applied, per rule.
+    pub applied: List(usize),
+    /// The matches left alone.
+    pub refused: List(Refused),
+    /// The passes made.
+    pub passes: usize,
+    /// True when a pass came back to an earlier text (the rules undo each other).
+    pub cycle: bool,
+
+    /// The rewrites applied by every rule.
+    pub fn total(self: &Outcome) usize {
+        var sum: usize = 0
+        for n in self.applied.as_slice() { sum += n }
+        sum
+    }
+
+    /// Frees the lists.
+    pub fn deinit(self: Outcome) void {
+        let Outcome { text, applied, refused, passes: _, cycle: _ } = self
+        text.deinit()
+        applied.deinit()
+        refused.deinit()
+    }
+
+    /// The text, the rest freed.
+    pub fn into_text(self: Outcome) List(u8) {
+        let Outcome { text, applied, refused, passes: _, cycle: _ } = self
+        applied.deinit()
+        refused.deinit()
+        text
+    }
+}
+
+/// Applies `rules` to `text` to a fixed point.
+pub fn rewrite_text(alloc: Allocator, rules: []Rewrite, text: []u8) AllocError!Outcome {
+    var outcome = Outcome {
+        text: List(u8).init(alloc),
+        applied: List(usize).init(alloc),
+        refused: List(Refused).init(alloc),
+        passes: 0,
+        cycle: false,
+    }
+    errdefer outcome.deinit()
+    for _ in rules { outcome.applied.push(0)? }
+    outcome.text.extend_from_slice(text)?
+    // The texts of the earlier passes, one after the other, and where each ends.
+    defer var seen = List(u8).init(alloc)
+    defer var seen_ends = List(usize).init(alloc)
+    while outcome.passes < MAX_PASSES {
+        var next = List(u8).init(alloc)
+        errdefer next.deinit()
+        let count = one_pass(
+            alloc,
+            rules,
+            outcome.text.as_slice(),
+            &mut next,
+            &mut outcome.applied,
+            &mut outcome.refused,
+        )?
+        outcome.passes += 1
+        if count == 0 {
+            next.deinit()
+            break
+        }
+        outcome.cycle = seen_before(seen.as_slice(), seen_ends.as_slice(), next.as_slice())
+        let previous = mem.replace(List(u8), &mut outcome.text, next)
+        let kept = seen.extend_from_slice(previous.as_slice())
+        previous.deinit()
+        kept?
+        seen_ends.push(seen.len())?
+        if outcome.cycle { break }
+    }
+    Ok(outcome)
+}
+
+// Whether `text` is one of the texts `seen` holds back to back, each ending at its `ends` entry.
+fn seen_before(seen: []u8, ends: []usize, text: []u8) bool {
+    var lo: usize = 0
+    for hi in ends {
+        if seen.slice(lo, hi) == Some(text) { return true }
+        lo = hi
+    }
+    false
+}
+
+// One pass: every match, left to right, outer first; the matches it applied.
+fn one_pass(
+    alloc: Allocator,
+    rules: []Rewrite,
+    text: []u8,
+    out: &mut List(u8),
+    applied_per_rule: &mut List(usize),
+    refused: &mut List(Refused),
+) AllocError!usize {
+    var tokens = List(Lexed).init(alloc)
+    defer tokens.deinit()
+    lex(text, &mut tokens)?
+    let toks = tokens.as_slice()
+    var binds = List(Bind).init(alloc)
+    defer binds.deinit()
+    var copied: usize = 0
+    var applied: usize = 0
+    var i: usize = 0
+    while i < toks.len {
+        let found = first_match(alloc, rules, text, toks, i, &mut binds)?
+        let Some((rule, end)) = found else {
+            i += 1
+            continue
+        }
+        let first = toks.get(i) ?? break
+        let last = toks.get(end - 1) ?? break
+        if drops_comment(text, toks, i, end, binds.as_slice()) {
+            refused.push(Refused {
+                rule,
+                lo: first.start,
+                reason: "the rewrite would drop a comment"
+            })?
+            i = end
+            continue
+        }
+        out.extend_from_slice(text.slice(copied, first.start as usize) ?? "")?
+        let template = rules.get(rule) ?? break
+        expand(template.template, text, toks, binds.as_slice(), out)?
+        copied = last.end as usize
+        if applied_per_rule.get_mut(rule) is Some(count) { *count += 1 }
+        applied += 1
+        i = end
+    }
+    out.extend_from_slice(text.slice(copied, text.len) ?? "")?
+    Ok(applied)
+}
+
+// What a hole matched: tokens `[lo, hi)`.
+const Bind = struct {
+    name: []u8,
+    lo: usize,
+    hi: usize,
+}
+
+// The first rule that matches at token `at`, and one past the match's last token; `binds` holds
+// its holes.
+fn first_match(
+    alloc: Allocator,
+    rules: []Rewrite,
+    text: []u8,
+    toks: []Lexed,
+    at: usize,
+    binds: &mut List(Bind),
+) AllocError!?(usize, usize) {
+    if at > 0 and toks.get(at - 1) is Some(before) and before.kind == .Dot { return Ok(None) }
+    var r: usize = 0
+    for rule in rules {
+        binds.clear()
+        if match_at(alloc, rule.pieces.as_slice(), text, toks, at, binds)? is Some(end) {
+            return Ok(Some((r, end)))
+        }
+        r += 1
+    }
+    Ok(None)
+}
+
+// A hole's choice point: the piece it is, where it starts and where it ends now.
+const Choice = struct {
+    piece: usize,
+    lo: usize,
+    hi: usize,
+}
+
+// Matches `pieces` at token `at`: one past the last token matched, holes shortest first,
+// backtracking over the holes' lengths.
+fn match_at(
+    alloc: Allocator,
+    pieces: []Piece,
+    text: []u8,
+    toks: []Lexed,
+    at: usize,
+    binds: &mut List(Bind),
+) AllocError!?usize {
+    var choices = List(Choice).init(alloc)
+    defer choices.deinit()
+    var piece: usize = 0
+    var tok = at
+    loop {
+        let Some(current) = pieces.get(piece) else {
+            for choice in choices.as_slice() {
+                let name = hole_name(*(pieces.get(choice.piece) ?? continue))
+                binds.push(Bind { name, lo: choice.lo, hi: choice.hi })?
+            }
+            return Ok(Some(tok))
+        }
+        let step: ?usize = match *current {
+            .Token(want) => if toks.get(tok) is Some(t) and text_of(text, *t) == want {
+                Some(tok + 1)
+            } else {
+                None
+            },
+            .Hole(_) => hole_end(toks, tok, tok, false),
+            .Many(_) => Some(tok),
+        }
+        if step is Some(next) {
+            if not (*current is .Token(_)) { choices.push(Choice { piece, lo: tok, hi: next })? }
+            piece += 1
+            tok = next
+            continue
+        }
+        // Backtrack: lengthen the last hole that can grow.
+        loop {
+            let last = choices.pop() ?? return Ok(None)
+            let many = is_many(pieces, last.piece)
+            if hole_end(toks, last.lo, last.hi, many) is Some(longer) {
+                choices.push(Choice { piece: last.piece, lo: last.lo, hi: longer })?
+                piece = last.piece + 1
+                tok = longer
+                break
+            }
+        }
+    }
+}
+
+fn is_many(pieces: []Piece, i: usize) bool {
+    let piece = pieces.get(i) ?? return false
+    *piece is .Many(_)
+}
+
+fn hole_name(piece: Piece) []u8 {
+    match piece {
+        .Hole(name) | .Many(name) => name,
+        .Token(text) => text,
+    }
+}
+
+// A hole starting at token `lo` and ending before `hi` now, grown by one balanced unit: the new
+// end, or `None` when the unit would leave the hole's expression (or list).
+fn hole_end(toks: []Lexed, lo: usize, hi: usize, many: bool) ?usize {
+    let tok = toks.get(hi) ?? return None
+    if ends_hole(tok.kind, many) { return None }
+    if hi > lo and tok.line_start and not many { return None }
+    if not opens(tok.kind) { return Some(hi + 1) }
+    var depth: usize = 0
+    var i = hi
+    while toks.get(i) is Some(t) {
+        if opens(t.kind) { depth += 1 }
+        if closes(t.kind) {
+            depth -= 1
+            if depth == 0 { return Some(i + 1) }
+        }
+        i += 1
+    }
+    None
+}
+
+fn ends_hole(kind: TokenKind, many: bool) bool {
+    if closes(kind) { return true }
+    match kind {
+        .Comma => not many,
+        .Semi | .FatArrow => true,
+        _ => false,
+    }
+}
+
+fn opens(kind: TokenKind) bool { kind == .LParen or kind == .LBracket or kind == .LBrace }
+
+fn closes(kind: TokenKind) bool { kind == .RParen or kind == .RBracket or kind == .RBrace }
+
+// Whether a comment stands between two tokens of the match `[lo, hi)` that are not inside one hole.
+fn drops_comment(text: []u8, toks: []Lexed, lo: usize, hi: usize, binds: []Bind) bool {
+    var i = lo
+    while i + 1 < hi {
+        let (Some(left), Some(right)) = (toks.get(i), toks.get(i + 1)) else { return false }
+        let gap = text.slice(left.end as usize, right.start as usize) ?? ""
+        if mem.index_of_slice(u8, gap, "//") is Some(_) and not inside_hole(binds, i) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Whether tokens `i` and `i + 1` both belong to one hole.
+fn inside_hole(binds: []Bind, i: usize) bool {
+    for b in binds {
+        if i >= b.lo and i + 1 < b.hi { return true }
+    }
+    false
+}
+
+// Writes `template` with each `$name` and `$..name` replaced by the bytes its hole matched.
+fn expand(
+    template: []u8,
+    text: []u8,
+    toks: []Lexed,
+    binds: []Bind,
+    out: &mut List(u8),
+) AllocError!void {
+    var i: usize = 0
+    while i < template.len {
+        let c = template[i]
+        if c != b'$' {
+            out.push(c)?
+            i += 1
+            continue
+        }
+        var j = i + 1
+        if mem.starts_with(template.slice(j, template.len) ?? "", "..") { j += 2 }
+        var k = j
+        while k < template.len and is_name_byte(template[k]) { k += 1 }
+        let name = template.slice(j, k) ?? ""
+        let bound = find_bind(binds, name)
+        let Some(b) = bound else {
+            out.extend_from_slice(template.slice(i, k) ?? "")?
+            i = if k > i + 1 { k } else { i + 1 }
+            continue
+        }
+        if b.hi > b.lo and toks.get(b.lo) is Some(first) and toks.get(b.hi - 1) is Some(last) {
+            out.extend_from_slice(text.slice(first.start as usize, last.end as usize) ?? "")?
+        }
+        i = k
+    }
+    Ok()
+}
+
+fn find_bind(binds: []Bind, name: []u8) ?Bind {
+    if name.len == 0 { return None }
+    for b in binds {
+        if b.name == name { return Some(b) }
+    }
+    None
+}
+
+fn is_name_byte(c: u8) bool {
+    (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9') or c == b'_'
+}
+
+// ---- tests ----
+
+// Why `pattern` does not compile; `None` when it does.
+fn refusal(alloc: Allocator, pattern: []u8) ?CompileError {
+    match Rewrite.compile(alloc, "r", pattern, "x") {
+        Ok(rule) => {
+            rule.deinit()
+            None
+        },
+        Err(why) => Some(why),
+    }
+}
+
+fn compiled(alloc: Allocator, pattern: []u8, template: []u8) !Rewrite {
+    let Ok(rule) = Rewrite.compile(alloc, "r", pattern, template) else {
+        return Err(testing.fail("compile"))
+    }
+    Ok(rule)
+}
+
+// `text` after `pattern => template` is `want`.
+fn expect_rewrite(alloc: Allocator, pattern: []u8, template: []u8, text: []u8, want: []u8) !void {
+    let out = rewritten(alloc, pattern, template, text)?
+    defer out.deinit()
+    testing.expect_eq([]u8, want, out.as_slice())
+}
+
+fn rewritten(alloc: Allocator, pattern: []u8, template: []u8, text: []u8) !List(u8) {
+    let rule = compiled(alloc, pattern, template)?
+    let rules = [rule]
+    let outcome = rewrite_text(alloc, &rules, text)
+    for r in rules { r.deinit() }
+    Ok(outcome?.into_text())
+}
+
+test "a call pattern rewrites its argument through the template" (alloc: Allocator) {
+    expect_rewrite(
+        alloc,
+        "Counter.size($c)",
+        "Counter.len($c)",
+        "let n = Counter.size(a.b(1, 2))\n",
+        "let n = Counter.len(a.b(1, 2))\n",
+    )?
+}
+
+test "a qualified use is not matched by the bare pattern" (alloc: Allocator) {
+    let text = "let n = m.Counter.size(x)\n"
+    expect_rewrite(alloc, "Counter.size($c)", "Counter.len($c)", text, text)?
+}
+
+test "a list hole takes every argument, also none" (alloc: Allocator) {
+    expect_rewrite(
+        alloc,
+        "Counter.make($..a)",
+        "Counter.init($..a)",
+        "f(Counter.make(), Counter.make(1, g(2, 3)))\n",
+        "f(Counter.init(), Counter.init(1, g(2, 3)))\n",
+    )?
+}
+
+test "an import line is a pattern too" (alloc: Allocator) {
+    expect_rewrite(
+        alloc,
+        "import util.Counter",
+        "import shapes.Counter",
+        "import util.Counter\nimport util.Other\n",
+        "import shapes.Counter\nimport util.Other\n",
+    )?
+}
+
+test "nested matches are rewritten by the next pass" (alloc: Allocator) {
+    expect_rewrite(alloc, "wrap($x)", "box($x)", "wrap(wrap(1))\n", "box(box(1))\n")?
+}
+
+test "text in strings and comments is not code" (alloc: Allocator) {
+    let text = "// size(x)\nlet s = \"size(x)\"\n"
+    expect_rewrite(alloc, "size($x)", "len($x)", text, text)?
+}
+
+test "a match whose comment would be lost is refused" (alloc: Allocator) {
+    let rules = [compiled(alloc, "a.b", "c")?]
+    let outcome = rewrite_text(alloc, &rules, "x = a. // here\nb\n")
+    for r in rules { r.deinit() }
+    let outcome = outcome?
+    defer outcome.deinit()
+    testing.expect(outcome.total() == 0 and outcome.refused.len() == 1)?
+}
+
+test "two rules that undo each other are a cycle" (alloc: Allocator) {
+    let there = compiled(alloc, "a()", "b()")?
+    let back = match compiled(alloc, "b()", "a()") {
+        Ok(rule) => rule,
+        Err(e) => {
+            there.deinit()
+            return Err(e)
+        },
+    }
+    let rules = [there, back]
+    let outcome = rewrite_text(alloc, &rules, "a()\n")
+    for r in rules { r.deinit() }
+    let outcome = outcome?
+    defer outcome.deinit()
+    testing.expect(outcome.cycle)?
+}
+
+test "typed, bare and repeated holes are refused" (alloc: Allocator) {
+    testing.expect(refusal(alloc, "($xs: List(_)).size()") == Some(CompileError.TypedHole))?
+    testing.expect(refusal(alloc, "f($)") == Some(CompileError.BareDollar))?
+    testing.expect(refusal(alloc, "f($a, $a)") == Some(CompileError.RepeatedHole))?
+    testing.expect(refusal(alloc, "$a") == Some(CompileError.Empty))?
+}

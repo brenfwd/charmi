@@ -1,0 +1,669 @@
+// lsp.server: the language server's messages, from a request's bytes to the framed replies.
+//
+// Exports, each imported by name (`import lsp.server.Server`): `Server`, `Tools`, `Problem`,
+// `METHODS`.
+//
+// A protocol adapter (docs/lsp.md): it holds the open documents' text (what the editor shows, not
+// what is on disk) and answers each method from a small function.  The method table, `METHODS`,
+// names each method and the capability it advertises; `initialize` is written from it.
+//
+// What answers comes from `Tools`, functions the front end wires in: this directory may not
+// import the parser or the formatter's file-level entry, so the command line hands over the
+// syntax check (each document's syntax problems, published after every open and change: the
+// first diagnostics the contract asks for) and the formatter.  `documentSymbol` is
+// `code.outline`'s, the same answer as `charmi code outline`.  The semantic methods (hover,
+// definition, completion, references, semantic diagnostics) wait for `api/`'s calls and are not
+// advertised until then.
+//
+// Documents are synchronized incrementally (`TextDocumentSyncKind.Incremental`): a change with a
+// range replaces that range, one without replaces the text.
+
+import code.outline.Decl
+import code.outline.scan_decls
+import code.rpc.write_error
+import lsp.text.Position
+import lsp.text.offset_of
+import lsp.text.path_of_uri
+import lsp.text.position_of
+import std.json
+import std.json.JsonRef
+import std.json.write.ListWriter
+import std.json.write.Pretty
+import std.json.write.WriteError
+import std.json.write.Writer
+import std.json.write.stringify_ref
+import std.mem
+import std.testing
+
+/// One syntax problem of a document: bytes `[lo, hi)`.
+pub const Problem = struct {
+    pub lo: u32,
+    pub hi: u32,
+    pub error: bool,
+    /// The diagnostic's code (`S0001`).
+    pub code: []u8,
+    pub message: []u8,
+}
+
+/// What the front end wires in.
+pub const Tools = struct {
+    /// Appends the syntax problems of `text` (the document at `path`); texts from the allocator.
+    pub check: fn(Allocator, []u8, []u8, &mut List(Problem)) AllocError!void,
+    /// Appends the formatted `text`; false when it is left alone (it does not parse).
+    pub format: fn(Allocator, []u8, []u8, &mut List(u8)) bool,
+}
+
+/// One method: its name and the capability `initialize` advertises for it (empty for none).
+pub const Method = struct {
+    pub name: []u8,
+    pub capability: []u8,
+}
+
+/// The methods answered.
+pub const METHODS = [
+    Method { name: "initialize", capability: "" },
+    Method { name: "initialized", capability: "" },
+    Method { name: "shutdown", capability: "" },
+    Method { name: "exit", capability: "" },
+    Method { name: "textDocument/didOpen", capability: "" },
+    Method { name: "textDocument/didChange", capability: "" },
+    Method { name: "textDocument/didClose", capability: "" },
+    Method { name: "textDocument/documentSymbol", capability: "documentSymbolProvider" },
+    Method { name: "textDocument/formatting", capability: "documentFormattingProvider" },
+]
+
+// The protocol's numbers.
+const INCREMENTAL_SYNC: u8 = 2
+const SEVERITY_ERROR: u8 = 1
+const SEVERITY_WARNING: u8 = 2
+const METHOD_NOT_FOUND: i32 = -32601
+const INVALID_PARAMS: i32 = -32602
+const SERVER_NOT_INITIALIZED: i32 = -32002
+// `SymbolKind` values of the protocol.
+const SYMBOL_FUNCTION: u8 = 12
+const SYMBOL_CONSTANT: u8 = 14
+const SYMBOL_VARIABLE: u8 = 13
+const SYMBOL_STRUCT: u8 = 23
+const SYMBOL_ENUM: u8 = 10
+const SYMBOL_INTERFACE: u8 = 11
+const SYMBOL_METHOD: u8 = 6
+
+// An open document.
+const Document = linear struct {
+    uri: List(u8),
+    path: List(u8),
+    text: List(u8),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Document) void {
+        let Document { uri, path, text } = self
+        uri.deinit()
+        path.deinit()
+        text.deinit()
+    }
+}
+
+/// The server's state: the open documents and whether `shutdown` and `exit` came.
+pub const Server = linear struct {
+    alloc: Allocator,
+    tools: Tools,
+    documents: List(Document),
+    initialized: bool,
+    /// True once `shutdown` was answered.
+    pub shut_down: bool,
+    /// True once `exit` arrived: the front end stops reading.
+    pub exited: bool,
+
+    /// A server before `initialize`.
+    pub fn init(alloc: Allocator, tools: Tools) Server {
+        Server {
+            alloc,
+            tools,
+            documents: List(Document).init(alloc),
+            initialized: false,
+            shut_down: false,
+            exited: false
+        }
+    }
+
+    /// Frees the documents.
+    pub fn deinit(self: Server) void {
+        let Server { alloc: _, tools: _, documents, initialized: _, shut_down: _, exited: _ } = self
+        documents.deinit()
+    }
+
+    /// The exit status `exit` asks for: 0 after `shutdown`, else 1.
+    pub fn exit_status(self: &Server) u8 { if self.shut_down { 0 } else { 1 } }
+
+    /// Answers the message `body`; the framed replies and notifications go to `out`.
+    pub fn handle(self: &mut Server, body: []u8, out: &mut List(u8)) AllocError!void {
+        let Ok(doc) = json.parse_with(self.alloc, body, json.ParseOptions.default()) else {
+            return Ok()
+        }
+        defer doc.deinit()
+        let message = doc.root()
+        let id = message.get("id")
+        let name = (message.get("method") ?? return Ok()).as_bytes() ?? return Ok()
+        let params = message.get("params")
+        if not self.initialized and name != "initialize" and name != "exit" {
+            if id is Some(_) {
+                send(self.alloc, out, Reply {
+                    id,
+                    body: .Error((SERVER_NOT_INITIALIZED, "not initialized"))
+                })?
+            }
+            return Ok()
+        }
+        match name {
+            "initialize" => {
+                self.initialized = true
+                send(self.alloc, out, Reply { id, body: .Initialize })
+            },
+            "shutdown" => {
+                self.shut_down = true
+                send(self.alloc, out, Reply { id, body: .Null })
+            },
+            "exit" => {
+                self.exited = true
+                Ok()
+            },
+            "textDocument/didOpen" => self.open(params, out),
+            "textDocument/didChange" => self.change(params, out),
+            "textDocument/didClose" => self.close(params, out),
+            "textDocument/documentSymbol" => self.symbols(id, params, out),
+            "textDocument/formatting" => self.formatting(id, params, out),
+            _ => {
+                if id is None { return Ok() }
+                send(self.alloc, out, Reply {
+                    id,
+                    body: .Error((METHOD_NOT_FOUND, "method not found"))
+                })
+            },
+        }
+    }
+
+    fn open(self: &mut Server, params: ?JsonRef, out: &mut List(u8)) AllocError!void {
+        let item = field(params, "textDocument") ?? return Ok()
+        let uri = text_field(Some(item), "uri") ?? return Ok()
+        let text = text_field(Some(item), "text") ?? return Ok()
+        self.forget(uri)
+        var document = Document {
+            uri: List(u8).init(self.alloc),
+            path: List(u8).init(self.alloc),
+            text: List(u8).init(self.alloc)
+        }
+        let filled = fill(&mut document, uri, text)
+        if filled.is_err() {
+            document.deinit()
+            return filled
+        }
+        if self.documents.try_push(document) is Err((_, lost)) {
+            lost.deinit()
+            return Err(AllocError.OutOfMemory)
+        }
+        self.publish(uri, out)
+    }
+
+    fn change(self: &mut Server, params: ?JsonRef, out: &mut List(u8)) AllocError!void {
+        let uri = text_field(field(params, "textDocument"), "uri") ?? return Ok()
+        let changes = field(params, "contentChanges") ?? return Ok()
+        let index = self.find(uri) ?? return Ok()
+        let document = self.documents.get_mut(index) ?? return Ok()
+        var items = changes.items()
+        while items.next() is Some(edit) { apply_change(self.alloc, &mut document.text, edit)? }
+        self.publish(uri, out)
+    }
+
+    fn close(self: &mut Server, params: ?JsonRef, out: &mut List(u8)) AllocError!void {
+        let uri = text_field(field(params, "textDocument"), "uri") ?? return Ok()
+        self.forget(uri)
+        send(self.alloc, out, Reply { id: None, body: .Diagnostics((uri, "", &[])) })
+    }
+
+    // Publishes the syntax problems of the document `uri`.
+    fn publish(self: &Server, uri: []u8, out: &mut List(u8)) AllocError!void {
+        let index = self.find(uri) ?? return Ok()
+        let document = self.documents.get(index) ?? return Ok()
+        var problems = List(Problem).init(self.alloc)
+        defer problems.deinit()
+        (self.tools.check)(
+            self.alloc,
+            document.path.as_slice(),
+            document.text.as_slice(),
+            &mut problems,
+        )?
+        send(self.alloc, out, Reply {
+            id: None,
+            body: .Diagnostics((uri, document.text.as_slice(), problems.as_slice()))
+        })
+    }
+
+    fn symbols(self: &Server, id: ?JsonRef, params: ?JsonRef, out: &mut List(u8)) AllocError!void {
+        let Some(document) = self.requested(id, params, out)? else { return Ok() }
+        var decls = List(Decl).init(self.alloc)
+        defer decls.deinit()
+        scan_decls(self.alloc, document.text.as_slice(), &mut decls)?
+        send(self.alloc, out, Reply {
+            id,
+            body: .Symbols((document.text.as_slice(), decls.as_slice()))
+        })
+    }
+
+    fn formatting(
+        self: &Server,
+        id: ?JsonRef,
+        params: ?JsonRef,
+        out: &mut List(u8),
+    ) AllocError!void {
+        let Some(document) = self.requested(id, params, out)? else { return Ok() }
+        let text = document.text.as_slice()
+        var formatted = List(u8).init(self.alloc)
+        defer formatted.deinit()
+        let changed = (self.tools.format)(
+            self.alloc,
+            document.path.as_slice(),
+            text,
+            &mut formatted,
+        )
+        let edit: ?[]u8 = if changed and formatted.as_slice() != text {
+            Some(formatted.as_slice())
+        } else {
+            None
+        }
+        send(self.alloc, out, Reply { id, body: .Formatting((text, edit)) })
+    }
+
+    // The open document a request names; `None` after answering that it is not open.
+    fn requested(
+        self: &Server,
+        id: ?JsonRef,
+        params: ?JsonRef,
+        out: &mut List(u8),
+    ) AllocError!?&Document {
+        let uri = text_field(field(params, "textDocument"), "uri") ?? ""
+        if self.find(uri) is Some(index) and self.documents.get(index) is Some(document) {
+            return Ok(Some(document))
+        }
+        send(self.alloc, out, Reply {
+            id,
+            body: .Error((INVALID_PARAMS, "the document is not open"))
+        })?
+        Ok(None)
+    }
+
+    fn find(self: &Server, uri: []u8) ?usize {
+        var i: usize = 0
+        for document in self.documents.as_slice() {
+            if document.uri.as_slice() == uri { return Some(i) }
+            i += 1
+        }
+        None
+    }
+
+    fn forget(self: &mut Server, uri: []u8) {
+        if self.find(uri) is Some(index) and self.documents.swap_remove(index) is Some(gone) {
+            gone.deinit()
+        }
+    }
+}
+
+fn fill(document: &mut Document, uri: []u8, text: []u8) AllocError!void {
+    document.uri.extend_from_slice(uri)?
+    if not path_of_uri(uri, &mut document.path)? { document.path.extend_from_slice(uri)? }
+    document.text.extend_from_slice(text)
+}
+
+fn field(object: ?JsonRef, key: []u8) ?JsonRef {
+    let o = object ?? return None
+    o.get(key)
+}
+
+fn text_field(object: ?JsonRef, key: []u8) ?[]u8 {
+    let value = field(object, key) ?? return None
+    value.as_bytes()
+}
+
+fn number_field(object: ?JsonRef, key: []u8) ?u32 {
+    let value = field(object, key) ?? return None
+    value.as_int(u32)
+}
+
+fn position_field(object: ?JsonRef, key: []u8) ?Position {
+    let pos = field(object, key) ?? return None
+    Some(Position {
+        line: number_field(Some(pos), "line") ?? 0,
+        character: number_field(Some(pos), "character") ?? 0
+    })
+}
+
+// Applies one `TextDocumentContentChangeEvent` to `text`.
+fn apply_change(alloc: Allocator, text: &mut List(u8), edit: JsonRef) AllocError!void {
+    let new_text = text_field(Some(edit), "text") ?? return Ok()
+    let Some(range) = edit.get("range") else {
+        text.clear()
+        return text.extend_from_slice(new_text)
+    }
+    let start = position_field(Some(range), "start") ?? return Ok()
+    let end = position_field(Some(range), "end") ?? return Ok()
+    let old = text.as_slice()
+    let lo = offset_of(old, start)
+    let hi = offset_of(old, end).max(lo)
+    var next = List(u8).init(alloc)
+    errdefer next.deinit()
+    next.extend_from_slice(old.slice(0, lo) ?? "")?
+    next.extend_from_slice(new_text)?
+    next.extend_from_slice(old.slice(hi, old.len) ?? "")?
+    mem.replace(List(u8), text, next).deinit()
+    Ok()
+}
+
+// ---- replies ----
+
+// What a reply or notification says.
+const Body = enum {
+    Initialize,
+    Null,
+    Error((i32, []u8)),
+    /// `textDocument/publishDiagnostics` of a uri, its text and problems.
+    Diagnostics(([]u8, []u8, []Problem)),
+    Symbols(([]u8, []Decl)),
+    /// The document's text and its formatted text, `None` when unchanged.
+    Formatting(([]u8, ?[]u8)),
+}
+
+// A response (with the request's id) or a notification (`id` None and a notification body).
+const Reply = struct {
+    id: ?JsonRef,
+    body: Body,
+}
+
+// Writes `reply` framed: `Content-Length: N\r\n\r\n` and the JSON.
+fn send(alloc: Allocator, out: &mut List(u8), reply: Reply) AllocError!void {
+    var sink = ListWriter.init(alloc)
+    let written = write_message(&mut sink, reply)
+    if written.is_err() {
+        sink.deinit()
+        return Err(AllocError.OutOfMemory)
+    }
+    let body = sink.bytes()
+    let framed = fmt("Content-Length: {}\r\n\r\n", body.len).append_to_bytes(out)
+    let copied = out.extend_from_slice(body)
+    sink.deinit()
+    if framed.is_err() { return Err(AllocError.OutOfMemory) }
+    copied
+}
+
+fn write_message(sink: &mut ListWriter, reply: Reply) WriteError!void {
+    var w = Writer.init(sink, Pretty.compact())
+    w.begin_object()?
+    w.key("jsonrpc")?
+    w.string("2.0")?
+    match reply.body {
+        .Diagnostics((uri, text, problems)) => write_diagnostics(&mut w, uri, text, problems)?,
+        _ => {
+            w.key("id")?
+            if reply.id is Some(id) { stringify_ref(id, &mut w)? } else { w.null_value()? }
+            write_result(&mut w, reply.body)?
+        },
+    }
+    w.end_object()?
+    w.finish()
+}
+
+fn write_result(w: &mut Writer, body: Body) WriteError!void {
+    match body {
+        .Error((code, message)) => write_error(w, code, message),
+        .Null => {
+            w.key("result")?
+            w.null_value()
+        },
+        .Initialize => write_initialize(w),
+        .Symbols((text, decls)) => write_symbols(w, text, decls),
+        .Formatting((text, edit)) => write_formatting(w, text, edit),
+        .Diagnostics(_) => Ok(),
+    }
+}
+
+fn write_initialize(w: &mut Writer) WriteError!void {
+    w.key("result")?
+    w.begin_object()?
+    w.key("capabilities")?
+    w.begin_object()?
+    w.key("positionEncoding")?
+    w.string("utf-16")?
+    w.key("textDocumentSync")?
+    w.begin_object()?
+    w.key("openClose")?
+    w.bool_value(true)?
+    w.key("change")?
+    w.int(u8, INCREMENTAL_SYNC)?
+    w.end_object()?
+    for method in METHODS {
+        if method.capability.len == 0 { continue }
+        w.key(method.capability)?
+        w.bool_value(true)?
+    }
+    w.end_object()?
+    w.key("serverInfo")?
+    w.begin_object()?
+    w.key("name")?
+    w.string("charmi")?
+    w.end_object()?
+    w.end_object()
+}
+
+fn write_range(w: &mut Writer, text: []u8, lo: usize, hi: usize) WriteError!void {
+    w.begin_object()?
+    w.key("start")?
+    write_position(w, position_of(text, lo))?
+    w.key("end")?
+    write_position(w, position_of(text, hi))?
+    w.end_object()
+}
+
+fn write_position(w: &mut Writer, pos: Position) WriteError!void {
+    w.begin_object()?
+    w.key("line")?
+    w.int(u32, pos.line)?
+    w.key("character")?
+    w.int(u32, pos.character)?
+    w.end_object()
+}
+
+fn write_diagnostics(w: &mut Writer, uri: []u8, text: []u8, problems: []Problem) WriteError!void {
+    w.key("method")?
+    w.string("textDocument/publishDiagnostics")?
+    w.key("params")?
+    w.begin_object()?
+    w.key("uri")?
+    w.string(uri)?
+    w.key("diagnostics")?
+    w.begin_array()?
+    for problem in problems {
+        w.begin_object()?
+        w.key("range")?
+        write_range(w, text, problem.lo as usize, problem.hi as usize)?
+        w.key("severity")?
+        w.int(u8, if problem.error { SEVERITY_ERROR } else { SEVERITY_WARNING })?
+        w.key("code")?
+        w.string(problem.code)?
+        w.key("source")?
+        w.string("charmi")?
+        w.key("message")?
+        w.string(problem.message)?
+        w.end_object()?
+    }
+    w.end_array()?
+    w.end_object()
+}
+
+// The byte offset where the 1-based line `number` starts.
+fn line_start(text: []u8, number: u32) usize {
+    offset_of(text, Position { line: number - 1, character: 0 })
+}
+
+// The byte offset where the 1-based line `number` ends.
+fn line_end(text: []u8, number: u32) usize {
+    let lo = line_start(text, number)
+    let rest = text.slice(lo, text.len) ?? ""
+    lo + (mem.index_of(u8, rest, b'\n') ?? rest.len)
+}
+
+fn symbol_kind(decl: &Decl) u8 {
+    match decl.kind {
+        .Fn => if decl.parent.len > 0 { SYMBOL_METHOD } else { SYMBOL_FUNCTION },
+        .Const => SYMBOL_CONSTANT,
+        .Var | .Test => SYMBOL_VARIABLE,
+        .Struct | .Union => SYMBOL_STRUCT,
+        .Enum => SYMBOL_ENUM,
+        .Interface => SYMBOL_INTERFACE,
+    }
+}
+
+// The declarations as a flat `SymbolInformation`-free `DocumentSymbol[]`, members named
+// `Type.member`.
+fn write_symbols(w: &mut Writer, text: []u8, decls: []Decl) WriteError!void {
+    w.key("result")?
+    w.begin_array()?
+    for decl in decls {
+        let lo = line_start(text, decl.first)
+        let line = text.slice(lo, line_end(text, decl.first)) ?? ""
+        let name_at = lo + (mem.index_of_slice(u8, line, decl.name) ?? 0)
+        w.begin_object()?
+        w.key("name")?
+        w.string(decl.name)?
+        w.key("detail")?
+        w.string(if decl.parent.len > 0 { decl.parent } else { decl.kind.word() })?
+        w.key("kind")?
+        w.int(u8, symbol_kind(&decl))?
+        w.key("range")?
+        write_range(w, text, lo, line_end(text, decl.last))?
+        w.key("selectionRange")?
+        write_range(w, text, name_at, name_at + decl.name.len)?
+        w.end_object()?
+    }
+    w.end_array()
+}
+
+fn write_formatting(w: &mut Writer, text: []u8, edit: ?[]u8) WriteError!void {
+    w.key("result")?
+    w.begin_array()?
+    if edit is Some(formatted) {
+        w.begin_object()?
+        w.key("range")?
+        write_range(w, text, 0, text.len)?
+        w.key("newText")?
+        w.string(formatted)?
+        w.end_object()?
+    }
+    w.end_array()
+}
+
+// ---- tests ----
+
+fn no_problems(_: Allocator, _: []u8, _: []u8, _: &mut List(Problem)) AllocError!void { Ok() }
+
+// One problem over the first byte of every text that holds `!`.
+fn bang_problem(_: Allocator, _: []u8, text: []u8, out: &mut List(Problem)) AllocError!void {
+    if mem.index_of(u8, text, b'!') is Some(at) {
+        out.push(Problem {
+            lo: at.truncate(u32),
+            hi: at.truncate(u32) + 1,
+            error: true,
+            code: "S0001",
+            message: "bang"
+        })?
+    }
+    Ok()
+}
+
+fn upper_format(_: Allocator, _: []u8, text: []u8, out: &mut List(u8)) bool {
+    for c in text {
+        if out.push(if c >= b'a' and c <= b'z' { c - 32 } else { c }).is_err() { return false }
+    }
+    true
+}
+
+// Initializes `server` and opens `OPEN`'s document.
+fn start(server: &mut Server, out: &mut List(u8)) AllocError!void {
+    deliver(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", out)?
+    deliver(server, OPEN, out)
+}
+
+// Frames `body` and hands it to `server`; the replies in `out`.
+fn deliver(server: &mut Server, body: []u8, out: &mut List(u8)) AllocError!void {
+    out.clear()
+    server.handle(body, out)
+}
+
+const OPEN: []u8 =
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.charmi\",\"languageId\":\"charmi\",\"version\":1,\"text\":\"fn a() void {}\\n\"}}}"
+
+test "initialize advertises the table's capabilities; requests before it are refused" (
+    alloc: Allocator,
+) {
+    defer var server = Server.init(alloc, Tools { check: no_problems, format: upper_format })
+    defer var out = List(u8).init(alloc)
+    deliver(&mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\"}", &mut out)?
+    testing.expect(mem.index_of_slice(u8, out.as_slice(), "-32002") is Some(_))?
+    deliver(
+        &mut server,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}",
+        &mut out,
+    )?
+    let reply = out.as_slice()
+    testing.expect(mem.starts_with(reply, "Content-Length: "))?
+    testing.expect(mem.index_of_slice(u8, reply, "\"documentSymbolProvider\":true") is Some(_))?
+    testing.expect(mem.index_of_slice(u8, reply, "\"change\":2") is Some(_))?
+    deliver(&mut server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}", &mut out)?
+    deliver(&mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", &mut out)?
+    testing.expect(server.exited and server.exit_status() == 0)?
+}
+
+test "an incremental change is applied and its problems published" (alloc: Allocator) {
+    defer var server = Server.init(alloc, Tools { check: bang_problem, format: upper_format })
+    defer var out = List(u8).init(alloc)
+    start(&mut server, &mut out)?
+    testing.expect(mem.index_of_slice(u8, out.as_slice(), "\"diagnostics\":[]") is Some(_))?
+    let change =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.charmi\",\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":3},\"end\":{\"line\":0,\"character\":4}},\"text\":\"!\"}]}}"
+    deliver(&mut server, change, &mut out)?
+    let published = out.as_slice()
+    testing.expect(
+        mem.index_of_slice(u8, published, "\"start\":{\"line\":0,\"character\":3}") is Some(_),
+    )?
+    testing.expect(mem.index_of_slice(u8, published, "\"message\":\"bang\"") is Some(_))?
+}
+
+test "documentSymbol is the outline; formatting replaces the whole text" (alloc: Allocator) {
+    defer var server = Server.init(alloc, Tools { check: no_problems, format: upper_format })
+    defer var out = List(u8).init(alloc)
+    start(&mut server, &mut out)?
+    deliver(
+        &mut server,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.charmi\"}}}",
+        &mut out,
+    )?
+    testing.expect(
+        mem.index_of_slice(
+            u8,
+            out.as_slice(),
+            "\"name\":\"a\",\"detail\":\"fn\",\"kind\":12",
+        ) is Some(_),
+    )?
+    deliver(
+        &mut server,
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.charmi\"}}}",
+        &mut out,
+    )?
+    testing.expect(
+        mem.index_of_slice(u8, out.as_slice(), "\"newText\":\"FN A() VOID {}\\n\"") is Some(_),
+    )?
+    deliver(
+        &mut server,
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/hover\",\"params\":{}}",
+        &mut out,
+    )?
+    testing.expect(mem.index_of_slice(u8, out.as_slice(), "-32601") is Some(_))?
+}

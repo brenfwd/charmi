@@ -1,0 +1,354 @@
+// code.verbs: the one table of `charmi code`'s verbs.
+//
+// Exports, each imported by name (`import code.verbs.Verb`): `Verb`, `VerbKind`, `Param`,
+// `ParamKind`, `VERBS`, `verb_named`, `write_markdown`.
+//
+// Each verb is one entry: its name, whether it reads or edits files, the arguments as the
+// documentation writes them, one line of what it does, and its parameters.  From the table come
+// the command line's parsing and help (`code.request`), the MCP tools and their input schemas
+// (`code.mcp`) and the documentation's table (`write_markdown`, compared with docs/tooling.md by
+// a test below).  A new verb is one entry here plus its implementation in `code.run`.
+//
+// Precedent: rust-analyzer's `lsp_ext` request table and `cargo`'s clap derive: one declaration
+// per command, every front end generated from it.
+
+import std.mem
+import std.meta.variant
+import std.testing
+
+/// What a verb does to the workspace.
+pub const VerbKind = enum {
+    /// Reads files and answers.
+    Read,
+    /// Edits files, one transaction per call (`code.txn`).
+    Write,
+    /// Serves or drives the other verbs (`mcp`, `verbs`, `q`): not a tool.
+    Cli,
+
+    /// The word the documentation's table uses.
+    pub fn word(self: VerbKind) []u8 { variant.text_of(VerbKind, self) }
+}
+
+/// The shape of a parameter's value.
+pub const ParamKind = enum {
+    /// The positional words: targets, paths or a query.
+    Words,
+    /// A flag with a value (`--rule FILE`); repeatable flags keep every value.
+    Value,
+    /// A flag without a value (`--dry-run`).
+    Switch,
+}
+
+/// One parameter of a verb.  Its MCP argument is `name` with `-` written `_`.
+pub const Param = struct {
+    /// The name: `targets` for the positional words, else the long flag without `--`.
+    pub name: []u8,
+    /// The short flag (`e` for `-e`), or empty.
+    pub short: []u8 = "",
+    pub kind: ParamKind,
+    /// Whether the verb refuses a call without it (positional words: at least one).
+    pub required: bool = false,
+    /// One line for help and the tool schema.
+    pub help: []u8,
+}
+
+/// One verb of `charmi code`.
+pub const Verb = struct {
+    pub name: []u8,
+    pub kind: VerbKind,
+    /// The arguments as the documentation's table writes them.
+    pub args: []u8,
+    /// What it does, one line.
+    pub summary: []u8,
+    pub params: []Param,
+
+    /// The parameter called `name`, or the one whose short flag is `name`.
+    pub fn param(self: &Verb, name: []u8) ?Param {
+        for p in self.params {
+            if p.name == name or (p.short.len > 0 and p.short == name) { return Some(p) }
+        }
+        None
+    }
+
+    /// The positional parameter, when the verb has one.
+    pub fn words(self: &Verb) ?Param {
+        for p in self.params {
+            if p.kind == .Words { return Some(p) }
+        }
+        None
+    }
+}
+
+const TARGETS: Param = Param {
+    name: "targets",
+    kind: .Words,
+    required: true,
+    help: "MODULE.NAME, FILE:NAME, FILE:LINE[:WORD] or a bare NAME",
+}
+const PATHS: Param = Param {
+    name: "paths",
+    kind: .Words,
+    help: "files or directories (default: .)"
+}
+const JSON: Param = Param { name: "json", kind: .Switch, help: "versioned NDJSON records" }
+const DRY_RUN: Param = Param {
+    name: "dry-run",
+    kind: .Switch,
+    help: "print the diff, write nothing"
+}
+const CHECK: Param = Param {
+    name: "check",
+    kind: .Switch,
+    help: "as --dry-run; exit 1 when something is pending"
+}
+const FULL: Param = Param {
+    name: "full",
+    kind: .Switch,
+    help: "the whole diff, not its first 12 KiB"
+}
+
+/// Every verb, in the documentation's order.
+pub const VERBS = [
+    Verb {
+        name: "find",
+        kind: .Read,
+        args: "`TARGET...`",
+        summary: "definition range, signature, doc and where it is used",
+        params: &[TARGETS, JSON],
+    },
+    Verb {
+        name: "refs",
+        kind: .Read,
+        args: "`TARGET... [--in PATH]`",
+        summary: "uses grouped by file and declaration",
+        params: &[TARGETS, Param { name: "in", kind: .Value, help: "only uses under PATH" }, JSON],
+    },
+    Verb {
+        name: "hover",
+        kind: .Read,
+        args: "`TARGET...`",
+        summary: "type, signature and value of the names",
+        params: &[TARGETS, JSON],
+    },
+    Verb {
+        name: "doc",
+        kind: .Read,
+        args: "`TARGET...`",
+        summary: "the full doc comment and signature",
+        params: &[TARGETS, JSON],
+    },
+    Verb {
+        name: "members",
+        kind: .Read,
+        args: "`TARGET`",
+        summary: "what a type has, or (FILE:LINE:'value.') what can be called on a value",
+        params: &[TARGETS, JSON],
+    },
+    Verb {
+        name: "outline",
+        kind: .Read,
+        args: "`FILE... [-k PAT] [--pub]`",
+        summary: "declarations with start-end",
+        params: &[
+            Param { name: "files", kind: .Words, required: true, help: "the files to outline" },
+            Param { name: "keyword", short: "k", kind: .Value, help: "only names containing PAT" },
+            Param { name: "pub", kind: .Switch, help: "only public declarations" },
+            JSON,
+        ],
+    },
+    Verb {
+        name: "symbols",
+        kind: .Read,
+        args: "`QUERY [PATH...] [--kind K]`",
+        summary: "declarations whose name contains QUERY's letters in order (reads text, no analysis)",
+        params: &[
+            Param {
+                name: "query",
+                kind: .Words,
+                required: true,
+                help: "QUERY, then the paths to search"
+            },
+            Param {
+                name: "kind",
+                kind: .Value,
+                help: "fn, const, struct, enum, union, interface or test"
+            },
+            JSON,
+        ],
+    },
+    Verb {
+        name: "diag",
+        kind: .Read,
+        args: "`[PATH...] [--code C] [--severity S]`",
+        summary: "compiler diagnostics (exit status 1 when there are errors)",
+        params: &[
+            PATHS,
+            Param { name: "code", kind: .Value, help: "only diagnostics with this code" },
+            Param { name: "severity", kind: .Value, help: "error, warning or note" },
+            JSON,
+        ],
+    },
+    Verb {
+        name: "actions",
+        kind: .Read,
+        args: "`TARGET`",
+        summary: "refactors and fixes offered at the place",
+        params: &[TARGETS, JSON],
+    },
+    Verb {
+        name: "status",
+        kind: .Read,
+        args: "",
+        summary: "what answers: one-shot in process, or the daemon, and the standard library",
+        params: &[JSON],
+    },
+    Verb {
+        name: "q",
+        kind: .Cli,
+        args: "",
+        summary: "one verb per stdin line, one session",
+        params: &[]
+    },
+    Verb {
+        name: "fix",
+        kind: .Write,
+        args: "`[PATH...] [--rule R] [-e 'P => R'] [--dry-run] [--check] [--full]`",
+        summary: "compiler fixes and built-in lint fixes, per-site rollback",
+        params: &[
+            PATHS,
+            Param {
+                name: "rule",
+                kind: .Value,
+                help: "a rule plugin (FILE, or - for standard input)"
+            },
+            Param {
+                name: "rewrite",
+                short: "e",
+                kind: .Value,
+                help: "a one-off 'PATTERN => REPLACEMENT'"
+            },
+            DRY_RUN,
+            CHECK,
+            FULL,
+        ],
+    },
+    Verb {
+        name: "imports",
+        kind: .Write,
+        args: "`[PATH...] [--dry-run] [--check] [--full]`",
+        summary: "add the imports the program is missing",
+        params: &[PATHS, DRY_RUN, CHECK, FULL],
+    },
+    Verb {
+        name: "rename",
+        kind: .Write,
+        args: "`TARGET NEW [PATH...] [--dry-run] [--check] [--full]`",
+        summary: "a symbol and every reference (all or nothing)",
+        params: &[TARGETS, DRY_RUN, CHECK, FULL],
+    },
+    Verb {
+        name: "move",
+        kind: .Write,
+        args: "`[FROM] [TO] [PATH...] [--batch FILE] [--keep-forwarders] [--dry-run] [--check] [--full]`",
+        summary: "a declaration to another module, or a module file to a new path",
+        params: &[
+            PATHS,
+            Param { name: "batch", kind: .Value, help: "`move DECL DEST` lines" },
+            Param {
+                name: "keep-forwarders",
+                kind: .Switch,
+                help: "leave an alias at the old place"
+            },
+            DRY_RUN,
+            CHECK,
+            FULL,
+        ],
+    },
+    Verb {
+        name: "apply",
+        kind: .Cli,
+        args: "",
+        summary: "`rename TARGET NEW` / `move DECL DEST` lines from stdin, planned together",
+        params: &[],
+    },
+    Verb {
+        name: "undo",
+        kind: .Write,
+        args: "`[ID]`",
+        summary: "restore a transaction's pre-images (default: the last)",
+        params: &[Param { name: "id", kind: .Words, help: "the transaction (default: the last)" }],
+    },
+    Verb {
+        name: "mcp",
+        kind: .Cli,
+        args: "",
+        summary: "serve these verbs as Model Context Protocol tools on stdio",
+        params: &[],
+    },
+    Verb {
+        name: "verbs",
+        kind: .Cli,
+        args: "",
+        summary: "print this table as Markdown",
+        params: &[]
+    },
+]
+
+/// The verb called `name`.
+pub fn verb_named(name: []u8) ?Verb {
+    for v in VERBS {
+        if v.name == name { return Some(v) }
+    }
+    None
+}
+
+/// Writes the documentation's table of the verbs (the text between docs/tooling.md's
+/// `<!-- code-verbs -->` markers).
+pub fn write_markdown(out: &mut List(u8)) AllocError!void {
+    out.extend_from_slice(
+        "| Verb | Kind | Arguments | What it does |\n| --- | --- | --- | --- |\n",
+    )?
+    for v in &VERBS {
+        out.extend_from_slice("| `")?
+        out.extend_from_slice(v.name)?
+        out.extend_from_slice("` | ")?
+        out.extend_from_slice(v.kind.word())?
+        out.extend_from_slice(" | ")?
+        out.extend_from_slice(v.args)?
+        out.extend_from_slice(" | ")?
+        out.extend_from_slice(v.summary)?
+        out.extend_from_slice(" |\n")?
+    }
+    Ok()
+}
+
+// Where docs/tooling.md is from the directories the tests run in: the repository's root or
+// `charmc2/`.
+const TOOLING_DOC_PATHS: [][]u8 = &["docs/tooling.md", "../docs/tooling.md"]
+
+test "the documentation's verb table is the table's" (env: &Env, alloc: Allocator) {
+    var doc = List(u8).init(alloc)
+    defer doc.deinit()
+    for path in TOOLING_DOC_PATHS {
+        if env.fs().read_into(path, &mut doc).is_ok() { break }
+    }
+    let text = doc.as_slice()
+    let open = "<!-- code-verbs -->\n"
+    let lo = mem.index_of_slice(u8, text, open) ?? return Err(testing.fail("no code-verbs marker"))
+    let rest: []u8 = text.slice(lo + open.len, text.len) ?? ""
+    let hi = mem.index_of_slice(u8, rest, "<!-- /code-verbs -->")
+        ?? return Err(testing.fail("no end marker"))
+    var table = List(u8).init(alloc)
+    defer table.deinit()
+    write_markdown(&mut table)?
+    let documented: []u8 = rest.slice(0, hi) ?? ""
+    testing.expect_eq([]u8, documented, table.as_slice())?
+}
+
+test "a verb's parameters are found by long and short name" {
+    let fix = verb_named("fix") ?? return Err(testing.fail("no fix verb"))
+    testing.expect(fix.kind == .Write)?
+    testing.expect(fix.param("e") is Some(_) and fix.param("rule") is Some(_))?
+    testing.expect(fix.param("bogus") is None)?
+    testing.expect(verb_named("frob") is None)?
+}

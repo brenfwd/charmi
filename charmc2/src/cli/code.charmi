@@ -1,0 +1,150 @@
+// cli.code: the command `charmi code VERB ...` and `charmi code mcp`.
+//
+// Exports, each imported by name (`import cli.code.run_code`): `CodeCommand`, `parse_code`,
+// `run_code`, `parses`.
+//
+// The command line's front end of `code.run`: the verb's words become its `Args` through the verb
+// table, standard input is read when an argument is `-`, and the call's output is written as it
+// came.  `charmi code` alone, `--help` or `help` print the verbs from the table; an unknown verb is
+// status 2.  `charmi code mcp` serves the verbs on standard input and output (`code.mcp`), one
+// JSON-RPC message per line, until standard input ends.
+
+import cli.args.Parsed
+import code.mcp.Server
+import code.rpc.drop_front
+import code.run.Args
+import code.run.Host
+import code.run.Output
+import code.run.USAGE
+import code.run.execute
+import code.run.parse_words
+import code.verbs.VERBS
+import code.verbs.verb_named
+import source.anchor.Anchors
+import source.files.Files
+import std.mem
+import std.testing
+import syntax.dump.parse_standalone
+
+/// What `charmi code` was asked: the words after `code`.
+pub const CodeCommand = struct {
+    pub words: [][]u8,
+}
+
+/// The `code` command `words` (the program's name and `code` first) spell.
+pub fn parse_code(words: [][]u8) Parsed {
+    Parsed.Code(CodeCommand { words: words.slice(2, words.len) ?? &[] })
+}
+
+// The version the MCP server reports.
+const SERVER_VERSION: []u8 = "0.0.0"
+// How much of standard input one read takes.
+const CHUNK: usize = 65536
+
+/// Runs `charmi code`; the exit status.
+pub fn run_code(env: &Env, command: &CodeCommand) u8 {
+    let alloc = env.allocator()
+    let first = command.words.get(0) ?? return help(env)
+    if *first == "--help" or *first == "-h" or *first == "help" { return help(env) }
+    let Some(verb) = verb_named(*first) else {
+        env.eprintln("charmi code: unknown verb `{}` (`charmi code --help` lists them)", *first)
+        return USAGE
+    }
+    var stdin = List(u8).init(alloc)
+    defer stdin.deinit()
+    if verb.name == "mcp" { return serve_mcp(env, &host_of(env, "")) }
+    if verb.name == "q" or verb.name == "apply" {
+        env.eprintln("charmi code {}: not implemented yet", verb.name)
+        return USAGE
+    }
+    var args = Args.init(alloc)
+    defer args.deinit()
+    let rest = command.words.slice(1, command.words.len) ?? &[]
+    match parse_words(verb, rest, &mut args) {
+        Ok(None) => {},
+        Ok(Some(usage)) => {
+            env.eprintln("charmi code {}: `{}` {}", verb.name, usage.word, usage.message)
+            return USAGE
+        },
+        Err(_) => return USAGE,
+    }
+    if wants_stdin(&args) and read_all(env, &mut stdin).is_err() {
+        env.eprintln("charmi code {}: cannot read standard input", verb.name)
+        return USAGE
+    }
+    let host = host_of(env, stdin.as_slice())
+    var output = Output.init(alloc)
+    defer output.deinit()
+    let status = execute(&host, verb, &args, &mut output)
+    _ = env.stdout().write_all(output.out.as_slice())
+    _ = env.stderr().write_all(output.err.as_slice())
+    status
+}
+
+// The host of a call: the working directory's files, `input` as standard input.
+fn host_of(env: &Env, input: []u8) Host {
+    Host { fs: env.fs(), alloc: env.allocator(), stdin: input, stdlib: stdlib_of(env), parses }
+}
+
+fn wants_stdin(args: &Args) bool {
+    for (_, value) in args.values.as_slice() {
+        if value == "-" { return true }
+    }
+    false
+}
+
+fn stdlib_of(env: &Env) []u8 { env.vars().get("CHARMI_STDLIB") ?? "(next to the compiler)" }
+
+fn help(env: &Env) u8 {
+    env.print("usage: charmi code VERB [ARGS...]\n\n")
+    for verb in VERBS { env.println("  {} {}\n      {}", verb.name, verb.args, verb.summary) }
+    0
+}
+
+fn read_all(env: &Env, out: &mut List(u8)) !void {
+    var input = env.stdin()
+    var buf: [CHUNK]u8 = [0u8] ** CHUNK
+    loop {
+        let n = input.read(&mut buf)?
+        if n == 0 { return Ok() }
+        out.extend_from_slice(buf.slice(0, n) ?? "")?
+    }
+}
+
+// Serves MCP: each line of standard input is a message, each answer a line of standard output.
+fn serve_mcp(env: &Env, host: &Host) u8 {
+    let server = Server.init(host, SERVER_VERSION)
+    var pending = List(u8).init(env.allocator())
+    defer pending.deinit()
+    var reply = List(u8).init(env.allocator())
+    defer reply.deinit()
+    var input = env.stdin()
+    var buf: [CHUNK]u8 = [0u8] ** CHUNK
+    loop {
+        let Ok(n) = input.read(&mut buf) else { return USAGE }
+        if n == 0 { return 0 }
+        if pending.extend_from_slice(buf.slice(0, n) ?? "").is_err() { return USAGE }
+        while mem.index_of(u8, pending.as_slice(), b'\n') is Some(end) {
+            reply.clear()
+            let line = pending.as_slice().slice(0, end) ?? ""
+            if server.handle(line, &mut reply).is_err() { return USAGE }
+            _ = env.stdout().write_all(reply.as_slice())
+            if drop_front(&mut pending, end + 1).is_err() { return USAGE }
+        }
+    }
+}
+
+/// Whether `text`, the contents of `path`, parses without a syntax error.
+pub fn parses(alloc: Allocator, path: []u8, text: []u8) bool {
+    var files = Files.init(alloc, Anchors.init(alloc))
+    defer files.deinit()
+    let Ok(file) = files.add(path, text) else { return false }
+    let Ok((tree, clean)) = parse_standalone(alloc, &files, file) else { return false }
+    tree.deinit()
+    clean
+}
+
+test "a text parses or not" (alloc: Allocator) {
+    testing.expect(parses(alloc, "a.charmi", "fn a() void {}\n"))?
+    testing.expect(not parses(alloc, "a.charmi", "fn a( void {\n"))?
+}

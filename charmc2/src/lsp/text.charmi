@@ -1,0 +1,131 @@
+// lsp.text: the protocol's positions, frames and URIs, as bytes.
+//
+// Exports, each imported by name (`import lsp.text.offset_of`): `offset_of`, `position_of`,
+// `Position`, `frame_body`, `path_of_uri`.
+//
+// The protocol counts columns in UTF-16 code units (its default position encoding); the
+// compiler counts bytes.  `offset_of` and `position_of` convert one into the other over a
+// document's text: a code point of four UTF-8 bytes is two UTF-16 units, one of fewer is one.
+// A position past the end of its line is the line's end, as the specification asks.
+//
+// Messages arrive framed by a `Content-Length` header (the base protocol); `frame_body` finds the
+// first complete one in what was read.
+
+import std.mem
+import std.str.parse
+import std.testing
+
+/// A position as the protocol writes it: a 0-based line and a UTF-16 column.
+pub const Position = struct {
+    pub line: u32,
+    pub character: u32,
+}
+
+// The first byte of a four-byte UTF-8 sequence: a code point beyond the BMP, two UTF-16 units.
+const FOUR_BYTE_LEAD: u8 = 0xF0
+// The bits that mark a UTF-8 continuation byte, and their value.
+const CONTINUATION_MASK: u8 = 0xC0
+const CONTINUATION: u8 = 0x80
+
+fn is_continuation(c: u8) bool { c & CONTINUATION_MASK == CONTINUATION }
+
+// The UTF-16 units of the code point that starts with `c`.
+fn units_of(c: u8) u32 { if c >= FOUR_BYTE_LEAD { 2 } else { 1 } }
+
+/// The byte offset of `pos` in `text`.
+pub fn offset_of(text: []u8, pos: Position) usize {
+    var at: usize = 0
+    for _ in 0..pos.line {
+        let rest = text.slice(at, text.len) ?? ""
+        let Some(end) = mem.index_of(u8, rest, b'\n') else { return text.len }
+        at += end + 1
+    }
+    var units: u32 = 0
+    while text.get(at) is Some(c) and *c != b'\n' and units < pos.character {
+        units += units_of(*c)
+        at += 1
+        while text.get(at) is Some(next) and is_continuation(*next) { at += 1 }
+    }
+    at
+}
+
+/// The position of byte `offset` of `text`.
+pub fn position_of(text: []u8, offset: usize) Position {
+    var line: u32 = 0
+    var character: u32 = 0
+    var at: usize = 0
+    while at < offset and text.get(at) is Some(c) {
+        if *c == b'\n' {
+            line += 1
+            character = 0
+        } else if not is_continuation(*c) {
+            character += units_of(*c)
+        }
+        at += 1
+    }
+    Position { line, character }
+}
+
+// The blank line that ends a message's header.
+const HEADER_END: []u8 = "\r\n\r\n"
+const DECIMAL: u32 = 10
+const HEX: u32 = 16
+// `%XX`: a percent sign and two hex digits.
+const ESCAPE_LEN: usize = 3
+
+/// The body of the first complete message in `input`: its first byte and one past its last;
+/// `None` until the header and the whole body have arrived (or when the header has no length).
+pub fn frame_body(input: []u8) ?(usize, usize) {
+    let header_end = mem.index_of_slice(u8, input, HEADER_END) ?? return None
+    let header = input.slice(0, header_end) ?? ""
+    let name = "Content-Length: "
+    let at = mem.index_of_slice(u8, header, name) ?? return None
+    let rest = header.slice(at + name.len, header.len) ?? ""
+    let digits = rest.slice(0, mem.index_of(u8, rest, b'\r') ?? rest.len) ?? ""
+    let len = parse.parse(usize, digits, DECIMAL) ?? return None
+    let lo = header_end + HEADER_END.len
+    if input.len < lo + len { return None }
+    Some((lo, lo + len))
+}
+
+/// The path a `file://` URI names, its `%XX` escapes decoded into `out`; false for another scheme.
+pub fn path_of_uri(uri: []u8, out: &mut List(u8)) AllocError!bool {
+    let Some(rest) = mem.strip_prefix(uri, "file://") else { return Ok(false) }
+    var i: usize = 0
+    while rest.get(i) is Some(c) {
+        let hex = rest.slice(i + 1, i + ESCAPE_LEN) ?? ""
+        if *c == b'%' and parse.parse(u8, hex, HEX) is Some(byte) {
+            out.push(byte)?
+            i += ESCAPE_LEN
+        } else {
+            out.push(*c)?
+            i += 1
+        }
+    }
+    Ok(true)
+}
+
+test "UTF-16 columns and byte offsets convert both ways" {
+    let text = "ab\nx\u{1F600}y\u{e9}z\n"
+    testing.expect(offset_of(text, Position { line: 1, character: 0 }) == 3)?
+    // The emoji is four bytes and two UTF-16 units.
+    testing.expect(offset_of(text, Position { line: 1, character: 3 }) == 8)?
+    testing.expect(offset_of(text, Position { line: 1, character: 5 }) == 11)?
+    testing.expect(offset_of(text, Position { line: 0, character: 99 }) == 2)?
+    let pos = position_of(text, 11)
+    testing.expect(pos.line == 1 and pos.character == 5)?
+}
+
+test "a frame is found once its header and body have arrived" {
+    testing.expect(frame_body("Content-Length: 2\r\n\r\n{") is None)?
+    let (lo, hi) = frame_body("Content-Length: 2\r\n\r\n{}extra")
+        ?? return Err(testing.fail("no frame"))
+    testing.expect(lo == 21 and hi == 23)?
+}
+
+test "a file URI names a path with its escapes decoded" (alloc: Allocator) {
+    defer var path = List(u8).init(alloc)
+    testing.expect(path_of_uri("file:///home/a%20b/x.charmi", &mut path)?)?
+    testing.expect_eq([]u8, "/home/a b/x.charmi", path.as_slice())?
+    testing.expect(not path_of_uri("untitled:Untitled-1", &mut path)?)?
+}
