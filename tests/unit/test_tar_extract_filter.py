@@ -12,7 +12,7 @@ import os
 import unittest
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-# The Python of the tooling; charmc/ and the vendored trees hold none of ours.
+# The Python of the tooling; charmi/ and the vendored trees hold none of ours.
 SCANNED = ("tools", "bootstrap", "tests")
 SKIPPED_DIRS = {"__pycache__", ".venv", "node_modules"}
 

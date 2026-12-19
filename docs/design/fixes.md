@@ -1,7 +1,7 @@
 # Fixes and `charmi code fix`
 
-Code: `charmc/src/lsp/actions.charmi` (compiler fixes), `charmc/src/tools/fix/typed.charmi` (typed rewrites of fmt
-plugin rules), `charmc/src/build/events.charmi` (`--error-format=json`).
+Code: `compiler/src/lsp/` (compiler fixes), `compiler/src/lint/rewrite.charmi` (typed rewrites of fmt
+plugin rules), `compiler/src/driver/` (`--error-format=json`).
 
 ## The rule
 

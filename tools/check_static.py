@@ -3,7 +3,7 @@
 Linux (ELF): no program interpreter and no ``DT_NEEDED`` entry (``readelf -ld``).  macOS (Mach-O):
 the only dylib is libSystem (``otool -L``), the one library macOS supports linking.
 
-    uv run python tools/check_static.py build/bin/charmc ...
+    uv run python tools/check_static.py build/bin/charmi ...
 """
 
 from __future__ import annotations

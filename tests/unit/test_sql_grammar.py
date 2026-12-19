@@ -1,5 +1,5 @@
 """std/db/sql/sqlite/grammar.charmi is SQLite's own grammar, current with the vendored sources (third_party/deps.toml
-`sqlite-grammar`), and the language server's SQL function list is the dialect's table (tools/sql_grammar.py)."""
+`sqlite-grammar`), and the editor's SQL function list is the dialect's table (tools/sql_grammar.py)."""
 
 from __future__ import annotations
 
@@ -43,22 +43,22 @@ class SqlGrammarTest(unittest.TestCase):
         self.assertNotIn('kw("WITHIN"', text)  # SQLITE_ENABLE_ORDERED_SET_AGGREGATES is off
         self.assertIn('rule("cmd", "with DELETE FROM xfullname indexed_opt where_opt_ret", "")', text)
 
-    def test_every_function_reaches_the_language_server(self) -> None:
-        rows = sql_grammar.lsp_functions(sql_grammar.read_functions())
+    def test_every_function_is_listed(self) -> None:
+        rows = sql_grammar.sql_functions(sql_grammar.read_functions())
         names = [n for n, _ in rows]
         self.assertEqual(len(names), len(set(names)), "a function is listed twice")
         for name in ("sqrt", "jsonb_set", "string_agg", "row_number", "unixepoch", "iif"):
             self.assertIn(name, names)
 
-    def test_every_operator_and_keyword_reaches_the_language_server(self) -> None:
-        ops = sql_grammar.lsp_operators(sql_grammar.read_operators())
+    def test_every_operator_and_keyword_is_listed(self) -> None:
+        ops = sql_grammar.sql_operators(sql_grammar.read_operators())
         spellings = [s for s, _ in ops]
         self.assertEqual(len(spellings), len(set(spellings)), "an operator is listed twice")
         for op in ("||", "->", "->>", "IS DISTINCT FROM", "BETWEEN", "LIKE"):
             self.assertIn(op, spellings)
-        lsp_text = sql_grammar.outputs()[sql_grammar.LSP]
-        for kw in ('"WINDOW"', '"OVER"', '"PARTITION"', '"RETURNING"', '"MATERIALIZED"'):
-            self.assertIn(kw, lsp_text)
+        keywords = [k.word for k in sql_grammar.generate_parts()[0]]
+        for kw in ("WINDOW", "OVER", "PARTITION", "RETURNING", "MATERIALIZED"):
+            self.assertIn(kw, keywords)
 
 
 if __name__ == "__main__":

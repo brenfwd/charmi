@@ -19,11 +19,8 @@ from collections import deque
 from dataclasses import dataclass, field
 
 DEFAULT_BASE = "rewrite@origin"
-# `charmi test FILE...` links one executable per file, each compiling that module's whole import closure (measured
-# 2026-12-19: 3 cli/lsp modules took 408 s, about 2 min each), while the whole package is one executable whose build
-# takes about 15 min (its uncached run of every test passed 30 min).  Up to this many modules run file by file;
-# more build the whole package once and run only the selected modules' tests (`--filter "MODULE: "`).
-PER_FILE_MAX = 6
+# The selected modules run as the fewest `charmi test` targets (xcli/compiler.py test_targets): a directory when
+# all of its own test modules are selected, else each file.
 PACKAGE_DIR = "compiler"
 SOURCE_DIR = "compiler/src"
 STD_DIR = "std"
@@ -153,11 +150,6 @@ def changed_files(root: str, base: str) -> list[str]:
     if done.returncode:
         raise SystemExit(f"x test --affected: {' '.join(argv)} failed:\n{done.stderr.strip()}")
     return sorted({line.strip() for line in done.stdout.splitlines() if line.strip()})
-
-
-def module_filter(test: str) -> str:
-    """The `charmi test --filter` text that matches exactly the tests of module file `test` (`MODULE: name`)."""
-    return os.path.relpath(test, SOURCE_DIR)[: -len(".charmi")].replace(os.sep, ".") + ": "
 
 
 def report(selection: Selection, changed: list[str], total: int) -> list[str]:

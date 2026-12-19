@@ -56,8 +56,8 @@ Structs, integers, floats, `bool` and references print as they are.  An optional
 `charmi lldb --print-init` prints the one command that loads the printers (`command script import
 .../charmi_lldb.py`); put it in `~/.lldbinit` or in the `initCommands` of a CodeLLDB or lldb-dap launch
 configuration.  `charmi gdb --print-init` prints the `source .../charmi_gdb.py` line for `~/.gdbinit`.  The
-scripts are written to `~/.cache/charmi/debugger/` (`$XDG_CACHE_HOME/charmi/debugger/`) by the charmc that prints
-the line; run it again after upgrading charmc.
+scripts are written to `~/.cache/charmi/debugger/` (`$XDG_CACHE_HOME/charmi/debugger/`) by the charmi that prints
+the line; run it again after upgrading charmi.
 
 ## macOS
 

@@ -11,7 +11,7 @@ import sys
 from collections.abc import Callable
 
 import xcore
-from xcore import clean_room, lang, project as projects
+from xcore import lang, project as projects
 
 MD_HEADING = re.compile(r"^(?P<hashes>#{1,6}) +(?P<title>.+?)\s*$")
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
@@ -56,7 +56,6 @@ class Entry:
 
 
 def read_lines(path: str) -> list[str]:
-    clean_room.guard_file(path, ROOT)
     with open(path, encoding="utf-8", errors="replace") as f:
         return f.read().split("\n")
 
@@ -70,7 +69,6 @@ def find_file(path: str) -> str | None:
     for cand in (path, os.path.join(ROOT, path), os.path.join(ROOT, doc_dir(), path + ".md"),
                  os.path.join(ROOT, doc_dir(), path)):
         if os.path.isfile(cand):
-            clean_room.guard_file(cand, ROOT)
             return cand
     return None
 
@@ -84,7 +82,7 @@ def closest_files(path: str) -> list[str]:
     """Up to MAX_SUGGESTIONS tracked files whose path, then whose basename, is closest to `path`."""
     import difflib
 
-    tracked = clean_room.allowed(git("ls-files", cwd=ROOT).split("\n"), ROOT)
+    tracked = git("ls-files", cwd=ROOT).split("\n")
     by_name: dict[str, list[str]] = {}
     for f in tracked:
         by_name.setdefault(os.path.basename(f), []).append(f)
@@ -244,7 +242,6 @@ def print_range(path: str, lines: list[str], start: int, end: int, limit: int, c
 def revision_file(rev: str, repo_path: str, tmp: str) -> str:
     """`repo_path` as of `rev` written under the folder `tmp` (same relative name, so declarations are found the same
     way) and its path there.  A file or revision git does not know is an exit with a message."""
-    clean_room.guard_file(repo_path, ROOT)
     shown = subprocess.run(["git", "show", f"{rev}:{repo_path}"], cwd=ROOT, capture_output=True, text=True, check=False)
     if shown.returncode:
         sys.exit(f"x: no `{repo_path}` at `{rev}` ({shown.stderr.strip().splitlines()[-1] if shown.stderr.strip() else 'git show failed'})")
@@ -255,20 +252,8 @@ def revision_file(rev: str, repo_path: str, tmp: str) -> str:
     return copy
 
 
-SEARCHING_GIT = ("grep", "diff", "ls-files")  # the git commands that list file contents or names
-
-
-def guard_specs(specs: list[str], root: str | None = None) -> list[str]:
-    """The pathspecs of a git search, with a clean room's forbidden paths excluded (xcore.clean_room)."""
-    return clean_room.guard_pathspecs(specs, root or ROOT)
-
-
 def git(*argv: str, cwd: str | None = None) -> str:
-    args = list(argv)
-    if "--" in args and any(a in SEARCHING_GIT for a in args[:args.index("--")]):
-        cut = args.index("--") + 1
-        args[cut:] = guard_specs(args[cut:])
-    return subprocess.run(["git", *args], cwd=cwd or os.getcwd(), capture_output=True, text=True,
+    return subprocess.run(["git", *argv], cwd=cwd or os.getcwd(), capture_output=True, text=True,
                           check=False).stdout.strip("\n")
 
 

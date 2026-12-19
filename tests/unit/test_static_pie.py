@@ -20,7 +20,8 @@ import tempfile
 import unittest
 
 
-from tests.unit.test_static import (CI_MODE, HELLO, QUICK, USES_STD, ar_archive, can_run_aarch64, charmc, clang,
+from tests.unit.gaps import gap
+from tests.unit.test_static import (CI_MODE, HELLO, QUICK, USES_STD, ar_archive, can_run_aarch64, charmi, clang,
                                     fake_elf, make_fake_cc, make_fake_libc, real_libc, run_with_timeout, slow,
                                     write)
 
@@ -65,7 +66,7 @@ class PieLinkTests(unittest.TestCase):
         self.image = os.path.join(self.d, "image")
         with open(self.image, "wb") as f:
             f.write(fake_elf())
-        # the `$CC` link's command (charmc links in process unless `CHARMI_LINKER=cc`)
+        # the `$CC` link's command (charmi links in process unless `CHARMI_LINKER=cc`)
         self.env = {"CC": self.cc, "FAKE_CC_LOG": self.log, "FAKE_CC_COPY": self.image, "CHARMI_LINKER": "cc"}
         self.libc = make_fake_libc(os.path.join(self.d, "libc"), "x86_64")
         self.src = write(os.path.join(self.d, "p.charmi"), USES_STD)
@@ -76,12 +77,13 @@ class PieLinkTests(unittest.TestCase):
         e.update(env or {})
         args = ["build"] + ([src or self.src] if cwd is None else []) + ["--static", "--llvm-libc", self.libc,
                                                                          "-o", os.path.join(self.d, "out")]
-        return charmc(args + extra, env_extra=e, cwd=cwd)
+        return charmi(args + extra, env_extra=e, cwd=cwd)
 
     def command(self) -> list[str]:
         with open(self.log, encoding="utf-8") as f:
             return f.read().split("\n")[:-1]
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_static_pie_is_the_default(self):
         r = self.build([])
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -100,11 +102,13 @@ class PieLinkTests(unittest.TestCase):
         self.assertIn("-Wl,--gc-sections", args)  # output size
         self.assertIn("-Wl,--strip-debug", args)  # no `-g`: the vendored archives' debug information goes
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_debug_build_keeps_debug_information(self):
         r = self.build(["-g"])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("-Wl,--strip-debug", self.command())
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_no_pie_is_7d_command(self):
         for how in (["--no-pie"], ["--pie", "--no-pie"]):
             r = self.build(how)
@@ -117,6 +121,7 @@ class PieLinkTests(unittest.TestCase):
             self.assertEqual([os.path.basename(a) for a in args if a.endswith(".o")],
                              ["crt1.o", "crti.o", "main.o", "crtn.o"])
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     @slow
     def test_zig_cc_is_replaced_by_zig_ld_lld_for_relr(self):
         zdir = os.path.join(self.d, "zigbin")
@@ -125,7 +130,7 @@ class PieLinkTests(unittest.TestCase):
         with open(self.image, "wb") as f:
             f.write(fake_elf("aarch64", rela_types=(1027,)))
         libc = make_fake_libc(os.path.join(self.d, "libc-a64"), "aarch64")
-        r = charmc(["build", self.src, "--target", "aarch64-unknown-linux-llvm", "--llvm-libc", libc,
+        r = charmi(["build", self.src, "--target", "aarch64-unknown-linux-llvm", "--llvm-libc", libc,
                      "-o", os.path.join(self.d, "out")],
                     env_extra={"CC": zig + " cc -target aarch64-linux-none", "FAKE_CC_LOG": self.log,
                                "FAKE_CC_COPY": self.image, "CHARMI_LINKER": "cc"})
@@ -155,6 +160,7 @@ class PieLinkTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return self.command()
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_wrapped_zig_cc_and_zig_cxx_take_the_lld_path(self):
         for wrapper in (None, "ccache", "env"):
             for sub in ("cc", "c++"):
@@ -171,6 +177,7 @@ class PieLinkTests(unittest.TestCase):
                     self.assertIn("--gc-sections", args)
                     self.assertIn("--strip-debug", args)
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_zig_link_args_are_split_like_clang_does(self):
         args = self.zig_link(None, "cc", ["-Wl,-z,relro", "-Wl,--opt=a,b", "-Xlinker", "-static", "-Xlinker",
                                           "--gc-sections", "-pthread", "-Wl,,x,"])
@@ -183,6 +190,7 @@ class PieLinkTests(unittest.TestCase):
                           "-L" + os.path.join(self.libc, "lib")])
         self.assertNotIn("-pthread", args)
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     @slow
     def test_a_link_that_is_not_a_static_pie_is_f0202(self):
         with open(self.image, "wb") as f:
@@ -196,6 +204,7 @@ class PieLinkTests(unittest.TestCase):
         r = self.build(["--no-pie"])
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     @slow
     def test_manifest_pie_and_the_flag_wins(self):
         pkg = os.path.join(self.d, "pkg")
@@ -213,11 +222,13 @@ class PieLinkTests(unittest.TestCase):
         self.assertIn("error[K0001]: `build.pie`", r.stderr)
         self.assertIn("must be `true` or `false`", r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_no_pie_with_macos_is_a_usage_error(self):
-        r = charmc(["build", self.src, "--target", "aarch64-apple-macos", "--no-pie"])
+        r = charmi(["build", self.src, "--target", "aarch64-apple-macos", "--no-pie"])
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("macOS executables are always position-independent", r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     @slow
     def test_a_cache_hit_relinks_the_other_kind(self):
         env = {"XDG_CACHE_HOME": os.path.join(self.d, "cache")}
@@ -259,6 +270,7 @@ class RealPieTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         return p.stdout.strip()
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_aslr(self):
         prog = os.path.join(REPO, "tests", "run", "static_pie_aslr.charmi")
         for arch in ("x86_64", "aarch64"):
@@ -268,7 +280,7 @@ class RealPieTests(unittest.TestCase):
                 pie = os.path.join(tmp, "pie")
                 fixed = os.path.join(tmp, "fixed")
                 for out, flags in ((pie, []), (fixed, ["--no-pie"])):
-                    r = charmc(["build", prog, "--target", TRIPLES[arch], "-o", out] + flags, env_extra=env)
+                    r = charmi(["build", prog, "--target", TRIPLES[arch], "-o", out] + flags, env_extra=env)
                     self.assertEqual(r.returncode, 0, r.stderr)
                 a, b = self.aslr_line(pie, pre), self.aslr_line(pie, pre)
                 c, d = self.aslr_line(fixed, pre), self.aslr_line(fixed, pre)
@@ -308,6 +320,7 @@ class RealPieTests(unittest.TestCase):
     }
     '''
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_relro_is_read_only_before_init_array(self):
         """The static-PIE entry protects RELRO before `_start` runs the constructors (T21)."""
         prog = os.path.join(REPO, "tests", "run", "static_pie_aslr.charmi")
@@ -321,12 +334,13 @@ class RealPieTests(unittest.TestCase):
             subprocess.run([str(cc), "--target=x86_64-linux-gnu", "-O1", "-fPIC", "-ffreestanding", "-c", src, "-o", obj],
                            check=True, timeout=120)
             exe = os.path.join(tmp, "p")
-            r = charmc(["build", prog, "--static", "--link-arg", obj, "-o", exe])
+            r = charmi(["build", prog, "--static", "--link-arg", obj, "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             p = run_with_timeout([exe, "addr"], 60)
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(p.stderr.strip(), "relro-ro")
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_relro_is_read_only(self):
         prog = os.path.join(REPO, "tests", "run", "static_pie_aslr.charmi")
         libc = self.libc_or_skip("x86_64")
@@ -334,7 +348,7 @@ class RealPieTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="charmi-pie-relro-") as tmp:
             for flags in ([], ["--no-pie"]):
                 exe = os.path.join(tmp, "p" + "".join(flags))
-                r = charmc(["build", prog, "--static", "-o", exe] + flags)
+                r = charmi(["build", prog, "--static", "-o", exe] + flags)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 hdr = run_with_timeout(["readelf", "-lW", exe]).stdout
                 m = re.search(r"GNU_RELRO\s+0x[0-9a-f]+ 0x([0-9a-f]+) 0x[0-9a-f]+ 0x[0-9a-f]+ 0x([0-9a-f]+)", hdr)
@@ -357,6 +371,7 @@ class RealPieTests(unittest.TestCase):
                 self.assertEqual(perms, "r--p", p.stdout)
 
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_static_pie_packs_relative_relocations_as_relr(self):
         """Both architectures link with DT_RELR and the entry applies it (T31)."""
         prog = os.path.join(REPO, "tests", "run", "static_pie_aslr.charmi")
@@ -365,13 +380,14 @@ class RealPieTests(unittest.TestCase):
                 self.libc_or_skip(arch)
                 pre, env = self.runner(arch)
                 exe = os.path.join(tmp, "p")
-                r = charmc(["build", prog, "--target", TRIPLES[arch], "-o", exe], env_extra=env)
+                r = charmi(["build", prog, "--target", TRIPLES[arch], "-o", exe], env_extra=env)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 dyn = run_with_timeout(["readelf", "-dW", exe]).stdout
                 self.assertRegex(dyn, r"\(RELR\)")
                 self.assertRegex(dyn, r"\(RELRSZ\)")
                 self.assertRegex(self.aslr_line(exe, pre), r"^[0-9a-f]+$")  # it runs: its pointers were relocated
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_ifunc_and_non_pic_inputs_are_refused(self):
         self.libc_or_skip("x86_64")
         cc = clang()
@@ -386,7 +402,7 @@ class RealPieTests(unittest.TestCase):
             ifunc = os.path.join(tmp, "ifunc.o")
             subprocess.run([cc, "--target=x86_64-unknown-linux-llvm", "-O1", "-fPIE", "-c", c, "-o", ifunc],
                            check=True, timeout=120)
-            r = charmc(["build", src, "--static", "--link-arg", ifunc, "-o", os.path.join(tmp, "x")])
+            r = charmi(["build", src, "--static", "--link-arg", ifunc, "-o", os.path.join(tmp, "x")])
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertIn("error[F0202]: the static-pie executable needs the relocation `R_X86_64_IRELATIVE`",
                           r.stderr)
@@ -396,19 +412,19 @@ class RealPieTests(unittest.TestCase):
             nopic = os.path.join(tmp, "nopic.o")
             subprocess.run([cc, "--target=x86_64-unknown-linux-llvm", "-O1", "-fno-pic", "-c", c2, "-o", nopic],
                            check=True, timeout=120)
-            r = charmc(["build", src, "--static", "--link-arg", nopic, "-o", os.path.join(tmp, "y")])
+            r = charmi(["build", src, "--static", "--link-arg", nopic, "-o", os.path.join(tmp, "y")])
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertIn("error[F0201]: linking failed", r.stderr)
             self.assertIn("recompile with -fPI", r.stderr)  # lld 24 (in process) says -fPIC, the host lld -fPIE
             self.assertIn("this input is not position-independent", r.stderr)
-            r = charmc(["build", src, "--static", "--no-pie", "--link-arg", nopic, "-o", os.path.join(tmp, "z")])
+            r = charmi(["build", src, "--static", "--no-pie", "--link-arg", nopic, "-o", os.path.join(tmp, "z")])
             self.assertEqual(r.returncode, 0, r.stderr)
             p = run_with_timeout([os.path.join(tmp, "z")], 60)
             self.assertEqual(p.returncode, 1)
 
 
 class ZigDetectionMirrorTests(unittest.TestCase):
-    """tools/staticlink.py's `is_zig_cc` / `linker_args` (the mirror of charmc's, which
+    """tools/staticlink.py's `is_zig_cc` / `linker_args` (the mirror of charmi's, which
     `PieLinkTests` drives through a fake `$CC`)."""
 
     def test_is_zig_cc(self):

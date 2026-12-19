@@ -1,7 +1,7 @@
 """Layering of compiler/src (PLAN.md section 1), checked from the import lines alone: no compiler needed.
 
 The rule is the table `layers.tsv`: a file may import its own directory, `std`, and the directories its directory
-lists.  Any other import, an import of `charmc`, a directory the table does not list, and a cycle in the table are
+lists.  Any other import, a directory the table does not list, and a cycle in the table are
 failures.  `src/main.charmi` may import only `cli`.
 
 Run: `python3 compiler/tests/layers.py` (or `./x lint`).
@@ -15,8 +15,8 @@ import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CHARMC2 = os.path.dirname(HERE)
-SRC = os.path.join(CHARMC2, "src")
+PACKAGE = os.path.dirname(HERE)
+SRC = os.path.join(PACKAGE, "src")
 TABLE_FILE = os.path.join(HERE, "layers.tsv")
 
 IMPORT = re.compile(r"^\s*(?:pub\s+)?import\s+(\S+)", re.MULTILINE)
@@ -117,8 +117,6 @@ def import_problem(table: Table, directory: str, allowed: frozenset[str], target
         return "a relative path that leaves the source root"
     if parts[0] == EXTERNAL:
         return ""
-    if parts[0] == "charmc":
-        return "charmi never imports the previous compiler"
     imported = owner(table, parts)
     if imported is None:
         return f"{parts[0]}/ is not a directory of layers.tsv"
@@ -181,10 +179,6 @@ class Detection(unittest.TestCase):
 
     def test_a_relative_import_is_checked_too(self) -> None:
         self.assertEqual(len(self.check({"base/a.charmi": "import ../cli/main\n"})), 1)
-
-    def test_the_previous_compiler_fails(self) -> None:
-        got = self.check({"base/a.charmi": "import charmc.codes\n"})
-        self.assertIn("previous compiler", got[0])
 
     def test_an_unlisted_directory_fails(self) -> None:
         self.assertEqual(len(self.check({"base/a.charmi": "import mystery.x\n"})), 1)

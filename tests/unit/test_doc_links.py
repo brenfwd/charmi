@@ -1,4 +1,4 @@
-"""Links into the split docs (docs/spec/, docs/internals/, docs/std/) resolve: Markdown links in tracked .md files to
+"""Links into the split docs (docs/spec/, docs/std/) resolve: Markdown links in tracked .md files to
 an existing file (and an existing anchor), and `docs/NAME/FILE.md "Heading"` mentions anywhere in tracked text to an
 existing file that has the heading.  Links out of the split chapters resolve too."""
 import os
@@ -7,9 +7,9 @@ import subprocess
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SPLIT = ("spec", "internals", "std")
+SPLIT = ("spec", "std")
 LINK = re.compile(r"\]\(([^)\s]+)\)")
-MENTION = re.compile(r"(?<![\w.-])docs/(?:spec|internals|std)/[\w.-]+\.md(?:[ \t]+\\?\"([^\"\n]+?)\\?\")?")
+MENTION = re.compile(r"(?<![\w.-])docs/(?:spec|std)/[\w.-]+\.md(?:[ \t]+\\?\"([^\"\n]+?)\\?\")?")
 FENCE = re.compile(r"^\s*(```+|~~~+)")
 HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$")
 IGNORED = ("compiler/inventory/",  # inventories cite sources in shorthand

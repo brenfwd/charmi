@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Claude Code hook (Bash, PreToolUse and PostToolUse): raw shell where `./x` does the job.
 
-PreToolUse refuses the one raw command that cannot work: a hand-run `charmi test` on a charmc source file fails to
-link LLVM (it looks like "cannot link"); `./x q test charmc/src/X.charmi` links it.
+PreToolUse refuses the one raw command that cannot work: a hand-run `charmi test` on a compiler source file fails to
+link LLVM (it looks like "cannot link"); `./x q test compiler/src/X.charmi` links it.
 
 PostToolUse gives advice, never a refusal, with the exact replacement where it can be built, for the habits the
 transcript reviews kept finding after the `./x` tools existed:
@@ -37,15 +37,15 @@ QUIET_CALLS = 12
 MARKER = re.compile(r"#\s*x-ok:\s*(\S.*)")
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2\b", re.DOTALL)
 QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
-COMPILER = r"(?:\S*/)?(?:charmc|charmi)\b|\"?\$\{?(?:CC|C|CHARMC|STAGE1|cc)\}?\"?"
-HAND_TEST = re.compile(rf"(?:^|[;&|(]|\s)(?:{COMPILER})\s+test\s+(?P<file>\S*charmc/src/\S+\.charmi)")
+COMPILER = r"(?:\S*/)?charmi\b|\"?\$\{?(?:CC|C|CHARMI|cc)\}?\"?"
+HAND_TEST = re.compile(rf"(?:^|[;&|(]|\s)(?:{COMPILER})\s+test\s+(?P<file>\S*compiler/src/\S+\.charmi)")
 HAND_COMPILER = re.compile(
-    rf"systemd-run\b[^\n;|]*--\s+\S*(?:charmc|charmi)\b|(?:^|[;&|(]|\s)(?:{COMPILER})\s+(?:run|check|build)\s+\S")
+    rf"systemd-run\b[^\n;|]*--\s+\S*charmi\b|(?:^|[;&|(]|\s)(?:{COMPILER})\s+(?:run|check|build)\s+\S")
 SED_RANGE = re.compile(r"\bsed\s+-n\s+['\"]?(?P<a>\d+),(?P<b>\d+)p['\"]?\s+(?P<file>[^\s;&|]+)")
 GREP = re.compile(r"(?:^|[;&(]|&&|\|\|)\s*(?:git\s+grep|grep|rg)\s+(?P<rest>[^|;&\n]*)")
 GREP_ON_PIPE = re.compile(r"\|\s*(?:git\s+grep|grep|rg)\b")
 READ_DOC = re.compile(r"(?:^|[;&|(]|\s)(?:cat|head|tail)\s+(?:-\S+\s+)*(?P<file>\S*(?:docs/[\w./-]+\.md|CLAUDE\.md))")
-SOURCE_DIRS = re.compile(r"(?:^|\s|/)(?:charmc|std|tests|tools|examples|docs)(?:/|\s|$)")
+SOURCE_DIRS = re.compile(r"(?:^|\s|/)(?:compiler|std|tests|tools|examples|docs)(?:/|\s|$)")
 
 
 base_directory = hook_common.base_directory
@@ -76,7 +76,7 @@ def refusal(command: str) -> str:
     if not m or re.search(r"\./x\s+(?:q\s+)?(?:-t\s+\d+\s+)?test\b", code[: m.end()]):
         return ""
     file = m.group("file").strip("'\"")
-    file = file[file.index("charmc/src/"):]
+    file = file[file.index("compiler/src/"):]
     return (f"A hand-run `charmi test {file}` cannot link LLVM; this is not a build problem. Run "
             f"`./x q test {file}` (it links for you). Other files' test blocks: `./x q test std.NAME`.")
 

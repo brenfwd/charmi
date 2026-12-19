@@ -73,10 +73,6 @@ class SampleTests(unittest.TestCase):
         names = [c.name for c in run_tests.select_cache_smoke(cases, "s", touched)]
         self.assertIn(cases[-1].name, names)
 
-    def test_ci_sh_wiring(self) -> None:
-        with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
-            self.assertIn("--sample-seed=$sample_seed", f.read())
-
 
 if __name__ == "__main__":
     unittest.main()

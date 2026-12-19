@@ -5,7 +5,7 @@
 
 Per file it reports:
 
-* a diagnostic code (`T0905`) that charmc/src/codes.charmi does not define;
+* a diagnostic code (`T0905`) that compiler/src/diag/codes.charmi does not define;
 * a repository path (`std/fs.charmi`, `tests/run/x.charmi`) that does not exist;
 * a `std.a.b.Name` path that names no module of std/, or no item of the module it names;
 * project-internal references that a public document does not carry: decision numbers and names, planning
@@ -18,7 +18,7 @@ The exit status is 1 when anything is found.  tests/unit/test_docs_drift.py runs
 name something that was renamed or removed without the test saying so.
 
 A path or name that is a pattern is not checked: one with a placeholder (`std/NAME.charmi`, `tests/run/<name>.charmi`,
-`charmc/src/DIR/X.charmi`) or a glob.  ALLOWED lists the few exact texts that only look like findings.
+`compiler/src/DIR/X.charmi`) or a glob.  ALLOWED lists the few exact texts that only look like findings.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Directories whose paths the docs name.  build/ and target/ are outputs, so they are not here.
-TOP = ("charmc/", "std/", "tests/", "tools/", "examples/", "docs/", "pkg/", "bootstrap/", "editors/", "third_party/",
+TOP = ("compiler/", "std/", "tests/", "tools/", "examples/", "docs/", "pkg/", "bootstrap/", "editors/", "third_party/",
        "specs/", ".agents/", ".claude/", ".xcli/", ".github/")
 PATH = re.compile(r"(?<![\w/.~-])((?:" + "|".join(re.escape(t) for t in TOP) + r")[\w./*<>{},-]*[\w/*])")
 PLACEHOLDER = re.compile(r"[*<>{}]|(?:^|[/._-])[A-Z][A-Z0-9]*(?=$|[/._-])|\.\.\.")
@@ -58,7 +58,6 @@ ANY_INTERNAL = re.compile("|".join("(?:" + p.pattern + ")" for _, p in INTERNAL)
 # Exact texts that only look like findings: (file, text).
 ALLOWED = {
     ("docs/bootstrap.md", "bootstrap/charmc.wasm.gz"),  # where a locally built seed is written (gitignored)
-    (".agents/skills/charmi-seed/SKILL.md", "bootstrap/charmc.wasm.gz"),
     ("docs/by-example/44-packages.md", "pkg/z"),  # a directory of someone else's repository, in a `--subdir` example
 }
 
@@ -66,15 +65,13 @@ ALLOWED = {
 ALLOWED_FILES = {
     "tools/doc_drift.py",
     "tests/unit/test_docs_drift.py",
-    "tools/ratchet.py",  # counts the history wording that remains; its baseline and tests name it
-    "tools/ratchet.json",
-    "tests/unit/test_ratchet.py",
+    "tools/cutover.py",  # names the paths the cutover deletes
 }
 # Not source: vendored code, locks, the seed.
 NOT_SCANNED = ("third_party/", "editors/vscode/node_modules/", "bootstrap/charmc.wasm", "uv.lock")
 
 
-# Inventories that cite sources in shorthand (`07:35`, `charmc/test_x.py` for a file under tests/): only the
+# Inventories that cite sources in shorthand (`07:35`, `charmi/test_x.py` for a file under tests/): only the
 # internal-reference check applies to them.
 SHORTHAND_CITATIONS = ("compiler/inventory/",)
 
@@ -119,8 +116,8 @@ def internal_findings(path: str) -> list[tuple[int, str, str]]:
 
 
 def known_codes() -> set[str]:
-    with open(os.path.join(ROOT, "charmc", "src", "codes.charmi"), encoding="utf-8") as f:
-        return set(re.findall(r'"([A-Z][0-9]{4})", *"[a-z0-9-]+"', f.read()))
+    with open(os.path.join(ROOT, "compiler", "src", "diag", "codes.charmi"), encoding="utf-8") as f:
+        return set(re.findall(r'text: "([A-Z][0-9]{4})"', f.read()))
 
 
 def path_exists(doc: str, path: str) -> bool:

@@ -11,7 +11,7 @@ import sys
 from xcli.common import ROOT
 
 DEFAULT_MEMORY_MAX = "8G"
-# `CHARMI_MEMORY_MAX` raises the cap for one command, only for full-LTO links of charmc or clang (about 9-12 GB;
+# `CHARMI_MEMORY_MAX` raises the cap for one command, only for full-LTO links of charmi or clang (about 9-12 GB;
 # the user approved it on 2026-11-19): `CHARMI_MEMORY_MAX=14G ./x ...`.  Higher values are refused.
 MEMORY_MAX_CHOICES = ("8G", "10G", "12G", "14G")
 

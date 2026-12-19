@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 PROGRAM = """\
@@ -83,6 +84,7 @@ class CtCodegenTests(unittest.TestCase):
     ir = ""
     dump = ""
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     @classmethod
     def setUpClass(cls) -> None:
         with tempfile.TemporaryDirectory(prefix="charmi-ct-") as tmp:
@@ -131,6 +133,7 @@ pub fn main() i32 { 0 }
 
 
 class WideBarrierTests(unittest.TestCase):
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_a_128_bit_barrier_builds_for_wasm32(self) -> None:
         # wasm32 has no 128-bit register for the `asm` operand: the barrier passes two halves.
         with tempfile.TemporaryDirectory(prefix="charmi-ct-") as tmp:

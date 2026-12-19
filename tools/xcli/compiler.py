@@ -1,12 +1,15 @@
-"""./x next: the new compiler's package (compiler/): check, build, test, corpus and its own lint.
+"""./x check | build | test | corpus | lint | fmt (and gate, selfhost, selfbuild, land: compiler_gate,
+compiler_land): the compiler's package, compiler/.
 
-The package's binary, build/bin/charmi, is built by stage 0 (xcli/stage0.py: the pinned prebuilt `charmi`, else the
-old compiler); `check` and `test` use that binary, this tree's compiler, so no other compiler judges the package.  `corpus` runs tests/run_tests.py with that binary and counts a
-case as not yet supported when the compiler says so (`charmc: not implemented: WHAT`, exit status 70: compiler/PLAN.md
-section 1) or does not exist, as a failure for any other wrong result.  Results are kept in build/compiler/corpus.json so
-the next run can name the cases that started or stopped passing; build/corpus/last.log keeps the last run per case,
-and `--diff OLDLOG` names the cases that fail or pass now against such a log.  build/compiler/corpus.jsonl keeps the
-reason of every case that did not pass (compiler_reasons); `corpus --reasons [-n TOP]` prints their histogram.  `gate` and `selfhost` are in compiler_gate."""
+`build` makes build/bin/charmi with stage 0 (xcli/stage0.py: the pinned prebuilt `charmi`, else the bootstrap
+chain's).  `check`, `test`, `fmt` and `corpus` judge the tree with that binary, this tree's own compiler, made current
+first, so no other compiler judges the package.  `corpus` runs
+tests/run_tests.py with that binary and counts a case as not yet supported when the compiler says so
+(`charmi: not implemented: WHAT`, exit status 70: compiler/PLAN.md section 1), as a failure for any other wrong
+result.  Results are kept in build/compiler/corpus.json so the next run can name the cases that started or stopped
+passing; build/corpus/last.log keeps the last run per case, and `--diff OLDLOG` names the cases that fail or pass now
+against such a log.  build/compiler/corpus.jsonl keeps the reason of every case that did not pass (compiler_reasons);
+`corpus --reasons [-n TOP]` prints their histogram."""
 
 from __future__ import annotations
 
@@ -17,28 +20,31 @@ import shlex
 import subprocess
 import sys
 
-from xcli.build import llvm_lld_words
+from xcli.build import llvm_lld_words, unittest_arguments
 from xcli import compiler_affected, compiler_gate, compiler_land, compiler_reasons, compiler_smoke, stage0
 from xcli.common import ROOT
 
 PACKAGE = os.path.join(ROOT, "compiler")
 SOURCES = os.path.join(PACKAGE, "src")
-OUT_DIR = os.path.join(ROOT, "build", "next")
-BINARY = os.path.join(OUT_DIR, "charmc")
+OUT_DIR = os.path.join(ROOT, "build", "compiler")  # what the commands keep between runs
+BINARY = os.path.join(ROOT, "build", "bin", "charmi")
 RESULTS = os.path.join(OUT_DIR, "corpus.json")
-CHECKS = ("layers.py", "clean.py", "foundations.py", "sizes.py", "workarounds.py", "tables.py", "fallbacks.py", "patterns.py", "encodings.py", "testonly.py", "pinned_deps.py", "exports_header.py", "pub_doc.py",
+CHECKS = ("layers.py", "foundations.py", "sizes.py", "workarounds.py", "tables.py", "fallbacks.py", "patterns.py", "encodings.py", "testonly.py", "pinned_deps.py", "exports_header.py", "pub_doc.py",
           "stub_rows.py", "module_state.py", "no_catch_all.py", "cli_flags.py", "diag_codes.py")
 SOURCE_CHECKS = ("clones.py", "magic_numbers.py")  # under tools/, given the source directory
 CORPUS_DIR = os.path.join(ROOT, "build", "corpus")
 REASONS = os.path.join(OUT_DIR, "corpus.jsonl")  # one JSON reason per case that did not pass (compiler_reasons)
 LAST_LOG = os.path.join(CORPUS_DIR, "last.log")  # one `verdict<TAB>case` line per case of the last run
-USAGE = ("usage: ./x check | build | test [DIR...] | test --affected [REV] [--dry-run] | corpus [-k PATTERN]... [-j N] [--diff OLDLOG] | corpus --reasons [-n TOP] | lint | "
-         "fmt [--write] | gate [--push] | selfhost [--backend native|llvm] | selfbuild [--prepare] | smoke | land BOOKMARK... [--dry-run] [--workspace DIR]")
+USAGE = ("usage: ./x check [FILE...] | build | test [--no-run] [--filter TEXT] [DIR|FILE|UNITTEST...] | "
+         "test --affected [REV] [--dry-run] | corpus [-k PATTERN]... [-j N] [--diff OLDLOG] | corpus --reasons [-n TOP] | "
+         "lint | fmt [--write] | gate [--push] | selfhost [--backend native|llvm] | selfbuild [--prepare] | smoke | "
+         "land BOOKMARK... [--dry-run] [--workspace DIR]")
+UNBUILT = "x: build/bin/charmi could not be built (run `./x build`)"
 
 ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
 TEST_BLOCK = re.compile(r'^\s*test\s+"', re.MULTILINE)
 CASE_LINE = re.compile(r"^(PASS|FAIL|TEST BUG|SKIP)\s+(\S.*)$")
-UNSUPPORTED = re.compile(r"^\s*charmc: not implemented:", re.MULTILINE)
+UNSUPPORTED = re.compile(r"^\s*charmi: not implemented:", re.MULTILINE)
 STATUS_70 = re.compile(r"(?:exit|status)[^\n]*\b70\b")
 
 PASS, FAIL, NOT_YET = "pass", "fail", "not yet supported"
@@ -46,7 +52,7 @@ DEFAULT_TOP = 30  # rows of `corpus --reasons`
 
 
 def own_std_env() -> dict[str, str]:
-    """The environment in which the installed compiler reads this checkout's `std/`, not its own copy."""
+    """The environment in which a compiler reads this checkout's `std/`, not its own copy."""
     return {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std"), "CHARMI_STD_STAMP": stage0.std_stamp(ROOT)}
 
 
@@ -54,92 +60,65 @@ def run(argv: list[str], cwd: str = ROOT, env: dict[str, str] | None = None) -> 
     return subprocess.run(argv, cwd=cwd, env=env or own_std_env(), check=False).returncode
 
 
-UNBUILT = "x next: build/bin/charmi could not be built (run `./x build`)"
-
-
-def split_test_words(argv: list[str]) -> tuple[list[str], list[str]]:
-    """The options of a `test` command line (`--no-run`, `--filter TEXT`, ...) and its directories."""
-    flags, dirs = [], []
-    words = iter(argv)
-    for word in words:
-        if word == "--filter":
-            flags += [word, next(words, "")]
-        elif word.startswith("-"):
-            flags.append(word)
-        else:
-            dirs.append(word)
-    return flags, dirs
-
-
-def own_test(flags: list[str], files: list[str]) -> int:
-    """This tree's compiler (build/bin/charmi, made current first) builds and runs the tests of `files`, or of the
-    whole package when there are none.  It reads this checkout's std, skips the cache and links LLVM by handing each
-    `--link-arg` to ld.lld (`llvm_lld_words`)."""
-    if not current_binary():
-        print(UNBUILT, file=sys.stderr)
-        return 1
-    env = {**own_std_env(), "CHARMI_NO_CACHE": "1"}
-    return run([BINARY, "test", *llvm_lld_words(), *flags, *files], cwd=PACKAGE, env=env)
-
-
-def dir_test(argv: list[str]) -> int:
-    """`test [FLAGS] DIR...`: the test modules below the directories, or the whole package when none is named."""
-    flags, dirs = split_test_words(argv)
-    files = [f for d in dirs for f in test_files(source_dir(d))]
-    if dirs and not files:
-        print("0 tests (no `test` block in " + ", ".join(dirs) + ")")
-        return 0
-    return own_test(flags, files)
+def failed(job: subprocess.CompletedProcess[str]) -> bool:
+    """Whether a compiler run failed: its status, or an error line in what it printed (even with exit 0)."""
+    return bool(job.returncode or ERROR_LINE.search(job.stdout))
 
 
 def cmd_check(argv: list[str]) -> int:
-    """Every module of the package, its `test` blocks included, through the front end and the CIR checks: this tree's
-    compiler builds the test executable of the whole package and runs nothing (`test --no-run`).
+    """`charmi check` of each FILE given, by this tree's compiler.  No FILE: every module of the package, its `test`
+    blocks included, through the front end and the CIR checks: the compiler builds the test executable of the whole
+    package and runs nothing (`test --no-run`).
 
     `charmi check` covers only what `main` reaches, and a test build of one file checks only that file's program, so
     it can miss errors the package shows.  A test build of the whole package checks every module, and its calls
     through `dyn` views see every implementation the package has.  `bench` blocks are not built: charmi has no
     `bench` command yet (compiler/src/cli/TODO.md)."""
-    return dir_test(["--no-run", *argv])
-
-
-def failed(job: subprocess.CompletedProcess[str]) -> bool:
-    """Whether a build of the compiler failed: its status, or an error line in what it printed."""
-    return bool(job.returncode or ERROR_LINE.search(job.stdout))
+    if not argv:
+        return own_test(["--no-run"], [])
+    if not current_binary():
+        print(UNBUILT, file=sys.stderr)
+        return 1
+    status = 0
+    for target in (os.path.abspath(f) for f in argv):
+        done = subprocess.run([BINARY, "check", target], cwd=PACKAGE, env=own_std_env(), stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, check=False)
+        sys.stdout.write(done.stdout)
+        if failed(done):
+            print(f"x check: {os.path.relpath(target, ROOT)} failed (exit {done.returncode})", file=sys.stderr)
+            status = 1
+    return status
 
 
 def build_binary(argv: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    """Stage 0 (xcli/stage0.py) builds build/bin/charmi, `argv` passed on; its output is captured."""
-    compiler = stage0.for_next()
-    print(f"x next: stage 0 is {compiler.origin} ({compiler.path})", file=sys.stderr)
+    """Stage 0 builds build/bin/charmi, `argv` passed on; its output is captured."""
+    compiler = stage0.find()
+    print(f"x build: stage 0 is {compiler.origin} ({compiler.path})", file=sys.stderr)
     if compiler.kind == stage0.CHARMI:
         stage0.embed_std(PACKAGE, os.path.join(ROOT, "std"))
-    os.makedirs(OUT_DIR, exist_ok=True)
-    command = [*stage0.build_argv(compiler, BINARY), *argv]
-    job = subprocess.run(command, cwd=PACKAGE, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                         check=False)
-    return job
+    os.makedirs(os.path.dirname(BINARY), exist_ok=True)
+    return subprocess.run([*stage0.build_argv(compiler, BINARY), *argv], cwd=PACKAGE, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
 
 
 def cmd_build(argv: list[str]) -> int:
     """Builds build/bin/charmi and says so: a compile error fails the build and is followed by a verdict line."""
     job = build_binary(argv, own_std_env())
     sys.stdout.write(job.stdout)
-    # an error line fails the build even when the compiler exits 0 for it
-    if job.returncode or ERROR_LINE.search(job.stdout):
+    if failed(job):
         print(f"x build: FAILED (exit {job.returncode})", file=sys.stderr)
         return job.returncode or 1
-    print(f"x build: ok ({BINARY})")
+    print(f"x build: ok ({os.path.relpath(BINARY, ROOT)})")
     return 0
 
 
-def source_dir(arg: str) -> str:
-    """The directory a `test` argument names: `base`, `src/base` or `compiler/src/base`."""
-    for base in (SOURCES, PACKAGE, ROOT):
+def source_dir(arg: str) -> str | None:
+    """The compiler source directory a `test` argument names (`base`, `src/base` or `compiler/src/base`), if any."""
+    for base in (SOURCES, PACKAGE):
         path = os.path.join(base, arg)
         if os.path.isdir(path):
             return path
-    sys.exit(f"x next: no source directory {arg!r} (try one under compiler/src)")
+    return None
 
 
 def test_files(directory: str) -> list[str]:
@@ -179,9 +158,48 @@ def affected_tests(base: str) -> list[str] | None:
     return selection.tests
 
 
-def cmd_test(argv: list[str]) -> int:
-    if argv[:1] != ["--affected"]:
-        return dir_test(argv)
+def own_test(flags: list[str], files: list[str]) -> int:
+    """This tree's compiler (build/bin/charmi, made current first) builds and runs the tests of `files`, or of the
+    whole package when there are none: one test executable.  It reads this checkout's std, skips the cache and links
+    LLVM statically by handing each `--link-arg` to ld.lld (`llvm_lld_words`; backend/llvm reaches LLVM through
+    std.llvm, tools/llvm_config.py)."""
+    if not current_binary():
+        print(UNBUILT, file=sys.stderr)
+        return 1
+    env = {**own_std_env(), "CHARMI_NO_CACHE": "1"}
+    return run([BINARY, "test", *llvm_lld_words(), *flags, *files], cwd=PACKAGE, env=env)
+
+
+def split_test_words(argv: list[str]) -> tuple[list[str], list[str]]:
+    """The options of a `test` command line (`--no-run`, `--filter TEXT`, ...) and its other words."""
+    flags, words = [], []
+    rest = iter(argv)
+    for word in rest:
+        if word == "--filter":
+            flags += [word, next(rest, "")]
+        elif word.startswith("-"):
+            flags.append(word)
+        else:
+            words.append(word)
+    return flags, words
+
+
+def charmi_target(arg: str) -> list[str] | None:
+    """The test modules an argument names: a compiler source directory, or a `.charmi` file or directory anywhere
+    (std/, tests/); None when it names none (it may be a unittest module)."""
+    found = source_dir(arg)
+    if found is not None:
+        return test_files(found)
+    if os.path.isdir(arg):
+        return test_files(os.path.abspath(arg))
+    if arg.endswith(".charmi") and os.path.isfile(arg):
+        return [os.path.abspath(arg)]
+    return None
+
+
+def affected_test(argv: list[str]) -> int:
+    """`test --affected [REV] [--dry-run]`: the test modules a change since REV reaches, in one executable; past
+    PER_FILE_MAX modules, one whole-package build that runs only their tests."""
     base, dry_run = parse_affected(argv)
     files = affected_tests(base)
     if dry_run:
@@ -196,6 +214,32 @@ def cmd_test(argv: list[str]) -> int:
     print(f"x test --affected: more than {compiler_affected.PER_FILE_MAX} modules: one whole-package build, "
           "running only their tests", flush=True)
     return own_test([w for f in files for w in ("--filter", compiler_affected.module_filter(f))], [])
+
+
+def cmd_test(argv: list[str]) -> int:
+    """No argument: the whole package, one executable.  `--affected`: the modules a change reaches.  Otherwise each
+    argument is a compiler source directory, a `.charmi` file or directory (their test modules run in one
+    executable), or a tests/unit module (unittest)."""
+    if argv[:1] == ["--affected"]:
+        return affected_test(argv)
+    flags, words = split_test_words(argv)
+    files, unittests = [], []
+    for word in words:
+        named = charmi_target(word)
+        if named is None:
+            unittests.append(word)
+        else:
+            files += named
+    if words and not files and not unittests:
+        print("0 tests (no `test` block in " + ", ".join(words) + ")")
+        return 0
+    status = own_test(flags, files) if files or not unittests else 0
+    if unittests:
+        modules = unittest_arguments(unittests)
+        if modules is None:
+            sys.exit(f"x test: {' '.join(unittests)}: no compiler directory, .charmi path or tests/unit module\n{USAGE}")
+        status = run(["uv", "run", "python", "-m", "unittest", *modules]) or status
+    return status
 
 
 def binary_is_current() -> bool:
@@ -217,35 +261,35 @@ def current_binary() -> bool:
         return True
     env = {k: v for k, v in own_std_env().items() if k != "CHARMI_NO_CACHE"}
     job = build_binary([], env)
-    return not failed(job) and os.path.exists(BINARY)
-
-
-def fmt_compiler() -> str | None:
-    """The formatter the tree is judged by: build/bin/charmi (the new compiler's own `fmt`), made current first;
-    None when it cannot be built."""
-    if not current_binary():
-        print(UNBUILT, file=sys.stderr)
-        return None
-    return BINARY
+    if failed(job):
+        sys.stdout.write(job.stdout)
+        return False
+    return os.path.exists(BINARY)
 
 
 def cmd_fmt(argv: list[str]) -> int:
-    """Is every source file of the new tree formatted, by the new compiler's `fmt`?  `--write` formats them."""
+    """Is every source file of the compiler formatted by its own `fmt` (build/bin/charmi, made current first)?
+    `--write` formats them."""
     mode = [] if argv == ["--write"] else ["--check"]
     if argv not in ([], ["--write"]):
         sys.exit(f"x fmt: unexpected {argv[0]!r}\n{USAGE}")
-    compiler = fmt_compiler()
-    status = run([compiler, "fmt", *mode, SOURCES], cwd=PACKAGE) if compiler else 1
+    if not current_binary():
+        print(UNBUILT, file=sys.stderr)
+        return 1
+    status = run([BINARY, "fmt", *mode, SOURCES], cwd=PACKAGE)
     print("x fmt: " + ("ok" if status == 0 else "FAILED (run `./x fmt --write`)"))
     return status
 
 
 def cmd_lint(argv: list[str]) -> int:
-    """The tests that need no compiler: layering, clean room, `unsafe` only in the foundations, file sizes, test-only
-    modules named `*_test`, no silent fallback on a lookup that cannot miss, the table, pattern and encoding
-    lints, and the source checks (duplicated code, magic numbers)."""
+    """The checks that need no compiler: the compiler's own (layering, `unsafe` only in the foundations,
+    file sizes, test-only modules named `*_test`, no silent fallback on a lookup that cannot miss, the table,
+    pattern and encoding lints), the source checks (duplicated code, magic numbers) and the repository's
+    (tools/lint.py: std style, corpus lint, ...)."""
     failed = [name for name in CHECKS if run([sys.executable, os.path.join(PACKAGE, "tests", name), *argv]) != 0]
     failed += [name for name in SOURCE_CHECKS if run([sys.executable, os.path.join(ROOT, "tools", name), SOURCES]) != 0]
+    if run([sys.executable, "-I", os.path.join(ROOT, "tools", "lint.py")]) != 0:
+        failed.append("tools/lint.py")
     print("x lint: " + ("FAILED: " + ", ".join(failed) if failed else "ok"))
     return 1 if failed else 0
 
@@ -449,14 +493,14 @@ def cmd_corpus(argv: list[str]) -> int:
     return 0 if counts[FAIL] == 0 else 1
 
 
-COMMANDS = {"check": cmd_check, "build": cmd_build, "test": cmd_test, "corpus": cmd_corpus, "lint": cmd_lint, "fmt": cmd_fmt,
+HANDLERS = {"check": cmd_check, "build": cmd_build, "test": cmd_test, "corpus": cmd_corpus, "lint": cmd_lint, "fmt": cmd_fmt,
             "gate": compiler_gate.cmd_gate, "selfhost": compiler_gate.cmd_selfhost,
             "selfbuild": compiler_gate.cmd_selfbuild, "smoke": compiler_smoke.cmd_smoke,
             "land": lambda argv: compiler_land.main(argv, ROOT)}
 
 
 def main(cmd: str, argv: list[str]) -> int:
-    if not argv or argv[0] not in COMMANDS:
-        print(USAGE, file=sys.stderr)
-        return 2
-    return COMMANDS[argv[0]](argv[1:])
+    if argv[:1] in (["-h"], ["--help"]):
+        print(USAGE)
+        return 0
+    return HANDLERS[cmd](argv)

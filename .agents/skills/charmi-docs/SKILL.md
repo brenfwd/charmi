@@ -21,9 +21,9 @@ in the source.
 | `skills/charmi/` (the skill `charmi`) | `tests.unit.test_skill_charmi`: every `charmi` block builds and runs (or passes `charmi test`), console blocks match, `references/errors.md` quotes the repros in `tests/unit/data/skill_charmi/reject` | `./x run -- uv run python -m tests.unit.test_skill_charmi --update` |
 | whole programs in `README.md`, `docs/getting-started.md` | `tests.unit.test_doc_programs` (`charmi check`) | run the test |
 | links between docs, `docs/NAME/FILE.md "Heading"` mentions | `tests.unit.test_doc_links` | run the test |
-| `examples/` | `examples/check.py` (ci.sh's `examples` stage): each program prints its `// expect-output:` block at `-O0`, `-O2`, `-Os` and `-g`; `examples/rejected/` fails with its `// expect-error:` codes | `./x run -- uv run python examples/check.py --only examples/NAME` |
-| `///` examples in `std/` and `pkg/` | they are tests: `./x q test std.NAME`, `./x q test pkg/NAME` | run them |
-| `charmc/explain/CODE.md` | its README's format; the example is rejected with that code, the fix compiles | `charmi explain CODE` |
+| `examples/` | `examples/check.py` (the gate's `examples` stage): each program prints its `// expect-output:` block at `-O0`, `-O2`, `-Os` and `-g`; `examples/rejected/` fails with its `// expect-error:` codes | `./x run -- uv run python examples/check.py --only examples/NAME` |
+| `///` examples in `std/` and `pkg/` | they are tests: `./x test std.NAME`, `./x test pkg/NAME` | run them |
+| `compiler/explain/CODE.md` | its README's format; the example is rejected with that code, the fix compiles | `charmi explain CODE` |
 | the spec's examples in the VS Code grammar tests | snapshots in `editors/vscode/test/grammar/spec` | `./x regen` |
 | diagnostic wording quoted in docs | `tests/unit/test_diagnostic_messages.py`, `tests/reject/` | search the docs for the old wording |
 
@@ -57,9 +57,9 @@ Formatting and lints for the programs: `./x fmt PATHS`; for an example outside a
   writing Charmi must know it), `docs/idioms.md` (if it changes what good code looks like).
 - A new std module or API: its `///` comments (they are `charmi doc` and the editor's hover), `docs/std/04-modules.md`
   (the module map lists every module) and a chapter or section of `docs/std/`.
-- A new command or flag: `charmi help CMD` (in `charmc/src/cli.charmi`), `docs/tooling.md` or
+- A new command or flag: `charmi help CMD` (in `compiler/src/cli/`), `docs/tooling.md` or
   `docs/getting-started.md`.
-- A new diagnostic code: the registry `charmc/src/codes.charmi`, a `tests/reject/` case, and an `explain` page when
+- A new diagnostic code: the registry `compiler/data/codes.tsv`, a `tests/reject/` case, and an `explain` page when
   the message alone is not enough.
 - A design decision with reasons and rejected alternatives: one file in `docs/design/`, edited in place when the
   rule changes.

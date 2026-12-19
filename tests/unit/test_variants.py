@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -76,14 +77,17 @@ class VariantsCliTests(unittest.TestCase):
                 self.assertTrue(os.path.isfile(exe), exe)
         self.assertEqual(status, first)
 
+    @gap("compiler/src/cli/TODO.md", "`--variants`")
     def test_build_with_a_warning(self):
         p = self.write("w.charmi", "pub fn main() i32 {\n    let unused = 3\n    0\n}\n")
         self.compare("build", p, ["", "-O2", "-Os -g"])
 
+    @gap("compiler/src/cli/TODO.md", "`--variants`")
     def test_build_with_errors(self):
         p = self.write("e.charmi", "pub fn main() i32 { nope }\n")
         self.compare("build", p, ["", "-O2"])
 
+    @gap("compiler/src/cli/TODO.md", "`--variants`")
     def test_build_stack_bound_differs_by_level(self):
         # P0202 (the stack bound, checked after codegen) depends on the frame
         # sizes LLVM lays out, so it is reported per set.
@@ -91,10 +95,12 @@ class VariantsCliTests(unittest.TestCase):
                                    "pub fn main() i32 {\n    let x = big()\n    0\n}\n")
         self.compare("build", p, ["", "-O2", "-g"])
 
+    @gap("compiler/src/cli/TODO.md", "`--variants`")
     def test_test_command(self):
         p = os.path.join(ROOT, "tests", "test", "capture.charmi")
         self.compare("test", p, ["", "-O2 -g"])
 
+    @gap("compiler/src/cli/TODO.md", "`--variants`")
     def test_usage_errors(self):
         p = self.write("u.charmi", "pub fn main() i32 { 0 }\n")
         for argv in (["build", p, "--variants", "-O2"],

@@ -70,7 +70,7 @@ bytes, never time.
 
 ## Transactions
 
-Every write verb commits through one engine (`charmc/src/code/txn.charmi`); the planners keep their logic and lose
+Every write verb commits through one engine (`compiler/src/code/txn.charmi`); the planners keep their logic and lose
 argument parsing, writing and verifying.
 
 1. **Plan** the edits as in-memory overlays on the files.  Nothing touches the disk.
@@ -122,7 +122,7 @@ without it, byte for byte.
   themselves); a file added, removed or renamed, or a changed `charmi.toml`: a fresh state.  A lost file-change event
   costs latency, never correctness.  The first query after an edit still re-runs one whole front analysis of the
   program (sema has no per-module reuse yet), so on the compiler's own tree it costs a cold analysis.
-- **Memory.**  The cached states are held under a budget (`charmc daemon serve --memory MIB`, default 4096); after each
+- **Memory.**  The cached states are held under a budget (`charmi daemon serve --memory MIB`, default 4096); after each
   job the least recently used workspace states are dropped, and everything is shed above 70% of the cgroup's limit.
   `oom_score_adj` is 1000, so a cache dies before an agent does.  The daemon exits after ten idle minutes, when asked,
   or when its binary is replaced.

@@ -154,7 +154,7 @@ One top directory `NAME-VERSION-TARGET/` (extracting anywhere is safe), below it
 | `share/NAME/NAME.plist` | the launchd job | `[package.service]`, macOS targets |
 | `share/man/man1/NAME.1` | the man page | a CLI struct exists |
 | `share/{bash-completion,zsh,fish}/...` | completions | a CLI struct exists |
-| `share/doc/NAME/` | `LICENSE*`, `include` files, `THIRD_PARTY.md` (every vendored dependency's license, as release charmc embeds them) | always |
+| `share/doc/NAME/` | `LICENSE*`, `include` files, `THIRD_PARTY.md` (every vendored dependency's license, as release charmi embeds them) | always |
 
 **No shared libraries.**  Every binary is fully static against LLVM-libc (macOS: libSystem only), so there is no
 `.so` / `.dylib` to ship.  `charmi package` checks this: an executable with a dynamic loader or a shared-library

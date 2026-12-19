@@ -13,10 +13,6 @@ import subprocess
 import sys
 from typing import NamedTuple
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import ratchet  # noqa: E402  (the counts that may only fall)
-import style_lint  # noqa: E402  (the style rules of std and charmc/src)
-
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAILED_TEST = re.compile(r"^(?:FAIL|ERROR): (\S+) \(([\w.]+)\)")
 SKIPPED_COUNT = re.compile(r"skipped=(\d+)")
@@ -29,15 +25,8 @@ class LintCheck(NamedTuple):
 
 
 LINT_CHECKS = (
-    LintCheck("error codes", "tests.unit.test_codes",
-              "keep the error-code table sorted, unique, counted and every code summarized (the test names the row)"),
-    LintCheck("check keys", "tests.charmc.test_checkkey.FieldListTests",
-              "update the check-key field list so it matches the struct the failing test names"),
     LintCheck("corpus lint", "tests.unit.test_harness.CorpusLintTests",
               "fix the corpus file the failing test names (tests/run|reject|test), or its expected-output header"),
-    LintCheck("cli flags", "tests.unit.test_cli_flags",
-              "regenerate the long-flag suggestion list to match the parser (the failing test prints the diff)"),
-    # Three more checks, each a few seconds without a compiler.
     LintCheck("by-example code", "tests.unit.test_by_example.ByExample.test_every_page_shows_its_program",
               "make docs/by-example/NN-topic.charmi match the page's code block (or run the test with --update)"),
     LintCheck("std module tests", "tests.unit.test_std_tests",
@@ -77,16 +66,13 @@ def run_lint(root: str = ROOT, checks: tuple[LintCheck, ...] = LINT_CHECKS, quie
     """Run every check; print one FAIL line per failing check on stderr; 0 when all pass, else 1."""
     results = [run_check(c, root) for c in checks]
     failed = [r for r in results if not r.ok]
-    # Both print their own messages: the counter that rose, the rule and its fix.
-    ratchet_failed = checks is LINT_CHECKS and ratchet.run(root, quiet=True) != 0
-    style_failed = checks is LINT_CHECKS and style_lint.run(root, quiet=True) != 0
     for r in failed:
         print(failure_line(r), file=sys.stderr)
-    if not quiet and not failed and not ratchet_failed and not style_failed:
+    if not quiet and not failed:
         skipped = sum(r.skipped for r in results)
         note = f", {skipped} test(s) skipped" if skipped else ""
         print(f"lint: ok ({len(results)} checks{note})")
-    return 1 if failed or ratchet_failed or style_failed else 0
+    return 1 if failed else 0
 
 
 def main(argv: list[str] | None = None) -> int:

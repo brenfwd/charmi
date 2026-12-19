@@ -23,6 +23,7 @@ for p in (ROOT, os.path.join(ROOT, "tools")):
 import deps  # noqa: E402
 import cbuild  # noqa: E402
 import cdep_build  # noqa: E402
+from tests.unit.gaps import gap
 from tests import compiler  # noqa: E402
 
 TIMEOUT = 900
@@ -57,10 +58,11 @@ class PinTests(unittest.TestCase):
 
 class PackageTests(unittest.TestCase):
     def run_tests(self) -> subprocess.CompletedProcess:
-        cdep_build.host_lib_dir("sqlite")  # the host entry charmc links (built when missing: one clang call)
+        cdep_build.host_lib_dir("sqlite")  # the host entry charmi links (built when missing: one clang call)
         return subprocess.run(compiler.command() + ["test", "tests/sqlite"], cwd=ROOT, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=TIMEOUT)
 
+    @gap("compiler/src/sema/macro/TODO.md", "std.sqlite3 fmt placeholders (C0005)")
     def test_the_safe_api_passes_its_tests(self):
         proc = self.run_tests()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

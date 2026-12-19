@@ -28,7 +28,7 @@ when a rule changes; it is not appended to.  Notes describe what is built; desig
 |---|---|---|
 | Modules and packages | [modules-and-packages.md](modules-and-packages.md) | One file is one module; the layout of packages and imports. |
 | Build cache | [build-cache.md](build-cache.md) | The cache is an optimisation only: same output with and without it. |
-| Bootstrap | [bootstrap.md](bootstrap.md) | How the first `charmc` is built from a seed, and how seldom the seed changes. |
+| Bootstrap | [bootstrap.md](bootstrap.md) | How `charmi` is built from the frozen bootstrap, and how stage 0 is pinned. |
 | Static linking | [static-linking.md](static-linking.md) | Every binary links statically against LLVM-libc; no dynamic linking. |
 | Diagnostics | [diagnostics.md](diagnostics.md) | Codes, spans, labels and help; `charmi explain`. |
 | Formatter | [formatter.md](formatter.md) | One canonical style; fmt plugins. |

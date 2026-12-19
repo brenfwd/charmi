@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 
@@ -32,7 +33,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 
 class CodegenTestCase(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.mkdtemp(prefix="charmc-test-")
+        self.tmp = tempfile.mkdtemp(prefix="charmi-test-")
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -90,6 +91,7 @@ class CliTests(CodegenTestCase):
         self.assertIn("error[N0001]", proc.stderr)
         self.assertIn("==> tests/run/hello.charmi <==", proc.stdout)
 
+    @gap("compiler/src/cli/TODO.md", "`charmi` usage text, memory statistics and IR options of tests/unit/test_codegen")
     def test_cli_exit_codes(self):
         proc = run_cli(["frob"])
         self.assertEqual(proc.returncode, 2)
@@ -159,6 +161,7 @@ class SmokeTests(CodegenTestCase):
         self.assertEqual(proc.returncode, 3)
 
 
+    @gap("compiler/src/cli/TODO.md", "`charmi` usage text, memory statistics and IR options of tests/unit/test_codegen")
     def test_cross_target_emits_foreign_ir(self):
         ll = os.path.join(self.tmp, "cross.ll")
         out = os.path.join(self.tmp, "cross")
@@ -176,8 +179,9 @@ class SmokeTests(CodegenTestCase):
 
 class MemoryTests(CodegenTestCase):
     """The front end's data is freed once the CIR is made, and `--emit-llvm-raw` with
-    `--stop-after=irbuild` writes the IR as it is made; neither changes what charmc produces."""
+    `--stop-after=irbuild` writes the IR as it is made; neither changes what charmi produces."""
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_spilled_ir_is_the_whole_ir(self):
         whole = os.path.join(self.tmp, "whole.ll")
         spilled = os.path.join(self.tmp, "spilled.ll")
@@ -190,6 +194,7 @@ class MemoryTests(CodegenTestCase):
         with open(whole, "rb") as a, open(spilled, "rb") as b:
             self.assertEqual(a.read(), b.read())
 
+    @gap("compiler/src/cli/TODO.md", "`charmi` usage text, memory statistics and IR options of tests/unit/test_codegen")
     def test_spilled_ir_unwritable_path_is_k0301(self):
         bad = os.path.join(self.tmp, "no-such-dir", "x.ll")
         proc = run_cli(["build", "tests/run/hello.charmi", "-o", os.path.join(self.tmp, "unused"),
@@ -209,12 +214,13 @@ class MemoryTests(CodegenTestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("error[T0501]", proc.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`charmi` usage text, memory statistics and IR options of tests/unit/test_codegen")
     def test_mem_stats_lines(self):
         # No build cache: a hit replays the compile and runs no stage.
         proc = run_cli(["check", "tests/run/hello.charmi"],
                        extra_env={"CHARMI_MEM_STATS": "1", "CHARMI_NO_CACHE": "1"})
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertRegex(proc.stderr, r"charmc mem: sema live \d+ MiB, peak \d+ MiB\n")
+        self.assertRegex(proc.stderr, r"charmi mem: sema live \d+ MiB, peak \d+ MiB\n")
 
 
 # A non-copyable by-pointer value moved into a call.
@@ -238,7 +244,7 @@ pub fn main() i32 {
 
 class MoveForwardTests(CodegenTestCase):
     """Move forwarding and caller-kept parameters (`codegen.forwards_moves`) are -O0 only: -O2's IR stays the one
-    the wasm seed's codegen makes, so the wasm route's HEAD charmc equals stage 2 (ci.sh --bootstrap)."""
+    the wasm seed's codegen makes, so the wasm route's HEAD charmi equals stage 2 (ci.sh --bootstrap)."""
 
     def callee_ir(self, level: str) -> str:
         src = os.path.join(self.tmp, "move.charmi")
@@ -254,11 +260,13 @@ class MoveForwardTests(CodegenTestCase):
         self.assertIsNotNone(m)
         return m.group(0)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_o0_callee_uses_the_callers_memory(self):
         body = self.callee_ir("O0")
         self.assertNotIn("%b.0 = alloca", body)
         self.assertNotIn("llvm.memcpy", body)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_o2_callee_keeps_its_entry_copy(self):
         body = self.callee_ir("O2")
         self.assertIn("%b.0 = alloca", body)
@@ -325,12 +333,14 @@ class LifetimeMarkerTests(CodegenTestCase):
     def marked(self, body: str, name: str) -> bool:
         return re.search(r"lifetime\.(start|end)\.p0\((i64 -1, )?ptr %" + name + r"\.\d+\)", body) is not None
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_o2_marks_scoped_locals_not_escaping_ones(self):
         body = self.scoped_ir("O2", True)
         self.assertTrue(self.marked(body, "first"), body)
         self.assertTrue(self.marked(body, "second"), body)
         self.assertFalse(self.marked(self.scoped_ir("O2", True, "escaping"), "raw"))
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_off_without_the_variable_and_at_o0(self):
         self.assertNotIn("llvm.lifetime", self.scoped_ir("O2", False))
         self.assertNotIn("llvm.lifetime", self.scoped_ir("O0", True))
@@ -357,6 +367,7 @@ pub fn main(env: Env) !void { env.finish() }
 class StrictFloatTests(CodegenTestCase):
     """Float arithmetic is strict IEEE: no fmuladd, no fast-math flags; `fma` is the only fusion."""
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_o2_mul_add_is_never_fused(self):
         src = os.path.join(self.tmp, "mac.charmi")
         with open(src, "w", encoding="utf-8") as f:

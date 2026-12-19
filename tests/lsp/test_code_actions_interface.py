@@ -97,7 +97,7 @@ class InterfaceStubTest(unittest.TestCase):
         self.assertIn("    fn done(self: Self) void {}\n    fn point(self: &Self) Point { loop {} }\n}\n", text)
         self.assertEqual(text.count("fn point"), 2)
 
-    def test_charmc_fix_leaves_it_to_the_user(self):
+    def test_charmi_fix_leaves_it_to_the_user(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "iface.charmi")
             with open(path, "w") as f:

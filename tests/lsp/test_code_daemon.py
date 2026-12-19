@@ -249,7 +249,7 @@ class CodeDaemon(unittest.TestCase):
     def test_an_unrelated_ancestor_std_is_not_the_standard_library(self):
         want = self.charmi("code", "--no-daemon", "hover", "src/util.charmi:2:helper")
         self.assertEqual(want.returncode, 0, want.stderr)
-        # A `std/` above the project that is not a Charmi checkout's (no charmc/src beside it).
+        # A `std/` above the project that is not a Charmi checkout's (no compiler/src beside it).
         os.makedirs(os.path.join(self.tmp.name, "std"))
         with open(os.path.join(self.tmp.name, "std", "env.charmi"), "w", encoding="utf-8") as f:
             f.write("this is not the standard library\n")

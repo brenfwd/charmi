@@ -1,19 +1,19 @@
 # Working in this repository
 
-Charmi is a self-hosting language: the compiler `charmc` (`charmc/src`) is written in Charmi, and `docs/spec/` is
+Charmi is a self-hosting language: the compiler `charmi` (`compiler/src`) is written in Charmi, and `docs/spec/` is
 the source of truth for the language.  The trunk is `main` (scripts read its name from `tools/TRUNK`).  Work
 happens on a branch, in its own worktree when several agents work at once; a maintainer lands it.
 
 Procedures are skills, `.agents/skills/<name>/SKILL.md` (`.claude/skills` links there; `.agents/skills/README.md`
 is the index): `charmi` (writing, reading and debugging Charmi code; it links to `skills/charmi`), `charmi-nav`,
-`charmi-inner-loop`, `charmi-language-feature`, `charmi-docs`, `charmi-seed`, `charmi-tla`.  Load the one that fits
+`charmi-inner-loop`, `charmi-language-feature`, `charmi-docs`, `charmi-tla`.  Load the one that fits
 before you start; if your harness does not load skills, read the file.
 
 ## Memory safety (mandatory)
 
 Everything that compiles or runs Charmi code goes through `./x` (`./x help` lists it all), which on Linux enters
-`charmi.slice`, a systemd scope with `MemoryMax=8G`.  A command with no `./x` form (`./ci.sh`,
-`tests/run_tests.py`, `charmc`, a fuzzer, a probe) is run as `./x run -- <command>`, or wrapped by hand:
+`charmi.slice`, a systemd scope with `MemoryMax=8G`.  A command with no `./x` form (`tests/run_tests.py`,
+`build/bin/charmi`, a fuzzer, a probe) is run as `./x run -- <command>`, or wrapped by hand:
 
 ```
 systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=100 -p IOWeight=100 -- <command>
@@ -21,8 +21,6 @@ systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwap
 
 - Why: the compiler builds itself in about 3 GB per step, and one OOM kill inside an agent session's own scope ends
   every agent in it.  Lower `CHARMI_CI_JOBS` rather than raising a cap.
-- Direct `-O2` builds of the compiler (`tests/charmc/wasm_build.py`) go through `tools/coord/charmc-slot` (3 at
-  once).
 - Stress inputs start small (100, 1,000).  Every command that runs a compiled test binary has a timeout
   (`./x q -t SECONDS`).
 - Exit 137 is a memory kill and prints no summary: a missing summary is a crash to investigate, never "still
@@ -39,8 +37,8 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 | lines of a file | `./x at FILE:LINE` (its declaration) or `FILE:A-B`, several per call; `./x outline FILE`; `./x map DIR -k WORD` |
 | a pattern; a branch's changes; a file at a revision | `./x grep REGEX [paths] [--at] [--rev REF]`, `-e A -e B`; `./x changed [BASE] [paths] [--diff [-k PAT]]` |
 | a doc section | `./x doc NAME [heading]`, `--items` |
-| build, test, long output | `./x q check\|dev\|test <mods>`, `./x q -- <cmd>`, `./x q --last`; `./x check FILE` (1 s, that file only) |
-| one file's test blocks | `./x q test std.NAME`, `charmc/src/DIR/NAME.charmi` or `pkg/P/src/NAME.charmi` (`pkg.P.NAME`) |
+| build, test, long output | `./x check`, `./x build`, `./x test <mods>`, `./x q -- <cmd>`, `./x q --last`; `./x check FILE` (1 s, that file only) |
+| one file's test blocks | `./x test std.NAME`, `compiler/src/DIR/NAME.charmi` or `pkg/P/src/NAME.charmi` (`pkg.P.NAME`) |
 | a probe program | `./x try [run\|check\|test] <<'EOF' ... EOF` |
 | an edit | `./x sub FILE OLD NEW` (checked); several, a rename, edit-then-check: `./x py -c <<'EOF'`; a larger block: the edit tool |
 
@@ -63,7 +61,7 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   expand.  Code comments and documentation stay compact but easy to read, not terse.  Thinking is most of the token
   cost: one short line per step, conclude fast, no run-on reasoning.
 
-- **Fully static, always.**  Every binary Charmi builds or ships (charmc included) links statically against
+- **Fully static, always.**  Every binary Charmi builds or ships (the compiler included) links statically against
   LLVM-libc, on every target, as Go does; macOS links only libSystem.  No dynamic linking: no `-l` of a system
   shared library, no `.so`.  **No musl or glibc anywhere**: neither is vendored, linked, wrapped or supported
   in any form (no musl libm either); libc and libm come only from LLVM-libc.
@@ -80,7 +78,7 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   migrations"), given in the change's description; nothing is checked in.
 
 - **Compatible licenses only.**  Every vendored or third-party dependency is permissively licensed and compatible
-  with Charmi's Apache-2.0 WITH LLVM-exception (a release charmc embeds them and their texts): MIT,
+  with Charmi's Apache-2.0 WITH LLVM-exception (a release `charmi` embeds them and their texts): MIT,
   BSD-2/3-Clause, ISC, Apache-2.0, Zlib, BSL-1.0, 0BSD, Unlicense, CC0-1.0, public domain (SQLite's `blessing`).
   No GPL, LGPL, AGPL, SSPL, MPL or other copyleft or non-commercial terms.  Check a new dependency's license before
   vendoring it; `tools/third_party_licenses.py` holds the allowlist, enforced by
@@ -93,11 +91,11 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   the background, or your harness's monitor; never a hand-written `until ...; do sleep N; done`.  End when the
   work is pushed, done or blocked on someone else, not after every small step.
 - **Done means committed and pushed** on a branch, after the cheap checks: `./x preflight`, `./x regen` when the
-  spec's examples changed, your own tests (`./x test <your tests>`) and, for a compiler change, `./ci.sh --quick`.
-  Not an `-O2` build of the compiler.  A maintainer lands it: contributors open a pull request against `main`.
+  spec's examples changed, your own tests (`./x test <your tests>`) and, for a compiler change, `./x check` and `./x lint`.
+  A maintainer lands it: contributors open a pull request against `main`.
 - **Kill only processes you started.**  Never `pkill -f`.
 - **Always push** after a commit (`git push -u origin <branch>`; retry with backoff).
-- **Bugs are fixed immediately**, in your change, with a regression test, wherever they are (charmc, std, tools,
+- **Bugs are fixed immediately**, in your change, with a regression test, wherever they are (the compiler, std, tools,
   the editor extension).  "Recorded in the backlog", "pre-existing" and "someone else's" are not outcomes.  Only a
   pervasive bug that needs a large change goes to `tests/backlog/` (a minimal repro) and `docs/backlog.md`.  A
   limitation that `docs/backlog.md` or `docs/future.md` already records is not a bug, but name the entry.
@@ -113,8 +111,8 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   "finishes within N s": synchronize on an event, file, pipe line or exit; count work; inject a fake clock.  A
   `timeout` that only stops a hung test is fine.  Never widen a `performance`-stage CPU budget because it failed
   under load.
-- **charmc/ and std/ stay in the language the bootstrap seed's commit accepts**, until the seed is refreshed; a
-  feature they will use lands in two phases (skill `charmi-seed`).  The wasm seed is the only seed.
+- **compiler/ and std/ stay in the language the pinned stage 0 accepts**; a feature they will use lands after a
+  stage-0 re-pin (docs/bootstrap.md "Refreshing the pin").
 - **Language features and user-facing std APIs must be ergonomic**, not only correct: the bar is in
   `charmi-language-feature`.
 - **A delegated task says what done means** as a short list; an item counts as done only with its evidence.

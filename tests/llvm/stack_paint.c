@@ -56,7 +56,7 @@ static void diag(LLVMDiagnosticInfoRef di, void *ctx) {
 
 static void *body(void *arg) {
     (void)arg;
-    const char *argv[2] = {"charmc", "-no-x86-call-frame-opt"};
+    const char *argv[2] = {"charmi", "-no-x86-call-frame-opt"};
     MEASURE("LLVMInitializeX86Target", {
         LLVMInitializeX86TargetInfo(); LLVMInitializeX86Target(); LLVMInitializeX86TargetMC();
         LLVMInitializeX86AsmPrinter(); LLVMInitializeX86AsmParser();

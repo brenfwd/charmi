@@ -1,4 +1,4 @@
-"""Diagnostics as charmc prints them, parsed back into objects (M4: the message
+"""Diagnostics as charmi prints them, parsed back into objects (M4: the message
 tests run the compiler, `tests.compiler`, instead of the Python API).
 
     diags = check_file(path)        # `check` mode; the diagnostics, in print order

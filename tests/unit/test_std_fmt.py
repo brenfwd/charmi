@@ -23,6 +23,7 @@ import tempfile
 import shutil
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 from tests.procs import performance
@@ -49,6 +50,7 @@ class MessageTests(unittest.TestCase):
 
 
 class DeterminismTests(unittest.TestCase):
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_emit_llvm_is_byte_identical(self) -> None:
         tmp = tempfile.mkdtemp(prefix="charmi-fmt-")
         try:

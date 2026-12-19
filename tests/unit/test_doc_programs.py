@@ -6,7 +6,7 @@ walkthrough imports its dependency).  The other blocks are fragments; a fragment
 define `main`, so that nobody copies a program that cannot compile.  Not checked here: skills/charmi
 (tests/unit/test_skill_charmi.py runs every block of it), docs/by-example (tests/unit/test_by_example.py runs its
 programs), docs/spec (its examples are in plain fences, and some are rejected on purpose), docs/proposals (designs
-of what does not exist yet) and charmc/explain (an `Example` there must be rejected).
+of what does not exist yet) and compiler/explain (an `Example` there must be rejected).
 """
 
 from __future__ import annotations
@@ -19,12 +19,14 @@ import sys
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import compiler  # noqa: E402
 
 MUST_SHOW_A_PROGRAM = ("README.md", os.path.join("docs", "getting-started.md"))
-UNCHECKED = ("third_party/", "tests/", "skills/", "docs/by-example/", "docs/spec/", "docs/proposals/", "charmc/explain/",
+UNCHECKED = ("third_party/", "tests/", "skills/", "docs/by-example/", "docs/spec/", "docs/proposals/", "compiler/explain/",
              "compiler/explain/", "compiler/inventory/", "editors/vscode/node_modules/")
 # A fenced block and, when one follows it directly, the console block that shows its output.
 BLOCK = re.compile(r"^(```+)(\w+)\n(.*?)^\1\n(?:\n```console\n\$ charmi run\n(.*?)```\n)?", re.S | re.M)
@@ -71,6 +73,7 @@ def checked_docs() -> list[str]:
 
 
 class ShownPrograms(unittest.TestCase):
+    @gap("compiler/src/sema/TODO.md", "ICE: body")
     def test_whole_programs_compile(self):
         docs = checked_docs()
         self.assertGreater(len(docs), 50)

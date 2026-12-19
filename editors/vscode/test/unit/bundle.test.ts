@@ -4,10 +4,10 @@
 //    diagnostics are published into VS Code's diagnostic collection, the
 //    restart command and a settings change restart it, deactivation sends
 //    shutdown + exit, a missing executable is reported to the user, and the
-//    default settings with no charmc to be found spawn nothing;
+//    default settings with no charmi to be found spawn nothing;
 //  * in child processes: a server that exits during startup (startup-crash.ts)
 //    and one that never answers initialize (hung-start.ts);
-//  * against the real `charmi lsp` with the default settings (charmc found in
+//  * against the real `charmi lsp` with the default settings (charmi found in
 //    the checkout's builds), if one is built and
 //    CHARMI_VSCODE_SKIP_REAL_SERVER is unset.
 import { afterAll, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
@@ -15,7 +15,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
-import { checkoutCharmc } from "../../src/config";
+import { checkoutCharmi } from "../../src/config";
 import { CancellationTokenSource, createVscodeMock, EventEmitter, fakeDocument, type MockState, waitUntil } from "./vscode-mock";
 
 const ROOT = path.resolve(import.meta.dir, "..", "..");
@@ -216,7 +216,7 @@ describe("bundled client with a fake server", () => {
     await waitFor("the five crashed servers' exits", () => exitedLines() === 5, 5000);
   }, 30000);
 
-  test("default settings with no charmc to be found: a launch problem, nothing spawned", async () => {
+  test("default settings with no charmi to be found: a launch problem, nothing spawned", async () => {
     const proj = path.join(tmp, "someone-elses-project");
     fs.mkdirSync(proj, { recursive: true });
     fs.writeFileSync(path.join(proj, "main.charmi"), "pub fn main() i32 { 0 }\n");
@@ -240,7 +240,7 @@ describe("bundled client with a fake server", () => {
   test("default settings, no native charmi, a bundled server: it runs and the status says so", async () => {
     // A stand-in bundle: the "host" is the fake server (run by bun, as VS Code's Node would run the real host).
     fs.mkdirSync(path.join(extDir, "dist", "server", "std"), { recursive: true });
-    fs.writeFileSync(path.join(extDir, "dist", "server", "charmc.wasm"), "\0asm");
+    fs.writeFileSync(path.join(extDir, "dist", "server", "charmi.wasm"), "\0asm");
     fs.writeFileSync(path.join(extDir, "dist", "server", "version.json"), JSON.stringify({ commit: "abcdef0123456789" }));
     fs.writeFileSync(path.join(extDir, "dist", "wasm-host.js"), `require(${JSON.stringify(path.join(import.meta.dir, "fake-server.ts"))});\n`);
     const proj = path.join(tmp, "no-charmi-project");
@@ -336,9 +336,9 @@ test("a server that never answers initialize can still be restarted and stopped"
   expect(res.output.some((l: string) => l.includes("did not finish starting; stopping it"))).toBe(true);
 }, 70000);
 
-const realCharmc = process.env.CHARMI_VSCODE_SKIP_REAL_SERVER ? undefined : checkoutCharmc(REPO);
+const realCharmi = process.env.CHARMI_VSCODE_SKIP_REAL_SERVER ? undefined : checkoutCharmi(REPO);
 
-describe.if(realCharmc !== undefined)("bundled client with the real charmc language server (default settings)", () => {
+describe.if(realCharmi !== undefined)("bundled client with the real charmi language server (default settings)", () => {
   test("diagnostics from charmi lsp reach the editor", async () => {
     const file = path.join(tmp, "unknown_name.charmi");
     const text = "pub fn main() i32 {\n    undefined_name\n}\n";
@@ -353,7 +353,7 @@ describe.if(realCharmc !== undefined)("bundled client with the real charmc langu
       await waitFor("diagnostics from charmi lsp", () => (state.diagnostics.get(key)?.length ?? 0) > 0, 60000);
       const diags = state.diagnostics.get(key)!;
       expect(diags.some((d) => d.range.start.line === 1)).toBe(true);
-      expect(state.output.some((l) => l.includes(`${realCharmc} lsp`))).toBe(true);
+      expect(state.output.some((l) => l.includes(`${realCharmi} lsp`))).toBe(true);
       await ext.deactivate();
     } finally {
       restoreHome();

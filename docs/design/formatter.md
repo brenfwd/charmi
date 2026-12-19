@@ -1,7 +1,7 @@
 # Formatter
 
-Code: `charmc/src/fmt.charmi` (`format_source`) and `charmc/src/fmt/` (`doc`, `trivia`, `printer`, `equiv`, `cli`,
-`diff`, `plugins`, `pattern`, `runner`, `lint`, `builtin`, `fixpoint`).
+Code: `compiler/src/fmt/` (`format.charmi` with `format_source`, `doc`, `layout`, `exprs`, `decls`, `verify`) and the
+plugin rules in `compiler/src/lint/`.
 Guides: `docs/style.md`, `docs/tooling.md` "fmt plugins".
 
 ## The rule
@@ -18,19 +18,19 @@ Lines are 100 columns wide.  The formatter guarantees four things:
   There is no partial write.
 
 `format_source(alloc, text, path)` is pure; the CLI, the language server (document and range formatting) and the tests
-all call it.  `--check` lists the files that would change and exits non-zero (`./ci.sh`'s `fmt_check` stage runs it over
-`std`, `examples`, `charmc`, `docs/by-example` and the test trees).
+all call it.  `--check` lists the files that would change and exits non-zero (`./x preflight` runs it over
+`std`, `examples`, `docs/by-example` and the test trees).
 `// fmt: ignore-file` opts a file out.
 
 **Style is enforced by lints, never by prose alone.**  Naming and structure rules are rules of the same engine:
 
-- *Built-in rules* (`fmt/builtin.charmi`) are grouped as clippy's are: `correctness`, `style` and `complexity` are on
+- *Built-in rules* (`compiler/src/lint/rules.charmi`) are grouped as clippy's are: `correctness`, `style` and `complexity` are on
   as warnings in every package, `pedantic` and `restriction` are opt-in (`[fmt] groups`).
 - *Plugin rules* are `std.syntax.Rule` values in a Charmi module named by `[fmt] plugins` in `charmi.toml`, or by
   `--rule FILE`.  An action is `.Lint`, `.Forbid` (an error; `fmt --check` exits 1) or `.Rewrite` (a template).
   A dependency publishes rules with `[fmt] export`.  `// fmt-allow: NAME` silences one finding.
-- *The std and charmc style rules* are such plugin rules where a function's own declaration decides
-  (`tools/lint-plugin`), plus `tools/style_lint.py` for the rest, and `tools/ratchet.py` counters that may only fall.
+- *The std and compiler style rules* are such plugin rules where a function's own declaration decides
+  (`tools/lint-plugin`), plus the compiler's lints and `tools/lint.py` for the rest (`./x lint`).
 
 **Every rule ships an autofix** (`charmi code fix`, `charmi fmt --rule builtin` and the editor's quick fix), unless the
 fix needs a person's
@@ -62,11 +62,11 @@ program fail to type-check is rolled back per site.
   where two adjacent tokens would lex differently if joined.
 - **Lints on the formatter's engine.**  Matching findings and rewrites in the tool that already parses, positions
   and writes files gives the editor, `check`, `fmt` and `fix` one rule set.  Plugin rules are constant data read by
-  charmc itself (sandboxed, deterministic, cached by content, no build step), except `where` and `fix` code;
+  charmi itself (sandboxed, deterministic, cached by content, no build step), except `where` and `fix` code;
   rewrites are applied first and the formatter runs on the result, so a template needs no layout care.
 - **Tests are the specification.**  Golden pairs for every syntactic form (`tests/fmt`); recorded round-trip and
-  whitespace-fuzz cases (`tests/charmc/goldens/fmt/cases.jsonl`); plugin tests; and
-  `fmt --check` over the source trees in `./ci.sh`, which makes every checked-in file a fixed point.
+  whitespace-fuzz cases (`compiler/src/fmt/fixtures`); plugin tests; and
+  `fmt --check` over the source trees in `./x preflight`, which makes every checked-in file a fixed point.
 
 ## Alternatives rejected
 
@@ -83,8 +83,8 @@ program fail to type-check is rolled back per site.
   are built and run as a child process (`fmt/runner`).
 - **Style rules as prose in `docs/style.md`.**  A rule nobody checks drifts; each rule is a lint with a fix.
 - **A separate style-checking tool per rule.**  New matchers were avoided where a plugin naming a matcher an older
-  charmc does not know fails to load, so the rules that need more than the existing matchers stay in
-  `tools/style_lint.py`, with a baseline of known offenders.
+  charmi does not know fails to load, so the rules that need more than the existing matchers stay in
+  `tools/lint.py` and the compiler's lints.
 
 ## Consequences
 
@@ -94,7 +94,7 @@ program fail to type-check is rolled back per site.
   printer functions), and by default the parser's 256-level nesting limit (I0102, `CHARMI_MAX_NESTING`) is hit first.
 - Moving or reflowing code moves diagnostics; `offset_map` maps every source token and comment offset to its output
   offset, so tools that hold positions (the test relocation script, the language server) can follow.
-- A plugin that names a matcher an older charmc does not know fails to load under every cached compiler until the
+- A plugin that names a matcher an older charmi does not know fails to load under every cached compiler until the
   next one is built; new matchers are therefore added deliberately.
 - Every new language construct needs a printer case, an equivalence case, a golden pair and a round-trip pass.
 - Code outside a package (a lone file, the compiler corpus) is not linted, so probes are never noisy.

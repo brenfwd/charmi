@@ -49,7 +49,7 @@ seal: x86_64-linux, env.seal() is reached
   before enforcing it.
 - The allowlist is the whole program's: calling `env.seal()` first or last gives the same one, and the report's
   `warning:` line names risky calls (such as `open`, `openat`, `connect`, `execve`) the program still reaches somewhere.
-- A sealing program that reaches a hand-written `extern "c"` function charmc has no system call entry for is F0205.
+- A sealing program that reaches a hand-written `extern "c"` function charmi has no system call entry for is F0205.
 - The seal does not narrow to what is reachable after the `seal()` call, and it restricts no file paths.
 
 Compared with OpenBSD's `pledge("stdio", NULL)` (one call, but the promise is written by hand) and Rust's

@@ -7,8 +7,9 @@ engine std.db.sqlite links.  docs/design/sql-compiler.md "The grammar source: SQ
 The output is checked in (std compiles without running a tool); tests/unit/test_sql_grammar.py checks it is
 current.  A SQLite bump: bump both deps.toml entries, run this, read the diff of grammar.charmi.
 
-It also writes the language server's SQL function list (charmc/src/lsp/features_sql.charmi `SQL_FUNCTIONS`)
-from the dialect's function table (std/db/sql/sqlite/functions.charmi), which charmc cannot import.
+The dialect's function and operator tables (std/db/sql/sqlite/functions*.charmi, operators.charmi) are read here
+too (`sql_functions`, `sql_operators`): the editor's SQL grammar (editors/vscode/scripts/gen_orm_sql_grammar.py)
+lists them.
 
 Run: uv run python tools/sql_grammar.py [--check]"""
 
@@ -28,10 +29,6 @@ OUT = os.path.join(ROOT, "std/db/sql/sqlite/grammar.charmi")
 FUNCTIONS = [os.path.join(ROOT, "std/db/sql/sqlite", f) for f in
              ("functions.charmi", "functions/math.charmi", "functions/json.charmi")]
 OPERATORS = os.path.join(ROOT, "std/db/sql/sqlite/operators.charmi")
-LSP = os.path.join(ROOT, "charmc/src/lsp/features_sql.charmi")
-LSP_KEYWORDS = "pub const SQL_KEYWORDS: [_][]u8 = ["
-LSP_LIST = "pub const SQL_FUNCTIONS: [_]([]u8, []u8) = ["
-LSP_OPERATORS = "pub const SQL_OPERATORS: [_]([]u8, []u8) = ["
 DEP = "sqlite-grammar"
 LIBRARY = "sqlite"
 
@@ -392,7 +389,7 @@ def call_args(src: str, open_paren: int) -> str:
         i += 1
 
 
-def lsp_functions(src: str) -> list[tuple[str, str]]:
+def sql_functions(src: str) -> list[tuple[str, str]]:
     """(name, what it gives) of every row of functions.charmi, in its order: a row is a helper call whose first
     string is the name (json_pair: the suffix of `json` and `jsonb`) and whose last string is the doc."""
     out = []
@@ -408,7 +405,7 @@ def lsp_functions(src: str) -> list[tuple[str, str]]:
     return out
 
 
-def lsp_operators(src: str) -> list[tuple[str, str]]:
+def sql_operators(src: str) -> list[tuple[str, str]]:
     """(spelling, doc) of every operator in std/db/sql/sqlite/operators.charmi, deduplicated by spelling."""
     body = src.split("pub const OPERATORS = [", 1)[1]
     out: list[tuple[str, str]] = []
@@ -425,28 +422,6 @@ def lsp_operators(src: str) -> list[tuple[str, str]]:
     if not out:
         raise ValueError("no operator rows found in std/db/sql/sqlite/operators.charmi")
     return out
-
-
-def replace_lsp_list(lsp: str, header: str, body: str) -> str:
-    head, rest = lsp.split(header + "\n", 1)
-    tail = rest.split("\n]\n", 1)[1]
-    return head + header + "\n" + body + "]\n" + tail
-
-
-def with_lsp_tables(
-    lsp: str,
-    keywords: list[Keyword],
-    funcs: list[tuple[str, str]],
-    ops: list[tuple[str, str]],
-) -> str:
-    """features_sql.charmi with SQL_KEYWORDS, SQL_FUNCTIONS, and SQL_OPERATORS replaced."""
-    kw_body = "".join(f'    "{k.word}",\n' for k in keywords)
-    fn_body = "".join(f'    ("{name}", "{doc}"),\n' for name, doc in funcs)
-    op_body = "".join(f'    ("{sp}", "{doc}"),\n' for sp, doc in ops)
-    lsp = replace_lsp_list(lsp, LSP_KEYWORDS, kw_body)
-    lsp = replace_lsp_list(lsp, LSP_LIST, fn_body)
-    lsp = replace_lsp_list(lsp, LSP_OPERATORS, op_body)
-    return lsp
 
 
 def read_functions() -> str:
@@ -466,11 +441,7 @@ def read_operators() -> str:
 def outputs() -> dict[str, str]:
     """Each generated file and its text."""
     keywords, g, version = generate_parts()
-    rows = lsp_functions(read_functions())
-    ops = lsp_operators(read_operators())
-    with open(LSP, encoding="utf-8") as f:
-        lsp = with_lsp_tables(f.read(), keywords, rows, ops)
-    return {OUT: render(keywords, g, version), LSP: lsp}
+    return {OUT: render(keywords, g, version)}
 
 
 def main(argv: list[str]) -> int:

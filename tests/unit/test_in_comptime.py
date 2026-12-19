@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -68,12 +69,14 @@ class InComptimeIrTests(unittest.TestCase):
         self.assertIsNotNone(m)
         return m.group(0)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_o0_has_only_the_run_time_path(self):
         body = self.same_ir("O0")
         self.assertIn("@memcmp", body)
         self.assertNotIn("pure_same", body)
         self.assertNotIn("br i1", body)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_o2_has_only_the_run_time_path(self):
         body = self.same_ir("O2")
         self.assertIn("@memcmp", body)

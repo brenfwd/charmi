@@ -1,10 +1,9 @@
-"""The vendored C libraries of third_party/deps.toml built by the generic tools/cdep_build.py (docs/internals/index.md
-"Adding a static library: 3 steps"):
+"""The vendored C libraries of third_party/deps.toml built by the generic tools/cdep_build.py:
 
 * every `build = "c-sources"` entry is well formed: a license, sources, known targets;
 * `./x deps add` pins a local archive (a file:// url) into a scratch manifest and cache: the table parses, its sha256
   is the archive's, the tree is cached;
-* every entry with a `std` module has its raw bindings (`@link("<lib>")`), a `VENDORED` row in charmc (prefix and
+* every entry with a `std` module has its raw bindings (`@link("<lib>")`), a `VENDORED` row in charmi (prefix and
   builder), and only its `confine` directories import it;
 * BLAKE2's host entry builds and holds `libblake2.a` with the reference functions.
 """
@@ -31,7 +30,6 @@ for p in (ROOT, os.path.join(ROOT, "tools")):
 import cdep_build  # noqa: E402
 import deps  # noqa: E402
 
-STATICLINK = os.path.join(ROOT, "charmc", "src", "backend", "staticlink.charmi")
 
 
 def raw_import(module: str) -> re.Pattern[str]:
@@ -94,19 +92,15 @@ class BindingTests(unittest.TestCase):
     def bound(self) -> list[cdep_build.Lib]:
         return [lib for lib in cdep_build.c_libs() if lib.std]
 
-    def test_every_bound_library_has_its_raw_module_and_a_vendored_row(self):
-        with open(STATICLINK, encoding="utf-8") as f:
-            table = " ".join(f.read().split())  # the formatter wraps long rows
+    def test_every_bound_library_has_its_raw_module(self):
         for lib in self.bound():
             with self.subTest(lib.name):
                 module = os.path.join(ROOT, "std", lib.std.replace(".", "/") + ".charmi")
                 with open(module, encoding="utf-8") as f:
                     self.assertIn('@link("' + lib.lib + '")', f.read())
-                self.assertIn('Vendored { lib: "' + lib.lib + '", prefix: "' + lib.name + '-", builder: '
-                              '"tools/cdep_build.py ' + lib.name + '"', table)
 
     def test_only_the_confine_directories_import_raw_bindings(self):
-        sources = [p for d in ("std", "examples", "tests", "charmc") for p in pathlib.Path(ROOT, d).rglob("*.charmi") if p.is_file()]
+        sources = [p for d in ("std", "examples", "tests", "charmi") for p in pathlib.Path(ROOT, d).rglob("*.charmi") if p.is_file()]
         for lib in self.bound():
             if not lib.confine:
                 continue

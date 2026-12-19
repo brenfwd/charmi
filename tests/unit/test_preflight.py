@@ -20,10 +20,8 @@ class OnlyTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = tmp.name
         subprocess.run(["git", "init", "-q", self.root], check=True)
-        self.fmt = self.patch("fmt_compiler", mock.Mock(return_value=("", True)))
+        self.fmt = self.patch("fmt_compiler", mock.Mock(return_value=""))
         self.lint = self.patch("lint", mock.Mock(run_lint=mock.Mock(return_value=0)))
-        self.patch("changed_files", mock.Mock(return_value=["std/x.charmi"]))
-        self.recipes = self.patch("recipes_stale", mock.Mock(return_value=False))
 
     def patch(self, name, value):
         patcher = mock.patch.object(preflight, name, value)
@@ -31,19 +29,13 @@ class OnlyTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return value
 
-    def test_a_stale_recipe_table_fails(self):
-        self.recipes.return_value = True
-        code, err = self.run_only("recipes")
-        self.assertEqual(code, 1)
-        self.assertIn("preflight: FAIL: charmc/src/backend/staticlink/recipes.charmi is stale", err)
-
     def run_only(self, *only, quiet=False):
         err = io.StringIO()
         with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
             code = preflight.run_preflight(self.root, quiet=quiet, only=set(only) or None)
         return code, err.getvalue()
 
-    def test_only_lint_runs_neither_fmt_nor_seed(self):
+    def test_only_lint_does_not_run_fmt(self):
         code, err = self.run_only("lint")
         self.assertEqual(code, 0)
         self.lint.run_lint.assert_called_once()
@@ -66,7 +58,8 @@ class OnlyTest(unittest.TestCase):
         code, err = self.run_only()
         self.assertEqual(code, 0)
         self.fmt.assert_called_once()
-        for check in ("scratch", "lint"):
+        self.assertIn("preflight: SKIP fmt", err)
+        for check in ("scratch", "lint", "fmt"):
             self.assertIn(f"preflight: {check} ", err)
 
     def test_quiet_prints_no_times(self):

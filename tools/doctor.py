@@ -177,7 +177,7 @@ def collect_checks() -> list[dict]:
             ver_str = llvm_config.run_config(cfg, ["--version"])
             add("llvm-22", "ok", f"{ver_str} ({cfg})", required=True)
             if not llvm_config.is_static_entry(cfg):
-                add("llvm-static", "warn", f"{cfg} is not tools/llvm_static_build.py's entry: a charmc linked "
+                add("llvm-static", "warn", f"{cfg} is not tools/llvm_static_build.py's entry: a charmi linked "
                     "against it is not fully static (run `make vendored`)")
         else:
             add("llvm-22", "fail", f"{cfg}: static link flags failed ({link_line})", required=True)

@@ -13,7 +13,7 @@ import os
 import random
 import unittest
 
-from tests.lsp.lsp_client import (Doc, check_code, LspClient, Shared, charmc_check, find,
+from tests.lsp.lsp_client import (Doc, check_code, LspClient, Shared, charmi_check, find,
                                   offset_to_pos, uri_for)
 
 PROGRAM = """\
@@ -197,7 +197,7 @@ class MacroIndexTest(unittest.TestCase):
                 with open(path, encoding="utf-8") as f:
                     text = f.read()
                 real = os.path.realpath(path)
-                want = sorted((code, line) for (p, line, _col, sev, code, _m) in charmc_check(path)
+                want = sorted((code, line) for (p, line, _col, sev, code, _m) in charmi_check(path)
                               if os.path.realpath(os.path.join(ROOT, p)) == real and sev in ("error", "warning"))
                 diags = self.c.open(file_uri(path), text)
                 self.c.notify("textDocument/didClose", {"textDocument": {"uri": file_uri(path)}})

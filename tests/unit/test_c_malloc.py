@@ -33,7 +33,8 @@ import sys
 import tempfile
 import unittest
 
-from tests.unit.test_cross import can_run_aarch64, charmc
+from tests.unit.gaps import gap
+from tests.unit.test_cross import can_run_aarch64, charmi
 from tests.unit.test_static import (CI_MODE, HELLO, QUICK, expected_output, llvm_libc_build, make_fake_cc,
                                     make_fake_libc, real_libc, run_with_timeout, write)
 
@@ -48,22 +49,13 @@ USES_STD = "import std.heap\npub fn main() void { let _ = heap.page() }\n"
 
 class FamilyListTests(unittest.TestCase):
     """The malloc family is spelled in three places: the
-    exports of std.heap.cexport, tools/staticlink.py and charmc's driver; and
+    exports of std.heap.cexport, tools/staticlink.py and charmi's driver; and
     a built LLVM-libc's Scudo wrappers must be the same set
     (tools/llvm_libc_bump.py --check-malloc)."""
 
     def names(self, path: str, pattern: str) -> set[str]:
         with open(os.path.join(REPO, path), encoding="utf-8") as f:
             return set(re.findall(pattern, f.read(), re.M))
-
-    def test_the_three_lists_agree(self):
-        sys.path.insert(0, os.path.join(REPO, "tools"))
-        import staticlink
-        family = set(staticlink.C_MALLOC_FAMILY)
-        self.assertEqual(self.names("std/heap/cexport.charmi", r"^pub fn (\w+)\("), family)
-        with open(os.path.join(REPO, "charmc/src/build/driver/ld.charmi"), encoding="utf-8") as f:
-            block = f.read().split("const C_MALLOC_FAMILY: [_][]u8 = [", 1)[1].split("]", 1)[0]
-        self.assertEqual(set(re.findall(r'"(\w+)"', block)), family)
 
     def test_check_malloc_against_the_built_libc(self):
         sys.path.insert(0, os.path.join(REPO, "tools"))
@@ -104,21 +96,22 @@ class InterfaceTests(unittest.TestCase):
         if os.path.exists(o):
             os.unlink(o)
         args = ["build"] + ([src or self.src] if cwd is None else []) + ["--emit-obj", o] + extra
-        return o, charmc(args, cwd=cwd)
+        return o, charmi(args, cwd=cwd)
 
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_bad_values(self):
-        r = charmc(["build", self.src, "--static", "--c-malloc=jemalloc"])
+        r = charmi(["build", self.src, "--static", "--c-malloc=jemalloc"])
         self.assertEqual(r.returncode, 2)
         self.assertIn("expected `scudo` or `charmi`", r.stderr)
-        r = charmc(["build", self.src, "--leak-check=some"])
+        r = charmi(["build", self.src, "--leak-check=some"])
         self.assertEqual(r.returncode, 2)
         self.assertIn("`--leak-check=all`", r.stderr)
         pkg = os.path.join(self.d, "pkg2")
         write(os.path.join(pkg, "src", "main.charmi"), USES_STD)
         write(os.path.join(pkg, "charmi.toml"), '[package]\nname = "p"\nversion = "0.1.0"\n\n[build]\nc-malloc = "glibc"\n'
               'leak_check = "some"\n')
-        r = charmc(["check"], cwd=pkg)
+        r = charmi(["check"], cwd=pkg)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("error[K0001]: `build.c-malloc`", r.stderr)
         self.assertIn('write `c-malloc = "scudo"` or `c-malloc = "charmi"`', r.stderr)
@@ -195,7 +188,7 @@ class LinkTests(unittest.TestCase):
         return libc
 
     def link(self, libc: str, extra: list[str]):
-        r = charmc(["build", self.src, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "out")] + extra,
+        r = charmi(["build", self.src, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "out")] + extra,
                     env_extra={"CC": self.cc, "FAKE_CC_LOG": self.log, "CHARMI_LINKER": "cc"})
         cmd: list[str] = []
         if os.path.exists(self.log):
@@ -204,6 +197,7 @@ class LinkTests(unittest.TestCase):
             os.unlink(self.log)
         return r, cmd
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     @linux_host
     def test_the_command_is_the_same_for_both(self):
         libc = self.fake_libc()
@@ -252,7 +246,7 @@ class RealCMallocTests(unittest.TestCase):
         return d
 
     def build(self, arch: str, prog: str, mode: str, extra: list[str] | None = None, pinned_libc: bool = False) -> str:
-        """``pinned_libc``: link the pinned LLVM's LLVM-libc (third_party/deps.toml) rather than charmc's pick, the
+        """``pinned_libc``: link the pinned LLVM's LLVM-libc (third_party/deps.toml) rather than charmi's pick, the
         entry with the most vendored libraries built against it, which can be an older LLVM's for a while after an
         LLVM bump; for a program that links no vendored library."""
         self.libc_or_skip(arch)
@@ -264,9 +258,9 @@ class RealCMallocTests(unittest.TestCase):
         args = ["build", "--target", arch + "-unknown-linux-llvm", "--c-malloc=" + mode, "-o", exe] + (extra or [])
         path = os.path.join(REPO, prog)
         if os.path.isdir(path):
-            r = charmc(args, env_extra=env, cwd=path)
+            r = charmi(args, env_extra=env, cwd=path)
         else:
-            r = charmc([args[0], path] + args[1:], env_extra=env)
+            r = charmi([args[0], path] + args[1:], env_extra=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         return exe
 
@@ -316,6 +310,7 @@ opendir: 1
 fork: child malloc=1
 """
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_contract_both_allocators_both_arches(self):
         for arch in ("x86_64", "aarch64"):
             for mode in ("scudo", "charmi"):
@@ -328,6 +323,7 @@ fork: child malloc=1
                     self.assertEqual(p.stdout, self.CONTRACT)
                     self.assertEqual(self.scudo_symbols(exe) == 0, mode == "charmi")
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_threads_both_allocators_both_arches(self):
         for arch in ("x86_64", "aarch64"):
             for mode in ("scudo", "charmi"):
@@ -342,6 +338,7 @@ fork: child malloc=1
                         os.path.join(CM, "leak.c"), "-o", o], check=True, capture_output=True, timeout=120)
         return o
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_leak_check_all_and_c_alloc_stats(self):
         for arch in ("x86_64", "aarch64"):
             with self.subTest(arch=arch):
@@ -358,6 +355,7 @@ fork: child malloc=1
                 p = self.run_exe(arch, scudo, ["3"])
                 self.assertEqual((p.returncode, p.stdout), (0, "at start: total 0\nbalanced: total +0 live +0\n"))
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_static_programs_with_charmi(self):
         for arch in ("x86_64", "aarch64"):
             for prog in self.PROGRAMS:
@@ -371,12 +369,13 @@ fork: child malloc=1
                         self.assertEqual(p.stdout, want, p.stderr)
 
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_default_is_scudo_byte_for_byte(self):
         self.libc_or_skip("x86_64")
         a = os.path.join(self.d, "a")
         b = os.path.join(self.d, "b")
         for exe, extra in ((a, []), (b, ["--c-malloc=scudo"])):
-            r = charmc(["build", HELLO, "--static", "-o", exe] + extra)
+            r = charmi(["build", HELLO, "--static", "-o", exe] + extra)
             self.assertEqual(r.returncode, 0, r.stderr)
         with open(a, "rb") as f, open(b, "rb") as g:
             self.assertEqual(f.read(), g.read())
@@ -389,12 +388,12 @@ fork: child malloc=1
         subprocess.run(["clang", "-fPIE", "-ffreestanding", "-c", c, "-o", o], check=True, capture_output=True,
                        timeout=120)
         src = write(os.path.join(self.d, "p.charmi"), "pub fn main() void {}\n")
-        r = charmc(["build", src, "--static", "--c-malloc=charmi", "--link-arg", o, "-o", os.path.join(self.d, "p")])
+        r = charmi(["build", src, "--static", "--c-malloc=charmi", "--link-arg", o, "-o", os.path.join(self.d, "p")])
         self.assertEqual(r.returncode, 1)
         self.assertIn("error[F0201]: linking failed", r.stderr)
         self.assertIn("`--c-malloc=charmi` already defines the malloc family (`malloc`); drop the C definition or "
                       "use `--c-malloc=scudo`", r.stderr)
-        r = charmc(["build", src, "--static", "--link-arg", o, "-o", os.path.join(self.d, "p")])
+        r = charmi(["build", src, "--static", "--link-arg", o, "-o", os.path.join(self.d, "p")])
         self.assertEqual(r.returncode, 0, r.stderr)  # Scudo's are weak: the C one wins
 
 

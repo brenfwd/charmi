@@ -1,9 +1,11 @@
-"""./x next (tools/xcli/compiler.py): check and test use this tree's compiler; a failed stage-0 build is reported."""
+"""./x check | build | test | fmt (tools/xcli/compiler.py): this tree's compiler checks and tests, an error line fails
+even with exit 0, `./x test` sends each argument to `charmi test` or unittest, and a failed stage-0 build is reported."""
 
 import contextlib
 import io
 import os
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -13,6 +15,7 @@ from xcli import compiler as xcompiler  # noqa: E402
 from xcli import compiler_gate  # noqa: E402
 
 BORROW_ERROR = "error[B0001]: cannot mutably borrow `plant` while it is mutably borrowed\n"
+STAGE0 = xcompiler.stage0.Stage0("charmi", xcompiler.stage0.CHARMI, "a test")
 
 
 def build_runs(*results: tuple[str, int]) -> tuple[int, str, str, list]:
@@ -20,8 +23,7 @@ def build_runs(*results: tuple[str, int]) -> tuple[int, str, str, list]:
     stdout, stderr, the environment of each run)."""
     jobs = iter([mock.Mock(stdout=output, returncode=returncode) for output, returncode in results])
     out, err = io.StringIO(), io.StringIO()
-    compiler = xcompiler.stage0.Stage0("charmi", xcompiler.stage0.CHARMI, "a test")
-    with mock.patch.object(xcompiler.stage0, "for_next", return_value=compiler), \
+    with mock.patch.object(xcompiler.stage0, "find", return_value=STAGE0), \
             mock.patch.object(xcompiler.stage0, "build_argv", return_value=["charmi", "build"]), \
             mock.patch.object(xcompiler.stage0, "embed_std"), \
             mock.patch.object(xcompiler.os, "makedirs"), \
@@ -41,7 +43,7 @@ def build_with(output: str, returncode: int) -> tuple[int, str, str]:
 
 
 def own_run(argv: list[str], command: str = "test", built: bool = True) -> tuple[int, list, str]:
-    """Runs `./x next COMMAND ARGV` with the build and the compiler run replaced; returns (status, the argv and env of
+    """Runs `./x COMMAND ARGV` with the build and the compiler run replaced; returns (status, the argv and env of
     each compiler run, stderr)."""
     runs = []
     err = io.StringIO()
@@ -51,14 +53,14 @@ def own_run(argv: list[str], command: str = "test", built: bool = True) -> tuple
             mock.patch.object(xcompiler, "source_dir", side_effect=lambda d: "compiler/src/" + d), \
             mock.patch.object(xcompiler, "run", side_effect=lambda a, cwd, env: runs.append((a, cwd, env)) or 0), \
             contextlib.redirect_stderr(err):
-        status = xcompiler.COMMANDS[command](argv)
+        status = xcompiler.HANDLERS[command](argv)
     return status, runs, err.getvalue()
 
 
 class OwnCompilerTest(unittest.TestCase):
     """`./x test` and `check`: this tree's compiler, and no other, runs the package's tests."""
 
-    def test_the_whole_package_is_tested_by_build_next_charmc_uncached(self):
+    def test_the_whole_package_is_tested_by_build_bin_charmi_uncached(self):
         status, runs, _ = own_run([])
         self.assertEqual(status, 0)
         [(argv, cwd, env)] = runs
@@ -105,12 +107,53 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(len(envs), 1)
 
 
+def check_with(output: str, returncode: int, argv: list[str]) -> tuple[int, list, str, str]:
+    """Runs `./x check FILE...` with a current build/bin/charmi whose runs give `output` and `returncode`; returns
+    (status, the commands run, stdout, stderr)."""
+    done = mock.Mock(stdout=output, returncode=returncode)
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(xcompiler, "current_binary", return_value=True), \
+            mock.patch.object(xcompiler.subprocess, "run", return_value=done) as run, \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        status = xcompiler.cmd_check(argv)
+    return status, [c.args[0] for c in run.call_args_list], out.getvalue(), err.getvalue()
+
+
+class CheckFileTest(unittest.TestCase):
+    def test_each_file_is_checked(self):
+        _, commands, _, _ = check_with("", 0, ["a.charmi", "b.charmi"])
+        self.assertEqual(commands, [[xcompiler.BINARY, "check", os.path.abspath(f)] for f in ("a.charmi", "b.charmi")])
+
+    def test_an_error_line_fails_even_with_exit_zero(self):
+        status, _, out, err = check_with(BORROW_ERROR, 0, ["a.charmi"])
+        self.assertEqual(status, 1)
+        self.assertIn(BORROW_ERROR, out)
+        self.assertIn("failed", err)
+
+
+class TestArgumentsTest(unittest.TestCase):
+    """`./x test` takes compiler directories, `.charmi` files and tests/unit modules."""
+
+    def test_a_charmi_file_runs_in_the_compiler(self):
+        with tempfile.NamedTemporaryFile(suffix=".charmi") as probe, \
+                mock.patch.object(xcompiler, "current_binary", return_value=True), \
+                mock.patch.object(xcompiler, "run", return_value=0) as run:
+            self.assertEqual(xcompiler.cmd_test([probe.name]), 0)
+        self.assertEqual(run.call_args.args[0][-1], probe.name)
+
+    def test_a_unittest_module_goes_to_unittest(self):
+        with mock.patch.object(xcompiler, "run", return_value=0) as run, \
+                mock.patch.object(xcompiler, "current_binary") as current:
+            self.assertEqual(xcompiler.cmd_test(["tests.unit.test_xcli_compiler"]), 0)
+        current.assert_not_called()
+        self.assertEqual(run.call_args.args[0][-1], "tests.unit.test_xcli_compiler")
+
+
 class FmtCompilerTest(unittest.TestCase):
-    """`./x fmt` judges the tree with the new compiler's own `fmt`, built first when stale."""
+    """`./x fmt` judges compiler/src with the tree's own `fmt`, built first when stale."""
 
     def setUp(self):
-        compiler = xcompiler.stage0.Stage0("charmi", xcompiler.stage0.CHARMI, "a test")
-        for patch in (mock.patch.object(xcompiler.stage0, "for_next", return_value=compiler),
+        for patch in (mock.patch.object(xcompiler.stage0, "find", return_value=STAGE0),
                       mock.patch.object(xcompiler.stage0, "build_argv", return_value=["charmi", "build"]),
                       mock.patch.object(xcompiler.stage0, "embed_std")):
             patch.start()
@@ -119,7 +162,7 @@ class FmtCompilerTest(unittest.TestCase):
     def test_a_current_binary_is_used_without_a_build(self):
         with mock.patch.object(xcompiler, "binary_is_current", return_value=True), \
                 mock.patch.object(xcompiler.subprocess, "run") as run:
-            self.assertEqual(xcompiler.BINARY, xcompiler.fmt_compiler())
+            self.assertTrue(xcompiler.current_binary())
         run.assert_not_called()
 
     def test_a_stale_binary_is_rebuilt_with_the_cache_on(self):
@@ -129,15 +172,16 @@ class FmtCompilerTest(unittest.TestCase):
                 mock.patch.object(xcompiler.os, "makedirs"), \
                 mock.patch.dict(os.environ, {"CHARMI_NO_CACHE": "1"}), \
                 mock.patch.object(xcompiler.subprocess, "run", return_value=built) as run:
-            self.assertEqual(xcompiler.BINARY, xcompiler.fmt_compiler())
+            self.assertTrue(xcompiler.current_binary())
         self.assertNotIn("CHARMI_NO_CACHE", run.call_args.kwargs["env"])
 
     def test_fmt_fails_when_the_tree_cannot_be_built(self):
         failed = mock.Mock(returncode=1, stdout="error: x\n", stderr="")
         with mock.patch.object(xcompiler, "binary_is_current", return_value=False), \
                 mock.patch.object(xcompiler.subprocess, "run", return_value=failed), \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertIsNone(xcompiler.fmt_compiler())
+                mock.patch.object(xcompiler.os, "makedirs"), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(xcompiler.cmd_fmt([]), 1)
         self.assertIn("could not be built", err.getvalue())
 
 

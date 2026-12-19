@@ -19,8 +19,8 @@ charmi fmt --check examples                         # the canonical layout (docs
 uv run python examples/check.py                     # check them all
 ```
 
-`charmi` is the compiler `charmc` under the language's name; `docs/bootstrap.md` says how to build it from a checkout
-(`examples/check.py` finds the binary by itself, or set `$CHARMC`).
+`charmi` is the compiler; `./x build` builds it from a checkout (`docs/bootstrap.md`)
+(`examples/check.py` finds the binary by itself, or set `$CHARMI`).
 
 `check.py` builds every example at `-O0`, `-O2` and `-Os` and with `-g`; each build must print the same output.  With
 `zig` on `PATH` it also cross-builds every example and package for `aarch64-unknown-linux-gnu` and

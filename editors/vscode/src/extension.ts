@@ -1,9 +1,9 @@
 // VS Code client for the Charmi language server (`charmi lsp`).
 //
 // The server speaks LSP over stdio. It is launched from the `charmi.server.*`
-// settings (see src/config.ts); by default `charmi lsp` (charmc on PATH, else
+// settings (see src/config.ts); by default `charmi lsp` (charmi on PATH, else
 // ~/.local/bin, else the newest build in the charmi checkout), else the
-// bundled charmc.wasm under VS Code's own Node (dist/server).
+// bundled charmi.wasm under VS Code's own Node (dist/server).
 // `charmi.trace.server` is read by vscode-languageclient itself (the client id is "charmi").
 //
 // Lifecycle: start/stop/restart jobs run one after another (`enqueue`), but a
@@ -328,7 +328,7 @@ async function startClient(): Promise<void> {
         return lenses == null ? lenses : labelBundledLenses(lenses);
       },
     };
-    // Windows: charmc under WASI sees drives as /c, /d (wasmHost.ts preopens); map file:///c%3A/... both ways.
+    // Windows: charmi under WASI sees drives as /c, /d (wasmHost.ts preopens); map file:///c%3A/... both ways.
     if (process.platform === "win32") {
       clientOptions.uriConverters = {
         code2Protocol: (uri) => winUriToWasi(uri.toString()),

@@ -26,8 +26,8 @@ from dataclasses import asdict, dataclass, field
 TRUNK = "rewrite"
 REMOTE = "origin"
 TRAILER = "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
-VERDICT = os.path.join("build", "next", "land-verdict.json")
-LOG_DIR = os.path.join("build", "next", "land")
+VERDICT = os.path.join("build", "compiler", "land-verdict.json")
+LOG_DIR = os.path.join("build", "compiler", "land")
 USAGE = "usage: ./x land BOOKMARK... [--dry-run] [--workspace DIR]"
 
 # Each stage: its name and command (run from the landing workspace's root, with its own `./x`).  The FIRST stages run

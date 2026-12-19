@@ -12,7 +12,6 @@ of task, loaded only when the task calls for it.  Each skill is a directory with
 | [charmi-inner-loop](charmi-inner-loop/SKILL.md) | edit, type-check, build or test the compiler, std, the tests or the examples |
 | [charmi-language-feature](charmi-language-feature/SKILL.md) | design or change syntax, semantics, a diagnostic, a lint or a user-facing std API |
 | [charmi-docs](charmi-docs/SKILL.md) | change documentation or examples, or behaviour that they describe |
-| [charmi-seed](charmi-seed/SKILL.md) | see "stage 1 cannot compile charmc/ or std/", or must refresh the bootstrap seed |
 | [charmi-tla](charmi-tla/SKILL.md) | change concurrent code in std.sync, the fiber scheduler or another multi-step protocol |
 
 Agents that work on Charmi code can also call the `charmi code` verbs (find, refs, hover, members, diag, fix, rename, ...)

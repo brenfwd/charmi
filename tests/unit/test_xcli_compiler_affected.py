@@ -130,40 +130,28 @@ class ChangedFilesTest(unittest.TestCase):
 
 
 class RunTest(unittest.TestCase):
-    """What `--affected` runs: nothing, the files one by one, or one whole-package build filtered to them."""
+    """What `--affected` runs: nothing, the selected files' fewest targets, or the whole package."""
 
     def run_affected(self, selected):
         with mock.patch.object(xcompiler, "affected_tests", return_value=selected), \
-                mock.patch.object(xcompiler, "find_fast_charmc", return_value="charmc"), \
-                mock.patch.object(xcompiler, "llvm_link_words", return_value=["-L"]), \
-                mock.patch.dict(os.environ), \
+                mock.patch.object(xcompiler, "stage0_compiler", return_value="charmi"), \
+                mock.patch.object(xcompiler, "llvm_lld_words", return_value=["-L"]), \
+                mock.patch.object(xcompiler, "test_files", return_value=[]), \
                 mock.patch.object(xcompiler, "run", return_value=0) as run, \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(xcompiler.cmd_test(["--affected"]), 0)
-            return run.call_args.args[0] if run.called else None, os.environ.get("CHARMI_NO_CACHE")
+            return [call.args[0] for call in run.call_args_list]
 
     def test_no_selected_module_runs_nothing(self):
-        self.assertEqual(self.run_affected([]), (None, None))
+        self.assertEqual(self.run_affected([]), [])
 
-    def test_a_few_modules_run_file_by_file(self):
-        argv, _ = self.run_affected(["compiler/src/a.charmi", "compiler/src/b/c.charmi"])
-        self.assertEqual(argv, ["charmc", "test", "-L", os.path.join(xcompiler.ROOT, "compiler/src/a.charmi"),
-                                os.path.join(xcompiler.ROOT, "compiler/src/b/c.charmi")])
+    def test_each_selected_module_is_a_target(self):
+        argvs = self.run_affected(["compiler/src/a.charmi", "compiler/src/b/c.charmi"])
+        self.assertEqual(argvs, [["charmi", "test", "-L", os.path.join(xcompiler.ROOT, f)]
+                                 for f in ("compiler/src/a.charmi", "compiler/src/b/c.charmi")])
 
-    def test_many_modules_build_the_package_once_filtered_to_them(self):
-        files = [f"compiler/src/m{i}.charmi" for i in range(affected.PER_FILE_MAX + 1)]
-        argv, no_cache = self.run_affected(files)
-        self.assertEqual(argv[:3], ["charmc", "test", "-L"])
-        self.assertEqual(argv[3:5], ["--filter", "m0: "])
-        self.assertEqual(argv.count("--filter"), len(files))
-        self.assertEqual(no_cache, "1")
-
-    def test_a_whole_build_input_runs_everything(self):
-        argv, no_cache = self.run_affected(None)
-        self.assertEqual((argv, no_cache), (["charmc", "test", "-L"], "1"))
-
-    def test_module_filter_names_the_module(self):
-        self.assertEqual(affected.module_filter("compiler/src/cli/lsp.charmi"), "cli.lsp: ")
+    def test_a_whole_build_input_runs_the_package(self):
+        self.assertEqual(self.run_affected(None), [["charmi", "test", "-L", xcompiler.PACKAGE]])
 
 
 class ParseTest(unittest.TestCase):

@@ -144,7 +144,7 @@ describe("dist/web.js browser entrypoint", () => {
         }),
     });
 
-    expect(compiledUri).toBe("https://example.invalid/ext/dist/server/charmc.wasm");
+    expect(compiledUri).toBe("https://example.invalid/ext/dist/server/charmi.wasm");
     expect(processOpts.args).toEqual(["lsp"]);
     expect(processOpts.env).toEqual({ CHARMI_STDLIB: "/std", CHARMI_BUNDLED_WASM: "1" });
     expect(processOpts.mountPoints).toEqual([

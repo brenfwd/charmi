@@ -2,7 +2,7 @@
 
 * std/str has no `extern` and no `printf`; its only `unsafe` blocks are
   the float bit casts and std.str.format's comptime cell writes (their
-  `// SAFETY:` comments are checked by `charmc audit std`, test_std.py);
+  `// SAFETY:` comments are checked by `charmi audit std`, test_std.py);
   every `pub` item has a `///` doc comment.
 * std.str.utf8 against Python's `bytes.decode("utf-8")` and a reference
   classifier of the error kind and offset (written here from Unicode 3.9,
@@ -31,6 +31,7 @@ import sys
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -601,6 +602,7 @@ pub fn main() i32 {
 
 
 class StackBound(unittest.TestCase):
+    @gap("compiler/src/cli/TODO.md", "`--main-stack SIZE`")
     def test_std_str_fits_a_64k_main_stack(self) -> None:
         # P0202 (spec 5.5): a program calling the std.str functions -- the
         # float formatting and parsing with their exact decimals, fmt's

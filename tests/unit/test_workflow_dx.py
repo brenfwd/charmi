@@ -1,33 +1,25 @@
-"""Unit tests for the holistic workflow & DX tooling (`./x`, `tools/preflight.py`, `tools/doctor.py`,
-`tests/charmc/golden.py` `<std>` filtering, `tools/wasm_seed.py --restamp`, and `tools/coord/*`).
-
-No compiler builds and no wall-clock timing assertions.
+"""Unit tests for the workflow and DX tooling (`./x`, `tools/preflight.py`, `tools/doctor.py`, the corpus cache
+smoke).  No compiler builds and no wall-clock timing assertions.
 """
 
 from __future__ import annotations
 
-import io
-import json
 import os
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from unittest import mock
+import unittest.mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-for _p in (ROOT, os.path.join(ROOT, "tools"), os.path.join(ROOT, "tools", "coord"),
-           os.path.join(ROOT, "scripts"), os.path.join(ROOT, "tests")):
+for _p in (ROOT, os.path.join(ROOT, "tools"), os.path.join(ROOT, "tools", "coord"), os.path.join(ROOT, "tests")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import chain_hash  # noqa: E402
 import doctor  # noqa: E402
 import preflight  # noqa: E402
 import run_tests  # noqa: E402
-import wasm_seed  # noqa: E402
-from tests.charmc import golden  # noqa: E402
 
 
 def _git_init(repo: str) -> None:
@@ -49,7 +41,7 @@ class XWrapperTests(unittest.TestCase):
         x_bin = os.path.join(ROOT, "x")
         p = subprocess.run([x_bin, "--help"], capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr)
-        for subcmd in ("check", "dev", "fmt", "test", "preflight", "seed-step", "doctor", "grep", "changed"):
+        for subcmd in ("check", "build", "fmt", "test", "preflight", "bootstrap", "doctor", "grep", "changed"):
             self.assertIn(f"./x {subcmd}", p.stdout)
 
         env = dict(os.environ, CHARMI_X_NO_SLICE="1")
@@ -75,59 +67,11 @@ class PreflightTests(unittest.TestCase):
 
             # Untracked scratch file is allowed
             _write(os.path.join(repo, "scratch", "notes.md"), "local scratch\n")
-            self.assertEqual(preflight.run_preflight(repo, skip_fmt=True, skip_seed=True, quiet=True), 0)
+            self.assertEqual(preflight.run_preflight(repo, skip_fmt=True, quiet=True), 0)
 
             # Force-tracked scratch file fails immediately
             subprocess.run(["git", "add", "-f", "scratch/notes.md"], cwd=repo, check=True)
-            self.assertEqual(preflight.run_preflight(repo, skip_fmt=True, skip_seed=True, quiet=True), 1)
-
-    def test_fmt_and_stage1_seed_checks(self) -> None:
-        with tempfile.TemporaryDirectory() as repo, tempfile.TemporaryDirectory() as cache_d:
-            _git_init(repo)
-            _write(os.path.join(repo, "std", "mem.charmi"), "const X: i32 = 1\n")
-            _write(os.path.join(repo, "charmc", "src", "main.charmi"), "pub fn main() void {}\n")
-            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
-            base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
-
-            log_file = os.path.join(cache_d, "calls.log")
-            fake_cc = os.path.join(cache_d, "fake-charmc")
-            _write(
-                fake_cc,
-                f"#!/bin/sh\necho \"$@\" >> '{log_file}'\n"
-                "if [ \"$1\" = fmt ] && [ \"$FAKE_FMT_FAIL\" = 1 ]; then exit 1; fi\n"
-                "if [ \"$1\" = check ] && [ \"$FAKE_CHECK_FAIL\" = 1 ]; then exit 1; fi\n"
-                "exit 0\n",
-                executable=True,
-            )
-            s1_dir = os.path.join(cache_d, "s1", "abc")
-            with open(fake_cc, encoding="utf-8") as fh:
-                _write(os.path.join(s1_dir, "charmc"), fh.read(), executable=True)
-
-            # Modify std/ without refreshing wasm seed -> stage1 check runs
-            _write(os.path.join(repo, "std", "mem.charmi"), "const X: i32 = 2\n")
-            old_env = dict(os.environ)
-            try:
-                os.environ["CHARMC"] = fake_cc
-                os.environ["CHARMI_WASM_STAGE1_CACHE"] = os.path.join(cache_d, "s1")
-                os.environ["CHARMI_WASM_HEAD"] = os.path.join(cache_d, "empty-head")
-                # the seed-keyed stage 1 of this fake tree is the cached fake compiler
-                stage1 = mock.patch.object(preflight, "find_stage1_compiler", return_value=os.path.join(s1_dir, "charmc"))
-                stage1.start()
-                self.addCleanup(stage1.stop)
-
-                os.environ["FAKE_FMT_FAIL"] = "1"
-                self.assertEqual(preflight.run_preflight(repo, base=base_sha, quiet=True), 1)
-
-                os.environ["FAKE_FMT_FAIL"] = "0"
-                os.environ["FAKE_CHECK_FAIL"] = "1"
-                self.assertEqual(preflight.run_preflight(repo, base=base_sha, quiet=True), 1)
-
-                os.environ["FAKE_CHECK_FAIL"] = "0"
-                self.assertEqual(preflight.run_preflight(repo, base=base_sha, quiet=True), 0)
-            finally:
-                os.environ.clear()
-                os.environ.update(old_env)
+            self.assertEqual(preflight.run_preflight(repo, skip_fmt=True, quiet=True), 1)
 
 
 class DoctorTmpSweepTests(unittest.TestCase):
@@ -156,119 +100,6 @@ class DoctorTmpSweepTests(unittest.TestCase):
             if os.path.isdir("/proc"):
                 self.assertIn(active_dir, res["skipped_active"])
                 self.assertTrue(os.path.exists(active_dir))
-
-
-class GoldenStdFilterTests(unittest.TestCase):
-    def test_filter_user_dump_excludes_std_while_keeping_user_items(self) -> None:
-        with tempfile.TemporaryDirectory() as d:
-            user_src = os.path.join(d, "hello.charmi")
-            _write(user_src, 'extern "c" { fn puts(s: *u8) i32 }\npub fn main() void {}\n')
-            user_case = golden.Case("run/hello.charmi", user_src, d, False)
-            std_case = golden.Case("std/io.charmi", os.path.join(d, "io.charmi"), d, False)
-
-            mod_out = (
-                "module hello path=hello.charmi\n"
-                "module std.io path=$STD/io.charmi\n"
-                "module std.mem path=$STD/mem.charmi\n"
-            )
-            self.assertEqual(golden.filter_user_dump(user_case, "modules", mod_out), "module hello path=hello.charmi\n")
-            self.assertEqual(golden.filter_user_dump(std_case, "modules", mod_out), mod_out)
-
-            cir_out = (
-                'extern "c" fn @puts(s: *u8) i32\n\n'
-                'extern "c" fn @write(fd: i32, buf: *u8, n: usize) isize\n\n'
-                "vtable @vt_std = std.fs.File as std.io.Writer {\n  write: @charmi.std.fs:write\n}\n\n"
-                "vtable @vt_user = MyBuf as std.io.Writer {\n  write: @charmi.hello:write\n}\n\n"
-                "fn @charmi.std.io:println() void {\n  bb0:\n    return\n}\n\n"
-                "fn @charmi.hello:main() void {\n  bb0:\n    call @puts(null)\n    return\n}\n"
-            )
-            filtered = golden.filter_user_dump(user_case, "cir", cir_out)
-            self.assertIn("fn @charmi.hello:main()", filtered)
-            self.assertIn("vtable @vt_user = MyBuf as std.io.Writer", filtered)
-            self.assertIn('extern "c" fn @puts', filtered)
-            self.assertNotIn("fn @charmi.std.io:println", filtered)
-            self.assertNotIn("vtable @vt_std", filtered)
-            self.assertNotIn('extern "c" fn @write', filtered)
-            self.assertEqual(golden.filter_user_dump(std_case, "cir", cir_out), cir_out)
-
-    def test_filter_user_dump_keeps_std_generics_instantiated_for_user_types(self) -> None:
-        with tempfile.TemporaryDirectory() as d:
-            user_src = os.path.join(d, "gen.charmi")
-            _write(user_src, "import std.collections.List\nconst P = struct { x: i32 }\npub fn main() i32 { 0 }\n")
-            case = golden.Case("run/gen.charmi", user_src, d, False)
-            cir_out = (
-                "fn @charmi.std.collections:std.collections.List(P).init(%a.0: std.mem.Allocator) -> "
-                "std.collections.List(P) {\n  bb0:\n    return\n}\n\n"
-                "fn @charmi.std.collections:std.collections.List(u32).init(%a.0: std.mem.Allocator) -> "
-                "std.collections.List(u32) {\n  bb0:\n    return\n}\n\n"
-                "fn @charmi.gen:main() i32 {\n  bb0:\n    return\n}\n"
-            )
-            filtered = golden.filter_user_dump(case, "cir", cir_out)
-            self.assertIn("List(P).init", filtered)
-            self.assertNotIn("List(u32).init", filtered)
-            self.assertIn("fn @charmi.gen:main", filtered)
-            # A user type's name in a std signature (not in the instantiation) does not keep the function.
-            sig_only = "fn @charmi.std.io:std.io.use(%x.0: P) -> void {\n  bb0:\n    return\n}\n"
-            self.assertEqual(golden.filter_user_dump(case, "cir", sig_only), "")
-
-    def test_golden_update_with_k_keeps_unselected_goldens(self) -> None:
-        # `golden.py --update -k CASE` rewrites CASE's golden only; an unfiltered update prunes stale ones.
-        with tempfile.TemporaryDirectory() as d:
-            selected = [("cir", "reject/a.charmi"), ("cir", "run/b.charmi")]
-            corpus = [golden.Case(c, os.path.join(d, c), d, False) for _, c in selected]
-            path_of = {c: os.path.join(d, "cir", c + ".txt") for _, c in selected}
-            stale = os.path.join(d, "cir", "run/gone.charmi.txt")
-            for p in [*path_of.values(), stale]:
-                _write(p, "old\n")
-            with mock.patch.object(golden, "GOLDENS", d), \
-                    mock.patch.object(golden, "GOLDEN_CASES", selected), \
-                    mock.patch.object(golden, "cases", lambda: corpus), \
-                    mock.patch.object(golden, "golden_file", lambda m, c: os.path.join(d, m, c + ".txt")), \
-                    mock.patch.object(golden, "dump", lambda c, m: f"new {c.name}\n"), \
-                    mock.patch("sys.stdout", new_callable=io.StringIO):
-                self.assertEqual(golden.main(["--update", "-k", "a.charmi", "-j", "1"]), 0)
-                with open(path_of["reject/a.charmi"]) as f:
-                    self.assertEqual(f.read(), "new reject/a.charmi\n")
-                with open(path_of["run/b.charmi"]) as f:
-                    self.assertEqual(f.read(), "old\n")
-                self.assertTrue(os.path.exists(stale))
-                self.assertEqual(golden.main(["--update", "-j", "1"]), 0)
-                self.assertFalse(os.path.exists(stale))
-
-
-class SeedManifestTests(unittest.TestCase):
-    def test_source_tree_hash_and_wasm_seed_restamp(self) -> None:
-        with tempfile.TemporaryDirectory() as repo:
-            _git_init(repo)
-            _write(os.path.join(repo, "charmc", "charmi.toml"), "[package]\nname = \"charmc\"\n")
-            _write(os.path.join(repo, "charmc", "src", "main.charmi"), "pub fn main() void {}\n")
-            _write(os.path.join(repo, "std", "mem.charmi"), "pub const N: usize = 1\n")
-            _write(os.path.join(repo, "docs", "notes.md"), "v1\n")
-            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-qm", "c1"], cwd=repo, check=True)
-            c1 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
-            t1 = chain_hash.source_tree_hash(repo)
-            self.assertEqual(chain_hash.source_tree_hash_at_ref(repo, c1), t1)
-
-            # Editing docs/ does NOT change source_tree_hash
-            _write(os.path.join(repo, "docs", "notes.md"), "v2\n")
-            subprocess.run(["git", "add", "docs/notes.md"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-qm", "c2-docs"], cwd=repo, check=True)
-            c2 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
-            self.assertEqual(chain_hash.source_tree_hash(repo), t1)
-
-            manifest = os.path.join(repo, "bootstrap", "charmc.wasm.txt")
-            _write(manifest, f"commit {c1}\ntree {t1}\nsha256 deadbeef\n")
-            self.assertEqual(wasm_seed.restamp(c2, root=repo, manifest_path=manifest), 0)
-            with open(manifest, encoding="utf-8") as f:
-                self.assertIn(f"commit {c2}\n", f.read())
-
-            # Editing std/ changes source_tree_hash -> restamp refuses!
-            _write(os.path.join(repo, "std", "mem.charmi"), "pub const N: usize = 2\n")
-            subprocess.run(["git", "add", "std/mem.charmi"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-qm", "c3-std"], cwd=repo, check=True)
-            c3 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
-            self.assertNotEqual(wasm_seed.restamp(c3, root=repo, manifest_path=manifest), 0)
 
 
 class CacheSmokeTests(unittest.TestCase):

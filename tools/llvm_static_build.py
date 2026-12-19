@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds LLVM, clang and lld as static libraries against LLVM-libc and libc++: what a fully static charmc links
+"""Builds LLVM, clang and lld as static libraries against LLVM-libc and libc++: what a fully static charmi links
 (slice 3; CLAUDE.md "Fully static").
 
     uv run python tools/llvm_static_build.py [--arch x86_64|aarch64] [--jobs N] [--cache DIR] [--lto] [--keep-build]
@@ -31,7 +31,7 @@ The cache entry (beside the LLVM-libc entries, as aws-lc's) is::
         (macOS also: lib/libc++.a lib/libc++abi.a include/c++/v1/)
 
 ``--lto`` (or ``CHARMI_LLVM_LTO=1``) compiles every archive (and libc++) as full-LTO bitcode (``-flto=full``) for the release's LTO link of
-charmc.  tools/llvm_config.py's ``--link static`` takes ``bin/llvm-config`` from the entry
+charmi.  tools/llvm_config.py's ``--link static`` takes ``bin/llvm-config`` from the entry
 (``CHARMI_LLVM_STATIC=DIR`` names one).  Run it in CLAUDE.md's memory-capped scope with modest jobs
 (``CHARMI_CI_JOBS=4 ./x run -- uv run python tools/llvm_static_build.py``): a cold build is about an hour on 4 jobs.
 """
@@ -61,13 +61,13 @@ LIBCXX_PROFILE = "llvm"
 SRC_DIRS = ("llvm", "clang", "lld", "cmake", "third-party", "libc", "libunwind")
 # libc: LLVM Support shares its utilities; libunwind: lld MachO includes <mach-o/compact_unwind_encoding.h> from it.
 SRC_FILES = ("llvm/CMakeLists.txt", "clang/CMakeLists.txt", "lld/CMakeLists.txt", "LICENSE.TXT")
-# The back ends charmc's std.llvm uses (tools/llvm_config.py COMPONENTS).
+# The back ends charmi's std.llvm uses (tools/llvm_config.py COMPONENTS).
 TARGETS = "X86;AArch64;WebAssembly"
 LTO_FLAG = libcxx_build.LTO_FLAG
 # The archives an entry must hold (check_entry); the rest are what the cmake installs.
 REQUIRED = ("lib/libLLVMCore.a", "lib/libLLVMX86CodeGen.a", "lib/libclangDriver.a", "lib/liblldELF.a",
             "bin/llvm-config", "include/llvm-c/Core.h")
-# The stage-2 cmake -D options in order (a recipe input).  Tools are off: charmc links the libraries.
+# The stage-2 cmake -D options in order (a recipe input).  Tools are off: charmi links the libraries.
 OPTIONS = (
     ("CMAKE_BUILD_TYPE", "Release"),
     ("LLVM_ENABLE_PROJECTS", "clang;lld"),
@@ -104,7 +104,7 @@ OPTIONS = (
 LINUX, DARWIN = "linux", "darwin"
 # macOS: every Mach-O object is position-independent, ld64 links no `-static` executable, libclang's archive is built
 # only on request once PIC is on, and the shared libraries PIC would add (libLTO, libRemarks) are not wanted.  LZMA is
-# off: CMake would find Homebrew's xz and the entry would need `-llzma` (a dylib) in every charmc link.
+# off: CMake would find Homebrew's xz and the entry would need `-llzma` (a dylib) in every charmi link.
 DARWIN_OVERRIDES = {"LLVM_ENABLE_PIC": "ON", "LLVM_BUILD_STATIC": "OFF", "LIBCLANG_BUILD_STATIC": "ON",
                     "LLVM_TOOL_LTO_BUILD": "OFF", "LLVM_TOOL_REMARKS_SHLIB_BUILD": "OFF", "LLVM_ENABLE_LZMA": "OFF"}
 DARWIN_SRC_DIRS = SRC_DIRS + ("libcxx", "libcxxabi", "runtimes")

@@ -17,8 +17,8 @@ hook = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hook)
 
 LOOKUPS = (
-    "./x at charmc/src/sema/types.charmi:120",
-    "cd /w/charmi-lane && ./x grep 'foo|bar' charmc/src/sema | head -20; ./x sym baz",
+    "./x at compiler/src/sema/types.charmi:120",
+    "cd /w/charmi-lane && ./x grep 'foo|bar' compiler/src/sema | head -20; ./x sym baz",
     "sed -n 10,40p std/io.charmi; grep -n main std/io.charmi",
     "git log --oneline -5 && git status --short; git diff --stat",
     "./x st; ./x doc spec; ./x outline std/io.charmi",

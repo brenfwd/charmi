@@ -1,5 +1,5 @@
 """tools/llvm_libc_wasm_build.py: full LLVM-libc + compiler-rt builtins + WASI shim sysroot for wasm32-wasi,
-linked in process by charmc's lld.WASM with no external WASI SDK."""
+linked in process by charmi's lld.WASM with no external WASI SDK."""
 
 import os
 import shutil

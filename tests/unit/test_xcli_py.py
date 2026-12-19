@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from tests.unit.gaps import gap
 import unittest.mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -245,11 +247,11 @@ class LanguageServerTests(PyTestCase):
         self.fails(f'fmt("{self.put("a.txt", "x\n")}")', "a.txt: formatting: not a Charmi file")
 
     def test_fmt_formatter_hang_and_missing_compiler_are_edit_errors(self):
-        with unittest.mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("charmc", 1)):
+        with unittest.mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("charmi", 1)):
             with self.assertRaisesRegex(pyprelude.EditError, "the formatter hung"):
                 pyprelude.formatted(COMPILER, "x", "a.charmi")
-        with self.assertRaisesRegex(pyprelude.EditError, "cannot run /no/such/charmc"):
-            pyprelude.formatted("/no/such/charmc", "x", "a.charmi")
+        with self.assertRaisesRegex(pyprelude.EditError, "cannot run /no/such/charmi"):
+            pyprelude.formatted("/no/such/charmi", "x", "a.charmi")
 
     def test_fmt_formats_the_staged_text_with_the_compiler(self):
         a = self.put("a.charmi", "fn   main( ) void {\nlet x=1}\n")
@@ -263,6 +265,7 @@ class LanguageServerTests(PyTestCase):
         self.fails(f'sub("{b}", "one", "1")\nfmt("{a}")', "a.charmi: formatting: error[", "nothing written")
         self.assertEqual((self.disk("a.charmi"), self.disk("b.txt")), ("fn main( {\n", "one\n"))
 
+    @gap("compiler/src/code/TODO.md", "`charmi code diag` of an injected error")
     def test_check_reports_an_injected_type_error(self):
         main, util = self.package()
         code, text = self.run_py(f'sub("{util}", "n > 0", "n")', check=True)

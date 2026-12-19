@@ -2,7 +2,7 @@
 subprocess and speaks real ``Content-Length``-framed JSON-RPC to it.
 
 The server command is ``CHARMI_LSP_SERVER`` (split like a shell word list),
-else HEAD's charmc (tests/compiler.py)."""
+else HEAD's charmi (tests/compiler.py)."""
 
 from __future__ import annotations
 
@@ -402,12 +402,12 @@ class Shared:
         return c
 
 
-def charmc_check(path: str, cwd: str | None = None, timeout: float = 300) -> list[tuple]:
+def charmi_check(path: str, cwd: str | None = None, timeout: float = 300) -> list[tuple]:
     """[(path, 1-based line, 1-based column, severity, code, message)] of
     `charmi check --error-format=short PATH` (the binary of the server
     command), the protocol-level reference for the published diagnostics."""
     argv = server_argv()
-    binary = argv[0]  # `charmi lsp`: the charmc binary
+    binary = argv[0]  # `charmi lsp`: the charmi binary
     p = subprocess.run([binary, "check", "--error-format=short", path], cwd=cwd or ROOT,
                        capture_output=True, timeout=timeout)
     out = []

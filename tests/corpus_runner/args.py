@@ -20,10 +20,10 @@ from .util import read_source
 
 
 def lint_frozen_trees(root: str = ROOT) -> list[str]:
-    """`// expect-compiler:` in std/ or charmc/: both stay
+    """`// expect-compiler:` in std/ or charmi/: both stay
     in the language the seed accepts until a later seed is cut."""
     out: list[str] = []
-    for tree in ("std", "charmc"):
+    for tree in ("std", "charmi"):
         for dirpath, dirnames, filenames in os.walk(os.path.join(root, tree)):
             dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
             for fn in sorted(filenames):
@@ -63,7 +63,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lint", action="store_true",
                     help="only check test headers and markers; do not run the compiler")
     ap.add_argument("--compiler", default="",
-                    help="charmc (the default: HEAD's charmc from the bootstrap chain) or a "
+                    help="charmi (the default: build/bin/charmi) or a "
                          "compiler command")
     ap.add_argument("--timeout", type=float, default=DEFAULT_RUN_TIMEOUT,
                     help="seconds a test program may run")
@@ -77,7 +77,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "its default build, and report them as a second list (what a separate "
                          "`-k run/ -k test/ --variants FLAGS` run reports)")
     ap.add_argument("--no-shared-front-end", action="store_true",
-                    help="compile every flag set of a test separately (no `charmc --variants`)")
+                    help="compile every flag set of a test separately (no `charmi --variants`)")
     ap.add_argument("--cache-twice", action="store_true",
                     help="judge every case three times (the second build from the build cache, the third with the "
                          "checkers' results from its `check` namespace) and fail if the results differ; "

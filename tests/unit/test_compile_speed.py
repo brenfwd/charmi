@@ -5,7 +5,7 @@ names, nor with the number of instances of one generic function.
 Once every comptime name lookup (``sema.calls.name_entry``,
 ``sema.type_eval.scope_entry``, ...) scanned every comptime entry of the
 whole program, so a program with N generic functions took O(N^2): the
-1,000 below checked in 13-14 s of CPU (2026-11-11, loaded host), charmc's
+1,000 below checked in 13-14 s of CPU (2026-11-11, loaded host), charmi's
 own 220k lines in 538-770 s.  With the index the same program takes about
 2 s.  The time is child CPU time (``RUSAGE_CHILDREN``), best of up to three runs,
 so a loaded host does not fail it; the budget sits between the two."""

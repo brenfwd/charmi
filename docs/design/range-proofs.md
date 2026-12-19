@@ -1,7 +1,7 @@
 # Range proofs
 
 Spec: section 5 (5.1 to 5.3), section 3's primitive types table (`Range`).  Checker:
-`charmc/src/checkers/ranges.charmi` and `ranges_fn.charmi`, a forward dataflow on the mid-level IR, per function.
+`compiler/src/analysis/ranges/`, a forward dataflow on the mid-level IR, per function.
 
 ## The rule
 

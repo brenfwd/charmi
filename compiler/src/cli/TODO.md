@@ -11,8 +11,6 @@ with each tool.  Behaviour: `docs/tooling.md`, the `help` output the inventory r
   Parsing, `help`, `help COMMAND`, the usage line and status of an error, shell completion scripts
   (`cli.write_completions`) and the manual page (`cli.write_man`) are generated from the structs.  An unknown
   command or flag is an error with the nearest names as help.
-- `charmc` and `charmi` are the same program; the name it is invoked by selects the default command set, as
-  documented.
 - **Flags are typed**: a flag's value is parsed into its type by the table (an enum of optimization levels, a
   size with suffixes, a target triple), and the command function receives a struct, never strings.
 - **Environment**: variables are read by `project/` and reach commands as settings.  This directory reads none.
@@ -31,7 +29,7 @@ with each tool.  Behaviour: `docs/tooling.md`, the `help` output the inventory r
 
 - The command-line behaviour suites (class a of the test inventory) that concern parsing, help and statuses.
 - A test that every command and flag in the documentation's reference exists in the table and the reverse.
-- Start-up cost: `charmc version` runs in under 5 ms.
+- Start-up cost: `charmi version` runs in under 5 ms.
 
 ## Flags
 
@@ -82,3 +80,24 @@ generated from the same structs.
 - `--target`, `--clang-arg`, `--allow`, `--block`, `--link`, `--pub`: `charmi bindgen`: the target triple, an extra
   clang argument (repeatable), the declarations to bind and never to bind (regular expressions, repeatable), the
   library of `@link`, `pub` declarations.
+
+## Gaps tests/unit skips
+
+What tests/unit tests and this directory does not do yet: each row is skipped by `@gap` on the tests
+that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
+- gap: `--emit-deps`: depfiles
+- gap: `--emit-llvm`: the IR printer
+- gap: `--main-stack SIZE`
+- gap: `--seal-report`
+- gap: `--stack-report`, `--max-grow-stack`: stack reports
+- gap: `--static`, `--no-static`: static linking flags
+- gap: `--target T`: cross builds
+- gap: `--threads N`
+- gap: `--timings` names (phases, build hits, CHARMI_PHASE_TIMES)
+- gap: `--valgrind`, `--sanitize`
+- gap: `--variants`
+- gap: `-I DIR`: extra source roots
+- gap: `charmi fetch`, `--package-cache DIR`
+- gap: `charmi package`
+- gap: `charmi test --no-run`, `--timeout`
+- gap: `charmi` usage text, memory statistics and IR options of tests/unit/test_codegen

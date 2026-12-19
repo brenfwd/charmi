@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 from tests.procs import performance  # noqa: E402
@@ -49,7 +50,7 @@ pub fn main() i32 {
 def build(test: unittest.TestCase, text: str, extra_env: dict | None = None,
           args: list[str] | None = None) -> tuple[str, str]:
     """Compile ``text`` with --emit-llvm in a child process; (IR, binary path)."""
-    tmp = tempfile.mkdtemp(prefix="charmc-ct-")
+    tmp = tempfile.mkdtemp(prefix="charmi-ct-")
     test.addCleanup(shutil.rmtree, tmp, True)
     src = os.path.join(tmp, "t.charmi")
     with open(src, "w", encoding="utf-8") as f:
@@ -69,6 +70,7 @@ def build(test: unittest.TestCase, text: str, extra_env: dict | None = None,
 
 
 class StaticDataTests(unittest.TestCase):
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_an_aggregate_constant_is_one_global(self):
         ir, exe = build(self, CRC)
         defs = [line for line in ir.splitlines() if line.startswith("@.static.") or line.startswith("@\".static.")]
@@ -88,6 +90,7 @@ class StaticDataTests(unittest.TestCase):
 
 
 class DeterminismTests(unittest.TestCase):
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_hash_seed_does_not_change_the_ir(self):
         text = CRC + """
 fn zeros(comptime n: usize) [n]u8 { [0] ** n }
@@ -143,6 +146,7 @@ def rand_expr(rng: random.Random, ty: str, depth: int) -> str:
 
 
 class RandomDifferentialTests(unittest.TestCase):
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_random_expressions_agree_with_the_compiled_code(self):
         rng = random.Random(4242)
         fns: list[str] = []

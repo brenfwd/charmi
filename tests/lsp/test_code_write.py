@@ -1,4 +1,4 @@
-"""The write verbs of `charmi code` as transactions (charmc/src/code/txn.charmi): a dirty tree is not refused, the
+"""The write verbs of `charmi code` as transactions (compiler/src/code/txn.charmi): a dirty tree is not refused, the
 journal and `undo`, the compare-and-swap refusal (unit-tested in txn.charmi), byte-budget diffs, and the removed
 commands' errors."""
 

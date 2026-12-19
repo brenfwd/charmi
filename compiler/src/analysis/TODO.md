@@ -60,3 +60,9 @@ did.
   the cases that need no standard library are translated to CIR fixtures by hand for the rules they cover.
 - Analysis of the compiler's own functions on 16 cores takes under 1.5 s, and a body edit re-analyzes that
   function and only the callers whose summaries changed (measured, recorded).
+
+## Gaps tests/unit skips
+
+What tests/unit tests and this directory does not do yet: each row is skipped by `@gap` on the tests
+that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
+- gap: recursion and stack checks (P0202) of tests/unit/test_callgraph

@@ -26,6 +26,7 @@ import sys
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 from tests.procs import run_cpu, performance  # noqa: E402
@@ -33,9 +34,9 @@ from tests.procs import run_cpu, performance  # noqa: E402
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def charmc(args: list[str], cwd: str = REPO, timeout: int = 600,
+def charmi(args: list[str], cwd: str = REPO, timeout: int = 600,
            env_over: dict[str, str | None] | None = None) -> subprocess.CompletedProcess:
-    """charmc with ``args``; ``env_over`` sets (a string) or removes (None) environment variables."""
+    """charmi with ``args``; ``env_over`` sets (a string) or removes (None) environment variables."""
     env = dict(os.environ)
     for k, v in (env_over or {}).items():
         if v is None:
@@ -122,13 +123,14 @@ def more_descriptors() -> None:
 class SwitchTests(unittest.TestCase):
 
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_ir_keeps_the_stack_state(self):
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, "sw.charmi")
             with open(src, "w") as f:
                 f.write(SWITCHING)
             ll = os.path.join(d, "sw.ll")
-            r = charmc(["build", src, "-o", os.path.join(d, "sw"), "--emit-llvm=" + ll])
+            r = charmi(["build", src, "-o", os.path.join(d, "sw"), "--emit-llvm=" + ll])
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(ll) as f:
                 ir = f.read()
@@ -158,6 +160,7 @@ class SwitchTests(unittest.TestCase):
             out = subprocess.run([os.path.join(d, "sw")], capture_output=True, timeout=60)
             self.assertEqual(out.returncode, 0)
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_an_object_without_c_facts_builds_no_libc(self):
         # An object that links nothing and asks no C fact needs no LLVM-libc: an empty libc cache must not start
         # the target's libc build (minutes, a cross build).  No PATH: a build that did start fails at once.
@@ -165,13 +168,14 @@ class SwitchTests(unittest.TestCase):
             src = os.path.join(d, "m.charmi")
             with open(src, "w") as f:
                 f.write("pub fn main() i32 { 0 }\n")
-            r = charmc(["build", src, "--target", "aarch64-unknown-linux-llvm", "--emit-obj", os.path.join(d, "m.o")],
+            r = charmi(["build", src, "--target", "aarch64-unknown-linux-llvm", "--emit-obj", os.path.join(d, "m.o")],
                        env_over={"CHARMI_LLVM_LIBC": None, "CHARMI_NO_AUTO_TARGET": None, "PATH": "/nonexistent",
                                  "CHARMI_LLVM_LIBC_CACHE": os.path.join(d, "no-libc")})
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertNotIn("Building llvm-libc", r.stderr)
             self.assertTrue(os.path.isfile(os.path.join(d, "m.o")))
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_per_target_code(self):
         # Without a linker: the object of each other target, with its switch.  Its code asks the C facts, so
         # the Linux one needs that target's LLVM-libc (`charmi target add` builds it, on macOS too).
@@ -185,7 +189,7 @@ class SwitchTests(unittest.TestCase):
                     if sys.platform == "darwin" and "linux" in triple:
                         continue  # a Linux target's LLVM-libc runtime is built on a Linux host only (F0203 here)
                     ll = os.path.join(d, triple + ".ll")
-                    r = charmc(["build", src, "--target", triple, "--emit-obj", os.path.join(d, triple + ".o"),
+                    r = charmi(["build", src, "--target", triple, "--emit-obj", os.path.join(d, triple + ".o"),
                                  "--emit-llvm=" + ll])
                     self.assertEqual(r.returncode, 0, r.stderr)
                     with open(ll) as f:
@@ -203,7 +207,7 @@ class SwitchTests(unittest.TestCase):
             with open(src, "w") as f:
                 f.write("pub fn main() i32 { 0 }\n")
             exe = os.path.join(d, "h")
-            r = charmc(["build", src, "-o", exe])
+            r = charmi(["build", src, "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             dyn = subprocess.run([readelf, "-d", exe], capture_output=True, text=True).stdout
             self.assertNotIn("(NEEDED)", dyn)
@@ -211,6 +215,7 @@ class SwitchTests(unittest.TestCase):
 
 
 class StackTests(unittest.TestCase):
+    @gap("compiler/src/backend/TODO.md", "fiber stack frames on a recursive path")
     def test_switch_frame_on_the_path(self):
         prog = """\
 import std.fiber
@@ -239,12 +244,13 @@ pub fn main(env: Env) !void {
             src = os.path.join(d, "p.charmi")
             with open(src, "w") as f:
                 f.write(prog)
-            r = charmc(["build", src, "-o", os.path.join(d, "p")])
+            r = charmi(["build", src, "-o", os.path.join(d, "p")])
             self.assertEqual(r.returncode, 1)
             self.assertIn("error[P0202]: the stack of this fiber", r.stderr)
             self.assertIn("switches fibers: 256 bytes of saved registers", r.stderr)
 
 
+    @gap("compiler/src/backend/TODO.md", "fiber stack frames on a recursive path")
     def test_closure_parameters_named_for_fibers(self):
         # the C0005 for a fiber closure with parameters
         # speaks of fibers, not threads.
@@ -271,7 +277,7 @@ pub fn main(env: Env) !void {
             src = os.path.join(d, "p.charmi")
             with open(src, "w") as f:
                 f.write(prog)
-            r = charmc(["check", src])
+            r = charmi(["check", src])
             self.assertEqual(r.returncode, 1)
             self.assertIn("error[C0005]: a fiber's closure takes no parameters, but this one takes 1", r.stderr)
             self.assertIn("capture what the fiber needs instead", r.stderr)
@@ -534,7 +540,7 @@ class StressTests(unittest.TestCase):
             with open(src, "w") as f:
                 f.write(text)
             exe = os.path.join(d, name)
-            r = charmc(["build", src, "-O2", "--leak-check", "-o", exe])
+            r = charmi(["build", src, "-O2", "--leak-check", "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             out, dt = run_cpu([exe], capture_output=True, text=True, timeout=60, preexec_fn=more_descriptors)
             self.assertEqual(out.returncode, 0, out.stderr)

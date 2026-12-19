@@ -31,7 +31,7 @@ are in the recipe hash), and installs the result into the cache entry ``<cache>/
     lib/libclang_rt.builtins-<arch>.a   include/ (with the kernel headers)   VERSION   COMPLETE
 
 (``tools/staticlink.py`` documents the layout and finds the newest entry).
-The cache is ``$CHARMI_LLVM_LIBC_CACHE``, else ``$XDG_CACHE_HOME/charmc/
+The cache is ``$CHARMI_LLVM_LIBC_CACHE``, else ``$XDG_CACHE_HOME/charmi/
 llvm-libc``, else ``~/.cache/charmc/llvm-libc``.  ``--jobs`` defaults to
 ``$CHARMI_CI_JOBS`` (else the CPU count); run it in CLAUDE.md's memory-capped
 scope.  Build time, peak memory and the coverage of each architecture are

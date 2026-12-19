@@ -1,9 +1,9 @@
 # Charmi: one-command setup.  `make help` lists the targets.
 #
-#   make            build the compiler (from the wasm seed; cached)
+#   make            build the compiler (stage 0, the pinned prebuilt `charmi`, builds compiler/ into build/bin/charmi)
 #   make doctor     check required & optional tools, lld/wasmtime, memory slice, disk
 #   make vscode     build the VS Code extension (.vsix; needs bun)
-#   make install    build the vendored libraries (LLVM-libc, aws-lc, SQLite, libc++) and link `charmi`/`charmc` into $(PREFIX)/bin
+#   make install    build the vendored libraries (LLVM-libc, aws-lc, SQLite, libc++) and link `charmi` into $(PREFIX)/bin
 #   make vendored   fetch and build the vendored libraries for this host (cached; `vendored-all`: every target)
 #   make hello      create and run a hello-world project in scratch/hello
 
@@ -13,10 +13,10 @@ PREFIX     ?= $(HOME)/.local
 VSCODE_DIR := editors/vscode
 VSIX       := $(VSCODE_DIR)/charmi-0.1.0.vsix
 BIN        := $(CURDIR)/build/bin
-LINKED     := charmi charmc
+LINKED     := charmi
 
 # LLVM 22: CHARMI_LLVM_CONFIG when set, else tools/llvm_config.py's pick when a build step runs (not here, at parse
-# time: `make vendored` may build tools/llvm_static_build.py's entry first, and charmc links its clang and lld archives,
+# time: `make vendored` may build tools/llvm_static_build.py's entry first, and charmi links its clang and lld archives,
 # which no packaged LLVM ships), then llvm-config-22, llvm-config 22.x, ~/.local/opt/llvm-22, Homebrew's llvm@22.
 
 .PHONY: all help doctor deps vendored vendored-all compiler vscode install install-compiler link-compiler install-vscode uninstall hello check test clean
@@ -35,16 +35,16 @@ deps: ## Check prerequisites and sync Python deps
 	@command -v clang >/dev/null || command -v cc >/dev/null || { echo "missing: a C compiler"; exit 1; }
 	uv sync
 
-compiler: deps ## Bootstrap charmc from the downloaded wasm seed (cached; ~6 min cold with wasmtime, ~2 min warm)
-	./x run -- uv run python tests/charmc/wasm_build.py
+compiler: deps ## Build build/bin/charmi with the pinned stage 0 (`./x bootstrap` builds it from the wasm seed instead)
+	./x build
 
-# The vendored C libraries charmc links (third_party/deps.toml; tools/vendored.py): LLVM-libc for static Linux
-# builds, aws-lc for std.awslc, SQLite for std.sqlite3, libc++/libc++abi/libunwind for C++ (a static charmc).  Cached under ~/.cache/charmi/deps and ~/.cache/charmc;
+# The vendored C libraries charmi links (third_party/deps.toml; tools/vendored.py): LLVM-libc for static Linux
+# builds, aws-lc for std.awslc, SQLite for std.sqlite3, libc++/libc++abi/libunwind for C++ (a static charmi).  Cached under ~/.cache/charmi/deps and ~/.cache/charmc;
 # a target already built is a no-op.  TARGETS: `host` (default), `all`, or a list such as
 # "x86_64-linux aarch64-linux wasm32-wasi".
 TARGETS ?= host
 
-vendored: deps ## Fetch and build LLVM-libc, aws-lc, SQLite, libc++ and (host) charmc's static LLVM (TARGETS=host|all|"x86_64-linux wasm32-wasi ..."; cached)
+vendored: deps ## Fetch and build LLVM-libc, aws-lc, SQLite, libc++ and (host) charmi's static LLVM (TARGETS=host|all|"x86_64-linux wasm32-wasi ..."; cached)
 	./x run -- uv run --group libcbuild python tools/vendored.py --targets "$(TARGETS)"
 
 vendored-all: ## The vendored libraries for every target this host can build (Linux: both Linux arches + wasm32)
@@ -56,9 +56,9 @@ vscode: ## Build the VS Code extension (.vsix); needs bun
 	@$(MAKE) --no-print-directory vendored TARGETS=wasm32-wasi
 	cd $(VSCODE_DIR) && bun install && bun run package
 
-install: vendored install-compiler ## Build the vendored libraries, install charmi/charmc on PATH (run `make install-vscode` for the VS Code extension)
+install: vendored install-compiler ## Build the vendored libraries, install charmi on PATH (run `make install-vscode` for the VS Code extension)
 
-install-compiler: compiler ## Install charmi/charmc plus a std snapshot into $(PREFIX)/share/charmi/<sha>, linked from $(PREFIX)/bin
+install-compiler: compiler ## Install charmi plus a std snapshot into $(PREFIX)/share/charmi/<sha>, linked from $(PREFIX)/bin
 	@$(MAKE) --no-print-directory link-compiler
 
 # The links alone (no build).  A file there that is not a link is the user's: never replaced.
@@ -88,11 +88,11 @@ hello: ## Create and run a hello-world project in scratch/hello
 	cd scratch && $(BIN)/charmi new hello
 	cd scratch/hello && $(BIN)/charmi run && $(BIN)/charmi test
 
-check: ## Quick test tier (./x run -- ./ci.sh --quick, about a minute)
-	./x run -- ./ci.sh --quick
+check: ## The compiler's lints, formatting and repository checks (./x lint, ./x fmt, ./x preflight)
+	./x lint && ./x fmt && ./x preflight
 
-test: ## The full test tier (~14 min)
-	./x run -- ./ci.sh
+test: ## The compiler's test blocks, by stage 0 (./x test)
+	./x test
 
 clean: ## Remove local build outputs (the host-wide cache in ~/.cache/charmi-chain stays)
-	rm -rf build/bin build/dev $(VSIX)
+	rm -rf build/bin build/compiler $(VSIX)

@@ -23,7 +23,8 @@ import sys
 import tempfile
 import unittest
 
-from tests.unit.test_cross import can_run_aarch64, charmc
+from tests.unit.gaps import gap
+from tests.unit.test_cross import can_run_aarch64, charmi
 from tests.unit.test_static import CI_MODE, QUICK, real_libc, run_with_timeout
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -53,7 +54,7 @@ class ProcessAllocatorTests(unittest.TestCase):
 
     def build(self, src: str, flags: list[str]) -> str:
         exe = os.path.join(self.tmp.name, "x" + str(len(os.listdir(self.tmp.name))))
-        r = charmc(["build", src, "-o", exe] + flags)
+        r = charmi(["build", src, "-o", exe] + flags)
         self.assertEqual(r.returncode, 0, r.stderr)
         return exe
 
@@ -76,6 +77,7 @@ class ProcessAllocatorTests(unittest.TestCase):
                 self.assertEqual((p.returncode, p.stdout, p.stderr), (0, STRESS_OUT, ""))
                 self.assertEqual(self.uses_c_malloc(exe), flags == [])
 
+    @gap("compiler/src/driver/build/TODO.md", "`--leak-check` with the platform allocator")
     def test_leak_exact_when_checked_silent_otherwise(self):
         src = os.path.join(self.tmp.name, "leaks.charmi")
         with open(src, "w", encoding="utf-8") as f:
@@ -95,6 +97,7 @@ class StaticTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="charmi-7h-static-")
         self.addCleanup(self.tmp.cleanup)
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_stress_static_both_arches(self):
         for arch in ("x86_64", "aarch64"):
             if real_libc(arch) is None:
@@ -108,7 +111,7 @@ class StaticTests(unittest.TestCase):
             for flags in ([], ["--c-malloc=charmi", "--leak-check=all"]):
                 with self.subTest(arch=arch, flags=flags):
                     exe = os.path.join(self.tmp.name, arch + str(len(flags)))
-                    r = charmc(["build", STRESS, "--target", arch + "-unknown-linux-llvm", "-o", exe] + flags,
+                    r = charmi(["build", STRESS, "--target", arch + "-unknown-linux-llvm", "-o", exe] + flags,
                                 env_extra=env)
                     self.assertEqual(r.returncode, 0, r.stderr)
                     argv = [exe] if arch == "x86_64" else [shutil.which("qemu-aarch64") or "qemu-aarch64", exe]

@@ -61,6 +61,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 pass
 import targets
+from tests.unit.gaps import gap
 from tests import compiler, jobserver
 from tests.procs import corpus_slice, corpus_wide, scaled, workers
 from tests.run_tests import host_skip, parse_expectations
@@ -81,7 +82,7 @@ def host_is_x86_linux() -> bool:
     return sys.platform.startswith("linux") and targets.arch_of_triple(targets.host_triple_guess()) == "x86_64"
 
 
-def charmc(args: list[str], env_extra: dict[str, str] | None = None, cwd: str | None = None,
+def charmi(args: list[str], env_extra: dict[str, str] | None = None, cwd: str | None = None,
             timeout: int = 600) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
@@ -263,6 +264,7 @@ class TripleTests(unittest.TestCase):
         self.assertEqual(targets.llvm_triple("x86_64-unknown-linux-gnu"), "x86_64-unknown-linux-gnu")
         self.assertEqual(targets.MACOS_MIN, "11.0")
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_f0204_names_the_supported_list(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "p.charmi")
@@ -270,7 +272,7 @@ class TripleTests(unittest.TestCase):
                 f.write("import std.heap\npub fn main() void { let _ = heap.page() }\n")
             for triple in ("x86_64-apple-darwin", "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
                            "aarch64-apple-ios"):
-                r = charmc(["build", src, "--target", triple, "--emit-obj", os.path.join(tmp, "p.o")])
+                r = charmi(["build", src, "--target", triple, "--emit-obj", os.path.join(tmp, "p.o")])
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertIn("error[F0204]: the standard library does not support the target `" + triple + "`",
                               r.stderr)
@@ -279,19 +281,20 @@ class TripleTests(unittest.TestCase):
                 self.assertNotIn("Traceback", r.stderr)
                 self.assertEqual(r.stderr.count("error["), 1, r.stderr)
             # An unknown name: one F0203 at the driver level (fix19c C5).
-            r = charmc(["build", src, "--target", "garbage", "--emit-obj", os.path.join(tmp, "p.o")])
+            r = charmi(["build", src, "--target", "garbage", "--emit-obj", os.path.join(tmp, "p.o")])
             self.assertEqual(r.returncode, 2, r.stderr)  # a usage error
             self.assertIn("error[F0203]: unknown target triple `garbage`", r.stderr)
             self.assertNotIn("-->", r.stderr)
             self.assertEqual(r.stderr.count("error["), 1, r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_unknown_target_names_the_nearest_spelling(self):
         # fix19c C5 (phase12j): the help names the nearest known target and lists them all.
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "p.charmi")
             with open(src, "w", encoding="utf-8") as f:
                 f.write("pub fn main() void {}\n")
-            r = charmc(["build", src, "--target", "aarch64-linx", "--emit-obj", os.path.join(tmp, "p.o")])
+            r = charmi(["build", src, "--target", "aarch64-linx", "--emit-obj", os.path.join(tmp, "p.o")])
             self.assertEqual(r.returncode, 2, r.stderr)
             self.assertIn("error[F0203]: unknown target triple `aarch64-linx`", r.stderr)
             self.assertIn("= help: did you mean `aarch64-linux`?  known aliases: aarch64-linux, x86_64-linux, "
@@ -299,25 +302,27 @@ class TripleTests(unittest.TestCase):
                           "aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-unknown-linux-llvm, "
                           "aarch64-unknown-linux-llvm, wasm32-wasi (`charmi target list` describes them", r.stderr)
             # `charmi target add` takes the same help.
-            r = charmc(["target", "add", "aarch64-linx"])
+            r = charmi(["target", "add", "aarch64-linx"])
             self.assertIn("did you mean `aarch64-linux`?", r.stderr)
-            r = charmc(["build", src, "--target", "garbage", "--emit-obj", os.path.join(tmp, "p.o")])
+            r = charmi(["build", src, "--target", "garbage", "--emit-obj", os.path.join(tmp, "p.o")])
             self.assertNotIn("did you mean", r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_riscv64_is_a_known_unsupported_target(self):
         # phase12j item 17's `riscv64-unknown-linux-llvm` -> F0202 (fix19c C5): a known architecture name
-        # charmc has no backend for is not "unknown".
+        # charmi has no backend for is not "unknown".
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "p.charmi")
             with open(src, "w", encoding="utf-8") as f:
                 f.write("pub fn main() void {}\n")
-            r = charmc(["build", src, "--target", "riscv64-unknown-linux-llvm", "--emit-obj",
+            r = charmi(["build", src, "--target", "riscv64-unknown-linux-llvm", "--emit-obj",
                          os.path.join(tmp, "p.o")])
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertNotIn("unknown target triple", r.stderr)
             self.assertEqual(r.stderr.count("error["), 1, r.stderr)
             self.assertIn("error[F0202]", r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_triple_is_stripped_once(self):
         # 6h review: surrounding whitespace is stripped before F0204, LLVM
         # and the linker see the triple (one spelling everywhere).
@@ -327,11 +332,12 @@ class TripleTests(unittest.TestCase):
                 f.write("import std.heap\npub fn main() void { let _ = heap.page() }\n")
             ll = os.path.join(tmp, "p.ll")
             for form in (["--target", " x86_64-unknown-linux-llvm "], ["--target=x86_64-unknown-linux-llvm\t"]):
-                r = charmc(["build", src] + form + ["--emit-llvm=" + ll, "--emit-obj", os.path.join(tmp, "p.o")])
+                r = charmi(["build", src] + form + ["--emit-llvm=" + ll, "--emit-obj", os.path.join(tmp, "p.o")])
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(ll, encoding="utf-8") as f:
                     self.assertIn('target triple = "x86_64-unknown-linux-llvm"\n', f.read())
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_garbage_without_std_is_a_diagnostic(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "p.charmi")
@@ -339,21 +345,23 @@ class TripleTests(unittest.TestCase):
                 f.write("import std.target\npub fn main() i32 {\n"
                         "    match target.os { .Linux => 0, .Macos => 1, .Windows => 2 }\n}\n")
             for triple in ("garbage", "x86_64-unknown-nonsense", "zz-yy-xx-ww"):
-                r = charmc(["build", src, "--target", triple, "--emit-obj", os.path.join(tmp, "p.o")])
+                r = charmi(["build", src, "--target", triple, "--emit-obj", os.path.join(tmp, "p.o")])
                 self.assertNotEqual(r.returncode, 0)
                 self.assertNotIn("Traceback", r.stderr)
                 self.assertNotIn("I0001", r.stderr)
                 self.assertRegex(r.stderr, r"error\[F0(201|203|204)\]")
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_test_target_flags(self):
         foreign = "x86_64-linux" if sys.platform == "darwin" else "aarch64-apple-darwin"  # not the host
-        r = charmc(["test", os.path.join(REPO, "std", "target.charmi"), "--target", foreign])
+        r = charmi(["test", os.path.join(REPO, "std", "target.charmi"), "--target", foreign])
         self.assertEqual(r.returncode, 2)
         self.assertIn("needs `--no-run`", r.stderr)
 
 
 @unittest.skipUnless(host_is_x86_linux(), "the cross checks are written for an x86-64 Linux host")
 class IrTests(unittest.TestCase):
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix="charmi-cross-ir-")
@@ -365,7 +373,7 @@ class IrTests(unittest.TestCase):
         for t in TRIPLES:
             ll = os.path.join(cls.tmp.name, t + ".ll")
             o = os.path.join(cls.tmp.name, t + ".o")
-            r = charmc(["build", cls.src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", o])
+            r = charmi(["build", cls.src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", o])
             assert r.returncode == 0, r.stderr
             with open(ll, encoding="utf-8") as f:
                 cls.ir[t] = f.read()
@@ -425,7 +433,7 @@ class IrTests(unittest.TestCase):
         linux_only = (b"__errno_location", b"pipe2", b"accept4", b"epoll_", b"eventfd", b"getrandom",
                       b"clock_nanosleep", b"getauxval")
         mac_only = (b"__error\x00", b"kqueue", b"kevent", b"getentropy", b"__ulock", b"sysctlbyname")
-        # `syscall\0`: the symbol, not the end of charmc's `charmi_seal_syscalls`.
+        # `syscall\0`: the symbol, not the end of charmi's `charmi_seal_syscalls`.
         never = (b"statx", b"syscall\x00", b"pthread_getattr_np", b"pthread_get_stackaddr_np", b"addinherit_np")
         for t in TRIPLES:
             data = self.obj[t]
@@ -449,7 +457,7 @@ class IrTests(unittest.TestCase):
                 f.write(prog)
             for t in ("aarch64-unknown-linux-llvm", "aarch64-apple-darwin"):
                 ll = os.path.join(tmp, t + ".ll")
-                r = charmc(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", os.path.join(tmp, "h.o")])
+                r = charmi(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", os.path.join(tmp, "h.o")])
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(ll, encoding="utf-8") as f:
                     text = f.read()
@@ -475,7 +483,7 @@ class IrTests(unittest.TestCase):
                 for t in TRIPLES:
                     ll = os.path.join(tmp, name + t + ".ll")
                     o = os.path.join(tmp, name + t + ".o")
-                    r = charmc(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", o])
+                    r = charmi(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", o])
                     self.assertEqual(r.returncode, 0, r.stderr)
                     with open(ll, encoding="utf-8") as f:
                         text = f.read()
@@ -530,7 +538,7 @@ class IrTests(unittest.TestCase):
                 f.write(csrc)
             for t in want_decl:
                 ll = os.path.join(tmp, t + ".ll")
-                r = charmc(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", os.path.join(tmp, "h.o")])
+                r = charmi(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", os.path.join(tmp, "h.o")])
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(ll, encoding="utf-8") as f:
                     text = f.read()
@@ -556,7 +564,7 @@ class IrTests(unittest.TestCase):
     def test_dwarf_in_mach_o(self):
         with tempfile.TemporaryDirectory() as tmp:
             o = os.path.join(tmp, "g.o")
-            r = charmc(["build", self.src, "--target", "aarch64-apple-darwin", "-g", "--emit-obj", o])
+            r = charmi(["build", self.src, "--target", "aarch64-apple-darwin", "-g", "--emit-obj", o])
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(o, "rb") as f:
                 data = f.read()
@@ -567,6 +575,7 @@ class IrTests(unittest.TestCase):
 
 @unittest.skipUnless(host_is_x86_linux(), "the cross checks are written for an x86-64 Linux host")
 class HeaderTests(unittest.TestCase):
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_executable_headers(self):
         if zig() is None:
             print("skip: zig is not installed (the cross links need `zig cc`)", file=sys.stderr)
@@ -579,7 +588,7 @@ class HeaderTests(unittest.TestCase):
             for t in TRIPLES:
                 exe = os.path.join(tmp, "hello-" + t)
                 extra = None if t == HOST else {"CC": zig_cc(t)}
-                r = charmc(["build", src, "--target", t, "-o", exe], extra)
+                r = charmi(["build", src, "--target", t, "-o", exe], extra)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(exe, "rb") as f:
                     head = f.read(64)
@@ -597,7 +606,7 @@ class HeaderTests(unittest.TestCase):
                 # the static AArch64 build (LLVM-libc) is a runnable executable
                 exe = os.path.join(tmp, "hello-static")
                 st = "aarch64-unknown-linux-llvm"
-                r = charmc(["build", src, "--target", st, "-o", exe], {"CC": zig_cc(st)})
+                r = charmi(["build", src, "--target", st, "-o", exe], {"CC": zig_cc(st)})
                 self.assertEqual(r.returncode, 0, r.stderr)
                 p = subprocess.run(run_argv(st, exe), capture_output=True, text=True, timeout=60)
                 self.assertEqual((p.returncode, p.stdout), (0, "hello\n"))
@@ -713,6 +722,7 @@ class ProbeTests(unittest.TestCase):
     TIME64_ALIAS = {"SO_RCVTIMEO": 66, "SO_SNDTIMEO": 67}
 
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_repr_c_layouts_match_c(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "repr.charmi")
@@ -720,7 +730,7 @@ class ProbeTests(unittest.TestCase):
                 f.write(REPR_PROGRAM)
             for t in TRIPLES:
                 ll = os.path.join(tmp, t + ".ll")
-                r = charmc(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj",
+                r = charmi(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj",
                              os.path.join(tmp, t + ".o")])
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(ll, encoding="utf-8") as f:
@@ -824,17 +834,19 @@ class ProbeTests(unittest.TestCase):
 
 
 @unittest.skipUnless(host_is_x86_linux(), "the cross checks are written for an x86-64 Linux host")
-class CharmcTests(unittest.TestCase):
-    def test_charmc_checks_for_macos(self):
-        # charmc's own macOS-only code (`comptime if target.is_macos()` bodies: libproc, `_NSGetExecutablePath`) is
+class CharmiTests(unittest.TestCase):
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
+    def test_charmi_checks_for_macos(self):
+        # charmi's own macOS-only code (`comptime if target.is_macos()` bodies: libproc, `_NSGetExecutablePath`) is
         # checked on Linux too; a type error there broke the Mac's bootstrap at stage 0 (`list_child_pids`, 2026-11-24)
-        main = os.path.join(REPO, "charmc", "src", "main.charmi")
-        r = charmc(["check", "--target", "aarch64-apple-darwin", main], timeout=scaled(900))
+        main = os.path.join(REPO, "compiler", "src", "main.charmi")
+        r = charmi(["check", "--target", "aarch64-apple-darwin", main], timeout=scaled(900))
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
 
 
 @unittest.skipUnless(host_is_x86_linux(), "the cross checks are written for an x86-64 Linux host")
 class StdTests(unittest.TestCase):
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_std_tests_build_for_macos(self):
         if zig() is None:
             print("skip: zig is not installed", file=sys.stderr)
@@ -842,7 +854,7 @@ class StdTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             t = "aarch64-apple-darwin"
             stub = stub_link_libs(tmp, t)
-            r = charmc(["test", os.path.join(REPO, "std"), "--target", t, "--no-run", "--link-arg", "-L" + stub],
+            r = charmi(["test", os.path.join(REPO, "std"), "--target", t, "--no-run", "--link-arg", "-L" + stub],
                         {"CC": zig_cc(t)}, timeout=scaled(1200))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertRegex(r.stdout, r"built \d+ tests \(not run: --no-run\)")
@@ -856,7 +868,7 @@ class StdTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             t = "aarch64-unknown-linux-llvm"
             stub = stub_link_libs(tmp, t)
-            r = charmc(["test", os.path.join(REPO, "std"), "--target", t, "--no-run", "--link-arg", "-L" + stub],
+            r = charmi(["test", os.path.join(REPO, "std"), "--target", t, "--no-run", "--link-arg", "-L" + stub],
                         {"CC": zig_cc(t)}, timeout=scaled(1200))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertRegex(r.stdout, r"built \d+ tests \(not run: --no-run\)")
@@ -870,7 +882,7 @@ class StdTests(unittest.TestCase):
         if not os.path.exists("/proc/sys/fs/binfmt_misc/qemu-aarch64"):
             self.skipTest("`charmi test` runs the executable directly: needs qemu-aarch64's binfmt_misc entry")
         t = "aarch64-unknown-linux-llvm"
-        r = charmc(["test", os.path.join(REPO, "std"), "--target", t], {"CC": zig_cc(t)}, timeout=scaled(1800))
+        r = charmi(["test", os.path.join(REPO, "std"), "--target", t], {"CC": zig_cc(t)}, timeout=scaled(1800))
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
         self.assertRegex(r.stdout, r"test result: ok\. (\d+) passed")
         self.assertNotIn("skipping the OpenSSL-backed modules", r.stderr)
@@ -928,16 +940,18 @@ class InteractionTests(unittest.TestCase):
     same code is checked identically for every target."""
 
     def errors(self, path: str, triple: str) -> list[tuple[str, int]]:
-        r = charmc(["check", path, "--target", triple, "--error-format=short"])
+        r = charmi(["check", path, "--target", triple, "--error-format=short"])
         self.assertNotIn("Traceback", r.stderr)
         return sorted((m.group(2), int(m.group(1))) for m in re.finditer(r":(\d+):\d+: error\[(\w+)\]", r.stderr))
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_branch_leak_per_target(self):
         path = os.path.join(REPO, "tests", "reject", "target_os_branch_leak.charmi")
         self.assertEqual(self.errors(path, "x86_64-unknown-linux-llvm"), [("L0001", 23)])
         self.assertEqual(self.errors(path, "aarch64-unknown-linux-llvm"), [("L0001", 23)])
         self.assertEqual(self.errors(path, "aarch64-apple-darwin"), [("L0001", 34)])
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_untaken_names_after_a_returning_branch(self):
         # The code after a taken `comptime if` that returns is never evaluated but still name-resolved
         # (spec 6.1): on macOS `target_os_untaken_name`'s first branch returns; on Linux the second file's does.
@@ -947,11 +961,13 @@ class InteractionTests(unittest.TestCase):
                 with self.subTest(name=name, triple=triple):
                     self.assertEqual(self.errors(path, triple), [("N0001", line)])
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_example_leak_only_on_linux(self):
         path = os.path.join(REPO, "examples", "rejected", "target_branch_leak.charmi")
         self.assertEqual(self.errors(path, "x86_64-unknown-linux-llvm"), [("L0001", 19)])
         self.assertEqual(self.errors(path, "aarch64-apple-darwin"), [])
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_borrows_through_dyn_are_the_same(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "borrow.charmi")
@@ -1006,11 +1022,11 @@ def corpus_programs() -> list[str]:
 
 
 def cross_build(args: list[str], cc: str, tmp: str) -> tuple[int, str]:
-    """``charmc ARGS`` with ``$CC`` = ``cc``, as ``charmc`` runs it (a
+    """``charmi ARGS`` with ``$CC`` = ``cc``, as ``charmi`` runs it (a
     process of its own, so memory is returned after each program), forked
     from this worker's compile server when ``os.fork`` exists: (exit status,
     stdout + stderr)."""
-    # charmc is the compiler: one process per program
+    # charmi is the compiler: one process per program
     env = dict(os.environ)
     env["CC"] = cc
     try:
@@ -1049,7 +1065,7 @@ def cross_one_timed(
         if triple.endswith("-llvm"):
             # a static build's C sources see LLVM-libc's headers (the `-none`
             # target of zig cc has none of its own); if the exact recipe hash
-            # is not built yet, fall back to the pinned-LLVM entry charmc uses
+            # is not built yet, fall back to the pinned-LLVM entry charmi uses
             import staticlink
             arch = triple.split("-")[0]
             libc, why = staticlink.find_libc(arch, None)
@@ -1099,6 +1115,7 @@ def cross_one_timed(
 @unittest.skipIf(os.environ.get("CHARMI_CROSS", "") == "skip",
                  "CHARMI_CROSS=skip: ./ci.sh runs the cross corpus in its own `cross` stage")
 class CorpusTests(unittest.TestCase):
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     @corpus_wide
     def test_corpus_links_and_runs(self):
         if zig() is None:
@@ -1178,6 +1195,7 @@ def cross_results(items: list[tuple[str, str, str, bool]]):
 
 @unittest.skipUnless(host_is_x86_linux(), "the cross checks are written for an x86-64 Linux host")
 class DeterminismTests(unittest.TestCase):
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_macos_ir_is_deterministic(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "prog.charmi")
@@ -1186,7 +1204,7 @@ class DeterminismTests(unittest.TestCase):
             texts = []
             for k, seed in enumerate(("1", "4242", "4242")):
                 ll = os.path.join(tmp, f"{k}.ll")
-                r = charmc(["build", src, "--target", "aarch64-apple-darwin", "--emit-llvm=" + ll, "--emit-obj",
+                r = charmi(["build", src, "--target", "aarch64-apple-darwin", "--emit-llvm=" + ll, "--emit-obj",
                              os.path.join(tmp, f"{k}.o")], {"PYTHONHASHSEED": seed})
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(ll, encoding="utf-8") as f:

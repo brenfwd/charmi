@@ -55,7 +55,7 @@ Q_FAILURE_LINES = 25
 Q_TAIL = 12
 Q_MATCHES = 30  # matching lines `q --last -k` lists before the first match's block
 Q_BLOCK = 25
-# Where the first failure of a test or build log starts: a unittest `ERROR:`/`FAIL:` header, a charmc diagnostic,
+# Where the first failure of a test or build log starts: a unittest `ERROR:`/`FAIL:` header, a charmi diagnostic,
 # or a Python traceback.
 FAILURE_START = re.compile(r"^(?:ERROR|FAIL): |^\s*error(?:\[\w+\])?: |^Traceback ")
 UNITTEST_HEADER = re.compile(r"^(?:ERROR|FAIL): ")

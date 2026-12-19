@@ -1,6 +1,5 @@
 """The editor's view of std.db.orm's SQL stays the translator's: the VS Code injection grammar generated from
-the language server's lists (editors/vscode/syntaxes/charmi-orm-sql.tmLanguage.json) is current.  The server's
-function list is generated from the dialect's table (tests/unit/test_sql_grammar.py checks it)."""
+the dialect's keyword and function lists (editors/vscode/syntaxes/charmi-orm-sql.tmLanguage.json) is current."""
 
 from __future__ import annotations
 
@@ -27,9 +26,9 @@ def read(rel: str) -> str:
 class OrmSqlListsTest(unittest.TestCase):
     def test_functions_are_listed_once(self):
         gen = load_generator()
-        _, lsp_funcs = gen.sql_lists(read("charmc/src/lsp/features_sql.charmi"))
-        self.assertTrue(lsp_funcs)
-        self.assertEqual(len(lsp_funcs), len(set(lsp_funcs)), "a function is listed twice")
+        _, funcs = gen.sql_lists()
+        self.assertTrue(funcs)
+        self.assertEqual(len(funcs), len(set(funcs)), "a function is listed twice")
 
     def test_grammar_is_generated(self):
         gen = load_generator()

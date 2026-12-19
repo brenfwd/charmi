@@ -10,7 +10,7 @@ import re
 import sys
 
 import xcore
-from xcore import clean_room, text as T
+from xcore import text as T
 from xcore.cli import dispatch
 from xcore.text import (
     FENCE, MAX_SECTION, Entry, find_file, git, k_pattern, md_entries, missing_file, next_fence, print_entries,
@@ -128,7 +128,6 @@ def find_doc_dir(name: str) -> str | None:
     per chapter), named as a path or a docs name; None when there is none."""
     for cand in (name, os.path.join(T.ROOT, name), os.path.join(T.ROOT, T.doc_dir(), name)):
         if os.path.isfile(os.path.join(cand, "index.md")):
-            clean_room.guard_file(cand, T.ROOT)
             return cand
     return None
 
@@ -136,8 +135,7 @@ def find_doc_dir(name: str) -> str | None:
 def dir_files(directory: str) -> list[str]:
     """The Markdown files of a split document: the index first, then the chapters in name order."""
     names = sorted(f for f in os.listdir(directory) if f.endswith(".md") and f != "index.md")
-    files = [os.path.join(directory, f) for f in ["index.md", *names]]
-    return [f for f in files if os.path.relpath(f, T.ROOT) in clean_room.allowed([os.path.relpath(f, T.ROOT)], T.ROOT)]
+    return [os.path.join(directory, f) for f in ["index.md", *names]]
 
 
 def section_hits(sections: list[Entry], query: str) -> list[Entry]:

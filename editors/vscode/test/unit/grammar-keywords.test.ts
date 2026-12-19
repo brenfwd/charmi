@@ -1,4 +1,4 @@
-// Every keyword of the real lexer (charmc/src/frontend/lexer.charmi KEYWORDS) and every
+// Every keyword of the real lexer (`keyword` in compiler/src/syntax/token.charmi) and every
 // keyword of spec section 2 gets a keyword-like scope, so a keyword added to
 // the compiler fails here until the grammar knows it.
 import { expect, test } from "bun:test";
@@ -9,10 +9,10 @@ import { tokenize } from "../tokenize";
 const REPO = path.resolve(import.meta.dir, "..", "..", "..", "..");
 
 function lexerKeywords(): string[] {
-  const src = fs.readFileSync(path.join(REPO, "charmc", "src", "frontend", "lexer.charmi"), "utf8");
-  const m = /pub const KEYWORDS: \[(?:\d+|_)\]\[\]u8 = \[([^\]]*)\]/.exec(src);
-  if (m === null) throw new Error("KEYWORDS not found in charmc/src/frontend/lexer.charmi");
-  return [...m[1].matchAll(/"([a-z_]+)"/g)].map((x) => x[1]);
+  const src = fs.readFileSync(path.join(REPO, "compiler", "src", "syntax", "token.charmi"), "utf8");
+  const body = /pub fn keyword\([^\n]*\{\n([\s\S]*?)\n\}\n/.exec(src);
+  if (body === null) throw new Error("`keyword` not found in compiler/src/syntax/token.charmi");
+  return [...body[1].matchAll(/"([a-z_]+)" => \.Kw/g)].map((x) => x[1]);
 }
 
 function specKeywords(): string[] {

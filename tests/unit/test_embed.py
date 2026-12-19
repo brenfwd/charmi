@@ -20,6 +20,7 @@ import textwrap
 import time
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 
@@ -117,6 +118,7 @@ class FileSystemTests(EmbedCase):
             """)
 
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-deps`: depfiles")
     def test_symlinked_module_relative_printing(self):
         # The same, built from the package directory with relative paths:
         # the depfile lists src/b/x.txt, the file read.
@@ -170,6 +172,7 @@ class DepfileTests(EmbedCase):
         return subprocess.run(compiler.command() + args, cwd=self.dir, env=cli_env(),
                               capture_output=True, text=True, timeout=300)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-deps`: depfiles")
     def test_build_writes_the_depfile(self):
         self.package()
         os.makedirs(self.path("out"))
@@ -182,6 +185,7 @@ class DepfileTests(EmbedCase):
         self.assertEqual(sorted(os.listdir(self.dir)),
                          ["app.d", "charmi.toml", "out", "src", "std"])  # no temporary file left
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-deps`: depfiles")
     def test_files_beside_src_are_listed_once(self):
         # `data/table.txt` beside `src/` and
         # `charmi.toml` embedded as data are build inputs, the manifest once.
@@ -199,6 +203,7 @@ class DepfileTests(EmbedCase):
         self.assertTrue(text.startswith("src/main.charmi: \\\n charmi.toml \\\n data/table.txt \\\n"), text)
         self.assertEqual(text.count("charmi.toml"), 1)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-deps`: depfiles")
     def test_check_target_is_the_entry_file(self):
         self.package()
         proc = self.run_cli(["check", "--stdlib=std", "--emit-deps=deps/check.d", "src/main.charmi"])
@@ -210,6 +215,7 @@ class DepfileTests(EmbedCase):
         with open(self.path("deps/check.d")) as f:
             self.assertTrue(f.read().startswith("src/main.charmi: \\\n charmi.toml \\\n"))
 
+    @gap("compiler/src/sema/TODO.md", "`@embed_file` options and diagnostics")
     def test_nothing_written_on_failure(self):
         self.package()
         self.write("app.d", "old\n")
@@ -226,6 +232,7 @@ class DepfileTests(EmbedCase):
         self.assertFalse(os.path.exists(self.path("new.d")))
 
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-deps`: depfiles")
     @unittest.skipIf(sys.platform == "darwin", "APFS refuses file names that are not UTF-8")
     def test_non_utf8_path(self):
         # Review 4d #2: a path that is not UTF-8 is written as its
@@ -245,6 +252,7 @@ class DepfileTests(EmbedCase):
             self.assertEqual(without_std(f.read()), b"bad\xffdir/m.charmi: \\\n bad\xffdir/abc.txt \\\n bad\xffdir/m.charmi\n")
         self.assertEqual(os.listdir(self.path("deps")), ["m.d"])
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-deps`: depfiles")
     def test_tab_colon_and_newline_paths(self):
         # Review 4d #12: a tab and a colon are escaped; a newline has
         # no Make spelling, so the depfile is refused (F0201), never wrong.
@@ -309,6 +317,7 @@ class MissingHintTests(EmbedCase):
             """)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    @gap("compiler/src/sema/TODO.md", "`@embed_file` options and diagnostics")
     def test_unknown_option_is_t0101(self):
         proc = self.check("""\
             const BLOB: []u8 = @embed_file("x.bin", max = 3)
@@ -361,6 +370,7 @@ class OutputTests(EmbedCase):
         }
         """
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_identical_output_from_two_directories(self):
         for d in ("one/pkg", "two/deeper/pkg"):
             self.write(d + "/charmi.toml", "[package]\nname = \"pkg\"\n")

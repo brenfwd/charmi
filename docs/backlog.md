@@ -91,7 +91,7 @@ safety, composable, autocompleted, lean output; plus compile speed.
 - **Variant-by-variant `@from`** of a payload-free set: `@from(FormatError)` on a named enum lifts each source variant
   into the same-named payload-free variant (`OutOfMemory`, `InvalidData`), as an inferred set already merges them.
 - **Default arguments.**  Some std sites keep non-constant defaults (`open_with`, `decompress_with`, `rsa` / `aes`
-  helpers); charmc's IR builder `fb.binop(op, l, r, "")`; a method named after a built-in type (`fn i64(..)` is N0002
+  helpers); charmi's IR builder `fb.binop(op, l, r, "")`; a method named after a built-in type (`fn i64(..)` is N0002
   though `fb.i64(0)` is unambiguous).
 - **Closures.**  A capture initializer `|var c = 0|`; a closure-bound parameter whose call takes `&mut self` needs
   `var f = f` in the callee (implicit mutable copy or a `var` parameter); a `void` closure accepts a trailing value (decide whether a non-`void` tail in a `void` body is an
@@ -136,11 +136,11 @@ safety, composable, autocompleted, lean output; plus compile speed.
   `String` needs `$(s.as_bytes())` (the generated `run` should take the argument's type).
 - **Std prelude.**  `fmt` is not in the prelude (`import std.str.fmt` appears in most programs); `charmi fix --imports`
   does not remove unused imports, for lack of an unused-import diagnostic.
-- **Flat helpers.**  `Str.lit(` and `dyn io.Writer(` sites in std and the examples move to the flat forms; `[_]T` for charmc's hand-counted tables; `x = x +% y` to
+- **Flat helpers.**  `Str.lit(` and `dyn io.Writer(` sites in std and the examples move to the flat forms; `[_]T` for charmi's hand-counted tables; `x = x +% y` to
   `x +%= y`; `List(u8).init(out.alloc)` sites to `init_like()`.
 - **Split `std.crypto` out as an optional package**, so a program's aws-lc comes from a dependency.
 
-## charmc codebase
+## charmi codebase
 
 - `List`-backed id tables (`NONE` sentinels, `.get(as usize)`, `u32.try_from(len)`) to `Arena(T, Id)` and `?Id`; manual
   `internal` / `oom(` helper sites; `.Variant => "Variant"` name arms (reflection would generate them; a few modules
@@ -187,4 +187,4 @@ safety, composable, autocompleted, lean output; plus compile speed.
   module/dependency name clash, a `[patch]` without charmi.toml and a toolchain without the package (the clash should
   have a code of its own, with `charmi explain`).
 - **`charmi.llvm` package.**  Raw LLVM C API bindings and a safe IR builder, ORC JIT, `clang.compile_c`, `lld.link`;
-  outside core std, static, embedded in release charmc.
+  outside core std, static, embedded in release charmi.

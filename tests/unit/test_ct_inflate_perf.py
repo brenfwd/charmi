@@ -17,10 +17,11 @@ import tempfile
 import unittest
 import zlib
 
+from tests.unit.gaps import gap
 from tests import compiler
 
-CT_STAT = re.compile(r"^charmc ct: objects (\d+) aggs (\d+) enums (\d+) steps (\d+) branches (\d+)$", re.M)
-SEMA_MEM = re.compile(r"^charmc mem: sema live (\d+) MiB, peak (\d+) MiB$", re.M)
+CT_STAT = re.compile(r"^charmi ct: objects (\d+) aggs (\d+) enums (\d+) steps (\d+) branches (\d+)$", re.M)
+SEMA_MEM = re.compile(r"^charmi mem: sema live (\d+) MiB, peak (\d+) MiB$", re.M)
 
 
 def _pack_templates(count: int, payload_size: int) -> tuple[bytes, int, int]:
@@ -212,6 +213,7 @@ def _run_check_stats(
 
 
 class ComptimeInflatePerfTest(unittest.TestCase):
+    @gap("compiler/src/sema/consteval/TODO.md", "compile-time memory and values: C0003, T0011 where the program is valid")
     def test_scaled_gzip_templates_bounded_memory_and_bit_identity(self) -> None:
         # 400 templates * 28.5 KiB ~= 11.4 MiB inflated (matches a game server's 400-template benchmark).
         blob, want_len_400, want_crc_400 = _pack_templates(400, 29_184)
@@ -267,6 +269,7 @@ class ComptimeInflatePerfTest(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertEqual(run.stdout.strip(), f"{want_len_400} {want_crc_400:08x} 1")
 
+    @gap("compiler/src/sema/consteval/TODO.md", "compile-time memory and values: C0003, T0011 where the program is valid")
     def test_gzip_and_zlib_native_fewer_eval_steps_than_interpreted(self) -> None:
         raw = b"charmi comptime native inflate test payload! " * 12  # ~540 bytes
         cases = [
@@ -305,6 +308,7 @@ class ComptimeInflatePerfTest(unittest.TestCase):
                     f"{mod}: expected >10x step reduction (native={nat_ds}, interp={int_ds})",
                 )
 
+    @gap("compiler/src/sema/consteval/TODO.md", "compile-time memory and values: C0003, T0011 where the program is valid")
     def test_byte_heap_reuse_keeps_memory_flat(self) -> None:
         # 400 * 64 KiB = 25.6 MiB of byte-heap allocations freed each iteration.
         with tempfile.TemporaryDirectory() as d:

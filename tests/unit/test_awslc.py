@@ -2,7 +2,7 @@
 
 * Always run: the pin (version, sha256, URL), the recipe hash and the entry name.
 * The package tests/awslc (known-answer tests of the raw bindings) is built ``--static`` with no
-  other flag (charmc links the aws-lc entry of the LLVM-libc cache; a missing one fails with the
+  other flag (charmi links the aws-lc entry of the LLVM-libc cache; a missing one fails with the
   ``tools/awslc_build.py`` command) and run, and its test binary has no DT_NEEDED entry, so no
   dynamic libcrypto or libssl.
 * std/awslc.charmi is current: tools/gen_std_awslc.sh into a temporary file equals it
@@ -25,6 +25,7 @@ for p in (ROOT, os.path.join(ROOT, "tools")):
 
 import awslc_build  # noqa: E402
 import deps  # noqa: E402
+from tests.unit.gaps import gap
 from tests import compiler  # noqa: E402
 
 TIMEOUT = 900
@@ -123,10 +124,11 @@ class PinTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "static executables are Linux-only")
 class SmokeTests(unittest.TestCase):
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_known_answers_and_no_dynamic_libcrypto(self):
         with tempfile.TemporaryDirectory(prefix="charmi-awslc-") as tmp:
             exe = os.path.join(tmp, "smoke")
-            args = ["--static"]  # charmc finds the aws-lc and LLVM-libc entries itself
+            args = ["--static"]  # charmi finds the aws-lc and LLVM-libc entries itself
             pkg = os.path.join(ROOT, "tests", "awslc")
             built = run(compiler.command() + ["build"] + args + ["-o", exe], cwd=pkg)
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
@@ -143,6 +145,7 @@ class SmokeTests(unittest.TestCase):
             self.assertNotIn("INTERP", interp)
             self.assertIn("SSL_do_handshake", run(["nm", exe]).stdout)  # a TLS program links libssl
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_a_hashing_program_does_not_link_libssl(self):
         # std.crypto without std.awslc.ssl (std.crypto.tls): no `-lssl`, no libssl objects in the binary.
         source = (

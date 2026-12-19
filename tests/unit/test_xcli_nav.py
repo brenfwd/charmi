@@ -764,22 +764,19 @@ class CtxTest(unittest.TestCase):
         _, out = self.run_ctx("grep", "-C", "2", "mark", "src/gap.charmi")  # the groups touch: no separator
         self.assertNotIn("  --", out)
 
-    def test_try_and_lsp_pick_build_dev_charmc_even_when_stale(self):
-        os.makedirs(os.path.join(self.root, "charmc", "src"))
-        os.makedirs(os.path.join(self.root, "build", "dev"))
-        source = os.path.join(self.root, "charmc", "src", "a.charmi")
-        dev = os.path.join(self.root, "build", "dev", "charmc")
-        for path in (source, dev):
+    def test_try_and_lsp_pick_build_bin_charmi_even_when_stale(self):
+        os.makedirs(os.path.join(self.root, "compiler", "src"))
+        os.makedirs(os.path.join(self.root, "build", "bin"))
+        source = os.path.join(self.root, "compiler", "src", "a.charmi")
+        built = os.path.join(self.root, "build", "bin", "charmi")
+        self.assertEqual(ctx.pick_compiler(self.root), ("", False))  # not built
+        for path in (source, built):
             self.write(os.path.relpath(path, self.root), "x")
-        saved = os.environ.pop("CHARMC", None)
-        self.addCleanup(lambda: saved is None or os.environ.__setitem__("CHARMC", saved))
         os.utime(source, (1000, 1000))
-        os.utime(dev, (2000, 2000))
-        self.assertEqual(ctx.pick_compiler(self.root), (dev, False))
+        os.utime(built, (2000, 2000))
+        self.assertEqual(ctx.pick_compiler(self.root), (built, False))
         os.utime(source, (3000, 3000))  # a source newer than the compiler: still it, flagged
-        self.assertEqual(ctx.pick_compiler(self.root), (dev, True))
-        os.environ["CHARMC"] = source  # $CHARMC wins
-        self.assertEqual(ctx.pick_compiler(self.root), (source, False))
+        self.assertEqual(ctx.pick_compiler(self.root), (built, True))
 
     def test_doc_finds_a_file_by_basename_or_lists_matching_headings(self):
         os.makedirs(os.path.join(self.root, "docs", "by-example"))

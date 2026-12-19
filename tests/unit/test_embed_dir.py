@@ -14,6 +14,7 @@ import subprocess
 import time
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 from tests.unit.test_embed import EmbedCase, ROOT, cli_env, cpu_time
 
@@ -59,6 +60,7 @@ class SymlinkTests(EmbedDirCase):
         proc = self.build_run(COUNT % "")
         self.assertEqual(proc.stdout, "a.txt 1\nalias.txt 1\nlinked/b.txt 2\n")
 
+    @gap("compiler/src/sema/TODO.md", "`@embed_dir` options, links and depfiles")
     def test_a_link_out_of_the_package_is_c0201(self):
         self.write("outside/x.txt", "X")
         self.write("pkg/src/t/a.txt", "A")
@@ -69,6 +71,7 @@ class SymlinkTests(EmbedDirCase):
         self.assertIn("leads outside the package", proc.stderr)
         self.assertIn("through a symbolic link", proc.stderr)
 
+    @gap("compiler/src/sema/TODO.md", "`@embed_dir` options, links and depfiles")
     def test_a_dangling_link_is_c0201(self):
         self.write("src/t/a.txt", "A")
         os.symlink("nowhere", self.path("src/t/dangling"))
@@ -76,6 +79,7 @@ class SymlinkTests(EmbedDirCase):
         self.assertIn("error[C0201]", proc.stderr)
         self.assertIn("cannot embed `src/t/dangling`: no such file", proc.stderr)
 
+    @gap("compiler/src/sema/TODO.md", "`@embed_dir` options, links and depfiles")
     def test_a_loop_is_c0201(self):
         self.write("src/t/a.txt", "A")
         self.write("src/t/sub/b.txt", "B")
@@ -122,6 +126,7 @@ class OptionTests(EmbedDirCase):
         self.assertIn("the `include` pattern `*.htm` matches no file in", proc.stderr)
         self.assertIn("`**/*.html` files at any depth", proc.stderr)
 
+    @gap("compiler/src/sema/TODO.md", "`@embed_dir` options, links and depfiles")
     def test_bad_options(self):
         self.tree()
         for opt, msg in ((', include = "x{"', "has a `{` with no `}`"),
@@ -138,6 +143,7 @@ class OptionTests(EmbedDirCase):
 
 
 class LimitTests(EmbedDirCase):
+    @gap("compiler/src/driver/build/TODO.md", "ICE: a file outside every source root, or an unreadable one")
     def test_the_total_limit_names_the_largest_files(self):
         # Sparse files past the text pool's 4 GiB: no policy cap, only that real limit (nothing is read before it).
         for i, n in enumerate((2000, 3000, 1000, 1600)):
@@ -149,6 +155,7 @@ class LimitTests(EmbedDirCase):
         self.assertIn("together, more than one compilation holds", proc.stderr)
         self.assertIn("`f1.bin` (3000 MiB)", proc.stderr)
 
+    @gap("compiler/src/driver/build/TODO.md", "ICE: a file outside every source root, or an unreadable one")
     def test_one_file_past_the_text_pool_is_i0102(self):
         self.write("src/t/big.bin", b"")
         with open(self.path("src/t/big.bin"), "r+b") as f:
@@ -159,6 +166,7 @@ class LimitTests(EmbedDirCase):
 
 
 class BuildInputTests(EmbedDirCase):
+    @gap("compiler/src/sema/TODO.md", "`@embed_dir` options, links and depfiles")
     def test_depfile_lists_files_and_directories(self):
         self.write("src/t/a.txt", "A")
         self.write("src/t/sub/b.txt", "B")
@@ -172,6 +180,7 @@ class BuildInputTests(EmbedDirCase):
 
 
 class DeterminismTests(EmbedDirCase):
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_identical_output_from_two_directories(self):
         outs = []
         for d in ("one", "two/deeper"):

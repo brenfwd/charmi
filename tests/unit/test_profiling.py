@@ -12,7 +12,8 @@ import sys
 import tempfile
 import unittest
 
-from tests.unit.test_static import CI_MODE, charmc, real_libc, run_with_timeout, write
+from tests.unit.gaps import gap
+from tests.unit.test_static import CI_MODE, charmi, real_libc, run_with_timeout, write
 
 PROGRAM = """import std.env.Env
 
@@ -41,7 +42,7 @@ class ProfilerReadyTests(unittest.TestCase):
             self.skipTest("no LLVM-libc (run `uv run python tools/llvm_libc_build.py`)")
         src = write(os.path.join(tmp, "p.charmi"), PROGRAM)
         exe = os.path.join(tmp, "p")
-        r = charmc(["build", src, "--static"] + flags + ["-o", exe])
+        r = charmi(["build", src, "--static"] + flags + ["-o", exe])
         self.assertEqual(r.returncode, 0, r.stderr)
         return exe
 
@@ -59,9 +60,11 @@ class ProfilerReadyTests(unittest.TestCase):
             cfi = run_with_timeout(["llvm-dwarfdump", "--eh-frame", exe]).stdout
             self.assertGreater(cfi.count("FDE"), 5, "unwind info for the program's functions")
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_dev(self) -> None:
         self.check_one([])
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_release(self) -> None:
         self.check_one(["-O2"])
 

@@ -1,4 +1,4 @@
-// End to end: the bundled server (dist/server/charmc.wasm, built by `bun run
+// End to end: the bundled server (dist/server/charmi.wasm, built by `bun run
 // bundle-server`) under dist/wasm-host.js answers diagnostics and hover on a
 // small file, launched exactly as the extension launches it (resolveServer's
 // bundled launch).  Skipped when dist/server is not
@@ -27,7 +27,7 @@ function findNode(): string | undefined {
   const p = r.status === 0 ? r.stdout.trim() : "";
   return p !== "" && fs.existsSync(p) ? p : undefined;
 }
-const node = fs.existsSync(path.join(ROOT, "dist", "server", "charmc.wasm")) ? findNode() : undefined;
+const node = fs.existsSync(path.join(ROOT, "dist", "server", "charmi.wasm")) ? findNode() : undefined;
 const nodeVersion = node !== undefined ? cp.execFileSync(node, ["--version"], { encoding: "utf8" }).trim().slice(1) : "";
 const found = node !== undefined ? findBundledServer(ROOT, node) : undefined;
 // The flags are those of the Node that runs the host, not of the test runner's.
