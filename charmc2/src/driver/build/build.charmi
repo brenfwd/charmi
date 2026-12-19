@@ -71,6 +71,7 @@ import driver.session.report.Report
 import driver.session.served.Served
 import driver.session.session.Options
 import driver.session.session.Session
+import driver.session.timings.Timings
 import index.graph.PackageInput
 import index.lookup.RootSpec
 import jobs.pool.Config
@@ -87,7 +88,10 @@ import sema.query.decl.Stats
 import sema.query.engine.Engine
 import sema.wire.register.register
 import source.fsloader.FsLoader
+import std.fs.File
+import std.fs.OpenOptions
 import std.heap
+import std.io
 import std.mem
 import std.process
 import std.process.Command
@@ -159,6 +163,8 @@ pub const Task = struct {
     pub all_features: bool = false,
     /// Build options (`--option`), each `NAME=VALUE` or `PACKAGE/NAME=VALUE`.
     pub options: [][]u8 = &[],
+    /// `--timings`: print where the compile's time went, on standard error.
+    pub timings: bool = false,
 
     /// This task as a `Test` build of the same file into `output`, with every flag kept.
     pub fn as_test_build(self: &Task, output: []u8) Task {
@@ -186,6 +192,7 @@ pub const Task = struct {
             no_default_features: self.no_default_features,
             all_features: self.all_features,
             options: self.options,
+            timings: self.timings,
         }
     }
 }
@@ -630,6 +637,7 @@ fn run_command(
         alloc,
     )?
     defer made.deinit()
+    say_timings(env, task, session.timings())
     let replay = reuse.tally().hits_of(.Build) > 0
     // A replay computed nothing: its table would replace a fuller one.  A compile whose report
     // relied on call-site attribution in `Host.pending` skips saving its query table so a warm
@@ -726,6 +734,31 @@ fn report_entries(env: &Env, lines: []u8) u8 {
     env.eprintln("charmc: cache verification failed: these entries differ from a recomputation:")
     env.eprint("{}", lines)
     INTERNAL_ERROR
+}
+
+// The stage times: the `--timings` table on standard error, and the line of `CHARMI_PHASE_TIMES`
+// appended to the file it names (`-`: the table on standard error).
+fn say_timings(env: &Env, task: &Task, timings: &Timings) void {
+    let file = env.vars().get("CHARMI_PHASE_TIMES")
+    if task.timings or file == Some("-") {
+        var err = env.stderr()
+        _ = timings.write_table(dyn io.Writer(&mut err))
+    }
+    let Some(path) = file else { return }
+    if path == "-" { return }
+    var options = OpenOptions.init()
+    options.append = true
+    options.create = true
+    let written: io.IoError!void = match File.open_with(env.fs(), path, options) {
+        Ok(f) => {
+            var out = f
+            let line = timings.write_json(dyn io.Writer(&mut out))
+            let closed = out.close()
+            if line is Err(e) { Err(e) } else { closed }
+        },
+        Err(e) => Err(e),
+    }
+    if written is Err(_) { env.eprintln("charmc: cannot write {}", path) }
 }
 
 // Gives the `--explain-cache` lines to the file the task names, else standard error.
@@ -961,8 +994,38 @@ const Produced = struct {
     }
 }
 
-// Runs the stages `task.mode` asks for and gathers what they made.
+// `produce_stages`, its time not counted by the session (the analyses of a check, the code and
+// the link of a build) added to the session's stage times.
 fn produce(
+    env: &Env,
+    task: &Task,
+    pkg_name: []u8,
+    session: &mut Session,
+    pool: &mut Pool,
+    start_up: bool,
+    code: CodeOptions,
+    reuse: &Reuse,
+    alloc: Allocator,
+) Stop!Produced {
+    let counted = session.timings().total()
+    let started = pool.now()
+    let made = produce_stages(env, task, pkg_name, session, pool, start_up, code, reuse, alloc)?
+    let elapsed = pool.now().saturating_since(started)
+    let rest = elapsed.saturating_sub(session.timings().total().saturating_sub(counted))
+    let recorded = if task.mode == .Check {
+        session.record_time("analyses", rest)
+    } else {
+        session.record_time("code", rest)
+    }
+    if recorded is Err(stop) {
+        made.deinit()
+        return Err(stop)
+    }
+    Ok(made)
+}
+
+// Runs the stages `task.mode` asks for and gathers what they made.
+fn produce_stages(
     env: &Env,
     task: &Task,
     pkg_name: []u8,
@@ -1020,8 +1083,7 @@ fn produce_check(
     defer consts.deinit()
     session.package_consts(0, &mut consts)?
     session.check_entry(pool)?
-    session.check_consts(pool, consts.as_slice())?
-    let report = session.check(pool, roots.as_slice())?
+    let report = session.check_with_consts(pool, consts.as_slice(), roots.as_slice())?
     if report.failed() {
         report.deinit()
         defer let full = check_reached_instances(session, pool, roots.as_slice(), alloc)?

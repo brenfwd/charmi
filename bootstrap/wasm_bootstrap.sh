@@ -22,7 +22,7 @@
 # instead, and stage 1 is not cached.
 #
 # Usage: sh bootstrap/wasm_bootstrap.sh [--out DIR] [--runtime auto|interp|wasmtime] [--level O0|O2] [--stop-after 0|1|head]
-#                                       [--from-tree] [--no-cache]
+#                                       [--from-tree] [--no-cache] [--head-src DIR]
 #   --out        the output directory (default build/wasm-bootstrap)
 #   --runtime    what runs the seed: `auto` (default, or $CHARMI_WASM_RUNTIME:
 #                `wasmtime` when on PATH, else `interp`), `interp`
@@ -37,6 +37,8 @@
 #   --from-tree  stage 0 compiles this tree's charmc, not the seed's commit
 #                (checks that the seed still compiles HEAD; never cached)
 #   --no-cache   rebuild stage 1 even when the cache has it
+#   --head-src   head compiles DIR/charmc with DIR/std (a source tree outside this checkout: `./x bootstrap`
+#                builds the pinned bootstrap commit's charmc this way); stages 2 and 3 too
 #   --print-stage1  print the cached stage-1 charmc this tree's seed maps to (even if not built yet) and exit;
 #                the seed-compatibility check of tools/preflight.py uses exactly that compiler
 # Environment: CC (default cc) builds the interpreter and runs the C probes;
@@ -55,6 +57,7 @@ stop=""
 from_tree=""
 use_cache=1
 print_stage1=""
+head_src=""
 while [ $# -gt 0 ]; do
     case "$1" in
     --out) shift; out=${1:?--out needs a directory} ;;
@@ -64,11 +67,17 @@ while [ $# -gt 0 ]; do
     --from-tree) from_tree=1 ;;
     --no-cache) use_cache="" ;;
     --print-stage1) print_stage1=1 ;;
-    -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
+    --head-src) shift; head_src=${1:?--head-src needs a directory} ;;
+    -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
     *) echo "wasm_bootstrap: unknown option $1" >&2; exit 2 ;;
     esac
     shift
 done
+if [ -n "$head_src" ]; then
+    head_src=$(cd "$head_src" 2> /dev/null && pwd) && [ -f "$head_src/charmc/src/main.charmi" ] \
+        || { echo "wasm_bootstrap: --head-src needs a directory holding charmc/ and std/" >&2; exit 2; }
+fi
+head_root=${head_src:-$ROOT}
 case "$stop" in ""|0|1|head) ;; *) echo "wasm_bootstrap: --stop-after takes 0, 1 or head" >&2; exit 2 ;; esac
 case "$runtime" in
 auto)
@@ -206,7 +215,7 @@ if [ -z "$from_tree" ]; then
     fi
 fi
 same_as_seed=""
-if [ -z "$from_tree" ] && [ -z "$(git status --porcelain -- charmc std 2> /dev/null)" ]; then
+if [ -z "$from_tree" ] && [ -z "$head_src" ] && [ -z "$(git status --porcelain -- charmc std 2> /dev/null)" ]; then
     if git diff --quiet "$commit" HEAD -- charmc std 2> /dev/null || [ -n "$tree_matched_cache" ]; then
         same_as_seed=1
     fi
@@ -378,8 +387,8 @@ for n in $stages; do
     # Without charmc's build cache (CHARMI_NO_CACHE=1, as bootstrap/verify.sh): every stage compiles.  `--stop-after
     # head` (the tests' charmc) uses it.
     # SDKROOT (macOS, set above): an upstream clang finds no SDK without it.
-    (cd "$ROOT/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" ${SDKROOT:+SDKROOT=$SDKROOT} LC_ALL=C TZ=UTC $nocache $split \
-        "$prev" build src/main.charmi -$level --stdlib "$ROOT/std" -o "$dir/charmc" $link_args) \
+    (cd "$head_root/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" ${SDKROOT:+SDKROOT=$SDKROOT} LC_ALL=C TZ=UTC $nocache $split \
+        "$prev" build src/main.charmi -$level --stdlib "$head_root/std" -o "$dir/charmc" $link_args) \
         || die "$n failed"
     case "$n" in head) say "head: $(( $(now) - t0 )) s" ;; *) say "stage $n: $(( $(now) - t0 )) s" ;; esac
     prev=$dir/charmc

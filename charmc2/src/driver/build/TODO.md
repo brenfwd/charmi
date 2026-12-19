@@ -21,7 +21,10 @@ Behaviour: section 7.6 and 8.3 of the specification, the tooling documentation, 
   compiling a probe, cached).
 - **Shard assignment** for the back ends: functions grouped by module and stable hash into a number of shards
   suited to the profile.
-- Status lines and progress on a terminal, `--verbose`, `--timings`, the JSON event stream.
+- Status lines and progress on a terminal, `--verbose`, the JSON event stream.  `--timings` prints the stages
+  (`parse`, `sema`, then `analyses` or `code`; `driver.session.timings`) and `CHARMI_PHASE_TIMES` appends their
+  JSON line; still to do from docs/tooling.md: `sema`'s steps, its ten slowest bodies and modules, and the cache
+  and work counters in the JSON line.
 - **The start-up module and the link** (specification 10.3.1 rule 11, 8.3): `charmc2/runtime/start.charmi` is
   added to the module set of every program that links (it is outside the package's `src/`, so the compiler's
   own build never compiles it) and compiled by the program's back end; its object is `Request.runtime` of
@@ -171,8 +174,8 @@ N0001 on `TargetOs`:
   constant of the matched type); `build.Profile.Debug` written through a module name is a value (`body/modpath`).
 - Not lowered yet by the native back end (stop "an intrinsic whose run-time symbol is not named yet"): `sys.c_layout`,
   `sys.spawn_addchdir`, `arch.cpu_has`, `bench.keep_addr` and the other `x86.*`, `aarch64.*` operations.
-- Open: the analyses' diagnostics of a function stop the build as one "not implemented" line without the diagnostic
-  or the function (`build/analyze.charmi`): render them.
+- Done: the analyses' diagnostics of a function (P0001, B0001, ...) are rendered in full, with their labels, notes
+  and help, and stop the build (`build/analyze.charmi`).
 - Open: `const ROWS: [_]T = [..]` used from a function of the body fixtures' harness reports "depends on itself" (the
   stand-in `const_value`; the driver builds it).
 - Done: a written type's expressions in region code (`@type_of(args)` as a type function's argument in a `fmt`

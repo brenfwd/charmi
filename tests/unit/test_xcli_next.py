@@ -62,12 +62,15 @@ def build_with(output: str, returncode: int) -> tuple[int, str, str]:
     """Runs cmd_build with the compiler replaced; returns (status, stdout, stderr)."""
     done = mock.Mock(stdout=output, returncode=returncode)
     out, err = io.StringIO(), io.StringIO()
-    with mock.patch.object(xnext, "find_fast_charmc", return_value="charmc"), \
-            mock.patch.object(xnext, "llvm_link_words", return_value=[]), \
+    compiler = xnext.stage0.Stage0("charmi", xnext.stage0.CHARMI, "a test")
+    with mock.patch.object(xnext.stage0, "for_next", return_value=compiler), \
+            mock.patch.object(xnext.stage0, "build_argv", return_value=["charmi", "build"]), \
+            mock.patch.object(xnext.stage0, "embed_std"), \
             mock.patch.object(xnext.os, "makedirs"), \
-            mock.patch.object(xnext.subprocess, "run", return_value=done), \
+            mock.patch.object(xnext.subprocess, "run", return_value=done) as run, \
             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         status = xnext.cmd_build([])
+    assert run.call_args.args[0] == ["charmi", "build"], "stage 0's command builds build/next/charmc"
     return status, out.getvalue(), err.getvalue()
 
 
@@ -91,6 +94,14 @@ class BuildTest(unittest.TestCase):
 
 class FmtCompilerTest(unittest.TestCase):
     """`./x next fmt` judges the tree with the new compiler's own `fmt`, built first when stale."""
+
+    def setUp(self):
+        compiler = xnext.stage0.Stage0("charmi", xnext.stage0.CHARMI, "a test")
+        for patch in (mock.patch.object(xnext.stage0, "for_next", return_value=compiler),
+                      mock.patch.object(xnext.stage0, "build_argv", return_value=["charmi", "build"]),
+                      mock.patch.object(xnext.stage0, "embed_std")):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def test_a_current_binary_is_used_without_a_build(self):
         with mock.patch.object(xnext, "binary_is_current", return_value=True), \
