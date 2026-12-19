@@ -19,7 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(os.path.dirname(HERE), "src")
 
 # Directories (below charmc2/src, '/'-separated) whose files may use `unsafe`; a subdirectory is included.
-ALLOWED = ("base", "jobs")
+ALLOWED = ("base", "bindgen", "jobs")
 # Files outside them that still use `unsafe` while they move onto `base.store`.  A test fails when an entry no
 # longer offends, so that it is deleted.
 PENDING: tuple[str, ...] = ()

@@ -1,0 +1,142 @@
+// bindgen.unit: a C header parsed into a libclang translation unit.
+//
+// Exports, each imported by name (`import bindgen.unit.Parsed`): `Parsed`, `parse`.
+//
+// libclang takes C strings, so the arguments and the file names are laid end to end in one buffer,
+// each followed by a NUL, and an array of pointers into it is made once the buffer stops growing.
+
+import bindgen.clang.SEVERITY_ERROR
+import bindgen.clang.UnitHandle
+import bindgen.clang.UnsavedFile
+import bindgen.clang.clang_createIndex
+import bindgen.clang.clang_defaultDiagnosticDisplayOptions
+import bindgen.clang.clang_disposeDiagnostic
+import bindgen.clang.clang_disposeIndex
+import bindgen.clang.clang_disposeTranslationUnit
+import bindgen.clang.clang_formatDiagnostic
+import bindgen.clang.clang_getDiagnostic
+import bindgen.clang.clang_getDiagnosticSeverity
+import bindgen.clang.clang_getNumDiagnostics
+import bindgen.clang.clang_parseTranslationUnit
+import bindgen.clang.take_text
+import std.collections.List
+import std.mem.AllocError
+import std.mem.Allocator
+
+/// A parsed header: the index and the unit, which libclang frees together.
+pub const Parsed = linear struct {
+    index: ?*mut u8,
+    pub unit: UnitHandle,
+    /// The messages of the diagnostics of error severity, one per line.
+    pub errors: List(u8),
+    /// How many there are.
+    pub error_count: u32,
+
+    /// Frees the unit and the index.
+    pub fn deinit(self: Parsed) void {
+        let Parsed { index, unit, errors, error_count: _ } = self
+        unsafe {
+            clang_disposeTranslationUnit(unit)
+            clang_disposeIndex(index)
+        }
+        errors.deinit()
+    }
+}
+
+/// Words laid end to end, each followed by a NUL, and pointers to them.
+const CStrings = linear struct {
+    bytes: List(u8),
+    ptrs: List(?*i8),
+
+    fn build(alloc: Allocator, words: [][]u8) AllocError!CStrings {
+        var bytes = List(u8).init(alloc)
+        errdefer bytes.deinit()
+        for word in words {
+            bytes.extend_from_slice(word)?
+            bytes.push(0)?
+        }
+        var ptrs = List(?*i8).init(alloc)
+        errdefer ptrs.deinit()
+        var at: usize = 0
+        for word in words {
+            // SAFETY: `at` is the start of a word inside `bytes`, which is not grown again.
+            ptrs.push(unsafe { @bit_cast(*i8, bytes.as_slice().ptr.add(at)) })?
+            at += word.len + 1
+        }
+        Ok(CStrings { bytes, ptrs })
+    }
+
+    fn deinit(self: CStrings) void {
+        let CStrings { bytes, ptrs } = self
+        bytes.deinit()
+        ptrs.deinit()
+    }
+}
+
+/// Parses the C file `path` with the clang arguments `args`.  `contents`, when given, replaces the
+/// file's bytes (the file need not exist).  Diagnostics of error severity are kept in
+/// `Parsed.errors`; the unit is returned all the same, for the caller to look at `error_count`.
+pub fn parse(
+    alloc: Allocator,
+    path: []u8,
+    args: [][]u8,
+    contents: ?[]u8,
+    options: u32,
+) AllocError!?Parsed {
+    let argv = CStrings.build(alloc, args)?
+    defer argv.deinit()
+    var names = List([]u8).init(alloc)
+    defer names.deinit()
+    names.push(path)?
+    let name = CStrings.build(alloc, names.as_slice())?
+    defer name.deinit()
+    // SAFETY: both are NUL-terminated or sized, and live until the end of this function.
+    let file = unsafe { @bit_cast(*i8, name.bytes.as_slice().ptr) }
+    var overlay = List(UnsavedFile).init(alloc)
+    defer overlay.deinit()
+    if contents is Some(text) {
+        let bytes = unsafe { @bit_cast(*i8, text.ptr) }
+        overlay.push(UnsavedFile { filename: file, contents: bytes, length: text.len as u64 })?
+    }
+    let n_args = i32.try_from(argv.ptrs.len()) ?? return Err(.OutOfMemory)
+    let index = unsafe { clang_createIndex(0, 0) }
+    let unit = unsafe {
+        clang_parseTranslationUnit(
+            index,
+            file,
+            argv.ptrs.as_slice().ptr,
+            n_args,
+            overlay.as_mut_slice().ptr,
+            u32.try_from(overlay.len()) ?? return Err(.OutOfMemory),
+            options,
+        )
+    }
+    if unit is None {
+        unsafe { clang_disposeIndex(index) }
+        return Ok(None)
+    }
+    let (errors, count) = collect_errors(alloc, unit)?
+    Ok(Some(Parsed { index, unit, errors, error_count: count }))
+}
+
+// The error diagnostics of `unit` as text: one formatted message per line.
+fn collect_errors(alloc: Allocator, unit: UnitHandle) AllocError!(List(u8), u32) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var count: u32 = 0
+    let n = unsafe { clang_getNumDiagnostics(unit) }
+    for i in 0..n {
+        let d = unsafe { clang_getDiagnostic(unit, i) }
+        if unsafe { clang_getDiagnosticSeverity(d) } >= SEVERITY_ERROR {
+            let text = take_text(alloc, unsafe {
+                clang_formatDiagnostic(d, clang_defaultDiagnosticDisplayOptions())
+            })?
+            defer text.deinit()
+            out.extend_from_slice(text.as_slice())?
+            out.push(b'\n')?
+            count += 1
+        }
+        unsafe { clang_disposeDiagnostic(d) }
+    }
+    Ok((out, count))
+}

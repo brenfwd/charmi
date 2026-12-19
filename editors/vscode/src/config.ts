@@ -365,11 +365,11 @@ export function describeLaunch(launch: ServerLaunch): string {
 
 // -- running tests --------------------------------
 
-/** The default `charmi.test.command`: `charmc test`. */
-export const DEFAULT_TEST_COMMAND = "charmc test";
+/** The default `charmi.test.command`: `charmi test`. */
+export const DEFAULT_TEST_COMMAND = "charmi test";
 
 /** The "Run bench" code lens's command: `buildTestCommand` with this base. */
-export const DEFAULT_BENCH_COMMAND = "charmc bench";
+export const DEFAULT_BENCH_COMMAND = "charmi bench";
 
 /** A word for a POSIX shell: quoted unless it is plainly safe. */
 export function shellQuote(s: string): string {
@@ -390,7 +390,7 @@ export function buildTestCommand(setting: string | undefined, file: string, name
   return parts.join(" ");
 }
 
-export const DEFAULT_AUDIT_COMMAND = "charmc audit";
+export const DEFAULT_AUDIT_COMMAND = "charmi audit";
 
 /**
  * The command line the "N unsafe (M macro-made)" code lens types into a

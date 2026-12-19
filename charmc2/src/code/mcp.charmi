@@ -1,0 +1,534 @@
+// code.mcp: `charmi code mcp`, the verbs as Model Context Protocol tools.
+//
+// Exports, each imported by name (`import code.mcp.Server`): `Server`, `SUPPORTED`.
+//
+// A thin adapter over `code.verbs` and `code.run`: one JSON-RPC message per line on standard input
+// (the stdio transport), one answer per line on standard output.  `tools/list` is generated from the
+// verb table (every `read` and `write` verb; `cli` verbs read a script from stdin, which carries the
+// protocol here, so they are not tools); `tools/call` builds the verb's `Args` from the arguments by
+// parameter name (`-` written `_`), calls `code.run.execute`, and answers with the CLI's standard
+// output as the text content (its standard error as a second block when there is one).  A read
+// verb with `--json` also returns its records as `structuredContent` (`{"status": N, "records":
+// [...]}`), so the records are the CLI's byte for byte.  A status of 2 or more is a tool error
+// (`isError`); a malformed call or an unknown tool is a JSON-RPC error.
+//
+// Protocol revisions: the `initialize` handshake of 2024-11-05, 2025-03-26, 2025-06-18 and
+// 2025-11-25 (the server answers the client's revision when it is one of these, else the newest).
+// The stateless 2026-07-28 revision that docs/tooling.md names is not implemented: its
+// specification was not available to this implementation.
+//
+// `Server.handle` is a pure function of one line to the reply bytes, which the front end writes;
+// the message loop lives in the command line.
+
+import code.rpc.write_error
+import code.run.Args
+import code.run.Host
+import code.run.Output
+import code.run.USAGE
+import code.run.execute
+import code.testkit_test.contains
+import code.testkit_test.parses_always
+import code.testkit_test.sample_file
+import code.verbs.Param
+import code.verbs.ParamKind
+import code.verbs.VERBS
+import code.verbs.Verb
+import code.verbs.verb_named
+import std.fs.TempDir
+import std.json
+import std.json.JsonRef
+import std.json.write.ListWriter
+import std.json.write.Pretty
+import std.json.write.WriteError
+import std.json.write.Writer
+import std.json.write.stringify_ref
+import std.mem
+import std.testing
+
+/// The protocol revisions answered, oldest first.
+pub const SUPPORTED: [][]u8 = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
+
+// JSON-RPC error codes.
+const PARSE_ERROR: i32 = -32700
+const INVALID_REQUEST: i32 = -32600
+const METHOD_NOT_FOUND: i32 = -32601
+const INVALID_PARAMS: i32 = -32602
+
+/// The server: the host every call runs against and the server's version.
+pub const Server = struct {
+    host: &Host,
+    version: []u8,
+
+    /// A server over `host`.
+    pub fn init(host: &Host, version: []u8) Server { Server { host, version } }
+
+    /// Answers the message `line`: the reply (one line), or nothing for a notification.
+    pub fn handle(self: &Server, line: []u8, out: &mut List(u8)) AllocError!void {
+        let alloc = self.host.alloc
+        let Ok(doc) = json.parse_with(alloc, line, json.ParseOptions.default()) else {
+            return self.reply(out, None, .Error((PARSE_ERROR, "parse error")))
+        }
+        defer doc.deinit()
+        let message = doc.root()
+        let id = message.get("id")
+        let method = message.get("method") ?? return Ok()
+        let Some(name) = method.as_bytes() else {
+            return self.reply(out, id, .Error((INVALID_REQUEST, "the method is not a string")))
+        }
+        if id is None { return Ok() }
+        let params = message.get("params")
+        match name {
+            "initialize" => self.reply(out, id, .Initialize(negotiated(params))),
+            "ping" => self.reply(out, id, .Empty),
+            "tools/list" => self.reply(out, id, .Tools),
+            "tools/call" => self.call(out, id, params),
+            _ => self.reply(out, id, .Error((METHOD_NOT_FOUND, "method not found"))),
+        }
+    }
+
+    fn call(self: &Server, out: &mut List(u8), id: ?JsonRef, params: ?JsonRef) AllocError!void {
+        let alloc = self.host.alloc
+        let Some(name) = field_bytes(params, "name") else {
+            return self.reply(out, id, .Error((INVALID_PARAMS, "tools/call needs a tool name")))
+        }
+        let Some(verb) = tool_named(name) else {
+            return self.reply(out, id, .Error((INVALID_PARAMS, "unknown tool")))
+        }
+        let arguments = if params is Some(p) { p.get("arguments") } else { None }
+        var args = Args.init(alloc)
+        defer args.deinit()
+        if not args_of(alloc, verb, arguments, &mut args)? {
+            return self.reply(
+                out,
+                id,
+                .Error((INVALID_PARAMS, "an argument has the wrong type or is unknown")),
+            )
+        }
+        var text = Output.init(alloc)
+        defer text.deinit()
+        let status = execute(self.host, verb, &args, &mut text)
+        var records = Output.init(alloc)
+        defer records.deinit()
+        let structured = verb.kind == .Read and
+            verb.param("json") is Some(_) and
+            not args.has("json")
+        if structured {
+            args.push_switch("json")?
+            _ = execute(self.host, verb, &args, &mut records)
+        }
+        let answer = Answer {
+            status,
+            out: text.out.as_slice(),
+            err: text.err.as_slice(),
+            records: if structured { Some(records.out.as_slice()) } else { None }
+        }
+        self.reply(out, id, .Call(answer))
+    }
+
+    fn reply(self: &Server, out: &mut List(u8), id: ?JsonRef, result: Reply) AllocError!void {
+        var sink = ListWriter.init(self.host.alloc)
+        let written = write_reply(&mut sink, self.host.alloc, self.version, id, result)
+        let copied = out.extend_from_slice(sink.bytes())
+        sink.deinit()
+        if written.is_err() { return Err(AllocError.OutOfMemory) }
+        copied?
+        out.push(b'\n')
+    }
+}
+
+// What a tool call gave.
+const Answer = struct {
+    status: u8,
+    out: []u8,
+    err: []u8,
+    /// The `--json` records, one per line, of a read verb.
+    records: ?[]u8,
+}
+
+// The result of a request.
+const Reply = enum {
+    Initialize([]u8),
+    Empty,
+    Tools,
+    Call(Answer),
+    Error((i32, []u8)),
+}
+
+fn field_bytes(object: ?JsonRef, key: []u8) ?[]u8 {
+    let o = object ?? return None
+    let value = o.get(key) ?? return None
+    value.as_bytes()
+}
+
+// The revision to answer: the client's when supported, else the newest.
+fn negotiated(params: ?JsonRef) []u8 {
+    let newest = SUPPORTED.get(SUPPORTED.len - 1) ?? return ""
+    let asked = field_bytes(params, "protocolVersion") ?? return *newest
+    for v in SUPPORTED {
+        if v == asked { return v }
+    }
+    *newest
+}
+
+// The verb a tool name names: `read` and `write` verbs only.
+fn tool_named(name: []u8) ?Verb {
+    let verb = verb_named(name) ?? return None
+    if verb.kind == .Cli { return None }
+    Some(verb)
+}
+
+// The argument name of a parameter: its name with `-` written `_`.
+fn argument_name(name: []u8, buf: []mut u8) []u8 {
+    var i: usize = 0
+    for c in name {
+        if i >= buf.len { break }
+        buf[i] = if c == b'-' { b'_' } else { c }
+        i += 1
+    }
+    buf.slice(0, i) ?? ""
+}
+
+// Reads the tool arguments of `verb` into `args`; false when one has the wrong type or is unknown.
+fn args_of(alloc: Allocator, verb: Verb, arguments: ?JsonRef, args: &mut Args) AllocError!bool {
+    let Some(object) = arguments else { return Ok(true) }
+    var entries = object.entries()
+    while entries.next_bytes() is Some((key, value)) {
+        let param = param_of(verb, key) ?? return Ok(false)
+        if param.kind == .Switch {
+            let on = value.as_bool() ?? return Ok(false)
+            if on { args.push_switch(param.name)? }
+            continue
+        }
+        var texts = List([]u8).init(alloc)
+        defer texts.deinit()
+        if not push_strings(value, &mut texts)? { return Ok(false) }
+        for text in texts.as_slice() {
+            if param.kind == .Words {
+                args.push_word(text)?
+            } else {
+                args.push_value(param.name, text)?
+            }
+        }
+    }
+    Ok(true)
+}
+
+// The longest argument name, and the longest tool description.
+const NAME_MAX: usize = 64
+const DESCRIPTION_MAX: usize = 256
+
+fn param_of(verb: Verb, key: []u8) ?Param {
+    var buf: [NAME_MAX]u8 = [0u8] ** NAME_MAX
+    for p in verb.params {
+        if argument_name(p.name, &mut buf) == key { return Some(p) }
+    }
+    None
+}
+
+// Pushes a string, or each string of an array; false for any other value.
+fn push_strings(value: JsonRef, out: &mut List([]u8)) AllocError!bool {
+    if value.as_bytes() is Some(text) {
+        out.push(text)?
+        return Ok(true)
+    }
+    if value.kind() != .Array { return Ok(false) }
+    var items = value.items()
+    while items.next() is Some(item) {
+        let text = item.as_bytes() ?? return Ok(false)
+        out.push(text)?
+    }
+    Ok(true)
+}
+
+fn write_reply(
+    sink: &mut ListWriter,
+    alloc: Allocator,
+    version: []u8,
+    id: ?JsonRef,
+    result: Reply,
+) WriteError!void {
+    var w = Writer.init(sink, Pretty.compact())
+    w.begin_object()?
+    w.key("jsonrpc")?
+    w.string("2.0")?
+    w.key("id")?
+    if id is Some(given) { stringify_ref(given, &mut w)? } else { w.null_value()? }
+    match result {
+        .Error((code, message)) => write_error(&mut w, code, message)?,
+        .Initialize(revision) => write_initialize(&mut w, revision, version)?,
+        .Empty => {
+            w.key("result")?
+            w.begin_object()?
+            w.end_object()?
+        },
+        .Tools => write_tools(&mut w)?,
+        .Call(answer) => write_call(&mut w, alloc, answer)?,
+    }
+    w.end_object()?
+    w.finish()
+}
+
+fn write_initialize(w: &mut Writer, revision: []u8, version: []u8) WriteError!void {
+    w.key("result")?
+    w.begin_object()?
+    w.key("protocolVersion")?
+    w.string(revision)?
+    w.key("capabilities")?
+    w.begin_object()?
+    w.key("tools")?
+    w.begin_object()?
+    w.key("listChanged")?
+    w.bool_value(false)?
+    w.end_object()?
+    w.end_object()?
+    w.key("serverInfo")?
+    w.begin_object()?
+    w.key("name")?
+    w.string("charmi")?
+    w.key("version")?
+    w.string(version)?
+    w.end_object()?
+    w.end_object()
+}
+
+fn write_tools(w: &mut Writer) WriteError!void {
+    w.key("result")?
+    w.begin_object()?
+    w.key("tools")?
+    w.begin_array()?
+    for verb in VERBS {
+        if verb.kind == .Cli { continue }
+        write_tool(w, verb)?
+    }
+    w.end_array()?
+    w.end_object()
+}
+
+const WRITE_NOTE: []u8 = " (edits files: one transaction; dry_run previews, undo restores)"
+
+fn write_tool(w: &mut Writer, verb: Verb) WriteError!void {
+    var buf: [NAME_MAX]u8 = [0u8] ** NAME_MAX
+    w.begin_object()?
+    w.key("name")?
+    w.string(verb.name)?
+    w.key("description")?
+    if verb.kind == .Write {
+        var text: [DESCRIPTION_MAX]u8 = [0u8] ** DESCRIPTION_MAX
+        w.string(joined(&mut text, verb.summary, WRITE_NOTE))?
+    } else {
+        w.string(verb.summary)?
+    }
+    w.key("inputSchema")?
+    w.begin_object()?
+    w.key("type")?
+    w.string("object")?
+    w.key("properties")?
+    w.begin_object()?
+    for p in verb.params {
+        w.key(argument_name(p.name, &mut buf))?
+        write_schema(w, p.kind, p.help)?
+    }
+    w.end_object()?
+    w.key("required")?
+    w.begin_array()?
+    for p in verb.params {
+        if p.required { w.string(argument_name(p.name, &mut buf))? }
+    }
+    w.end_array()?
+    w.end_object()?
+    w.key("annotations")?
+    w.begin_object()?
+    w.key("readOnlyHint")?
+    w.bool_value(verb.kind == .Read)?
+    w.end_object()?
+    w.end_object()
+}
+
+// `a` then `b` in `buf`, cut at its length.
+fn joined(buf: []mut u8, a: []u8, b: []u8) []u8 {
+    var i: usize = 0
+    for part in [a, b] {
+        for c in part {
+            if i >= buf.len { break }
+            buf[i] = c
+            i += 1
+        }
+    }
+    buf.slice(0, i) ?? ""
+}
+
+fn write_schema(w: &mut Writer, kind: ParamKind, help: []u8) WriteError!void {
+    w.begin_object()?
+    match kind {
+        .Switch => {
+            w.key("type")?
+            w.string("boolean")?
+        },
+        .Words | .Value => {
+            w.key("anyOf")?
+            w.begin_array()?
+            w.begin_object()?
+            w.key("type")?
+            w.string("string")?
+            w.end_object()?
+            w.begin_object()?
+            w.key("type")?
+            w.string("array")?
+            w.key("items")?
+            w.begin_object()?
+            w.key("type")?
+            w.string("string")?
+            w.end_object()?
+            w.end_object()?
+            w.end_array()?
+        },
+    }
+    w.key("description")?
+    w.string(help)?
+    w.end_object()
+}
+
+fn write_call(w: &mut Writer, alloc: Allocator, answer: Answer) WriteError!void {
+    w.key("result")?
+    w.begin_object()?
+    w.key("content")?
+    w.begin_array()?
+    write_text_block(w, answer.out)?
+    if answer.err.len > 0 { write_text_block(w, answer.err)? }
+    w.end_array()?
+    if answer.records is Some(lines) {
+        w.key("structuredContent")?
+        w.begin_object()?
+        w.key("status")?
+        w.int(u8, answer.status)?
+        w.key("records")?
+        w.begin_array()?
+        write_records(w, alloc, lines)?
+        w.end_array()?
+        w.end_object()?
+    }
+    w.key("isError")?
+    w.bool_value(answer.status >= USAGE)?
+    w.end_object()
+}
+
+fn write_text_block(w: &mut Writer, text: []u8) WriteError!void {
+    w.begin_object()?
+    w.key("type")?
+    w.string("text")?
+    w.key("text")?
+    w.string(text)?
+    w.end_object()
+}
+
+// Each NDJSON line of `lines` as a JSON value.
+fn write_records(w: &mut Writer, alloc: Allocator, lines: []u8) WriteError!void {
+    var at: usize = 0
+    while at < lines.len {
+        let rest = lines.slice(at, lines.len) ?? ""
+        let len = mem.index_of(u8, rest, b'\n') ?? rest.len
+        at += len + 1
+        let line = rest.slice(0, len) ?? ""
+        if line.len == 0 { continue }
+        let Ok(doc) = json.parse_with(alloc, line, json.ParseOptions.default()) else { continue }
+        let written = stringify_ref(doc.root(), w)
+        doc.deinit()
+        written?
+    }
+    Ok()
+}
+
+// ---- tests ----
+
+test "initialize answers the client's revision when supported, else the newest" (
+    env: &Env,
+    alloc: Allocator,
+) {
+    let host = Host { fs: env.fs(), alloc, parses: parses_always }
+    let server = Server.init(&host, "0.0.0")
+    defer var out = List(u8).init(alloc)
+    server.handle(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}",
+        &mut out,
+    )?
+    testing.expect(contains(out.as_slice(), "\"protocolVersion\":\"2025-03-26\""))?
+    out.clear()
+    server.handle(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}",
+        &mut out,
+    )?
+    testing.expect(contains(out.as_slice(), "\"protocolVersion\":\"2025-11-25\""))?
+    out.clear()
+    server.handle("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", &mut out)?
+    testing.expect(out.len() == 0)?
+    server.handle("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"frob\"}", &mut out)?
+    testing.expect(contains(out.as_slice(), "-32601"))?
+}
+
+test "tools/list has every read and write verb and no cli verb" (env: &Env, alloc: Allocator) {
+    let host = Host { fs: env.fs(), alloc, parses: parses_always }
+    let server = Server.init(&host, "0.0.0")
+    defer var out = List(u8).init(alloc)
+    server.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", &mut out)?
+    let text = out.as_slice()
+    for verb in VERBS {
+        var quoted = List(u8).init(alloc)
+        defer quoted.deinit()
+        quoted.extend_from_slice("\"name\":\"")?
+        quoted.extend_from_slice(verb.name)?
+        quoted.push(b'"')?
+        let listed = mem.index_of_slice(u8, text, quoted.as_slice()) is Some(_)
+        testing.expect(listed == (verb.kind != .Cli))?
+    }
+    testing.expect(contains(text, "\"dry_run\""))?
+}
+
+test "a read verb's records through MCP are the command line's" (
+    env: &Env,
+    dir: TempDir,
+    alloc: Allocator,
+) {
+    defer let file = sample_file(
+        env,
+        &dir,
+        alloc,
+        "a.charmi",
+        "pub fn a() void {\n}\nconst B: u32 = 1\n",
+    )?
+    let host = Host { fs: env.fs(), alloc, parses: parses_always }
+    let verb = verb_named("outline") ?? return Err(testing.fail("no outline"))
+    var args = Args.init(alloc)
+    defer args.deinit()
+    args.push_word(file.as_slice())?
+    args.push_switch("json")?
+    defer var direct = Output.init(alloc)
+    testing.expect(execute(&host, verb, &args, &mut direct) == 0)?
+    var request = List(u8).init(alloc)
+    defer request.deinit()
+    request.extend_from_slice(
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"outline\",\"arguments\":{\"files\":\"",
+    )?
+    request.extend_from_slice(file.as_slice())?
+    request.extend_from_slice("\"}}}")?
+    let server = Server.init(&host, "0.0.0")
+    defer var reply = List(u8).init(alloc)
+    server.handle(request.as_slice(), &mut reply)?
+    defer let doc = json.parse_with(alloc, reply.as_slice(), json.ParseOptions.default())?
+    let records = doc.root().path("result.structuredContent.records")
+        ?? return Err(testing.fail("no records"))
+    defer var through_mcp = List(u8).init(alloc)
+    var items = records.items()
+    while items.next() is Some(item) {
+        var sink = ListWriter.init(alloc)
+        var w = Writer.init(&mut sink, Pretty.compact())
+        let written = stringify_ref(item, &mut w)
+        let copied = through_mcp.extend_from_slice(sink.bytes())
+        sink.deinit()
+        written?
+        copied?
+        through_mcp.push(b'\n')?
+    }
+    testing.expect_eq([]u8, direct.out.as_slice(), through_mcp.as_slice())?
+    let failed = doc.root().path("result.isError") ?? return Err(testing.fail("no isError"))
+    testing.expect(failed.as_bool() == Some(false))?
+}

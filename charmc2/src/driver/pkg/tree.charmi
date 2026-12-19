@@ -1,0 +1,275 @@
+// driver.pkg.tree: the files of a package, held in memory, and their content hash.
+//
+// Exports, each imported by name (`import driver.pkg.tree.Tree`): `Tree`, `Limits`, `HASH_PREFIX`,
+// `safe_path`.
+//
+// A `Tree` is the verified form of a fetched archive: every path has passed `safe_path`, no path
+// repeats, no file lies below a file, and the totals are within `Limits`.  Nothing reaches the
+// disk before its tree's hash equals the recorded one.  The hash is SHA-256 (`std.crypto`) over,
+// for each file in byte order of its path: the path length (u64 LE), the path, the executable
+// flag (1 byte), the data length (u64 LE) and the data; the lock writes it as `sha256:HEX`.
+// Lengths come first so no two different trees feed the same bytes.  Modes other than the
+// executable bit, owners and times are not part of a package.
+
+import driver.pkg.fault.PkgError
+import std.crypto
+import std.mem
+import std.testing
+
+/// The prefix of a recorded hash.
+pub const HASH_PREFIX: []u8 = "sha256:"
+
+/// The longest path of a file, and of one name inside it.
+const MAX_PATH: usize = 1024
+const MAX_NAME: usize = 255
+
+const MAX_FILES: usize = 50000
+const MAX_FILE_BYTES: u64 = 64 << 20
+const MAX_TOTAL_BYTES: u64 = 256 << 20
+
+/// What a package may hold.
+pub const Limits = struct {
+    pub max_files: usize,
+    pub max_file_bytes: u64,
+    pub max_total_bytes: u64,
+
+    /// The limits `charmi fetch` applies: a package is source code.
+    pub fn standard() Limits {
+        Limits {
+            max_files: MAX_FILES,
+            max_file_bytes: MAX_FILE_BYTES,
+            max_total_bytes: MAX_TOTAL_BYTES,
+        }
+    }
+}
+
+/// Where a path or file body lies in a tree's byte pool.
+const Span = struct {
+    start: usize,
+    len: usize,
+}
+
+const Item = struct {
+    path: Span,
+    data: Span,
+    exec: bool,
+}
+
+/// The files of one package, sorted by path once `seal` has run.  Linear: `deinit` frees it.
+pub const Tree = linear struct {
+    pool: List(u8),
+    items: List(Item),
+    limits: Limits,
+    total: u64,
+
+    /// An empty tree that accepts what `limits` allows.
+    pub fn init(alloc: Allocator, limits: Limits) Tree {
+        Tree { pool: List(u8).init(alloc), items: List(Item).init(alloc), limits, total: 0 }
+    }
+
+    /// Frees the tree.
+    pub fn deinit(self: Tree) void {
+        let Tree { pool, items, limits: _, total: _ } = self
+        pool.deinit()
+        items.deinit()
+    }
+
+    /// The number of files.
+    pub fn len(self: &Tree) usize { self.items.len() }
+
+    /// The path of file `i`.
+    pub fn path_of(self: &Tree, i: usize) []u8 {
+        let item = self.items.get(i) ?? return &[]
+        text(self.pool.as_slice(), item.path)
+    }
+
+    /// The bytes of file `i`.
+    pub fn data_of(self: &Tree, i: usize) []u8 {
+        let item = self.items.get(i) ?? return &[]
+        text(self.pool.as_slice(), item.data)
+    }
+
+    /// Whether file `i` is executable.
+    pub fn is_exec(self: &Tree, i: usize) bool { (self.items.get(i) ?? return false).exec }
+
+    /// Adds a file.  `UnsafePath` for a path `safe_path` refuses, `TooBig` past the limits.
+    pub fn put(self: &mut Tree, path: []u8, data: []u8, exec: bool) PkgError!void {
+        if not safe_path(path) { return Err(.UnsafePath) }
+        if self.items.len() >= self.limits.max_files { return Err(.TooBig) }
+        let size = data.len as u64
+        if size > self.limits.max_file_bytes or self.total + size > self.limits.max_total_bytes {
+            return Err(.TooBig)
+        }
+        let at = self.pool.len()
+        self.pool.extend_from_slice(path)?
+        let body = self.pool.len()
+        self.pool.extend_from_slice(data)?
+        self.items.push(Item {
+            path: Span { start: at, len: path.len },
+            data: Span { start: body, len: data.len },
+            exec,
+        })?
+        self.total += size
+        Ok()
+    }
+
+    /// Sorts the files by path and refuses repeated paths and a file below a file (`Conflict`).
+    pub fn seal(self: &mut Tree) PkgError!void {
+        self.items.sort_with_ctx([]u8, &self.pool.as_slice(), by_path)?
+        let pool = self.pool.as_slice()
+        let items = self.items.as_slice()
+        for i in 1..items.len {
+            let before = text(pool, items[i - 1].path)
+            let here = text(pool, items[i].path)
+            if before == here { return Err(.Conflict) }
+            if mem.starts_with(here, before) and
+                here.get(before.len) is Some(next) and
+                *next == b'/' {
+                return Err(.Conflict)
+            }
+        }
+        Ok()
+    }
+
+    /// The content hash of a sealed tree, `sha256:HEX`, in `out`.
+    pub fn hash(self: &Tree, out: &mut List(u8)) PkgError!void {
+        var h = crypto.Sha256.init()
+        var frame = List(u8).init(self.pool.alloc)
+        defer frame.deinit()
+        for i in 0..self.len() {
+            frame.clear()
+            let path = self.path_of(i)
+            put_len(&mut frame, path.len)?
+            frame.extend_from_slice(path)?
+            frame.push(if self.is_exec(i) { 1 } else { 0 })?
+            put_len(&mut frame, self.data_of(i).len)?
+            h.update(frame.as_slice())
+            h.update(self.data_of(i))
+        }
+        let hex = h.finish().hex()
+        out.extend_from_slice(HASH_PREFIX)?
+        out.extend_from_slice(&hex)?
+        Ok()
+    }
+}
+
+// Orders two items by the bytes of their paths.
+fn by_path(pool: &[]u8, a: &Item, b: &Item) bool {
+    mem.compare(u8, text(*pool, a.path), text(*pool, b.path)) == .Less
+}
+
+// Appends `n` as eight little-endian bytes.
+fn put_len(out: &mut List(u8), n: usize) AllocError!void {
+    for k in 0..8 { out.push((n as u64 >> (8 * k)).truncate(u8))? }
+    Ok()
+}
+
+fn text(pool: []u8, s: Span) []u8 { pool.slice(s.start, s.start + s.len) ?? &[] }
+
+/// Whether `path` is a relative path of plain components: none empty, `.` or `..`, no NUL or
+/// backslash, a component of at most 255 bytes, the whole at most 1024, and not the cache's
+/// marker `.charmi-pkg` at the top.  A trailing `/` is not accepted (directories are not files).
+pub fn safe_path(path: []u8) bool {
+    if path.len == 0 or path.len > MAX_PATH or path[0] == b'/' { return false }
+    if path == ".charmi-pkg" or mem.starts_with(path, ".charmi-pkg/") { return false }
+    var start: usize = 0
+    for i in 0..path.len + 1 {
+        let c = if i < path.len { path[i] } else { b'/' }
+        if c == 0 or c == b'\\' { return false }
+        if c == b'/' {
+            let part = path.slice(start, i) ?? return false
+            if part.len == 0 or part.len > MAX_NAME or part == "." or part == ".." { return false }
+            start = i + 1
+        }
+    }
+    true
+}
+
+fn tree_of(alloc: Allocator, files: [](([]u8, []u8, bool))) PkgError!Tree {
+    var t = Tree.init(alloc, Limits.standard())
+    errdefer t.deinit()
+    for f in files { t.put(f.0, f.1, f.2)? }
+    t.seal()?
+    Ok(t)
+}
+
+// The error of a result, freeing the tree of an `Ok`.
+fn error_of(r: PkgError!Tree) ?PkgError {
+    match r {
+        Ok(t) => {
+            t.deinit()
+            None
+        },
+        Err(e) => Some(e),
+    }
+}
+
+test "safe_path accepts plain relative paths only" {
+    testing.expect(safe_path("src/a.charmi") and safe_path("a") and safe_path("a/.b/c"))?
+    testing.expect(not safe_path("") and not safe_path("/etc/passwd") and not safe_path("../x"))?
+    testing.expect(not safe_path("a/../b") and not safe_path("a/./b") and not safe_path("a//b"))?
+    testing.expect(not safe_path("a/") and not safe_path("a\\b") and not safe_path("a\0b"))?
+    testing.expect(not safe_path(".charmi-pkg") and not safe_path(".charmi-pkg/x"))?
+}
+
+test "the hash does not depend on the order files were added in" (alloc: Allocator) {
+    let a = tree_of(alloc, &[("b", "2", false), ("a", "1", true)])?
+    defer a.deinit()
+    let b = tree_of(alloc, &[("a", "1", true), ("b", "2", false)])?
+    defer b.deinit()
+    var ha = List(u8).init(alloc)
+    defer ha.deinit()
+    var hb = List(u8).init(alloc)
+    defer hb.deinit()
+    a.hash(&mut ha)?
+    b.hash(&mut hb)?
+    testing.expect_eq([]u8, ha.as_slice(), hb.as_slice())?
+    testing.expect(mem.starts_with(ha.as_slice(), HASH_PREFIX) and ha.len() == 7 + 64)?
+}
+
+test "a changed byte, name or executable bit changes the hash" (alloc: Allocator) {
+    let base = tree_of(alloc, &[("a", "1", false)])?
+    defer base.deinit()
+    var want = List(u8).init(alloc)
+    defer want.deinit()
+    base.hash(&mut want)?
+    let others: [](([]u8, []u8, bool)) = &[
+        ("a", "2", false),
+        ("b", "1", false),
+        ("a", "1", true),
+        ("a", "", false),
+    ]
+    for other in others {
+        let t = tree_of(alloc, &[other])?
+        defer t.deinit()
+        var got = List(u8).init(alloc)
+        defer got.deinit()
+        t.hash(&mut got)?
+        testing.expect(got.as_slice() != want.as_slice())?
+    }
+}
+
+test "a repeated path and a file below a file are conflicts" (alloc: Allocator) {
+    let dup = error_of(tree_of(alloc, &[("a", "1", false), ("a", "2", false)]))
+    testing.expect(dup == Some(PkgError.Conflict))?
+    let below = error_of(tree_of(alloc, &[("a", "1", false), ("a/b", "2", false)]))
+    testing.expect(below == Some(PkgError.Conflict))?
+    let sibling = error_of(tree_of(alloc, &[
+        ("a", "1", false),
+        ("ab", "2", false),
+        ("a.b", "3", false),
+    ]))
+    testing.expect(sibling.is_none())?
+}
+
+test "the limits refuse too many files and too many bytes" (alloc: Allocator) {
+    var t = Tree.init(alloc, Limits { max_files: 1, max_file_bytes: 4, max_total_bytes: 6 })
+    defer t.deinit()
+    t.put("a", "1234", false)?
+    testing.expect(t.put("b", "1", false) is Err(PkgError.TooBig))?
+    var u = Tree.init(alloc, Limits { max_files: 9, max_file_bytes: 4, max_total_bytes: 6 })
+    defer u.deinit()
+    testing.expect(u.put("a", "12345", false) is Err(PkgError.TooBig))?
+    u.put("a", "1234", false)?
+    testing.expect(u.put("b", "123", false) is Err(PkgError.TooBig))?
+}

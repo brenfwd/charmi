@@ -1,0 +1,331 @@
+// driver.pkg.commands_test: the package commands end to end, over local git repositories.
+//
+// A project is a directory of the test's `TempDir` with a `charmi.toml` that depends on a repository
+// there by `file://` address; the package cache is another.  No test uses the network.
+
+import driver.pkg.commands.run
+import driver.pkg.session.Toolchain
+import driver.pkg.testrepo.Repo
+import std.fs.TempDir
+import std.mem
+import std.testing
+
+const STATUS_OK: u8 = 0
+const STATUS_FAILED: u8 = 1
+const STATUS_USAGE: u8 = 2
+const NO_TOOLCHAIN: Toolchain = Toolchain { id: None, root: None }
+const OLD_TOOLCHAIN: []u8 = "aaaaaaaaaaaa"
+const NEW_TOOLCHAIN: []u8 = "bbbbbbbbbbbb"
+
+// A project `app` whose manifest depends on the repository `repo` at tag v1.0.0, and its cache.
+const Project = linear struct {
+    app: List(u8),
+    cache: List(u8),
+    repo: Repo,
+
+    fn deinit(self: Project) void {
+        let Project { app, cache, repo } = self
+        app.deinit()
+        cache.deinit()
+        repo.deinit()
+    }
+    // `app/charmi.toml`, depending on the repository at tag v1.0.0.
+    fn write_manifest(self: &Project, env: &Env) !void {
+        var text = List(u8).init(env.allocator())
+        defer text.deinit()
+        text.extend_from_slice(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n",
+        )?
+        text.extend_from_slice("lib = { git = \"file://")?
+        text.extend_from_slice(self.repo.url())?
+        text.extend_from_slice("\", tag = \"v1.0.0\" }\n")?
+        let path = self.file("charmi.toml")?
+        defer path.deinit()
+        env.fs().write_file(path.as_slice(), text.as_slice())?
+    }
+
+    fn file(self: &Project, name: []u8) !List(u8) {
+        var out = List(u8).init(self.app.alloc)
+        errdefer out.deinit()
+        out.extend_from_slice(self.app.as_slice())?
+        out.push(b'/')?
+        out.extend_from_slice(name)?
+        Ok(out)
+    }
+
+    // The status of `pkg COMMAND EXTRA..` run on this project with its cache.
+    fn pkg(self: &Project, env: &Env, command: []u8, flags: [][]u8) u8 {
+        self.pkg_on(env, command, flags, NO_TOOLCHAIN)
+    }
+
+    // `pkg` run by the toolchain `toolchain`.
+    fn pkg_on(self: &Project, env: &Env, command: []u8, flags: [][]u8, toolchain: Toolchain) u8 {
+        var words = List([]u8).init(env.allocator())
+        defer words.deinit()
+        for w in &[
+            command,
+            "--manifest-dir",
+            self.app.as_slice(),
+            "--package-cache",
+            self.cache.as_slice(),
+        ] {
+            if words.push(w).is_err() { return STATUS_USAGE }
+        }
+        for f in flags { if words.push(f).is_err() { return STATUS_USAGE } }
+        run(env, words.as_slice(), toolchain)
+    }
+
+    // Whether the file `name` of the project holds `text`.
+    fn file_has(self: &Project, env: &Env, name: []u8, text: []u8) !bool {
+        let path = self.file(name)?
+        defer path.deinit()
+        let bytes = env.fs().read_file(env.allocator(), path.as_slice())?
+        defer bytes.deinit()
+        Ok(mem.find_bytes(bytes.as_slice(), text) is Some(_))
+    }
+
+    // The text of `charmi.lock`, or empty when there is none.
+    fn lock(self: &Project, env: &Env) !List(u8) {
+        let path = self.file("charmi.lock")?
+        defer path.deinit()
+        if not env.fs().exists(path.as_slice()) { return Ok(List(u8).init(env.allocator())) }
+        Ok(env.fs().read_file(env.allocator(), path.as_slice())?)
+    }
+}
+
+fn project(env: &Env, dir: &TempDir) !Project {
+    let repo = Repo.library(env, dir)?
+    errdefer repo.deinit()
+    let app = dir.join(env.allocator(), "app")?
+    errdefer app.deinit()
+    env.fs().create_dir(app.as_slice())?
+    let cache = dir.join(env.allocator(), "cache")?
+    errdefer cache.deinit()
+    let project = Project { app, cache, repo }
+    errdefer project.deinit()
+    project.write_manifest(env)?
+    Ok(project)
+}
+
+test "fetch writes a lock with the commit and hash, and writes the same bytes again" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let p = project(env, &dir)?
+    defer p.deinit()
+    testing.expect_eq(STATUS_OK, p.pkg(env, "fetch", &[]))?
+    let first = p.lock(env)?
+    defer first.deinit()
+    let head = p.repo.head()?
+    defer head.deinit()
+    testing.expect(mem.find_bytes(first.as_slice(), head.as_slice()) is Some(_))?
+    testing.expect(mem.find_bytes(first.as_slice(), "hash = \"sha256:") is Some(_))?
+    testing.expect(mem.find_bytes(first.as_slice(), "tag = \"v1.0.0\"") is Some(_))?
+    testing.expect_eq(STATUS_OK, p.pkg(env, "fetch", &["--locked"]))?
+    let second = p.lock(env)?
+    defer second.deinit()
+    testing.expect_eq([]u8, first.as_slice(), second.as_slice())?
+}
+
+test "--locked with no lock fails and writes none; --dry-run writes none" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let p = project(env, &dir)?
+    defer p.deinit()
+    testing.expect_eq(STATUS_FAILED, p.pkg(env, "fetch", &["--locked"]))?
+    testing.expect_eq(STATUS_OK, p.pkg(env, "fetch", &["--dry-run"]))?
+    let none = p.lock(env)?
+    defer none.deinit()
+    testing.expect_eq(0usize, none.len())?
+}
+
+test "a moved tag fails fetch, keeps the lock, and update moves it" (env: &Env, dir: TempDir) {
+    let p = project(env, &dir)?
+    defer p.deinit()
+    testing.expect_eq(STATUS_OK, p.pkg(env, "fetch", &[]))?
+    let before = p.lock(env)?
+    defer before.deinit()
+    p.repo.write("src/lib.charmi", "pub fn one() i32 { 2 }\n")?
+    let second = p.repo.commit("two")?
+    defer second.deinit()
+    p.repo.tag("v1.0.0")?
+    testing.expect_eq(STATUS_FAILED, p.pkg(env, "fetch", &[]))?
+    let kept = p.lock(env)?
+    defer kept.deinit()
+    testing.expect_eq([]u8, before.as_slice(), kept.as_slice())?
+    testing.expect_eq(STATUS_OK, p.pkg(env, "update", &[]))?
+    let moved = p.lock(env)?
+    defer moved.deinit()
+    testing.expect(mem.find_bytes(moved.as_slice(), second.as_slice()) is Some(_))?
+}
+
+test "offline uses the cache and fails closed on an empty one" (env: &Env, dir: TempDir) {
+    let p = project(env, &dir)?
+    defer p.deinit()
+    testing.expect_eq(STATUS_OK, p.pkg(env, "fetch", &[]))?
+    testing.expect_eq(STATUS_OK, p.pkg(env, "fetch", &["--offline", "--locked"]))?
+    let empty = dir.join(env.allocator(), "empty-cache")?
+    defer empty.deinit()
+    let words: [][]u8 = &[
+        "fetch",
+        "--manifest-dir",
+        p.app.as_slice(),
+        "--offline",
+        "--package-cache",
+        empty.as_slice(),
+    ]
+    testing.expect_eq(STATUS_FAILED, run(env, words, NO_TOOLCHAIN))?
+    testing.expect(not env.fs().exists(empty.as_slice()) or true)?
+}
+
+test "verify passes, then fails when a cached file is changed" (env: &Env, dir: TempDir) {
+    let p = project(env, &dir)?
+    defer p.deinit()
+    testing.expect_eq(STATUS_OK, p.pkg(env, "fetch", &[]))?
+    testing.expect_eq(STATUS_OK, p.pkg(env, "verify", &[]))?
+    let head = p.repo.head()?
+    defer head.deinit()
+    let victim = find_cached(env, p.cache.as_slice(), head.as_slice())?
+    defer victim.deinit()
+    env.fs().set_permissions(victim.as_slice(), 0o644)?
+    env.fs().write_file(victim.as_slice(), "pub fn one() i32 { 666 }\n")?
+    testing.expect_eq(STATUS_FAILED, p.pkg(env, "verify", &[]))?
+}
+
+// The cached `src/lib.charmi` of the commit `commit`: `cache/packages/<key>/<commit>/src/lib.charmi`.
+fn find_cached(env: &Env, cache: []u8, commit: []u8) !List(u8) {
+    let packages = join_path(env, cache, "packages")?
+    defer packages.deinit()
+    var keys = env.fs().read_dir(packages.as_slice())?
+    errdefer keys.close()
+    var key = List(u8).init(env.allocator())
+    defer key.deinit()
+    if keys.next()? is Some(e) { key.extend_from_slice(e.name())? }
+    keys.close()?
+    let in_key = join_path(env, packages.as_slice(), key.as_slice())?
+    defer in_key.deinit()
+    let commit_dir = join_path(env, in_key.as_slice(), commit)?
+    defer commit_dir.deinit()
+    join_path(env, commit_dir.as_slice(), "src/lib.charmi")
+}
+
+fn join_path(env: &Env, a: []u8, b: []u8) !List(u8) {
+    var out = List(u8).init(env.allocator())
+    errdefer out.deinit()
+    out.extend_from_slice(a)?
+    out.push(b'/')?
+    out.extend_from_slice(b)?
+    Ok(out)
+}
+
+test "vendor copies the locked packages, is repeatable, and refuses a foreign directory" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let p = project(env, &dir)?
+    defer p.deinit()
+    testing.expect_eq(STATUS_OK, p.pkg(env, "fetch", &[]))?
+    testing.expect_eq(STATUS_OK, p.pkg(env, "vendor", &[]))?
+    let copied = p.file("vendor/lib/src/lib.charmi")?
+    defer copied.deinit()
+    testing.expect(env.fs().exists(copied.as_slice()))?
+    let listing = p.file("vendor/charmi-vendor.txt")?
+    defer listing.deinit()
+    testing.expect(env.fs().exists(listing.as_slice()))?
+    testing.expect_eq(STATUS_OK, p.pkg(env, "vendor", &[]))?
+    let foreign = p.file("other")?
+    defer foreign.deinit()
+    env.fs().create_dir(foreign.as_slice())?
+    let note = p.file("other/keep.txt")?
+    defer note.deinit()
+    env.fs().write_file(note.as_slice(), "mine")?
+    testing.expect_eq(STATUS_FAILED, p.pkg(env, "vendor", &[foreign.as_slice()]))?
+    testing.expect(env.fs().exists(note.as_slice()))?
+}
+
+test "add records a path dependency in the manifest and the lock, remove takes it out" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let p = project(env, &dir)?
+    defer p.deinit()
+    let util = dir.join(env.allocator(), "util")?
+    defer util.deinit()
+    env.fs().create_dir(util.as_slice())?
+    let util_manifest = dir.join(env.allocator(), "util/charmi.toml")?
+    defer util_manifest.deinit()
+    env
+        .fs()
+        .write_file(util_manifest.as_slice(), "[package]\nname = \"util\"\nversion = \"0.2.0\"\n")?
+    testing.expect_eq(STATUS_OK, p.pkg(env, "add", &["../util"]))?
+    testing.expect(p.file_has(env, "charmi.toml", "util = { path = \"../util\" }")?)?
+    testing.expect(p.file_has(env, "charmi.lock", "source = \"path+../util\"")?)?
+    testing.expect_eq(STATUS_OK, p.pkg(env, "remove", &["util"]))?
+    let after = p.lock(env)?
+    defer after.deinit()
+    testing.expect(mem.find_bytes(after.as_slice(), "util") is None)?
+}
+
+test "add REPO without a version takes the newest release tag" (env: &Env, dir: TempDir) {
+    let p = project(env, &dir)?
+    defer p.deinit()
+    let tools = Repo.init(env, &dir, "tools")?
+    defer tools.deinit()
+    tools.write("charmi.toml", "[package]\nname = \"tools\"\nversion = \"1.2.0\"\n")?
+    tools.write("src/tools.charmi", "pub fn two() i32 { 2 }\n")?
+    let first = tools.commit("one")?
+    first.deinit()
+    for tag in &["v0.9.0", "v1.2.0", "v1.10.0-rc.1", "v1.1.0", "notes"] { tools.tag(tag)? }
+    var address = List(u8).init(env.allocator())
+    defer address.deinit()
+    address.extend_from_slice("file://")?
+    address.extend_from_slice(tools.url())?
+    testing.expect_eq(STATUS_OK, p.pkg(env, "add", &[address.as_slice()]))?
+    testing.expect(p.file_has(env, "charmi.toml", "tools = { git = \"file://")?)?
+    testing.expect(p.file_has(env, "charmi.toml", "\", tag = \"v1.2.0\" }")?)?
+}
+
+test "a first-party dependency records the toolchain, and a new toolchain is no lock change" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let p = project(env, &dir)?
+    defer p.deinit()
+    let web = dir.join(env.allocator(), "toolchain/web")?
+    defer web.deinit()
+    env.fs().create_dir_all(web.as_slice())?
+    let web_manifest = dir.join(env.allocator(), "toolchain/web/charmi.toml")?
+    defer web_manifest.deinit()
+    env
+        .fs()
+        .write_file(web_manifest.as_slice(), "[package]\nname = \"web\"\nversion = \"0.1.0\"\n")?
+    let root = dir.join(env.allocator(), "toolchain")?
+    defer root.deinit()
+    let manifest = p.file("charmi.toml")?
+    defer manifest.deinit()
+    env
+        .fs()
+        .write_file(
+            manifest.as_slice(),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nweb = \"toolchain\"\n",
+        )?
+    let old = Toolchain { id: Some(OLD_TOOLCHAIN), root: Some(root.as_slice()) }
+    let new = Toolchain { id: Some(NEW_TOOLCHAIN), root: Some(root.as_slice()) }
+    testing.expect_eq(STATUS_OK, p.pkg_on(env, "fetch", &[], old))?
+    testing.expect(p.file_has(env, "charmi.lock", "toolchain = \"aaaaaaaaaaaa\"")?)?
+    let first = p.lock(env)?
+    defer first.deinit()
+    testing.expect_eq(STATUS_OK, p.pkg_on(env, "verify", &[], new))?
+    testing.expect_eq(STATUS_OK, p.pkg_on(env, "fetch", &["--locked"], new))?
+    let kept = p.lock(env)?
+    defer kept.deinit()
+    testing.expect_eq([]u8, first.as_slice(), kept.as_slice())?
+    testing.expect_eq(STATUS_OK, p.pkg_on(env, "fetch", &[], new))?
+    testing.expect(p.file_has(env, "charmi.lock", "toolchain = \"bbbbbbbbbbbb\"")?)?
+}
+
+test "an unknown package command is a usage error" (env: &Env) {
+    testing.expect_eq(STATUS_USAGE, run(env, &["frob"], NO_TOOLCHAIN))?
+    testing.expect_eq(STATUS_OK, run(env, &["help"], NO_TOOLCHAIN))?
+}

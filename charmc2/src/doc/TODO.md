@@ -23,3 +23,18 @@ the specification (Markdown, examples that run as tests, links to items).
 
 - The documentation command's suite with the new binary.
 - `charmi doc` over `std/` reports no broken link and matches a stored listing of item counts per module.
+
+## Status
+
+Done: `comment` (blocks, examples with fence lines, links, unclosed-block warning), `items` (page model and the
+syntax provider), `render` (text, HTML site, `check_docs`), `examples` (`ExampleSet`: the `doc: NAME (line N)` tests),
+`args` and `cli/doc_cmd` (`charmi doc [std|DIR] [--open] [--private] [--text] [-o DIR] [--stdlib DIR]`).
+`doc std` reports no warning over `std/`.
+
+Remains:
+- `driver/test` runs `ExampleSet` as `doc: NAME (line N)` tests (the extraction exists, the runner does not use it).
+- `charmi explain CODE` (needs `diag.explain`).
+- The stored listing of item counts per module (`write_counts` exists) and its test.
+- `@doc("text")` attributes are not read (only `///` lines); a type function's members are found only when its
+  body ends with the type; the items come from `syntax` (an `api` provider would add re-exports and generic
+  instances: it would fill `Items.record` with the same `Entry`).

@@ -5,7 +5,10 @@
 // reaches the tables.  Every outcome is allowed but a fault, a trap or a leak.
 
 import backend.obj.builder.ObjectBuilder
+import backend.obj.bytes.Form
 import backend.obj.bytes.ReadError
+import backend.obj.elf.SHT_RELA
+import backend.obj.elf.SHT_SYMTAB
 import backend.obj.elf_read.read_elf
 import backend.obj.macho_read.read_macho
 import backend.obj.samples_test.SAMPLES
@@ -130,12 +133,220 @@ fn macho_error(data: []u8) ?ReadError {
 
 test "each kind of bad input is named" {
     testing.expect(elf_error("") == Some(ReadError.NotAnObject))?
-    testing.expect(elf_error("\x7fELF\x01\x01\x01") == Some(ReadError.Unsupported))?  // 32-bit
+    expect_form(elf_error("\x7fELF\x01\x01\x01"), .ElfClass)?
     testing.expect(elf_error(ELF_START) == Some(ReadError.Truncated))?
     testing.expect(macho_error("\x7fELF") == Some(ReadError.NotAnObject))?
     testing.expect(macho_error(MACHO_START) == Some(ReadError.Truncated))?
-    testing.expect(
-        macho_error(x"cf fa ed fe 07 00 00 01 03 00 00 00 01 00 00 00") ==
-            Some(ReadError.Unsupported),
-    )?  // x86-64
+    expect_form(macho_error(x"cf fa ed fe 07 00 00 01 03 00 00 00 01 00 00 00"), .MachoCpu)?
+}
+
+// ---- the refused forms: each is named by `ReadError.Unsupported` ----
+
+// Appends the little-endian fields `fields`, then `zeros` zero bytes.
+fn put32(bytes: &mut List(u8), fields: []u32, zeros: usize) AllocError!void {
+    for f in fields { bytes.push_le(u32, f)? }
+    for _ in 0..zeros { bytes.push(0)? }
+    Ok()
+}
+
+fn expect_form(error: ?ReadError, form: Form) !void {
+    testing.expect_msg(error == Some(ReadError.Unsupported(form)), form.message())
+}
+
+// One ELF section besides the null and the section names: its type, its place in the bytes that
+// follow the section names, its size, its link and its entry size.
+const Sec = struct { typ: u32, offset: u64, size: u64, link: u32, entsize: u64 }
+
+const SHT_REL: u32 = 9
+const SHDR: u64 = 64
+const SYM: u64 = 24
+// The section names: `\0.s\0`; section 1 holds them.
+const NAMES: []u8 = "\x00.s\x00"
+const ELF_ET_REL: u16 = 1
+const ELF_EM_X86_64: u16 = 62
+
+// An ELF relocatable object with `secs` after the null and the names, and `payload` after the names.
+fn elf_file(secs: []Sec, payload: []u8) AllocError!List(u8) {
+    var b = List(u8).init(heap.page())
+    errdefer b.deinit()
+    let count = secs.len as u64 + 2
+    b.extend_from_slice(ELF_START)?
+    for _ in 0..9 { b.push(0)? }
+    b.push_le(u16, ELF_ET_REL)?
+    b.push_le(u16, ELF_EM_X86_64)?
+    b.push_le(u32, 1)?
+    b.push_le(u64, 0)?
+    b.push_le(u64, 0)?
+    b.push_le(u64, SHDR)?
+    b.push_le(u32, 0)?
+    for field in [SHDR.truncate(u16), 0, 0, SHDR.truncate(u16), count.truncate(u16), 1] {
+        b.push_le(u16, field)?
+    }
+    for _ in 0..SHDR { b.push(0)? }
+    let base = SHDR + count * SHDR
+    elf_shdr(&mut b, 1, 3, base, NAMES.len as u64, 0, 0)?
+    for s in secs {
+        elf_shdr(&mut b, 0, s.typ, base + NAMES.len as u64 + s.offset, s.size, s.link, s.entsize)?
+    }
+    b.extend_from_slice(NAMES)?
+    b.extend_from_slice(payload)?
+    Ok(b)
+}
+
+fn elf_shdr(
+    b: &mut List(u8),
+    name: u32,
+    typ: u32,
+    offset: u64,
+    size: u64,
+    link: u32,
+    entsize: u64,
+) AllocError!void {
+    b.push_le(u32, name)?
+    b.push_le(u32, typ)?
+    b.push_le(u64, 0)?
+    b.push_le(u64, 0)?
+    b.push_le(u64, offset)?
+    b.push_le(u64, size)?
+    b.push_le(u32, link)?
+    b.push_le(u32, 0)?
+    b.push_le(u64, 1)?
+    b.push_le(u64, entsize)
+}
+
+// A symbol table of the null symbol and one more with `info`, `other` and `shndx`, as section 2.
+fn elf_with_symbol(info: u8, other: u8, shndx: u16) AllocError!List(u8) {
+    var payload = List(u8).init(heap.page())
+    defer payload.deinit()
+    for _ in 0..SYM { payload.push(0)? }
+    payload.push_le(u32, 0)?
+    payload.push(info)?
+    payload.push(other)?
+    payload.push_le(u16, shndx)?
+    for _ in 0..16 { payload.push(0)? }
+    elf_file(
+        &[Sec { typ: SHT_SYMTAB, offset: 0, size: 2 * SYM, link: 1, entsize: SYM }],
+        payload.as_slice(),
+    )
+}
+
+// `elf_file(secs)` with the 16-bit header field at `at` replaced by `value`.
+fn elf_patched(secs: []Sec, at: usize, value: u16) AllocError!List(u8) {
+    var b = elf_file(secs, "")?
+    errdefer b.deinit()
+    let bytes = b.as_mut_slice()
+    if bytes.get_mut(at) is Some(low) { *low = value.truncate(u8) }
+    if bytes.get_mut(at + 1) is Some(high) { *high = (value >> 8).truncate(u8) }
+    Ok(b)
+}
+
+test "the ELF reader names each form it refuses" {
+    let none: []Sec = &[]
+    let symtab = Sec { typ: SHT_SYMTAB, offset: 0, size: 0, link: 1, entsize: SYM }
+    defer let file_type = elf_patched(none, 16, 2)?
+    defer let machine = elf_patched(none, 18, 3)?
+    defer let header_size = elf_patched(none, 58, 40)?
+    defer let no_count = elf_patched(none, 60, 0)?
+    defer let rel = elf_file(&[Sec { typ: SHT_REL, offset: 0, size: 0, link: 0, entsize: 0 }], "")?
+    defer let two_tables = elf_file(&[symtab, symtab], "")?
+    defer let odd_symbols = elf_file(
+        &[Sec { typ: SHT_SYMTAB, offset: 0, size: 16, link: 1, entsize: 16 }],
+        "",
+    )?
+    defer let binding = elf_with_symbol(0xa2, 0, 0)?
+    defer let absolute = elf_with_symbol(0x12, 0, 0xfff1)?
+    defer let protected = elf_with_symbol(0x12, 3, 0)?
+    defer let odd_relocs = elf_file(
+        &[
+            Sec { typ: SHT_SYMTAB, offset: 0, size: SYM, link: 1, entsize: SYM },
+            Sec { typ: SHT_RELA, offset: 0, size: 0, link: 2, entsize: 16 },
+        ],
+        &([0u8] ** 24),
+    )?
+    expect_form(elf_error("\x7fELF\x01\x01\x01"), .ElfClass)?
+    expect_form(elf_error(file_type.as_slice()), .ElfFileType)?
+    expect_form(elf_error(machine.as_slice()), .ElfMachine)?
+    expect_form(elf_error(header_size.as_slice()), .ElfSectionHeaderSize)?
+    expect_form(elf_error(no_count.as_slice()), .ElfExtendedSectionCount)?
+    expect_form(elf_error(rel.as_slice()), .ElfRelSection)?
+    expect_form(elf_error(two_tables.as_slice()), .ElfSecondSymbolTable)?
+    expect_form(elf_error(odd_symbols.as_slice()), .ElfSymbolSize)?
+    expect_form(elf_error(binding.as_slice()), .ElfSymbolBinding)?
+    expect_form(elf_error(absolute.as_slice()), .ElfSpecialSymbol)?
+    expect_form(elf_error(protected.as_slice()), .ElfSymbolVisibility)?
+    expect_form(elf_error(odd_relocs.as_slice()), .ElfRelocSize)?
+}
+
+const MH_MAGIC: u32 = 0xfeed_facf
+const ARM64: u32 = 0x0100_000c
+const LC_SYMTAB_CMD: u32 = 2
+const LC_SEGMENT_CMD: u32 = 0x19
+const SYMTAB_CMD_SIZE: u32 = 24
+const SEGMENT_CMD_SIZE: u32 = 152
+
+// A Mach-O header with `commands` load commands of `size` bytes in all.
+fn macho_header(cpu: u32, file_type: u32, commands: u32, size: u32) AllocError!List(u8) {
+    var b = List(u8).init(heap.page())
+    errdefer b.deinit()
+    put32(&mut b, &[MH_MAGIC, cpu, 0, file_type, commands, size, 0, 0], 0)?
+    Ok(b)
+}
+
+// A Mach-O object with a symbol table of one symbol whose `n_type` is given, and a one-byte string table.
+fn macho_with_symbol(n_type: u32) AllocError!List(u8) {
+    var b = macho_header(ARM64, 1, 1, SYMTAB_CMD_SIZE)?
+    errdefer b.deinit()
+    put32(&mut b, &[LC_SYMTAB_CMD, SYMTAB_CMD_SIZE, 56, 1, 72, 1, 0, n_type, 0, 0, 0], 0)?
+    Ok(b)
+}
+
+// A Mach-O object with two symbol tables.
+fn macho_with_two_tables() AllocError!List(u8) {
+    var b = macho_header(ARM64, 1, 2, 2 * SYMTAB_CMD_SIZE)?
+    errdefer b.deinit()
+    for _ in 0..2 { put32(&mut b, &[LC_SYMTAB_CMD, SYMTAB_CMD_SIZE, 0, 0, 0, 0], 0)? }
+    Ok(b)
+}
+
+// A Mach-O object of one segment of one section, whose only relocation record is scattered.
+fn macho_with_scattered() AllocError!List(u8) {
+    var b = macho_header(ARM64, 1, 1, SEGMENT_CMD_SIZE)?
+    errdefer b.deinit()
+    // the segment: its name, address, size, file range and protections, then one section
+    put32(&mut b, &[LC_SEGMENT_CMD, SEGMENT_CMD_SIZE], 56)?
+    put32(&mut b, &[1, 0], 0)?
+    // the section: names, address and size, then its file offset, alignment, relocations and flags
+    put32(&mut b, &[], 48)?
+    put32(&mut b, &[184, 0, 184, 1], 16)?
+    put32(&mut b, &[0x8000_0000, 0], 0)?
+    Ok(b)
+}
+
+test "the Mach-O reader names each form it refuses" {
+    defer let cpu = macho_header(7, 1, 0, 0)?
+    defer let file_type = macho_header(ARM64, 2, 0, 0)?
+    defer let two_tables = macho_with_two_tables()?
+    defer let local_undefined = macho_with_symbol(0)?
+    defer let absolute = macho_with_symbol(2)?
+    defer let scattered = macho_with_scattered()?
+    expect_form(macho_error(cpu.as_slice()), .MachoCpu)?
+    expect_form(macho_error(file_type.as_slice()), .MachoFileType)?
+    expect_form(macho_error(two_tables.as_slice()), .MachoSecondSymbolTable)?
+    expect_form(macho_error(local_undefined.as_slice()), .MachoLocalUndefined)?
+    expect_form(macho_error(absolute.as_slice()), .MachoSymbolType)?
+    expect_form(macho_error(scattered.as_slice()), .MachoScatteredReloc)?
+}
+
+test "a read error says why in words" {
+    let refused = ReadError.Unsupported(.ElfRelSection)
+    testing.expect_eq(
+        []u8,
+        "SHT_REL relocations (x86-64 and AArch64 objects use SHT_RELA)",
+        refused.message(),
+    )?
+    testing.expect_eq(
+        []u8,
+        "a structure extends past the end of the file",
+        ReadError.Truncated.message(),
+    )?
 }

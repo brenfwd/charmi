@@ -1,0 +1,369 @@
+// bindgen.resolve: what Charmi can express of what was read, the names, and the order.
+//
+// Exports, each imported by name (`import bindgen.resolve.resolve`): `resolve`, `Resolved`.
+//
+// Three passes over the model.  Statuses first, to a fixed point: a record is opaque when it has a
+// bitfield, a flexible array, a type Charmi cannot write, an opaque record held by value, or a
+// layout Charmi cannot express; a typedef or function that names a type Charmi cannot write is
+// skipped, and so is one that names a skipped typedef.  Names second: functions, macros and
+// enumerators keep their C names (a function's name is its symbol), tags and typedefs move aside
+// for them.  Order last: source order, except that a typedef follows the tags it mentions.
+
+import base.text.push_u64_decimal
+import bindgen.layout.align_up
+import bindgen.layout.check
+import bindgen.layout.size_align
+import bindgen.model.DeclId
+import bindgen.model.DeclKind
+import bindgen.model.Model
+import bindgen.model.Status
+import bindgen.model.Text
+import bindgen.model.Ty
+import bindgen.model.TyId
+import bindgen.read.UNKNOWN_OFFSET
+import bindgen.walk.BindError
+import std.collections.List
+import std.heap.page
+
+/// The declarations in the order they are written: types and constants, then functions.
+pub const Resolved = linear struct {
+    pub order: List(DeclId),
+    pub funcs: List(DeclId),
+
+    /// Frees both lists.
+    pub fn deinit(self: Resolved) void {
+        let Resolved { order, funcs } = self
+        order.deinit()
+        funcs.deinit()
+    }
+}
+
+/// A status and its reason.
+const Outcome = struct {
+    status: Status,
+    reason: Text,
+}
+
+/// Decides statuses, names and order.
+pub fn resolve(m: &mut Model, pointer_bytes: u64) BindError!Resolved {
+    silence_same_name_typedefs(m)
+    settle_statuses(m, pointer_bytes)?
+    arrange(m)
+}
+
+fn set_status(m: &mut Model, id: DeclId, status: Status, reason: Text) void {
+    let d = m.decls.get_mut(id as usize) ?? return
+    d.status = status
+    d.reason = reason
+}
+
+// `typedef struct same { .. } same` binds the struct once: the typedef is dropped, silently.
+fn silence_same_name_typedefs(m: &mut Model) void {
+    for i in 0..m.decls.len() {
+        let id = DeclId.try_from(i) ?? return
+        let d = *m.decl(id)
+        if d.kind != DeclKind.Typedef { continue }
+        if m.ty(d.ty) is Ty.Named(t) {
+            let target = *m.decl(t)
+            let tag = target.kind == DeclKind.Struct or
+                target.kind == DeclKind.Union or
+                target.kind == DeclKind.Enum
+            if tag and not target.c_name.is_empty() and m.str(target.c_name) == m.str(d.c_name) {
+                set_status(m, id, Status.Skipped, Text.NONE)
+            }
+        }
+    }
+}
+
+// Runs the status rules until nothing changes.
+fn settle_statuses(m: &mut Model, pointer_bytes: u64) BindError!void {
+    let n = m.decls.len()
+    for _ in 0..=n {
+        var changed = false
+        for i in 0..n {
+            let id = DeclId.try_from(i) ?? break
+            if m.decl(id).status != Status.Ok { continue }
+            let found = outcome(m, id, pointer_bytes)?
+            if found is Some(o) {
+                set_status(m, id, o.status, o.reason)
+                changed = true
+            }
+        }
+        if not changed { break }
+    }
+    Ok({})
+}
+
+// The status declaration `id` must take, if it is not `Ok`.
+fn outcome(m: &mut Model, id: DeclId, pointer_bytes: u64) BindError!?Outcome {
+    let d = *m.decl(id)
+    match d.kind {
+        .Struct | .Union => record_outcome(m, id, pointer_bytes),
+        .Typedef => typedef_outcome(m, d.ty),
+        .Func => func_outcome(m, id),
+        .Enum | .Var | .Macro => Ok(None),
+    }
+}
+
+fn record_outcome(m: &mut Model, id: DeclId, pointer_bytes: u64) BindError!?Outcome {
+    let d = *m.decl(id)
+    if not d.complete { return Ok(None) }
+    let fields = m.fields_of(&d)
+    if fields.len == 0 {
+        let why = m.keep("an empty struct (a GNU extension) cannot be passed or held by value")?
+        return Ok(Some(Outcome { status: Status.Opaque, reason: why }))
+    }
+    for f in fields {
+        if not f.flaw.is_empty() {
+            return Ok(Some(Outcome { status: Status.Opaque, reason: f.flaw }))
+        }
+        if find_bad(m, f.ty) is Some(bad) {
+            let why = m.say_t("field `", f.name, "` has ", bad)?
+            return Ok(Some(Outcome { status: Status.Opaque, reason: why }))
+        }
+    }
+    for f in fields {
+        if held_opaque(m, f.ty) is Some(rec) {
+            return Ok(Some(Outcome { status: Status.Opaque, reason: holds_text(m, rec)? }))
+        }
+    }
+    layout_outcome(m, id, pointer_bytes)
+}
+
+// "it holds opaque struct `flags` by value"
+fn holds_text(m: &mut Model, rec: DeclId) BindError!Text {
+    let r = *m.decl(rec)
+    let word = if r.kind == DeclKind.Union {
+        "it holds opaque union `"
+    } else {
+        "it holds opaque struct `"
+    }
+    Ok(m.say_t(word, r.c_name, "` by value", Text.NONE)?)
+}
+
+// Checks the layout of a record whose fields are all expressible.
+fn layout_outcome(m: &mut Model, id: DeclId, pointer_bytes: u64) BindError!?Outcome {
+    fill_unknown_offsets(m, id, pointer_bytes)
+    let d = *m.decl(id)
+    match check(m, &d, pointer_bytes) {
+        .Natural => Ok(None),
+        .Packed => {
+            if m.decls.get_mut(id as usize) is Some(slot) { slot.packed = true }
+            Ok(None)
+        },
+        .Inexpressible(mm) => {
+            var detail = List(u8).init(page())
+            defer detail.deinit()
+            if mm.field is Some(f) {
+                detail.extend_from_slice("field `")?
+                detail.extend_from_slice(m.str(f))?
+                detail.extend_from_slice("` at offset ")?
+                push_u64_decimal(&mut detail, mm.offset)?
+            } else {
+                detail.extend_from_slice("size ")?
+                push_u64_decimal(&mut detail, mm.size)?
+                detail.extend_from_slice(", alignment ")?
+                push_u64_decimal(&mut detail, mm.align)?
+            }
+            let why = m.say("a layout Charmi cannot express (", detail.as_slice(), ")")?
+            Ok(Some(Outcome { status: Status.Opaque, reason: why }))
+        },
+    }
+}
+
+// A typedef is skipped for a type Charmi cannot write or a typedef that is itself skipped.
+fn typedef_outcome(m: &mut Model, target: TyId) BindError!?Outcome {
+    if find_bad(m, target) is Some(bad) {
+        return Ok(Some(Outcome {
+            status: Status.Skipped,
+            reason: m.say_t("it names ", bad, "", Text.NONE)?
+        }))
+    }
+    if find_skipped_typedef(m, target) is Some(name) {
+        let why = m.say_t("it names skipped typedef `", name, "`", Text.NONE)?
+        return Ok(Some(Outcome { status: Status.Skipped, reason: why }))
+    }
+    Ok(None)
+}
+
+// A function is skipped for the same, and for an opaque record taken or returned by value.
+fn func_outcome(m: &mut Model, id: DeclId) BindError!?Outcome {
+    let d = *m.decl(id)
+    let params = m.params_of(&d)
+    var all = List(TyId).init(page())
+    defer all.deinit()
+    all.push(d.ty)?
+    for p in params { all.push(p.ty)? }
+    for t in all.iter() {
+        if find_bad(m, *t) is Some(bad) {
+            return Ok(Some(Outcome {
+                status: Status.Skipped,
+                reason: m.say_t("it uses ", bad, "", Text.NONE)?
+            }))
+        }
+        if find_skipped_typedef(m, *t) is Some(name) {
+            let why = m.say_t("it uses skipped typedef `", name, "`", Text.NONE)?
+            return Ok(Some(Outcome { status: Status.Skipped, reason: why }))
+        }
+    }
+    for t in all.iter() {
+        if held_opaque(m, *t) is Some(rec) {
+            let r = *m.decl(rec)
+            let word = if r.kind == DeclKind.Union {
+                "it takes or returns opaque union `"
+            } else {
+                "it takes or returns opaque struct `"
+            }
+            return Ok(Some(Outcome {
+                status: Status.Skipped,
+                reason: m.say_t(word, r.c_name, "` by value", Text.NONE)?
+            }))
+        }
+    }
+    Ok(None)
+}
+
+// The text of a type Charmi cannot write that `ty` contains anywhere (behind pointers too).
+fn find_bad(m: &Model, ty: TyId) ?Text { find_in(m, ty, bad_text) }
+
+fn bad_text(m: &Model, at: TyId) ?Text {
+    if m.ty(at) is Ty.Bad(text) { Some(text) } else { None }
+}
+
+// The C name of a skipped typedef that `ty` mentions anywhere.
+fn find_skipped_typedef(m: &Model, ty: TyId) ?Text { find_in(m, ty, skipped_typedef_name) }
+
+fn skipped_typedef_name(m: &Model, at: TyId) ?Text {
+    if m.ty(at) is Ty.Named(id) {
+        let d = m.decl(id)
+        if d.kind == DeclKind.Typedef and d.status == Status.Skipped and not d.reason.is_empty() {
+            return Some(d.c_name)
+        }
+    }
+    None
+}
+
+// The first answer of `probe` over `ty` and the types it is made of.
+fn find_in(m: &Model, ty: TyId, probe: fn(&Model, TyId) ?Text) ?Text {
+    var todo = List(TyId).init(page())
+    defer todo.deinit()
+    if todo.push(ty).is_err() { return None }
+    while todo.pop() is Some(at) {
+        if probe(m, at) is Some(found) { return Some(found) }
+        if not push_parts(m, at, &mut todo) { return None }
+    }
+    None
+}
+
+// Pushes the types that `at` is made of (a pointer's target, an array's element, a function's
+// parameters and result); false when memory ran out.
+fn push_parts(m: &Model, at: TyId, todo: &mut List(TyId)) bool {
+    match m.ty(at) {
+        .Ptr(p) => todo.push(p.to).is_ok(),
+        .Array(a) => todo.push(a.elem).is_ok(),
+        .Func(f) => {
+            if todo.push(f.result).is_err() { return false }
+            for p in m.param_types(&f) {
+                if todo.push(p).is_err() { return false }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+// The opaque record that `ty` holds by value (arrays and typedefs of it count, pointers do not).
+fn held_opaque(m: &Model, ty: TyId) ?DeclId {
+    var at = ty
+    for _ in 0..64 {
+        match m.ty(at) {
+            .Array(a) => { at = a.elem },
+            .Named(id) => {
+                let d = m.decl(id)
+                if d.kind == DeclKind.Typedef {
+                    at = d.ty
+                    continue
+                }
+                let record = d.kind == DeclKind.Struct or d.kind == DeclKind.Union
+                if record and (d.status == Status.Opaque or not d.complete) { return Some(id) }
+                return None
+            },
+            _ => return None,
+        }
+    }
+    None
+}
+
+// The order of emission: source order, a typedef after the tags it mentions.
+fn arrange(m: &mut Model) BindError!Resolved {
+    var slots = List(Slot).init(page())
+    defer slots.deinit()
+    let n = m.decls.len()
+    for i in 0..n {
+        let id = DeclId.try_from(i) ?? break
+        let d = *m.decl(id)
+        let pos = position(m, id)
+        slots.push(Slot {
+            file: pos.0,
+            offset: pos.1,
+            rank: if d.kind == DeclKind.Typedef { 1 } else { 0 },
+            id
+        })?
+    }
+    slots.sort_with(before)?
+    var order = List(DeclId).init(page())
+    errdefer order.deinit()
+    var funcs = List(DeclId).init(page())
+    errdefer funcs.deinit()
+    for s in slots.iter() {
+        if m.decl(s.id).kind == DeclKind.Func { funcs.push(s.id)? } else { order.push(s.id)? }
+    }
+    Ok(Resolved { order, funcs })
+}
+
+// Where a declaration sorts.
+const Slot = struct { file: u32, offset: u32, rank: u32, id: DeclId }
+
+fn before(a: &Slot, b: &Slot) bool {
+    if a.file != b.file { return a.file < b.file }
+    if a.offset != b.offset { return a.offset < b.offset }
+    if a.rank != b.rank { return a.rank < b.rank }
+    a.id < b.id
+}
+
+// The place of declaration `id`: its own, raised for a typedef to the latest tag it mentions.
+fn position(m: &Model, id: DeclId) (u32, u32) {
+    let d = m.decl(id)
+    var best = (d.file_order, d.offset)
+    if d.kind != DeclKind.Typedef { return best }
+    var todo = List(TyId).init(page())
+    defer todo.deinit()
+    if todo.push(d.ty).is_err() { return best }
+    var steps: u32 = 0
+    while todo.pop() is Some(at) and steps < 4096 {
+        steps += 1
+        if m.ty(at) is Ty.Named(t) {
+            let td = m.decl(t)
+            let later = td.file_order > best.0 or (td.file_order == best.0 and td.offset > best.1)
+            if td.kind != DeclKind.Typedef and later { best = (td.file_order, td.offset) }
+        }
+        if not push_parts(m, at, &mut todo) { return best }
+    }
+    best
+}
+
+// An unnamed member has no offset from libclang: it is where Charmi's layout puts it.
+fn fill_unknown_offsets(m: &mut Model, id: DeclId, pointer_bytes: u64) void {
+    let d = *m.decl(id)
+    var end: u64 = 0
+    for i in 0..d.fields.len {
+        let at = (d.fields.start + i) as usize
+        let f = *(m.fields.get(at) ?? return)
+        let (size, align) = size_align(m, f.ty, pointer_bytes)
+        let aligned = if d.kind == DeclKind.Union { 0 } else { align_up(end, align) }
+        if f.offset == UNKNOWN_OFFSET and m.fields.get_mut(at) is Some(slot) {
+            slot.offset = aligned
+        }
+        end = aligned + size
+    }
+}

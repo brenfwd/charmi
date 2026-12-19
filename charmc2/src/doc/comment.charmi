@@ -1,0 +1,674 @@
+// doc.comment: a doc comment's text as Markdown blocks, its examples and its links.
+//
+// Exports, each imported by name (`import doc.comment.Doc`): `Doc`, `Block`, `BlockKind`, `Warning`,
+// `WarnKind`, `Example`, `Link`, `Inline`, `Seg`, `SegKind`.
+//
+// The text is what the `///` lines say with the marker and one space removed, joined by newlines.  The
+// Markdown understood is the subset doc comments use: paragraphs, `#` headings, `-`/`*`/`1.` list items,
+// fenced code blocks (three backticks, an optional info word) and indented code blocks (four spaces).
+// Inline: `code`, `**strong**`, ``[`Name`]`` (a link to an item) and `[text](url)`.
+//
+// A fenced block whose info word is empty or `charmi` is an example: `charmi test` runs it.  Any
+// other info word (`text`, `sh`) and every indented block is only shown.
+//
+// Line numbers are the source's: the caller names the line of the comment's first line.
+
+import std.mem
+import std.testing
+import std.testing.TestError
+
+/// What a block is.
+pub const BlockKind = enum {
+    Paragraph,
+    Heading,
+    Bullet,
+    Numbered,
+    Code,
+}
+
+/// A block of the text: its bytes and where it starts.
+pub const Block = struct {
+    pub kind: BlockKind,
+    /// The heading level (1..6); 0 for any other block.
+    pub level: usize,
+    /// The content in the text: a paragraph's lines, a heading's words, an item after its marker, a code
+    /// block's lines each with its newline.
+    pub lo: usize,
+    pub hi: usize,
+    /// A fenced block's info word (empty range for none).
+    pub info_lo: usize,
+    pub info_hi: usize,
+    /// The spaces to strip from each line of an indented block; 0 otherwise.
+    pub indent: usize,
+    /// The source line of the block's first line (a code block's: its opening fence).
+    pub line: usize,
+    /// False for a fenced block that ends with the text, not with a closing fence.
+    pub closed: bool,
+}
+
+/// What a doc comment gets a warning for.
+pub const WarnKind = enum {
+    UnclosedCode,
+}
+
+/// A warning about the comment text.
+pub const Warning = struct {
+    pub kind: WarnKind,
+    pub line: usize,
+}
+
+/// A code block `charmi test` may run.
+pub const Example = struct {
+    /// The code: its lines, each with its newline.
+    pub lo: usize,
+    pub hi: usize,
+    /// The source line of the opening fence.
+    pub line: usize,
+    /// True when the example is compiled and run.
+    pub runs: bool,
+}
+
+/// A ``[`Name`]`` link: the target between the backticks, and its source line.
+pub const Link = struct {
+    pub lo: usize,
+    pub hi: usize,
+    pub line: usize,
+}
+
+/// A doc comment as blocks.
+pub const Doc = linear struct {
+    text: List(u8),
+    first_line: usize,
+    block_list: List(Block),
+    warning_list: List(Warning),
+
+    /// Reads `text` (the joined comment lines), whose first line is source line `first_line`.
+    pub fn parse(alloc: Allocator, text: []u8, first_line: usize) AllocError!Doc {
+        var owned = List(u8).from_slice(alloc, text)?
+        errdefer owned.deinit()
+        var blocks = List(Block).init(alloc)
+        errdefer blocks.deinit()
+        var warnings = List(Warning).init(alloc)
+        errdefer warnings.deinit()
+        scan_blocks(text, first_line, &mut blocks, &mut warnings)?
+        Ok(Doc { text: owned, first_line, block_list: blocks, warning_list: warnings })
+    }
+
+    /// Frees the text and the blocks.
+    pub fn deinit(self: Doc) void {
+        let Doc { text, first_line: _, block_list, warning_list } = self
+        text.deinit()
+        block_list.deinit()
+        warning_list.deinit()
+    }
+
+    /// The blocks in order.
+    pub fn blocks(self: &Doc) []Block { self.block_list.as_slice() }
+
+    /// The warnings in order.
+    pub fn warnings(self: &Doc) []Warning { self.warning_list.as_slice() }
+
+    /// The bytes `lo..hi` of the text; empty for a bad range.
+    pub fn slice(self: &Doc, lo: usize, hi: usize) []u8 { self.text.as_slice().slice(lo, hi) ?? "" }
+
+    /// The info word of a fenced block.
+    pub fn info(self: &Doc, block: &Block) []u8 { self.slice(block.info_lo, block.info_hi) }
+
+    /// The source line of byte `offset`, which lies in `block`.
+    pub fn line_at(self: &Doc, block: &Block, offset: usize) usize {
+        let before = self.slice(block.lo, offset)
+        var line = block.line
+        if block.kind == .Code { line += 1 }
+        for byte in before { if byte == b'\n' { line += 1 } }
+        line
+    }
+
+    /// Appends the code blocks in order.
+    pub fn examples(self: &Doc, out: &mut List(Example)) AllocError!void {
+        for block in self.block_list.as_slice() {
+            if block.kind != .Code { continue }
+            let info = self.info(&block)
+            let fenced = block.indent == 0
+            let runs = fenced and (info.len == 0 or info == "charmi")
+            out.push(Example { lo: block.lo, hi: block.hi, line: block.line, runs })?
+        }
+        Ok()
+    }
+
+    /// Appends the ``[`Name`]`` links outside code, in order.
+    pub fn links(self: &Doc, out: &mut List(Link)) AllocError!void {
+        for block in self.block_list.as_slice() {
+            if block.kind == .Code { continue }
+            var scan = Inline.init(self.text.as_slice(), block.lo, block.hi)
+            while scan.next() is Some(seg) {
+                if seg.kind != .Link { continue }
+                out.push(Link { lo: seg.lo, hi: seg.hi, line: self.line_at(&block, seg.lo) })?
+            }
+        }
+        Ok()
+    }
+}
+
+/// What an inline segment is.
+pub const SegKind = enum {
+    /// Plain text.
+    Text,
+    /// `code`: the bytes between the backticks.
+    Code,
+    /// ``[`Name`]``: the bytes of `Name`.
+    Link,
+    /// `[text](url)`: the text is `lo..hi`, the url `lo2..hi2`.
+    Url,
+    /// `**strong**`: the bytes between the stars.
+    Strong,
+}
+
+/// A run of one block's inline text.
+pub const Seg = struct {
+    pub kind: SegKind,
+    pub lo: usize,
+    pub hi: usize,
+    pub lo2: usize,
+    pub hi2: usize,
+}
+
+/// The inline segments of `text[lo..hi]`.
+pub const Inline = struct {
+    text: []u8,
+    at: usize,
+    end: usize,
+
+    /// The segments of `text` from `lo` to `hi`.
+    pub fn init(text: []u8, lo: usize, hi: usize) Inline { Inline { text, at: lo, end: hi } }
+
+    /// The next segment.
+    pub fn next(self: &mut Inline) ?Seg {
+        if self.at >= self.end { return None }
+        if self.special() is Some(seg) { return Some(seg) }
+        let start = self.at
+        self.at += 1
+        while self.at < self.end and not self.starts_special(self.at) { self.at += 1 }
+        Some(Seg { kind: .Text, lo: start, hi: self.at, lo2: 0, hi2: 0 })
+    }
+
+    fn starts_special(self: &Inline, i: usize) bool {
+        let b = byte_at(self.text, i)
+        b == b'`' or b == b'[' or (b == b'*' and byte_at(self.text, i + 1) == b'*')
+    }
+
+    // A code span, link or strong run that starts at `at`; moves past it.
+    fn special(self: &mut Inline) ?Seg {
+        let b = byte_at(self.text, self.at)
+        if b == b'`' {
+            self.code_span()
+        } else if b == b'[' {
+            self.link()
+        } else if b == b'*' and byte_at(self.text, self.at + 1) == b'*' {
+            self.strong()
+        } else {
+            None
+        }
+    }
+
+    fn code_span(self: &mut Inline) ?Seg {
+        var n: usize = 0
+        while byte_at(self.text, self.at + n) == b'`' and self.at + n < self.end { n += 1 }
+        var from = self.at + n
+        while from < self.end {
+            let close = find_byte(self.text, from, self.end, b'`') ?? return None
+            var run: usize = 0
+            while close + run < self.end and byte_at(self.text, close + run) == b'`' { run += 1 }
+            if run == n {
+                let seg = Seg { kind: .Code, lo: self.at + n, hi: close, lo2: 0, hi2: 0 }
+                self.at = close + run
+                return Some(seg)
+            }
+            from = close + run
+        }
+        None
+    }
+
+    fn link(self: &mut Inline) ?Seg {
+        let open = self.at
+        if byte_at(self.text, open + 1) == b'`' {
+            let close = find_byte(self.text, open + 2, self.end, b'`') ?? return None
+            let named = is_path(self.text.slice(open + 2, close) ?? "")
+            if named and
+                byte_at(self.text, close + 1) == b']' and
+                byte_at(self.text, close + 2) != b'(' {
+                self.at = close + 2
+                return Some(Seg { kind: .Link, lo: open + 2, hi: close, lo2: 0, hi2: 0 })
+            }
+        }
+        let bracket = find_byte(self.text, open + 1, self.end, b']') ?? return None
+        if byte_at(self.text, bracket + 1) != b'(' { return None }
+        let paren = find_byte(self.text, bracket + 2, self.end, b')') ?? return None
+        self.at = paren + 1
+        Some(Seg { kind: .Url, lo: open + 1, hi: bracket, lo2: bracket + 2, hi2: paren })
+    }
+
+    fn strong(self: &mut Inline) ?Seg {
+        let rest = self.text.slice(self.at + 2, self.end) ?? return None
+        let close = mem.index_of_slice(u8, rest, "**") ?? return None
+        if close == 0 { return None }
+        let lo = self.at + 2
+        self.at = lo + close + 2
+        Some(Seg { kind: .Strong, lo, hi: lo + close, lo2: 0, hi2: 0 })
+    }
+}
+
+// True for an item path: dotted names, each a letter or `_` then letters, digits and `_`.  A
+// bracketed `+` or `0` (an optional flag) names no item and is no link.
+fn is_path(target: []u8) bool {
+    var segment_start = true
+    for byte in target {
+        let letter = (byte >= b'a' and byte <= b'z') or
+            (byte >= b'A' and byte <= b'Z') or
+            byte == b'_'
+        let digit = byte >= b'0' and byte <= b'9'
+        if byte == b'.' and not segment_start {
+            segment_start = true
+        } else if letter or (digit and not segment_start) {
+            segment_start = false
+        } else {
+            return false
+        }
+    }
+    target.len > 0 and not segment_start
+}
+
+// The byte at `i`; 0 past the end.
+fn byte_at(s: []u8, i: usize) u8 {
+    match s.get(i) {
+        Some(b) => *b,
+        None => 0,
+    }
+}
+
+// The first `byte` of `s[from..end]`.
+fn find_byte(s: []u8, from: usize, end: usize, byte: u8) ?usize {
+    for i in from..end { if byte_at(s, i) == byte { return Some(i) } }
+    None
+}
+
+// One line of the text: `lo..hi` without its newline, and where the next line starts.
+const Line = struct {
+    lo: usize,
+    hi: usize,
+    next: usize,
+}
+
+fn line_at(text: []u8, lo: usize) Line {
+    var hi = lo
+    while hi < text.len and byte_at(text, hi) != b'\n' { hi += 1 }
+    Line { lo, hi, next: if hi < text.len { hi + 1 } else { hi } }
+}
+
+fn is_blank(body: []u8) bool {
+    for byte in body { if byte != b' ' and byte != b'\t' and byte != b'\r' { return false } }
+    true
+}
+
+// The number of leading spaces of `body`.
+fn leading_spaces(body: []u8) usize {
+    var n: usize = 0
+    while byte_at(body, n) == b' ' { n += 1 }
+    n
+}
+
+// `body` without leading and trailing blanks, as offsets into `body`.
+fn trimmed(body: []u8) (usize, usize) {
+    var lo: usize = 0
+    var hi = body.len
+    while lo < hi and (byte_at(body, lo) == b' ' or byte_at(body, lo) == b'\t') { lo += 1 }
+    while hi > lo and
+        (byte_at(body, hi - 1) == b' ' or
+            byte_at(body, hi - 1) == b'\t' or
+            byte_at(body, hi - 1) == b'\r') { hi -= 1 }
+    (lo, hi)
+}
+
+// An opening fence: its indent and its info word as absolute offsets.
+const Fence = struct {
+    indent: usize,
+    info_lo: usize,
+    info_hi: usize,
+}
+
+const FENCE: []u8 = "```"
+// The most spaces a fence, heading or list marker may be indented by.
+const MAX_INDENT: usize = 3
+// The spaces that make an indented code block.
+const CODE_INDENT: usize = 4
+// The most `#` of a heading.
+const MAX_HEADING: usize = 6
+// The most digits of a list number.
+const MAX_DIGITS: usize = 9
+
+fn fence_of(line: &Line, text: []u8) ?Fence {
+    let body = text.slice(line.lo, line.hi) ?? return None
+    let indent = leading_spaces(body)
+    if indent > MAX_INDENT { return None }
+    let rest = body.slice(indent, body.len) ?? return None
+    if not mem.starts_with(u8, rest, FENCE) { return None }
+    var ticks: usize = 0
+    while byte_at(rest, ticks) == b'`' { ticks += 1 }
+    let after = rest.slice(ticks, rest.len) ?? return None
+    if mem.contains(u8, after, b'`') { return None }
+    let (lo, hi) = trimmed(after)
+    let base = line.lo + indent + ticks
+    Some(Fence { indent, info_lo: base + lo, info_hi: base + hi })
+}
+
+fn is_closing_fence(line: &Line, text: []u8) bool {
+    let fence = fence_of(line, text) ?? return false
+    fence.info_lo == fence.info_hi
+}
+
+// The heading level of a line, 0 when it is none.
+fn heading_level(body: []u8) usize {
+    let indent = leading_spaces(body)
+    if indent > MAX_INDENT { return 0 }
+    var level: usize = 0
+    while byte_at(body, indent + level) == b'#' { level += 1 }
+    if level == 0 or level > MAX_HEADING { return 0 }
+    let after = byte_at(body, indent + level)
+    if after == b' ' or after == 0 { level } else { 0 }
+}
+
+// A list marker: its kind and the offset of the item's content, when the line starts one.
+fn marker_of(body: []u8) ?(BlockKind, usize) {
+    let indent = leading_spaces(body)
+    if indent > MAX_INDENT { return None }
+    let first = byte_at(body, indent)
+    if (first == b'-' or first == b'*' or first == b'+') and byte_at(body, indent + 1) == b' ' {
+        return Some((BlockKind.Bullet, indent + 2))
+    }
+    var digits: usize = 0
+    while byte_at(body, indent + digits) >= b'0' and byte_at(body, indent + digits) <= b'9' {
+        digits += 1
+    }
+    let after = byte_at(body, indent + digits)
+    let dotted = after == b'.' or after == b')'
+    if digits > 0 and
+        digits <= MAX_DIGITS and
+        dotted and
+        byte_at(body, indent + digits + 1) == b' ' {
+        return Some((BlockKind.Numbered, indent + digits + 2))
+    }
+    None
+}
+
+// What a block took: where the next one starts and how many lines it spans.
+const Taken = struct {
+    next: usize,
+    lines: usize,
+}
+
+fn scan_blocks(
+    text: []u8,
+    first_line: usize,
+    blocks: &mut List(Block),
+    warnings: &mut List(Warning),
+) AllocError!void {
+    var pos: usize = 0
+    var n: usize = 0
+    while pos < text.len {
+        let line = line_at(text, pos)
+        if is_blank(text.slice(line.lo, line.hi) ?? "") {
+            pos = line.next
+            n += 1
+            continue
+        }
+        let taken = take_block(text, pos, first_line + n, blocks, warnings)?
+        pos = taken.next
+        n += taken.lines
+    }
+    Ok()
+}
+
+fn take_block(
+    text: []u8,
+    pos: usize,
+    line_no: usize,
+    blocks: &mut List(Block),
+    warnings: &mut List(Warning),
+) AllocError!Taken {
+    let line = line_at(text, pos)
+    let body = text.slice(line.lo, line.hi) ?? ""
+    if fence_of(&line, text) is Some(fence) {
+        return take_fenced(text, &line, &fence, line_no, blocks, warnings)
+    }
+    if leading_spaces(body) >= CODE_INDENT { return take_indented(text, &line, line_no, blocks) }
+    let level = heading_level(body)
+    if level > 0 {
+        let base = line.lo + leading_spaces(body) + level
+        let (lo, hi) = trimmed(text.slice(base, line.hi) ?? "")
+        blocks.push(heading(level, base + lo, base + hi, line_no))?
+        return Ok(Taken { next: line.next, lines: 1 })
+    }
+    if marker_of(body) is Some((kind, content)) {
+        return take_run(text, &line, kind, line.lo + content, line_no, blocks)
+    }
+    take_run(text, &line, .Paragraph, line.lo, line_no, blocks)
+}
+
+fn heading(level: usize, lo: usize, hi: usize, line: usize) Block {
+    Block { kind: .Heading, level, lo, hi, info_lo: 0, info_hi: 0, indent: 0, line, closed: true }
+}
+
+fn take_fenced(
+    text: []u8,
+    open: &Line,
+    fence: &Fence,
+    line_no: usize,
+    blocks: &mut List(Block),
+    warnings: &mut List(Warning),
+) AllocError!Taken {
+    let content = open.next
+    var pos = content
+    var lines: usize = 1
+    var closed = false
+    var end = text.len
+    while pos < text.len {
+        let line = line_at(text, pos)
+        lines += 1
+        pos = line.next
+        if is_closing_fence(&line, text) {
+            closed = true
+            end = line.lo
+            break
+        }
+    }
+    if not closed { warnings.push(Warning { kind: .UnclosedCode, line: line_no })? }
+    blocks.push(Block {
+        kind: .Code,
+        level: 0,
+        lo: content,
+        hi: end,
+        info_lo: fence.info_lo,
+        info_hi: fence.info_hi,
+        indent: 0,
+        line: line_no,
+        closed,
+    })?
+    Ok(Taken { next: pos, lines })
+}
+
+// An indented block: its lines up to the last non-blank one that is still indented.
+fn take_indented(
+    text: []u8,
+    first: &Line,
+    line_no: usize,
+    blocks: &mut List(Block),
+) AllocError!Taken {
+    var pos = first.lo
+    var lines: usize = 0
+    var end = first.lo
+    var end_lines: usize = 0
+    while pos < text.len {
+        let line = line_at(text, pos)
+        let body = text.slice(line.lo, line.hi) ?? ""
+        let blank = is_blank(body)
+        if not blank and leading_spaces(body) < CODE_INDENT { break }
+        lines += 1
+        pos = line.next
+        if not blank {
+            end = line.next
+            end_lines = lines
+        }
+    }
+    blocks.push(Block {
+        kind: .Code,
+        level: 0,
+        lo: first.lo,
+        hi: end,
+        info_lo: 0,
+        info_hi: 0,
+        indent: CODE_INDENT,
+        line: line_no,
+        closed: true,
+    })?
+    Ok(Taken { next: end, lines: end_lines })
+}
+
+// A paragraph or list item: the first line, then lines up to a blank line or the start of another block.
+fn take_run(
+    text: []u8,
+    first: &Line,
+    kind: BlockKind,
+    lo: usize,
+    line_no: usize,
+    blocks: &mut List(Block),
+) AllocError!Taken {
+    var pos = first.next
+    var hi = first.hi
+    var lines: usize = 1
+    while pos < text.len {
+        let line = line_at(text, pos)
+        let body = text.slice(line.lo, line.hi) ?? ""
+        let ends = is_blank(body) or
+            fence_of(&line, text) is Some(_) or
+            heading_level(body) > 0 or
+            marker_of(body) is Some(_) or
+            (kind != .Paragraph and leading_spaces(body) == 0)
+        if ends { break }
+        hi = line.hi
+        lines += 1
+        pos = line.next
+    }
+    blocks.push(Block {
+        kind,
+        level: 0,
+        lo,
+        hi,
+        info_lo: 0,
+        info_hi: 0,
+        indent: 0,
+        line: line_no,
+        closed: true,
+    })?
+    Ok(Taken { next: pos, lines })
+}
+
+fn expect_text(want: []u8, got: []u8) TestError!void {
+    if want != got { return Err(testing.fail(got)) }
+}
+
+// Block `i` of `doc`.
+fn block_of(doc: &Doc, i: usize) TestError!Block {
+    let found = doc.blocks().get(i) ?? return Err(testing.fail("no such block"))
+    Ok(*found)
+}
+
+// The text of block `i`.
+fn text_of(doc: &Doc, i: usize) TestError![]u8 {
+    let block = block_of(doc, i)?
+    Ok(doc.slice(block.lo, block.hi))
+}
+
+test "a comment reads as paragraphs, headings, items and code" (alloc: Allocator) {
+    let text =
+        "Adds.\nMore words.\n\n# Title\n- one\n- two\n  more\n1. first\n\n    indented\n\n```charmi\nlet x = 1\n```\n"
+    defer let doc = Doc.parse(alloc, text, 10)?
+    testing.expect_eq(7usize, doc.blocks().len)?
+    expect_text("Adds.\nMore words.", text_of(&doc, 0)?)?
+    testing.expect(block_of(&doc, 0)?.kind == .Paragraph)?
+    testing.expect(block_of(&doc, 1)?.kind == .Heading and block_of(&doc, 1)?.level == 1)?
+    expect_text("Title", text_of(&doc, 1)?)?
+    testing.expect(block_of(&doc, 2)?.kind == .Bullet)?
+    expect_text("one", text_of(&doc, 2)?)?
+    expect_text("two\n  more", text_of(&doc, 3)?)?
+    testing.expect(block_of(&doc, 4)?.kind == .Numbered and block_of(&doc, 4)?.line == 17)?
+    let indented = block_of(&doc, 5)?
+    testing.expect(indented.kind == .Code and indented.indent == 4 and indented.line == 19)?
+    let fenced = block_of(&doc, 6)?
+    testing.expect(fenced.kind == .Code and doc.info(&fenced) == "charmi")?
+    expect_text("let x = 1\n", text_of(&doc, 6)?)?
+    testing.expect_eq(0usize, doc.warnings().len)?
+}
+
+test "only fenced blocks with no info word or charmi are run, with their fence line" (
+    alloc: Allocator,
+) {
+    let text =
+        "Intro.\n\n```\na\n```\n```text\nshown\n```\n```charmi\nb\n```\n```sh\nls\n```\n\n    indented\n"
+    defer let doc = Doc.parse(alloc, text, 5)?
+    defer var examples = List(Example).init(alloc)
+    doc.examples(&mut examples)?
+    testing.expect_eq(5usize, examples.len())?
+    let want_runs = [true, false, true, false, false]
+    let want_lines = [7usize, 10, 13, 16, 20]
+    for i in 0..5 {
+        let found = examples.get(i) ?? return Err(testing.fail("missing example"))
+        testing.expect(found.runs == want_runs[i] and found.line == want_lines[i])?
+    }
+    let first = examples.get(0) ?? return Err(testing.fail("missing example"))
+    expect_text("a\n", doc.slice(first.lo, first.hi))?
+}
+
+test "a fence never closed is one warning at its line and takes the rest" (alloc: Allocator) {
+    let text = "Text.\n\n```charmi\nlet x = 1\n"
+    defer let doc = Doc.parse(alloc, text, 3)?
+    testing.expect_eq(1usize, doc.warnings().len)?
+    let warning = doc.warnings().get(0) ?? return Err(testing.fail("no warning"))
+    testing.expect(warning.kind == .UnclosedCode and warning.line == 5)?
+    testing.expect(not block_of(&doc, 1)?.closed)?
+    expect_text("let x = 1\n", text_of(&doc, 1)?)?
+}
+
+test "links are found outside code, with their lines" (alloc: Allocator) {
+    let text =
+        "See [`Map`] and `[`not`]`.\nAlso [`List.push`](x), [the docs](https://a.b) and [`mem.copy`].\n\n```\n[`code`]\n```\n"
+    defer let doc = Doc.parse(alloc, text, 1)?
+    defer var links = List(Link).init(alloc)
+    doc.links(&mut links)?
+    testing.expect_eq(2usize, links.len())?
+    let first = links.get(0) ?? return Err(testing.fail("missing link"))
+    let second = links.get(1) ?? return Err(testing.fail("missing link"))
+    expect_text("Map", doc.slice(first.lo, first.hi))?
+    testing.expect_eq(1usize, first.line)?
+    expect_text("mem.copy", doc.slice(second.lo, second.hi))?
+    testing.expect_eq(2usize, second.line)?
+}
+
+test "a bracketed flag is no link" {
+    let text = "[`+`] [`0`] [`a.b_c`]"
+    var scan = Inline.init(text, 0, text.len)
+    var links: usize = 0
+    while scan.next() is Some(seg) { if seg.kind == .Link { links += 1 } }
+    testing.expect_eq(1usize, links)?
+}
+
+test "inline text splits into text, code, strong, links and urls" (alloc: Allocator) {
+    let text = "a `b` **c** [`D`] [e](f) g"
+    var scan = Inline.init(text, 0, text.len)
+    defer var kinds = List(SegKind).init(alloc)
+    while scan.next() is Some(seg) { kinds.push(seg.kind)? }
+    let want = [SegKind.Text, .Code, .Text, .Strong, .Text, .Link, .Text, .Url, .Text]
+    testing.expect_eq(want.len, kinds.len())?
+    for (i, kind) in want.enumerate() {
+        let got = kinds.get(i) ?? return Err(testing.fail("short"))
+        testing.expect(*got == kind)?
+    }
+}
