@@ -952,8 +952,8 @@ untouched.  Pinned git and path dependencies are never re-recorded: `charmi fetc
 when the lock would change.
 
 The first-party packages in the charmi repository (`pkg/NAME`) commit their own `charmi.lock`, written by
-`charmi pkg fetch --manifest-dir pkg/NAME`: it lists their toolchain dependencies (`errors` needs `web`), and the
-landing gate runs `charmi pkg verify` on each.  An app never reads those locks: it depends on `pdf = "toolchain"`
+`charmi fetch --manifest-dir pkg/NAME`: it lists their toolchain dependencies (`errors` needs `web`), and the
+landing gate runs `charmi verify` on each.  An app never reads those locks: it depends on `pdf = "toolchain"`
 (`charmi add pdf`), its own `charmi.lock` records the toolchain, and the package's sources come with the installed
 compiler.
 
@@ -1073,7 +1073,7 @@ the version.
 - **`charmi target list|add TARGET|remove TARGET`** manages cross-compilation targets: the C runtime and SDK of
   each (`x86_64-linux`, `aarch64-linux`, `aarch64-macos`, `wasm32-wasi`).  `--target` installs a missing one on first
   use; `CHARMI_NO_AUTO_TARGET=1` requires `charmi target add`.
-- **`charmi cache dir|stats|verify|clean [--dry-run]`** shows, checks and empties the build cache
+- **`charmi cache dir|stats|verify [--remove]|clean [--dry-run]`** shows, checks (every entry's header, checksum and filing; `--remove` deletes the damaged; exit 1 when some are left) and empties the build cache
   (`$XDG_CACHE_HOME/charmi`; limit `CHARMI_CACHE_MAX`, default 10G).  `charmi clean [--cache]` removes `target/` (and
   the cache).  `--no-cache` (or `CHARMI_NO_CACHE=1`) turns the cache off for one command and `--explain-cache` says why
   a compile missed.
@@ -1084,7 +1084,7 @@ the version.
   reaches.  `update [NAME...]` moves tag and branch dependencies to their current commits (`--dry-run`), `fetch
   [--locked] [--offline] [--verify]` downloads them and writes `charmi.lock`, and `vendor [DIR]` copies them into
   `vendor/`, which builds then use without the network.
-- **`charmi pkg fetch|update|verify|vendor|tree|add|remove`** is the same set under one command, with the security
+- **`charmi fetch|update|verify|vendor|tree|add|remove`** are the dependency commands, with the security
   rules written down: a package is read from `git archive` into memory, its entries are checked (no absolute path,
   `..`, `.`, backslash or NUL in a name; no symbolic or hard link, device or FIFO; limits on files and bytes) and the
   `sha256:` hash of its files (sorted by path: name, executable bit, bytes) must equal the lock's before one byte is
@@ -1105,8 +1105,9 @@ the version.
 - **`charmi toolchain show|pin`** prints this compiler's identity and the workspace's pin, or writes the identity as
   `toolchain = "..."` into the root `charmi.toml`.  A pin that is not the running compiler is a warning on every
   command, an error with `--locked-toolchain` or `CHARMI_LOCKED_TOOLCHAIN=1`.
-- **`charmi debug WHAT [FILE...]`** prints the compiler's internal views of a file or package: `tokens`, `ast`,
-  `modules`, `test-modules`, `hir`, `cir`, `cir-lowered`, `llvm-raw PATH`.
+- **`charmi debug WHAT [FILE...]`** prints the compiler's internal views of a file or package: `tokens` (one line per
+  token: span, kind, escaped text), `ast` (the lossless syntax tree), `modules`, `test-modules`, `hir`, `cir`,
+  `cir-lowered`, `llvm-raw PATH`.
 - **`charmi gdb`, `charmi lldb`** start the debugger with Charmi's pretty-printers loaded (docs/debugging.md).
 - **`charmi lsp [--stdio] [--log-file PATH]`** is the language server (docs/lsp.md); editors start it.
 

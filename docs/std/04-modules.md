@@ -103,7 +103,7 @@ false at the end with nothing appended: one `var line` before the loop,
   `close` also releases), `OpenOptions` (`nonblocking`: a read with nothing to
   read yet is `IoError.WouldBlock`),
   `SeekFrom`, `Dir` / `DirEntry`, `Metadata`, `FileKind`; `Fs` methods
-  `stat`, `create_dir`, `make_fifo(path, mode)` (a named pipe; `Unsupported` on WASI), `remove_dir`, `remove_file`, `rename`, `read_file`,
+  `stat`, `create_dir`, `make_fifo(path, mode)` (a named pipe; `Unsupported` on WASI), `remove_dir`, `remove_dir_all` (a tree; links are removed, not followed), `remove_file`, `rename`, `read_file`,
   `read_into`, `read_to_string` (these three return an inferred `!T`: `IoError` plus `AllocError`, and
   `Utf8Error` for `read_to_string`; call them from a `!T` function: an inferred set is not an `@from` source; in a named
   error enum use `File.open`

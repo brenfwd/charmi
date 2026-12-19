@@ -1,4 +1,4 @@
-"""Thin Python reader for Charmi's lossless syntax tree dump (`charmc dump-syntax`).
+"""Thin Python reader for Charmi's lossless syntax tree dump (`charmi debug ast`).
 
 Invokes the built `charmc` binary (`build/next/charmc` by default) to parse a `.charmi`
 file with the real parser and parses the indented `syntax.dump` text into `Node` objects.
@@ -119,10 +119,10 @@ def parse_dump(text: str) -> list[Node]:
 
 
 def dump_file(path: str, charmc: str | None = None) -> list[Node]:
-    """Parse `path` via `charmc dump-syntax` and return top-level AST nodes."""
+    """Parse `path` via `charmi debug ast` and return top-level AST nodes."""
     bin_path = charmc or os.environ.get("CHARMC2") or "build/next/charmc"
     proc = subprocess.run(
-        [bin_path, "dump-syntax", path],
+        [bin_path, "debug", "ast", path],
         check=True,
         capture_output=True,
         text=True,

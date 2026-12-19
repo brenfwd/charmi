@@ -1,0 +1,99 @@
+// cli.clean: the command `charmi clean [--cache]`.
+//
+// Exports, each imported by name (`import cli.clean.CleanCommand`): `CleanCommand`, `run_clean`, `clean_in`.
+//
+// Removes `target/` of the workspace root around the current directory (docs/tooling.md, "The other
+// commands"); `--cache` also empties the build cache, as `charmi cache clean` does.  Without a
+// `charmi.toml` at or above the directory there is nothing to clean: status 1.  A missing `target/` is
+// not an error.
+
+import cli.package_dir.find_roots
+import driver.build.cache_command.CacheClean
+import driver.build.cache_command.CacheCommand
+import driver.build.cache_command.CacheVerb
+import driver.build.cache_command.run_cache
+import project.load.join
+import std.cli
+import std.fs.TempDir
+import std.testing
+
+/// What `charmi clean` was asked to do.
+@cli.arg("Remove target/ (and, with --cache, the build cache)")
+pub const CleanCommand = struct {
+    @cli.arg("Also empty the build cache") pub cache: bool,
+}
+
+const CLEANED: u8 = 0
+const FAILED: u8 = 1
+
+/// Runs `charmi clean` from the current directory; the exit status.
+pub fn run_clean(env: &Env, command: &CleanCommand) u8 {
+    let Ok(here) = env.current_dir(env.allocator()) else {
+        env.eprintln("error: cannot read the current directory")
+        return FAILED
+    }
+    defer here.deinit()
+    clean_in(env, here.as_slice(), command)
+}
+
+/// `charmi clean` run from the directory `start`.
+pub fn clean_in(env: &Env, start: []u8, command: &CleanCommand) u8 {
+    let alloc = env.allocator()
+    let Some(roots) = find_roots(env.fs(), alloc, start) else {
+        env.eprintln(
+            "error: `charmi clean` works on a package, and there is no charmi.toml here or above",
+        )
+        return FAILED
+    }
+    defer roots.deinit()
+    let Ok(target) = join(alloc, roots.root.as_slice(), "target") else { return FAILED }
+    defer target.deinit()
+    if env.fs().exists(target.as_slice()) {
+        if env.fs().remove_dir_all(target.as_slice()).is_err() {
+            env.eprintln("error: cannot remove `{}`", target.as_slice())
+            return FAILED
+        }
+        env.println("removed {}", target.as_slice())
+    }
+    if command.cache {
+        return run_cache(
+            env,
+            &CacheCommand { verb: CacheVerb.Clean(CacheClean { dry_run: false }) },
+        )
+    }
+    CLEANED
+}
+
+test "clean takes --cache and nothing else" (alloc: Allocator) {
+    defer let plain = cli.expect_parsed(CleanCommand, alloc, &["clean"])?
+    testing.expect(not plain.get().cache)?
+    defer let cache = cli.expect_parsed(CleanCommand, alloc, &["clean", "--cache"])?
+    testing.expect(cache.get().cache)?
+    cli.expect_refused(CleanCommand, alloc, &["clean", "--all"], .Unknown)?
+    cli.expect_refused(CleanCommand, alloc, &["clean", "target"], .Unexpected)?
+}
+
+test "clean removes target/ of the workspace root and keeps the sources" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    defer let member = dir.join(alloc, "crates/a")?
+    env.fs().create_dir_all(member.as_slice())?
+    defer let root_manifest = dir.join(alloc, "charmi.toml")?
+    env.fs().write_file(root_manifest.as_slice(), "[workspace]\nmembers = [\"crates/a\"]\n")?
+    defer let member_manifest = dir.join(alloc, "crates/a/charmi.toml")?
+    env.fs().write_file(member_manifest.as_slice(), "[package]\nname = \"a\"\n")?
+    defer let deep = dir.join(alloc, "target/dev/x")?
+    env.fs().create_dir_all(deep.as_slice())?
+    defer let artifact = dir.join(alloc, "target/dev/x/out")?
+    env.fs().write_file(artifact.as_slice(), "bin")?
+    defer let target = dir.join(alloc, "target")?
+    // from a member, the root's target/ goes
+    testing.expect_eq(CLEANED, clean_in(env, member.as_slice(), &CleanCommand { cache: false }))?
+    testing.expect(not env.fs().exists(target.as_slice()))?
+    testing.expect(env.fs().exists(member_manifest.as_slice()))?
+    // again: nothing to remove is not an error
+    testing.expect_eq(CLEANED, clean_in(env, member.as_slice(), &CleanCommand { cache: false }))?
+}
+
+test "clean outside a package fails" (env: &Env, dir: TempDir) {
+    testing.expect_eq(FAILED, clean_in(env, dir.path(), &CleanCommand { cache: false }))?
+}

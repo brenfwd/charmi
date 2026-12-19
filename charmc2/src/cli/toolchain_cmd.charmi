@@ -1,0 +1,202 @@
+// cli.toolchain_cmd: the command `charmi toolchain show|pin`.
+//
+// Exports, each imported by name (`import cli.toolchain_cmd.ToolchainCommand`): `ToolchainCommand`,
+// `ToolchainVerb`, `run_toolchain`, `toolchain_in`.
+//
+// `show` prints the running compiler's identity and the workspace's pin; `pin` writes the first
+// `PIN_DIGITS` digits of the identity as `toolchain = "..."` into the root `charmi.toml`, in
+// `[workspace]` when the root has one, else `[package]`.  Without a package `show` still prints the
+// identity.
+
+import cli.package_dir.find_roots
+import cli.package_dir.open_root
+import driver.build.caching.compiler_identity
+import driver.pkg.edit.set_key
+import project.load.join
+import project.pin.Pin
+import project.pin.pin_of
+import project.pin.pin_state
+import source.anchor.Anchors
+import source.files.Files
+import std.cli
+import std.fs.TempDir
+import std.testing
+
+/// `charmi toolchain`.
+@cli.arg("Show this compiler's identity and the workspace's pin, or pin the workspace to it")
+pub const ToolchainCommand = struct {
+    @cli.arg(subcommand) pub verb: ToolchainVerb,
+}
+
+/// The subcommands of `charmi toolchain`.
+pub const ToolchainVerb = enum {
+    /// Print the compiler's identity and the pin.
+    Show,
+    /// Write the compiler's identity into the root charmi.toml as `toolchain`.
+    Pin,
+}
+
+const OK: u8 = 0
+const FAILED: u8 = 1
+/// How many hex digits of the identity a pin records (a lock records the same).
+const PIN_DIGITS: usize = 12
+
+/// Runs `charmi toolchain` from the current directory; the exit status.
+pub fn run_toolchain(env: &Env, command: &ToolchainCommand) u8 {
+    let alloc = env.allocator()
+    let Some(print) = compiler_identity(env, None, alloc) else {
+        env.eprintln("error: cannot read the running compiler to identify it")
+        return FAILED
+    }
+    let hex = print.to_hex()
+    let Ok(here) = env.current_dir(alloc) else {
+        env.eprintln("error: cannot read the current directory")
+        return FAILED
+    }
+    defer here.deinit()
+    toolchain_in(env, here.as_slice(), &command.verb, &hex)
+}
+
+/// `charmi toolchain VERB` run from `start` by the compiler whose identity is `identity` (hex).
+pub fn toolchain_in(env: &Env, start: []u8, verb: &ToolchainVerb, identity: []u8) u8 {
+    env.println("compiler {}", short(identity))
+    let alloc = env.allocator()
+    let roots = find_roots(env.fs(), alloc, start)
+    match *verb {
+        .Show => {
+            let Some(found) = roots else {
+                env.println("pin none (no package here)")
+                return OK
+            }
+            defer found.deinit()
+            show_pin(env, found.root.as_slice(), identity)
+        },
+        .Pin => {
+            let Some(found) = roots else {
+                env.eprintln(
+                    "error: `charmi toolchain pin` works on a package, and there is no charmi.toml here or above",
+                )
+                return FAILED
+            }
+            defer found.deinit()
+            pin_root(env, found.root.as_slice(), short(identity))
+        },
+    }
+}
+
+// The digits of `identity` a pin records.
+fn short(identity: []u8) []u8 { identity.slice(0, PIN_DIGITS) ?? identity }
+
+// Prints the pin of the root manifest in `root_dir` and whether the compiler matches it.
+fn show_pin(env: &Env, root_dir: []u8, identity: []u8) u8 {
+    let alloc = env.allocator()
+    var files = Files.init(alloc, Anchors.init(alloc))
+    defer files.deinit()
+    let Some(opened) = open_root(env.fs(), alloc, &mut files, root_dir) else {
+        env.eprintln("error: cannot read the manifest in `{}`", root_dir)
+        return FAILED
+    }
+    defer opened.deinit()
+    let pin = pin_of(&opened.root)
+    match pin_state(pin, identity) {
+        .Unpinned => env.println("pin none"),
+        .Matches => env.println("pin {} (this compiler)", pin ?? ""),
+        .Differs => env.println(
+            "pin {} (another build: this compiler is {})",
+            pin ?? "",
+            short(identity),
+        ),
+    }
+    OK
+}
+
+// Writes `digits` as the toolchain pin of the manifest in `root_dir`.
+fn pin_root(env: &Env, root_dir: []u8, digits: []u8) u8 {
+    let alloc = env.allocator()
+    let Ok(path) = join(alloc, root_dir, "charmi.toml") else { return FAILED }
+    defer path.deinit()
+    let Ok(text) = env.fs().read_file(alloc, path.as_slice()) else {
+        env.eprintln("error: cannot read `{}`", path.as_slice())
+        return FAILED
+    }
+    defer text.deinit()
+    var files = Files.init(alloc, Anchors.init(alloc))
+    defer files.deinit()
+    let Some(opened) = open_root(env.fs(), alloc, &mut files, root_dir) else {
+        env.eprintln("error: `{}` does not parse; fix it first", path.as_slice())
+        return FAILED
+    }
+    defer opened.deinit()
+    let table = if opened.root.workspace.is_some() { "[workspace]" } else { "[package]" }
+    var entry = List(u8).init(alloc)
+    defer entry.deinit()
+    if entry.extend_from_slice("toolchain = \"").is_err() or
+        entry.extend_from_slice(digits).is_err() or
+        entry.push(b'"').is_err() {
+        return FAILED
+    }
+    let Ok(edited) = set_key(alloc, text.as_slice(), table, "toolchain", entry.as_slice()) else {
+        return FAILED
+    }
+    defer edited.deinit()
+    if env.fs().write_file(path.as_slice(), edited.as_slice()).is_err() {
+        env.eprintln("error: cannot write `{}`", path.as_slice())
+        return FAILED
+    }
+    env.println("pinned {} in {}", digits, path.as_slice())
+    OK
+}
+
+test "toolchain takes show or pin, and nothing else" (alloc: Allocator) {
+    defer let show = cli.expect_parsed(ToolchainCommand, alloc, &["toolchain", "show"])?
+    testing.expect(show.get().verb is .Show)?
+    defer let pin = cli.expect_parsed(ToolchainCommand, alloc, &["toolchain", "pin"])?
+    testing.expect(pin.get().verb is .Pin)?
+    cli.expect_refused(ToolchainCommand, alloc, &["toolchain"], .MissingCommand)?
+    cli.expect_refused(ToolchainCommand, alloc, &["toolchain", "unpin"], .UnknownCommand)?
+}
+
+const IDENTITY: []u8 = "0123456789abcdeffedcba9876543210"
+
+test "pin writes the identity into the package, then show says it matches" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    defer let manifest = dir.join(alloc, "charmi.toml")?
+    env.fs().write_file(manifest.as_slice(), "[package]\nname = \"a\"\n")?
+    testing.expect_eq(OK, toolchain_in(env, dir.path(), &ToolchainVerb.Pin, IDENTITY))?
+    defer let text = env.fs().read_file(alloc, manifest.as_slice())?
+    testing.expect_eq(
+        []u8,
+        "[package]\nname = \"a\"\ntoolchain = \"0123456789ab\"\n",
+        text.as_slice(),
+    )?
+    testing.expect_eq(OK, toolchain_in(env, dir.path(), &ToolchainVerb.Show, IDENTITY))?
+    var files = Files.init(alloc, Anchors.init(alloc))
+    defer files.deinit()
+    let opened = open_root(env.fs(), alloc, &mut files, dir.path())
+        ?? return Err(testing.fail("none"))
+    defer opened.deinit()
+    testing.expect_eq(Pin.Matches, pin_state(pin_of(&opened.root), IDENTITY))?
+}
+
+test "pin goes into [workspace] when the root has one; no package is refused" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    defer let manifest = dir.join(alloc, "charmi.toml")?
+    env.fs().write_file(manifest.as_slice(), "[workspace]\nmembers = []\n")?
+    testing.expect_eq(OK, toolchain_in(env, dir.path(), &ToolchainVerb.Pin, IDENTITY))?
+    defer let text = env.fs().read_file(alloc, manifest.as_slice())?
+    testing.expect_eq(
+        []u8,
+        "[workspace]\nmembers = []\ntoolchain = \"0123456789ab\"\n",
+        text.as_slice(),
+    )?
+    defer let empty = dir.join(alloc, "empty")?
+    env.fs().create_dir(empty.as_slice())?
+    env.fs().remove_file(manifest.as_slice())?
+    testing.expect_eq(FAILED, toolchain_in(env, empty.as_slice(), &ToolchainVerb.Pin, IDENTITY))?
+}

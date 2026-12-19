@@ -1,0 +1,185 @@
+// cli.dev_cmd: the command `charmi dev NAME PATH` and `charmi dev NAME --off`.
+//
+// Exports, each imported by name (`import cli.dev_cmd.DevCommand`): `DevCommand`, `run_dev`, `dev_in`.
+//
+// Builds one dependency from a checkout: `[patch] NAME = { path = "PATH" }` goes to `charmi.local.toml`
+// beside the root `charmi.toml` (spec 7.6, "Patches"), and the file is added to `.gitignore`.  `--off`
+// removes the entry, and the file when no entry is left.
+
+import cli.package_dir.find_roots
+import driver.pkg.edit.remove_key
+import driver.pkg.edit.set_key
+import project.load.join
+import std.cli
+import std.fs.TempDir
+import std.mem
+import std.str
+import std.testing
+
+/// What `charmi dev` was asked to do.
+@cli.arg(
+    "Build the dependency NAME from the checkout at PATH (charmi.local.toml), or stop with --off",
+)
+pub const DevCommand = struct {
+    @cli.arg("Stop patching NAME") pub off: bool,
+    @cli.arg("The dependency's name", positional) pub name: []u8,
+    @cli.arg("The checkout (a directory with a charmi.toml)", positional) pub path: ?[]u8,
+}
+
+const OK: u8 = 0
+const FAILED: u8 = 1
+const USAGE: u8 = 2
+const LOCAL: []u8 = "charmi.local.toml"
+const PATCH: []u8 = "[patch]"
+
+/// Runs `charmi dev` from the current directory; the exit status.
+pub fn run_dev(env: &Env, command: &DevCommand) u8 {
+    let Ok(here) = env.current_dir(env.allocator()) else {
+        env.eprintln("error: cannot read the current directory")
+        return FAILED
+    }
+    defer here.deinit()
+    dev_in(env, here.as_slice(), command)
+}
+
+/// `charmi dev` run from the directory `start`.
+pub fn dev_in(env: &Env, start: []u8, command: &DevCommand) u8 {
+    if command.off == command.path.is_some() {
+        env.eprintln("error: give a PATH to patch NAME with, or --off to stop patching it")
+        return USAGE
+    }
+    let alloc = env.allocator()
+    let Some(roots) = find_roots(env.fs(), alloc, start) else {
+        env.eprintln(
+            "error: `charmi dev` works on a package, and there is no charmi.toml here or above",
+        )
+        return FAILED
+    }
+    defer roots.deinit()
+    let Ok(local) = join(alloc, roots.root.as_slice(), LOCAL) else { return FAILED }
+    defer local.deinit()
+    let existing = env.fs().read_file(alloc, local.as_slice()).ok() ?? List(u8).init(alloc)
+    defer existing.deinit()
+    match command.path {
+        Some(path) => patch(
+            env,
+            roots.root.as_slice(),
+            local.as_slice(),
+            existing.as_slice(),
+            command.name,
+            path,
+        ),
+        None => unpatch(env, local.as_slice(), existing.as_slice(), command.name),
+    }
+}
+
+// Writes `NAME = { path = "PATH" }` to the local file and ignores the file in git.
+fn patch(env: &Env, root: []u8, local: []u8, existing: []u8, name: []u8, path: []u8) u8 {
+    let alloc = env.allocator()
+    var entry = List(u8).init(alloc)
+    defer entry.deinit()
+    if entry.extend_from_slice(name).is_err() or
+        entry.extend_from_slice(" = { path = \"").is_err() or
+        entry.extend_from_slice(path).is_err() or
+        entry.extend_from_slice("\" }").is_err() {
+        return FAILED
+    }
+    let Ok(edited) = set_key(alloc, existing, PATCH, name, entry.as_slice()) else { return FAILED }
+    defer edited.deinit()
+    if env.fs().write_file(local, edited.as_slice()).is_err() {
+        env.eprintln("error: cannot write `{}`", local)
+        return FAILED
+    }
+    if not ignore_in_git(env, root) { return FAILED }
+    env.println("{}: patched by {} ({})", name, path, LOCAL)
+    OK
+}
+
+// Removes the entry `name`; the file goes with its last entry.
+fn unpatch(env: &Env, local: []u8, existing: []u8, name: []u8) u8 {
+    let Ok(edited) = remove_key(env.allocator(), existing, PATCH, name) else {
+        env.eprintln("error: `{}` is not patched in `{}`", name, LOCAL)
+        return FAILED
+    }
+    defer edited.deinit()
+    let wrote = if has_entry(edited.as_slice()) {
+        env.fs().write_file(local, edited.as_slice())
+    } else {
+        env.fs().remove_file(local)
+    }
+    if wrote.is_err() {
+        env.eprintln("error: cannot update `{}`", local)
+        return FAILED
+    }
+    env.println("{}: no longer patched", name)
+    OK
+}
+
+// Whether a `key = value` line is left in the text.
+fn has_entry(text: []u8) bool {
+    for line in str.split(text, b'\n') {
+        let trimmed = str.trim(line)
+        if trimmed.len > 0 and trimmed[0] != b'#' and trimmed[0] != b'[' { return true }
+    }
+    false
+}
+
+// Adds `charmi.local.toml` to the root's `.gitignore` when it is not there; false when it cannot be written.
+fn ignore_in_git(env: &Env, root: []u8) bool {
+    let alloc = env.allocator()
+    let Ok(path) = join(alloc, root, ".gitignore") else { return false }
+    defer path.deinit()
+    var text = env.fs().read_file(alloc, path.as_slice()).ok() ?? List(u8).init(alloc)
+    defer text.deinit()
+    for line in str.split(text.as_slice(), b'\n') {
+        if str.trim(line) == LOCAL { return true }
+    }
+    if text.len() > 0 and text.as_slice()[text.len() - 1] != b'\n' and text.push(b'\n').is_err() {
+        return false
+    }
+    if text.extend_from_slice(LOCAL).is_err() or text.push(b'\n').is_err() { return false }
+    env.fs().write_file(path.as_slice(), text.as_slice()).is_ok()
+}
+
+test "dev takes NAME and a PATH, or --off" (alloc: Allocator) {
+    defer let on = cli.expect_parsed(DevCommand, alloc, &["dev", "web", "../web"])?
+    testing.expect(on.get().path == Some("../web") and not on.get().off)?
+    defer let off = cli.expect_parsed(DevCommand, alloc, &["dev", "web", "--off"])?
+    testing.expect(off.get().off and off.get().path is None)?
+    cli.expect_refused(DevCommand, alloc, &["dev"], .Required)?
+    cli.expect_refused(DevCommand, alloc, &["dev", "web", "a", "b"], .Unexpected)?
+}
+
+test "dev writes the patch and the ignore line, replaces it, and --off removes the file" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    defer let manifest = dir.join(alloc, "charmi.toml")?
+    env.fs().write_file(manifest.as_slice(), "[package]\nname = \"app\"\n")?
+    defer let local = dir.join(alloc, "charmi.local.toml")?
+    defer let ignore = dir.join(alloc, ".gitignore")?
+    env.fs().write_file(ignore.as_slice(), "target")?
+    let on = DevCommand { off: false, name: "web", path: Some("../web") }
+    testing.expect_eq(OK, dev_in(env, dir.path(), &on))?
+    defer let first = env.fs().read_file(alloc, local.as_slice())?
+    testing.expect_eq([]u8, "\n[patch]\nweb = { path = \"../web\" }\n", first.as_slice())?
+    defer let ignored = env.fs().read_file(alloc, ignore.as_slice())?
+    testing.expect_eq([]u8, "target\ncharmi.local.toml\n", ignored.as_slice())?
+    // again with another path: replaced, and the ignore line is not repeated
+    let moved = DevCommand { off: false, name: "web", path: Some("/w") }
+    testing.expect_eq(OK, dev_in(env, dir.path(), &moved))?
+    defer let second = env.fs().read_file(alloc, local.as_slice())?
+    testing.expect(mem.find_bytes(second.as_slice(), "web = { path = \"/w\" }") is Some(_))?
+    testing.expect(mem.find_bytes(second.as_slice(), "../web") is None)?
+    defer let ignored_again = env.fs().read_file(alloc, ignore.as_slice())?
+    testing.expect_eq([]u8, "target\ncharmi.local.toml\n", ignored_again.as_slice())?
+    let off = DevCommand { off: true, name: "web", path: None }
+    testing.expect_eq(OK, dev_in(env, dir.path(), &off))?
+    testing.expect(not env.fs().exists(local.as_slice()))?
+    testing.expect_eq(FAILED, dev_in(env, dir.path(), &off))?
+    testing.expect_eq(
+        USAGE,
+        dev_in(env, dir.path(), &DevCommand { off: false, name: "web", path: None }),
+    )?
+}

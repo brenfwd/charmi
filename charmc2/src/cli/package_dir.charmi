@@ -1,0 +1,120 @@
+// cli.package_dir: where the package around the current directory is.
+//
+// Exports, each imported by name (`import cli.package_dir.Roots`): `Roots`, `find_roots`, `open_root`.
+//
+// A command without a FILE works on the package around the current directory: the nearest
+// `charmi.toml` at or above it.  The workspace root is the nearest `charmi.toml` at or above that
+// one with a `[workspace]` table (the package itself when there is none): `target/`, `charmi.lock`
+// and `charmi.local.toml` live there.
+
+import project.load.join
+import project.workspace.Opened
+import project.workspace.open_workspace
+import source.anchor.Anchors
+import source.files.Files
+import source.fsloader.FsLoader
+import std.fs.Fs
+import std.fs.TempDir
+import std.mem
+import std.testing
+
+/// The nearest package directory and the workspace root around a directory; paths as `std` hands them
+/// (absolute when the start was).
+pub const Roots = linear struct {
+    /// The directory of the nearest `charmi.toml`.
+    pub nearest: List(u8),
+    /// The directory of the root of the workspace the package is in (the package's when it is alone).
+    pub root: List(u8),
+
+    /// Frees both paths.
+    pub fn deinit(self: Roots) void {
+        let Roots { nearest, root } = self
+        nearest.deinit()
+        root.deinit()
+    }
+}
+
+/// The roots around `start`, or None when no directory at or above it holds a `charmi.toml`.
+pub fn find_roots(fs: &Fs, alloc: Allocator, start: []u8) ?Roots {
+    let nearest = ancestor_with_manifest(alloc, fs, start)?
+    // the topmost manifest above the nearest that declares a workspace
+    var root_at = nearest
+    var at = nearest
+    while parent_of(at) is Some(up) {
+        let Some(found) = ancestor_with_manifest(alloc, fs, up) else { break }
+        at = found
+        if declares_workspace(fs, alloc, found) { root_at = found }
+    }
+    let own = List(u8).from_slice(alloc, nearest).ok()?
+    let Ok(root) = List(u8).from_slice(alloc, root_at) else {
+        own.deinit()
+        return None
+    }
+    Some(Roots { nearest: own, root })
+}
+
+// The nearest directory at or above `dir` that holds a `charmi.toml`.
+fn ancestor_with_manifest(alloc: Allocator, fs: &Fs, dir: []u8) ?[]u8 {
+    var at = dir
+    loop {
+        if holds_manifest(alloc, fs, at) { return Some(at) }
+        at = parent_of(at)?
+    }
+}
+
+fn holds_manifest(alloc: Allocator, fs: &Fs, dir: []u8) bool {
+    let Ok(path) = join(alloc, dir, "charmi.toml") else { return false }
+    defer path.deinit()
+    fs.exists(path.as_slice())
+}
+
+// Whether the manifest in `dir` has a `[workspace]` table (a manifest that does not parse has none).
+fn declares_workspace(fs: &Fs, alloc: Allocator, dir: []u8) bool {
+    var files = Files.init(alloc, Anchors.init(alloc))
+    defer files.deinit()
+    let Some(opened) = open_root(fs, alloc, &mut files, dir) else { return false }
+    defer opened.deinit()
+    opened.root.workspace.is_some()
+}
+
+/// The root manifest in `dir` and its members, read through `fs`; None when it is absent or unreadable.
+pub fn open_root(fs: &Fs, alloc: Allocator, files: &mut Files, dir: []u8) ?Opened {
+    let loader = FsLoader.init(fs)
+    match open_workspace(alloc, &loader, files, dir) {
+        Ok(Some(opened)) => Some(opened),
+        Ok(None) => None,
+        Err(_) => None,
+    }
+}
+
+// The directory above `dir`; None at the top (`/`, or a relative path with one part).
+fn parent_of(dir: []u8) ?[]u8 {
+    let slash = mem.last_index_of(u8, dir, b'/')?
+    if slash == 0 {
+        if dir.len > 1 { return Some(dir[0..1]) }
+        return None
+    }
+    Some(dir[0..slash])
+}
+
+test "the nearest manifest and the workspace root around a directory" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    defer let member = dir.join(alloc, "crates/a/src")?
+    env.fs().create_dir_all(member.as_slice())?
+    defer let root_toml = dir.join(alloc, "charmi.toml")?
+    env.fs().write_file(root_toml.as_slice(), "[workspace]\nmembers = [\"crates/a\"]\n")?
+    defer let a_dir = dir.join(alloc, "crates/a")?
+    defer let a_toml = dir.join(alloc, "crates/a/charmi.toml")?
+    env.fs().write_file(a_toml.as_slice(), "[package]\nname = \"a\"\n")?
+    let found = find_roots(env.fs(), alloc, member.as_slice())
+        ?? return Err(testing.fail("no roots"))
+    defer found.deinit()
+    testing.expect_eq([]u8, a_dir.as_slice(), found.nearest.as_slice())?
+    testing.expect_eq([]u8, dir.path(), found.root.as_slice())?
+    // a package outside any workspace is its own root
+    env.fs().remove_file(root_toml.as_slice())?
+    let alone = find_roots(env.fs(), alloc, member.as_slice())
+        ?? return Err(testing.fail("no roots"))
+    defer alone.deinit()
+    testing.expect_eq([]u8, a_dir.as_slice(), alone.root.as_slice())?
+}

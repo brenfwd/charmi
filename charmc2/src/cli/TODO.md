@@ -61,12 +61,29 @@ generated from the same structs.
 - `--output`, `-o`: the output of build and test (the executable), doc (the site's directory) and bindgen (the module).
 - `--check`: `fmt` writes nothing, prints a diff of each file that would change and exits 1.
 - `--fix`: `lint` applies the findings' fixes and writes the files back.
-- `--locked`, `--offline`, `--verify`, `--dry-run`, `--insecure-transports`: `charmi pkg` switches: change no lock,
+- `--locked`, `--offline`, `--verify`, `--dry-run`, `--insecure-transports`: dependency-command switches: change no lock,
   use only the cache, hash cached files again, write nothing, allow unencrypted git transports; `--dry-run` is also
   `cache clean`'s, which only reports what it would remove.
-- `--package-cache`, `--manifest-dir`: `charmi pkg` directories: the package cache, the directory of `charmi.toml`.
-- `--tag`, `--rev`, `--branch`: the reference `charmi pkg add` records for a git dependency.
+- `--package-cache`, `--manifest-dir`: dependency-command directories: the package cache, the directory of `charmi.toml`.
+- `--tag`, `--rev`, `--branch`: the reference `charmi add` records for a git dependency.
 - `--open`, `--private`, `--text`: `charmi doc` switches: show the page in a browser, include private items, write plain text.
 - `--target`, `--clang-arg`, `--allow`, `--block`, `--link`, `--pub`: `charmi bindgen`: the target triple, an extra
   clang argument (repeatable), the declarations to bind and never to bind (regular expressions, repeatable), the
   library of `@link`, `pub` declarations.
+- `--cache`: `clean` also empties the build cache.
+- `--remove`: `cache verify` deletes the damaged entries it finds.
+- `--json`: `query` writes a JSON array of package names.
+- `--off`: `dev NAME --off` stops patching NAME.
+- `--raw`: `man` prints the roff source.
+- `--lib`, `--name`: `init` makes a library, or names the package.
+
+## Rows left (command-line gap lane G2)
+
+- `charmi debug modules|test-modules|hir|cir|cir-lowered|llvm-raw`: the views need a compile session (`driver/build`);
+  they exit 70 today.  `tokens` and `ast` are written.
+- `charmi man`: `std` has no terminal test, so the page is rendered with `man -l` unless `--raw`; piping needs `--raw`.
+  It builds with `--emit-artifacts=DIR`, a flag lane G3 adds to `build`.
+- `--locked-toolchain` and the warning of a pin that is not the running compiler (`project.pin` decides, `charmi
+  toolchain show` prints it): the build does not call it yet.
+- `charmi dev` writes `charmi.local.toml`; `driver/build/pkg.charmi` (`collect_manifests`) does not read its `[patch]` yet.
+- `charmi query affected`: `--affected[=REV]` on build, check, run and test (`driver/test/TODO.md`) is not wired.

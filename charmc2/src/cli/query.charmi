@@ -1,0 +1,578 @@
+// cli.query: the command `charmi query members|deps|rdeps|why|affected [--json]`.
+//
+// Exports, each imported by name (`import cli.query.QueryCommand`): `QueryCommand`, `QueryVerb`, `run_query`,
+// `query_in`, `query_text`, `Graph`.
+//
+// The workspace's package graph (docs/tooling.md, "The other commands"): its nodes are the members, an
+// edge is a `[dependencies]` or `[dev-dependencies]` entry that names another member.  Every answer is
+// package names, one per line in member order (a JSON array of them with `--json`).
+// `deps [NAME]` and `rdeps NAME` are transitive; `why NAME` is the shortest chain from the current
+// package; `affected [REV]` the members with a changed file since REV (`HEAD` by default, per
+// `git diff`) and everything that depends on them.  Status 1 when nothing answers `why` or an
+// argument names no member.
+
+import cli.package_dir.find_roots
+import cli.package_dir.open_root
+import project.load.join
+import project.manifest.Manifest
+import project.workspace.Opened
+import project.workspace.open_workspace
+import source.anchor.Anchors
+import source.files.Files
+import source.memloader.MemLoader
+import std.cli
+import std.fs.TempDir
+import std.io
+import std.json
+import std.json.write.ListWriter
+import std.json.write.Writer
+import std.mem
+import std.process.Command
+import std.str
+import std.testing
+
+/// `charmi query`.
+@cli.arg("Print the workspace's package graph, one package per line")
+pub const QueryCommand = struct {
+    @cli.arg("Write a JSON array") pub json: bool,
+    @cli.arg(subcommand) pub verb: QueryVerb,
+}
+
+/// The questions.
+pub const QueryVerb = enum {
+    /// Every member.
+    Members,
+    Deps(QueryPackage),
+    Rdeps(QueryPackage),
+    Why(QueryPackage),
+    Affected(QueryRevision),
+}
+
+/// A package: the current one when omitted.
+@cli.arg("The members NAME needs (all levels): `deps [NAME]`; `rdeps`, `why` take NAME too")
+pub const QueryPackage = struct {
+    @cli.arg("The package (the one around the current directory by default)", positional)
+    pub name: ?[]u8,
+}
+
+/// A revision for `git diff`.
+@cli.arg("The members changed since REV and what depends on them")
+pub const QueryRevision = struct {
+    @cli.arg("The revision (HEAD by default)", positional) pub rev: ?[]u8,
+}
+
+const OK: u8 = 0
+const FAILED: u8 = 1
+
+/// The members of a workspace and who depends on whom: `edges[i]` are the members member `i` needs.
+pub const Graph = struct {
+    pub names: List([]u8),
+    pub dirs: List([]u8),
+    pub edges: List(List(usize)),
+
+    /// Frees the lists (the names and directories belong to the workspace).
+    pub fn deinit(self: Graph) void {
+        let Graph { names, dirs, edges } = self
+        names.deinit()
+        dirs.deinit()
+        let rest = for one in edges.drain() { one.deinit() }
+        rest.free_empty()
+    }
+
+    /// The graph of `opened`'s members.
+    pub fn from_workspace(alloc: Allocator, opened: &Opened) AllocError!Graph {
+        var graph = Graph {
+            names: List([]u8).init(alloc),
+            dirs: List([]u8).init(alloc),
+            edges: List(List(usize)).init(alloc),
+        }
+        errdefer graph.deinit()
+        for m in opened.workspace.list() {
+            graph.names.push(m.manifest.name())?
+            graph.dirs.push(opened.workspace.dir_of(m))?
+        }
+        for m in opened.workspace.list() {
+            var needs = List(usize).init(alloc)
+            errdefer needs.deinit()
+            collect_needs(&m.manifest, graph.names.as_slice(), &mut needs)?
+            graph.edges.push(needs)?
+        }
+        Ok(graph)
+    }
+
+    /// The member called `name` (`-` and `_` are one letter, as in a dependency's key).
+    pub fn find(self: &Graph, name: []u8) ?usize {
+        for (i, n) in self.names.as_slice().enumerate() { if same_name(n, name) { return Some(i) } }
+        None
+    }
+
+    /// The name of member `i`.
+    pub fn name_of(self: &Graph, i: usize) []u8 {
+        match self.names.get(i) {
+            Some(name) => *name,
+            None => "",
+        }
+    }
+
+    // The members member `i` needs.
+    fn needs_of(self: &Graph, i: usize) []usize {
+        match self.edges.get(i) {
+            Some(list) => list.as_slice(),
+            None => &[],
+        }
+    }
+
+    /// The members reachable from `from` along the edges (`forward`) or against them, `from` excluded,
+    /// in member order.
+    pub fn reach(self: &Graph, alloc: Allocator, from: usize, forward: bool) AllocError!List(
+        usize,
+    ) {
+        var seen = List(usize).init(alloc)
+        errdefer seen.deinit()
+        var work = List(usize).init(alloc)
+        defer work.deinit()
+        work.push(from)?
+        while work.pop() is Some(at) {
+            for next in 0..self.names.len() {
+                let step = if forward {
+                    contains(self.needs_of(at), next)
+                } else {
+                    contains(self.needs_of(next), at)
+                }
+                if step and next != from and not contains(seen.as_slice(), next) {
+                    seen.push(next)?
+                    work.push(next)?
+                }
+            }
+        }
+        seen.sort()?
+        Ok(seen)
+    }
+
+    /// The shortest chain of members from `from` to `to`, both included; empty when there is none.
+    pub fn chain(self: &Graph, alloc: Allocator, from: usize, to: usize) AllocError!List(usize) {
+        // breadth first: (member, index in `queue` of the member it was reached from)
+        var queue = List((usize, usize)).init(alloc)
+        defer queue.deinit()
+        queue.push((from, NONE))?
+        var backwards = List(usize).init(alloc)
+        defer backwards.deinit()
+        var cursor = self.search(&mut queue, to)?
+        while cursor is Some(i) {
+            let (node, parent) = *(queue.get(i) ?? break)
+            backwards.push(node)?
+            cursor = if parent == NONE { None } else { Some(parent) }
+        }
+        var path = List(usize).init(alloc)
+        errdefer path.deinit()
+        while backwards.pop() is Some(node) { path.push(node)? }
+        Ok(path)
+    }
+
+    // Grows `queue` (which holds the start) breadth first until it holds `to`; the index of `to` in it.
+    fn search(self: &Graph, queue: &mut List((usize, usize)), to: usize) AllocError!?usize {
+        var head: usize = 0
+        while head < queue.len() {
+            let (at, _) = *(queue.get(head) ?? break)
+            if at == to { return Ok(Some(head)) }
+            for next in self.needs_of(at) {
+                if not queued(queue.as_slice(), next) { queue.push((next, head))? }
+            }
+            head += 1
+        }
+        Ok(None)
+    }
+}
+
+// "No parent": the marker of the first member in `chain`.
+const NONE: usize = usize.MAX
+
+fn queued(queue: [](usize, usize), member: usize) bool {
+    for (node, _) in queue { if node == member { return true } }
+    false
+}
+
+fn contains(xs: []usize, x: usize) bool {
+    for y in xs { if y == x { return true } }
+    false
+}
+
+fn same_name(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    for (i, c) in a.enumerate() {
+        let d = b.get(i) ?? return false
+        if c != *d and not ((c == b'-' or c == b'_') and (*d == b'-' or *d == b'_')) {
+            return false
+        }
+    }
+    true
+}
+
+// The members `manifest`'s dependency tables name.
+fn collect_needs(manifest: &Manifest, names: [][]u8, out: &mut List(usize)) AllocError!void {
+    for list in [manifest.dependency_list(), manifest.dev_dependency_list()] {
+        for d in list {
+            for (i, n) in names.enumerate() {
+                if same_name(n, manifest.bytes(d.name)) and not contains(out.as_slice(), i) {
+                    out.push(i)?
+                }
+            }
+        }
+    }
+    Ok()
+}
+
+/// Runs `charmi query` from the current directory; the exit status.
+pub fn run_query(env: &Env, command: &QueryCommand) u8 {
+    let Ok(here) = env.current_dir(env.allocator()) else {
+        env.eprintln("error: cannot read the current directory")
+        return FAILED
+    }
+    defer here.deinit()
+    query_in(env, here.as_slice(), command)
+}
+
+/// `charmi query` run from the directory `start`.
+pub fn query_in(env: &Env, start: []u8, command: &QueryCommand) u8 {
+    var text = List(u8).init(env.allocator())
+    defer text.deinit()
+    let status = query_text(env, start, command, &mut text)
+    if status == OK { env.print("{}", text.as_slice()) }
+    status
+}
+
+/// The answer of `charmi query` run from `start`, appended to `out`; the exit status.
+pub fn query_text(env: &Env, start: []u8, command: &QueryCommand, out: &mut List(u8)) u8 {
+    let alloc = env.allocator()
+    let Some(roots) = find_roots(env.fs(), alloc, start) else {
+        env.eprintln(
+            "error: `charmi query` works on a package, and there is no charmi.toml here or above",
+        )
+        return FAILED
+    }
+    defer roots.deinit()
+    var files = Files.init(alloc, Anchors.init(alloc))
+    defer files.deinit()
+    let Some(opened) = open_root(env.fs(), alloc, &mut files, roots.root.as_slice()) else {
+        env.eprintln("error: cannot read the workspace in `{}`", roots.root.as_slice())
+        return FAILED
+    }
+    defer opened.deinit()
+    let Ok(graph) = Graph.from_workspace(alloc, &opened) else { return FAILED }
+    defer graph.deinit()
+    let Some(chosen) = answer(
+        env,
+        &graph,
+        roots.root.as_slice(),
+        roots.nearest.as_slice(),
+        &command.verb,
+    ) else {
+        return FAILED
+    }
+    defer chosen.deinit()
+    if render(&graph, chosen.as_slice(), command.json, out).is_err() { return FAILED }
+    OK
+}
+
+// The members `verb` selects, in the order to print them; None, after saying why on standard error.
+fn answer(env: &Env, graph: &Graph, root: []u8, here: []u8, verb: &QueryVerb) ?List(usize) {
+    let alloc = env.allocator()
+    match *verb {
+        .Members => {
+            var all = List(usize).init(alloc)
+            for i in 0..graph.names.len() {
+                if all.push(i).is_err() {
+                    all.deinit()
+                    return None
+                }
+            }
+            Some(all)
+        },
+        .Deps(p) => graph.reach(alloc, subject(env, graph, root, here, p.name)?, true).ok(),
+        .Rdeps(p) => graph.reach(alloc, subject(env, graph, root, here, p.name)?, false).ok(),
+        .Why(p) => why(env, graph, root, here, p.name),
+        .Affected(r) => affected(env, graph, root, r.rev ?? "HEAD"),
+    }
+}
+
+// The chain from the current package to `target`.
+fn why(env: &Env, graph: &Graph, root: []u8, here: []u8, target: ?[]u8) ?List(usize) {
+    let Some(name) = target else {
+        env.eprintln("error: `why` needs the package to explain")
+        return None
+    }
+    let Some(to) = graph.find(name) else { return unknown(env, name) }
+    let from = subject(env, graph, root, here, None)?
+    let chain = graph.chain(env.allocator(), from, to).ok()?
+    if chain.len() == 0 {
+        env.eprintln("error: `{}` does not depend on `{}`", graph.name_of(from), name)
+        chain.deinit()
+        return None
+    }
+    Some(chain)
+}
+
+// The member `name` names, or the one in the directory `here`.
+fn subject(env: &Env, graph: &Graph, root: []u8, here: []u8, name: ?[]u8) ?usize {
+    if name is Some(n) {
+        if graph.find(n) is Some(found) { return Some(found) }
+        env.eprintln("error: `{}` is not a member of this workspace", n)
+        return None
+    }
+    for (i, dir) in graph.dirs.as_slice().enumerate() {
+        let path = join(env.allocator(), root, dir).ok()?
+        defer path.deinit()
+        if path.as_slice() == here { return Some(i) }
+    }
+    env.eprintln("error: the current directory is not a member; name one")
+    None
+}
+
+fn unknown(env: &Env, name: []u8) ?List(usize) {
+    env.eprintln("error: `{}` is not a member of this workspace", name)
+    None
+}
+
+// The members with a file changed since `rev`, and those depending on them, in member order.
+fn affected(env: &Env, graph: &Graph, root: []u8, rev: []u8) ?List(usize) {
+    if mem.starts_with(rev, "-") {
+        env.eprintln("error: `{}` is not a revision", rev)
+        return None
+    }
+    let alloc = env.allocator()
+    var command = Command.init(&["git", "-C", root, "diff", "--name-only", "--relative", rev, "--"])
+    let done = env.spawner().output(alloc, &command).ok()?
+    defer done.deinit()
+    if not done.status.success() {
+        env.eprintln("error: `git diff {}` failed in `{}`", rev, root)
+        return None
+    }
+    var all = List(usize).init(alloc)
+    for line in str.split(done.stdout.as_slice(), b'\n') {
+        let Some(member) = member_of(graph, line) else { continue }
+        if not extend_with_users(graph, &mut all, member) {
+            all.deinit()
+            return None
+        }
+    }
+    if all.sort().is_err() {
+        all.deinit()
+        return None
+    }
+    Some(all)
+}
+
+// Adds `member` and the members that depend on it to `all`, once each; false without memory.
+fn extend_with_users(graph: &Graph, all: &mut List(usize), member: usize) bool {
+    let Ok(users) = graph.reach(all.alloc, member, false) else { return false }
+    defer users.deinit()
+    if not contains(all.as_slice(), member) and all.push(member).is_err() { return false }
+    for user in users.as_slice() {
+        if not contains(all.as_slice(), user) and all.push(user).is_err() { return false }
+    }
+    true
+}
+
+// The member whose directory holds the root-relative `file` (the deepest, `.` last).
+fn member_of(graph: &Graph, file: []u8) ?usize {
+    var best: ?usize = None
+    var best_len: usize = 0
+    for (i, dir) in graph.dirs.as_slice().enumerate() {
+        let whole = dir == "."
+        let inside = whole or
+            (mem.starts_with(file, dir) and file.len > dir.len and file[dir.len] == b'/')
+        let weight = if whole { 0 } else { dir.len }
+        if inside and (best is None or weight >= best_len) {
+            best = Some(i)
+            best_len = weight
+        }
+    }
+    best
+}
+
+// Writes the names of `chosen` to `out`, one per line or as a JSON array.
+fn render(graph: &Graph, chosen: []usize, as_json: bool, out: &mut List(u8)) !void {
+    if as_json {
+        var buffer = ListWriter.init(out.alloc)
+        defer buffer.deinit()
+        var names = List([]u8).init(out.alloc)
+        defer names.deinit()
+        for i in chosen { names.push(graph.name_of(i))? }
+        var w = Writer.init(dyn io.Writer(&mut buffer), json.Pretty.compact())
+        json.encode([][]u8, &names.as_slice(), &mut w)?
+        w.finish()?
+        out.extend_from_slice(buffer.bytes())?
+        out.push(b'\n')?
+        return Ok()
+    }
+    for i in chosen {
+        out.extend_from_slice(graph.name_of(i))?
+        out.push(b'\n')?
+    }
+    Ok()
+}
+
+test "query takes a question, and --json" (alloc: Allocator) {
+    defer let members = cli.expect_parsed(QueryCommand, alloc, &["query", "--json", "members"])?
+    testing.expect(members.get().json and members.get().verb is .Members)?
+    defer let deps = cli.expect_parsed(QueryCommand, alloc, &["query", "deps"])?
+    testing.expect(deps.get().verb is .Deps(QueryPackage { name: None }))?
+    defer let rdeps = cli.expect_parsed(QueryCommand, alloc, &["query", "rdeps", "util"])?
+    testing.expect(rdeps.get().verb is .Rdeps(QueryPackage { name: Some("util") }))?
+    defer let affected = cli.expect_parsed(QueryCommand, alloc, &["query", "affected", "main"])?
+    testing.expect(affected.get().verb is .Affected(QueryRevision { rev: Some("main") }))?
+    cli.expect_refused(QueryCommand, alloc, &["query"], .MissingCommand)?
+    cli.expect_refused(QueryCommand, alloc, &["query", "path"], .UnknownCommand)?
+    cli.expect_refused(QueryCommand, alloc, &["query", "members", "x"], .Unexpected)?
+}
+
+// Runs `git ARGS` in `dir`; the test fails when it does.
+fn git(env: &Env, dir: []u8, args: [][]u8) !void {
+    var argv = List([]u8).init(env.allocator())
+    defer argv.deinit()
+    argv.push("git")?
+    argv.extend_from_slice(args)?
+    var command = Command.init(argv.as_slice())
+    command.cwd = Some(dir)
+    command.stdout = .Null
+    command.stderr = .Null
+    let status = env.spawner().status(env.allocator(), &command)?
+    testing.expect(status.success())?
+}
+
+// A workspace app -> lib -> util, tool -> util, alone.
+fn open_sample(alloc: Allocator, disk: &mut MemLoader, files: &mut Files) !Opened {
+    disk.put("/w/charmi.toml", "[workspace]\nmembers = [\"crates/*\"]\n")?
+    disk.put(
+        "/w/crates/app/charmi.toml",
+        "[package]\nname = \"app\"\n[dependencies]\nlib = { path = \"../lib\" }\n",
+    )?
+    disk.put(
+        "/w/crates/lib/charmi.toml",
+        "[package]\nname = \"lib\"\n[dependencies]\nutil = { path = \"../util\" }\n",
+    )?
+    disk.put("/w/crates/util/charmi.toml", "[package]\nname = \"util\"\n")?
+    disk.put(
+        "/w/crates/tool/charmi.toml",
+        "[package]\nname = \"tool\"\n[dev-dependencies]\nutil = { path = \"../util\" }\n",
+    )?
+    disk.put("/w/crates/alone/charmi.toml", "[package]\nname = \"alone\"\n")?
+    Ok(open_workspace(alloc, disk, files, "/w")? ?? return Err(testing.fail("no root")))
+}
+
+// The names of `seen`, space separated.
+fn names_of(graph: &Graph, seen: []usize, out: &mut List(u8)) !void {
+    for i in seen {
+        out.extend_from_slice(graph.name_of(i))?
+        out.push(b' ')?
+    }
+    Ok()
+}
+
+test "deps and rdeps are transitive and keep to the members" (alloc: Allocator) {
+    var disk = MemLoader.init(alloc)
+    defer disk.deinit()
+    var files = Files.init(alloc, Anchors.init(alloc))
+    defer files.deinit()
+    let opened = open_sample(alloc, &mut disk, &mut files)?
+    defer opened.deinit()
+    defer let graph = Graph.from_workspace(alloc, &opened)?
+    let app = graph.find("app") ?? return Err(testing.fail("app"))
+    let util = graph.find("util") ?? return Err(testing.fail("util"))
+    defer let down = graph.reach(alloc, app, true)?
+    defer var text = List(u8).init(alloc)
+    names_of(&graph, down.as_slice(), &mut text)?
+    testing.expect_eq([]u8, "lib util ", text.as_slice())?
+    defer let up = graph.reach(alloc, util, false)?
+    defer var users = List(u8).init(alloc)
+    names_of(&graph, up.as_slice(), &mut users)?
+    testing.expect_eq([]u8, "app lib tool ", users.as_slice())?
+}
+
+test "why is the shortest chain, empty when nothing connects" (alloc: Allocator) {
+    var disk = MemLoader.init(alloc)
+    defer disk.deinit()
+    var files = Files.init(alloc, Anchors.init(alloc))
+    defer files.deinit()
+    let opened = open_sample(alloc, &mut disk, &mut files)?
+    defer opened.deinit()
+    defer let graph = Graph.from_workspace(alloc, &opened)?
+    let app = graph.find("app") ?? return Err(testing.fail("app"))
+    let util = graph.find("util") ?? return Err(testing.fail("util"))
+    let alone = graph.find("alone") ?? return Err(testing.fail("alone"))
+    defer let chain = graph.chain(alloc, app, util)?
+    testing.expect_eq(3usize, chain.len())?
+    let middle = *(chain.get(1) ?? return Err(testing.fail("short chain")))
+    testing.expect_eq([]u8, "lib", graph.name_of(middle))?
+    defer let none = graph.chain(alloc, app, alone)?
+    testing.expect_eq(0usize, none.len())?
+}
+
+test "a changed file belongs to the deepest member holding it" (alloc: Allocator) {
+    var disk = MemLoader.init(alloc)
+    defer disk.deinit()
+    var files = Files.init(alloc, Anchors.init(alloc))
+    defer files.deinit()
+    let opened = open_sample(alloc, &mut disk, &mut files)?
+    defer opened.deinit()
+    defer let graph = Graph.from_workspace(alloc, &opened)?
+    let util = graph.find("util") ?? return Err(testing.fail("util"))
+    testing.expect_eq(Some(util), member_of(&graph, "crates/util/src/main.charmi"))?
+    testing.expect(member_of(&graph, "README.md") is None)?
+    testing.expect(member_of(&graph, "crates/utility/x") is None)?
+}
+
+test "query on a real workspace names its members, and affected follows git" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    defer let util = dir.join(alloc, "util")?
+    env.fs().create_dir_all(util.as_slice())?
+    defer let app = dir.join(alloc, "app")?
+    env.fs().create_dir_all(app.as_slice())?
+    defer let root = dir.join(alloc, "charmi.toml")?
+    env.fs().write_file(root.as_slice(), "[workspace]\nmembers = [\"app\", \"util\"]\n")?
+    defer let app_toml = dir.join(alloc, "app/charmi.toml")?
+    env
+        .fs()
+        .write_file(
+            app_toml.as_slice(),
+            "[package]\nname = \"app\"\n[dependencies]\nutil = { path = \"../util\" }\n",
+        )?
+    defer let util_toml = dir.join(alloc, "util/charmi.toml")?
+    env.fs().write_file(util_toml.as_slice(), "[package]\nname = \"util\"\n")?
+    defer var out = List(u8).init(alloc)
+    let members = QueryCommand { json: true, verb: QueryVerb.Members }
+    testing.expect_eq(OK, query_text(env, app.as_slice(), &members, &mut out))?
+    testing.expect_eq([]u8, "[\"app\",\"util\"]\n", out.as_slice())?
+    out.clear()
+    let deps = QueryCommand { json: false, verb: QueryVerb.Deps(QueryPackage { name: None }) }
+    testing.expect_eq(OK, query_text(env, app.as_slice(), &deps, &mut out))?
+    testing.expect_eq([]u8, "util\n", out.as_slice())?
+    out.clear()
+    let why = QueryCommand { json: false, verb: QueryVerb.Why(QueryPackage { name: Some("util") }) }
+    testing.expect_eq(OK, query_text(env, app.as_slice(), &why, &mut out))?
+    testing.expect_eq([]u8, "app\nutil\n", out.as_slice())?
+    // after a commit, a change in util reaches app through the edge
+    git(env, dir.path(), &["init", "-q"])?
+    git(env, dir.path(), &["add", "-A"])?
+    git(env, dir.path(), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"])?
+    let clean = QueryCommand { json: false, verb: QueryVerb.Affected(QueryRevision { rev: None }) }
+    out.clear()
+    testing.expect_eq(OK, query_text(env, app.as_slice(), &clean, &mut out))?
+    testing.expect_eq([]u8, "", out.as_slice())?
+    env.fs().write_file(util_toml.as_slice(), "[package]\nname = \"util\"\nversion = \"0.2.0\"\n")?
+    testing.expect_eq(OK, query_text(env, app.as_slice(), &clean, &mut out))?
+    testing.expect_eq([]u8, "app\nutil\n", out.as_slice())?
+    let nope = QueryCommand {
+        json: false,
+        verb: QueryVerb.Rdeps(QueryPackage { name: Some("nope") })
+    }
+    testing.expect_eq(FAILED, query_in(env, app.as_slice(), &nope))?
+    let bad_rev = QueryCommand {
+        json: false,
+        verb: QueryVerb.Affected(QueryRevision { rev: Some("--output=x") })
+    }
+    testing.expect_eq(FAILED, query_in(env, app.as_slice(), &bad_rev))?
+}

@@ -1,6 +1,6 @@
 # driver/pkg/: obtaining packages
 
-Layer 8.  Depends on: `base`, `source`, `diag`, `project`, `jobs`.  Behaviour: `docs/tooling.md` (`charmi pkg`),
+Layer 8.  Depends on: `base`, `source`, `diag`, `project`, `jobs`.  Behaviour: `docs/tooling.md` (`charmi fetch`, `add`, ...),
 section 7.6 of the specification.
 
 Done: git fetch through bare mirrors into the package cache (verified before anything is written), the lock

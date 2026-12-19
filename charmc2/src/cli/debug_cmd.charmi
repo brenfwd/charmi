@@ -1,0 +1,198 @@
+// cli.debug_cmd: the command `charmi debug WHAT [FILE...]`.
+//
+// Exports, each imported by name (`import cli.debug_cmd.DebugCommand`): `DebugCommand`, `DebugView`, `run_debug`,
+// `dump_tokens`, `dump_source`.
+//
+// The compiler's internal views of a file (docs/tooling.md, "The other commands"): `tokens` (one line per
+// token: `START..END KIND "TEXT"`, ending with the end of file) and `ast` (the lossless syntax tree dump,
+// `syntax.dump`), each for every FILE.  `modules`, `test-modules`, `hir`, `cir`, `cir-lowered` and
+// `llvm-raw` need a compile session and are not written yet: they say so and exit 70, the status of
+// a stage that is not written (`cli/TODO.md`, "debug").
+
+import base.stop.Stop
+import source.anchor.Anchors
+import source.files.Files
+import std.cli
+import std.mem
+import std.testing
+import syntax.dump.parse_standalone
+import syntax.dump.write_dump
+import syntax.lexer.scan
+import syntax.token.TokenKind
+import syntax.tree.Syntax
+
+/// `charmi debug`.
+@cli.arg("Print an internal view of the compiler: tokens, ast, modules, hir, cir, ...")
+pub const DebugCommand = struct {
+    @cli.arg(subcommand) pub view: DebugView,
+}
+
+/// The views.
+pub const DebugView = enum {
+    Tokens(DebugFiles),
+    Ast(DebugFiles),
+    Modules(DebugFiles),
+    TestModules(DebugFiles),
+    Hir(DebugFiles),
+    Cir(DebugFiles),
+    CirLowered(DebugFiles),
+    LlvmRaw(DebugFiles),
+}
+
+/// The files a view is of.
+@cli.arg("Print the view for each FILE (the package's sources by default)")
+pub const DebugFiles = struct {
+    @cli.arg("The source files", positional) pub files: [][]u8,
+}
+
+const OK: u8 = 0
+const FAILED: u8 = 1
+/// The status of a stage that is not written (`driver.build.build`).
+const NOT_IMPLEMENTED: u8 = 70
+
+/// Runs `charmi debug`; the exit status.
+pub fn run_debug(env: &Env, command: &DebugCommand) u8 {
+    match command.view {
+        .Tokens(f) => each_file(env, f.files, dump_tokens),
+        .Ast(f) => each_file(env, f.files, dump_source),
+        .Modules(_) => unwritten(env, "modules"),
+        .TestModules(_) => unwritten(env, "test-modules"),
+        .Hir(_) => unwritten(env, "hir"),
+        .Cir(_) => unwritten(env, "cir"),
+        .CirLowered(_) => unwritten(env, "cir-lowered"),
+        .LlvmRaw(_) => unwritten(env, "llvm-raw"),
+    }
+}
+
+fn unwritten(env: &Env, view: []u8) u8 {
+    env.eprintln("charmi debug {}: not implemented yet", view)
+    NOT_IMPLEMENTED
+}
+
+// Prints `view` of each of `paths` (one is needed); the worst status.
+fn each_file(env: &Env, paths: [][]u8, view: fn(Allocator, []u8, []u8) Stop!List(u8)) u8 {
+    if paths.len == 0 {
+        env.eprintln("error: name the files to print")
+        return FAILED
+    }
+    let alloc = env.allocator()
+    var status = OK
+    for path in paths {
+        let Ok(bytes) = env.fs().read_file(alloc, path) else {
+            env.eprintln("error: cannot read `{}`", path)
+            status = FAILED
+            continue
+        }
+        defer bytes.deinit()
+        let Ok(out) = view(alloc, path, bytes.as_slice()) else {
+            env.eprintln("error: failed to print the view of `{}`", path)
+            status = FAILED
+            continue
+        }
+        defer out.deinit()
+        env.print("{}", out.as_slice())
+    }
+    status
+}
+
+/// The lossless syntax tree dump of `source`, read from `path`.
+pub fn dump_source(alloc: Allocator, path: []u8, source: []u8) Stop!List(u8) {
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    let file = files.add(path, source)?
+    let (tree, _) = parse_standalone(alloc, &files, file)?
+    defer tree.deinit()
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    if write_dump(Syntax.from(&tree, &files), &mut out).is_err() { return Err(Stop.OutOfMemory) }
+    Ok(out)
+}
+
+/// The tokens of `source`, one line each: `START..END KIND "TEXT"`; the text's line breaks and quotes
+/// are escaped.  `path` is not read (the tokens do not depend on it).
+pub fn dump_tokens(alloc: Allocator, path: []u8, source: []u8) Stop!List(u8) {
+    _ = path
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var from: u32 = 0
+    var after_dot = false
+    loop {
+        let token = scan(source, from, after_dot)
+        push_line(&mut out, token.kind, token.start, token.end, source)?
+        if token.kind == TokenKind.Eof { break }
+        after_dot = token.kind == TokenKind.Dot
+        from = token.end
+    }
+    Ok(out)
+}
+
+fn push_line(
+    out: &mut List(u8),
+    kind: TokenKind,
+    start: u32,
+    end: u32,
+    source: []u8,
+) AllocError!void {
+    push_number(out, start)?
+    out.extend_from_slice("..")?
+    push_number(out, end)?
+    out.push(b' ')?
+    out.extend_from_slice(kind.fixed_text() ?? kind.noun())?
+    out.extend_from_slice(" \"")?
+    for c in source.slice(start as usize, end as usize) ?? "" {
+        match c {
+            b'\n' => out.extend_from_slice("\\n")?,
+            b'"' => out.extend_from_slice("\\\"")?,
+            b'\\' => out.extend_from_slice("\\\\")?,
+            _ => out.push(c)?,
+        }
+    }
+    out.extend_from_slice("\"\n")
+}
+
+fn push_number(out: &mut List(u8), n: u32) AllocError!void {
+    var digits = [0u8] ** 10
+    var at = digits.len
+    var rest = n
+    loop {
+        at -= 1
+        digits[at] = b'0' + (rest % 10).truncate(u8)
+        rest /= 10
+        if rest == 0 { break }
+    }
+    out.extend_from_slice(digits.slice(at, digits.len) ?? "")
+}
+
+test "debug takes a view and files, and every view of the docs" (alloc: Allocator) {
+    defer let tokens = cli.expect_parsed(DebugCommand, alloc, &[
+        "debug",
+        "tokens",
+        "a.charmi",
+        "b.charmi",
+    ])?
+    testing.expect(tokens.get().view is .Tokens(DebugFiles { files: _ }))?
+    for view in ["ast", "modules", "test-modules", "hir", "cir", "cir-lowered", "llvm-raw"] {
+        let parsed = cli.expect_parsed(DebugCommand, alloc, &["debug", view])?
+        parsed.deinit()
+    }
+    cli.expect_refused(DebugCommand, alloc, &["debug"], .MissingCommand)?
+    cli.expect_refused(DebugCommand, alloc, &["debug", "types"], .UnknownCommand)?
+}
+
+test "tokens print their span, kind and escaped text, ending with the end of file" (
+    alloc: Allocator,
+) {
+    let dumped = dump_tokens(alloc, "a.charmi", "fn a() { \"x\\n\" } // c\n")?
+    defer dumped.deinit()
+    testing.expect_eq(
+        []u8,
+        "0..2 fn \"fn\"\n3..4 identifier \"a\"\n4..5 ( \"(\"\n5..6 ) \")\"\n7..8 { \"{\"\n9..14 string \"\\\"x\\\\n\\\"\"\n15..16 } \"}\"\n24..24 end of file \"\"\n",
+        dumped.as_slice(),
+    )?
+}
+
+test "dump_source prints the lossless syntax dump" (alloc: Allocator) {
+    let dumped = dump_source(alloc, "a.charmi", "fn add(a: i32) i32 { a + 1 }\n")?
+    defer dumped.deinit()
+    testing.expect(mem.index_of_slice(u8, dumped.as_slice(), "Fn \"fn\" \"add\"") is Some(_))?
+    testing.expect(mem.index_of_slice(u8, dumped.as_slice(), "Binary . \"+\" .") is Some(_))?
+}

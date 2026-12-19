@@ -1,0 +1,183 @@
+// cli.man: the command `charmi man [CMD] [--raw]`.
+//
+// Exports, each imported by name (`import cli.man.ManCommand`): `ManCommand`, `run_man`, `page_in`.
+//
+// Builds the package with `charmi build --emit-artifacts=DIR` (a directory under `target/`), takes the man
+// page the program emitted (`std.cli.parse` in `main` emits `share/man/man1/NAME.1`; a command's own page
+// is `NAME-CMD.1` when the program emits one, else the program's) and shows it with `man -l`; `--raw`
+// prints the roff source instead.  A program that emits no page is told how to get one.
+// `std` has no terminal test yet, so output that is not a terminal needs `--raw` (`cli/TODO.md`, "man").
+
+import cli.package_dir.find_roots
+import cli.package_dir.open_root
+import project.load.join
+import source.anchor.Anchors
+import source.files.Files
+import std.cli
+import std.fs.TempDir
+import std.process.Command
+import std.testing
+
+/// What `charmi man` was asked to show.
+@cli.arg("Show the man page the program generated (it is built with --emit-artifacts)")
+pub const ManCommand = struct {
+    @cli.arg("Print the roff source instead of rendering it") pub raw: bool,
+    @cli.arg("A command of the program (its page, when it has one)", positional) pub cmd: ?[]u8,
+}
+
+const OK: u8 = 0
+const FAILED: u8 = 1
+/// Where the page is built, below the workspace root.
+const ARTIFACTS: []u8 = "target/man-artifacts"
+const PAGES: []u8 = "share/man/man1"
+
+/// Runs `charmi man` from the current directory; the exit status.
+pub fn run_man(env: &Env, command: &ManCommand) u8 {
+    let alloc = env.allocator()
+    let Ok(here) = env.current_dir(alloc) else {
+        env.eprintln("error: cannot read the current directory")
+        return FAILED
+    }
+    defer here.deinit()
+    let Some(roots) = find_roots(env.fs(), alloc, here.as_slice()) else {
+        env.eprintln(
+            "error: `charmi man` works on a package, and there is no charmi.toml here or above",
+        )
+        return FAILED
+    }
+    defer roots.deinit()
+    let Ok(dir) = join(alloc, roots.root.as_slice(), ARTIFACTS) else { return FAILED }
+    defer dir.deinit()
+    if not build_artifacts(env, roots.nearest.as_slice(), dir.as_slice()) { return FAILED }
+    let Some(name) = package_name(env, roots.nearest.as_slice()) else { return FAILED }
+    defer name.deinit()
+    let Some(page) = page_in(env, dir.as_slice(), name.as_slice(), command.cmd) else {
+        env.eprintln("error: `{}` emitted no man page", name.as_slice())
+        env.eprintln(
+            "help: call `cli.parse(Args)` in `main`: std.cli emits the page when built with --emit-artifacts",
+        )
+        return FAILED
+    }
+    defer page.deinit()
+    show(env, page.as_slice(), command.raw)
+}
+
+// Builds the package at `package_dir` with its artifacts written to `dir`; false when the build failed.
+fn build_artifacts(env: &Env, package_dir: []u8, dir: []u8) bool {
+    let alloc = env.allocator()
+    let Ok(exe) = env.current_exe(alloc) else {
+        env.eprintln("error: cannot find the running compiler")
+        return false
+    }
+    defer exe.deinit()
+    var flag = List(u8).init(alloc)
+    defer flag.deinit()
+    if flag.extend_from_slice("--emit-artifacts=").is_err() or
+        flag.extend_from_slice(dir).is_err() {
+        return false
+    }
+    var command = Command.init(&[exe.as_slice(), "build", flag.as_slice()])
+    command.cwd = Some(package_dir)
+    let Ok(status) = env.spawner().status(alloc, &command) else {
+        env.eprintln("error: cannot run `{} build`", exe.as_slice())
+        return false
+    }
+    status.success()
+}
+
+// The package name of the manifest in `package_dir`.
+fn package_name(env: &Env, package_dir: []u8) ?List(u8) {
+    let alloc = env.allocator()
+    var files = Files.init(alloc, Anchors.init(alloc))
+    defer files.deinit()
+    let Some(opened) = open_root(env.fs(), alloc, &mut files, package_dir) else {
+        env.eprintln("error: cannot read the manifest in `{}`", package_dir)
+        return None
+    }
+    defer opened.deinit()
+    List(u8).from_slice(alloc, opened.root.name()).ok()
+}
+
+/// The path of the page of the program `name` (or of its command `cmd`) below the artifacts directory
+/// `dir`; None when the program emitted none.
+pub fn page_in(env: &Env, dir: []u8, name: []u8, cmd: ?[]u8) ?List(u8) {
+    if cmd is Some(c) {
+        if page_path(env, dir, name, Some(c)) is Some(own) { return Some(own) }
+    }
+    page_path(env, dir, name, None)
+}
+
+// `dir/share/man/man1/NAME[-CMD].1` when it exists.
+fn page_path(env: &Env, dir: []u8, name: []u8, cmd: ?[]u8) ?List(u8) {
+    let alloc = env.allocator()
+    var file = List(u8).from_slice(alloc, PAGES).ok()?
+    defer file.deinit()
+    file.push(b'/').ok()?
+    file.extend_from_slice(name).ok()?
+    if cmd is Some(c) {
+        file.push(b'-').ok()?
+        file.extend_from_slice(c).ok()?
+    }
+    file.extend_from_slice(".1").ok()?
+    let path = join(alloc, dir, file.as_slice()).ok()?
+    if env.fs().exists(path.as_slice()) { return Some(path) }
+    path.deinit()
+    None
+}
+
+// Prints the page's roff source, or renders it with `man -l`; the exit status.
+fn show(env: &Env, page: []u8, raw: bool) u8 {
+    let alloc = env.allocator()
+    if raw {
+        let Ok(bytes) = env.fs().read_file(alloc, page) else {
+            env.eprintln("error: cannot read `{}`", page)
+            return FAILED
+        }
+        defer bytes.deinit()
+        env.print("{}", bytes.as_slice())
+        return OK
+    }
+    var command = Command.init(&["man", "-l", page])
+    let Ok(status) = env.spawner().status(alloc, &command) else {
+        env.eprintln("error: cannot run `man`; `charmi man --raw` prints the roff source")
+        return FAILED
+    }
+    if status.success() { OK } else { FAILED }
+}
+
+// Whether `page_in` finds a page.
+fn has_page(env: &Env, dir: []u8, name: []u8, cmd: ?[]u8) bool {
+    match page_in(env, dir, name, cmd) {
+        Some(page) => {
+            page.deinit()
+            true
+        },
+        None => false,
+    }
+}
+
+test "man takes --raw and one command" (alloc: Allocator) {
+    defer let both = cli.expect_parsed(ManCommand, alloc, &["man", "--raw", "build"])?
+    testing.expect(both.get().raw and both.get().cmd == Some("build"))?
+    cli.expect_refused(ManCommand, alloc, &["man", "a", "b"], .Unexpected)?
+}
+
+test "a command's page is taken when there is one, else the program's; none is None" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    defer let pages = dir.join(alloc, "share/man/man1")?
+    env.fs().create_dir_all(pages.as_slice())?
+    testing.expect(not has_page(env, dir.path(), "app", None))?
+    defer let main_page = dir.join(alloc, "share/man/man1/app.1")?
+    env.fs().write_file(main_page.as_slice(), ".TH APP 1\n")?
+    defer let found = page_in(env, dir.path(), "app", Some("build"))
+        ?? return Err(testing.fail("no page"))
+    testing.expect_eq([]u8, main_page.as_slice(), found.as_slice())?
+    defer let own_page = dir.join(alloc, "share/man/man1/app-build.1")?
+    env.fs().write_file(own_page.as_slice(), ".TH APP-BUILD 1\n")?
+    defer let own = page_in(env, dir.path(), "app", Some("build"))
+        ?? return Err(testing.fail("no page"))
+    testing.expect_eq([]u8, own_page.as_slice(), own.as_slice())?
+}

@@ -1,0 +1,210 @@
+// cli.init: the command `charmi init [--lib] [--name NAME] [DIR]`.
+//
+// Exports, each imported by name (`import cli.init.InitCommand`): `InitCommand`, `run_init`, `init_in`.
+//
+// Makes a package in an existing directory (docs/getting-started.md, section 3): `charmi.toml` with the
+// file-length and `unsafe` checks on, `src/main.charmi` (or `src/NAME.charmi` with `--lib`) and a
+// `.gitignore` holding `/target/`.  A directory that already has a `charmi.toml` is refused; a file that
+// exists is kept, never overwritten.  The package is named after the directory unless `--name` says.
+
+import project.load.join
+import std.ascii
+import std.cli
+import std.fs.TempDir
+import std.mem
+import std.testing
+
+/// What `charmi init` was asked to do.
+@cli.arg("Make a package in an existing directory")
+pub const InitCommand = struct {
+    @cli.arg("A library: src/NAME.charmi instead of src/main.charmi") pub lib: bool,
+    @cli.arg("The package's name (the directory's name by default)", value_name = "NAME")
+    pub name: ?[]u8,
+    @cli.arg("The directory (. by default)", positional) pub dir: ?[]u8,
+}
+
+const OK: u8 = 0
+const FAILED: u8 = 1
+
+const PROGRAM: []u8 =
+    "// `charmi run` builds and runs this program; `charmi test` runs its tests.\n\nimport std.testing\n\npub fn main(env: &Env) !void {\n    env.stdout().print(greeting())\n}\n\nfn greeting() []u8 { \"Hello, world!\\n\" }\n\ntest \"greeting\" {\n    testing.expect_eq([]u8, \"Hello, world!\\n\", greeting())?\n}\n"
+const LIBRARY: []u8 =
+    "// The library's items; importers write `import NAME`.\n\nimport std.testing\n\n/// Adds two numbers.\npub fn add(a: i64, b: i64) i64 { a + b }\n\ntest \"add\" {\n    testing.expect_eq(i64, 5, add(2, 3))?\n}\n"
+const GITIGNORE: []u8 = "/target/\n"
+
+/// Runs `charmi init` from the current directory; the exit status.
+pub fn run_init(env: &Env, command: &InitCommand) u8 {
+    let alloc = env.allocator()
+    let Ok(here) = env.current_dir(alloc) else {
+        env.eprintln("error: cannot read the current directory")
+        return FAILED
+    }
+    defer here.deinit()
+    let dir = command.dir ?? here.as_slice()
+    let Ok(path) = join(alloc, here.as_slice(), dir) else { return FAILED }
+    defer path.deinit()
+    init_in(env, path.as_slice(), command)
+}
+
+/// `charmi init` run on the directory `dir`.
+pub fn init_in(env: &Env, dir: []u8, command: &InitCommand) u8 {
+    let alloc = env.allocator()
+    let name = command.name ?? basename(dir)
+    if not is_package_name(name) {
+        env.eprintln(
+            "error: `{}` is not a package name: use letters, digits, `_` and `-`, starting with a letter",
+            name,
+        )
+        env.eprintln("help: name it with `charmi init --name NAME`")
+        return FAILED
+    }
+    if not env.fs().stat(dir).is_ok() {
+        env.eprintln("error: `{}` does not exist; `charmi new NAME` makes a directory too", dir)
+        return FAILED
+    }
+    let Ok(manifest) = join(alloc, dir, "charmi.toml") else { return FAILED }
+    defer manifest.deinit()
+    if env.fs().exists(manifest.as_slice()) {
+        env.eprintln("error: `{}` already is a package: it has a charmi.toml", dir)
+        return FAILED
+    }
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    if write_manifest(&mut text, name).is_err() { return FAILED }
+    if env.fs().write_file(manifest.as_slice(), text.as_slice()).is_err() {
+        env.eprintln("error: cannot write `{}`", manifest.as_slice())
+        return FAILED
+    }
+    let source = if command.lib { LIBRARY } else { PROGRAM }
+    let file = if command.lib {
+        join_name(alloc, "src", name)
+    } else {
+        join_name(alloc, "src", "main")
+    }
+    let Ok(rel) = file else { return FAILED }
+    defer rel.deinit()
+    if not keep_file(env, dir, rel.as_slice(), source) or
+        not keep_file(env, dir, ".gitignore", GITIGNORE) {
+        return FAILED
+    }
+    env.println(
+        "Created {} package `{}` in {}",
+        if command.lib { "library" } else { "program" },
+        name,
+        dir,
+    )
+    OK
+}
+
+// `DIR/NAME.charmi` as a relative path.
+fn join_name(alloc: Allocator, dir: []u8, name: []u8) AllocError!List(u8) {
+    var out = List(u8).from_slice(alloc, dir)?
+    errdefer out.deinit()
+    out.push(b'/')?
+    out.extend_from_slice(name)?
+    out.extend_from_slice(".charmi")?
+    Ok(out)
+}
+
+// Writes `dir/rel` (making its directory) unless it exists; false on an I/O error.
+fn keep_file(env: &Env, dir: []u8, rel: []u8, contents: []u8) bool {
+    let alloc = env.allocator()
+    let Ok(path) = join(alloc, dir, rel) else { return false }
+    defer path.deinit()
+    if env.fs().exists(path.as_slice()) { return true }
+    if mem.last_index_of(u8, rel, b'/') is Some(slash) {
+        let Ok(parent) = join(alloc, dir, rel.slice(0, slash) ?? "") else { return false }
+        defer parent.deinit()
+        if env.fs().create_dir_all(parent.as_slice()).is_err() { return false }
+    }
+    if env.fs().write_file(path.as_slice(), contents).is_err() {
+        env.eprintln("error: cannot write `{}`", path.as_slice())
+        return false
+    }
+    true
+}
+
+fn write_manifest(out: &mut List(u8), name: []u8) AllocError!void {
+    out.extend_from_slice("[package]\nname = \"")?
+    out.extend_from_slice(name)?
+    out.extend_from_slice(
+        "\"\nversion = \"0.1.0\"\n\n[lints]\nmax_file_lines = 1000\n\n[audit]\ndeny_unsafe = true\n",
+    )
+}
+
+// The last part of the path `dir`.
+fn basename(dir: []u8) []u8 {
+    let trimmed = if dir.len > 1 and dir[dir.len - 1] == b'/' {
+        dir.slice(0, dir.len - 1) ?? dir
+    } else {
+        dir
+    }
+    match mem.last_index_of(u8, trimmed, b'/') {
+        Some(slash) => trimmed.slice(slash + 1, trimmed.len) ?? trimmed,
+        None => trimmed,
+    }
+}
+
+fn is_package_name(name: []u8) bool {
+    if name.len == 0 or not ascii.is_alpha(name[0]) { return false }
+    for c in name { if not (ascii.is_alnum(c) or c == b'_' or c == b'-') { return false } }
+    true
+}
+
+test "init takes --lib, --name and a directory" (alloc: Allocator) {
+    defer let all = cli.expect_parsed(InitCommand, alloc, &["init", "--lib", "--name", "geo", "d"])?
+    testing.expect(all.get().lib and all.get().name == Some("geo") and all.get().dir == Some("d"))?
+    cli.expect_refused(InitCommand, alloc, &["init", "a", "b"], .Unexpected)?
+    cli.expect_refused(InitCommand, alloc, &["init", "--name"], .MissingValue)?
+}
+
+test "package names are words of letters, digits, _ and -" {
+    testing.expect(is_package_name("hello") and is_package_name("a-b_2"))?
+    testing.expect(
+        not is_package_name("") and not is_package_name("2d") and not is_package_name("a b"),
+    )?
+    testing.expect_eq([]u8, "x", basename("/a/b/x"))?
+    testing.expect_eq([]u8, "x", basename("/a/b/x/"))?
+}
+
+test "init makes the layout, keeps files that exist, and refuses a package" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    defer let project = dir.join(alloc, "hello")?
+    env.fs().create_dir(project.as_slice())?
+    defer let existing = dir.join(alloc, "hello/.gitignore")?
+    env.fs().write_file(existing.as_slice(), "mine\n")?
+    testing.expect_eq(
+        OK,
+        init_in(env, project.as_slice(), &InitCommand { lib: false, name: None, dir: None }),
+    )?
+    defer let manifest = dir.join(alloc, "hello/charmi.toml")?
+    defer let text = env.fs().read_file(alloc, manifest.as_slice())?
+    testing.expect(mem.find_bytes(text.as_slice(), "name = \"hello\"") is Some(_))?
+    testing.expect(mem.find_bytes(text.as_slice(), "deny_unsafe = true") is Some(_))?
+    defer let main_file = dir.join(alloc, "hello/src/main.charmi")?
+    testing.expect(env.fs().exists(main_file.as_slice()))?
+    defer let ignore = dir.join(alloc, "hello/.gitignore")?
+    defer let kept = env.fs().read_file(alloc, ignore.as_slice())?
+    testing.expect_eq([]u8, "mine\n", kept.as_slice())?
+    testing.expect_eq(
+        FAILED,
+        init_in(env, project.as_slice(), &InitCommand { lib: false, name: None, dir: None }),
+    )?
+}
+
+test "init --lib names the source after the package" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    testing.expect_eq(
+        OK,
+        init_in(env, dir.path(), &InitCommand { lib: true, name: Some("geo"), dir: None }),
+    )?
+    defer let lib = dir.join(alloc, "src/geo.charmi")?
+    testing.expect(env.fs().exists(lib.as_slice()))?
+    testing.expect_eq(
+        FAILED,
+        init_in(env, dir.path(), &InitCommand { lib: false, name: Some("9x"), dir: None }),
+    )?
+}
