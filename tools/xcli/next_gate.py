@@ -16,7 +16,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from xcli.build import llvm_lld_words
+from xcli import stage0
 from xcli.common import ROOT
 
 BRANCH = "rewrite"  # the integration branch every lane lands on
@@ -193,10 +193,11 @@ def sha256(path: str) -> str:
 
 
 def build_stage(compiler: str, out: str, backend: str, log: str) -> tuple[int, float]:
-    """`compiler build src/main.charmi -o out` in charmc2/ under `./x q -t`, linking LLVM (`llvm_lld_words`);
+    """`compiler build src/main.charmi -o out` in charmc2/ under `./x q -t`, linking LLVM (`stage0.build_argv`);
     (exit status, seconds)."""
-    argv = x("q", "-t", str(SELFHOST_TIMEOUT), "--", compiler, "build", "src/main.charmi", "-o", out,
-             "--backend", backend, *llvm_lld_words(), "--link-arg=--threads=1")
+    stage0.embed_std(PACKAGE, os.path.join(ROOT, "std"))
+    argv = x("q", "-t", str(SELFHOST_TIMEOUT), "--",
+             *stage0.build_argv(stage0.Stage0(compiler, stage0.CHARMI, ""), out, backend))
     env = {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std")}
     began = time.monotonic()
     with open(log, "w", encoding="utf-8") as f:
@@ -228,10 +229,16 @@ def cmd_selfhost(argv: list[str]) -> int:
     if not xnext.current_binary():
         print("x next selfhost: build/next/charmc could not be built (run `./x next build`)", file=sys.stderr)
         return 1
-    os.makedirs(SELFHOST_DIR, exist_ok=True)
-    compiler, built = STAGE0, []
+    return selfhost(STAGE0, SELFHOST_DIR, backend)
+
+
+def selfhost(first: str, directory: str, backend: str) -> int:
+    """`first` builds this tree's charmc2 (stage 1), which builds itself (stage 2), which builds itself again
+    (stage 3), into `directory`; 0 when stages 2 and 3 are byte-identical."""
+    os.makedirs(directory, exist_ok=True)
+    compiler, built = first, []
     for n in (1, 2, 3):
-        out = os.path.join(SELFHOST_DIR, f"stage{n}-{backend}")
+        out = os.path.join(directory, f"stage{n}-{backend}")
         status, seconds = build_stage(compiler, out, backend, out + ".log")
         if status != 0 or not os.path.exists(out):
             print(f"stage{n}: FAILED (exit {status}, {seconds:.0f} s); log {os.path.relpath(out, ROOT)}.log")
@@ -239,9 +246,9 @@ def cmd_selfhost(argv: list[str]) -> int:
         print(f"stage{n}: {os.path.getsize(out)} bytes, {seconds:.0f} s, sha256 {sha256(out)}")
         built.append(out)
         compiler = out
-    first, second = built[1], built[2]
-    if sha256(first) == sha256(second):
+    stage2, stage3 = built[1], built[2]
+    if sha256(stage2) == sha256(stage3):
         print(f"stage2 == stage3 ({backend}): identical")
         return 0
-    print(f"stage2 != stage3 ({backend}): first difference at byte {first_difference(first, second)}")
+    print(f"stage2 != stage3 ({backend}): first difference at byte {first_difference(stage2, stage3)}")
     return 1

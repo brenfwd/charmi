@@ -36,7 +36,7 @@ deps: ## Check prerequisites and sync Python deps
 	uv sync
 
 compiler: deps ## Bootstrap charmc from the downloaded wasm seed (cached; ~6 min cold with wasmtime, ~2 min warm)
-	./x bootstrap
+	./x run -- uv run python tests/charmc/wasm_build.py
 
 # The vendored C libraries charmc links (third_party/deps.toml; tools/vendored.py): LLVM-libc for static Linux
 # builds, aws-lc for std.awslc, SQLite for std.sqlite3, libc++/libc++abi/libunwind for C++ (a static charmc).  Cached under ~/.cache/charmi/deps and ~/.cache/charmc;

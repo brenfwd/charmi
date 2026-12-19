@@ -1,7 +1,8 @@
 """./x next: the new compiler's package (charmc2/): check, build, test, corpus and its own lint.
 
-The package is built by the installed compiler (`$CHARMC`, build/dev/charmc or the cached HEAD one: the same lookup
-as `./x check`).  Its binary is build/next/charmc.  `corpus` runs tests/run_tests.py with that binary and counts a
+The package's binary, build/next/charmc, is built by stage 0 (xcli/stage0.py: the pinned prebuilt `charmi`, else the
+old compiler); `check` and `test` use the installed compiler (`$CHARMC`, build/dev/charmc or the cached HEAD one: the
+same lookup as `./x check`).  `corpus` runs tests/run_tests.py with that binary and counts a
 case as not yet supported when the compiler says so (`charmc: not implemented: WHAT`, exit status 70: charmc2/PLAN.md
 section 1) or does not exist, as a failure for any other wrong result.  Results are kept in build/next/corpus.json so
 the next run can name the cases that started or stopped passing; build/corpus/last.log keeps the last run per case,
@@ -19,7 +20,7 @@ import subprocess
 import sys
 
 from xcli.build import find_fast_charmc, llvm_link_words
-from xcli import next_gate, next_reasons
+from xcli import next_gate, next_reasons, stage0
 from xcli.common import ROOT
 
 PACKAGE = os.path.join(ROOT, "charmc2")
@@ -46,23 +47,9 @@ PASS, FAIL, NOT_YET = "pass", "fail", "not yet supported"
 DEFAULT_TOP = 30  # rows of `corpus --reasons`
 
 
-def std_stamp() -> str:
-    """The hash of this checkout's `std/` tree: charmc2 embeds a copy of it, which its build step makes again when
-    this value (`CHARMC2_STD_STAMP`, named in charmc2/charmi.toml) changes."""
-    digest = hashlib.sha256()
-    for dirpath, dirnames, filenames in os.walk(os.path.join(ROOT, "std")):
-        dirnames.sort()
-        for name in sorted(filenames):
-            path = os.path.join(dirpath, name)
-            digest.update(os.path.relpath(path, ROOT).encode() + b"\0")
-            with open(path, "rb") as f:
-                digest.update(hashlib.sha256(f.read()).digest())
-    return digest.hexdigest()
-
-
 def own_std_env() -> dict[str, str]:
     """The environment in which the installed compiler reads this checkout's `std/`, not its own copy."""
-    return {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std"), "CHARMC2_STD_STAMP": std_stamp()}
+    return {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std"), "CHARMC2_STD_STAMP": stage0.std_stamp(ROOT)}
 
 
 def run(argv: list[str], cwd: str = ROOT, env: dict[str, str] | None = None) -> int:
@@ -97,12 +84,20 @@ def cmd_check(argv: list[str]) -> int:
     return status
 
 
+def build_binary(argv: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Stage 0 (xcli/stage0.py) builds build/next/charmc, `argv` passed on; its output is captured."""
+    compiler = stage0.for_next()
+    print(f"x next: stage 0 is {compiler.origin} ({compiler.path})", file=sys.stderr)
+    if compiler.kind == stage0.CHARMI:
+        stage0.embed_std(PACKAGE, os.path.join(ROOT, "std"))
+    os.makedirs(OUT_DIR, exist_ok=True)
+    return subprocess.run([*stage0.build_argv(compiler, BINARY), *argv], cwd=PACKAGE, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+
+
 def cmd_build(argv: list[str]) -> int:
     """Builds build/next/charmc and says so: a compile error fails the build and is followed by a verdict line."""
-    os.makedirs(OUT_DIR, exist_ok=True)
-    step = [find_fast_charmc(), "build", "--bin", "charmc", "-o", BINARY, *llvm_link_words(), *argv]
-    job = subprocess.run(step, cwd=PACKAGE, env=own_std_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         text=True, check=False)
+    job = build_binary(argv, own_std_env())
     sys.stdout.write(job.stdout)
     # an error line fails the build even when the compiler exits 0 for it
     if job.returncode or ERROR_LINE.search(job.stdout):
@@ -174,10 +169,8 @@ def current_binary() -> bool:
     if binary_is_current():
         return True
     env = {k: v for k, v in own_std_env().items() if k != "CHARMI_NO_CACHE"}
-    step = [find_fast_charmc(), "build", "--bin", "charmc", "-o", BINARY, *llvm_link_words()]
-    os.makedirs(OUT_DIR, exist_ok=True)
-    job = subprocess.run(step, cwd=PACKAGE, env=env, capture_output=True, text=True, check=False)
-    return not (job.returncode or ERROR_LINE.search(job.stdout + job.stderr)) and os.path.exists(BINARY)
+    job = build_binary([], env)
+    return not (job.returncode or ERROR_LINE.search(job.stdout)) and os.path.exists(BINARY)
 
 
 def fmt_compiler() -> str:
