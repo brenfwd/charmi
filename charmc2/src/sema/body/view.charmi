@@ -42,6 +42,7 @@ import sema.body.method.Invocation
 import sema.body.method.adjusted
 import sema.body.place.leading_derefs
 import sema.body.place.load
+import sema.body.place.temp
 import sema.body.place.through_derefs
 import sema.body.spawn.holds_scoped_handle
 import sema.body.typevalue.type_value
@@ -163,9 +164,16 @@ pub fn view_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     } else {
         match pool.type_key(have) {
             .Dyn(held) => {
-                if held.iface == iface { node } else { upcast(cx, at, written, node, held, iface)? }
+                if held.iface == iface {
+                    node
+                } else {
+                    upcast(cx, at, written, node, held.iface, held.mode, iface)?
+                }
             },
             .Ref(source) => {
+                if pool.type_key(source.to) is .Dyn(_) {
+                    return cx.convert(view_of_view_ref(cx, at, written, node, source, iface)?, want)
+                }
                 let mode = if source.exclusive { DynMode.Exclusive } else { DynMode.Shared }
                 let goal = pool.intern_type(cx.ctx(), cx.host().decls, .Dyn(DynKey {
                     iface,
@@ -187,27 +195,54 @@ pub fn view_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     cx.convert(made, want)
 }
 
-// `dyn I(v)` with `v` a view of another interface (3.5, "Upcasts"): a view of the same value with
-// the same mode, whose table is the one `held`'s table embeds.  T0301 at `written` when `held`'s
-// interface does not embed `iface`, directly or through another embedded interface.
+// `dyn I(&mut v)` or `dyn I(&v)` with `v` a view or a `linear dyn` of `I` or of an interface that
+// embeds `I` (3.5, "Upcasts"): a view of what `v` holds, lent from `v` for as long as the view lives.
+// It is a mutable view from `&mut v` unless `v` is a shared view itself.
+fn view_of_view_ref(
+    @noescape cx: &mut Cx,
+    at: Node,
+    written: Node,
+    node: NodeId,
+    source: RefKey,
+    iface: TypeId,
+) Stop!NodeId {
+    let .Dyn(held) = cx.pool().type_key(source.to) else {
+        return Err(cx.ctx().bug("body: a view of a reference to no view"))
+    }
+    let place = through_derefs(cx, at, temp(cx, at, node)?, 1)?
+    let lent = cx.node(source.to, at, .Load(Load { place, mode: .Copy }))?
+    let mode = if source.exclusive and held.mode != .Shared {
+        DynMode.Exclusive
+    } else {
+        DynMode.Shared
+    }
+    upcast(cx, at, written, lent, held.iface, mode, iface)
+}
+
+// `dyn I(v)` with `v` a view of the interface `from` (3.5, "Upcasts"): a view of the same value with
+// the mode `mode`, whose table is the one `from`'s table embeds (`from`'s own when it is `I`).  T0301
+// at `written` when `from` does not embed `iface`, directly or through another embedded interface.
 fn upcast(
     @noescape cx: &mut Cx,
     at: Node,
     written: Node,
     node: NodeId,
-    held: DynKey,
+    from: TypeId,
+    mode: DynMode,
     iface: TypeId,
 ) Stop!NodeId {
-    defer var order = List(TypeId).init(cx.scratch())
-    view_order(cx.db(), held.iface, &mut order)?
-    var embedded = false
-    for each in order.as_slice() { if each == iface { embedded = true } }
-    if not embedded {
-        report_not_embedded(cx, written, held.iface, iface)?
-        return cx.error_node(at)
+    if from != iface {
+        defer var order = List(TypeId).init(cx.scratch())
+        view_order(cx.db(), from, &mut order)?
+        var embedded = false
+        for each in order.as_slice() { if each == iface { embedded = true } }
+        if not embedded {
+            report_not_embedded(cx, written, from, iface)?
+            return cx.error_node(at)
+        }
     }
     let pool = cx.pool()
-    let goal = pool.intern_type(cx.ctx(), cx.host().decls, .Dyn(DynKey { iface, mode: held.mode }))?
+    let goal = pool.intern_type(cx.ctx(), cx.host().decls, .Dyn(DynKey { iface, mode }))?
     cx.node(goal, at, .Convert(Convert { conv: .ViewUpcast, operand: node, implicit: false }))
 }
 

@@ -20,12 +20,17 @@
 // name in the body (pre-order, the first use of each local counts) whose local is declared outside
 // the body and is not a compile-time parameter.
 //
+// Every instance of a member asks for its captures, so they are a query (`MemberCaptures`): finding
+// them walks the function that holds the member and the whole type body, and doing that for each
+// instance made checking a program quadratic in the size of its type functions (`List(T)`).
+//
 // The arguments of a member's instance are the enclosing type functions' parameters' arguments,
 // then the captures of the body that holds the member, then the member's own compile-time
 // arguments.  The definition check of a member (`template_instance`: arguments that are type
 // parameters) runs no type function and has no captures.
 
 import base.decl.DeclId
+import base.hash.Fingerprint
 import base.stop.Stop
 import index.scope.ItemScopes
 import index.scope.LocalId
@@ -33,7 +38,11 @@ import index.scope.LocalKind
 import sema.queries.host.Host
 import sema.queries.items.ItemSyntax
 import sema.queries.items.push_children_rev
+import sema.queries.key.DeclKey
+import sema.queries.key_codec.PartCodec
+import sema.queries.stable.Feed
 import sema.query.db.Db
+import sema.query.decl.Info
 import sema.resolve.visible.module_of
 import syntax.tree.Node
 import syntax.tree.NodeKind
@@ -89,18 +98,55 @@ fn has_local(list: []Captured, local: LocalId) bool {
     false
 }
 
+/// The captures of the type body that holds a member of a type function, in the order of their
+/// first use; none for any other declaration.  `Volatile`: it reads the item's syntax and index
+/// from the host, not through a query, so a later session computes it again.  It asks nothing,
+/// so it is never on a cycle.
+pub const MemberCaptures = struct {
+    pub const Key = DeclKey
+    pub const Result = []Captured
+    pub const KeyCodec = PartCodec(DeclKey)
+    pub const INFO: Info = Info {
+        name: "member_captures",
+        slot: 19,
+        store: .Volatile,
+    }
+
+    pub fn fingerprint(host: &Host, result: &[]Captured) Fingerprint {
+        var feed = Feed.init(host)
+        feed.length(result.len)
+        for each in *result {
+            feed.number(each.local as u32)
+            feed.number(each.at as u32)
+        }
+        feed.finish()
+    }
+}
+
+/// Computes `MemberCaptures` (registered with `instance` by `sema.generic.instance.provide`).
+pub fn compute_member_captures(db: &Db(Host), key: &DeclKey) Stop![]Captured {
+    var found = List(Captured).init(db.keep())
+    errdefer found.deinit()
+    let host = db.host()
+    let member = key.id
+    let Some(function) = host.decls.parent(member) else { return Ok(found.leak()) }
+    if host.decl_map.kind(function) != Some(.Fn) { return Ok(found.leak()) }
+    let Some(item) = host.item(db.job(), member)? else { return Ok(found.leak()) }
+    let Some(owner) = host.item(db.job(), function)? else { return Ok(found.leak()) }
+    let Some(index) = host.modules.index_of(module_of(host, member)) else {
+        return Ok(found.leak())
+    }
+    let Some(body) = holding_body(db, &owner, item.node)? else { return Ok(found.leak()) }
+    let scopes = index.scopes(item.item)
+    captured_locals(db.ctx().alloc(), item.syntax, &scopes, body, &mut found)?
+    Ok(found.leak())
+}
+
 /// Appends to `out` the captures of the type body that holds `member`, a member of a type
 /// function; nothing for any other declaration.
 pub fn member_captures(db: &Db(Host), member: DeclId, out: &mut List(Captured)) Stop!void {
-    let host = db.host()
-    let Some(function) = host.decls.parent(member) else { return Ok() }
-    if host.decl_map.kind(function) != Some(.Fn) { return Ok() }
-    let Some(found) = host.item(db.job(), member)? else { return Ok() }
-    let Some(owner) = host.item(db.job(), function)? else { return Ok() }
-    let Some(index) = host.modules.index_of(module_of(host, member)) else { return Ok() }
-    let Some(body) = holding_body(db, &owner, found.node)? else { return Ok() }
-    let scopes = index.scopes(found.item)
-    captured_locals(db.ctx().alloc(), found.syntax, &scopes, body, out)
+    for each in *db.get(MemberCaptures, DeclKey.from(member))? { out.push(each)? }
+    Ok()
 }
 
 /// How many of `args`, after the `enclosing` arguments of the type functions' parameters, are the
