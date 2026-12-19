@@ -1,7 +1,7 @@
 // backend.abi.place: what the conventions share while they assign the pieces of one call.
 //
 // Exports, each imported by name (`import backend.abi.place.Builder`): `Builder`, `Call`, `Extras`, `Kind`,
-// `scalar_ext`, `eightbyte_kind`, `eightbyte_bytes`, `chunk_bytes`, `round8`, `align_up`, `vector_bytes`,
+// `scalar_ext`, `VECTOR_IN_C`, `eightbyte_kind`, `eightbyte_bytes`, `chunk_bytes`, `round8`, `align_up`, `vector_bytes`,
 // `POINTER_64`, `MAX_IN_REGISTERS`, `MAX_SLOT_ALIGN`, `Side`.
 //
 // A convention module reads a `Call` (the class of every argument and of the result) and puts
@@ -60,6 +60,11 @@ pub const Extras = struct {
     pub const NONE: Extras = Extras { result_pointer: None, float_registers: None, buffer: None }
 }
 
+/// Why a C convention refuses a vector: the language has no C ABI for vectors (spec 3.6), so
+/// `sema` refuses one in an `extern "c"` or `@export` signature (F0102) and one reaching a C
+/// convention is a bug.
+pub const VECTOR_IN_C: []u8 = "abi: a vector in a C signature, which sema refuses (F0102)"
+
 /// The register kind an eightbyte of an aggregate travels in.
 pub const Kind = enum { Int, Float }
 
@@ -98,13 +103,19 @@ pub const Builder = struct {
     pub stack_align: u32,
     run_start: u32,
 
-    /// The bytes of a value passed by value, which the pieces hold in 32 bits; a value of 4 GiB or
-    /// more is refused (rustc and Clang pass one, but no call of that size is made in practice).
+    /// The bytes of a value passed in registers or copied whole into the stack argument area,
+    /// whose offsets are 32 bits:
+    /// a value of 4 GiB or more there is a limit of the compiler (`Exhausted`), as the x86-64
+    /// encodings address a stack slot with a 32-bit displacement.  Only a C convention copies an
+    /// aggregate larger than 16 bytes into that area (System V's class MEMORY); every other large
+    /// value travels by the address of a copy, of any size.
     pub fn bytes_of(self: &Builder, size: u64) Stop!u32 {
         Ok(
             u32.try_from(size)
                 ?? return Err(
-                    self.ctx.unimplemented("backend.abi: a value of 4 GiB or more passed by value"),
+                    self.ctx.exhausted(
+                        "a value of 4 GiB or more in the stack argument area of a C call",
+                    ),
                 ),
         )
     }
@@ -244,25 +255,26 @@ pub const Builder = struct {
         self.slot(0, bytes, .None, bytes, bytes)
     }
 
-    /// The address of a copy of the argument (of `size` bytes) in the next integer register,
-    /// or, when none is free, in a stack slot of `pointer` bytes.
-    pub fn by_copy(self: &mut Builder, size: u32, pointer: u32) Stop!void {
-        if not self.has_ints(1) { return self.by_copy_on_stack(size, pointer) }
+    /// The address of a copy of the argument, `pointer` bytes, in the next integer register, or,
+    /// when none is free, in a stack slot of `pointer` bytes.  The copy is the whole value, of any
+    /// size.
+    pub fn by_copy(self: &mut Builder, pointer: u32) Stop!void {
+        if not self.has_ints(1) { return self.by_copy_on_stack(pointer) }
         let k = self.take_int()?
-        self.push_copy(Part.Int(k), size, 0)
+        self.push_copy(Part.Int(k), pointer, 0)
     }
 
     /// The address of a copy of the argument in the stack slot `pointer` bytes wide.
-    pub fn by_copy_on_stack(self: &mut Builder, size: u32, pointer: u32) Stop!void {
+    pub fn by_copy_on_stack(self: &mut Builder, pointer: u32) Stop!void {
         let at = self.take_slot(pointer, pointer)
-        self.push_copy(Part.Stack(at), size, pointer)
+        self.push_copy(Part.Stack(at), pointer, pointer)
     }
 
-    fn push_copy(self: &mut Builder, part: Part, size: u32, slot_size: u32) Stop!void {
+    fn push_copy(self: &mut Builder, part: Part, pointer: u32, slot_size: u32) Stop!void {
         self.params.push(Piece {
             part,
             offset: 0,
-            bytes: size,
+            bytes: pointer,
             slot_size,
             slot_align: slot_size,
             ext: .None,
@@ -355,10 +367,12 @@ pub const Builder = struct {
         Ok()
     }
 
-    // A register number as a part holds it.
+    // A register number as a part holds it, at most 255: a limit of the compiler (`Exhausted`).
+    // Only wasm32, whose parts are the parameters of the WebAssembly function, numbers that many;
+    // C promises 127 parameters, and WebAssembly engines take at most 1,000.
     fn number(self: &Builder, k: u32) Stop!u8 {
         let number = u8.try_from(k)
-            ?? return Err(self.ctx.unimplemented("abi: a call of more than 255 parameters"))
+            ?? return Err(self.ctx.exhausted("a call of more than 255 wasm32 parameters"))
         Ok(number)
     }
 }
@@ -450,13 +464,19 @@ fn checked_bytes(ctx: &Ctx, size: u64) Stop!u32 {
     b.bytes_of(size)
 }
 
-test "a value of 4 GiB or more passed by value is not implemented" (alloc: Allocator) {
+test "a value of 4 GiB or more in the stack argument area is a limit of the compiler" (
+    alloc: Allocator,
+) {
     defer var kit = TestCtx.init(alloc)?
     let ctx = kit.ctx()
     let small = checked_bytes(&ctx, u32.MAX as u64)
     let large = checked_bytes(&ctx, u32.MAX as u64 + 1)
     let reason = ctx.finish()
-    expect small? == u32.MAX and large is Err(.Unimplemented)
+    expect small? == u32.MAX and large is Err(.Exhausted)
     let stopped = reason ?? return Err(testing.fail("no reason recorded"))
-    testing.expect_eq([]u8, "backend.abi: a value of 4 GiB or more passed by value", stopped.what)?
+    testing.expect_eq(
+        []u8,
+        "a value of 4 GiB or more in the stack argument area of a C call",
+        stopped.what,
+    )?
 }
