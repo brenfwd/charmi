@@ -40,7 +40,12 @@ session, converted to the protocol's shapes.
 
 ## State (see `charmc2/ROADMAP.md` area 6)
 
-Nothing implemented; it follows `code/` (shared daemon and transaction code).  First step: transport, document
+Done (`server`, `text`, `cli/lsp`): the message loop, `initialize` from the method table, open/change
+(incremental, UTF-16)/close, syntax diagnostics after each change, `documentSymbol` (`code.outline`),
+`formatting`.  The VS Code extension spawns `charmi lsp` and its unit, grammar and snapshot tests pass.
+Left: every method that needs `api/` (hover, definition, completion, references, semantic diagnostics and
+tokens, code actions, rename), cancellation, debouncing, jobs off the message loop, the daemon proxy, the
+WebAssembly build and the latency acceptance.  First step: transport, document
 overlay and `initialize` generated from the method table, with diagnostics as the first feature.
 
 ## Definition of done (`charmc2/ROADMAP.md` area 10)

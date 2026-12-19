@@ -48,7 +48,12 @@ re-parsing), records it for `undo`, and reports what changed.  Nothing else in t
 
 ## State and order (see `charmc2/ROADMAP.md` area 6)
 
-Nothing implemented.  Order: `api/` queries, `fmt` and `lint` (the fix engine), the verb table with `fix` first
+Done: the verb table (`verbs`), `run.execute` shared by every front end, the CLI (`cli/code`), `outline`,
+`symbols`, `status`, `verbs`, `fix --rule FILE|-` and `-e` (syntactic `.Code` rules, `lint/plugin` and
+`lint/rewrite`), the transactions and `undo` (`txn`), the MCP server (`mcp`, initialize-based revisions), the
+matrix test for in process against MCP.  Left: the verbs that need `api/` (they exit 5 now), typed holes and
+the per-site typed rollback of `fix`, compiler and built-in lint fixes, `q` and `apply`, the 2026-07-28 MCP
+revision, the daemon (and the matrix test through it).  Order: `api/` queries, `fmt` and `lint` (the fix engine), the verb table with `fix` first
 (downstream migrations at the cutover are inline `charmi code fix` rules), `doc`, the daemon, MCP, then `lsp/`.
 Precedent: rust-analyzer, `cargo fix`, gopls.  First step: the verb table with `find` over a session, then `fix`
 applying one lint's edits as a transaction with `undo`.
@@ -57,3 +62,16 @@ applying one lint's edits as a transaction with `undo`.
 
 `charmi code` first, then the daemon (opt-in; output exactly equal to a one-shot run, checked in CI), then the
 language server and an MCP server in parallel; MCP is a thin adapter over the verb table.
+
+## Requested by code/lsp (calls `api/` should offer)
+
+- `diagnostics(files | package)` as records with fixes: `diag`, `fix`'s compiler fixes, the language server's
+  semantic diagnostics.
+- `definition`, `hover`, `references`, `find`, `members`, `doc`, `completion`, `actions` at a byte offset or a
+  dotted path: the read verbs and the language server's methods.
+- `rename`, `move`, `organize imports`, `apply fix` returning a `WorkspaceEdit`: the write verbs (`code.txn`
+  applies it).
+- A workspace session `code/` and `lsp/` can open without `sema.wire` (they may not import it) over an overlay
+  loader (unsaved editor text), updated per changed file.
+- A syntax check of one text (`parses(path, text)` and its problems as records): `code/` and `lsp/` get it from
+  `cli/` through a function today because they may not import `syntax/`.
