@@ -1,0 +1,151 @@
+// lint.rules_test: each built-in rule finds its pattern, spares the forms its help asks for, and
+// (when it has one) its fix gives the expected text, which the rules then find clean.
+//
+// Exports: nothing; this module holds tests only.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import base.testctx.TestCtx
+import diag.buf.Buf
+import lint.run.apply_fixes
+import lint.run.lint_file
+import source.anchor.Anchors
+import source.files.Files
+import std.testing
+
+// The rule names of the findings of `text` as the file `path`, comma-separated, in report order.
+fn found_in(alloc: Allocator, path: []u8, text: []u8, fixed: &mut List(u8)) !List(u8) {
+    defer var kit = TestCtx.init(alloc)?
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    let ctx = kit.ctx()
+    let result = lint_text(&ctx, alloc, &mut files, path, text, fixed)
+    TestCtx.result(List(u8), ctx, result)
+}
+
+fn lint_text(
+    ctx: &Ctx,
+    alloc: Allocator,
+    files: &mut Files,
+    path: []u8,
+    text: []u8,
+    fixed: &mut List(u8),
+) Stop!List(u8) {
+    let file = files.add(path, text)?
+    defer var diagnostics = Buf.for_file(alloc)
+    let Some(findings) = lint_file(ctx, alloc, files, file, &mut diagnostics)? else {
+        return Err(.Bug)
+    }
+    defer findings.deinit()
+    _ = apply_fixes(alloc, text, &findings, fixed)?
+    var names = List(u8).init(alloc)
+    errdefer names.deinit()
+    for finding in findings.items.as_slice() {
+        if names.len() > 0 { names.push(b',')? }
+        names.extend_from_slice(finding.rule)?
+    }
+    Ok(names)
+}
+
+// Expects the findings of `text` to be `want` (rule names, comma-separated).
+fn expect_found(alloc: Allocator, text: []u8, want: []u8) !void {
+    defer var fixed = List(u8).init(alloc)
+    defer var names = found_in(alloc, "case.charmi", text, &mut fixed)?
+    testing.expect_eq([]u8, want, names.as_slice())?
+}
+
+// Expects the findings of the fixture `fixtures/NAME.lint` (whole programs, each case a function or
+// a test, the findings first) to be `want`.  The cases the first version of the rules scans for
+// stay out of `.charmi` files.
+fn expect_fixture(env: &Env, name: []u8, want: []u8) !void {
+    let alloc = env.allocator()
+    defer var path = List(u8).from_slice(alloc, "src/lint/fixtures/")?
+    path.extend_from_slice(name)?
+    path.extend_from_slice(".lint")?
+    defer var text = env.fs().read_file(alloc, path.as_slice())?
+    expect_found(alloc, text.as_slice(), want)
+}
+
+test "vacuous-test: a test's own early success, not a function literal's" (env: &Env) {
+    expect_fixture(env, "vacuous_test", "vacuous-test")?
+}
+
+test "get-fallback: a lookup whose miss becomes a made-up value" (env: &Env) {
+    expect_fixture(env, "get_fallback", "get-fallback")?
+}
+
+test "checked-fallback: a failed conversion that becomes a number, not a named bound" (env: &Env) {
+    expect_fixture(env, "checked_fallback", "checked-fallback,checked-fallback")?
+}
+
+test "typed-variant-names: every arm maps a variant to its own name" (alloc: Allocator) {
+    let both =
+        "fn f(c: Color) []u8 {\n    match c {\n        .Red => \"Red\",\n        .Blue => \"Blue\",\n    }\n}\n"
+    expect_found(alloc, both, "typed-variant-names")?
+    let renamed =
+        "fn f(c: Color) []u8 {\n    match c {\n        .Red => \"red\",\n        .Blue => \"Blue\",\n    }\n}\n"
+    expect_found(alloc, renamed, "")?
+}
+
+test "byte-helper-copy: a one-byte helper std.ascii has, except in ascii.charmi" (
+    alloc: Allocator,
+) {
+    let helper = "fn is_digit(c: u8) bool { c >= b'0' and c <= b'9' }\n"
+    expect_found(alloc, helper, "byte-helper-copy")?
+    defer var fixed = List(u8).init(alloc)
+    defer var home = found_in(alloc, "std/ascii.charmi", helper, &mut fixed)?
+    testing.expect_eq([]u8, "", home.as_slice())?
+    expect_found(alloc, "fn is_digit(c: u32) bool { c < 10 }\n", "")?
+}
+
+test "forwarding-wrapper: a private function that only passes its parameters on" (
+    alloc: Allocator,
+) {
+    expect_found(alloc, "fn text(a: u32, b: u32) u32 { message_of(a, b) }\n", "forwarding-wrapper")?
+    expect_found(alloc, "pub fn text(a: u32, b: u32) u32 { message_of(a, b) }\n", "")?
+    expect_found(alloc, "fn text(a: u32, b: u32) u32 { message_of(b, a) }\n", "")?
+    expect_found(alloc, "fn text(comptime a: u32) u32 { message_of(a) }\n", "")?
+    expect_found(alloc, "fn text(a: u32) u32 { m.message_of(a) }\n", "")?
+}
+
+test "restating-doc: a one-line doc made of the name's words" (alloc: Allocator) {
+    expect_found(alloc, "/// The body.\nfn body() u32 { 1 }\n", "restating-doc")?
+    expect_found(
+        alloc,
+        "/// The type of the place.\npub fn place_type() u32 { 1 }\n",
+        "restating-doc",
+    )?
+    expect_found(
+        alloc,
+        "/// The body, or `None` when the item has none.\nfn body() u32 { 1 }\n",
+        "",
+    )?
+    expect_found(alloc, "/// `body`\nfn body() u32 { 1 }\n", "")?
+}
+
+test "duplicate-import: a repeated import line is found and its fix deletes it" (alloc: Allocator) {
+    let text = "import std.mem\nimport std.io\nimport std.mem\n\nfn f() void {}\n"
+    defer var fixed = List(u8).init(alloc)
+    defer var names = found_in(alloc, "case.charmi", text, &mut fixed)?
+    testing.expect_eq([]u8, "duplicate-import", names.as_slice())?
+    testing.expect_eq([]u8, "import std.mem\nimport std.io\n\nfn f() void {}\n", fixed.as_slice())?
+    defer var again = List(u8).init(alloc)
+    defer var clean = found_in(alloc, "case.charmi", fixed.as_slice(), &mut again)?
+    testing.expect_eq([]u8, "", clean.as_slice())?
+    testing.expect_eq([]u8, fixed.as_slice(), again.as_slice())?
+}
+
+test "`// fmt-allow: RULE REASON` silences a finding; without a reason it does not" (
+    alloc: Allocator,
+) {
+    expect_found(
+        alloc,
+        "// fmt-allow: restating-doc kept for the example\n/// The body.\nfn body() u32 { 1 }\n",
+        "restating-doc",
+    )?
+    let allowed =
+        "fn f(x: u64) u32 {\n    // fmt-allow: checked-fallback a zero is what the format wants\n    u32.try_from(x) ?? 0\n}\n"
+    expect_found(alloc, allowed, "")?
+    let no_reason =
+        "fn f(x: u64) u32 {\n    // fmt-allow: checked-fallback\n    u32.try_from(x) ?? 0\n}\n"
+    expect_found(alloc, no_reason, "checked-fallback")?
+}

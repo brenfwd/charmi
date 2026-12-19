@@ -1,0 +1,254 @@
+// lint.slop: the rules that find code that says nothing: a test that passes without checking, a
+// function that only forwards, a doc that repeats the name, an import written twice.
+//
+// Exports, each imported by name (`import lint.slop.vacuous_tests`): `vacuous_tests`,
+// `forwarding_wrappers`, `restating_docs`, `duplicate_imports`.
+//
+// - `vacuous-test`: a `return Ok()` of a `test` block itself (not of a function literal inside it)
+//   ends the test as passed before it checked anything.
+// - `forwarding-wrapper`: a private top-level one-line `fn a(x, y) T { b(x, y) }` whose body calls one
+//   other free function with its own parameters in order.  Not a finding: a `pub` function (an API
+//   name may differ), a method, a `comptime` parameter, a call through a path.
+// - `restating-doc`: a one-line `///` above a `fn` whose words, minus `the`, `a`, `of`, .., are all
+//   words of the function's name.  A doc that starts with a backtick (a syntax form) is not prose.
+// - `duplicate-import`: an `import` line repeated verbatim; its fix deletes the repetition.
+
+import base.stop.Stop
+import lint.scan.Finding
+import lint.scan.Findings
+import lint.scan.Fix
+import lint.scan.Scan
+import std.ascii
+import std.mem
+import std.str
+import syntax.token.TokenKind
+
+// `return Ok()`.
+const RETURN_OK = [TokenKind.KwReturn, TokenKind.Ident, TokenKind.LParen, TokenKind.RParen]
+// The tokens of `pub(WORD)`.
+const SCOPED_PUB: u32 = 4
+// What starts a doc comment.
+const DOC_MARK: []u8 = "///"
+
+/// Reports each `return Ok()` of a `test` block outside the function literals it holds.
+pub fn vacuous_tests(scan: &Scan, out: &mut Findings) Stop!void {
+    for item in scan.items() {
+        let first = item.first_tok.raw()
+        if not scan.is_word(first, "test") or scan.kind(first + 1) != .Str { continue }
+        var i = first + 2
+        let last = item.last_tok.raw()
+        while i < last {
+            if scan.kind(i) == .KwFn {
+                // A function literal: its `return`s are its own.
+                let body = scan.find(i, last, .LBrace) ?? break
+                i = (scan.closing(body) ?? break) + 1
+                continue
+            }
+            if scan.follows(i, &RETURN_OK) and scan.is_word(i + 1, "Ok") {
+                out.at("vacuous-test", scan, i, i + RETURN_OK.len.truncate(u32) - 1)?
+            }
+            i += 1
+        }
+    }
+    Ok()
+}
+
+/// Reports each private top-level function whose body only calls another free function with its
+/// own parameters, in order.
+pub fn forwarding_wrappers(scan: &Scan, out: &mut Findings) Stop!void {
+    for item in scan.items() {
+        let first = item.first_tok.raw()
+        if not scan.follows(first, &[TokenKind.KwFn, TokenKind.Ident, TokenKind.LParen]) {
+            continue
+        }
+        let params_open = first + 2
+        let params_close = scan.closing(params_open) ?? continue
+        let body = scan.find(params_close, item.last_tok.raw(), .LBrace) ?? continue
+        if scan.closing(body) != Some(item.last_tok.raw()) { continue }
+        // One line, as the first version flagged: a wrapper written over lines is not a finding yet.
+        let whole = scan
+            .bytes()
+            .slice(scan.start(first) as usize, scan.end(item.last_tok.raw()) as usize)
+            ?? continue
+        if mem.index_of(u8, whole, b'\n') is Some(_) { continue }
+        let callee = if scan.kind(body + 1) == .KwReturn { body + 2 } else { body + 1 }
+        if scan.kind(callee) != .Ident or scan.kind(callee + 1) != .LParen { continue }
+        if scan.closing(callee + 1) != Some(item.last_tok.raw() - 1) { continue }
+        if scan.text(callee) == scan.text(first + 1) { continue }
+        if forwards_parameters(
+            scan,
+            params_open + 1,
+            params_close,
+            callee + 2,
+            item.last_tok.raw() - 1,
+        ) {
+            out.at("forwarding-wrapper", scan, first + 1, first + 1)?
+        }
+    }
+    Ok()
+}
+
+// Whether the arguments `args .. args_end` are exactly the names of the parameters
+// `params .. params_end`, in order, none of them `comptime`, at least one.
+fn forwards_parameters(scan: &Scan, params: u32, params_end: u32, args: u32, args_end: u32) bool {
+    var p = params
+    var a = args
+    while p < params_end {
+        if scan.kind(p) != .Ident or scan.kind(p + 1) != .Colon { return false }
+        if a >= args_end or scan.kind(a) != .Ident or scan.text(a) != scan.text(p) { return false }
+        p = next_after_comma(scan, p, params_end)
+        a += 1
+        if a < args_end {
+            if scan.kind(a) != .Comma { return false }
+            a += 1
+        }
+    }
+    p > params and a >= args_end
+}
+
+// The token after the comma that ends the parameter starting at `p` (brackets skipped), or `end`.
+fn next_after_comma(scan: &Scan, from: u32, end: u32) u32 {
+    var i = from
+    while i < end {
+        if scan.kind(i) == .Comma { return i + 1 }
+        i = match scan.kind(i) {
+            .LParen | .LBracket | .LBrace => (scan.closing(i) ?? end) + 1,
+            _ => i + 1,
+        }
+    }
+    end
+}
+
+// Whether `word` (any case) is one a doc comment may hold besides the name's.
+fn is_stop_word(word: []u8) bool {
+    var folded = [0u8] ** LONGEST_STOP_WORD
+    let Some(lower) = folded.slice_mut(0, word.len) else { return false }
+    for i in 0..word.len { lower[i] = ascii.to_lower(word[i]) }
+    match folded.slice(0, word.len) ?? "" {
+        "the" |
+            "a" |
+            "an" |
+            "of" |
+            "for" |
+            "to" |
+            "in" |
+            "is" |
+            "on" |
+            "and" |
+            "or" |
+            "with" |
+            "by" |
+            "from" |
+            "its" |
+            "this" |
+            "that" |
+            "it" |
+            "as" |
+            "at" => true,
+        _ => false,
+    }
+}
+
+// The length of the longest word `is_stop_word` knows.
+const LONGEST_STOP_WORD: usize = 4
+
+/// Reports each named `fn` whose one-line `///` doc only repeats the words of its name.
+pub fn restating_docs(scan: &Scan, out: &mut Findings) Stop!void {
+    for i in 0..scan.token_count() {
+        if scan.kind(i) != .KwFn or scan.kind(i + 1) != .Ident { continue }
+        let doc = one_line_doc(scan, declaration_start(scan, i)) ?? continue
+        if restates(doc, scan.text(i + 1)) { out.at("restating-doc", scan, i + 1, i + 1)? }
+    }
+    Ok()
+}
+
+// The first token of the declaration whose `fn` is token `at`: its `pub` or `pub(..)`.
+fn declaration_start(scan: &Scan, at: u32) u32 {
+    if at >= 1 and scan.kind(at - 1) == .KwPub { return at - 1 }
+    if at >= SCOPED_PUB and scan.kind(at - 1) == .RParen and scan.kind(at - SCOPED_PUB) == .KwPub {
+        return at - SCOPED_PUB
+    }
+    at
+}
+
+// The text after `///` of the doc line right above token `start`, when that line is the doc's
+// only line.
+fn one_line_doc(scan: &Scan, start: u32) ?[]u8 {
+    let above = scan.line_above(scan.start(start))?
+    let doc = str.trim(above.text)
+    if not mem.starts_with(doc, DOC_MARK) { return None }
+    if scan.line_above(above.start) is Some(earlier) and
+        mem.starts_with(str.trim(earlier.text), DOC_MARK) {
+        return None
+    }
+    Some(str.trim(doc.slice(DOC_MARK.len, doc.len) ?? ""))
+}
+
+// Whether the prose `doc` says nothing but the words of `name` (split at `_`).
+fn restates(doc: []u8, name: []u8) bool {
+    if mem.starts_with(doc, "`") { return false }
+    var any = false
+    var rest = doc
+    while next_word(&mut rest) is Some(word) {
+        if is_stop_word(word) { continue }
+        if not in_name(word, name) { return false }
+        any = true
+    }
+    any
+}
+
+// The next run of ASCII letters and digits of `rest`, which moves past it.
+fn next_word(rest: &mut []u8) ?[]u8 {
+    var start: usize = 0
+    while start < rest.len and not ascii.is_alnum(rest[start]) { start += 1 }
+    var end = start
+    while end < rest.len and ascii.is_alnum(rest[end]) { end += 1 }
+    let word = rest.slice(start, end) ?? return None
+    *rest = rest.slice(end, rest.len) ?? &[]
+    if word.len == 0 { None } else { Some(word) }
+}
+
+// Whether `word` (any case) is one of the `_`-separated parts of `name`.
+fn in_name(word: []u8, name: []u8) bool {
+    var rest = name
+    loop {
+        let end = mem.index_of(u8, rest, b'_') ?? rest.len
+        let part = rest.slice(0, end) ?? ""
+        if ascii.eq_ignore_case(part, word) { return true }
+        rest = rest.slice(end + 1, rest.len) ?? return false
+    }
+}
+
+/// Reports each `import` item that repeats an earlier one verbatim; the fix deletes its line.
+pub fn duplicate_imports(scan: &Scan, out: &mut Findings) Stop!void {
+    var seen = List([]u8).init(out.items.alloc)
+    defer seen.deinit()
+    let bytes = scan.bytes()
+    for item in scan.items() {
+        let first = item.first_tok.raw()
+        if scan.kind(first) != .KwImport { continue }
+        let lo = scan.start(first)
+        let hi = scan.end(item.last_tok.raw())
+        let text = bytes.slice(lo as usize, hi as usize) ?? continue
+        if not contains(seen.as_slice(), text) {
+            seen.push(text)?
+            continue
+        }
+        // The fix deletes the line: the import and the line break after it.
+        let line_end = if mem.starts_with(bytes.slice(hi as usize, bytes.len) ?? "", "\n") {
+            hi + 1
+        } else {
+            hi
+        }
+        let fix = Fix { lo, hi: line_end, text: "" }
+        out.push(Finding { rule: "duplicate-import", lo, hi, fix: Some(fix) })?
+    }
+    Ok()
+}
+
+fn contains(texts: [][]u8, text: []u8) bool {
+    for seen in texts {
+        if seen == text { return true }
+    }
+    false
+}
