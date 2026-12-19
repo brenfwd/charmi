@@ -66,6 +66,8 @@ generated from the same structs.
 - `--main-stack`, `--max-grow-stack`: stack sizes (`8M`); in the settings and the cache key, refused by build, run
   and test as not available yet until the stack stage (P0202, `--stack-report`) and the generated `main` take them.
 - `--c-malloc`: `scudo` or `charmi`; `charmi` is refused as not available yet (`std.heap.cexport` is not added).
+- `--emit-obj`: `build` writes the object file to the path and stops before the link.
+- `--filter`: `test` runs only the tests whose module or name holds the text (repeatable); `check` and `test` take several files, each run on its own.
 - `--stdio`, `--log-file`: `lsp` talks over standard input and output; `--log-file PATH` records each message.
 - `--output`, `-o`: the output of build and test (the executable), doc (the site's directory) and bindgen (the module).
 - `--check`: `fmt` writes nothing, prints a diff of each file that would change and exits 1.
