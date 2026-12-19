@@ -237,17 +237,39 @@ fn check_spawn_loans(
         loans.clear()
         fact.held(holders.local(local), &mut loans)?
         if bad_spawn_loan(scope, spawn.kind, mut_ty, &holders, fact, loans.as_slice())? is Some(
-            msg
+            bad
         ) {
-            pass.reporter.spawn_loan(
-                pass.reporter.inst_pos(id),
-                "the thread's closure borrows it",
-                msg,
-            )
+            let at = capture_pos(scope, mut_ty, bad.capture) ?? pass.reporter.inst_pos(id)
+            pass.reporter.spawn_loan(at, "the thread's closure borrows it", bad.message)
             return Ok()
         }
     }
     Ok()
+}
+
+/// Why a spawned closure may not hold a loan, and which of its captures holds it when that is
+/// known (the diagnostic then points at that capture in `fn |..|`).
+const BadLoan = struct {
+    message: []u8,
+    capture: ?u32,
+}
+
+/// Where capture `capture` of the closure literal of type `closure_ty` (or `&closure_ty`) is
+/// written, when this function builds that closure.  A closure type is the type of exactly one
+/// literal, so the `Aggregate` building a value of it is that literal.
+fn capture_pos(scope: &Scope, closure_ty: TypeId, capture: ?u32) ?Pos {
+    let index = capture ?? return None
+    var inner = closure_ty
+    if scope.types.key(inner) is .Ref(r) { inner = r.to }
+    for id in scope.function.insts().iter() {
+        let .Aggregate(built) = scope.function.inst(id) else { continue }
+        if not (built.kind is .Closure) { continue }
+        let place = scope.function.place(built.dst)
+        if place.path.len != 0 or scope.function.local(place.local).ty != inner { continue }
+        if scope.function.operand_span(id, index) is None { return None }
+        return Some(scope.function.operand_pos(id, Some(index)))
+    }
+    None
 }
 
 fn is_closure_arg(types: &Types, ty: TypeId) bool {
@@ -264,7 +286,7 @@ fn bad_spawn_loan(
     holders: &Holders,
     fact: &Fact,
     initial: []LoanId,
-) Stop!?[]u8 {
+) Stop!?BadLoan {
     defer var todo = Loanset.init(scope.ctx.alloc())
     defer var seen_locals = BitSet.init(scope.ctx.alloc(), scope.function.locals().len as usize)?
     todo.extend_from_slice(initial)?
@@ -272,7 +294,9 @@ fn bad_spawn_loan(
     while idx < todo.len() {
         let loan_id = *(todo.get(idx) ?? break)
         idx += 1
-        if kind == .Thread { return Ok(Some("a plain thread closure may not hold any loan")) }
+        if kind == .Thread {
+            return Ok(refused("a plain thread closure may not hold any loan"))
+        }
         let bad = check_scoped_loan(
             scope,
             loan_id,
@@ -282,10 +306,15 @@ fn bad_spawn_loan(
             &mut seen_locals,
             &mut todo,
         )?
-        if bad is Some(msg) { return Ok(Some(msg)) }
+        if bad is Some(found) { return Ok(Some(found)) }
     }
     Ok(None)
 }
+
+const OWNER_NOT_VISIBLE = "a scoped thread cannot hold a loan whose owner is not visible"
+
+/// A loan refused for `message`, with no capture known to hold it.
+fn refused(message: []u8) ?BadLoan { Some(BadLoan { message, capture: None }) }
 
 fn check_scoped_loan(
     scope: &Scope,
@@ -295,17 +324,17 @@ fn check_scoped_loan(
     fact: &Fact,
     seen_locals: &mut BitSet,
     todo: &mut Loanset,
-) Stop!?[]u8 {
+) Stop!?BadLoan {
     let loan = scope.setup.loans.get(loan_id)
     match loan.source {
         .Borrow(b) => {
             let owner_local = scope.function.place(b.place).local
             let owner_ty = scope.function.local(owner_local).ty
             if loan.kind == .Shared and not scope.types.is_sync(scope.ctx, owner_ty)? {
-                return Ok(Some("a scoped thread cannot borrow from a non-`Sync` owner"))
+                return Ok(refused("a scoped thread cannot borrow from a non-`Sync` owner"))
             }
             if loan.kind == .Exclusive and not scope.types.is_send(scope.ctx, owner_ty)? {
-                return Ok(Some("a scoped thread cannot mutably borrow from a non-`Send` owner"))
+                return Ok(refused("a scoped thread cannot mutably borrow from a non-`Send` owner"))
             }
             let raw = owner_local.raw() as usize
             if not seen_locals.contains(raw) {
@@ -318,21 +347,22 @@ fn check_scoped_loan(
             let Some(local) = LocalId.try_from(p) else { return Ok(None) }
             let param_ty = scope.function.local(local).ty
             if is_opaque_scoped_param(scope, param_ty)? {
-                return Ok(Some("a scoped thread cannot hold a loan through an opaque parameter"))
+                return Ok(refused("a scoped thread cannot hold a loan through an opaque parameter"))
             }
             Ok(None)
         },
         .Deep(p) => {
             if LocalId.try_from(p) is Some(local) and
                 is_closure_or_shared_sync(scope, scope.function.local(local).ty)? {
-                if closure_captures_opaque_view(scope, closure_ty)? {
-                    return Ok(Some("a scoped thread cannot hold an opaque view capture"))
+                if opaque_view_capture(scope, closure_ty)? is Some(capture) {
+                    let message = "a scoped thread cannot hold an opaque view capture"
+                    return Ok(Some(BadLoan { message, capture: Some(capture) }))
                 }
                 return Ok(None)
             }
-            Ok(Some("a scoped thread cannot hold a loan whose owner is not visible"))
+            Ok(refused(OWNER_NOT_VISIBLE))
         },
-        .MadeUp => Ok(Some("a scoped thread cannot hold a loan whose owner is not visible")),
+        .MadeUp => Ok(refused(OWNER_NOT_VISIBLE)),
     }
 }
 
@@ -346,16 +376,18 @@ fn is_closure_or_shared_sync(scope: &Scope, ty: TypeId) Stop!bool {
     Ok(false)
 }
 
-// Whether `closure_ty` captures an opaque view (`Allocator` or a non-Sync ref) from an enclosing
-// closure; plain `&Sync` captures like `&Atomic(u64)` or `CancelSignal` are allowed.
-fn closure_captures_opaque_view(scope: &Scope, ty: TypeId) Stop!bool {
+// The first capture of `closure_ty` that is an opaque view (`Allocator` or a non-Sync ref) from
+// an enclosing closure; plain `&Sync` captures like `&Atomic(u64)` or `CancelSignal` are allowed.
+fn opaque_view_capture(scope: &Scope, ty: TypeId) Stop!?u32 {
     var inner = ty
     if scope.types.key(inner) is .Ref(r) { inner = r.to }
-    let .Closure(shape) = scope.types.facts.shape(scope.ctx, inner)? else { return Ok(false) }
+    let .Closure(shape) = scope.types.facts.shape(scope.ctx, inner)? else { return Ok(None) }
+    var index: u32 = 0
     for cap in shape.captures {
-        if is_opaque_scoped_param(scope, cap.ty)? { return Ok(true) }
+        if is_opaque_scoped_param(scope, cap.ty)? { return Ok(Some(index)) }
+        index += 1
     }
-    Ok(false)
+    Ok(None)
 }
 
 // Whether a parameter's own loan cannot be proven `Sync` in a scoped thread: `std.mem::Allocator`
