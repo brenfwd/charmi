@@ -8,6 +8,7 @@ the next run can name the cases that started or stopped passing."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -36,9 +37,23 @@ STATUS_70 = re.compile(r"(?:exit|status)[^\n]*\b70\b")
 PASS, FAIL, NOT_YET = "pass", "fail", "not yet supported"
 
 
+def std_stamp() -> str:
+    """The hash of this checkout's `std/` tree: charmc2 embeds a copy of it, which its build step makes again when
+    this value (`CHARMC2_STD_STAMP`, named in charmc2/charmi.toml) changes."""
+    digest = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(os.path.join(ROOT, "std")):
+        dirnames.sort()
+        for name in sorted(filenames):
+            path = os.path.join(dirpath, name)
+            digest.update(os.path.relpath(path, ROOT).encode() + b"\0")
+            with open(path, "rb") as f:
+                digest.update(hashlib.sha256(f.read()).digest())
+    return digest.hexdigest()
+
+
 def own_std_env() -> dict[str, str]:
     """The environment in which the installed compiler reads this checkout's `std/`, not its own copy."""
-    return {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std")}
+    return {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std"), "CHARMC2_STD_STAMP": std_stamp()}
 
 
 def run(argv: list[str], cwd: str = ROOT, env: dict[str, str] | None = None) -> int:
