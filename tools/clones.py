@@ -23,7 +23,8 @@ What does not count, by syntax alone:
   next line (`const TEXT: []u8 =`); a match arm whose body is one expression on the
   arm's line (`=>` on a line that does not end in `{`); and a line of data, which has no keyword but `true`,
   `false` and `null`, no assignment, and no call unless it ends in `,` (a struct literal's head and fields, a table
-  row, an enum variant or field, an argument on its own line, a line of closing brackets).  Dispatch matches, data
+  row, an enum variant or field, an argument on its own line, a line of closing brackets); a field declaration
+  (`pub name: T,`, after its attributes) and an attribute on its own line are data too.  Dispatch matches, data
   tables, declaration lists and import blocks are repetitive by nature; the statements around them still count.
 - A function whose body is one line (on its own line or on the signature's) does not count: an accessor or a
   forwarder is the surface of its type, and two types may offer the same surface.
@@ -107,6 +108,23 @@ def line_spans(tokens: list[ct.Token]) -> list[tuple[int, int]]:
     return spans
 
 
+def past_attributes(words: list[str], kinds: list[str]) -> tuple[list[str], list[str]]:
+    """The words of a line after its leading attributes (`@name`, `@a.b(..)`)."""
+    i = 0
+    while i < len(words) and words[i].startswith("@"):
+        i += 1
+        while i + 1 < len(words) and words[i] == "." and kinds[i + 1] == ct.IDENT:
+            i += 2
+        if i < len(words) and words[i] == "(":
+            depth = 0
+            while i < len(words):
+                depth += {"(": 1, ")": -1}.get(words[i], 0)
+                i += 1
+                if depth == 0:
+                    break
+    return words[i:], kinds[i:]
+
+
 def is_row(words: list[str], kinds: list[str]) -> bool:
     """A line that does not count toward a clone: see the module doc."""
     if "fn" in words[:5] and words[-1] == "}" and words[0] in ("fn", "pub"):
@@ -117,6 +135,11 @@ def is_row(words: list[str], kinds: list[str]) -> bool:
         return True  # a constant whose value is on the next line: a table or a program text
     if "=>" in words:
         return words[-1] != "{"
+    rest, rest_kinds = past_attributes(words, kinds)
+    if not rest:
+        return True  # an attribute on its own line: `@cli.arg("..")`
+    if rest[0] == "pub" and len(rest) > 2 and rest_kinds[1] == ct.IDENT and rest[2] == ":" and rest[-1] == ",":
+        return True  # a field declaration: `@cli.arg(..) pub name: T,`
     keyword = any(k == ct.KEYWORD and w not in LITERAL_WORDS for w, k in zip(words, kinds))
     assigns = any(w in ASSIGNMENTS for w in words)
     calls = any(words[i] == "(" and kinds[i - 1] == ct.IDENT for i in range(1, len(words)))

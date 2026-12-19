@@ -58,6 +58,7 @@ import std.cli.app as settings
 import std.cli.completions
 import std.cli.defaults
 import std.cli.help
+import std.cli.help.CommandPath
 import std.cli.help.trim_end
 import std.cli.help.usage_of
 import std.cli.help.value_name
@@ -263,10 +264,19 @@ pub const arg = struct {
     /// (`--next`, last or before another option; argparse's `nargs="?"`):
     /// `missing = "default"`.  `--next=NAME` and `--next NAME` give a value.
     pub missing: ?[]u8,
+    /// With `missing`: a value only after `=` (`--color=always`); the word
+    /// after a bare `--color` is never its value (clap's `require_equals`).
+    pub require_equals: bool,
     /// The value's name in the help (`<N>`); the field's name otherwise.
     pub value_name: ?[]u8,
     /// A positional argument, in field order, instead of an option.
     pub positional: bool,
+    /// On a positional list: it takes the words after `--`, and only them
+    /// (`run [FILE] [-- ARGS...]`; clap's `last`).
+    pub last: bool,
+    /// On a positional list: from its first word on, every word is its,
+    /// options too (`code VERB [ARGS...]`; argparse's `REMAINDER`).
+    pub remainder: bool,
     /// A struct of options (a library's group) whose fields are options
     /// of this command; `prefix = "log"` names them `--log-..`.
     pub flatten: bool,
@@ -308,8 +318,11 @@ const NO_ARG = arg {
     env: None,
     default: None,
     missing: None,
+    require_equals: false,
     value_name: None,
     positional: false,
+    last: false,
+    remainder: false,
     flatten: false,
     prefix: None,
     subcommand: false,
@@ -501,7 +514,10 @@ pub const Error = struct {
                 w.print("; commands: {}", self.why)?
             },
             .MissingCommand => w.print("error: a command is required: {}", self.why)?,
-            .Unexpected => w.print("error: unexpected argument `{}`", self.name)?,
+            .Unexpected => {
+                w.print("error: unexpected argument `{}`", self.name)?
+                if self.why.len > 0 { w.print(": {}", self.why)? }
+            },
             .Ambiguous => w.print(
                 "error: `{}` is ambiguous: did you mean `{}` or `{}`?",
                 self.name,
@@ -1210,7 +1226,7 @@ fn parse_found(comptime T: type, env: &Env, arena: *mut Arena, found: settings.F
         Err(e) => {
             if e.kind == Kind.Help {
                 var out = env.stdout()
-                let _ = help_of(T, Held(OsArgv), src, 1, "", true, &mut out)
+                let _ = help_of(T, Held(OsArgv), src, 1, CommandPath.none(), true, &mut out)
                 process.exit(0)
             }
             if e.kind == Kind.PrintConfig {
@@ -1228,7 +1244,7 @@ fn parse_found(comptime T: type, env: &Env, arena: *mut Arena, found: settings.F
             } else {
                 let _ = e.write_to(w)
             }
-            let _ = help_of(T, Held(OsArgv), src, 1, "", false, w)
+            let _ = help_of(T, Held(OsArgv), src, 1, CommandPath.none(), false, w)
             let _ = w.print("For more information, try `--help`.\n")
             process.exit(2)
         },
@@ -1337,7 +1353,7 @@ pub fn fail(comptime T: type, env: &Env, why: []u8) never {
     var err = env.stderr()
     let w = dyn io.Writer(&mut err)
     let _ = w.print("error: {}\n", why)
-    let _ = help_of(T, OsArgv, &src, 1, "", false, w)
+    let _ = help_of(T, OsArgv, &src, 1, CommandPath.none(), false, w)
     let _ = w.print("For more information, try `--help`.\n")
     process.exit(2)
 }
@@ -1357,7 +1373,6 @@ pub(package) fn read_config(comptime T: type, env: &Env, alloc: Allocator) setti
     }
     var cur = Cursor.over(1, src.count())
     var path: ?[]u8 = None
-    var words: usize = 0
     loop {
         // an error ends the scan: `parse` reports it
         let item = match cur.next(T, OsArgv, &src) {
@@ -1365,11 +1380,9 @@ pub(package) fn read_config(comptime T: type, env: &Env, alloc: Allocator) setti
             _ => break,
         }
         if item.option == Some(CONFIG_FILE) { path = Some(item.text) }
-        if item.option.is_none() {
-            // the subcommand's word ends the program's own words
-            if words == positional_count(T) and not has_rest(T) { break }
-            words +%= 1
-        }
+        // the subcommand's word ends the program's own words
+        let past_own = cur.number == positional_count(T) as u64 and not has_rest(T)
+        if item.option.is_none() and past_own { break }
     }
     comptime if settings.is_app(T) { return settings.find(T, env, path, alloc) }
     let p = path ?? return settings.Found { path: "", text: "" }
@@ -1394,43 +1407,55 @@ pub(package) fn configured(comptime T: type) bool {
 }
 
 // The help (`full`) or the usage line of the command the words from `at`
-// name: `T`, or the subcommand they pick (`sub`: its word).
+// name: `T`, or the subcommand they pick (`path`: the command words that
+// lead to it).
 pub(package) fn help_of(
     comptime T: type,
     comptime S: type,
     src: &S,
     at: usize,
-    sub: []u8,
+    path: CommandPath,
     full: bool,
     w: dyn io.Writer,
 ) IoError!void {
     comptime if T.kind_of == .Enum {
-        let word = src.at(at)
-        comptime for v in T.variants {
-            comptime if v.has_payload {
-                if at < src.count() and variant_eq(word, variant_word(T, v.name)) {
-                    return help_of(v.payload, S, src, at +% 1, word, full, w)
-                }
-            }
-        }
+        if help_of_command(T, S, src, at, path, full, w) is Some(done) { return done }
     } else {
         comptime for f in T.fields {
             comptime if spec(T, f.name).subcommand {
                 if command_word(T, S, src, at) is Some(i) {
-                    let word = src.at(i)
-                    comptime for v in value_type(f.ty).variants {
-                        comptime if v.has_payload {
-                            if variant_eq(word, variant_word(value_type(f.ty), v.name)) {
-                                return help_of(v.payload, S, src, i +% 1, word, full, w)
-                            }
-                        }
-                    }
+                    let picked = help_of_command(value_type(f.ty), S, src, i, path, full, w)
+                    if picked is Some(done) { return done }
                 }
             }
         }
     }
     let prog = base_name(src.at(0))
-    if full { write_help_of(T, prog, sub, w) } else { usage_of(T, prog, sub, w) }
+    if full { write_help_of(T, prog, &path, w) } else { usage_of(T, prog, &path, w) }
+}
+
+// The help or usage line of the command of `E` the word at `i` names (`help CMD..` names CMD), or
+// `None` when it names none with options of its own.
+fn help_of_command(
+    comptime E: type,
+    comptime S: type,
+    src: &S,
+    i: usize,
+    path: CommandPath,
+    full: bool,
+    w: dyn io.Writer,
+) ?IoError!void {
+    let at = if i < src.count() and src.at(i) == "help" { i +% 1 } else { i }
+    if at >= src.count() { return None }
+    let word = src.at(at)
+    comptime for v in E.variants {
+        comptime if v.has_payload {
+            if variant_eq(word, variant_word(E, v.name)) {
+                return Some(help_of(v.payload, S, src, at +% 1, path.then(word), full, w))
+            }
+        }
+    }
+    None
 }
 
 // `/usr/bin/tool` as `tool`.
@@ -1505,6 +1530,39 @@ fn eq_at(w: []u8) usize {
 /// by `deinit` of the result.
 pub fn try_parse(comptime T: type, argv: &Argv, alloc: Allocator) Error!Parsed(T) {
     parse_from(T, *argv, alloc)
+}
+
+/// `try_parse` of `words` alone (`words[0]` is the program's name), with no
+/// environment: the form a test or a command that re-reads words it built
+/// takes.
+///
+///     let Ok(parsed) = cli.try_parse_from(Tool, alloc, &["tool", "-v"]) else { .. }
+pub fn try_parse_from(comptime T: type, alloc: Allocator, words: [][]u8) Error!Parsed(T) {
+    parse_from(T, Argv { words, env: &[] }, alloc)
+}
+
+/// Prints what `parse` prints for the error `e` of `try_parse(T, argv, ..)`
+/// and returns the exit status instead of exiting: for `Kind.Help` the help
+/// of the command the words name on standard output (status 0), else the
+/// error, that command's usage line and the `--help` hint on standard error
+/// (status 2).
+///
+///     match cli.try_parse(Tool, &argv, alloc) {
+///         Ok(parsed) => { defer parsed.deinit(); run(parsed.get()) },
+///         Err(e) => cli.report(Tool, &argv, &e, env),
+///     }
+pub fn report(comptime T: type, argv: &Argv, e: &Error, env: &Env) u8 {
+    if e.kind == Kind.Help {
+        var out = env.stdout()
+        let _ = help_of(T, Argv, argv, 1, CommandPath.none(), true, &mut out)
+    } else {
+        var err = env.stderr()
+        let w = dyn io.Writer(&mut err)
+        let _ = e.write_to(w)
+        let _ = help_of(T, Argv, argv, 1, CommandPath.none(), false, w)
+        let _ = w.print("For more information, try `--help`.\n")
+    }
+    e.exit_code()
 }
 
 /// `try_parse` with the text of a TOML config file between the environment
@@ -1857,9 +1915,14 @@ fn expected_unchecked(comptime V: type) []u8 {
     }
 }
 
+/// The `@cli.arg` of the variant `name` of `E`, `NO_ARG` without one.
+pub(package) fn variant_spec(comptime E: type, comptime name: []u8) arg {
+    comptime { annotation.of_field(E, name, arg) ?? NO_ARG }
+}
+
 /// The word a variant is written as: its `@cli.arg(long = ..)`, else its name.
 pub(package) fn variant_word(comptime E: type, comptime name: []u8) []u8 {
-    comptime { (annotation.of_field(E, name, arg) ?? NO_ARG).long ?? name }
+    comptime { variant_spec(E, name).long ?? name }
 }
 
 // The variant names of `E` in kebab case, joined by `sep`.

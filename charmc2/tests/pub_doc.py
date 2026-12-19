@@ -22,6 +22,23 @@ SEMA_CLEAN = False
 MODIFIER_REACH = 8
 
 
+def attributes_above(lines: list[str], above: int) -> int:
+    """The index of the first line above `above` that is not an attribute or a `// fmt-allow` line.
+
+    An attribute the formatter wrapped (`@cli.arg(` ... `)`) is skipped whole, from its `)` line up to its `@`."""
+    while above >= 0:
+        line = lines[above].lstrip()
+        if line.startswith(("@", "// fmt-allow")):
+            above -= 1
+        elif line.startswith(")"):
+            while above >= 0 and not lines[above].lstrip().startswith("@"):
+                above -= 1
+            above -= 1
+        else:
+            break
+    return above
+
+
 def undocumented(rel: str, text: str) -> list[str]:
     """`FILE:LINE: pub fn NAME` for each public declaration with no doc line."""
     lines = text.split("\n")
@@ -33,9 +50,7 @@ def undocumented(rel: str, text: str) -> list[str]:
         item = srckit.declaration(tokens, i, min(i + MODIFIER_REACH, len(tokens)))
         if item is None or item.keyword == "let":
             continue
-        above = tok.line - 2
-        while above >= 0 and lines[above].lstrip().startswith(("@", "// fmt-allow")):
-            above -= 1
+        above = attributes_above(lines, tok.line - 2)
         if above < 0 or not lines[above].lstrip().startswith("///"):
             found.append(f"{rel}:{tok.line}: pub {item.keyword} {item.name}")
     return found
@@ -69,6 +84,11 @@ class Detection(unittest.TestCase):
             findings({"a.charmi": text}),
             ["a.charmi:1: pub fn f", "a.charmi:2: pub const C", "a.charmi:3: pub fn m", "a.charmi:5: pub var v"],
         )
+
+    def test_a_wrapped_attribute_sits_between_the_doc_and_the_item(self) -> None:
+        text = '/// A.\n@cli.arg(\n    "A long description",\n)\npub const A = struct {}\n'
+        self.assertEqual(findings({"a.charmi": text}), [])
+        self.assertEqual(len(findings({"a.charmi": text.removeprefix("/// A.\n")})), 1)
 
     def test_a_plain_comment_is_not_a_doc(self) -> None:
         self.assertEqual(len(findings({"a.charmi": "// f.\npub fn f() void {}\n"})), 1)

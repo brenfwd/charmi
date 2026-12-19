@@ -55,6 +55,21 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   positional list, a positional after one, or a positional list beside a subcommand is C0005 at the field, saying
   which.  The slice is allocated on the process allocator and lives as long as the program (its words are views
   of argv, as above).
+
+  Two parts place a positional list's words.  `@cli.arg(positional, last)` takes the words after `--` and only
+  them (clap's `last`): `run [FILE] [-- ARGS]...` reads `run a.charmi -- x -y` and `run -- x` (no FILE), and a
+  word before `--` past the other positionals is "unexpected argument `x`: the arguments after the command's own
+  go after `--`".  `@cli.arg(positional, remainder)` makes every word from the list's first on its, options too
+  (argparse's `REMAINDER`): `code VERB [ARGS]...` reads `code rename a b --dry-run` and hands the verb's own
+  options to its table.  Either on anything but a positional list, or both on one, is C0005.
+
+  ```charmi
+  @cli.arg("Build FILE and run it") const Run = struct {
+      @cli.arg("File", positional) pub file: ?[]u8,
+      @cli.arg("The program's arguments", positional, last) pub args: [][]u8,     // run a.charmi -- x -y
+      @cli.arg("Check leaks", require_equals, missing = "on") pub leak_check: ?Leak, // --leak-check[=all]
+  }
+  ```
 * **Counts**: `@cli.arg(count)` on an integer field counts a repeated switch: `-vvv`, `-v -v -v` and `--verbose
   --verbose --verbose` are all 3; 0 when not given.  `count` on a field that is not an integer is C0005, pointing at a
   list `[]T` to collect values instead.
@@ -67,7 +82,9 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
 * **`@cli.arg` parts** (all optional; one unnamed argument is the help text): `short = 'p'`, `long = "name"`,
   `env = "VAR"`, `default = "8080"` (written as on the command line, parsed like it; a default that does not read is C0005 at the field), `missing = "default"` (the value of an option given
   bare, as the last word or before another option: argparse's `nargs="?"`; `--next` is `--next default`, `--next cur` and `--next=cur` give a value; the help
-  shows `--next [<NEXT>]`; a single-valued option only, else C0005), `value_name = "N"` (the help's
+  shows `--next [<NEXT>]`; a single-valued option only, else C0005), `require_equals` beside `missing` (the value
+  only after `=`: `--leak-check` is `missing`, `--leak-check=all` a value, and `--leak-check a.charmi` leaves
+  `a.charmi` a positional word; the help shows `--leak-check[=<LEAK-CHECK>]`; clap's `require_equals`), `value_name = "N"` (the help's
   `<N>`), `positional` (positional, in field order; a bare name among the arguments is a `bool` part set to true, so `positional` means the same), `flatten = true` with an optional `prefix = "log"` (a
   library's option group, below), `subcommand = true` (below), `count` (above).  `@cli.arg("..")` on the struct type is the program's (or
   subcommand's) description in `--help`.
@@ -122,12 +139,18 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   works.  Two options no spelling tells apart (two fields of one struct with one name, a switch `x` and a field
   `no_x`, whose `--no-x` is the switch's, one group flattened twice without a `prefix`) and one short form twice are
   C0005 at compile time, naming the option.  `--help` and `-h` are
-  the built-in help: a field named `help` or with `short = 'h'` is C0005 too.  A field type `cli.parse` cannot read
+  the built-in help, and so is the command word `help`: `prog help CMD..` prints what `prog CMD.. --help` does (the usage line
+  names every command word on the way: `usage: prog pkg add ..`), and a command without options is listed with its
+  variant's `@cli.arg("..")` text or doc comment; a
+  field named `help` or with `short = 'h'` is C0005 too.  A field type `cli.parse` cannot read
   (a struct that is not flattened, `?[]T`, ..) is C0005 naming `Struct.field: Type` and the supported types.
 * **Errors** are values: `cli.try_parse(T, &argv, alloc)` with `argv: cli.Argv` (`words: [][]u8`, `words[0]` the program's
-  name; `env: [][]u8` of `NAME=value` entries) returns `cli.Error!cli.Parsed(T)`.  `e.kind` is a `cli.Kind` (`Help`, `Unknown`, `MissingValue`,
+  name; `env: [][]u8` of `NAME=value` entries) returns `cli.Error!cli.Parsed(T)`; `cli.try_parse_from(T, alloc,
+  words)` is the same for words alone (no environment), the form of a test.  `e.kind` is a `cli.Kind` (`Help`, `Unknown`, `MissingValue`,
   `Required`, `BadValue`, `UnknownCommand`, `MissingCommand`, `Unexpected`, `PrintConfig`, `Ambiguous`, `OutOfMemory`, and for `@cli.app` structs `InvalidFlag`, `UnknownKey`, `PerInstance`), `e.write_to(w)` prints one line in the
-  user's terms, `e.exit_code()` is 0 for `Help`, else 2:
+  user's terms, `e.exit_code()` is 0 for `Help`, else 2; `cli.report(T, &argv, &e, env)` prints what `parse` would (the help of
+  the command the words name on stdout, or the error, its usage line and the `--help` hint on stderr) and returns
+  that status, for a `main` that returns its status instead of exiting:
 
   ```charmi
   import std.cli.Argv

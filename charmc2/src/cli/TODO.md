@@ -6,10 +6,11 @@ with each tool.  Behaviour: `docs/tooling.md`, the `help` output the inventory r
 
 ## Design
 
-- **One command table.**  Each command and subcommand is an entry: name, aliases, summary, its flags (name,
-  value type, default, help, whether repeatable), positional arguments, and the function that runs it.  Parsing,
-  `help`, `help COMMAND`, shell completion scripts and the manual pages are generated from the table.
-  An unknown command or flag is an error with the nearest names as help.
+- **One options model, on `std.cli`** (done).  `cli/options.charmi`: the program's struct `Charmi`, a subcommand
+  enum `Command`, one struct per command, and the shared flag groups flattened into the commands that take them.
+  Parsing, `help`, `help COMMAND`, the usage line and status of an error, shell completion scripts
+  (`cli.write_completions`) and the manual page (`cli.write_man`) are generated from the structs.  An unknown
+  command or flag is an error with the nearest names as help.
 - `charmc` and `charmi` are the same program; the name it is invoked by selects the default command set, as
   documented.
 - **Flags are typed**: a flag's value is parsed into its type by the table (an enum of optimization levels, a
@@ -34,29 +35,38 @@ with each tool.  Behaviour: `docs/tooling.md`, the `help` output the inventory r
 
 ## Flags
 
-Every flag `args.charmi` accepts, one row each; `charmc2/tests/cli_flags.py` checks the rows, the parser and the `HELP`
-text of `run.charmi` are the same set (`--leak-check=all` and `--flag=VALUE` forms are the flag's).
+Every flag of the options model (`cli/options.charmi` and the command structs beside the code they run), one row
+each; `charmc2/tests/cli_flags.py` checks that the rows and the `@cli.arg` fields are the same set.  `--help` is
+generated from the same structs.
 
-- `--help`, `-h`: print the help text.
-- `--version`, `-V`: print the version.
-- `--error-format`: how diagnostics print: `human`, `short` or `json`; every command.
-- `--stdlib`: read the standard library from a directory; every command.
-- `--features`, `--no-default-features`, `--all-features`: choose the package features; every command.
-- `--option`: a package option `NAME=VALUE` (repeatable); every command.
+- `--help`, `-h`: print the help of the program or of the command they follow (`std.cli`'s, every command).
+- `--version`, `-V`: print the version (also `charmi version`).
+- `--error-format`: how diagnostics print: `human`, `short` or `json`; check, build, run, test, fmt and bindgen
+  (`human` or `short`).
+- `--stdlib`: read the standard library from a directory; check, build, run, test and doc.
+- `--features`, `--no-default-features`, `--all-features`: choose the package features (`--features A,B`,
+  repeatable); check, build, run and test.
+- `--option`: a package option `NAME=VALUE` (repeatable); check, build, run and test.
 - `--no-cache`: read and write no cache entry.
 - `--verify-cache`: compute again what the cache answered and fail on a difference, for every entry kind a stage used.
 - `--explain-cache`: print per cache entry `cache: KIND NAME: hit` or `miss: WHY`.
-- `--leak-check`: check for leaks; `--leak-check=all` also counts what the program never frees.
-- `--release`, `--profile`, `-O0`, `-O1`, `-O2`, `-O3`, `-Os`: the profile and optimization level of build, run and test.
+- `--leak-check`: check for leaks; `--leak-check=all` also counts what the program never frees (the value only
+  after `=`).
+- `--release`, `--profile`: the profile of build, run and test.
+- `--opt-level`, `-O`: the optimization level, `0`, `1`, `2`, `3` or `s` (`-O2`, `-Os`).
 - `--backend`: `native` or `llvm`.
-- `-g`: debug information.
-- `--debug-prefix-map`: rewrite a path prefix in debug information (repeatable).
+- `--debug`, `-g`: debug information.
+- `--debug-prefix-map`: rewrite a path prefix in debug information, `FROM=TO` (repeatable).
 - `--link-arg`: pass a word to the linker (repeatable).
-- `-o`: the output file of build and test.
+- `--output`, `-o`: the output of build and test (the executable), doc (the site's directory) and bindgen (the module).
 - `--check`: `fmt` writes nothing, prints a diff of each file that would change and exits 1.
 - `--fix`: `lint` applies the findings' fixes and writes the files back.
-- `--locked`, `--offline`, `--verify`, `--dry-run`, `--insecure-transports`: `charmi pkg` switches: change no lock, use only the cache, hash cached files again, write nothing, allow unencrypted git transports.
+- `--locked`, `--offline`, `--verify`, `--dry-run`, `--insecure-transports`: `charmi pkg` switches: change no lock,
+  use only the cache, hash cached files again, write nothing, allow unencrypted git transports; `--dry-run` is also
+  `cache clean`'s, which only reports what it would remove.
 - `--package-cache`, `--manifest-dir`: `charmi pkg` directories: the package cache, the directory of `charmi.toml`.
 - `--tag`, `--rev`, `--branch`: the reference `charmi pkg add` records for a git dependency.
 - `--open`, `--private`, `--text`: `charmi doc` switches: show the page in a browser, include private items, write plain text.
-- `--dry-run`: `cache clean` only reports what it would remove.
+- `--target`, `--clang-arg`, `--allow`, `--block`, `--link`, `--pub`: `charmi bindgen`: the target triple, an extra
+  clang argument (repeatable), the declarations to bind and never to bind (regular expressions, repeatable), the
+  library of `@link`, `pub` declarations.
