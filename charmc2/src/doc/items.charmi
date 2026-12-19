@@ -1,0 +1,549 @@
+// doc.items: what `charmi doc` documents: the public items of modules, with their signatures, doc
+// comments and members.
+//
+// Exports, each imported by name (`import doc.items.Items`): `Items`, `Item`, `ItemKind`, `Range`,
+// `Entry`, `collect_module`.
+//
+// `Items` is the interface of the page model: a flat list in declaration order, a module first, then
+// each of its items, a type's members right after the type (`depth` says how deep).  Any provider fills
+// it with `Items.record`.  `collect_module` is the provider that reads a parsed file (`syntax`): the public
+// items, in order by name, each type's members in the order written.  Another provider can come from
+// `api` once it offers items with their docs; the page model and the renderers do not change.
+//
+// Text (paths, signatures, docs) lives in one pool; an `Item` holds ranges into it.
+
+import std.mem
+import syntax.token.tok_at
+import syntax.tree.Children
+import syntax.tree.Node
+import syntax.tree.NodeKind
+import syntax.tree.Syntax
+import syntax.view.ConstView
+import syntax.view.Decl
+import syntax.view.FnView
+
+/// A range of the text pool.
+pub const Range = struct {
+    pub lo: usize,
+    pub hi: usize,
+}
+
+/// What an item is.
+pub const ItemKind = enum {
+    Module,
+    Fn,
+    Struct,
+    Enum,
+    Union,
+    Interface,
+    Const,
+    Field,
+    Variant,
+}
+
+/// One documented item.
+pub const Item = struct {
+    pub kind: ItemKind,
+    /// 0 for a module, 1 for its items, 2 for their members.
+    pub depth: usize,
+    /// The index of the item's module.
+    pub module: usize,
+    /// The dotted path from the package root: `std.mem.copy`, `std.collections.List.push`.
+    pub path: Range,
+    /// The last segment of the path.
+    pub name: Range,
+    /// The signature as written, on one line.
+    pub sig: Range,
+    /// The doc comment's Markdown (each line with its newline); empty for none.
+    pub doc: Range,
+    /// The source line of the comment's first line; 0 for none.
+    pub doc_line: usize,
+    /// The source line of the declaration.
+    pub line: usize,
+    /// False for an item that is not `pub`.
+    pub public: bool,
+}
+
+/// What a provider says about one item.
+pub const Entry = struct {
+    pub kind: ItemKind,
+    pub name: []u8,
+    pub sig: []u8,
+    pub doc: []u8,
+    pub doc_line: usize,
+    pub line: usize,
+    pub public: bool,
+}
+
+/// The documented items of one or more modules.
+pub const Items = linear struct {
+    alloc: Allocator,
+    pool: List(u8),
+    list: List(Item),
+
+    /// No items.
+    pub fn init(alloc: Allocator) Items {
+        Items { alloc, pool: List(u8).init(alloc), list: List(Item).init(alloc) }
+    }
+
+    /// Frees the items.
+    pub fn deinit(self: Items) void {
+        let Items { alloc: _, pool, list } = self
+        pool.deinit()
+        list.deinit()
+    }
+
+    /// The allocator the items use.
+    pub fn allocator(self: &Items) Allocator { self.alloc }
+
+    /// The items in order.
+    pub fn all(self: &Items) []Item { self.list.as_slice() }
+
+    /// The number of items.
+    pub fn len(self: &Items) usize { self.list.len() }
+
+    /// The bytes of `range`.
+    pub fn text(self: &Items, range: Range) []u8 {
+        self.pool.as_slice().slice(range.lo, range.hi) ?? ""
+    }
+
+    /// The index of the item whose path is `path`, when there is one.
+    pub fn find(self: &Items, path: []u8) ?usize {
+        for (i, item) in self.list.as_slice().enumerate() {
+            if self.text(item.path) == path { return Some(i) }
+        }
+        None
+    }
+
+    /// The parent of item `i`: the nearest earlier item one level up.
+    pub fn parent_of(self: &Items, i: usize) ?usize {
+        let item = self.list.get(i) ?? return None
+        if item.depth == 0 { return None }
+        var at = i
+        while at > 0 {
+            at -= 1
+            let before = self.list.get(at) ?? return None
+            if before.depth + 1 == item.depth { return Some(at) }
+        }
+        None
+    }
+
+    /// Adds an item under `parent` (none for a module, whose `entry.name` is its full path); its index.
+    pub fn record(self: &mut Items, parent: ?usize, entry: &Entry) AllocError!usize {
+        var path = List(u8).init(self.alloc)
+        defer path.deinit()
+        var depth: usize = 0
+        var module = self.list.len()
+        let up = match parent {
+            Some(p) => self.list.get(p),
+            None => None,
+        }
+        if up is Some(above) {
+            path.extend_from_slice(self.text(above.path))?
+            path.push(b'.')?
+            depth = above.depth + 1
+            module = above.module
+        }
+        let prefix = path.len()
+        path.extend_from_slice(entry.name)?
+        let full = self.put(path.as_slice())?
+        let item = Item {
+            kind: entry.kind,
+            depth,
+            module,
+            path: full,
+            name: Range { lo: full.lo + prefix, hi: full.hi },
+            sig: self.put(entry.sig)?,
+            doc: self.put(entry.doc)?,
+            doc_line: entry.doc_line,
+            line: entry.line,
+            public: entry.public,
+        }
+        self.list.push(item)?
+        Ok(self.list.len() - 1)
+    }
+
+    fn put(self: &mut Items, bytes: []u8) AllocError!Range {
+        let lo = self.pool.len()
+        self.pool.extend_from_slice(bytes)?
+        Ok(Range { lo, hi: self.pool.len() })
+    }
+}
+
+/// The 1-based line of a byte offset, from the offsets of the newlines.
+const LineIndex = linear struct {
+    newlines: List(usize),
+
+    fn build(alloc: Allocator, bytes: []u8) AllocError!LineIndex {
+        var newlines = List(usize).init(alloc)
+        errdefer newlines.deinit()
+        for (i, byte) in bytes.enumerate() { if byte == b'\n' { newlines.push(i)? } }
+        Ok(LineIndex { newlines })
+    }
+
+    fn deinit(self: LineIndex) void {
+        let LineIndex { newlines } = self
+        newlines.deinit()
+    }
+
+    // 1 plus the number of newlines before `offset`.
+    fn line_of(self: &LineIndex, offset: usize) usize {
+        var low: usize = 0
+        var high = self.newlines.len()
+        while low < high {
+            let middle = low + (high - low) / 2
+            let at = self.newlines.get(middle) ?? return low + 1
+            if *at < offset { low = middle + 1 } else { high = middle }
+        }
+        low + 1
+    }
+}
+
+// A top-level declaration waiting to be added in name order.
+const Pending = struct {
+    node: Node,
+    lo: usize,
+    hi: usize,
+}
+
+// A frame of the walk over a type's members.
+const Frame = struct {
+    kids: Children,
+    parent: usize,
+    implicit_pub: bool,
+}
+
+// The most bytes a comment marker takes: `///` and the space after it.
+const DOC_MARKER: usize = 3
+const LINE_MARKER: usize = 2
+
+/// Adds module `module` (a dotted path) and the documented items of the file `syn`.  Items that are not
+/// `pub` are added only when `include_private` is set.
+pub fn collect_module(
+    items: &mut Items,
+    syn: Syntax,
+    module: []u8,
+    include_private: bool,
+) AllocError!void {
+    let alloc = items.alloc
+    var walk = Walk {
+        syn,
+        items,
+        lines: LineIndex.build(alloc, syn.bytes)?,
+        scratch: List(u8).init(alloc),
+        sig: List(u8).init(alloc),
+        include_private,
+    }
+    defer walk.deinit()
+    walk.run(module)
+}
+
+const Walk = linear struct {
+    syn: Syntax,
+    items: &mut Items,
+    lines: LineIndex,
+    // The doc text being built.
+    scratch: List(u8),
+    // The signature being built.
+    sig: List(u8),
+    include_private: bool,
+
+    fn deinit(self: Walk) void {
+        let Walk { syn: _, items: _, lines, scratch, sig, include_private: _ } = self
+        lines.deinit()
+        scratch.deinit()
+        sig.deinit()
+    }
+
+    fn run(self: &mut Walk, module: []u8) AllocError!void {
+        let doc_line = self.module_doc()
+        let entry = Entry {
+            kind: .Module,
+            name: module,
+            sig: "",
+            doc: self.scratch.as_slice(),
+            doc_line,
+            line: 1,
+            public: true,
+        }
+        let root = self.items.record(None, &entry)?
+        var pending = self.top_level()?
+        defer pending.deinit()
+        sort_by_name(self.syn.bytes, pending.as_mut_slice())
+        for top in pending.as_slice() {
+            self.add_with_members(root, top.node)?
+        }
+        Ok()
+    }
+
+    // The public top-level declarations.
+    fn top_level(self: &Walk) AllocError!List(Pending) {
+        var out = List(Pending).init(self.items.alloc)
+        errdefer out.deinit()
+        for item in self.syn.items() {
+            let decl = Decl.from(self.syn, item.root)
+            let name = self.name_of(&decl) ?? continue
+            if not self.wanted(&decl, false) { continue }
+            out.push(Pending { node: item.root, lo: name.lo, hi: name.hi })?
+        }
+        Ok(out)
+    }
+
+    fn wanted(self: &Walk, decl: &Decl, implicit_pub: bool) bool {
+        self.include_private or implicit_pub or is_public(decl)
+    }
+
+    // Adds `node` under `parent`, then its members, each after its own declaration.
+    fn add_with_members(self: &mut Walk, parent: usize, node: Node) AllocError!void {
+        var stack = List(Frame).init(self.items.alloc)
+        defer stack.deinit()
+        self.add_one(parent, node, false, &mut stack)?
+        while stack.last_mut() is Some(frame) {
+            let child = frame.kids.next()
+            let at = frame.parent
+            let implicit = frame.implicit_pub
+            if child is Some(member) {
+                let decl = Decl.from(self.syn, member)
+                if self.name_of(&decl) is Some(_) and self.wanted(&decl, implicit) {
+                    self.add_one(at, member, implicit, &mut stack)?
+                }
+            } else {
+                stack.pop()
+            }
+        }
+        Ok()
+    }
+
+    // Adds the declaration `node` under `parent`; when it has members, pushes their frame.
+    fn add_one(
+        self: &mut Walk,
+        parent: usize,
+        node: Node,
+        implicit_pub: bool,
+        stack: &mut List(Frame),
+    ) AllocError!void {
+        let decl = Decl.from(self.syn, node)
+        let name = self.name_of(&decl) ?? return Ok()
+        let kind = self.kind_of(&decl)
+        let doc_line = self.doc_of(&decl)
+        self.sig.clear()
+        self.signature(&decl, kind)?
+        let entry = Entry {
+            kind,
+            name: self.syn.bytes.slice(name.lo, name.hi) ?? "",
+            sig: self.sig.as_slice(),
+            doc: self.scratch.as_slice(),
+            doc_line,
+            line: self.lines.line_of(self.syn.span(decl.core).lo as usize),
+            public: implicit_pub or is_public(&decl),
+        }
+        let index = self.items.record(Some(parent), &entry)?
+        if self.members_of(&decl) is Some(type_node) {
+            let is_interface = self.syn.kind(type_node) == .InterfaceType
+            let kids = self.syn.list(type_node)
+            stack.push(Frame { kids, parent: index, implicit_pub: is_interface })?
+        }
+        Ok()
+    }
+
+    // The range of the declaration's name in the file.
+    fn name_of(self: &Walk, decl: &Decl) ?Range {
+        let tok = match self.syn.kind(decl.core) {
+            .Fn => {
+                let view = FnView.from(self.syn, decl.core)?
+                view.name()?
+            },
+            .Const => {
+                let view = ConstView.from(self.syn, decl.core)?
+                view.name()?
+            },
+            .FieldDecl | .Variant => self.syn.main_token(decl.core),
+            _ => return None,
+        }
+        let span = self.syn.token_span(tok)
+        Some(Range { lo: span.lo as usize, hi: span.hi as usize })
+    }
+
+    // The value of a constant declaration.
+    fn value_of(self: &Walk, decl: &Decl) ?Node {
+        let view = ConstView.from(self.syn, decl.core)?
+        view.value()
+    }
+
+    fn kind_of(self: &Walk, decl: &Decl) ItemKind {
+        match self.syn.kind(decl.core) {
+            .Fn => .Fn,
+            .FieldDecl => .Field,
+            .Variant => .Variant,
+            _ => {
+                let value = self.value_of(decl) ?? return .Const
+                match self.syn.kind(value) {
+                    .StructType => .Struct,
+                    .EnumType => .Enum,
+                    .UnionType => .Union,
+                    .InterfaceType => .Interface,
+                    _ => .Const,
+                }
+            },
+        }
+    }
+
+    // The type node whose members belong under the declaration: a type constant's value, or the type
+    // a function that returns `type` ends with.
+    fn members_of(self: &Walk, decl: &Decl) ?Node {
+        match self.syn.kind(decl.core) {
+            .Const => {
+                let value = self.value_of(decl)?
+                if is_type_node(self.syn.kind(value)) { Some(value) } else { None }
+            },
+            .Fn => {
+                let view = FnView.from(self.syn, decl.core)?
+                let result = view.result()?
+                if self.syn.kind(result) != .TypeType { return None }
+                let body = view.body()?
+                var last: ?Node = None
+                var kids = self.syn.list(body)
+                while kids.next() is Some(stmt) { last = Some(stmt) }
+                let tail = last?
+                if is_type_node(self.syn.kind(tail)) { Some(tail) } else { None }
+            },
+            _ => None,
+        }
+    }
+
+    // Builds the signature as written, on one line, into `self.sig`.
+    fn signature(self: &mut Walk, decl: &Decl, kind: ItemKind) AllocError!void {
+        let start = match decl.vis() {
+            Some(vis) => self.syn.token_span(self.syn.main_token(vis.node)).lo,
+            None => self.syn.span(decl.core).lo,
+        }
+        let end = self.signature_end(decl, kind)
+        let text = self.syn.bytes.slice(start as usize, end) ?? ""
+        push_collapsed(&mut self.sig, text)
+    }
+
+    // One past the last byte of the signature.
+    fn signature_end(self: &Walk, decl: &Decl, kind: ItemKind) usize {
+        let core = decl.core
+        let after_name = self.name_of(decl) ?? Range { lo: 0, hi: 0 }
+        match kind {
+            .Fn => {
+                let view = FnView.from(self.syn, core) ?? return after_name.hi
+                if view.result() is Some(result) { return self.syn.span(result).hi as usize }
+                if view.params() is Some(params) { return self.syn.span(params.node).hi as usize }
+                after_name.hi
+            },
+            .Field => self.end_of_slot(core, 0, after_name.hi),
+            .Variant => self.end_of_slot(core, 0, after_name.hi),
+            .Struct | .Enum | .Union | .Interface => {
+                let value = self.value_of(decl) ?? return after_name.hi
+                self.before_brace(value, after_name.hi)
+            },
+            .Const => self.end_of_slot(core, 0, after_name.hi),
+            .Module => after_name.hi,
+        }
+    }
+
+    fn end_of_slot(self: &Walk, node: Node, slot: u32, otherwise: usize) usize {
+        match self.syn.child(node, slot) {
+            Some(child) => self.syn.span(child).hi as usize,
+            None => otherwise,
+        }
+    }
+
+    // The start of the first `{` of `node`: `struct`, `linear struct`, `enum(u8)` end there.
+    fn before_brace(self: &Walk, node: Node, otherwise: usize) usize {
+        let first = self.syn.tree.first_token(node).raw()
+        let last = self.syn.tree.last_token(node).raw()
+        for raw in first..=last {
+            let tok = tok_at(raw)
+            if self.syn.token_kind(tok) == .LBrace { return self.syn.token_span(tok).lo as usize }
+        }
+        otherwise
+    }
+
+    // Builds the declaration's doc into `self.scratch`; the source line of its first comment, 0 for none.
+    fn doc_of(self: &mut Walk, decl: &Decl) usize {
+        self.scratch.clear()
+        var line: usize = 0
+        var comments = decl.doc_comments()
+        while comments.next() is Some(comment) {
+            if line == 0 { line = self.lines.line_of(comment.lo as usize) }
+            let body = self.syn.bytes.slice(comment.lo as usize + DOC_MARKER, comment.hi as usize)
+                ?? ""
+            self.push_comment_line(body)
+        }
+        line
+    }
+
+    // The file's leading `//` lines, as the module's doc into `self.scratch`; the line of the first.
+    fn module_doc(self: &mut Walk) usize {
+        self.scratch.clear()
+        var line: usize = 0
+        var comments = self.syn.trivia(tok_at(0))
+        var prev_end: usize = 0
+        while comments.next() is Some(comment) {
+            if comment.is_doc { break }
+            let lo = comment.lo as usize
+            let gap = self.syn.bytes.slice(prev_end, lo) ?? ""
+            if line != 0 and count_newlines(gap) > 1 { break }
+            if line == 0 { line = self.lines.line_of(lo) }
+            let body = self.syn.bytes.slice(lo + LINE_MARKER, comment.hi as usize) ?? ""
+            self.push_comment_line(body)
+            prev_end = comment.hi as usize
+        }
+        line
+    }
+
+    // One comment line without its marker: one leading space dropped.
+    fn push_comment_line(self: &mut Walk, body: []u8) void {
+        let text = mem.strip_prefix(u8, body, " ") ?? body
+        if self.scratch.extend_from_slice(text).is_err() { return }
+        if self.scratch.push(b'\n').is_err() { return }
+    }
+}
+
+fn is_public(decl: &Decl) bool {
+    let vis = decl.vis() ?? return false
+    vis.scope() == .Pub
+}
+
+fn is_type_node(kind: NodeKind) bool {
+    kind == .StructType or kind == .EnumType or kind == .UnionType or kind == .InterfaceType
+}
+
+fn count_newlines(bytes: []u8) usize {
+    var n: usize = 0
+    for byte in bytes { if byte == b'\n' { n += 1 } }
+    n
+}
+
+// Appends `text` with each run of white space as one space.
+fn push_collapsed(out: &mut List(u8), text: []u8) AllocError!void {
+    var gap = false
+    for byte in text {
+        let space = byte == b' ' or byte == b'\n' or byte == b'\t' or byte == b'\r'
+        if space {
+            gap = out.len() > 0
+        } else {
+            if gap { out.push(b' ')? }
+            gap = false
+            out.push(byte)?
+        }
+    }
+    Ok()
+}
+
+// Orders `top` by the bytes of the name, keeping the order of equal names.
+fn sort_by_name(bytes: []u8, top: []mut Pending) void {
+    for i in 1..top.len {
+        let key = top[i]
+        let key_name = bytes.slice(key.lo, key.hi) ?? ""
+        var j = i
+        while j > 0 and (bytes.slice(top[j - 1].lo, top[j - 1].hi) ?? "") > key_name {
+            top[j] = top[j - 1]
+            j -= 1
+        }
+        top[j] = key
+    }
+}

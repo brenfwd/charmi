@@ -1,0 +1,461 @@
+// doc.render: the documentation as text and as a static HTML site, and the checks of the doc comments.
+//
+// Exports, each imported by name (`import doc.render.write_text`): `write_text`, `write_counts`,
+// `write_html_index`, `write_html_module`, `module_file`, `check_docs`, `Resolver`.
+//
+// The text form is for the terminal and for agents: each item's signature as written, then its doc comment
+// as the Markdown it is, indented under it; members indent one level more.  The HTML form is one page per
+// module and an index.  Both walk `Items` once in its order, so the same sources give the same bytes.
+//
+// A link ``[`Name`]`` in a doc resolves against the item's own path, then each enclosing item's, then as a
+// full path.  A link that names nothing, and a code block that is never closed, are warnings.
+
+import doc.comment.Block
+import doc.comment.BlockKind
+import doc.comment.Doc
+import doc.comment.Inline
+import doc.comment.Link
+import doc.items.Item
+import doc.items.Items
+import std.mem
+import std.str
+
+// The indent of a doc under its item, and of a member under its type.
+const INDENT: usize = 2
+// A doc heading sits under the item and the module title: `#` is an `h3`; `h6` is the deepest.
+const HEADING_SHIFT: usize = 2
+const MAX_HTML_HEADING: usize = 6
+
+/// The paths of `Items`, for resolving links.  Built over items that stay unchanged while it lives.
+pub const Resolver = linear struct {
+    alloc: Allocator,
+    paths: Map([]u8, usize),
+
+    /// The index of `items`.
+    pub fn build(items: &Items) AllocError!Resolver {
+        var paths = Map([]u8, usize).init(items.allocator())
+        errdefer paths.deinit()
+        for (i, item) in items.all().enumerate() {
+            let path = items.text(item.path)
+            if paths.get(&path) is None { _ = paths.insert(path, i)? }
+        }
+        Ok(Resolver { alloc: items.allocator(), paths })
+    }
+
+    /// Frees the index.
+    pub fn deinit(self: Resolver) void {
+        let Resolver { alloc: _, paths } = self
+        paths.deinit()
+    }
+
+    /// The item `target` names from item `from`: a path below it, below an enclosing item, or a full path.
+    pub fn resolve(self: &Resolver, items: &Items, from: usize, target: []u8) AllocError!?usize {
+        var at: ?usize = Some(from)
+        while at is Some(i) {
+            if self.below(items, i, target)? is Some(found) { return Ok(Some(found)) }
+            at = items.parent_of(i)
+        }
+        let key = target
+        Ok(index_of(self.paths.get(&key)))
+    }
+
+    fn below(self: &Resolver, items: &Items, i: usize, target: []u8) AllocError!?usize {
+        let item = items.all().get(i) ?? return Ok(None)
+        var key = List(u8).init(self.alloc)
+        defer key.deinit()
+        key.extend_from_slice(items.text(item.path))?
+        key.push(b'.')?
+        key.extend_from_slice(target)?
+        let found = self.paths.get(&key.as_slice())
+        Ok(index_of(found))
+    }
+}
+
+/// The page name of module item `module`: `std.mem.html`.
+pub fn module_file(items: &Items, module: usize, out: &mut List(u8)) AllocError!void {
+    let item = items.all().get(module) ?? return Ok()
+    out.extend_from_slice(items.text(item.path))?
+    out.extend_from_slice(".html")
+}
+
+/// Appends one warning line per broken link and unclosed code block of the docs; the number of warnings.
+pub fn check_docs(items: &Items, out: &mut List(u8)) AllocError!usize {
+    var resolver = Resolver.build(items)?
+    defer resolver.deinit()
+    var count: usize = 0
+    for (i, item) in items.all().enumerate() {
+        let text = items.text(item.doc)
+        if text.len == 0 { continue }
+        defer let doc = Doc.parse(items.allocator(), text, item.doc_line)?
+        for warning in doc.warnings() {
+            push_warning(items, &item, warning.line, "a code block is never closed", "", out)?
+            count += 1
+        }
+        defer var links = List(Link).init(items.allocator())
+        doc.links(&mut links)?
+        for link in links.as_slice() {
+            let target = doc.slice(link.lo, link.hi)
+            if resolver.resolve(items, i, target)? is Some(_) { continue }
+            push_warning(items, &item, link.line, "the link names nothing: ", target, out)?
+            count += 1
+        }
+    }
+    Ok(count)
+}
+
+fn push_warning(
+    items: &Items,
+    item: &Item,
+    line: usize,
+    what: []u8,
+    target: []u8,
+    out: &mut List(u8),
+) AllocError!void {
+    let module = items.all().get(item.module) ?? return Ok()
+    out.extend_from_slice("warning: ")?
+    out.extend_from_slice(items.text(module.path))?
+    out.push(b':')?
+    push_number(out, line)?
+    out.extend_from_slice(": in the doc of `")?
+    out.extend_from_slice(items.text(item.path))?
+    out.extend_from_slice("`: ")?
+    out.extend_from_slice(what)?
+    if target.len > 0 {
+        out.push(b'`')?
+        out.extend_from_slice(target)?
+        out.push(b'`')?
+    }
+    out.push(b'\n')
+}
+
+fn index_of(found: ?&usize) ?usize {
+    match found {
+        Some(index) => Some(*index),
+        None => None,
+    }
+}
+
+fn push_number(out: &mut List(u8), n: usize) AllocError!void {
+    var digits = [0u8] ** 20
+    out.extend_from_slice(str.fmt_u64(&mut digits, n as u64))
+}
+
+fn push_spaces(out: &mut List(u8), n: usize) AllocError!void {
+    for _ in 0..n { out.push(b' ')? }
+    Ok()
+}
+
+/// Writes the text form of every item.
+pub fn write_text(items: &Items, out: &mut List(u8)) AllocError!void {
+    for item in items.all() {
+        if item.kind == .Module {
+            if out.len() > 0 { out.push(b'\n')? }
+            out.extend_from_slice("module ")?
+            out.extend_from_slice(items.text(item.path))?
+            out.push(b'\n')?
+        } else {
+            push_spaces(out, INDENT * (item.depth - 1))?
+            out.extend_from_slice(items.text(item.sig))?
+            out.push(b'\n')?
+        }
+        push_doc_text(items.text(item.doc), INDENT * item.depth, out)?
+    }
+    Ok()
+}
+
+// The doc's lines, each indented; a blank line stays empty.
+fn push_doc_text(doc: []u8, indent: usize, out: &mut List(u8)) AllocError!void {
+    var rest = doc
+    while rest.len > 0 {
+        let end = mem.index_of(u8, rest, b'\n') ?? rest.len
+        let line = rest.slice(0, end) ?? ""
+        if line.len > 0 {
+            push_spaces(out, indent)?
+            out.extend_from_slice(line)?
+        }
+        out.push(b'\n')?
+        rest = rest.slice(if end < rest.len { end + 1 } else { end }, rest.len) ?? ""
+    }
+    Ok()
+}
+
+/// Writes `PATH: COUNT` per module: the number of items it documents, itself excluded.
+pub fn write_counts(items: &Items, out: &mut List(u8)) AllocError!void {
+    var module: ?usize = None
+    var count: usize = 0
+    for (i, item) in items.all().enumerate() {
+        if item.kind != .Module { continue }
+        if module is Some(previous) { push_count(items, previous, i - previous - 1, out)? }
+        module = Some(i)
+        count = 0
+    }
+    if module is Some(last) { push_count(items, last, items.len() - last - 1, out)? }
+    Ok()
+}
+
+fn push_count(items: &Items, module: usize, count: usize, out: &mut List(u8)) AllocError!void {
+    let item = items.all().get(module) ?? return Ok()
+    out.extend_from_slice(items.text(item.path))?
+    out.extend_from_slice(": ")?
+    push_number(out, count)?
+    out.push(b'\n')
+}
+
+const PAGE_HEAD: []u8 = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>"
+const PAGE_STYLE: []u8 =
+    "</title><style>body{font:16px/1.5 sans-serif;max-width:60em;margin:2em auto;padding:0 1em}pre{background:#f4f4f4;padding:.6em;overflow:auto}code{font-family:monospace}.sig{font-weight:bold;margin-top:1.4em}.doc{margin-left:1.5em}.member{margin-left:1.5em}</style></head><body>\n"
+const PAGE_TAIL: []u8 = "</body></html>\n"
+
+/// Writes `index.html`: every module with its first doc line, in order.
+pub fn write_html_index(items: &Items, title: []u8, out: &mut List(u8)) AllocError!void {
+    push_head(title, out)?
+    out.extend_from_slice("<h1>")?
+    push_html(out, title)?
+    out.extend_from_slice("</h1>\n<ul>\n")?
+    for (i, item) in items.all().enumerate() {
+        if item.kind != .Module { continue }
+        out.extend_from_slice("<li><a href=\"")?
+        module_file(items, i, out)?
+        out.extend_from_slice("\">")?
+        push_html(out, items.text(item.path))?
+        out.extend_from_slice("</a>")?
+        let summary = first_line(items.text(item.doc))
+        if summary.len > 0 {
+            out.extend_from_slice(": ")?
+            push_html(out, summary)?
+        }
+        out.extend_from_slice("</li>\n")?
+    }
+    out.extend_from_slice("</ul>\n")?
+    out.extend_from_slice(PAGE_TAIL)
+}
+
+fn push_head(title: []u8, out: &mut List(u8)) AllocError!void {
+    out.extend_from_slice(PAGE_HEAD)?
+    push_html(out, title)?
+    out.extend_from_slice(PAGE_STYLE)
+}
+
+fn first_line(doc: []u8) []u8 {
+    let end = mem.index_of(u8, doc, b'\n') ?? doc.len
+    doc.slice(0, end) ?? ""
+}
+
+/// Writes the page of module item `module`: its doc, then each item with signature, doc and members.
+pub fn write_html_module(
+    items: &Items,
+    resolver: &Resolver,
+    module: usize,
+    out: &mut List(u8),
+) AllocError!void {
+    let head = items.all().get(module) ?? return Ok()
+    push_head(items.text(head.path), out)?
+    out.extend_from_slice("<p><a href=\"index.html\">index</a></p>\n<h1>module ")?
+    push_html(out, items.text(head.path))?
+    out.extend_from_slice("</h1>\n")?
+    var i = module
+    while i < items.len() {
+        let item = items.all().get(i) ?? break
+        if i > module and item.kind == .Module { break }
+        write_html_item(items, resolver, i, out)?
+        i += 1
+    }
+    out.extend_from_slice(PAGE_TAIL)
+}
+
+fn write_html_item(
+    items: &Items,
+    resolver: &Resolver,
+    i: usize,
+    out: &mut List(u8),
+) AllocError!void {
+    let item = items.all().get(i) ?? return Ok()
+    if item.kind != .Module {
+        out.extend_from_slice(
+            if item.depth > 1 {
+                "<div class=\"sig member\" id=\""
+            } else {
+                "<div class=\"sig\" id=\""
+            },
+        )?
+        push_html(out, items.text(item.path))?
+        out.extend_from_slice("\"><code>")?
+        push_html(out, items.text(item.sig))?
+        out.extend_from_slice("</code></div>\n")?
+    }
+    let text = items.text(item.doc)
+    if text.len == 0 { return Ok() }
+    defer let doc = Doc.parse(items.allocator(), text, item.doc_line)?
+    out.extend_from_slice("<div class=\"doc\">\n")?
+    write_html_blocks(items, resolver, i, &doc, out)?
+    out.extend_from_slice("</div>\n")
+}
+
+fn write_html_blocks(
+    items: &Items,
+    resolver: &Resolver,
+    from: usize,
+    doc: &Doc,
+    out: &mut List(u8),
+) AllocError!void {
+    var open: ?BlockKind = None
+    for block in doc.blocks() {
+        let list_kind = if block.kind == .Bullet or block.kind == .Numbered {
+            Some(block.kind)
+        } else {
+            None
+        }
+        if open != list_kind {
+            push_list_tag(open, false, out)?
+            push_list_tag(list_kind, true, out)?
+            open = list_kind
+        }
+        write_html_block(items, resolver, from, doc, &block, out)?
+    }
+    push_list_tag(open, false, out)
+}
+
+// The tag that opens or closes a list of `kind`; nothing for no list.
+fn push_list_tag(kind: ?BlockKind, opening: bool, out: &mut List(u8)) AllocError!void {
+    let found = kind ?? return Ok()
+    let tag = match (found == .Bullet, opening) {
+        (true, true) => "<ul>\n",
+        (true, false) => "</ul>\n",
+        (false, true) => "<ol>\n",
+        (false, false) => "</ol>\n",
+    }
+    out.extend_from_slice(tag)
+}
+
+fn write_html_block(
+    items: &Items,
+    resolver: &Resolver,
+    from: usize,
+    doc: &Doc,
+    block: &Block,
+    out: &mut List(u8),
+) AllocError!void {
+    match block.kind {
+        .Code => write_html_code(doc, block, out),
+        .Paragraph => {
+            out.extend_from_slice("<p>")?
+            write_html_inline(items, resolver, from, doc, block, out)?
+            out.extend_from_slice("</p>\n")
+        },
+        .Heading => {
+            let level = if block.level + HEADING_SHIFT > MAX_HTML_HEADING {
+                MAX_HTML_HEADING
+            } else {
+                block.level + HEADING_SHIFT
+            }
+            out.extend_from_slice("<h")?
+            push_number(out, level)?
+            out.push(b'>')?
+            write_html_inline(items, resolver, from, doc, block, out)?
+            out.extend_from_slice("</h")?
+            push_number(out, level)?
+            out.extend_from_slice(">\n")
+        },
+        .Bullet | .Numbered => {
+            out.extend_from_slice("<li>")?
+            write_html_inline(items, resolver, from, doc, block, out)?
+            out.extend_from_slice("</li>\n")
+        },
+    }
+}
+
+// A code block: each line without the block's indent, escaped.
+fn write_html_code(doc: &Doc, block: &Block, out: &mut List(u8)) AllocError!void {
+    out.extend_from_slice("<pre><code")?
+    let info = doc.info(block)
+    if info.len > 0 {
+        out.extend_from_slice(" class=\"language-")?
+        push_html(out, info)?
+        out.push(b'"')?
+    }
+    out.push(b'>')?
+    var rest = doc.slice(block.lo, block.hi)
+    while rest.len > 0 {
+        let end = mem.index_of(u8, rest, b'\n') ?? rest.len
+        let line = rest.slice(0, end) ?? ""
+        let skip = if line.len < block.indent { line.len } else { block.indent }
+        push_html(out, line.slice(skip, line.len) ?? "")?
+        out.push(b'\n')?
+        rest = rest.slice(if end < rest.len { end + 1 } else { end }, rest.len) ?? ""
+    }
+    out.extend_from_slice("</code></pre>\n")
+}
+
+fn write_html_inline(
+    items: &Items,
+    resolver: &Resolver,
+    from: usize,
+    doc: &Doc,
+    block: &Block,
+    out: &mut List(u8),
+) AllocError!void {
+    var scan = Inline.init(doc.slice(0, block.hi + 1), block.lo, block.hi)
+    while scan.next() is Some(seg) {
+        let inner = doc.slice(seg.lo, seg.hi)
+        match seg.kind {
+            .Text => push_html(out, inner)?,
+            .Code => {
+                out.extend_from_slice("<code>")?
+                push_html(out, inner)?
+                out.extend_from_slice("</code>")?
+            },
+            .Strong => {
+                out.extend_from_slice("<strong>")?
+                push_html(out, inner)?
+                out.extend_from_slice("</strong>")?
+            },
+            .Url => {
+                out.extend_from_slice("<a href=\"")?
+                push_html(out, doc.slice(seg.lo2, seg.hi2))?
+                out.extend_from_slice("\">")?
+                push_html(out, inner)?
+                out.extend_from_slice("</a>")?
+            },
+            .Link => write_html_link(items, resolver, from, inner, out)?,
+        }
+    }
+    Ok()
+}
+
+fn write_html_link(
+    items: &Items,
+    resolver: &Resolver,
+    from: usize,
+    target: []u8,
+    out: &mut List(u8),
+) AllocError!void {
+    let found = resolver.resolve(items, from, target)?
+    if found is Some(index) {
+        let item = items.all().get(index) ?? return Ok()
+        out.extend_from_slice("<a href=\"")?
+        module_file(items, item.module, out)?
+        out.push(b'#')?
+        push_html(out, items.text(item.path))?
+        out.extend_from_slice("\"><code>")?
+        push_html(out, target)?
+        out.extend_from_slice("</code></a>")
+    } else {
+        out.extend_from_slice("<code>")?
+        push_html(out, target)?
+        out.extend_from_slice("</code>")
+    }
+}
+
+// Appends `bytes` with `& < > "` escaped.
+fn push_html(out: &mut List(u8), bytes: []u8) AllocError!void {
+    for byte in bytes {
+        match byte {
+            b'&' => out.extend_from_slice("&amp;")?,
+            b'<' => out.extend_from_slice("&lt;")?,
+            b'>' => out.extend_from_slice("&gt;")?,
+            b'"' => out.extend_from_slice("&quot;")?,
+            _ => out.push(byte)?,
+        }
+    }
+    Ok()
+}

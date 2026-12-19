@@ -1039,9 +1039,13 @@ elsewhere do.  Without a FILE a command works on the package around the current 
   (F0002), `--deny-audited` the same for an `@audited` function (F0004), `--require-safety` an `unsafe` without a
   `// SAFETY:` comment (F0003).  `--format=json` writes one JSON document (`version`, `ok`, `groups`, `sites`, `ffi`,
   `violations`).
-- **`charmi doc [std|DIR] [--open] [--private] [-o DIR]`** writes the package's documentation and the standard
+- **`charmi doc [std|DIR] [--open] [--private] [--text] [-o DIR] [--stdlib DIR]`** writes the package's documentation and the standard
   library's as HTML into `target/doc/` (`index.html`): every public item with its signature and its `///` comment as
-  Markdown, a module's doc being the file's leading `//` comment.  `--private` adds private items.  Code blocks in
+  Markdown, a module's doc being the file's leading `//` comment.  `--private` adds private items.  `--text` prints
+  the same as text (signatures, then the comments) to standard output instead, for a terminal or an agent.  A link
+  ``[`Name`]`` in a comment names an item of its module, an enclosing type or a full path; a link that names nothing and
+  a code block that is never closed are warnings on standard error.  Output is ordered by item name and is the same
+  bytes for the same sources.  Code blocks in
   `///` comments are compiled and run by `charmi test` (write ```` ```text ```` for one that is only shown).
 - **`charmi man [CMD] [--raw]`** builds the package with `--emit-artifacts` and shows the man page the program
   generated (`std.cli.parse` in `main` emits it); `--raw`, or output that is not a terminal, prints the roff source.
