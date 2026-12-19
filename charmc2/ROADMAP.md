@@ -57,7 +57,8 @@ Build and check (everything through `./x`; never run a compiler by hand):
 |---|---|
 | whole-package test build, runs nothing (~10 s cold); before every commit | `./x next check` |
 | build charmc2 with the installed compiler (stage 0) -> `build/next/charmc` | `./x next build` |
-| the `test` blocks of some directories, or all (~1 min) | `./x next test [DIR...]` |
+| a lane's tests: the test modules whose imports reach a changed file (default base `rewrite@origin`; prints each with its import chain; `--dry-run` only prints) | `./x next test --affected [REV]` |
+| the `test` blocks of some directories, or all (whole package, uncached) | `./x next test [DIR...]` |
 | corpus with charmc2 | `./x next corpus [-k PATTERN]` |
 | dependency table, clean room, workaround rows, patterns | `./x next lint` |
 | formatting, preflight, doc drift | `./x next fmt`, `./x preflight`, `python3 tools/doc_drift.py` (prints nothing) |
