@@ -66,7 +66,8 @@ there are equal byte for byte.
 ## Status
 
 Done (files in this directory; fixtures `body/fixtures/errors` and `error_rejects`, the driver program `ERRORS`):
-- `construct.charmi`: `Some`, `None`, `Ok`, `Ok()`, `Err` with an expected type, through options; T0001, T0002, T0101.
+- `construct.charmi`: `Some`, `None`, `Ok`, `Ok()`, `Err` with an expected type, through options; T0001, T0002, T0101, T0102.
+- `ctor.charmi`: `Some`, `Ok`, `Err` named as function values (a thunk per site, `sema.closure.thunk`); T0001, T0002.
 - `propagate.charmi`: `?` and `try` on `E!T` (same error type) and `?T`; `body/propagation.charmi` adds T0803.
 - `or_else.charmi`: `??` with `T`, `?T` (chains) and diverging right-hand sides; T0901.
 - `coerce.charmi`: the `E!void` body end (`Ok()`), the T0001 for another tail type.
@@ -83,7 +84,7 @@ Left:
 - `@from` lifts: done for `?` on an `E2!T` into a named `E!U` whose variant lifts `E2` one step (`lift.charmi`; the sources are `EnumShape.lifts`, read by `sema/decl/lifts`; T0705 for a source that is not a payload type, T0904).  A whole `E2!T` tail or return coerced to `E!T` (`coerce.lifted_result`) and nested lifts (`V(P.W(q))`, one step, `lift.listed_lift`) are done.  Left: `Err(e)` coerced to an expected `E!T`; an inferred set lifted variant by variant; `@from(None)`; T0705 for a linear source of a payload-free variant (its facts need the query cycle's stack, `sema/decl` frames are near the 2 MiB fiber limit).
 - `match` on an inferred set (`sema/pattern`: T0902, T0903, `.Name` by name) and the display `fn.Error` of a set in a diagnostic (`types/display` prints `fn {}`).
 - `main` with an inferred set: `sema/entry` ("a main with parameters or an inferred error set").
-- `??` through `&?T`; `Some`/`Ok`/`Err` named as function values; `?` in a closure without a written result.
+- `??` through `&?T`; `?` in a closure without a written result.
 
 ## Deliberate stubs (`unimplemented(..)`)
 
@@ -92,6 +93,3 @@ Each is a named gap a program can reach today; the row names its message, files 
 
 - "`?` in a closure whose result is not written": not handled yet (propagate); owner: `sema/errset`.
 - "`?` out of an inferred error set into a named one": not handled yet (propagate); owner: `sema/errset`.
-- "`None` called": not handled yet (construct); owner: `sema/errset`.
-- "a built-in constructor named as a function": not handled yet (construct); owner: `sema/errset`.
-- "a built-in constructor of this name": not handled yet (construct); owner: `sema/errset`.
