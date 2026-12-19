@@ -39,7 +39,7 @@ describe("package.json", () => {
     expect(cmds).toEqual(["charmi.audit", "charmi.restartServer", "charmi.runBench", "charmi.runTest", "charmi.runTests",
       "charmi.showServerOutput"]);
     expect(pkg.contributes.configuration.properties["charmi.test.command"].default).toBe(
-      "charmc test",
+      "charmi test",
     );
     expect(pkg.activationEvents).toContain("onLanguage:charmi");
     // The server formats; VS Code's own "Format

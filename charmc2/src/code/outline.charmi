@@ -1,0 +1,264 @@
+// code.outline: the declarations a file's text spells, for `outline` and `symbols`.
+//
+// Exports, each imported by name (`import code.outline.Decl`): `Decl`, `DeclKind`, `scan_decls`,
+// `subsequence`.
+//
+// Behaviour (docs/tooling.md "`charmi code`: semantic queries"): `symbols` "reads declaration lines
+// from the text alone (formatted code), no analysis"; `outline` lists the same declarations with
+// their first and last lines.  A declaration line is `[pub[(..)] ][extern ]fn NAME`, `const NAME`,
+// `var NAME` or `test "NAME"` after its indentation; a `const` whose value starts with `struct`,
+// `enum`, `union` or `interface` (also `linear struct`, `@satisfies(..) struct`) is of that kind.
+// A declaration indented inside a type's body is named `Type.member`.  It ends on the first later
+// line at its own indentation that starts with `}` or `)` when its line opens a block, else on its
+// own line.  Formatted code (`charmi fmt`) is what makes this exact; on other text it is a best
+// effort, which is the documented contract of `symbols`.
+
+import std.ascii
+import std.mem
+import std.meta.variant
+import std.testing
+
+/// What a declaration is.
+pub const DeclKind = enum {
+    Fn,
+    Const,
+    Var,
+    Struct,
+    Enum,
+    Union,
+    Interface,
+    Test,
+
+    /// The word `--kind` takes and records print: the keyword that declares it.
+    pub fn word(self: DeclKind) []u8 { variant.text_of(DeclKind, self) }
+}
+
+/// One declaration of a file.  `name` and `parent` borrow the text.
+pub const Decl = struct {
+    pub kind: DeclKind,
+    /// The type it is declared in, or empty.
+    pub parent: []u8,
+    pub name: []u8,
+    pub public: bool,
+    /// Its first and last line, from 1.
+    pub first: u32,
+    pub last: u32,
+}
+
+// A type body that is open, and the indentation of its declaration.
+const Open = struct {
+    name: []u8,
+    indent: usize,
+    last: usize,
+}
+
+// One line of the text.
+const Line = struct {
+    text: []u8,
+    indent: usize,
+}
+
+/// Appends the declarations of `text` to `out`, in source order.
+pub fn scan_decls(alloc: Allocator, text: []u8, out: &mut List(Decl)) AllocError!void {
+    var lines = List(Line).init(alloc)
+    defer lines.deinit()
+    var at: usize = 0
+    while at < text.len {
+        let rest = text.slice(at, text.len) ?? ""
+        let len = mem.index_of(u8, rest, b'\n') ?? rest.len
+        let line = rest.slice(0, len) ?? ""
+        var indent: usize = 0
+        while line.get(indent) is Some(c) and *c == b' ' { indent += 1 }
+        lines.push(Line { text: line.slice(indent, line.len) ?? "", indent })?
+        at += len + 1
+    }
+    var types = List(Open).init(alloc)
+    defer types.deinit()
+    let all = lines.as_slice()
+    // The last line of the body of a function, test or value being skipped:
+    // its locals are not declarations of the file.
+    var body_end: usize = 0
+    for i in 0..all.len {
+        let line = all.get(i) ?? break
+        if line.text.len == 0 or i < body_end { continue }
+        while types.last() is Some(open) and (i > open.last or line.indent <= open.indent) {
+            _ = types.pop()
+        }
+        let Some((kind, name, public)) = parse_line(line.text) else { continue }
+        let last = end_of(all, i)
+        let parent = if types.last() is Some(open) { open.name } else { "" }
+        out.push(Decl {
+            kind,
+            parent,
+            name,
+            public,
+            first: line_number(i),
+            last: line_number(last)
+        })?
+        if is_type(kind) {
+            types.push(Open { name, indent: line.indent, last })?
+        } else {
+            body_end = last + 1
+        }
+    }
+    Ok()
+}
+
+// The 1-based number of the line at index `i`.
+fn line_number(i: usize) u32 { (i + 1).truncate(u32) }
+
+fn is_type(kind: DeclKind) bool {
+    match kind {
+        .Struct | .Enum | .Union | .Interface => true,
+        .Fn | .Const | .Var | .Test => false,
+    }
+}
+
+// The kind, the name and the visibility a declaration line spells.
+fn parse_line(line: []u8) ?(DeclKind, []u8, bool) {
+    var rest = line
+    var public = false
+    if mem.starts_with(rest, "pub ") or mem.starts_with(rest, "pub(") {
+        public = true
+        rest = after_word(rest)
+    }
+    if mem.starts_with(rest, "extern ") { rest = after_word(rest) }
+    if mem.strip_prefix(rest, "test \"") is Some(named) {
+        let end = mem.index_of(u8, named, b'"') ?? return None
+        return Some((DeclKind.Test, named.slice(0, end) ?? "", public))
+    }
+    let (kind, tail) = if mem.strip_prefix(rest, "fn ") is Some(t) {
+        (DeclKind.Fn, t)
+    } else if mem.strip_prefix(rest, "const ") is Some(t) {
+        (DeclKind.Const, t)
+    } else if mem.strip_prefix(rest, "var ") is Some(t) {
+        (DeclKind.Var, t)
+    } else {
+        return None
+    }
+    var end: usize = 0
+    while tail.get(end) is Some(c) and is_name_byte(*c) { end += 1 }
+    if end == 0 { return None }
+    let name = tail.slice(0, end) ?? ""
+    let value = tail.slice(end, tail.len) ?? ""
+    let refined = if kind == .Const { type_kind(value) ?? kind } else { kind }
+    Some((refined, name, public))
+}
+
+// The type kind a `const`'s value declares: `= struct {`, `= linear enum {`, `= @satisfies(I) struct`.
+fn type_kind(value: []u8) ?DeclKind {
+    let eq = mem.index_of_slice(u8, value, "= ") ?? return None
+    var rest = value.slice(eq + 2, value.len) ?? ""
+    if mem.starts_with(rest, "@satisfies(") {
+        let close = mem.index_of_slice(u8, rest, ") ") ?? return None
+        rest = rest.slice(close + 2, rest.len) ?? ""
+    }
+    if mem.starts_with(rest, "linear ") { rest = after_word(rest) }
+    var end: usize = 0
+    while rest.get(end) is Some(c) and is_name_byte(*c) { end += 1 }
+    let kind = variant.from_text(DeclKind, rest.slice(0, end) ?? "") ?? return None
+    if is_type(kind) { Some(kind) } else { None }
+}
+
+fn after_word(text: []u8) []u8 {
+    let space = mem.index_of(u8, text, b' ') ?? return ""
+    text.slice(space + 1, text.len) ?? ""
+}
+
+fn is_name_byte(c: u8) bool {
+    (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9') or c == b'_'
+}
+
+// The index of the last line of the declaration on line `i`.
+fn end_of(lines: []Line, i: usize) usize {
+    let first = lines.get(i) ?? return i
+    if not opens_block(first.text) { return i }
+    var j = i + 1
+    while lines.get(j) is Some(line) {
+        let closes = mem.starts_with(line.text, "}") or
+            mem.starts_with(line.text, ")") or
+            mem.starts_with(line.text, "]")
+        // `) u32 {` closes the parameters and opens the body: the declaration goes on.
+        if line.indent == first.indent and closes and not opens_block(line.text) { return j }
+        j += 1
+    }
+    i
+}
+
+fn opens_block(text: []u8) bool {
+    mem.ends_with(text, "{") or mem.ends_with(text, "(") or mem.ends_with(text, "[")
+}
+
+/// Whether the letters of `query` appear in `name` in order (case-sensitive for an upper-case
+/// letter of the query, else not), as fuzzy symbol pickers match.
+pub fn subsequence(query: []u8, name: []u8) bool {
+    var at: usize = 0
+    for c in query {
+        var found = false
+        while name.get(at) is Some(n) {
+            at += 1
+            if *n == c or (ascii.is_lower(c) and ascii.to_lower(*n) == c) {
+                found = true
+                break
+            }
+        }
+        if not found { return false }
+    }
+    true
+}
+
+const SAMPLE: []u8 =
+    \\import std.mem
+    \\
+    \\/// A point.
+    \\pub const Point = struct {
+    \\    x: i32,
+    \\
+    \\    /// The origin.
+    \\    pub fn origin() Point {
+    \\        Point { x: 0 }
+    \\    }
+    \\}
+    \\
+    \\const LIMIT: u32 = 4
+    \\pub(package) const Shape = linear enum { Dot }
+    \\
+    \\fn helper(
+    \\    a: u32,
+    \\) u32 {
+    \\    var b = a
+    \\    b
+    \\}
+    \\
+    \\test "helper adds nothing" {
+    \\}
+
+test "a file's declarations, their kinds, parents and line ranges" (alloc: Allocator) {
+    var decls = List(Decl).init(alloc)
+    defer decls.deinit()
+    scan_decls(alloc, SAMPLE, &mut decls)?
+    let all = decls.as_slice()
+    testing.expect(all.len == 6)?
+    let point = all.get(0) ?? return Err(testing.fail("no Point"))
+    testing.expect(
+        point.kind == .Struct and point.public and point.first == 4 and point.last == 11,
+    )?
+    let origin = all.get(1) ?? return Err(testing.fail("no origin"))
+    testing.expect_eq([]u8, "Point", origin.parent)?
+    testing.expect(origin.kind == .Fn and origin.first == 8 and origin.last == 10)?
+    let limit = all.get(2) ?? return Err(testing.fail("no LIMIT"))
+    testing.expect(limit.kind == .Const and not limit.public and limit.parent.len == 0)?
+    let shape = all.get(3) ?? return Err(testing.fail("no Shape"))
+    testing.expect(shape.kind == .Enum and shape.public and shape.first == shape.last)?
+    let helper = all.get(4) ?? return Err(testing.fail("no helper"))
+    testing.expect(helper.first == 16 and helper.last == 21)?
+    let test_decl = all.get(5) ?? return Err(testing.fail("no test"))
+    testing.expect(test_decl.kind == .Test)?
+    testing.expect_eq([]u8, "helper adds nothing", test_decl.name)?
+}
+
+test "a query matches the names that hold its letters in order" {
+    testing.expect(subsequence("wfile", "write_file"))?
+    testing.expect(subsequence("WF", "WriteFile") and not subsequence("WF", "write_file"))?
+    testing.expect(not subsequence("fw", "write_file"))?
+}
