@@ -2,7 +2,7 @@
 //
 // Exports, each imported by name (`import sema.body.defers.defer_statement`): `defer_statement`,
 // `report_jump_out`, `report_dropped_error`, `Release`, `release_of`, `release_call`,
-// `optional_release_call`.
+// `optional_release_call`, `optional_release`, `forwarded_release`.
 //
 // The forms (4.6, 02:80): `defer { .. }` (a `Defer` of the block), `defer <call>` and
 // `errdefer <call>` (a `Defer` of the `Call` node itself, which lowering writes once per exit),
@@ -12,7 +12,11 @@
 // a `Call` the checker makes, the receiver `x` loaded or borrowed as the method takes it (T0602 for
 // `&mut self` on a `let`).  For a `?T` of a linear `T` the call is `?T`'s built-in `consume` with
 // `T`'s release method (4.6: `match opt { Some(v) => v.m(), None => {} }`).  What runs at each
-// exit is lowering's, from the scopes.
+// exit is lowering's, from the scopes.  Lowering keeps a deferred call that moves a value in one
+// `Deferred` group, which is one block; a built-in method written out in place (that `consume`)
+// is more than one, so such a call becomes the call of a thunk, a function made beside the body
+// (`Cx.thunk_body`, `defer#N` under the function, N the statement's offset) that takes the call's
+// arguments and holds the written-out method, as rustc's drop glue is one function per type.
 //
 // The rules checked here: the operand of `defer` is one call or a block, of `errdefer` one call,
 // and `errdefer` stands only in a body that has error exits (`E!T`, `!T`, `?T`): T0806.  The code
@@ -33,7 +37,10 @@
 // with `defer`, and L0201 is reported at the first mention of each local.
 
 import base.decl.DeclId
+import base.decl.Segment
+import base.id.Run
 import base.stop.Stop
+import base.sym.Sym
 import cir.inst.BorrowKind
 import diag.diagnostic
 import diag.diagnostic.formatted_message
@@ -41,8 +48,11 @@ import sema.body.block.let_statement
 import sema.body.family_call.get_instance_id
 import sema.body.flow.token_pos
 import sema.body.names.function_value
+import sema.body.words.source_text
 import sema.builtin.index.RowId
 import sema.builtin.method_rows
+import sema.closure.identity.function_ref
+import sema.closure.identity.owner_of
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
@@ -52,22 +62,29 @@ import sema.queries.instance.Instance
 import sema.queries.key.DeclKey
 import sema.queries.key.InstanceKey
 import sema.queries.key.TypeKey as QueryType
+import sema.queries.member.MemberKey
 import sema.queries.signature.Signature
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.tt.ids.BuiltinId
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
+import sema.tt.ids.Origin
+import sema.tt.node.Block
 import sema.tt.node.Borrow
 import sema.tt.node.Call
 import sema.tt.node.Const
 import sema.tt.node.Defer
 import sema.tt.node.Load
 import sema.tt.node.Use
+import sema.tt.tree.Body
+import sema.tt.tree.Local
 import syntax.tree.Node
 import syntax.view.FnView
 import syntax.view.LetView
 import types.key.ERROR
+import types.key.FnKey
 import types.key.FnValue
+import types.key.Param
 import types.key.TypeId
 import types.key.VOID
 import types.key.ValueId
@@ -79,6 +96,11 @@ pub fn defer_statement(@noescape cx: &mut Cx, at: Node, stmts: &mut List(NodeId)
     let Some(what) = cx.source().syntax.child(at, 0) else { return cx.error_node(at) }
     if on_error and not has_error_exit(cx)? {
         report_errdefer_without_error(cx, at)?
+        return cx.error_node(at)
+    }
+    let is_block = cx.source().syntax.kind(what) == .Block
+    if not is_block and cx.innermost_defer() is Some(outer) and outer.form == .Call {
+        report_call_in_deferred_argument(cx, at, what)?
         return cx.error_node(at)
     }
     match cx.source().syntax.kind(what) {
@@ -135,7 +157,8 @@ fn defer_let(@noescape cx: &mut Cx, at: Node, binding: Node, stmts: &mut List(No
             None
         },
     }
-    let Some(body) = call else { return Ok(bound) }
+    let Some(made) = call else { return Ok(bound) }
+    let body = as_one_call(cx, at, made)?
     stmts.push(bound)?
     cx.node(VOID, at, .Defer(Defer { body, on_error }))
 }
@@ -323,21 +346,48 @@ pub fn optional_release_call(
     let .Option(payload) = cx.pool().type_key(ty) else {
         return Err(cx.ctx().bug("body: an optional release of a type that is no option"))
     }
+    let place = cx.node(ty, pattern, .Local(local))?
+    let opt = cx.node(ty, pattern, .Load(Load { place, mode: .Move }))?
+    Ok(Some(optional_release(cx, at, opt, payload, decl)?))
+}
+
+/// `opt.m()` for the `?T` value `opt` (`T` is `payload`) and `T`'s release method `decl`: the
+/// built-in `consume` of `?T` with `decl`, `match opt { Some(v) => v.m(), None => {} }` (4.6).
+pub fn optional_release(
+    @noescape cx: &mut Cx,
+    at: Node,
+    opt: NodeId,
+    payload: TypeId,
+    decl: DeclId,
+) Stop!NodeId {
     let target = release_target(cx, at, decl, payload)?
     let Some(row) = consume_row() else {
         return Err(cx.ctx().bug("body: no `consume` row for `?T`"))
     }
-    let place = cx.node(ty, pattern, .Local(local))?
-    let opt = cx.node(ty, pattern, .Load(Load { place, mode: .Move }))?
-    let release = cx.node(target.fn_ty, pattern, .Const(Const {
+    let release = cx.node(target.fn_ty, at, .Const(Const {
         value: target.value,
         decl: Some(decl)
     }))?
-    Ok(Some(cx.node(VOID, at, .Call(Call {
-                callee: .Inline(row),
-                args: &[opt, release],
-                spawn: None
-            }))?))
+    cx.node(VOID, at, .Call(Call { callee: .Inline(row), args: &[opt, release], spawn: None }))
+}
+
+/// The method `name` of `?T` that forwards a release method of the linear `T` (4.6): `T`'s
+/// `@release` method, or a `fn name(self: Self) void` of `T`.  `None` for any other.
+pub fn forwarded_release(@noescape cx: &mut Cx, ty: TypeId, name: Sym) Stop!?(TypeId, DeclId) {
+    let .Option(payload) = cx.pool().type_key(ty) else { return Ok(None) }
+    if not (cx.pool().type_key(payload) is .Nominal(_)) or not cx.is_linear(payload)? {
+        return Ok(None)
+    }
+    let found = cx.member(MemberKey { ty: payload, name, on_type: false, called: true })?
+    let .Method(decl) = found.found else { return Ok(None) }
+    let parts = cx.db().get(TypeOfDecl, QueryType.from(payload))?
+    if parts.release == Some(decl) { return Ok(Some((payload, decl))) }
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    let first = sig.params.get(0) ?? return Ok(None)
+    if sig.params.len != 1 or first.ty != Some(payload) or sig.result != Some(VOID) {
+        return Ok(None)
+    }
+    Ok(Some((payload, decl)))
 }
 
 // The method row of `?T`'s `consume`, as a callee names it.
@@ -651,7 +701,7 @@ fn defer_call(
     cx.enter_defer(at, .Call)?
     let checked = cx.value(call_at, Expect.infer())
     _ = cx.leave_defer()?
-    let body = checked?
+    let body = as_one_call(cx, at, checked?)?
     let ty = cx.tree().ty(body)
     if ty != ERROR and not dropped and not on_error and cx.pool().type_key(ty) is .ErrorUnion(_) {
         report_dropped_error(cx, call_at, ty, .Call)?
@@ -659,6 +709,84 @@ fn defer_call(
         report_discarded_result(cx, at, call_at, ty)?
     }
     cx.node(VOID, at, .Defer(Defer { body, on_error }))
+}
+
+// The deferred `body` of the statement at `at` as one call: a call of a built-in method written
+// out in place that moves an argument becomes the call of a thunk taking its arguments.
+fn as_one_call(@noescape cx: &mut Cx, at: Node, body: NodeId) Stop!NodeId {
+    let .Call(call) = cx.tree().node(body) else { return Ok(body) }
+    let .Inline(row) = call.callee else { return Ok(body) }
+    defer var args = List(NodeId).init(cx.scratch())
+    args.extend_from_slice(call.args)?
+    if not moves_any(cx, args.as_slice()) { return Ok(body) }
+    let Some(offset) = cx.source().syntax.offset_in_item(at) else { return Ok(body) }
+    let result = cx.tree().ty(body)
+    defer var params = List(Param).init(cx.scratch())
+    defer var inner = List(NodeId).init(cx.scratch())
+    let locals = thunk_params(cx, args.as_slice(), &mut params, &mut inner)?
+    let host = cx.host()
+    let ctx = cx.ctx()
+    let fn_ty = host.pool.intern_type(ctx, host.decls, .Fn(FnKey {
+        params: params.as_slice(),
+        result,
+        conv: .Charmi,
+        variadic: false
+    }))?
+    let word = ctx.symbols.intern("defer")?
+    let decl = host.decls.intern(ctx.symbols, Some(owner_of(cx)?), Segment.unnamed(word, offset))?
+    let value = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
+        ty: fn_ty,
+        target: function_ref(cx, decl)?
+    }))?
+    let written = cx.made(result, .Call(Call {
+        callee: .Inline(row),
+        args: inner.as_slice(),
+        spawn: None
+    }))?
+    let root = cx.made(result, .Block(Block { stmts: &[], tail: Some(written), is_unsafe: false }))?
+    _ = cx.thunk_body(Body { name: value, params: locals, result, root, closure: None })?
+    cx.node(result, at, .Call(Call { callee: .Fn(value), args: args.as_slice(), spawn: None }))
+}
+
+// Whether one of `args` moves a value out of a place.
+fn moves_any(cx: &Cx, args: []NodeId) bool {
+    for arg in args {
+        if cx.tree().node(arg) is .Load(read) and read.mode == .Move { return true }
+    }
+    false
+}
+
+// The parameters of a thunk called with `args`, one per argument of its type: their types pushed
+// to `params`, a read of each (a move unless copyable) to `reads`.
+fn thunk_params(
+    @noescape cx: &mut Cx,
+    args: []NodeId,
+    params: &mut List(Param),
+    reads: &mut List(NodeId),
+) Stop!Run(LocalId) {
+    var first: ?LocalId = None
+    for arg in args {
+        let ty = cx.tree().ty(arg)
+        let local = cx.local(Local {
+            name: None,
+            ty,
+            syntax: None,
+            source: Origin.made().source,
+            kind: .Param,
+            mutable: false
+        })?
+        if first is None { first = Some(local) }
+        params.push(Param { ty, escape: .May })?
+        let place = cx.made(ty, .Local(local))?
+        let mode = if cx.is_copyable(ty)? { Use.Copy } else { Use.Move }
+        reads.push(cx.made(ty, .Load(Load { place, mode }))?)?
+    }
+    Ok(
+        match first {
+            Some(start) => Run(LocalId).init(start, args.len.truncate(u32)),
+            None => Run(LocalId).empty(),
+        },
+    )
 }
 
 // T0806: the operand `what` of the `defer` or `errdefer` at `at` is no call (`shape` says what it
@@ -681,6 +809,31 @@ fn not_a_call(@noescape cx: &mut Cx, at: Node, what: Node, comptime shape: []u8)
     )
     cx.report(made.finish())
     cx.error_node(at)
+}
+
+// T0806: a call-form `defer` inside a block argument of a deferred call, which runs once, at the
+// end of that block: the call itself belongs there.
+fn report_call_in_deferred_argument(@noescape cx: &mut Cx, at: Node, what: Node) Stop!void {
+    let alloc = cx.scratch()
+    let keyword = if cx.source().syntax.kind(at) == .Errdefer { "errdefer" } else { "defer" }
+    let message = formatted_message(
+        alloc,
+        fmt("`{}` of a call inside a block argument of a deferred call", keyword),
+    )
+    let help = formatted_message(
+        alloc,
+        fmt(
+            "inside a block argument, make the call itself at the end of the block, `{}`",
+            source_text(cx, alloc, what),
+        ),
+    )
+    cx.report_at(
+        .MalformedDeferCall,
+        keyword_pos(cx, at),
+        "deferred inside a deferred call",
+        message,
+        Some(help),
+    )
 }
 
 // Whether the body being checked has error exits: its result is `E!T`, `!T` or `?T`.
