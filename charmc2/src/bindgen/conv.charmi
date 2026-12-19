@@ -1,0 +1,259 @@
+// bindgen.conv: a libclang type as a Charmi type.
+//
+// Exports, each imported by name (`import bindgen.conv.convert`): `convert`, `Pos`.
+//
+// The rules, from the FFI chapter of the specification: `const T *` is `*T` and `T *` is
+// `*mut T`; `void` behind a pointer is `u8`; a pointer is non-null in a parameter and nullable
+// anywhere else unless the header says `_Nonnull` or `_Nullable`; a pointer to a function is
+// `?extern "c" fn(..) R` and its own parameters are what C hands to Charmi (nullable) while its
+// result is what Charmi hands back (non-null); a typedef of a data pointer is written out at each
+// use, so the position decides nullability; a typedef of a function pointer or an array keeps its
+// name.  Integer typedefs by the usual fixed-width names stand for their Charmi types.  What
+// Charmi cannot write becomes `Ty.Bad`, which the resolver turns into a skip.
+
+import bindgen.clang.CType
+import bindgen.clang.Nullability
+import bindgen.clang.TypeKind
+import bindgen.clang.clang_Type_getModifiedType
+import bindgen.clang.clang_Type_getNamedType
+import bindgen.clang.clang_Type_getNullability
+import bindgen.clang.clang_getArgType
+import bindgen.clang.clang_getArrayElementType
+import bindgen.clang.clang_getArraySize
+import bindgen.clang.clang_getCanonicalType
+import bindgen.clang.clang_getEnumDeclIntegerType
+import bindgen.clang.clang_getNumArgTypes
+import bindgen.clang.clang_getPointeeType
+import bindgen.clang.clang_getResultType
+import bindgen.clang.clang_getTypeDeclaration
+import bindgen.clang.clang_getTypedefDeclUnderlyingType
+import bindgen.clang.clang_isConstQualifiedType
+import bindgen.clang.clang_isFunctionTypeVariadic
+import bindgen.clang.spelling
+import bindgen.clang.type_spelling
+import bindgen.model.ArrayTy
+import bindgen.model.FuncTy
+import bindgen.model.PtrTy
+import bindgen.model.Span
+import bindgen.model.Ty
+import bindgen.model.TyId
+import bindgen.names.fixed_width
+import bindgen.walk.BindError
+import bindgen.walk.Walk
+import std.collections.List
+import std.heap.page
+
+/// Where a type appears, which decides a pointer's nullability.
+pub const Pos = enum {
+    /// A parameter of a function Charmi calls: non-null.
+    Param,
+    /// The result of a function Charmi calls: nullable.
+    Result,
+    /// A field, a typedef's target or an array element: nullable.
+    Field,
+    /// What a pointer points to.
+    Pointee,
+    /// A parameter of a callback: what C hands over, nullable.
+    CbParam,
+    /// The result of a callback: what Charmi hands back, non-null.
+    CbResult,
+
+    /// Whether a pointer here may be null when the header says nothing.
+    pub fn nullable(self: Pos) bool {
+        match self {
+            .Param | .CbResult => false,
+            .Result | .Field | .Pointee | .CbParam => true,
+        }
+    }
+}
+
+/// The Charmi type of `t` at `pos`; the declarations it reaches are registered.
+@recursive(max_depth = 40)
+pub fn convert(w: &mut Walk, t: CType, pos: Pos) BindError!TyId {
+    let (ty, found) = peel(t)
+    var nullability = found
+    if pos == Pos.Param and decays(ty) { return convert_decayed(w, ty) }
+    let kind = ty.kind
+    if kind == TypeKind.VOID { return Ok(w.model.add_ty(Ty.Void)?) }
+    if scalar(kind, w.target.long_bytes) is Some(name) { return Ok(w.model.add_ty(Ty.Prim(name))?) }
+    if kind == TypeKind.POINTER {
+        if nullability == Nullability.UNSPECIFIED {
+            nullability = unsafe { clang_Type_getNullability(ty) }
+        }
+        return convert_pointer(w, ty, nullability, pos)
+    }
+    if kind == TypeKind.TYPEDEF { return convert_typedef(w, ty, pos) }
+    if kind == TypeKind.RECORD or kind == TypeKind.ENUM { return convert_tag(w, ty, pos) }
+    if kind == TypeKind.CONSTANT_ARRAY { return convert_array(w, ty) }
+    if kind == TypeKind.FUNCTION_PROTO or kind == TypeKind.FUNCTION_NO_PROTO {
+        return convert_function(w, ty)
+    }
+    bad(w, ty)
+}
+
+// Strips the sugar around `t` (elaboration, attributes, parentheses); what it said about nullability.
+fn peel(t: CType) (CType, i32) {
+    var ty = t
+    var nullability = Nullability.UNSPECIFIED
+    loop {
+        if ty.kind == TypeKind.ELABORATED {
+            ty = unsafe { clang_Type_getNamedType(ty) }
+        } else if ty.kind == TypeKind.ATTRIBUTED {
+            if nullability == Nullability.UNSPECIFIED {
+                nullability = unsafe { clang_Type_getNullability(ty) }
+            }
+            ty = unsafe { clang_Type_getModifiedType(ty) }
+        } else if ty.kind == TypeKind.UNEXPOSED {
+            let canon = unsafe { clang_getCanonicalType(ty) }
+            if canon.kind == TypeKind.UNEXPOSED { break }
+            ty = canon
+        } else {
+            break
+        }
+    }
+    (ty, nullability)
+}
+
+// The size of `long` where it is 64 bits.
+const LP64_LONG: u64 = 8
+
+// The Charmi primitive of a C scalar type kind.
+fn scalar(kind: i32, long_bytes: u64) ?[]u8 {
+    if kind == TypeKind.BOOL { return Some("bool") }
+    if kind == TypeKind.CHAR_U or kind == TypeKind.UCHAR { return Some("u8") }
+    if kind == TypeKind.CHAR_S or kind == TypeKind.SCHAR { return Some("i8") }
+    if kind == TypeKind.SHORT { return Some("i16") }
+    if kind == TypeKind.USHORT or kind == TypeKind.CHAR16 { return Some("u16") }
+    if kind == TypeKind.INT or kind == TypeKind.WCHAR { return Some("i32") }
+    if kind == TypeKind.UINT or kind == TypeKind.CHAR32 { return Some("u32") }
+    if kind == TypeKind.LONG { return Some(if long_bytes == LP64_LONG { "i64" } else { "i32" }) }
+    if kind == TypeKind.ULONG { return Some(if long_bytes == LP64_LONG { "u64" } else { "u32" }) }
+    if kind == TypeKind.LONGLONG { return Some("i64") }
+    if kind == TypeKind.ULONGLONG { return Some("u64") }
+    if kind == TypeKind.FLOAT { return Some("f32") }
+    if kind == TypeKind.DOUBLE { return Some("f64") }
+    None
+}
+
+// A type Charmi cannot write, with the words a message calls it.
+fn bad(w: &mut Walk, ty: CType) BindError!TyId {
+    let kind = ty.kind
+    var words: []u8 = ""
+    if kind == TypeKind.LONGDOUBLE {
+        words = "`long double`"
+    } else if kind == TypeKind.INT128 or kind == TypeKind.UINT128 {
+        words = "`__int128`"
+    } else if kind == TypeKind.COMPLEX {
+        words = "`_Complex`"
+    } else if kind == TypeKind.INCOMPLETE_ARRAY {
+        words = "a flexible array member"
+    }
+    if words.len > 0 {
+        let text = w.model.keep(words)?
+        return Ok(w.model.add_ty(Ty.Bad(text))?)
+    }
+    let said = type_spelling(page(), ty)?
+    defer said.deinit()
+    let text = w.model.say("the C type `", said.as_slice(), "`")?
+    Ok(w.model.add_ty(Ty.Bad(text))?)
+}
+
+// A pointer: to a function (`Ty.Func`) or to data (`Ty.Ptr`).
+@recursive(max_depth = 40)
+fn convert_pointer(w: &mut Walk, ty: CType, nullability: i32, pos: Pos) BindError!TyId {
+    let pointee = unsafe { clang_getPointeeType(ty) }
+    let canon = unsafe { clang_getCanonicalType(pointee) }
+    if canon.kind == TypeKind.FUNCTION_PROTO or canon.kind == TypeKind.FUNCTION_NO_PROTO {
+        return convert_function(w, canon)
+    }
+    let mutable = unsafe { clang_isConstQualifiedType(pointee) } == 0
+    var to: TyId = 0
+    if canon.kind == TypeKind.VOID {
+        to = w.model.add_ty(Ty.Prim("u8"))?
+    } else {
+        to = convert(w, pointee, .Pointee)?
+    }
+    let nullable = if nullability == Nullability.NON_NULL {
+        false
+    } else if nullability == Nullability.NULLABLE or nullability == Nullability.NULLABLE_RESULT {
+        true
+    } else {
+        pos.nullable()
+    }
+    Ok(w.model.add_ty(Ty.Ptr(PtrTy { to, mutable, nullable }))?)
+}
+
+// A function type: the callback's parameters and result.
+@recursive(max_depth = 40)
+fn convert_function(w: &mut Walk, fty: CType) BindError!TyId {
+    var ids = List(TyId).init(page())
+    defer ids.deinit()
+    let n = u32.try_from(unsafe { clang_getNumArgTypes(fty) }) ?? return Err(.OutOfMemory)
+    for i in 0..n {
+        let arg = unsafe { clang_getArgType(fty, i) }
+        ids.push(convert(w, arg, .CbParam)?)?
+    }
+    let result = convert(w, unsafe { clang_getResultType(fty) }, .CbResult)?
+    let variadic = unsafe { clang_isFunctionTypeVariadic(fty) } != 0
+    let start = u32.try_from(w.model.type_ids.len()) ?? return Err(.OutOfMemory)
+    w.model.type_ids.extend_from_slice(ids.as_slice())?
+    let params = Span { start, len: n }
+    Ok(w.model.add_ty(Ty.Func(FuncTy { params, result, variadic }))?)
+}
+
+// A typedef: by its fixed-width name, written out when it names a data pointer, else by name.
+@recursive(max_depth = 40)
+fn convert_typedef(w: &mut Walk, ty: CType, pos: Pos) BindError!TyId {
+    let decl = unsafe { clang_getTypeDeclaration(ty) }
+    let name = spelling(page(), decl)?
+    defer name.deinit()
+    if fixed_width(name.as_slice()) is Some(prim) { return Ok(w.model.add_ty(Ty.Prim(prim))?) }
+    let canon = unsafe { clang_getCanonicalType(ty) }
+    if canon.kind == TypeKind.POINTER {
+        let pointee = unsafe { clang_getCanonicalType(unsafe { clang_getPointeeType(canon) }) }
+        let to_function = pointee.kind == TypeKind.FUNCTION_PROTO or
+            pointee.kind == TypeKind.FUNCTION_NO_PROTO
+        if not to_function {
+            return convert(w, unsafe { clang_getTypedefDeclUnderlyingType(decl) }, pos)
+        }
+    }
+    let id = w.register(decl)?
+    Ok(w.model.add_ty(Ty.Named(id ?? return bad(w, ty)))?)
+}
+
+// A struct, union or enum: by name; an enum with no name is its integer type.
+@recursive(max_depth = 40)
+fn convert_tag(w: &mut Walk, ty: CType, pos: Pos) BindError!TyId {
+    let decl = unsafe { clang_getTypeDeclaration(ty) }
+    let id = w.register(decl)?
+    if ty.kind == TypeKind.ENUM and w.model.decl(id ?? return bad(w, ty)).c_name.is_empty() {
+        return convert(w, unsafe { clang_getEnumDeclIntegerType(decl) }, pos)
+    }
+    Ok(w.model.add_ty(Ty.Named(id ?? return bad(w, ty)))?)
+}
+
+// A fixed-size array.
+@recursive(max_depth = 40)
+fn convert_array(w: &mut Walk, ty: CType) BindError!TyId {
+    let element = unsafe { clang_getArrayElementType(ty) }
+    let len = u64.try_from(unsafe { clang_getArraySize(ty) }) ?? return Err(.OutOfMemory)
+    let elem = convert(w, element, .Pointee)?
+    Ok(w.model.add_ty(Ty.Array(ArrayTy { elem, len }))?)
+}
+
+// Whether a parameter of type `ty` is really a pointer: an array, however it is spelled.
+fn decays(ty: CType) bool {
+    let canon = unsafe { clang_getCanonicalType(ty) }
+    canon.kind == TypeKind.CONSTANT_ARRAY or canon.kind == TypeKind.INCOMPLETE_ARRAY
+}
+
+// An array parameter is a pointer to its element, non-null.
+@recursive(max_depth = 40)
+fn convert_decayed(w: &mut Walk, ty: CType) BindError!TyId {
+    let canon = unsafe { clang_getCanonicalType(ty) }
+    let element = unsafe { clang_getArrayElementType(canon) }
+    let constant = unsafe { clang_isConstQualifiedType(element) } != 0 or
+        unsafe { clang_isConstQualifiedType(canon) } != 0
+    let to = convert(w, element, .Pointee)?
+    Ok(w.model.add_ty(Ty.Ptr(PtrTy { to, mutable: not constant, nullable: false }))?)
+}
