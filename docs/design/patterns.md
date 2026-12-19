@@ -1,6 +1,6 @@
 # Patterns
 
-Spec: 2 (pattern tests, string patterns).  Checker: `charmc/src/sema` (pattern matrix, exhaustiveness), parser
+Spec: 2 (pattern tests, string patterns).  Checker: `compiler/src/sema` (pattern matrix, exhaustiveness), parser
 desugaring of `is`.
 
 ## The rule

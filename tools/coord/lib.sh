@@ -10,7 +10,7 @@ charmi_scope() {
     SCOPE=""
     [ "$(uname -s)" = "Linux" ] || return 0
     command -v systemd-run >/dev/null 2>&1 || return 0
-    # CHARMI_MEMORY_MAX: a raised cap for one full-LTO link of charmc or clang (tools/xcli/scope.py MEMORY_MAX_CHOICES).
+    # CHARMI_MEMORY_MAX: a raised cap for one full-LTO link of charmi or clang (tools/xcli/scope.py MEMORY_MAX_CHOICES).
     _charmi_mem="${CHARMI_MEMORY_MAX:-8G}"
     case "$_charmi_mem" in 8G|10G|12G|14G) ;; *) echo "CHARMI_MEMORY_MAX=$_charmi_mem is not one of 8G 10G 12G 14G" >&2; return 1 ;; esac
     if [ "${1:-}" != nested ] && [ "$_charmi_mem" = 8G ] && grep -q '/charmi\.slice/' "${CHARMI_CGROUP_FILE:-/proc/self/cgroup}" 2>/dev/null; then

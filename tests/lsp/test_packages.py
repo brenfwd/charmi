@@ -19,7 +19,7 @@ import urllib.parse
 
 from tests import compiler as _compiler
 from tests import gitrepo
-from tests.lsp.lsp_client import Doc, LspClient, charmc_check, find, uri_for
+from tests.lsp.lsp_client import Doc, LspClient, charmi_check, find, uri_for
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -321,7 +321,7 @@ class EmbedPackageTest(unittest.TestCase):
         self.assertEqual([(d["code"], d["range"]["start"]["line"]) for d in diags], [("C0201", 3)], diags)
         self.assertIn("leaves the package", diags[0]["message"])
         # The same (code, span) as `charmi check` of the package's entry.
-        cd = charmc_check(os.path.join(self.tmp, "src/main.charmi"), cwd=self.tmp)
+        cd = charmi_check(os.path.join(self.tmp, "src/main.charmi"), cwd=self.tmp)
         mine = [(code, line - 1, col - 1) for (p, line, col, sev, code, _m) in cd
                 if p.endswith("m.charmi") and sev in ("error", "warning")]
         theirs = [(d["code"], d["range"]["start"]["line"], d["range"]["start"]["character"]) for d in diags]

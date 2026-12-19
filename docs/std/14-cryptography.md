@@ -2,7 +2,7 @@
 
 `std.crypto` is the safe API over aws-lc, the only crypto library: secure random numbers, constant-time helpers,
 `Secret(N)` key material, hashes, MACs, KDFs, password hashing, AEAD ciphers, key exchange, signatures, keys and
-certificates, and TLS.  No algorithm is written in Charmi.  `std.awslc` is aws-lc's raw binding, and charmc links the
+certificates, and TLS.  No algorithm is written in Charmi.  `std.awslc` is aws-lc's raw binding, and charmi links the
 vendored `libcrypto.a` statically, on every target, into any program that imports it.  There is no OpenSSL and no
 `--openssl` flag.  Ciphers, hashers that hold a context and keys are linear: release them with `deinit()` (or
 `defer`); failures are `CryptoError` values.

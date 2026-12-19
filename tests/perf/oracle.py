@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""The equivalence oracle of a compiler performance change (docs/internals/12-driver-and-cli.md "Phase times").
+"""The equivalence oracle of a compiler performance change.
 
-    uv run python tests/perf/oracle.py record CHARMC OUT.json [-j N]
+    uv run python tests/perf/oracle.py record CHARMI OUT.json [-j N]
     uv run python tests/perf/oracle.py compare A.json B.json
 
-`record` runs `CHARMC check` on every file of tests/run, tests/test, tests/reject and examples (exit status, stdout
-and stderr) and `CHARMC build --emit-llvm` on every one outside tests/reject (exit status and the sha256 of the IR),
+`record` runs `CHARMI check` on every file of tests/run, tests/test, tests/reject and examples (exit status, stdout
+and stderr) and `CHARMI build --emit-llvm` on every one outside tests/reject (exit status and the sha256 of the IR),
 without the build cache.  `compare` lists the files whose results differ; a pure speed change has none.  Run it
 inside a memory-capped scope (CLAUDE.md); about 10 minutes at -j 4 on a busy 16-core host."""
 
@@ -24,12 +24,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 DIRS = ["tests/run", "tests/test", "tests/reject", "examples"]
 
 
-def one(charmc: str, tmp: str, rel: str) -> tuple[str, dict]:
+def one(charmi: str, tmp: str, rel: str) -> tuple[str, dict]:
     f = os.path.join(ROOT, rel)
     std = os.path.join(ROOT, "std")
     out: dict = {}
     try:
-        p = subprocess.run([charmc, "check", f, "--stdlib", std, "--no-cache"], capture_output=True, timeout=300,
+        p = subprocess.run([charmi, "check", f, "--stdlib", std, "--no-cache"], capture_output=True, timeout=300,
                            cwd=ROOT)
         out["check"] = [p.returncode, hashlib.sha256(p.stdout + b"\0" + p.stderr).hexdigest()]
     except subprocess.TimeoutExpired:
@@ -38,7 +38,7 @@ def one(charmc: str, tmp: str, rel: str) -> tuple[str, dict]:
         base = os.path.join(tmp, rel.replace("/", "_"))
         ll, exe = base + ".ll", base + ".exe"
         try:
-            p = subprocess.run([charmc, "build", f, "--stdlib", std, "--no-cache", "--emit-llvm=" + ll, "-o", exe],
+            p = subprocess.run([charmi, "build", f, "--stdlib", std, "--no-cache", "--emit-llvm=" + ll, "-o", exe],
                                capture_output=True, timeout=300, cwd=ROOT)
             digest = None
             if os.path.exists(ll):
@@ -53,12 +53,12 @@ def one(charmc: str, tmp: str, rel: str) -> tuple[str, dict]:
     return rel, out
 
 
-def record(charmc: str, path: str, jobs: int) -> int:
+def record(charmi: str, path: str, jobs: int) -> int:
     files = sorted(os.path.relpath(f, ROOT) for d in DIRS for f in glob.glob(os.path.join(ROOT, d, "*.charmi")))
     res: dict = {}
     with tempfile.TemporaryDirectory(prefix="charmi-oracle-") as tmp:
         with concurrent.futures.ThreadPoolExecutor(jobs) as ex:
-            for rel, out in ex.map(lambda r: one(os.path.abspath(charmc), tmp, r), files):
+            for rel, out in ex.map(lambda r: one(os.path.abspath(charmi), tmp, r), files):
                 res[rel] = out
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(res, fh, indent=1, sort_keys=True)

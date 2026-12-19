@@ -24,13 +24,19 @@ from .shards import run_perf_tests, run_unit_tests, unit_summary
 from .execute import timed_case
 
 
+def compiler_module():
+    """tests/compiler.py: `tests.compiler` from the repository root (`import compiler` would find the compiler/
+    package directory there), `compiler` when tests/ is the script directory."""
+    try:
+        from tests import compiler
+    except ImportError:
+        import compiler
+    return compiler
+
+
 def use_private_tmp(prefix: str) -> None:
     """Every test and compiler child this runner starts makes its temp files in a per-run dir, never in /tmp."""
-    try:
-        import compiler
-    except ImportError:  # imported as tests.run_tests
-        from tests import compiler
-    compiler.use_private_tmp(prefix)
+    compiler_module().use_private_tmp(prefix)
 
 
 def main(argv: list[str]) -> int:
@@ -39,14 +45,11 @@ def main(argv: list[str]) -> int:
     args = build_arg_parser().parse_args(argv)
     if args.perf:
         return run_perf_tests(args.verbose)
-    if args.compiler in ("", "charmc") and not args.lint:
-        # charmc, the compiler: HEAD's charmc as the wasm route builds
-        # it, against the expectations.
-        import compiler as charmc_compiler
-        binary = charmc_compiler.charmc_binary()
+    if args.compiler in ("", "charmi") and not args.lint:
+        # this checkout's charmi (tests/compiler.py), against the expectations
+        binary = compiler_module().charmi_binary()
         if not os.path.isfile(binary):
-            print(f"run_tests: no charmc at {binary}; build it with `{charmc_compiler.build_command()}`",
-                  file=sys.stderr)
+            print(f"run_tests: no charmi at {binary}; build it with `./x build`", file=sys.stderr)
             return 2
         args.compiler = shlex.quote(binary)
     opts = Options()
@@ -143,7 +146,7 @@ def run_main(args: argparse.Namespace, opts: Options, cases: list[TestCase], job
         ok = ok and unit_ok
 
     mode = ", lint only" if opts.lint_only else ""
-    skip_text = f", skipped (charmc-only): {skipped}" if skipped > 0 else ""
+    skip_text = f", skipped (charmi-only): {skipped}" if skipped > 0 else ""
     print(
         f"\n{passed} passed, {failed} failed, {bugs} test bugs"
         f" (of {len(results)} tests{mode}){skip_text}{unit_text}"

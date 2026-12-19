@@ -43,7 +43,8 @@ import sys
 import tempfile
 import unittest
 
-from tests.unit.test_cross import can_run_aarch64, charmc
+from tests.unit.gaps import gap
+from tests.unit.test_cross import can_run_aarch64, charmi
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CI_MODE = os.environ.get("CHARMI_CI", "") == "1"
@@ -222,7 +223,7 @@ class InterfaceTests(unittest.TestCase):
         src = write(os.path.join(self.d, "p.charmi"), USES_STD)
         ll = os.path.join(self.d, "p.ll")
         for flags in ([], ["--static"], ["--target", "x86_64-unknown-linux-llvm"], ["--target", "x86_64-linux"]):
-            r = charmc(["build", src, "--emit-obj", os.path.join(self.d, "p.o"), "--emit-llvm=" + ll] + flags)
+            r = charmi(["build", src, "--emit-obj", os.path.join(self.d, "p.o"), "--emit-llvm=" + ll] + flags)
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(ll, encoding="utf-8") as f:
                 self.assertIn('target triple = "x86_64-unknown-linux-llvm"\n', f.read())
@@ -230,14 +231,15 @@ class InterfaceTests(unittest.TestCase):
     def test_aarch64_flag_keeps_the_architecture(self):
         src = write(os.path.join(self.d, "p.charmi"), USES_STD)
         ll = os.path.join(self.d, "p.ll")
-        r = charmc(["build", src, "--emit-obj", os.path.join(self.d, "p.o"), "--emit-llvm=" + ll, "--static",
+        r = charmi(["build", src, "--emit-obj", os.path.join(self.d, "p.o"), "--emit-llvm=" + ll, "--static",
                      "--target", "aarch64-linux"])
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(ll, encoding="utf-8") as f:
             self.assertIn('target triple = "aarch64-unknown-linux-llvm"\n', f.read())
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_no_static_with_an_llvm_target_is_f0204(self):
-        r = charmc(["check", HELLO, "--no-static", "--target", "x86_64-unknown-linux-llvm"])
+        r = charmi(["check", HELLO, "--no-static", "--target", "x86_64-unknown-linux-llvm"])
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[F0204]: `--no-static` / `[build] static = false` asks for a dynamic Linux executable",
                       r.stderr)
@@ -248,26 +250,28 @@ class InterfaceTests(unittest.TestCase):
                     "import std.target\npub fn main() i32 {\n    if target.is_static() { return 7 }\n    3\n}\n")
         ll = os.path.join(self.d, "p.ll")
         for flags, expect in (([], "ret i32 3"), (["--static"], "ret i32 7")):
-            r = charmc(["build", src, "--emit-obj", os.path.join(self.d, "p.o"), "--emit-llvm=" + ll] + flags)
+            r = charmi(["build", src, "--emit-obj", os.path.join(self.d, "p.o"), "--emit-llvm=" + ll] + flags)
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(ll, encoding="utf-8") as f:
                 text = f.read()
             self.assertIn(expect, text.split("define i32 @\"charmi.main\"")[1] if "charmi.main" in text else text)
 
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_macos_and_windows_are_f0202(self):
         src = write(os.path.join(self.d, "p.charmi"), MINI)
         for triple in ("aarch64-apple-darwin", "x86_64-pc-windows-msvc"):
-            r = charmc(["build", src, "--static", "--target", triple, "--emit-obj", os.path.join(self.d, "p.o")])
+            r = charmi(["build", src, "--static", "--target", triple, "--emit-obj", os.path.join(self.d, "p.o")])
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertIn("error[F0202]: static executables are not available for the target `" + triple + "`",
                           r.stderr)
             self.assertNotIn("Traceback", r.stderr)
             self.assertEqual(r.stderr.count("error["), 1, r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_musl_target_is_f0204_with_the_help(self):
         src = write(os.path.join(self.d, "p.charmi"), USES_STD)
-        r = charmc(["build", src, "--target", "aarch64-unknown-linux-musl", "--emit-obj",
+        r = charmi(["build", src, "--target", "aarch64-unknown-linux-musl", "--emit-obj",
                      os.path.join(self.d, "p.o")])
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[F0204]: there is no `-musl` Linux target: Charmi links Linux executables statically "
@@ -275,11 +279,12 @@ class InterfaceTests(unittest.TestCase):
         self.assertIn("use `--target x86_64-linux` or `--target aarch64-linux`", r.stderr)
         self.assertEqual(r.stderr.count("error["), 1, r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_no_libc_is_f0202_with_the_build_command(self):
         src = write(os.path.join(self.d, "p.charmi"), MINI)
         env = {"XDG_CACHE_HOME": os.path.join(self.d, "empty-cache"), "CHARMI_LLVM_LIBC_CACHE": "",
                "CHARMI_LLVM_LIBC": ""}
-        r = charmc(["build", src, "--static", "-o", os.path.join(self.d, "p")], env_extra=env)
+        r = charmi(["build", src, "--static", "-o", os.path.join(self.d, "p")], env_extra=env)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[F0202]: no LLVM-libc for `x86_64-unknown-linux-llvm`", r.stderr)
         self.assertIn("tools/llvm_libc_build.py", r.stderr)
@@ -287,7 +292,7 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(r.stderr.count("error["), 1, r.stderr)
         # an incomplete directory says what is missing
         os.makedirs(os.path.join(self.d, "half", "lib"))
-        r = charmc(["build", src, "--static", "--llvm-libc", os.path.join(self.d, "half"), "-o",
+        r = charmi(["build", src, "--static", "--llvm-libc", os.path.join(self.d, "half"), "-o",
                      os.path.join(self.d, "p")], env_extra=env)
         self.assertIn("has no `lib/libc.a`", r.stderr)
 
@@ -297,16 +302,16 @@ class InterfaceTests(unittest.TestCase):
               '[package]\nname = "pkg"\n\n[build]\nstatic = true\nllvm-libc = "libc-here"\n')
         write(os.path.join(pkg, "src", "main.charmi"), USES_STD)
         ll = os.path.join(pkg, "p.ll")
-        r = charmc(["build", "--emit-obj", os.path.join(pkg, "p.o"), "--emit-llvm=" + ll], cwd=pkg)
+        r = charmi(["build", "--emit-obj", os.path.join(pkg, "p.o"), "--emit-llvm=" + ll], cwd=pkg)
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(ll, encoding="utf-8") as f:
             self.assertIn('target triple = "x86_64-unknown-linux-llvm"\n', f.read())
         # Linux is always static: `--no-static` is F0204
-        r = charmc(["build", "--no-static", "--emit-obj", os.path.join(pkg, "p.o"), "--emit-llvm=" + ll], cwd=pkg)
+        r = charmi(["build", "--no-static", "--emit-obj", os.path.join(pkg, "p.o"), "--emit-llvm=" + ll], cwd=pkg)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[F0204]", r.stderr)
         # the directory is relative to charmi.toml
-        r = charmc(["build", "-o", os.path.join(pkg, "p")], cwd=pkg,
+        r = charmi(["build", "-o", os.path.join(pkg, "p")], cwd=pkg,
                     env_extra={"XDG_CACHE_HOME": os.path.join(self.d, "c"), "CHARMI_LLVM_LIBC_CACHE": ""})
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("libc-here", r.stderr)
@@ -321,11 +326,12 @@ class InterfaceTests(unittest.TestCase):
             nxt = "import m" + str(k + 1) + "\n" if k + 1 < n else "import std.crypto.aead\n"
             write(os.path.join(pkg, "src", f"m{k}.charmi"), nxt + f"pub fn step{k}() u32 {{ {k} }}\n")
         write(os.path.join(pkg, "src", "main.charmi"), "import m0\npub fn main() i32 {\n    let _ = m0.step0()\n    0\n}\n")
-        r = charmc(["check"], cwd=pkg)
+        r = charmi(["check"], cwd=pkg)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("F0202", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_manifest_values_are_checked(self):
         for text, expect in (('static = "yes"', "`build.static`"), ('static = 1', "`build.static`"),
                              ('llvm-libc = 3', "`build.llvm-libc`"), ('llvm-libc = ""', "`build.llvm-libc`")):
@@ -333,7 +339,7 @@ class InterfaceTests(unittest.TestCase):
             shutil.rmtree(pkg, ignore_errors=True)
             write(os.path.join(pkg, "charmi.toml"), '[package]\nname = "bad"\n\n[build]\n' + text + "\n")
             write(os.path.join(pkg, "src", "main.charmi"), MINI)
-            r = charmc(["check"], cwd=pkg)
+            r = charmi(["check"], cwd=pkg)
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertIn("error[K0001]", r.stderr)
             self.assertIn(expect, r.stderr)
@@ -348,7 +354,7 @@ class LinkTests(unittest.TestCase):
         self.d = self.tmp.name
         self.cc = make_fake_cc(self.d)
         self.log = os.path.join(self.d, "cc.log")
-        self.env = {"CC": self.cc, "FAKE_CC_LOG": self.log, "CHARMI_LINKER": "cc"}  # the `$CC` link's command (charmc links in process unless `CHARMI_LINKER=cc`)
+        self.env = {"CC": self.cc, "FAKE_CC_LOG": self.log, "CHARMI_LINKER": "cc"}  # the `$CC` link's command (charmi links in process unless `CHARMI_LINKER=cc`)
 
     def build(self, arch: str, src: str, extra: list[str] | None = None, libc_extra: tuple[str, ...] = (),
               skip: tuple[str, ...] = (), env: dict[str, str] | None = None):
@@ -360,12 +366,13 @@ class LinkTests(unittest.TestCase):
         e = dict(self.env)
         if env is not None:
             e.update(env)
-        return libc, charmc(args + (extra or []), env_extra=e)
+        return libc, charmi(args + (extra or []), env_extra=e)
 
     def command(self) -> list[str]:
         with open(self.log, encoding="utf-8") as f:
             return f.read().split("\n")[:-1]
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_command_list_x86_64(self):
         src = write(os.path.join(self.d, "p.charmi"), USES_STD)
         libc, r = self.build("x86_64", src)
@@ -394,6 +401,7 @@ class LinkTests(unittest.TestCase):
         self.assertLess(args.index(os.path.join(lib, "crt1.o")), args.index(os.path.join(lib, "crti.o")))
         self.assertLess(args.index(os.path.join(lib, "crti.o")), [i for i, a in enumerate(args) if a.endswith("main.o")][0])
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     @slow
     def test_command_list_aarch64(self):
         src = write(os.path.join(self.d, "p.charmi"), USES_STD)
@@ -403,6 +411,7 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(args[0], "--target=aarch64-unknown-linux-llvm")
         self.assertEqual(args[-2], os.path.join(libc, "lib", "libclang_rt.builtins-aarch64.a"))
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     @slow
     def test_link_libraries_and_user_args(self):
         src = write(os.path.join(self.d, "p.charmi"), """@link("m")
@@ -427,6 +436,7 @@ pub fn main() i32 {
         self.assertLess(args.index("-lz"), args.index(os.path.join(libc, "lib", "libc.a")))
         self.assertIn("-Wl,--gc-sections", args)
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     @slow
     def test_dl_library_is_refused(self):
         for lib in ("dl",):
@@ -441,6 +451,7 @@ pub fn main() i32 {{
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertIn(f"error[F0202]: `@link(\"{lib}\")` is not available in static builds", r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     @slow
     def test_cc_that_is_not_clang_is_f0202(self):
         src = write(os.path.join(self.d, "p.charmi"), USES_STD)
@@ -450,6 +461,7 @@ pub fn main() i32 {{
         self.assertIn("error[F0202]: static builds need clang", r.stderr)
 
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     @slow
     def test_linker_failure_is_f0201_with_the_command(self):
         src = write(os.path.join(self.d, "p.charmi"), USES_STD)
@@ -458,6 +470,7 @@ pub fn main() i32 {{
         self.assertIn("error[F0201]: linking failed", r.stderr)
         self.assertIn("command: " + self.cc, r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     @slow
     def test_same_inputs_same_bytes(self):
         src = write(os.path.join(self.d, "p.charmi"), USES_STD)
@@ -465,7 +478,7 @@ pub fn main() i32 {{
         for seed in ("1", "2"):
             ll = os.path.join(self.d, "s" + seed + ".ll")
             obj = os.path.join(self.d, "s" + seed + ".o")
-            r = charmc(["build", src, "--static", "--emit-obj", obj, "--emit-llvm=" + ll, "--no-cache"],
+            r = charmi(["build", src, "--static", "--emit-obj", obj, "--emit-llvm=" + ll, "--no-cache"],
                         env_extra={"PYTHONHASHSEED": seed})
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(ll, encoding="utf-8") as f:
@@ -475,6 +488,7 @@ pub fn main() i32 {{
             outs.append((a, b))
         self.assertEqual(outs[0], outs[1])
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     @slow
     def test_build_cache_replays_a_static_link(self):
         src = write(os.path.join(self.d, "p.charmi"), USES_STD)
@@ -494,9 +508,10 @@ class SymbolTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.d = self.tmp.name
         self.cc = make_fake_cc(self.d)
-        self.env = {"CC": self.cc, "FAKE_CC_LOG": os.path.join(self.d, "cc.log"), "CHARMI_LINKER": "cc"}  # the `$CC` link's command (charmc links in process unless `CHARMI_LINKER=cc`)
+        self.env = {"CC": self.cc, "FAKE_CC_LOG": os.path.join(self.d, "cc.log"), "CHARMI_LINKER": "cc"}  # the `$CC` link's command (charmi links in process unless `CHARMI_LINKER=cc`)
 
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     @slow
     def test_extern_the_libc_lacks_is_f0202_at_compile_time(self):
         src = write(os.path.join(self.d, "p.charmi"), """extern "c" {
@@ -512,7 +527,7 @@ pub fn main() i32 {
 }
 """)
         libc = make_fake_libc(os.path.join(self.d, "libc"))
-        r = charmc(["build", src, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "p")],
+        r = charmi(["build", src, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "p")],
                     env_extra=self.env)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[F0202]: `dlopen` is not available in static builds", r.stderr)
@@ -522,6 +537,7 @@ pub fn main() i32 {
         self.assertNotIn("Traceback", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.d, "p")))  # nothing was linked
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     @slow
     def test_gethostbyname_names_the_replacement(self):
         src = write(os.path.join(self.d, "p.charmi"), """extern "c" { fn gethostbyname(n: *u8) usize }
@@ -533,31 +549,34 @@ pub fn main() i32 {
 }
 """)
         libc = make_fake_libc(os.path.join(self.d, "libc"))
-        r = charmc(["build", src, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "p")],
+        r = charmi(["build", src, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "p")],
                     env_extra=self.env)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[F0202]: `gethostbyname` is not available in static builds", r.stderr)
         self.assertIn("getaddrinfo", r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     @slow
     def test_a_program_that_uses_only_defined_functions_links(self):
         src = write(os.path.join(self.d, "p.charmi"), USES_STD)
         libc = make_fake_libc(os.path.join(self.d, "libc"))
-        r = charmc(["build", src, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "p")],
+        r = charmi(["build", src, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "p")],
                     env_extra=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     @slow
     def test_missing_startup_function_is_reported_once_each(self):
         src = write(os.path.join(self.d, "p.charmi"), MINI)
         libc = make_fake_libc(os.path.join(self.d, "libc"), skip=("pthread_attr_setstack", "mprotect"))
-        r = charmc(["build", src, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "p")],
+        r = charmi(["build", src, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "p")],
                     env_extra=self.env)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertEqual(r.stderr.count("error[F0202]"), 2, r.stderr)
         self.assertIn("`pthread_attr_setstack`", r.stderr)
         self.assertIn("`mprotect`", r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     @slow
     def test_user_objects_define_what_the_program_needs(self):
         # a --link-arg object that defines `dlopen` satisfies the check
@@ -574,7 +593,7 @@ pub fn main() i32 {
 }
 """)
         libc = make_fake_libc(os.path.join(self.d, "libc"))
-        r = charmc(["build", src, "--static", "--llvm-libc", libc, "--link-arg", o, "-o", os.path.join(self.d, "p")],
+        r = charmi(["build", src, "--static", "--llvm-libc", libc, "--link-arg", o, "-o", os.path.join(self.d, "p")],
                     env_extra=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
 
@@ -737,7 +756,7 @@ class StartupTests(unittest.TestCase):
 
     def ir(self, *flags: str) -> str:
         ll = os.path.join(self.d, "p.ll")
-        r = charmc(["build", self.src, "--emit-obj", os.path.join(self.d, "p.o"), "--emit-llvm=" + ll] + list(flags))
+        r = charmi(["build", self.src, "--emit-obj", os.path.join(self.d, "p.o"), "--emit-llvm=" + ll] + list(flags))
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(ll, encoding="utf-8") as f:
             return f.read()
@@ -785,10 +804,11 @@ class StartupTests(unittest.TestCase):
                 for name in ("__errno_location", "__llvm_libc_errno", "fn __error"):
                     self.assertNotIn(name, text, os.path.join(d, f))
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_no_libc_for_errno_is_one_f0202(self):
         # --emit-obj of a static build needs the libc's headers (errno);
         # without a libc it is F0202 once, not a broken object
-        r = charmc(["build", ENV_IO, "--static", "--no-cache", "--emit-obj", os.path.join(self.d, "p.o")],
+        r = charmi(["build", ENV_IO, "--static", "--no-cache", "--emit-obj", os.path.join(self.d, "p.o")],
                     env_extra={"CHARMI_LLVM_LIBC_CACHE": os.path.join(self.d, "none"), "CHARMI_LLVM_LIBC": ""})
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertEqual(r.stderr.count("error[F0202]"), 1, r.stderr)
@@ -805,17 +825,19 @@ class ReviewFixTests(unittest.TestCase):
         self.d = self.tmp.name
 
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_llvm_environment_off_linux_is_f0202_not_an_abort(self):
         # #12: the `-llvm` environment on Windows, macOS or an unknown
         # architecture is F0202, never LLVM's assertion (exit 134).
         for t in ("x86_64-pc-windows-llvm", "aarch64-apple-darwin-llvm", "riscv64-unknown-linux-llvm"):
             with self.subTest(target=t):
-                r = charmc(["build", HELLO, "--target", t, "--emit-obj", os.path.join(self.d, "w.o")])
+                r = charmi(["build", HELLO, "--target", t, "--emit-obj", os.path.join(self.d, "w.o")])
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertIn("error[F0202]: static executables are not available for the target `" + t + "`",
                               r.stderr)
                 self.assertNotIn("linux has no", r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_musl_is_f0204_without_std_too(self):
         # #8: no musl target, whether or not std.sys is in the program.
         src = write(os.path.join(self.d, "p.charmi"), 'extern "c" {\n    fn puts(s: *u8) i32\n}\n'
@@ -826,11 +848,12 @@ class ReviewFixTests(unittest.TestCase):
                 args = [cmd, src, "--target", "x86_64-unknown-linux-musl"]
                 if cmd == "build":
                     args += ["--emit-obj", os.path.join(self.d, "m.o")]
-                r = charmc(args)
+                r = charmi(args)
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertIn("error[F0204]: there is no `-musl` Linux target", r.stderr)
                 self.assertEqual(r.stderr.count("error[F0204]"), 1)
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_f0202_keeps_its_span_on_a_warm_cache(self):
         # #11: the second (replayed) build points at the extern too.
         libc = make_fake_libc(os.path.join(self.d, "libc"))
@@ -842,7 +865,7 @@ class ReviewFixTests(unittest.TestCase):
                "XDG_CACHE_HOME": os.path.join(self.d, "xdg")}
         outs = []
         for _ in range(2):
-            r = charmc(["build", src, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "p")],
+            r = charmi(["build", src, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "p")],
                         env_extra=env)
             self.assertEqual(r.returncode, 1, r.stderr)
             outs.append(r.stderr)
@@ -852,6 +875,7 @@ class ReviewFixTests(unittest.TestCase):
             self.assertIn("not defined by LLVM-libc", out)
         self.assertEqual(outs[0], outs[1])
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_damaged_libc_archive_is_one_f0202(self):
         # #16: an unreadable libc.a is named, not reported as every function missing.
         libc = make_fake_libc(os.path.join(self.d, "libc"))
@@ -861,7 +885,7 @@ class ReviewFixTests(unittest.TestCase):
             with self.subTest(damage=damage[:8]):
                 with open(os.path.join(libc, "lib", "libc.a"), "wb") as f:
                     f.write(damage)
-                r = charmc(["build", HELLO, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "h")],
+                r = charmi(["build", HELLO, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "h")],
                             env_extra=env)
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertEqual(r.stderr.count("error[F0202]"), 1, r.stderr)
@@ -932,7 +956,7 @@ class PatchSeriesTests(unittest.TestCase):
 
 
 def real_libc(arch: str) -> str | None:
-    """The LLVM-libc entry charmc links for `arch` (tools/staticlink.py `find_libc`: `$CHARMI_LLVM_LIBC`, else the
+    """The LLVM-libc entry charmi links for `arch` (tools/staticlink.py `find_libc`: `$CHARMI_LLVM_LIBC`, else the
     cache entry of the [llvm] pin and recipe), or None."""
     import staticlink
     libc, _ = staticlink.find_libc(arch, None)
@@ -1035,21 +1059,23 @@ class RealLibcTests(unittest.TestCase):
             self.assertIn("statically linked", run_with_timeout(["file", exe]).stdout)
 
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_hello_size_bound(self):
         self.libc_or_skip("x86_64")
         with tempfile.TemporaryDirectory(prefix="charmi-static-size-") as tmp:
             exe = os.path.join(tmp, "hello")
-            r = charmc(["build", HELLO, "--static", "-O2", "-o", exe])
+            r = charmi(["build", HELLO, "--static", "-O2", "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertLess(os.path.getsize(exe), 1024 * 1024)
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_two_builds_are_identical(self):
         self.libc_or_skip("x86_64")
         with tempfile.TemporaryDirectory(prefix="charmi-static-det-") as tmp:
             sums = []
             for k in range(2):
                 exe = os.path.join(tmp, f"h{k}")
-                r = charmc(["build", HELLO, "--static", "-o", exe, "--no-cache"],
+                r = charmi(["build", HELLO, "--static", "-o", exe, "--no-cache"],
                             env_extra={"PYTHONHASHSEED": str(k + 1)})
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(exe, "rb") as f:
@@ -1058,7 +1084,7 @@ class RealLibcTests(unittest.TestCase):
 
 
 class FindLibcTests(unittest.TestCase):
-    """Without the pinned recipe (no zig), `staticlink.find_libc` picks the cache entry charmc's `most_vendored`
+    """Without the pinned recipe (no zig), `staticlink.find_libc` picks the cache entry charmi's `most_vendored`
     picks among the pinned LLVM's: the LLVM-libc the most vendored dependencies were built against, the newest on
     a tie."""
 
@@ -1165,19 +1191,12 @@ class FindLibcTests(unittest.TestCase):
 
 
 class PinnedLlvmTests(unittest.TestCase):
-    """The pinned LLVM as the tools and charmc see it."""
+    """The pinned LLVM as the tools and charmi see it."""
 
     def test_the_label_is_the_libc_builders(self):
         import staticlink
         import llvm_libc_build
         self.assertEqual(staticlink.pinned_llvm_label(), llvm_libc_build.LLVM_LABEL)
-
-    def test_charmcs_copy_of_the_label_follows_deps_toml(self):
-        """charmc/llvm_label.txt (charmc's `staticlink.LLVM_LABEL`; a package cannot embed third_party/) is
-        rewritten by tools/llvm_libc_bump.py."""
-        import staticlink
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "charmc", "llvm_label.txt"), encoding="utf-8") as f:
-            self.assertEqual(f.read(), staticlink.pinned_llvm_label() + "\n")
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ marker; each row has a probe (compiler/tests/workarounds/<id>.charmi) that the i
 refuses with the code on the probe's first line (`// refused: CODE`).  A probe that compiles fails the test:
 "limit <id> is gone: remove its workarounds".  A bare `TODO(workaround)` or an unknown id fails.
 
-Run: `python3 compiler/tests/workarounds.py` (or `./x lint`).  The compiler is `$CHARMC`, else the cached one.
+Run: `python3 compiler/tests/workarounds.py` (or `./x lint`).  The compiler is `$CHARMI`, else the stage 0 charmi (tools/xcli/stage0.py).
 """
 
 from __future__ import annotations
@@ -63,12 +63,12 @@ def markers() -> list[tuple[str, int, str | None]]:
 
 
 def compiler() -> str:
-    if os.environ.get("CHARMC"):
-        return os.environ["CHARMC"]
+    if os.environ.get("CHARMI"):
+        return os.environ["CHARMI"]
     sys.path.insert(0, os.path.join(ROOT, "tools"))
-    from xcli.build import find_fast_charmc
+    from xcli import stage0
 
-    return find_fast_charmc()
+    return stage0.find().path
 
 
 def probe_file(ident: str) -> str:

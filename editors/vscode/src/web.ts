@@ -1,5 +1,5 @@
 // The web extension host entry (vscode.dev / github.dev; package.json "browser"): no process can be
-// spawned, so the same dist/server/charmc.wasm runs through @vscode/wasm-wasi (the *WebAssembly Execution Engine*
+// spawned, so the same dist/server/charmi.wasm runs through @vscode/wasm-wasi (the *WebAssembly Execution Engine*
 // extension, ms-vscode.wasm-wasi-core) and talks LSP over its stdio pipes (@vscode/wasm-wasi-lsp).  The file system
 // is mounted as planned: the workspace folder(s) at /workspace (or /workspaces/<name>) and the bundled std at
 // /std (CHARMI_STDLIB).  The client's URIs (`vscode-vfs://github/o/r/a.charmi`) are mapped to and from the mounts
@@ -41,10 +41,10 @@ export function webProcessOptions(context: { extensionUri: vscode.Uri } & object
   };
 }
 
-/** Starts charmc.wasm under @vscode/wasm-wasi and returns its LSP transports. */
+/** Starts charmi.wasm under @vscode/wasm-wasi and returns its LSP transports. */
 export async function startWebServer(context: { extensionUri: vscode.Uri } & object, deps: WebDeps): Promise<MessageTransports> {
   const wasm = await deps.loadWasm();
-  const module = await wasm.compile(vscode.Uri.joinPath(context.extensionUri, "dist", "server", "charmc.wasm"));
+  const module = await wasm.compile(vscode.Uri.joinPath(context.extensionUri, "dist", "server", "charmi.wasm"));
   const proc = await wasm.createProcess("charmi", module, webProcessOptions(context, deps.createStdioOptions()));
   return deps.startServer(proc);
 }
@@ -137,9 +137,9 @@ async function startWebClientNow(context: vscode.ExtensionContext, deps: WebDeps
   client = c;
   c.onDidChangeState((e) => {
     if (e.newState === State.Running) {
-      setWebStatus("$(check) Charmi (bundled, check only)", vscode.LanguageStatusSeverity.Information, "running charmc.wasm in browser");
+      setWebStatus("$(check) Charmi (bundled, check only)", vscode.LanguageStatusSeverity.Information, "running charmi.wasm in browser");
     } else if (e.newState === State.Starting) {
-      setWebStatus("$(sync~spin) Charmi: starting", vscode.LanguageStatusSeverity.Information, "starting charmc.wasm in browser");
+      setWebStatus("$(sync~spin) Charmi: starting", vscode.LanguageStatusSeverity.Information, "starting charmi.wasm in browser");
     } else {
       setWebStatus("$(error) Charmi: stopped", vscode.LanguageStatusSeverity.Warning, "language server stopped");
     }

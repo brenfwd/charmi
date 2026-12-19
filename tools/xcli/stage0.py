@@ -3,11 +3,13 @@ bootstrap chain (docs/bootstrap.md "The frozen bootstrap").
 
 Day to day, stage 0 is a pinned prebuilt `charmi`: third_party/deps.toml `[stage0-HOST]`, one gzip'd binary
 (`unpack = false`) fetched and sha256-checked like the wasm seed, unpacked once into the chain cache.  From nothing,
-it is the old compiler at the pinned bootstrap commit (`[bootstrap]`, a `fetch = "git"` pin), which the wasm seed
-builds: bootstrap/wasm_bootstrap.sh `--head-src` over that commit's charmc/ and std/, taken with `git archive` into
-the cache (the checkout is never touched).
+it is the bootstrap commit's own `charmi` (`[bootstrap]`, a `fetch = "git"` pin: the last commit with the old
+compiler, so its tree is `charmc/` and `charmc2/`): the wasm seed builds that commit's old compiler
+(bootstrap/wasm_bootstrap.sh `--head-src` over its charmc/ and std/, taken with `git archive` into the cache; the
+checkout is never touched), which builds that commit's charmc2/.
 
-`for_next()` is what `./x build` and `./x selfhost` build with: the pinned stage 0, else `$CHARMC` (an old compiler), else the bootstrap chain's old compiler (built when missing)."""
+`find()` is what `./x build` and `./x selfhost` build with: the pinned stage 0, else the chain's `charmi` (built
+when missing)."""
 
 from __future__ import annotations
 
@@ -25,15 +27,18 @@ from xcli.common import ROOT
 
 # A stage 0 is one of two compilers, which take different build commands (`build_argv`).
 CHARMI = "charmi"  # the new compiler: `build src/main.charmi --backend native`, LLVM linked by ld.lld words
-OLD = "old"  # the old compiler (charmc/): `build --bin charmc`, LLVM linked by clang-driver words
+OLD = "old"  # the bootstrap commit's old compiler: `build --bin charmc`, LLVM linked by clang-driver words
 
-BOOTSTRAP_ENTRY = "bootstrap"  # deps.toml: the commit whose charmc/ the seed builds and whose compiler/ it builds
+BOOTSTRAP_ENTRY = "bootstrap"  # deps.toml: the commit whose charmc/ the seed builds and whose charmc2/ that builds
+# The bootstrap commit predates the cutover: its new compiler is the package charmc2/, whose binary is `charmc`.
+PINNED_PACKAGE = "charmc2"
+PINNED_BIN = "charmc"
 KEYVER = "1"  # names the recipe of the cached chain binaries: bump it when a step's command changes
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"),
                      "charmi-chain", "bootstrap")
 WASM_BOOTSTRAP = os.path.join(ROOT, "bootstrap", "wasm_bootstrap.sh")
-SOURCE_PATHS = ("charmc", "compiler", "std", "tools/lint-plugin")  # what the chain compiles from the pinned commit
-OLD_LEVEL = "O2"  # the old compiler builds charmi once per chain: -O2 builds it faster than an -O0 old compiler
+SOURCE_PATHS = ("charmc", PINNED_PACKAGE, "std", "tools/lint-plugin")  # what the chain compiles from the pinned commit
+OLD_LEVEL = "O2"  # the old compiler builds charmc2 once per chain: -O2 builds it faster than an -O0 old compiler
 
 
 @dataclass(frozen=True)
@@ -207,10 +212,12 @@ def old_compiler() -> str:
     os.makedirs(CACHE, exist_ok=True)
     work = tempfile.mkdtemp(prefix="old-", dir=CACHE)
     say(f"the wasm seed builds the old compiler of {commit[:12]} (several minutes; log {work}/log)")
+    # the old compiler links lld through its own shim, which this tree no longer has (tools/llvm_config.py)
+    env = {**os.environ, "CHARMI_LLD_SHIM": os.path.join(source, "charmc", "native", "lld_shim.cpp")}
     with open(os.path.join(work, "log"), "w", encoding="utf-8") as log:
         status = subprocess.run(["sh", WASM_BOOTSTRAP, "--stop-after", "head", "--level", OLD_LEVEL,
-                                 "--head-src", source, "--out", work], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
-                                check=False).returncode
+                                 "--head-src", source, "--out", work], cwd=ROOT, env=env, stdout=log,
+                                stderr=subprocess.STDOUT, check=False).returncode
     built = os.path.join(work, "head", "charmc")
     if status != 0 or not os.path.isfile(built):
         sys.exit(f"x bootstrap: the old compiler did not build (exit {status}); log {work}/log")
@@ -244,27 +251,47 @@ def pinned_stage0() -> str | None:
     try:
         gz = deps.fetch(name, pins)
     except SystemExit:  # deps.fetch said why on stderr
-        say(f"the pinned stage 0 [{name}] cannot be fetched; using the old compiler")
+        say(f"the pinned stage 0 [{name}] cannot be fetched; using the bootstrap chain's charmi")
         return None
     return unpacked_pin(gz, pins[name]["sha256"])
 
 
-def for_next() -> Stage0:
-    """The compiler `./x build` and `./x selfhost` build charmi with (the module doc gives the order)."""
+def boot_compiler(old: str) -> str:
+    """The bootstrap commit's charmc2, built by `old` (that commit's old compiler) with that commit's std; cached
+    beside `old` (its log in the cache entry)."""
+    entry = os.path.dirname(old)
+    cached = cached_binary(entry, "charmi")
+    if cached:
+        return cached
+    source = pinned_sources(bootstrap_commit())
+    work = tempfile.mkdtemp(prefix="boot-", dir=CACHE)
+    out, log = os.path.join(work, "charmi"), os.path.join(work, "log")
+    say(f"the old compiler builds the bootstrap commit's {PINNED_PACKAGE} (log {log})")
+    env = {**os.environ, "CHARMI_STDLIB": os.path.join(source, "std"), "CHARMC2_STD_STAMP": std_stamp(source)}
+    with open(log, "w", encoding="utf-8") as f:
+        status = subprocess.run(build_argv(Stage0(old, OLD, ""), out), cwd=os.path.join(source, PINNED_PACKAGE),
+                                env=env, stdout=f, stderr=subprocess.STDOUT, check=False).returncode
+    if status != 0 or not os.path.isfile(out):
+        sys.exit(f"x bootstrap: the bootstrap commit's {PINNED_PACKAGE} did not build (exit {status}); log {log}")
+    path = store_binary(out, entry, "charmi")
+    shutil.rmtree(work, ignore_errors=True)
+    return path
+
+
+def find() -> Stage0:
+    """The compiler `./x build` and `./x selfhost` build this tree's compiler with (the module doc gives the order)."""
     pinned = pinned_stage0()
     if pinned:
         return Stage0(pinned, CHARMI, f"pinned [{pin_entry()}]")
-    charmc = os.environ.get("CHARMC", "")
-    if charmc and os.access(charmc, os.X_OK):
-        return Stage0(charmc, OLD, "$CHARMC")
-    return Stage0(old_compiler(), OLD, "the old compiler of the bootstrap commit")
+    return Stage0(boot_compiler(old_compiler()), CHARMI, "the bootstrap chain's charmi")
 
 
 def build_argv(stage0: Stage0, out: str, backend: str = "native") -> list[str]:
-    """The command, run in a compiler/ package directory, by which `stage0` builds that package's compiler to `out`."""
+    """The command, run in the compiler's package directory, by which `stage0` builds that package's compiler to `out`
+    (an OLD stage 0 builds only the bootstrap commit's package, whose binary is PINNED_BIN)."""
     from xcli.build import llvm_link_words, llvm_lld_words  # each runs tools/llvm_config.py: only when building
 
     if stage0.kind == OLD:
-        return [stage0.path, "build", "--bin", "charmc", "-o", out, *llvm_link_words()]
+        return [stage0.path, "build", "--bin", PINNED_BIN, "-o", out, *llvm_link_words()]
     return [stage0.path, "build", "src/main.charmi", "-o", out, "--backend", backend, *llvm_lld_words(),
             "--link-arg=--threads=1"]

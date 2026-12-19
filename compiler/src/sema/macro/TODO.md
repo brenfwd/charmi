@@ -98,3 +98,12 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "a macro argument that is no code": not handled yet (expand); owner: `sema/macro`.
 - "a macro that no file writes": not handled yet (expand); owner: `sema/macro`.
 - "a macro whose parameters need type arguments": not handled yet (expand); owner: `sema/macro`.
+
+## Gaps tests/unit skips
+
+What tests/unit tests and this directory does not do yet: each row is skipped by `@gap` on the tests
+that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
+- gap: macro-made code: spans and help texts
+- gap: not implemented: a macro whose parameters need type arguments
+- gap: std.sql conformance corpus statuses
+- gap: std.sqlite3 fmt placeholders (C0005)

@@ -42,7 +42,7 @@ ACTION = re.compile(
     r"|<<H\b")
 FIRST_NOTE = (
     "{count} lookups in a row.  Every turn re-reads the whole conversation: list what you still need and put it in "
-    "ONE call, e.g. `./x at a.charmi:120 b.charmi:88-140; ./x sym foo; ./x sig bar; ./x grep 'x|y' charmc/src/sema`.")
+    "ONE call, e.g. `./x at a.charmi:120 b.charmi:88-140; ./x sym foo; ./x sig bar; ./x grep 'x|y' compiler/src/sema`.")
 SECOND_NOTE = (
     "{count} lookups in a row.  If you are still mapping this area, hand it to a smallest-tier search agent "
     "and ask for file:line conclusions; otherwise write down the one question you are "

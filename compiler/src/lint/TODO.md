@@ -3,7 +3,7 @@
 Layer 10.  Depends on: `syntax`, `diag`, `api` (for typed rules), `fmt` (for the `unformatted` rule).
 Milestone 7 (the syntactic rules that the formatter corpus exercises are needed with `fmt/` in milestone 0).
 Behaviour: the lint tables of `docs/style.md` and `docs/tooling.md`, the built-in lint suite's fixtures
-(`tests/fmt_builtin`), and the `[lints]` settings.
+(`compiler/src/lint/fixtures`), and the `[lints]` settings.
 
 ## Design
 
@@ -103,7 +103,7 @@ Add them to the documentation's rule tables with this lane.
 
 ## Acceptance
 
-- The built-in lint suite (`tests/fmt_builtin` and the lint cases the test inventory lists) passes: findings and
+- The built-in lint suite (`compiler/src/lint/fixtures` and the lint cases the test inventory lists) passes: findings and
   fixed outputs.
 - Each rule has a fixture with a finding, a non-finding and its fix; applying all fixes to the repository's
   tree changes nothing (the tree is clean today).

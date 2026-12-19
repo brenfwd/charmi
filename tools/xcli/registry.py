@@ -10,7 +10,7 @@ from trunk import ORIGIN_TRUNK
 
 INNER = "Inner loop (auto-capped in charmi.slice on Linux):"
 COORD = "Bootstrap & project tools:"
-NAV = "Small-output navigation (for people and coding agents; paths listed in a root `.clean-room` file are skipped, or refused with status 2):"
+NAV = "Small-output navigation (for people and coding agents):"
 HELP_COLUMN = 25
 
 
@@ -30,43 +30,42 @@ class Command:
 
 COMMANDS = (
     Command("check", "check [FILE.charmi...]",
-            "Fast type-check of charmc/src/main.charmi (~8s, no link); with files: their diagnostics from the language\n"
-            "server (file-local; ~1s, up to 10 s+ for files that import the compiler, waits at most 90 s).\n"
-            "Exit codes with files: 0 clean, 1 diagnostics, 3 not checked (no answer from the server)", INNER, "build", needs_slice=True),
-    Command("dev", "dev [prev_charmc]", "Build -O0 build/dev/charmc under charmc-slot + lld (~90s)", INNER, "coord",
+            "`charmi check` by stage 0 of each FILE; no FILE: stage 0 builds the package (as `./x build`)", INNER,
+            "compiler", needs_slice=True),
+    Command("build", "build", "Stage 0 (the pinned `charmi`) builds this tree's compiler/ into build/bin/charmi", INNER,
+            "compiler", needs_slice=True),
+    Command("test", "test [DIR|FILE|UNITTEST...] | test --affected [REV] [--dry-run]",
+            "`charmi test` by stage 0: the whole compiler package, compiler source directories (`sema`), any .charmi\n"
+            "file or directory, tests/unit modules; --affected: the modules a change reaches (prints why)", INNER,
+            "compiler", needs_slice=True),
+    Command("corpus", "corpus [-k PAT]... [-j N] [--diff OLDLOG] | corpus --reasons [-n TOP]",
+            "The corpus (tests/run_tests.py) with build/bin/charmi: pass, fail and not-yet-supported counts, changes\n"
+            "since the last run", INNER, "compiler", needs_slice=True),
+    Command("lint", "lint", "Seconds: the compiler's lints (layers, sizes, patterns, workarounds, ...), clones, magic numbers\n"
+            "and tools/lint.py (std style, corpus lint); one verdict line", INNER, "compiler"),
+    Command("fmt", "fmt [--write]", "Is compiler/src formatted by its own `charmi fmt` (build/bin/charmi, rebuilt when stale)?", INNER,
+            "compiler", needs_slice=True),
+    Command("gate", "gate [--push]", "The landing gate: check, lint, fmt, preflight, doc drift, uncached test, warm build and\n"
+            "run, selfhost; one Gate line in build/gate/last", INNER, "compiler", needs_slice=True),
+    Command("selfhost", "selfhost [--backend native|llvm]",
+            "build/bin/charmi builds compiler/ three times (uncached); 0 when stage 2 == stage 3", INNER, "compiler",
             needs_slice=True),
-    Command("fmt", "fmt [--check] [paths...]", "Format Charmi trees (or check formatting with --check)", INNER, "build",
-            needs_slice=True),
-    Command("test", "test [targets...]", "Run any mix of std modules, charmc/*.charmi files, unittest modules, -k/corpus names (one summary), or quick tier", INNER,
-            "build",
-            needs_slice=True),
-    Command("next", "next check | build | test [DIR...] | test --affected [REV] | corpus [-k PAT] | lint",
-            "The new compiler, compiler/ (build/bin/charmi): check every module of it (a test build that runs nothing), build it, run the `test` blocks of source directories (or, with --affected, of the modules a change reaches),\n"
-            "run the corpus with it (pass, fail and not-yet-supported counts, changes since the last run), lint (layers, clean room)",
-            INNER, "next", needs_slice=True),
-    Command("golden", "golden [--fast] [-k PAT] [--dump DIR] [--update]",
-            "HIR and CIR hashes of the corpus, examples, std and charmc against tests/charmc/goldens/ir.tsv: run after a step that must not change charmc's output", INNER,
-            "coord", needs_slice=True),
-    Command("preflight", "preflight [args...]", "10s fail-fast check: scratch/*, lint, fmt --check, and $STAGE1 check", INNER,
+    Command("selfbuild", "selfbuild [--prepare]", "Stage 1 alone: build/bin/charmi builds compiler/ with no diagnostic", INNER,
+            "compiler", needs_slice=True),
+    Command("land", "land BOOKMARK... [--dry-run] [--workspace DIR]",
+            "Land lane bookmarks on `rewrite` in one merge and one gate run (culprits found by halving)", INNER,
+            "compiler", needs_slice=True),
+    Command("preflight", "preflight [args...]", "10s fail-fast check: scratch/*, lint, fmt --check", INNER,
             "coord",
             needs_slice=True),
-    Command("ratchet", "ratchet [--update [--force]]", "1s: counts that may only fall (phase wording, long files/fns, CHARMI_* vars); `lint` and `preflight` run it", INNER,
-            "coord"),
-    Command("style-lint", "style-lint [--update] [--fix-script [-k RULE]]", "1s: std/charmc naming and readability rules (fmt plugin tools/lint-plugin + tools/style_lint.py), temporary baseline only shrinks; `lint` and `preflight` run it", INNER,
-            "coord"),
-    Command("lint", "lint [-q]", "Seconds: the fast lint tests (diagnostic codes, check keys, corpus, flags); exit 1 on any", INNER,
-            "coord"),
-    Command("regen", "regen [--no-commit]", "Regenerate the VS Code spec snapshots and the vendored-recipe table (no charmc needed)", INNER,
+    Command("regen", "regen [--no-commit]", "Regenerate the VS Code spec snapshots (no compiler needed)", INNER,
             "coord",
             needs_slice=True),
     Command("run", "run [--] <cmd...>", "Run any command inside PATH + idempotent charmi.slice 8G scope", INNER, "coord",
             needs_slice=True),
-    Command("bootstrap", "bootstrap [--pin | --old | --verify]",
+    Command("bootstrap", "bootstrap [--pin | --old]",
             "Seed -> old compiler (pinned commit) -> its charmi -> this tree's charmi, stage 2 == stage 3 (cached); --pin makes stage 2 the pinned stage 0", COORD,
             "bootstrap", needs_slice=True),
-    Command("seed-step", "seed-step [-m MSG]", "Refresh the bootstrap seed bootstrap/charmc.wasm.{gz,txt} and warm stage 1", COORD,
-            "coord",
-            needs_slice=True),
     Command("doctor", "doctor [--clean-tmp]", "Check required/optional toolchain, lld/wasmtime, slice & /tmp", COORD,
             "coord"),
     Command("deps", "deps fetch [NAME] [--link DIR] | list | add NAME URL --license ID | bind NAME | build NAME | patch NAME [--save]", "Vendored dependencies (third_party/deps.toml): fetch (sha256-checked, cached by checksum), build one, edit its patches", COORD,
@@ -74,7 +73,7 @@ COMMANDS = (
     Command("tla", "tla check SPEC [--cfg CFG] [--workers N] [--apalache] | sany|pcal SPEC | install",
             "Model-check a TLA+ spec (TLC or Apalache, 4 workers, 4G heap, in charmi.slice): one verdict per\n"
             "model, the counterexample trace on a violation (skill charmi-tla)", COORD, "tla", needs_slice=True),
-    Command("map", "map [DIR] [-k PAT]", "Files of DIR (default charmc/src): line counts and header summaries", NAV, "xcore.nav"),
+    Command("map", "map [DIR] [-k PAT]", "Files of DIR (default compiler/src): line counts and header summaries", NAV, "xcore.nav"),
     Command("outline", "outline FILE [A-B] [-k PAT] [--rev REF]",
             "Declarations (or Markdown headings) of a file with line ranges; A-B: only those in those lines", NAV,
             "xcore.nav"),

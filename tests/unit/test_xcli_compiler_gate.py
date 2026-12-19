@@ -71,7 +71,7 @@ class SelfbuildTest(unittest.TestCase):
         self.assertTrue(embedded)
         self.assertIn("x selfbuild: ok", shown)
 
-    def test_a_diagnostic_on_charmc2s_own_code_fails_even_with_exit_zero(self):
+    def test_a_diagnostic_on_compiler_own_code_fails_even_with_exit_zero(self):
         code, _, _, shown = self.run_selfbuild([], log_text=BORROW_ERROR)
         self.assertEqual(code, 1)
         self.assertIn(BORROW_ERROR, shown)
@@ -179,12 +179,12 @@ class CorpusTest(unittest.TestCase):
         self.assertIsNone(log)
 
     def test_binary_problem_names_a_missing_binary(self):
-        with mock.patch.object(xcompiler, "BINARY", "/nonexistent/charmc"):
+        with mock.patch.object(xcompiler, "BINARY", "/nonexistent/charmi"):
             self.assertIn("no ", xcompiler.binary_problem())
 
     def test_binary_older_than_sources_is_stale(self):
         with tempfile.TemporaryDirectory() as tmp:
-            binary, source = os.path.join(tmp, "charmc"), os.path.join(tmp, "a.charmi")
+            binary, source = os.path.join(tmp, "charmi"), os.path.join(tmp, "a.charmi")
             for path, mtime in ((binary, 100), (source, 200)):
                 open(path, "w").close()
                 os.utime(path, (mtime, mtime))

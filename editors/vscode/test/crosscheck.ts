@@ -1,11 +1,11 @@
-// Differential test: the TextMate grammar against the real charmc lexer.
+// Differential test: the TextMate grammar against the real charmi lexer.
 //
 //   bun test/crosscheck.ts [FILE...]
 //
 // Default inputs: the code blocks of docs/spec/*.md (test/grammar/spec/, kept
 // in sync by test/extract-spec-examples.ts), every .charmi file under the
 // repository's tests/ directory, and the grammar unit tests in test/grammar/.
-// Each file is lexed by charmc (`check --emit-tokens` (via test/lex_json.py, run with uv) and
+// Each file is lexed by charmi (`check --emit-tokens` (via test/lex_json.py, run with uv) and
 // tokenized with syntaxes/charmi.tmLanguage.json; then for every lexer token,
 // every TextMate token overlapping it must carry a scope of the matching
 // family (keyword -> keyword/storage/constant.language, int -> integer
@@ -96,7 +96,7 @@ function lexCommand(): string[] {
 const batchTimeoutMs = () => Number(process.env.CROSSCHECK_BATCH_TIMEOUT_S ?? "900") * 1000;
 
 /**
- * Lexes one batch.  The child's stderr is forwarded live (a `uv` lock wait or a charmc diagnostic shows up
+ * Lexes one batch.  The child's stderr is forwarded live (a `uv` lock wait or a charmi diagnostic shows up
  * instead of a silent hang), and a batch that outlives the timeout is killed with its files named.
  */
 async function lexBatch(batch: string[], label: string): Promise<Record<string, LexResult>> {
@@ -108,7 +108,7 @@ async function lexBatch(batch: string[], label: string): Promise<Record<string, 
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
-    process.kill(-child.pid!, "SIGKILL"); // the whole group: uv, python, charmc
+    process.kill(-child.pid!, "SIGKILL"); // the whole group: uv, python, charmi
   }, batchTimeoutMs());
   const [code] = (await once(child, "close")) as [number | null];
   clearTimeout(timer);

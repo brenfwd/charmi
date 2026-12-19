@@ -1,36 +1,33 @@
-# The new charmc: plan
+# The compiler: plan
 
-This directory holds a complete re-implementation of the Charmi compiler and its tools, written from the language
-specification.  The implementation in `charmc/` is frozen: it builds this one until this one builds itself, and is
-then deleted; this directory then takes its name.
+This directory holds the Charmi compiler and its tools, written from the language specification.  Its binary is
+`charmi`; stage 0, a pinned prebuilt `charmi`, builds it and it builds itself (docs/bootstrap.md).
 
 Every directory below `compiler/src/` starts as a `TODO.md`: the contract for that directory (what it owns, its
 public surface, its invariants, how it is tested).  Implementing a directory means making the contract true and
 deleting its `TODO.md`.  The `TODO.md` files that remain are the work that remains:
 
 ```
-find charmi -name TODO.md | sort
+find compiler/src -name TODO.md | sort
 ```
 
 ## 1. Rules
 
-### Clean room
+### Sources
 
-The new code is written from these sources and no others:
+The compiler is written from these sources:
 
-- `docs/spec/` (the language), `docs/` user documentation (the tools' behaviour), `charmc/explain/` and the table of
-  diagnostic codes (what users see);
+- `docs/spec/` (the language, and the source of truth), `docs/` user documentation (the tools' behaviour),
+  `compiler/explain/` and the table of diagnostic codes (what users see);
 - `std/`, `pkg/` and `examples/`, read as programs the compiler must compile;
-- `tests/` (the expectations) and the behaviour of the installed compiler observed from outside: its output,
-  its exit status, the files it writes;
+- `tests/` (the expectations; where a case disagrees with the specification, the specification wins);
 - this plan, the `TODO.md` contracts, and the code already written under `compiler/`.
 
-Nobody who writes code here reads the implementation under `charmc/src/` or `docs/internals/`.  A question the
-sources above do not answer goes to the design owner (section 2), who answers it in the contract or in the
-specification.  Chapter 8 of the specification describes the previous compiler's structure where it names
-directories, representations and caches; this plan replaces those parts, and the chapter is rewritten when the new
-compiler lands.  Its statements about observable behaviour (layout, ABI, targets, determinism, what a cache may and
-may not change) stay in force.
+The retired compiler (`charmc/`, in the history before the cutover) is inspiration for how a diagnostic, a help
+note or an edge rule was produced, never an oracle and never code to port: its behaviour is not the specification.
+A question the sources above do not answer goes to the design owner (section 2), who answers it in the contract or
+in the specification.  Chapter 8 of the specification states the observable behaviour (layout, ABI, targets,
+determinism, what a cache may and may not change); this plan and the `TODO.md` contracts describe the structure.
 
 ### One design
 
@@ -40,11 +37,10 @@ may not change) stay in force.
   work on another part of the directory until the contract is amended.
 - A directory imports only the directories its contract names under "Depends on".  Those are in lower layers,
   or in its own layer where the contract says so; there are no cycles between directories.  The allowed edges are
-  one table, `compiler/tests/layers.tsv`, and `compiler/tests/layers` fails on an import outside it.  Changing the
+  one table, `compiler/tests/layers.tsv`, and `compiler/tests/layers.py` fails on an import outside it.  Changing the
   table is a design decision.  Inside `sema/`, directories that need each other in both directions meet through
   queries: a query's key and result types are declared in `sema/query`, its implementation is registered by its
   owner, and a caller imports only the declaration.
-- No adapter to, import from, or data format shared with `charmc/`.
 
 ### Code
 
@@ -66,7 +62,7 @@ may not change) stay in force.
 - Tests are part of the directory: `test` blocks for units, fixture files beside the code for stage tests.  A
   directory is done when its acceptance list passes, not when its code compiles.
 - Until the compiler is complete, a construct that is not implemented yet is reported, never mis-compiled:
-  `ctx.unimplemented(what)` stops the compile, and the driver prints `charmc: not implemented: WHAT` and exits
+  `ctx.unimplemented(what)` stops the compile, and the driver prints `charmi: not implemented: WHAT` and exits
   with status 70.  The corpus runner counts such a case as not yet supported and any other wrong result as a
   failure.  No call of it may remain at milestone 8 (a test counts them).
 
@@ -81,7 +77,7 @@ may not change) stay in force.
 - **Done.**  The acceptance list in the `TODO.md` passes; `./x preflight` passes; the directory's `TODO.md` is
   deleted in the same commit as the last piece of work; anything learned that a later directory needs is already
   in that directory's `TODO.md`.
-- **Commits** end with the project's attribution line and never touch `charmc/`.
+- **Commits** end with the project's attribution line.
 
 ## 3. Architecture
 
@@ -197,7 +193,7 @@ tested from fixture files before the earlier stage exists.
 | 5 | arm64 and Mach-O for the native back end; debug information for both targets | the corpus on arm64; debugger smoke tests |
 | 6 | The driver in full: incremental cache, packages, steps, test, bench and fuzz; the tool interface | the command-line suites; an edit-and-recheck suite with time budgets |
 | 7 | Tools: lints and fixes, `charmi code`, MCP, the language server, the daemon, doc, bindgen, audit | the tool suites |
-| 8 | Self-hosting: the new compiler builds itself to a fixed point with both back ends, meets the budgets, becomes the seed; `charmc/` is deleted; chapter 8 and `docs/internals/` are rewritten | the full CI on the new compiler alone |
+| 8 | Self-hosting: the new compiler builds itself to a fixed point with both back ends, meets the budgets, becomes stage 0 | the full gate on the compiler alone |
 
 ## 6. Development speed is a requirement
 
@@ -224,7 +220,7 @@ What makes these reachable is designed in, not added later:
   language's tooling for every project; the compiler's own suite is its largest user.
 - **Stage tests run in process.**  Fixtures (syntax dumps, CIR text, LIR text) are read and checked by `test`
   blocks: thousands per second, no process per case.
-- **The corpus runs in one session per worker.**  `charmc corpus` (`driver/test`) reads the expectation headers
+- **The corpus runs in one session per worker.**  `charmi corpus` (`driver/test`) reads the expectation headers
   itself and checks every case in a long-lived session, so the standard library is parsed, checked and compiled
   once, not once per case.  A case's result is cached by the fingerprint of what it reached.
 - **One job budget.**  Everything the CI runs asks the same pool for its slots (`jobs`), with a separate

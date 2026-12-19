@@ -23,7 +23,7 @@ BRANCH = "rewrite"  # the integration branch every lane lands on
 GATE_DIR = os.path.join(ROOT, "build", "gate")
 LAST = os.path.join(GATE_DIR, "last")
 SELFHOST_DIR = os.path.join(ROOT, "build", "selfhost")
-STAGE0 = os.path.join(ROOT, "build", "next", "charmc")
+STAGE0 = os.path.join(ROOT, "build", "bin", "charmi")  # the tree's own build: the gate runs it, selfhost starts from it
 PACKAGE = os.path.join(ROOT, "compiler")
 SELFHOST_TIMEOUT = 3000  # seconds for one stage build
 GATE_STEP_TIMEOUT = 300  # seconds for one run of the hello example
@@ -229,7 +229,7 @@ def cmd_selfhost(argv: list[str]) -> int:
         backend = argv[1]
     elif argv:
         sys.exit(SELFHOST_USAGE)
-    from xcli import compiler as xcompiler  # next imports this module: not at the top
+    from xcli import compiler as xcompiler  # compiler imports this module: not at the top
 
     if not xcompiler.current_binary():
         print("x selfhost: build/bin/charmi could not be built (run `./x build`)", file=sys.stderr)
@@ -244,7 +244,7 @@ def cmd_selfbuild(argv: list[str]) -> int:
     other builds of the package does not rewrite that directory under them."""
     if argv not in ([], ["--prepare"]):
         sys.exit(SELFBUILD_USAGE)
-    from xcli import compiler as xcompiler  # next imports this module: not at the top
+    from xcli import compiler as xcompiler  # compiler imports this module: not at the top
 
     if not xcompiler.current_binary():
         print("x selfbuild: build/bin/charmi could not be built (run `./x build`)", file=sys.stderr)

@@ -3,7 +3,7 @@ name: charmi-nav
 description: >-
   Find code, docs and declarations in the Charmi repository with small, bounded output: `./x find`, `at`, `sym`,
   `sig`, `uses`, `hover`, `def`, `grep`, `outline`, `map`, `doc`, `changed`, `st`.  Use BEFORE reading or searching
-  anything under charmc/, std/, tests/ or docs/; never read a whole file of docs/spec/ or docs/internals/ to find
+  anything under compiler/, std/, tests/ or docs/; never read a whole file of docs/spec/ to find
   one fact.
 ---
 
@@ -14,10 +14,10 @@ prints a bounded answer and the line range to read next, so ask for the exact th
 
 `outline at map grep find uses sym changed doc q sub` are the commands of the generic `x` core (`tools/xcore`),
 taught `.charmi` by the Charmi plugin (`.xcli/config.toml`, `.xcli/plugins/charmi_x.py`, `tools/xcli/`).  `grep`
-searches charmc, std, tests, tools, examples and docs; `map` defaults to `charmc/src`; `changed` compares with the
+searches compiler, std, tests, tools, examples and docs; `map` defaults to `compiler/src`; `changed` compares with the
 trunk.
 
-**Start of a task, one call:** `./x st; ./x map charmc/src -k <word>`.  Do not read a doc "for background".
+**Start of a task, one call:** `./x st; ./x map compiler/src -k <word>`.  Do not read a doc "for background".
 
 **Then one call per question.**  Name everything the step needs and ask for it together:
 `./x find a b; ./x at f:120 g:88; ./x grep -e x -e y dir --at`.  An exploration of eight or more lookups is worth
@@ -57,20 +57,19 @@ jj").
 
 ## Where things are
 
-- `charmc/src/`: the compiler, by stage: `frontend/` (`lexer`, `parser`, `ast`, `resolve`, `macros`), `sema/` (the
-  checker, `hir`, `types`, `ct/` the comptime interpreter), `middle/` (`lower/`, `cir`), `checkers/` (`linearity`,
-  `borrow`, `ranges`, `callgraph`, `stack`), `backend/` (`codegen`, `llvmir`, `llvm`, `staticlink`), `build/`
-  (`driver`, `project`, `deps`, the build cache), `tools/` (`audit`, `bindgen/`, `docgen`, `fix/`, `testrun`, the
-  package commands); `fmt/` the formatter and the built-in lints, `lsp/` the language server, `support/`; `main`,
-  `cli`, `diagnostics`, `codes` at the root.  `charmc/explain/`: the pages of `charmi explain`.
+- `compiler/src/`: the compiler, by area: `syntax/` (lexer, parser), `source/`, `index/`, `sema/` and `types/` (the
+  checker), `analysis/` (linearity, borrows, ranges), `cir/`, `interp/` (comptime), `backend/`, `targets/`, `driver/`,
+  `project/`, `dist/`, `lint/`, `fmt/` the formatter, `lsp/` the language server, `code/` (`charmi code`), `diag/`
+  (diagnostics, codes), `cli/`; `main.charmi` at the root.  `compiler/explain/`: the pages of `charmi explain`;
+  `compiler/data/codes.tsv`: the code registry.  Each area may carry a `TODO.md` (its design and open work);
+  `compiler/PLAN.md` is the overall design.
 - `std/`: the standard library.  `pkg/`: the first-party packages (`web`, `image`, `pdf`, `linalg`, `errors`,
   `wasm`).  `examples/`: programs; `examples/minecraft` is the largest.
 - `tests/run`, `tests/reject`, `tests/test`: the corpus (a program that runs and prints, one that is rejected with
-  given codes, `test` blocks); `tests/unit`: Python unittest modules; `tests/charmc`: goldens and bootstrap builds;
-  `tests/lsp`, `tests/fmt`.
+  given codes, `test` blocks); `tests/unit`: Python unittest modules; `tests/lsp`, `tests/fmt`.
 - `docs/`: `spec/` (the language, the source of truth), `std/` (the library guide), `by-example/`, `idioms.md`,
-  `style.md`, `tooling.md`, `internals/` (the compiler), `design/` (why), `backlog.md`, `future.md`;
+  `style.md`, `tooling.md`, `design/` (why), `backlog.md`, `future.md`;
   `docs/README.md` is the map.
 - `./x`: `tools/xcli/` (Charmi's commands) over `tools/xcore/` (the generic core); `tools/coord/`: the build, regen
-  and seed scripts behind it.  `.claude/hooks/`: the Claude Code hooks.  `third_party/deps.toml`: every vendored
+  and bootstrap scripts behind it.  `.claude/hooks/`: the Claude Code hooks.  `third_party/deps.toml`: every vendored
   dependency, pinned.

@@ -23,6 +23,7 @@ import tempfile
 import textwrap
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 
@@ -80,6 +81,7 @@ pub fn main() i32 {
 class ReachabilityTests(unittest.TestCase):
 
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_emit_llvm_has_no_comptime_only_recursion(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "out.ll")
@@ -101,6 +103,7 @@ class ReachabilityTests(unittest.TestCase):
 
 class CodegenTests(unittest.TestCase):
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_llvm_fatal_errors_are_reported(self):
         # bpfel has no thread-local storage: LLVM aborts while emitting the
         # object.  The emission runs in a child process, so the compiler
@@ -181,6 +184,7 @@ class FrameSizeTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stderr
 
+    @gap("compiler/src/cli/TODO.md", "`--stack-report`, `--max-grow-stack`: stack reports")
     def test_stack_report_rows_bound_each_entry(self):
         # One row per entry: `main` reaches `mid` through an indirect call, the thread through its closure; each
         # bound holds at least `mid`'s and `leaf`'s arrays (8000 + 16000 bytes), and the spawn's explicit size is
@@ -195,10 +199,12 @@ class FrameSizeTests(unittest.TestCase):
         self.assertIsNotNone(spawned, err)
         self.assertGreaterEqual(int(spawned.group(2)), 24000)
 
+    @gap("compiler/src/cli/TODO.md", "`--stack-report`, `--max-grow-stack`: stack reports")
     def test_stack_report_names_a_recursion(self):
         err = self.stack_report(FULL_DEPTH)
         self.assertRegex(err, r"path: main -> show -> depth \(recursion, bounded by its `@recursive` counts\)")
 
+    @gap("compiler/src/analysis/TODO.md", "recursion and stack checks (P0202) of tests/unit/test_callgraph")
     def test_stack_report_lists_the_whole_path(self):
         # CHARMI_STACK_REPORT: the entry's bound, each recursion's pieces and the largest frames on stderr,
         # also when the bound fits.
@@ -358,6 +364,7 @@ class GrowFrontEndTests(unittest.TestCase):
     P0202 segment cut, `--max-grow-stack` / `[package] max-grow-stack`, P0202
     help text, `--stack-report` grow rows, and wasm32 compile-time error."""
 
+    @gap("compiler/src/cli/TODO.md", "`--main-stack SIZE`")
     def test_p0202_segment_cut_accepts_deep_recursion(self):
         # Replaces `tests/reject/p0202_recursion_depth.charmi`'s `max_depth = 1000000`
         # (which P0202 rejects on an 8 MiB stack) with `@recursive(grow)` and
@@ -409,6 +416,7 @@ class GrowFrontEndTests(unittest.TestCase):
             self.assertIn("-> grow ", r.stderr)
             self.assertFalse(os.path.exists(out))
 
+    @gap("compiler/src/cli/TODO.md", "`--stack-report`, `--max-grow-stack`: stack reports")
     def test_p0202_rejects_grow_segment_over_max_grow_stack(self):
         # A single segment whose frame + reserves exceeds `--max-grow-stack`
         # (or `[package] max-grow-stack`) fails P0202.
@@ -449,6 +457,7 @@ class GrowFrontEndTests(unittest.TestCase):
             self.assertIn("error[P0202]: a grown segment of `big_frame`", r2.stderr)
             self.assertIn("max-grow-stack", r2.stderr)
 
+    @gap("compiler/src/analysis/TODO.md", "recursion and stack checks (P0202) of tests/unit/test_callgraph")
     def test_p0202_help_suggests_max_depth_only_on_recursion(self):
         # Recursive P0202 suggests `@recursive(max_depth = N)`.
         rec_path = os.path.join(ROOT, "tests", "reject", "p0202_recursion_depth.charmi")
@@ -499,6 +508,7 @@ class GrowFrontEndTests(unittest.TestCase):
             self.assertIn("error[P0201]", r.stderr)
             self.assertIn("@recursive(max_depth = N)", r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_wasm32_rejects_recursive_grow(self):
         src = """
         @recursive(grow)

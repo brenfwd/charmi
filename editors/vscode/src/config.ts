@@ -6,13 +6,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-// The server is `charmi lsp`: `charmi` (else `charmc`, the
-// same program) on PATH, else in ~/.local/bin, else the newest build in the
-// charmi checkout around the workspace (`build/bin/charmi`, `build/dev/charmc`,
-// `build/charmc/<hash>/charmc`, `build/chain/head/<hash>/charmc`).
+// The server is `charmi lsp`: `charmi` on PATH, else in ~/.local/bin, else the checkout's
+// own build around the workspace (`build/bin/charmi`, `./x build`).
 export const DEFAULT_COMMAND = "charmi";
-/** The program's two names: either one finds the other. */
-const SAME_PROGRAM: readonly string[] = ["charmi", "charmc"];
 export const DEFAULT_ARGS: readonly string[] = ["lsp"];
 export const DEFAULT_CWD = "${workspaceFolder}";
 
@@ -63,10 +59,10 @@ export function unresolvedVariable(value: string): string | undefined {
   return m ? m[0] : undefined;
 }
 
-/** True if `dir` is a charmi checkout (it contains charmc/charmi.toml). */
+/** True if `dir` is a charmi checkout (it contains compiler/charmi.toml). */
 export function isCharmiRoot(dir: string): boolean {
   try {
-    return fs.statSync(path.join(dir, "charmc", "charmi.toml")).isFile();
+    return fs.statSync(path.join(dir, "compiler", "charmi.toml")).isFile();
   } catch {
     return false;
   }
@@ -97,7 +93,7 @@ export function findCharmiCheckout(folders: readonly string[], activeFile?: stri
  * Choose the directory `${workspaceFolder}` stands for: the charmi checkout
  * containing (or equal to) a workspace folder, else the checkout containing
  * the active file, else the first workspace folder, else the active file's
- * directory (charmc finds the standard library next to itself or above the
+ * directory (charmi finds the standard library next to itself or above the
  * working directory).
  */
 export function pickWorkspaceFolder(folders: readonly string[], activeFile?: string): string | undefined {
@@ -120,30 +116,9 @@ function isExecutableFile(p: string): boolean {
   }
 }
 
-/**
- * The newest release (-O2) charmc binary built in the checkout `root`; the -O0 `build/dev/charmc` only when no
- * release build exists (a debug compiler makes the language server several times slower, BC7).
- */
-export function checkoutCharmc(root: string): string | undefined {
-  return newestExecutable(releaseCharmcs(root)) ?? newestExecutable([path.join(root, "build", "dev", "charmc")]);
-}
-
-function releaseCharmcs(root: string): string[] {
-  const found: string[] = [path.join(root, "build", "bin", "charmi")];
-  try {
-    for (const h of fs.readdirSync(path.join(root, "build", "charmc"))) found.push(path.join(root, "build", "charmc", h, "charmc"));
-  } catch {
-    // no builds
-  }
-  try {
-    // ci.sh and scripts/bootstrap_chain.sh build HEAD's charmc here
-    for (const h of fs.readdirSync(path.join(root, "build", "chain", "head"))) {
-      found.push(path.join(root, "build", "chain", "head", h, "charmc"));
-    }
-  } catch {
-    // no chain build
-  }
-  return found;
+/** The checkout's own build, `build/bin/charmi` (`./x build`), when it exists. */
+export function checkoutCharmi(root: string): string | undefined {
+  return newestExecutable([path.join(root, "build", "bin", "charmi")]);
 }
 
 function newestExecutable(found: readonly string[]): string | undefined {
@@ -162,8 +137,8 @@ function newestExecutable(found: readonly string[]): string | undefined {
 
 /**
  * Resolve a bare command name against PATH (and PATHEXT on Windows). For the
- * default `charmc`, also try ~/.local/bin (an editor started from a desktop
- * launcher often lacks it on its PATH) and then the newest build in the
+ * default `charmi`, also try ~/.local/bin (an editor started from a desktop
+ * launcher often lacks it on its PATH) and then the build in the
  * checkout `checkout`. Paths (anything containing a separator) and
  * unresolvable names are returned unchanged; spawning then reports the error.
  */
@@ -178,19 +153,16 @@ export function resolveCommand(
   const exts = platform === "win32" ? (env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";").filter((e) => e !== "") : [""];
   const sep = platform === "win32" ? ";" : ":";
   const dirs = (env.PATH ?? env.Path ?? "").split(sep).filter((d) => d !== "");
-  const ours = SAME_PROGRAM.includes(command);
+  const ours = command === DEFAULT_COMMAND;
   if (ours) dirs.push(path.join(home, ".local", "bin"));
-  const names = ours ? [command, ...SAME_PROGRAM.filter((n) => n !== command)] : [command];
-  for (const name of names) {
-    for (const d of dirs) {
-      for (const e of exts) {
-        const candidate = path.join(d, name + e);
-        if (isExecutableFile(candidate)) return candidate;
-      }
+  for (const d of dirs) {
+    for (const e of exts) {
+      const candidate = path.join(d, command + e);
+      if (isExecutableFile(candidate)) return candidate;
     }
   }
   if (ours && checkout !== undefined && isCharmiRoot(checkout)) {
-    const built = checkoutCharmc(checkout);
+    const built = checkoutCharmi(checkout);
     if (built !== undefined) return built;
   }
   return command;
@@ -216,7 +188,7 @@ export function buildServerLaunch(settings: ServerSettings, ctx: VariableContext
 // -- the bundled wasm server ------------------------
 
 /**
- * `charmi.server.bundled`: when the bundled charmc.wasm serves instead of a
+ * `charmi.server.bundled`: when the bundled charmi.wasm serves instead of a
  * native charmi. "fallback" (default): only when the default command finds no
  * native charmi; "always": even if it does; "never": not at all.
  */
@@ -228,7 +200,7 @@ export type ServerSource = "setting" | "path" | "checkout" | "bundled";
 
 /** The extension's bundled server: dist/server/ (editors/vscode/scripts/bundle_server.py). */
 export interface BundledServer {
-  /** dist/server/charmc.wasm */
+  /** dist/server/charmi.wasm */
   wasm: string;
   /** dist/server/std */
   stdlib: string;
@@ -260,7 +232,7 @@ export interface ResolvedServer {
 /** The bundled server inside the extension directory `extDir`, if the .vsix has one. */
 export function findBundledServer(extDir: string, node: string = process.execPath): BundledServer | undefined {
   const dir = path.join(extDir, "dist", "server");
-  const wasm = path.join(dir, "charmc.wasm");
+  const wasm = path.join(dir, "charmi.wasm");
   const stdlib = path.join(dir, "std");
   const host = path.join(extDir, "dist", "wasm-host.js");
   try {
@@ -278,7 +250,7 @@ export function findBundledServer(extDir: string, node: string = process.execPat
   return { wasm, stdlib, host, node, nodeArgs: wasiNodeArgs(), version };
 }
 
-/** The bundled server as a launch: `node wasm-host.js charmc.wasm std ARGS`. */
+/** The bundled server as a launch: `node wasm-host.js charmi.wasm std ARGS`. */
 export function bundledLaunch(bundled: BundledServer, settings: ServerSettings, ctx: VariableContext): ServerLaunch {
   const native = buildServerLaunch({ ...settings, command: bundled.node }, ctx);
   // With no workspace folder (a lone file) `${workspaceFolder}` stays unresolved;
@@ -303,7 +275,7 @@ export function isExplicitCommand(settings: ServerSettings): boolean {
  * as written (never replaced: a broken explicit setting is reported); else the
  * default `charmi` from PATH / ~/.local/bin, else the newest build of the
  * charmi checkout around the workspace; else, with `charmi.server.bundled`
- * "fallback" and the default args, the bundled charmc.wasm. "always" uses the
+ * "fallback" and the default args, the bundled charmi.wasm. "always" uses the
  * bundled server unless the command is explicit; "never" never does.
  */
 export function resolveServer(
@@ -346,7 +318,7 @@ export function launchProblem(launch: ServerLaunch): string | undefined {
   const isPath = path.isAbsolute(launch.command) || launch.command.includes("/") || launch.command.includes("\\");
   if (!isPath) {
     const hint =
-      SAME_PROGRAM.includes(launch.command)
+      launch.command === DEFAULT_COMMAND
         ? "put charmi on PATH (`export PATH=$PWD/build/bin:$PATH` in the charmi checkout) or "
         : "";
     return `cannot find \`${launch.command}\` on PATH; ${hint}set charmi.server.command`;
@@ -427,7 +399,7 @@ export function initializationOptions(target: string, fmtPlugins: boolean): Reco
 
 /**
  * Under the bundled server (WebAssembly, check only) the Run test / Run bench / audit lenses cannot run: there is no
- * native charmc to type into a terminal.  They stay visible, say "(needs a native charmi)", and their command explains
+ * native charmi to type into a terminal.  They stay visible, say "(needs a native charmi)", and their command explains
  * instead of failing in a terminal.  Other lenses pass through unchanged.
  */
 export function labelBundledLenses<T extends LensLike>(lenses: readonly T[]): T[] {

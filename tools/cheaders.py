@@ -103,7 +103,7 @@ FREE_SIZED = "free_sized"  # C23
 CACHE_VERSION = "6"  # 4: the malloc fact; 6: no glibc rules (Charmi never links glibc)
 TIMEOUT = 60  # seconds for one preprocessor run
 
-# zig's target names for the triples charmc builds (the fallback).
+# zig's target names for the triples charmi builds (the fallback).
 ZIG_TARGETS = {
     ("x86_64", "linux", "gnu"): "x86_64-linux-gnu",
     ("aarch64", "linux", "gnu"): "aarch64-linux-gnu",

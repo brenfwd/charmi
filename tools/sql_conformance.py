@@ -41,11 +41,11 @@ def run_corpus(files: list[str], jobs: int) -> list[status.Result]:
     from tests import compiler  # noqa: E402  (needs ROOT on sys.path)
     import cdep_build  # noqa: E402
     cdep_build.host_lib_dir("sqlite")
-    charmc = compiler.command()
+    charmi = compiler.command()
 
     def one(path: str) -> list[status.Result]:
         with open(path, encoding="utf-8") as f:
-            return runner.run_file(f.read(), rel(path), charmc)
+            return runner.run_file(f.read(), rel(path), charmi)
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         return [r for part in pool.map(one, files) for r in part]

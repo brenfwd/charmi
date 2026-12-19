@@ -1,5 +1,5 @@
-"""tools/llvm_static_build.py: LLVM, clang and lld as static archives over LLVM-libc and libc++ (charmc's own LLVM:
-charmc is fully static), and tools/llvm_config.py's use of the entry.  The recipe tests run everywhere; the entry
+"""tools/llvm_static_build.py: LLVM, clang and lld as static archives over LLVM-libc and libc++ (charmi's own LLVM:
+charmi is fully static), and tools/llvm_config.py's use of the entry.  The recipe tests run everywhere; the entry
 tests run when `make vendored` built it."""
 
 import os
@@ -95,9 +95,9 @@ class RecipeTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             llvm_config.link_words("/nonexistent/bin/llvm-config", "dynamic")
 
-    def test_a_static_link_is_charmcs_static_link(self) -> None:
+    def test_a_static_link_is_charmis_static_link(self) -> None:
         # the entry's archives need LLVM-libc: a host-libc link of them fails on __llvm_libc_errno
-        # and names the pinned LLVM-libc, which an older linking charmc might not pick itself
+        # and names the pinned LLVM-libc, which an older linking charmi might not pick itself
         from unittest import mock
         staticlink = llvm_config.tools_import("staticlink")
         with mock.patch.object(staticlink, "find_libc", lambda arch, explicit: ("/c/libc", "")):
@@ -193,7 +193,7 @@ class DarwinRecipeTests(unittest.TestCase):
             self.assertEqual(llvm_static_build.check_entry(d, llvm_static_build.LINUX), "")
             self.assertIn("libc++.a", llvm_static_build.check_entry(d, llvm_static_build.DARWIN))
 
-    def test_charmc_links_the_entrys_libcxx_by_path(self) -> None:
+    def test_charmi_links_the_entrys_libcxx_by_path(self) -> None:
         self.assertEqual(llvm_config.darwin_static_runtime_words("/e/lib"),
                          ["-nostdlib++", "/e/lib/libc++.a", "/e/lib/libc++abi.a"])
 

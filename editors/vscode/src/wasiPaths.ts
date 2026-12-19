@@ -1,9 +1,9 @@
-// Path and URI mapping between VS Code and the bundled charmc.wasm under WASI.
+// Path and URI mapping between VS Code and the bundled charmi.wasm under WASI.
 //
-// Windows (desktop, Node WASI): wasmHost.ts preopens every drive as "/c", "/d", ... so charmc sees
+// Windows (desktop, Node WASI): wasmHost.ts preopens every drive as "/c", "/d", ... so charmi sees
 // `/c/Users/x/a.charmi`.  VS Code's URIs are `file:///c%3A/Users/x/a.charmi` (or `file:///C:/...`); the client's
-// uriConverters rewrite them to `file:///c/Users/x/a.charmi` before charmc sees them and back afterwards, so
-// charmc's own path code never meets a drive letter.
+// uriConverters rewrite them to `file:///c/Users/x/a.charmi` before charmi sees them and back afterwards, so
+// charmi's own path code never meets a drive letter.
 //
 // Web (vscode.dev / github.dev, @vscode/wasm-wasi): the workspace is mounted at `/workspace` (one folder) or
 // `/workspaces/<name>` (several); URIs of other schemes (`vscode-vfs://github/o/r/...`) map to `file:///workspace/...`.
@@ -12,12 +12,12 @@
 const DRIVE_URI = /^file:\/\/\/([a-zA-Z])(?::|%3[aA])(\/|$)/;
 const WASI_DRIVE_URI = /^file:\/\/\/([a-z])(\/|$)/;
 
-/** A Windows `file:///c%3A/...` or `file:///C:/...` URI as the WASI path URI charmc opens (`file:///c/...`). */
+/** A Windows `file:///c%3A/...` or `file:///C:/...` URI as the WASI path URI charmi opens (`file:///c/...`). */
 export function winUriToWasi(uri: string): string {
   return uri.replace(DRIVE_URI, (_m, d: string, slash: string) => `file:///${d.toLowerCase()}${slash || "/"}`);
 }
 
-/** The inverse of winUriToWasi: `file:///c/...` from charmc as VS Code's `file:///c%3A/...`. */
+/** The inverse of winUriToWasi: `file:///c/...` from charmi as VS Code's `file:///c%3A/...`. */
 export function wasiUriToWin(uri: string): string {
   return uri.replace(WASI_DRIVE_URI, (_m, d: string, slash: string) => `file:///${d}%3A${slash || "/"}`);
 }
@@ -80,7 +80,7 @@ export function webMounts(folders: readonly WebFolder[], stdUri?: string): { pre
   return mounts;
 }
 
-/** A workspace or std URI as the `file://` URI charmc sees under the web mounts; unmapped URIs are returned unchanged. */
+/** A workspace or std URI as the `file://` URI charmi sees under the web mounts; unmapped URIs are returned unchanged. */
 export function webUriToWasm(uri: string, folders: readonly WebFolder[], stdUri?: string): string {
   for (const { prefix, mount } of webMounts(folders, stdUri)) {
     if (uri === prefix || uri.startsWith(`${prefix}/`)) return `file://${mount}${uri.slice(prefix.length)}`;

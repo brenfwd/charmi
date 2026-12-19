@@ -75,8 +75,8 @@ language of this repository.  Features:
   `charmi test FILE --filter NAME --exact` in a *Charmi Tests* terminal.
 * **Unsafe code lens**: a file with `unsafe` blocks, `unsafe fn`s
   or macros whose expansion makes `unsafe` gets an *N unsafe (M macro-made)*
-  lens on its first line (the sites `charmc audit` lists), which runs
-  `charmc audit FILE` in a *Charmi Audit* terminal; hover on such a macro
+  lens on its first line (the sites `charmi audit` lists), which runs
+  `charmi audit FILE` in a *Charmi Audit* terminal; hover on such a macro
   call names the macro and its definition.
 * **Formatting**: *Format Document*, *Format Selection* and
   format on save (on by default) through the language server, in
@@ -102,9 +102,8 @@ repository, Bun, uv and the vendored libraries for `wasm32-wasi` that `make vsco
 The server is chosen in this order:
 
 1. `charmi.server.command`, when you set it to anything but `charmi`: used as written, never replaced;
-2. `charmi` (or `charmc`) on `PATH`, then in `~/.local/bin`;
-3. the newest build of the charmi checkout around the workspace (`build/bin/charmi`, `build/dev/charmc`,
-   `build/charmc/<hash>/charmc`, `build/chain/head/<hash>/charmc`);
+2. `charmi` on `PATH`, then in `~/.local/bin`;
+3. the newest build of the charmi checkout around the workspace (`build/bin/charmi`);
 4. the bundled WebAssembly server, unless `charmi.server.bundled` is `never` or `charmi.server.args` is not the
    default `["lsp"]` (custom args are meant for a native server).
 
@@ -122,27 +121,22 @@ code --install-extension charmi-0.1.0.vsix
 
 (or *Extensions: Install from VSIX...* in the command palette). The language
 server is `charmi lsp`: put `charmi` on `PATH` (or in `~/.local/bin`), or open
-a charmi checkout in which charmc is built. **Without a native charmi** the
+a charmi checkout in which charmi is built. **Without a native charmi** the
 extension still works: it runs the bundled server (below).
 
 `bun run package` builds the bundled server with `bun run bundle-server`
-(`scripts/bundle_server.py`: charmc compiled for WebAssembly from this checkout,
-exactly as `tools/wasm_seed.py` builds the wasm seed, plus a copy of `std/`;
-it needs this checkout's charmc and the vendored `wasm32-wasi` libraries). For a quick package that reuses the wasm
-seed (the release asset named by `third_party/deps.toml`) instead:
-`cd ../.. && uv run python editors/vscode/scripts/bundle_server.py --from-seed`
-(or `bun run bundle-server:seed`), then `bun run build && bunx @vscode/vsce package --no-dependencies --skip-license --allow-missing-repository`.
-(The script warns when the seed is older than the tree.)
+(`scripts/bundle_server.py`: charmi compiled for WebAssembly from this checkout,
+plus a copy of `std/`; it needs this checkout's charmi (`./x build`) and the vendored `wasm32-wasi` libraries).
 
 ### Without a native charmi: the bundled server
 
 When `charmi.server.command` is the default and no `charmi` is found (not on
 `PATH`, not in `~/.local/bin`, not built in the checkout), the extension runs
-its bundled server: charmc built for WebAssembly (`dist/server/charmc.wasm`,
+its bundled server: charmi built for WebAssembly (`dist/server/charmi.wasm`,
 with its own copy of `std`), started by VS Code's own Node through Node's WASI
 support (`dist/wasm-host.js`); nothing else is installed. On `vscode.dev` /
 `github.dev`, the browser entrypoint (`dist/web.js`) runs the same
-`dist/server/charmc.wasm` through `@vscode/wasm-wasi` (requires the
+`dist/server/charmi.wasm` through `@vscode/wasm-wasi` (requires the
 *WebAssembly Execution Engine* extension, `ms-vscode.wasm-wasi-core`) with
 the workspace mounted at `/workspace` (or `/workspaces/<name>`) and the
 bundled `std` at `/std`. The status item reads
@@ -153,7 +147,7 @@ once.
 The bundled server is check only (no LLVM in WebAssembly): diagnostics, hover,
 go to definition, completion, symbols, rename and formatting all work, but it is
 about 1.2-1.45x slower than a native `-O2` charmi, its
-diagnostics are those of the charmc the `.vsix` was built from (not of the
+diagnostics are those of the charmi the `.vsix` was built from (not of the
 compiler you build with), and the *Run test* / *Run bench* / audit lenses are
 labelled `(needs a native charmi)` because running tests and audits needs a
 native `charmi` in a terminal. Set
@@ -184,14 +178,14 @@ and no charmi found, you get a notification and nothing is launched.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `charmi.server.enable` | `true` | start the language server (highlighting and snippets work without it) |
-| `charmi.server.command` | `"charmi"` | executable; a bare name is looked up on `PATH`, and for `charmi` (or `charmc`, the same program) also in `~/.local/bin` and the checkout's builds (`build/bin/charmi`, ...) |
+| `charmi.server.command` | `"charmi"` | executable; a bare name is looked up on `PATH`, and for `charmi` also in `~/.local/bin` and the checkout's builds (`build/bin/charmi`, ...) |
 | `charmi.server.bundled` | `"fallback"` | when the bundled WebAssembly server runs: `fallback` (only when no native charmi is found), `always`, `never` |
 | `charmi.server.args` | `["lsp"]` | its arguments |
 | `charmi.server.cwd` | `"${workspaceFolder}"` | its working directory |
 | `charmi.server.env` | `{}` | extra environment variables |
 | `charmi.trace.server` | `"off"` | `messages` / `verbose` log the JSON-RPC traffic to the *Charmi Language Server Trace* output |
 | `charmi.target` | `""` | target triple (or an alias such as `aarch64-linux` or `wasm32-wasi`) the server checks for, passed as `initializationOptions.target`; empty means the host |
-| `charmi.audit.command` | `"charmc audit"` | the command line the *N unsafe* code lens types into the *Charmi Audit* terminal, followed by the file (same `${...}` variables) |
+| `charmi.audit.command` | `"charmi audit"` | the command line the *N unsafe* code lens types into the *Charmi Audit* terminal, followed by the file (same `${...}` variables) |
 | `charmi.fmtPlugins.enable` | `true` | show the findings of the package's fmt plugins (`[fmt] plugins` in charmi.toml) as diagnostics with quick fixes (docs/tooling.md "fmt plugins"); off: the server is started with `fmtPlugins: false` |
 | `charmi.test.command` | `"charmi test"` | the command line the test code lenses type into the *Charmi Tests* terminal, followed by the file and, for one test, `--filter NAME --exact` (same `${...}` variables) |
 
@@ -202,9 +196,9 @@ and no charmi found, you get a notification and nothing is launched.
 Examples:
 
 ```jsonc
-// a specific charmc, with a server log
-"charmi.server.command": "/path/to/charmi/build/dev/charmc",
-"charmi.server.args": ["lsp", "--log-file", "/tmp/charmc-lsp.log"],
+// a specific charmi, with a server log
+"charmi.server.command": "/path/to/charmi/build/bin/charmi",
+"charmi.server.args": ["lsp", "--log-file", "/tmp/charmi.log"],
 
 // underline everything the server marks linear
 "editor.semanticTokenColorCustomizations": {
@@ -270,7 +264,7 @@ bun install
 bun run test            # everything below
 bun run test:grammar    # vscode-tmgrammar-test: scope assertions in test/grammar/*.charmi
 bun run test:snap       # vscode-tmgrammar-snap: test/grammar/spec/*.charmi against reviewed .snap files
-bun run test:crosscheck # grammar vs. the real charmc lexer on the spec examples, tests/ and test/grammar
+bun run test:crosscheck # grammar vs. the real charmi lexer on the spec examples, tests/ and test/grammar
 bun run typecheck       # tsc --noEmit over src/
 bun run build           # bun build -> dist/extension.js (vscode-languageclient bundled)
 bun run test:unit       # bun test test/unit: launch settings (config.test.ts); the bundle against a
@@ -292,7 +286,7 @@ bun test/tokenize.ts FILE.charmi    # print each token with its TextMate scopes
   tree blocks are not Charmi and are skipped) with a snapshot of its scopes.
   After changing the grammar, review the diff and accept it with
   `bunx vscode-tmgrammar-snap -g syntaxes/charmi.tmLanguage.json -u "test/grammar/spec/*.charmi"`.
-* `test/crosscheck.ts` lexes files with charmc's lexer (through
+* `test/crosscheck.ts` lexes files with charmi's lexer (through
   `test/lex_json.py`, run with uv from the repository root) and checks that
   every lexer token gets a scope of its class (keyword, identifier, number,
   string, char, builtin, punctuation; inside a raw group a rule-6 `Punct`
@@ -309,7 +303,7 @@ bun test/tokenize.ts FILE.charmi    # print each token with its TextMate scopes
   F5 (*Run Charmi extension*, `.vscode/launch.json`): it builds the bundle and
   opens the repository in an Extension Development Host.
 
-The snippet and end-to-end tests need a charmc built in this repository
-(`build/dev/charmc` or `build/charmc/<hash>/charmc`, or `CHARMC`); the grammar
-cross-check lexes with charmc (`test/lex_json.py`); the grammar unit and
+The snippet and end-to-end tests need a charmi built in this repository
+(`build/bin/charmi`, or `CHARMI`); the grammar
+cross-check lexes with charmi (`test/lex_json.py`); the grammar unit and
 snapshot tests need only Bun.

@@ -12,7 +12,7 @@ model, and it goes further in three ways:
   a _compile error_, not a bug you find in production.
 - **No lifetimes.** A returned reference comes from a parameter. That's the whole rule.
 
-The compiler (`charmc`) is written in Charmi and compiles itself.
+The compiler (`charmi`) is written in Charmi and compiles itself.
 
 > Charmi is pre-1.0: the language and the standard library still change, and nothing is kept for backward
 > compatibility yet. It builds from source on x86-64 Linux and arm64 macOS; there are no binary releases and no
@@ -109,7 +109,7 @@ HTTP server, a Raft key-value store, and a **Minecraft server** in [examples/min
 
 ```sh
 ./x doctor       # check the prerequisites below, optional accelerators, and disk space
-make install     # build the vendored libraries and the compiler; install `charmi` and `charmc` in ~/.local/bin
+make install     # build the vendored libraries and the compiler; install `charmi` in ~/.local/bin
 charmi new hello && cd hello && charmi run
 ```
 
@@ -125,9 +125,9 @@ on to tests, dependencies and release builds.
 | LLVM 22 with clang and lld | found as `llvm-config-22` on `PATH`, in `~/.local/opt/llvm-22`, as Homebrew's `llvm@22`, or through `CHARMI_LLVM_CONFIG` |
 | A C compiler | `clang`, else `cc` |
 | [zig](https://ziglang.org) 0.14 (Linux only) | LLVM-libc is built with its Linux kernel headers and linker |
-| git, and the network once | the pinned sources and the seed are downloaded, checked against their sha256 and cached |
+| git, and the network once | the pinned sources and the stage-0 compiler are downloaded, checked against their sha256 and cached |
 | About 8 GB of free memory, 10 GB of disk | each build step peaks near 3 GB; the caches take about 7.5 GB |
-| Optional: [wasmtime](https://wasmtime.dev) | runs the seed in about a minute; the bundled C interpreter needs about ten |
+| Optional: [wasmtime](https://wasmtime.dev) | runs the bootstrap seed in about a minute; the bundled C interpreter needs about ten |
 | Optional: [Bun](https://bun.sh) and `code` on `PATH` | only for the VS Code extension |
 
 ### What `make install` builds
@@ -136,19 +136,18 @@ Charmi links nothing from the host: every program it builds, the compiler includ
 
 1. **The vendored libraries** (`make vendored`): the pinned sources of `third_party/deps.toml` are fetched and
    built for this host: LLVM-libc, libc++, aws-lc, SQLite, zlib, zstd and others, and LLVM, clang and lld as static
-   libraries for `charmc` itself. This is the long step, about 25 minutes on a 16-core machine, and it runs once:
+   libraries for `charmi` itself. This is the long step, about 25 minutes on a 16-core machine, and it runs once:
    the results are cached under `~/.cache/charmc` and `~/.cache/charmi`.
-2. **The compiler** (`make compiler`, the same as `./x bootstrap`): the build starts from a seed, a WebAssembly
-   build of an earlier `charmc` that is pinned by sha256 in `third_party/deps.toml` and downloaded from this
-   repository's releases. The seed compiles a native stage 1, and stage 1 compiles the current tree. About 6
-   minutes the first time with wasmtime (16 without), 2 to 3 for a changed tree, nothing for an unchanged one
-   (`~/.cache/charmi-chain`).
+2. **The compiler** (`make compiler`, the same as `./x build`): stage 0, a prebuilt `charmi` pinned by sha256 in
+   `third_party/deps.toml` and downloaded from this repository's releases, compiles `compiler/` into
+   `build/bin/charmi`. `./x bootstrap` builds the compiler from the bootstrap seed instead, through the chain in
+   [docs/bootstrap.md](docs/bootstrap.md).
 3. **The install**: a copy of the compiler and a snapshot of `std/` in `~/.local/share/charmi/<build>/` (the three
-   latest builds are kept), with `charmi` and `charmc` (one program under two names) linked from `~/.local/bin`.
+   latest builds are kept), with `charmi` linked from `~/.local/bin`.
    `make install PREFIX=/usr/local` installs elsewhere. `charmi` finds the standard library beside itself;
    `CHARMI_STDLIB=/path/to/std` names another.
 
-`./x bootstrap --verify` also builds stages 2 and 3 and checks that they are byte-identical: the compiler
+`./x bootstrap` builds stages 2 and 3 and checks that they are byte-identical: the compiler
 reproduces itself. [docs/bootstrap.md](docs/bootstrap.md) explains the seed and the stages.
 
 Cross-compiling (`charmi build --target aarch64-linux`, `--target wasm32-wasi`) needs that target's libraries:
@@ -189,7 +188,7 @@ completion, format on save and quick fixes. Any other LSP editor can run `charmi
 | [Standard library guide](docs/std/index.md) | `std`, module by module; the first-party packages are in [pkg/](pkg/) |
 | [Tooling](docs/tooling.md) · [Debugging](docs/debugging.md) · [Language server](docs/lsp.md) | lints and fixes, `charmi code`, packaging, lldb and gdb |
 | [For coding agents](docs/llms.md) | a compact, compiled reference for writing and debugging Charmi; it is also the `charmi` skill in [.agents/skills](.agents/skills/README.md) |
-| [Design notes](docs/design/README.md) · [Compiler internals](docs/internals/index.md) · [Bootstrap](docs/bootstrap.md) | why things are the way they are, and how the compiler works |
+| [Design notes](docs/design/README.md) · [Bootstrap](docs/bootstrap.md) | why things are the way they are, and how the compiler is bootstrapped |
 
 The full map is [docs/README.md](docs/README.md).
 
@@ -202,12 +201,12 @@ scope.
 
 ```sh
 ./x check                        # type-check the compiler (~10 s, no link)
-./x dev                          # an -O0 build of the compiler into build/dev/charmc (~90 s)
+./x build                        # stage 0 builds the compiler into build/bin/charmi
 ./x test tests.unit.test_std     # targeted tests: unit modules, std modules, corpus names (-k SUBSTR)
 ./x fmt --check                  # formatting
 ./x preflight                    # the fast checks to run before every push
-./ci.sh --quick                  # the quick test tier, before pushing a compiler change
-make test                        # the full tier
+./x lint                         # the compiler's lints and the repository checks
+./x gate                         # the full gate
 ```
 
 [CONTRIBUTING.md](CONTRIBUTING.md) has the workflow and the project's rules; [AGENTS.md](AGENTS.md) is the same

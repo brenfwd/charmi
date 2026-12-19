@@ -1,5 +1,5 @@
 """tools/libcxx_build.py: the libc++ / libc++abi / libunwind entry built against LLVM-libc (the C++ runtime of a
-static charmc).  The recipe and layout tests run everywhere; the link test runs when the entry is built
+static charmi).  The recipe and layout tests run everywhere; the link test runs when the entry is built
 (`make vendored`) and links a C++ program that throws, catches and uses the heap into a static executable."""
 
 import os
@@ -59,7 +59,7 @@ class RecipeTests(unittest.TestCase):
         self.assertIn(cbuild.TRIPLE["aarch64"], text)
 
     def test_thread_locals_need_no_tls_get_addr(self) -> None:
-        # general-dynamic TLS (the PIC default) calls __tls_get_addr, which charmc's --static link refuses
+        # general-dynamic TLS (the PIC default) calls __tls_get_addr, which charmi's --static link refuses
         flags = libcxx_build.compile_flags("x86_64", "/libc", "/res", False).split()
         self.assertIn("-ftls-model=initial-exec", flags)
         self.assertIn("-ftls-model=initial-exec", libcxx_build.recipe_text("x86_64", "r", "clang 22", False))

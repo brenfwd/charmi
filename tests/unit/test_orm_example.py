@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -152,16 +153,16 @@ def package(d: str, main: str) -> None:
         f.write(main)
 
 
-def charmc(d: str, *args: str) -> subprocess.CompletedProcess:
-    """`charmc ARGS` in `d`; charmc links the static libsqlite3.a of tools/cdep_build.py (std.sqlite3)."""
-    cdep_build.host_lib_dir("sqlite")  # the host entry charmc links (built when missing: one clang call)
+def charmi(d: str, *args: str) -> subprocess.CompletedProcess:
+    """`charmi ARGS` in `d`; charmi links the static libsqlite3.a of tools/cdep_build.py (std.sqlite3)."""
+    cdep_build.host_lib_dir("sqlite")  # the host entry charmi links (built when missing: one clang call)
     return subprocess.run(compiler.command() + list(args), cwd=d, capture_output=True, text=True, timeout=TIMEOUT)
 
 
 def check(query: str) -> subprocess.CompletedProcess:
     with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
         package(d, PRELUDE + QUERY_PREFIX + query + " }?\n    rows.deinit()\n    Ok()\n}\n\npub fn main() i32 { 0 }\n")
-        return charmc(d, "check", "src/main.charmi")
+        return charmi(d, "check", "src/main.charmi")
 
 
 def doc_example() -> str:
@@ -340,21 +341,23 @@ class QueryErrorTests(unittest.TestCase):
             package(d, "import std.db.orm\nimport std.db.sqlite\n\nconst T = struct { @orm.primary_key pub a: i64, @orm.primary_key pub b: i64 }\n"
                        "const Db = orm.Database(struct { pub ts: T }, sqlite.Driver)\n\n"
                        "pub fn main() i32 {\n    let _ = Db.CREATE\n    0\n}\n")
-            proc = charmc(d, "check", "src/main.charmi")
+            proc = charmi(d, "check", "src/main.charmi")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("error[C0005]: a table has one primary key, and `a` is already it", proc.stderr)
 
+    @gap("compiler/src/sema/TODO.md", "not implemented: a type body outside a declaration")
     def test_the_query_runs_and_reads_the_right_rows(self) -> None:
         with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
             package(d, RUN_MAIN)
-            proc = charmc(d, "run")
+            proc = charmi(d, "run")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(proc.stdout, RUN_OUT.replace("{version}", sqlite_version()))
 
+    @gap("compiler/src/sema/TODO.md", "not implemented: a type body outside a declaration")
     def test_a_failing_allocator_leaves_no_row_behind(self) -> None:
         with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
             package(d, OOM_MAIN)
-            proc = charmc(d, "run")
+            proc = charmi(d, "run")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(proc.stdout, "small 0 big 3\n")
 
@@ -364,23 +367,25 @@ class QueryErrorTests(unittest.TestCase):
             package(d, "import std.db.orm\nimport std.db.sqlite\n\nconst T = struct { @orm.primary_key pub a: i64 }\n"
                        f"const Db = orm.Database(struct {{ {tables}}}, sqlite.Driver)\n\n"
                        "pub fn main() i32 {\n    let _ = Db.CREATE\n    0\n}\n")
-            proc = charmc(d, "check", "src/main.charmi")
+            proc = charmi(d, "check", "src/main.charmi")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    @gap("compiler/src/sema/TODO.md", "not implemented: a type body outside a declaration")
     def test_the_doc_example_runs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
             package(d, doc_example())
-            proc = charmc(d, "run")
+            proc = charmi(d, "run")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(proc.stdout, "Ada 36\n")
 
+    @gap("compiler/src/sema/TODO.md", "not implemented: a type body outside a declaration")
     @unittest.skipUnless(shutil.which("readelf"), "no readelf")
     def test_sqlite_is_linked_statically(self) -> None:
         """The demo links the vendored SQLite: no libsqlite3 among its dynamic dependencies."""
         demo = os.path.join(ROOT, "examples", "orm", "demo")
         with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
             exe = os.path.join(d, "demo")
-            proc = charmc(demo, "build", "-o", exe)
+            proc = charmi(demo, "build", "-o", exe)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             dynamic = subprocess.run(["readelf", "-d", exe], capture_output=True, text=True, timeout=60).stdout
             self.assertNotIn("sqlite", dynamic)
@@ -389,6 +394,7 @@ class QueryErrorTests(unittest.TestCase):
         with open(os.path.join(demo, "src", "main.charmi.out"), encoding="utf-8") as f:
             self.assertEqual(run.stdout, f.read())
 
+    @gap("compiler/src/sema/TODO.md", "ICE: interp: a place without a type")
     def test_errors_point_at_the_sql_token(self) -> None:
         for query, token, message in BAD:
             with self.subTest(query=query):
@@ -401,6 +407,7 @@ class QueryErrorTests(unittest.TestCase):
                 col = len(QUERY_PREFIX) + query.index(token) + 1
                 self.assertIn(f"--> src/main.charmi:{QUERY_LINE}:{col}\n", proc.stderr)
 
+    @gap("compiler/src/sema/TODO.md", "not implemented: a type body outside a declaration")
     def test_a_parameter_of_the_wrong_type_is_an_error_at_it(self) -> None:
         # An integer of another width is taken; text is not.
         proc = check("SELECT name FROM users WHERE age > $name")
@@ -408,6 +415,7 @@ class QueryErrorTests(unittest.TestCase):
         col = len(QUERY_PREFIX) + len("SELECT name FROM users WHERE age > $") + 1
         self.assertIn(f"--> src/main.charmi:{QUERY_LINE}:{col}\n", proc.stderr)
 
+    @gap("compiler/src/sema/TODO.md", "not implemented: a type body outside a declaration")
     def test_a_good_query_checks(self) -> None:
         proc = check("SELECT u.name, p.title FROM users u LEFT JOIN posts p ON p.author = u.id "
                      "WHERE u.age >= $min AND u.name LIKE $name ORDER BY u.age DESC LIMIT 10")

@@ -17,7 +17,7 @@ out=${1:-std/awslc.charmi}
 ssl_out=${2:-std/awslc/ssl.charmi}
 src=$(uv run python tools/deps.py fetch aws-lc)/include
 tmp=$(mktemp -d)
-charmc=${CHARMC:-$(uv run python tests/compiler.py)}
+charmi=${CHARMI:-$(uv run python tests/compiler.py)}
 ssl_headers=' ssl.h tls1.h dtls1.h ssl3.h '   # libssl's; every other header is libcrypto's
 for f in "$src"/openssl/*.h; do
     h=$(basename "$f")
@@ -26,7 +26,7 @@ for f in "$src"/openssl/*.h; do
     echo "#include <openssl/$h>" >> "$tmp/$list"
 done
 bind() { # HEADER OUT LIB ALLOW-REGEX
-    "$charmc" bindgen "$1" -o "$2" --clang-arg "-I$src" --target x86_64-unknown-linux-gnu \
+    "$charmi" bindgen "$1" -o "$2" --clang-arg "-I$src" --target x86_64-unknown-linux-gnu \
         --allow "$4" --link "$3" --pub
 }
 bind "$tmp/crypto_all.h" "$tmp/crypto.charmi" crypto '.*/include/openssl/.*\.h'
@@ -42,5 +42,5 @@ sed "1,/^$mark\$/d" "$tmp/raw.charmi" > "$tmp/ssl.charmi"
 cat tools/awslc_doc.txt "$tmp/crypto.charmi" > "$out"
 mkdir -p "$(dirname "$ssl_out")"
 cat tools/awslc_ssl_doc.txt "$tmp/ssl.charmi" > "$ssl_out"
-"$charmc" fmt "$out" "$ssl_out"
+"$charmi" fmt "$out" "$ssl_out"
 rm -rf "$tmp"

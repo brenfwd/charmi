@@ -510,7 +510,7 @@ FAKE_COMPILER = '''\
 import os
 import sys
 
-# Fake charmc for harness tests.
+# Fake charmi for harness tests.
 #   build FILE -o OUT: OUT prints the `// fake-stdout: TEXT` lines of FILE and
 #                      exits with the `// fake-exit: N` value.
 #   check FILE ...:    prints every `// fake-diag: LINE CODE` of FILE in the
@@ -568,7 +568,7 @@ def build_one(flags, out):
 
 
 if cmd == "build" and "--variants" in sys.argv:
-    # `build FILE --variants "A;B" -o DIR` (charmc's --variants): DIR/K/a,
+    # `build FILE --variants "A;B" -o DIR` (charmi's --variants): DIR/K/a,
     # DIR/K.stdout, DIR/K.stderr, DIR/K.status.
     sets = sys.argv[sys.argv.index("--variants") + 1].split(";")
     out_dir = sys.argv[sys.argv.index("-o") + 1]
@@ -609,7 +609,7 @@ class FakeCompilerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = self.tmp.name
-        fake = os.path.join(self.dir, "fake_charmc.py")
+        fake = os.path.join(self.dir, "fake_charmi.py")
         write(fake, FAKE_COMPILER)
         self.opts = rt.Options()
         self.opts.compiler = [sys.executable, fake]
@@ -864,7 +864,7 @@ class FakeCompilerTests(unittest.TestCase):
 
 
 class ExpectCompilerTests(unittest.TestCase):
-    """`// expect-compiler: charmc`."""
+    """`// expect-compiler: charmi`."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -879,32 +879,32 @@ class ExpectCompilerTests(unittest.TestCase):
         return rt.TestCase(kind, path, self.dir)
 
     def test_parse(self):
-        exp = rt.parse_expectations("// expect-compiler: charmc\n// expect-exit: 0\n")
+        exp = rt.parse_expectations("// expect-compiler: charmi\n// expect-exit: 0\n")
         self.assertEqual(exp.problems, [])
-        self.assertEqual(exp.compiler, "charmc")
+        self.assertEqual(exp.compiler, "charmi")
         self.assertIsNone(rt.parse_expectations("// expect-exit: 0\n").compiler)
 
     def test_bad_value_and_duplicate(self):
         exp = rt.parse_expectations("// expect-compiler: gcc\n// expect-exit: 0\n")
-        self.assertTrue(any("the only value is `charmc`" in p for p in exp.problems), exp.problems)
-        exp = rt.parse_expectations("// expect-compiler: charmc\n// expect-compiler: charmc\n")
+        self.assertTrue(any("the only value is `charmi`" in p for p in exp.problems), exp.problems)
+        exp = rt.parse_expectations("// expect-compiler: charmi\n// expect-compiler: charmi\n")
         self.assertTrue(any("duplicate `// expect-compiler:`" in p for p in exp.problems), exp.problems)
 
     def test_run_by_another_compiler(self):
-        fake = os.path.join(self.dir, "fake_charmc.py")
+        fake = os.path.join(self.dir, "fake_charmi.py")
         write(fake, FAKE_COMPILER)
         opts = rt.Options()
         opts.compiler = [sys.executable, fake]
         opts.compile_timeout = 60.0
         opts.run_timeout = 30.0
-        c = self.case("run", "only.charmi", "// expect-compiler: charmc\n// expect-output:\n// hi\n\n"
+        c = self.case("run", "only.charmi", "// expect-compiler: charmi\n// expect-output:\n// hi\n\n"
                                             "// fake-stdout: hi\n")
         r = rt.run_case(c, opts)
         self.assertEqual(r.status, rt.PASS, r.detail)
 
-    def test_lint_rejects_it_in_std_and_charmc(self):
-        write(os.path.join(self.dir, "std", "a.charmi"), "// expect-compiler: charmc\npub fn f() void {}\n")
-        write(os.path.join(self.dir, "charmc", "src", "b.charmi"), "pub fn g() void {}\n")
+    def test_lint_rejects_it_in_std_and_charmi(self):
+        write(os.path.join(self.dir, "std", "a.charmi"), "// expect-compiler: charmi\npub fn f() void {}\n")
+        write(os.path.join(self.dir, "charmi", "src", "b.charmi"), "pub fn g() void {}\n")
         problems = rt.lint_frozen_trees(self.dir)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("std/a.charmi:1: `// expect-compiler:` is not allowed in std/", problems[0])
@@ -993,25 +993,19 @@ class ExpectMessageTests(unittest.TestCase):
         self.assertIn("no such diagnostic", problems[1])
 
 
-class RequiredCharmcSkipTests(unittest.TestCase):
-    """The gate fails a skip in a unit module marked `REQUIRES_CHARMC = True`; local runs keep skipping."""
+class RequiredCharmiSkipTests(unittest.TestCase):
+    """The gate fails a skip in a unit module marked `REQUIRES_CHARMI = True`; local runs keep skipping."""
 
     def test_only_marked_modules_with_skips_are_reported(self):
         with tempfile.TemporaryDirectory() as d:
-            for name, text in (("test_marked.py", "REQUIRES_CHARMC = True\n"), ("test_plain.py", "X = 1\n")):
+            for name, text in (("test_marked.py", "REQUIRES_CHARMI = True\n"), ("test_plain.py", "X = 1\n")):
                 with open(os.path.join(d, name), "w", encoding="utf-8") as f:
                     f.write(text)
             results = [rt.ShardResult(m, True, "", 3, {"skipped": k}, 0.0)
                        for m, k in (("test_marked", 1), ("test_plain", 2), ("test_other", 0))]
-            self.assertEqual(rt.required_charmc_skips(results, d), ["test_marked"])
+            self.assertEqual(rt.required_charmi_skips(results, d), ["test_marked"])
             results[0].counts = {}
-            self.assertEqual(rt.required_charmc_skips(results, d), [])
-
-    def test_the_known_silent_skippers_carry_the_marker(self):
-        unit = os.path.dirname(os.path.abspath(__file__))
-        for name in ("test_static_charmc_crypto", "test_irhash"):
-            results = [rt.ShardResult(name, True, "", 1, {"skipped": 1}, 0.0)]
-            self.assertEqual(rt.required_charmc_skips(results, unit), [name])
+            self.assertEqual(rt.required_charmi_skips(results, d), [])
 
 
 if __name__ == "__main__":

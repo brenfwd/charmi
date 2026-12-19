@@ -12,7 +12,7 @@ PUB_REEXPORT = re.compile(r"^\s*pub\s+import\s+std\.awslc\b", re.M)
 
 class AwslcConfinementTests(unittest.TestCase):
     def sources(self):
-        for base in ("std", "packages", "charmc/src"):
+        for base in ("std", "packages", "compiler/src"):
             yield from (ROOT / base).rglob("*.charmi")
 
     def test_only_std_crypto_imports_raw_bindings(self):

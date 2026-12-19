@@ -43,3 +43,9 @@ overrides.  The result of a program must not depend on the choice.
   the two agree on output and exit status for every case.
 - Two builds of the same program on different thread counts produce identical objects and executables.
 - Self-compilation with either back end building the other reaches a fixed point.
+
+## Gaps tests/unit skips
+
+What tests/unit tests and this directory does not do yet: each row is skipped by `@gap` on the tests
+that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
+- gap: fiber stack frames on a recursive path

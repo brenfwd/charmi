@@ -21,8 +21,7 @@ class InstallLayout(unittest.TestCase):
         t = self.tmp.name
         self.root, self.share, self.links = t + "/root", t + "/share", t + "/bin"
         write(self.root + "/std/env.charmi", "std\n")
-        write(self.root + "/build/bin/charmc", "compiler\n")
-        os.symlink("charmc", self.root + "/build/bin/charmi")
+        write(self.root + "/build/bin/charmi", "compiler\n")
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -33,11 +32,10 @@ class InstallLayout(unittest.TestCase):
     def test_layout_stamp_and_links(self) -> None:
         dest = self.run_install("a" * 12)
         self.assertTrue(os.path.isfile(dest + "/std/env.charmi"))
-        cid = install.compiler_id(dest + "/bin/charmc")
+        cid = install.compiler_id(dest + "/bin/charmi")
         with open(dest + "/INSTALL") as f:
-            self.assertEqual(f.read(), "charmc=%s std=%s\n" % (cid, "a" * 12))
-        self.assertEqual(os.readlink(self.links + "/charmc"), dest + "/bin/charmc")
-        self.assertTrue(os.path.islink(dest + "/bin/charmi"))
+            self.assertEqual(f.read(), "charmi=%s std=%s\n" % (cid, "a" * 12))
+        self.assertEqual(os.readlink(self.links + "/charmi"), dest + "/bin/charmi")
 
     def test_std_is_a_snapshot(self) -> None:
         dest = self.run_install("a" * 12)
@@ -51,7 +49,7 @@ class InstallLayout(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.share)), ["c" * 12, "d" * 12, "e" * 12])
 
     def test_refuses_a_real_file(self) -> None:
-        write(self.links + "/charmc", "mine")
+        write(self.links + "/charmi", "mine")
         with self.assertRaises(SystemExit):
             self.run_install("a" * 12)
 

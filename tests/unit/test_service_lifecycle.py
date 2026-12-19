@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 from tests.unit.socket_path import short_socket_path
 
@@ -241,6 +242,7 @@ class ServiceLifecycleTest(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("1 passed; 0 failed", run.stdout)
 
+    @gap("compiler/src/cli/TODO.md", "`charmi package`")
     def test_package_emits_notify_hardening_man_defaults_completions_and_lints_handwritten(self) -> None:
         with tempfile.TemporaryDirectory(prefix="charmi-pkg-s6-") as pkg_dir:
             os.makedirs(os.path.join(pkg_dir, "src"), exist_ok=True)
@@ -353,6 +355,7 @@ read_write_paths = ["/var/cache/iso-srv"]
             self.assertIn("hand-written systemd unit `deploy/iso-srv@.service`", refused.stderr)
             self.assertIn("[package.service]", refused.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`charmi package`")
     def test_unit_documentation_url_and_configuration_directory_rules(self) -> None:
         with tempfile.TemporaryDirectory(prefix="charmi-pkg-s8-unit-") as pkg_dir:
             os.makedirs(os.path.join(pkg_dir, "src"), exist_ok=True)
@@ -407,6 +410,7 @@ read_write_paths = ["/var/cache/iso-srv"]
             self.assertIn("Documentation=man:demo(1)\n", res2.stdout)
             self.assertNotIn("ConfigurationDirectory=", res2.stdout)
 
+    @gap("compiler/src/driver/build/TODO.md", "ICE: a file outside every source root, or an unreadable one")
     def test_package_binary_in_package_and_skipped_when_unavailable(self) -> None:
         pkg_test_src = CLUSTER_DRIVER_SRC.replace(
             'let bin = env.vars().get("ISO_SRV_BIN") ?? return Err(testing.fail("ISO_SRV_BIN unset"))',

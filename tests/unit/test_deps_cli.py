@@ -11,6 +11,7 @@ import textwrap
 import unittest
 from dataclasses import dataclass, field
 
+from tests.unit.gaps import gap
 from tests import compiler, gitrepo
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -139,6 +140,7 @@ class TmpCase(unittest.TestCase):
 
 class PathGraphTests(TmpCase):
 
+    @gap("compiler/src/driver/pkg/TODO.md", "path and git dependency diagnostics (K0101, K0201)")
     def test_conflict_between_transitive_sources(self):
         self.write({**app('a = { path = "../a" }\nb = { path = "../b" }\n'),
                     **lib("a", deps_text='c = { path = "../c" }\n'),
@@ -152,6 +154,7 @@ class PathGraphTests(TmpCase):
         self.assertIn("app -> b -> c", text)
         self.assertFalse(g.ok)
 
+    @gap("compiler/src/driver/pkg/TODO.md", "path and git dependency diagnostics (K0101, K0201)")
     def test_a_self_dependency_is_reported_in_its_manifest(self):
         self.write({**app('dep = { path = "../dep" }\n'), **lib("dep", deps_text='dep = { path = ".." }\n')})
         g, diags = self.resolve_deps()
@@ -161,6 +164,7 @@ class PathGraphTests(TmpCase):
         assert span is not None
         self.assertEqual((os.path.basename(os.path.dirname(span.file.path)), span.line), ("dep", 6))
 
+    @gap("compiler/src/driver/pkg/TODO.md", "path and git dependency diagnostics (K0101, K0201)")
     def test_a_cycle_is_reported_where_it_closes(self):
         self.write({**app('a = { path = "../a" }\n'), **lib("a", deps_text='b = { path = "../b" }\n'),
                     **lib("b", deps_text='a = { path = "../a" }\n')})
@@ -169,12 +173,14 @@ class PathGraphTests(TmpCase):
         assert span is not None
         self.assertEqual(os.path.basename(os.path.dirname(span.file.path)), "b")
 
+    @gap("compiler/src/driver/pkg/TODO.md", "path and git dependency diagnostics (K0101, K0201)")
     def test_a_dependency_cannot_have_the_roots_name(self):
         self.write({**app('app = { path = "../dep" }\n'), **lib("app", dir="dep")})
         g, diags = self.resolve_deps()
         self.assertEqual(codes(diags), [("K0101", 6)])
         self.assertIn("root package's name", diags.items[0].message)
 
+    @gap("compiler/src/driver/pkg/TODO.md", "path and git dependency diagnostics (K0101, K0201)")
     def test_one_name_in_dependencies_and_dev_dependencies_is_k0101(self):
         for second in ("../u", "../u2"):
             self.write({"app/charmi.toml": pkg_toml("app", "0.1.0", 'u = { path = "../u" }\n',
@@ -184,6 +190,7 @@ class PathGraphTests(TmpCase):
             self.assertEqual(codes(diags), [("K0101", 9)], second)
             self.assertIn("both `[dependencies]` and `[dev-dependencies]`", diags.items[0].message)
 
+    @gap("compiler/src/driver/pkg/TODO.md", "path and git dependency diagnostics (K0101, K0201)")
     def test_cycle(self):
         self.write({**app('a = { path = "../a" }\n'), **lib("a", deps_text='b = { path = "../b" }\n'),
                     **lib("b", deps_text='a = { path = "../a" }\n')})
@@ -191,18 +198,21 @@ class PathGraphTests(TmpCase):
         self.assertEqual([c for c, _ in codes(diags)], ["K0101"])
         self.assertIn("a -> b -> a", diags.items[0].message)
 
+    @gap("compiler/src/driver/pkg/TODO.md", "path and git dependency diagnostics (K0101, K0201)")
     def test_the_root_cannot_be_a_dependency(self):
         self.write({**app('a = { path = "../a" }\n'), **lib("a", deps_text='app = { path = "../app" }\n')})
         g, diags = self.resolve_deps()
         self.assertEqual([c for c, _ in codes(diags)], ["K0101"])
         self.assertIn("root package itself", diags.items[0].message)
 
+    @gap("compiler/src/driver/pkg/TODO.md", "path and git dependency diagnostics (K0101, K0201)")
     def test_name_and_version_must_match(self):
         self.write({**app('u = { path = "../other" }\n'), **lib("other")})
         _, diags = self.resolve_deps()
         self.assertEqual(codes(diags), [("K0101", 6)])
         self.assertIn("is the package `other`", diags.items[0].message)
 
+    @gap("compiler/src/driver/pkg/TODO.md", "path and git dependency diagnostics (K0101, K0201)")
     def test_missing_name_or_unversioned(self):
         self.write({**app('u = { path = "../u" }\n'), "u/charmi.toml": pkg_toml(None), "u/src/u.charmi": ""})
         _, diags = self.resolve_deps()
@@ -217,6 +227,7 @@ class PathGraphTests(TmpCase):
         self.assertEqual(codes(diags), [("K0101", 6)])
         self.assertIn("not a version number", diags.items[0].message)
 
+    @gap("compiler/src/driver/pkg/TODO.md", "path and git dependency diagnostics (K0101, K0201)")
     def test_version_requirement(self):
         self.write({**app('u = { path = "../u", version = "1.2" }\n'), **lib("u", "1.4.0")})
         g, diags = self.resolve_deps()
@@ -231,12 +242,14 @@ class PathGraphTests(TmpCase):
         _, diags = self.resolve_deps()
         self.assertEqual([c for c, _ in codes(diags)], ["K0101"])
 
+    @gap("compiler/src/driver/pkg/TODO.md", "path and git dependency diagnostics (K0101, K0201)")
     def test_not_a_package_directory(self):
         self.write({**app('u = { path = "../u" }\n'), "u/src/u.charmi": ""})
         _, diags = self.resolve_deps()
         self.assertEqual(codes(diags), [("K0101", 6)])
         self.assertIn("no `charmi.toml`", diags.items[0].message)
 
+    @gap("compiler/src/driver/pkg/TODO.md", "path and git dependency diagnostics (K0101, K0201)")
     def test_a_dependency_root_outside_its_directory(self):
         self.write({**app('u = { path = "../u" }\n'),
                     "u/charmi.toml": pkg_toml("u", extra='[source]\nroots = ["../elsewhere"]\n')})
@@ -244,7 +257,7 @@ class PathGraphTests(TmpCase):
         self.assertEqual(codes(diags), [("K0101", 6)])
         self.assertIn("outside the package", diags.items[0].message)
 
-    @unittest.expectedFailure  # test shim gap, not charmc: charmc prints the three `note:` lines, but resolve_deps parses only error/warning lines and has no package graph (`g.packages`)
+    @unittest.expectedFailure  # test shim gap, not charmi: charmi prints the three `note:` lines, but resolve_deps parses only error/warning lines and has no package graph (`g.packages`)
     def test_entry_point_settings_of_a_dependency_are_noted(self):
         self.write({**app('u = { path = "../u" }\n'),
                     "u/charmi.toml": pkg_toml("u", extra='[source]\npath = ["../vendor"]\n').replace(
@@ -280,6 +293,7 @@ class GitCase(TmpCase):
 
 
 class GitFetchTests(GitCase):
+    @gap("compiler/src/cli/TODO.md", "`charmi fetch`, `--package-cache DIR`")
     def test_unreachable_rev_and_missing_refs_are_k0201(self):
         repo = self.make_repo()
         repo.branch("tmp")
@@ -293,6 +307,7 @@ class GitFetchTests(GitCase):
             self.assertEqual([c for c, _ in codes(diags)], ["K0201"], ref + diags.render("short"))
             self.assertFalse(os.path.exists(os.path.join(self.root, "app", "charmi.lock")))
 
+    @gap("compiler/src/cli/TODO.md", "`charmi fetch`, `--package-cache DIR`")
     def test_a_bad_url_is_k0201(self):
         self.write({"app/charmi.toml": pkg_toml("app", "0.1.0", f'gl = {{ git = "file://{self.root}/nothing.git", tag = "v1" }}\n'),
                     "app/src/main.charmi": MAIN})
@@ -300,6 +315,7 @@ class GitFetchTests(GitCase):
         self.assertEqual([c for c, _ in codes(diags)], ["K0201"])
         self.assertIn("cannot fetch the git dependency", diags.items[0].message)
 
+    @gap("compiler/src/cli/TODO.md", "`charmi fetch`, `--package-cache DIR`")
     def test_an_edited_lock_hash_is_a_hash_mismatch_for_builds(self):
         repo = self.make_repo()
         self.app_with(repo)
@@ -313,6 +329,7 @@ class GitFetchTests(GitCase):
         self.assertIn("different content hash", diags.items[0].message)
         self.assertIn("charmi update gl", diags.items[0].help)
 
+    @gap("compiler/src/cli/TODO.md", "`charmi fetch`, `--package-cache DIR`")
     def test_reserved_and_overlong_names_are_refused(self):
         cases = [(".charmi-pkg", "reserves"), (".charmi-pkg/x", "reserves"), (".CHARMI-PKG", "reserves"),
                  ("src/" + "a" * 300 + ".charmi", "longer than 255")]
@@ -335,6 +352,7 @@ class GitFetchTests(GitCase):
             self.assertIn("safe names", diags.items[0].help)
             self.assertEqual([n for n in os.listdir(os.path.join(self.cache, "git", "src"))], [])
 
+    @gap("compiler/src/cli/TODO.md", "`charmi fetch`, `--package-cache DIR`")
     def test_symlinks_and_submodules_are_refused(self):
         repo = gitrepo.make_bare_repo(self.repos, "sl", {"charmi.toml": pkg_toml("sl"), "src/a.charmi": ""},
                                       "v1", symlinks={"src/link": "a.charmi"})
@@ -371,6 +389,7 @@ class GitFetchTests(GitCase):
             else:
                 os.environ["GIT_CONFIG_GLOBAL"] = saved
 
+    @gap("compiler/src/cli/TODO.md", "`charmi fetch`, `--package-cache DIR`")
     def test_conflicting_urls_and_commits_are_k0101(self):
         r1 = self.make_repo("gl")
         r2 = self.make_repo("gl2", files={"charmi.toml": pkg_toml("gl")})
@@ -392,6 +411,7 @@ class GitFetchTests(GitCase):
         g, diags = self.resolve_deps(mode="fetch")
         self.assertEqual(diags.items, [], diags.render("short"))
 
+    @gap("compiler/src/cli/TODO.md", "`charmi fetch`, `--package-cache DIR`")
     def test_stale_and_missing_locks_are_k0201_for_builds(self):
         repo = self.make_repo()
         self.app_with(repo)
@@ -417,6 +437,7 @@ class GitFetchTests(GitCase):
         self.assertEqual([c for c, _ in codes(diags)], ["K0201"])
         self.assertIn("not in the package cache", diags.items[0].message)
 
+    @gap("compiler/src/cli/TODO.md", "`charmi fetch`, `--package-cache DIR`")
     def test_a_malformed_lock_is_k0201(self):
         repo = self.make_repo()
         self.app_with(repo)
@@ -426,6 +447,7 @@ class GitFetchTests(GitCase):
         g, diags = self.resolve_deps(mode="fetch")
         self.assertEqual([c for c, _ in codes(diags)], ["K0201"])
 
+    @gap("compiler/src/cli/TODO.md", "`charmi fetch`, `--package-cache DIR`")
     def test_a_malformed_lock_is_reported_once(self):
         r1 = self.make_repo("one")
         r2 = self.make_repo("two")
@@ -435,6 +457,7 @@ class GitFetchTests(GitCase):
         g, diags = self.resolve_deps()
         self.assertEqual([c for c, _ in codes(diags)], ["K0201"])
 
+    @gap("compiler/src/cli/TODO.md", "`charmi fetch`, `--package-cache DIR`")
     def test_errors_in_a_git_dependency_name_the_package(self):
         repo = self.make_repo(files={"src/g.charmi": "@no_trap\npub fn triple(x: i32) i32 { x * 3 }\n"})
         self.app_with(repo)

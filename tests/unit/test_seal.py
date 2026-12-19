@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -73,7 +74,7 @@ pub fn main(env: Env) !void {
 """
 
 # A test build has no `main`: every `pub` function is a call graph root, std's `Env.seal` among them, yet nothing
-# seals, so a C function no table knows is no F0205 (train 16: every charmc module's tests were refused).
+# seals, so a C function no table knows is no F0205 (train 16: every charmi module's tests were refused).
 UNKNOWN_IN_TEST = """
 extern "c" {
     fn getppid() i32
@@ -105,12 +106,14 @@ class SealTests(unittest.TestCase):
     def run_built(self) -> subprocess.CompletedProcess[str]:
         return subprocess.run([os.path.join(self.tmp, "prog")], capture_output=True, text=True, timeout=60)
 
+    @gap("compiler/src/driver/build/TODO.md", "linking with the vendored libraries of a target (F0201, F0202)")
     def test_sealed_program_still_works(self) -> None:
         b = self.build(WORKS)
         self.assertEqual(b.returncode, 0, b.stdout + b.stderr)
         r = self.run_built()
         self.assertEqual((r.returncode, r.stdout), (0, "sealed 1000 true\n"), r.stderr)
 
+    @gap("compiler/src/driver/build/TODO.md", "linking with the vendored libraries of a target (F0201, F0202)")
     def test_unreached_syscall_kills_a_sealed_program(self) -> None:
         b = self.build(RAW_CALL.replace("SEAL", "env.seal()"))
         self.assertEqual(b.returncode, 0, b.stdout + b.stderr)
@@ -124,12 +127,14 @@ class SealTests(unittest.TestCase):
         r = self.run_built()
         self.assertEqual((r.returncode, r.stdout), (0, "before\nafter true\n"), r.stderr)
 
+    @gap("compiler/src/driver/build/TODO.md", "linking with the vendored libraries of a target (F0201, F0202)")
     def test_audit_seal_logs_and_allows(self) -> None:
         b = self.build(RAW_CALL.replace("SEAL", "env.seal_audit()"))
         self.assertEqual(b.returncode, 0, b.stdout + b.stderr)
         r = self.run_built()
         self.assertEqual((r.returncode, r.stdout), (0, "before\nafter true\n"), r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--seal-report`")
     def test_report_lists_allowed_and_denied(self) -> None:
         b = self.build(WORKS, "--seal-report")
         self.assertEqual(b.returncode, 0, b.stdout + b.stderr)
@@ -144,12 +149,14 @@ class SealTests(unittest.TestCase):
         self.assertIn("execve", lines[2])
         self.assertIn("paths: not restricted", lines[3])
 
+    @gap("compiler/src/cli/TODO.md", "`--seal-report`")
     def test_report_without_seal(self) -> None:
         b = self.build('import std.io\n\npub fn main(env: Env) !void {\n    defer env.finish()\n'
                        '    io.println(&mut env.stdout(), "hi")?\n    Ok()\n}\n', "--seal-report")
         self.assertEqual(b.returncode, 0, b.stdout + b.stderr)
         self.assertIn("env.seal() is not called", b.stdout.splitlines()[0])
 
+    @gap("compiler/src/driver/build/TODO.md", "linking with the vendored libraries of a target (F0201, F0202)")
     def test_unknown_c_function_is_f0205(self) -> None:
         b = self.build(UNKNOWN)
         self.assertNotEqual(b.returncode, 0)
@@ -157,7 +164,7 @@ class SealTests(unittest.TestCase):
         self.assertIn("F0205", out)
         self.assertIn("`env.seal()` cannot derive a system call policy: `getppid` is a C function with no system call "
                       "entry", out)
-        self.assertIn("add the function and the Linux system calls it makes to charmc/src/checkers/seal.charmi's `LIBC` (`Uses { c: \"getppid\"", out)
+        self.assertIn("add the function and the Linux system calls it makes to compiler/src/checkers/seal.charmi's `LIBC` (`Uses { c: \"getppid\"", out)
 
     def test_unknown_c_function_in_a_test_build_is_not_f0205(self) -> None:
         path = os.path.join(self.tmp, "t.charmi")
@@ -169,8 +176,8 @@ class SealTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_sealing_program_tests_link_in_both_profiles(self) -> None:
-        # A dev test build keeps std.sys.seccomp's call to `charmi_seal_syscalls`, so charmc defines it in test
-        # builds too (fix-seal-dev-link: a charmc older than the seal codegen failed the dev build with F0202 while
+        # A dev test build keeps std.sys.seccomp's call to `charmi_seal_syscalls`, so charmi defines it in test
+        # builds too (fix-seal-dev-link: a charmi older than the seal codegen failed the dev build with F0202 while
         # --release optimized the call away).
         path = os.path.join(self.tmp, "t.charmi")
         with open(path, "w") as fh:

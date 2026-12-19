@@ -1,26 +1,26 @@
-// The bundled language server's host: runs charmc built for
-// wasm32-wasi (dist/server/charmc.wasm) under Node's WASI, with the process's
+// The bundled language server's host: runs charmi built for
+// wasm32-wasi (dist/server/charmi.wasm) under Node's WASI, with the process's
 // own stdin/stdout/stderr, so the extension spawns it like a native server:
 //
-//     node wasm-host.js CHARMC.wasm STDLIB_DIR [charmc args...]
+//     node wasm-host.js CHARMI.wasm STDLIB_DIR [charmi args...]
 //
 // VS Code runs it with its own Node (process.execPath, ELECTRON_RUN_AS_NODE=1).
 // The whole file system is preopened at "/" so the paths in the client's
-// file:// URIs are the paths charmc opens; CHARMI_STDLIB names the bundled std.
+// file:// URIs are the paths charmi opens; CHARMI_STDLIB names the bundled std.
 // `wasiImport` rather than getImportObject(): Node 18 (VS Code 1.82) lacks the latter.
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { WASI } from "node:wasi";
 import { availableDrives, winPathToWasi } from "./wasiPaths";
 
-/** The WASI preopens: the root of every drive charmc may be asked to open. */
+/** The WASI preopens: the root of every drive charmi may be asked to open. */
 export async function preopens(
   cwd: string,
   platform: NodeJS.Platform = process.platform,
   exists: (root: string) => Promise<boolean> = (root) => fs.promises.access(root).then(() => true, () => false),
 ): Promise<Record<string, string>> {
   if (platform !== "win32") return { "/": "/" };
-  // Windows: one preopen per available drive, "/c" -> "C:\\" (charmc sees /c/Users/...; the client maps
+  // Windows: one preopen per available drive, "/c" -> "C:\\" (charmi sees /c/Users/...; the client maps
   // file:///c%3A/... URIs to file:///c/..., src/wasiPaths.ts).  The cwd's drive always, even if exists() missed it.
   const out: Record<string, string> = {};
   const drives = await availableDrives(exists);
@@ -30,7 +30,7 @@ export async function preopens(
   return out;
 }
 
-/** A host path as charmc sees it under preopens(): unchanged except on Windows (`C:\\x` -> `/c/x`). */
+/** A host path as charmi sees it under preopens(): unchanged except on Windows (`C:\\x` -> `/c/x`). */
 export function wasiPath(p: string, platform: NodeJS.Platform = process.platform): string {
   return platform === "win32" ? winPathToWasi(p) : p;
 }
@@ -45,7 +45,7 @@ const wasmApi = (globalThis as unknown as { WebAssembly: WebAssemblyApi }).WebAs
 export async function main(argv: readonly string[]): Promise<number> {
   const [wasmPath, stdlib, ...args] = argv;
   if (wasmPath === undefined || stdlib === undefined) {
-    process.stderr.write("usage: wasm-host CHARMC.wasm STDLIB_DIR [ARGS...]\n");
+    process.stderr.write("usage: wasm-host CHARMI.wasm STDLIB_DIR [ARGS...]\n");
     return 2;
   }
   const env: Record<string, string> = {};

@@ -16,8 +16,8 @@ from xcli.common import ROOT
 PRINT_LINES = 60
 DIFF_LINES = 120
 EXAMPLE = '''  ./x py -c <<'EOF'
-  sub("charmc/src/sema/calls.charmi", "check_args(ck, call)", "check_args(ck, call, site)")
-  insert_after_decl("charmc/src/sema/calls.charmi", "check_args", NEW_HELPER_TEXT)
+  sub("compiler/src/sema/calls.charmi", "check_args(ck, call)", "check_args(ck, call, site)")
+  insert_after_decl("compiler/src/sema/calls.charmi", "check_args", NEW_HELPER_TEXT)
   EOF'''
 
 

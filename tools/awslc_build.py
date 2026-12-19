@@ -38,7 +38,7 @@ undefined-symbol audit of openssl_build runs over both archives: every symbol th
 need must come from libcrypto, the libc entry or the compiler-rt builtins.  Run it in CLAUDE.md's memory-capped scope
 (``./x run -- uv run python tools/awslc_build.py``).
 
-``--arch wasm32`` builds the wasm32-wasi entry (slice M4a: charmc's wasm
+``--arch wasm32`` builds the wasm32-wasi entry (slice M4a: charmi's wasm
 seed hashes with aws-lc) against LLVM-libc for wasm32 (`tools/llvm_libc_wasm_build.py`):
 ``OPENSSL_NO_ASM`` and no threads (aws-lc's target.h selects
 ``OPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED`` for WASI; the seed
@@ -74,7 +74,7 @@ TARBALL_SHA256 = _PIN["sha256"]
 TRIPLE = ob.TRIPLE
 PROCESSOR = {"x86_64": "x86_64", "aarch64": "aarch64"}
 # The target of an entry built with the system compiler and C library, for programs linked dynamically
-# (`charmi run`, `charmi test` without `--static`): charmc links `<cache>/awslc-*-host-*/lib`.
+# (`charmi run`, `charmi test` without `--static`): charmi links `<cache>/awslc-*-host-*/lib`.
 HOST = "host"
 # The wasm32-wasi entry: built against LLVM-libc for wasm32 (`tools/llvm_libc_wasm_build.py`).
 WASM32 = "wasm32"

@@ -1,8 +1,7 @@
-"""Self-contained, versioned charmc install: `<share>/charmi/<sha>/{bin,std,INSTALL}`, links in `<prefix>/bin`.
+"""Self-contained, versioned charmi install: `<share>/charmi/<sha>/{bin,std,INSTALL}`, links in `<prefix>/bin`.
 
-charmc finds its std above its own (resolved) executable (driver.default_stdlib), so the copy under
-`<sha>/bin` reads `<sha>/std`, never the checkout.  `INSTALL` (`charmc=<12 hex> std=<sha>`) lets
-`charmc --version` show the std sha and lets charmc refuse a std that is not its own.
+`charmi` carries the std it was built with; the copy under `<sha>/std` is the source tree beside it, for the
+editor and `--stdlib`.  `INSTALL` (`charmi=<12 hex> std=<sha>`) names the binary and the std commit.
 """
 
 import argparse
@@ -12,13 +11,13 @@ import shutil
 import subprocess
 import sys
 
-BINARIES = ("charmc", "charmi")
+BINARIES = ("charmi",)
 KEEP = 3
 ID_DIGITS = 12
 
 
 def compiler_id(path: str) -> str:
-    """The first digits of the executable's sha256: charmc's own identity (buildcache.compiler_id)."""
+    """The first digits of the executable's sha256: the compiler's identity."""
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -39,7 +38,7 @@ def install(root: str, build_bin: str, share: str, link_dir: str, sha: str, keep
             shutil.copy2(src, os.path.join(staging, "bin", name), follow_symlinks=False)
     shutil.copytree(os.path.join(root, "std"), os.path.join(staging, "std"))
     with open(os.path.join(staging, "INSTALL"), "w") as f:
-        f.write("charmc=%s std=%s\n" % (compiler_id(os.path.join(staging, "bin", "charmc")), sha))
+        f.write("charmi=%s std=%s\n" % (compiler_id(os.path.join(staging, "bin", "charmi")), sha))
     shutil.rmtree(dest, ignore_errors=True)
     os.rename(staging, dest)
     os.makedirs(link_dir, exist_ok=True)
@@ -77,7 +76,7 @@ def main() -> None:
     sha = subprocess.check_output(["git", "-C", root, "rev-parse", "--short=12", "HEAD"], text=True).strip()
     dest = install(root, os.path.join(root, "build", "bin"), os.path.join(a.prefix, "share", "charmi"),
                    os.path.join(a.prefix, "bin"), sha, a.keep)
-    print("installed: %s/bin/charmc -> %s/bin/charmc" % (a.prefix, dest))
+    print("installed: %s/bin/charmi -> %s/bin/charmi" % (a.prefix, dest))
 
 
 if __name__ == "__main__":

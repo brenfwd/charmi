@@ -86,7 +86,7 @@ class FixPerfTest(unittest.TestCase):
 
     def fix(self, *args: str) -> subprocess.CompletedProcess:
         r = subprocess.run(
-            [compiler.charmc_binary(), "code", "fix", "--stats", "--progress", *args],
+            [compiler.charmi_binary(), "code", "fix", "--stats", "--progress", *args],
             cwd=self.root,
             capture_output=True,
             text=True,
@@ -141,7 +141,7 @@ class FixPerfTest(unittest.TestCase):
         shutil.rmtree(os.path.join(self.root, "src/gen"))
         self.write("src/main.charmi", "".join(f"import c{i}\n" for i in range(CLEAN))
                    + "\npub fn main() void {\n" + "".join(f"    let _ = c{i}.f{i}()\n" for i in range(CLEAN)) + "}\n")
-        check = subprocess.run([compiler.charmc_binary(), "check"], cwd=self.root, capture_output=True,
+        check = subprocess.run([compiler.charmi_binary(), "check"], cwd=self.root, capture_output=True,
                                text=True, timeout=600)
         self.assertEqual(check.stderr.count("cognitive complexity"), CLEAN, check.stderr)
         r = self.fix("--dry-run")

@@ -1,7 +1,7 @@
 """compiler/src/jobs/fixtures/checks: what jobs refuses, at compile time or by stopping the process.
 
 Each fixture is a module of the `jobs` directory, copied with `base` and `jobs` into a scratch package.
-`// expect-error: CODE` wants that error from `charmi test --no-run`, `// expect: ok` a clean build, and
+`// expect-error: CODE` wants that error from `charmi test`, `// expect: ok` a clean build, and
 `// expect-fatal: TEXT` a test run that fails with TEXT.  A scope's job may borrow what outlives the
 `scope` call but not a local of its body (B0101); a future's job owns what it captures (C0005); a scope
 whose job waits for the scope stops the process."""
@@ -15,17 +15,20 @@ import subprocess
 import tempfile
 import unittest
 
+from tests import compiler
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PACKAGE = os.path.join(ROOT, "compiler")
 FIXTURES = os.path.join(PACKAGE, "src", "jobs", "fixtures", "checks")
-CHARMC = os.environ.get("CHARMC", "/home/bforward/source/cp-next/build/bin/charmc")
 EXPECT = re.compile(r"^// expect(-error|-fatal)?: (.+)$", re.MULTILINE)
 # The directories the fixtures compile against: `jobs` and what it imports (compiler/tests/layers.tsv).
 DIRS = ("base", "jobs")
 
 
 def scratch_package(into: str) -> None:
-    """A package holding only the directories the fixtures need, without their fixtures."""
+    """A package holding only the directories the fixtures need, without their fixtures; `../std` (the manifest's
+    build step copies it) is this checkout's."""
+    os.symlink(os.path.join(ROOT, "std"), os.path.join(os.path.dirname(into), "std"))
     with open(os.path.join(PACKAGE, "charmi.toml")) as f:
         manifest = "".join(line for line in f if "plugins" not in line)
     with open(os.path.join(into, "charmi.toml"), "w") as f:
@@ -35,24 +38,27 @@ def scratch_package(into: str) -> None:
                         ignore=shutil.ignore_patterns("fixtures"))
 
 
-@unittest.skipUnless(os.access(CHARMC, os.X_OK), "no charmc to compile the fixtures")
 class JobCheckTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.dir = tempfile.mkdtemp(prefix="charmi-job-borrows-")
+        cls.root = tempfile.mkdtemp(prefix="charmi-job-borrows-")
+        cls.dir = os.path.join(cls.root, "pkg")
+        os.mkdir(cls.dir)
         scratch_package(cls.dir)
+
+    def setUp(self) -> None:
+        compiler.skip_without_charmi(self)
 
     @classmethod
     def tearDownClass(cls) -> None:
-        shutil.rmtree(cls.dir)
+        shutil.rmtree(cls.root)
 
-    def compile(self, fixture: str, run: bool) -> subprocess.CompletedProcess[str]:
+    def compile(self, fixture: str) -> subprocess.CompletedProcess[str]:
         module = os.path.join("src", "jobs", "check_" + fixture.removesuffix(".charmi.in") + ".charmi")
         shutil.copy(os.path.join(FIXTURES, fixture), os.path.join(self.dir, module))
         try:
             env = {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std")}
-            mode = ["--timeout", "120"] if run else ["--no-run"]
-            return subprocess.run([CHARMC, "test", *mode, module], cwd=self.dir, env=env,
+            return subprocess.run([*compiler.command(), "test", module], cwd=self.dir, env=env,
                                   capture_output=True, text=True, timeout=600)
         finally:
             os.unlink(os.path.join(self.dir, module))
@@ -66,7 +72,7 @@ class JobCheckTests(unittest.TestCase):
                     want = EXPECT.search(f.read())
                 self.assertIsNotNone(want, "no `// expect` line")
                 kind, what = want.group(1), want.group(2)
-                r = self.compile(fixture, run=kind == "-fatal")
+                r = self.compile(fixture)
                 out = r.stdout + r.stderr
                 if kind is None:
                     self.assertEqual((what, r.returncode), ("ok", 0), out)

@@ -10,7 +10,7 @@
 
 ``add`` downloads URL once, hashes it, caches it as NAME's tree and appends ``[NAME]`` (a ``build = "c-sources"``
 entry, ``version`` from the url unless given) to third_party/deps.toml; ``bind`` writes NAME's raw std bindings
-(tools/cdep_build.py; docs/internals/14-standard-library.md "Adding a static library: 3 steps").
+(tools/cdep_build.py).
 
 ``fetch`` downloads each archive (once), checks its sha256 (a mismatch or an unreachable host
 is fatal: it fails closed and unpacks nothing), unpacks it into
@@ -21,14 +21,13 @@ optional ``git = "REV:PATH"`` is where the same bytes are when the url cannot be
 repository's history; checked against the same sha256).  With one
 NAME, ``--link DIR`` also makes DIR a symbolic link to that root, which is how a package's
 `[build] c_sources` / `c_include` (relative to its charmi.toml) reach a fetched tree.
-An entry with ``source = "OTHER"`` (LLVM-libc, libc++, charmc's static LLVM: ``source = "llvm"``) is built from
+An entry with ``source = "OTHER"`` (LLVM-libc, libc++, charmi's static LLVM: ``source = "llvm"``) is built from
 OTHER's tree by its ``hook`` (``build = "cmake-runtimes"``): the hook script builds it (``build NAME`` runs it with
 the remaining arguments) and its ``pristine_source()`` gives the unpatched tree.
 
 ``patches`` (any entry; tools/dep_patches.py) lists patch directories applied in order to the fetched tree before
 the build; ``patch NAME`` opens a git checkout of the patched tree (build/deps-patch/NAME) to edit, one commit per
-patch, and ``patch NAME --save`` writes the commits back as the patch files (docs/internals/14-standard-library.md "Patching a vendored
-library").
+patch, and ``patch NAME --save`` writes the commits back as the patch files.
 Stdlib only; ``./x deps`` runs it.
 """
 

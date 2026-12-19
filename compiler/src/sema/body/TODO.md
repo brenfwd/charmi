@@ -197,7 +197,7 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
   `statements`, each diagnostic worded as the installed compiler words it), `bench.charmi`.
 - [x] Acceptance: fixtures for each form above; the run and reject cases of the type family that need only these
   forms; `body.bench` measured: 2,000 functions, 40,000 lines a pass in 35.4 ms (min 33.5 ms; 16,028 allocations,
-  no leak), about 1.1 million lines a second on one thread (installed charmc, 2026-12-13, host load 15 on 16 cores).
+  no leak), about 1.1 million lines a second on one thread (installed charmi, 2026-12-13, host load 15 on 16 cores).
 
 ## Part 2, body-ops (M1).  Needs: part 1
 

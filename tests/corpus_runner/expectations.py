@@ -64,7 +64,7 @@ class Expectations:
         # runs a test whose list names neither `wasm32` nor `wasi` only when
         # it has no list: `// run-hosts: linux macos` keeps a test off wasm.
         self.hosts: list[str] = []
-        # `// expect-compiler: charmc`: None for every
+        # `// expect-compiler: charmi`: None for every
         # compiler.
         self.compiler: str | None = None
 
@@ -196,8 +196,8 @@ def parse_expectations(text: str) -> Expectations:
         if name == "compiler":
             v = rest.strip()
             if v not in COMPILER_VALUES:
-                exp.problems.append(f"line {lineno}: malformed `// expect-compiler: charmc` (the only value is "
-                                    "`charmc`)")
+                exp.problems.append(f"line {lineno}: malformed `// expect-compiler: charmi` (the only value is "
+                                    "`charmi`)")
             elif exp.compiler is not None:
                 exp.problems.append(f"line {lineno}: duplicate `// expect-compiler:`")
             else:

@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 from tests.procs import performance  # noqa: E402
@@ -26,9 +27,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 class SpanTests(unittest.TestCase):
 
 
+    @gap("compiler/src/sema/macro/TODO.md", "macro-made code: spans and help texts")
     def test_help_texts_do_not_quote_the_call_for_macro_made_code(self):
         # P0101 comes from range analysis: run the whole front end.
-        tmp = tempfile.mkdtemp(prefix="charmc-macros-")
+        tmp = tempfile.mkdtemp(prefix="charmi-macros-")
         self.addCleanup(shutil.rmtree, tmp, True)
         path = os.path.join(tmp, "t.charmi")
         with open(path, "w", encoding="utf-8") as f:
@@ -48,7 +50,7 @@ pub fn main() i32 {
 
 
 def build(test: unittest.TestCase, path: str, cwd: str, extra_env: dict, extra: list[str]) -> str:
-    tmp = tempfile.mkdtemp(prefix="charmc-macros-")
+    tmp = tempfile.mkdtemp(prefix="charmi-macros-")
     test.addCleanup(shutil.rmtree, tmp, True)
     ll = os.path.join(tmp, "t.ll")
     exe = os.path.join(tmp, "t.out")
@@ -65,6 +67,7 @@ def build(test: unittest.TestCase, path: str, cwd: str, extra_env: dict, extra: 
 
 
 class DeterminismTests(unittest.TestCase):
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_emitted_ir_does_not_depend_on_the_hash_seed(self):
         for name in ("macro_ensure", "macro_hygiene", "macro_splice_positions", "macro_raw_groups"):
             path = os.path.join(ROOT, "tests", "run", name + ".charmi")

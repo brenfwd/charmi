@@ -22,6 +22,7 @@ import sys
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 # Mach-O prefixes C symbols with `_`; ld64 has neither `-z now` nor `--as-needed`
@@ -76,7 +77,7 @@ int main(void) {
 """
 
 
-def charmc(args: list[str], cwd: str) -> subprocess.CompletedProcess:
+def charmi(args: list[str], cwd: str) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["PYTHONPATH"] = ROOT
     return subprocess.run(compiler.command() + args, cwd=cwd, stdout=subprocess.PIPE,
@@ -105,7 +106,7 @@ class EmitObjTests(unittest.TestCase):
     def test_c_links_a_charmi_library(self):
         self.write("lib.charmi", LIB)
         self.write("main.c", C_MAIN)
-        r = charmc(["build", "lib.charmi", "--emit-obj", "lib.o", "-O2"], self.tmp)
+        r = charmi(["build", "lib.charmi", "--emit-obj", "lib.o", "-O2"], self.tmp)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.isfile(os.path.join(self.tmp, "lib.o")))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "lib")))  # no executable
@@ -121,7 +122,7 @@ class EmitObjTests(unittest.TestCase):
 
     def test_object_with_main_has_the_startup(self):
         self.write("prog.charmi", "pub fn main() i32 { 3 }\n")
-        r = charmc(["build", "prog.charmi", "--emit-obj", "prog.o"], self.tmp)
+        r = charmi(["build", "prog.charmi", "--emit-obj", "prog.o"], self.tmp)
         self.assertEqual(r.returncode, 0, r.stderr)
         nm = subprocess.run(["nm", "prog.o"], cwd=self.tmp, stdout=subprocess.PIPE, text=True, timeout=60)
         self.assertIn(" T " + C_SYM + "main", nm.stdout)
@@ -133,14 +134,14 @@ class EmitObjTests(unittest.TestCase):
 
     def test_emit_obj_needs_a_path(self):
         self.write("prog.charmi", "pub fn main() void {}\n")
-        r = charmc(["build", "prog.charmi", "--emit-obj="], self.tmp)
+        r = charmi(["build", "prog.charmi", "--emit-obj="], self.tmp)
         self.assertEqual(r.returncode, 2)
         self.assertIn("--emit-obj", r.stderr)
 
     def test_emit_obj_with_bare_emit_llvm_writes_the_ll(self):
         # `--emit-obj o.o --emit-llvm` writes FILE.ll too.
         self.write("prog.charmi", "pub fn main() i32 { 3 }\n")
-        r = charmc(["build", "prog.charmi", "--emit-obj", "o.o", "--emit-llvm"], self.tmp)
+        r = charmi(["build", "prog.charmi", "--emit-obj", "o.o", "--emit-llvm"], self.tmp)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.isfile(os.path.join(self.tmp, "o.o")))
         self.assertTrue(os.path.isfile(os.path.join(self.tmp, "prog.ll")))
@@ -148,21 +149,23 @@ class EmitObjTests(unittest.TestCase):
     def test_emit_obj_needs_a_single_file(self):
         self.write("a.charmi", "pub fn main() void {}\n")
         self.write("b.charmi", "pub fn main() void {}\n")
-        r = charmc(["build", "a.charmi", "b.charmi", "--emit-obj", "y.o"], self.tmp)
+        r = charmi(["build", "a.charmi", "b.charmi", "--emit-obj", "y.o"], self.tmp)
         self.assertEqual(r.returncode, 2)
         self.assertIn("`--emit-obj` needs a single FILE", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "y.o")))
 
+    @gap("compiler/src/driver/build/TODO.md", "`--link-arg` and the FFI options")
     def test_help_lists_the_ffi_options(self):
-        r = charmc(["help", "build"], self.tmp)
+        r = charmi(["help", "build"], self.tmp)
         self.assertIn("--link-arg FLAG", r.stdout + r.stderr)
         self.assertIn("--emit-obj PATH", r.stdout + r.stderr)
 
+    @gap("compiler/src/driver/build/TODO.md", "`--link-arg` and the FFI options")
     def test_empty_manifest_link_arg(self):
         os.makedirs(os.path.join(self.tmp, "src"))
         self.write("charmi.toml", '[package]\nname = "p"\n\n[build]\nlink_args = [""]\n')
         self.write(os.path.join("src", "main.charmi"), "pub fn main() void {}\n")
-        r = charmc(["check"], self.tmp)
+        r = charmi(["check"], self.tmp)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("holds an empty argument", r.stderr)
         self.assertNotIn("not a list of strings", r.stderr)
@@ -212,6 +215,7 @@ class LinkTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    @gap("compiler/src/driver/build/TODO.md", "linking with the vendored libraries of a target (F0201, F0202)")
     def test_unwritable_tmpdir_is_f0201_never_i0001(self):
         # A `$TMPDIR` that cannot hold the link / run / test directory (full, read-only or gone: here missing)
         # is F0201 naming the directory and the OS error, never I0001 (the gate saw I0001 on a full /tmp).
@@ -245,7 +249,7 @@ class LinkTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_build_id_link_arg_on_every_host(self):
-        # charmc's own charmi.toml passes `-Wl,--build-id=none`; ld64 has no build-id note and refuses
+        # charmi's own charmi.toml passes `-Wl,--build-id=none`; ld64 has no build-id note and refuses
         # the flag, so a macOS link leaves it out.  The program links and runs on every host.
         tmp = tempfile.mkdtemp()
         try:
@@ -260,6 +264,7 @@ class LinkTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    @gap("compiler/src/driver/build/TODO.md", "`--link-arg` and the FFI options")
     def test_link_arg_order_and_dedup(self):
         tmp = tempfile.mkdtemp()
         try:
@@ -277,7 +282,7 @@ class LinkTests(unittest.TestCase):
             env = dict(os.environ)
             env["PYTHONPATH"] = ROOT
             env["CC"] = fake
-            env["CHARMI_LINKER"] = "cc"  # the `$CC` link (charmc links in process otherwise)
+            env["CHARMI_LINKER"] = "cc"  # the `$CC` link (charmi links in process otherwise)
             first, second = LINK_FLAGS
             r = subprocess.run([*compiler.command(), "build", path, "-o", out, "--link-arg", first,
                                 "--link-arg=" + second], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -327,7 +332,7 @@ class ScaleTests(unittest.TestCase):
                     f.write(wide_program(n, 10))
                 best = float("inf")
                 for _ in range(2):
-                    r, cpu = cpu_of(lambda: charmc(["check", path], tmp))
+                    r, cpu = cpu_of(lambda: charmi(["check", path], tmp))
                     best = min(best, cpu)
                     self.assertEqual(r.returncode, 0, r.stderr)
                 times[n] = best

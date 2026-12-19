@@ -39,7 +39,7 @@ import llvm_libc_build  # noqa: E402  (the pinned llvm-project commit and its sp
 import staticlink  # noqa: E402
 
 ENTRY = "asan-rt"   # its third_party/deps.toml entry
-PREFIX = "asan-rt-"  # charmc's staticlink.ASAN_RT
+PREFIX = "asan-rt-"  # charmi's staticlink.ASAN_RT
 ARCHIVE = "libclang_rt.asan.a"
 WRAP_LIST = "asan.wrap"
 WRAP_PREFIX = "__wrap_"

@@ -21,7 +21,7 @@ import {
   findCharmiRoot,
   initializationOptions,
   launchProblem,
-  checkoutCharmc,
+  checkoutCharmi,
   pickWorkspaceFolder,
   resolveCommand,
   shellQuote,
@@ -40,8 +40,8 @@ function mkdirp(...parts: string[]): string {
 
 function fakeCheckout(name: string): string {
   const root = mkdirp(name);
-  mkdirp(name, "charmc");
-  fs.writeFileSync(path.join(root, "charmc", "charmi.toml"), "");
+  mkdirp(name, "compiler");
+  fs.writeFileSync(path.join(root, "compiler", "charmi.toml"), "");
   mkdirp(name, "tests", "run");
   return root;
 }
@@ -111,27 +111,16 @@ describe("resolveCommand", () => {
     expect(resolveCommand("./x/uv", { PATH: bin }, "/h", "linux")).toBe("./x/uv");
     expect(resolveCommand("no-such-tool-xyz", { PATH: bin }, "/h", "linux")).toBe("no-such-tool-xyz");
   });
-  test("charmc is also looked up in ~/.local/bin, then in the checkout's builds", () => {
+  test("charmi is also looked up in ~/.local/bin, then in the checkout's build", () => {
     const home = mkdirp("home");
     const co = fakeCheckout("repo-builds");
-    expect(resolveCommand("charmc", { PATH: "" }, home, "linux", co)).toBe("charmc");
-    const hashed = executable(path.join(co, "build", "charmc", "abc123"), "charmc");
-    expect(checkoutCharmc(co)).toBe(hashed);
-    expect(resolveCommand("charmc", { PATH: "" }, home, "linux", co)).toBe(hashed);
-    const dev = executable(path.join(co, "build", "dev"), "charmc");
-    fs.utimesSync(dev, new Date(), new Date(Date.now() + 10000));
-    // a newer -O0 dev build does not displace a release build (BC7), but is used when it is the only one
-    expect(resolveCommand("charmc", { PATH: "" }, home, "linux", co)).toBe(hashed);
-    const devOnly = fakeCheckout("repo-dev-only");
-    expect(checkoutCharmc(devOnly)).toBeUndefined();
-    const onlyDev = executable(path.join(devOnly, "build", "dev"), "charmc");
-    expect(checkoutCharmc(devOnly)).toBe(onlyDev);
-    const local = executable(path.join(home, ".local", "bin"), "charmc");
-    expect(resolveCommand("charmc", { PATH: "" }, home, "linux", co)).toBe(local);
-    // `charmi` (the default) finds the same program under its other name
+    expect(resolveCommand("charmi", { PATH: "" }, home, "linux", co)).toBe("charmi");
+    const built = executable(path.join(co, "build", "bin"), "charmi");
+    expect(checkoutCharmi(co)).toBe(built);
+    expect(resolveCommand("charmi", { PATH: "" }, home, "linux", co)).toBe(built);
+    expect(checkoutCharmi(fakeCheckout("repo-unbuilt"))).toBeUndefined();
+    const local = executable(path.join(home, ".local", "bin"), "charmi");
     expect(resolveCommand("charmi", { PATH: "" }, home, "linux", co)).toBe(local);
-    const linked = executable(path.join(home, ".local", "bin"), "charmi");
-    expect(resolveCommand("charmi", { PATH: "" }, home, "linux", co)).toBe(linked);
   });
   test("non-executable files are skipped", () => {
     const d = mkdirp("noexec");
@@ -154,11 +143,11 @@ describe("buildServerLaunch", () => {
       "cannot find `charmi` on PATH; put charmi on PATH (`export PATH=$PWD/build/bin:$PATH` in the charmi checkout) or set charmi.server.command",
     );
     expect(describeLaunch(l)).toBe(`charmi lsp  (cwd: ${root})`);
-    const charmc = executable(mkdirp("charmcbin"), "charmc");
-    const found = buildServerLaunch({}, { ...ctx, env: { PATH: path.dirname(charmc) } });
-    expect(found.command).toBe(charmc);
+    const charmi = executable(mkdirp("charmibin"), "charmi");
+    const found = buildServerLaunch({}, { ...ctx, env: { PATH: path.dirname(charmi) } });
+    expect(found.command).toBe(charmi);
     expect(launchProblem(found)).toBeUndefined();
-    const built = executable(path.join(root, "build", "dev"), "charmc");
+    const built = executable(path.join(root, "build", "bin"), "charmi");
     expect(buildServerLaunch({}, ctx).command).toBe(built);
   });
   test("the package.json defaults equal the built-in defaults", () => {
@@ -171,10 +160,10 @@ describe("buildServerLaunch", () => {
   });
   test("settings override everything; empty strings mean the default", () => {
     const l = buildServerLaunch(
-      { command: "/opt/charmi/bin/charmc", args: ["lsp", "--log-file=${workspaceFolderBasename}"], cwd: "", env: { A: "${userHome}" } },
+      { command: "/opt/charmi/bin/charmi", args: ["lsp", "--log-file=${workspaceFolderBasename}"], cwd: "", env: { A: "${userHome}" } },
       ctx,
     );
-    expect(l.command).toBe("/opt/charmi/bin/charmc");
+    expect(l.command).toBe("/opt/charmi/bin/charmi");
     expect(l.args).toEqual(["lsp", "--log-file=repo2"]);
     expect(l.cwd).toBe(root);
     expect(l.env.A).toBe(ctx.home);
@@ -196,7 +185,7 @@ describe("resolveServer", () => {
   const ctx = { workspaceFolder: root, env: { PATH: "" }, home };
   const ext = mkdirp("ext");
   mkdirp("ext", "dist", "server", "std");
-  fs.writeFileSync(path.join(ext, "dist", "server", "charmc.wasm"), "\0asm");
+  fs.writeFileSync(path.join(ext, "dist", "server", "charmi.wasm"), "\0asm");
   fs.writeFileSync(path.join(ext, "dist", "wasm-host.js"), "");
   fs.writeFileSync(path.join(ext, "dist", "server", "version.json"), JSON.stringify({ commit: "440a58cbcfa91543", dirty: false }));
   const node = executable(mkdirp("nodebin"), "node");
@@ -204,7 +193,7 @@ describe("resolveServer", () => {
 
   test("findBundledServer reads dist/server and its version", () => {
     expect(bundled).toBeDefined();
-    expect(bundled.wasm).toBe(path.join(ext, "dist", "server", "charmc.wasm"));
+    expect(bundled.wasm).toBe(path.join(ext, "dist", "server", "charmi.wasm"));
     expect(bundled.stdlib).toBe(path.join(ext, "dist", "server", "std"));
     expect(bundled.version).toBe("440a58cb");
     expect(findBundledServer(mkdirp("ext-empty"), node)).toBeUndefined();
@@ -216,9 +205,9 @@ describe("resolveServer", () => {
     expect(wasiNodeArgs("20.9.0")).toEqual(["--no-warnings"]);
   });
   test("1. an explicit charmi.server.command wins and is never replaced", () => {
-    const r = resolveServer({ command: "/opt/x/charmc" }, ctx, bundled);
+    const r = resolveServer({ command: "/opt/x/charmi" }, ctx, bundled);
     expect(r.source).toBe("setting");
-    expect(r.launch.command).toBe("/opt/x/charmc");
+    expect(r.launch.command).toBe("/opt/x/charmi");
     // even when missing: the user's setting is reported, not silently replaced
     expect(resolveServer({ command: "nope-charmi" }, ctx, bundled, "always").source).toBe("setting");
   });
@@ -230,7 +219,7 @@ describe("resolveServer", () => {
   });
   test("2b. the charmi checkout's own build", () => {
     const co = fakeCheckout("repo4");
-    const built = executable(path.join(co, "build", "dev"), "charmc");
+    const built = executable(path.join(co, "build", "bin"), "charmi");
     const r = resolveServer({}, { ...ctx, workspaceFolder: co }, bundled);
     expect(r.source).toBe("checkout");
     expect(r.launch.command).toBe(built);
@@ -314,8 +303,8 @@ describe("buildAuditCommand", () => {
   });
 
   test("the setting replaces the command and expands variables", () => {
-    expect(buildAuditCommand("${userHome}/bin/charmc audit --deny-unsafe", "x.charmi", ctx)).toBe(
-      "/home/u/bin/charmc audit --deny-unsafe x.charmi",
+    expect(buildAuditCommand("${userHome}/bin/charmi audit --deny-unsafe", "x.charmi", ctx)).toBe(
+      "/home/u/bin/charmi audit --deny-unsafe x.charmi",
     );
   });
 });

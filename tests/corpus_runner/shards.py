@@ -60,7 +60,7 @@ UNIT_WEIGHTS.update({
     "test_cross.CorpusTests": 770, "test_wasm.WasmCorpusTests": 427, "test_wasm.SeedTests": 168,
     "test_wasm.SeedStackTests": 542,
     "test_discarded_error_union": 341, "test_fuzz_front": 261, "test_by_example": 253,
-    "test_cross.CharmcTests": 212, "test_orm_example": 186, "test_codegen_split": 170,
+    "test_cross.CharmiTests": 212, "test_orm_example": 186, "test_codegen_split": 170,
     "test_std_crypto_awslc": 119, "test_doc_programs": 108, "test_cross.StdTests": 103, "test_check_threads": 100,
     "test_incremental.InvalidationTests": 99, "test_incremental.FuzzTests": 97, "test_service_lifecycle": 89,
     "test_diagnostic_messages": 87, "test_testing": 85, "test_vendored_link": 78, "test_c_malloc": 74,
@@ -320,13 +320,13 @@ def shard_output(results: list[ShardResult], verbose: bool) -> str:
     return "\n".join(parts)
 
 
-REQUIRES_CHARMC_MARKER = "REQUIRES_CHARMC = True"
-REQUIRE_CHARMC_ENV = "CHARMI_REQUIRE_CHARMC"  # the gate sets it: a skip in a marked module fails the unit stage
+REQUIRES_CHARMI_MARKER = "REQUIRES_CHARMI = True"
+REQUIRE_CHARMI_ENV = "CHARMI_REQUIRE_CHARMI"  # the gate sets it: a skip in a marked module fails the unit stage
 
 
-def required_charmc_skips(results: list[ShardResult], unit_dir: str) -> list[str]:
-    """Modules of ``unit_dir`` that carry ``REQUIRES_CHARMC = True`` (their tests skip silently without a built
-    charmc) and skipped something in ``results``."""
+def required_charmi_skips(results: list[ShardResult], unit_dir: str) -> list[str]:
+    """Modules of ``unit_dir`` that carry ``REQUIRES_CHARMI = True`` (their tests skip silently without a built
+    charmi) and skipped something in ``results``."""
     found = []
     for r in results:
         name = r.module.partition("#")[0].rpartition(".")[2]
@@ -334,7 +334,7 @@ def required_charmc_skips(results: list[ShardResult], unit_dir: str) -> list[str
             continue
         try:
             with open(os.path.join(unit_dir, name + ".py"), encoding="utf-8") as f:
-                marked = any(line.startswith(REQUIRES_CHARMC_MARKER) for line in f)
+                marked = any(line.startswith(REQUIRES_CHARMI_MARKER) for line in f)
         except OSError:
             continue
         if marked:
@@ -351,13 +351,13 @@ def run_unit_tests(verbose: bool, jobs: int | None = None) -> tuple[bool, str]:
     ok, results, wall = run_sharded(unit_dir, n, verbose, UNIT_WEIGHTS)
     ran, verdict = shard_summary(results, wall)
     out = shard_output(results, verbose)
-    if os.environ.get(REQUIRE_CHARMC_ENV) == "1":
-        silent = required_charmc_skips(results, unit_dir)
+    if os.environ.get(REQUIRE_CHARMI_ENV) == "1":
+        silent = required_charmi_skips(results, unit_dir)
         if len(silent) > 0:
             ok = False
             verdict = "FAILED (" + verdict + "; " + ", ".join(silent) + ")"
             out += ("\n" if out != "" else "") + "".join(
-                f"{m}: skipped without a built charmc, but it is marked {REQUIRES_CHARMC_MARKER}\n" for m in silent)
+                f"{m}: skipped without a built charmi, but it is marked {REQUIRES_CHARMI_MARKER}\n" for m in silent)
     return ok, (out + "\n" if out != "" else "") + ran + "\n\n" + verdict + "\n"
 
 

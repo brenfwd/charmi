@@ -517,7 +517,7 @@ standard library").  They are std's side of the contract in this chapter, not us
   vouches for it (implementation-defined until now).  std uses it on `std.mem.index_of`.
 - `@send(cond)` and `@sync(cond)` at the start of a type expression set the type's `T.send` / `T.sync` to the
   comptime `bool` `cond` instead of computing them from the fields (7.4).  `cond` may read the type's own comptime
-  parameters (`@send(T.send)`).  `charmc audit` lists each one (7.1).
+  parameters (`@send(T.send)`).  `charmi audit` lists each one (7.1).
 
 **`@repr`.**  `@repr(c)` and `@repr(c, packed)` are the only forms (`T0702` for another argument list, help naming
 both).

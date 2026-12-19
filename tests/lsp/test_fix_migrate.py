@@ -103,12 +103,12 @@ class FixMigrateTest(unittest.TestCase):
         with open(os.path.join(self.root, name)) as f:
             return f.read()
 
-    def run_charmc(self, *args: str, stdin: str = "") -> subprocess.CompletedProcess:
-        return subprocess.run([compiler.charmc_binary(), *args], cwd=self.root, input=stdin,
+    def run_charmi(self, *args: str, stdin: str = "") -> subprocess.CompletedProcess:
+        return subprocess.run([compiler.charmi_binary(), *args], cwd=self.root, input=stdin,
                               capture_output=True, text=True, timeout=600)
 
     def fix(self, rules: str) -> subprocess.CompletedProcess:
-        r = self.run_charmc("code", "fix", "--stats", "--rule", "-", stdin=rules)
+        r = self.run_charmi("code", "fix", "--stats", "--rule", "-", stdin=rules)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r
 
@@ -133,7 +133,7 @@ class FixMigrateTest(unittest.TestCase):
         r = self.fix(ALIAS_RULE)
         self.assertIn("F.init(2)", self.read("src/main.charmi"))
         self.assertIn("the program type-checks now", r.stderr)
-        check = self.run_charmc("check")
+        check = self.run_charmi("check")
         self.assertEqual(check.returncode, 0, check.stderr)
 
 

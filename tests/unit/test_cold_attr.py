@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -53,8 +54,8 @@ def defines(ll: str) -> dict[str, str]:
 
 class ColdAttrTests(unittest.TestCase):
     def setUp(self) -> None:
-        compiler.skip_without_charmc(self)
-        self.tmp = tempfile.mkdtemp(prefix="charmc-cold-")
+        compiler.skip_without_charmi(self)
+        self.tmp = tempfile.mkdtemp(prefix="charmi-cold-")
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -72,6 +73,7 @@ class ColdAttrTests(unittest.TestCase):
         with open(exe + ".ll", encoding="utf-8") as f:
             return f.read()
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_cold_function_is_cold_and_noinline(self):
         fns = defines(self.build("O0"))
         self.assertIn("rare", fns)

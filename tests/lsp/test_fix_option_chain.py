@@ -48,7 +48,7 @@ pub fn main() void {}
 
 
 def run(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run([compiler.charmc_binary(), *args], capture_output=True, text=True, timeout=300)
+    return subprocess.run([compiler.charmi_binary(), *args], capture_output=True, text=True, timeout=300)
 
 
 class FixOptionChainTest(unittest.TestCase):

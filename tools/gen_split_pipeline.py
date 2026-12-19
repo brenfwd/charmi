@@ -104,7 +104,7 @@ def opt_version(opt: str) -> tuple[int, int]:
 
 
 def printed_pipelines(opt: str) -> dict[str, str]:
-    """`default<O2>` as `opt` prints it for each triple, with charmc's options (std.llvm.init)."""
+    """`default<O2>` as `opt` prints it for each triple, with charmi's options (std.llvm.init)."""
     return {triple: subprocess.run(
         [opt, "-vectorize-slp=false", "-mtriple=" + triple, "-passes=default<O2>",
          "-print-pipeline-passes", "-disable-output", "-"],

@@ -1,4 +1,4 @@
-"""A mutation fuzzer for charmc's front end: the lexer, parser, checker, formatter and language server.
+"""A mutation fuzzer for charmi's front end: the lexer, parser, checker, formatter and language server.
 
 It takes real Charmi sources (tests/run, docs/by-example, examples), mutates and recombines them -- token
 deletion and duplication, statements spliced between files, swapped literals and operators, deep nesting, unicode
@@ -16,7 +16,7 @@ OUT/<signature-hash>/ (input.charmi, min.charmi, info.txt).
     ./x run -- uv run python tools/fuzz/front.py --count 200 --seed 1 [--out build/fuzz/front] [--no-lsp]
     ./x run -- uv run python tools/fuzz/front.py --replay FILE.charmi   # run the oracles on one file
 
-Run it inside the memory slice (`./x run --`): every charmc child also gets an address-space limit and a timeout.
+Run it inside the memory slice (`./x run --`): every charmi child also gets an address-space limit and a timeout.
 The fuzzer is deterministic for a seed: input N of seed S is always the same text.  docs/tooling.md describes it.
 """
 
@@ -40,7 +40,7 @@ sys.path.insert(0, ROOT)
 
 CORPUS_DIRS = ("tests/run", "docs/by-example", "examples")
 # Per-child limits.  The timeout only stops a hang: a slow answer under machine load (gates run at load 40-100) is
-# not a finding, so it is far above any loaded run.  The address-space cap is wide because charmc reserves a large
+# not a finding, so it is far above any loaded run.  The address-space cap is wide because charmi reserves a large
 # stack for its pipeline thread up front -- the memory slice (`./x run --`) is what bounds resident memory.
 CHILD_TIMEOUT = 600.0
 CHILD_MEMORY = 64 << 30
@@ -211,10 +211,10 @@ def generate(seed: int, n: int, corpus: list[tuple[str, str]]) -> tuple[str, str
     return path, "".join(toks), names
 
 
-# --- running charmc ------------------------------------------------------------------------------------------------
+# --- running charmi ------------------------------------------------------------------------------------------------
 
 def _limit_child() -> None:
-    # RLIMIT_DATA, not RLIMIT_AS: a static charmc's allocator (LLVM-libc's Scudo) reserves about
+    # RLIMIT_DATA, not RLIMIT_AS: a static charmi's allocator (LLVM-libc's Scudo) reserves about
     # 180 GiB of address space up front and aborts with "internal map failure" when an address-space
     # cap refuses it; the data limit counts only the writable private memory a child really uses.
     # macOS refuses such a limit below its reserved address space (EINVAL): there the child runs
@@ -290,7 +290,7 @@ class Finding:
         return f"{self.oracle}|{self.detail}|{normalize(self.line)}"
 
 
-class Charmc:
+class Charmi:
     """The compiler under test, with a scratch directory for its input files."""
 
     def __init__(self, binary: str, scratch: str):
@@ -311,7 +311,7 @@ class Charmc:
         return run([self.binary, "fmt", "-"], stdin=text, cwd=self.scratch)
 
 
-def check_oracles(cc: Charmc, text: str, lsp: "Lsp | None" = None, stats: dict | None = None) -> list[Finding]:
+def check_oracles(cc: Charmi, text: str, lsp: "Lsp | None" = None, stats: dict | None = None) -> list[Finding]:
     """Every oracle's finding on `text` (empty: all pass).  `stats` counts which oracles the input reached."""
     found = []
     stats = stats if stats is not None else {}
@@ -442,7 +442,7 @@ def shrink(text: str, keep_text) -> str:
     return "".join(toks)
 
 
-def same_signature(cc: Charmc, sig: str, lsp: "Lsp | None"):
+def same_signature(cc: Charmi, sig: str, lsp: "Lsp | None"):
     oracle = sig.split("|", 1)[0]
 
     def keep(t: str) -> bool:
@@ -453,12 +453,9 @@ def same_signature(cc: Charmc, sig: str, lsp: "Lsp | None"):
 
 # --- campaigns -----------------------------------------------------------------------------------------------------
 
-def dev_charmc() -> str:
-    for p in (os.environ.get("CHARMC", ""), os.path.join(ROOT, "build", "dev", "charmc")):
-        if p and os.path.isfile(p):
-            return os.path.abspath(p)
+def default_charmi() -> str:
     from tests import compiler
-    return compiler.charmc_binary()
+    return os.path.abspath(compiler.charmi_binary())
 
 
 @dataclass
@@ -472,7 +469,7 @@ class Campaign:
     findings: dict = field(default_factory=dict)  # signature -> info
     stats: dict = field(default_factory=dict)  # what the inputs reached (check_oracles)
 
-    def run(self, cc: Charmc, corpus, log=print) -> dict:
+    def run(self, cc: Charmi, corpus, log=print) -> dict:
         lsp = Lsp(cc.binary) if self.lsp else None
         try:
             for n in range(self.start, self.start + self.count):
@@ -494,7 +491,7 @@ class Campaign:
                 lsp.close()
         return self.findings
 
-    def _save(self, sig: str, text: str, info: dict, cc: Charmc, lsp) -> None:
+    def _save(self, sig: str, text: str, info: dict, cc: Charmi, lsp) -> None:
         d = os.path.join(self.out, hashlib.sha1(sig.encode()).hexdigest()[:10])
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "input.charmi"), "w", encoding="utf-8", errors="surrogatepass") as f:
@@ -514,7 +511,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--count", type=int, default=200)
     ap.add_argument("--start", type=int, default=0, help="first input index (resume a campaign)")
     ap.add_argument("--out", default=os.path.join(ROOT, "build", "fuzz", "front"))
-    ap.add_argument("--charmc", default="", help="compiler (default: build/dev/charmc, else HEAD's)")
+    ap.add_argument("--charmi", default="", help="compiler (default: $CHARMI, else build/bin/charmi)")
     ap.add_argument("--no-lsp", action="store_true")
     ap.add_argument("--no-shrink", action="store_true")
     ap.add_argument("--replay", default="", help="run the oracles on this file and print the findings")
@@ -524,11 +521,11 @@ def main(argv: list[str] | None = None) -> int:
     if a.print >= 0:
         sys.stdout.write(generate(a.seed, a.print, corpus)[1])
         return 0
-    binary = os.path.abspath(a.charmc) if a.charmc else dev_charmc()
+    binary = os.path.abspath(a.charmi) if a.charmi else default_charmi()
     scratch = tempfile.mkdtemp(prefix="front-", dir=os.path.join(ROOT, "build")) if os.path.isdir(
         os.path.join(ROOT, "build")) else tempfile.mkdtemp(prefix="front-")
     try:
-        cc = Charmc(binary, scratch)
+        cc = Charmi(binary, scratch)
         if a.replay:
             with open(a.replay, encoding="utf-8", errors="surrogatepass") as f:
                 text = f.read()
@@ -536,7 +533,7 @@ def main(argv: list[str] | None = None) -> int:
             for f in fs:
                 print(f.signature, "::", f.line)
             return 1 if fs else 0
-        print(f"charmc {binary}; corpus {len(corpus)} files; seed {a.seed}; inputs {a.start}..{a.start + a.count}")
+        print(f"charmi {binary}; corpus {len(corpus)} files; seed {a.seed}; inputs {a.start}..{a.start + a.count}")
         camp = Campaign(a.seed, a.count, a.out, lsp=not a.no_lsp, shrink=not a.no_shrink, start=a.start)
         found = camp.run(cc, corpus)
         print(f"done: {a.count} inputs, {len(found)} distinct findings in {a.out}")

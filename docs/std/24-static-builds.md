@@ -1,19 +1,19 @@
 ## Static builds
 
-Every Linux executable `charmc` builds is static, linked against LLVM-libc built in full-build mode --
-the only libc charmc supports: there is no musl target and no glibc.  `--static` (and `[build] static = true`,
+Every Linux executable `charmi` builds is static, linked against LLVM-libc built in full-build mode --
+the only libc charmi supports: there is no musl target and no glibc.  `--static` (and `[build] static = true`,
 and `--target x86_64-unknown-linux-llvm`) is accepted and changes nothing; `--no-static`, `[build] static = false`
 and a `-gnu` target are F0204.  It is for x86-64 and AArch64 Linux; macOS has no static executables (F0202: it
 links libSystem, as every macOS program must).  `tools/llvm_libc_build.py`
 builds LLVM-libc once into the cache (`$XDG_CACHE_HOME/charmc/llvm-libc`; `uv run`, no sudo); `--llvm-libc DIR`,
 `[build] llvm-libc` or `$CHARMI_LLVM_LIBC` name another install.  `tools/awslc_build.py` builds the aws-lc
-`libcrypto.a` that `std.crypto` links (below).  A charmc built with the vendored archives embedded extracts the
+`libcrypto.a` that `std.crypto` links (below).  A charmi built with the vendored archives embedded extracts the
 ones a build needs into that cache on first use, so it needs no builder, clang or network.  `std.target.is_static()` is
 a compile-time `bool` (`comptime if target.is_static()` folds).
 
 A static executable is a static-PIE: position
 independent, with no program interpreter and no shared library, so the kernel loads
-it at a random address (ASLR) and an entry charmc adds applies its relocations before
+it at a random address (ASLR) and an entry charmi adds applies its relocations before
 LLVM-libc's start-up; its RELRO segment is made read-only before `main`.  `--no-pie`
 (or `[build] pie = false`) makes the non-PIE executable at a fixed address instead.  A
 `--link-arg` object that is not position-independent fails the link (rebuild it with
@@ -49,7 +49,7 @@ limit is exact everywhere.  So files, pipes, sockets,
   sorting (the results come in the order found) and `AI_ADDRCONFIG` is ignored.
 * **aws-lc is built from source for LLVM-libc.**  A distribution's `libcrypto.a` is built for glibc, so
   `tools/awslc_build.py` compiles aws-lc (pinned, sha256-checked) against the LLVM-libc entry's headers into
-  `awslc-<version>-<arch>-<recipe>` in the cache; charmc links it into a program that imports `std.awslc` or
+  `awslc-<version>-<arch>-<recipe>` in the cache; charmi links it into a program that imports `std.awslc` or
   `std.crypto` or has an `@link("crypto")`.  `libcrypto.a` and `libssl.a` are built (`std.awslc.ssl` links the latter).
    A missing entry is F0202 with the build command (it needs cmake, ninja and, once, the network).
 * C code linked in (`--link-arg`) sees LLVM-libc, not glibc: its headers are `<install>/include`, and

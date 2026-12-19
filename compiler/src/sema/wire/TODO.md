@@ -49,3 +49,9 @@ Each is a named gap a program can reach today; the row names its message, files 
 `compiler/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
 
 - "attribute arguments": not handled yet (const_value); owner: `sema/wire`.
+
+## Gaps tests/unit skips
+
+What tests/unit tests and this directory does not do yet: each row is skipped by `@gap` on the tests
+that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
+- gap: std.wire TypeScript of `[]u8` fields

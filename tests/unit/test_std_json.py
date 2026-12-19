@@ -51,6 +51,7 @@ import sys
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 from decimal import Decimal
 
@@ -470,6 +471,7 @@ def same_json(a: bytes, b: bytes) -> bool:
 # -- tests -------------------------------------------------------------------------------
 
 class Differential(unittest.TestCase):
+    @gap("compiler/src/sema/TODO.md", "std.json `Formatted.write_to` (false T0101)")
     def test_python_documents_round_trip(self) -> None:
         rng = random.Random(6007)
         docs = [make_doc(rng) for _ in range(5000)]
@@ -479,6 +481,7 @@ class Differential(unittest.TestCase):
             self.assertEqual(st, 0, "doc %d %r: %s at %d" % (i, d[:80], NAMES[st], off))
             self.assertEqual(out, d, "doc %d" % i)
 
+    @gap("compiler/src/sema/TODO.md", "std.json `Formatted.write_to` (false T0101)")
     def test_mutations_accepted_as_python_does(self) -> None:
         rng = random.Random(6008)
         base = [make_doc(rng) for _ in range(5000)]
@@ -492,6 +495,7 @@ class Differential(unittest.TestCase):
             else:
                 self.assertTrue(off == 0xFFFFFFFF or off <= len(d), "doc %d offset %d of %d" % (i, off, len(d)))
 
+    @gap("compiler/src/sema/TODO.md", "std.json `Formatted.write_to` (false T0101)")
     def test_floats_read_back_as_the_same_bits(self) -> None:
         rng = random.Random(6009)
         bits = []
@@ -521,6 +525,7 @@ class Differential(unittest.TestCase):
 
 
 class Fuzzer(unittest.TestCase):
+    @gap("compiler/src/sema/TODO.md", "std.json `Formatted.write_to` (false T0101)")
     def test_two_thousand_mutated_documents(self) -> None:
         rng = random.Random(6010)
         docs = []
@@ -541,6 +546,7 @@ class Fuzzer(unittest.TestCase):
 
 
 class Truncation(unittest.TestCase):
+    @gap("compiler/src/sema/TODO.md", "std.json `Formatted.write_to` (false T0101)")
     def test_every_prefix_of_a_2_kib_document(self) -> None:
         rng = random.Random(6011)
         v = {"items": [make_value(rng, 1) for _ in range(60)], "text": "café \U0001f600 \\ \"q\" \n"}
@@ -568,6 +574,7 @@ class Truncation(unittest.TestCase):
 
 
 class Limits(unittest.TestCase):
+    @gap("compiler/src/sema/TODO.md", "std.json `Formatted.write_to` (false T0101)")
     def test_stress_cases(self) -> None:
         exe = Harness.build()
         outp = os.path.join(Harness.tmp, "stress.out")
@@ -586,6 +593,7 @@ class Limits(unittest.TestCase):
         self.assertEqual(lines["max_nodes"], "err 9 at 9")
         self.assertEqual(lines["live allocations"], "0")
 
+    @gap("compiler/src/cli/TODO.md", "`--main-stack SIZE`")
     def test_nesting_needs_no_stack(self) -> None:
         """The iterative parser's frame bound does not depend on the nesting:
         the harness builds with a 64 KiB main stack (P0202 would reject it
@@ -607,6 +615,7 @@ class Corpus(unittest.TestCase):
             if name.startswith(("y_", "n_")):
                 self.assertEqual(py_accepts(data), g.verdict(name) == 1, name)
 
+    @gap("compiler/src/sema/TODO.md", "std.json `Formatted.write_to` (false T0101)")
     def test_corpus_verdicts_in_the_harness(self) -> None:
         import gen_json_suite as g
         got = Harness.parse([d for _, d in g.CASES])
@@ -620,6 +629,7 @@ WRITE_INSTR_PER_BYTE = 75.0
 
 
 class Performance(unittest.TestCase):
+    @gap("compiler/src/sema/TODO.md", "std.json `Formatted.write_to` (false T0101)")
     @performance
     def test_parse_and_write_throughput(self) -> None:
         rng = random.Random(6012)

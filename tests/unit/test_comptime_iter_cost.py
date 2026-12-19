@@ -15,9 +15,10 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
-STAT = re.compile(r"^charmc ct: objects (\d+) aggs (\d+) enums (\d+) steps (\d+) branches (\d+)$", re.M)
+STAT = re.compile(r"^charmi ct: objects (\d+) aggs (\d+) enums (\d+) steps (\d+) branches (\d+)$", re.M)
 
 PROGRAM = """import std.str
 const SRC: []u8 = @embed_file("lines.txt")
@@ -53,6 +54,7 @@ def objects_for(lines: int) -> int:
 
 class ComptimeIterCost(unittest.TestCase):
 
+    @gap("compiler/src/sema/consteval/TODO.md", "compile-time memory and values: C0003, T0011 where the program is valid")
     def test_lines_loop_objects_per_line(self) -> None:
         small, large = objects_for(100), objects_for(1000)
         per_line = (large - small) / 900

@@ -120,7 +120,7 @@ When a matcher cannot say it, a rule adds code: `where` keeps only the matches i
 `.Rewrite` rule's `fix` writes the replacement instead of a `rewrite` template.  Both take the match as a
 `std.syntax.Node`: its `kind`, its `text` as written, its `name` (a call's function, a method's or field's name), its
 `line` and `col`, and `arg(k)`, `arg_count()`, `recv()`, `kid(k)`, `kid_count()`, `any(f)` (`f` holds for it or
-for a node inside it), `parent()` and `inside(kind)` (a node of that kind holds it).  charmc sends the outermost
+for a node inside it), `parent()` and `inside(kind)` (a node of that kind holds it).  charmi sends the outermost
 function around the match, so `parent()` goes up to that function (or to the match's top-level item outside
 functions) and is `.Absent` above it; `kid` goes down.  A node
 that is not there (`arg(5)` of a call with two) is `.Absent`, with an empty `text`.
@@ -153,7 +153,7 @@ The matchers still choose the candidates; the code runs only on their matches.  
 of the plugin (with `fn (n: &Node) bool` / `fn (n: &Node, out: &mut Text) void`) or a closure; the rest of the rule
 stays constant data.  A plugin with code is built into a program (`charmi build`, cached under
 `~/.cache/charmi/fmt-plugin/` by the plugin's text, the `.charmi` files next to it (its own modules), the standard
-library's files and charmc's version, so only the first run after a change pays for the build), which charmc starts
+library's files and charmi's version, so only the first run after a change pays for the build), which charmi starts
 once per run and asks about each match over a pipe.  When every rule with code is `allow`ed in `[lints]`, nothing
 is built.  The code may import std and the plugin's own modules (`import helpers` next to the plugin), loop and
 allocate, but it sees only the match: no file system is promised to it.  When the code crashes, or does not answer
@@ -207,7 +207,7 @@ warning[X0102]: is_some on an option
   = note: fmt plugin rule `opt-some`; `// fmt-allow: opt-some` silences it here, `[lints] opt-some = "allow"` everywhere
 ```
 
-a `.Lint` is warning X0102, a `.Forbid` error X0101 (exit 1); `[fmt.rules]` and `// fmt-allow:` apply as in `charmc
+a `.Lint` is warning X0102, a `.Forbid` error X0101 (exit 1); `[fmt.rules]` and `// fmt-allow:` apply as in `charmi
 fmt`.  `.Rewrite` rules are left to `charmi fmt` and `charmi code fix` (below).  Every file of the package is checked
 (not the standard library
 or dependencies).  Where sema has no answer for an expression (an intrinsic, code it rewrote, a type with no declaration
@@ -217,7 +217,7 @@ server).
 
 ### In `charmi code fix`: typed rewrites, verified, to a fixed point
 
-`charmi code fix [FILE|DIR...]` applies the package's `.Rewrite` rules with the type checker's answers, as `charmc
+`charmi code fix [FILE|DIR...]` applies the package's `.Rewrite` rules with the type checker's answers, as `charmi
 check` matches its lints, then checks the result.  A rewrite that would not type-check is undone **at that site
 only** (the sites of every file are bisected together, one analysis per program and step) and listed:
 
@@ -261,7 +261,7 @@ The stages after the typed rewrites need no analysis per file:
 T0909 is not a `charmi fmt` built-in: whether `x?` unwraps an option or an error union is sema's answer, and fmt
 reads one file without types.
 
-For work on Charmi itself: the engine is `charmc/src/tools/fix/typed.charmi`, the driver `charmc/src/lsp/fixcmd.charmi`:
+For work on Charmi itself: the engine is `compiler/src/lint/rewrite.charmi`, the driver `compiler/src/cli/code.charmi`:
 
 | API | What it does |
 |---|---|
@@ -318,7 +318,7 @@ EOF
 Syntax matching does not follow an alias: a call left behind shows as the same `N0004` in `charmi check`, and the
 note says so.
 
-### Migrating to a new charmc
+### Migrating to a new charmi
 
 1. Nothing to prepare: a dirty tree is fine, and `charmi code undo` restores the last write.
 2. Write the inline rule for each breaking change (above).
@@ -382,7 +382,7 @@ kept while the plugins stay the same.  The
 reformat.  From the repository, `./x fmt-try` takes the rules on stdin:
 
 ```
-./x fmt-try charmc/src/fmt <<'EOF'
+./x fmt-try compiler/src/fmt <<'EOF'
 import std.syntax.Rule
 
 pub const rules = [Rule { name: "no-exit", on: .Call("std.process.exit"), action: .Lint, message: "exit" }]
@@ -396,9 +396,7 @@ the rules point at), ready to move to `lint/`.
 ### Testing a rule
 
 A rewrite rule (a plugin's or a built-in one) states its `examples` beside it: whole programs, `before` and
-`after`.  For work on Charmi itself, the harness (`tests/charmc/fix_harness.py`; `tests/charmc/test_fix_examples.py`
-runs it over the built-in
-rules and `tests/fix_harness/`) checks each example against four promises:
+`after`.  For work on Charmi itself, the harness (`tests/fix_harness/`, run over the built-in rules) checks each example against four promises:
 
 | Promise | Fails when |
 |---|---|
@@ -416,7 +414,7 @@ rewrite that failed; 2 a usage error or a mistake in a plugin or in `[fmt]`.
 
 ## Built-in rules
 
-charmc ships lint rules of its own, on in every package (a directory with a
+charmi ships lint rules of its own, on in every package (a directory with a
 `charmi.toml`) without a setting: `charmi fmt` (and `--check`), `charmi check` and the language server report
 them as they report a plugin's rules, and `[lints]` and `// fmt-allow:` turn them off.  Code outside a
 package (a lone file, the compiler's test corpus) is not linted.  They read the syntax only, so `charmi fmt` and
@@ -501,9 +499,7 @@ A dispatch `match` is exempt by itself: for `too-long-fn`, a `match` of at least
 one heavy arm makes it count in full.  `cognitive-complexity` scores any `match` +1 in all, as Sonar scores a
 `switch`; branching inside an arm counts with its nesting.  A genuine exception (a generated table) takes `// fmt-allow:
 too-long-fn REASON` above the
-function; without the reason the comment silences nothing.  In Charmi's own std and charmc/src the rules are a ratchet
-(`./x style-lint`, tools/style-lint-baseline.tsv): each existing offender has a row with its measure, a new offender
-or one that grew fails, and a function that shrank lowers its row with `./x style-lint --update`.
+function; without the reason the comment silences nothing.  In Charmi's own std and compiler/src the rules run in `./x lint`, and a finding is fixed.
 
 A rule matches only the shapes its fix keeps the meaning of: `compound-assign` and `self-assign` only places
 without calls (`x`, `a.b`, `a[i]`); `manual-range-loop` only a loop whose bound cannot change inside (a literal,
@@ -556,7 +552,7 @@ verbs (the write verbs are described below; `charmi code mcp` serves them all as
 | `verbs` | cli |  | print this table as Markdown |
 <!-- /code-verbs -->
 
-The table is `charmi code verbs`: one list in `charmc/src/code/verbs.charmi` (a verb's name, one line, its
+The table is `charmi code verbs`: one list in `compiler/src/code/verbs.charmi` (a verb's name, one line, its
 parameters, whether it edits files) gives `charmi code help`, the argument parsing of the read verbs, the MCP tools'
 schemas and this table (`tests/lsp/test_code_mcp.py` compares them); a new verb is one entry there plus its
 implementation.  In the Charmi repository, `./x hover|def|sig|check FILE` forward to the verbs (`code
@@ -756,9 +752,9 @@ charmi code move --keep-forwarders src/util.charmi:next src/shapes.charmi   # us
   blocks it checks is indexed from it), one for the standard library's files (a document importing each), one per
   file no such analysis reached (a test file in no package), and as many again to verify; the summary counts
   them.
-- **The tree's std**: the library is the `std` above the first PATH (else the working directory), as charmc
+- **The tree's std**: the library is the `std` above the first PATH (else the working directory), as charmi
   finds its own above the working directory; `CHARMI_STDLIB` still wins.  So a rename in a worktree edits that
-  worktree's `std`, whichever charmc runs it.
+  worktree's `std`, whichever charmi runs it.
 
 ## Typed SQL in the editor
 
@@ -772,7 +768,7 @@ docs/std/30-typed-sql.md "Editor support".
 
 ## Fuzzing the front end
 
-For work on Charmi itself.  `tools/fuzz/front.py` is a mutation fuzzer for charmc's lexer, parser, checker, formatter
+For work on Charmi itself.  `tools/fuzz/front.py` is a mutation fuzzer for charmi's lexer, parser, checker, formatter
 and language server.  It
 takes the Charmi files under `tests/run`, `docs/by-example` and `examples`, and mutates and recombines them: token
 deletion and duplication, lines spliced in from another file or swapped, literals and operators swapped, a token
@@ -787,7 +783,7 @@ truncation.  Each input runs against four oracles:
 | `lsp` | `charmi lsp --stdio` publishes diagnostics for the opened input and answers `textDocument/documentSymbol` |
 
 ```
-./x q dev
+./x build
 ./x run -- uv run python -u tools/fuzz/front.py --seed 1 --count 2000      # a campaign; exit 1 on a finding
 uv run python tools/fuzz/front.py --seed 1 --print 40 > in.charmi          # input 40 of seed 1
 ./x run -- uv run python tools/fuzz/front.py --replay in.charmi            # the oracles on one file
@@ -797,7 +793,7 @@ Input N of seed S is always the same text, so `--seed S --start N --count 1` rep
 Findings are deduplicated by signature (the oracle and the first failure line with numbers, names and paths
 taken out); the first input with a new signature is shrunk by delta debugging (lines, then tokens) to a minimal
 input with the same signature, and both go to `build/fuzz/front/<hash>/` (`input.charmi`, `min.charmi`,
-`info.json`).  It uses `build/dev/charmc` when built (`--charmc` or `$CHARMC` choose another).  Each charmc
+`info.json`).  It uses `build/bin/charmi` (`--charmi` or `$CHARMI` choose another).  Each charmi
 child has a 30 s timeout; run campaigns in chunks of a few thousand.
 
 `tests/unit/test_fuzz_front.py` runs a fixed-seed campaign (100 inputs, 30 in the quick tier); a regression it finds
@@ -941,7 +937,7 @@ copy them), so a generator can read a large archive itself instead of a staged s
 `K0001`.
 Unlike Go's standard library (implicit imports with no manifest entry or lock) or Cargo (crates fetched from a
 registry),
-toolchain dependencies appear explicitly in `[dependencies]` and resolve from the installed `charmc` without fetching,
+toolchain dependencies appear explicitly in `[dependencies]` and resolve from the installed `charmi` without fetching,
 avoiding version skew with `std` while still letting `[patch]` override them locally.  After a compiler install the lock
 names the old
 toolchain; every command (`check`, `build`, `run`, `test`, `package`, ...) re-records the entry's `toolchain`
@@ -1114,7 +1110,7 @@ the version.
 
 For work on Charmi itself.
 
-- `CHARMI_CI_JOBS` is honored everywhere a `-j` or shard count is picked (`ci.sh`, `run_tests.py`, shards);
+- `CHARMI_CI_JOBS` is honored everywhere a `-j` or shard count is picked (`./x gate`, `run_tests.py`, shards);
   `-j` and `CHARMI_TEST_JOBS` still win.
 
 ## Checking the tests: `charmi check --tests`
@@ -1161,14 +1157,14 @@ is on PATH, else git; `CHARMI_VCS=git|jj` overrides.
 - **Conflicts** never abort in jj: a conflicted merge or rebase is kept and `vcs conflicts [REVSET]` lists it, to be
   resolved in place (`jj new <change>`, fix, `jj squash`).  git mode keeps git's behaviour: the merge or rebase is
   aborted and reported.
-- Scratch checkouts a tool owns outright (`./x seed-step`'s) are git worktrees in both modes
+- Scratch checkouts a tool owns outright are git worktrees in both modes
   (`git_worktree_add`).
 
 Tests: `tests/unit/test_vcs.py` runs every operation in a temp git repo and a temp colocated jj repo.
 
 ## Profiling
 
-Every binary charmc builds is profiler-ready, in `dev` and `release` alike: each function keeps a frame pointer
+Every binary charmi builds is profiler-ready, in `dev` and `release` alike: each function keeps a frame pointer
 (LLVM `"frame-pointer"="all"`, as LLVM-libc is built), carries unwind tables (`uwtable`, `.eh_frame`), and the
 link keeps `.symtab` (readable names such as `charmi.parse` and `charmi.main.{closure#4}`; nothing is stripped
 unless you pass `--strip-all` through the link arguments).  Stacks therefore cross fibers and the libc startup.
@@ -1191,7 +1187,7 @@ Go, Fedora and Ubuntu pay for working profiles by default.
 `[package.service]` in `charmi.toml` makes `charmi package` write a hardened `Type=notify` systemd unit (`NAME.service`,
 `Documentation=man:NAME(1)` followed by `[package] homepage` when set, `TimeoutStopSec=90s`, a dynamic user,
 `StateDirectory=` and `LogsDirectory=`, `ConfigurationDirectory=<pkg>` when `[package.dist] etc` is non-empty, systemd
-credentials; the full key table is in `charmc/src/tools/sdunit.charmi`).  A service that sets `listen` also gets
+credentials; the full key table is in `compiler/src/dist/`).  A service that sets `listen` also gets
 `NAME.socket`, which is how a redeploy drops no request:
 
 - `NAME.socket` (`ListenStream=` the `listen` address; a bare port is `127.0.0.1:PORT`) owns the listening socket.

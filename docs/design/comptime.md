@@ -1,6 +1,6 @@
 # Comptime
 
-Spec: section 6 (6.1 to 6.4), 3.5 (interface constraints).  Interpreter: `charmc/src/sema/ct/`, inside semantic
+Spec: section 6 (6.1 to 6.4), 3.5 (interface constraints).  Interpreter: `compiler/src/interp/`, inside semantic
 analysis.
 
 ## The rule

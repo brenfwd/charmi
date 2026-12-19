@@ -1,15 +1,15 @@
 # Language server and editor integration
 
-Docs: `docs/lsp.md`, `editors/vscode/README.md`.  Code: `charmc/src/lsp/` (`server`, `analysis`, `features`,
+Docs: `docs/lsp.md`, `editors/vscode/README.md`.  Code: `compiler/src/lsp/` (`server`, `analysis`, `features`,
 `refindex`, `index`, `actions`, `formatting`), `editors/vscode/src/`.  The spec mentions it in 8.1 (layout).
 
 ## The rule
 
 The language server is a subcommand of the compiler: `charmi lsp [--stdio] [--log-file PATH] [--version]`, LSP 3.17
-over stdio, `serverInfo` `charmc-lsp`.  It has no analyzer of its own.  It runs charmc's front end (project, parse,
+over stdio, `serverInfo` `charmi`.  It has no analyzer of its own.  It runs charmi's front end (project, parse,
 resolve, sema) and the CIR checkers (lowering, linearity, borrow, ranges, call graph) on the text in the editor,
 with open documents as overlays on the files, so its diagnostics are `charmi check`'s: same codes, same lints, same
-fmt plugins and config (`"source": "charmc"`).  A document's `main` is checked only in its package's entry module.
+fmt plugins and config (`"source": "charmi"`).  A document's `main` is checked only in its package's entry module.
 
 Features, from `put_capabilities`: diagnostics (with `relatedInformation` for instance notes and macro errors),
 hover (types from sema's checked program, `///` docs, borrow escape summaries), definition and declaration,
@@ -36,8 +36,8 @@ index, built once per analysis.
 
 The VS Code extension (`editors/vscode`) starts the server and adds the TextMate grammar, snippets, language
 configuration and commands (test, audit).  It resolves the server in order: an explicit `charmi.server.command`
-used as written; `charmc` on `PATH`, then `~/.local/bin`, then the newest build of the checkout around the
-workspace; then the **bundled** server, charmc built for wasm32-wasi (`dist/server/charmc.wasm` with its own `std`),
+used as written; `charmi` on `PATH`, then `~/.local/bin`, then the newest build of the checkout around the
+workspace; then the **bundled** server, charmi built for wasm32-wasi (`dist/server/charmi.wasm` with its own `std`),
 run by VS Code's own Node under `node:wasi` in a child process, spawned like a native server.  `charmi.server.bundled`
 is `fallback` (default), `always` or `never`; custom `charmi.server.args` disable the fallback.  The .vsix builds
 the bundled module from its own tree, so its diagnostics are those of the commit it names; `web.ts` is the
@@ -51,10 +51,10 @@ vscode.dev / github.dev entry.
   (`tests/lsp`); the lints are held to the same parity.
 - **In the compiler, in Charmi.**  Running `charmi check` as a subprocess is the alternative.  Inside the compiler
   the compiler's own data (HIR, the symbol index, escape summaries) answers hover and references, and the
-  server is built and shipped with every charmc.
+  server is built and shipped with every charmi.
 - **Front first.**  Whole-program analysis of a large package is seconds to tens of seconds; most requests (hover,
   completion, definition) only need the front.  Answering after the front and finishing the back in idle time
-  roughly halves the wait of a hover right after an edit in a large package, while the diagnostics stay `charmc
+  roughly halves the wait of a hover right after an edit in a large package, while the diagnostics stay `charmi
   check`'s.
 - **Single thread.**  Cancellation and debounce need only "has input arrived?" between steps; a reader thread would
   add shared state to a server whose analysis state is already large.
@@ -93,7 +93,7 @@ vscode.dev / github.dev entry.
   only caches are its own, in memory.
 - Every user-facing language feature, diagnostic or std API must say what the server does with it (completion,
   hover, fix), and the VS Code grammar and formatter move with the syntax.
-- The server's analysis code is part of charmc, so it stays in the language the wasm seed accepts.
+- The server's analysis code is part of charmi, so it stays in the language the pinned stage 0 accepts.
 - Test hooks (`CHARMI_TEST_HOOKS=lsp-pause=...`, `CHARMI_LSP_SERVER`, the analysis trace line) keep tests event-ordered,
   not timed.
 
@@ -101,7 +101,7 @@ vscode.dev / github.dev entry.
 
 - A compiler with per-module incremental sema and cached checked modules: the server could stop re-analyzing whole
   documents, and the staged design would shrink to "invalidate the changed module's dependents".
-- A cancellation hook inside sema, or a worker thread in charmc: cancellation could be finer than a step and the
+- A cancellation hook inside sema, or a worker thread in charmi: cancellation could be finer than a step and the
   single-thread rule would be revisited.
 - A release channel for native binaries: the bundled fallback could become a download, or be dropped.
 - Measurements showing the wasm server slower than about 2x native or beyond wasm32's memory on real packages.

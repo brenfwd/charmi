@@ -1,5 +1,5 @@
 """tools/fuzz/sql.py (docs/tooling.md "Fuzzing the SQL parser"): inputs are a function of (seed, index), the valid
-generator yields statements SQLite itself prepares, and the mutations stay printable.  No charmc needed."""
+generator yields statements SQLite itself prepares, and the mutations stay printable.  No charmi needed."""
 
 from __future__ import annotations
 

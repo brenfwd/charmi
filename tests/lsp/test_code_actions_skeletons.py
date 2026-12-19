@@ -153,7 +153,7 @@ class SkeletonsTest(unittest.TestCase):
         )
         self.assertEqual(self.compile_check(after), [])
 
-    def test_header_skeleton_generators_and_charmc_fix_ignores_placeholders(self):
+    def test_header_skeleton_generators_and_charmi_fix_ignores_placeholders(self):
         acts = self.actions_at(PROGRAM, self.uri, "const Item", 7)
         titles = [a["title"] for a in acts]
         self.assertIn("Add `wire_decode` and `wire_encode` to `Item` (placeholder bodies)", titles)
@@ -164,7 +164,7 @@ class SkeletonsTest(unittest.TestCase):
             path = os.path.join(d, "skel.charmi")
             with open(path, "w") as f:
                 f.write(PROGRAM)
-            r = subprocess.run([compiler.charmc_binary(), "code", "fix", "--dry-run", path], capture_output=True, text=True,
+            r = subprocess.run([compiler.charmi_binary(), "code", "fix", "--dry-run", path], capture_output=True, text=True,
                                timeout=300)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertNotIn("would apply", r.stderr)

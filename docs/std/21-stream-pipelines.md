@@ -301,7 +301,7 @@ across a failing `w` (`link.unsent()` bytes remain; call it again: the encoded f
 them, stay consistent), `flush_to(w)` is `send_to` then `w.flush()`; `link.spare()` hands out the read-ahead's free tail to read
 into directly and `link.commit(n)` keeps the `n` bytes that arrived (no copy, for a transport that parks between reads).  With no frame layer
 a written packet is encoded straight into the output; with some, into the frame buffer they transform.  Offsets in
-framer errors count stream bytes, not the buffer's.  `Secret.expose`, `ct.eq`, `Aes128Cfb8` constructors, `Aead.init`, and `Aead.open` / `open_in_place` carry `@audited` so `charmc audit std` lists them.
+framer errors count stream bytes, not the buffer's.  `Secret.expose`, `ct.eq`, `Aes128Cfb8` constructors, `Aead.init`, and `Aead.open` / `open_in_place` carry `@audited` so `charmi audit std` lists them.
 
 **Encryption** (`import std.pipe.cipher`; a module of its own; its ciphers come from `std.crypto`).  Its layers hold an expanded key per direction, so they are linear: put them in a
 `pipe.Switch` and switch them on with `link.enable_key(T, key)?`, which takes a `crypto.Secret` (consumed: the stack

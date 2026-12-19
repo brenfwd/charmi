@@ -39,13 +39,13 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(check_static.elf_problems(STATIC_PIE_READELF), [])
 
     def test_macos_allows_only_libsystem(self):
-        out = ("charmc:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n"
+        out = ("charmi:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n"
                "\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0)\n")
         self.assertEqual(check_static.macho_problems(out), ["links /usr/lib/libc++.1.dylib"])
         self.assertEqual(check_static.macho_problems(out.splitlines(True)[0] + out.splitlines(True)[1]), [])
 
     def test_macos_allows_any_libsystem_stub(self):
-        out = "charmc:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n\t/usr/lib/libSystem.dylib (x)\n"
+        out = "charmi:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n\t/usr/lib/libSystem.dylib (x)\n"
         self.assertEqual(check_static.macho_problems(out), [])
 
 

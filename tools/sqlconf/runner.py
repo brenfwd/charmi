@@ -59,13 +59,13 @@ def start(text: str, name: str) -> FileRun:
     return run
 
 
-def compile_and_run(run: FileRun, charmc: list[str]) -> build.Outcome:
+def compile_and_run(run: FileRun, charmi: list[str]) -> build.Outcome:
     """Build until the checker refuses nothing more, settling each refused record."""
     outcome = None
     for _ in range(MAX_ROUNDS):
         program = gen.generate(run.cases, run.answers, run.tables, run.modes, run.views)
         with tempfile.TemporaryDirectory(prefix="sqlconf-") as work:
-            outcome = build.build_and_run(charmc, work, program.source)
+            outcome = build.build_and_run(charmi, work, program.source)
         if not outcome.errors:
             return outcome
         by_id = {c.id: c for c in run.cases}
@@ -98,10 +98,10 @@ def judge(run: FileRun, outcome: build.Outcome) -> None:
             run.results[case.id] = Result(case.id, FAIL if diff else PASS, diff)
 
 
-def run_file(text: str, name: str, charmc: list[str]) -> list[Result]:
+def run_file(text: str, name: str, charmi: list[str]) -> list[Result]:
     run = start(text, name)
     try:
-        judge_after = compile_and_run(run, charmc)
+        judge_after = compile_and_run(run, charmi)
         judge(run, judge_after)
     except BuildBroken as e:
         for case in run.cases:

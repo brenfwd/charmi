@@ -50,7 +50,7 @@ class LowTakeTests(unittest.TestCase):
 
 class ScriptTests(unittest.TestCase):
     def test_runs_isolated_from_another_directory(self) -> None:
-        # ./ci.sh's charmc stage runs `python3 -I tests/jobserver.py N CMD`: -I leaves the script's directory off
+        # ./ci.sh's charmi stage runs `python3 -I tests/jobserver.py N CMD`: -I leaves the script's directory off
         # sys.path, so a sibling import failed and the stage's in-file tests never ran.
         script = os.path.abspath(jobserver.__file__)
         env = {k: v for k, v in os.environ.items() if k != "CHARMI_JOBSERVER"}

@@ -27,16 +27,16 @@ GIT_ENV = {
 Q_SCRIPT = "echo ok; echo 'error: boom' >&2; exit 3"
 CASE_ARGS = [
     ["help"],
-    ["outline", "charmc/src/demo.charmi"], ["outline", "charmc/src/demo.charmi", "--all"],
-    ["outline", "charmc/src/demo.charmi", "5-20"], ["outline", "charmc/src/demo.charmi", "-k", "helper"],
-    ["outline", "charmc/src/demo.charmi", "--rev", "HEAD"], ["outline", "tools/helper.py"], ["outline", "guide"],
-    ["outline", "docs/guide.md", "-k", "Beta"], ["outline", "nosuch.charmi"], ["outline", "charmc/src/demo.charmi", "bad"],
-    ["at", "charmc/src/demo.charmi:9"], ["at", "charmc/src/demo.charmi:5-14", "charmc/src/demo.charmi@HEAD:20"],
-    ["at", "charmc/src/demo.charmi:999"], ["at", "charmc/src/demo.charmi:30-999"], ["at", "nonsense"],
+    ["outline", "compiler/src/demo.charmi"], ["outline", "compiler/src/demo.charmi", "--all"],
+    ["outline", "compiler/src/demo.charmi", "5-20"], ["outline", "compiler/src/demo.charmi", "-k", "helper"],
+    ["outline", "compiler/src/demo.charmi", "--rev", "HEAD"], ["outline", "tools/helper.py"], ["outline", "guide"],
+    ["outline", "docs/guide.md", "-k", "Beta"], ["outline", "nosuch.charmi"], ["outline", "compiler/src/demo.charmi", "bad"],
+    ["at", "compiler/src/demo.charmi:9"], ["at", "compiler/src/demo.charmi:5-14", "compiler/src/demo.charmi@HEAD:20"],
+    ["at", "compiler/src/demo.charmi:999"], ["at", "compiler/src/demo.charmi:30-999"], ["at", "nonsense"],
     ["at", "tools/helper.py:9", "--rev", "HEAD"], ["at", "docs/guide.md:20"],
     ["map"], ["map", "std"], ["map", "-k", "util"], ["map", "nosuchdir"],
     ["sym", "helper"], ["sym", "helper", "-b"], ["sym", "Counter", "tools"], ["sym", "nothere"], ["sym", "norm", "clamp"],
-    ["uses", "helper"], ["uses", "LIMIT", "charmc"], ["uses", "nothere"],
+    ["uses", "helper"], ["uses", "LIMIT", "compiler"], ["uses", "nothere"],
     ["grep", "helper"], ["grep", "-i", "POINT"], ["grep", "-l", "helper"], ["grep", "-c", "helper"],
     ["grep", "-e", "clamp", "-e", "twice"], ["grep", "-w", "-m", "2", "helper"], ["grep", "-k", "Beta", "helper"],
     ["grep", "helper", "--at"], ["grep", "-A1", "-B1", "fn clamp"], ["grep", "fn ("], ["grep", "--rev", "HEAD", "helper"],
@@ -75,7 +75,7 @@ def build_fixture(fixture: str, source: str, with_core: bool) -> None:
         f.write("/x\n/.xcli/\n/tools/xcli/\n/tools/xcore/\n/tools/trunk.py\n/tools/TRUNK\n")  # the implementation under test is not fixture content
     sh(fixture, "git", "add", "-A")
     sh(fixture, "git", "commit", "-q", "-m", "fixture")
-    with open(os.path.join(fixture, "charmc/src/demo.charmi"), "a", encoding="utf-8") as f:
+    with open(os.path.join(fixture, "compiler/src/demo.charmi"), "a", encoding="utf-8") as f:
         f.write("\npub fn extra(a: i32) i32 {\n    helper(a)\n}\n")
     with open(os.path.join(fixture, "tools/helper.py"), "a", encoding="utf-8") as f:
         f.write("\n\ndef later(c):\n    return c.bump(2)\n")

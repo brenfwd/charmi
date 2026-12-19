@@ -41,7 +41,7 @@ class TestCase:
         return [self.path]
 
     def compiler_flags(self) -> list[str]:
-        """``--stdlib std`` for a package test with a ``std`` directory, and the words of a ``charmc.flags``
+        """``--stdlib std`` for a package test with a ``std`` directory, and the words of a ``charmi.flags``
         sidecar (``--features tls --option max_players=3``: a package test's own build selection, 12f)."""
         flags: list[str] = []
         stdlib = os.path.join(self.root, STDLIB_NAME)

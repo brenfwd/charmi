@@ -1,6 +1,6 @@
 # Testing
 
-Runner: `charmi test` (`charmc/src/tools/testrun.charmi`, `doctest.charmi`); library:
+Runner: `charmi test` (`compiler/src/driver/test/run.charmi`); library:
 `std.testing`, `std.sim`, `std.time` (manual clock).
 
 ## The rule

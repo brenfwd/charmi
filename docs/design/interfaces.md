@@ -1,6 +1,6 @@
 # Interfaces and `dyn`
 
-Spec: 3.5 (interfaces, constraints, `dyn`), 6.2 (definition checks).  Checker: `charmc/src/sema` (interface
+Spec: 3.5 (interfaces, constraints, `dyn`), 6.2 (definition checks).  Checker: `compiler/src/sema` (interface
 tables, constraint checks, view conversions); codegen builds the function tables.
 
 ## The rule

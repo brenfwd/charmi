@@ -191,8 +191,8 @@ def start(top: str, path: str, diagnostics_delay_ms: int = NO_DIAGNOSTICS) -> tu
     """The server for `path`'s package, or None and why not."""
     compiler, stale = pick_compiler(top)
     if not compiler:
-        return None, "no compiler built (./x dev)"
-    note = "compiler older than charmc/src (./x dev)" if stale else ""
+        return None, "no compiler built (./x build)"
+    note = "compiler older than compiler/src (./x build)" if stale else ""
     try:
         return Server(compiler, top, package_root(path, top), diagnostics_delay_ms), note
     except (NoAnswer, OSError) as e:

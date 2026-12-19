@@ -131,8 +131,8 @@ Exit status: 0 all pass, 1 failure/test bug, 2 usage (cli.py:36-60).
 
 ## 3. Choosing the compiler under test; path assumptions
 
-Selection: `run_tests.py --compiler VALUE` (cli.py:42-54): empty or `charmc` -> `tests/compiler.py:charmc_binary()`; anything else is
-`shlex.split` into argv[0:] (so `--compiler /path/to/newcc` or `"newcc --flag"` works).  `charmc_binary()` (compiler.py:52-60):
+Selection: `run_tests.py --compiler VALUE` (cli.py:42-54): empty or `charmc` -> `tests/compiler.py:charmi_binary()`; anything else is
+`shlex.split` into argv[0:] (so `--compiler /path/to/newcc` or `"newcc --flag"` works).  `charmi_binary()` (compiler.py:52-60):
 `$CHARMC`, else `build/wasm-bin/<hash>/charmc` if it exists, else `build/dev/charmc`.  `tests/charmc/tooling.py:56-62 resolve_compiler`
 and most Python suites take `$CHARMC`.  The ready-made hook for a second compiler: `tests/charmc/bootstrap_corpus.py CHARMC`
 (runs `tests/run_tests.py --compiler CHARMC -k run/ -k reject/ -k test/` from the root, :22-24).
@@ -152,7 +152,7 @@ Assumptions (each `file:line`):
 | 10 | tests that name the old compiler's source tree (class b or path-dependent): `unit/test_codes.py:14` (charmc/src/codes.charmi), `test_cli_flags.py:18,51` (charmc/src, usage.charmi), `test_core_layering.py:3,15-16`, `test_diag_help_coverage.py:22`, `test_first_party_table.py:12` (build/project.charmi), `test_orm_sql_lists.py:30` (lsp/features_sql.charmi), `test_static_charmc_crypto.py:53`, `test_awslc_confinement.py:15`, `test_vendored_libs.py:34`, `test_vendored_recipes.py`, `test_macos_link.py:49`, `test_no_foreign_libc.py:24-47`, `test_c_malloc.py:64`, `test_ast_parens.py:67`, `test_cross.py:831` (builds charmc/src/main.charmi for targets), `test_wasm.py:196,253,387-422,811` (targets.charmi, main_wasm.charmi, a copy of charmc/src), `test_seal.py:160` (message names checkers/seal.charmi), `test_out_of_memory.py:4`; `charmc/test_explain.py:40,78` (charmc/explain + codes.charmi: user-visible data), `test_checkkey.py:520,542`, `test_fuzz.py:247`, `test_fmt_charmc.py:361` (`fmt --check charmc/src std`), `test_embed_vendored.py:33`, `ir_golden.py:95` (charmc/src/main.charmi is one IR input), `lsp/test_refactor.py:331` (fake `charmc/src/main.charmi` marks a Charmi source tree), `lsp/test_code_daemon.py:252` | grep `charmc/(src|native|testdata|explain)` over tests/*.py |
 | 11 | `tests/unit/test_pub_test_diag.py:15,21`, `test_static_charmc_crypto.py:24-26`, `test_llvm_libc_overlay.py:60`, `test_macos_link.py:13`: hard-code `build/dev/charmc` (or stage1 under build/wasm-bootstrap) instead of compiler.py | grep `build/dev` |
 | 12 | `tests/charmc/test_checkkey.py:33` documents `CHARMC=build/dev/charmc` | |
-| 13 | 4 modules mark `REQUIRES_CHARMC = True` (skip silently without a compiler; fail under `CHARMI_REQUIRE_CHARMC=1`); the other modules call `compiler.skip_without_charmc` or `compiler.command()` (raises) | shards.py:323-360; compiler.py:69-78 |
+| 13 | 4 modules mark `REQUIRES_CHARMI = True` (skip silently without a compiler; fail under `CHARMI_REQUIRE_CHARMI=1`); the other modules call `compiler.skip_without_charmi` or `compiler.command()` (raises) | shards.py:323-360; compiler.py:69-78 |
 Not specified anywhere readable: how ci.sh invokes the stages and which tier runs which suite (ci.sh not in the allowed read set): UNKNOWN.
 
 ## 4. Classification of the corpus (acceptance sets)

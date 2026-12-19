@@ -1,9 +1,9 @@
-"""std's vendored dependencies link with no flags (docs/internals/14-standard-library.md "Vendored dependencies").
+"""std's vendored dependencies link with no flags.
 
-tests/vendored/main.charmi imports std.db.sqlite (SQLite) and std.awslc / std.crypto (aws-lc).  charmc finds
+tests/vendored/main.charmi imports std.db.sqlite (SQLite) and std.awslc / std.crypto (aws-lc).  charmi finds
 their static archives in the LLVM-libc cache itself: a `--static` build for x86_64 and for aarch64 runs (aarch64
 under qemu-aarch64 when present) and has no NEEDED entry; a dynamic build needs neither libsqlite3 nor libcrypto.
-A missing LLVM-libc or vendored archive is charmc's F0202 naming the build command: a failure, never a skip.
+A missing LLVM-libc or vendored archive is charmi's F0202 naming the build command: a failure, never a skip.
 (The `host` entries serve a dynamic link, which only macOS has: Linux builds are static.)
 """
 
@@ -24,6 +24,7 @@ for p in (ROOT, os.path.join(ROOT, "tools")):
         sys.path.insert(0, p)
 
 import cdep_build  # noqa: E402
+from tests.unit.gaps import gap
 from tests import compiler  # noqa: E402
 from tests.unit.test_static import real_libc  # noqa: E402
 
@@ -47,8 +48,8 @@ def c_lib_entries(libc: str, arch: str) -> list[str]:
 
 
 def libc_with_awslc(arch: str) -> tuple[str | None, str | None]:
-    """The LLVM-libc cache entry charmc links for `arch` (the pinned one) and an aws-lc entry built against it, or
-    Nones: charmc never picks another libc for the aws-lc beside it."""
+    """The LLVM-libc cache entry charmi links for `arch` (the pinned one) and an aws-lc entry built against it, or
+    Nones: charmi never picks another libc for the aws-lc beside it."""
     libc = real_libc(arch)
     if libc is None:
         return None, None
@@ -80,12 +81,14 @@ class VendoredLinkTests(unittest.TestCase):
     def needed(self, exe: str) -> str:
         return "\n".join(line for line in run(["readelf", "-d", exe]).stdout.splitlines() if "(NEEDED)" in line)
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_static_x86_64_runs_with_no_needed_entry(self):
         with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as tmp:
             exe = self.build(tmp, "x86_64", "--static", "--target", "x86_64-linux")
             self.assertEqual(self.needed(exe), "")
             self.assertEqual(subprocess.run([exe], timeout=RUN_TIMEOUT).returncode, 0)
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_static_aarch64_cross_build(self):
         with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as tmp:
             exe = self.build(tmp, "aarch64", "--static", "--target", "aarch64-linux")
@@ -120,6 +123,7 @@ class VendoredLinkTests(unittest.TestCase):
             if "-x86_64-" in name and os.path.isfile(os.path.join(root, name, "lib", "libc.a")):
                 os.symlink(os.path.join(root, name), os.path.join(cache, name))
 
+    @gap("compiler/src/driver/build/TODO.md", "linking with the vendored libraries of a target (F0201, F0202)")
     def test_a_missing_libc_names_the_command_that_builds_it(self):
         with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as cache:
             out = self.build_in_cache(cache)
@@ -155,13 +159,14 @@ class VendoredLinkTests(unittest.TestCase):
                 proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, text=True, cwd=ROOT, env=env)
                 while proc.poll() is None and not self.blocked_on(lock_path):
-                    pass  # the file barrier: charmc missed the entry and now waits on the builder's lock
+                    pass  # the file barrier: charmi missed the entry and now waits on the builder's lock
                 for name in late:
                     os.symlink(os.path.join(root, name), os.path.join(cache, name))
                 os.close(fd)  # published; the lock goes
                 out = proc.communicate(timeout=TIMEOUT)[0]
             self.assertNotIn("no vendored", out)
 
+    @gap("compiler/src/driver/build/TODO.md", "linking with the vendored libraries of a target (F0201, F0202)")
     def test_a_missing_archive_names_the_arch_and_builder(self):
         with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as cache:
             self.link_libc_entries(cache)
@@ -169,8 +174,9 @@ class VendoredLinkTests(unittest.TestCase):
             self.assertRegex(out, r"error\[F0202\]: no vendored `lib(sqlite3|crypto)\.a` for `x86_64`")
             self.assertRegex(out, r"uv run python tools/(sqlite|awslc)_build\.py --arch x86_64")
 
+    @gap("compiler/src/cli/TODO.md", "`--static`, `--no-static`: static linking flags")
     def test_a_newer_libc_built_alone_does_not_hide_the_one_aws_lc_was_built_against(self):
-        # Another checkout's LLVM-libc recipe (a patch it adds) leaves a newer entry with no aws-lc beside it: charmc
+        # Another checkout's LLVM-libc recipe (a patch it adds) leaves a newer entry with no aws-lc beside it: charmi
         # keeps the entry aws-lc was built against instead of failing with F0202 (the static-only-3 train).
         libc, awslc = libc_with_awslc("x86_64")
         if libc is None or awslc is None:

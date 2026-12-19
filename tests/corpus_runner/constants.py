@@ -26,8 +26,6 @@ FAIL = "FAIL"
 TEST_BUG = "TEST BUG"
 # A case that is not run (counted apart, never as a pass).
 SKIP = "SKIP"
-# The default compiler: HEAD's charmc from the bootstrap chain.
-
 # Error codes reported only after code generation (`charmi check` stops
 # before it): a reject test expecting one is built instead.
 BACKEND_CODES = ("P0202", "F0201")
@@ -51,15 +49,14 @@ TOML_MARKER_RE = re.compile(r"#\s*<-\s*([A-Z][0-9]{4}(?:\s*,\s*[A-Z][0-9]{4})*)"
 KNOWN_DIRECTIVES = ("output", "exit", "error", "warning", "stderr", "run-args", "run-stdin", "run-env", "run-hosts",
                     "run-timeout",
                     "c-source", "c-bindgen", "compiler")
-# `// expect-compiler: charmc`: a case only the
-# self-hosted charmc passes (language the bootstrap chain's last link does not accept); `charmc` is the only value.
-COMPILER_VALUES = ("charmc",)
+# `// expect-compiler: charmi`: a case only this checkout's charmi passes; `charmi` is the only value.
+COMPILER_VALUES = ("charmi",)
 
 # Package tests.
 MANIFEST_NAME = "charmi.toml"
 ENTRY_NAME = "src/main.charmi"  # the default entry module of a package test
 STDLIB_NAME = "std"
-FLAGS_SIDECAR = "charmc.flags"  # extra compiler words of a package test
+FLAGS_SIDECAR = "charmi.flags"  # extra compiler words of a package test
 # `// expect-error: CODE at line N in <std>/meta.charmi` expects an error in a
 # file of the repository's standard library (an instance of a std generic
 # reporting `@compile_error`): std files carry no

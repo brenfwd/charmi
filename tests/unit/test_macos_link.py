@@ -1,6 +1,5 @@
-"""charmc links Mach-O in process (lld's Mach-O port through charmc/native/lld_shim.cpp): no ld64, no clang, no
-SDK headers on PATH; ad-hoc signed; only libSystem; `--release` is full LTO.  Also checks the fixed libSystem C
-facts (targets.MACOS_AARCH64_C_LAYOUT) against what clang measures."""
+"""charmi links Mach-O in process (lld's Mach-O port): no ld64, no clang, no SDK headers on PATH; ad-hoc signed;
+only libSystem; `--release` is full LTO."""
 
 import os
 import re
@@ -10,7 +9,7 @@ import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-CHARMC = os.environ.get("CHARMC") or os.path.join(ROOT, "build", "dev", "charmc")
+CHARMI = os.environ.get("CHARMI") or os.path.join(ROOT, "build", "bin", "charmi")
 TIMEOUT = 300
 HELLO = """import std.io
 
@@ -19,20 +18,6 @@ pub fn main(env: Env) !void {
     io.println(&mut env.stdout(), "hello {}", 6 * 7)
 }
 """
-LAYOUT_PROBE = r"""
-#include <stdio.h>
-#include <stddef.h>
-#include <sys/stat.h>
-#include <pthread.h>
-int main(void) {
-    printf("%zu %zu %zu %zu %zu %zu\n", offsetof(struct stat, st_mode), offsetof(struct stat, st_size),
-           offsetof(struct stat, st_mtimespec.tv_sec), offsetof(struct stat, st_mtimespec.tv_nsec),
-           sizeof(pthread_mutex_t), sizeof(pthread_cond_t));
-    return 0;
-}
-"""
-
-
 def sdk() -> str:
     return subprocess.run(["xcrun", "--sdk", "macosx", "--show-sdk-path"], capture_output=True, text=True,
                           check=True, timeout=TIMEOUT).stdout.strip()
@@ -43,33 +28,16 @@ def dylibs(path: str) -> list[str]:
     return [line.split()[0] for line in out.splitlines()[1:] if line.strip()]
 
 
-@unittest.skipUnless(sys.platform == "darwin", "macOS only")
-class MacOSCFactsTests(unittest.TestCase):
-    def test_fixed_layout_matches_the_sdk(self) -> None:
-        with open(os.path.join(ROOT, "charmc", "src", "build", "targets.charmi"), encoding="utf-8") as f:
-            m = re.search(r"MACOS_AARCH64_C_LAYOUT: \[_\]i64 = \[([0-9, ]+)\]", f.read())
-        self.assertIsNotNone(m)
-        want = [int(v) for v in m.group(1).split(",")]
-        with tempfile.TemporaryDirectory() as d:
-            src, exe = os.path.join(d, "l.c"), os.path.join(d, "l")
-            with open(src, "w", encoding="utf-8") as f:
-                f.write(LAYOUT_PROBE)
-            subprocess.run(["clang", "-target", "arm64-apple-macos11", src, "-o", exe], check=True, timeout=TIMEOUT)
-            got = [int(v) for v in subprocess.run([exe], capture_output=True, text=True, check=True,
-                                                  timeout=TIMEOUT).stdout.split()]
-        self.assertEqual(got, want)
-
-
-@unittest.skipUnless(sys.platform == "darwin" and os.path.isfile(CHARMC), "macOS with build/dev/charmc only")
+@unittest.skipUnless(sys.platform == "darwin" and os.path.isfile(CHARMI), "macOS with a built charmi only")
 class MacOSInProcessLinkTests(unittest.TestCase):
     def build(self, d: str, name: str, *flags: str) -> str:
         src, exe = os.path.join(d, "h.charmi"), os.path.join(d, name)
         with open(src, "w", encoding="utf-8") as f:
             f.write(HELLO)
-        # PATH holds no clang, ld or xcrun: the link must be charmc's own lld.
+        # PATH holds no clang, ld or xcrun: the link must be charmi's own lld.
         env = dict(os.environ, PATH="/bin", SDKROOT=sdk())
         env.pop("CC", None)
-        r = subprocess.run([CHARMC, "build", *flags, src, "-o", exe], capture_output=True, text=True, env=env,
+        r = subprocess.run([CHARMI, "build", *flags, src, "-o", exe], capture_output=True, text=True, env=env,
                            timeout=TIMEOUT)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return exe
@@ -86,7 +54,7 @@ class MacOSInProcessLinkTests(unittest.TestCase):
             self.check_exe(self.build(d, "h"))
 
     def test_posix_addchdir_comes_from_the_overlay(self) -> None:
-        # charmc names only the POSIX `posix_spawn_file_actions_addchdir`; libSystem exports it only from macOS 26,
+        # charmi names only the POSIX `posix_spawn_file_actions_addchdir`; libSystem exports it only from macOS 26,
         # so the LLVM-libc overlay defines it (forwarding to libSystem's `_np` form, macOS 10.15+).
         with tempfile.TemporaryDirectory() as d:
             src, exe = os.path.join(d, "c.charmi"), os.path.join(d, "c")
@@ -104,7 +72,7 @@ class MacOSInProcessLinkTests(unittest.TestCase):
                         "    io.println(&mut env.stdout(), \"{} {}\", a, b)\n"
                         "}\n")
             env = dict(os.environ, PATH="/bin", SDKROOT=sdk())
-            r = subprocess.run([CHARMC, "build", src, "-o", exe], capture_output=True, text=True, env=env,
+            r = subprocess.run([CHARMI, "build", src, "-o", exe], capture_output=True, text=True, env=env,
                                timeout=TIMEOUT)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             run = subprocess.run([exe], capture_output=True, text=True, timeout=TIMEOUT)

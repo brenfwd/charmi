@@ -2,7 +2,7 @@
 """Generates THIRD_PARTY_LICENSES.txt: for every entry of third_party/deps.toml its name, version, SPDX license and the
 license text found in its fetched source (`license_files`, relative to the tree) or in this repository
 (`license_text`), then the Linux UAPI syscall note.  Release packages ship it beside LICENSE and NOTICE, and
-the release charmc embeds all three (`charmc --licenses`; tools/embed_vendored.py stage).
+the release charmi embeds all three (`charmi --licenses`; tools/embed_vendored.py stage).
 
     uv run python tools/third_party_licenses.py [OUT]       # default: THIRD_PARTY_LICENSES.txt at the root
 """

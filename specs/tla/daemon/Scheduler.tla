@@ -1,6 +1,6 @@
 ---- MODULE Scheduler ----
 \* The build daemon's job store and scheduler (docs/design/agent-lsp-cli.md "Concurrency: many clients, one
-\* scheduler"; charmc/src/daemon/sched.charmi).  A request snapshots the file's version, needs the job for that
+\* scheduler"; compiler/ has no daemon yet).  A request snapshots the file's version, needs the job for that
 \* (key, version), and joins it if it is queued or running (single-flight).  Jobs start only within the memory
 \* slots (admission); interactive jobs start before batch jobs.  A client may disconnect: a job nobody waits for
 \* is cancelled (queued: dropped; running: stopped at its next checkpoint).  An edit makes a new version; it never

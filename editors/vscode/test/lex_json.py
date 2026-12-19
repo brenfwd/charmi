@@ -1,4 +1,4 @@
-"""Dump charmc lexer tokens as JSON for the grammar cross-check (test/crosscheck.ts).
+"""Dump charmi lexer tokens as JSON for the grammar cross-check (test/crosscheck.ts).
 
 Usage (from the repository root)::
 
@@ -9,7 +9,7 @@ start/end columns on that line -- VS Code's coordinates; a token spanning
 several lines, i.e. a multiline raw string or hex byte string, is clipped to
 its first line and reported with ``lines`` and ``last_end``, its end column on
 its last line), and ``errors`` (lexer diagnostic codes with
-1-based lines).  The tokens are charmc's `check --emit-tokens` dump, errors
+1-based lines).  The tokens are charmi's `check --emit-tokens` dump, errors
 its `--error-format=short` lines.  A raw brace group (``group`` token)
  is flattened into its braces and inner tokens, so the
 cross-check compares those; a rule-6 character inside one is a ``punct`` with

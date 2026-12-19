@@ -31,7 +31,7 @@ class ProtocolTest(unittest.TestCase):
         result = self.c.initialize()
         caps = result["capabilities"]
         # `charmi lsp`.
-        self.assertEqual(result["serverInfo"]["name"], "charmc-lsp")
+        self.assertEqual(result["serverInfo"]["name"], "charmi-lsp")
         self.assertEqual(result["serverInfo"]["version"], "0.1.0")
         self.assertEqual(caps["positionEncoding"], "utf-16")
         sync = caps["textDocumentSync"]
@@ -210,7 +210,7 @@ class ProtocolTest(unittest.TestCase):
         out = subprocess.run(server_argv() + ["--version"], cwd=ROOT,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         self.assertEqual(out.returncode, 0)
-        self.assertEqual(out.stdout, b"charmc-lsp 0.1.0\n")
+        self.assertEqual(out.stdout, b"charmi-lsp 0.1.0\n")
 
     def test_did_close_clears_diagnostics(self):
         self.c.initialize()
@@ -221,14 +221,14 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(self.c.diagnostics_for(uri), [])
         self.assertEqual(self.c.shutdown_and_exit(), 0)
 
-    def test_charmc_only_file_is_analysed_like_any_other(self):
-        # A `// expect-compiler: charmc` file: the server is charmc, so the
+    def test_charmi_only_file_is_analysed_like_any_other(self):
+        # A `// expect-compiler: charmi` file: the server is charmi, so the
         # The Python server's information diagnostic is gone.
         self.c.initialize()
         uri = uri_for("only.charmi")
-        diags = self.c.open(uri, "// expect-compiler: charmc\npub fn main() i32 { nope }\n")
+        diags = self.c.open(uri, "// expect-compiler: charmi\npub fn main() i32 { nope }\n")
         self.assertEqual([d.get("code") for d in diags], ["N0001"])
-        self.assertEqual(diags[0]["source"], "charmc")
+        self.assertEqual(diags[0]["source"], "charmi")
         diags = self.c.open(uri_for("plain.charmi"), "pub fn main() i32 { 0 }\n")
         self.assertEqual(diags, [])
         self.assertEqual(self.c.shutdown_and_exit(), 0)

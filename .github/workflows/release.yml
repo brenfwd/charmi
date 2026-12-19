@@ -1,0 +1,169 @@
+# Release build of `charmi` (compiler/), manual trigger only.  The compiler targets the host it runs on and
+# compiler/src/driver/build/build.charmi `HOST` is x86_64-linux today, so this is the one job; a target joins when
+# charmi can build for it (tools/vendored.py TARGETS lists what the vendored libraries cover).
+#
+# The job builds the vendored libraries charmi links (`make vendored`: LLVM-libc, aws-lc, SQLite, libc++ and the
+# static LLVM of third_party/deps.toml's [llvm] main commit; cached), then `make compiler` (the pinned stage 0 of
+# deps.toml [stage0-x86_64-linux] builds build/bin/charmi, std embedded), checks that it is fully static, smoke-tests
+# it with HOME and the cache empty, and uploads:
+#   charmi-VERSION-x86_64-linux.tar.gz   bin/charmi and share/doc/charmi/{README.md,LICENSE,NOTICE,
+#                                        THIRD_PARTY_LICENSES.txt,COMMIT}, with its .sha256
+#   charmi-x86_64-linux.gz               the binary alone, gzip'd with no name or time: the asset a stage-0 pin
+#                                        names (`./x bootstrap --pin`, docs/bootstrap.md), with its .sha256
+# `publish: true` also creates a draft GitHub Release from them.
+#
+# Toolchain pins: LLVM 22.1 (the upstream release tarball: clang and lld build the vendored libraries), zig 0.14.1
+# (LLVM-libc's kernel headers and linker, tools/llvm_libc_build.py).
+
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to build (default: the commit the run was started on)"
+        required: false
+        default: ""
+      publish:
+        description: "Create a draft GitHub Release from the artifacts"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  LLVM_VERSION: "22.1.0"
+  ZIG_VERSION: "0.14.1"
+  CHARMI_CI_JOBS: "4"
+  TARGET: x86_64-linux
+  # tools/deps.py fetches release assets (the pinned stage 0) through the API with it.
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  build:
+    name: build x86_64-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: astral-sh/setup-uv@v6
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Cache LLVM ${{ env.LLVM_VERSION }}
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/opt/llvm-22
+          key: llvm-${{ env.LLVM_VERSION }}-Linux-X64
+
+      - name: Install LLVM ${{ env.LLVM_VERSION }}
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: |
+          asset="LLVM-${LLVM_VERSION}-Linux-X64.tar.xz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$asset" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/$asset"
+          mkdir -p ~/.local/opt/llvm-22
+          tar -xJf "$RUNNER_TEMP/$asset" -C ~/.local/opt/llvm-22 --strip-components=1
+
+      - name: Point the build at LLVM
+        run: |
+          # clang and lld build the vendored entries; charmi's own LLVM is tools/llvm_static_build.py's entry,
+          # full LTO through lld.
+          echo "$HOME/.local/opt/llvm-22/bin" >> "$GITHUB_PATH"
+          echo "CC=$HOME/.local/opt/llvm-22/bin/clang" >> "$GITHUB_ENV"
+          echo "CHARMI_LLVM_LTO=1" >> "$GITHUB_ENV"
+          "$HOME/.local/opt/llvm-22/bin/llvm-config" --version
+
+      - name: Cache the vendored libraries and stage 0
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/charmi/deps
+            ~/.cache/charmc
+            ~/.cache/charmi-chain
+          key: vendored-x86_64-linux-${{ hashFiles('third_party/deps.toml', 'tools/vendored.py', 'tools/llvm_libc_build.py', 'third_party/patches/**', 'tools/dep_patches.py', 'tools/awslc_build.py', 'tools/libcxx_build.py', 'tools/llvm_static_build.py', 'tools/cbuild.py', 'tools/cdep_build.py', 'tools/sqlite_shim.c') }}
+          restore-keys: |
+            vendored-x86_64-linux-
+
+      - name: make vendored
+        run: |
+          make vendored TARGETS=host
+          uv run --group libcbuild python tools/vendored.py --check --targets host
+
+      - name: Build the release compiler
+        run: make compiler
+
+      - name: Static check (no DT_NEEDED)
+        run: uv run python tools/check_static.py build/bin/charmi
+
+      - name: Package
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' compiler/charmi.toml | head -1)"
+          top="charmi-${version}-${TARGET}"
+          echo "PKG_TOP=$top" >> "$GITHUB_ENV"
+          uv run python tools/third_party_licenses.py THIRD_PARTY_LICENSES.txt
+          git rev-parse HEAD > COMMIT
+          mkdir -p "dist/$top/bin" "dist/$top/share/doc/charmi" dist/artifacts
+          cp build/bin/charmi "dist/$top/bin/"
+          cp README.md LICENSE NOTICE THIRD_PARTY_LICENSES.txt COMMIT "dist/$top/share/doc/charmi/"
+          tar -C dist -czf "dist/artifacts/$top.tar.gz" "$top"
+          gzip -9 -n -c build/bin/charmi > "dist/artifacts/charmi-${TARGET}.gz"
+          (cd dist/artifacts && for f in "$top.tar.gz" "charmi-${TARGET}.gz"; do sha256sum "$f" > "$f.sha256"; done)
+          cat dist/artifacts/*.sha256
+
+      - name: Smoke test (empty HOME and cache; std embedded)
+        run: |
+          root="$RUNNER_TEMP/smoke"
+          mkdir -p "$root" && tar -xzf "dist/artifacts/$PKG_TOP.tar.gz" -C "$root"
+          bin="$root/$PKG_TOP/bin"
+          test ! -e "$root/$PKG_TOP/std"  # std is embedded in the binary
+          for f in README.md LICENSE NOTICE THIRD_PARTY_LICENSES.txt COMMIT; do
+            test -s "$root/$PKG_TOP/share/doc/charmi/$f" || { echo "package is missing share/doc/charmi/$f" >&2; exit 1; }
+          done
+          gunzip -c "dist/artifacts/charmi-${TARGET}.gz" | cmp - "$bin/charmi"
+          home="$(mktemp -d)"
+          printf 'pub fn main() i32 { 0 }\n' > "$home/hello.charmi"
+          env -i PATH=/usr/bin:/bin HOME="$home" "$bin/charmi" --version
+          env -i PATH=/usr/bin:/bin HOME="$home" "$bin/charmi" check "$home/hello.charmi"
+          env -i PATH=/usr/bin:/bin HOME="$home" "$bin/charmi" build "$home/hello.charmi" -o "$home/hello"
+          "$home/hello"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: charmi-${{ env.TARGET }}
+          path: dist/artifacts
+          if-no-files-found: error
+
+  release:
+    needs: [build]
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          tag="charmi-${SHA:0:12}"
+          (cd dist && cat ./*.sha256 > SHA256SUMS)
+          gh release create "$tag" dist/*.tar.gz "dist/charmi-${TARGET}.gz" dist/*.sha256 dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --draft --target "$SHA" \
+            --title "Charmi ${SHA:0:12}" --notes "Release build of $SHA (manual run ${GITHUB_RUN_ID})."

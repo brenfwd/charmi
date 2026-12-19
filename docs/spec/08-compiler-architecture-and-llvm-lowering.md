@@ -1,18 +1,18 @@
 ## 8. Compiler architecture and LLVM lowering
 
-The compiler `charmc` is written in Charmi and self-hosting; it drives LLVM through its C API (`std.llvm`, `extern` bindings) and links with the lld of its own statically linked LLVM.
+The compiler `charmi` is written in Charmi and self-hosting; it drives LLVM through its C API (`std.llvm`, `extern` bindings) and links with the lld of its own statically linked LLVM.
 
 ### 8.1 Pipeline
 
-1. **Lex** (`frontend/lexer`): source to tokens with spans; raw brace groups in argument position (6.4).
-2. **Parse** (`frontend/parser`): recursive descent + Pratt parsing for expressions, to an untyped AST. Error recovery at item and statement boundaries; report up to 50 errors.
-3. **Resolve** (`frontend/resolve`): build module graph from imports, scopes, name binding, hygiene contexts.
-4. **Sema + comptime** (`sema`, `sema/ct`): type-check lazily starting from `main` and `pub` exports, evaluating comptime code with the interpreter, expanding macros, and creating monomorphized instances. Output: typed HIR per instance.
-5. **Lower to CIR** (`middle/lower`, `middle/cir`): Charmi IR, a control-flow graph of basic blocks per function. Locals are explicit slots; every move, borrow, copy, and field projection is an explicit instruction; `defer` and `?` are desugared into explicit edges.
-6. **Check on CIR** (`checkers`): linearity (4.3), borrows (4.4), range analysis and no-panic obligations (5.2–5.3), recursion/call graph (5.5).
-7. **Lower to LLVM IR** (`backend/codegen`).
+1. **Lex** (`syntax/lexer`): source to tokens with spans; raw brace groups in argument position (6.4).
+2. **Parse** (`syntax/`): recursive descent + Pratt parsing for expressions, to an untyped AST. Error recovery at item and statement boundaries; report up to 50 errors.
+3. **Resolve** (`sema/resolve`): build module graph from imports, scopes, name binding, hygiene contexts.
+4. **Sema + comptime** (`sema/`, `interp/`): type-check lazily starting from `main` and `pub` exports, evaluating comptime code with the interpreter, expanding macros, and creating monomorphized instances. Output: typed HIR per instance.
+5. **Lower to CIR** (`sema/lower`, `cir/`): Charmi IR, a control-flow graph of basic blocks per function. Locals are explicit slots; every move, borrow, copy, and field projection is an explicit instruction; `defer` and `?` are desugared into explicit edges.
+6. **Check on CIR** (`analysis/`): linearity (4.3), borrows (4.4), range analysis and no-panic obligations (5.2–5.3), recursion/call graph (5.5).
+7. **Lower to LLVM IR** (`backend/`).
 8. **LLVM optimize + emit object**, then **stack-bound check** (5.5) from the stack-size section.
-9. **Link** (`build/driver`) with charmc's in-process lld (`backend/lld`); `CHARMI_LINKER=cc` links through the C compiler driver (`$CC`, else `zig cc` for a cross target when `zig` is on `PATH`, else `clang` or `cc`).
+9. **Link** (`driver/build`) with charmi's in-process lld (`backend/link`); `CHARMI_LINKER=cc` links through the C compiler driver (`$CC`, else `zig cc` for a cross target when `zig` is on `PATH`, else `clang` or `cc`).
 
 A build cache (8.7) lets a compile skip the stages whose inputs have not changed; it never changes what a compile reports or builds.
 
@@ -63,22 +63,22 @@ Every operand is tagged `move`, `copy`, or `borrow`, which makes linearity check
 ```
 charmi/
   std/                # standard library in Charmi
-  tools/              # llvm_libc_build.py (the LLVM-libc cache), awslc_build.py (libcrypto.a for it), llvm_libc_probe.py, ci_static.sh, target_smoke.sh,
-                      # staticlink.py / cheaders.py (their ELF / archive / C header readers), bootstrap_diff.py (where two bootstrap stages differ),
-                      # wasm_seed.py (refreshes the wasm seed)
-  bootstrap/          # verify.sh (stages 1-3 of the bootstrap, 8.6), wasm.c (the seed's C interpreter), charmc.wasm.txt (the seed's manifest)
-  third_party/deps.toml  # pinned sources: LLVM, aws-lc, the wasm seed (`[seed]`) ...
+  tools/              # llvm_libc_build.py (the LLVM-libc cache), awslc_build.py (libcrypto.a for it), llvm_libc_probe.py, target_smoke.sh,
+                      # staticlink.py / cheaders.py (their ELF / archive / C header readers), bootstrap_diff.py (where two bootstrap stages differ)
+  bootstrap/          # wasm.c (the seed's C interpreter), wasm_bootstrap.sh, charmc.wasm.txt (the seed's manifest)
+  third_party/deps.toml  # pinned sources: LLVM, aws-lc, the wasm seed (`[seed]`), the stage-0 pins ...
   tests/
     run/              # *.charmi with // expect-output: blocks
     reject/           # *.charmi with // expect-error: L0001 at line N
     run_tests.py
-    charmc/           # charmc's own tests: the dump goldens, the tools' goldens, the bootstrap corpus
-  charmc/             # the compiler and its tools, self-hosted (Charmi): `charmi build|run|check|test|fmt|audit|bindgen|fetch|update|cache|lsp|...`
+  compiler/           # the compiler and its tools, self-hosted (Charmi): `charmi build|run|check|test|fmt|audit|bindgen|fetch|update|cache|lsp|...`
     charmi.toml
-    src/              # main.charmi, cli/, frontend/ (lexer, parser, resolve), sema/, middle/ (CIR), checkers/, backend/ (codegen, lld), build/ (driver, cache)
-      fmt.charmi  fmt/            # charmi fmt: the formatter (syntax only: lexer in trivia mode + parser)
-      tools/                      # charmc audit (7.1), charmi bindgen (C headers to Charmi bindings through libclang, loaded at run time), ...
+    src/              # main.charmi, cli/, syntax/ (lexer, parser), sema/, types/, cir/, analysis/, interp/ (comptime), backend/, driver/ (build, cache), dist/
+      fmt/                        # charmi fmt: the formatter (syntax only: lexer in trivia mode + parser)
+      lint/                       # the built-in lint rules and fmt plugin rewrites
+      code/                       # charmi code (the agent verbs); audit (7.1) and bindgen (C headers to Charmi bindings through libclang, loaded at run time) live beside them
       lsp/                        # charmi lsp: the language server (docs/lsp.md)
+    explain/          # the pages of `charmi explain`
   docs/bootstrap.md
 ```
 
@@ -92,23 +92,23 @@ Warnings have a code too and render as `warning[CODE]`; they never fail a build 
 
 ### 8.6 Bootstrapping
 
-`charmc` is built from the one seed, the wasm seed: `charmc` compiled to `wasm32-wasi`, a release asset pinned by
+`charmi` is built from the frozen bootstrap: a wasm seed (the old compiler `charmi` compiled to `wasm32-wasi`, a release asset pinned by
 `third_party/deps.toml` (`[seed]`, manifest `bootstrap/charmc.wasm.txt`) and run by a small C interpreter
-(`bootstrap/wasm.c`) or `wasmtime`.  `bootstrap/wasm_bootstrap.sh` builds HEAD's compiler and checks that it reproduces itself:
+(`bootstrap/wasm.c`) or `wasmtime`) leads through one pinned commit to this tree's compiler.  `./x bootstrap` builds it and checks that it reproduces itself:
 
-1. **Stage 0:** the wasm seed compiles the source of the commit it was built from (`charmc/` and `std/` at the commit its manifest names) to LLVM IR for the host; the seed links no LLVM.
-2. **Stage 1:** clang compiles that IR and links it with LLVM: the seed's commit as a native `charmc`.  It depends only on the seed, the host's C facts and LLVM.
-3. **Head:** stage 1 builds HEAD's `charmc`.
-4. **Stages 2 and 3:** the head compiler builds `charmc` -> `charmi`, and `charmi` builds it again -> `charmc3`.  `charmi` and `charmc3` must be bit-identical (deterministic output: sorted symbol emission, no timestamps, stable hashing).
+1. **Stage 0:** the wasm seed compiles the source of the commit it was built from (the commit its manifest names) to LLVM IR for the host; the seed links no LLVM.
+2. **Stage 1:** clang compiles that IR and links it with LLVM: the seed's commit as a native compiler.  It depends only on the seed, the host's C facts and LLVM.
+3. **Boot:** stage 1 builds the old compiler of the pinned `[bootstrap]` commit, and that builds the same commit's new compiler, `charmi`.
+4. **Stages 2 and 3:** boot builds this tree's `charmi`, and that `charmi` builds it again.  The last two must be bit-identical (deterministic output: sorted symbol emission, no timestamps, stable hashing).
 
-`charmc/` and `std/` stay in the language the seed's commit accepts; before they first need something it cannot
-compile, the seed is refreshed (`tools/wasm_seed.py`).  docs/bootstrap.md describes the procedure.
+Day to day a pinned native `charmi` (stage 0, `third_party/deps.toml` `[stage0-HOST]`) builds the tree.  `compiler/` and `std/` stay in the language the pinned stage 0 accepts; before they first need something it cannot
+compile, stage 0 is re-pinned (`./x bootstrap --pin`).  docs/bootstrap.md describes the procedure.
 
-Deterministic output means a build's bytes depend only on its sources, embedded files and flags. A static executable (8.3) also contains the LLVM-libc it links, so its bytes depend on that libc's cache entry as well: its `VERSION` names the pinned LLVM commit and the build recipe, and the same entry gives the same executable. The same holds for the aws-lc entry a program that uses `std.crypto` links: its `VERSION` names the aws-lc release, the LLVM-libc recipe it was built against and its own recipe, and `libcrypto.a` is byte-identical across builds (`SOURCE_DATE_EPOCH` is set). `--c-malloc` is a build input like `--static`: `scudo` (the default) gives the bytes a build without the option gave, `charmi` other ones. The self-relocation entry of a static-PIE (8.3) is part of the compiler: it is generated by `charmc` itself for the target, not taken from the libc's cache entry, so the same compiler gives the same bytes.
+Deterministic output means a build's bytes depend only on its sources, embedded files and flags. A static executable (8.3) also contains the LLVM-libc it links, so its bytes depend on that libc's cache entry as well: its `VERSION` names the pinned LLVM commit and the build recipe, and the same entry gives the same executable. The same holds for the aws-lc entry a program that uses `std.crypto` links: its `VERSION` names the aws-lc release, the LLVM-libc recipe it was built against and its own recipe, and `libcrypto.a` is byte-identical across builds (`SOURCE_DATE_EPOCH` is set). `--c-malloc` is a build input like `--static`: `scudo` (the default) gives the bytes a build without the option gave, `charmi` other ones. The self-relocation entry of a static-PIE (8.3) is part of the compiler: it is generated by `charmi` itself for the target, not taken from the libc's cache entry, so the same compiler gives the same bytes.
 
 ### 8.7 Build cache
 
-`charmc` keeps its entries in namespaces below `$XDG_CACHE_HOME/charmi/` (default `~/.cache/charmi/`): `ast`, `check`, `obj`, `build`, `gen`, `step`, `ct` (described below), `std-ast` (the standard library's parsed files) and `fmt` (the formatter's and the lint rules' results). Where an identity of the compiler is part of a key, it is the sha256 of the `charmc` executable, which links its LLVM statically (memoized per executable path, device, inode, size and times, so a compile does not read the executable whole); there is no build cache on a host where `charmc` knows no `struct stat` layout (Linux x86-64 and AArch64 and macOS AArch64 have one).
+`charmi` keeps its entries in namespaces below `$XDG_CACHE_HOME/charmi/` (default `~/.cache/charmi/`): `ast`, `check`, `obj`, `build`, `gen`, `step`, `ct` (described below), `std-ast` (the standard library's parsed files) and `fmt` (the formatter's and the lint rules' results). Where an identity of the compiler is part of a key, it is the sha256 of the `charmi` executable, which links its LLVM statically (memoized per executable path, device, inode, size and times, so a compile does not read the executable whole); there is no build cache on a host where `charmi` knows no `struct stat` layout (Linux x86-64 and AArch64 and macOS AArch64 have one).
 
 The cache is there so that a build whose inputs have not changed is not compiled again, and a rebuild does not repeat work whose inputs are the same. It is an optimisation only: **a compile with the cache reports the same diagnostics, exits with the same status, writes the same files (executable, `--emit-llvm`, `--emit-obj`, `--emit-deps`) and prints the same output as the same compile without it** (the `charmi` command's status lines, `Compiling NAME vVERSION` on a miss, are written only to a terminal or with `--verbose`), and the output stays deterministic (8.6). The cache holds the results of these kinds of work, one namespace each below `$XDG_CACHE_HOME/charmi/`:
 

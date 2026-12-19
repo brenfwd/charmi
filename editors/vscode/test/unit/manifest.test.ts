@@ -58,7 +58,7 @@ describe("package.json", () => {
   });
 
   test("the server's semantic token modifiers are declared or standard", () => {
-    const src = fs.readFileSync(path.join(ROOT, "..", "..", "charmc", "src", "lsp", "features.charmi"), "utf8");
+    const src = fs.readFileSync(path.join(ROOT, "..", "..", "compiler", "src", "lsp", "server.charmi"), "utf8");
     const m = /TOKEN_MODIFIERS: \[\d+\]\[\]u8 = \[([^\]]*)\]/.exec(src);
     if (m === null) return; // server not present / legend moved: nothing to compare
     const standard = new Set(["declaration", "definition", "readonly", "static", "deprecated", "abstract", "async",

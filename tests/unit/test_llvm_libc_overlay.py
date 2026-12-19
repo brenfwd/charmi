@@ -8,8 +8,10 @@ import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
+from tests import compiler  # noqa: E402
 import deps  # noqa: E402
 import llvm_libc_overlay_build as overlay  # noqa: E402
 import targets  # noqa: E402
@@ -56,10 +58,10 @@ class OverlayEntryTests(unittest.TestCase):
         for sym in ("_sin", "_cos", "_exp", "_log", "_strtod", "_strtol", "_memcpy", "_strlen"):
             self.assertIn(" T " + sym + "\n", nm, f"missing {sym} in {lib}")
 
-    def test_charmc_links_overlay_and_only_libsystem(self) -> None:
-        charmc = os.path.join(ROOT, "build", "dev", "charmc")
-        if not os.path.isfile(charmc):
-            self.skipTest("no build/dev/charmc")
+    def test_charmi_links_overlay_and_only_libsystem(self) -> None:
+        charmi = compiler.charmi_binary()
+        if not os.path.isfile(charmi):
+            self.skipTest("no charmi built")
         with tempfile.TemporaryDirectory() as d:
             src, exe = os.path.join(d, "m.charmi"), os.path.join(d, "m")
             with open(src, "w", encoding="utf-8") as f:
@@ -76,7 +78,7 @@ class OverlayEntryTests(unittest.TestCase):
                     '    io.println(&mut env.stdout(), "{:.6} {:.6}", s, p)\n'
                     '}\n'
                 )
-            r = subprocess.run([charmc, "build", src, "-o", exe], capture_output=True, text=True, timeout=TIMEOUT)
+            r = subprocess.run([charmi, "build", src, "-o", exe], capture_output=True, text=True, timeout=TIMEOUT)
             self.assertEqual(r.returncode, 0, r.stderr)
             run = subprocess.run([exe], capture_output=True, text=True, check=True, timeout=TIMEOUT)
             self.assertEqual(run.stdout.strip(), "0.479426 3.141593")

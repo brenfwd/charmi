@@ -1,6 +1,6 @@
 # Ownership and linearity
 
-Spec: section 4 (4.1 to 4.8).  Checker: `charmc/src/checkers/linearity.charmi`, run on the mid-level IR after
+Spec: section 4 (4.1 to 4.8).  Checker: `compiler/src/analysis/linearity/`, run on the mid-level IR after
 monomorphization.
 
 ## The rule

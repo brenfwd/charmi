@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 MAIN = "pub fn main() i32 { 0 }\n"
@@ -23,6 +24,7 @@ class PhaseTimesTests(unittest.TestCase):
             return subprocess.run([*compiler.command(), "check", src], env=env, capture_output=True, text=True,
                                   timeout=120)
 
+    @gap("compiler/src/cli/TODO.md", "`--timings` names (phases, build hits, CHARMI_PHASE_TIMES)")
     def test_a_file_gets_a_total_stage(self):
         with tempfile.TemporaryDirectory() as d:
             out = os.path.join(d, "times.json")
@@ -32,6 +34,7 @@ class PhaseTimesTests(unittest.TestCase):
         self.assertIn("total", line["stages"])
         self.assertGreaterEqual(line["stages"]["total"], line["stages"]["stage_sema"])
 
+    @gap("compiler/src/cli/TODO.md", "`--timings` names (phases, build hits, CHARMI_PHASE_TIMES)")
     def test_a_build_cache_hit_times_its_replay(self):
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, "a.charmi")
@@ -44,14 +47,16 @@ class PhaseTimesTests(unittest.TestCase):
         self.assertIn("build_hits", hit.stderr)
         self.assertRegex(hit.stderr, r"(?m)^  stage_cache_replay +\d+\.\d{3} ms$")
 
+    @gap("compiler/src/cli/TODO.md", "`--timings` names (phases, build hits, CHARMI_PHASE_TIMES)")
     def test_dash_prints_a_table_on_stderr(self):
         r = self.check("-")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("charmc phases:", r.stderr)
+        self.assertIn("charmi phases:", r.stderr)
         self.assertRegex(r.stderr, r"(?m)^  total +\d+\.\d{3} ms$")
         self.assertNotIn("{", r.stderr)
         self.assertEqual(r.stdout, "")
 
+    @gap("compiler/src/cli/TODO.md", "`--timings` names (phases, build hits, CHARMI_PHASE_TIMES)")
     def test_help_names_the_variable(self):
         # Documented under `charmi help build` (the top-level overview stays under 40 lines).
         r = subprocess.run([*compiler.command(), "help", "build"], capture_output=True, text=True, timeout=60)

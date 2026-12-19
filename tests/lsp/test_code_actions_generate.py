@@ -260,23 +260,23 @@ class GenerateTest(unittest.TestCase):
         diags = self.c.open(uri_for("code_actions_member_self_after.charmi"), after)
         self.assertEqual([d for d in diags if d.get("severity") == 1], [])
 
-    def test_charmc_fix_imports(self):
+    def test_charmi_fix_imports(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "imp.charmi")
             with open(path, "w") as f:
                 f.write(IMPORTS)
-            r = subprocess.run([compiler.charmc_binary(), "code", "fix", "--dry-run", path], capture_output=True, text=True,
+            r = subprocess.run([compiler.charmi_binary(), "code", "fix", "--dry-run", path], capture_output=True, text=True,
                                timeout=300)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("+import std.collections.Deque\n", r.stdout)
             self.assertIn("would apply 1 fix to", r.stderr)
 
-    def test_charmc_fix_leaves_placeholders_to_the_user(self):
+    def test_charmi_fix_leaves_placeholders_to_the_user(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "gen.charmi")
             with open(path, "w") as f:
                 f.write(PROGRAM)
-            r = subprocess.run([compiler.charmc_binary(), "code", "fix", "--dry-run", path], capture_output=True, text=True,
+            r = subprocess.run([compiler.charmi_binary(), "code", "fix", "--dry-run", path], capture_output=True, text=True,
                                timeout=300)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertNotIn("would apply", r.stderr)

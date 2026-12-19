@@ -490,7 +490,7 @@ class DiagnosticsTest(unittest.TestCase):
         d = diags[0]
         self.assertEqual(d["code"], "L0001")
         self.assertEqual(d["severity"], 1)
-        self.assertEqual(d["source"], "charmc")
+        self.assertEqual(d["source"], "charmi")
         self.assertIn("`t`", d["message"])
         # Primary span: the `}` closing main's body (line 10, column 1).
         self.assertEqual(d["range"], {"start": {"line": 9, "character": 0}, "end": {"line": 9, "character": 1}})
@@ -753,7 +753,7 @@ class CompilerFailureTest(unittest.TestCase):
             self.assertIn("fault injected", diags[0]["message"])
             log = c.wait_notification("window/logMessage",
                                       lambda p: p["type"] == 1 and "compiler failure" in p["message"])
-            # charmc has no Python traceback: the log carries the I0001 text.
+            # charmi has no Python traceback: the log carries the I0001 text.
             self.assertIn("internal compiler error in stage `sema`", log["message"])
             self.assertIn("fault injected", log["message"])
             line, ch = find(PROGRAM, "add(p.x")
@@ -2973,7 +2973,7 @@ test "t" {
 class UnsafeAuditFeatureTest(unittest.TestCase):
     """The "N unsafe (M macro-made)" code lens
     and the hover of a macro call that makes an `unsafe` (the same sites
-    `charmc audit` lists: ``hir.unsafe_sites``)."""
+    `charmi audit` lists: ``hir.unsafe_sites``)."""
 
     @classmethod
     def setUpClass(cls):

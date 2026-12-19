@@ -97,12 +97,12 @@ class InterfaceStubTest(unittest.TestCase):
         self.assertIn("    fn done(self: Self) void {}\n    fn point(self: &Self) Point { loop {} }\n}\n", text)
         self.assertEqual(text.count("fn point"), 2)
 
-    def test_charmc_fix_leaves_it_to_the_user(self):
+    def test_charmi_fix_leaves_it_to_the_user(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "iface.charmi")
             with open(path, "w") as f:
                 f.write(PROGRAM)
-            r = subprocess.run([compiler.charmc_binary(), "code", "fix", "--dry-run", path], capture_output=True, text=True,
+            r = subprocess.run([compiler.charmi_binary(), "code", "fix", "--dry-run", path], capture_output=True, text=True,
                                timeout=300)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertNotIn("+    fn write", r.stdout)

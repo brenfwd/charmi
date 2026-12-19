@@ -2,7 +2,7 @@
 (tools/*.py, scripts/*.py, imported by putting their directory on sys.path) names something that module
 defines.  Python only finds a removed or renamed helper when the line runs: the seed rework removed
 `wasm_seed.manifest_commit` and editors/vscode/scripts/bundle_server.py --from-seed failed only in the gate's
-`vscode` stage.  Static (ast), so no script is imported or run.
+`vscode` stage (the seed tooling is gone since).  Static (ast), so no script is imported or run.
 """
 
 from __future__ import annotations
@@ -85,10 +85,9 @@ class ToolImportTests(unittest.TestCase):
         self.assertEqual(missing, [], "names read from tools/ or scripts/ modules that they do not define")
 
     def test_bundle_server_is_checked(self) -> None:
-        # The file that motivated this test reads wasm_seed's helpers; keep it in the scan.
+        # A script that reads another script's helpers (this one reads none now) stays in the scan.
         path = os.path.join(REPO, "editors", "vscode", "scripts", "bundle_server.py")
         self.assertIn(path, python_files())
-        self.assertIn("manifest_commit", module_names(local_modules()["wasm_seed"]) or set())
 
 
 if __name__ == "__main__":

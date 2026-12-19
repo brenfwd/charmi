@@ -1,7 +1,7 @@
 ---
 name: charmi
 description: >-
-  Write, read, review and debug Charmi code: `.charmi` files, `charmi.toml` packages, and `charmi` / `charmc`
+  Write, read, review and debug Charmi code: `.charmi` files, `charmi.toml` packages, and `charmi`
   diagnostics such as L0001, B0102 or P0001.  Use before writing or changing any Charmi: the language differs from
   Rust, Zig and Go in ways that recall gets wrong.
 ---

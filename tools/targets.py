@@ -373,7 +373,7 @@ def resolve_target(triple: str | None, cpu: str | None, feature_text: str | None
         # Not a supported architecture: codegen reports it (F0201) when it
         # creates the target machine; no CPU or feature applies.
         if cpu or feature_text:
-            raise TargetError(f"charmc supports the architectures x86_64 and aarch64, not the target `{t}`")
+            raise TargetError(f"charmi supports the architectures x86_64 and aarch64, not the target `{t}`")
         return TargetInfo(t, "", os_name, "generic", set(), "", "", is_static_triple(t))
     cpu_name = cpu if cpu else "generic"
     base: list[str] = []
@@ -393,7 +393,7 @@ def resolve_target(triple: str | None, cpu: str | None, feature_text: str | None
         table = CPUS[arch]
         if cpu_name not in table:
             known = ", ".join("`" + c + "`" for c in table)
-            raise TargetError(f"unknown CPU `{cpu_name}` for {arch}: charmc knows {known} and `native`")
+            raise TargetError(f"unknown CPU `{cpu_name}` for {arch}: charmi knows {known} and `native`")
         base = list(table[cpu_name])
         if cpu_name != "generic":
             llvm_cpu = cpu_name

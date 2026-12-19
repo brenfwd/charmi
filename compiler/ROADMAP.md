@@ -7,7 +7,7 @@ files named below; this file only orders them.  State was read from `origin/rewr
 ## Try this (each command run on `rewrite`, 2026-12-14)
 
 ```
-export CHARMC=~/source/cp-next/build/bin/charmc CHARMI_LLVM_LIBC_CACHE=$HOME/.cache/charmc/llvm-libc
+export CHARMI_LLVM_LIBC_CACHE=$HOME/.cache/charmc/llvm-libc
 C=build/bin/charmi
 ./x build                                       # embeds ../std (no CHARMI_STDLIB needed to run it); ok (/..../build/bin/charmi), stage 0
 ./x run -- $C run P.charmi                           # P = std-free `pub fn main() i32 { return 7 }`: exit status 7
@@ -25,7 +25,7 @@ C=build/bin/charmi
 ./x run -- $C check examples/01_hello.charmi         # no output, exit 0
 ./x check | lint | test                         # lint: `OK`; check: whole-package test build; test: all `test` blocks
 ./x fmt; ./x preflight; python3 tools/doc_drift.py
-(cd charmi && CHARMC_SURVEY=1 ../x run -- ../build/bin/charmi check src/main.charmi)   # ~10 min; last stderr lines `survey: ROOTS roots, CLEAN clean, N reasons`
+(cd charmi && CHARMI_SURVEY=1 ../x run -- ../build/bin/charmi check src/main.charmi)   # ~10 min; last stderr lines `survey: ROOTS roots, CLEAN clean, N reasons`
 ```
 
 Notes: without `CHARMI_LLVM_LIBC_CACHE`, a private `XDG_CACHE_HOME` hides the LLVM-libc and every build says
@@ -47,8 +47,7 @@ is installed but its events are unsupported here (no result).  `-g` is for the n
 Setup (once per machine):
 
 ```
-export CHARMC=~/source/cp-next/build/bin/charmc     # the installed compiler: bootstrap and oracle (a black box)
-git fetch origin && git worktree add -b rw-X ../rw-X origin/rewrite && cd ../rw-X && touch .clean-room
+git fetch origin && git worktree add -b rw-X ../rw-X origin/rewrite && cd ../rw-X
 ```
 
 Build and check (everything through `./x`; never run a compiler by hand):
@@ -56,12 +55,12 @@ Build and check (everything through `./x`; never run a compiler by hand):
 | Need | Command |
 |---|---|
 | whole-package test build, runs nothing (~10 s cold); before every commit | `./x check` |
-| build charmi with the installed compiler (stage 0) -> `build/bin/charmi` | `./x build` |
+| build charmi with the pinned stage 0 -> `build/bin/charmi` | `./x build` |
 | a lane's tests: the test modules whose imports reach a changed file (default base `rewrite@origin`; prints each with its import chain; `--dry-run` only prints) | `./x test --affected [REV]` |
 | the `test` blocks of some directories, or all (whole package, uncached) | `./x test [DIR...]` |
 | corpus with charmi | `./x corpus [-k PATTERN]` |
 | land lane bookmarks on `rewrite` in one merge and one gate run (culprits found by halving, the rest land; verdict in `build/compiler/land-verdict.json`); from an empty landing workspace, in a gate slot | `~/w19/gate-slot ./x land BOOKMARK... [--dry-run] [--workspace DIR]` |
-| dependency table, clean room, workaround rows, patterns | `./x lint` |
+| dependency table, workaround rows, patterns | `./x lint` |
 | formatting, preflight, doc drift | `./x fmt`, `./x preflight`, `python3 tools/doc_drift.py` (prints nothing) |
 | self-survey: roots charmi cannot check in its own sources (~10 min) | "Self-host commands" below |
 | stages 1-3 and the byte compare of stage 2 and 3 | `./x selfhost [--backend native\|llvm]` |
@@ -85,8 +84,6 @@ The lane process:
 
 Standing rules (full text: `handoff/COMMON.md` in branch `coord-handoff`, never merged into `rewrite`; `CLAUDE.md`):
 
-- Clean room: never open, search, list or count the old compiler directory's sources and tests, or the internals docs (the list is in `.clean-room`);
-  give every `./x find|grep|uses|map|sym` explicit paths.  The installed compiler is observed as a black box only.
 - `./x` for everything that compiles or runs Charmi (8 GB cap).  No ratchets, baselines, allowlists or "new code
   only" modes: a new lint lands with zero findings.  Every bad pattern becomes a lint (`lint/TODO.md` row).
 - Every design names its precedent; a workaround is `// TODO(workaround/<id>)` + a `WORKAROUNDS.md` row + a refused
@@ -97,7 +94,7 @@ Standing rules (full text: `handoff/COMMON.md` in branch `coord-handoff`, never 
 - No `Claude-Session:` trailer.  Terse reports.  Python through `uv`.
 - P0202: a fiber stack is 2 MiB; deep recursion in safe code is refused, so walk with work lists, `@recursive`
   with a bound, or `job.grow_stack`.
-- `std/` and `compiler/` must compile with the installed compiler (the oracle); a feature it lacks is reported and
+- `std/` and `compiler/` must compile with the pinned stage 0; a feature it lacks is reported and
   marked as a workaround, not silently avoided.
 
 ## Self-host commands
@@ -111,7 +108,7 @@ byte-identical.
 The self-survey (about 10 minutes) lists the roots charmi cannot check in its own sources:
 
 ```
-./x build && (cd charmi && CHARMI_STDLIB=$PWD/../std CHARMC_SURVEY=1 ../x run -- ../build/bin/charmi check src/main.charmi)
+./x build && (cd charmi && CHARMI_STDLIB=$PWD/../std CHARMI_SURVEY=1 ../x run -- ../build/bin/charmi check src/main.charmi)
 ```
 
 Last stderr lines: `survey: ROOTS roots, CLEAN clean, N reasons`, then one line per reason
@@ -160,7 +157,7 @@ Order of the plan after these lanes (each lane lands with zero findings, no allo
   web/orm/wire chains; sec-audit ICEs (LLVM operand in memory, borrow place path, comptime calls through computed values).
 - After that: false accepts and quality bugs.  The 146 `reject/` false accepts (real diagnostics bugs only: wrong code or
   line); the remaining cloud-review bugs and open-bugs items; sec-audit pass 2 over the unaudited list.
-- Then: stage 1-3 fixed point on both back ends, stage-1 test parity, goldens, cutover (area 3).
+- Then: stage 1-3 fixed point on both back ends, stage-1 test parity, goldens.
 
 Sema conflict policy (57% of commits touch `sema/body` or `sema/ctx`; `Cx` has 118 pub methods):
 
@@ -179,12 +176,12 @@ audit only).
 ## Order of the whole plan
 
 ```
-A  self-host: stage 1 -> test sweep -> stage 2 == stage 3 -> oracle/golden compare   (area 1)
+A  self-host: stage 1 -> test sweep -> stage 2 == stage 3 -> corpus compare   (area 1)
    needs: area 7 (sema gaps), area 5 (the `test` command)
 B  features that do not block A, in any order:  cache lane 3 (2), DWARF (4), cross/shards (5), tools (6)
-C  cutover (area 3): rename charmi -> compiler, retire charmc/, one `charmi` binary
+C  one `charmi` binary, `compiler/` the only compiler (area 3)
    needs: A complete; milestone 8 of PLAN.md (full CI passes with the new compiler alone)
-D  workaround and stub removal (7) runs throughout; the last rows go when the installed compiler is retired
+D  workaround and stub removal (7) runs throughout; the last rows go at the next stage-0 re-pin
 ```
 
 ## 1. Self-host and stage-1 cutover
@@ -192,9 +189,7 @@ D  workaround and stub removal (7) runs throughout; the last rows go when the in
 Order: (1) stage-1 build: `charmi build src/main.charmi -o /tmp/stage1` (stage 0 = `build/bin/charmi`);
 (2) the stage-1 binary's `test` sweep over `compiler/src` (needs area 5's `test` command); (3) stage 2: stage 1
 builds charmi again; stage 2 equals stage 3 byte for byte (the fixed point), with either back end building the
-other (PLAN.md milestone 8); (4) oracle and golden comparisons: the corpus (`./x corpus`) against the
-installed compiler's verdicts, `./x golden` hashes, `differences.tsv` for deliberate changes; (5) only then
-retire `charmc/` (area 3).
+other (PLAN.md milestone 8); (4) the corpus (`./x corpus`) against its expectations, `differences.tsv` for deliberate changes.
 
 Dependencies: area 7 (every stop in the self-survey is a stage-1 stop), the LLVM and native back ends agreeing.
 
@@ -237,29 +232,22 @@ consumer of `Function`, `Code`, `Shard`, `Build`, `TestVerdict` in `driver/build
 First step: wire `function.encode`/`decode` around the analyses in `driver/build/analyze.charmi`, with a
 cold/warm equality test; then `Code`.
 
-## 3. Rename and retire: `compiler/` -> `compiler/`, `charmc/` gone, one `charmi` binary
+## 3. One compiler, one binary
 
-Decided: no alias, no compatibility (project rule: no backward compatibility before 1.0).  The binary is `charmi`
-(`cli/TODO.md`: today `charmc` and `charmi` are one program selected by name; after the cutover only `charmi`).
+The compiler is `compiler/` and its binary is `charmi` (`build/bin/charmi`); there is no alias and no compatibility
+shim (project rule: no backward compatibility before 1.0).  Stage 0 is the pinned prebuilt `charmi`
+(docs/bootstrap.md); the frozen bootstrap chain builds it from the seed.
 
-Cutover ORDER (each step lands alone and leaves the trunk green):
-1. Area 1 complete (stage 2 == stage 3, corpus and goldens agree), and milestone 8 of PLAN.md.
-2. Installed compiler replaced by stage 3 (the seed/bootstrap chain then builds `compiler/` from itself; the
-   workaround rows and probes are deleted together, area 7).
-3. Rename `compiler/` to `compiler/` in one commit: `compiler/charmi.toml`, `tests/layers.tsv`, `./x next` commands
-   (rename to `./x build|check|test`), `tools/`, `ci.sh`, docs.  Clean-room rules end here.
-4. Delete `charmc/` (and the old goldens/tests it alone used) in the next commit; move `charmc/explain` texts only
-   if not already in `compiler/explain`.
-5. Rename the binary to `charmi` everywhere (docs, install, `tools/`); no `charmc` alias or wrapper.
-6. Changelog entry with an inline one-off `charmi code fix --rule - <<'EOF' ... EOF` for each downstream app
-   (each application) covering any user-visible rename; nothing checked in.
+Rules that keep it so:
+1. `compiler/` and `std/` stay in the language the pinned stage 0 accepts (docs/bootstrap.md "Refreshing the pin").
+2. A user-visible rename ships with a changelog entry holding an inline one-off `charmi code fix --rule - <<'EOF'
+   ... EOF` for each downstream application; nothing is checked in.
+3. The workaround rows, markers and probes (`WORKAROUNDS.md`) go at the re-pin that makes the construct
+   compile, together.
 
 Precedent: rustc and Go moved from C/bootstrap implementations by freezing the old one as the seed, never aliasing;
-Zig deleted its C++ stage1 only after stage3 == stage4.  Verify: `git grep -n charmi` and `charmc/` references are
-empty; `./ci.sh` green; the trunk-name test under `tests/unit/`.
-
-State: not started (needs area 1).  First step: list every textual reference to `charmi` and `charmc/` outside those
-trees (`./x grep` with explicit paths: `tools`, `docs`, `tests`, `ci.sh`) into a checklist.
+Zig deleted its C++ stage1 only after stage3 == stage4.  Verify: `./x gate` green; the trunk-name test under
+`tests/unit/`.
 
 ## 4. DWARF 5: line tables, CFI, `-g` on native and LLVM
 
@@ -282,7 +270,7 @@ the unwinding test over a deep call chain.  First step (after rw-dwarf): `-g` pa
 - `test` (`driver/test/TODO.md`): `charmi test FILE|DIR` builds the test executable (`sema/entry` gives the test
   table), runs it and prints the text format with failures, skips, leaks and the summary; it takes the build flags.
   Next: JSON events; then `--affected` and verdict caching (area 2e); then doc tests, `bench`, `fuzz`; then
-  `charmc corpus`.  Precedent: rustc libtest
+  `charmi corpus`.  Precedent: rustc libtest
   harness; Go `go test` result caching (keyed by inputs); Zig `zig test`.  Verify: `tests/test` suite with the new
   binary; the std tests under both back ends.
 - Packages (`driver/pkg/TODO.md`): fetch, lock, verify, vendor.  Not started.  Precedent: Cargo lock + content
@@ -311,8 +299,8 @@ session, then `code fix` applying one lint's edits as a transaction.
 
 ## 7. Workarounds, stubs and remaining sema gaps
 
-- Workarounds: `WORKAROUNDS.md` has 19 rows (each a limit of the installed compiler, a marker, a probe).  They go
-  when the installed compiler is replaced (area 3 step 2): delete rows, markers and probes together; before that, a
+- Workarounds: `WORKAROUNDS.md` has 19 rows (each a limit of the pinned stage 0, a marker, a probe).  They go
+  when stage 0 is re-pinned (area 3 rule 3): delete rows, markers and probes together; before that, a
   row whose probe starts compiling is removed at once (`./x lint` says so).  `llvm-lower-keeps-args` and the
   `@noescape` rows are the ones that shape live APIs.
 - Stubs: every `ctx.unimplemented("what")` needs a "Deliberate stubs" row in a `TODO.md` of its directory or an ancestor

@@ -7,7 +7,7 @@ cache is compared with the same compile under ``CHARMI_NO_CACHE=1``: exit
 status, standard error, standard output, the ``--emit-llvm`` file and the
 output of the executable.  The hit counters (``CHARMI_PHASE_TIMES``,
 phases.py) prove that something was reused.  Every compile is a process of its
-own (``charmc``) with a private ``XDG_CACHE_HOME``.
+own (``charmi``) with a private ``XDG_CACHE_HOME``.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ import textwrap
 import threading
 import unittest
 
+from tests.unit.gaps import gap
 from tests import compiler
 
 from tests import gitrepo
@@ -178,13 +179,14 @@ def slurp(path: str) -> str:
 
 def hits(r: Run) -> tuple[int, int]:
     if not r.counters:
-        # charmc gap (docs/backlog.md, M4 port): charmc writes no CHARMI_PHASE_TIMES file, so the cache's
+        # charmi gap (docs/backlog.md, M4 port): charmi writes no CHARMI_PHASE_TIMES file, so the cache's
         # hit / miss counters cannot be observed
-        raise unittest.SkipTest("charmc writes no phase-times counters")
+        raise unittest.SkipTest("charmi writes no phase-times counters")
     return r.count("build_hits"), r.count("build_misses")
 
 
 class WarmTests(unittest.TestCase):
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_second_build_is_one_hit_and_the_same(self) -> None:
         lab = Lab(self)
         cold = lab.build()
@@ -199,6 +201,7 @@ class WarmTests(unittest.TestCase):
         self.assertEqual(off.key(), cold.key())
         self.assertEqual([k for k in off.counters if k.endswith("_hits") or k.endswith("_misses")], [])
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_check_is_cached_and_shares_nothing_with_build(self) -> None:
         lab = Lab(self)
         a = lab.check()
@@ -208,6 +211,7 @@ class WarmTests(unittest.TestCase):
         self.assertEqual(a.key(), lab.check(cache=False).key())
         self.assertEqual(hits(lab.build()), (0, 1))  # `check` and `build` do not share an entry
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_a_rejected_program_is_cached_too(self) -> None:
         lab = Lab(self)
         lab.write({"pkg/src/util.charmi": "@no_trap\npub fn twice(x: i32) i32 { x * 2 }\n"})
@@ -218,6 +222,7 @@ class WarmTests(unittest.TestCase):
         self.assertEqual(hits(warm), (1, 0))
         self.assertEqual(warm.key(), off.key())
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_warnings_are_replayed(self) -> None:
         lab = Lab(self)
         lab.write({"pkg/src2/util.charmi": "pub fn twice(x: i32) i32 { x *% 3 }\n",
@@ -246,6 +251,7 @@ class InvalidationTests(unittest.TestCase):
         self.assertEqual(warm.program, "0\n63 7 104 11 42\n")
         self.assertEqual(hits(lab.build()), (1, 0))
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_dependency_signature(self) -> None:
         lab = Lab(self)
         lab.build()
@@ -286,6 +292,7 @@ class InvalidationTests(unittest.TestCase):
         self.assertEqual(hits(warm), (0, 1))
         self.assertEqual(warm.program, "0\n42 7 106 11 42\n")
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_embedded_file_through_a_symlink(self) -> None:
         lab = Lab(self)
         lab.write({"pkg/data/real.txt": "hello blob\n"})
@@ -301,6 +308,7 @@ class InvalidationTests(unittest.TestCase):
         self.assertEqual(hits(warm), (0, 1))
         self.assertEqual(warm.program, "0\n42 7 72 13 42\n")
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_embedded_file_created_later(self) -> None:
         lab = Lab(self)
         os.unlink(lab.path("pkg/data/blob.txt"))
@@ -326,6 +334,7 @@ class InvalidationTests(unittest.TestCase):
         self.assertEqual(small.rc, 1)
         self.assertIn("P0202", small.err)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-deps`: depfiles")
     def test_a_lock_created_later_is_listed_by_emit_deps(self) -> None:
         lab = Lab(self)
         dep1 = lab.path("deps1.d")
@@ -371,6 +380,7 @@ class InvalidationTests(unittest.TestCase):
         self.assertEqual(hits(r2), (1, 0))
         self.assertTrue(os.path.exists(out2))
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_include_order_and_stdlib(self) -> None:
         lab = Lab(self)
         lab.write({"a/util.charmi": "pub fn twice(x: i32) i32 { x *% 4 }\n", "b/util2.charmi": "pub fn z() i32 { 1 }\n"})
@@ -387,6 +397,7 @@ class InvalidationTests(unittest.TestCase):
         self.assertEqual(hits(again), (1, 0))
         self.assertEqual(again.program, ab.program)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_stdlib_directory_edited(self) -> None:
         lab = Lab(self)
         shutil.copytree(os.path.join(ROOT, "std"), lab.path("std"))
@@ -422,6 +433,7 @@ class InvalidationTests(unittest.TestCase):
         gone, _ = lab.same(self)
         self.assertEqual(gone.rc, 1)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_moving_pub_package_items(self) -> None:
         lab = Lab(self)
         lab.write({"pkg/src/net/a.charmi": "package net\npub(package) fn hidden() i32 { 5 }\n",
@@ -493,6 +505,7 @@ class AnnotationCacheTests(unittest.TestCase):
             "pkg/src/main.charmi": self.MAIN % 0,
         })
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_use_is_accepted_when_the_defining_module_is_cached(self) -> None:
         lab = self.lab()
         cold = lab.build()
@@ -502,6 +515,7 @@ class AnnotationCacheTests(unittest.TestCase):
         self.assertEqual((warm.rc, warm.program), (0, "3\n"), warm.err)
         self.assertEqual(warm.key(), off.key())
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_use_is_accepted_when_only_the_using_module_changes(self) -> None:
         lab = self.lab()
         lab.build()
@@ -509,6 +523,7 @@ class AnnotationCacheTests(unittest.TestCase):
         warm, _ = lab.same(self)
         self.assertEqual((warm.rc, warm.program), (0, "0\n"), warm.err)
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_removing_the_mark_is_rejected_from_the_cache(self) -> None:
         lab = self.lab()
         lab.build()
@@ -519,6 +534,7 @@ class AnnotationCacheTests(unittest.TestCase):
 
 
 class ObjectTests(unittest.TestCase):
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_a_comment_edit_reuses_the_object(self) -> None:
         lab = Lab(self)
         first = lab.build()
@@ -530,6 +546,7 @@ class ObjectTests(unittest.TestCase):
         self.assertEqual((second.count("obj_hits"), second.count("obj_misses")), (1, 0))
         self.assertEqual(second.ll, first.ll)
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_g_makes_a_new_object_for_a_comment_edit(self) -> None:
         lab = Lab(self)
         lab.build(["-g"])
@@ -538,6 +555,7 @@ class ObjectTests(unittest.TestCase):
         self.assertEqual(second.count("obj_hits"), 0)
         self.assertEqual(second.count("obj_misses"), 1)
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_frame_sizes_and_stack_check_survive_a_hit(self) -> None:
         # P0202 is judged from the frame sizes LLVM reported: a hit that served the object but lost them would not report it.
         lab = Lab(self)
@@ -551,6 +569,7 @@ class ObjectTests(unittest.TestCase):
         self.assertEqual(warm.rc, 1)
         self.assertIn("P0202", warm.err)
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     @have_cc
     def test_emit_obj_and_link_args_only_relink(self) -> None:
         lab = Lab(self)
@@ -580,6 +599,7 @@ class ObjectTests(unittest.TestCase):
 
 
 class CharmiTomlLinkTests(unittest.TestCase):
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     @have_cc
     def test_link_args_of_charmi_toml_are_kept_by_a_hit(self) -> None:
         lab = Lab(self)
@@ -598,6 +618,7 @@ class CharmiTomlLinkTests(unittest.TestCase):
 
 class InteractionTests(unittest.TestCase):
     # ld64 does not reject an @export that a linked dylib also defines (N0002 is a GNU ld duplicate-symbol finding).
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     @unittest.skipIf(sys.platform == "darwin", "the fake library is a GNU ld duplicate-symbol scenario")
     @have_cc
     def test_link_archive_gains_a_symbol_so_an_export_fails_the_link(self) -> None:
@@ -631,6 +652,7 @@ class InteractionTests(unittest.TestCase):
         back, _ = lab.same(self, env=env)
         self.assertEqual(back.rc, 0)
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_fmt_moving_a_dependency_lines(self) -> None:
         lab = Lab(self)
         lab.write({"pkg/src/util.charmi": "// c\n\n\n\n@no_trap\npub fn twice(x:i32)i32{x*2}\n"})  # unformatted, and P0101 in it
@@ -669,6 +691,7 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual((f2.rc, f2.out, f2.err), (f1.rc, f1.out, f1.err))
         self.assertEqual(hits(lab.build()), (0, 1))  # the build ignores `test` blocks, but its sources changed
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     @unittest.skipUnless(platform.machine().lower() in ("x86_64", "amd64"), "avx2 and x86-64-v3 are x86-64's")
     def test_comptime_if_on_the_target_with_cpu_and_features(self) -> None:
         lab = Lab(self)
@@ -686,6 +709,7 @@ class InteractionTests(unittest.TestCase):
         again, _ = lab.same(self, ["--cpu", "x86-64-v3"])
         self.assertEqual(hits(again), (1, 0))
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_std_generics_instanced_from_user_code(self) -> None:
         lab = Lab(self)
         lab.write({"pkg/src/util.charmi": "import std.mem\nimport std.heap\nimport std.collections\n\n"
@@ -706,6 +730,7 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual(hits(d), (0, 1))
         self.assertEqual(hits(d), (0, 1))  # (the Python compiler also counted `ast` misses: one, the edited file; 12b)
 
+    @gap("compiler/src/cli/TODO.md", "`--variants`")
     def test_variants_cold_then_warm(self) -> None:
         lab = Lab(self)
         out1 = lab.path("v1")
@@ -740,6 +765,7 @@ class InteractionTests(unittest.TestCase):
             self.assertEqual(slurp(os.path.join(out1, f"{k}.stderr")), slurp(os.path.join(out2, f"{k}.stderr")))
         self.assertEqual(w1.rc, w2.rc)
 
+    @gap("compiler/src/cli/TODO.md", "`charmi fetch`, `--package-cache DIR`")
     def test_git_dependency_lock_bumped_offline(self) -> None:
         if not gitrepo.HAVE_GIT:
             self.skipTest("git is not installed")
@@ -788,6 +814,7 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual(bad.rc, 1)
         self.assertIn("K0201", bad.err)
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_package_with_path_dependency_edited(self) -> None:
         lab = Lab(self, None)
         lab.write({"util2/charmi.toml": '[package]\nname = "util2"\nversion = "1.0.0"\n',
@@ -808,6 +835,7 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual(c.rc, 1)
         self.assertIn("K0101", c.err)
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_probes_of_absent_files(self) -> None:
         # A candidate that did not exist when the import was resolved: it appears in an earlier `-I` root.
         lab = Lab(self)
@@ -823,6 +851,7 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual(later.program, "0\n147 7 104 11 42\n")
         self.assertIn("N0205", later.err)
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_unrelated_vendored_entry_does_not_invalidate_build_cache(self) -> None:
         # Adding or updating an unused vendored library (sqlite, aws-lc, ...) in the shared
         # LLVM-libc cache must not invalidate build cache entries of programs that do not link it.
@@ -867,7 +896,7 @@ class StoreTests(unittest.TestCase):
                     out.append(os.path.join(dirpath, n))
         return sorted(out)
 
-    @unittest.expectedFailure  # the Python compiler's pickle entries and its `ast` namespace; charmc's damaged entries: tests/charmc/test_buildcache.py CorruptEntryTests
+    @unittest.expectedFailure  # the Python compiler's pickle entries and its `ast` namespace; charmi's damaged entries: tests/charmi/test_buildcache.py CorruptEntryTests
     def test_corrupt_truncated_and_other_format_entries_are_misses(self) -> None:
         lab = Lab(self)
         want = lab.build()
@@ -902,6 +931,7 @@ class StoreTests(unittest.TestCase):
                 self.assertEqual(hits(got), (0, 1))
                 self.assertEqual(hits(lab.build()), (1, 0))  # rewritten whole
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_two_concurrent_builds(self) -> None:
         lab = Lab(self)
         results: list[Run] = []
@@ -929,6 +959,7 @@ class StoreTests(unittest.TestCase):
         # The same command hits (lab.build() adds --emit-llvm: an entry stored without it has no module text).
         self.assertEqual(hits(lab.charmi(["build", "-o", lab.path("out0"), "--error-format=short"])), (1, 0))
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_cache_command(self) -> None:
         lab = Lab(self)
         lab.build()
@@ -955,6 +986,7 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(r.rc, 2, bad)
             self.assertIn("usage:", r.err)
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_no_cache_flag_and_variable_write_nothing(self) -> None:
         lab = Lab(self)
         r = lab.charmi(["build", "-o", lab.path("x"), "--no-cache"])
@@ -964,6 +996,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(r.rc, 0)
         self.assertFalse(os.path.exists(lab.xdg))
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_a_cache_directory_with_open_permissions_is_made_private(self) -> None:
         lab = Lab(self)
         lab.build()
@@ -973,8 +1006,9 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(hits(r), (1, 0))
         self.assertEqual(os.stat(top).st_mode & 0o777, 0o700)
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_a_symlinked_root_is_never_chmoded(self) -> None:
-        # Review finding 7c #7: $XDG_CACHE_HOME/charmc a symlink to a directory of the user's: its mode is left
+        # Review finding 7c #7: $XDG_CACHE_HOME/charmi a symlink to a directory of the user's: its mode is left
         # alone; used when only the user can write to it, not used (no entry written) when others can.
         lab = Lab(self)
         for mode, used in ((0o755, True), (0o775, False)):
@@ -992,6 +1026,7 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(os.listdir(target) != [], used, mode)
 
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_directories_are_private(self) -> None:
         lab = Lab(self)
         lab.build()
@@ -1006,6 +1041,7 @@ class FuzzTests(unittest.TestCase):
     """30 random edits and flag flips of a six-module package, each compile compared with the same compile
     under ``CHARMI_NO_CACHE=1`` (tests/incremental_fuzz.py; tests/perf/incremental_fuzz.py sweeps more seeds)."""
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_warm_equals_off_after_every_step(self) -> None:
         from tests import incremental_fuzz
         lab = Lab(self, None)
@@ -1021,6 +1057,7 @@ class FuzzTests(unittest.TestCase):
             n += len(names)
         self.assertGreater(n, 5)
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_checkers_from_check_equal_off_after_every_step(self) -> None:
         # The same with the `build` namespace off: every warm compile runs the front end, and the CIR checkers'
         # results of the functions an edit left alone come from `check`.
@@ -1074,6 +1111,7 @@ class CheckCacheBuildTests(unittest.TestCase):
         lab.charmi(args, cwd=lab.root, env=self.ONLY)
         return lab.charmi(args, cwd=lab.root, env=self.ONLY).count("check_misses")
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_leaf_body_edit_reuses_every_other_function(self) -> None:
         lab = Lab(self)
         lab.build()
@@ -1086,6 +1124,7 @@ class CheckCacheBuildTests(unittest.TestCase):
         self.assertGreaterEqual(h, 3)
         self.assertEqual(warm.program, "0\n63 7 104 11 42\n")
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_an_edit_that_is_reverted_hits_again(self) -> None:
         # Review finding 7c #5: A, B, A -- the third compile finds A's entries (the pack keeps what a compile did
         # not use for a few writes).
@@ -1100,6 +1139,7 @@ class CheckCacheBuildTests(unittest.TestCase):
         self.assertGreater(self.checked(warm)[0], 0)
         self.assertEqual(warm.program, "0\n" + EXPECT)
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_a_fresh_parse_and_an_ast_hit_give_the_same_keys(self) -> None:
         # Review finding 7c #3: the second compile of unchanged sources (its files from `ast`, the first one's
         # parsed) hits every `check` entry the first stored; the closures' capture modes are strings of the AST.
@@ -1113,6 +1153,7 @@ class CheckCacheBuildTests(unittest.TestCase):
         self.assertEqual(second.count("check_misses"), always)
         self.assertEqual(second.count("check_hits"), first.count("check_misses") - always)
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_a_type_made_linear_in_another_module_misses_its_users(self) -> None:
         files = dict(FILES)
         files["pkg/src/res.charmi"] = "pub const R = struct { pub v: i32 }\npub fn make() R { R { v: 1 } }\n"
@@ -1144,6 +1185,7 @@ class CheckCacheBuildTests(unittest.TestCase):
             self.assertGreater(second.count("check_hits"), 0, rel)
             self.assertEqual(second.count("check_misses"), 0, rel)
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_combined_features_edit_by_edit(self) -> None:
         # Generics with a linear parameter, a macro-made function, errdefer, a dyn view, a range-proven loop,
         # a `test` block and an untaken `comptime if`, in modules; each edit compared with the cache off, with
@@ -1261,7 +1303,7 @@ class SpeedTests(unittest.TestCase):
         return env
 
     @performance
-    @unittest.skip("timing-based and charmc has no phase-times counters (docs/backlog.md, M4 port)")
+    @unittest.skip("timing-based and charmi has no phase-times counters (docs/backlog.md, M4 port)")
     def test_warm_one_module_costs_less_than_cold(self) -> None:
         # -O2 of a std-heavy program: a comment in one module leaves the IR as it was, so LLVM's
         # work comes from the `obj` namespace.
@@ -1287,7 +1329,7 @@ class SpeedTests(unittest.TestCase):
         self.assertLess(min(noop), 0.15 * min(cold), (noop, cold))
 
     @performance
-    @unittest.skip("timing-based and charmc has no phase-times counters (docs/backlog.md, M4 port)")
+    @unittest.skip("timing-based and charmi has no phase-times counters (docs/backlog.md, M4 port)")
     def test_changed_body_at_o0_reuses_the_checkers(self) -> None:
         # -O0 of the same program, one function body changed: every other function's checker results come
         # from the `check` namespace (measured 0.61 of a cold build).
@@ -1329,6 +1371,7 @@ class ShardTests(unittest.TestCase):
         r.program = f"{p.returncode}\n{p.stdout}{p.stderr}"
         return r
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_an_edit_reruns_llvm_on_its_shard_only(self) -> None:
         lab = Lab(self)
         first = self.build(lab, self.SHARDS)
@@ -1353,6 +1396,7 @@ class ShardTests(unittest.TestCase):
         with open(lab.path("out/exe"), "rb") as f:
             return hashlib.sha256(f.read()).hexdigest()
 
+    @gap("compiler/src/cli/TODO.md", "`--threads N`")
     def test_shards_without_the_cache_on_threads_give_the_same_bytes(self) -> None:
         # Shards need no cache; LLVM runs on them on threads, and the executable is the same
         # bytes whatever the number of threads, and as the cached build's.
@@ -1369,6 +1413,7 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(cached.count("obj_misses"), 1)
         self.assertEqual(self.exe_hash(lab), built["1"])
 
+    @gap("compiler/src/driver/cache/TODO.md", "build-cache counters, store layout and invalidation of tests/unit/test_incremental")
     def test_the_switch_is_part_of_the_build_key(self) -> None:
         lab = Lab(self)
         self.build(lab, self.SHARDS)

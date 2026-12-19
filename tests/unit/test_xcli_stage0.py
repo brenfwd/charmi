@@ -123,26 +123,22 @@ class OldCompilerTest(TmpCase):
         self.assertEqual(len({a, other_commit, other_stage1}), 3)
 
 
-class ForNextTest(TmpCase):
-    def pick(self, env: dict[str, str], pinned: str | None) -> stage0.Stage0:
-        with mock.patch.dict(os.environ, env, clear=False), \
-                mock.patch.object(stage0, "pinned_stage0", return_value=pinned), \
-                mock.patch.object(stage0, "old_compiler", return_value="/chain/charmc"):
-            if "CHARMC" not in env:
-                os.environ.pop("CHARMC", None)
-            return stage0.for_next()
+class FindTest(TmpCase):
+    def pick(self, pinned: str | None) -> stage0.Stage0:
+        with mock.patch.object(stage0, "pinned_stage0", return_value=pinned), \
+                mock.patch.object(stage0, "old_compiler", return_value="/chain/charmc"), \
+                mock.patch.object(stage0, "boot_compiler", return_value="/chain/charmi") as boot:
+            got = stage0.find()
+            self.assertEqual(boot.called, pinned is None)
+            return got
 
     def test_the_pin_comes_first(self) -> None:
-        got = self.pick({"CHARMC": sys.executable}, "/pin/charmi")
+        got = self.pick("/pin/charmi")
         self.assertEqual((got.path, got.kind), ("/pin/charmi", stage0.CHARMI))
 
-    def test_then_the_installed_old_compiler(self) -> None:
-        got = self.pick({"CHARMC": sys.executable}, None)
-        self.assertEqual((got.path, got.kind), (sys.executable, stage0.OLD))
-
-    def test_last_the_bootstrap_chain(self) -> None:
-        got = self.pick({}, None)
-        self.assertEqual((got.path, got.kind), ("/chain/charmc", stage0.OLD))
+    def test_else_the_bootstrap_chains_charmi(self) -> None:
+        got = self.pick(None)
+        self.assertEqual((got.path, got.kind), ("/chain/charmi", stage0.CHARMI))
 
     def test_each_kind_has_its_own_command(self) -> None:
         with mock.patch("xcli.build.llvm_link_words", return_value=["--link-arg=-lLLVM"]), \
@@ -199,7 +195,7 @@ class PinTest(TmpCase):
         with mock.patch.object(deps, "download_url", side_effect=OSError("unreachable")), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertIsNone(stage0.pinned_stage0())
-        self.assertIn("using the old compiler", err.getvalue())
+        self.assertIn("using the bootstrap chain's charmi", err.getvalue())
 
 
 class SelfhostTest(TmpCase):

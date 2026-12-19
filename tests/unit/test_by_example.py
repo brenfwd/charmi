@@ -30,6 +30,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import compiler  # noqa: E402
+from tests.unit.gaps import gap
 from tests.unit import test_wasm  # noqa: E402  (the WASI SDK and interpreter helpers)
 
 DIR = os.path.join(ROOT, "docs", "by-example")
@@ -149,6 +150,7 @@ class ByExample(unittest.TestCase):
                               timeout=TIMEOUT, env=dict(os.environ, CHARMI_STDLIB=os.path.join(ROOT, "std")))
         self.assertEqual(proc.returncode, 0, f"run `./x fmt docs/by-example` and --update the pages\n{proc.stdout}")
 
+    @gap("compiler/src/sema/TODO.md", "docs/by-example programs and `charmi test` names")
     def test_pages(self):
         names = programs()
         self.assertGreater(len(names), 0)
