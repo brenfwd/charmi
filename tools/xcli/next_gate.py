@@ -16,6 +16,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from xcli.build import llvm_lld_words
 from xcli.common import ROOT
 
 BRANCH = "rewrite"  # the integration branch every lane lands on
@@ -192,9 +193,10 @@ def sha256(path: str) -> str:
 
 
 def build_stage(compiler: str, out: str, backend: str, log: str) -> tuple[int, float]:
-    """`compiler build src/main.charmi -o out` in charmc2/ under `./x q -t`; (exit status, seconds)."""
+    """`compiler build src/main.charmi -o out` in charmc2/ under `./x q -t`, linking LLVM (`llvm_lld_words`);
+    (exit status, seconds)."""
     argv = x("q", "-t", str(SELFHOST_TIMEOUT), "--", compiler, "build", "src/main.charmi", "-o", out,
-             "--backend", backend, "--link-arg=--threads=1")
+             "--backend", backend, *llvm_lld_words(), "--link-arg=--threads=1")
     env = {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std")}
     began = time.monotonic()
     with open(log, "w", encoding="utf-8") as f:

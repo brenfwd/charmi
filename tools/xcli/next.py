@@ -143,6 +143,11 @@ def cmd_test(argv: list[str]) -> int:
     # backend/llvm calls LLVM through std.llvm, which links it statically (tools/llvm_config.py).
     llvm = llvm_link_words()
     if not argv:
+        # The old compiler's whole-package test cache misses edits to `@embed_file` fixtures and
+        # replays stale results; per-file runs are correct.  The old compiler is stage 0 only and is
+        # being retired, so this run skips its cache rather than fixing it.  Goes with the old
+        # compiler at cutover.
+        os.environ["CHARMI_NO_CACHE"] = "1"
         return run([charmc, "test", *llvm], cwd=PACKAGE)
     files = [f for d in argv for f in test_files(source_dir(d))]
     if not files:

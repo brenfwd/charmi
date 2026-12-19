@@ -81,7 +81,7 @@ Left:
 - `error.Name`: its members need a source `TypeId` that is no enum of the program (a shared sentinel in `types/`); not started.
 - Payload-carrying members: `Shape.ErrorSet` holds names only, so an enum with a payload variant widened into a set stops lowering ("an operand without a type").
 - `?` / `Err(e)` out of an inferred set into a named enum (variant by variant, 5.1) stops as not implemented.
-- `@from` lifts: done for `?` on an `E2!T` into a named `E!U` whose variant lifts `E2` one step (`lift.charmi`; the sources are `EnumShape.lifts`, read by `sema/decl/lifts`; T0705 for a source that is not a payload type, T0904).  A whole `E2!T` tail or return coerced to `E!T` (`coerce.lifted_result`) and nested lifts (`V(P.W(q))`, one step, `lift.listed_lift`) are done.  Left: `Err(e)` coerced to an expected `E!T`; an inferred set lifted variant by variant; `@from(None)`; T0705 for a linear source of a payload-free variant (its facts need the query cycle's stack, `sema/decl` frames are near the 2 MiB fiber limit).
+- `@from` lifts: done for `?` on an `E2!T` into a named `E!U` whose variant lifts `E2` one step (`lift.charmi`; the sources are `EnumShape.lifts`, read by `sema/decl/lifts`; T0705 for a source that is not a payload type, T0904).  A whole `E2!T` tail or return coerced to `E!T` (`coerce.lifted_result`) and nested lifts (`V(P.W(q))`, one step, `lift.listed_lift`) are done.  `?` out of another function's inferred set into a named enum lifts member by member (`narrow.charmi`).  Left: `Err(e)` coerced to an expected `E!T`; `@from(None)`; T0705 for a linear source of a payload-free variant (its facts need the query cycle's stack, `sema/decl` frames are near the 2 MiB fiber limit).
 - `match` on an inferred set (`sema/pattern`: T0902, T0903, `.Name` by name) and the display `fn.Error` of a set in a diagnostic (`types/display` prints `fn {}`).
 - `main` with an inferred set: `sema/entry` ("a main with parameters or an inferred error set").
 - `??` through `&?T`; `?` in a closure without a written result.
@@ -92,4 +92,4 @@ Each is a named gap a program can reach today; the row names its message, files 
 `charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
 
 - "`?` in a closure whose result is not written": not handled yet (propagate); owner: `sema/errset`.
-- "`?` out of an inferred error set into a named one": not handled yet (propagate); owner: `sema/errset`.
+- "`?` out of an inferred error set still being checked": a set whose function's check is running (recursion through a closure) is not known yet (narrow); owner: `sema/errset`.

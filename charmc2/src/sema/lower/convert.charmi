@@ -10,7 +10,8 @@
 //   Never          the operand, which does not come back: `unreachable` after it
 //   ErrWiden       a `switch_case` on the error, one arm per variant of its type: `d = case
 //                  M(payload..)` with `M` the member of the inferred set that is the node's type
-//                  whose source and variant name are the arm's
+//                  whose source and variant name are the arm's; into a named enum (`?` out of
+//                  another function's set), its variant of the arm's name and payload
 //   ErrName(name)  `d = case M()` with `M` the member of the set with no source enum and that name
 //   ResultWiden    a `switch_case` on the result: `Ok` moves across, `Err` is widened as above
 //
@@ -161,8 +162,9 @@ fn widen(
     at: PlaceId,
     to_ty: TypeId,
 ) Deep!void {
-    let target = members_of(l, to_ty)
-        ?? return Err(l.bug("lower: an inferred set not given to lowering"))
+    defer var listed = List(ErrorMember).init(l.ctx.alloc())
+    let narrowing = widen_target(l, to_ty, &mut listed)?
+    let target = listed.as_slice()
     let span = l.span(n)?
     if absorbed_lift(l, target, from_ty)? is Some(member) {
         let args = l.one(l.read(from, from_ty)?)?
@@ -198,7 +200,7 @@ fn widen(
             args.push(l.read(payload, payload_ty)?)?
         }
         let kept = l.keep_operands(args.as_slice())?
-        if member_index(target, source) is Some(member) {
+        if target_member(target, source, narrowing) is Some(member) {
             _ = l.push(.Aggregate(Aggregate { dst: at, kind: .Case(member), args: kept }), span)?
         } else {
             lift_into(l, target, source, kept, at, span)?
@@ -209,6 +211,32 @@ fn widen(
     }
     l.open(join)?
     Ok()
+}
+
+// The members `to_ty` widens into, into `out`: an inferred set's, or a named error enum's variants
+// (true: `?` out of another function's set, where a member keeps its variant by name and payload).
+fn widen_target(l: &Lowerer, to_ty: TypeId, out: &mut List(ErrorMember)) Deep!bool {
+    if members_of(l, to_ty) is Some(members) {
+        for member in members { out.push(member)? }
+        return Ok(false)
+    }
+    let Some(.Enum(_)) = l.types.shape(l.ctx, to_ty)? else {
+        return Err(l.bug("lower: an inferred set not given to lowering"))
+    }
+    variants_of(l, to_ty, out)?
+    Ok(true)
+}
+
+// The member of `target` that `source` becomes as it is: the same member of a set, or the variant of
+// the same name and payload of an enum (`narrowing`).
+fn target_member(target: []ErrorMember, source: ErrorMember, narrowing: bool) ?u32 {
+    if not narrowing { return member_index(target, source) }
+    for (i, member) in target.enumerate() {
+        if member.variant == source.variant and member.payload == source.payload {
+            return Some(i.truncate(u32))
+        }
+    }
+    None
 }
 
 /// The payload-free case named `name` of the error type `ty`: the member of an inferred set that has
@@ -271,7 +299,12 @@ fn lift_into(
     at: PlaceId,
     span: ?SpanId,
 ) Deep!void {
-    let member = lifting_member(l, target, source.source)? ?? return Err(l.bug(LACKS))
+    let Some(member) = lifting_member(l, target, source.source)? else {
+        // A payload-free `@from(E) V` drops the source value.
+        let dropping = dropping_member(l, target, source.source)? ?? return Err(l.bug(LACKS))
+        _ = l.push(.Aggregate(Aggregate { dst: at, kind: .Case(dropping), args: &[] }), span)?
+        return Ok()
+    }
     let Some(.Enum(shape)) = l.types.shape(l.ctx, source.source)? else { return Err(l.bug(LACKS)) }
     var case: ?u32 = None
     for (i, each) in shape.cases.enumerate() {
@@ -287,8 +320,20 @@ fn lift_into(
 
 // The member of `target` that is an `@from` variant lifting the error enum `from_ty`.
 fn lifting_member(l: &Lowerer, target: []ErrorMember, from_ty: TypeId) Deep!?u32 {
+    from_member(l, target, from_ty, true)
+}
+
+// The member of `target` that is a payload-free `@from` variant made from the error enum `from_ty`.
+fn dropping_member(l: &Lowerer, target: []ErrorMember, from_ty: TypeId) Deep!?u32 {
+    from_member(l, target, from_ty, false)
+}
+
+// The member of `target` that is an `@from` variant made from `from_ty`: holding it, or without a
+// payload.
+fn from_member(l: &Lowerer, target: []ErrorMember, from_ty: TypeId, holding: bool) Deep!?u32 {
     for (i, member) in target.enumerate() {
-        if member.payload != Some(from_ty) { continue }
+        let fits = if holding { member.payload == Some(from_ty) } else { member.payload is None }
+        if not fits { continue }
         let Some(.Enum(shape)) = l.types.shape(l.ctx, member.source)? else { continue }
         for lift in shape.lifts {
             if lift.source != from_ty { continue }
