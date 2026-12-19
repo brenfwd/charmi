@@ -54,10 +54,13 @@
 // and may relate its destination to a term (`Relation`): a call's result per the callee's
 // summary, the length of an array, the length `ArrayToSlice` makes, a `Discriminant`'s cases.
 
+import analysis.ranges.keys.Keys
+import analysis.ranges.keys.compare_steps
+import analysis.ranges.keys.is_prefix
+import analysis.ranges.keys.order_of
 import analysis.ranges.num.Interval
 import analysis.ranges.num.Num
 import analysis.ranges.summary.Callees
-import analysis.ranges.summary.PATH_STEPS
 import analysis.ranges.summary.ParamPath
 import analysis.ranges.summary.Path
 import analysis.ranges.summary.RangeSummary
@@ -571,11 +574,11 @@ pub const Terms = linear struct {
             keys.add_with_prefixes(canon.local, scratch.as_slice())?
             if canon.ty is Some(ty) and types.key(ty) is .Slice(_) {
                 scratch.push(Step.Len)?
-                keys.add(canon.local, scratch.as_slice())?
+                keys.push(canon.local, scratch.as_slice())?
             }
         }
         for local in function.locals().iter() {
-            if not self.untracked.contains(local.raw() as usize) { keys.add(local, &[])? }
+            if not self.untracked.contains(local.raw() as usize) { keys.push(local, &[])? }
         }
         for id in function.insts().iter() {
             match function.inst(id) {
@@ -629,7 +632,7 @@ pub const Terms = linear struct {
             }
             scratch.truncate(base)
             scratch.push(step)?
-            keys.add(canon.local, scratch.as_slice())?
+            keys.push(canon.local, scratch.as_slice())?
         }
         Ok()
     }
@@ -1358,153 +1361,6 @@ fn path_derefs(path: []Projection) bool {
     false
 }
 
-// ---- keys
-
-// The places collected for the tree: (local, steps), steps in one arena.
-const Keys = linear struct {
-    entries: List((LocalId, u32, u32)),
-    steps: List(Step),
-
-    fn init(alloc: Allocator) Keys {
-        Keys { entries: List((LocalId, u32, u32)).init(alloc), steps: List(Step).init(alloc) }
-    }
-
-    fn deinit(self: Keys) void {
-        let Keys { entries, steps } = self
-        entries.deinit()
-        steps.deinit()
-    }
-
-    fn add(self: &mut Keys, local: LocalId, steps: []Step) Stop!void {
-        let first = self.steps.len().truncate(u32)
-        self.steps.extend_from_slice(steps)?
-        self.entries.push((local, first, steps.len.truncate(u32)))?
-        Ok()
-    }
-
-    // Adds `steps` and every prefix of it; a slice gets its length too.
-    fn add_with_prefixes(self: &mut Keys, local: LocalId, steps: []Step) Stop!void {
-        for n in 0..=steps.len { self.add(local, steps.slice(0, n) ?? &[])? }
-        Ok()
-    }
-
-    // Whether `steps` below `local` is a key already.  A mirror adds only new keys: the copies
-    // of a function would otherwise grow the keys by a factor each.
-    fn has(self: &Keys, local: LocalId, steps: []Step) bool {
-        for entry in self.entries.iter() {
-            let (other, first, len) = *entry
-            if other != local or len as usize != steps.len { continue }
-            let held = self.steps.as_slice().slice(first as usize, (first + len) as usize)
-                ?? continue
-            if compare_steps(held, steps) == .Equal { return true }
-        }
-        false
-    }
-
-    // Adds, for every key below `from`, the same key below `to`.
-    fn mirror(
-        self: &mut Keys,
-        from_local: LocalId,
-        from: []Step,
-        to_local: LocalId,
-        to: []Step,
-    ) Stop!void {
-        defer var key = List(Step).init(self.steps.alloc)
-        for index in 0..self.entries.len() {
-            let (local, first, len) = *(self.entries.get(index) ?? break)
-            if local != from_local or (len as usize) <= from.len { continue }
-            let steps = self.steps.as_slice().slice(first as usize, (first + len) as usize)
-                ?? continue
-            if not is_prefix(from, steps) { continue }
-            key.clear()
-            key.extend_from_slice(to)?
-            key.extend_from_slice(steps.slice(from.len, steps.len) ?? continue)?
-            // Keys deeper than a summary path hold no facts: the copies would grow them forever.
-            if key.len() > PATH_STEPS or self.has(to_local, key.as_slice()) { continue }
-            self.add(to_local, key.as_slice())?
-        }
-        Ok()
-    }
-
-    fn sort(self: &mut Keys) Stop!void {
-        let arena = &self.steps
-        self.entries.sort_with(fn |arena| (a, b) { key_less(arena, a, b) })?
-        Ok()
-    }
-
-    // Sorts the keys and drops the repeated ones.  `mirror` copies every key below a place, repeats
-    // included, so without this the keys double with each copy of an aggregate.
-    fn dedup(self: &mut Keys) Stop!void {
-        self.sort()?
-        let all = self.steps.as_slice()
-        defer var kept = List((LocalId, u32, u32)).init(self.steps.alloc)
-        for entry in self.entries.as_slice() {
-            if kept.last() is Some(prev) and prev.0 == entry.0 and same_steps(all, prev, &entry) {
-                continue
-            }
-            kept.push(entry)?
-        }
-        self.entries.clear()
-        self.entries.extend_from_slice(kept.as_slice())?
-        Ok()
-    }
-
-    fn iter(self: &Keys) KeyIter { KeyIter { keys: self, at: 0 } }
-}
-
-// The keys in order: `for (local, steps) in keys.iter()`.
-const KeyIter = struct {
-    keys: &Keys,
-    at: usize,
-
-    fn next(self: &mut KeyIter) ?(LocalId, []Step) {
-        let (local, first, len) = *(self.keys.entries.get(self.at) ?? return None)
-        self.at += 1
-        Some(
-            (
-                local,
-                self.keys.steps.as_slice().slice(first as usize, (first + len) as usize) ?? &[],
-            ),
-        )
-    }
-}
-
-fn key_less(arena: &List(Step), a: &(LocalId, u32, u32), b: &(LocalId, u32, u32)) bool {
-    if a.0 != b.0 { return a.0.raw() < b.0.raw() }
-    let all = arena.as_slice()
-    let x = all.slice(a.1 as usize, (a.1 + a.2) as usize) ?? &[]
-    let y = all.slice(b.1 as usize, (b.1 + b.2) as usize) ?? &[]
-    compare_steps(x, y) == .Less
-}
-
-// The order of two step lists: a prefix comes first.
-fn same_steps(arena: []Step, a: &(LocalId, u32, u32), b: &(LocalId, u32, u32)) bool {
-    let x = arena.slice(a.1 as usize, (a.1 + a.2) as usize) ?? &[]
-    let y = arena.slice(b.1 as usize, (b.1 + b.2) as usize) ?? &[]
-    compare_steps(x, y) == .Equal
-}
-
-fn compare_steps(x: []Step, y: []Step) Order {
-    for index in 0..x.len.min(y.len) {
-        let a = *(x.get(index) ?? return .Equal)
-        let b = *(y.get(index) ?? return .Equal)
-        if a.less(b) { return .Less }
-        if b.less(a) { return .Greater }
-    }
-    order_of(x.len as u64, y.len as u64)
-}
-
-fn order_of(a: u64, b: u64) Order {
-    if a < b { return .Less }
-    if a > b { return .Greater }
-    Order.Equal
-}
-
-fn is_prefix(shorter: []Step, longer: []Step) bool {
-    if shorter.len > longer.len { return false }
-    compare_steps(shorter, longer.slice(0, shorter.len) ?? &[]) == .Equal
-}
-
 /// The projection a step of a summary or term stands for; `None` for `Len`.
 pub fn projection_of(step: Step) ?Projection {
     match step {
@@ -1524,18 +1380,4 @@ pub fn summary_of(comptime C: Callees, callees: &C, call: &Call) RangeSummary {
         if callees.summary(f) is Some(found) { return found }
     }
     RangeSummary.unknown()
-}
-
-test "copies between a place and one of its fields stop growing the keys at the path length" (
-    alloc: Allocator,
-) {
-    var keys = Keys.init(alloc)
-    defer keys.deinit()
-    let local = LocalId.MIN
-    keys.add(local, &[])?
-    for _ in 0..40 {
-        keys.mirror(local, &[Step.Field(0)], local, &[])?
-        keys.mirror(local, &[], local, &[Step.Field(0)])?
-    }
-    testing.expect(keys.entries.len() <= 2 * PATH_STEPS + 2)?
 }
