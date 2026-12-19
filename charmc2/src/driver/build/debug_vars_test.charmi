@@ -1,10 +1,13 @@
 // driver.build.debug_vars_test: the variables and types of a program built with `-g`, read by a
-// debugger.
+// debugger, for each back end (`debug_test.BACKENDS`).  The skips are named: a missing C library,
+// debugger or tracing permission says so in the test's outcome.
 //
 // Exports: nothing; the module is its tests.
 
+import driver.build.debug_test.BACKENDS
 import driver.build.debug_test.NO_LIBC
 import driver.build.debug_test.build_source
+import driver.build.debug_test.expect_program_unit_verified
 import driver.build.debug_test.run_on_exe
 import std.fs.TempDir
 import std.mem
@@ -24,12 +27,19 @@ fn cannot_trace(output: &Output) bool {
         has(output.stdout.as_slice(), "process launch failed")
 }
 
-test "gdb shows the arguments, a field and the callers' locals of a native -g build" (
+test "gdb shows the arguments, a field and the callers' locals of a -g build by either back end" (
     env: &Env,
     dir: TempDir,
 ) {
-    if not build_source(env, &dir, PROGRAM, true)? { return testing.skip(NO_LIBC) }
-    let output = run_on_exe(env, &dir, "gdb", &[
+    for backend in BACKENDS {
+        if not build_source(env, &dir, PROGRAM, true, backend)? { return testing.skip(NO_LIBC) }
+        gdb_reads_variables(env, &dir)?
+    }
+}
+
+// gdb stopped in `deepest` reads its arguments, a field, the frames and a caller's local.
+fn gdb_reads_variables(env: &Env, dir: &TempDir) !void {
+    let output = run_on_exe(env, dir, "gdb", &[
         "--batch",
         "-ex",
         "break deepest",
@@ -58,12 +68,19 @@ test "gdb shows the arguments, a field and the callers' locals of a native -g bu
         testing.expect(has(text, frame))?
     }
     // Two frames up, `outer` holds `origin`.
-    testing.expect(has(text, "origin = {x = 3, y = 4}"))?
+    testing.expect(has(text, "origin = {x = 3, y = 4}"))
 }
 
-test "lldb shows the variables of a native -g build" (env: &Env, dir: TempDir) {
-    if not build_source(env, &dir, PROGRAM, true)? { return testing.skip(NO_LIBC) }
-    let output = run_on_exe(env, &dir, "lldb", &[
+test "lldb shows the variables of a -g build by either back end" (env: &Env, dir: TempDir) {
+    for backend in BACKENDS {
+        if not build_source(env, &dir, PROGRAM, true, backend)? { return testing.skip(NO_LIBC) }
+        lldb_reads_variables(env, &dir)?
+    }
+}
+
+// lldb stopped in `deepest` reads its arguments and the frames.
+fn lldb_reads_variables(env: &Env, dir: &TempDir) !void {
+    let output = run_on_exe(env, dir, "lldb", &[
         "-b",
         "-o",
         "breakpoint set -n deepest",
@@ -80,4 +97,45 @@ test "lldb shows the variables of a native -g build" (env: &Env, dir: TempDir) {
     testing.expect(has(text, "(Point) p = (x = 3, y = 4)") or has(text, "x = 3"))?
     testing.expect(has(text, "k = 5"))?
     for frame in ["deepest", "middle", "outer", "main"] { testing.expect(has(text, frame))? }
+    Ok()
+}
+
+// An array, a slice of it and an option, read where they are all set.
+const COLLECTIONS: []u8 =
+    "fn last(items: []i32, extra: ?i32) i32 {\n    let n = items.len\n    let v = *(items.get(1) ?? &0)\n    v\n}\n\nfn hold() i32 {\n    let numbers = [10, 20, 30]\n    let found: ?i32 = Some(7)\n    last(numbers.slice(0, 3) ?? &[], found)\n}\n\npub fn main() i32 {\n    hold()\n}\n"
+
+test "an array, a slice element and an option are read by gdb, and the types verify, on both back ends" (
+    env: &Env,
+    dir: TempDir,
+) {
+    for backend in BACKENDS {
+        if not build_source(env, &dir, COLLECTIONS, true, backend)? { return testing.skip(NO_LIBC) }
+        let verified = run_on_exe(env, &dir, "llvm-dwarfdump", &["--verify"])?
+        defer verified.deinit()
+        expect_program_unit_verified(verified.stdout.as_slice())?
+        let output = run_on_exe(env, &dir, "gdb", &[
+            "--batch",
+            "-ex",
+            "break last",
+            "-ex",
+            "run",
+            "-ex",
+            "print items.ptr[1]",
+            "-ex",
+            "print items.len",
+            "-ex",
+            "up",
+            "-ex",
+            "print numbers",
+            "-ex",
+            "print found",
+        ])?
+        defer output.deinit()
+        if cannot_trace(&output) { return testing.skip("gdb may not trace processes here") }
+        let text = output.stdout.as_slice()
+        testing.expect(has(text, "$1 = 20"))?
+        testing.expect(has(text, "$2 = 3"))?
+        testing.expect(has(text, "{10, 20, 30}"))?
+        testing.expect(has(text, "Some = 7"))?
+    }
 }
