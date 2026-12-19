@@ -230,8 +230,14 @@ const ArenaState = struct {
     next_size: usize,
 }
 
+/// A point in an arena's life (`Arena.mark`): `Arena.rewind` frees what was
+/// allocated after it.
+pub const ArenaMark = struct {
+    state: ArenaState,
+}
+
 /// A bump allocator over a backing allocator: memory comes back all at once
-/// at `reset` or `deinit`.  Linear: it owns its chunks.
+/// at `reset` or `deinit`, or back to a `mark` at `rewind`.  Linear: it owns its chunks.
 pub const Arena = @satisfies(mem.RawAllocator) linear struct {
     state: *mut ArenaState,
     backing: Allocator,
@@ -419,6 +425,33 @@ pub const Arena = @satisfies(mem.RawAllocator) linear struct {
             (*st).cur = a +% new_size
             (*st).used = ((*st).used -% old_size) +% new_size
             true
+        }
+    }
+
+    /// Where the arena is now, for `rewind`.
+    pub fn mark(self: &Arena) ArenaMark {
+        // SAFETY: the state lives as long as the arena.
+        ArenaMark { state: unsafe { *self.state } }
+    }
+
+    /// Frees every block allocated after `at`, a mark of this arena taken
+    /// since its last `reset`: the chunks made after it go back to the
+    /// backing, and the next allocation reuses the room its chunk had.
+    /// Marks are rewound last-taken first; blocks allocated before `at` stay.
+    // SAFETY: no block allocated after `at` is used again (the borrow checker
+    // cannot see it: an `Allocator` of the arena may still be live).
+    pub unsafe fn rewind(self: &Arena, at: ArenaMark) void {
+        let st = self.state
+        // SAFETY: the state and the chunk list belong to this arena; the
+        // chunks pushed after the mark hold only blocks the caller gave up.
+        unsafe {
+            var c = (*st).chunks
+            while c != 0 and c != at.state.chunks {
+                let next = load(c)
+                self.backing.free_bytes(ptr_at(c), load(c +% 8), 16)
+                c = next
+            }
+            *st = at.state
         }
     }
 }
@@ -928,6 +961,30 @@ test "arena: many allocations across chunks, reset, last-allocation free and res
     ar.deinit()
     testing.expect(ok)?
     testing.expect(used == 240000 and after == 0)?
+}
+
+test "arena: rewind frees what came after the mark and keeps what came before" {
+    var ar = Arena.init(page())?
+    let ok = match rewound(&ar) { Ok(b) => b, Err(_) => false }
+    ar.deinit()
+    testing.expect(ok)?
+}
+
+fn rewound(ar: &Arena) AllocError!bool {
+    let a = ar.allocator()
+    let kept = a.alloc(u64, 4)?
+    // SAFETY: `kept` is a fresh block of four `u64`s.
+    unsafe { kept.write(7) }
+    let at = ar.mark()
+    for _ in 0u32..10000 { _ = a.alloc(u64, 3)? }
+    let grown = ar.used()
+    // SAFETY: nothing allocated after the mark is used again.
+    unsafe { ar.rewind(at) }
+    let back = ar.used()
+    _ = a.alloc(u64, 1)?
+    // SAFETY: `kept` was allocated before the mark, so the rewind kept it.
+    let still = unsafe { *kept }
+    Ok(grown == 240032 and back == 32 and still == 7 and ar.used() == 40)
 }
 
 fn arena_work(ar: &Arena) AllocError!bool {
