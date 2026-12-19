@@ -1,0 +1,89 @@
+// sema.wire.captures_test: the captures of a type function's member are found once per member.
+//
+// Exports: nothing; this module holds tests.
+//
+// Finding them walks the function and the type body around the member; every instance of the
+// member asks for them, so they are the query `member_captures`.  The work is counted, not timed:
+// the query's keys are the members asked about, however many callers and instances there are.
+
+import base.stop.Stop
+import sema.decl.fixtures_test.split
+import sema.queries.checked.Checked
+import sema.queries.host.Host
+import sema.queries.kit_test.with_session_files
+import sema.query.db.Db
+import sema.query.engine.Engine
+import sema.tyexpr.captures.MemberCaptures
+import sema.wire.fixtures_test.provide_wire_test
+import std.testing
+
+// A type function whose body captures the local `WIDTH`.
+const PRELUDE: []u8 =
+    "fn Box(comptime T: type) type {\n    const WIDTH: usize = 4\n    struct {\n        value: T,\n        fn size() usize { WIDTH }\n    }\n}\n"
+// The arguments of the instances of `Box` that `caller` makes, one per call in turn.
+const ARGUMENTS: [4][]u8 = ["u8", "u16", "u32", "u64"]
+
+// The function that makes the instances.
+const CALLER_PATH: []u8 = "app.main::caller"
+
+// The largest key number the test looks at: far above the members of `PRELUDE`.
+const KEYS_SEEN: u32 = 64
+
+/// What the session asked of `member_captures`: how many members, and the most captures one has.
+const Asked = struct { members: usize, most: usize }
+
+// Checks a function `caller` that makes `calls` calls of `size`, of up to four instances of `Box`.
+fn asked(alloc: Allocator, calls: usize) Stop!Asked {
+    defer var text = List(u8).init(alloc)
+    text.extend_from_slice(PRELUDE)?
+    text.extend_from_slice("fn caller() usize {\n    0")?
+    for i in 0..calls {
+        text.extend_from_slice(" + Box(")?
+        text.extend_from_slice(ARGUMENTS[i % ARGUMENTS.len])?
+        text.extend_from_slice(").size()")?
+    }
+    text.extend_from_slice("\n}\n")?
+    defer var sources = split(alloc, text.as_slice())?
+    var seen = Asked { members: 0, most: 0 }
+    let seen_ref = &mut seen
+    with_session_files(
+        usize,
+        alloc,
+        sources.as_slice(),
+        fn (engine) Stop!void { provide_wire_test(engine) },
+        fn (db) Stop!usize { check_caller(db) },
+        fn |seen_ref| (engine, _files, _) Stop!void {
+            *seen_ref = members_asked(engine)
+            Ok()
+        },
+    )?
+    Ok(seen)
+}
+
+// Checks the function `caller` (of the module `split` names when the text names none).
+fn check_caller(db: &Db(Host)) Stop!usize {
+    let host = db.host()
+    let caller = host.decls.parse_path(CALLER_PATH, host.symbols)? ?? return Err(.Bug)
+    _ = db.get(Checked, .Decl(caller))?
+    Ok(0)
+}
+
+fn members_asked(engine: &Engine(Host)) Asked {
+    var seen = Asked { members: 0, most: 0 }
+    for number in 0..KEYS_SEEN {
+        let Some(key) = engine.key_of(MemberCaptures, number) else { continue }
+        seen.members += 1
+        if engine.cached(MemberCaptures, key) is Some(found) and found.len > seen.most {
+            seen.most = found.len
+        }
+    }
+    seen
+}
+
+test "a member's captures are found once, however many calls and instances ask" (alloc: Allocator) {
+    let one = asked(alloc, 1)?
+    let many = asked(alloc, 12)?
+    testing.expect_eq(1usize, one.most)?
+    testing.expect(one.members > 0)?
+    testing.expect_eq(one.members, many.members)?
+}
