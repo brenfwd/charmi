@@ -620,11 +620,13 @@ pub const Module = linear struct {
     // Globals.
 
     /// The global named `name`, made with `kind` (a declaration) when the module has none.  A
-    /// name is one symbol: asking for a function as a variable or the other way round, or for a
-    /// function with another type, is the compiler's bug (an intrinsic's declaration of one type
-    /// called with another is what LLVM's verifier refuses).  A variable's value type may differ:
-    /// a reference to a variable is a `ptr`, and its definition's type replaces a declaration's
-    /// (`backend.llvm.ir.absorb`).
+    /// name is one symbol: asking for a function as a variable or the other way round is the
+    /// compiler's bug.  A function's type may differ, as a call names its own function type: two
+    /// `extern "c"` declarations of one C symbol (spec 7.2) may give it Charmi types the C
+    /// convention passes alike (`usize` and `?*mut u8`), and a definition's type replaces a
+    /// declaration's (`backend.llvm.lower.func`, `backend.llvm.ir.absorb`).  An intrinsic of LLVM
+    /// is the exception: its declaration of one type called with another is what LLVM's verifier
+    /// refuses.  A variable's value type may differ too: a reference to a variable is a `ptr`.
     pub fn global(self: &mut Module, ctx: &Ctx, name: []u8, kind: GlobalKind) Stop!GlobalId {
         let raw = self.names.intern(ctx, name)?
         let g = id_of(GlobalId, raw)
@@ -633,11 +635,11 @@ pub const Module = linear struct {
             return Ok(g)
         }
         let same = match (self.global_info(ctx, g)?.kind, kind) {
-            (.Function(had), .Function(asked)) => had == asked,
+            (.Function(had), .Function(asked)) => had == asked or not is_intrinsic_name(name),
             (.Variable(_), .Variable(_)) => true,
             (.Function(_), .Variable(_)) | (.Variable(_), .Function(_)) => false,
         }
-        if not same { return Err(ctx.bug("llvm ir: a global asked for with another kind or type")) }
+        if not same { return Err(other_kind(ctx, name)?) }
         Ok(g)
     }
 
@@ -748,18 +750,49 @@ fn push_attr(words: &mut List(u32), a: Attr) Stop!void {
 fn same_name_other_kinds(ctx: &Ctx, m: &mut Module) Stop!(bool, bool, bool) {
     let i32 = m.int(ctx, 32)?
     let i64 = m.int(ctx, 64)?
+    let ptr = m.ptr(ctx)?
     let narrow = m.function(ctx, i32, &[i32], false)?
     let wide = m.function(ctx, i64, &[i64], false)?
+    let by_word = m.function(ctx, i32, &[i64], false)?
+    let by_pointer = m.function(ctx, i32, &[ptr], false)?
     let first = m.global(ctx, "f", .Function(narrow))?
     let again = m.global(ctx, "f", .Function(narrow))?
-    let retyped = m.global(ctx, "f", .Function(wide))
+    // One C symbol declared twice, with a word and with a pointer: one global, its first type.
+    let c_word = m.global(ctx, "c", .Function(by_word))?
+    let c_pointer = m.global(ctx, "c", .Function(by_pointer))?
+    let kept = m.global_info(ctx, c_word)?.kind == GlobalKind.Function(by_word)
+    _ = m.global(ctx, "llvm.f", .Function(narrow))?
+    let retyped = m.global(ctx, "llvm.f", .Function(wide))
     let variable = m.global(ctx, "f", .Variable(i32))
     let declared = m.global(ctx, "v", .Variable(i32))?
     let defined = m.global(ctx, "v", .Variable(i64))?
-    Ok((first == again and declared == defined, retyped is Err(.Bug), variable is Err(.Bug)))
+    Ok(
+        (
+            first == again and declared == defined and c_word == c_pointer and kept,
+            retyped is Err(.Bug),
+            variable is Err(.Bug),
+        ),
+    )
 }
 
-test "a global's name asked for with another kind or function type is the compiler's bug" (
+// Whether `name` is an intrinsic of LLVM (`llvm.memcpy.p0.p0.i64`).
+fn is_intrinsic_name(name: []u8) bool {
+    (name.slice(0, INTRINSIC_PREFIX.len) ?? return false) == INTRINSIC_PREFIX
+}
+
+const INTRINSIC_PREFIX: []u8 = "llvm."
+
+// The bug of a global asked for as another kind or type, naming it.
+fn other_kind(ctx: &Ctx, name: []u8) Stop!Stop {
+    defer var text = List(u8).init(ctx.alloc())
+    text.extend_from_slice(OTHER_KIND)?
+    text.extend_from_slice(name)?
+    Ok(ctx.bug_kept(ctx.symbols.intern(text.as_slice())?))
+}
+
+const OTHER_KIND: []u8 = "llvm ir: a global asked for with another kind or type: "
+
+test "a global asked for as another kind, or an intrinsic with another type, is the compiler's bug" (
     alloc: Allocator,
 ) {
     defer var kit = Kit.init(alloc)?
@@ -770,20 +803,27 @@ test "a global's name asked for with another kind or function type is the compil
     let reason = ctx.finish() ?? return Err(testing.fail("no bug was recorded"))
     let (stands, retyped, variable) = got?
     testing.expect(stands and retyped and variable)?
-    testing.expect_eq([]u8, "llvm ir: a global asked for with another kind or type", reason.what)?
+    testing.expect_eq(
+        []u8,
+        "llvm ir: a global asked for with another kind or type: llvm.f",
+        reason.what,
+    )?
 }
 
 // The type and constant tables refuse an id from beyond their end (another module's).
+const BEYOND: u32 = 100
+const BYTE_BITS: u32 = 8
+
 fn foreign_ids(ctx: &Ctx, m: &mut Module) Stop!(bool, bool, bool) {
-    let i8 = m.int(ctx, 8)?
+    let i8 = m.int(ctx, BYTE_BITS)?
     let k = m.const_int(ctx, i8, 1)?
-    let far_ty = id_of(Ty, i8.raw() + 100)
-    let far_const = id_of(ConstId, k.raw() + 100)
+    let far_ty = id_of(Ty, i8.raw() + BEYOND)
+    let far_const = id_of(ConstId, k.raw() + BEYOND)
     Ok(
         (
             m.type_view(ctx, far_ty) is Err(.Bug),
             m.const_view(ctx, far_const) is Err(.Bug),
-            m.global_info(ctx, id_of(GlobalId, 7)) is Err(.Bug),
+            m.global_info(ctx, id_of(GlobalId, BEYOND)) is Err(.Bug),
         ),
     )
 }

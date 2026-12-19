@@ -345,8 +345,20 @@ pub const Builder = linear struct {
         self.emit(ctx, .Cmp, ty, &[a, b], &[], (pred as u8, 0, 0, 0))
     }
 
-    /// `op a to ty`.
-    pub fn cast(self: &mut Builder, ctx: &Ctx, op: CastOp, a: Value, ty: Ty) Stop!Value {
+    /// `op a to ty`.  A conversion LLVM refuses (a `zext` to a narrower type, a `bitcast` that
+    /// changes the size) is the compiler's bug: LLVM's bitcode reader would stop the process on it.
+    pub fn cast(
+        self: &mut Builder,
+        ctx: &Ctx,
+        m: &mut Module,
+        op: CastOp,
+        a: Value,
+        ty: Ty,
+    ) Stop!Value {
+        let from = self.type_of(ctx, m, a)?
+        if not cast_is_valid(ctx, m, op, from, ty)? {
+            return Err(ctx.bug("llvm ir: a conversion between types it does not convert"))
+        }
         self.emit(ctx, .Cast, ty, &[a], &[], (op as u8, 0, 0, 0))
     }
 
@@ -602,4 +614,64 @@ fn log2(x: u32) u8 {
         n += 1
     }
     n
+}
+
+// What a conversion sees of a type: the class of its scalar (of its lanes, for a vector), the
+// scalar's bits, and the lanes (1 for a scalar).
+const Scalar = enum { Int, Float, Pointer, Other }
+
+const Shape = struct {
+    scalar: Scalar,
+    bits: u64,
+    lanes: u32,
+}
+
+const POINTER_BITS: u64 = 64
+const FLOAT_BITS: u64 = 32
+const DOUBLE_BITS: u64 = 64
+
+fn shape_of(ctx: &Ctx, m: &Module, t: Ty) Stop!Shape {
+    let (lanes, scalar) = match m.type_view(ctx, t)? {
+        .Vector(n, elem) => (n, elem),
+        _ => (1u32, t),
+    }
+    let (class, bits) = match m.type_view(ctx, scalar)? {
+        .Int(b) => (Scalar.Int, b as u64),
+        .Float => (Scalar.Float, FLOAT_BITS),
+        .Double => (Scalar.Float, DOUBLE_BITS),
+        .Ptr => (Scalar.Pointer, POINTER_BITS),
+        _ => (Scalar.Other, 0u64),
+    }
+    Ok(Shape { scalar: class, bits, lanes })
+}
+
+// Whether LLVM converts `from` to `to` with `op` (its `CastInst::castIsValid`): the integer and
+// float conversions change the width in their direction, lane for lane; `bitcast` keeps the size
+// and never mixes pointers with other types.
+fn cast_is_valid(ctx: &Ctx, m: &Module, op: CastOp, from: Ty, to: Ty) Stop!bool {
+    let a = shape_of(ctx, m, from)?
+    let b = shape_of(ctx, m, to)?
+    if op == .BitCast {
+        let pointers = (a.scalar == .Pointer) == (b.scalar == .Pointer)
+        return Ok(
+            pointers and
+                a.scalar != .Other and
+                b.scalar != .Other and
+                a.bits * a.lanes as u64 == b.bits * b.lanes as u64,
+        )
+    }
+    if a.lanes != b.lanes { return Ok(false) }
+    Ok(
+        match op {
+            .Trunc => a.scalar == .Int and b.scalar == .Int and a.bits > b.bits,
+            .ZExt | .SExt => a.scalar == .Int and b.scalar == .Int and a.bits < b.bits,
+            .FpTrunc => a.scalar == .Float and b.scalar == .Float and a.bits > b.bits,
+            .FpExt => a.scalar == .Float and b.scalar == .Float and a.bits < b.bits,
+            .FpToUi | .FpToSi => a.scalar == .Float and b.scalar == .Int,
+            .UiToFp | .SiToFp => a.scalar == .Int and b.scalar == .Float,
+            .PtrToInt => a.scalar == .Pointer and b.scalar == .Int,
+            .IntToPtr => a.scalar == .Int and b.scalar == .Pointer,
+            .BitCast => false,
+        },
+    )
 }
