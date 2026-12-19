@@ -40,8 +40,10 @@
 // (`assign`); `AssignOp` is `p = op copy p, v`, `v` first; `Defer` arms its call in the scope
 // (`sema.lower.exit`).
 
+import base.stop.Stop
 import cir.ids.LocalId
 import cir.ids.PlaceId
+import cir.ids.SpanId
 import cir.inst.Aggregate as CirAggregate
 import cir.inst.Assign
 import cir.inst.Binary
@@ -70,6 +72,7 @@ import sema.lower.order.Naming
 import sema.lower.pattern
 import sema.lower.scope.Entry
 import sema.lower.scope.Pending
+import sema.lower.walk
 import sema.tt.ids.LocalId as TtLocal
 import sema.tt.ids.NodeId
 import sema.tt.node.Assign as TtAssign
@@ -82,6 +85,7 @@ import sema.tt.node.Load
 import sema.tt.node.SliceOf
 import sema.tt.node.WHOLE_PAYLOAD
 import types.key.PointerValue
+import types.key.TypeId
 import types.key.USIZE
 import types.key.VOID
 import types.key.ValueId
@@ -125,16 +129,32 @@ pub fn operand(l: &mut Lowerer, n: NodeId) Deep!Operand {
         .Const(c) => Ok(.Const(c.value)),
         .InComptime => Ok(.Const(l.bool_value(l.in_comptime)?)),
         .Load(ld) => {
+            // A vector lane is no place: `load` reads it into a temporary.
+            if is_lane(l, ld.place) { return temp_operand(l, n) }
             let at = place(l, ld.place)?
             Ok(if ld.mode == .Copy { Operand.Copy(at) } else { Operand.Move(at) })
         },
-        _ => {
-            let ty = l.tree.ty(n)
-            let at = l.temp_place(ty)?
-            value_into(l, n, .Place(at))?
-            Ok(l.read(at, ty)?)
-        },
+        _ => temp_operand(l, n),
     }
+}
+
+// Value node `n` written into a new temporary, read as an operand.
+fn temp_operand(l: &mut Lowerer, n: NodeId) Deep!Operand {
+    let ty = l.tree.ty(n)
+    let at = l.temp_place(ty)?
+    value_into(l, n, .Place(at))?
+    Ok(l.read(at, ty)?)
+}
+
+// Whether the place node `n` is a lane of a vector, `v[i]` (3.6): read by `VecLane`, written by
+// `VecWithLane`, never projected.
+fn is_lane(l: &Lowerer, n: NodeId) bool { vector_lane(l, n) is Some(_) }
+
+// The index of the place node `n` and the vector's lane type when `n` is a lane of a vector.
+fn vector_lane(l: &Lowerer, n: NodeId) ?(Index, TypeId) {
+    let .Index(idx) = l.tree.node(n) else { return None }
+    let .Vector(vec) = l.types.key(l.tree.ty(idx.base)) else { return None }
+    Some((idx, vec.of))
 }
 
 /// Lowers value node `n` into `dst`.
@@ -280,7 +300,8 @@ fn borrow(l: &mut Lowerer, n: NodeId, bw: Borrow, dst: Dst) Deep!void {
 }
 
 fn slice(l: &mut Lowerer, n: NodeId, s: SliceOf, dst: Dst) Deep!void {
-    let of = place(l, s.place)?
+    let bounds = [s.lo ?? s.place, s.hi ?? s.place]
+    let of = settled(l, s.place, place(l, s.place)?, bounds[..])?
     let lo = if s.lo is Some(lo) { Some(operand(l, lo)?) } else { None }
     var hi = if s.hi is Some(hi) { Some(operand(l, hi)?) } else { None }
     if s.inclusive and s.hi is Some(last) and hi is Some(written) {
@@ -302,9 +323,10 @@ fn let_local(l: &mut Lowerer, v: Let) Deep!void {
     _ = l.push(.StorageLive(local), None)?
     l.scopes.declare(Entry.Local(local))?
     let at = l.place_of(local)?
-    l.in_let += 1
+    let outer = l.let_scope
+    l.let_scope = Some(l.scopes.depth() - 1)
     let lowered = value_into(l, v.init, .Place(at))
-    l.in_let -= 1
+    l.let_scope = outer
     lowered
 }
 
@@ -320,6 +342,10 @@ fn binary(l: &mut Lowerer, n: NodeId, v: TtBinary, dst: Dst) Deep!void {
     let (lt, rt) = (l.tree.ty(v.lhs), l.tree.ty(v.rhs))
     if (v.op == .Eq or v.op == .Ne) and equality.element_of(l, lt) is Some(_) {
         return equality.sequence_equal(l, n, v.op, (lhs, rhs), (lt, rt), d)
+    }
+    let ordering = v.op == .Lt or v.op == .Le or v.op == .Gt or v.op == .Ge
+    if ordering and equality.element_of(l, lt) is Some(_) {
+        return equality.sequence_order(l, n, v.op, (lhs, rhs), (lt, rt), d)
     }
     if (v.op == .Eq or v.op == .Ne) and lt == rt and equality.is_structural(l, lt)? {
         return equality.structural_equal(l, n, v.op, (lhs, rhs), lt, d)
@@ -337,13 +363,9 @@ fn binary(l: &mut Lowerer, n: NodeId, v: TtBinary, dst: Dst) Deep!void {
 // write could read the target (`ok = true and ok`, a `defer` at the block's end, a reference to
 // it): such a value goes into a temporary, moved into the place afterwards.
 fn assign(l: &mut Lowerer, n: NodeId, v: TtAssign) Deep!void {
-    if l.tree.node(v.place) is .Index(idx) and l.types.key(l.tree.ty(idx.base)) is .Vector(_) {
-        let rhs = operand(l, v.value)?
-        let base = place(l, idx.base)?
-        let i = operand(l, idx.index)?
-        let args = l.keep_operands(&[.Copy(base), i, rhs])?
-        _ = l.push(.Intrinsic(Intrinsic { dst: Some(base), op: .VecWithLane, args }), l.span(n)?)?
-        return Ok()
+    if vector_lane(l, v.place) is Some((idx, _)) {
+        let (rhs, base, i) = lane_target(l, v.value, idx)?
+        return write_lane(l, base, i, rhs, l.span(n)?)
     }
     if lazy_place(l, v.place) and writes_once(l, v.value) {
         let at = place(l, v.place)?
@@ -402,12 +424,42 @@ fn writes_once(l: &Lowerer, n: NodeId) bool {
 // `place op= value`: as `place = place op value`, with the value running first.  When the place
 // computes something (an index), a value that is a read is taken before that runs.
 fn assign_op(l: &mut Lowerer, n: NodeId, v: AssignOp) Deep!void {
+    if vector_lane(l, v.place) is Some((idx, lane)) { return lane_op(l, n, v, idx, lane) }
     let lazy = lazy_place(l, v.place)
     let rhs = if lazy { operand(l, v.value)? } else { order.taken(l, v.value)? }
     let at = place(l, v.place)?
     let span = l.span(n)?
     let id = l.push(.Binary(Binary { dst: at, op: v.op, lhs: .Copy(at), rhs }), span)?
     Ok(l.operand_span(id, 1, v.value)?)
+}
+
+// `v[i] op= value` on a vector: a lane has no place (3.6), so the lane is read, combined and
+// written back (`VecLane`, the operation, `VecWithLane`), the value running first as in `assign`.
+fn lane_op(l: &mut Lowerer, n: NodeId, v: AssignOp, idx: Index, lane: TypeId) Deep!void {
+    let (rhs, base, i) = lane_target(l, v.value, idx)?
+    let span = l.span(n)?
+    let old = l.temp_place(lane)?
+    let read = l.keep_operands(&[.Copy(base), i])?
+    _ = l.push(.Intrinsic(Intrinsic { dst: Some(old), op: .VecLane, args: read }), span)?
+    let id = l.push(.Binary(Binary { dst: old, op: v.op, lhs: .Copy(old), rhs }), span)?
+    l.operand_span(id, 1, v.value)?
+    write_lane(l, base, i, .Copy(old), span)
+}
+
+// The operands of a write to the vector lane `idx`: `value`, then the vector's place and the lane
+// index, in the order `assign` runs them.
+fn lane_target(l: &mut Lowerer, value: NodeId, idx: Index) Deep!(Operand, PlaceId, Operand) {
+    let rhs = operand(l, value)?
+    let base = place(l, idx.base)?
+    let i = operand(l, idx.index)?
+    Ok((rhs, base, i))
+}
+
+// `base = base` with lane `i` replaced by `new` (`VecWithLane`).
+fn write_lane(l: &mut Lowerer, base: PlaceId, i: Operand, new: Operand, span: ?SpanId) Deep!void {
+    let args = l.keep_operands(&[.Copy(base), i, new])?
+    _ = l.push(.Intrinsic(Intrinsic { dst: Some(base), op: .VecWithLane, args }), span)?
+    Ok()
 }
 
 // Capture `index` of the running closure: a field of the closure, through the reference the
@@ -439,8 +491,29 @@ fn index_place(l: &mut Lowerer, i: Index) Deep!PlaceId {
             return Ok(l.project(base, .ConstIndex(value.bits.truncate(u32)))?)
         }
     }
+    let held = settled(l, i.base, base, &[i.index])?
     let local = index_local(l, i.index)?
-    Ok(l.project(base, .Index(local))?)
+    Ok(l.project(held, .Index(local))?)
+}
+
+// The place of the slice `base` names (at `of`), read where it stands when `after` (the index or
+// the bounds, which run before the slice is read) changes its local: `s[{ s = &mut big; 0 }]`
+// indexes the slice `s` held when the indexing started, as the operands of a call run left to
+// right (`sema.lower.order`).  An array is indexed where it lives, whatever the index did.
+fn settled(l: &mut Lowerer, base: NodeId, of: PlaceId, after: []NodeId) Deep!PlaceId {
+    if not (l.types.key(l.tree.ty(base)) is .Slice(_)) { return Ok(of) }
+    let Some(root) = walk.root_local(l.tree, base) else { return Ok(of) }
+    defer var stack = List(NodeId).init(l.ctx.alloc())
+    var changes: u64 = 0
+    for n in after {
+        if n == base { continue }
+        let (_, changed) = walk.touches(l.tree, n, &mut stack)?
+        changes |= changed
+    }
+    if changes & walk.bit(root) == 0 { return Ok(of) }
+    let held = l.temp_place(l.tree.ty(base))?
+    _ = l.push(.Assign(Assign { dst: held, src: .Copy(of) }), l.span(base)?)?
+    Ok(held)
 }
 
 // `a ** N`, `a: [k]T`: CIR repeats one element (`d = [x] ** N`).  A one-element array literal
@@ -507,12 +580,27 @@ pub fn index_local(l: &mut Lowerer, index: NodeId) Deep!LocalId {
     Ok(local)
 }
 
-// `Temp`: the value given storage until the end of its statement, or of its block when it is
-// part of a `let`'s initializer.
+/// Where the temporary `local` made now ends: with the `let` being initialized, in the scope of
+/// its name (a `let` directly in a block whose value is used hands it on, `carried`, to where
+/// that block stands); else with the statement.
+pub fn keep_temp(l: &mut Lowerer, local: LocalId) Stop!void {
+    match l.let_scope {
+        None => l.temps.push(local)?,
+        Some(scope) => if l.carry_scope == Some(scope) {
+            l.carried.push(local)?
+        } else {
+            l.scopes.declare_in(scope, Entry.Local(local))?
+        },
+    }
+    Ok()
+}
+
+// `Temp`: the value given storage until the end of its statement, or as long as the name of the
+// `let` whose initializer it is part of.
 fn temp_place(l: &mut Lowerer, n: NodeId, value: NodeId) Deep!PlaceId {
     let local = l.fresh_local(l.tree.ty(n), l.span(n)?)?
     _ = l.push(.StorageLive(local), None)?
-    if l.in_let > 0 { l.scopes.declare(Entry.Local(local))? } else { l.temps.push(local)? }
+    keep_temp(l, local)?
     let at = l.place_of(local)?
     value_into(l, value, .Place(at))?
     Ok(at)

@@ -15,21 +15,22 @@
 import base.stop.Stop
 import base.sym.Sym
 import diag.diagnostic.formatted_message
-import sema.body.access.use_site
 import sema.builtin.meta_types.TypeKind
 import sema.consteval.frozen.freeze_text
+import sema.consteval.reflect.field_offset
 import sema.ctx.cx.Cx
 import sema.iface.satisfy.instance_type
 import sema.queries.key.DeclKey
 import sema.queries.key.TypeKey as QueryType
-import sema.queries.layout_of.LayoutOf
 import sema.queries.signature.Param
 import sema.queries.signature.Signature
 import sema.queries.type_of_decl.MemberRow
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.resolve.lookup.prelude_decl
+import sema.resolve.visible.UseSite
 import sema.resolve.visible.field_visible
 import sema.resolve.visible.module_of
+import sema.resolve.visible.visible
 import sema.tyexpr.declared.declared_type
 import types.facts.Case
 import types.key.AggregateValue
@@ -42,8 +43,6 @@ import types.key.U8
 import types.key.USIZE
 import types.key.VOID
 import types.key.ValueId
-import types.layout.Parts
-import types.layout.Sized
 
 /// A frozen value and its type.
 pub const Typed = struct {
@@ -158,7 +157,7 @@ fn finish_rows(@noescape cx: &mut Cx, row_ty: TypeId, rows: &List(ValueId)) Stop
 }
 
 /// `T.fields` of a struct, union or tuple: a `[]Field`; `None` for any other type.
-pub fn fields_of(@noescape cx: &mut Cx, ty: TypeId) Stop!?Typed {
+pub fn fields_of(@noescape cx: &mut Cx, ty: TypeId, site: &UseSite) Stop!?Typed {
     let Some(row_ty) = meta_type(cx, "Field")? else { return Ok(None) }
     defer var rows = List(ValueId).init(cx.scratch())
     if cx.pool().type_key(ty) is .Tuple(parts) {
@@ -177,7 +176,6 @@ pub fn fields_of(@noescape cx: &mut Cx, ty: TypeId) Stop!?Typed {
         .Union(members) => members,
         _ => return Ok(None),
     }
-    let site = use_site(cx)
     let owner = module_of(cx.host(), nominal.decl)
     for (i, field) in fields.enumerate() {
         let name = cx.host().symbols.text(field.name)
@@ -186,7 +184,7 @@ pub fn fields_of(@noescape cx: &mut Cx, ty: TypeId) Stop!?Typed {
         } else {
             (.Private, false, &[])
         }
-        if field_visible(cx.host(), vis, owner, &site) != .Allowed { continue }
+        if field_visible(cx.host(), vis, owner, site) != .Allowed { continue }
         rows.push(field_row(cx, row_ty, ty, name, field.ty, i, is_pub, pnames)?)?
     }
     Ok(Some(slice_of_rows(cx, row_ty, rows.as_slice())?))
@@ -204,7 +202,7 @@ fn field_row(
     pnames: []Sym,
 ) Stop!ValueId {
     let host = cx.host()
-    let offset = offset_of(cx, owner, index)?
+    let offset = field_offset(cx.db(), owner, index)?
     let names = field_param_names(cx, pnames)?
     let parts = [
         freeze_text(host.pool, host.decls, cx.ctx(), name)?,
@@ -247,14 +245,6 @@ fn doc_of(@noescape cx: &mut Cx, owner: TypeId, index: usize) Stop!ValueId {
         ""
     }
     freeze_text(host.pool, host.decls, cx.ctx(), text)
-}
-
-// The offset of field `index` of `owner`: the layout's; 0 for a union's member, and for a type
-// without a layout.
-fn offset_of(@noescape cx: &mut Cx, owner: TypeId, index: usize) Stop!u128 {
-    let Sized.Fits(layout) = *cx.db().get(LayoutOf, QueryType.from(owner))? else { return Ok(0) }
-    let Parts.Fields(placed) = layout.parts else { return Ok(0) }
-    Ok(*(placed.offsets.get(index) ?? &0) as u128)
 }
 
 /// `T.variants` of an enum, error set, option or error union: a `[]Variant`; `None` for any other
@@ -328,18 +318,22 @@ fn is_ensured_nominal(@noescape cx: &mut Cx, ty: TypeId) Stop!bool {
 }
 
 /// `T.decls` of a type: a `[]Decl` of its associated functions and constants, in declaration order;
-/// empty for a type without members.
-pub fn decls_of(@noescape cx: &mut Cx, ty: TypeId) Stop!?Typed {
+/// empty for a type without members; those `site` cannot see are left out (3.2).
+pub fn decls_of(@noescape cx: &mut Cx, ty: TypeId, site: &UseSite) Stop!?Typed {
     let Some(row_ty) = meta_type(cx, "Decl")? else { return Ok(None) }
+    if not is_ensured_nominal(cx, ty)? { return Ok(Some(slice_of_rows(cx, row_ty, &[])?)) }
+    let decl = cx.db().get(TypeOfDecl, QueryType.from(ty))?
     defer var rows = List(ValueId).init(cx.scratch())
-    if is_ensured_nominal(cx, ty)? {
-        let decl = cx.db().get(TypeOfDecl, QueryType.from(ty))?
-        for member in decl.members {
-            if member.derived { continue }
-            rows.push(decl_row(cx, row_ty, ty, &member)?)?
-        }
+    for member in decl.members {
+        if member.derived or not sees_member(cx, &member, site) { continue }
+        rows.push(decl_row(cx, row_ty, ty, &member)?)?
     }
     finish_rows(cx, row_ty, &rows)
+}
+
+// Whether `site` may name the associated item `member` (its visibility in its own module).
+fn sees_member(cx: &Cx, member: &MemberRow, site: &UseSite) bool {
+    visible(cx.host(), member.vis, module_of(cx.host(), member.decl), site) == .Allowed
 }
 
 // One `Decl` row: `name`, `is_fn`, `is_method`, `ty`, `param_names`.
@@ -349,6 +343,7 @@ fn decl_row(@noescape cx: &mut Cx, row_ty: TypeId, owner: TypeId, member: &Membe
     var ty = VOID
     // A constant has no signature to ask for.
     var names = slice_of_rows(cx, text_type(cx)?, &[])?
+    var is_method = false
     if is_fn {
         let sig = cx.db().get(Signature, DeclKey.from(member.decl))?
         // A method of a type function's instance has its `fn` type only per instance.
@@ -358,15 +353,27 @@ fn decl_row(@noescape cx: &mut Cx, row_ty: TypeId, owner: TypeId, member: &Membe
             ty = found
         }
         names = param_names(cx, sig.params)?
+        is_method = member.kind == .Method and takes_self(cx, owner, sig.params)
     }
     let parts = [
         freeze_text(host.pool, host.decls, cx.ctx(), host.symbols.text(member.name))?,
         flag(cx, is_fn)?,
-        flag(cx, member.kind == .Method)?,
+        flag(cx, is_method)?,
         type_const(cx, ty)?,
         names.value,
     ]
     row(cx, row_ty, parts[..])
+}
+
+// Whether the first parameter, `self`, is of the owner's type or a reference to it (3.1): `Self`,
+// `&Self`, `&mut Self`, the type's name or `@This()`.  A type that depends on a compile-time
+// parameter is taken to be one.
+fn takes_self(cx: &Cx, owner: TypeId, params: []Param) bool {
+    let Some(first) = params.get(0) else { return false }
+    let Some(ty) = first.ty else { return true }
+    if ty == owner { return true }
+    if cx.pool().type_key(ty) is .Ref(reference) { return reference.to == owner }
+    false
 }
 
 // The names of a function's parameters as a `[][]u8`; `_` for a parameter without one.

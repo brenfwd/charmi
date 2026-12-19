@@ -35,11 +35,13 @@ import sema.tyexpr.names.field_type
 import sema.tyexpr.names.name_type
 import sema.tyexpr.names.not_a_type_value
 import sema.tyexpr.site.Deep
+import sema.tyexpr.site.LEVELS_PER_SEGMENT
 import sema.tyexpr.site.Leaf
 import sema.tyexpr.site.NESTING
 import sema.tyexpr.site.Out
 import sema.tyexpr.site.Site
 import sema.tyexpr.site.Typed
+import sema.tyexpr.site.WALK_STACK
 import sema.tyexpr.site.flush
 import std.str.fmt
 import syntax.token.Tok
@@ -61,6 +63,8 @@ import types.key.TypeId
 import types.key.TypeKey
 import types.key.VOID
 import types.key.ValueId
+import types.parts.exceeds_parts
+import types.parts.too_large_type
 
 /// The type the expression `node` of `site` stands for; its problems are reported into `out`.
 /// A type written in a run-time body is read by `walk_type`.
@@ -189,9 +193,40 @@ pub const Walk = struct {
         out.report(b.finish())
     }
 
-    /// The type of the expression `node`.
+    /// The type of the expression `node`: here, or on a fresh stack segment once this one holds
+    /// `LEVELS_PER_SEGMENT` levels (as `ctx.cx` continues a deep check), so a type may nest as
+    /// deeply as memory allows.
     @recursive(max_depth = NESTING)
     pub fn ty(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
+        if out.levels >= LEVELS_PER_SEGMENT { return Ok(self.on_fresh_stack(out, node)?) }
+        out.levels += 1
+        let typed = self.read(out, node)
+        out.levels -= 1
+        typed
+    }
+
+    // `ty` on a fresh segment of the job, its count of levels started again.
+    fn on_fresh_stack(self: &Walk, out: &mut Out, node: Node) Stop!Typed {
+        let job = self.db.job()
+        let before = out.levels
+        out.levels = 0
+        let me = self
+        let typed = job.grow_stack_sized(WALK_STACK, Typed, fn |me, out, node| (job) Stop!Typed {
+            _ = job
+            match me.ty(out, node) {
+                Ok(typed) => Ok(typed),
+                Err(.Stop(stop)) => Err(stop),
+                Err(.StackExhausted) => Err(
+                    me.db.ctx().exhausted("a type expression nested too deeply"),
+                ),
+            }
+        })
+        out.levels = before
+        typed
+    }
+
+    // The type of the expression `node`, one level of `ty`.
+    fn read(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
         let syn = self.syn()
         match syn.kind(node) {
             .Name => name_type(self, out, node),
@@ -201,12 +236,12 @@ pub const Walk = struct {
             .Deref | .PtrMut => self.wrap(out, node, .Ptr),
             .Opt => self.wrap(out, node, .Option),
             .SliceType | .ArrayType => self.sequence(out, node),
-            .ErrUnion => self.error_union(out, node),
-            .Tuple => self.tuple(out, node),
-            .FnType => self.fn_type(out, node),
+            .ErrUnion => self.bounded(out, node, self.error_union(out, node)?),
+            .Tuple => self.bounded(out, node, self.tuple(out, node)?),
+            .FnType => self.bounded(out, node, self.fn_type(out, node)?),
             .Dyn => self.dyn_type(out, node),
             .Field => field_type(self, out, node),
-            .Call => call_type(self, out, node),
+            .Call => self.bounded(out, node, call_type(self, out, node)?),
             .BuiltinCall => self.builtin_call(out, node),
             .StructType | .EnumType | .UnionType | .InterfaceType | .Distinct => body_type(
                 self,
@@ -233,6 +268,17 @@ pub const Walk = struct {
             // every other expression is evaluated: it must give a type
             _ => self.evaluated(out, node),
         }
+    }
+
+    // `typed`, or C0002 at `node` when it has more parts than a type may (`types.parts`).  Only
+    // the forms with two or more parts can double, so only they are counted.
+    fn bounded(self: &Walk, out: &mut Out, node: Node, typed: Typed) Deep!Typed {
+        let .Known(ty) = typed else { return Ok(typed) }
+        if ty == ERROR or not exceeds_parts(self.db.host().pool, self.db.ctx().alloc(), ty)? {
+            return Ok(typed)
+        }
+        out.report(too_large_type(self.db.ctx().alloc(), self.pos(node)))
+        Ok(.Known(ERROR))
     }
 
     // The counted length of the array type `node` whose written length is `length`, when that is `_`.

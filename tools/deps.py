@@ -101,6 +101,23 @@ def cache_root(override: str = "") -> str:
     return override or os.environ.get(CACHE_ENV, "") or os.path.join(os.path.expanduser("~"), ".cache", "charmi", "deps")
 
 
+def untrusted_cache(root: str) -> str:
+    """Why the cache directory ``root`` cannot be trusted, or "" when it can (or does not exist yet).  A complete
+    entry is used without hashing its tree again, so a directory another user owns or may write into could hand
+    this one a planted tree: it must be ours and not writable by every user (Go's module cache and Cargo's
+    registry cache make the same assumption of their own directories)."""
+    try:
+        st = os.stat(root)
+    except FileNotFoundError:
+        return ""
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return f"{root} belongs to uid {st.st_uid}, not to this user"
+    # Group-writable is left alone: with per-user groups (umask 002) it is the default.
+    if st.st_mode & 0o002:
+        return f"{root} is writable by every user (mode {st.st_mode & 0o777:o})"
+    return ""
+
+
 sha256_of = _common.sha256_file
 
 
@@ -245,6 +262,8 @@ def fetch(name: str, deps: dict[str, dict[str, str]], cache: str = "") -> str:
         die(f"`{name}` is a git pin ({d['commit'][:12]}): its builders fetch it")
     if is_derived(d):
         die(f"`{name}` is built from [{d['source']}]'s tree by {d['hook']}: `./x deps build {name}`")
+    if why := untrusted_cache(cache_root(cache)):
+        die(f"refusing the dependency cache: {why}; point {CACHE_ENV} at a directory only you can write")
     entry = entry_dir(name, d, cache)
     tree, marker = os.path.join(entry, "tree"), os.path.join(entry, "COMPLETE")
     if not os.path.isfile(marker):

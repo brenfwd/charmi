@@ -31,6 +31,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import urllib.request
 from collections.abc import Mapping
 
@@ -42,6 +43,22 @@ DEFAULT_SHELL = ["bash", "--noprofile", "--norc", "-eo", "pipefail"]
 # Host cgroup harness knobs under CHARMI_* that are not build settings and must survive env scrubbing (e.g. a caller
 # already running release_local.py inside its own memory-capped systemd scope).
 PASSTHROUGH_ENV = frozenset({"CHARMI_X_NO_SLICE"})
+# A setup action's tool version: `0.14.1`, `v30.0.2`, `0.15.0-dev.1+abc`.
+TOOL_VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+-]*")
+
+
+def unpack_stripped(tarball: str, dest: str) -> None:
+    """Unpacks `tarball` into `dest` without its top directory (`tar --strip-components=1`), with the `data`
+    filter: no member outside `dest`, no absolute or device member, no link leading out."""
+    with tarfile.open(tarball) as t:
+        members = []
+        for m in t.getmembers():
+            parts = m.name.split("/", 1)
+            if len(parts) < 2 or parts[1] == "":
+                continue
+            m.name = parts[1]
+            members.append(m)
+        t.extractall(dest, members=members, filter="data")
 
 
 def arch() -> str:
@@ -174,9 +191,17 @@ class Runner:
             tarball = os.path.join(self.temp, os.path.basename(url))
             self.fetch(url, tarball)
             os.makedirs(dest + ".part", exist_ok=True)
-            subprocess.run(["tar", "-xf", tarball, "-C", dest + ".part", "--strip-components=1"], check=True)
+            unpack_stripped(tarball, dest + ".part")
             os.replace(dest + ".part", dest)
         return dest
+
+    def tool_version(self, with_: dict[str, str]) -> str:
+        """The `version` of a setup action; it becomes part of a URL and a directory name, so it is a plain
+        version and nothing else (no `/`, `..` or query)."""
+        v = with_["version"]
+        if not TOOL_VERSION.fullmatch(v):
+            raise SystemExit(f"release_local: refusing the tool version {v!r}")
+        return v
 
     def action(self, uses: str, step: dict, ctx: dict, job_id: str, env: dict[str, str]) -> None:
         name = uses.split("@", 1)[0]
@@ -191,11 +216,11 @@ class Runner:
                 raise SystemExit("release_local: setup-uv: no uv on PATH (install it under the work directory)")
             self.add_path(job_id, os.path.dirname(uv))
         elif name == "mlugg/setup-zig":
-            v = with_["version"]
+            v = self.tool_version(with_)
             d = self.install_tarball(f"https://ziglang.org/download/{v}/zig-{machine}-{os_word}-{v}.tar.xz", f"zig-{v}")
             self.add_path(job_id, d)
         elif name == "bytecodealliance/actions/wasmtime/setup":
-            v = with_["version"]
+            v = self.tool_version(with_)
             wt_os = "macos" if os_word == "macos" else "linux"
             d = self.install_tarball(f"https://github.com/bytecodealliance/wasmtime/releases/download/{v}/"
                                      f"wasmtime-{v}-{machine}-{wt_os}.tar.xz", f"wasmtime-{v}")

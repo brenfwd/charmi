@@ -175,6 +175,7 @@ import sema.ctx.cx.Parts
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Mode
 import sema.ctx.expect.Why
+import sema.ctx.frames.Binding
 import sema.ctx.frames.BodyFrame
 import sema.ctx.frames.ImplReturn
 import sema.ctx.frames.ResultForm
@@ -182,6 +183,7 @@ import sema.ctx.regions.Evaluated
 import sema.ctx.type_facts.Ends
 import sema.ctx.type_facts.Finished
 import sema.ctx.type_facts.Spelling
+import sema.decl.attrs.recursion_of
 import sema.decl.sig.inferred
 import sema.decl.sites.DeclSites
 import sema.decl.test_fixture.fixture_of
@@ -218,6 +220,9 @@ import sema.tt.node.Defer
 import sema.tt.tree.Body
 import sema.tt.tree.Local
 import sema.tt.tree.Tree
+import sema.tyexpr.captures.Captured
+import sema.tyexpr.captures.captures_present
+import sema.tyexpr.captures.member_captures
 import sema.tyexpr.declared.declared_type
 import syntax.tree.Node
 import syntax.view.ConstView
@@ -231,6 +236,7 @@ import types.key.FnKey
 import types.key.FnRef
 import types.key.FnValue
 import types.key.InstanceId
+import types.key.NAMED_ERROR_SOURCE
 import types.key.NominalKey
 import types.key.TypeId
 import types.key.VOID
@@ -942,8 +948,18 @@ fn function_body(
     ty: TypeId,
 ) Stop!Body {
     let (body, params, _) = prepare_fn_body(cx, decl, core)?
+    if recursion_of(cx.db(), decl)? is .Bounded(_) { raise_stack_exhausted(cx, result)? }
     let root = body_root(cx, body, result, result_form(cx, result))?
     Ok(Body { name: function_value(cx, decl, ty)?, params, result, root, closure: None })
+}
+
+// A `@recursive(max_depth = N)` function returns `StackExhausted` when its stack check refuses a
+// call (5.5): in an inferred set, the member `error.StackExhausted`, as if its body wrote it.
+fn raise_stack_exhausted(@noescape cx: &mut Cx, result: TypeId) Stop!void {
+    let .ErrorUnion(sides) = cx.pool().type_key(result) else { return Ok() }
+    if not is_inferred_set(cx, sides.err) { return Ok() }
+    let name = cx.ctx().symbols.intern("StackExhausted")?
+    cx.raise(ErrorMember { source: NAMED_ERROR_SOURCE, variant: name, payload: None })
 }
 
 // Binds a method family's `[name in S]` comptime parameter to the method name string in `args`.
@@ -988,7 +1004,30 @@ fn bind_enclosing_params(@noescape cx: &mut Cx, decl: DeclId) Stop!usize {
         cx.bind(declared, .Const(value))?
         taken += 1
     }
-    Ok(taken)
+    Ok(taken + bind_captures(cx, decl, taken)?)
+}
+
+// Binds the captures of the type body that holds `decl` (`sema.tyexpr.captures`) to the values after
+// the `enclosing` arguments of the instance; a definition check has none, and its captures are
+// bound as failed (their uses give `ERROR` without a report).  The number of arguments taken.
+fn bind_captures(@noescape cx: &mut Cx, decl: DeclId, enclosing: usize) Stop!usize {
+    defer var captured = List(Captured).init(cx.scratch())
+    member_captures(cx.db(), decl, &mut captured)?
+    if captured.len() == 0 { return Ok(0) }
+    let args: []ValueId = match checked_instance(cx.db(), cx.item())? {
+        Some(instance) => cx.host().pool.instance_key(instance).args,
+        None => &[],
+    }
+    let present = captures_present(cx.db(), decl, args, enclosing)?
+    for (i, each) in captured.as_slice().enumerate() {
+        let binding = if present > 0 and args.get(enclosing + i) is Some(value) {
+            Binding.Const(*value)
+        } else {
+            Binding.Failed
+        }
+        cx.bind(each.local, binding)?
+    }
+    Ok(present)
 }
 
 // True when the parameter `index` of `sig` is code the expansion takes as a value

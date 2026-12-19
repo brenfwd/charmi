@@ -11,7 +11,6 @@
 
 import base.decl.DeclId
 import base.stop.Stop
-import index.scope.LocalId as ScopeLocal
 import sema.body.block.type_of
 import sema.body.code_ops.type_const
 import sema.body.host_call.call_host
@@ -29,15 +28,15 @@ import sema.ctx.expect.Mode
 import sema.ctx.expect.Why
 import sema.errset.construct.construct
 import sema.queries.host.Host
-import sema.queries.items.push_children_rev as push_syntax_children_rev
 import sema.queries.key.Item
 import sema.query.db.Db
 import sema.tt.ids.BuiltinId
-import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
 import sema.tt.node.Const
 import sema.tt.node.Load
 import sema.tt.node.Use
+import sema.tyexpr.captures.Captured
+import sema.tyexpr.captures.captured_locals
 import sema.tyexpr.declared.applied_body_kind
 import sema.tyexpr.declared.applied_type
 import syntax.tree.Node
@@ -158,11 +157,16 @@ fn static_type_value(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
 
 /// The type body written at `at` as a value of type `type`: in a type function it is the type the
 /// function makes for the arguments of the instance being checked (in a definition check, for its
-/// own parameters), anywhere else the type the declaration holding it names.
+/// own parameters), anywhere else the type the declaration holding it names.  A body that names
+/// locals of the function (`sema.tyexpr.captures`) is made when the function runs, with their values
+/// after the arguments (`MakeNominal`).
 pub fn body_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
-    defer var captured = List((ScopeLocal, LocalId)).init(cx.scratch())
-    collect_captured_locals(cx, at, &mut captured)?
-    if captured.len() == 0 {
+    defer var captured = List(Captured).init(cx.scratch())
+    // The attributes before the body are no part of the type's captures (`type_of_decl` reads them
+    // apart).
+    let core = Decl.from(cx.source().syntax, at).core
+    captured_locals(cx.scratch(), cx.source().syntax, &cx.source().scopes, core, &mut captured)?
+    if captured.len() == 0 or is_definition_check(cx) {
         let Some(ty) = made_type(cx.db(), cx.item(), cx.module(), at)? else {
             return type_value(cx, at, want)
         }
@@ -192,13 +196,40 @@ pub fn body_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     defer var args = List(NodeId).init(cx.scratch())
     args.push(base)?
     args.push(kind_node)?
-    for (_, local) in captured.as_slice() {
-        let local_ty = cx.tree().local(local).ty
-        let place = cx.made(local_ty, .Local(local))?
-        args.push(cx.made(local_ty, .Load(Load { place, mode: Use.Copy }))?)?
+    for each in captured.as_slice() {
+        let Some(value) = captured_value(cx, each.at)? else { return cx.error_node(at) }
+        args.push(value)?
     }
     let built = make_call(cx, at, .MakeNominal, args.as_slice())?
     cx.convert(built, want)
+}
+
+// The value of the captured local the name `name` uses: a read of a local, or the constant a block's
+// `const` is bound to; `None` for a local whose check failed (reported there).
+fn captured_value(@noescape cx: &mut Cx, name: Node) Stop!?NodeId {
+    match cx.binding(name) {
+        Some(.Local(local)) => {
+            let local_ty = cx.tree().local(local).ty
+            let place = cx.made(local_ty, .Local(local))?
+            Ok(Some(cx.made(local_ty, .Load(Load { place, mode: Use.Copy }))?))
+        },
+        Some(.Const(value)) => {
+            Ok(Some(cx.made(cx.pool().type_of(value), .Const(Const { value, decl: None }))?))
+        },
+        Some(.Capture(_)) | Some(.Failed) | None => Ok(None),
+    }
+}
+
+// Whether the check is a template's definition check: the instance's arguments are type parameters,
+// no type function runs, and the type it makes has no captures.
+fn is_definition_check(@noescape cx: &Cx) bool {
+    let .Instance(instance) = cx.item() else { return false }
+    for arg in cx.pool().instance_key(instance).args {
+        if cx.pool().value_key(arg) is .Type(ty) and cx.pool().type_key(ty) is .Param(_) {
+            return true
+        }
+    }
+    false
 }
 
 const NOMINAL_TAG_INTERFACE: u64 = 3
@@ -250,43 +281,6 @@ pub fn uses_local(@noescape cx: &Cx, at: Node) Stop!bool {
         for child in syn.children(cur) { stack.push(child)? }
     }
     Ok(false)
-}
-
-// Collects distinct `.Local(_)` bindings of type `TYPE` referenced inside `at`, in pre-order.
-fn collect_captured_locals(
-    @noescape cx: &Cx,
-    at: Node,
-    out: &mut List((ScopeLocal, LocalId)),
-) Stop!void {
-    let syn = cx.source().syntax
-    defer var stack = List(Node).init(cx.scratch())
-    stack.push(at)?
-    while stack.pop() is Some(cur) {
-        if syn.kind(cur) == .Name {
-            record_captured_local(cx, cur, out)?
-            continue
-        }
-        push_children_rev(cx, cur, &mut stack)?
-    }
-    Ok()
-}
-
-fn record_captured_local(
-    @noescape cx: &Cx,
-    cur: Node,
-    out: &mut List((ScopeLocal, LocalId)),
-) Stop!void {
-    let Some(found) = cx.binding_slot(cur) else { return Ok() }
-    let .Local(local) = found.binding else { return Ok() }
-    if (found.region as usize) != cx.region_depth_now() { return Ok() }
-    if cx.tree().local(local).ty != TYPE { return Ok() }
-    let Some(scope_id) = cx.local_of(cur) else { return Ok() }
-    for (prev, _) in out.as_slice() { if prev == scope_id { return Ok() } }
-    Ok(out.push((scope_id, local))?)
-}
-
-fn push_children_rev(@noescape cx: &Cx, cur: Node, stack: &mut List(Node)) Stop!void {
-    push_syntax_children_rev(cx.scratch(), cx.source().syntax, cur, stack)
 }
 
 const TypeOp = enum {

@@ -25,17 +25,21 @@
 //
 // `and` and `or` check both operands as `bool` and make `And` / `Or` (the right one runs only when
 // the left does not decide).  `??` and `|>` belong to `errset/` and `closure/`.  `a ** N` repeats
-// the array `a: [k]T` into a `[k*N]T`; `N` is a constant (`[x] ** N` is the one-element case).
+// the array `a: [k]T` into a `[k*N]T`; `N` is a constant (`[x] ** N` is the one-element case); an
+// element that cannot be copied is repeated only when it is a constant that holds no linear value
+// (`[None] ** N`, `sema.body.empty_value`), T0001 otherwise.
 // There are no saturating operators: saturation is the `saturating_*` methods (3).
 
 import base.stop.Stop
 import cir.inst.BinaryOp
+import cir.inst.IntrinsicOp
 import cir.inst.UnaryOp
 import diag.diagnostic.formatted_message
 import sema.body.convert.fold_float
 import sema.body.convert.fold_int
 import sema.body.convert.is_number_constant
 import sema.body.convert.num_of
+import sema.body.empty_value.empty_value
 import sema.body.fold.fold_floats
 import sema.body.fold.fold_ints
 import sema.body.fold.fold_wide
@@ -43,6 +47,7 @@ import sema.body.fold.int_of
 import sema.body.fold.negate_int
 import sema.body.fold.not_int
 import sema.body.fold.wrap_into
+import sema.body.macro_body.in_run_time_code
 import sema.body.numbers.Num
 import sema.body.opdiag.Operation
 import sema.body.opdiag.report_invalid
@@ -58,6 +63,7 @@ import sema.body.place.variant_call
 import sema.body.region.run_region
 import sema.body.scalars.integer_constant
 import sema.body.str_literal.string_into_str
+import sema.body.value_size.too_large
 import sema.body.words.Report
 import sema.body.words.bool_const
 import sema.body.words.float_const
@@ -73,6 +79,7 @@ import sema.tt.ids.NodeId
 import sema.tt.node.Binary
 import sema.tt.node.Block
 import sema.tt.node.Both
+import sema.tt.node.Call
 import sema.tt.node.Const
 import sema.tt.node.Let
 import sema.tt.node.Unary
@@ -93,6 +100,7 @@ import types.key.I64
 import types.key.I8
 import types.key.ISIZE
 import types.key.IntValue
+import types.key.TYPE
 import types.key.TypeId
 import types.key.USIZE
 import types.key.VOID
@@ -147,7 +155,7 @@ fn written_of(kind: TokenKind) ?Written {
 fn operand_of(@noescape cx: &mut Cx, at: Node) Stop!NodeId { cx.value(at, Expect.infer()) }
 
 // The two operands of an operator.  A `.Variant` operand has no type of its own: it takes the other
-// operand's (`c == .Green`), so that one is checked first.  So does a conditional (`if`, `match`)
+// operand's (`c == .Green`, `p == null`), so that one is checked first.  So does a conditional (`if`, `match`)
 // beside an integer or float, whose arms are numbers that take the type (`n + (if c { 0 } else { 1 })`).
 fn operands_of(@noescape cx: &mut Cx, op: BinaryOp, left: Node, right: Node, want: Expect) Stop!(
     NodeId,
@@ -235,10 +243,11 @@ fn peer_expect(@noescape cx: &mut Cx, how: Waits, peer: NodeId) Stop!Expect {
     }
 }
 
-// Whether `at` is a variant written without its type: `.Green`, `None`, `Some(..)`, `Ok(..)`, `Err(..)`.
+// Whether `at` is a variant written without its type: `.Green`, `None`, `Some(..)`, `Ok(..)`, `Err(..)`;
+// or `null`, the `None` of a nullable pointer (`p == null`).
 fn is_bare_variant(syn: Syntax, at: Node) bool {
     match syn.kind(at) {
-        .DotName => true,
+        .DotName | .NullLit => true,
         .Name => syn.token_text(syn.main_token(at)) == "None",
         .Call => variant_call(syn, at),
         _ => false,
@@ -320,7 +329,7 @@ fn adopt_pair(@noescape cx: &mut Cx, o: Operation, lhs: NodeId, rhs: NodeId) Sto
 }
 
 // The constant `constant` converted to the type `other` gives it: `other` itself, or the base of
-// a unit in `*` and `/` and of a shift's left operand for its amount.  T0006 for a constant of the
+// a unit in `*` and `/` and of a shift's left operand for its amount (the lane type of a vector's).  T0006 for a constant of the
 // wrong kind or beside a type that takes no constant; `None` then.
 fn adopt(
     @noescape cx: &mut Cx,
@@ -329,9 +338,15 @@ fn adopt(
     other: TypeId,
     on_right: bool,
 ) Stop!?NodeId {
+    let shift_amount = on_right and (o.op == .Shl or o.op == .Shr)
+    // A vector shifts every lane by one amount: `v >> 4` takes the amount in the lane type (3.6).
+    let other = if shift_amount and cx.pool().type_key(other) is .Vector(vec) {
+        vec.of
+    } else {
+        other
+    }
     // A number beside a ranged integer is of the range's base type: `k * 8` for a `k` in `0..8`.
     let class = classify(cx, range_base(cx, other))?
-    let shift_amount = on_right and (o.op == .Shl or o.op == .Shr)
     let scaling = o.op == .Mul or o.op == .Div
     let target = match class {
         .Int(_) | .Float(_) => Some(range_base(cx, other)),
@@ -461,7 +476,75 @@ fn typed(
     }
     let Some(ty) = typed_result(cx, o, operands, lhs, rhs)? else { return cx.error_node(o.at) }
     if fold_sized(cx, o, lhs, rhs, ty)? is Some(folded) { return Ok(folded) }
+    if fold_types(cx, o, lhs, rhs)? is Some(folded) { return Ok(folded) }
+    if exact_equality(cx, o, lhs, rhs)? is Some(exact) { return Ok(exact) }
     cx.node(ty, o.at, .Binary(Binary { op: o.op, lhs, rhs }))
+}
+
+// `m.len == rows * cols`: an unsigned `+` or `*` that is an operand of `==` or `!=` is exact, so
+// one that overflows is unequal, never a trap (5).  `a + b == c` is checked as
+// `a.checked_add(b) == Some(c) and a +% b == c`: the wrapping equality, which holds whenever the
+// first does, keeps the plain fact for the prover (`xs.len == k + 1` proves `xs[k]`).  Only for
+// operands read twice without effect (constants and loads of places); `None` otherwise.
+fn exact_equality(@noescape cx: &mut Cx, o: Operation, lhs: NodeId, rhs: NodeId) Stop!?NodeId {
+    if o.op != .Eq and o.op != .Ne { return Ok(None) }
+    let on_left = checked_form(cx, lhs) is Some(_)
+    let (sum, other) = if on_left { (lhs, rhs) } else { (rhs, lhs) }
+    let Some((op, wrap)) = checked_form(cx, sum) else { return Ok(None) }
+    let .Binary(b) = cx.tree().node(sum) else { return Ok(None) }
+    if not (rereadable(cx, b.lhs) and rereadable(cx, b.rhs) and rereadable(cx, other)) {
+        return Ok(None)
+    }
+    let ty = cx.tree().ty(sum)
+    let option = cx.host().pool.option_of(ty)?
+    let at = cx.syntax_of(sum) ?? return Ok(None)
+    let made = cx.node(option, at, .Call(Call {
+        callee: .Op(op),
+        args: &[b.lhs, b.rhs],
+        spawn: None
+    }))?
+    let some = cx.convert(other, operand_as(option))?
+    let wrapped = cx.node(ty, at, .Binary(Binary { op: wrap, lhs: b.lhs, rhs: b.rhs }))?
+    let pairs = if on_left {
+        ((made, some), (wrapped, other))
+    } else {
+        ((some, made), (other, wrapped))
+    }
+    let checked = cx.node(BOOL, o.at, .Binary(Binary { op: o.op, lhs: pairs.0.0, rhs: pairs.0.1 }))?
+    let plain = cx.node(BOOL, o.at, .Binary(Binary { op: o.op, lhs: pairs.1.0, rhs: pairs.1.1 }))?
+    let both = Both { lhs: checked, rhs: plain }
+    Ok(Some(cx.node(BOOL, o.at, if o.op == .Eq { .And(both) } else { .Or(both) })?))
+}
+
+// The checked and the wrapping operation an unsigned integer `a + b` or `a * b` at `node` is
+// made of.
+fn checked_form(cx: &Cx, node: NodeId) ?(IntrinsicOp, BinaryOp) {
+    let .Binary(b) = cx.tree().node(node) else { return None }
+    let .Int(kind) = cx.pool().type_key(cx.tree().ty(node)) else { return None }
+    if kind.signed() { return None }
+    match b.op {
+        .Add => Some((IntrinsicOp.IntCheckedAdd, BinaryOp.AddWrap)),
+        .Mul => Some((IntrinsicOp.IntCheckedMul, BinaryOp.MulWrap)),
+        _ => None,
+    }
+}
+
+// Whether `node` gives the same value read twice, with no effect: a constant, or a load or the
+// length of a local, a capture, a static or a field of one.
+fn rereadable(cx: &Cx, node: NodeId) bool {
+    var at = match cx.tree().node(node) {
+        .Const(_) => return true,
+        .Load(ld) => ld.place,
+        .Len(of) => of,
+        _ => return false,
+    }
+    loop {
+        match cx.tree().node(at) {
+            .Local(_) | .Capture(_) | .Static(_) => return true,
+            .Field(f) => { at = f.base },
+            _ => return false,
+        }
+    }
 }
 
 // The constant `a op b` of two constants of one sized integer type, `None` when either is no
@@ -493,6 +576,19 @@ fn fold_sized(
     }
 }
 
+// `A == B` or `A != B` of two types: known at compile time in any code (6.1), so it is a constant
+// and run-time code never holds a type.  `None` for any other operation.
+fn fold_types(@noescape cx: &mut Cx, o: Operation, lhs: NodeId, rhs: NodeId) Stop!?NodeId {
+    if o.op != .Eq and o.op != .Ne { return Ok(None) }
+    if cx.tree().ty(lhs) != TYPE or cx.tree().ty(rhs) != TYPE { return Ok(None) }
+    let (.Const(a), .Const(b)) = (cx.tree().node(lhs), cx.tree().node(rhs)) else { return Ok(None) }
+    let pool = cx.pool()
+    let (.Type(x), .Type(y)) = (pool.value_key(a.value), pool.value_key(b.value)) else {
+        return Ok(None)
+    }
+    Ok(Some(bool_node(cx, o.at, (x == y) == (o.op == .Eq))?))
+}
+
 // Two constant numbers: folded, then converted as a literal is.
 fn wraps(op: BinaryOp) bool { op == .AddWrap or op == .SubWrap or op == .MulWrap }
 
@@ -511,6 +607,11 @@ fn constants(
     // Inside a region a call may give a `comptime_int` that only the run knows: the operation is
     // left to the run, in the integer type the folding would have had.
     if not (cx.tree().node(lhs) is .Const(_) and cx.tree().node(rhs) is .Const(_)) {
+        // In run-time code (a block's value, `1 + { 3 }`) the operands take a run-time type, as a
+        // literal that is no constant operand does: a `comptime_int` is never held at run time.
+        if lt == COMPTIME_INT and in_run_time_code(cx)? {
+            return at_run_time(cx, o, lhs, rhs, want)
+        }
         let result = if o.op.is_comparison() { BOOL } else { lt }
         let made = cx.node(result, o.at, .Binary(Binary { op: o.op, lhs, rhs }))?
         return cx.convert(made, want)
@@ -972,16 +1073,21 @@ fn repeat(@noescape cx: &mut Cx, o: Operation, left: Node, right: Node, want: Ex
         if cx.mode().is_template() { return cx.unknown_node(o.at) }
         return Err(cx.unimplemented("a repetition count known only while compile-time code runs"))
     }
-    if not cx.is_copyable(key.of)? {
-        report_not_copyable(cx, o, key.of)?
-        return cx.error_node(o.at)
-    }
     let n = num_of(cx.pool(), times.value).low.truncate(u64)
     let Some(len) = key.len.checked_mul(n) else {
         return Err(cx.unimplemented("an array longer than 2^64 elements"))
     }
     let repeated = cx.host().pool.array_of(key.of, len)?
-    let made = cx.node(repeated, o.at, .Repeat(array))?
+    if too_large(cx, repeated, o.at)? { return cx.error_node(o.at) }
+    var made = cx.node(repeated, o.at, .Repeat(array))?
+    if not cx.is_copyable(key.of)? {
+        // An element that holds no linear value at run time is repeated as its constant.
+        let Some(value) = empty_value(cx, made)? else {
+            report_not_copyable(cx, o, key.of)?
+            return cx.error_node(o.at)
+        }
+        made = cx.node(repeated, o.at, .Const(Const { value, decl: None }))?
+    }
     cx.convert(made, want)
 }
 

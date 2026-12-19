@@ -1,0 +1,209 @@
+// sema.tyexpr.captures: the locals of a type function that the type it makes closes over.
+//
+// Exports, each imported by name (`import sema.tyexpr.captures.captured_locals`): `Captured`,
+// `captured_locals`, `member_captures`, `captures_present`, `capture_argument`,
+// `enclosing_params`, `type_function_params`, `comptime_params`.
+//
+// A type body written in a type function may name the function's locals other than its
+// compile-time parameters (`let MAX = comptime limit(L)`, `const N = L.fields.len`, `let T: type =
+// ?L`): in a field's type, in a member's signature or in a member's code.  Those locals are the
+// type's captures.  Their values are part of the type, after the arguments of the function's
+// parameters: the evaluation of the type function makes the nominal type with
+// `MakeNominal(base, kind, captures..)`, so two calls with the same arguments make one type, and a
+// member reads the values from the type's arguments instead of running the function again.
+// Precedent: Zig's types made by a function at compile time close over the compile-time values
+// they name (the type is memoized by the call's arguments, the captured values follow from them),
+// as rustc's closures carry their upvars in their type's substitutions.
+//
+// The captures of a body are found from the syntax alone, so that the evaluation that makes the
+// type, the type's declaration (`type_of_decl`), and the check of a member agree on them: every
+// name in the body (pre-order, the first use of each local counts) whose local is declared outside
+// the body and is not a compile-time parameter.
+//
+// The arguments of a member's instance are the enclosing type functions' parameters' arguments,
+// then the captures of the body that holds the member, then the member's own compile-time
+// arguments.  The definition check of a member (`template_instance`: arguments that are type
+// parameters) runs no type function and has no captures.
+
+import base.decl.DeclId
+import base.stop.Stop
+import index.scope.ItemScopes
+import index.scope.LocalId
+import index.scope.LocalKind
+import sema.queries.host.Host
+import sema.queries.items.ItemSyntax
+import sema.queries.items.push_children_rev
+import sema.query.db.Db
+import sema.resolve.visible.module_of
+import syntax.tree.Node
+import syntax.tree.NodeKind
+import syntax.tree.Syntax
+import syntax.view.Decl
+import syntax.view.FnView
+import syntax.view.ParamView
+import types.key.ValueId
+
+/// One captured local: the local, and the name that uses it first in the body.
+pub const Captured = struct {
+    pub local: LocalId,
+    pub at: Node,
+}
+
+/// Appends to `out` the captures of the type body `body` (a node of `syn`, whose item's locals
+/// are `scopes`), in the order of their first use.
+pub fn captured_locals(
+    alloc: Allocator,
+    syn: Syntax,
+    scopes: &ItemScopes,
+    body: Node,
+    out: &mut List(Captured),
+) Stop!void {
+    // Nodes are numbered children first: the body's subtree is its smallest offset to its own.
+    let Some(last) = syn.offset_in_item(body) else { return Ok() }
+    var first = last
+    defer var names = List(Captured).init(alloc)
+    defer var stack = List(Node).init(alloc)
+    stack.push(body)?
+    while stack.pop() is Some(cur) {
+        let Some(offset) = syn.offset_in_item(cur) else { continue }
+        if offset < first { first = offset }
+        if syn.kind(cur) == NodeKind.Name {
+            let bound = scopes.binding(offset) ?? None
+            if bound is Some(local) { names.push(Captured { local, at: cur })? }
+            continue
+        }
+        push_children_rev(alloc, syn, cur, &mut stack)?
+    }
+    for name in names.as_slice() {
+        let local = scopes.local(name.local)
+        if local.kind == LocalKind.ComptimeParam { continue }
+        if local.node >= first and local.node <= last { continue }
+        if has_local(out.as_slice(), name.local) { continue }
+        out.push(name)?
+    }
+    Ok()
+}
+
+fn has_local(list: []Captured, local: LocalId) bool {
+    for each in list { if each.local == local { return true } }
+    false
+}
+
+/// Appends to `out` the captures of the type body that holds `member`, a member of a type
+/// function; nothing for any other declaration.
+pub fn member_captures(db: &Db(Host), member: DeclId, out: &mut List(Captured)) Stop!void {
+    let host = db.host()
+    let Some(function) = host.decls.parent(member) else { return Ok() }
+    if host.decl_map.kind(function) != Some(.Fn) { return Ok() }
+    let Some(found) = host.item(db.job(), member)? else { return Ok() }
+    let Some(owner) = host.item(db.job(), function)? else { return Ok() }
+    let Some(index) = host.modules.index_of(module_of(host, member)) else { return Ok() }
+    let Some(body) = holding_body(db, &owner, found.node)? else { return Ok() }
+    let scopes = index.scopes(found.item)
+    captured_locals(db.ctx().alloc(), found.syntax, &scopes, body, out)
+}
+
+/// How many of `args`, after the `enclosing` arguments of the type functions' parameters, are the
+/// captures of the type body that holds `member`: none for a definition check (an argument that
+/// is a type parameter) or arguments too few to hold them.
+pub fn captures_present(
+    db: &Db(Host),
+    member: DeclId,
+    args: []ValueId,
+    enclosing: usize,
+) Stop!usize {
+    let pool = db.host().pool
+    for arg in args {
+        if pool.value_key(arg) is .Type(ty) and pool.type_key(ty) is .Param(_) { return Ok(0) }
+    }
+    defer var captured = List(Captured).init(db.ctx().alloc())
+    member_captures(db, member, &mut captured)?
+    if args.len < enclosing + captured.len() { return Ok(0) }
+    Ok(captured.len())
+}
+
+/// The argument a member's instance gives the captured local `local` of the type body that holds
+/// the member; `None` when `local` is no capture or `args` hold none.
+pub fn capture_argument(
+    db: &Db(Host),
+    member: DeclId,
+    args: []ValueId,
+    local: LocalId,
+) Stop!?ValueId {
+    let enclosing = enclosing_params(db, member)?
+    if captures_present(db, member, args, enclosing)? == 0 { return Ok(None) }
+    defer var captured = List(Captured).init(db.ctx().alloc())
+    member_captures(db, member, &mut captured)?
+    for (i, each) in captured.as_slice().enumerate() {
+        if each.local == local { return Ok(Some(*(args.get(enclosing + i) ?? return Ok(None)))) }
+    }
+    Ok(None)
+}
+
+/// How many compile-time parameters the functions around `decl` declare: the leading arguments of
+/// its instances.
+pub fn enclosing_params(db: &Db(Host), decl: DeclId) Stop!usize {
+    let host = db.host()
+    var count: usize = 0
+    var at = host.decls.parent(decl)
+    while at is Some(up) {
+        if host.decl_map.kind(up) == Some(.Fn) { count += comptime_params(db, up)? }
+        at = host.decls.parent(up)
+    }
+    Ok(count)
+}
+
+/// How many arguments of a type the type function `function` makes are its parameters': those of
+/// the functions around it, then its own (the captures follow them).
+pub fn type_function_params(db: &Db(Host), function: DeclId) Stop!usize {
+    Ok(enclosing_params(db, function)? + comptime_params(db, function)?)
+}
+
+/// How many compile-time parameters the function `function` declares.
+pub fn comptime_params(db: &Db(Host), function: DeclId) Stop!usize {
+    let Some(found) = db.host().item(db.job(), function)? else { return Ok(0) }
+    let syn = found.syntax
+    let Some(view) = FnView.from(syn, Decl.from(syn, found.node).core) else { return Ok(0) }
+    let Some(list) = view.params() else { return Ok(0) }
+    var count: usize = 0
+    for node in list.iter() {
+        if ParamView.from(syn, Decl.from(syn, node).core) is Some(param) and param.is_comptime() {
+            count += 1
+        }
+    }
+    Ok(count)
+}
+
+// The innermost type body of the function `owner` whose subtree holds `target`.
+fn holding_body(db: &Db(Host), owner: &ItemSyntax, target: Node) Stop!?Node {
+    let syn = owner.syntax
+    let alloc = db.ctx().alloc()
+    // A depth-first walk that keeps the path from the function to the node it is at.
+    defer var stack = List((Node, usize)).init(alloc)
+    defer var path = List(Node).init(alloc)
+    stack.push((Decl.from(syn, owner.node).core, 0))?
+    while stack.pop() is Some((cur, depth)) {
+        path.truncate(depth)
+        path.push(cur)?
+        if cur == target {
+            var at = depth
+            while at > 0 {
+                at -= 1
+                let node = *(path.get(at) ?? break)
+                if is_type_body(syn.kind(node)) { return Ok(Some(node)) }
+            }
+            return Ok(None)
+        }
+        defer var kids = List(Node).init(alloc)
+        push_children_rev(alloc, syn, cur, &mut kids)?
+        for kid in kids.as_slice() { stack.push((kid, depth + 1))? }
+    }
+    Ok(None)
+}
+
+fn is_type_body(kind: NodeKind) bool {
+    match kind {
+        .StructType | .EnumType | .UnionType | .InterfaceType | .Distinct => true,
+        _ => false,
+    }
+}

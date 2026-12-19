@@ -14,10 +14,12 @@
 import base.stop.Stop
 import base.sym.Sym
 import sema.body.access.use_site
+import sema.body.access.use_site_at
 import sema.body.block.type_of
 import sema.body.builtin_calls.frozen_text
 import sema.body.code_ops.op_call
 import sema.body.generic_args.names_a_type
+import sema.body.literal.field_name
 import sema.body.literal.token_symbol
 import sema.body.method.is_builtin_type_call
 import sema.body.method.is_type_function_call
@@ -33,9 +35,11 @@ import sema.body.reflect_rows.variants_of
 import sema.body.region.leaf_value
 import sema.body.runtime.report_runtime_value
 import sema.body.scalars.plain_string
+import sema.body.words.FieldName
 import sema.closure.identity.call_shape
 import sema.closure.identity.is_closure_type
 import sema.consteval.frozen.freeze_text
+import sema.consteval.reflect.holds_compile_time
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.queries.items.field_chain_syms
@@ -47,13 +51,14 @@ import sema.queries.satisfies.Pair
 import sema.queries.satisfies.Satisfies
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.resolve.path.path as resolve_path
+import sema.resolve.visible.UseSite
 import sema.resolve.visible.field_visible
 import sema.resolve.visible.module_of
+import sema.resolve.visible.visible
 import sema.tt.ids.NodeId
 import sema.tt.node.Const
 import sema.tyexpr.declared.declared_type
 import sema.tyexpr.names.primitive
-import syntax.token.Tok
 import syntax.tree.Node
 import syntax.view.FieldView
 import types.facts.DistinctShape
@@ -87,7 +92,7 @@ pub fn reflect_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!?NodeId
         (view.base() ?? return Ok(None), view.name())
     }
     let Some(ty) = known_type(cx, base)? else { return Ok(None) }
-    reflect_member(cx, at, ty, name, want)
+    reflect_member(cx, at, ty, field_name(cx, name)?, want)
 }
 
 /// Lowers `base.<member>` on a dynamic `type` value inside compile-time code to `HostBuiltin.Reflect`.
@@ -135,12 +140,12 @@ pub fn reflect_member(
     @noescape cx: &mut Cx,
     at: Node,
     ty: TypeId,
-    name: Tok,
+    name: FieldName,
     want: Expect,
 ) Stop!?NodeId {
     if ty == ERROR { return Ok(Some(cx.error_node(at)?)) }
-    if has_associated(cx, ty, name)? { return Ok(None) }
-    let member = cx.source().syntax.token_text(name)
+    if has_associated(cx, ty, name.sym)? { return Ok(None) }
+    let member = name.text
     // A type parameter's layout and integer limits are known per instance: the definition check treats
     // them as opaque (6.2).
     if (is_per_instance(member) or
@@ -151,13 +156,19 @@ pub fn reflect_member(
         cx.pool().type_key(ty) is .Param(_) {
         return Ok(Some(cx.unknown_node(at)?))
     }
-    if (member == "size" or member == "align") and
-        *cx.db().get(LayoutOf, QueryType.from(ty))? is .Endless {
+    // A compile-time-only type (`type.size`) has no layout: no such member (N0004, 3.2).
+    let sized = member == "size" or member == "align"
+    if sized and holds_compile_time(cx.db(), ty)? { return Ok(None) }
+    if sized and *cx.db().get(LayoutOf, QueryType.from(ty))? is .Endless {
         return Ok(Some(cx.error_node(at)?))
     }
-    let Some(value) = member_value(cx, ty, member)? else { return Ok(None) }
+    // Code an expansion took from its call sees what its call site sees.
+    let site = use_site_at(cx, name.tok)?
+    let Some(value) = member_value(cx, ty, member, &site)? else { return Ok(None) }
+    // A tuple of compile-time values (`(Tokens,)`) is never laid out, so it is never endless.
     if member == "fields" and
         has_fields(cx, ty) and
+        not holds_compile_time(cx.db(), ty)? and
         *cx.db().get(LayoutOf, QueryType.from(ty))? is .Endless {
         return Ok(Some(cx.error_node(at)?))
     }
@@ -251,7 +262,7 @@ fn query_of(@noescape cx: &mut Cx, ty: TypeId, callee: Node, args: []Node) Stop!
     let which = cx.source().syntax.token_text(name)
     let has = which == "has"
     if args.len != 1 or not (has or which == "satisfies") { return Ok(None) }
-    if has_associated(cx, ty, name)? { return Ok(None) }
+    if has_associated(cx, ty, token_symbol(cx, name)?)? { return Ok(None) }
     Ok(Some(Asked { ty, arg: args[0], has }))
 }
 
@@ -286,7 +297,8 @@ fn check_loosely_one(@noescape cx: &mut Cx, arg: Node, is_type: bool) Stop!void 
 }
 
 // Whether `ty` declares the associated item or method named by `arg` (a string literal or
-// compile-time string); reports C0003 when `arg` is a run-time local.
+// compile-time string), a built-in method included (`u8.has("truncate")`, `(?u8).has("is_some")`);
+// a member the use site cannot see left out (3.2); reports C0003 when `arg` is a run-time local.
 fn declares(@noescape cx: &mut Cx, ty: TypeId, arg: Node) Stop!Declares {
     defer var text = List(u8).init(cx.scratch())
     if cx.source().syntax.kind(arg) == .StrLit {
@@ -302,12 +314,31 @@ fn declares(@noescape cx: &mut Cx, ty: TypeId, arg: Node) Stop!Declares {
     if cx.pool().type_key(ty) is .Array(_) | .Slice(_) and text.as_slice() == "len" {
         return Ok(.Yes)
     }
-    if not (cx.pool().type_key(ty) is .Nominal(_)) { return Ok(.No) }
     if text.as_slice() == "NO_FORMAT" and is_secret_distinct(cx, ty)? { return Ok(.Yes) }
     let name = cx.ctx().symbols.intern(text.as_slice())?
     let item = cx.member(MemberKey { ty, name, on_type: true, called: false })?
     let field = cx.member(MemberKey { ty, name, on_type: false, called: false })?
-    Ok(if declared_by(cx, &item) or field.found is .Field(_) { .Yes } else { .No })
+    let site = use_site_at(cx, cx.source().syntax.tree.first_token(arg))?
+    let found = (declared_by(cx, &item) and sees(cx, ty, &item, &site)) or
+        (field.found is .Field(_) and sees(cx, ty, &field, &site)) or
+        field.found is .Builtin(_)
+    Ok(if found or item.found is .Builtin(_) { .Yes } else { .No })
+}
+
+// Whether `site` may use the member `found` of `ty`: a field by field visibility, an item by item
+// visibility in the module that declares it, anything else (variants, built-ins) always.
+fn sees(cx: &Cx, ty: TypeId, found: &Resolved, site: &UseSite) bool {
+    let host = cx.host()
+    match found.found {
+        .Field(_) => {
+            let .Nominal(nominal) = cx.pool().type_key(ty) else { return true }
+            field_visible(host, found.vis, module_of(host, nominal.decl), site) == .Allowed
+        },
+        .Method(decl) | .Assoc(decl) | .Macro(decl) => {
+            visible(host, found.vis, module_of(host, decl), site) == .Allowed
+        },
+        .Variant(_) | .Slot(_) | .Builtin(_) | .None(_) => true,
+    }
 }
 
 // Whether the member found counts for `T.has`: written items, variants, and derived release items
@@ -462,6 +493,9 @@ fn row_type(@noescape cx: &mut Cx, at: Node) Stop!?TypeId {
     if cx.source().syntax.kind(base) != .Name { return Ok(None) }
     let Some(.Const(row)) = cx.binding(base) else { return Ok(None) }
     let ValueKey.Aggregate(held) = cx.host().pool.value_key(row) else { return Ok(None) }
+    // Only a declared struct has named rows; a tuple's `.0` is a value, never a type operand here.
+    let .Nominal(nominal) = cx.pool().type_key(held.ty) else { return Ok(None) }
+    if nominal.kind != .Struct { return Ok(None) }
     cx.ensure_facts(held.ty)?
     let decl = cx.db().get(TypeOfDecl, QueryType.from(held.ty))?
     let Shape.Struct(shape) = decl.shape else { return Ok(None) }
@@ -475,11 +509,11 @@ fn row_type(@noescape cx: &mut Cx, at: Node) Stop!?TypeId {
 }
 
 // Whether `ty` has an associated item or variant named `name`: it wins over a reflection member (3.2).
-fn has_associated(@noescape cx: &mut Cx, ty: TypeId, name: Tok) Stop!bool {
+fn has_associated(@noescape cx: &mut Cx, ty: TypeId, name: Sym) Stop!bool {
     if cx.pool().type_key(ty) is .Nominal(_) {
         let found = cx.member(MemberKey {
             ty,
-            name: token_symbol(cx, name)?,
+            name,
             on_type: true,
             called: false
         })?
@@ -529,40 +563,60 @@ fn secret_no_format(@noescape cx: &mut Cx, ty: TypeId) Stop!?Typed {
     Ok(Some(Typed { ty: host.pool.slice_of(U8, false)?, value }))
 }
 
+// `T.fields` or `T.variants` (`rows`), or, for a type that has none: no such member (N0004, 3.2)
+// in a value written for this type (`const A = i32.fields`); no rows in a `comptime` block or loop
+// that walks them (`comptime for f in u8.fields`, `comptime { u8.fields.len }`), and in an instance
+// of a generic item, whose code after a `comptime if .. { return }` on the kind is checked for
+// every `T`.
+fn rows_or_none(@noescape cx: &mut Cx, rows: ?Typed, row: []u8) Stop!?Typed {
+    if rows is Some(_) { return Ok(rows) }
+    let walked = cx.in_region() or cx.comptime_blocks > 0
+    if cx.item() is .Decl(_) and not walked { return Ok(None) }
+    no_rows(cx, row)
+}
+
+// `T.size` (`size`) or `T.align`: the layout's; `None` for a type without one, a compile-time-only
+// type (`type.size`) included.
+fn layout_member(@noescape cx: &mut Cx, ty: TypeId, size: bool) Stop!?Typed {
+    if holds_compile_time(cx.db(), ty)? { return Ok(None) }
+    let Sized.Fits(layout) = *cx.db().get(LayoutOf, QueryType.from(ty))? else { return Ok(None) }
+    let bytes = if size { layout.size as u128 } else { layout.align as u128 }
+    Ok(Some(number(cx, USIZE, bytes)?))
+}
+
 // The constant the member `name` of `ty` is, or `None` when it is not one answered here.
-fn member_value(@noescape cx: &mut Cx, ty: TypeId, name: []u8) Stop!?Typed {
+fn member_value(@noescape cx: &mut Cx, ty: TypeId, name: []u8, site: &UseSite) Stop!?Typed {
     if name == "NO_FORMAT" { return secret_no_format(cx, ty) }
     if name == "name" { return Ok(Some(name_of(cx, ty)?)) }
     if name == "kind_of" { return kind_of(cx, ty) }
-    if name == "fields" {
-        return if fields_of(cx, ty)? is Some(rows) { Ok(Some(rows)) } else { no_rows(cx, "Field") }
-    }
-    if name == "variants" {
-        return if variants_of(cx, ty)? is Some(rows) {
-            Ok(Some(rows))
-        } else {
-            no_rows(cx, "Variant")
-        }
-    }
-    if name == "decls" { return decls_of(cx, ty) }
+    if name == "fields" { return rows_or_none(cx, fields_of(cx, ty, site)?, "Field") }
+    if name == "variants" { return rows_or_none(cx, variants_of(cx, ty)?, "Variant") }
+    if name == "decls" { return decls_of(cx, ty, site) }
     if name == "params" or name == "result" { return fn_member(cx, ty, name) }
-    if name == "private_fields" { return Ok(Some(number(cx, USIZE, private_fields_of(cx, ty)?)?)) }
+    if name == "private_fields" {
+        return Ok(Some(number(cx, USIZE, private_fields_of(cx, ty, site)?)?))
+    }
     if name == "child" { return child_of(cx, ty) }
     if name == "unit" { return unit_of(cx, ty) }
     if name == "linear" { return Ok(Some(flag(cx, cx.is_linear(ty)?)?)) }
     if is_trait(name) { return Ok(Some(trait_flag(cx, ty, name)?)) }
-    if name == "size" or name == "align" {
-        let Sized.Fits(layout) = *cx.db().get(LayoutOf, QueryType.from(ty))? else {
-            return Ok(None)
-        }
-        let bytes = if name == "size" { layout.size as u128 } else { layout.align as u128 }
-        return Ok(Some(number(cx, USIZE, bytes)?))
-    }
+    if name == "size" or name == "align" { return layout_member(cx, ty, name == "size") }
+    kind_member(cx, ty, name)
+}
+
+// The members only some kinds of type have: of numbers, ranges, `distinct` types and vectors.
+fn kind_member(@noescape cx: &mut Cx, ty: TypeId, name: []u8) Stop!?Typed {
     match cx.pool().type_key(ty) {
         .Int(kind) => int_member(cx, ty, kind, name),
         .Float(kind) => float_member(cx, ty, kind, name),
         .Nominal(_) => distinct_member(cx, ty, name),
         .Range(key) => range_member(cx, key, name),
+        // `V.lanes`: the lane count of a vector type (3.6).
+        .Vector(vec) => if name == "lanes" {
+            Ok(Some(number(cx, USIZE, vec.lanes as u128)?))
+        } else {
+            Ok(None)
+        },
         _ => Ok(None),
     }
 }
@@ -620,15 +674,14 @@ fn niche_member(@noescape cx: &mut Cx, base: TypeId, niche: ?ValueId) Stop!Typed
 
 // `T.private_fields`: how many fields of a struct or union only its own module can read (3.2); 0 for
 // any other type.
-fn private_fields_of(@noescape cx: &mut Cx, ty: TypeId) Stop!u128 {
+fn private_fields_of(@noescape cx: &mut Cx, ty: TypeId, site: &UseSite) Stop!u128 {
     let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(0) }
     if nominal.kind != .Struct and nominal.kind != .Union { return Ok(0) }
     let decl = cx.db().get(TypeOfDecl, QueryType.from(ty))?
-    let site = use_site(cx)
     let owner = module_of(cx.host(), nominal.decl)
     var private: u128 = 0
     for info in decl.fields {
-        if field_visible(cx.host(), info.vis, owner, &site) != .Allowed { private += 1 }
+        if field_visible(cx.host(), info.vis, owner, site) != .Allowed { private += 1 }
     }
     Ok(private)
 }

@@ -1,0 +1,104 @@
+// sema.body.static_slice: an array literal written where a slice is wanted, as a constant slice.
+//
+// Exports, each imported by name (`import sema.body.static_slice.Wanted`): `Wanted`,
+// `is_slice_literal`, `slice_literals`, `element_count` and `close_literal`.
+//
+// An array literal given for a `[]T` or `?[]T` annotation field, or for a comptime `[]T` parameter,
+// is a static slice at every depth, with no `&` (3, Annotations: `@skip([3, 4])`,
+// `@orm.index([["a", "b"]])`, `f([["a"]])` for `comptime keys: [][][]u8`).  The value is a slice
+// over a frozen array of the element values, as `sema.consteval.frozen.freeze_text` builds the
+// slice of a string; the precedent is Zig, where an anonymous list literal coerces to a slice in
+// comptime code.
+//
+// The literals are listed depth first, parent before child, with a work list (safe code does not
+// recurse); the caller values them in reverse, each element before the literal that holds it: a leaf in its own
+// way (an annotation and a comptime argument value leaves differently), a literal with
+// `close_literal`.
+
+import base.stop.Stop
+import sema.ctx.cx.Cx
+import std.collections.List
+import syntax.tree.Node
+import syntax.tree.Syntax
+import types.key.AggregateValue
+import types.key.SliceValue
+import types.key.TypeId
+import types.key.ValueId
+
+/// A written expression and the type it is wanted as.
+pub const Wanted = struct {
+    /// The expression.
+    pub node: Node,
+    /// The type wanted.
+    pub ty: TypeId,
+}
+
+/// Whether `node` is an array literal written where the slice type `ty` is wanted.
+pub fn is_slice_literal(@noescape cx: &Cx, syn: Syntax, node: Node, ty: TypeId) bool {
+    syn.kind(node) == .ArrayLit and cx.pool().type_key(ty) is .Slice(_)
+}
+
+/// Lists `top` and, under each array literal wanted as a slice, its elements, depth first, parent
+/// before child: valued in reverse, each literal's elements are then the top of the values, the
+/// first on top.
+pub fn slice_literals(
+    @noescape cx: &Cx,
+    syn: Syntax,
+    top: Wanted,
+    order: &mut List(Wanted),
+) Stop!void {
+    defer var pending = List(Wanted).init(cx.scratch())
+    defer var children = List(Wanted).init(cx.scratch())
+    pending.push(top)?
+    while pending.pop() is Some(at) {
+        order.push(at)?
+        if not is_slice_literal(cx, syn, at.node, at.ty) { continue }
+        let .Slice(slice) = cx.pool().type_key(at.ty) else { continue }
+        children.clear()
+        for element in syn.list(at.node) { children.push(Wanted { node: element, ty: slice.of })? }
+        children.reverse()
+        for child in children.as_slice() { pending.push(child)? }
+    }
+    Ok()
+}
+
+/// The number of elements of the array literal `node`.
+pub fn element_count(syn: Syntax, node: Node) usize {
+    var count: usize = 0
+    for _ in syn.list(node) { count += 1 }
+    count
+}
+
+/// Replaces the values of a literal's `count` elements, the top of `values` (pushed last element
+/// first, so the first is on top), by the slice of type `ty` over their frozen array.
+pub fn close_literal(
+    @noescape cx: &mut Cx,
+    ty: TypeId,
+    count: usize,
+    values: &mut List(ValueId),
+) Stop!void {
+    defer var elems = List(ValueId).init(cx.scratch())
+    for _ in 0..count {
+        let Some(value) = values.pop() else {
+            return Err(cx.ctx().bug("static_slice: a literal with fewer values than elements"))
+        }
+        elems.push(value)?
+    }
+    let .Slice(slice) = cx.pool().type_key(ty) else {
+        return Err(cx.ctx().bug("static_slice: a slice literal of a type that is no slice"))
+    }
+    let host = cx.host()
+    let array_ty = host.pool.array_of(slice.of, count as u64)?
+    let array = host.pool.intern_value(cx.ctx(), host.decls, .Aggregate(AggregateValue {
+        ty: array_ty,
+        elems: elems.as_slice()
+    }))?
+    let made = host.pool.intern_value(cx.ctx(), host.decls, .Slice(SliceValue {
+        ty,
+        base: .Frozen(array),
+        offset: 0,
+        len: count as u64
+    }))?
+    values.push(made)?
+    Ok()
+}

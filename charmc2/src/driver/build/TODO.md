@@ -66,6 +66,12 @@ Behaviour: section 7.6 and 8.3 of the specification, the tooling documentation, 
   call graph (summaries bottom-up) and the rendering belong to the build's later stage.
 - Data objects of lowered functions, function values in frozen objects, `for` over arrays, slices and iterators and
   generic types written as type functions (`sema/body`, the evaluator).
+- Borrow promises (`driver.build.analyze.BorrowCallees`): only a function's own `@noescape` parameters are
+  promised.  The promises of an interface member it implements ("implements `Sink.put`") and of a `fn` type it
+  is coerced to ("is used as `fn(..)`"), which `analysis.borrow.env.Promise` documents and
+  `sema/iface/satisfy` hands to the analysis, are never collected, so those B0103 cases are not checked.  B0103
+  names an instance by its template alone, without its arguments (`Sink.helper`, not
+  `Sink.helper(Self = Box)`).
 - Found by probing programs (owners named): a `const` whose value is not a type (`ConstValue` is not provided by the wiring: `sema/consteval`), `for` over a
   slice (`sema/body` part 6), generic types as type functions (evaluator).
 

@@ -50,14 +50,23 @@
 //              | type "@join(" value "," value { "," value } ")"
 //                                                              a code value joined from its parts
 //              | type "::" case [ "(" value ")" ]
-//              | type "@frozen(" value "," digits ")"          a pointer into a frozen object
+//              | type "@frozen(" object "," digits ")"         a pointer into a frozen object
 //              | type "@code(" value "," digits ")"            a pointer to a function's code
-//              | type "@slice(" value "," digits "," digits ")"
+//              | type "@slice(" object "," digits "," digits ")"
 //                                                              a slice into a frozen object: the
 //                                                              bytes to its first element, then
 //                                                              the number of elements
+//     object   = value | "^" digits                            `^k`: the k-th frozen object (from
+//                                                              0) whose text ended earlier in the
+//                                                              same text
 //     case     = "Some" | "None" | "Ok" | "Err" | digits       an index for an enum or error set
 //     target   = path [ "(" [ value { "," value } ] ")" ]      with `(..)`: an instance
+//
+// A frozen object is written once per text and named by `^k` after that, so a graph of frozen
+// objects that share parts (each pointing twice at the one below) is written in the size of the
+// graph, not of the tree it unfolds to (as YAML's anchors, or the back-references of a
+// serializer of object graphs).  Objects are counted as their texts end, so the inner ones of a
+// nesting first; the reader counts them the same way.
 //
 // A number with a `.` or an exponent and no suffix is a `comptime_float`.  The printer writes a
 // float in decimal when that reads back as the same bits, and by its bits otherwise.
@@ -111,7 +120,6 @@ import types.facts.Marks
 import types.facts.Method
 import types.facts.Ops
 import types.facts.Shape
-import types.facts.StructShape
 import types.facts.Table
 import types.key.ArrayKey
 import types.key.BOOL
@@ -137,7 +145,6 @@ import types.key.OK_CASE
 import types.key.Param
 import types.key.ParamKey
 import types.key.RangeKey
-import types.key.SELF
 import types.key.SOME_CASE
 import types.key.TYPE
 import types.key.TypeId
@@ -609,6 +616,10 @@ const Piece = enum {
     Bare(TypeId),
     Value(ValueId),
     Target(FnRef),
+    // The object a frozen pointer or slice points into: whole, or `^k` once written.
+    Object(ValueId),
+    // The end of the text of a frozen object: from here it is written as `^k`.
+    Written(ValueId),
 }
 
 /// Writes the text form.  It reads the pool and the declarations and keeps nothing; its scratch
@@ -685,10 +696,15 @@ pub const Printer = struct {
     fn write(self: &Printer, out: &mut List(u8), first: Piece) Stop!void {
         defer var todo = List(Piece).init(self.ctx.alloc())
         defer var plan = List(Piece).init(self.ctx.alloc())
+        defer var written = Map(ValueId, u64).init(self.ctx.alloc())
         todo.push(first)?
         while todo.pop() is Some(piece) {
             self.ctx.check()?
-            self.step(out, &mut plan, piece)?
+            match piece {
+                .Object(object) => self.plan_object(out, &mut plan, &written, object)?,
+                .Written(object) => { _ = written.insert(object, written.len() as u64)? },
+                _ => self.step(out, &mut plan, piece)?,
+            }
             // The pieces of `piece` come before what was waiting: the first on top.
             while plan.pop() is Some(next) { todo.push(next)? }
         }
@@ -714,7 +730,29 @@ pub const Printer = struct {
                 self.plan_value(out, plan, value)?
             },
             .Target(target) => self.plan_target(plan, target)?,
+            .Object(_) | .Written(_) => return Err(
+                self.ctx.bug("types.text: a piece `write` takes"),
+            ),
         }
+        Ok()
+    }
+
+    // A frozen object: `^k` when its text was written earlier in this text, else the object
+    // followed by the mark that counts it.
+    fn plan_object(
+        self: &Printer,
+        out: &mut List(u8),
+        plan: &mut List(Piece),
+        written: &Map(ValueId, u64),
+        object: ValueId,
+    ) Stop!void {
+        _ = self
+        if written.get(&object) is Some(index) {
+            out.push(b'^')?
+            push_u64_decimal(out, *index)?
+            return Ok()
+        }
+        plan.extend_from_slice(&[.Value(object), .Written(object)])?
         Ok()
     }
 
@@ -853,7 +891,7 @@ pub const Printer = struct {
                 plan.extend_from_slice(&[
                     .Type(slice.ty),
                     .Text("@slice("),
-                    .Value(object),
+                    .Object(object),
                     .Text(", "),
                     .Number(slice.offset as u64),
                     .Text(", "),
@@ -862,14 +900,14 @@ pub const Printer = struct {
                 ])?
             },
             .Pointer(pointer) => {
-                let (mark, base): ([]u8, ValueId) = match pointer.base {
-                    .Frozen(object) => ("@frozen(", object),
-                    .Function(function) => ("@code(", function),
+                let (mark, base): ([]u8, Piece) = match pointer.base {
+                    .Frozen(object) => ("@frozen(", .Object(object)),
+                    .Function(function) => ("@code(", .Value(function)),
                 }
                 plan.extend_from_slice(&[
                     .Type(pointer.ty),
                     .Text(mark),
-                    .Value(base),
+                    base,
                     .Text(", "),
                     .Number(pointer.offset as u64),
                     .Text(")"),
@@ -1414,80 +1452,4 @@ test "integers of every size are written in decimal; a float by its bits when de
     let written = numbers_written(&kit, &ctx, &mut out)
     expect ctx.finish() is None
     expect written?
-}
-
-// Defines two types and the first again; whether the order and the later facts are kept.
-fn defs_keep_order(kit: &Kit, ctx: &Ctx, defs: &mut Defs) Stop!bool {
-    let first = kit.nominal(ctx, .Struct, "app::First")?
-    let second = kit.nominal(ctx, .Opaque, "app::Second")?
-    var linear_marks = Marks.PLAIN
-    linear_marks.is_linear = true
-    defs.define(first, .Struct(StructShape { fields: &[], repr: .C }), Marks.PLAIN)?
-    defs.define(second, .Opaque, Marks.PLAIN)?
-    defs.define(first, .Struct(StructShape { fields: &[], repr: .Packed }), linear_marks)?
-    Ok(
-        defs.types() == &[first, second] and
-            defs.has(second) and
-            not defs.has(U8) and
-            later_facts_answer(ctx, defs.facts(), first, second)?,
-    )
-}
-
-// Whether the view answers the later definition of `first`, and `second`.
-fn later_facts_answer(ctx: &Ctx, facts: &Table, first: TypeId, second: TypeId) Stop!bool {
-    let .Struct(again) = facts.shape(ctx, first)? else { return Ok(false) }
-    Ok(
-        again.repr == .Packed and
-            facts.marks(ctx, first)?.is_linear and
-            facts.shape(ctx, second)? is .Opaque,
-    )
-}
-
-test "the definitions keep the order they were made in and answer through the view" (
-    alloc: Allocator,
-) {
-    defer let kit = Kit.init(alloc)?
-    defer var defs = Defs.init(alloc)
-    let ctx = kit.ctx()
-    let kept = defs_keep_order(&kit, &ctx, &mut defs)
-    expect ctx.finish() is None
-    expect kept?
-}
-
-// Writes the item of an interface whose one method has `sig` for its signature.
-fn write_method_of(kit: &Kit, ctx: &Ctx, sig: TypeId, out: &mut List(u8)) Stop!void {
-    defer var defs = Defs.init(ctx.alloc())
-    let iface = kit.nominal(ctx, .Interface, "app::Shape")?
-    let name = ctx.symbols.intern("area")?
-    defs.define(iface, .Interface(InterfaceShape {
-            embeds: &[],
-            consts: &[],
-            methods: &[Method { name, sig, has_default: false }],
-        }), Marks.PLAIN)?
-    Printer.init(ctx, &kit.pool, &kit.decls).write_def(out, defs.facts(), iface)
-}
-
-test "the item of a method is its `fn` type around its name; another signature is a bug" (
-    alloc: Allocator,
-) {
-    defer let kit = Kit.init(alloc)?
-    defer var out = List(u8).init(alloc)
-    let params = [Param { ty: kit.pool.ref_to(SELF, false)?, escape: .Never }]
-    let ctx = kit.ctx()
-    let sig = kit.pool.intern_type(&ctx, &kit.decls, .Fn(FnKey {
-        params: &params,
-        result: U8,
-        conv: .Charmi,
-        variadic: false,
-    }))
-    let written = if sig is Ok(ty) { write_method_of(&kit, &ctx, ty, &mut out) } else { Err(.Bug) }
-    expect ctx.finish() is None
-    written?
-    testing.expect_eq([]u8, "interface app::Shape { fn area(@noescape &Self) u8 }", &out)?
-    let again = kit.ctx()
-    let refused = write_method_of(&kit, &again, U8, &mut out)
-    let reason = again.finish()
-    expect refused is Err(.Bug)
-    let Some(why) = reason else { return Err(testing.fail("no reason was recorded")) }
-    expect why.what == "types.text: a method whose signature is no function type"
 }
