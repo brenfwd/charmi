@@ -32,6 +32,7 @@ import diag.buf.Buf
 import diag.codes.Code
 import diag.diagnostic.Builder
 import diag.diagnostic.message_of
+import index.entry.Vis
 import project.refs.START_UP_PACKAGE
 import sema.builtin.attributes.Args
 import sema.builtin.attributes.Attribute
@@ -46,6 +47,9 @@ import sema.decl.attr_texts.UNSUPPORTED_HELP
 import sema.decl.attr_texts.bare_help
 import sema.decl.attr_texts.misplaced
 import sema.decl.attr_texts.reserved_help
+import sema.decl.export_name.ExportName
+import sema.decl.export_name.compiler_reason
+import sema.decl.export_name.export_name_reason
 import sema.decl.written.Written
 import sema.queries.const_value.ConstKey
 import sema.queries.const_value.ConstValue
@@ -101,6 +105,9 @@ pub const Said = struct {
     pub satisfies: []Node,
     /// `@thread_spawn(KIND, STACK, F)`.
     pub spawn: ?SpawnAttr,
+    /// Who may construct a value of the type (7.3 "Sealed construction"): `Private` for
+    /// `@sealed`, `Package` for `@sealed(package)`, `Pub` when not sealed.
+    pub construct: Vis,
 
     /// What a place without attributes says.
     pub const NOTHING: Said = Said {
@@ -115,6 +122,7 @@ pub const Said = struct {
         promise: None,
         satisfies: &[],
         spawn: None,
+        construct: .Pub,
     }
 }
 
@@ -145,6 +153,56 @@ const OWN_ATTRIBUTES: []u8 =
 /// that declares intrinsics, and the only one that declares those of `Declarer.StartUp`.
 pub fn is_start_up(host: &Host, module: DeclId) Stop!bool {
     Ok(host.decls.parse_path(START_UP_MODULE, host.symbols)? == Some(module))
+}
+
+// N0002 for an export of a name the compiler's own code calls, or that C reserves for the
+// implementation (`sema.decl.export_name`); `replace_libc` lifts only the second.
+fn check_export_name(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    view: &AttrView,
+    export: ExportName,
+) void {
+    let name = export.name
+    let reason = if export.replace_libc { compiler_reason(name) } else { export_name_reason(name) }
+    let Some(why) = reason else { return }
+    let message = if export.replace_libc {
+        text(
+            db,
+            fmt(
+                "`@export(\"{}\", replace_libc)` cannot replace the C symbol `{}`: {}",
+                name,
+                name,
+                why,
+            ).to_string(db.ctx().alloc()),
+        )
+    } else {
+        text(
+            db,
+            fmt("`@export(\"{}\")` would replace the C symbol `{}`: {}", name, name, why).to_string(
+                db.ctx().alloc(),
+            ),
+        )
+    }
+    let help = text(
+        db,
+        fmt(
+            "every call of `{}` in the process, the C library's and the compiler's own included, would reach this function; choose a name of your own, such as `myproj_{}`",
+            name,
+            name,
+        ).to_string(db.ctx().alloc()),
+    )
+    report(
+        db,
+        written,
+        out,
+        view.node,
+        .DuplicateDefinition,
+        message,
+        "a symbol the program already uses",
+        help,
+    )
 }
 
 // The text of the first argument when it is a string literal: `@intrinsic("NAME")`,
@@ -233,9 +291,19 @@ pub fn recursion_of(db: &Db(Host), decl: DeclId) Stop!RecursiveAttr {
     Ok(.None)
 }
 
+/// The C symbol `@export` gives the function `decl`; `None` when it is not exported.
 pub fn export_name_of(db: &Db(Host), decl: DeclId) Stop!?[]u8 {
+    Ok(if export_of(db, decl)? is Some(export) { Some(export.name) } else { None })
+}
+
+/// The `@export` of the function `decl` as written, with its `replace_libc` flag.
+pub fn export_of(db: &Db(Host), decl: DeclId) Stop!?ExportName {
     let Some((_, args)) = find_attr_args(db, decl, .Export)? else { return Ok(None) }
-    Ok(intrinsic_name(&args))
+    let Some(name) = intrinsic_name(&args) else { return Ok(None) }
+    Ok(Some(ExportName {
+        name,
+        replace_libc: args.count == 2 and args.word(1) == Some("replace_libc")
+    }))
 }
 
 /// The library `@link("NAME")` names before the `extern` block that declares the function `decl`;
@@ -703,7 +771,11 @@ fn check_args(
         },
         .ParamName => {},
         .Spawn => check_spawn(db, written, out, view, &args, said)?,
-        .OptionalScope => if args.count > 1 or args.count == 1 and args.word(0) != Some("package") {
+        .OptionalScope => if args.count == 0 {
+            said.construct = .Private
+        } else if args.count == 1 and args.word(0) == Some("package") {
+            said.construct = .Package
+        } else {
             malformed(
                 db,
                 written,
@@ -839,6 +911,13 @@ fn check_string(
                 "not one string literal",
                 DOC_HELP,
             )
+        },
+        .Export => if one {
+            if intrinsic_name(args) is Some(name) {
+                check_export_name(db, written, out, view, ExportName { name, replace_libc: extra })
+            }
+        } else {
+            malformed(db, written, out, view, attribute, "`@export` takes one string literal")
         },
         _ => if not one {
             let r = row(attribute)

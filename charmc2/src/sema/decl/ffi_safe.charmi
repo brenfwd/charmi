@@ -1,0 +1,184 @@
+// sema.decl.ffi_safe: the types that may cross the C boundary (7.2), for the parameters and result
+// of a function with the C convention: an `extern "c"` declaration, an `extern "c" fn` definition
+// and an `@export` function.
+//
+// Exports, each imported by name (`import sema.decl.ffi_safe.check_c_signature`): `FfiVerdict`,
+// `ffi_verdict`, `check_c_signature`.
+//
+// FFI-safe are: integers, floats, `bool`, raw pointers (and `?` of one, C's null), `extern "c" fn`
+// pointers (and `?` of one), `@repr(c)` enums, `@repr(c)` structs that are not linear and whose
+// fields are FFI-safe, unions of FFI-safe members, and `distinct` types and units over a number.
+// A result may also be `void` or `never`.  A vector is F0102 (C has no portable vector ABI); any
+// other type is F0106.  A type still generic, or already an error, is left to whoever reports it.  A vector found
+// before another unsafe field is reported as F0102.
+
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.formatted_message
+import sema.decl.written.Written
+import sema.queries.host.Host
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.signature.Param
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import std.str.fmt
+import syntax.tree.Node
+import syntax.view.Decl
+import syntax.view.FnView
+import syntax.view.ParamView
+import types.key.CallConv
+import types.key.TypeId
+import types.text.Printer
+
+/// Whether a type may cross the C boundary, and why not.
+pub const FfiVerdict = enum(u8) {
+    Safe,
+    /// A SIMD vector, here or in a field (F0102).
+    Vector,
+    /// Any other type C cannot take (F0106).
+    Unsafe,
+}
+
+/// The verdict on `ty` as a parameter (`as_result` false) or result of a C function.
+pub fn ffi_verdict(db: &Db(Host), ty: TypeId, as_result: bool) Stop!FfiVerdict {
+    let key = db.host().pool.type_key(ty)
+    if key is .Void or key is .Never { return Ok(if as_result { .Safe } else { .Unsafe }) }
+    // The types still to judge: `ty`, then the fields of the `@repr(c)` structs and unions met.
+    // A struct cannot hold itself by value, so the walk ends.
+    defer var pending = List(TypeId).init(db.ctx().alloc())
+    pending.push(ty)?
+    while pending.pop() is Some(each) {
+        let one = own_verdict(db, each, &mut pending)?
+        if one != .Safe { return Ok(one) }
+    }
+    Ok(.Safe)
+}
+
+// The verdict on `ty` itself; the types of its fields, which decide too, are pushed to `pending`.
+fn own_verdict(db: &Db(Host), ty: TypeId, pending: &mut List(TypeId)) Stop!FfiVerdict {
+    let pool = db.host().pool
+    match pool.type_key(ty) {
+        .Bool | .Int(_) | .Float(_) | .Ptr(_) | .Error | .Param(_) | .SelfType => Ok(.Safe),
+        .Fn(key) => Ok(c_fn(key.conv)),
+        .Option(inner) => match pool.type_key(inner) {
+            .Ptr(_) => Ok(.Safe),
+            .Fn(key) => Ok(c_fn(key.conv)),
+            _ => Ok(.Unsafe),
+        },
+        .Vector(_) => Ok(.Vector),
+        .Units(key) => {
+            pending.push(key.number)?
+            Ok(.Safe)
+        },
+        .Nominal(_) => nominal_verdict(db, ty, pending),
+        _ => Ok(.Unsafe),
+    }
+}
+
+// A function pointer crosses only with the C convention.
+fn c_fn(conv: CallConv) FfiVerdict { if conv == .C { .Safe } else { .Unsafe } }
+
+// The verdict on a struct, enum, union or distinct type.
+fn nominal_verdict(db: &Db(Host), ty: TypeId, pending: &mut List(TypeId)) Stop!FfiVerdict {
+    let decl = db.get(TypeOfDecl, QueryType.from(ty))?
+    match decl.shape {
+        .Struct(shape) => {
+            if shape.repr == .Auto or decl.marks.is_linear { return Ok(.Unsafe) }
+            for field in shape.fields { pending.push(field.ty)? }
+            Ok(.Safe)
+        },
+        .Union(members) => {
+            for member in members { pending.push(member.ty)? }
+            Ok(.Safe)
+        },
+        .Enum(shape) => Ok(if shape.repr_c { .Safe } else { .Unsafe }),
+        .Distinct(shape) => {
+            pending.push(shape.base)?
+            Ok(.Safe)
+        },
+        .Interface(_) | .ErrorSet(_) | .Closure(_) | .Opaque => Ok(.Unsafe),
+    }
+}
+
+/// F0106 (F0102 for a vector) at each parameter and at the result of the C-convention function
+/// `view` whose type cannot cross the C boundary.
+pub fn check_c_signature(
+    db: &Db(Host),
+    written: &Written,
+    view: &FnView,
+    params: []Param,
+    result: ?TypeId,
+    out: &mut Buf,
+) Stop!void {
+    let syn = written.syn()
+    if view.params() is Some(list) {
+        for (i, node) in list.iter().enumerate() {
+            let Some(param) = params.get(i) else { break }
+            let Some(ty) = param.ty else { continue }
+            let at = if ParamView.from(syn, Decl.from(syn, node).core) is Some(each) {
+                each.ty() ?? node
+            } else {
+                node
+            }
+            check_one(db, written, at, ty, false, out)?
+        }
+    }
+    let (Some(ty), Some(at)) = (result, view.result()) else { return Ok() }
+    check_one(db, written, at, ty, true, out)
+}
+
+// The diagnostic for the type `ty` written at `at`, when it cannot cross the C boundary.
+fn check_one(
+    db: &Db(Host),
+    written: &Written,
+    at: Node,
+    ty: TypeId,
+    as_result: bool,
+    out: &mut Buf,
+) Stop!void {
+    let verdict = ffi_verdict(db, ty, as_result)?
+    if verdict == .Safe { return Ok() }
+    let host = db.host()
+    let alloc = db.ctx().alloc()
+    var shown = List(u8).init(alloc)
+    defer shown.deinit()
+    Printer.init(db.ctx(), host.pool, host.decls).write_type(&mut shown, ty)?
+    let place = if as_result { "returned from" } else { "passed to" }
+    var b = if verdict == .Vector {
+        var made = Builder.init(
+            alloc,
+            Code.VectorInCSignature,
+            written.at(at),
+            "a vector",
+            formatted_message(
+                alloc,
+                fmt(
+                    "`{}` holds a vector, which cannot be {} a C function",
+                    shown.as_slice(),
+                    place,
+                ),
+            ),
+        )
+        made.help("C has no portable vector ABI: pass the lanes as an array behind a pointer")
+        made
+    } else {
+        var made = Builder.init(
+            alloc,
+            Code.NotFfiSafe,
+            written.at(at),
+            "not FFI-safe",
+            formatted_message(
+                alloc,
+                fmt("`{}` cannot be {} a C function", shown.as_slice(), place),
+            ),
+        )
+        made.help(
+            "C takes integers, floats, `bool`, raw pointers, `extern \"c\" fn` pointers and `@repr(c)` enums, and non-linear `@repr(c)` structs and unions of those (spec 7.2); pass a pointer to anything else",
+        )
+        made
+    }
+    out.report(b.finish())
+    Ok()
+}

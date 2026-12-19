@@ -1,0 +1,157 @@
+// sema.body.allowed: what visibility restricts beyond naming: constructing a value of a `@sealed`
+// type outside its module or package (N0102, 7.3 "Sealed construction"), and using a `pub(test)`
+// item, member or variant outside a test context (N0103, 7.6 "Visibility").
+//
+// Exports, each imported by name (`import sema.body.allowed.may_construct`): `may_construct`,
+// `may_construct_variant`, `may_use_item`, `item_vis`.
+//
+// `lookup` and `member` answer with what a name means whatever its `pub(test)`, so that the test
+// context, which only the body knows, decides: each use that names an item, calls a function or
+// builds a value asks here.  A refusal is reported, and the caller makes an error node.  The
+// visibility read comes from a query the check already depends on (`module_items` for a module's
+// item, `type_of_decl` for a member), so a changed visibility checks the use again.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Pos
+import diag.diagnostic.formatted_message
+import index.entry.Vis
+import sema.body.access.use_site_at
+import sema.body.words.Report
+import sema.closure.written.code_decl
+import sema.ctx.cx.Cx
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.module_items.items_of
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.resolve.report.report_access
+import sema.resolve.visible.module_of
+import sema.resolve.visible.visible
+import std.str.fmt
+import syntax.token.Tok
+import types.key.TypeId
+
+/// Whether the code at `tok` may construct a value of `ty` (a struct literal, `build`): N0102 at
+/// `at` outside the module of a `@sealed` type, or the package of a `@sealed(package)` one.
+pub fn may_construct(@noescape cx: &mut Cx, at: Pos, tok: Tok, ty: TypeId) Stop!bool {
+    let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(true) }
+    let construct = cx.db().get(TypeOfDecl, QueryType.from(ty))?.construct
+    if construct == .Pub { return Ok(true) }
+    let site = use_site_at(cx, tok)?
+    let host = cx.host()
+    if visible(host, construct, module_of(host, nominal.decl), &site) == .Allowed {
+        return Ok(true)
+    }
+    report_sealed(cx, at, ty, construct)?
+    Ok(false)
+}
+
+/// Whether the code at `tok` may construct the variant declared `vis` of the enum `ty`: a
+/// `pub(test)` variant only in a test context (N0103), sealed or not; any other as `may_construct`.
+pub fn may_construct_variant(
+    @noescape cx: &mut Cx,
+    at: Pos,
+    tok: Tok,
+    ty: TypeId,
+    vis: Vis,
+    name: []u8,
+) Stop!bool {
+    if vis != .Test { return may_construct(cx, at, tok, ty) }
+    if use_site_at(cx, tok)?.test { return Ok(true) }
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let report = Report {
+        code: .TestOnly,
+        at,
+        label: "test-only variant",
+        message: formatted_message(
+            alloc,
+            fmt(
+                "variant `{}.{}` is test-only (`pub(test)`) and cannot be constructed outside test code",
+                shown,
+                name,
+            ),
+        ),
+        help: Some(
+            formatted_message(
+                alloc,
+                fmt(
+                    "construct it inside a `test` block, a `*_test.charmi` file, a `tests/` module or a `pub(test)` declaration, or change `pub(test)` to `pub` on `{}.{}`",
+                    shown,
+                    name,
+                ),
+            ),
+        ),
+    }
+    report.send(cx)
+    Ok(false)
+}
+
+/// Whether the code at `tok` may use the item `decl`, declared `vis`: N0103 at `at` for a
+/// `pub(test)` item (or a public item of a test module) outside a test context.  Other refusals
+/// (N0101) are `lookup`'s.
+pub fn may_use_item(@noescape cx: &mut Cx, at: Pos, tok: Tok, decl: DeclId, vis: Vis) Stop!bool {
+    let site = use_site_at(cx, tok)?
+    let host = cx.host()
+    let access = visible(host, vis, module_of(host, decl), &site)
+    if access != .TestOnly { return Ok(true) }
+    let db = cx.db()
+    var out = Buf.for_decl(db.ctx().alloc(), host.decls.fingerprint(code_decl(cx)))
+    let reported = report_access(db, &mut out, at, decl, access)
+    cx.report_all(&out)
+    out.deinit()
+    reported?
+    Ok(false)
+}
+
+/// The visibility `decl` is declared with: as an item of its module, or as a member of `owner`,
+/// the type it was named on; `None` when neither declares it.
+pub fn item_vis(@noescape cx: &mut Cx, decl: DeclId, owner: ?TypeId) Stop!?Vis {
+    let host = cx.host()
+    let Some(parent) = host.decls.parent(decl) else { return Ok(None) }
+    if module_of(host, parent) == parent {
+        for named in items_of(cx.db(), parent)?.names {
+            if named.decl == decl { return Ok(Some(named.vis)) }
+        }
+        return Ok(None)
+    }
+    let Some(ty) = owner else { return Ok(None) }
+    let .Nominal(_) = cx.pool().type_key(ty) else { return Ok(None) }
+    for row in cx.db().get(TypeOfDecl, QueryType.from(ty))?.members {
+        if row.decl == decl { return Ok(Some(row.vis)) }
+    }
+    Ok(None)
+}
+
+// N0102 for a value of the sealed type `ty` built outside the module (`construct` `Private`) or
+// package (`Package`) it may be built in.
+fn report_sealed(@noescape cx: &mut Cx, at: Pos, ty: TypeId, construct: Vis) Stop!void {
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let in_package = construct == .Package
+    let scope: []u8 = if in_package { "package" } else { "module" }
+    let written: []u8 = if in_package { "@sealed(package)" } else { "@sealed" }
+    let report = Report {
+        code: Code.PrivateField,
+        at,
+        label: "sealed type",
+        message: formatted_message(
+            alloc,
+            fmt("cannot construct `@sealed` type `{}` outside its {}", shown, scope),
+        ),
+        help: Some(
+            formatted_message(
+                alloc,
+                fmt(
+                    "`{}` is `{}`: call a function of its {} that returns one",
+                    shown,
+                    written,
+                    scope,
+                ),
+            ),
+        ),
+    }
+    report.send(cx)
+    Ok()
+}

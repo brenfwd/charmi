@@ -1,0 +1,286 @@
+// driver.build.c_names: the C symbols the whole program declares and defines (7.2).
+//
+// Exports, each imported by name (`import driver.build.c_names.check_c_names`): `check_c_names`.
+//
+// A program links one C function per name, so the checks span every module the session loaded:
+//
+// - every `extern "c"` declaration of a name has one signature, and a `replace_libc` export of the
+//   name has it too (F0105 at each later declaration: the entry module first, then the others in
+//   the session's order);
+// - one `@export` per symbol (N0002 at the second);
+// - no `extern "c"` declaration of `main`, the program's entry point (N0002).
+//
+// Signatures are compared by their interned types, so two `extern "c" fn` pointer parameters
+// agree when their types are the same structurally.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import diag.diagnostic.formatted_message
+import driver.build.analyze.Findings
+import driver.build.links.top_entry_decls
+import driver.session.session.Session
+import jobs.job.Job
+import jobs.pool.Pool
+import sema.decl.attrs.export_of
+import sema.decl.attrs.is_start_up
+import sema.decl.written.Written
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.signature.FnSig
+import sema.queries.signature.Signature
+import sema.query.db.Db
+import std.str.fmt
+import syntax.view.FnView
+import types.key.TypeId
+import types.pool.Pool as TypePool
+import types.text.Printer
+
+/// Reports into `findings` the conflicts between the C declarations and exports of the program.
+pub fn check_c_names(
+    @noescape session: &Session,
+    pool: &mut Pool,
+    alloc: Allocator,
+    findings: &mut Findings,
+) Stop!void {
+    var modules = List(DeclId).init(alloc)
+    defer modules.deinit()
+    ordered_modules(session, alloc, &mut modules)?
+    let engine = session.engine()
+    let host = session.host()
+    let all = modules.as_slice()
+    pool.run(void, fn |engine, &host, all, alloc, findings| (job: &Job) Stop!void {
+        let db = Db(Host).init(engine, &host, job)?
+        defer db.finish()
+        var found = Buf.for_file(alloc)
+        defer found.deinit()
+        check_modules(&db, all, alloc, &mut found)?
+        if found.len() > 0 { findings.record(None, &found)? }
+        Ok()
+    })
+}
+
+// The modules of the session, the entry module first.
+fn ordered_modules(
+    @noescape session: &Session,
+    alloc: Allocator,
+    out: &mut List(DeclId),
+) Stop!void {
+    var all = List(DeclId).init(alloc)
+    defer all.deinit()
+    session.module_decls(&mut all)?
+    let entry = session.entry_module()
+    if entry is Some(first) { out.push(first)? }
+    for module in all.as_slice() { if Some(module) != entry { out.push(module)? } }
+    Ok()
+}
+
+// The first declaration of a C name: the function and whether it is a `replace_libc` export.
+const First = struct {
+    name: []u8,
+    decl: DeclId,
+    export: bool,
+}
+
+fn check_modules(db: &Db(Host), modules: []DeclId, alloc: Allocator, out: &mut Buf) Stop!void {
+    var externs = List(DeclId).init(alloc)
+    defer externs.deinit()
+    var functions = List(DeclId).init(alloc)
+    defer functions.deinit()
+    for module in modules {
+        // The start-up code declares the C functions it calls by their ABI alone (`usize` for a
+        // `void *`); it is the compiler's, not the program's.
+        if is_start_up(db.host(), module)? { continue }
+        top_entry_decls(db, module, .ExternFn, &mut externs)?
+        top_entry_decls(db, module, .Fn, &mut functions)?
+    }
+    var firsts = List(First).init(alloc)
+    defer firsts.deinit()
+    var exported = List(First).init(alloc)
+    defer exported.deinit()
+    for decl in functions.as_slice() {
+        let Some(export) = export_of(db, decl)? else { continue }
+        if find(exported.as_slice(), export.name) is Some(_) {
+            report_export_twice(db, decl, export.name, out)?
+            continue
+        }
+        exported.push(First { name: export.name, decl: decl, export: true })?
+        if export.replace_libc {
+            firsts.push(First { name: export.name, decl: decl, export: true })?
+        }
+    }
+    let host = db.host()
+    for decl in externs.as_slice() {
+        let name = host.symbols.text(host.decls.segment(decl).name)
+        if name == "main" {
+            report_extern_main(db, decl, out)?
+            continue
+        }
+        let Some(first) = find(firsts.as_slice(), name) else {
+            firsts.push(First { name, decl: decl, export: false })?
+            continue
+        }
+        let here = db.get(Signature, DeclKey.from(decl))?
+        let there = db.get(Signature, DeclKey.from(first.decl))?
+        if not same_c_signature(host.pool, here, there) {
+            report_conflict(db, decl, name, here, &first, there, out)?
+        }
+    }
+    Ok()
+}
+
+fn find(firsts: []First, name: []u8) ?First {
+    for each in firsts { if each.name == name { return Some(each) } }
+    None
+}
+
+// Whether two C signatures are one: both variadic or neither, and the same C type for each
+// parameter and the result.
+fn same_c_signature(pool: &TypePool, a: &FnSig, b: &FnSig) bool {
+    if a.params.len != b.params.len or a.variadic != b.variadic { return false }
+    if not same_c_type(pool, a.result, b.result) { return false }
+    for (i, param) in a.params.enumerate() {
+        let Some(other) = b.params.get(i) else { return false }
+        if not same_c_type(pool, param.ty, other.ty) { return false }
+    }
+    true
+}
+
+// Whether two types are one C type: equal, or both data pointers (C passes every data pointer
+// alike, and headers differ in what they point to: `void *`, `char *`, a struct).
+fn same_c_type(pool: &TypePool, a: ?TypeId, b: ?TypeId) bool {
+    if a == b { return true }
+    let (Some(x), Some(y)) = (a, b) else { return false }
+    is_data_pointer(pool, x) and is_data_pointer(pool, y)
+}
+
+// A raw pointer, or `?` of one.
+fn is_data_pointer(pool: &TypePool, ty: TypeId) bool {
+    match pool.type_key(ty) {
+        .Ptr(_) => true,
+        .Option(inner) => pool.type_key(inner) is .Ptr(_),
+        _ => false,
+    }
+}
+
+// The place of the name of the function `decl`.
+fn name_pos(db: &Db(Host), decl: DeclId) Stop!?Pos {
+    let Some(written) = Written.find(db, decl)? else { return Ok(None) }
+    let syn = written.syn()
+    let Some(view) = FnView.from(syn, written.view.core) else { return Ok(None) }
+    let tok = view.name() ?? syn.main_token(written.view.core)
+    Ok(Some(Pos.Abs(syn.token_span(tok))))
+}
+
+// `fn(P, ..) R` of a signature, in `out`.
+fn write_signature(db: &Db(Host), sig: &FnSig, out: &mut List(u8)) Stop!void {
+    let host = db.host()
+    let printer = Printer.init(db.ctx(), host.pool, host.decls)
+    out.extend_from_slice("fn(")?
+    for (i, param) in sig.params.enumerate() {
+        if i > 0 { out.extend_from_slice(", ")? }
+        write_type(&printer, param.ty, out)?
+    }
+    if sig.variadic { out.extend_from_slice(if sig.params.len > 0 { ", ..." } else { "..." })? }
+    out.extend_from_slice(") ")?
+    write_type(&printer, sig.result, out)
+}
+
+fn write_type(printer: &Printer, ty: ?TypeId, out: &mut List(u8)) Stop!void {
+    match ty {
+        Some(known) => printer.write_type(out, known),
+        None => Ok(out.extend_from_slice("_")?),
+    }
+}
+
+// F0105 at the extern `decl`, whose signature `here` is not that of the first declaration.
+fn report_conflict(
+    db: &Db(Host),
+    decl: DeclId,
+    name: []u8,
+    here: &FnSig,
+    first: &First,
+    there: &FnSig,
+    out: &mut Buf,
+) Stop!void {
+    let Some(at) = name_pos(db, decl)? else { return Ok() }
+    let first_at = name_pos(db, first.decl)?
+    let alloc = db.ctx().alloc()
+    var mine = List(u8).init(alloc)
+    defer mine.deinit()
+    write_signature(db, here, &mut mine)?
+    var theirs = List(u8).init(alloc)
+    defer theirs.deinit()
+    write_signature(db, there, &mut theirs)?
+    var where = List(u8).init(alloc)
+    defer where.deinit()
+    if first.export {
+        where.extend_from_slice("in its `replace_libc` export")?
+    } else {
+        where.extend_from_slice("in `")?
+        let host = db.host()
+        host.decls.write_path(
+            host.decls.parent(first.decl) ?? first.decl,
+            host.symbols,
+            &mut where,
+        )?
+        where.extend_from_slice("`")?
+    }
+    var b = Builder.init(
+        alloc,
+        Code.ConflictingExternDeclarations,
+        at,
+        "a second signature for one C function",
+        formatted_message(
+            alloc,
+            fmt(
+                "conflicting declarations of extern fn `{}`: `{}` here, `{}` {}",
+                name,
+                mine.as_slice(),
+                theirs.as_slice(),
+                where.as_slice(),
+            ),
+        ),
+    )
+    b.help(
+        "the program links one C function per name: give every declaration of it the C header's prototype, or declare it once in a module the others import",
+    )
+    if first_at is Some(other) { b.label(other, "the first declaration") }
+    out.report(b.finish())
+    Ok()
+}
+
+// N0002 at the second `@export` of the symbol `name`.
+fn report_export_twice(db: &Db(Host), decl: DeclId, name: []u8, out: &mut Buf) Stop!void {
+    let Some(at) = name_pos(db, decl)? else { return Ok() }
+    let alloc = db.ctx().alloc()
+    var b = Builder.init(
+        alloc,
+        Code.DuplicateDefinition,
+        at,
+        "a second definition of the symbol",
+        formatted_message(alloc, fmt("the C symbol `{}` is exported twice", name)),
+    )
+    b.help("one `@export` per symbol: rename one of them")
+    out.report(b.finish())
+    Ok()
+}
+
+// N0002 at an `extern "c"` declaration of `main`.
+fn report_extern_main(db: &Db(Host), decl: DeclId, out: &mut Buf) Stop!void {
+    let Some(at) = name_pos(db, decl)? else { return Ok() }
+    let alloc = db.ctx().alloc()
+    var b = Builder.init(
+        alloc,
+        Code.DuplicateDefinition,
+        at,
+        "the program's entry point",
+        "`main` is the program's entry point, not a C function to declare",
+    )
+    b.help("call the program's own functions directly; C's `main` is the start-up code's")
+    out.report(b.finish())
+    Ok()
+}
