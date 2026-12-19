@@ -26,6 +26,8 @@ RUN = "cli/run.charmi"
 CLI_TODO = "cli/TODO.md"
 CACHE = "driver/cache/cache.charmi"
 CACHE_TODO = "driver/cache/TODO.md"
+# Commands with a parser of their own outside `cli/`, read by `charmi pkg` and `charmi doc`.
+COMMAND_ARGS = ["driver/pkg/args.charmi", "doc/args.charmi"]
 FLAG_IN_TEXT = re.compile(r"(?<![\w-])(-{1,2}[A-Za-z][\w-]*)")
 BACKTICKED = re.compile(r"`([^`]+)`")
 REUSE_CALL = re.compile(r"\b(?:entry|say)\(\s*\.(\w+)")
@@ -59,12 +61,13 @@ def parsed_flags(args_text: str) -> set[str]:
 
 
 def parser_files(files: Files) -> list[str]:
-    """`cli/args.charmi` and the sub-command parsers beside it (`cli/fmt.charmi`, ...), not the dispatch."""
+    """`cli/args.charmi`, the sub-command parsers beside it (`cli/fmt.charmi`, ...) and the parsers of `charmi pkg` and
+    `charmi doc` (`COMMAND_ARGS`), not the dispatch."""
     return [ARGS] + sorted(
         rel for rel in files
         if rel.startswith("cli/") and rel.endswith(".charmi") and "/" not in rel[4:]
         and rel not in (ARGS, RUN) and not srckit.is_test_file(rel)
-    )
+    ) + [rel for rel in COMMAND_ARGS if rel in files]
 
 
 def help_flags(run_text: str) -> set[str]:

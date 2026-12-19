@@ -1,0 +1,329 @@
+// cli.doc_cmd: `charmi doc`, from the sources to the text or the site.
+//
+// Exports, each imported by name (`import cli.doc_cmd.run_doc`): `run_doc`.
+//
+// The sources are the `.charmi` files under the package's `src/` (or the directory itself when it has
+// none) and under the standard library; test files (`*_test.charmi`) are not documented.  A module's path
+// is its package name (the directory's name; `std` for the library) and the file's path below the root,
+// dots for slashes.  Files are read in module-path order, so the same sources give the same bytes.
+// Warnings (a link that names nothing, a code block never closed) go to standard error; the exit
+// status is 0 unless a source cannot be read or the site cannot be written.
+
+import base.stop.Stop
+import doc.args.DocArgs
+import doc.items.Items
+import doc.items.Range
+import doc.items.collect_module
+import doc.render.Resolver
+import doc.render.check_docs
+import doc.render.module_file
+import doc.render.write_html_index
+import doc.render.write_html_module
+import doc.render.write_text
+import source.anchor.Anchors
+import source.files.Files
+import std.fs.FileKind
+import std.mem
+import std.process.Command
+import syntax.dump.parse_standalone
+import syntax.tree.Syntax
+
+/// Where the site goes unless `-o` says.
+const DEFAULT_OUT: []u8 = "target/doc"
+const SOURCE_EXT: []u8 = ".charmi"
+const TEST_SUFFIX: []u8 = "_test.charmi"
+const STD_NAME: []u8 = "std"
+const TITLE: []u8 = "Charmi documentation"
+/// The status of a command that could not read or write.
+const FAILED: u8 = 1
+
+// The strings of one run in one pool: a range names a string in it.
+const Strings = linear struct {
+    pool: List(u8),
+
+    fn init(alloc: Allocator) Strings { Strings { pool: List(u8).init(alloc) } }
+
+    fn deinit(self: Strings) void {
+        let Strings { pool } = self
+        pool.deinit()
+    }
+
+    fn put(self: &mut Strings, text: []u8) AllocError!Range {
+        let lo = self.pool.len()
+        self.pool.extend_from_slice(text)?
+        Ok(Range { lo, hi: self.pool.len() })
+    }
+
+    fn text(self: &Strings, range: Range) []u8 {
+        self.pool.as_slice().slice(range.lo, range.hi) ?? ""
+    }
+}
+
+// A tree of sources: its directory and the module path of its root.
+const Root = struct {
+    dir: Range,
+    name: Range,
+}
+
+// A source file and its module path.
+const Source = struct {
+    path: Range,
+    module: Range,
+}
+
+/// Runs `charmi doc`; the exit status.
+pub fn run_doc(env: &Env, args: &DocArgs) u8 {
+    match document(env, args) {
+        Ok(status) => status,
+        Err(_) => {
+            env.eprintln("error: `doc` ran out of memory")
+            FAILED
+        },
+    }
+}
+
+fn document(env: &Env, args: &DocArgs) Stop!u8 {
+    let alloc = env.allocator()
+    defer var strings = Strings.init(alloc)
+    defer var roots = List(Root).init(alloc)
+    if not choose_roots(env, args, &mut strings, &mut roots)? { return Ok(FAILED) }
+    defer var sources = List(Source).init(alloc)
+    for root in roots.as_slice() { find_sources(env, &root, &mut strings, &mut sources)? }
+    sort_sources(&strings, sources.as_mut_slice())
+    defer var items = Items.init(alloc)
+    if not read_sources(env, args, &strings, sources.as_slice(), &mut items)? { return Ok(FAILED) }
+    report_warnings(env, &items)?
+    if args.text {
+        var text = List(u8).init(alloc)
+        defer text.deinit()
+        write_text(&items, &mut text)?
+        env.print("{}", text.as_slice())
+        return Ok(0)
+    }
+    write_site(env, args, &items)
+}
+
+// The trees to document; false (with the reason printed) when `std` is asked for and not found.
+fn choose_roots(
+    env: &Env,
+    args: &DocArgs,
+    strings: &mut Strings,
+    roots: &mut List(Root),
+) Stop!bool {
+    let wants_std = args.target == STD_NAME or args.target.len == 0
+    if args.target != STD_NAME {
+        let dir = if args.target.len == 0 { "." } else { args.target }
+        let name = package_name(env, dir, strings)?
+        let src = join(env.allocator(), dir, "src")?
+        defer src.deinit()
+        let root_dir = if env.fs().exists(src.as_slice()) { src.as_slice() } else { dir }
+        roots.push(Root { dir: strings.put(root_dir)?, name })?
+    }
+    if wants_std {
+        let dir = args.stdlib ?? env.vars().get("CHARMI_STDLIB") ?? ""
+        if dir.len > 0 {
+            roots.push(Root { dir: strings.put(dir)?, name: strings.put(STD_NAME)? })?
+        } else if args.target == STD_NAME {
+            env.eprintln(
+                "error: the standard library is not found\n  = help: pass `--stdlib DIR` or set CHARMI_STDLIB",
+            )
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+// The package's name: the last segment of `dir`, the working directory's for `.`.
+fn package_name(env: &Env, dir: []u8, strings: &mut Strings) Stop!Range {
+    var full = List(u8).init(env.allocator())
+    defer full.deinit()
+    if dir == "." {
+        let Ok(here) = env.current_dir(env.allocator()) else { return Ok(strings.put("")?) }
+        defer here.deinit()
+        full.extend_from_slice(here.as_slice())?
+    } else {
+        full.extend_from_slice(dir)?
+    }
+    var trimmed = full.as_slice()
+    while mem.ends_with(u8, trimmed, "/") { trimmed = trimmed.slice(0, trimmed.len - 1) ?? "" }
+    let start = if mem.last_index_of(u8, trimmed, b'/') is Some(slash) { slash + 1 } else { 0 }
+    Ok(strings.put(trimmed.slice(start, trimmed.len) ?? "")?)
+}
+
+fn join(alloc: Allocator, dir: []u8, name: []u8) Stop!List(u8) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    out.extend_from_slice(dir)?
+    if dir.len > 0 and not mem.ends_with(u8, dir, "/") { out.push(b'/')? }
+    out.extend_from_slice(name)?
+    Ok(out)
+}
+
+// Appends the documented files under `root`, walking its directories with a work list of ranges.
+fn find_sources(env: &Env, root: &Root, strings: &mut Strings, out: &mut List(Source)) Stop!void {
+    let alloc = env.allocator()
+    var pending = List(Range).init(alloc)
+    defer pending.deinit()
+    pending.push(root.dir)?
+    while pending.pop() is Some(range) {
+        var dir = List(u8).from_slice(alloc, strings.text(range))?
+        defer dir.deinit()
+        var listing = env.fs().read_dir(dir.as_slice()).ok() ?? continue
+        defer _ = listing.close()
+        loop {
+            let next = listing.next().ok() ?? break
+            let entry = next ?? break
+            let name = entry.name()
+            if name.len == 0 or name[0] == b'.' { continue }
+            let path = join(alloc, dir.as_slice(), name)?
+            defer path.deinit()
+            if entry.kind().is(FileKind.Dir) {
+                pending.push(strings.put(path.as_slice())?)?
+            } else if entry.kind().is(FileKind.File) and is_documented(name) {
+                let module = module_of(alloc, root, strings, path.as_slice())?
+                out.push(Source { path: strings.put(path.as_slice())?, module })?
+            }
+        }
+    }
+    Ok()
+}
+
+fn is_documented(name: []u8) bool {
+    mem.ends_with(u8, name, SOURCE_EXT) and not mem.ends_with(u8, name, TEST_SUFFIX)
+}
+
+// Stores `NAME.rel.path` for the file `path` under `root`.
+fn module_of(alloc: Allocator, root: &Root, strings: &mut Strings, path: []u8) Stop!Range {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    out.extend_from_slice(strings.text(root.name))?
+    let below = mem.strip_prefix(u8, path, strings.text(root.dir)) ?? path
+    let rel = mem.strip_suffix(u8, below, SOURCE_EXT) ?? below
+    for byte in rel {
+        if byte != b'/' {
+            out.push(byte)?
+        } else if not mem.ends_with(u8, out.as_slice(), ".") {
+            out.push(b'.')?
+        }
+    }
+    Ok(strings.put(out.as_slice())?)
+}
+
+// Orders `sources` by module path (insertion sort: the stdlib has hundreds of files).
+fn sort_sources(strings: &Strings, sources: []mut Source) void {
+    for i in 1..sources.len {
+        var at = i
+        while at > 0 and later(strings, sources[at - 1], sources[at]) {
+            let held = sources[at]
+            sources[at] = sources[at - 1]
+            sources[at - 1] = held
+            at -= 1
+        }
+    }
+}
+
+fn later(strings: &Strings, a: Source, b: Source) bool {
+    mem.compare(u8, strings.text(a.module), strings.text(b.module)) == .Greater
+}
+
+// Parses each source into `items`; false (with the reason printed) when one cannot be read.
+fn read_sources(
+    env: &Env,
+    args: &DocArgs,
+    strings: &Strings,
+    sources: []Source,
+    items: &mut Items,
+) Stop!bool {
+    let alloc = env.allocator()
+    for source in sources {
+        let path = strings.text(source.path)
+        let Ok(bytes) = env.fs().read_file(alloc, path) else {
+            env.eprintln("error: cannot read `{}`", path)
+            return Ok(false)
+        }
+        defer bytes.deinit()
+        document_file(
+            alloc,
+            path,
+            strings.text(source.module),
+            bytes.as_slice(),
+            args.private,
+            items,
+        )?
+    }
+    Ok(true)
+}
+
+fn document_file(
+    alloc: Allocator,
+    path: []u8,
+    module: []u8,
+    bytes: []u8,
+    private: bool,
+    items: &mut Items,
+) Stop!void {
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    let file = files.add(path, bytes)?
+    let (tree, _) = parse_standalone(alloc, &files, file)?
+    defer tree.deinit()
+    collect_module(items, Syntax.from(&tree, &files), module, private)?
+    Ok()
+}
+
+fn report_warnings(env: &Env, items: &Items) Stop!void {
+    var warnings = List(u8).init(env.allocator())
+    defer warnings.deinit()
+    let _ = check_docs(items, &mut warnings)?
+    if warnings.len() > 0 { env.eprint("{}", warnings.as_slice()) }
+    Ok()
+}
+
+// Writes `index.html` and one page per module under the output directory.
+fn write_site(env: &Env, args: &DocArgs, items: &Items) Stop!u8 {
+    let alloc = env.allocator()
+    let out_dir = args.out ?? DEFAULT_OUT
+    if env.fs().create_dir_all(out_dir).is_err() {
+        env.eprintln("error: cannot create `{}`", out_dir)
+        return Ok(FAILED)
+    }
+    let resolver = Resolver.build(items)?
+    defer resolver.deinit()
+    var page = List(u8).init(alloc)
+    defer page.deinit()
+    write_html_index(items, TITLE, &mut page)?
+    if not write_page(env, out_dir, "index.html", page.as_slice())? { return Ok(FAILED) }
+    for (i, item) in items.all().enumerate() {
+        if item.kind != .Module { continue }
+        page.clear()
+        write_html_module(items, &resolver, i, &mut page)?
+        var name = List(u8).init(alloc)
+        defer name.deinit()
+        module_file(items, i, &mut name)?
+        if not write_page(env, out_dir, name.as_slice(), page.as_slice())? { return Ok(FAILED) }
+    }
+    let index = join(alloc, out_dir, "index.html")?
+    defer index.deinit()
+    env.println("wrote {}", index.as_slice())
+    if args.open { open_page(env, index.as_slice())? }
+    Ok(0)
+}
+
+fn write_page(env: &Env, dir: []u8, name: []u8, bytes: []u8) Stop!bool {
+    let path = join(env.allocator(), dir, name)?
+    defer path.deinit()
+    if env.fs().write_file(path.as_slice(), bytes).is_err() {
+        env.eprintln("error: cannot write `{}`", path.as_slice())
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+// Asks the desktop to show `path`: `xdg-open`, else `open`.
+fn open_page(env: &Env, path: []u8) Stop!void {
+    let alloc = env.allocator()
+    if env.spawner().status(alloc, &Command.init(&["xdg-open", path])).is_ok() { return Ok() }
+    if env.spawner().status(alloc, &Command.init(&["open", path])).is_err() {
+        env.eprintln("warning: no program to open `{}` was found", path)
+    }
+    Ok()
+}
