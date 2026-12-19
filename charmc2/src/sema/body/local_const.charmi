@@ -1,16 +1,22 @@
 // sema.body.local_const: a `const` written in a block.
 //
-// Exports, imported by name (`import sema.body.local_const.const_statement`): `const_statement`.
+// Exports, imported by name (`import sema.body.local_const.const_statement`): `const_statement`,
+// `check_const_type`.
 //
 // The initializer is compile-time code: it is checked into a region and run now (or folded, where
 // the check is already compile-time code), and the name is bound to the frozen value
 // (`Binding.Const`), so its uses are constants, types included (`const S = StepOf(Map(K, V), T)`).
 // The definition check of a template cannot run code that depends on a type parameter: the name
 // is bound as failed there, and its uses give `ERROR` without a report.  The statement itself is
-// the unit value.
+// the unit value.  A constant is one read-only static every use borrows, so its type may not be
+// updated through shared references (T0507, 4.4); `check_const_type` is shared with module-level
+// constants.
 
 import base.stop.Stop
+import diag.diagnostic.formatted_message
 import sema.body.region.run_region
+import sema.body.spawn.holds_interior_mut
+import sema.body.words.copied
 import sema.body.words.void_const
 import sema.closure.written.type_of_initialized
 import sema.ctx.cx.Cx
@@ -20,6 +26,7 @@ import sema.tt.ids.NodeId
 import sema.tt.node.Const
 import syntax.tree.Node
 import syntax.view.ConstView
+import types.key.TypeId
 import types.key.ValueId
 
 /// `const NAME [: T] = value` at `at`: binds the name to the value's constant.
@@ -28,10 +35,15 @@ pub fn const_statement(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
         return Err(cx.ctx().bug("body: a const that is not one"))
     }
     let (Some(_), Some(value)) = (view.name(), view.value()) else { return cx.error_node(at) }
+    let written = view.ty()
     let Some(declared) = cx.declared(at) else {
         return Err(cx.ctx().bug("body: a const name the index did not declare"))
     }
-    let known: ?ValueId = if cx.mode().is_template() { None } else { folded(cx, view.ty(), value)? }
+    let known: ?ValueId = if cx.mode().is_template() {
+        None
+    } else {
+        folded(cx, at, written, value)?
+    }
     match known {
         Some(constant) => cx.bind(declared, .Const(constant))?,
         None => cx.bind(declared, .Failed)?,
@@ -41,13 +53,39 @@ pub fn const_statement(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
 
 // The frozen value of the initializer `value`; `None` when its check or evaluation failed
 // (reported).
-fn folded(@noescape cx: &mut Cx, written: ?Node, value: Node) Stop!?ValueId {
+fn folded(@noescape cx: &mut Cx, at: Node, written: ?Node, value: Node) Stop!?ValueId {
     let want = match written {
         Some(ty) => Expect.init(type_of_initialized(cx, ty, value)?, Why.rule(.Let)),
         None => Expect.infer(),
     }
     let Some(found) = run_region(cx, value, value, want, .Expression)? else { return Ok(None) }
+    check_const_type(cx, at, found.ty)?
     Ok(Some(found.value))
+}
+
+/// T0507 at the constant `at` (a `Const` node) of type `ty` when that type is updated through
+/// shared references: every use would write into its read-only static.
+pub fn check_const_type(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
+    if not holds_interior_mut(cx, ty)? { return Ok() }
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let syn = cx.source().syntax
+    let written = ConstView.from(syn, at) ?? return Ok()
+    let name = copied(alloc, if written.name() is Some(tok) { syn.token_text(tok) } else { "_" })
+    cx.report_node(
+        .ConstOfSharedMutable,
+        at,
+        "a read-only static",
+        formatted_message(
+            alloc,
+            fmt(
+                "the constant `{}` has the type `{}`, which is updated through shared references",
+                name,
+                shown,
+            ),
+        ),
+        Some("make the value at run time (`let g = ..`) and pass `&g`"),
+    )
 }
 
 // The statement's own node: the unit value.

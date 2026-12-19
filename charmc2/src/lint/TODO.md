@@ -607,7 +607,6 @@ all of charmc2/src; its real-tree test holds the rest of the tree to zero and co
 - T0013 operand-types-differ: no test expects it
 - T0013 operand-types-differ: no emit site
 - T0108 variant-not-called: no test expects it
-- T0108 variant-not-called: no emit site
 - T0109 callback-type-mismatch: no test expects it
 - T0109 callback-type-mismatch: no emit site
 - T0110 not-a-function-value: no test expects it
@@ -616,7 +615,6 @@ all of charmc2/src; its real-tree test holds the rest of the tree to zero and co
 - T0111 invalid-variadic-argument: no emit site
 - T0206 pattern-type-mismatch: no test expects it
 - T0206 pattern-type-mismatch: no emit site
-- T0302 member-not-in-interface: no emit site
 - T0304 type-argument-not-free: no emit site
 - T0305 dyn-from-wrong-value: no test expects it
 - T0305 dyn-from-wrong-value: no emit site
@@ -625,7 +623,6 @@ all of charmc2/src; its real-tree test holds the rest of the tree to zero and co
 - T0406 unknown-literal-suffix: no test expects it
 - T0406 unknown-literal-suffix: no emit site
 - T0503 invalid-field-type: no emit site
-- T0507 const-of-shared-mutable: no emit site
 - T0603 packed-field-reference: no emit site
 - T0708 std-only-annotation: no test expects it
 - T0709 intrinsic-signature-mismatch: no test expects it
@@ -637,7 +634,6 @@ all of charmc2/src; its real-tree test holds the rest of the tree to zero and co
 - T0906 error-type-mismatch: no test expects it
 - T0906 error-type-mismatch: no emit site
 - T0907 error-set-misplaced: no test expects it
-- T0908 must-use-value-dropped: no emit site
 - T0909 option-chain-will-short-circuit: no test expects it
 - T0909 option-chain-will-short-circuit: no emit site
 - T1002 vector-mask-as-condition: no emit site
@@ -658,7 +654,6 @@ all of charmc2/src; its real-tree test holds the rest of the tree to zero and co
 - C0007 comptime-only-at-runtime: no test expects it
 - C0008 comptime-block-has-value: no test expects it
 - C0008 comptime-block-has-value: no emit site
-- C0009 in-comptime-always-true: no emit site
 - C0104 reflection-argument-mismatch: no test expects it
 - C0104 reflection-argument-mismatch: no emit site
 - C0202 embed-too-large: no test expects it

@@ -11,6 +11,10 @@
 // compile-time region shares: the nominal facts of the tree's types, the positions of its syntax,
 // and `sema.lower.lower.lower`.
 
+import analysis.flow.flow.FnFlow
+import analysis.linearity.env.NoFunctions
+import analysis.linearity.linearity.check as check_linearity
+import analysis.linearity.report.Options
 import base.ctx.Ctx
 import base.ctx.Scratch
 import base.decl.DeclId
@@ -25,9 +29,13 @@ import cir.func.Recursion
 import cir.hash.fingerprint
 import cir.types.Types
 import diag.buf.Buf
+import sema.body.job.has_parameter_argument
+import sema.body.job.prechecked_instance
 import sema.decl.attrs.RecursiveAttr
 import sema.decl.attrs.export_name_of
+import sema.decl.attrs.is_no_trap
 import sema.decl.attrs.recursion_of
+import sema.decl.attrs.result_below_of
 import sema.lower.input.Input
 import sema.lower.input.Lowered
 import sema.lower.input.SetMembers
@@ -46,6 +54,7 @@ import sema.queries.items.ItemSyntax
 import sema.queries.key.DeclKey
 import sema.queries.key.InstanceKey
 import sema.queries.key.Item
+import sema.queries.signature.FnSig
 import sema.queries.signature.Signature
 import sema.query.db.Db
 import sema.query.engine.Engine
@@ -54,6 +63,7 @@ import sema.tt.tree.Tree
 import sema.wire.checked.checked
 import std.sync.Atomic
 import types.facts.Table
+import types.key.InstanceId
 import types.key.NominalKey
 import types.key.NominalKind
 import types.key.TypeId
@@ -148,6 +158,8 @@ fn head_of(db: &Db(Host), key: Item) Stop!(DeclId, Attrs) {
             attrs.conv = sig.conv
             attrs.unsafe_fn = sig.is_unsafe
             attrs.recursion = cir_recursion(recursion_of(db, decl)?)
+            attrs.no_trap = is_no_trap(db, decl)?
+            attrs.result_below = result_below_index(db, decl, sig)?
             if export_name_of(db, decl)? is Some(name) {
                 attrs.export_name = Some(db.ctx().symbols.intern(name)?)
             }
@@ -161,9 +173,26 @@ fn head_of(db: &Db(Host), key: Item) Stop!(DeclId, Attrs) {
             attrs.conv = sig.conv
             attrs.unsafe_fn = sig.is_unsafe
             attrs.recursion = cir_recursion(recursion_of(db, template)?)
+            attrs.no_trap = is_no_trap(db, template)?
+            attrs.result_below = result_below_index(db, template, &sig)?
             Ok((db.host().pool.instance_key(id).template, attrs))
         },
     }
+}
+
+// The index among the lowered function's parameters of the one `@result_below(s)` names; the
+// parameters that pick the instance are not lowered.  `None` without the attribute or when it names
+// no parameter (the attribute's own check reports that).
+fn result_below_index(db: &Db(Host), decl: DeclId, sig: &FnSig) Stop!?u32 {
+    let Some(name) = result_below_of(db, decl)? else { return Ok(None) }
+    let host = db.host()
+    var index: u32 = 0
+    for param in sig.params {
+        if sig.keys_instance(host.pool, param) { continue }
+        if param.name is Some(sym) and host.symbols.text(sym) == name { return Ok(Some(index)) }
+        index += 1
+    }
+    Ok(None)
 }
 
 fn cir_recursion(attr: RecursiveAttr) Recursion {
@@ -188,16 +217,13 @@ fn take_tree(db: &Db(Host), key: &Item) Stop!?Tree {
 fn lower_item(db: &Db(Host), key: &Item) Stop!Code {
     let check = db.get(Checked, *key)?
     if check.failed { return Ok(Code.failed_code()) }
+    if definition_of(db, *key)? is Some(definition) {
+        _ = db.get(Body, Item.Instance(definition))?
+        return Ok(Code.empty())
+    }
     let host = db.host()
     let Some(tree) = take_tree(db, key)? else {
-        return Ok(Code {
-            functions: &[],
-            hashes: &[],
-            interpreted: &[],
-            interpreted_hashes: &[],
-            facts: Facts.none(),
-            failed: false,
-        })
+        return Ok(Code.empty())
     }
     defer tree.deinit()
     if not tree.lowerable() { return Ok(Code.failed_code()) }
@@ -217,10 +243,20 @@ fn lower_item(db: &Db(Host), key: &Item) Stop!Code {
     let (functions, interpreted, diagnostics) = lowered?.split()
     errdefer functions.drain_into(fn (function) { function.deinit() })
     errdefer interpreted.drain_into(fn (function) { function.deinit() })
+    let template = is_definition(db, *key)
     var buf = Buf.for_decl(db.keep(), host.decls.fingerprint(decl))
     let rest = for report in diagnostics.drain() { buf.report(report) }
     rest.free_empty()
+    if template and precheck(&ctx, functions.as_slice(), &types, &mut buf) is Err(stop) {
+        db.report(buf)?
+        return Err(stop)
+    }
     db.report(buf)?
+    if template {
+        functions.drain_into(fn (function) { function.deinit() })
+        interpreted.drain_into(fn (function) { function.deinit() })
+        return Ok(Code.empty())
+    }
     var hashes = List(Fingerprint).init(db.keep())
     errdefer hashes.deinit()
     hash_into(&ctx, &types, functions.as_slice(), &mut hashes)?
@@ -237,6 +273,40 @@ fn lower_item(db: &Db(Host), key: &Item) Stop!Code {
         facts: Facts.none(),
         failed: false,
     })
+}
+
+// Whether `key` is a template's definition: the instance of its own type parameters (6.2), whose
+// tree is lowered only for the linear pre-check; each real instance is lowered on its own.
+fn is_definition(db: &Db(Host), key: Item) bool {
+    match key {
+        .Instance(instance) => has_parameter_argument(db, instance),
+        .Decl(_) => false,
+    }
+}
+
+// The definition a template declaration is checked as, when it is pre-checked: its code is that
+// instance's, which the declaration's own `body` asks for.
+fn definition_of(db: &Db(Host), key: Item) Stop!?InstanceId {
+    let decl = match key {
+        .Decl(decl) => decl,
+        .Instance(_) => return Ok(None),
+    }
+    if db.host().decl_kind(decl) != Some(.Fn) { return Ok(None) }
+    if not db.get(Signature, DeclKey.from(decl))?.is_template(db.host().pool) { return Ok(None) }
+    prechecked_instance(db, decl)
+}
+
+// The linear pre-check of a template (6.2): the linearity analysis of each function its tree
+// lowers to, with the type parameters as unknown linear types; every error is `L0006`.
+fn precheck(ctx: &Ctx, functions: []Function, types: &Types, out: &mut Buf) Stop!void {
+    let env = NoFunctions.init()
+    for function in functions {
+        defer var flow = FnFlow.build(ctx, function, types)?
+        let options = Options { precheck: true }
+        let decided = check_linearity(NoFunctions, ctx, function, &flow, types, &env, options, out)?
+        decided.deinit()
+    }
+    Ok()
 }
 
 // Appends the fingerprint of each function.
