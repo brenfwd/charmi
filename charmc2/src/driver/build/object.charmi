@@ -16,9 +16,12 @@
 // addresses; the objects they point to follow.
 
 import backend.abi.positions.Positions
+import backend.abi.runtime
 import backend.dwarf.model.PrefixRule
 import backend.dwarf.model.VariableDebug
+import backend.lir.fiber.switch_keeping
 import backend.lir.function.Function as LirFunction
+import backend.lir.inst.Class
 import backend.lir.lower.Data
 import backend.lir.lower.Env
 import backend.lir.lower.Named
@@ -154,7 +157,7 @@ pub fn program_object(
     defer symbols.deinit()
     var pending = List(Pending).init(alloc)
     defer pending.deinit()
-    let sites = add_functions(
+    add_functions(
         db,
         &env,
         types,
@@ -170,7 +173,6 @@ pub fn program_object(
         findings,
         reuse,
     )?
-    if sites > 0 { add_trap_routine(ctx, &mut obj, &mut symbols, &mut pending, &mut sink)? }
     let shared = Shared { mangler: &mangler, session: &session, types, layouts: &layouts }
     add_tables(ctx, &shared, tables, &mut frozen, &mut obj, &mut symbols, &mut pending)?
     add_frozen(ctx, &shared, &mut frozen, &mut obj, &mut symbols, &mut pending)?
@@ -187,13 +189,50 @@ fn add_trap_routine(
     pending: &mut List(Pending),
     sink: &mut DebugSink,
 ) Stop!void {
-    defer let routine = trap_routine(ctx)?
+    add_routine(ctx, obj, symbols, pending, sink, trap_routine(ctx)?)
+}
+
+// Adds the routine `fiber.switch` calls (`backend.lir.fiber`) when a function calls it.
+fn add_switch_routine(
+    ctx: &Ctx,
+    obj: &mut ObjectBuilder,
+    symbols: &mut Map(Sym, ObjSymbol),
+    pending: &mut List(Pending),
+    sink: &mut DebugSink,
+    counters: []Sym,
+) Stop!void {
+    let name = ctx.symbols.intern(runtime.FIBER_SWITCH_KEEPING)?
+    for reloc in pending.as_slice() {
+        if reloc.name == name {
+            return add_routine(ctx, obj, symbols, pending, sink, switch_keeping(ctx, counters)?)
+        }
+    }
+    Ok()
+}
+
+// Compiles and adds `routine`, a function of the object's own that no declaration gives.  The
+// thread-locals it names are defined (`STACK_LOW` here, each counter with its function).
+fn add_routine(
+    ctx: &Ctx,
+    obj: &mut ObjectBuilder,
+    symbols: &mut Map(Sym, ObjSymbol),
+    pending: &mut List(Pending),
+    sink: &mut DebugSink,
+    routine: LirFunction,
+) Stop!void {
+    defer routine.deinit()
+    let low = ctx.symbols.intern(runtime.STACK_LOW)?
+    define_data(ctx, obj, symbols, &[
+        Data { name: low, size: Class.I64.bytes(), storage: .Thread, shared: true }
+    ])?
     let machine = X86.init(Features.empty())
     defer let code = compile(X86, ctx, &routine, &machine)?
     add_function(ctx, obj, symbols, pending, sink, routine.name, None, &code, &[])
 }
 
-// Lowers and adds every function, with its trap messages; the number of trap sites.
+// Lowers and adds every function, with its trap messages, then the routines they call: the one of
+// the trap sites and the one of `fiber.switch`, which names the activation counter of every
+// `@recursive` function.
 fn add_functions(
     db: &Db(Host),
     env: &Env,
@@ -209,11 +248,12 @@ fn add_functions(
     facts: &mut List(?Analyzed),
     findings: &mut Findings,
     reuse: &Reuse,
-) Stop!usize {
+) Stop!void {
     let ctx = db.ctx()
     let host = db.host()
     let machine = X86.init(Features.empty())
     var sites: usize = 0
+    defer var counters = List(Sym).init(ctx.alloc())
     for (at, function) in functions.enumerate() {
         defer var label = List(u8).init(ctx.alloc())
         path_of(host, function, &mut label)?
@@ -227,6 +267,11 @@ fn add_functions(
         defer data.deinit()
         defer lir.deinit()
         define_data(ctx, obj, symbols, data.as_slice())?
+        for each in data.as_slice() {
+            if mem.starts_with(ctx.symbols.text(each.name), runtime.DEPTH_PREFIX) {
+                counters.push(each.name)?
+            }
+        }
         defer var operators = List(?Operator).init(ctx.alloc())
         trap_operators(db, function, rows.as_slice(), &mut operators)?
         define_messages(
@@ -245,7 +290,8 @@ fn add_functions(
         add_function(ctx, obj, symbols, pending, sink, lir.name, shown, &code, vars.as_slice())?
         sites += rows.len()
     }
-    Ok(sites)
+    if sites > 0 { add_trap_routine(ctx, obj, symbols, pending, sink)? }
+    add_switch_routine(ctx, obj, symbols, pending, sink, counters.as_slice())
 }
 
 // The operator of each trap site of `function`, into `out` in the order of `rows`: none for a
