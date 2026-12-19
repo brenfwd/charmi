@@ -25,6 +25,7 @@ import sema.errset.shape.case_node
 import sema.errset.shape.checked_case_node
 import sema.errset.shape.defaulted
 import sema.errset.shape.is_own_inferred_set
+import sema.errset.shape.is_pending_ok
 import sema.errset.shape.option_payload
 import sema.errset.shape.result_of
 import sema.errset.shape.unit_node
@@ -134,6 +135,47 @@ fn inferred_err(
     case_node(cx, ty, Some(at), ERR_CASE, Some(widened))
 }
 
+// `Ok(..)` or `Err(..)` where no `E!T` is expected: an open result in a `match` arm, else T0001
+// against what is expected, else T0002.
+fn untargeted_case(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ctor: Ctor,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    if want.ty is None and want.why.site == .Arm {
+        if ctor == .Ok and args.len == 0 {
+            let unit = unit_node(cx, Some(at))?
+            let open = cx.pool().error_union(NEVER, VOID)?
+            return case_node(cx, open, Some(at), OK_CASE, Some(unit))
+        }
+        if args.len == 1 { return open_case(cx, at, ctor, args[0]) }
+    }
+    for each in args { _ = cx.infer(each)? }
+    if want.ty is Some(_) { return cx.mismatch_with(at, .Text(ctor.found()), want, None) }
+    let spelled = fmt("{}(...)", ctor.name()).to_string(cx.scratch())
+    report_uninferable(cx, at, message_of(cx.scratch(), spelled), RESULT_EXAMPLE)?
+    cx.error_node(at)
+}
+
+// `Ok(v)` or `Ok()` in a closure whose success type its body decides (`ty` is `S!P`, `P` pending):
+// `v` takes its own type, which the closure's result settles on after the body.
+fn pending_ok_case(@noescape cx: &mut Cx, at: Node, ty: TypeId, args: []Node) Stop!NodeId {
+    if args.len > 1 {
+        report_count(cx, at, .Ok, None, args.len)?
+        for each in args { _ = cx.infer(each)? }
+        return cx.error_node(at)
+    }
+    let value = if args.len == 1 {
+        defaulted(cx, cx.infer(args[0])?)?
+    } else {
+        unit_node(cx, Some(at))?
+    }
+    if cx.tree().ty(value) == ERROR { return cx.error_node(at) }
+    case_node(cx, ty, Some(at), OK_CASE, Some(value))
+}
+
 // `.Name` written as the error of `Err(..)` where the set is inferred: the payload-free variant
 // of that name that the body has put in the set already, when exactly one has it, else a fresh
 // member of that name when none has (5.1); `error.Name` is always that fresh member.  A fresh member is a value of `set`; the other is a
@@ -172,6 +214,33 @@ fn named_error(@noescape cx: &mut Cx, at: Node, set: TypeId, name: Sym) Stop!Nod
     cx.made(set, .Convert(Convert { conv: .ErrName(name), operand: unit, implicit: true }))
 }
 
+// Whether `want` is the result of a closure whose success type its body decides (`S!P`).
+fn pending_want(@noescape cx: &mut Cx, want: Expect) Stop!bool {
+    let Some(ty) = want.ty else { return Ok(false) }
+    let Some(sides) = result_of(cx, ty) else { return Ok(false) }
+    is_pending_ok(cx, sides.ok)
+}
+
+// T0002: `None` given as the result of a closure that leaves its result out and uses `?`: its
+// result is `!T`, `T` the type of what the body gives, and `None` has no type of its own (3.3).
+fn report_pending_none(@noescape cx: &mut Cx, at: Node) Stop!void {
+    let alloc = cx.scratch()
+    Report {
+        code: .TypeNotInferred,
+        at,
+        label: "type unknown",
+        message: formatted_message(alloc, fmt("cannot infer the type of `None`")),
+        help: Some(
+            formatted_message(
+                alloc,
+                fmt(
+                    "write the closure's result when the body cannot give it: `fn (..) !?T {{ .. }}`, for the type `T` it gives",
+                ),
+            ),
+        ),
+    }.send(cx)
+}
+
 // `Some(x)` and `Some()` (for `?void`).
 fn some(@noescape cx: &mut Cx, at: Node, args: []Node, want: Expect) Stop!NodeId {
     let known = target(cx, want, false)
@@ -206,6 +275,10 @@ fn none(@noescape cx: &mut Cx, at: Node, name_at: Node, want: Expect, is_call: b
             report_uninferable(cx, at, "None(...)", "let x: ?i32 = None")?
             return cx.error_node(at)
         }
+        if pending_want(cx, want)? {
+            report_pending_none(cx, at)?
+            return cx.error_node(at)
+        }
         if want.ty is Some(_) { return cx.mismatch_with(at, .Text(Ctor.None.found()), want, None) }
         report_uninferable(cx, at, "None", "let x: ?i32 = None")?
         return cx.error_node(at)
@@ -221,25 +294,12 @@ fn result_case(
     args: []Node,
     want: Expect,
 ) Stop!NodeId {
-    let Some(ty) = target(cx, want, true) else {
-        if want.ty is None and want.why.site == .Arm {
-            if ctor == .Ok and args.len == 0 {
-                let unit = unit_node(cx, Some(at))?
-                let open = cx.pool().error_union(NEVER, VOID)?
-                return case_node(cx, open, Some(at), OK_CASE, Some(unit))
-            }
-            if args.len == 1 { return open_case(cx, at, ctor, args[0]) }
-        }
-        for each in args { _ = cx.infer(each)? }
-        if want.ty is Some(_) { return cx.mismatch_with(at, .Text(ctor.found()), want, None) }
-        let spelled = fmt("{}(...)", ctor.name()).to_string(cx.scratch())
-        report_uninferable(cx, at, message_of(cx.scratch(), spelled), RESULT_EXAMPLE)?
-        return cx.error_node(at)
-    }
+    let Some(ty) = target(cx, want, true) else { return untargeted_case(cx, at, ctor, args, want) }
     let Some(sides) = result_of(cx, ty) else { return cx.error_node(at) }
     if ctor == .Err and is_own_inferred_set(cx, sides.err)? {
         return inferred_err(cx, at, ty, sides.err, args)
     }
+    if ctor == .Ok and is_pending_ok(cx, sides.ok)? { return pending_ok_case(cx, at, ty, args) }
     let (side, variant) = if ctor == .Ok { (sides.ok, OK_CASE) } else { (sides.err, ERR_CASE) }
     if args.len == 0 and ctor == .Ok and side == VOID {
         let unit = unit_node(cx, Some(at))?

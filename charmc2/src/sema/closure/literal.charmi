@@ -29,6 +29,9 @@ import sema.closure.identity.closure_decl
 import sema.closure.identity.closure_result
 import sema.closure.identity.closure_type
 import sema.closure.identity.define_closure
+import sema.closure.identity.pending_ok
+import sema.closure.try_result.settle_try_result
+import sema.closure.try_result.uses_try
 import sema.closure.written.holds_kind
 import sema.closure.written.type_of
 import sema.ctx.cx.Cx
@@ -104,7 +107,8 @@ pub fn closure_against(@noescape cx: &mut Cx, at: Node, fn_type: ?TypeId) Stop!N
     let ty = closure_type(cx, decl)?
     let receiver = receiver_of(cx, stored.as_slice())?
     let inferred = inferred_ok(cx, written.result)
-    let result = result_expect(cx, written.result, inferred, decl, expected)?
+    let pending = pending_success(cx, written, decl, expected)?
+    let result = result_expect(cx, written.result, inferred, pending, decl, expected)?
     cx.enter_closure_body(result, ty, locals.as_slice())?
     let saved_topic = cx.topic
     if cx.topic is Some(t) {
@@ -119,13 +123,17 @@ pub fn closure_against(@noescape cx: &mut Cx, at: Node, fn_type: ?TypeId) Stop!N
             cx.topic = Some(restored)
         }
     }
-    if inferred is Some(_) { cx.infer_set_of(decl)? }
+    let infers_set = inferred is Some(_) or pending is Some(_)
+    if infers_set { cx.infer_set_of(decl)? }
     bind_captures(cx, locals.as_slice())?
     defer var kinds = List(Param).init(cx.scratch())
     let run = bind_params(cx, params.as_slice(), expected, &mut kinds)?
     let checked = cx.block(written.body, result)?
     cx.leave_body()?
-    let (root, result_ty) = settle_result(cx, checked, result)?
+    let (root, result_ty) = match pending {
+        Some(ok) => settle_try_result(cx, decl, checked, ok)?,
+        None => settle_result(cx, checked, result)?,
+    }
     if result_ty != ERROR and holds_kind(cx, result_ty, false)? {
         cx.report_comptime_only(
             written.result ?? at,
@@ -134,7 +142,7 @@ pub fn closure_against(@noescape cx: &mut Cx, at: Node, fn_type: ?TypeId) Stop!N
             " (a closure's call function is compiled for run time)",
         )?
     }
-    if inferred is Some(_) { settle_set(cx, decl, result_ty)? }
+    if infers_set { settle_set(cx, decl, result_ty)? }
     if any_failed(kinds.as_slice()) { return cx.error_node(at) }
     let kind_list = kinds.as_slice()
     let function = define_closure(cx, ty, decl, stored.as_slice(), kind_list, result_ty, receiver)?
@@ -247,14 +255,34 @@ fn inferred_ok(cx: &Cx, written: ?Node) ?Node {
     syn.child(node, 1)
 }
 
-// What the body must give: the written result type, else the expected one, else nothing yet.
+// The placeholder success type of a closure whose result is its body's (none is written, and none
+// or `_` is expected) and whose body uses `?`: its result is `!T`, `T` found from the body
+// (`sema.closure.try_result`).
+fn pending_success(
+    @noescape cx: &mut Cx,
+    written: Written,
+    decl: DeclId,
+    expected: ?Expected,
+) Stop!?TypeId {
+    if written.result is Some(_) { return Ok(None) }
+    if expected is Some(found) and found.result != ERROR { return Ok(None) }
+    if not uses_try(cx, written.body)? { return Ok(None) }
+    Ok(Some(pending_ok(cx, decl)?))
+}
+
+// What the body must give: `S!P` while a pending success type is found, else the written result
+// type, else the expected one, else nothing yet.
 fn result_expect(
     @noescape cx: &mut Cx,
     written: ?Node,
     inferred: ?Node,
+    pending: ?TypeId,
     decl: DeclId,
     expected: ?Expected,
 ) Stop!Expect {
+    if pending is Some(ok) {
+        return Ok(Expect.init(closure_result(cx, decl, ok)?, Why.rule(.Tail)))
+    }
     if inferred is Some(ok_node) {
         let ok = type_of(cx, ok_node)?
         return Ok(Expect.init(closure_result(cx, decl, ok)?, Why.rule(.Tail)))
