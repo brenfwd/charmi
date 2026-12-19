@@ -34,10 +34,10 @@ is installed but its events are unsupported here (no result).  `-g` is for the n
 
 ### Does not work yet
 
-- No stage-1 binary: `charmc2 build src/main.charmi` stops in sema (SELFHOST.md "Stage 1": `analysis.linearity.report`
+- No stage-1 binary: `charmc2 build src/main.charmi` stops in sema (`./x next selfhost`: `analysis.linearity.report`
   "not implemented: a declaration where a value is expected"; a method with `self` plus an interface-bounded comptime
   parameter gives "sema.queries.stable: a saved text form that does not read").
-- Survey (SELFHOST.md): about 34 reasons remain: module-level `comptime` blocks, struct-valued consts, string
+- Survey (command in "Self-host commands"): about 34 reasons remain: module-level `comptime` blocks, struct-valued consts, string
   patterns, `@from` lifts (`sema/errset/TODO.md`), embedded files / `assert_free`, views built from a value.
 - `charmc test`: `TempDir` fixtures do not work (`sema/entry/TODO.md`); the `src/base` files do not pass in full yet.
 - No `charmc fmt` command (formatting is `./x next fmt`); `charmc build` takes only `-o`, no link words (stage 1 note).
@@ -62,23 +62,23 @@ Build and check (everything through `./x`; never run a compiler by hand):
 | corpus with charmc2 | `./x next corpus [-k PATTERN]` |
 | dependency table, clean room, workaround rows, patterns | `./x next lint` |
 | formatting, preflight, doc drift | `./x next fmt`, `./x preflight`, `python3 tools/doc_drift.py` (prints nothing) |
-| self-survey: roots charmc2 cannot check in its own sources (~10 min) | the one command at the top of `SELFHOST.md` |
-| stage 1: charmc2 builds charmc2 | the two lines under "Stage 1" in `SELFHOST.md` |
+| self-survey: roots charmc2 cannot check in its own sources (~10 min) | "Self-host commands" below |
+| stages 1-3 and the byte compare of stage 2 and 3 | `./x next selfhost [--backend native\|llvm]` |
+| the landing gate (every stage below, one summary line, logs in `build/gate/`) | `./x next gate [--push]` |
 
 The lane process:
 
 1. One worktree and branch per lane (`rw-X`), from `origin/rewrite`; commit as you go, each message ending exactly
    `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`; push only your branch: `git push origin HEAD:rw-X`.
-2. The gate before landing on `rewrite` (the design owner, or the lane when told to), on the tip merged with
-   `origin/rewrite`:
-   a. `./x next check`;
-   b. in parallel: `./x next lint`, `./x next fmt`, `./x preflight`, `python3 tools/doc_drift.py`, and
-      `CHARMI_NO_CACHE=1 ./x next test` (uncached: a cached pass proves nothing);
-   c. the WARM stage: the `driver` and `backend` tests with the cache on, in a private `XDG_CACHE_HOME`
-      (`XDG_CACHE_HOME=$(mktemp -d) ./x next test charmc2/src/driver charmc2/src/backend`), then `examples/01_hello.charmi`
-      built and run with `build/next/charmc` cold (empty cache), warm (same cache), and with `--verify-cache`: the
-      three outputs and statuses are equal;
-   d. fast-forward only: `git push origin HEAD:rewrite`.
+2. Landing: lanes branch from the current `origin/rewrite` tip and land only through `./x next gate --push`, run on the
+   tip merged with `origin/rewrite`.  The gate runs `./x next check`; then in parallel `./x next lint`, `./x next fmt`,
+   `./x preflight`, `python3 tools/doc_drift.py` and the uncached `CHARMI_NO_CACHE=1 ./x next test` (a cached pass proves
+   nothing); then WARM (the cached whole-package test, `./x next build`, `examples/01_hello.charmi` cold, warm and
+   `--verify-cache` in a private `XDG_CACHE_HOME`); then `./x next selfhost`.  It writes the line
+   `Gate: CHECK=0 FMT=0 DRIFT=0 LINT=0 PRE=0 TEST=0 (N passed, F failed, S skipped) WARM=0 SELFHOST=0` to
+   `build/gate/last`.  `--push` pushes `HEAD:rewrite` (fast-forward only) only when every stage is 0, HEAD's tree is
+   unchanged since the gate started, `origin/rewrite` is an ancestor of HEAD, and the HEAD commit message contains
+   that exact line (commit with it, then gate again only if the tree changes).  Never push `rewrite` by hand.
 3. A sweep (a dedup, a rename, a lint's fixes) touches only directories no running lane owns.
 4. Never wait in the foreground: start long runs in the background and end the turn.
 
@@ -95,6 +95,71 @@ Standing rules (full text: `handoff/COMMON.md` in branch `coord-handoff`, never 
   with a bound, or `job.grow_stack`.
 - `std/` and `charmc2/` must compile with the installed compiler (the oracle); a feature it lacks is reported and
   marked as a workaround, not silently avoided.
+
+## Self-host commands
+
+`./x next selfhost` runs stage 0 (`build/next/charmc`, from `./x next build`), then stage 1 (stage 0 builds
+`charmc2/src/main.charmi`), stage 2 (stage 1 builds it) and stage 3 (stage 2 builds it), each in `charmc2/` with
+`CHARMI_STDLIB=$PWD/../std`, under `./x q -t`, with `--link-arg=--threads=1` for a deterministic link.  Binaries and
+logs are in `build/selfhost/`.  It prints size, seconds and sha256 per stage and exits 0 only when stage 2 and stage 3 are
+byte-identical.
+
+The self-survey (about 10 minutes) lists the roots charmc2 cannot check in its own sources:
+
+```
+./x next build && (cd charmc2 && CHARMI_STDLIB=$PWD/../std CHARMC_SURVEY=1 ../x run -- ../build/next/charmc check src/main.charmi)
+```
+
+Last stderr lines: `survey: ROOTS roots, CLEAN clean, N reasons`, then one line per reason
+(`COUNT x <stop kind> <reason>: first <root>`).  Always build first (a stale binary measures an older tip) and always set
+`CHARMI_STDLIB` (without it every `import std..` is N0201 and about 4,800 roots vanish).  A root counts once, under the
+first stop it meets, so counts are weights, not distinct bugs.  The survey is deterministic for a given binary and std.
+
+Open survey groups (owner directory): module-level `comptime` blocks that make items (`sema/decl`); struct-valued
+associated consts (`sema/consteval`); `default_of` for a default the declaration does not have (`sema/wire/const_value`);
+computed `@compile_error` messages (`sema/body`); string patterns (`sema/pattern`); calls through the bound of a type
+parameter (`sema/generic`); compile-time-only built-in types such as `Range(..)`; `@embed_file` and `assert_free`;
+views built from a value; `@from` lifts (`sema/errset/TODO.md`).  Reflection members of `type` (`Id.signed`, `K.send`)
+are owned by `sema/body/reflect*`.
+
+`charmc test FILE|DIR` builds one test executable and runs each test in its own process (verdict on fd 3, 120 s
+timeout); `TempDir` fixtures do not work yet (`sema/entry/TODO.md`).
+
+## Lanes
+
+Lanes branch from the current `origin/rewrite` tip and land only through `./x next gate --push`.  One row per active
+lane (branch is `rw-<lane>`):
+
+| Lane | Scope |
+|---|---|
+| tooling | the gate, selfhost and corpus commands; this roadmap |
+| spec64-narrow | spec 6.4 narrowing |
+| one-owner | semantic clone check over normalized AST bodies (`tools/charmi_ast.py`, `charmc dump-syntax`); fix every duplicate predicate that disagrees (`takes_code.is_code` vs `signature.is_code_type` first); zero findings |
+| no-catch-all | lint against `_ =>` and `else =>` on enums declared in `charmc2/src`; explicit arms instead |
+| attrs-total | a test enumerates every attribute the parser accepts and asserts a lowering or a diagnostic for each; the same for `ctx.unimplemented` sites against the "Deliberate stubs" rows |
+| id-types | separate types for session-local ids (`DeclId`, `TypeId`, `ValueId`, `InstanceId`, `Sym`) and persistent keys, so hashing a session id into a saved key does not compile; retires the session-local-hash lint |
+| one-formatter | the gate runs charmc2's formatter only (`fmt.corpus_test`, `./x next fmt` through `build/next/charmc`); the disagreement case becomes a fixture |
+
+Order of the plan after these lanes (each lane lands with zero findings, no allowlists or markers, a row in `lint/TODO.md`):
+
+- Rule checks from the implicit-rules survey: diag codes total (enum, explain text, reject test and an emit
+  site, all directions); the cache never stores failures (a test drives every stop and result kind through cache put);
+  query round trip (encode, decode, re-encode equal, fixed-seed fuzz over the registry); module `Exports:` header equals
+  the pub items both ways; every pub item has a `///` line; stub rows both ways (a row with no call site fails);
+  no module-scope `var` outside base/jobs; deterministic output (no hash-map-order iteration in diag, cir text, driver
+  and cache encoders; corpus twice, byte diff); CLI flags documented (flag table against docs, `--explain-cache` and
+  `--verify-cache` cover every entry kind); function length 60 (brace-matched; generated tables exempt by file kind);
+  `ctx.check()` in loops over program-sized collections (exempt only by syntax: fixed-size array or range literal
+  bound).  Later: surface imports (needs `pub(dir)` or a machine-readable Surface list); `errdefer` after alloc.
+- Next: stack depth and the corpus tail.  Nesting: deep checker paths on work lists or `job.grow_stack`, budgets
+  restored, NESTING tuning deleted, deep-input tests.  `run/` remainder: ICE (rc=70) stubs, N0004, N0001, B0101,
+  web/orm/wire chains; sec-audit ICEs (LLVM operand in memory, borrow place path, comptime calls through computed values).
+- After that: false accepts and quality bugs.  The 146 `reject/` false accepts (real diagnostics bugs only: wrong code or
+  line); the remaining cloud-review bugs and open-bugs items; sec-audit pass 2 over the unaudited list.
+- Then: stage 1-3 fixed point on both back ends, stage-1 test parity, goldens, cutover (area 3).
+
+Not mechanical, so not lints: precedent citations, no-history comments, diagnostics-versus-`Err`, clean room (transcript
+audit only).
 
 ## Order of the whole plan
 
@@ -124,13 +189,11 @@ reproducibility tests); Go's `bootstrap.bash` then `go tool dist` three-stage co
 Verify: stage 1 builds; `stage1 test` passes everything `./x next test` passes; `cmp stage2 stage3`; the corpus
 counts do not fall.
 
-State: tip of stage-1 work is `rw-stage1`/`rw-stage1b` `8091967e2c` (merged into `rewrite`).  The self-survey on
-5b298192a0 was 13,524 roots, 13,390 clean, 34 reasons (SELFHOST.md).  Stage 1 does not build yet: the first stop
-was "for over a drain" (fixed by `64dd5b266c`, which `rewrite` now has); `rw-stage1c` (`1ab1bfacac`, 5 commits
-ahead, not landed) fixes `stable_test`.  The next stop is not recorded.
+State: the self-survey on 5b298192a0 was 13,524 roots, 13,390 clean, 34 reasons.  Stage 1 does not build yet; the
+first stop is whatever `./x next selfhost` prints for stage 1.
 
-First step: `./x next build`, then the stage-1 command from `SELFHOST.md`; record the first stop with a one-line
-repro in `SELFHOST.md`, fix it in its owning directory, repeat.
+First step: `./x next build`, then `./x next selfhost`; record the first stop with a one-line repro under "Sema gaps"
+in area 7, fix it in its owning directory, repeat.
 
 ## 2. Cache lane 3
 
@@ -242,12 +305,12 @@ session, then `code fix` applying one lint's edits as a transaction.
   Rows live in `sema/*/TODO.md`, `backend/abi/TODO.md`, `interp/TODO.md`, `driver/build/TODO.md` (e.g. "a function
   value in a frozen object", "the native back end for a generic instance").  Goal: zero rows; each removal deletes
   the row in the same commit.
-- Sema gaps named by `SELFHOST.md` (each a stage-1 stop; reproduce small, fix in the owner directory):
+- Sema gaps found by the survey and stage 1 (each a stage-1 stop; reproduce small, fix in the owner directory):
   `@from` lifts (T0001 `?` of `AllocError` into `Stop`; owner `sema/errset`); closure lowering; interp vector op on
   `?u32`; the macro API (`sema/macro/TODO.md`); `TempDir` fixtures (`std.fs.TempDir` in `driver/build/build_test.charmi`
   tests); embedded files / `assert_free` (`@embed_file` through the session); struct-valued associated consts;
   L0106 in a template bounded by a type-function interface.  For the vector-op, closure-lowering and `TempDir`
-  items no repro is recorded in the tree: the first step is to write one into `SELFHOST.md`.
+  items no repro is recorded in the tree: the first step is to write one (a fixture under the owner directory).
 - Precedent: rustc's `-Zunstable`-free self-compile discipline (the compiler must pass its own checks); Zig's
   stage2 "TODO"-free self-hosting milestone.
 Verify: `./x next lint` (workaround and stub verdicts), the self-survey's reason count falls to 0.
