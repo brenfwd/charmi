@@ -1,0 +1,284 @@
+// sema.body.vector_args: the arguments of the built-in vector and mask rows that are vectors or
+// lane indices (spec 3.6).
+//
+// Exports, each imported by name (`import sema.body.vector_args.same_vector_argument`):
+// `same_vector_argument`, `indices_argument`, `lane_argument`, `lanes_array_argument`.
+//
+// - `V.splat(x)` and `V.from_array(xs)`: `x` is a `T` and `xs` a `[N]T` for `V = Vector(N, T)`, so
+//   that `-3` and `[1, 2]` take the lane type rather than `i32`.
+// - `m.select(a, b)` (`Arg.SameVector` on a mask): `a` is any vector with the mask's lane count,
+//   `b` has the type of `a`; anything else is T0001 with the installed compiler's words.  On a
+//   receiver that is no mask the argument is a value of the receiver's own vector type.
+// - `v.shuffle(w, [i, ..])` and `v.swizzle([i, ..])` (`Arg.Indices`): the indices are an array of
+//   `u32` known at compile time, as many as a vector has lanes (a power of two from 2 to 64), each
+//   below the lanes it picks from (N for `swizzle`, 2N for `shuffle`); otherwise T1005.  The checked argument is one constant `[M]u32`, the operand CIR's
+//   `VecShuffle` takes (as LLVM's `shufflevector` takes its mask, a constant vector).
+
+import base.stop.Stop
+import diag.diagnostic.formatted_message
+import sema.body.words.Report
+import sema.body.words.const_node
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.tt.ids.NodeId
+import std.collections.List
+import std.str.fmt
+import syntax.tree.Node
+import types.key.AggregateValue
+import types.key.BOOL
+import types.key.ERROR
+import types.key.IntValue
+import types.key.TypeId
+import types.key.U32
+import types.key.ValueId
+
+/// An `Arg.SameVector` argument of the row `name` on `subject`; `earlier` holds the arguments
+/// checked before it, so that the second vector of `select` takes the type of the first.
+pub fn same_vector_argument(
+    @noescape cx: &mut Cx,
+    name: []u8,
+    subject: TypeId,
+    arg: Node,
+    earlier: []NodeId,
+) Stop!NodeId {
+    let .Vector(mask) = cx.pool().type_key(subject) else {
+        return Err(cx.ctx().bug("body: a vector argument on a receiver that is no vector"))
+    }
+    if mask.of != BOOL { return cx.value(arg, Expect.init(subject, Why.rule(.Arg))) }
+    var first_failed = false
+    if earlier.len > 0 and earlier.get(earlier.len - 1) is Some(before) {
+        let first = cx.tree().ty(*before)
+        if is_vector_of(cx, first, mask.lanes) {
+            return cx.value(arg, Expect.init(first, Why.rule(.Arg)))
+        }
+        first_failed = first == ERROR
+    }
+    let value = cx.value(arg, Expect.infer())?
+    let have = cx.tree().ty(value)
+    // After a first operand that failed, the second is not measured against it a second time.
+    if have == ERROR or first_failed or is_vector_of(cx, have, mask.lanes) { return Ok(value) }
+    report_lane_count(cx, name, subject, mask.lanes, arg, have)?
+    cx.error_node(arg)
+}
+
+// Whether `ty` is a vector of `lanes` lanes.
+fn is_vector_of(cx: &Cx, ty: TypeId, lanes: u8) bool {
+    let .Vector(vec) = cx.pool().type_key(ty) else { return false }
+    vec.lanes == lanes
+}
+
+// T0001: a `select` operand that is no vector of the mask's lane count.
+fn report_lane_count(
+    @noescape cx: &mut Cx,
+    name: []u8,
+    subject: TypeId,
+    lanes: u8,
+    arg: Node,
+    have: TypeId,
+) Stop!void {
+    let alloc = cx.scratch()
+    let mask = cx.type_text(alloc, subject)?
+    let shown = cx.type_text(alloc, have)?
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(arg),
+        label: formatted_message(alloc, fmt("expected `Vector({}, T)`", lanes)),
+        message: formatted_message(
+            alloc,
+            fmt("`{}` on `{}` takes vectors of {} lanes, found `{}`", name, mask, lanes, shown),
+        ),
+        help: Some(
+            "`m.select(a, b)` takes each lane from `a` where the mask is set and from `b` elsewhere (spec 3.6)",
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// The argument of `V.splat(x)` on the vector type `subject`: checked against the lane type.
+pub fn lane_argument(@noescape cx: &mut Cx, subject: TypeId, arg: Node) Stop!NodeId {
+    let .Vector(vec) = cx.pool().type_key(subject) else {
+        return Err(cx.ctx().bug("body: `splat` on a type that is no vector"))
+    }
+    cx.value(arg, Expect.init(vec.of, Why.rule(.Arg)))
+}
+
+/// The argument of `V.from_array(xs)` on the vector type `subject`: checked against `[N]T`.
+pub fn lanes_array_argument(@noescape cx: &mut Cx, subject: TypeId, arg: Node) Stop!NodeId {
+    let .Vector(vec) = cx.pool().type_key(subject) else {
+        return Err(cx.ctx().bug("body: `from_array` on a type that is no vector"))
+    }
+    let lanes = cx.pool().array_of(vec.of, vec.lanes as u64)?
+    cx.value(arg, Expect.init(lanes, Why.rule(.Arg)))
+}
+
+/// The lane indices of `shuffle` or `swizzle` (the row `name`, called at `call` on the vector
+/// type `subject`): one constant `[M]u32` node, or an error node after T1005.
+pub fn indices_argument(
+    @noescape cx: &mut Cx,
+    name: []u8,
+    call: Node,
+    subject: TypeId,
+    arg: Node,
+) Stop!NodeId {
+    let .Vector(vec) = cx.pool().type_key(subject) else {
+        return Err(cx.ctx().bug("body: lane indices on a receiver that is no vector"))
+    }
+    let checked = indices_value(cx, arg)?
+    if cx.tree().ty(checked) == ERROR { return Ok(checked) }
+    defer var picks = List(u128).init(cx.scratch())
+    if not constant_lanes(cx, checked, &mut picks)? {
+        report_not_known(cx, name, arg)?
+        return cx.error_node(arg)
+    }
+    if not is_lane_count(picks.len()) {
+        report_shape(cx, name, arg, picks.len())?
+        return cx.error_node(arg)
+    }
+    let operands: u32 = if name == "shuffle" { 2 } else { 1 }
+    let limit = (vec.lanes as u32) * operands
+    defer var lanes = List(ValueId).init(cx.scratch())
+    let host = cx.host()
+    for (i, pick) in picks.as_slice().enumerate() {
+        // A negative index, sign-extended, is past every lane too.
+        if pick >= limit as u128 {
+            let at = element_at(cx, arg, i) ?? arg
+            report_out_of_range(cx, name, call, at, pick.bit_cast(i128), vec.lanes, operands)?
+            return cx.error_node(arg)
+        }
+        lanes.push(
+            host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty: U32, bits: pick }))?,
+        )?
+    }
+    let ty = cx.pool().array_of(U32, lanes.len() as u64)?
+    const_node(cx, arg, ty, .Aggregate(AggregateValue { ty, elems: lanes.as_slice() }))
+}
+
+// The argument: an array literal checked against `[M]u32` (so that `-1` is T0401 at its element),
+// anything else (a `const` array of any integer type) inferred.
+fn indices_value(@noescape cx: &mut Cx, arg: Node) Stop!NodeId {
+    let syn = cx.source().syntax
+    if syn.kind(arg) != .ArrayLit { return cx.value(arg, Expect.infer()) }
+    var count: u64 = 0
+    for _ in syn.list(arg) { count += 1 }
+    let want = cx.pool().array_of(U32, count)?
+    cx.value(arg, Expect.init(want, Why.rule(.Arg)))
+}
+
+// The integers of the array `node` into `out` (as `IntValue.bits`), when it is a constant or an
+// array literal of constants; false otherwise.
+fn constant_lanes(cx: &Cx, node: NodeId, out: &mut List(u128)) Stop!bool {
+    match cx.tree().node(node) {
+        .Const(constant) => {
+            let .Aggregate(held) = cx.pool().value_key(constant.value) else { return Ok(false) }
+            for each in held.elems { if not push_int(cx, each, out)? { return Ok(false) } }
+            Ok(true)
+        },
+        .Aggregate(made) => {
+            for part in made.parts {
+                let .Const(constant) = cx.tree().node(part.value) else { return Ok(false) }
+                if not push_int(cx, constant.value, out)? { return Ok(false) }
+            }
+            Ok(true)
+        },
+        _ => Ok(false),
+    }
+}
+
+// Pushes the bits of the integer `value`; false when it is no integer.
+fn push_int(cx: &Cx, value: ValueId, out: &mut List(u128)) Stop!bool {
+    let .Int(int) = cx.pool().value_key(value) else { return Ok(false) }
+    out.push(int.bits)?
+    Ok(true)
+}
+
+// Whether a vector may have `count` lanes: a power of two from 2 to 64 (3.6).
+fn is_lane_count(count: usize) bool {
+    count >= MIN_LANES and count <= MAX_LANES and count & (count - 1) == 0
+}
+
+// The fewest and the most lanes of a vector (3.6).
+const MIN_LANES: usize = 2
+const MAX_LANES: usize = 64
+
+// T1005: as many indices as no vector has lanes, so no result type.
+fn report_shape(@noescape cx: &mut Cx, name: []u8, arg: Node, count: usize) Stop!void {
+    let alloc = cx.scratch()
+    let report = Report {
+        code: .InvalidShuffleIndex,
+        at: cx.pos(arg),
+        label: formatted_message(alloc, fmt("{} indices", count)),
+        message: formatted_message(
+            alloc,
+            fmt("`{}` makes a vector of {} lanes, which is not a vector shape", name, count),
+        ),
+        help: Some(
+            "the result has as many lanes as indices: a power of two from 2 to 64 (spec 3.6)"
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// Element `index` of the array literal `arg`, for a diagnostic at the index itself.
+fn element_at(cx: &Cx, arg: Node, index: usize) ?Node {
+    let syn = cx.source().syntax
+    if syn.kind(arg) != .ArrayLit { return None }
+    for (i, elem) in syn.list(arg).enumerate() { if i == index { return Some(elem) } }
+    None
+}
+
+// T1005: lane indices that are not one array known at compile time.
+fn report_not_known(@noescape cx: &mut Cx, name: []u8, arg: Node) Stop!void {
+    let alloc = cx.scratch()
+    let report = Report {
+        code: .InvalidShuffleIndex,
+        at: cx.pos(arg),
+        label: "not known at compile time",
+        message: formatted_message(
+            alloc,
+            fmt("the lane indices of `{}` must be an array known at compile time", name),
+        ),
+        help: Some(
+            "write an array literal (`[0, 2, 4, 6]`) or a `const` array of integers (spec 3.6)",
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// T1005: a lane index past the lanes it picks from (`operands` vectors of `lanes` lanes).
+fn report_out_of_range(
+    @noescape cx: &mut Cx,
+    name: []u8,
+    call: Node,
+    at: Node,
+    pick: i128,
+    lanes: u8,
+    operands: u32,
+) Stop!void {
+    let alloc = cx.scratch()
+    let last = (lanes as u32) * operands - 1
+    let one = operands == 1
+    let counted = if one {
+        formatted_message(alloc, fmt("{} lanes", lanes))
+    } else {
+        formatted_message(alloc, fmt("{} lanes in each operand", lanes))
+    }
+    let help: []u8 = if one {
+        "each index picks a lane of the vector (spec 3.6)"
+    } else {
+        "an index below N picks a lane of the first vector, one from N to 2N - 1 a lane of the second (spec 3.6)"
+    }
+    let report = Report {
+        code: .InvalidShuffleIndex,
+        at: cx.pos(at),
+        label: formatted_message(alloc, fmt("out of range: indices are 0 to {}", last)),
+        message: formatted_message(alloc, fmt("lane index {} of `{}` is out of range", pick, name)),
+        help: Some(help),
+        second: Some((cx.pos(call), counted)),
+    }
+    report.send(cx)
+    Ok()
+}
