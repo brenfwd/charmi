@@ -75,6 +75,7 @@ import index.graph.PackageInput
 import index.lookup.RootSpec
 import jobs.pool.Config
 import jobs.pool.Pool
+import project.manifest.CMalloc
 import project.manifest.LeakCheck
 import project.manifest.OptLevel
 import project.settings.NO_OVERRIDES
@@ -151,6 +152,16 @@ pub const Task = struct {
     pub error_format: ErrorFormat = .Human,
     /// Standard library directory (`--stdlib`), over `$CHARMI_STDLIB`.
     pub stdlib: ?[]u8 = None,
+    /// `--static` / `--no-static`.
+    pub is_static: ?bool = None,
+    /// `--pie` / `--no-pie`.
+    pub pie: ?bool = None,
+    /// `--main-stack`, bytes.
+    pub main_stack: ?u64 = None,
+    /// `--max-grow-stack`, bytes.
+    pub max_grow_stack: ?u64 = None,
+    /// `--c-malloc`.
+    pub c_malloc: ?CMalloc = None,
     /// Enabled features (`--features`), each `name` or `package/name`.
     pub features: [][]u8 = &[],
     /// `--no-default-features`.
@@ -180,6 +191,11 @@ pub const Task = struct {
             debug: self.debug,
             debug_maps: self.debug_maps,
             link_args: self.link_args,
+            is_static: self.is_static,
+            pie: self.pie,
+            main_stack: self.main_stack,
+            max_grow_stack: self.max_grow_stack,
+            c_malloc: self.c_malloc,
             error_format: self.error_format,
             stdlib: self.stdlib,
             features: self.features,
@@ -250,8 +266,21 @@ pub fn execute_observed(env: &Env, task: &Task, seen: &mut Observed) u8 {
     run_with_std(env, task, stem, path.as_slice(), &settings, alloc, seen)
 }
 
+// The flag of `task` whose effect the build does not have yet: refused, never ignored.
+fn unavailable_flag(task: &Task) ?[]u8 {
+    if task.main_stack is Some(_) { return Some("--main-stack") }
+    if task.max_grow_stack is Some(_) { return Some("--max-grow-stack") }
+    if task.pie == Some(false) { return Some("--no-pie") }
+    if task.c_malloc == Some(CMalloc.Charmi) { return Some("--c-malloc=charmi") }
+    None
+}
+
 fn check_backend(env: &Env, task: &Task, settings: &Settings) ?u8 {
     if task.mode == .Check { return None }
+    if unavailable_flag(task) is Some(flag) {
+        env.eprintln("error: {} is not available yet (driver/build/TODO.md, Flags)", flag)
+        return Some(REFUSED)
+    }
     let chosen = choose(&HOST, settings.opt_level, task.backend)
     if chosen is .Refused(why) {
         env.eprintln("error: {}", why)
@@ -286,7 +315,27 @@ fn execute_package(env: &Env, task: &Task, alloc: Allocator, seen: &mut Observed
     let inputs = prepared.inputs()
     if check_backend(env, task, inputs.settings) is Some(code) { return code }
     if task.mode == .Test and inputs.files.len == 0 { return refuse_empty_test(env, task) }
-    run_inputs(env, task, prepared.pkg_name, &inputs, alloc, seen)
+    let placed = match in_target_dir(task, prepared.pkg_name, inputs.settings, arena.allocator()) {
+        Ok(t) => t,
+        Err(_) => return INTERNAL_ERROR,
+    }
+    run_inputs(env, &placed, prepared.pkg_name, &inputs, alloc, seen)
+}
+
+// `task`, with a build's executable placed at `DIR/target/PROFILE/NAME` (spec 7.6) unless `-o` names
+// it; `DIR` is the package's directory.
+fn in_target_dir(task: &Task, name: []u8, settings: &Settings, arena: Allocator) Stop!Task {
+    var placed = *task
+    if task.mode != .Build or task.output is Some(_) { return Ok(placed) }
+    var path = List(u8).init(arena)
+    errdefer path.deinit()
+    path.extend_from_slice(task.file)?
+    path.extend_from_slice("/target/")?
+    path.extend_from_slice(settings.bytes(settings.profile))?
+    path.push(b'/')?
+    path.extend_from_slice(name)?
+    placed.output = Some(path.leak())
+    Ok(placed)
 }
 
 // The loader of a session: the disk, the compiler's own `std` below `STD_ROOT`, the declarations the
@@ -308,6 +357,11 @@ fn overrides_of(task: &Task) Overrides {
     overrides.all_features = task.all_features
     overrides.options = task.options
     overrides.link_args = task.link_args
+    overrides.is_static = task.is_static
+    overrides.pie = task.pie
+    overrides.main_stack = task.main_stack
+    overrides.max_grow_stack = task.max_grow_stack
+    overrides.c_malloc = task.c_malloc
     overrides
 }
 
@@ -1166,7 +1220,7 @@ fn emit(
     var scratch = List(u8).init(alloc)
     defer scratch.deinit()
     let place = place_of(task, pkg_name, &mut scratch)?
-    if task.mode == .Run and env.fs().create_dir_all(place.dir).is_err() {
+    if task.mode != .Test and env.fs().create_dir_all(place.dir).is_err() {
         env.eprintln("charmc: cannot make {}", place.dir)
         return Ok(FAILED)
     }
