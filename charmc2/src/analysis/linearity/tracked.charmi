@@ -30,10 +30,12 @@ import cir.inst.Inst
 import cir.inst.Operand
 import cir.inst.Projection
 import cir.inst.SwitchCase
+import cir.inst.UnaryOp
 import cir.runs.grouped
 import cir.types.Types
 import cir.typing
 import types.key.NONE_CASE
+import types.key.SOME_CASE
 import types.key.TypeId
 import types.key.ValueKey
 
@@ -297,6 +299,17 @@ fn written_whole(function: &Function, inst: &Inst) ?LocalId {
     Some(dst.local)
 }
 
+// The place `*local`, when the function names it.
+fn pointee(function: &Function, local: LocalId) ?PlaceId {
+    for id in function.places().iter() {
+        let place = function.place(id)
+        if place.local == local and place.path.len == 1 and place.path[0] is .Deref {
+            return Some(id)
+        }
+    }
+    None
+}
+
 // The local whose own storage `inst` borrows exclusively or takes the address of, so that it may
 // be written through the result.
 fn escaped(function: &Function, inst: &Inst) ?LocalId {
@@ -340,10 +353,14 @@ fn none_made(
             let Callee.Direct(callee) = v.callee else { return Ok(None) }
             let after = env.none_after(callee, v.args) ?? return Ok(None)
             let arg = v.args.get(after.arg as usize) ?? return Ok(None)
-            let Operand.Move(borrow) = *arg else { return Ok(None) }
+            let borrow = arg.place() ?? return Ok(None)
             let place = function.place(borrow)
             if place.path.len != 0 { return Ok(None) }
-            Ok(*(refs.get(place.local.raw() as usize) ?? return Ok(None)))
+            if *(refs.get(place.local.raw() as usize) ?? return Ok(None)) is Some(of) {
+                return Ok(Some(of))
+            }
+            // A `&mut ?T` the function was given, passed on: the option is what it points at.
+            Ok(pointee(function, place.local))
         },
         .Ref(_) |
             .RawAddr(_) |
@@ -400,8 +417,9 @@ fn case_edge(
     Ok(Some(NoneEdge { option: paths.of_place(v.of), to }))
 }
 
-// `%d = discriminant p; %c = eq|ne copy %d, const k; branch copy %c, ..` with `k` the `None`
-// case: the edge on which `p` holds `None`.
+// `%d = discriminant p; %c = eq|ne copy %d, const k; branch copy %c, ..` with `k` the `None` or
+// the `Some` case, the test perhaps negated by `not` (`not b.is_some()`): the edge on which `p`
+// holds `None`.
 fn branch_edge(
     function: &Function,
     paths: &Paths,
@@ -410,18 +428,32 @@ fn branch_edge(
     v: &Branch,
 ) ?NoneEdge {
     let Operand.Copy(cond) = v.cond else { return None }
-    let compare = last_write(function, block, cond)?
+    var compare = last_write(function, block, cond)?
+    // True when the branch takes `on_true` where the comparison is false.
+    var negated = false
+    while function.inst(compare) is .Unary(flip) and flip.op == UnaryOp.Not {
+        let Operand.Copy(inner) = flip.arg else { return None }
+        compare = last_write(function, block, inner)?
+        negated = not negated
+    }
     let Inst.Binary(test) = function.inst(compare) else { return None }
     let equal = test.op == BinaryOp.Eq
     if not equal and test.op != BinaryOp.Ne { return None }
     let Operand.Copy(tag) = test.lhs else { return None }
     let Operand.Const(case) = test.rhs else { return None }
     let ValueKey.Int(number) = types.pool.value_key(case) else { return None }
-    if number.bits != NONE_CASE as u128 { return None }
+    // True when the comparison holds where `p` is `None`.
+    let none_when_true = if number.bits == NONE_CASE as u128 {
+        equal
+    } else if number.bits == SOME_CASE as u128 {
+        not equal
+    } else {
+        return None
+    }
     let read = last_write(function, block, tag)?
     let Inst.Discriminant(of) = function.inst(read) else { return None }
     if not (types.key(paths.ty(paths.of_place(of.of))?) is .Option(_)) { return None }
-    let to = if equal { v.on_true } else { v.on_false }
+    let to = if none_when_true != negated { v.on_true } else { v.on_false }
     Some(NoneEdge { option: paths.of_place(of.of), to })
 }
 

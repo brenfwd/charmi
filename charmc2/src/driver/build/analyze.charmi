@@ -7,7 +7,7 @@
 // (`analysis.linearity.linearity.check`, `analysis.ranges.ranges.check`), each from the function's
 // own CIR and the summaries of the functions it calls (`driver.build.summaries`: the caller passes
 // the table of those made so far, which the order of the calls fills); the linearity environment
-// knows no function, so the notes of its messages are bare.  The diagnostics of both go to the buffer
+// knows only the calls that leave an option `None`, so the helps of its messages name no call.  The diagnostics of both go to the buffer
 // the caller passes (made for the function's declaration, so their positions are relative to it);
 // the caller renders them through the session's report and does not compile the function.
 
@@ -25,6 +25,7 @@ import analysis.ranges.summary.RangeSummary
 import base.ctx.Ctx
 import base.hash.Fingerprint
 import base.stop.Stop
+import base.symbols.Symbols
 import cir.func.Function
 import cir.inst.Operand
 import cir.side.Defers
@@ -35,6 +36,7 @@ import diag.diagnostic.Diagnostic
 import diag.keep.keep_diagnostic
 import driver.build.summaries.Summaries
 import driver.session.report.Found
+import types.key.NONE_CASE
 import types.key.TypeId
 import types.key.ValueId
 
@@ -105,16 +107,44 @@ pub const Findings = struct {
     }
 }
 
-// The linearity environment of a program whose functions the analysis cannot name.
-const NoFunctions = struct {
+// The linearity environment of the program: the calls of `std.mem` that leave an option `None`.
+// It names no function, so the helps of linearity's messages list no consuming call.
+const LinearCallees = struct {
+    types: &Types,
+    symbols: &Symbols,
+
     /// `LinearEnv.consumers`: pushes nothing; no function is nameable.
-    pub fn consumers(self: &NoFunctions, ty: TypeId, out: &mut List(ValueId)) Stop!void { Ok() }
+    pub fn consumers(self: &LinearCallees, ty: TypeId, out: &mut List(ValueId)) Stop!void { Ok() }
 
     /// `LinearEnv.call_name`: always `None`.
-    pub fn call_name(self: &NoFunctions, callee: ValueId) ?CallName { None }
+    pub fn call_name(self: &LinearCallees, callee: ValueId) ?CallName { None }
 
-    /// `LinearEnv.none_after`: always `None`.
-    pub fn none_after(self: &NoFunctions, callee: ValueId, args: []Operand) ?NoneAfter { None }
+    /// `LinearEnv.none_after`: `std.mem.take(slot)`, and `std.mem.replace(slot, None)`, leave
+    /// the option their first argument borrows `None` (4.1 rule 5).
+    pub fn none_after(self: &LinearCallees, callee: ValueId, args: []Operand) ?NoneAfter {
+        let .Fn(named) = self.types.pool.value_key(callee) else { return None }
+        let decl = self.types.pool.fn_decl(named.target)
+        let decls = &self.types.decls
+        let module = decls.parent(decl) ?? return None
+        if not decls.is_std(self.symbols, decl) or
+            decls.parent(module) != Some(decls.root_of(decl)) {
+            return None
+        }
+        if self.symbols.text(decls.segment(module).name) != "mem" { return None }
+        let name = self.symbols.text(decls.segment(decl).name)
+        if name == "take" { return Some(NoneAfter { arg: 0 }) }
+        if name == "replace" and args.get(1) is Some(value) and is_none_value(self.types, value) {
+            return Some(NoneAfter { arg: 0 })
+        }
+        None
+    }
+}
+
+// True when `operand` is the constant `None` of an option.
+fn is_none_value(types: &Types, operand: &Operand) bool {
+    let Operand.Const(value) = *operand else { return false }
+    let .Case(case) = types.pool.value_key(value) else { return false }
+    case.index == NONE_CASE and types.key(case.ty) is .Option(_)
 }
 
 // The borrow environment backed by the summaries collected so far, the current function's
@@ -195,12 +225,12 @@ pub fn analyzed(
 ) Stop!Analyzed {
     defer var flow = FnFlow.build(ctx, function, types)?
     let decided = check_linearity(
-        NoFunctions,
+        LinearCallees,
         ctx,
         function,
         &flow,
         types,
-        &NoFunctions {},
+        &LinearCallees { types, symbols: ctx.symbols },
         Options {},
         diagnostics,
     )?
@@ -265,12 +295,12 @@ pub fn borrow_summary_only(
     var scratch = Buf.for_file(ctx.alloc())
     defer scratch.deinit()
     let decided = check_linearity(
-        NoFunctions,
+        LinearCallees,
         ctx,
         function,
         &flow,
         types,
-        &NoFunctions {},
+        &LinearCallees { types, symbols: ctx.symbols },
         Options {},
         &mut scratch,
     )?

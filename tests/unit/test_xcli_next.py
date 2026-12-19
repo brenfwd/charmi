@@ -102,6 +102,7 @@ class FmtCompilerTest(unittest.TestCase):
         built = mock.Mock(returncode=0, stdout="", stderr="")
         with mock.patch.object(xnext, "binary_is_current", return_value=False), \
                 mock.patch.object(xnext.os.path, "exists", return_value=True), \
+                mock.patch.object(xnext.os, "makedirs"), \
                 mock.patch.dict(os.environ, {"CHARMI_NO_CACHE": "1"}), \
                 mock.patch.object(xnext.subprocess, "run", return_value=built) as run:
             self.assertEqual(xnext.BINARY, xnext.fmt_compiler())
