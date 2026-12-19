@@ -1,0 +1,349 @@
+// bindgen.macros: the object-like macros that are constants.
+//
+// Exports, each imported by name (`import bindgen.macros.evaluate`): `evaluate`.
+//
+// Each macro that `bindgen.walk` registered is looked at as tokens first: an empty one defines
+// nothing, a function-like one is skipped, one that reaches `__FILE__` and the like has a value that
+// depends on where it is expanded, a wide string or one holding a NUL is no `[]u8`.  The rest are
+// given to clang to evaluate: a second translation unit, of the header plus one
+// `static const __auto_type` per macro, whose initializers libclang folds to an integer, a float or
+// a string.  What does not fold (a type name, a call, a braced list) is skipped.
+
+import base.text.push_u64_decimal
+import bindgen.clang.Cursor
+import bindgen.clang.CursorKind
+import bindgen.clang.EvalKind
+import bindgen.clang.Token
+import bindgen.clang.TokenKind
+import bindgen.clang.children
+import bindgen.clang.clang_Cursor_Evaluate
+import bindgen.clang.clang_Cursor_isMacroFunctionLike
+import bindgen.clang.clang_EvalResult_dispose
+import bindgen.clang.clang_EvalResult_getAsDouble
+import bindgen.clang.clang_EvalResult_getAsLongLong
+import bindgen.clang.clang_EvalResult_getAsStr
+import bindgen.clang.clang_EvalResult_getAsUnsigned
+import bindgen.clang.clang_EvalResult_getKind
+import bindgen.clang.clang_EvalResult_isUnsignedInt
+import bindgen.clang.clang_disposeTokens
+import bindgen.clang.clang_getCursorExtent
+import bindgen.clang.clang_getCursorKind
+import bindgen.clang.clang_getTokenKind
+import bindgen.clang.clang_getTokenSpelling
+import bindgen.clang.clang_getTranslationUnitCursor
+import bindgen.clang.clang_tokenize
+import bindgen.clang.spelling
+import bindgen.clang.strlen
+import bindgen.clang.take_text
+import bindgen.model.DeclId
+import bindgen.model.DeclKind
+import bindgen.model.MacroValue
+import bindgen.model.Status
+import bindgen.model.Text
+import bindgen.unit.parse
+import bindgen.walk.BindError
+import bindgen.walk.Walk
+import std.collections.List
+import std.heap.page
+import std.mem
+import std.str.Str
+
+/// What the tokens of a macro say about it.
+const Verdict = enum {
+    /// It has no body: it defines nothing.
+    Empty,
+    /// It cannot be a constant; the reason.
+    Skip(Text),
+    /// It may be a constant: clang decides.
+    Try,
+}
+
+/// Evaluates every registered macro: sets its value, or marks it skipped with a reason (an empty
+/// reason for a macro that defines nothing).  `header` and `args` are those the unit was parsed with.
+pub fn evaluate(w: &mut Walk, header: []u8, args: [][]u8, options: u32) BindError!void {
+    var tried = List(DeclId).init(page())
+    defer tried.deinit()
+    var seen = List(DeclId).init(page())
+    defer seen.deinit()
+    let n = w.model.decls.len()
+    for i in 0..n {
+        let id = DeclId.try_from(i) ?? break
+        if w.model.decl(id).kind != DeclKind.Macro { continue }
+        let verdict = judge(w, id, &seen)?
+        seen.push(id)?
+        match verdict {
+            .Empty => skip(w, id, Text.NONE),
+            .Skip(why) => skip(w, id, why),
+            .Try => tried.push(id)?,
+        }
+    }
+    if tried.is_empty() { return Ok({}) }
+    fold(w, header, args, options, tried.as_slice())
+}
+
+fn skip(w: &mut Walk, id: DeclId, why: Text) void {
+    let d = w.model.decls.get_mut(id as usize) ?? return
+    d.status = Status.Skipped
+    d.reason = why
+}
+
+// The tokens of macro `id`: judged as `Verdict`.  `seen` are the macros before it.
+fn judge(w: &mut Walk, id: DeclId, seen: &List(DeclId)) BindError!Verdict {
+    let c = *(w.cursors.get(id as usize) ?? return Ok(Verdict.Empty))
+    if unsafe { clang_Cursor_isMacroFunctionLike(c) } != 0 {
+        return Ok(Verdict.Skip(w.model.keep("a function-like macro")?))
+    }
+    let range = unsafe { clang_getCursorExtent(c) }
+    var tokens: ?*mut Token = None
+    var count: u32 = 0
+    unsafe {
+        clang_tokenize(
+            w.unit,
+            range,
+            Some((&mut tokens) as *mut ?*mut Token),
+            Some((&mut count) as *mut u32),
+        )
+    }
+    defer { unsafe { clang_disposeTokens(w.unit, tokens, count) } }
+    let all = tokens ?? return Ok(Verdict.Empty)
+    // SAFETY: libclang made `count` tokens at `all`, which live until `clang_disposeTokens`.
+    let list = unsafe { mem.from_raw_parts(Token, all, count as usize) }
+    if list.len <= 1 { return Ok(Verdict.Empty) }
+    judge_body(w, list, seen)
+}
+
+// The body tokens (after the name): the reasons a macro is not a constant.
+fn judge_body(w: &mut Walk, list: []Token, seen: &List(DeclId)) BindError!Verdict {
+    let body = list.slice(1, list.len) ?? return Ok(Verdict.Empty)
+    for tok in body {
+        let kind = unsafe { clang_getTokenKind(tok) }
+        let text = take_text(page(), unsafe { clang_getTokenSpelling(w.unit, tok) })?
+        defer text.deinit()
+        let s = text.as_slice()
+        if kind == TokenKind.IDENTIFIER {
+            if volatile_name(s) is Some(name) { return Ok(Verdict.Skip(uses(w, name)?)) }
+            if inherited(w, s, seen) is Some(why) { return Ok(Verdict.Skip(why)) }
+        }
+        if kind == TokenKind.LITERAL and is_string(s) {
+            if is_wide(s) or has_nul_escape(s) {
+                return Ok(
+                    Verdict.Skip(
+                        w.model.keep(
+                            "a wide string or one with an embedded NUL (not a `[]u8` constant)",
+                        )?,
+                    ),
+                )
+            }
+        }
+    }
+    Ok(Verdict.Try)
+}
+
+// The reason text for a body that uses a name whose value depends on the expansion site.
+fn uses(w: &mut Walk, name: []u8) BindError!Text {
+    Ok(w.model.say("it uses `", name, "`, whose value depends on where or when it is expanded")?)
+}
+
+// The macros whose value depends on where or when they are expanded.
+fn volatile_name(s: []u8) ?[]u8 {
+    match s {
+        "__FILE__" | "__LINE__" | "__DATE__" | "__TIME__" | "__COUNTER__" | "__TIMESTAMP__" => Some(
+            s,
+        ),
+        _ => None,
+    }
+}
+
+// A macro an earlier one already skipped for using a volatile name: this one inherits the reason.
+fn inherited(w: &Walk, name: []u8, seen: &List(DeclId)) ?Text {
+    for id in seen.iter() {
+        let d = w.model.decl(*id)
+        if w.model.str(d.c_name) == name and
+            d.status == Status.Skipped and
+            mem.starts_with(w.model.str(d.reason), "it uses `") {
+            return Some(d.reason)
+        }
+    }
+    None
+}
+
+fn is_string(s: []u8) bool {
+    s.len > 0 and (s[0] == b'"' or (s.len > 1 and s[1] == b'"') or (s.len > 2 and s[2] == b'"'))
+}
+
+// A string literal with an `L`, `u` or `U` prefix.
+fn is_wide(s: []u8) bool {
+    s.len > 1 and s[1] == b'"' and (s[0] == b'L' or s[0] == b'u' or s[0] == b'U')
+}
+
+// Whether a literal's text escapes a zero byte: `\0`, `\00`, `\000`, `\x0`, `\x00`.
+fn has_nul_escape(s: []u8) bool {
+    var i: usize = 0
+    loop {
+        let c = *(s.get(i) ?? return false)
+        if c != b'\\' {
+            i += 1
+            continue
+        }
+        let next = *(s.get(i + 1) ?? return false)
+        if (next == b'x' or (next >= b'0' and next <= b'7')) and escape_is_zero(s, i + 1) {
+            return true
+        }
+        i += 2
+    }
+}
+
+// The numeric escape whose first byte is at `at` (after the backslash): whether its value is zero.
+fn escape_is_zero(s: []u8, at: usize) bool {
+    let hex = *(s.get(at) ?? return false) == b'x'
+    var i = if hex { at + 1 } else { at }
+    var digits = false
+    loop {
+        let c = *(s.get(i) ?? break)
+        if not is_digit(c, hex) { break }
+        if c != b'0' { return false }
+        digits = true
+        i += 1
+    }
+    digits
+}
+
+// An octal digit, or any hex digit when `hex`.
+fn is_digit(c: u8, hex: bool) bool {
+    let octal = c >= b'0' and c <= b'7'
+    let upper = hex and c >= b'8' and c <= b'9'
+    let lower = hex and ((c >= b'a' and c <= b'f') or (c >= b'A' and c <= b'F'))
+    octal or upper or lower
+}
+
+// The synthetic source: the header, then `static const __auto_type __bindgen_N = (NAME);` per macro.
+fn synthetic(w: &Walk, header: []u8, tried: []DeclId) BindError!List(u8) {
+    var out = List(u8).from_slice(page(), "#include \"")?
+    errdefer out.deinit()
+    out.extend_from_slice(header)?
+    out.extend_from_slice("\"\n")?
+    for (i, id) in tried.enumerate() {
+        out.extend_from_slice("static const __auto_type __bindgen_")?
+        push_u64_decimal(&mut out, i as u64)?
+        out.extend_from_slice(" = (")?
+        out.extend_from_slice(w.model.str(w.model.decl(id).c_name))?
+        out.extend_from_slice(");\n")?
+        // A string folds only as an array's initializer.
+        out.extend_from_slice("static const char __bindgen_s")?
+        push_u64_decimal(&mut out, i as u64)?
+        out.extend_from_slice("[] = (")?
+        out.extend_from_slice(w.model.str(w.model.decl(id).c_name))?
+        out.extend_from_slice(");\n")?
+    }
+    Ok(out)
+}
+
+// Parses the synthetic unit and reads the folded value of each macro in `tried`.
+fn fold(w: &mut Walk, header: []u8, args: [][]u8, options: u32, tried: []DeclId) BindError!void {
+    let source = synthetic(w, header, tried)?
+    defer source.deinit()
+    let parsed = parse(page(), "__bindgen_macros__.c", args, Some(source.as_slice()), options)?
+        ?? return Ok({})
+    defer parsed.deinit()
+    var top = List(Cursor).init(page())
+    defer top.deinit()
+    if not children(unsafe { clang_getTranslationUnitCursor(parsed.unit) }, &mut top) {
+        return Err(.OutOfMemory)
+    }
+    for id in tried { skip_unfolded(w, id)? }
+    for c in top.iter() { read_value(w, *c, tried)? }
+    Ok({})
+}
+
+// Until clang folds a macro, it is not a constant.
+fn skip_unfolded(w: &mut Walk, id: DeclId) BindError!void {
+    let why = w.model.keep("not an integer, float or string constant")?
+    skip(w, id, why)
+    Ok({})
+}
+
+// The `__bindgen_N` variable `c`: the value of macro `tried[N]`.
+fn read_value(w: &mut Walk, c: Cursor, tried: []DeclId) BindError!void {
+    if unsafe { clang_getCursorKind(c) } != CursorKind.VAR_DECL { return Ok({}) }
+    let name = spelling(page(), c)?
+    defer name.deinit()
+    let prefix = "__bindgen_"
+    if not mem.starts_with(name.as_slice(), prefix) { return Ok({}) }
+    let tail = name.as_slice().slice(prefix.len, name.len()) ?? return Ok({})
+    let digits = if tail.len > 0 and tail[0] == b's' {
+        tail.slice(1, tail.len) ?? return Ok({})
+    } else {
+        tail
+    }
+    let index = parse_number(digits) ?? return Ok({})
+    let id = *(tried.get(index) ?? return Ok({}))
+    var result = unsafe { clang_Cursor_Evaluate(c) }
+    if result is None { result = evaluate_initializer(c)? }
+    if result is None { return Ok({}) }
+    defer { unsafe { clang_EvalResult_dispose(result) } }
+    let value = fold_result(w, result)?
+    let d = w.model.decls.get_mut(id as usize) ?? return Ok({})
+    match value {
+        .Value(v) => {
+            d.value = v
+            d.status = Status.Ok
+            d.reason = Text.NONE
+        },
+        .Refused(why) => { d.reason = why },
+        .Unfolded => {},
+    }
+    Ok({})
+}
+
+// The folded value of the variable's initializer expression, its last child.
+fn evaluate_initializer(c: Cursor) BindError!?*mut u8 {
+    var parts = List(Cursor).init(page())
+    defer parts.deinit()
+    if not children(c, &mut parts) { return Err(.OutOfMemory) }
+    let last = parts.last() ?? return Ok(None)
+    Ok(unsafe { clang_Cursor_Evaluate(*last) })
+}
+
+/// What clang's evaluation of a macro's expression gave.
+const Folded = enum {
+    Value(MacroValue),
+    Refused(Text),
+    Unfolded,
+}
+
+// Reads an `CXEvalResult`.
+fn fold_result(w: &mut Walk, result: ?*mut u8) BindError!Folded {
+    let kind = unsafe { clang_EvalResult_getKind(result) }
+    if kind == EvalKind.INT {
+        if unsafe { clang_EvalResult_isUnsignedInt(result) } != 0 {
+            return Ok(Folded.Value(MacroValue.UInt(unsafe {
+                clang_EvalResult_getAsUnsigned(result)
+            })))
+        }
+        return Ok(Folded.Value(MacroValue.Int(unsafe { clang_EvalResult_getAsLongLong(result) })))
+    }
+    if kind == EvalKind.FLOAT {
+        return Ok(Folded.Value(MacroValue.Float(unsafe { clang_EvalResult_getAsDouble(result) })))
+    }
+    if kind != EvalKind.STR_LITERAL { return Ok(Folded.Unfolded) }
+    let p = unsafe { clang_EvalResult_getAsStr(result) } ?? return Ok(Folded.Unfolded)
+    // SAFETY: the string is NUL-terminated and lives until the result is disposed.
+    let bytes = unsafe { mem.from_raw_parts(u8, @bit_cast(*u8, p), strlen(p)) }
+    if Str.from_utf8(bytes).is_err() {
+        return Ok(Folded.Refused(w.model.keep("not a UTF-8 string")?))
+    }
+    Ok(Folded.Value(MacroValue.Str(w.model.keep(bytes)?)))
+}
+
+const DECIMAL_BASE: usize = 10
+
+// The decimal number in `digits`.
+fn parse_number(digits: []u8) ?usize {
+    if digits.len == 0 { return None }
+    var n: usize = 0
+    for b in digits {
+        if b < b'0' or b > b'9' { return None }
+        n = n * DECIMAL_BASE + (b - b'0') as usize
+    }
+    Some(n)
+}

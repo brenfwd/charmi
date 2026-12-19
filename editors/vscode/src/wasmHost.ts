@@ -54,7 +54,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   env.CHARMI_BUNDLED_WASM = "1";
   const wasi = new WASI({
     version: "preview1",
-    args: ["charmc", ...args],
+    args: ["charmi", ...args],
     env,
     preopens: await preopens(process.cwd()),
     returnOnExit: true,

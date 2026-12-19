@@ -1,0 +1,184 @@
+// driver.pkg.locked: the git packages of a project as the build commands see them.
+//
+// Exports, each imported by name (`import driver.pkg.locked.Locked`): `Locked`, `Missing`.
+//
+// `check`, `build`, `run` and `test` never use the network and never write the lock
+// (specification 7.6 "Lock and cache"): a git dependency is the commit `charmi.lock` pins, read
+// from `vendor/<name>` when `vendor/charmi-vendor.txt` lists that package with the lock's
+// repository, commit and hash (its files are hashed again first), else from the package cache,
+// trusted by the hash its marker records against the lock's.  Anything else is a `Missing`, which
+// the caller reports as `K0201` with the help to run `charmi pkg fetch`.  This is Cargo's
+// `--offline` / `--frozen` build over `Cargo.lock` and `vendor/` with its checksum file.
+
+import driver.pkg.fault.PkgError
+import driver.pkg.fault.describe
+import driver.pkg.fetch.Fetcher
+import driver.pkg.fetch.Options as FetchOptions
+import driver.pkg.fetch.rehashes_to
+import driver.pkg.locate.Pin
+import driver.pkg.locate.find_pin
+import driver.pkg.plan.pins_of
+import project.graph.RefKind
+import project.load.join
+import project.lock.parse_lock
+import project.report.Reporter
+import source.files.FileId
+import std.str
+
+const LOCK_FILE: []u8 = "charmi.lock"
+const VENDOR_LISTING: []u8 = "vendor/charmi-vendor.txt"
+const VENDOR_DIR: []u8 = "vendor"
+/// A build reads the cache as it is: no network, and a cached tree is trusted by its marker.
+const BUILD_FETCH: FetchOptions = FetchOptions { offline: true, verify: false, insecure: false }
+
+/// Why a git dependency has no files for a build.
+pub const Missing = enum {
+    /// there is no `charmi.lock` beside the root manifest
+    NoLock,
+    /// `charmi.lock` does not read
+    BadLock,
+    /// the lock has no entry for this repository and reference
+    NotLocked,
+    /// the locked commit is in neither `vendor/` nor the package cache (the reason)
+    NotCached(PkgError),
+    /// `vendor/NAME` does not hash to what the lock records
+    VendorChanged,
+    @from(AllocError) OutOfMemory,
+
+    /// The sentence that says it, ending with what to do.
+    pub fn message(self: &Missing) []u8 {
+        match *self {
+            .NoLock => "the project has no `charmi.lock`",
+            .BadLock => "`charmi.lock` does not read",
+            .NotLocked => "`charmi.lock` does not list this dependency, or lists another reference of it",
+            .NotCached(e) => describe(e),
+            .VendorChanged => "its copy in `vendor/` is not the commit `charmi.lock` records",
+            .OutOfMemory => "out of memory",
+        }
+    }
+}
+
+// One line of `vendor/charmi-vendor.txt` (`driver.pkg.vendor`).
+const Vendored = struct {
+    name: []u8,
+    url: []u8,
+    commit: []u8,
+    hash: []u8,
+
+    // The line's fields, separated by tabs: name, repository, commit, hash; None for another shape.
+    fn read(line: []u8) ?Vendored {
+        var fields = str.split(line, b'\t')
+        let name = fields.next()?
+        let url = fields.next()?
+        let commit = fields.next()?
+        let hash = fields.next()?
+        if fields.next() is Some(_) { return None }
+        Some(Vendored { name, url, commit, hash })
+    }
+}
+
+/// The lock, the vendor listing and the package cache of one project.
+pub const Locked = struct {
+    env: &Env,
+    arena: Allocator,
+    root: []u8,
+    /// None when the lock is missing or does not read (`lock_error` says which)
+    pins: ?[]Pin,
+    lock_error: Missing,
+    vendored: []Vendored,
+    /// the package cache; None when there is none to read
+    cache: ?[]u8,
+
+    /// The project whose `charmi.lock` is in `root`, over the package cache `cache` (the user's:
+    /// `driver.pkg.session.default_cache`).  Texts live in `arena`.  A lock that cannot be read is
+    /// `BadLock` when a git dependency asks for it.
+    pub fn open(env: &Env, arena: Allocator, root: []u8, cache: ?[]u8) AllocError!Locked {
+        let (pins, lock_error) = match read_pins(env, arena, root) {
+            Ok(found) => found,
+            Err(.OutOfMemory) => return Err(.OutOfMemory),
+            Err(_) => (None, Missing.BadLock),
+        }
+        let vendored = match vendor_listing(env, arena, root) {
+            Ok(v) => v,
+            Err(.OutOfMemory) => return Err(.OutOfMemory),
+            Err(_) => &[],
+        }
+        Ok(Locked { env, arena, root, pins, lock_error, vendored, cache })
+    }
+
+    /// The pin of `url` the lock has for `reference` of kind `kind`; without a reference (a
+    /// dependency that version selection resolves), the tag the lock chose for `url`.
+    pub fn pin_of(self: &Locked, url: []u8, reference: ?([]u8, RefKind)) Missing!Pin {
+        let pins = self.pins ?? return Err(self.lock_error)
+        if reference is Some((name, kind)) {
+            return if find_pin(pins, url, name, kind) is Some(p) { Ok(p) } else { Err(.NotLocked) }
+        }
+        for p in pins { if p.url == url and p.kind == .Tag { return Ok(p) } }
+        Err(.NotLocked)
+    }
+
+    /// The directory holding the files of `pin` (below `subdir` of the repository when it is not
+    /// empty): its vendored copy, else its package-cache entry.  Lives in the arena.
+    pub fn dir_of(self: &Locked, pin: &Pin, subdir: []u8) Missing![]u8 {
+        if self.vendored_dir(pin)? is Some(dir) { return Ok(dir) }
+        let fetcher = self.fetcher()?
+        defer fetcher.deinit()
+        match fetcher.fetch(pin.url, pin.commit, subdir, pin.hash) {
+            Ok(got) => Ok(got.into_dir().leak()),
+            Err(e) => Err(Missing.NotCached(e)),
+        }
+    }
+
+    // `vendor/NAME` when the listing names `pin`'s repository, commit and hash, its files checked.
+    fn vendored_dir(self: &Locked, pin: &Pin) Missing!?[]u8 {
+        let hash = pin.hash ?? return Ok(None)
+        for v in self.vendored {
+            if v.url != pin.url or v.commit != pin.commit or v.hash != hash { continue }
+            let dir = join(self.arena, self.root, VENDOR_DIR)?.leak()
+            let at = join(self.arena, dir, v.name)?.leak()
+            return match rehashes_to(self.env, self.arena, at, hash) {
+                Ok(true) => Ok(Some(at)),
+                Ok(false) => Err(.VendorChanged),
+                Err(e) => Err(Missing.NotCached(e)),
+            }
+        }
+        Ok(None)
+    }
+
+    // A reader of the package cache that never fetches.
+    fn fetcher(self: &Locked) Missing!Fetcher {
+        let cache = self.cache ?? return Err(Missing.NotCached(.BadArgument))
+        match Fetcher.init(self.env, self.arena, cache, BUILD_FETCH) {
+            Ok(f) => Ok(f),
+            Err(e) => Err(Missing.NotCached(e)),
+        }
+    }
+}
+
+// The pins of `root/charmi.lock`, or None and why there are none.
+fn read_pins(env: &Env, arena: Allocator, root: []u8) PkgError!(?[]Pin, Missing) {
+    let path = join(arena, root, LOCK_FILE)?.leak()
+    if not env.fs().exists(path) { return Ok((None, Missing.NoLock)) }
+    let text = env.fs().read_file(arena, path)?.leak()
+    let file = FileId.try_from(0u32) ?? return Err(.Stopped)
+    var quiet = Reporter.init(arena, file)
+    let parsed = parse_lock(arena, text, &mut quiet)
+    let broken = quiet.error_count() > 0
+    quiet.deinit()
+    let lock = parsed?
+    defer lock.deinit()
+    if broken { return Ok((None, Missing.BadLock)) }
+    Ok((Some(pins_of(arena, &lock, &[])?), Missing.NoLock))
+}
+
+// The lines of `root/vendor/charmi-vendor.txt`; none when there is no listing.  A line of another
+// shape lists nothing.
+fn vendor_listing(env: &Env, arena: Allocator, root: []u8) PkgError![]Vendored {
+    let path = join(arena, root, VENDOR_LISTING)?.leak()
+    if not env.fs().exists(path) { return Ok(&[]) }
+    let text = env.fs().read_file(arena, path)?.leak()
+    var out = List(Vendored).init(arena)
+    errdefer out.deinit()
+    for line in str.lines(text) { if Vendored.read(line) is Some(v) { out.push(v)? } }
+    Ok(out.leak())
+}

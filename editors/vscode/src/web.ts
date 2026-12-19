@@ -45,7 +45,7 @@ export function webProcessOptions(context: { extensionUri: vscode.Uri } & object
 export async function startWebServer(context: { extensionUri: vscode.Uri } & object, deps: WebDeps): Promise<MessageTransports> {
   const wasm = await deps.loadWasm();
   const module = await wasm.compile(vscode.Uri.joinPath(context.extensionUri, "dist", "server", "charmc.wasm"));
-  const proc = await wasm.createProcess("charmc", module, webProcessOptions(context, deps.createStdioOptions()));
+  const proc = await wasm.createProcess("charmi", module, webProcessOptions(context, deps.createStdioOptions()));
   return deps.startServer(proc);
 }
 

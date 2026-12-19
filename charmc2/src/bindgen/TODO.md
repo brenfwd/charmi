@@ -23,6 +23,15 @@ rules of chapter 7 of the specification.
 - Every generated declaration compiles; a C construct with no Charmi equivalent is reported and skipped by
   name, never emitted wrong.
 
+## Status
+
+Done: `charmi bindgen` over the system libclang headers directory; the 24 goldens of `tests/bindgen` are
+byte-identical (`golden_test.charmi`, and by hand over both targets).  Left: regenerate the vendored
+libraries' bindings (`std/awslc.charmi`, ...) and compare; run the `// c-bindgen:` corpus case
+(`tests/test/bindgen_tests.charmi`) once the corpus runner understands the directive; `charmi bindgen --help`
+through `charmi help bindgen`; clang's builtin headers are found only in the usual system paths
+(`--clang-arg -isystem DIR` otherwise).
+
 ## Acceptance
 
 - The bindgen golden suite passes with the new binary.

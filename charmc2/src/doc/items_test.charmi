@@ -1,0 +1,154 @@
+// doc.items_test: the provider that reads a parsed file, the renderers and the checks, on small sources.
+
+import doc.examples.ExampleSet
+import doc.items.ItemKind
+import doc.items.Items
+import doc.items.collect_module
+import doc.render.Resolver
+import doc.render.check_docs
+import doc.render.write_counts
+import doc.render.write_html_module
+import doc.render.write_text
+import std.mem
+import std.testing
+import std.testing.TestError
+import syntax.testkit_test.with_syntax
+
+const SOURCE: []u8 =
+    "// sample: a module.\n//\n// Second line.\n\n/// Adds two numbers.\n///\n/// ```\n/// let x = 1\n/// ```\npub fn add(a: i32, b: i32) i32 { a + b }\n\nfn hidden(x: u8) void {}\n\n/// A point; see [`add`] and [`Point.x`] and [`nothing`].\npub const Point = struct {\n    /// The x.\n    pub x: i32,\n    y: i32,\n\n    /// Moves it.\n    pub fn shift(self: &mut Point, by: i32) void {}\n}\n\n/// Colours.\npub const Colour = enum(u8) {\n    Red,\n    /// Green.\n    Green,\n}\n\n/// Counts.\npub const LIMIT: usize = 3\n"
+
+// Parses `source` as module `sample` into `items`.
+fn load(alloc: Allocator, source: []u8, include_private: bool, items: &mut Items) !void {
+    with_syntax(alloc, source, fn |items, include_private| (syn) {
+        if collect_module(items, syn, "sample", include_private).is_err() {
+            return Err(testing.fail("collect_module failed"))
+        }
+    })
+}
+
+fn expect_has(hay: []u8, part: []u8) TestError!void {
+    if mem.find_bytes(hay, part) is None { return Err(testing.fail(part)) }
+}
+
+fn expect_lacks(hay: []u8, part: []u8) TestError!void {
+    if mem.find_bytes(hay, part) is Some(_) { return Err(testing.fail(part)) }
+}
+
+fn expect_text(want: []u8, got: []u8) TestError!void {
+    if want != got { return Err(testing.fail(got)) }
+}
+
+test "the provider lists the public items by name, members in order, with signatures and docs" (
+    alloc: Allocator,
+) {
+    defer var items = Items.init(alloc)
+    load(alloc, SOURCE, false, &mut items)?
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    write_text(&items, &mut out)?
+    let text = out.as_slice()
+    expect_has(text, "module sample\n  sample: a module.\n\n  Second line.\n")?
+    expect_has(text, "pub fn add(a: i32, b: i32) i32\n  Adds two numbers.\n")?
+    expect_has(text, "pub const Colour = enum(u8)\n")?
+    expect_has(text, "  Green\n    Green.\n")?
+    expect_has(text, "pub const Point = struct\n")?
+    expect_has(text, "  pub x: i32\n    The x.\n")?
+    expect_has(text, "  pub fn shift(self: &mut Point, by: i32) void\n")?
+    expect_lacks(text, "hidden")?
+    expect_lacks(text, "  y: i32")?
+    let colour = mem.find_bytes(text, "pub const Colour") ?? return Err(testing.fail("Colour"))
+    let limit = mem.find_bytes(text, "pub const LIMIT") ?? return Err(testing.fail("LIMIT"))
+    let point = mem.find_bytes(text, "pub const Point") ?? return Err(testing.fail("Point"))
+    let add = mem.find_bytes(text, "pub fn add") ?? return Err(testing.fail("add"))
+    testing.expect(colour < limit and limit < point and point < add)?
+}
+
+test "private items appear with the flag" (alloc: Allocator) {
+    defer var items = Items.init(alloc)
+    load(alloc, SOURCE, true, &mut items)?
+    testing.expect(items.find("sample.hidden") is Some(_))?
+    testing.expect(items.find("sample.Point.y") is Some(_))?
+    testing.expect(items.find("sample.add") is Some(_))?
+}
+
+test "paths, kinds, lines and counts" (alloc: Allocator) {
+    defer var items = Items.init(alloc)
+    load(alloc, SOURCE, false, &mut items)?
+    let at = items.find("sample.Point.shift") ?? return Err(testing.fail("no shift"))
+    let shift = items.all().get(at) ?? return Err(testing.fail("no item"))
+    testing.expect(shift.kind == .Fn and shift.depth == 2 and shift.public)?
+    testing.expect_eq(21usize, shift.line)?
+    let point = items.find("sample.Point") ?? return Err(testing.fail("no Point"))
+    testing.expect(
+        (items.all().get(point) ?? return Err(testing.fail("no item"))).kind == ItemKind.Struct,
+    )?
+    testing.expect(items.parent_of(at) == Some(point))?
+    var counts = List(u8).init(alloc)
+    defer counts.deinit()
+    write_counts(&items, &mut counts)?
+    expect_text("sample: 8\n", counts.as_slice())?
+}
+
+test "docs warn for a link that names nothing and resolve members and names" (alloc: Allocator) {
+    defer var items = Items.init(alloc)
+    load(alloc, SOURCE, false, &mut items)?
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    let count = check_docs(&items, &mut out)?
+    testing.expect_eq(1usize, count)?
+    expect_text(
+        "warning: sample:14: in the doc of `sample.Point`: the link names nothing: `nothing`\n",
+        out.as_slice(),
+    )?
+}
+
+test "an unclosed code block is a warning" (alloc: Allocator) {
+    defer var items = Items.init(alloc)
+    load(alloc, "/// Oops.\n///\n/// ```\n/// let x = 1\npub fn f() void {}\n", false, &mut items)?
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    testing.expect_eq(1usize, check_docs(&items, &mut out)?)?
+    expect_text(
+        "warning: sample:3: in the doc of `sample.f`: a code block is never closed\n",
+        out.as_slice(),
+    )?
+}
+
+test "examples carry the fence line of their file" (alloc: Allocator) {
+    defer var items = Items.init(alloc)
+    load(alloc, SOURCE, false, &mut items)?
+    defer let set = ExampleSet.collect(&items)?
+    testing.expect_eq(1usize, set.all().len)?
+    let found = set.all().get(0) ?? return Err(testing.fail("no example"))
+    expect_text("doc: sample.add (line 7)", set.text(found.name))?
+    expect_text("let x = 1\n", set.text(found.code))?
+    testing.expect_eq(7usize, found.line)?
+}
+
+test "the html page links resolved names and escapes the rest" (alloc: Allocator) {
+    defer var items = Items.init(alloc)
+    load(alloc, SOURCE, false, &mut items)?
+    defer let resolver = Resolver.build(&items)?
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    write_html_module(&items, &resolver, 0, &mut out)?
+    let html = out.as_slice()
+    expect_has(html, "<a href=\"sample.html#sample.add\"><code>add</code></a>")?
+    expect_has(html, "<a href=\"sample.html#sample.Point.x\"><code>Point.x</code></a>")?
+    expect_has(html, "<code>nothing</code>")?
+    expect_has(html, "<code>pub fn add(a: i32, b: i32) i32</code>")?
+    expect_has(html, "<pre><code>let x = 1\n</code></pre>")?
+}
+
+test "the same sources give the same bytes" (alloc: Allocator) {
+    var first = List(u8).init(alloc)
+    defer first.deinit()
+    var second = List(u8).init(alloc)
+    defer second.deinit()
+    for round in 0..2 {
+        defer var items = Items.init(alloc)
+        load(alloc, SOURCE, false, &mut items)?
+        if round == 0 { write_text(&items, &mut first)? } else { write_text(&items, &mut second)? }
+    }
+    expect_text(first.as_slice(), second.as_slice())?
+}

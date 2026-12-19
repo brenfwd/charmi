@@ -64,6 +64,5 @@ Left:
 Each is a named gap a program can reach today; the row names its message, files and owning directory.
 `charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
 
-- "a variant of another type in a pattern": not handled yet (check); owner: `sema/pattern`.
 - "this form of pattern": not handled yet (check); owner: `sema/pattern`.
 - "this kind of pattern in a match": not handled yet (compile); owner: `sema/pattern`.

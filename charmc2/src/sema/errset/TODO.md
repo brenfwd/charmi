@@ -91,7 +91,7 @@ Each is a named gap a program can reach today; the row names its message, files 
 `charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
 
 - "`?` in a closure whose result is not written": not handled yet (propagate); owner: `sema/errset`.
-- "`?` out of an inferred error set into a named one": not handled yet (propagate); owner: `sema/errset`.
+- "`?` out of an inferred error set still being checked": a set whose function's check is running (recursion through a closure) is not known yet (narrow); owner: `sema/errset`.
 - "`None` called": not handled yet (construct); owner: `sema/errset`.
 - "a built-in constructor named as a function": not handled yet (construct); owner: `sema/errset`.
 - "a built-in constructor of this name": not handled yet (construct); owner: `sema/errset`.

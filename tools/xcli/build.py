@@ -276,6 +276,18 @@ def pkg_target_path(arg: str) -> str:
     raise TestModuleError(f"x test: no package module {arg} (looked for {', '.join(candidates)})")
 
 
+def llvm_lld_words() -> list[str]:
+    """`llvm_link_words` for a compiler that hands each `--link-arg` to ld.lld itself (charmc2): the archives, objects,
+    search paths and groups, without the clang-driver words (`-B`, `-fuse-ld`) and the installed compiler's options."""
+    words = []
+    for word in llvm_link_words():
+        arg = word.removeprefix("--link-arg=")
+        if arg == word or arg.startswith(("-B", "-fuse-ld=")):
+            continue
+        words.append("--link-arg=" + arg.removeprefix("-Wl,"))
+    return words
+
+
 def llvm_link_words() -> list[str]:
     """The `--link-arg=` words charmc's own tests link LLVM with (std.llvm; tools/ci_charmc.sh passes the same):
     tools/llvm_static_build.py's static entry over LLVM-libc."""

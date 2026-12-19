@@ -1,0 +1,261 @@
+// driver.pkg.tar_test: what the archive reader accepts and every kind of archive it refuses.
+//
+// Each refusal test builds a small archive with `Archive` and fails when the matching check of
+// `read_archive` is removed.
+
+import driver.pkg.fault.PkgError
+import driver.pkg.tar.read_archive
+import driver.pkg.tree.Limits
+import std.compress.gzip
+import std.testing
+
+const REGULAR: u8 = b'0'
+const HARD_LINK: u8 = b'1'
+const SYMLINK: u8 = b'2'
+const CHAR_DEVICE: u8 = b'3'
+const DIRECTORY: u8 = b'5'
+const GNU_LONG_NAME: u8 = b'L'
+const PAX: u8 = b'x'
+
+/// A tar archive under construction.
+pub(test) const Archive = struct {
+    bytes: List(u8),
+
+    pub(test) fn init(alloc: Allocator) Archive { Archive { bytes: List(u8).init(alloc) } }
+
+    pub(test) fn deinit(self: Archive) void {
+        let Archive { bytes } = self
+        bytes.deinit()
+    }
+
+    /// A regular file `name` holding `data`, mode 0644 (0755 when `exec`).
+    pub(test) fn file(self: &mut Archive, name: []u8, data: []u8, exec: bool) !void {
+        self.entry(name, REGULAR, "", data, if exec { 0o755 } else { 0o644 })?
+    }
+
+    /// An entry of any type; `link` is its link name.
+    pub(test) fn entry(
+        self: &mut Archive,
+        name: []u8,
+        kind: u8,
+        link: []u8,
+        data: []u8,
+        mode: u64,
+    ) !void {
+        let head = header(self.bytes.alloc, name, kind, link, data.len as u64, mode)?
+        defer head.deinit()
+        self.bytes.extend_from_slice(head.as_slice())?
+        self.bytes.extend_from_slice(data)?
+        let pad = (512 - data.len % 512) % 512
+        for _ in 0..pad { self.bytes.push(0)? }
+    }
+
+    /// The archive's bytes so far.
+    pub(test) fn as_slice(self: &Archive) []u8 { self.bytes.as_slice() }
+
+    /// The two zero blocks that end an archive.
+    pub(test) fn finish(self: &mut Archive) !void {
+        for _ in 0..1024 { self.bytes.push(0)? }
+    }
+}
+
+fn field(out: &mut List(u8), text: []u8, width: usize) !void {
+    out.extend_from_slice(text)?
+    for _ in text.len..width { out.push(0)? }
+}
+
+fn octal(out: &mut List(u8), n: u64, digits: usize) !void {
+    for k in 0..digits {
+        var unit: u64 = 1
+        for _ in 0..(digits - 1 - k) { unit *= 8 }
+        out.push(b'0' + ((n / unit) % 8).truncate(u8))?
+    }
+}
+
+// A 512-byte ustar header with a correct checksum.
+fn header(alloc: Allocator, name: []u8, kind: u8, link: []u8, size: u64, mode: u64) !List(u8) {
+    var raw = List(u8).init(alloc)
+    defer raw.deinit()
+    field(&mut raw, name, 100)?
+    octal(&mut raw, mode, 7)?
+    raw.push(0)?
+    field(&mut raw, "0000000", 8)?
+    field(&mut raw, "0000000", 8)?
+    octal(&mut raw, size, 11)?
+    raw.push(0)?
+    field(&mut raw, "00000000000", 12)?
+    field(&mut raw, "        ", 8)?
+    raw.push(kind)?
+    field(&mut raw, link, 100)?
+    field(&mut raw, "ustar", 6)?
+    field(&mut raw, "00", 2)?
+    for _ in raw.len()..512 { raw.push(0)? }
+    var sum: u64 = 0
+    for b in raw.as_slice() { sum += b as u64 }
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    out.extend_from_slice(raw.as_slice().slice(0, 148) ?? &[])?
+    octal(&mut out, sum, 6)?
+    out.push(0)?
+    out.push(b' ')?
+    out.extend_from_slice(raw.as_slice().slice(156, 512) ?? &[])?
+    Ok(out)
+}
+
+// The error `read_archive` gives for `a`, or None when it reads.
+fn refusal_within(alloc: Allocator, bytes: []u8, limits: Limits) ?PkgError {
+    match read_archive(alloc, bytes, limits) {
+        Ok(t) => {
+            t.deinit()
+            None
+        },
+        Err(e) => Some(e),
+    }
+}
+
+fn refusal(alloc: Allocator, bytes: []u8) ?PkgError {
+    refusal_within(alloc, bytes, Limits.standard())
+}
+
+// The gzip of `a`'s bytes.
+fn gzipped(alloc: Allocator, a: &Archive) !List(u8) {
+    var z = List(u8).init(alloc)
+    errdefer z.deinit()
+    gzip.compress(alloc, a.as_slice(), 6, &mut z)?
+    Ok(z)
+}
+
+// The refusal of an archive made of one entry of `kind` named `name`.
+fn one_entry_refusal(alloc: Allocator, name: []u8, kind: u8, link: []u8) !?PkgError {
+    var a = Archive.init(alloc)
+    defer a.deinit()
+    a.entry(name, kind, link, "", 0o644)?
+    a.finish()?
+    Ok(refusal(alloc, a.bytes.as_slice()))
+}
+
+test "files, executables and directories are read; paths come out sorted" (alloc: Allocator) {
+    var a = Archive.init(alloc)
+    defer a.deinit()
+    a.entry("pkg/", DIRECTORY, "", "", 0o755)?
+    a.file("pkg/b.txt", "bee", false)?
+    a.file("pkg/a.sh", "#!/bin/sh\n", true)?
+    a.file("./top", "x", false)?
+    a.finish()?
+    let t = read_archive(alloc, a.bytes.as_slice(), Limits.standard())?
+    defer t.deinit()
+    testing.expect_eq(3usize, t.len())?
+    testing.expect_eq([]u8, "pkg/a.sh", t.path_of(0))?
+    testing.expect(t.is_exec(0) and not t.is_exec(1))?
+    testing.expect_eq([]u8, "bee", t.data_of(1))?
+    testing.expect_eq([]u8, "top", t.path_of(2))?
+}
+
+test "a gzipped archive reads the same" (alloc: Allocator) {
+    var a = Archive.init(alloc)
+    defer a.deinit()
+    a.file("a", "hello", false)?
+    a.finish()?
+    let z = gzipped(alloc, &a)?
+    defer z.deinit()
+    let t = read_archive(alloc, z.as_slice(), Limits.standard())?
+    defer t.deinit()
+    testing.expect_eq([]u8, "hello", t.data_of(0))?
+}
+
+test "a gzip bomb is stopped by the total limit" (alloc: Allocator) {
+    var a = Archive.init(alloc)
+    defer a.deinit()
+    var zeros = List(u8).init(alloc)
+    defer zeros.deinit()
+    for _ in 0..100000 { zeros.push(b'z')? }
+    a.file("big", zeros.as_slice(), false)?
+    a.finish()?
+    let z = gzipped(alloc, &a)?
+    defer z.deinit()
+    let small = Limits { max_files: 10, max_file_bytes: 1000, max_total_bytes: 1000 }
+    testing.expect(refusal_within(alloc, z.as_slice(), small) == Some(PkgError.BadArchive))?
+}
+
+test "a pax path and a GNU long name replace the header's name" (alloc: Allocator) {
+    var a = Archive.init(alloc)
+    defer a.deinit()
+    let record = "31 path=long/dir/name/from/pax\n"
+    a.entry("PaxHeader", PAX, "", record, 0o644)?
+    a.file("short", "1", false)?
+    a.entry("gnu", GNU_LONG_NAME, "", "gnu/long/name\0", 0o644)?
+    a.file("short2", "2", false)?
+    a.finish()?
+    let t = read_archive(alloc, a.bytes.as_slice(), Limits.standard())?
+    defer t.deinit()
+    testing.expect_eq([]u8, "gnu/long/name", t.path_of(0))?
+    testing.expect_eq([]u8, "long/dir/name/from/pax", t.path_of(1))?
+}
+
+// Archives of one entry that each fail for a reason of their own.
+const Refused = struct {
+    name: []u8,
+    kind: u8,
+    link: []u8,
+    why: PkgError,
+}
+
+const REFUSED: [](Refused) = &[
+    Refused { name: "/etc/passwd", kind: REGULAR, link: "", why: PkgError.UnsafePath },
+    Refused { name: "../evil", kind: REGULAR, link: "", why: PkgError.UnsafePath },
+    Refused { name: "a/../../evil", kind: REGULAR, link: "", why: PkgError.UnsafePath },
+    Refused { name: "a/b/..", kind: REGULAR, link: "", why: PkgError.UnsafePath },
+    Refused { name: "a/./b", kind: REGULAR, link: "", why: PkgError.UnsafePath },
+    Refused { name: "a\\b", kind: REGULAR, link: "", why: PkgError.UnsafePath },
+    Refused { name: ".charmi-pkg", kind: REGULAR, link: "", why: PkgError.UnsafePath },
+    Refused { name: ".charmi-pkg/x", kind: REGULAR, link: "", why: PkgError.UnsafePath },
+    Refused { name: "../up/", kind: DIRECTORY, link: "", why: PkgError.UnsafePath },
+    Refused { name: "link", kind: SYMLINK, link: "../../etc/passwd", why: PkgError.Link },
+    Refused { name: "link", kind: SYMLINK, link: "inside", why: PkgError.Link },
+    Refused { name: "link", kind: SYMLINK, link: "/abs", why: PkgError.Link },
+    Refused { name: "hard", kind: HARD_LINK, link: "other", why: PkgError.Link },
+    Refused { name: "dev", kind: CHAR_DEVICE, link: "", why: PkgError.SpecialFile },
+]
+
+test "an unsafe path, a link and a device are each refused for their own reason" (
+    alloc: Allocator,
+) {
+    for case in REFUSED {
+        let got = one_entry_refusal(alloc, case.name, case.kind, case.link)?
+        testing.expect_msg(got == Some(case.why), case.name)?
+    }
+}
+
+test "a flipped header byte, a short archive and trailing junk are damage" (alloc: Allocator) {
+    var a = Archive.init(alloc)
+    defer a.deinit()
+    a.file("a", "hello", false)?
+    a.finish()?
+    var flipped = List(u8).init(alloc)
+    defer flipped.deinit()
+    flipped.push(*(a.bytes.get(0) ?? &0u8) ^ 1)?
+    flipped.extend_from_slice(a.bytes.as_slice().slice(1, a.bytes.len()) ?? &[])?
+    testing.expect(refusal(alloc, flipped.as_slice()) == Some(PkgError.BadArchive))?
+    let cut = a.bytes.as_slice().slice(0, 600) ?? &[]
+    testing.expect(refusal(alloc, cut) == Some(PkgError.BadArchive))?
+    let no_end = a.bytes.as_slice().slice(0, 1024) ?? &[]
+    testing.expect(refusal(alloc, no_end) == Some(PkgError.BadArchive))?
+}
+
+test "a repeated path is a conflict" (alloc: Allocator) {
+    var a = Archive.init(alloc)
+    defer a.deinit()
+    a.file("a", "1", false)?
+    a.file("a", "2", false)?
+    a.finish()?
+    testing.expect(refusal(alloc, a.bytes.as_slice()) == Some(PkgError.Conflict))?
+}
+
+test "a declared size past the limit is refused before any allocation" (alloc: Allocator) {
+    var a = Archive.init(alloc)
+    defer a.deinit()
+    let head = header(alloc, "huge", REGULAR, "", 0o77777777777, 0o644)?
+    defer head.deinit()
+    a.bytes.extend_from_slice(head.as_slice())?
+    testing.expect(refusal(alloc, a.bytes.as_slice()) == Some(PkgError.TooBig))?
+}

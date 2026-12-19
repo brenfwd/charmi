@@ -1,0 +1,150 @@
+// cli.lint: the command `charmi lint [--fix] [FILE|DIR]...`.
+//
+// Exports, each imported by name (`import cli.lint.LintCommand`): `LintCommand`, `parse_lint`, `run_lint`.
+//
+// Runs the built-in rules (`lint.rules`) over each FILE and every `.charmi` file below each DIR
+// (`.` when none is given), in path order, and prints each file's findings as warnings (X0102)
+// naming their rule.  `--fix` also applies the findings' fixes and writes the files back.
+// Status: 0 when the files parse (warnings do not fail), 1 when a file does not parse, 2 when a
+// file cannot be read or written.
+
+import base.ctx.Ctx
+import base.testctx.TestCtx
+import cli.args.Fault
+import cli.args.FaultKind
+import cli.args.Parsed
+import cli.paths.Sources
+import diag.buf.Buf
+import driver.build.build.ErrorFormat
+import driver.build.pkg.print_buf
+import lint.run.apply_fixes
+import lint.run.lint_file
+import lint.run.report
+import lint.scan.Findings
+import source.anchor.Anchors
+import source.files.FileId
+import source.files.Files
+import std.mem
+import std.testing
+
+/// What `charmi lint` was asked to do.
+pub const LintCommand = struct {
+    /// Apply the findings' fixes and write the files back.
+    pub fix: bool,
+    /// The files and directories, as given.  Empty means `.`.
+    pub paths: [][]u8,
+}
+
+/// The `lint` command `words` (the program's name and `lint` first) spell; the paths are pushed
+/// to `rest`, which the command borrows.
+pub fn parse_lint(words: [][]u8, rest: &mut List([]u8)) Parsed {
+    var command = LintCommand { fix: false, paths: &[] }
+    let first = rest.len()
+    for word in words.slice(2, words.len) ?? &[] {
+        if word == "--fix" {
+            command.fix = true
+        } else if mem.starts_with(word, "-") {
+            return refuse(.UnknownOption, word)
+        } else if rest.push(word).is_err() {
+            return refuse(.MissingValue, word)
+        }
+    }
+    command.paths = rest.as_slice().slice(first, rest.len()) ?? &[]
+    Parsed.Lint(command)
+}
+
+fn refuse(kind: FaultKind, word: []u8) Parsed {
+    Parsed.Fault(Fault { kind, command: "lint", word })
+}
+
+// The statuses of `charmi lint`.
+const CLEAN: u8 = 0
+const NOT_PARSED: u8 = 1
+const IO_ERROR: u8 = 2
+
+/// Runs `charmi lint`; the exit status.
+pub fn run_lint(env: &Env, command: &LintCommand) u8 {
+    let Some(sources) = Sources.collect(env, command.paths) else { return IO_ERROR }
+    defer sources.deinit()
+    var worst = CLEAN
+    for path in sources.files.as_slice() {
+        worst = worst.max(lint_path(env, path.as_slice(), command.fix))
+    }
+    if sources.complete { worst } else { IO_ERROR }
+}
+
+// Lints the file at `path` in a session made for it, prints its findings and, under `--fix`,
+// writes its fixes back; its status.
+fn lint_path(env: &Env, path: []u8, fix: bool) u8 {
+    let alloc = env.allocator()
+    let Ok(bytes) = env.fs().read_file(alloc, path) else {
+        env.eprintln("error: cannot read `{}`", path)
+        return IO_ERROR
+    }
+    defer bytes.deinit()
+    var files = Files.init(alloc, Anchors.init(alloc))
+    defer files.deinit()
+    let Ok(file) = files.add(path, bytes.as_slice()) else { return IO_ERROR }
+    let Ok(kit) = TestCtx.init(alloc) else { return IO_ERROR }
+    defer kit.deinit()
+    let ctx = kit.ctx()
+    let status = lint_in(env, &ctx, &files, file, fix)
+    _ = ctx.finish()
+    status
+}
+
+// Lints `file` in the job `ctx`: prints its findings (or its syntax errors) and, under `--fix`,
+// writes its fixes.
+fn lint_in(env: &Env, ctx: &Ctx, files: &Files, file: FileId, fix: bool) u8 {
+    let alloc = env.allocator()
+    var diagnostics = Buf.for_file(alloc)
+    let found = lint_file(ctx, alloc, files, file, &mut diagnostics)
+    let findings = match found {
+        Ok(Some(findings)) => findings,
+        Ok(None) => {
+            _ = print_buf(env, alloc, files, diagnostics, ErrorFormat.Human as u8)
+            return NOT_PARSED
+        },
+        Err(_) => {
+            diagnostics.deinit()
+            return IO_ERROR
+        },
+    }
+    defer findings.deinit()
+    report(alloc, file, &findings, &mut diagnostics)
+    if print_buf(env, alloc, files, diagnostics, ErrorFormat.Human as u8).is_err() {
+        return IO_ERROR
+    }
+    if fix { write_fixed(env, files.path(file), files.bytes(file), &findings) } else { CLEAN }
+}
+
+// Writes `bytes` with the fixes of `findings` applied back to `path` when there is one.
+fn write_fixed(env: &Env, path: []u8, bytes: []u8, findings: &Findings) u8 {
+    var fixed = List(u8).init(env.allocator())
+    defer fixed.deinit()
+    let Ok(applied) = apply_fixes(env.allocator(), bytes, findings, &mut fixed) else {
+        return IO_ERROR
+    }
+    if applied == 0 { return CLEAN }
+    if env.fs().write_file(path, fixed.as_slice()).is_err() {
+        env.eprintln("error: cannot write `{}`", path)
+        return IO_ERROR
+    }
+    CLEAN
+}
+
+test "lint takes --fix and paths, and refuses other options" (alloc: Allocator) {
+    var rest = List([]u8).init(alloc)
+    defer rest.deinit()
+    let Parsed.Lint(command) = parse_lint(
+        &["charmc", "lint", "--fix", "src", "a.charmi"],
+        &mut rest,
+    ) else {
+        return Err(testing.fail("not a lint command"))
+    }
+    testing.expect(command.fix and command.paths.len == 2 and command.paths[1] == "a.charmi")?
+    let Parsed.Fault(fault) = parse_lint(&["charmc", "lint", "--frob"], &mut rest) else {
+        return Err(testing.fail("--frob accepted"))
+    }
+    testing.expect(fault.kind == .UnknownOption and fault.word == "--frob")?
+}

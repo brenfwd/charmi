@@ -1,0 +1,191 @@
+// driver.pkg.edit: the line edits `charmi pkg add` and `remove` make to `charmi.toml`.
+//
+// Exports, each imported by name (`import driver.pkg.edit.add_dependency`): `add_dependency`,
+// `remove_dependency`.
+//
+// A manifest is edited as text so that comments, order and spacing stay: one line is inserted at the
+// end of `[dependencies]` (the table is made when missing) or one line is dropped from it.  A
+// dependency written over several lines or as a `[dependencies.NAME]` table is not touched by
+// `remove`: it is `NoPackage` there, and the user edits the file.
+
+import driver.pkg.fault.PkgError
+import std.str
+import std.testing
+
+const TABLE: []u8 = "[dependencies]"
+
+/// `text` with the line `entry` (`name = ...`) added to `[dependencies]`.  `BadArgument` when the
+/// table already has a key `name`.
+pub fn add_dependency(alloc: Allocator, text: []u8, name: []u8, entry: []u8) PkgError!List(u8) {
+    var lines = split(alloc, text)?
+    defer lines.deinit()
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    let Some(table) = table_start(lines.as_slice()) else {
+        out.extend_from_slice(text)?
+        if out.len() > 0 and out.as_slice()[out.len() - 1] != b'\n' { out.push(b'\n')? }
+        out.extend_from_slice("\n[dependencies]\n")?
+        out.extend_from_slice(entry)?
+        out.push(b'\n')?
+        return Ok(out)
+    }
+    let end = table_end(lines.as_slice(), table)
+    for line in lines.as_slice().slice(table + 1, end) ?? &[] {
+        if key_of(line) == name { return Err(.BadArgument) }
+    }
+    var at = end
+    while at > table + 1 and is_blank(&lines, at - 1) { at -= 1 }
+    for (i, line) in lines.as_slice().enumerate() {
+        if i == at {
+            out.extend_from_slice(entry)?
+            out.push(b'\n')?
+        }
+        out.extend_from_slice(line)?
+        if i + 1 < lines.len() { out.push(b'\n')? }
+    }
+    if at == lines.len() {
+        if out.len() > 0 and out.as_slice()[out.len() - 1] != b'\n' { out.push(b'\n')? }
+        out.extend_from_slice(entry)?
+        out.push(b'\n')?
+    }
+    Ok(out)
+}
+
+/// `text` without the one-line entry `name` of `[dependencies]`; `NoPackage` when there is none.
+pub fn remove_dependency(alloc: Allocator, text: []u8, name: []u8) PkgError!List(u8) {
+    let lines = split(alloc, text)?
+    defer lines.deinit()
+    let table = table_start(lines.as_slice()) ?? return Err(.NoPackage)
+    let end = table_end(lines.as_slice(), table)
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var removed = false
+    for (i, line) in lines.as_slice().enumerate() {
+        if i > table and i < end and key_of(line) == name {
+            removed = true
+            continue
+        }
+        out.extend_from_slice(line)?
+        if i + 1 < lines.len() { out.push(b'\n')? }
+    }
+    if not removed { return Err(.NoPackage) }
+    Ok(out)
+}
+
+// The lines of `text`, without their `\n`; a final newline gives a final empty line.
+fn split(alloc: Allocator, text: []u8) PkgError!List([]u8) {
+    var lines = List([]u8).init(alloc)
+    errdefer lines.deinit()
+    for line in str.split(text, b'\n') { lines.push(line)? }
+    Ok(lines)
+}
+
+fn is_blank(lines: &List([]u8), i: usize) bool {
+    match lines.get(i) {
+        Some(line) => trim(*line).len == 0,
+        None => false,
+    }
+}
+
+fn trim(line: []u8) []u8 {
+    var a: usize = 0
+    var b = line.len
+    while a < b and (line[a] == b' ' or line[a] == b'\t' or line[a] == b'\r') { a += 1 }
+    while b > a and (line[b - 1] == b' ' or line[b - 1] == b'\t' or line[b - 1] == b'\r') { b -= 1 }
+    line.slice(a, b) ?? line
+}
+
+// The index of the `[dependencies]` line.
+fn table_start(lines: [][]u8) ?usize {
+    for (i, line) in lines.enumerate() { if trim(line) == TABLE { return Some(i) } }
+    None
+}
+
+// The index of the line after the table: the next `[..]` header, or the end.
+fn table_end(lines: [][]u8, start: usize) usize {
+    for (i, line) in (lines.slice(start + 1, lines.len) ?? &[]).enumerate() {
+        let t = trim(line)
+        if t.len > 0 and t[0] == b'[' { return start + 1 + i }
+    }
+    lines.len
+}
+
+// The key a `key = value` line sets (a bare or quoted name), else empty.
+fn key_of(line: []u8) []u8 {
+    let t = trim(line)
+    if t.len == 0 or t[0] == b'#' { return "" }
+    var end: usize = 0
+    while end < t.len and t[end] != b'=' and t[end] != b' ' { end += 1 }
+    let key = t.slice(0, end) ?? ""
+    if key.len >= 2 and key[0] == b'"' and key[key.len - 1] == b'"' {
+        return key.slice(1, key.len - 1) ?? ""
+    }
+    key
+}
+
+const SAMPLE: []u8 =
+    "[package]\nname = \"app\"\n\n[dependencies]\nutil = { path = \"../util\" }\n\n[features]\nx = []\n"
+
+// The error of `add_dependency`, or None.
+fn add_error(alloc: Allocator, text: []u8, name: []u8, entry: []u8) ?PkgError {
+    match add_dependency(alloc, text, name, entry) {
+        Ok(t) => {
+            t.deinit()
+            None
+        },
+        Err(e) => Some(e),
+    }
+}
+
+// The error of `remove_dependency`, or None.
+fn remove_error(alloc: Allocator, text: []u8, name: []u8) ?PkgError {
+    match remove_dependency(alloc, text, name) {
+        Ok(t) => {
+            t.deinit()
+            None
+        },
+        Err(e) => Some(e),
+    }
+}
+
+test "an entry is added at the end of [dependencies], before the next table" (alloc: Allocator) {
+    let out = add_dependency(alloc, SAMPLE, "http", "http = \"github.com/foo/http@v1\"")?
+    defer out.deinit()
+    testing.expect_eq(
+        []u8,
+        "[package]\nname = \"app\"\n\n[dependencies]\nutil = { path = \"../util\" }\nhttp = \"github.com/foo/http@v1\"\n\n[features]\nx = []\n",
+        out.as_slice(),
+    )?
+}
+
+test "the table is made when the manifest has none" (alloc: Allocator) {
+    let out = add_dependency(alloc, "[package]\nname = \"app\"\n", "a", "a = { path = \"../a\" }")?
+    defer out.deinit()
+    testing.expect_eq(
+        []u8,
+        "[package]\nname = \"app\"\n\n[dependencies]\na = { path = \"../a\" }\n",
+        out.as_slice(),
+    )?
+}
+
+test "an entry at the end of the file, and a repeated name" (alloc: Allocator) {
+    let text = "[dependencies]\nutil = \"x/y@v1\"\n"
+    let out = add_dependency(alloc, text, "z", "z = \"x/z@v1\"")?
+    defer out.deinit()
+    testing.expect_eq([]u8, "[dependencies]\nutil = \"x/y@v1\"\nz = \"x/z@v1\"\n", out.as_slice())?
+    testing.expect(
+        add_error(alloc, text, "util", "util = \"x/other@v2\"") == Some(PkgError.BadArgument),
+    )?
+}
+
+test "remove drops one line, and refuses a name that is not there" (alloc: Allocator) {
+    let out = remove_dependency(alloc, SAMPLE, "util")?
+    defer out.deinit()
+    testing.expect_eq(
+        []u8,
+        "[package]\nname = \"app\"\n\n[dependencies]\n\n[features]\nx = []\n",
+        out.as_slice(),
+    )?
+    testing.expect(remove_error(alloc, SAMPLE, "nothing") == Some(PkgError.NoPackage))?
+    testing.expect(remove_error(alloc, SAMPLE, "x") == Some(PkgError.NoPackage))?
+}

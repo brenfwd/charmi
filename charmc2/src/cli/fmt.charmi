@@ -1,0 +1,290 @@
+// cli.fmt: the command `charmi fmt [--check] [--error-format=human|short] [FILE|DIR|-]...`.
+//
+// Exports, each imported by name (`import cli.fmt.FmtCommand`): `FmtCommand`, `parse_fmt`, `run_fmt`.
+//
+// Behaviour (docs/tooling.md "The other commands", docs/style.md "Running it"): each FILE is
+// formatted in place (an unchanged file is not written), each DIR stands for every `.charmi` file
+// below it (hidden entries skipped, in name order), `-` formats standard input to standard output,
+// and no path stands for `.`.  `--check` writes nothing: each file that would change gets a
+// unified diff on standard output (`Diff in PATH:`, `--- PATH`, `+++ PATH (formatted)`, the hunks
+// of `std.diff`), and a count line on standard error.  A file that does not parse is reported
+// with its syntax errors and left alone.  Status: 0 formatted, 1 a file would change (`--check`)
+// or does not parse, 2 a file that cannot be read or written.
+//
+// The plug-in options of the documentation (`--list`, `--rule`, `--examples`) belong to the lint
+// rules (`charmi lint`) and are refused here as unknown options.
+
+import base.ctx.Ctx
+import base.testctx.TestCtx
+import cli.args.Fault
+import cli.args.FaultKind
+import cli.args.Parsed
+import cli.paths.Sources
+import diag.buf.Buf
+import driver.build.build.ErrorFormat
+import driver.build.pkg.print_buf
+import fmt.format.Formatted
+import fmt.format.Options
+import fmt.format.format
+import source.anchor.Anchors
+import source.files.Files
+import std.diff
+import std.io
+import std.mem
+import std.testing
+
+/// What `charmi fmt` was asked to do.
+pub const FmtCommand = struct {
+    /// Write nothing: report each file that would change.
+    pub check: bool,
+    /// How syntax errors are written.
+    pub error_format: ErrorFormat,
+    /// The files and directories, as given; `-` is standard input.  Empty means `.`.
+    pub paths: [][]u8,
+}
+
+/// The `fmt` command `words` (the program's name and `fmt` first) spell; the paths are pushed to
+/// `rest`, which the command borrows.
+pub fn parse_fmt(words: [][]u8, rest: &mut List([]u8)) Parsed {
+    var command = FmtCommand { check: false, error_format: .Human, paths: &[] }
+    let first = rest.len()
+    var i: usize = 2
+    while words.get(i) is Some(word) {
+        i += 1
+        if *word == "--check" {
+            command.check = true
+        } else if error_format_of(*word, words, &mut i) is Some(found) {
+            command.error_format = found ?? return refuse(.BadValue, *word)
+        } else if word.len > 1 and mem.starts_with(*word, "-") {
+            return refuse(.UnknownOption, *word)
+        } else if rest.push(*word).is_err() {
+            return refuse(.MissingValue, *word)
+        }
+    }
+    command.paths = rest.as_slice().slice(first, rest.len()) ?? &[]
+    Parsed.Fmt(command)
+}
+
+fn refuse(kind: FaultKind, word: []u8) Parsed { Parsed.Fault(Fault { kind, command: "fmt", word }) }
+
+// When `word` is `--error-format` (with `=VALUE`, or its value the next word), the format it
+// names, `None` inside for a value it does not accept.
+fn error_format_of(word: []u8, words: [][]u8, i: &mut usize) ??ErrorFormat {
+    let flag = "--error-format"
+    if not mem.starts_with(word, flag) { return None }
+    let value = if word == flag {
+        let next = words.get(*i) ?? return Some(None)
+        *i += 1
+        *next
+    } else {
+        let Some(attached) = mem.strip_prefix(word, "--error-format=") else { return None }
+        attached
+    }
+    Some(
+        match value {
+            "human" => Some(ErrorFormat.Human),
+            "short" => Some(ErrorFormat.Short),
+            _ => None,
+        },
+    )
+}
+
+// The statuses of `charmi fmt`.
+const FORMATTED: u8 = 0
+const UNFORMATTED: u8 = 1
+const IO_ERROR: u8 = 2
+
+// What happened to one file; the worst of a run decides the status.
+const Verdict = enum {
+    Formatted,
+    WouldChange,
+    NotParsed,
+    Failed,
+
+    fn status(self: Verdict) u8 {
+        match self {
+            .Formatted => FORMATTED,
+            .WouldChange | .NotParsed => UNFORMATTED,
+            .Failed => IO_ERROR,
+        }
+    }
+}
+
+/// Runs `charmi fmt`; the exit status.
+pub fn run_fmt(env: &Env, command: &FmtCommand) u8 {
+    let Some(sources) = Sources.collect(env, command.paths) else { return IO_ERROR }
+    defer sources.deinit()
+    var status = if sources.complete { FORMATTED } else { IO_ERROR }
+    for path in command.paths {
+        if path == "-" { status = status.max(format_stdin(env, command).status()) }
+    }
+    let files = &sources.files
+    var changed: usize = 0
+    for path in files.as_slice() {
+        let verdict = format_path(env, command, path.as_slice())
+        if verdict == .WouldChange { changed += 1 }
+        status = status.max(verdict.status())
+    }
+    if command.check and changed > 0 {
+        env.eprintln("{} of {} files would be reformatted", changed, files.len())
+    }
+    status
+}
+
+// Formats the file at `path`: writes it back, or under `--check` prints its diff.
+fn format_path(env: &Env, command: &FmtCommand, path: []u8) Verdict {
+    let alloc = env.allocator()
+    let Ok(bytes) = env.fs().read_file(alloc, path) else {
+        env.eprintln("error: cannot read `{}`", path)
+        return .Failed
+    }
+    defer bytes.deinit()
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    match format_text(env, command.error_format, path, bytes.as_slice(), &mut out) {
+        .Formatted => Verdict.Formatted,
+        .Failed => Verdict.Failed,
+        .NotParsed => {
+            env.eprintln("error: {} not formatted: it has syntax errors", path)
+            Verdict.NotParsed
+        },
+        .WouldChange => {
+            if command.check { return print_diff(env, path, bytes.as_slice(), out.as_slice()) }
+            write_back(env, path, out.as_slice())
+        },
+    }
+}
+
+// Formats standard input to standard output; under `--check` prints the diff instead.
+fn format_stdin(env: &Env, command: &FmtCommand) Verdict {
+    let alloc = env.allocator()
+    var input = List(u8).init(alloc)
+    defer input.deinit()
+    var stdin = env.stdin()
+    if io.read_to_end(io.Stdin, &mut stdin, &mut input).is_err() {
+        env.eprintln("error: cannot read standard input")
+        return .Failed
+    }
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    let verdict = format_text(env, command.error_format, "<stdin>", input.as_slice(), &mut out)
+    if command.check {
+        if verdict == .WouldChange {
+            return print_diff(env, "<stdin>", input.as_slice(), out.as_slice())
+        }
+        return verdict
+    }
+    env.print("{}", if verdict == .WouldChange { out.as_slice() } else { input.as_slice() })
+    if verdict == .WouldChange { .Formatted } else { verdict }
+}
+
+// Formats `bytes` (the file `path`) into `out` in a session made for the file; syntax errors are
+// printed in `format`.  `WouldChange` when `out` holds a different text.
+fn format_text(
+    env: &Env,
+    format: ErrorFormat,
+    path: []u8,
+    bytes: []u8,
+    out: &mut List(u8),
+) Verdict {
+    let alloc = env.allocator()
+    let Ok(kit) = TestCtx.init(alloc) else { return .Failed }
+    defer kit.deinit()
+    var files = Files.init(alloc, Anchors.init(alloc))
+    defer files.deinit()
+    let ctx = kit.ctx()
+    let verdict = formatted(env, &ctx, format, &mut files, path, bytes, out)
+    _ = ctx.finish()
+    verdict ?? .Failed
+}
+
+fn formatted(
+    env: &Env,
+    ctx: &Ctx,
+    format_kind: ErrorFormat,
+    files: &mut Files,
+    path: []u8,
+    bytes: []u8,
+    out: &mut List(u8),
+) ?Verdict {
+    let file = files.add(path, bytes).ok()?
+    var diagnostics = Buf.for_file(env.allocator())
+    let result = format(ctx, env.allocator(), files, file, Options {}, &mut diagnostics)
+    let printed = print_buf(env, env.allocator(), files, diagnostics, format_kind as u8)
+    let refusal = (result.ok() ?? return None).text_into(bytes, out).ok()?
+    printed.ok()?
+    match refusal {
+        None => Some(if out.as_slice() == bytes { Verdict.Formatted } else { Verdict.WouldChange }),
+        Some(.Syntax) => Some(Verdict.NotParsed),
+        Some(.LoneCr) => {
+            env.eprintln(
+                "error: {} not formatted: it holds a carriage return that ends no line",
+                path,
+            )
+            Some(Verdict.NotParsed)
+        },
+        Some(.Ignored) => Some(Verdict.Formatted),
+    }
+}
+
+fn write_back(env: &Env, path: []u8, text: []u8) Verdict {
+    if env.fs().write_file(path, text).is_err() {
+        env.eprintln("error: cannot write `{}`", path)
+        return .Failed
+    }
+    Verdict.Formatted
+}
+
+// Prints the diff from `before` to `after` for the file `path`.
+fn print_diff(env: &Env, path: []u8, before: []u8, after: []u8) Verdict {
+    var text = List(u8).init(env.allocator())
+    defer text.deinit()
+    if diff_text(path, before, after, &mut text).is_err() { return .Failed }
+    env.print("{}", text.as_slice())
+    Verdict.WouldChange
+}
+
+// The `--check` report of one file: a header naming it and the hunks.
+fn diff_text(path: []u8, before: []u8, after: []u8, out: &mut List(u8)) AllocError!void {
+    let header = ["Diff in ", path, ":\n--- ", path, "\n+++ ", path, " (formatted)\n"]
+    for part in header { out.extend_from_slice(part)? }
+    diff.unified(out.alloc, before, after, diff.CONTEXT, out)
+}
+
+test "fmt takes --check, an error format and paths" (alloc: Allocator) {
+    var rest = List([]u8).init(alloc)
+    defer rest.deinit()
+    let words = ["charmc", "fmt", "--check", "a.charmi", "--error-format=short", "src", "-"]
+    let Parsed.Fmt(command) = parse_fmt(&words, &mut rest) else {
+        return Err(testing.fail("not a fmt command"))
+    }
+    testing.expect(command.check and command.error_format == .Short)?
+    testing.expect(command.paths.len == 3 and command.paths[2] == "-")?
+}
+
+test "fmt refuses an unknown option and an error format it does not write" (alloc: Allocator) {
+    var rest = List([]u8).init(alloc)
+    defer rest.deinit()
+    let Parsed.Fault(unknown) = parse_fmt(&["charmc", "fmt", "--list"], &mut rest) else {
+        return Err(testing.fail("--list accepted"))
+    }
+    testing.expect(unknown.kind == .UnknownOption and unknown.word == "--list")?
+    let Parsed.Fault(bad) = parse_fmt(
+        &["charmc", "fmt", "--error-format", "json"],
+        &mut rest,
+    ) else {
+        return Err(testing.fail("json accepted"))
+    }
+    testing.expect(bad.kind == .BadValue)?
+}
+
+test "the --check report names the file and holds the hunks" (alloc: Allocator) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    diff_text("a.charmi", "fn g(){}\n", "fn g() {}\n", &mut out)?
+    testing.expect_eq(
+        []u8,
+        "Diff in a.charmi:\n--- a.charmi\n+++ a.charmi (formatted)\n@@ -1 +1 @@\n-fn g(){}\n+fn g() {}\n",
+        out.as_slice(),
+    )?
+}

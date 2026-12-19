@@ -1,0 +1,467 @@
+// bindgen.cmd: `charmi bindgen HEADER`, from the command line to the written module.
+//
+// Exports, each imported by name (`import bindgen.cmd.run_bindgen`): `run_bindgen`, `HELP`, `bind_text`.
+//
+// `run_bindgen` reads the options, parses the header with libclang, walks and resolves the
+// declarations, prints the module, formats it and writes it.  Status 0 is a written module, 1 a header
+// that is missing or does not parse (nothing is written), 2 a command line that is refused.
+
+import base.ctx.Ctx
+import base.ctx.Scratch
+import base.stop.Stop
+import base.symbols.Symbols
+import bindgen.assign.assign_names
+import bindgen.clang.DETAILED_PREPROCESSING
+import bindgen.clang.INCLUDE_ATTRIBUTED_TYPES
+import bindgen.clang.SKIP_FUNCTION_BODIES
+import bindgen.clang.UnitHandle
+import bindgen.emit.Options
+import bindgen.emit.emit
+import bindgen.filter.Filter
+import bindgen.filter.file_name
+import bindgen.macros.evaluate
+import bindgen.model.Model
+import bindgen.read.read_all
+import bindgen.regex.Regex
+import bindgen.resolve.resolve
+import bindgen.unit.parse
+import bindgen.walk.BindError
+import bindgen.walk.Target
+import bindgen.walk.Walk
+import diag.buf.Buf
+import fmt.format.Options as FormatOptions
+import fmt.format.format
+import source.anchor.Anchors
+import source.files.Files
+import std.collections.List
+import std.heap.page
+import std.mem
+import std.sync.Atomic
+
+/// The text of `charmi help bindgen`.
+pub const HELP: []u8 =
+    "usage: charmi bindgen HEADER [-o OUT.charmi] [--target TRIPLE] [--clang-arg ARG]...\n                      [--allow REGEX]... [--block REGEX]... [--link LIB] [--pub]\n                      [--error-format=human|short]\n\n  generate Charmi `extern \"c\"` declarations, `@repr(c)` types and constants\n  from the C header HEADER through libclang (written to OUT, else stdout)\n\n  --target TRIPLE     the ABI to bind for (`long` width, `char` signedness,\n                      layouts; default: the host); passed to clang\n  --clang-arg ARG     an extra clang argument (repeatable: -I, -D, --sysroot)\n  --allow REGEX       bind only declarations whose C name, or whose header's\n                      path or file name, the REGEX matches in full\n                      (repeatable; default: the declarations of HEADER)\n  --block REGEX       never bind a declaration whose C name the REGEX\n                      matches in full (repeatable)\n  --link LIB          emit `@link(\"LIB\")`\n  --pub               make the declarations `pub` (default `pub(package)`)\n\n  every type the bound declarations reach is bound too; declarations Charmi\n  cannot express are skipped with a `// skipped:` comment\n  exit status: 0 written, 1 the header has errors (nothing written), 2 usage\n  errors\n"
+
+/// Why a command line is refused.
+const Fault = enum {
+    NoHeader,
+    UnknownOption([]u8),
+    NeedsValue([]u8),
+    BadLink([]u8),
+    ExtraWord([]u8),
+    OutOfMemory,
+}
+
+/// What the command line asked for; the words are borrowed from it.
+const Request = linear struct {
+    header: []u8,
+    out: ?[]u8,
+    target: []u8,
+    link: []u8,
+    public: bool,
+    short: bool,
+    clang_args: List([]u8),
+    allow: List([]u8),
+    block: List([]u8),
+
+    fn deinit(self: Request) void {
+        let Request {
+            header: _,
+            out: _,
+            target: _,
+            link: _,
+            public: _,
+            short: _,
+            clang_args,
+            allow,
+            block,
+        } = self
+        clang_args.deinit()
+        allow.deinit()
+        block.deinit()
+    }
+}
+
+/// Runs `charmi bindgen` over the words after the command name; the exit status.
+pub fn run_bindgen(env: &Env, words: [][]u8) u8 {
+    if words.len > 0 and (words[0] == "--help" or words[0] == "-h") {
+        env.print("{}", HELP)
+        return 0
+    }
+    match read_request(words) {
+        Ok(request) => {
+            defer request.deinit()
+            generate(env, &request)
+        },
+        Err(fault) => {
+            say(env, fault)
+            USAGE_STATUS
+        },
+    }
+}
+
+/// The module `charmi bindgen` writes for `words` (the words after the command), or `None` when it
+/// would exit with a failure (the reason is printed).
+pub fn bind_text(env: &Env, words: [][]u8) ?List(u8) {
+    let request = match read_request(words) {
+        Ok(r) => r,
+        Err(_) => return None,
+    }
+    defer request.deinit()
+    let filter = match make_filter(&request) {
+        Ok(f) => f,
+        Err(_) => return None,
+    }
+    defer filter.deinit()
+    match bind(env, &request, &filter) {
+        .Text(text) => Some(text),
+        .Failed => None,
+    }
+}
+
+/// The status of a refused command line.
+const USAGE_STATUS: u8 = 2
+
+fn say(env: &Env, fault: Fault) void {
+    match fault {
+        .NoHeader => env.eprintln("error: `bindgen` needs a HEADER"),
+        .UnknownOption(w) => env.eprintln("error: unknown option `{}`", w),
+        .NeedsValue(w) => env.eprintln("error: `{}` needs a value", w),
+        .BadLink(w) => env.eprintln("error: `--link {}` is a library name, not a linker flag", w),
+        .ExtraWord(w) => env.eprintln("error: `bindgen` takes one HEADER, not `{}`", w),
+        .OutOfMemory => env.eprintln("error: out of memory"),
+    }
+    env.eprintln("\nrun `charmi bindgen --help` for the options")
+}
+
+// The words of the command line as a `Request`, or what is wrong with them.
+fn read_request(words: [][]u8) Fault!Request {
+    var r = Request {
+        header: "",
+        out: None,
+        target: "",
+        link: "",
+        public: false,
+        short: false,
+        clang_args: List([]u8).init(page()),
+        allow: List([]u8).init(page()),
+        block: List([]u8).init(page()),
+    }
+    let read = read_words(&mut r, words)
+    if read is Err(fault) {
+        r.deinit()
+        return Err(fault)
+    }
+    if r.header.len == 0 {
+        r.deinit()
+        return Err(.NoHeader)
+    }
+    Ok(r)
+}
+
+fn read_words(r: &mut Request, words: [][]u8) Fault!void {
+    var i: usize = 0
+    while i < words.len {
+        let w = words[i]
+        i += 1
+        if w == "--pub" {
+            r.public = true
+        } else if w == "--error-format=short" {
+            r.short = true
+        } else if w == "--error-format=human" {
+            r.short = false
+        } else if w == "-o" or
+            w == "--target" or
+            w == "--clang-arg" or
+            w == "--allow" or
+            w == "--block" or
+            w == "--link" {
+            let value = words.get(i) ?? return Err(.NeedsValue(w))
+            i += 1
+            take_value(r, w, *value)?
+        } else if mem.starts_with(w, "-") and w.len > 1 {
+            return Err(.UnknownOption(w))
+        } else if r.header.len == 0 {
+            r.header = w
+        } else {
+            return Err(.ExtraWord(w))
+        }
+    }
+    Ok({})
+}
+
+fn take_value(r: &mut Request, flag: []u8, value: []u8) Fault!void {
+    if flag == "-o" {
+        r.out = Some(value)
+    } else if flag == "--target" {
+        r.target = value
+    } else if flag == "--link" {
+        if mem.starts_with(value, "-") { return Err(.BadLink(value)) }
+        r.link = value
+    } else if flag == "--clang-arg" {
+        if r.clang_args.push(value).is_err() { return Err(.OutOfMemory) }
+    } else if flag == "--allow" {
+        if r.allow.push(value).is_err() { return Err(.OutOfMemory) }
+    } else if r.block.push(value).is_err() {
+        return Err(.OutOfMemory)
+    }
+    Ok({})
+}
+
+// The `--allow` and `--block` patterns compiled; the first that is not a regular expression.
+fn make_filter(r: &Request) BadPattern!Filter {
+    var filter = Filter.init(page())
+    for pattern in r.allow.iter() {
+        match Regex.compile(page(), *pattern) {
+            Ok(re) => {
+                if not add_pattern(&mut filter.allow, re) { return fail(filter, *pattern) }
+            },
+            Err(_) => return fail(filter, *pattern),
+        }
+    }
+    for pattern in r.block.iter() {
+        match Regex.compile(page(), *pattern) {
+            Ok(re) => {
+                if not add_pattern(&mut filter.block, re) { return fail(filter, *pattern) }
+            },
+            Err(_) => return fail(filter, *pattern),
+        }
+    }
+    Ok(filter)
+}
+
+// Adds `re` to `list`, or frees it when the list cannot grow.
+fn add_pattern(list: &mut List(Regex), re: Regex) bool {
+    match list.try_push(re) {
+        Ok(_) => true,
+        Err((_, back)) => {
+            back.deinit()
+            false
+        },
+    }
+}
+
+// Frees the half-built filter and reports the pattern that stopped it.
+fn fail(filter: Filter, pattern: []u8) BadPattern!Filter {
+    filter.deinit()
+    Err(BadPattern { text: pattern })
+}
+
+// A pattern that is not a regular expression.
+const BadPattern = struct { text: []u8 }
+
+// What binding a header produced.
+const Bound = enum {
+    /// The formatted module.
+    Text(List(u8)),
+    /// The header does not parse or the work ran out of memory; the reason was printed.
+    Failed,
+}
+
+// The clang arguments: C, the target, then the user's.
+fn clang_words(env: &Env, r: &Request) BindError!List([]u8) {
+    var words = List([]u8).init(page())
+    errdefer words.deinit()
+    words.push("-x")?
+    words.push("c")?
+    if r.target.len > 0 {
+        var text = List(u8).from_slice(page(), "--target=")?
+        errdefer text.deinit()
+        text.extend_from_slice(r.target)?
+        words.push(text.leak())?
+    }
+    for a in r.clang_args.iter() { words.push(*a)? }
+    if builtin_headers(env) is Some(dir) {
+        words.push("-isystem")?
+        words.push(dir)?
+    }
+    Ok(words)
+}
+
+// The size of a pointer, and of `long`, on 32-bit and on 64-bit Unix targets.
+const NARROW_POINTER: u64 = 4
+const WIDE_POINTER: u64 = 8
+
+// The directory of clang's own headers (`stddef.h`, `stdint.h`..) of an LLVM the system has: the
+// static libclang has none built in.  Others come with `--clang-arg -isystem DIR`.
+fn builtin_headers(env: &Env) ?[]u8 {
+    for candidate in BUILTIN_HEADER_DIRS {
+        if env.fs().exists(candidate) { return Some(candidate) }
+    }
+    None
+}
+
+/// Where distributions keep clang's headers.
+const BUILTIN_HEADER_DIRS: [][]u8 = &[
+    "/usr/lib/llvm-21/lib/clang/21/include",
+    "/usr/lib/llvm-22/lib/clang/22/include",
+    "/usr/lib/llvm-20/lib/clang/20/include",
+    "/usr/lib/llvm-19/lib/clang/19/include",
+    "/usr/lib/llvm-18/lib/clang/18/include",
+    "/usr/lib/clang/21/include",
+    "/usr/lib/clang/20/include",
+]
+
+/// What `generate` knows of the target: pointers are 8 bytes unless it is 32-bit.
+fn target_of(name: []u8) Target {
+    let narrow = contains(name, "wasm32") or contains(name, "i686") or contains(name, "armv7")
+    let bytes = if narrow { NARROW_POINTER } else { WIDE_POINTER }
+    Target { pointer_bytes: bytes, long_bytes: bytes }
+}
+
+fn contains(text: []u8, part: []u8) bool { mem.index_of_slice(u8, text, part) is Some(_) }
+
+// Reads the header, binds it and formats the module.
+fn bind(env: &Env, r: &Request, filter: &Filter) Bound {
+    let words = match clang_words(env, r) {
+        Ok(w) => w,
+        Err(_) => {
+            env.eprintln("error: out of memory")
+            return Bound.Failed
+        },
+    }
+    defer words.deinit()
+    let options = DETAILED_PREPROCESSING | SKIP_FUNCTION_BODIES | INCLUDE_ATTRIBUTED_TYPES
+    let parsed = match parse(page(), r.header, words.as_slice(), None, options) {
+        Ok(Some(p)) => p,
+        Ok(None) | Err(_) => {
+            env.eprintln(
+                "error[F0101]: the C header does not parse: libclang could not read `{}`",
+                r.header,
+            )
+            return Bound.Failed
+        },
+    }
+    defer parsed.deinit()
+    if parsed.error_count > 0 {
+        report_errors(env, r, parsed.errors.as_slice())
+        return Bound.Failed
+    }
+    match run_walk(r, filter, parsed.unit, words.as_slice(), options) {
+        Ok(text) => Bound.Text(text),
+        Err(_) => {
+            env.eprintln("error: ran out of memory or stack while binding `{}`", r.header)
+            Bound.Failed
+        },
+    }
+}
+
+fn report_errors(env: &Env, r: &Request, errors: []u8) void {
+    var start: usize = 0
+    for (i, b) in errors.enumerate() {
+        if b != b'\n' { continue }
+        let line = errors.slice(start, i) ?? ""
+        start = i + 1
+        if r.short {
+            env.eprintln("error[F0101]: {}", line)
+        } else {
+            env.eprintln("error[F0101]: the C header does not parse: {}", line)
+        }
+    }
+    env.eprintln("error: aborting due to the errors above")
+}
+
+// The walk, resolution and printing; the module formatted.
+fn run_walk(
+    r: &Request,
+    filter: &Filter,
+    unit: UnitHandle,
+    words: [][]u8,
+    options: u32,
+) BindError!List(u8) {
+    let target = target_of(r.target)
+    var walk = Walk.init(page(), unit, target, filter)
+    let scanned = scan_and_read(&mut walk, r.header, words, options)
+    var model = walk.finish()
+    defer model.deinit()
+    scanned?
+    render(r, &mut model, target.pointer_bytes)
+}
+
+// Registers what the filter selects, reads it, and evaluates the macros.
+fn scan_and_read(walk: &mut Walk, header: []u8, words: [][]u8, options: u32) BindError!void {
+    walk.scan()?
+    read_all(walk)?
+    evaluate(walk, header, words, options)
+}
+
+// Decides what Charmi can express, names it, prints the module and formats it.
+fn render(r: &Request, model: &mut Model, pointer_bytes: u64) BindError!List(u8) {
+    let resolved = resolve(model, pointer_bytes)?
+    defer resolved.deinit()
+    assign_names(model)?
+    var raw = List(u8).init(page())
+    defer raw.deinit()
+    let opts = Options {
+        header: file_name(r.header),
+        target: r.target,
+        link: r.link,
+        public: r.public,
+        pointer_bytes,
+    }
+    emit(model, &resolved, &opts, &mut raw)?
+    match format_module(raw.as_slice()) {
+        Ok(text) => Ok(text),
+        Err(_) => Err(.OutOfMemory),
+    }
+}
+
+// Parses the module and lays it out with the formatter.
+fn format_module(source: []u8) Stop!List(u8) {
+    defer var scratch = Scratch.init(page())?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    let result = lay_out(&ctx, source)
+    ctx.finish()
+    result
+}
+
+fn lay_out(ctx: &Ctx, source: []u8) Stop!List(u8) {
+    defer var files = Files.init(page(), Anchors.init(page()))
+    let file = files.add("bindgen.charmi", source)?
+    var problems = Buf.for_file(page())
+    defer problems.deinit()
+    let formatted = format(ctx, page(), &files, file, FormatOptions {}, &mut problems)?
+    var out = List(u8).init(page())
+    if formatted.text_into(source, &mut out).is_err() {
+        out.deinit()
+        return Err(Stop.OutOfMemory)
+    }
+    Ok(out)
+}
+
+// Binds the header and writes the module: the exit status.
+fn generate(env: &Env, r: &Request) u8 {
+    let filter = match make_filter(r) {
+        Ok(f) => f,
+        Err(bad) => {
+            env.eprintln("error: `{}` is not a valid regular expression", bad.text)
+            return USAGE_STATUS
+        },
+    }
+    defer filter.deinit()
+    if not env.fs().exists(r.header) {
+        env.eprintln("error[K0301]: cannot read the header `{}`: no such file", r.header)
+        return 1
+    }
+    match bind(env, r, &filter) {
+        .Failed => 1,
+        .Text(text) => {
+            defer text.deinit()
+            write_output(env, r, text.as_slice())
+        },
+    }
+}
+
+fn write_output(env: &Env, r: &Request, text: []u8) u8 {
+    if r.out is Some(path) {
+        if env.fs().write_file(path, text).is_err() {
+            env.eprintln("error: cannot write `{}`", path)
+            return 1
+        }
+        return 0
+    }
+    env.print("{}", text)
+    0
+}
