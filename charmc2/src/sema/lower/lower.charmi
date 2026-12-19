@@ -16,9 +16,14 @@ import base.ctx.Ctx
 import base.stop.Stop
 import cir.func.Attrs
 import cir.func.Function
+import cir.ids.PlaceId
+import cir.inst.Aggregate
+import cir.inst.Branch
+import cir.inst.Intrinsic
 import cir.inst.Terminator
 import cir.types.Types
 import diag.diagnostic.Diagnostic
+import sema.lower.convert
 import sema.lower.exit
 import sema.lower.expr
 import sema.lower.input.Input
@@ -28,6 +33,8 @@ import sema.lower.lowerer.Lowerer
 import sema.tt.ids.BodyId
 import sema.tt.ids.MAIN_BODY
 import sema.tt.tree.Tree
+import types.key.BOOL
+import types.key.ERR_CASE
 import types.key.TypeId
 
 /// The CIR functions of `tree`, which must be `lowerable`.
@@ -111,11 +118,36 @@ fn walk(l: &mut Lowerer) Deep!void {
     let entry = l.block()?
     l.open(entry)?
     let result = l.place_of(l.result)?
+    if l.bounded { stack_check(l, result, body.result)? }
     expr.value_into(l, body.root, .Place(result))?
     let end = l.end_span(body.root)?
     exit.leave(l, 0, .Plain, end)?
     exit.end_closure(l, end)?
-    Ok(l.end(Terminator.Return, end)?)
+    Ok(exit.ret(l, end)?)
+}
+
+// The prologue of a `@recursive(max_depth = N)` function (5.5): `rt.stack_check()` counts the
+// activation, or, when the count or the thread's stack limit is reached, the function returns
+// `Err(StackExhausted)` (a member of its inferred set, or the variant of its error enum) uncounted.
+fn stack_check(l: &mut Lowerer, result: PlaceId, ty: TypeId) Deep!void {
+    let .ErrorUnion(sides) = l.types.key(ty) else {
+        return Err(l.bug("lower: a `@recursive` function whose result is no error union"))
+    }
+    let name = l.ctx.symbols.intern("StackExhausted")?
+    let case = convert.error_case(l, sides.err, name)?
+        ?? return Err(l.bug("lower: a `@recursive` function whose error has no `StackExhausted`"))
+    let ok = l.temp_place(BOOL)?
+    _ = l.push(.Intrinsic(Intrinsic { dst: Some(ok), op: .RtStackCheck, args: &[] }), None)?
+    let (go, refuse) = (l.block()?, l.block()?)
+    l.end(.Branch(Branch { cond: l.read(ok, BOOL)?, on_true: go, on_false: refuse }), None)?
+    l.open(refuse)?
+    let error = l.temp_place(sides.err)?
+    let none = l.keep_operands(&[])?
+    _ = l.push(.Aggregate(Aggregate { dst: error, kind: .Case(case), args: none }), None)?
+    let wrapped = l.one(l.read(error, sides.err)?)?
+    _ = l.push(.Aggregate(Aggregate { dst: result, kind: .Case(ERR_CASE), args: wrapped }), None)?
+    l.end(Terminator.Return, None)?
+    Ok(l.open(go)?)
 }
 
 // The closure, the first parameter of a closure's function: typed as the function takes it.

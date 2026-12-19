@@ -14,6 +14,7 @@
 import base.stop.Stop
 import base.sym.Sym
 import sema.body.access.use_site
+import sema.body.access.use_site_at
 import sema.body.block.type_of
 import sema.body.builtin_calls.frozen_text
 import sema.body.code_ops.op_call
@@ -50,8 +51,10 @@ import sema.queries.satisfies.Pair
 import sema.queries.satisfies.Satisfies
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.resolve.path.path as resolve_path
+import sema.resolve.visible.UseSite
 import sema.resolve.visible.field_visible
 import sema.resolve.visible.module_of
+import sema.resolve.visible.visible
 import sema.tt.ids.NodeId
 import sema.tt.node.Const
 import sema.tyexpr.declared.declared_type
@@ -159,7 +162,9 @@ pub fn reflect_member(
     if sized and *cx.db().get(LayoutOf, QueryType.from(ty))? is .Endless {
         return Ok(Some(cx.error_node(at)?))
     }
-    let Some(value) = member_value(cx, ty, member)? else { return Ok(None) }
+    // Code an expansion took from its call sees what its call site sees.
+    let site = use_site_at(cx, name.tok)?
+    let Some(value) = member_value(cx, ty, member, &site)? else { return Ok(None) }
     // A tuple of compile-time values (`(Tokens,)`) is never laid out, so it is never endless.
     if member == "fields" and
         has_fields(cx, ty) and
@@ -292,7 +297,8 @@ fn check_loosely_one(@noescape cx: &mut Cx, arg: Node, is_type: bool) Stop!void 
 }
 
 // Whether `ty` declares the associated item or method named by `arg` (a string literal or
-// compile-time string); reports C0003 when `arg` is a run-time local.
+// compile-time string), a built-in method included (`u8.has("truncate")`, `(?u8).has("is_some")`);
+// a member the use site cannot see left out (3.2); reports C0003 when `arg` is a run-time local.
 fn declares(@noescape cx: &mut Cx, ty: TypeId, arg: Node) Stop!Declares {
     defer var text = List(u8).init(cx.scratch())
     if cx.source().syntax.kind(arg) == .StrLit {
@@ -308,12 +314,31 @@ fn declares(@noescape cx: &mut Cx, ty: TypeId, arg: Node) Stop!Declares {
     if cx.pool().type_key(ty) is .Array(_) | .Slice(_) and text.as_slice() == "len" {
         return Ok(.Yes)
     }
-    if not (cx.pool().type_key(ty) is .Nominal(_)) { return Ok(.No) }
     if text.as_slice() == "NO_FORMAT" and is_secret_distinct(cx, ty)? { return Ok(.Yes) }
     let name = cx.ctx().symbols.intern(text.as_slice())?
     let item = cx.member(MemberKey { ty, name, on_type: true, called: false })?
     let field = cx.member(MemberKey { ty, name, on_type: false, called: false })?
-    Ok(if declared_by(cx, &item) or field.found is .Field(_) { .Yes } else { .No })
+    let site = use_site_at(cx, cx.source().syntax.tree.first_token(arg))?
+    let found = (declared_by(cx, &item) and sees(cx, ty, &item, &site)) or
+        (field.found is .Field(_) and sees(cx, ty, &field, &site)) or
+        field.found is .Builtin(_)
+    Ok(if found or item.found is .Builtin(_) { .Yes } else { .No })
+}
+
+// Whether `site` may use the member `found` of `ty`: a field by field visibility, an item by item
+// visibility in the module that declares it, anything else (variants, built-ins) always.
+fn sees(cx: &Cx, ty: TypeId, found: &Resolved, site: &UseSite) bool {
+    let host = cx.host()
+    match found.found {
+        .Field(_) => {
+            let .Nominal(nominal) = cx.pool().type_key(ty) else { return true }
+            field_visible(host, found.vis, module_of(host, nominal.decl), site) == .Allowed
+        },
+        .Method(decl) | .Assoc(decl) | .Macro(decl) => {
+            visible(host, found.vis, module_of(host, decl), site) == .Allowed
+        },
+        .Variant(_) | .Slot(_) | .Builtin(_) | .None(_) => true,
+    }
 }
 
 // Whether the member found counts for `T.has`: written items, variants, and derived release items
@@ -560,15 +585,17 @@ fn layout_member(@noescape cx: &mut Cx, ty: TypeId, size: bool) Stop!?Typed {
 }
 
 // The constant the member `name` of `ty` is, or `None` when it is not one answered here.
-fn member_value(@noescape cx: &mut Cx, ty: TypeId, name: []u8) Stop!?Typed {
+fn member_value(@noescape cx: &mut Cx, ty: TypeId, name: []u8, site: &UseSite) Stop!?Typed {
     if name == "NO_FORMAT" { return secret_no_format(cx, ty) }
     if name == "name" { return Ok(Some(name_of(cx, ty)?)) }
     if name == "kind_of" { return kind_of(cx, ty) }
-    if name == "fields" { return rows_or_none(cx, fields_of(cx, ty)?, "Field") }
+    if name == "fields" { return rows_or_none(cx, fields_of(cx, ty, site)?, "Field") }
     if name == "variants" { return rows_or_none(cx, variants_of(cx, ty)?, "Variant") }
-    if name == "decls" { return decls_of(cx, ty) }
+    if name == "decls" { return decls_of(cx, ty, site) }
     if name == "params" or name == "result" { return fn_member(cx, ty, name) }
-    if name == "private_fields" { return Ok(Some(number(cx, USIZE, private_fields_of(cx, ty)?)?)) }
+    if name == "private_fields" {
+        return Ok(Some(number(cx, USIZE, private_fields_of(cx, ty, site)?)?))
+    }
     if name == "child" { return child_of(cx, ty) }
     if name == "unit" { return unit_of(cx, ty) }
     if name == "linear" { return Ok(Some(flag(cx, cx.is_linear(ty)?)?)) }
@@ -647,15 +674,14 @@ fn niche_member(@noescape cx: &mut Cx, base: TypeId, niche: ?ValueId) Stop!Typed
 
 // `T.private_fields`: how many fields of a struct or union only its own module can read (3.2); 0 for
 // any other type.
-fn private_fields_of(@noescape cx: &mut Cx, ty: TypeId) Stop!u128 {
+fn private_fields_of(@noescape cx: &mut Cx, ty: TypeId, site: &UseSite) Stop!u128 {
     let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(0) }
     if nominal.kind != .Struct and nominal.kind != .Union { return Ok(0) }
     let decl = cx.db().get(TypeOfDecl, QueryType.from(ty))?
-    let site = use_site(cx)
     let owner = module_of(cx.host(), nominal.decl)
     var private: u128 = 0
     for info in decl.fields {
-        if field_visible(cx.host(), info.vis, owner, &site) != .Allowed { private += 1 }
+        if field_visible(cx.host(), info.vis, owner, site) != .Allowed { private += 1 }
     }
     Ok(private)
 }
