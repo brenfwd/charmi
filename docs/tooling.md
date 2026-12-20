@@ -472,6 +472,8 @@ plugin rule with a built-in rule's name takes its place.
 | `manual-try` | complexity | `match e { Ok(v) => v, Err(err) => return Err(F(err)) }` | `e.map_err(F)?` (`e?`) |
 | `too-long-fn` | complexity | a function body over 60 lines, blank and comment-only lines not counted, a dispatch `match` (6+ arms, each simple) counted as 3 (`[fmt.limits] fn-lines`) | - |
 | `cognitive-complexity` | complexity | a function scoring over 25: +1 per `if`, `else`, loop, `match` and `and`/`or` run, +1 more per level of nesting (`[fmt.limits] cognitive-complexity`) | - |
+| `bool-parameters` | complexity | a function with three or more `bool` parameters (a call reads `f(x, true, false, true)`; clippy's `fn_params_excessive_bools`) | - (an enum per choice, or one struct of named options) |
+| `tuple-slot` | style | `t.2` or a later part of a tuple read by position; `f(t.0, t.1, t.2)`, a tuple spread in order, is not a finding | - (a struct with named fields, or `let (a, b, c) = t`) |
 | `manual-range-loop` | complexity | `var i = 0` + `while i < n { ..; i += 1 }`, `i` unused after | `for i in 0..n { .. }` |
 | `manual-let-else` | pedantic | `let x = match e { Ok(v) => v, Err(err) => { ..; return .. } }` | `let x = e else \|err\| { ..; return .. }` |
 | `if-not-else` | pedantic | `if not c { a } else { b }`, `if x != y` with an `else` | the branches swapped |

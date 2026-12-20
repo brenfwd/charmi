@@ -14,14 +14,26 @@ import base.stop.Stop
 import cir.ids.LocalId
 import std.mem.Order
 
+// A key: its local and where its steps are in the arena.
+const Key = struct {
+    local: LocalId,
+    first: u32,
+    len: u32,
+
+    // Its steps in `arena`; none when the range is not in it.
+    fn steps(self: &Key, arena: []Step) []Step {
+        arena.slice(self.first as usize, (self.first + self.len) as usize) ?? &[]
+    }
+}
+
 /// The places collected for the tree: (local, steps), steps in one arena.
 pub const Keys = linear struct {
-    entries: List((LocalId, u32, u32)),
+    entries: List(Key),
     steps: List(Step),
 
     /// No keys, allocating from `alloc`.
     pub fn init(alloc: Allocator) Keys {
-        Keys { entries: List((LocalId, u32, u32)).init(alloc), steps: List(Step).init(alloc) }
+        Keys { entries: List(Key).init(alloc), steps: List(Step).init(alloc) }
     }
 
     /// Frees the keys and their steps.
@@ -35,7 +47,7 @@ pub const Keys = linear struct {
     pub fn push(self: &mut Keys, local: LocalId, steps: []Step) Stop!void {
         let first = self.steps.len().truncate(u32)
         self.steps.extend_from_slice(steps)?
-        self.entries.push((local, first, steps.len.truncate(u32)))?
+        self.entries.push(Key { local, first, len: steps.len.truncate(u32) })?
         Ok()
     }
 
@@ -49,11 +61,8 @@ pub const Keys = linear struct {
     /// of a function would otherwise grow the keys by a factor each.
     pub fn has(self: &Keys, local: LocalId, steps: []Step) bool {
         for entry in self.entries.iter() {
-            let (other, first, len) = *entry
-            if other != local or len as usize != steps.len { continue }
-            let held = self.steps.as_slice().slice(first as usize, (first + len) as usize)
-                ?? continue
-            if compare_steps(held, steps) == .Equal { return true }
+            if entry.local != local or entry.len as usize != steps.len { continue }
+            if compare_steps(entry.steps(self.steps.as_slice()), steps) == .Equal { return true }
         }
         false
     }
@@ -68,10 +77,9 @@ pub const Keys = linear struct {
     ) Stop!void {
         defer var key = List(Step).init(self.steps.alloc)
         for index in 0..self.entries.len() {
-            let (local, first, len) = *(self.entries.get(index) ?? break)
-            if local != from_local or (len as usize) <= from.len { continue }
-            let steps = self.steps.as_slice().slice(first as usize, (first + len) as usize)
-                ?? continue
+            let entry = *(self.entries.get(index) ?? break)
+            if entry.local != from_local or (entry.len as usize) <= from.len { continue }
+            let steps = entry.steps(self.steps.as_slice())
             if not is_prefix(from, steps) { continue }
             key.clear()
             key.extend_from_slice(to)?
@@ -85,8 +93,7 @@ pub const Keys = linear struct {
 
     /// Orders the keys by local, then by steps, a prefix first.
     pub fn sort(self: &mut Keys) Stop!void {
-        let arena = &self.steps
-        self.entries.sort_with(fn |arena| (a, b) { key_less(arena, a, b) })?
+        self.entries.sort_with_ctx(List(Step), &self.steps, key_less)?
         Ok()
     }
 
@@ -95,9 +102,11 @@ pub const Keys = linear struct {
     pub fn dedup(self: &mut Keys) Stop!void {
         self.sort()?
         let all = self.steps.as_slice()
-        defer var kept = List((LocalId, u32, u32)).init(self.steps.alloc)
+        defer var kept = List(Key).init(self.steps.alloc)
         for entry in self.entries.as_slice() {
-            if kept.last() is Some(prev) and prev.0 == entry.0 and same_steps(all, prev, &entry) {
+            if kept.last() is Some(prev) and
+                prev.local == entry.local and
+                same_steps(all, prev, &entry) {
                 continue
             }
             kept.push(entry)?
@@ -118,30 +127,20 @@ pub const KeyIter = struct {
 
     /// The next key and its steps; `None` after the last.
     pub fn next(self: &mut KeyIter) ?(LocalId, []Step) {
-        let (local, first, len) = *(self.keys.entries.get(self.at) ?? return None)
+        let entry = self.keys.entries.get(self.at) ?? return None
         self.at += 1
-        Some(
-            (
-                local,
-                self.keys.steps.as_slice().slice(first as usize, (first + len) as usize) ?? &[],
-            ),
-        )
+        Some((entry.local, entry.steps(self.keys.steps.as_slice())))
     }
 }
 
-fn key_less(arena: &List(Step), a: &(LocalId, u32, u32), b: &(LocalId, u32, u32)) bool {
-    if a.0 != b.0 { return a.0.raw() < b.0.raw() }
-    let all = arena.as_slice()
-    let x = all.slice(a.1 as usize, (a.1 + a.2) as usize) ?? &[]
-    let y = all.slice(b.1 as usize, (b.1 + b.2) as usize) ?? &[]
-    compare_steps(x, y) == .Less
+fn key_less(arena: &List(Step), a: &Key, b: &Key) bool {
+    if a.local != b.local { return a.local.raw() < b.local.raw() }
+    compare_steps(a.steps(arena.as_slice()), b.steps(arena.as_slice())) == .Less
 }
 
 // Whether two keys have the same steps.
-fn same_steps(arena: []Step, a: &(LocalId, u32, u32), b: &(LocalId, u32, u32)) bool {
-    let x = arena.slice(a.1 as usize, (a.1 + a.2) as usize) ?? &[]
-    let y = arena.slice(b.1 as usize, (b.1 + b.2) as usize) ?? &[]
-    compare_steps(x, y) == .Equal
+fn same_steps(arena: []Step, a: &Key, b: &Key) bool {
+    compare_steps(a.steps(arena), b.steps(arena)) == .Equal
 }
 
 /// The order of two step lists: a prefix comes first.

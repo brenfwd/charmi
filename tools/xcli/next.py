@@ -11,12 +11,14 @@ reason of every case that did not pass (next_reasons); `corpus --reasons [-n TOP
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
+import time
 
 from xcli.build import find_fast_charmc, llvm_link_words
 from xcli import next_affected, next_gate, next_land, next_reasons, stage0
@@ -29,7 +31,7 @@ OUT_DIR = os.path.join(ROOT, "build", "next")
 BINARY = os.path.join(OUT_DIR, "charmc")
 RESULTS = os.path.join(OUT_DIR, "corpus.json")
 CHECKS = ("layers.py", "clean.py", "foundations.py", "sizes.py", "workarounds.py", "tables.py", "fallbacks.py", "patterns.py", "encodings.py", "testonly.py", "pinned_deps.py", "exports_header.py", "pub_doc.py",
-          "stub_rows.py", "module_state.py", "no_catch_all.py", "cli_flags.py", "diag_codes.py")
+          "stub_rows.py", "module_state.py", "no_catch_all.py", "cli_flags.py", "diag_codes.py", "ports.py")
 SOURCE_CHECKS = ("clones.py", "magic_numbers.py")  # under tools/, given the source directory
 CORPUS_DIR = os.path.join(ROOT, "build", "corpus")
 REASONS = os.path.join(OUT_DIR, "corpus.jsonl")  # one JSON reason per case that did not pass (next_reasons)
@@ -38,6 +40,7 @@ USAGE = ("usage: ./x next check | build | test [DIR...] | test --affected [REV] 
          "fmt [--write] | gate [--push] | selfhost [--backend native|llvm] | selfbuild [--prepare] | land BOOKMARK... [--dry-run] [--workspace DIR]")
 
 ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
+LINT_FINDING = re.compile(r"^(?:warning|error)\[\w+\]: ", re.MULTILINE)  # a finding of `charmc lint`
 TEST_BLOCK = re.compile(r'^\s*test\s+"', re.MULTILINE)
 CASE_LINE = re.compile(r"^(PASS|FAIL|TEST BUG|SKIP)\s+(\S.*)$")
 UNSUPPORTED = re.compile(r"^\s*charmc: not implemented:", re.MULTILINE)
@@ -91,6 +94,7 @@ def build_binary(argv: list[str], env: dict[str, str]) -> subprocess.CompletedPr
     if compiler.kind == stage0.CHARMI:
         stage0.embed_std(PACKAGE, os.path.join(ROOT, "std"))
     os.makedirs(OUT_DIR, exist_ok=True)
+    started = time.time()
     command = [*stage0.build_argv(compiler, BINARY), *argv]
     job = subprocess.run(command, cwd=PACKAGE, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          check=False)
@@ -102,6 +106,10 @@ def build_binary(argv: list[str], env: dict[str, str]) -> subprocess.CompletedPr
         print("x next: stage 0 died on its saved query table; building again without its cache", file=sys.stderr)
         job = subprocess.run(command, cwd=PACKAGE, env={**env, "CHARMI_NO_CACHE": "1"}, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True, check=False)
+    # The binary is as new as the sources it read, not as its last write: a source edited while it was built is
+    # newer, so `binary_is_current` builds again.
+    with contextlib.suppress(FileNotFoundError):
+        os.utime(BINARY, (started, started))
     return job
 
 
@@ -246,11 +254,27 @@ def cmd_fmt(argv: list[str]) -> int:
 def cmd_lint(argv: list[str]) -> int:
     """The tests that need no compiler: layering, clean room, `unsafe` only in the foundations, file sizes, test-only
     modules named `*_test`, no silent fallback on a lookup that cannot miss, the table, pattern and encoding
-    lints, and the source checks (duplicated code, magic numbers)."""
+    lints, and the source checks (duplicated code, magic numbers); then the new compiler's own `lint` rules over its
+    sources and std (`compiler_lint`)."""
     failed = [name for name in CHECKS if run([sys.executable, os.path.join(PACKAGE, "tests", name), *argv]) != 0]
     failed += [name for name in SOURCE_CHECKS if run([sys.executable, os.path.join(ROOT, "tools", name), SOURCES]) != 0]
+    if not compiler_lint():
+        failed.append("charmc lint")
     print("x next lint: " + ("FAILED: " + ", ".join(failed) if failed else "ok"))
     return 1 if failed else 0
+
+
+def compiler_lint() -> bool:
+    """`charmc lint` (build/next/charmc, made current first) over charmc2/src and std/: True when it finds nothing.
+    Every finding fails, warnings included: the compiler's sources and std are held to zero (no baseline)."""
+    if not current_binary():
+        print("x next lint: build/next/charmc could not be built (`./x next build` shows why)", file=sys.stderr)
+        return False
+    job = subprocess.run([BINARY, "lint", SOURCES, os.path.join(ROOT, "std")], cwd=ROOT, env=own_std_env(),
+                         capture_output=True, text=True, check=False)
+    sys.stdout.write(job.stdout)
+    sys.stderr.write(job.stderr)
+    return job.returncode == 0 and not LINT_FINDING.search(job.stdout + job.stderr)
 
 
 class CorpusArgs:

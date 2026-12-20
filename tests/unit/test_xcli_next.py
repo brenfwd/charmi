@@ -4,6 +4,7 @@ import contextlib
 import io
 import os
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -114,6 +115,36 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(status, xnext.STAGE0_INTERNAL_ERROR)
         self.assertEqual(len(envs), 2)
         self.assertIn("FAILED (exit 101)", err)
+
+
+class StaleBinaryTest(unittest.TestCase):
+    def test_a_source_edited_during_the_build_makes_the_binary_stale(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            sources = os.path.join(root, "src")
+            os.makedirs(sources)
+            source = os.path.join(sources, "a.charmi")
+            binary = os.path.join(root, "charmc")
+            with open(source, "w") as f:
+                f.write("")
+            os.utime(source, (1000, 1000))
+
+            def build(*_, **__):
+                now = time.time()
+                os.utime(source, (now + 5, now + 5))  # edited while the build runs
+                with open(binary, "w") as f:
+                    f.write("")
+                os.utime(binary, (now + 10, now + 10))  # written when the build ends, after the edit
+                return mock.Mock(returncode=0, stdout="")
+
+            compiler = mock.Mock(kind="other", origin="test", path="charmi")
+            with mock.patch.object(xnext, "BINARY", binary), mock.patch.object(xnext, "SOURCES", sources), \
+                    mock.patch.object(xnext.stage0, "for_next", return_value=compiler), \
+                    mock.patch.object(xnext.stage0, "build_argv", return_value=["charmi", "build"]), \
+                    mock.patch.object(xnext.subprocess, "run", side_effect=build), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                xnext.build_binary([], {})
+                self.assertFalse(xnext.binary_is_current())
 
 
 class FmtCompilerTest(unittest.TestCase):

@@ -1,7 +1,7 @@
 """Clean room: no file under charmc2/ names a path inside the previous compiler's sources or its internals notes.
 
-The documents that state the rule (PLAN.md, every TODO.md, inventory/) and this file are exempt; everything else,
-code, fixtures, data and explanations, must not mention either path.
+The documents that state the rule (PLAN.md, every TODO.md, inventory/), this file and ports.py (which compares the
+two trees) are exempt; everything else, code, fixtures, data and explanations, must not mention either path.
 
 Run: `python3 charmc2/tests/clean.py` (or `./x next lint`).
 """
@@ -17,7 +17,7 @@ CHARMC2 = os.path.dirname(HERE)
 
 # Written as joined parts so that this file does not contain what it searches for.
 FORBIDDEN = ("charmc" + "/src", "docs" + "/internals")
-EXEMPT_NAMES = ("PLAN.md", "TODO.md")
+EXEMPT_NAMES = ("PLAN.md", "TODO.md", "ports.py")  # ports.py compares the two trees
 # `target` is build output: the copy of `std/` the compiler embeds, not charmc2's own files.
 EXEMPT_DIRS = ("inventory", "target")
 SELF = os.path.abspath(__file__)
