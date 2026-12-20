@@ -1,0 +1,146 @@
+// sema.macro.bodies: the type bodies a macro expansion writes, kept as declarations.
+//
+// Exports, each imported by name (`import sema.macro.bodies.keep_type_bodies`): `keep_type_bodies`,
+// `read_item`.
+//
+// The check of an expansion frees its tree when it is done, but a type the expansion writes is read
+// later (its fields, its members' checks and their lowering).  Each type body of the expansion that
+// is in no other body is kept as a synthesized item (`sema.queries.expanded`, which names it): its
+// text `const expansion = <body>` read as one item and kept in `ItemSource` under the body's
+// declaration, and each declaration inside the body (a method, a constant, a nested body) kept the
+// same way under its path below it, so that `Written.find`, `Signature`, `TypeOfDecl`, `Checked`
+// and `Body` read them as they read a written item.  Each declaration keeps a tree of its own
+// (`Derived`), as the items of a module-level macro call do (`sema.macro.items`).  The names of the
+// kept text are looked up in the module the expansion sees (the macro's).
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.buf.Buf
+import index.entry.EntryId
+import index.file.FileIndex
+import index.hygiene.Marks
+import sema.macro.fragment.Opened
+import sema.queries.expanded.body_text
+import sema.queries.expanded.expanded_body
+import sema.queries.host.Host
+import sema.queries.items.Derived
+import sema.queries.shape.kept
+import sema.query.db.Db
+import source.span.Span
+import std.collections.List
+import syntax.parser.Fragment
+import syntax.tree.ItemId
+
+// What a kept body's text that is not syntax is.
+const NOT_SYNTAX: []u8 = "an expanded type body's text is not syntax"
+
+/// Keeps each type body of the expansion `opened` that is in no other body, under `module`, the
+/// module whose names the expansion sees, its diagnostics placed at `site` (the call); a body kept
+/// by an earlier read stays.
+pub fn keep_type_bodies(db: &Db(Host), module: DeclId, opened: &Opened, site: Span) Stop!void {
+    let host = db.host()
+    let syn = opened.syntax()
+    let alloc = db.ctx().alloc()
+    // The end of the last body kept: a body that starts before it is inside it.
+    var outer_end: u32 = 0
+    for body in opened.index().bodies() {
+        let Some(node) = syn.node_in_item(body.item, body.node) else { continue }
+        let span = syn.span(node)
+        if span.lo < outer_end { continue }
+        outer_end = span.hi
+        var text = body_text(alloc, syn, node)?
+        defer text.deinit()
+        let found = expanded_body(db, module, syn.bytes, body.node, text.as_slice())?
+        if not found.kept { keep_body(db, found.decl, text.as_slice(), site)? }
+    }
+    Ok()
+}
+
+// Keeps `text` (`const expansion = <body>`) as the declaration `decl`, and each declaration inside it
+// under its path below `decl`.
+fn keep_body(db: &Db(Host), decl: DeclId, text: []u8, site: Span) Stop!void {
+    let saved = kept(u8, db.keep(), text)?
+    let first = read_item(db, saved, NOT_SYNTAX)?
+    let paths = entry_decls(db, decl, first.index())
+    first.deinit()
+    var decls = paths?
+    defer decls.deinit()
+    // The root last: a reader that finds it kept finds every declaration inside it kept too.
+    let all = decls.as_slice()
+    var number = all.len
+    while number > 0 {
+        number -= 1
+        let Some(each) = all[number] else { continue }
+        keep_entry(db, each, read_item(db, saved, NOT_SYNTAX)?, number, site)?
+    }
+    Ok()
+}
+
+// The declaration of each entry of `index`, by entry number, the top one being `decl`; `None` for a
+// duplicate and what is inside it.  An entry's parent comes before it.
+fn entry_decls(db: &Db(Host), decl: DeclId, index: &FileIndex) Stop!List(?DeclId) {
+    let host = db.host()
+    var decls = List(?DeclId).init(db.ctx().alloc())
+    errdefer decls.deinit()
+    for entry in index.entries() {
+        let outer: ?DeclId = match entry.parent {
+            None => None,
+            Some(parent) => {
+                let above = decls.get(parent.raw() as usize)
+                *(above ?? return Err(db.ctx().bug("an expanded body's entry before its parent")))
+            },
+        }
+        let made: ?DeclId = if entry.parent is None {
+            Some(decl)
+        } else if outer is Some(above) and not entry.duplicate {
+            Some(host.decls.intern(host.symbols, Some(above), entry.segment)?)
+        } else {
+            None
+        }
+        decls.push(made)?
+    }
+    Ok(decls)
+}
+
+// Keeps the entry `number` of `read` as the declaration `decl`.
+fn keep_entry(db: &Db(Host), decl: DeclId, read: Opened, number: usize, site: Span) Stop!void {
+    let (tree, index, text) = read.into_parts()
+    let found = EntryId.try_from(number.truncate(u32))
+    let item = ItemId.try_from(0)
+    let (Some(entry), Some(item)) = (found, item) else {
+        tree.deinit()
+        index.deinit()
+        return Err(db.ctx().bug("an expanded type body has no item"))
+    }
+    let kind = index.entry(entry).kind
+    db.host().items.provide_derived(decl, Derived {
+            tree,
+            index,
+            text,
+            item,
+            entry,
+            kind,
+            is_macro_item: true,
+            site: Some(site),
+        })
+}
+
+/// `text`, which the compiler wrote, read as one module-level item with the user's hygiene mark;
+/// text that is not syntax is a bug, which `not_syntax` describes.
+pub fn read_item(db: &Db(Host), text: []u8, comptime not_syntax: []u8) Stop!Opened {
+    var problems = Buf.for_file(db.ctx().alloc())
+    defer problems.deinit()
+    let opened = Opened.open_as(
+        db.job(),
+        db.host().backing,
+        text,
+        Marks.user(),
+        Fragment.Item,
+        &mut problems,
+    )?
+    if opened.problems > 0 {
+        opened.deinit()
+        return Err(db.ctx().bug(not_syntax))
+    }
+    Ok(opened)
+}

@@ -1,0 +1,83 @@
+// sema.queries.expanded: the declaration of a type body that a macro expansion writes.
+//
+// Exports, each imported by name (`import sema.queries.expanded.expanded_body`): `expanded_body`,
+// `ExpandedBody`, `body_text`.
+//
+// An expansion is text that no file holds and no module's index lists, and the check that reads it
+// frees it when it is done.  A `struct`, `enum`, `union` or `interface` it writes is a nominal type
+// of its own (spec 3.1: each `struct` expression is a distinct type) that outlives that check: its
+// fields and members are read later, by other queries.  So the reader of an expansion
+// (`sema.macro.bodies.keep_type_bodies`) keeps each type body it writes (outside another body) as a
+// synthesized item (`Derived`, `is_macro_item`): the text `const expansion = <body>` read as one item,
+// whose constant is the declaration `<module>::expansion#N`, with one more item under that path for
+// each declaration inside the body.  `<module>` is the module whose names the expansion sees (the
+// macro's), and `N` is the low 32 bits of the fingerprint of the expansion's text and of the body's
+// offset in it: every check that reads the same expansion (one call key, `sema.queries.expansion`)
+// names the same type, which the type walk (`sema.tyexpr.declared.body_type`) finds again from the
+// expansion's syntax alone.  A body whose number is already another text's takes the next number.
+// Precedent: Zig names a type made inside comptime code after where it is made (`T__struct_N`), and
+// rustc names an item a macro expansion defines by the expansion's `ExpnId`; here the expansion's
+// text stands for the place, since equal expansions are one expansion.
+
+import base.decl.DeclId
+import base.decl.Segment
+import base.hash.Hasher
+import base.stop.Stop
+import sema.queries.host.Host
+import sema.query.db.Db
+import std.collections.List
+import syntax.tree.Node
+import syntax.tree.Syntax
+
+/// The word of the segment of an expanded type body's declaration.
+const EXPANSION_WORD: []u8 = "expansion"
+
+/// What a kept body's text starts with: a constant, so that the body is its value.
+const BODY_PREFIX: []u8 = "const expansion = "
+
+/// How many numbers after its own an expanded body tries before it gives up (a collision of 32-bit
+/// fingerprints between different bodies is rare; this many in a row is a bug).
+const MAX_PROBES: u32 = 64
+
+/// The declaration of an expanded type body, and whether it is kept already.
+pub const ExpandedBody = struct {
+    pub decl: DeclId,
+    pub kept: bool,
+}
+
+/// The text the type body `node` of the expansion `syn` is kept as: `const expansion = <body>`.
+pub fn body_text(alloc: Allocator, syn: Syntax, node: Node) Stop!List(u8) {
+    let span = syn.span(node)
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    text.extend_from_slice(BODY_PREFIX)?
+    text.extend_from_slice(syn.bytes.slice(span.lo as usize, span.hi as usize) ?? "")?
+    Ok(text)
+}
+
+/// The declaration of the type body at `offset` in the expansion whose text is `expansion`, kept
+/// as `text` (`body_text`) under `module`: the first number from the body's own that is free or
+/// already holds `text`.
+pub fn expanded_body(
+    db: &Db(Host),
+    module: DeclId,
+    expansion: []u8,
+    offset: u32,
+    text: []u8,
+) Stop!ExpandedBody {
+    let host = db.host()
+    var hasher = Hasher.init()
+    hasher.update_bytes(expansion)
+    hasher.update_u32(offset)
+    var number = hasher.finish().hash().truncate(u32)
+    let word = host.symbols.intern(EXPANSION_WORD)?
+    for _ in 0..MAX_PROBES {
+        let decl = host.decls.intern(host.symbols, Some(module), Segment.unnamed(word, number))?
+        let Some(made) = host.items.derived_of(decl) else {
+            return Ok(ExpandedBody { decl, kept: false })
+        }
+        if made.text == text { return Ok(ExpandedBody { decl, kept: true }) }
+        number +%= 1
+    }
+    Err(db.ctx().bug("sema.queries.expanded: no free number for a type body"))
+}
