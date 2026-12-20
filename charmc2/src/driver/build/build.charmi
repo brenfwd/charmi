@@ -34,6 +34,7 @@ import driver.build.compile.check_reached_instances
 import driver.build.compile.compile
 import driver.build.link.link_program
 import driver.build.links.link_names
+import driver.build.paths.as_typed
 import driver.build.paths.dir_of
 import driver.build.paths.name_of
 import driver.build.paths.stem_of
@@ -53,6 +54,8 @@ import driver.build.runtime.Runtime
 import driver.build.settings.settings_of
 import driver.build.starts.source_root
 import driver.build.starts.test_files
+import driver.build.stddir.autoload_starts
+import driver.build.stddir.std_dir_of
 import driver.build.stdlib.EmbeddedStd
 import driver.build.stdlib.ROOT as STD_ROOT
 import driver.build.survey.survey
@@ -83,7 +86,6 @@ import project.manifest.OptLevel
 import project.settings.NO_OVERRIDES
 import project.settings.Overrides
 import project.settings.Settings
-import sema.builtin.prelude.AUTOLOAD
 import sema.queries.host.Host
 import sema.queries.key.Item
 import sema.query.decl.Stats
@@ -347,7 +349,7 @@ fn execute_package(
         Err(_) => return Some(INTERNAL_ERROR),
     }
     defer arena.deinit()
-    let Ok(std_dir_text) = std_dir_of(env, task, arena.allocator()) else {
+    let Ok(std_dir_text) = std_dir_of(env, task.stdlib, arena.allocator()) else {
         return Some(INTERNAL_ERROR)
     }
     let std_dir: ?[]u8 = Some(std_dir_text.leak())
@@ -364,7 +366,7 @@ fn execute_package(
     ) {
         Ok(Some(p)) => p,
         Ok(None) => return Some(FAILED),
-        Err(stop) => return Some(report_stop(env, stop, None)),
+        Err(stop) => return Some(report_stop(env, task, stop, None)),
     }
     defer prepared.deinit()
     if only is Some(file) {
@@ -449,40 +451,6 @@ fn code_options(task: &Task, settings: &Settings, primary: []u8) CodeOptions {
 // checkout is; `--debug-prefix-map .=DIR` writes `DIR` instead.
 const COMP_DIR: []u8 = "."
 
-// The standard library directory: `--stdlib`, else `$CHARMI_STDLIB`, else the compiler's own copy
-// (`driver.build.stdlib`), whose virtual directory the loader serves; with `.`, `..` and repeated
-// `/` resolved (`source.loader.normalize`), in `alloc`.  The directory is written into the path
-// of every standard library file a build keeps (trap messages, debug information, the cache key),
-// so two spellings of one directory, `charmc2/../std` and `std`, build the same bytes.
-fn std_dir_of(env: &Env, task: &Task, alloc: Allocator) AllocError!List(u8) {
-    normalize(alloc, choose_std_dir(task.stdlib, env.vars().get("CHARMI_STDLIB")))
-}
-
-/// The standard library directory given the `--stdlib` flag and the value of `$CHARMI_STDLIB`: the
-/// flag, else the variable, else the compiler's own (an empty one counts as not given).
-pub(package) fn choose_std_dir(flag: ?[]u8, from_env: ?[]u8) []u8 {
-    if flag is Some(dir) and dir.len > 0 { return dir }
-    if from_env is Some(dir) and dir.len > 0 { return dir }
-    STD_ROOT
-}
-
-// Writes the module path of every autoloaded module (`sema.builtin.prelude.AUTOLOAD`) into `text`,
-// then names each as a start in `std`'s view, so a directory `std` beside the program never stands
-// in for it; `std.env` always, though a program that never names `Env` need not load it.
-fn autoload_starts(text: &mut List(u8), starts: &mut List(Start)) Stop!void {
-    for row in &AUTOLOAD {
-        text.extend_from_slice("std.")?
-        text.extend_from_slice(row.module)?
-    }
-    var at: usize = 0
-    for row in &AUTOLOAD {
-        let end = at + "std.".len + row.module.len
-        starts.push(Start { pkg: STD_PKG, path: text.as_slice().slice(at, end) ?? "" })?
-        at = end
-    }
-    Ok()
-}
-
 // Runs the command on the program `file` of package `stem`.  The package's view has its `std` root
 // after its own, a `std` package holds the library's modules and the autoloaded ones are loaded.
 fn refuse_missing_test(env: &Env, task: &Task) u8 {
@@ -516,7 +484,7 @@ fn run_with_std(
     seen: &mut Observed,
 ) u8 {
     // The file's spelling is in its modules' paths, as the standard library's is (`std_dir_of`).
-    let Ok(file_text) = normalize(alloc, file) else { return INTERNAL_ERROR }
+    let Ok(file_text) = as_typed(alloc, file) else { return INTERNAL_ERROR }
     defer file_text.deinit()
     let file = file_text.as_slice()
     var own = [
@@ -533,12 +501,12 @@ fn run_with_std(
     defer module_text.deinit()
     var modules = List(Start).init(alloc)
     defer modules.deinit()
-    let Ok(std_dir_text) = std_dir_of(env, task, alloc) else { return INTERNAL_ERROR }
+    let Ok(std_dir_text) = std_dir_of(env, task.stdlib, alloc) else { return INTERNAL_ERROR }
     defer std_dir_text.deinit()
     let std_dir = std_dir_text.as_slice()
     own[1].dir = std_dir
     std_roots[0].dir = std_dir
-    if autoload_starts(&mut module_text, &mut modules).is_err() { return INTERNAL_ERROR }
+    if autoload_starts(&mut module_text, &mut modules, STD_PKG).is_err() { return INTERNAL_ERROR }
     // The start-up module's package (specification 10.3.1 rule 11) sees `std`, so a program
     // without a standard library has none and its C entry calls `main` directly.
     var runtime_roots = [
@@ -616,7 +584,7 @@ fn run_inputs(
     let status = in_session(env, task, pkg_name, inputs, &base, &mut pool, alloc, seen)
     match status {
         Ok(code) => code,
-        Err(stop) => report_stop(env, stop, Session.reason(&pool)),
+        Err(stop) => report_stop(env, task, stop, Session.reason(&pool)),
     }
 }
 
@@ -626,18 +594,14 @@ fn new_pool(env: &Env, base: &Base, alloc: Allocator) Stop!Pool {
     Pool.init(alloc, Config.for_threads(threads), &base.symbols, &base.cancel, env.clock(), None)
 }
 
-// Says why a command stopped, on one line, and the status it ends with.
-fn report_stop(env: &Env, stop: Stop, reason: ?StopReason) u8 {
-    let what = if reason is Some(r) {
-        r.what
-    } else {
-        "a file outside every source root, or an unreadable one"
-    }
+// Says why a command on `task.file` stopped, on one line, and the status it ends with.
+fn report_stop(env: &Env, task: &Task, stop: Stop, reason: ?StopReason) u8 {
+    let what = if reason is Some(r) { r.what } else { "no reason was recorded" }
     if stop == .Unimplemented {
-        env.eprintln("charmc: not implemented: {}", what)
+        env.eprintln("charmc: not implemented (building `{}`): {}", task.file, what)
         return NOT_IMPLEMENTED
     }
-    env.eprintln("charmc: internal error ({}): {}", stop, what)
+    env.eprintln("charmc: internal error ({}, building `{}`): {}", stop, task.file, what)
     INTERNAL_ERROR
 }
 
@@ -659,7 +623,7 @@ fn in_session(
     let surveying = env.vars().get("CHARMC_SURVEY")
     if surveying is None and open_store(env, task.cache_dir, task.no_cache, alloc) is Some(store) {
         defer store.deinit()
-        defer let std_dir = std_dir_of(env, task, alloc)?
+        defer let std_dir = std_dir_of(env, task.stdlib, alloc)?
         let key = table_key(
             env,
             task.cache_dir,
