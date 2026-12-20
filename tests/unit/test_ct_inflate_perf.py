@@ -169,7 +169,7 @@ def _run_check_stats(
     directory: str,
     program: str,
 ) -> tuple[int, int, int, int, float]:
-    """Run `charmc check` with `CHARMI_MEM_STATS=1` and return
+    """Run `charmi check` with `CHARMI_MEM_STATS=1` and return
     `(sum_branches, max_branches, max_steps, sema_peak_mib, child_max_rss_mib)`.
     """
     src_path = os.path.join(directory, "main.charmi")
@@ -194,7 +194,7 @@ def _run_check_stats(
     with open(err_path, "r", encoding="utf-8", errors="replace") as f:
         stderr = f.read()
     if proc.returncode != 0:
-        raise AssertionError(f"charmc check failed (exit {proc.returncode}):\n{stdout}\n{stderr}")
+        raise AssertionError(f"charmi check failed (exit {proc.returncode}):\n{stdout}\n{stderr}")
     ct_matches = list(CT_STAT.finditer(stderr))
     if not ct_matches:
         raise AssertionError(f"missing CHARMI_MEM_STATS ct line:\n{stderr}")

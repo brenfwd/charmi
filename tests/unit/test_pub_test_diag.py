@@ -110,7 +110,7 @@ test "cross-package tests/ helper and pub(test) fields work" {
             self.assertIn("= help:", out)
             self.assertIn("`test` block", out)
 
-            # 2. Cross-package `tests/helpers.charmi` + `tests/ledger_test.charmi` pass `charmc test`!
+            # 2. Cross-package `tests/helpers.charmi` + `tests/ledger_test.charmi` pass `charmi test`!
             r_test = self.run_charmc("test", "tests/ledger_test.charmi", cwd=tmp)
             self.assertEqual(r_test.returncode, 0, r_test.stdout + r_test.stderr)
             self.assertIn("1 passed", r_test.stdout + r_test.stderr)

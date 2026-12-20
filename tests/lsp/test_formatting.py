@@ -2,7 +2,7 @@
 
 
 The capability is advertised; applying the edits gives exactly the CLI's
-(`charmc fmt -`) output for every examples/ file; the edits are minimal (an
+(`charmi fmt -`) output for every examples/ file; the edits are minimal (an
 edit far from a one-line change does not touch it); CRLF documents, astral
 characters, range formatting grown to whole items (an import run keeps every
 import exactly once), syntax errors (``null``), a `didChange` then
@@ -83,7 +83,7 @@ def ordered_and_disjoint(edits: list[dict]) -> bool:
 
 
 def cli_format(text: str) -> str | None:
-    """`charmc fmt -` of ``text`` (None: it does not format)."""
+    """`charmi fmt -` of ``text`` (None: it does not format)."""
     p = subprocess.run([server_argv()[0], "fmt", "-"], input=text.encode("utf-8"), capture_output=True, timeout=120)
     if p.returncode != 0:
         return None

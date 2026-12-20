@@ -1,0 +1,456 @@
+// backend.dwarf.dwarf_test: the sections of a debug builder, decoded by an independent reader
+// (`backend.dwarf.read_test`) and compared with what the builder was told.
+
+import backend.dwarf.builder.DebugBuilder
+import backend.dwarf.model.Config
+import backend.dwarf.model.FrameChange
+import backend.dwarf.model.FrameRow
+import backend.dwarf.model.FunctionDebug
+import backend.dwarf.model.LineRow
+import backend.dwarf.model.PrefixRule
+import backend.dwarf.paths.anchored
+import backend.dwarf.read_test.Frames
+import backend.dwarf.read_test.Info
+import backend.dwarf.read_test.Lines
+import backend.dwarf.read_test.decode_frames
+import backend.dwarf.read_test.decode_info
+import backend.dwarf.read_test.decode_lines
+import backend.dwarf.read_test.decode_ranges
+import backend.dwarf.read_test.resolved
+import backend.obj.builder.ObjectBuilder
+import backend.obj.kinds.SectionKind
+import base.ctx.Ctx
+import base.stop.Stop
+import base.testctx.TestCtx
+import std.testing
+import targets.arch.Platform
+import targets.target.Target
+
+// The stack pointer of x86-64, in DWARF's numbering.
+const STACK_REG: u16 = 7
+const BUILD_DIR: []u8 = "/work/build"
+const MAP: [_]PrefixRule = [PrefixRule { from: "/work/build", to: "/src" }]
+
+// Offsets are bytes from each function's start.
+const MAIN_LINES: [_]LineRow = [
+    LineRow { offset: 12, line: 4, col: 5 },
+    LineRow { offset: 20, line: 5, col: 5 },
+    LineRow { offset: 32, line: 40, col: 1 },
+]
+const MAIN_FRAME: [_]FrameRow = [
+    FrameRow { offset: 1, change: FrameChange.DefCfa(7, 16) },
+    FrameRow { offset: 1, change: FrameChange.Saved(6, -16) },
+    FrameRow { offset: 4, change: FrameChange.CfaRegister(6) },
+    FrameRow { offset: 6, change: FrameChange.Saved(3, -24) },
+    FrameRow { offset: 36, change: FrameChange.Remember },
+    FrameRow { offset: 36, change: FrameChange.DefCfa(7, 8) },
+    FrameRow { offset: 37, change: FrameChange.Restore },
+]
+const HELPER_LINES: [_]LineRow = [
+    LineRow { offset: 0, line: 10, col: 1 },
+    LineRow { offset: 9, line: 10, col: 20 },
+]
+// Rows far from each other need the wider advances of the frame instructions.
+const BIG_FRAME: [_]FrameRow = [
+    FrameRow { offset: 10, change: FrameChange.DefCfa(7, 16) },
+    FrameRow { offset: 300, change: FrameChange.CfaOffset(24) },
+    FrameRow { offset: 70000, change: FrameChange.Restored(6) },
+    FrameRow { offset: 70001, change: FrameChange.Saved(70, -8) },
+]
+const MAIN_AT: u64 = 0
+const MAIN_SIZE: u32 = 40
+const HELPER_AT: u64 = 48
+const HELPER_SIZE: u32 = 100
+const GENERATED_AT: u64 = 160
+const GENERATED_SIZE: u32 = 70100
+const CODE_SIZE: u64 = GENERATED_AT + GENERATED_SIZE as u64
+
+fn config(dir: []u8, rules: []PrefixRule, debug: bool) Config {
+    Config {
+        comp_dir: dir,
+        primary: "./hello.charmi",
+        producer: "charmi test",
+        prefix_map: rules,
+        stack_reg: STACK_REG,
+        debug,
+    }
+}
+
+// A code section of `CODE_SIZE` bytes with the three functions of the fixtures described.
+fn fixture(
+    ctx: &Ctx,
+    alloc: Allocator,
+    cfg: Config,
+    platform: Platform,
+    obj: &mut ObjectBuilder,
+) Stop!void {
+    _ = obj.reserve(ctx, .Code, CODE_SIZE, 16)?
+    var builder = DebugBuilder.init(alloc, cfg)
+    defer builder.deinit()
+    builder.record(
+        &FunctionDebug {
+            name: "main",
+            file: "./hello.charmi",
+            line: 3,
+            col: 1,
+            code_at: MAIN_AT,
+            size: MAIN_SIZE,
+            lines: &MAIN_LINES,
+            frame: &MAIN_FRAME,
+            vars: &[],
+        },
+    )?
+    builder.record(
+        &FunctionDebug {
+            name: "helper",
+            file: "std/../std/list.charmi",
+            line: 8,
+            col: 5,
+            code_at: HELPER_AT,
+            size: HELPER_SIZE,
+            lines: &HELPER_LINES,
+            frame: &[],
+            vars: &[],
+        },
+    )?
+    builder.record(
+        &FunctionDebug {
+            name: "entry",
+            file: "",
+            line: 0,
+            col: 0,
+            code_at: GENERATED_AT,
+            size: GENERATED_SIZE,
+            lines: &[],
+            frame: &BIG_FRAME,
+            vars: &[],
+        },
+    )?
+    let target = Target.init(platform)
+    builder.finish(ctx, obj, &target)
+}
+
+// What a row of the line table should be.
+fn row_is(lines: &Lines, at: usize, addr: u64, file: u32, line: u32, col: u32, end: bool) bool {
+    let row = lines.rows.get(at) ?? return false
+    row.addr == addr and row.file == file and row.line == line and row.col == col and row.end == end
+}
+
+fn same_rows(got: []FrameRow, want: []FrameRow) bool {
+    if got.len != want.len { return false }
+    for (at, row) in want.enumerate() {
+        let found = got.get(at) ?? return false
+        if found.offset != row.offset or found.change != row.change { return false }
+    }
+    true
+}
+
+const ExpectedRow = struct {
+    addr: u64,
+    file: u32,
+    line: u32,
+    col: u32,
+    end: bool,
+}
+
+fn resolved_pair(
+    alloc: Allocator,
+    obj: &ObjectBuilder,
+    first_kind: SectionKind,
+    second_kind: SectionKind,
+) !(List(u8), List(u8)) {
+    var first = List(u8).init(alloc)
+    errdefer first.deinit()
+    var second = List(u8).init(alloc)
+    errdefer second.deinit()
+    resolved(obj, first_kind, &mut first)?
+    resolved(obj, second_kind, &mut second)?
+    Ok((first, second))
+}
+
+// The line table of `obj`: every function with a file is a sequence, the prologue of `main` is
+// attributed to its declaration, and the file table holds the anchored, mapped paths.
+fn check_lines(alloc: Allocator, obj: &ObjectBuilder, mapped: bool) !void {
+    let root: []u8 = if mapped { "/src" } else { BUILD_DIR }
+    let (var line, var line_str) = resolved_pair(alloc, obj, .DebugLine, .DebugLineStr)?
+    defer line.deinit()
+    defer line_str.deinit()
+    var lines = Lines.init(alloc)
+    defer lines.deinit()
+    decode_lines(alloc, line.as_slice(), line_str.as_slice(), &mut lines)?
+    testing.expect(lines.version == 5 and lines.spans.len() == 3)?
+    testing.expect(lines.path(0) == lines.path(1) and lines.path(1).len == root.len + 1 + 12)?
+    testing.expect(lines.path(2).len == root.len + 16 and lines.rows.len() == 8)?
+    let want_rows = [
+        ExpectedRow { addr: 0, file: 1, line: 3, col: 1, end: false },
+        ExpectedRow { addr: 12, file: 1, line: 4, col: 5, end: false },
+        ExpectedRow { addr: 20, file: 1, line: 5, col: 5, end: false },
+        ExpectedRow { addr: 32, file: 1, line: 40, col: 1, end: false },
+        ExpectedRow { addr: 40, file: 1, line: 40, col: 1, end: true },
+        ExpectedRow { addr: 48, file: 2, line: 10, col: 1, end: false },
+        ExpectedRow { addr: 57, file: 2, line: 10, col: 20, end: false },
+        ExpectedRow { addr: 148, file: 2, line: 10, col: 20, end: true },
+    ]
+    for (at, row) in want_rows.enumerate() {
+        testing.expect(row_is(&lines, at, row.addr, row.file, row.line, row.col, row.end))?
+    }
+    check_marks(&lines)?
+    let hello: []u8 = if mapped { "/src/hello.charmi" } else { "/work/build/hello.charmi" }
+    let list: []u8 = if mapped { "/src/std/list.charmi" } else { "/work/build/std/list.charmi" }
+    testing.expect(lines.path(1) == hello and lines.path(2) == list)?
+    Ok()
+}
+
+// The prologue ends at the first row after the declaration's, and a row on the line of the row
+// before it is no statement.
+fn check_marks(lines: &Lines) !void {
+    let marks = [
+        (false, true),
+        (true, true),
+        (false, true),
+        (false, true),
+        (false, true),
+        (false, true),
+        (false, false),
+        (false, false),
+    ]
+    for (at, mark) in marks.enumerate() {
+        let row = lines.rows.get(at) ?? return Err(testing.fail("a row is missing"))
+        testing.expect(row.prologue_end == mark.0 and row.stmt == mark.1)?
+    }
+    Ok()
+}
+
+// The entries: the unit, then a subprogram per function, with the abbreviations and strings.
+fn check_info(alloc: Allocator, obj: &ObjectBuilder, mapped: bool) !void {
+    let (var info_bytes, var strs) = resolved_pair(alloc, obj, .DebugInfo, .DebugStr)?
+    defer info_bytes.deinit()
+    defer strs.deinit()
+    var info = Info.init(alloc)
+    defer info.deinit()
+    decode_info(alloc, info_bytes.as_slice(), obj.bytes(.DebugAbbrev), strs.as_slice(), &mut info)?
+    testing.expect(info.version == 5 and info.unit_type == 1 and info.address_size == 8)?
+    testing.expect(info.dies.len() == 4)?
+    let unit = info.dies.get(0) ?? return Err(testing.fail("no unit"))
+    let root: []u8 = if mapped { "/src" } else { BUILD_DIR }
+    testing.expect(unit.tag == 0x11 and unit.producer == "charmi test" and unit.comp_dir == root)?
+    testing.expect(unit.language == 0x0c and unit.low_pc == 0 and unit.high_pc == CODE_SIZE)?
+    testing.expect(unit.stmt_list == 0 and unit.name.len == root.len + 1 + 12)?
+    let main = info.dies.get(1) ?? return Err(testing.fail("no main"))
+    testing.expect(main.tag == 0x2e and main.name == "main" and main.linkage_name == "")?
+    testing.expect(main.low_pc == MAIN_AT and main.high_pc == MAIN_SIZE as u64 and main.external)?
+    testing.expect(main.decl_file == 1 and main.decl_line == 3 and main.decl_col == 1)?
+    testing.expect(main.frame_base == 0x9c)?
+    let helper = info.dies.get(2) ?? return Err(testing.fail("no helper"))
+    testing.expect(helper.name == "helper")?
+    testing.expect(helper.low_pc == HELPER_AT and helper.decl_file == 2 and helper.decl_line == 8)?
+    let entry = info.dies.get(3) ?? return Err(testing.fail("no entry"))
+    testing.expect(entry.name == "entry" and entry.decl_file == 0 and entry.decl_line == 0)?
+    testing.expect(entry.low_pc == GENERATED_AT and entry.high_pc == GENERATED_SIZE as u64)?
+    Ok()
+}
+
+fn check_ranges(obj: &ObjectBuilder) !void {
+    let ranges = decode_ranges(obj.bytes(.DebugAranges))
+    testing.expect(ranges.version == 2 and ranges.info_offset == 0 and ranges.start == 0)?
+    testing.expect(ranges.length == CODE_SIZE and ranges.terminated)?
+    Ok()
+}
+
+// `.eh_frame`: the common entry, then one entry per function, each with the rows it was given.
+fn check_frames(obj: &ObjectBuilder, alloc: Allocator) !void {
+    var frames = Frames.init(alloc)
+    defer frames.deinit()
+    decode_frames(obj, &mut frames)?
+    testing.expect(frames.version == 1 and frames.augmentation == "zR" and frames.code_align == 1)?
+    testing.expect(
+        frames.data_align == -8 and frames.return_column == 16 and frames.pointer_encoding == 0x1b,
+    )?
+    let start: [_]FrameRow = [
+        FrameRow { offset: 0, change: FrameChange.DefCfa(7, 8) },
+        FrameRow { offset: 0, change: FrameChange.Saved(16, -8) },
+    ]
+    testing.expect(same_rows(frames.rows.as_slice().slice(0, frames.initial) ?? &[], &start))?
+    testing.expect(frames.fdes.len() == 3)?
+    let main = frames.fdes.get(0) ?? return Err(testing.fail("no main"))
+    let helper = frames.fdes.get(1) ?? return Err(testing.fail("no helper"))
+    let entry = frames.fdes.get(2) ?? return Err(testing.fail("no entry"))
+    testing.expect(main.start == MAIN_AT and main.range == MAIN_SIZE)?
+    testing.expect(helper.start == HELPER_AT and helper.range == HELPER_SIZE)?
+    testing.expect(entry.start == GENERATED_AT and entry.range == GENERATED_SIZE)?
+    testing.expect(same_rows(frames.rows_of(main), &MAIN_FRAME))?
+    testing.expect(frames.rows_of(helper).len == 0)?
+    testing.expect(same_rows(frames.rows_of(entry), &BIG_FRAME))?
+    Ok()
+}
+
+fn everything(ctx: &Ctx, alloc: Allocator, platform: Platform) !void {
+    var obj = ObjectBuilder.init(alloc)
+    defer obj.deinit()
+    fixture(ctx, alloc, config(BUILD_DIR, &MAP, true), platform, &mut obj)?
+    check_frames(&obj, alloc)?
+    check_lines(alloc, &obj, true)?
+    check_info(alloc, &obj, true)?
+    check_ranges(&obj)
+}
+
+test "an ELF object gets frames, lines, entries and ranges that decode as described" (
+    alloc: Allocator,
+) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    let r = everything(&ctx, alloc, .X86_64Linux)
+    _ = ctx.finish()
+    r?
+}
+
+test "a Mach-O object holds the offsets themselves, no relocation in the DWARF sections" (
+    alloc: Allocator,
+) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    let r = everything(&ctx, alloc, .Aarch64Macos)
+    _ = ctx.finish()
+    r?
+}
+
+// True when `a` and `b` hold the same bytes and relocations in every section the builder writes.
+fn same_object(a: &ObjectBuilder, b: &ObjectBuilder) bool {
+    let kinds = [
+        SectionKind.EhFrame,
+        .DebugInfo,
+        .DebugAbbrev,
+        .DebugLine,
+        .DebugStr,
+        .DebugLineStr,
+        .DebugAranges,
+    ]
+    for kind in kinds { if a.bytes(kind) != b.bytes(kind) { return false } }
+    if a.relocs().len != b.relocs().len { return false }
+    for (at, r) in a.relocs().enumerate() {
+        let other = b.relocs().get(at) ?? return false
+        if r.offset != other.offset or r.addend != other.addend or r.section != other.section {
+            return false
+        }
+    }
+    true
+}
+
+fn built_twice(ctx: &Ctx, alloc: Allocator, first: Config, second: Config) Stop!bool {
+    var a = ObjectBuilder.init(alloc)
+    defer a.deinit()
+    var b = ObjectBuilder.init(alloc)
+    defer b.deinit()
+    fixture(ctx, alloc, first, .X86_64Linux, &mut a)?
+    fixture(ctx, alloc, second, .X86_64Linux, &mut b)?
+    Ok(same_object(&a, &b))
+}
+
+test "the same functions give the same bytes, and a mapped build directory hides where it ran" (
+    alloc: Allocator,
+) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    let moved: [_]PrefixRule = [PrefixRule { from: "/elsewhere/tree", to: "/src" }]
+    let same = built_twice(
+        &ctx,
+        alloc,
+        config(BUILD_DIR, &MAP, true),
+        config(BUILD_DIR, &MAP, true),
+    )
+    let relocated = built_twice(
+        &ctx,
+        alloc,
+        config(BUILD_DIR, &MAP, true),
+        config("/elsewhere/tree", &moved, true),
+    )
+    let unmapped = built_twice(
+        &ctx,
+        alloc,
+        config(BUILD_DIR, &[], true),
+        config("/elsewhere/tree", &[], true),
+    )
+    _ = ctx.finish()
+    testing.expect(same?)?
+    testing.expect(relocated?)?
+    testing.expect(not unmapped?)?
+}
+
+test "without debug information only the frame section is written" (alloc: Allocator) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    var obj = ObjectBuilder.init(alloc)
+    defer obj.deinit()
+    let made = fixture(&ctx, alloc, config(BUILD_DIR, &MAP, false), .X86_64Linux, &mut obj)
+    _ = ctx.finish()
+    made?
+    testing.expect(obj.has_section(.EhFrame))?
+    testing.expect(not obj.has_section(.DebugInfo) and not obj.has_section(.DebugLine))?
+    testing.expect(not obj.has_section(.DebugStr) and not obj.has_section(.DebugAbbrev))?
+    check_frames(&obj, alloc)?
+}
+
+test "an object without functions has no DWARF section" (alloc: Allocator) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    var obj = ObjectBuilder.init(alloc)
+    defer obj.deinit()
+    let builder = DebugBuilder.init(alloc, config(BUILD_DIR, &MAP, true))
+    defer builder.deinit()
+    let target = Target.init(.X86_64Linux)
+    let made = builder.finish(&ctx, &mut obj, &target)
+    _ = ctx.finish()
+    made?
+    testing.expect(obj.section_count() == 0)?
+}
+
+const AnchorCase = struct {
+    raw: []u8,
+    want: []u8,
+}
+
+test "paths are anchored, cleaned, and rewritten by the last rule that is a prefix" (
+    alloc: Allocator,
+) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    let rules: [_]PrefixRule = [
+        PrefixRule { from: "/work", to: "/w" },
+        PrefixRule { from: "/work/build", to: "/src" },
+        PrefixRule { from: "/wor", to: "/never" },
+    ]
+    let cases: [_]AnchorCase = [
+        AnchorCase { raw: "./a/../b//c.charmi", want: "/src/b/c.charmi" },
+        AnchorCase { raw: "/work/other/x.charmi", want: "/w/other/x.charmi" },
+        AnchorCase { raw: "/workshop/x.charmi", want: "/workshop/x.charmi" },
+        AnchorCase { raw: "", want: "/src" },
+    ]
+    for c in cases {
+        out.clear()
+        anchored(alloc, "/work/build", c.raw, &rules, &mut out)?
+        testing.expect(out.as_slice() == c.want)?
+    }
+}
+
+test "a relative compilation directory keeps relative paths relative, and a rule maps it" (
+    alloc: Allocator,
+) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    let rules: [_]PrefixRule = [
+        PrefixRule { from: "std", to: "/opt/charmi/std" },
+        PrefixRule { from: ".", to: "/home/me/app" },
+    ]
+    let cases: [_]AnchorCase = [
+        AnchorCase { raw: "src/./main.charmi", want: "src/main.charmi" },
+        AnchorCase { raw: "src/../../lib/x.charmi", want: "../lib/x.charmi" },
+        AnchorCase { raw: "std/diff.charmi", want: "/opt/charmi/std/diff.charmi" },
+        AnchorCase { raw: "/abs/x.charmi", want: "/abs/x.charmi" },
+        AnchorCase { raw: "", want: "/home/me/app" },
+    ]
+    for c in cases {
+        out.clear()
+        anchored(alloc, ".", c.raw, &rules, &mut out)?
+        testing.expect_eq([]u8, c.want, out.as_slice())?
+    }
+}

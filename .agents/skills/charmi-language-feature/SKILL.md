@@ -35,7 +35,7 @@ The change (its pull request, and the design note when it has one) shows each of
    apply it) unless a fix makes no sense (a name, a doc comment, a length limit); then its `help` says exactly
    what to do (docs/tooling.md "Writing rules").  A style the feature wants is a lint, never docs only: charmc's
    built-in rules (`charmc/src/fmt/builtin.charmi`; groups `correctness`, `style`, `complexity` on by default,
-   `pedantic` and `restriction` opt-in; `charmc fmt --list`) get a `RULES` entry, a fixture in
+   `pedantic` and `restriction` opt-in; `charmi fmt --list`) get a `RULES` entry, a fixture in
    `tests/fmt_builtin/` and a row in docs/tooling.md "Built-in rules".
 4. **Compared with other languages.**  The design note (docs/design/) says how Rust, Swift, Zig, and F# or Ada
    where relevant, spell it, and why Charmi's spelling is at least as easy.

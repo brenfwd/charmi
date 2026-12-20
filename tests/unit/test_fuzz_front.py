@@ -1,5 +1,5 @@
 """The front-end fuzzer (tools/fuzz/front.py, docs/tooling.md): a seeded smoke campaign of 30 (quick tier) or 100 mutated inputs
-must pass every oracle (no crash, no internal error, no hang of `charmc check`, `fmt` idempotent and
+must pass every oracle (no crash, no internal error, no hang of `charmi check`, `fmt` idempotent and
 diagnostics-preserving, the language server alive), and the fuzzer's own parts are deterministic.
 
     ./x test tests.unit.test_fuzz_front   (CHARMC=path overrides the compiler)
@@ -61,7 +61,7 @@ class GeneratorTests(unittest.TestCase):
 
 class HangTests(unittest.TestCase):
     def test_a_server_that_never_answers_is_reported_as_a_hang(self):
-        # A fake `charmc lsp --stdio` that reads stdin and never replies: only the hang timeout ends the wait.
+        # A fake `charmi lsp --stdio` that reads stdin and never replies: only the hang timeout ends the wait.
         fake = tempfile.mkdtemp(prefix="fuzz-front-fake-")
         try:
             path = os.path.join(fake, "charmc")

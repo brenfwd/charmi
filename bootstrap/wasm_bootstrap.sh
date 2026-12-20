@@ -325,7 +325,7 @@ wasmtime) command -v wasmtime > /dev/null || die "--runtime wasmtime: no wasmtim
 *) die "--runtime takes interp or wasmtime" ;;
 esac
 if ! stage0; then
-    # The seed's commit can hold code for this host's target that the seed rejects (macOS-only charmc code is
+    # The seed's commit can hold code for this host's target that the seed rejects (macOS-only charmi code is
     # compiled only on a Mac): this tree, kept in the seed's language, is the fallback; refresh the seed.
     [ -z "$from_tree" ] || die "stage 0 failed (the seed under $runtime)"
     say "stage 0 of the seed's commit ${commit:-?} failed for $triple: compiling this tree instead (refresh the seed)"

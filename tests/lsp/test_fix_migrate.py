@@ -104,7 +104,7 @@ class FixMigrateTest(unittest.TestCase):
             return f.read()
 
     def run_charmc(self, *args: str, stdin: str = "") -> subprocess.CompletedProcess:
-        return subprocess.run([compiler.charmc_binary(), *args], cwd=self.root, input=stdin,
+        return subprocess.run([compiler.charmi_binary(), *args], cwd=self.root, input=stdin,
                               capture_output=True, text=True, timeout=600)
 
     def fix(self, rules: str) -> subprocess.CompletedProcess:

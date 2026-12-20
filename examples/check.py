@@ -16,7 +16,7 @@ Usage (from the repo root):  uv run python examples/check.py
   package with a `test.expected.txt` must print exactly that for `charmc
   test` run in its directory.
 * examples/protobuf (its README.md) is two packages: `demo` is checked like
-  examples/packages/*, and `charmc test` must pass in `runtime` and
+  examples/packages/*, and `charmi test` must pass in `runtime` and
   `demo` (PROTOBUF_TESTED); tests/unit/test_protobuf_example.py checks the
   comptime macro schema compilation and interop with Google's protobuf.
 * examples/orm (its README.md): `demo` is checked like examples/packages/*;
@@ -24,15 +24,15 @@ Usage (from the repo root):  uv run python examples/check.py
   libsqlite3); tests/unit/test_orm_example.py checks the statement macros'
   compile errors.
 * NETWORK_DEMOS (examples/dns, ...: std.wire / std.pipe protocol servers) are packages like those of
-  examples/packages/*, and `charmc test` must pass in each.
+  examples/packages/*, and `charmi test` must pass in each.
 * APPLICATIONS (examples/minecraft and its bots; examples/web_spa) are
   packages too large for every variant: each is built at -O0 only (no
   cross builds), run from its directory with its arguments (`--port 0`;
   `--bots 0`) and stdin /dev/null (so it stops at once), must exit 0 with
   nothing on stderr and print its first and last expected lines; and
-  `charmc test` in its directory must pass.
+  `charmi test` in its directory must pass.
 * An example with `test` blocks is also run
-  with `charmc test` at each of those builds: it must exit 0 and print
+  with `charmi test` at each of those builds: it must exit 0 and print
   exactly its `// expect-test-output:` block.
 * Every example and package is also cross-built for `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`:
   `--emit-llvm` (its `target triple`) and an executable linked by `zig cc
@@ -51,11 +51,11 @@ example with a token of ./ci.sh's job server when there is one
 (tests/jobserver.py); the report is printed in the same fixed order
 whatever the parallelism.
 
-Each example's builds share one front end: ``charmc build|test --variants
+Each example's builds share one front end: ``charmi build|test --variants
 "-O0;-O2;..." -o DIR`` checks the program once and generates it once per
 flag set, writing what each set's own compile prints and exits with
 (the variants are compared exactly as before); a built
-program runs in the directory ``charmc run`` would run it in.  Every compile
+program runs in the directory ``charmi run`` would run it in.  Every compile
 is one charmc process.
 """
 
@@ -166,11 +166,11 @@ def variant_results(cmd, target, cwd, tmp):
 
 
 def run_like_charmc_run(comp, exe, cwd, env=None):
-    """What ``charmc run`` prints and exits with, given its build
+    """What ``charmi run`` prints and exits with, given its build
     ``comp``: the compiler's diagnostics, then (if it built) the program
     run in ``cwd`` with ``run``'s exit status (128 + N for a signal),
     stdin /dev/null and the environment ``env`` (None: this process's)
-    the ``charmc run`` process would have passed on."""
+    the ``charmi run`` process would have passed on."""
     if comp.returncode != 0 or exe is None:
         return Outcome(comp.returncode if comp.returncode != 0 else 2, comp.stdout, comp.stderr)
     proc = subprocess.run([exe], cwd=cwd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
@@ -182,7 +182,7 @@ def run_like_charmc_run(comp, exe, cwd, env=None):
 
 
 def check_tests(path, text):
-    """`charmc test` of an example with `test` blocks: exit 0 and the
+    """`charmi test` of an example with `test` blocks: exit 0 and the
     `// expect-test-output:` block, at every variant."""
     want = expected_output(text, "// expect-test-output:")
     if want is None:
@@ -250,7 +250,7 @@ def make_stubs(tmp):
 
 
 def check_cross(target_args, cwd):
-    """`charmc build TARGET --target T --emit-llvm=..` for each cross
+    """`charmi build TARGET --target T --emit-llvm=..` for each cross
     target, linked by `zig cc`: the IR's triple and the executable's
     header; None, or what went wrong."""
     zig = shutil.which("zig")
@@ -397,7 +397,7 @@ def check_package(pkg_dir):
 
 
 def check_package_tests(pkg_dir):
-    """`charmc test` in a package with a `test.expected.txt` must exit 0 and
+    """`charmi test` in a package with a `test.expected.txt` must exit 0 and
     print exactly that (examples/packages/incremental)."""
     path = os.path.join(pkg_dir, "test.expected.txt")
     if not os.path.isfile(path):
@@ -464,7 +464,7 @@ def check_application(app):
 
 
 # examples/notes: the notes service and its client (README.md), two programs over the `api` package.  Each is built
-# with `--leak-check` and, where LLVM-libc is cached, `--static`; `charmc test` runs the store's tests.  Running them
+# with `--leak-check` and, where LLVM-libc is cached, `--static`; `charmi test` runs the store's tests.  Running them
 # against each other (mTLS over loopback) is tests/unit/test_notes_example.py.
 NOTES_PROGRAMS = ["notes/notesd", "notes/notes"]
 
@@ -487,17 +487,17 @@ def check_notes_program(pkg_dir):
     return None
 
 
-# examples/protobuf: packages whose `charmc test` must pass.
+# examples/protobuf: packages whose `charmi test` must pass.
 PROTOBUF_TESTED = ["protobuf/runtime", "protobuf/demo"]
 
 # The network demos on std.wire / std.pipe: packages checked like
-# examples/packages/* (their `main` runs a loopback session and prints it) whose `charmc test` must pass too.
+# examples/packages/* (their `main` runs a loopback session and prints it) whose `charmi test` must pass too.
 # raft_kv's `main` runs its deterministic simulation; tests/unit/test_raft_kv_example.py runs it as processes.
 NETWORK_DEMOS = ["dns", "http", "raft_kv", "websocket"]
 
 
 def check_tests_pass(job):
-    """`charmc test` in examples/REL must exit 0 with an "ok" result (job: (label, REL))."""
+    """`charmi test` in examples/REL must exit 0 with an "ok" result (job: (label, REL))."""
     pkg_dir = os.path.join(HERE, job[1])
     proc = subprocess.run(COMPILER + ["test"], cwd=pkg_dir, env=package_env(), capture_output=True, text=True,
                           timeout=TIMEOUT)
@@ -566,7 +566,7 @@ def main(argv=()):
     if which == "charmc":
         # charmc is the compiler: HEAD's charmc from the wasm route.
         import compiler as charmc_compiler
-        binary = os.environ.get("CHARMC") or charmc_compiler.charmc_binary()
+        binary = os.environ.get("CHARMC") or charmc_compiler.charmi_binary()
         if not os.path.isfile(binary):
             sys.exit(f"check.py: no charmc at {binary}; build it with `{charmc_compiler.build_command()}`")
         COMPILER = [binary]
@@ -620,13 +620,13 @@ def check_all(workers, only=None):
     jobs.append((os.path.join(HERE, "protobuf", "demo"), check_package))
     jobs.append((os.path.join(HERE, "orm", "demo"), check_package))
     for rel in PROTOBUF_TESTED:
-        jobs.append(((rel + " [charmc test]", rel), check_tests_pass))
+        jobs.append(((rel + " [charmi test]", rel), check_tests_pass))
     for rel in NETWORK_DEMOS:
         jobs.append((os.path.join(HERE, rel), check_package))
-        jobs.append(((rel + " [charmc test]", rel), check_tests_pass))
+        jobs.append(((rel + " [charmi test]", rel), check_tests_pass))
     for rel in NOTES_PROGRAMS:
         jobs.append((os.path.join(HERE, rel), check_notes_program))
-    jobs.append((("notes/notesd [charmc test]", "notes/notesd"), check_tests_pass))
+    jobs.append((("notes/notesd [charmi test]", "notes/notesd"), check_tests_pass))
     for app in APPLICATIONS:
         jobs.append((app, check_application))
     if only is not None:

@@ -3,7 +3,7 @@
 
 Catches the four high-frequency invariant slips BEFORE spending 3–10 minutes on `-O2` compiler builds and 12-way CI:
   1. Tracked files under `scratch/` (`git add -f scratch/...` leaks).
-  2. Formatting violations (`charmc fmt --check`) using an already-cached `charmc` binary (~6 s).
+  2. Formatting violations (`charmi fmt --check`) using an already-cached `charmc` binary (~6 s).
   3. Frozen Wasm seed compatibility (`$STAGE1 check charmc/src/main.charmi --stdlib std`) whenever `charmc/`
      or `std/` changed without refreshing `bootstrap/charmc.wasm.gz` and the current tree does not yet have a cached
      `wasm-head` build (~35 s instead of failing mid-CI).
@@ -203,7 +203,7 @@ class Lap:
 
 
 def run_fmt_check(cc: str, paths: list[str], root: str) -> bool:
-    """`charmc fmt --check PATHS`: True when it found a file to fix (its report is printed)."""
+    """`charmi fmt --check PATHS`: True when it found a file to fix (its report is printed)."""
     r = subprocess.run([cc, "fmt", "--check", *paths], cwd=root, capture_output=True, text=True)
     sys.stdout.write(r.stdout)
     sys.stderr.write(without_skipped_lines(r.stderr))

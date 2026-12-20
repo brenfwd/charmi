@@ -320,12 +320,12 @@ def shard_output(results: list[ShardResult], verbose: bool) -> str:
     return "\n".join(parts)
 
 
-REQUIRES_CHARMC_MARKER = "REQUIRES_CHARMC = True"
-REQUIRE_CHARMC_ENV = "CHARMI_REQUIRE_CHARMC"  # the gate sets it: a skip in a marked module fails the unit stage
+REQUIRES_CHARMC_MARKER = "REQUIRES_CHARMI = True"
+REQUIRE_CHARMC_ENV = "CHARMI_REQUIRE_CHARMI"  # the gate sets it: a skip in a marked module fails the unit stage
 
 
 def required_charmc_skips(results: list[ShardResult], unit_dir: str) -> list[str]:
-    """Modules of ``unit_dir`` that carry ``REQUIRES_CHARMC = True`` (their tests skip silently without a built
+    """Modules of ``unit_dir`` that carry ``REQUIRES_CHARMI = True`` (their tests skip silently without a built
     charmc) and skipped something in ``results``."""
     found = []
     for r in results:

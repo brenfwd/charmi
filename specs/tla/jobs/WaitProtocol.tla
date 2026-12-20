@@ -1,5 +1,5 @@
 ---------------------------- MODULE WaitProtocol ----------------------------
-(* The wait protocol of charmc2/src/jobs (core.charmi).  Threads run jobs  *)
+(* The wait protocol of compiler/src/jobs (core.charmi).  Threads run jobs  *)
 (* while they hold one of Budget running slots; a job's body is a sequence  *)
 (* of steps.  A waiter runs the job it waits for when that is queued, else  *)
 (* a queued job of that job's subtree, else reports a cycle when the chain  *)

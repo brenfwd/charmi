@@ -34,7 +34,7 @@ L0104 -- also a container that stores `env.allocator()`.  `main` returning
 `Err(e)` prints `error: ` and the error (as `{}` shows it, or the variant's `///` doc, else its name) on standard error
 and exits 1;
 `std.process.exit(code)` ends the process at once with another status.
-`charmc build --leak-check` (or `[build] leak_check = true` in
+`charmi build --leak-check` (or `[build] leak_check = true` in
 charmi.toml) makes the program fail at exit when allocations are still
 live.
 
@@ -47,8 +47,8 @@ counts, a double or foreign free counted in `alloc_stats().bad_frees` (and
 ignored), freed blocks overwritten with `0xdd`.  Use it in tests and CI:
 
 ```
-$ charmc run app.charmi                 # platform malloc
-$ charmc run --leak-check app.charmi    # correctness allocator
+$ charmi run app.charmi                 # platform malloc
+$ charmi run --leak-check app.charmi    # correctness allocator
 error: 1 allocations (40 bytes) still live at exit
 ```
 
@@ -56,7 +56,7 @@ error: 1 allocations (40 bytes) still live at exit
 `live_bytes` are exact whenever no other thread is allocating;
 `peak_bytes` is exact with any number of threads -- the largest live total
 the calls reached, kept by per-thread credit rather than a counter every
-call writes.  `charmc test`'s per-test leak check uses the same
+call writes.  `charmi test`'s per-test leak check uses the same
 counts.  `Allocator.realloc` moves a block of the platform allocator with
 C's `realloc` (the allocator's `remap_bytes`), so a growing `List`
 needs no copy of its own.
@@ -74,10 +74,10 @@ the same allowlist, and a file the program opens anywhere can still be
 opened after the seal (the report warns about such calls).
 `env.seal_audit()` logs instead of killing (`dmesg` / `journalctl -k`, or
 auditd, as type SECCOMP), for trying a seal first.  The policy is
-fixed at build time; `charmc build --seal-report` prints it:
+fixed at build time; `charmi build --seal-report` prints it:
 
 ```
-$ charmc build --seal-report app.charmi
+$ charmi build --seal-report app.charmi
 seal: x86_64-linux, env.seal() is reached
   allowed (23): brk clock_getres clock_gettime exit exit_group futex getpid getrandom ... tgkill write
   denied, among others: accept4 bind clone clone3 connect execve execveat fork kill listen mkdirat open ...

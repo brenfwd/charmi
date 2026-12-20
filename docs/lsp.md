@@ -1,8 +1,8 @@
 # Charmi language server
 
-`charmi lsp` (also `charmc lsp`) is the language server for Charmi: LSP 3.17 over stdio, part of the compiler
+`charmi lsp` (also `charmi lsp`) is the language server for Charmi: LSP 3.17 over stdio, part of the compiler
 (`charmc/src/lsp/`).  It runs the compiler's front end and checkers on the text in the editor, so its diagnostics are
-those of `charmc check`.  The VS Code extension in `editors/vscode/` starts it; `editors/vscode/README.md` covers
+those of `charmi check`.  The VS Code extension in `editors/vscode/` starts it; `editors/vscode/README.md` covers
 installing the extension and its settings.  `tests/lsp/` (run by `tests/run_lsp.py`) drives the server as a process.
 
 ## Running it
@@ -27,7 +27,7 @@ to stderr.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `diagnosticsDelayMs` | `200` | debounce: diagnostics are published this long after the last edit (clamped to 0-60000; negative, non-numeric and non-finite values are ignored; `debounceMs` is accepted as a second name) |
-| `target` | the host's triple | the triple documents are checked for, as `charmc check --target`: `target.os`, `target.arch`, `match` and `comptime if` on them follow it (`aarch64-apple-darwin` checks the macOS branches); an empty or over-long value is ignored |
+| `target` | the host's triple | the triple documents are checked for, as `charmi check --target`: `target.os`, `target.arch`, `match` and `comptime if` on them follow it (`aarch64-apple-darwin` checks the macOS branches); an empty or over-long value is ignored |
 | `maxReferenceFiles` | `32` | the most other package files one `textDocument/references` request analyzes (a non-negative integer; other values are ignored); past it the answer is partial and the server logs a warning |
 | `fmtPlugins` | `true` | `false` publishes none of the findings of the package's fmt plugins (`docs/tooling.md`, "fmt plugins") |
 
@@ -76,7 +76,7 @@ Bad input never stops the server or desynchronizes the stream:
 
 Every document is analyzed within its package: the `charmi.toml` above it gives the source roots its imports resolve
 in, and a module that is not the package's entry module is checked as a library module (its `main` is not the
-program's).  The stages are those of `charmc check`: lexer, parser, resolve, sema, then, when sema succeeded, lowering,
+program's).  The stages are those of `charmi check`: lexer, parser, resolve, sema, then, when sema succeeded, lowering,
 linearity, borrow, range analysis and the recursion check (P0201).  The stack bound P0202 needs code generation and is
 not published.  `test` blocks are checked, so diagnostics inside test bodies are published.  Diagnostics are debounced
 (`diagnosticsDelayMs`) and limited to 50 errors like the command line.
@@ -92,7 +92,7 @@ For the editor features, resolve and sema run after a syntax error too, on the p
 are not published (they would be cascades).  A compiler fault inside a stage becomes an `I0001` diagnostic plus a log
 entry (a stack overflow in the compiler `I0102`), never a dead server.
 
-`@embed_file` reads files from disk, never from the open-document overlay, so the editor shows what `charmc check`
+`@embed_file` reads files from disk, never from the open-document overlay, so the editor shows what `charmi check`
 reports after a save; a FIFO, directory, unreadable or oversized file is a C0201 and neither blocks nor crashes the
 server, and an `untitled:` document (no directory) has none to resolve against.
 
@@ -282,4 +282,4 @@ are grouped by area: `test_protocol.py` (framing, cancellation, shutdown), `test
 `test_features.py` (diagnostics and the editor features end to end), `test_packages.py` (packages, embedded files),
 `test_formatting.py`, `test_code_actions*.py`, `test_staged.py`, and one file per language area (`test_macros.py`,
 `test_comptime.py`, `test_simd.py`, `test_targets.py`, ...).  `test_units.py` also checks that the published
-diagnostics equal `charmc check`'s for the test corpus.
+diagnostics equal `charmi check`'s for the test corpus.

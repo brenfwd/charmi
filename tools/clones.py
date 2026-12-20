@@ -1,6 +1,6 @@
-"""Duplicated code in the new compiler's sources: `./x next lint` fails on any finding (no baseline, no allowlist).
+"""Duplicated code in the new compiler's sources: `./x lint` fails on any finding (no baseline, no allowlist).
 
-Run: `python3 tools/clones.py [DIR]` (default charmc2/src).  Output, one finding a line, grouped by file pair:
+Run: `python3 tools/clones.py [DIR]` (default compiler/src).  Output, one finding a line, grouped by file pair:
 
     FILE:A-B ~ FILE:C-D (KIND, TOKENS)
 
@@ -46,7 +46,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import charmi_tokens as ct  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_DIR = os.path.join(ROOT, "charmc2", "src")
+DEFAULT_DIR = os.path.join(ROOT, "compiler", "src")
 
 MIN_TOKENS = 60  # counted tokens of an exact or renamed clone (row lines do not count)
 SEED_TOKENS = 12  # tokens hashed at each line start to find candidate pairs
@@ -425,7 +425,7 @@ def report(findings: list[Finding]) -> str:
 
 
 def main(argv: list[str]) -> int:
-    """`[DIR] [--in PREFIX]...`: check DIR (default charmc2/src); with `--in`, print only the findings that touch a
+    """`[DIR] [--in PREFIX]...`: check DIR (default compiler/src); with `--in`, print only the findings that touch a
     path under one of the prefixes (relative to DIR), and fail only on those."""
     root, prefixes = parse_args(argv, DEFAULT_DIR)
     findings = [f for f in find(root) if touches(f, prefixes)]

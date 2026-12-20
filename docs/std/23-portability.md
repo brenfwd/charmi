@@ -32,9 +32,9 @@ Linux, link through `zig cc` (the link's `$CC`); a Linux target is always static
 sysroot:
 
 ```sh
-CC="zig cc -target aarch64-macos" charmc build app.charmi --target aarch64-apple-darwin
-charmc build app.charmi --target aarch64-linux   # static (LLVM-libc), see 24-static-builds.md
-charmc test std --target aarch64-apple-darwin --no-run   # build std's tests for macOS, run nothing
+CC="zig cc -target aarch64-macos" charmi build app.charmi --target aarch64-apple-darwin
+charmi build app.charmi --target aarch64-linux   # static (LLVM-libc), see 24-static-builds.md
+charmi test std --target aarch64-apple-darwin --no-run   # build std's tests for macOS, run nothing
 ```
 
 macOS builds are checked at the IR, object and link level and against the SDK's headers;

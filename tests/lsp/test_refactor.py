@@ -70,7 +70,7 @@ class RefactorTest(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def run_charmc(self, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
-        return subprocess.run([compiler.charmc_binary(), "code", *args], cwd=self.tmp, capture_output=True, text=True,
+        return subprocess.run([compiler.charmi_binary(), "code", *args], cwd=self.tmp, capture_output=True, text=True,
                               timeout=600, input=stdin)
 
     def apply(self, *lines: str) -> subprocess.CompletedProcess:
@@ -333,7 +333,7 @@ class RefactorTest(unittest.TestCase):
         with open(os.path.join(self.tmp, "src/letters.charmi"), "w", encoding="utf-8") as f:
             f.write("import std.ascii\n\npub fn first(b: u8) bool { ascii.is_alpha(b) }\n")
         env = {k: v for k, v in os.environ.items() if k != "CHARMI_STDLIB"}
-        r = subprocess.run([compiler.charmc_binary(), "code", "rename", "--dry-run", "std.ascii.is_alpha", "is_letter",
+        r = subprocess.run([compiler.charmi_binary(), "code", "rename", "--dry-run", "std.ascii.is_alpha", "is_letter",
                             "src", "std/ascii.charmi"], cwd=self.tmp, env=env, capture_output=True, text=True,
                            timeout=600)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -533,7 +533,7 @@ class RefactorTest(unittest.TestCase):
         env = dict(os.environ, XDG_CACHE_HOME=cache)
         env.pop("CHARMI_NO_CACHE", None)
         env.pop("CHARMI_CACHE_ONLY", None)
-        r = subprocess.run([compiler.charmc_binary(), "code", "move", "--dry-run", "util.Point", "src/shapes.charmi"],
+        r = subprocess.run([compiler.charmi_binary(), "code", "move", "--dry-run", "util.Point", "src/shapes.charmi"],
                            cwd=self.tmp, capture_output=True, text=True, timeout=600, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         stored = [d for d, _, names in os.walk(cache) if names and os.sep + "gen" in d]

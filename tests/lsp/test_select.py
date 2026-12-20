@@ -1,7 +1,7 @@
 """The language server and the `select` statement: `select` and `biased` are `keyword`
 semantic tokens (contextual: a variable named `select` is not), hover on a receive arm's binding shows the
 channel's element type, definition on its use goes to the binding, and a missing `closed()` arm is the T0807
-`charmc check` reports."""
+`charmi check` reports."""
 
 from __future__ import annotations
 

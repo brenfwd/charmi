@@ -32,7 +32,7 @@ def source(n: int, fixed: bool = False) -> str:
 
 
 def charmi(*args: str, cwd: str, stdin: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run([compiler.charmc_binary(), *args], cwd=cwd, capture_output=True, text=True, timeout=300,
+    return subprocess.run([compiler.charmi_binary(), *args], cwd=cwd, capture_output=True, text=True, timeout=300,
                           input=stdin)
 
 

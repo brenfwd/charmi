@@ -1,7 +1,7 @@
-// VS Code client for the Charmi language server (`charmc lsp`).
+// VS Code client for the Charmi language server (`charmi lsp`).
 //
 // The server speaks LSP over stdio. It is launched from the `charmi.server.*`
-// settings (see src/config.ts); by default `charmc lsp` (charmc on PATH, else
+// settings (see src/config.ts); by default `charmi lsp` (charmc on PATH, else
 // ~/.local/bin, else the newest build in the charmi checkout), else the
 // bundled charmc.wasm under VS Code's own Node (dist/server).
 // `charmi.trace.server` is read by vscode-languageclient itself (the client id is "charmi").

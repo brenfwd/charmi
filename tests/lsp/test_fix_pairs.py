@@ -1,7 +1,7 @@
 """Before/after pairs through `charmi code fix`: a linear struct holding a
 `Map` of linear values gets its `deinit` generated (drained) and its `defer` added in one fix, a
 value live at an early `?` return, at a `break` and in a loop body gets `defer`; the fixed file
-then passes `charmc check`."""
+then passes `charmi check`."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ pub fn main() void {}
 
 
 def run(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run([compiler.charmc_binary(), *args], capture_output=True, text=True, timeout=300)
+    return subprocess.run([compiler.charmi_binary(), *args], capture_output=True, text=True, timeout=300)
 
 
 class FixPairsTest(unittest.TestCase):

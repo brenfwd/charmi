@@ -1,0 +1,350 @@
+// driver.build.build_test: `execute`: the commands on a file of the real file system.
+//
+// Exports: nothing; the module is its tests.
+
+import driver.build.build.Task
+import driver.build.build.execute
+import driver.build.build_kit_test.PROGRAM
+import driver.build.build_kit_test.check_status
+import driver.build.build_kit_test.require_std_libc
+import driver.build.build_kit_test.write_file_at
+import driver.build.pkg.prepare_package
+import driver.build.toolchain.find_libc
+import project.settings.NO_OVERRIDES
+import std.fs.TempDir
+import std.heap
+import std.mem
+import std.process.Command
+import std.process.ExitStatus
+import std.testing
+
+const WRONG: []u8 = "pub fn main() i32 {\n    \"text\"\n}\n"
+
+fn check_at(env: &Env, file: []u8) u8 {
+    execute(env, &Task { mode: .Check, file, output: None, args: &[], no_cache: Some(true) })
+}
+
+test "execute: check reports an error with status 1 and a clean file with 0" (
+    env: &Env,
+    dir: TempDir,
+) {
+    testing.expect_eq(0u8, check_status(env, &dir, "good.charmi", PROGRAM)?)?
+    testing.expect_eq(1u8, check_status(env, &dir, "bad.charmi", WRONG)?)?
+}
+
+// A syntax error in one file stops the run: the type error of the other is not reported.
+test "execute: check stops after a syntax error: status 1, the other file is not checked" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let main = write_file_at(
+        env,
+        &dir,
+        "main.charmi",
+        "import other.f\n\npub fn main() i32 {\n    \"text\"\n}\n",
+    )?
+    defer main.deinit()
+    let other = write_file_at(
+        env,
+        &dir,
+        "other.charmi",
+        "pub fn f(t: i32) void {\n    let x = dyn &Sized(&t)\n}\n",
+    )?
+    defer other.deinit()
+    testing.expect_eq(1u8, check_at(env, main.as_slice()))?
+}
+
+test "execute: build writes the executable named by -o, and run returns the program's status" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    libc.deinit()
+    let source = dir.join(alloc, "five.charmi")?
+    defer source.deinit()
+    let out = dir.join(alloc, "five-out")?
+    defer out.deinit()
+    env.fs().write_file(source.as_slice(), PROGRAM)?
+    let built = Task {
+        mode: .Build,
+        file: source.as_slice(),
+        output: Some(out.as_slice()),
+        args: &[],
+        no_cache: Some(true)
+    }
+    testing.expect(execute(env, &built) == 0)?
+    let status = env.spawner().status(alloc, &Command.init(&[out.as_slice()]))?
+    testing.expect(status == ExitStatus.Exited(5))?
+    testing.expect(
+        execute(
+            env,
+            &Task {
+                mode: .Run,
+                file: source.as_slice(),
+                output: None,
+                args: &[],
+                no_cache: Some(true)
+            },
+        ) ==
+            5,
+    )?
+}
+
+// A test file whose expectations return a linear `TestError`: `?` widens it into the test's
+// inferred set, and the test entry consumes the outcome (the analyses accept both).
+const LINEAR_TESTS: []u8 =
+    "import std.testing\n\ntest \"expect\" {\n    testing.expect(true)?\n}\n\ntest \"expect_eq\" {\n    testing.expect_eq(i32, 3, 3)?\n}\n"
+
+fn build_test_table(
+    env: &Env,
+    dir: &TempDir,
+    src_name: []u8,
+    out_name: []u8,
+    cache_dir: ?[]u8,
+) !List(u8) {
+    require_std_libc(env)?
+    let alloc = env.allocator()
+    let source = write_file_at(env, dir, src_name, LINEAR_TESTS)?
+    defer source.deinit()
+    let out = dir.join(alloc, out_name)?
+    defer out.deinit()
+    let built = Task {
+        mode: .Test,
+        file: source.as_slice(),
+        output: Some(out.as_slice()),
+        args: &[],
+        cache_dir,
+        no_cache: Some(cache_dir is None),
+    }
+    testing.expect_eq(0u8, execute(env, &built))?
+    var table_name = List(u8).init(alloc)
+    defer table_name.deinit()
+    table_name.extend_from_slice(out_name)?
+    table_name.extend_from_slice(".tests")?
+    dir.join(alloc, table_name.as_slice())
+}
+
+test "execute: charmi test builds a file whose expectations widen a linear error with ?" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let table = build_test_table(env, &dir, "linear_tests.charmi", "linear-tests-out", None)?
+    defer table.deinit()
+    let names = env.fs().read_file(env.allocator(), table.as_slice())?
+    defer names.deinit()
+    testing.expect(mem.index_of_slice(u8, names.as_slice(), "expect_eq") is Some(_))?
+}
+
+// An import that finds no module is reported as that error, never as an internal stop of the
+// lowering that follows it (a missing or wrong `CHARMI_STDLIB` is this case for `std`).
+// A second test build under a warm cache still writes the table the test run reads.
+test "execute: charmi test builds a table under a warm cache" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    let cache = dir.join(alloc, "cache")?
+    defer cache.deinit()
+    let table = build_test_table(
+        env,
+        &dir,
+        "warm_tests.charmi",
+        "warm-tests-out",
+        Some(cache.as_slice()),
+    )?
+    defer table.deinit()
+    env.fs().remove_file(table.as_slice())?
+    let source = dir.join(alloc, "warm_tests.charmi")?
+    defer source.deinit()
+    let out = dir.join(alloc, "warm-tests-out")?
+    defer out.deinit()
+    let built = Task {
+        mode: .Test,
+        file: source.as_slice(),
+        output: Some(out.as_slice()),
+        args: &[],
+        cache_dir: Some(cache.as_slice()),
+        no_cache: Some(false),
+    }
+    testing.expect_eq(0u8, execute(env, &built))?
+    testing.expect_eq(0u8, execute(env, &built))?
+    testing.expect(env.fs().exists(table.as_slice()))?
+}
+
+test "execute: charmi test reports a module not found as status 1, not a stop" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    let source = dir.join(alloc, "lost_import.charmi")?
+    defer source.deinit()
+    env.fs().write_file(source.as_slice(), "import nowhere.mod\ntest \"t\" {\n    let x = 1\n}\n")?
+    let task = Task {
+        mode: .Test,
+        file: source.as_slice(),
+        output: None,
+        args: &[],
+        no_cache: Some(true)
+    }
+    testing.expect_eq(1u8, execute(env, &task))?
+}
+
+test "execute: charmi test names a missing path (status 1) and a directory with no file of its own (2)" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    let missing = dir.join(alloc, "nothing.charmi")?
+    defer missing.deinit()
+    let task = Task {
+        mode: .Test,
+        file: missing.as_slice(),
+        output: None,
+        args: &[],
+        no_cache: Some(true)
+    }
+    testing.expect_eq(1u8, execute(env, &task))?
+    let inner = dir.join(alloc, "inner")?
+    defer inner.deinit()
+    env.fs().create_dir(inner.as_slice())?
+    let task = Task {
+        mode: .Test,
+        file: dir.path(),
+        output: None,
+        args: &[],
+        no_cache: Some(true)
+    }
+    testing.expect_eq(2u8, execute(env, &task))?
+}
+
+fn write_files(env: &Env, dir: &TempDir, files: []([]u8, []u8)) !void {
+    for (rel, text) in files {
+        let p = write_file_at(env, dir, rel, text)?
+        p.deinit()
+    }
+}
+
+test "execute: package directory check, build and test resolve charmi.toml, roots, main and path deps" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    let fs = env.fs()
+    let app = dir.join(alloc, "app")?
+    defer app.deinit()
+    let dep = dir.join(alloc, "dep")?
+    defer dep.deinit()
+    for sub in ["app/src/app", "app/gen", "app/tests", "dep/src"] {
+        let sub_dir = dir.join(alloc, sub)?
+        defer sub_dir.deinit()
+        fs.create_dir_all(sub_dir.as_slice())?
+    }
+
+    write_files(env, &dir, &[
+        ("dep/charmi.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n"),
+        ("dep/src/val.charmi", "pub fn base() i32 {\n    10\n}\n"),
+        (
+            "app/charmi.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nmain = \"app.cli\"\n\n[source]\nroots = [\"src\", \"gen\"]\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        ),
+        (
+            "app/src/app/cli.charmi",
+            "import dep.val\nimport extra\n\npub fn main() i32 {\n    val.base() + extra.bump()\n}\n",
+        ),
+        ("app/gen/extra.charmi", "pub fn bump() i32 {\n    7\n}\n"),
+    ])?
+    let bad = dir.join(alloc, "bad")?
+    defer bad.deinit()
+    fs.create_dir_all(bad.as_slice())?
+    let bad_toml = dir.join(alloc, "bad/charmi.toml")?
+    defer bad_toml.deinit()
+    fs.write_file(bad_toml.as_slice(), "[package]\nunknown_key = 1\n")?
+
+    testing.expect_eq(
+        0u8,
+        execute(
+            env,
+            &Task {
+                mode: .Check,
+                file: app.as_slice(),
+                output: None,
+                args: &[],
+                no_cache: Some(true),
+            },
+        ),
+    )?
+    testing.expect_eq(
+        1u8,
+        execute(
+            env,
+            &Task {
+                mode: .Check,
+                file: bad.as_slice(),
+                output: None,
+                args: &[],
+                no_cache: Some(true),
+            },
+        ),
+    )?
+    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    libc.deinit()
+    let exe = dir.join(alloc, "app-bin")?
+    defer exe.deinit()
+    testing.expect_eq(
+        0u8,
+        execute(
+            env,
+            &Task {
+                mode: .Build,
+                file: app.as_slice(),
+                output: Some(exe.as_slice()),
+                args: &[],
+                no_cache: Some(true),
+            },
+        ),
+    )?
+    let out = env.spawner().output(alloc, &Command.init(&[exe.as_slice()]))?
+    defer out.deinit()
+    testing.expect(out.status == ExitStatus.Exited(17))?
+}
+
+test "execute: toolchain dependencies resolve from pkg/ beside --stdlib" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    let fs = env.fs()
+    for sub in ["pkg/web/src", "app/src"] {
+        let sub_dir = dir.join(alloc, sub)?
+        defer sub_dir.deinit()
+        fs.create_dir_all(sub_dir.as_slice())?
+    }
+    let std_dir = dir.join(alloc, "std")?
+    defer std_dir.deinit()
+    fs.create_dir_all(std_dir.as_slice())?
+    write_files(env, &dir, &[
+        ("pkg/web/charmi.toml", "[package]\nname = \"web\"\nversion = \"0.1.0\"\n"),
+        (
+            "app/charmi.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nweb = \"toolchain\"\n",
+        ),
+    ])?
+    let app = dir.join(alloc, "app")?
+    defer app.deinit()
+    var arena = heap.Arena.init(alloc)?
+    defer arena.deinit()
+    let overrides = NO_OVERRIDES
+    let prep = prepare_package(
+        env,
+        arena.allocator(),
+        app.as_slice(),
+        false,
+        Some(std_dir.as_slice()),
+        &overrides,
+        0,
+        alloc,
+    )?
+        ?? return Err(testing.fail("expected Some"))
+    defer prep.deinit()
+    let inputs = prep.inputs()
+    testing.expect_eq(4usize, inputs.packages.len)?
+    let p0 = inputs.packages.get(0) ?? return Err(testing.fail("no pkg 0"))
+    let p1 = inputs.packages.get(1) ?? return Err(testing.fail("no pkg 1"))
+    testing.expect_eq([]u8, "app", p0.name)?
+    testing.expect_eq([]u8, "web", p1.name)?
+}

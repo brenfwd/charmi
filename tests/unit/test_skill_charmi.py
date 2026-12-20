@@ -20,7 +20,7 @@ to stderr, without the location) must appear on the page with its code, and ever
 such a repro.  A repro's first line is `// expect CODE` (or `// run: exit N`); a second line `// quote: TEXT`
 quotes only the start of a message whose end names a path on this machine.
 
-The compiler is build/next/charmc (`./x next build`), else `charmi` on PATH; std is
+The compiler is build/bin/charmi (`./x build`), else `charmi` on PATH; std is
 this tree's.  After editing a program, refresh its console block with
 ``uv run python -m tests.unit.test_skill_charmi --update`` and read the diff.  `SkillShape` needs no compiler and
 runs in `./x lint`.
@@ -254,7 +254,7 @@ def walk(page: str, box: Sandbox, program, console) -> None:
             console(b, b.attrs.get("cwd", last_pkg))
 
 
-@unittest.skipUnless(compiler(), "no compiler: `./x next build`, or install `charmi`")
+@unittest.skipUnless(compiler(), "no compiler: `./x build`, or install `charmi`")
 class SkillPrograms(unittest.TestCase):
     def test_every_block(self):
         """The pages share one sandbox, in order (SKILL.md first), so a reference may use SKILL.md's package."""

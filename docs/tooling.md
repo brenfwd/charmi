@@ -2,7 +2,7 @@
 
 ## fmt plugins
 
-A project adds its own checks and rewrites to `charmc fmt` with plugins: Charmi modules that list rules, in the
+A project adds its own checks and rewrites to `charmi fmt` with plugins: Charmi modules that list rules, in the
 manner of clang-tidy matchers, clippy lints and semgrep's `fix`.
 
 ### A plugin
@@ -38,20 +38,20 @@ A rule (`std.syntax.Rule`) is:
 |---|---|
 | `name` | its name in findings, `[lints]` and `// fmt-allow:`; kebab-case (`a-z`, `0-9`, `-`) |
 | `on` | the matcher (`std.syntax.Match`, below) |
-| `action` | `.Lint` (a warning), `.Forbid` (an error: `charmc fmt` exits 1, with or without `--check`), `.Rewrite` (the match is replaced) |
+| `action` | `.Lint` (a warning), `.Forbid` (an error: `charmi fmt` exits 1, with or without `--check`), `.Rewrite` (the match is replaced) |
 | `message`, `help` | what the finding says, and how to fix it (`help` is optional) |
 | `rewrite` | for `.Rewrite`: the replacement; `$0` the matched code, `$1`..`$9` the arguments, `$args` all of them, `$recv` the method's receiver (a field read's base for `.Field`), `$name` / `$..name` a hole of a `.Code` pattern or a `.Bind`, `$$` a `$`; `;` a line break at the match's indentation (a statement that is only an empty run is left out); a receiver or argument followed by `.` is parenthesized when it needs it (`f(a + b, 1)` with `$1.g($2)` gives `(a + b).g(1)`) |
 | `args` | optional: match a call only with this many arguments (with `.Call`, `.Method`, `.MethodOn`, or an `.All` holding one) |
 | `skip_tests` | optional: match nothing inside `test` blocks |
-| `examples` | optional: `&[("before", "after")]`, whole programs; `charmc fmt --examples` lists them (`RULE`, `BEFORE`, `AFTER`, tab-separated, escaped) and the rule harness checks each (below) |
+| `examples` | optional: `&[("before", "after")]`, whole programs; `charmi fmt --examples` lists them (`RULE`, `BEFORE`, `AFTER`, tab-separated, escaped) and the rule harness checks each (below) |
 
 The matchers (`on:`); a path is written in full, a type in full or by its last segment (`"Option"`, `"List"`):
 
 | Matcher | Matches |
 |---|---|
-| `.Call("std.heap.page")` | a call of that function (`heap.page()` after `import std.heap`; not when a parameter or local named `heap` hides the import); under `charmc check`, sema's callee: a method too (`.Call("util.Thing.go")` matches `t.go()`) |
+| `.Call("std.heap.page")` | a call of that function (`heap.page()` after `import std.heap`; not when a parameter or local named `heap` hides the import); under `charmi check`, sema's callee: a method too (`.Call("util.Thing.go")` matches `t.go()`) |
 | `.Method("unwrap")` | a method call by name on any receiver (not a module function) |
-| `.MethodOn("Option", "unwrap")` | a method call on a receiver of that type: under `charmc check` any receiver (sema's type); in `charmc fmt` one the file declares of that type: a parameter or `let`/`var` with a type (`x: ?i32`, `l: List(u8)`), `let x = Some(..)` / `P { .. }`, `self.field` of the enclosing struct |
+| `.MethodOn("Option", "unwrap")` | a method call on a receiver of that type: under `charmi check` any receiver (sema's type); in `charmi fmt` one the file declares of that type: a parameter or `let`/`var` with a type (`x: ?i32`, `l: List(u8)`), `let x = Some(..)` / `P { .. }`, `self.field` of the enclosing struct |
 | `.Literal(.Str)` | a literal of the kind (`.Int`, `.Float`, `.Str`, `.Char`, `.Bool`, `.Null`) |
 | `.Import("std.process")` | an import of the module or of something in it |
 | `.StructLit("Point")` | a struct literal of the type |
@@ -99,10 +99,10 @@ Except for `where` and `fix` (below), the rules are read as constant data, not r
 an integer, a bool, an enum
 shorthand) written in the `Rule { ... }` itself, so a plugin cannot do I/O and its result depends only on the
 source.  A `const`, a helper function or `++` is not followed (each is an error naming the field): repeat the
-text.  A plugin is ordinary Charmi that imports `std.syntax.Rule`: `charmc check lint/rules.charmi`
+text.  A plugin is ordinary Charmi that imports `std.syntax.Rule`: `charmi check lint/rules.charmi`
 type-checks it, and the editor completes `Rule` and its fields.
 
-`charmc fmt` matches one file at a time, without running the type checker (`charmc check` adds sema's types,
+`charmi fmt` matches one file at a time, without running the type checker (`charmi check` adds sema's types,
 below): `.Call` sees through the file's imports
 (`import std.heap as h` then `h.page()`, or `import std.heap.page` then `page()`) and its local bindings (a
 parameter `heap` makes `heap.page()` a method call), and a name that is not imported matches only when written in
@@ -151,14 +151,14 @@ pub const rules = [
 
 The matchers still choose the candidates; the code runs only on their matches.  `where` and `fix` are a function
 of the plugin (with `fn (n: &Node) bool` / `fn (n: &Node, out: &mut Text) void`) or a closure; the rest of the rule
-stays constant data.  A plugin with code is built into a program (`charmc build`, cached under
+stays constant data.  A plugin with code is built into a program (`charmi build`, cached under
 `~/.cache/charmi/fmt-plugin/` by the plugin's text, the `.charmi` files next to it (its own modules), the standard
 library's files and charmc's version, so only the first run after a change pays for the build), which charmc starts
 once per run and asks about each match over a pipe.  When every rule with code is `allow`ed in `[lints]`, nothing
 is built.  The code may import std and the plugin's own modules (`import helpers` next to the plugin), loop and
 allocate, but it sees only the match: no file system is promised to it.  When the code crashes, or does not answer
 within 10 s (`CHARMI_FMT_PLUGIN_TIMEOUT=SECONDS`, 0 for no limit), the finding is an error naming the rule and
-the match (`charmc fmt` exits 1), the program's own message is printed above it, and the rules with code are
+the match (`charmi fmt` exits 1), the program's own message is printed above it, and the rules with code are
 skipped for the rest of the run, in every file; a note at the end names them and the later files they were skipped
 in.  A `fix` replaces the match with what it writes, so a `fix` that
 writes nothing deletes it: leave out the matches it cannot fix with `where`.  A plugin whose code does not compile is
@@ -176,7 +176,7 @@ plugins = ["lint/rules.charmi"]   # relative to charmi.toml
 no-exit = "forbid"                     # "allow" (off), "lint" or "forbid": overrides the rule's action
 ```
 
-`charmc fmt` (and `--check`) inside the package runs the rules on every file before formatting it: findings go to
+`charmi fmt` (and `--check`) inside the package runs the rules on every file before formatting it: findings go to
 stderr as `path:LINE:COL: warning[NAME]: message` (`error[...]` for a forbidden match, `note[...]` with the
 replacement for a rewrite), sorted by position; rewrites are applied and then formatted with the rest, so
 `--check` shows them in the file's diff.  A method call is reported at its name (`x.unwrap()` at `unwrap`).
@@ -184,12 +184,12 @@ A rewrite whose result does not parse is an error naming the rule and leaves the
 overlap (`f(f(1))`), the outer one is applied and the inner one is reported "run again".  A file with
 `// fmt: ignore-file` is left to itself by the plugins too.  Mistakes in `[fmt]` name their line,
 `charmi.toml:7: error: ...`, and a misspelt rule name gets a "did you mean".  `[lints]` also takes clippy's
-`"warn"` (`"lint"`) and `"deny"` (`"forbid"`).  While writing a plugin, `charmc fmt --rule FILE --check` shows its
+`"warn"` (`"lint"`) and `"deny"` (`"forbid"`).  While writing a plugin, `charmi fmt --rule FILE --check` shows its
 findings alone, without the formatter's diffs.
 
 ### In every command
 
-`charmc check` (and `check --tests`), `build`, `run` and `test` (and so `package`, which builds) run the package's
+`charmi check` (and `check --tests`), `build`, `run` and `test` (and so `package`, which builds) run the package's
 built-in rules and its `.Lint` and `.Forbid` plugin rules, once the code checks without errors, at the levels of
 `[lints]` (below: "Lint levels"); a `forbid` finding fails the command and the findings are the same in each.  The pass
 sees the type checker's answers, with the
@@ -208,11 +208,11 @@ warning[X0102]: is_some on an option
 ```
 
 a `.Lint` is warning X0102, a `.Forbid` error X0101 (exit 1); `[fmt.rules]` and `// fmt-allow:` apply as in `charmc
-fmt`.  `.Rewrite` rules are left to `charmc fmt` and `charmi code fix` (below).  Every file of the package is checked
+fmt`.  `.Rewrite` rules are left to `charmi fmt` and `charmi code fix` (below).  Every file of the package is checked
 (not the standard library
 or dependencies).  Where sema has no answer for an expression (an intrinsic, code it rewrote, a type with no declaration
 such as a
-slice), the `charmc fmt` rules above apply.  Tools read the same findings from `fmt.plugins.findings` (the language
+slice), the `charmi fmt` rules above apply.  Tools read the same findings from `fmt.plugins.findings` (the language
 server).
 
 ### In `charmi code fix`: typed rewrites, verified, to a fixed point
@@ -242,7 +242,7 @@ named and the run stops.  A rewrite that would drop a comment inside its match i
 | `--rule FILE` | that plugin alone (`builtin:NAME` a built-in rule, `builtin:option-chain` T0909's `x?.f` -> `(x?).f`); the compiler's own fixes are skipped |
 | `--progress` | a line on standard error as each analysis and file starts (the default when standard error is a terminal) |
 | `-e 'PATTERN => REPLACEMENT'` | a one-off rewrite without a rule file, a `.Code` pattern and its template (fmt plugins, above): `charmi code fix -e '($xs: List(_)).size() => $xs.len()'`; typed holes use sema's types; repeatable; alone (beside `--rule`'s plugins), no compiler fixes |
-| `--typed` | a program that does not type-check stops the run (exit 1); else it is matched file by file, as `charmc fmt` does, with a note, and a rewrite may add no error to it |
+| `--typed` | a program that does not type-check stops the run (exit 1); else it is matched file by file, as `charmi fmt` does, with a note, and a rewrite may add no error to it |
 | `--dry-run` (`--full`), `--check` | print the unified diff (its first 12 KiB; `--full`: all) instead of writing, for every mode (a package or workspace, `--rule`, `builtin:` rules, `-e`, compiler fixes; exit 0); `--check` is the same and exits 1 when something is pending |
 | `-v`, `--verbose` | also list the files without fixes (by default only files with fixes get an `applied N fixes to PATH` line, then one `charmi code fix: ...` summary line per kind: rewrites by rule, compiler fixes) |
 | `--verify=parse` | each file alone, its passes only parsed, files in parallel on the native workers |
@@ -357,12 +357,12 @@ silently silence nothing; `--rule FILE` does not warn, since the package's other
 
 ### In the editor
 
-The language server (`charmc lsp`) runs the package's plugins on each open file when it publishes the file's
+The language server (`charmi lsp`) runs the package's plugins on each open file when it publishes the file's
 diagnostics: every lint, forbid and rewrite finding is a diagnostic with source `charmi-fmt` and the rule's name as
 its code, an error for a forbidden match, a warning for a lint and an information for a rewrite (after
-`[lints]`), shown from where `charmc fmt` reports it to the end of the match on that line.  Its quick fixes:
+`[lints]`), shown from where `charmi fmt` reports it to the end of the match on that line.  Its quick fixes:
 
-* *Apply fmt rule `NAME`* (a rewrite rule, preferred): the match replaced by the rule's `rewrite`, as `charmc fmt`
+* *Apply fmt rule `NAME`* (a rewrite rule, preferred): the match replaced by the rule's `rewrite`, as `charmi fmt`
   would write it (before formatting);
 * *Allow `NAME` on this line (// fmt-allow)*: `// fmt-allow: NAME` on a new line above the finding's line with
   its indentation, or `NAME,` added to the `// fmt-allow:` comment already alone on that line.
@@ -370,7 +370,7 @@ its code, an error for a forbidden match, a warning for a lint and an informatio
 The findings of a text are cached in the build cache (`$XDG_CACHE_HOME/charmi/fmt/`, `charmi cache stats` and
 `clean` count it; `CHARMI_NO_CACHE` turns it off), keyed by the text, the loaded rules (the plugins and
 `[lints]`) and the compiler, so reopening or reanalyzing a text does not match the rules again.  A mistake in
-`[fmt]` or a plugin goes to the server's log (in VS Code, the *Charmi Language Server* output) as `charmc fmt`
+`[fmt]` or a plugin goes to the server's log (in VS Code, the *Charmi Language Server* output) as `charmi fmt`
 prints it; the rules that loaded still run.  The program of rules with `where` / `fix` code is started once and
 kept while the plugins stay the same.  The
 `fmtPlugins: false` initialization option turns the findings off; in VS Code, the setting
@@ -378,7 +378,7 @@ kept while the plugins stay the same.  The
 
 ### One-shot rules
 
-`charmc fmt --rule FILE [--check] PATHS` runs only FILE's rules (not the charmi.toml plugins) and does not
+`charmi fmt --rule FILE [--check] PATHS` runs only FILE's rules (not the charmi.toml plugins) and does not
 reformat.  From the repository, `./x fmt-try` takes the rules on stdin:
 
 ```
@@ -402,10 +402,10 @@ rules and `tests/fix_harness/`) checks each example against four promises:
 
 | Promise | Fails when |
 |---|---|
-| the rewrite matches | one `charmc code fix --rule FILE` of `before` is not `after` |
+| the rewrite matches | one `charmi code fix --rule FILE` of `before` is not `after` |
 | a second run is a no-op | the result of the first run changes again |
 | comments survive | a `//` comment of `before` is missing from the result |
-| the result type-checks | `charmc check` rejects `before` or `after` |
+| the result type-checks | `charmi check` rejects `before` or `after` |
 
 Large cases are file pairs, `NAME.in.charmi` and `NAME.out.charmi`, in a rule's directory (`check_fixtures`);
 `expect_rewrite(test, rule_args, before, after)` runs one example from a test of one's own.  A rule file runs all
@@ -417,13 +417,13 @@ rewrite that failed; 2 a usage error or a mistake in a plugin or in `[fmt]`.
 ## Built-in rules
 
 charmc ships lint rules of its own, on in every package (a directory with a
-`charmi.toml`) without a setting: `charmc fmt` (and `--check`), `charmc check` and the language server report
+`charmi.toml`) without a setting: `charmi fmt` (and `--check`), `charmi check` and the language server report
 them as they report a plugin's rules, and `[lints]` and `// fmt-allow:` turn them off.  Code outside a
-package (a lone file, the compiler's test corpus) is not linted.  They read the syntax only, so `charmc fmt` and
-`charmc check` find the same things.
+package (a lone file, the compiler's test corpus) is not linted.  They read the syntax only, so `charmi fmt` and
+`charmi check` find the same things.
 
 They come in clippy's groups.  `correctness`, `style` and `complexity` are on (a warning each, X0102 under
-`charmc check`); `pedantic` and `restriction` are opt-in:
+`charmi check`); `pedantic` and `restriction` are opt-in:
 
 ```
 # charmi.toml
@@ -434,15 +434,15 @@ groups = ["pedantic"]                 # turn a whole opt-in group on (as "lint")
 needless-return = "allow"             # one rule off
 style = "allow"                       # a group off: group names work where rule names do
 heap-page = "forbid"                  # an opt-in rule on, as an error
-compound-assign = "fix"               # `charmc fmt` applies its fix every time
+compound-assign = "fix"               # `charmi fmt` applies its fix every time
 ```
 
 A rule's own setting wins over its group's, whatever their order.  `"fix"` applies the rule's fix whenever
-`charmc fmt` runs (what the rule cannot fix it still reports); it is an error for a rule without fixes.
+`charmi fmt` runs (what the rule cannot fix it still reports); it is an error for a rule without fixes.
 `charmi code fix` applies the fixes of every rule that is on, once; the editor offers each as the quick fix
-*Apply fmt rule `NAME`*, and `charmc fmt` prints a one-line fix under its finding (`  fix: x += 1`).
-`charmc fmt --list` lists every rule of the package (built-in and plugins) with its level, group, whether it
-fixes what it finds, and its message; `charmc fmt --rule builtin --check PATHS` runs the built-in rules alone
+*Apply fmt rule `NAME`*, and `charmi fmt` prints a one-line fix under its finding (`  fix: x += 1`).
+`charmi fmt --list` lists every rule of the package (built-in and plugins) with its level, group, whether it
+fixes what it finds, and its message; `charmi fmt --rule builtin --check PATHS` runs the built-in rules alone
 over any files (`--rule builtin:pedantic,manual-try` runs exactly the groups and rules listed), as `--rule
 FILE` runs a plugin.  A
 plugin rule with a built-in rule's name takes its place.
@@ -657,7 +657,7 @@ per changed file.
 
 ## Lints in charmi.toml: file size and `unsafe`
 
-Two package rules (in the `[lints]` and `[audit]` tables) run on **every** `charmc check`, `build`, `run` and `test`,
+Two package rules (in the `[lints]` and `[audit]` tables) run on **every** `charmi check`, `build`, `run` and `test`,
 and in the language server, as errors.  Neither is on in a package that does not ask: `charmi new` / `charmi init` write
 both.
 Cargo's `[lints]` and `cargo deny` are the nearest tools; `go vet` has no such limit.
@@ -781,10 +781,10 @@ truncation.  Each input runs against four oracles:
 
 | Oracle | Holds when |
 |---|---|
-| `check` | `charmc check` and `charmc fmt -` exit 0 or 1: no internal error (I0001, exit 2), no signal, no timeout |
+| `check` | `charmi check` and `charmi fmt -` exit 0 or 1: no internal error (I0001, exit 2), no signal, no timeout |
 | `idem` | on an input `fmt` accepts, `fmt(fmt(x)) == fmt(x)` |
 | `same` | `fmt`'s output still parses and checks with the same diagnostic codes as the input |
-| `lsp` | `charmc lsp --stdio` publishes diagnostics for the opened input and answers `textDocument/documentSymbol` |
+| `lsp` | `charmi lsp --stdio` publishes diagnostics for the opened input and answers `textDocument/documentSymbol` |
 
 ```
 ./x q dev
@@ -1122,14 +1122,14 @@ For work on Charmi itself.
 - `CHARMI_CI_JOBS` is honored everywhere a `-j` or shard count is picked (`ci.sh`, `run_tests.py`, shards);
   `-j` and `CHARMI_TEST_JOBS` still win.
 
-## Checking the tests: `charmc check --tests`
+## Checking the tests: `charmi check --tests`
 
-`charmc check` checks the program; test files that nothing imports (`*_tests` files, `tests/`) are not in it, so a
-rename that misses one passes.  `charmc check --tests` type-checks the whole package scope, tests included, in one
-front-end pass: no CIR checks, no code generation, no link, so it is a fraction of `charmc test --no-run`'s time and
+`charmi check` checks the program; test files that nothing imports (`*_tests` files, `tests/`) are not in it, so a
+rename that misses one passes.  `charmi check --tests` type-checks the whole package scope, tests included, in one
+front-end pass: no CIR checks, no code generation, no link, so it is a fraction of `charmi test --no-run`'s time and
 memory.  Its diagnostics are `test`'s (same codes and spans, `--error-format`, `--json`).  It does not report
-linearity, borrow or range errors inside test bodies; `charmc test --no-run` does.  A workspace library member's
-`charmc check` takes this path too.
+linearity, borrow or range errors inside test bodies; `charmi test --no-run` does.  A workspace library member's
+`charmi check` takes this path too.
 
 ## Model checking with TLA+
 

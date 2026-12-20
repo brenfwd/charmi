@@ -1,7 +1,7 @@
 """Robustness and scaling regressions of the language server: malformed or
 hostile input on the wire, very long lines and large files, deep nesting,
 rename conflicts, and lifecycle edge cases.  Every test drives the server
-(``charmc lsp``) through real ``Content-Length``-framed JSON-RPC, the
+(``charmi lsp``) through real ``Content-Length``-framed JSON-RPC, the
 building blocks through the server too."""
 
 from __future__ import annotations
@@ -672,7 +672,7 @@ class EmbedCacheTest(unittest.TestCase):
 
     def test_cached_file_that_became_unreadable_is_c0201(self):
         # Review 4d #4: the cache saves the reading, not the open:
-        # after `chmod 000` the editor reports what `charmc check` does.
+        # after `chmod 000` the editor reports what `charmi check` does.
         if os.geteuid() == 0:
             self.skipTest("root reads any file")
         tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-embed-chmod-"))
@@ -689,7 +689,7 @@ class EmbedCacheTest(unittest.TestCase):
             os.chmod(data, 0)
             c.change(uri, 2, [{"text": text + "\n"}])
             diags = c.diagnostics_for(uri, 2)
-            # The message is `charmc check`'s, with its label and note.
+            # The message is `charmi check`'s, with its label and note.
             self.assertEqual([(d["code"], d["message"].split("\n")[0]) for d in diags],
                              [("C0201", f"cannot embed `{data}`: permission denied")])
             os.chmod(data, 0o600)

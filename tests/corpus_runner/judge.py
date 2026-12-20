@@ -35,7 +35,7 @@ def judge_variant(case: TestCase, spec: CaseSpec, opts: Options, flags: list[str
 
 
 def judge_test_variant(case: TestCase, spec: CaseSpec, opts: Options, b: Build) -> Result:
-    """A `tests/test` case: ``charmc test`` prints the
+    """A `tests/test` case: ``charmi test`` prints the
     report the case expects and exits with its status."""
     exp = spec.exp
     expected_out = exp.output if exp.output is not None else ""
@@ -43,7 +43,7 @@ def judge_test_variant(case: TestCase, spec: CaseSpec, opts: Options, b: Build) 
     timeout = compile_timeout(case, opts)
     comp = b.comp
     if comp.timed_out:
-        return Result(case, FAIL, f"`charmc test` timed out after {timeout:g}s\n$ {cmd}\nstdout so far:\n"
+        return Result(case, FAIL, f"`charmi test` timed out after {timeout:g}s\n$ {cmd}\nstdout so far:\n"
                       + clip(comp.stdout))
     if comp.start_error != "":
         return Result(case, FAIL, comp.start_error)

@@ -29,7 +29,7 @@ reason.  Nothing here runs macOS code: that needs a Mac
   `@repr(c)` structs (sizes, alignments, offsets as the compiler lays them out
   for the triple) are `_Static_assert`ed against the C headers of each
   triple (`zig cc -c`, compile only).
-* StdTests: `charmc test std --target aarch64-apple-darwin --no-run`
+* StdTests: `charmi test std --target aarch64-apple-darwin --no-run`
   builds and links std's tests (against stubs of the libraries std `@link`s); the aarch64
   Linux std tests run under qemu (only the aws-lc ones fail, against the
   stub); no std file assumes a 4096-byte page.
@@ -868,7 +868,7 @@ class StdTests(unittest.TestCase):
             print("skip: zig, qemu-aarch64 or the AArch64 LLVM-libc / aws-lc cache is missing", file=sys.stderr)
             self.skipTest("zig, qemu-aarch64 or the AArch64 LLVM-libc / aws-lc cache is missing")
         if not os.path.exists("/proc/sys/fs/binfmt_misc/qemu-aarch64"):
-            self.skipTest("`charmc test` runs the executable directly: needs qemu-aarch64's binfmt_misc entry")
+            self.skipTest("`charmi test` runs the executable directly: needs qemu-aarch64's binfmt_misc entry")
         t = "aarch64-unknown-linux-llvm"
         r = charmc(["test", os.path.join(REPO, "std"), "--target", t], {"CC": zig_cc(t)}, timeout=scaled(1800))
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])

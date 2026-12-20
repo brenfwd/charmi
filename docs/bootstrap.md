@@ -65,7 +65,7 @@ Measured on a 16-core x86-64 Linux host, from a fresh clone, with wasmtime:
 Stage 1 and the head compiler are cached in `~/.cache/charmi-chain`.  Without wasmtime, stage 0 under the bundled C
 interpreter took 605 s on the same machine (with other work running).  Stages 2 and 3 (`--verify`) take about
 130 s each.  The seed's own peak while it checks its own commit (`CHARMI_MEM_STATS=1`): 2.3 GiB of its 4 GiB, with
-the syntax trees freed before `lower` (also for `charmc check`).
+the syntax trees freed before `lower` (also for `charmi check`).
 
 ## Checking the fixed point
 
@@ -230,11 +230,11 @@ own commit's charmc, and, while `charmc/` and `std/` are the seed's commit's, th
 
 ## The frozen bootstrap
 
-The new compiler (`charmi`, charmc2/) is written in Charmi and replaces charmc.  Once the cut-over deletes charmc/,
+The new compiler (`charmi`, compiler/) is written in Charmi and replaces charmc.  Once the cut-over deletes charmc/,
 nothing in HEAD can be built by the seed directly, so the path from nothing goes through one frozen commit:
 
 ```
-./x bootstrap          # seed -> old compiler (pinned commit) -> its charmc2 -> this tree's charmi, stage 2 == stage 3
+./x bootstrap          # seed -> old compiler (pinned commit) -> its charmi -> this tree's charmi, stage 2 == stage 3
 ./x bootstrap --pin    # the same, then stage 2 becomes this host's pinned stage 0 (below)
 ./x bootstrap --old    # only the old compiler; prints its path
 ```
@@ -244,9 +244,9 @@ nothing in HEAD can be built by the seed directly, so the path from nothing goes
    with `git archive` into `~/.cache/charmi-chain/bootstrap/src-<commit>` (fetched from origin when the clone lacks
    the commit); the checkout is never touched.  `sh bootstrap/wasm_bootstrap.sh --stop-after head --head-src DIR`
    is the step itself.
-2. **boot**: that old compiler builds the same commit's charmc2/ with the same commit's std/, so a later std/ that
+2. **boot**: that old compiler builds the same commit's compiler/ with the same commit's std/, so a later std/ that
    the old compiler would refuse never stops the chain.
-3. **stages 1-3**: boot builds this tree's charmc2 (stage 1, native backend), which builds itself twice; the
+3. **stages 1-3**: boot builds this tree's charmi (stage 1, native backend), which builds itself twice; the
    command exits 0 only when stages 2 and 3 are byte-identical (`build/bootstrap/stage{1,2,3}-native`).
 
 Steps 1 and 2 are cached in `~/.cache/charmi-chain/bootstrap/<key>/` (`charmc`, `charmi`, each beside its sha256,
@@ -259,20 +259,20 @@ Measured on a 16-core x86-64 Linux host (2026-12-19, shared with other builds), 
 |---|---|
 | seed stages 0 and 1 (above; cached after the first run) | about 3 min |
 | old: stage 1 builds the bootstrap commit's charmc at -O2 (cold) | 23 min |
-| boot: the old compiler builds charmc2 (cold) | 2 min |
+| boot: the old compiler builds charmi (cold) | 2 min |
 | stages 1, 2, 3 (each uncached: `CHARMI_NO_CACHE=1`) | 10 + 8 + 7 min |
 | `./x bootstrap` from nothing | about 53 min; 26 min with old and boot cached |
 
-**Stage 0 day to day.**  `./x next build` and `./x next selfhost` (and `./x next fmt`, which builds
-build/next/charmc first) build charmc2 with stage 0, the first of: the pinned stage 0, `third_party/deps.toml [stage0-HOST]` (`stage0-x86_64-linux`, ...: one gzip'd `charmi`, a release asset fetched and
+**Stage 0 day to day.**  `./x build` and `./x selfhost` (and `./x fmt`, which builds
+build/bin/charmi first) build charmi with stage 0, the first of: the pinned stage 0, `third_party/deps.toml [stage0-HOST]` (`stage0-x86_64-linux`, ...: one gzip'd `charmi`, a release asset fetched and
 sha256-checked into the deps cache like the seed, unpacked once into the chain cache); `$CHARMC` (an old compiler);
 the chain's old compiler (step 1, built when missing).  A pin that cannot be fetched is said and skipped.
-`./x next check` and `./x next test` still use the installed old compiler until the cut-over.
+`./x check` and `./x test` still use the installed old compiler until the cut-over.
 
 **Refreshing the pin.**  `./x bootstrap --pin` writes `build/bootstrap/charmi-HOST.gz` (gzip with mtime 0), sets
 `[stage0-HOST]` (version: HEAD's commit; url: the release asset `stage0-<version>/charmi-HOST.gz`; sha256), adopts
 the file into the deps cache (so this host uses it before the asset is published) and prints the `gh release create`
-command that publishes it.  Refresh it when charmc2 starts using something the pinned stage 0 refuses: the same two
+command that publishes it.  Refresh it when charmi starts using something the pinned stage 0 refuses: the same two
 phases as the seed ("The rule: a feature lands in two phases").  tests/unit/test_xcli_stage0.py covers the cache,
 the stage-0 order, the pin round trip and the stage 2 == stage 3 verdict.
 

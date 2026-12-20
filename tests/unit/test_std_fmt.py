@@ -68,7 +68,7 @@ class DeterminismTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-# CPU seconds of `charmc check` of the program without `fmt` calls (it
+# CPU seconds of `charmi check` of the program without `fmt` calls (it
 # imports std.str) on the reference machine at idle (measured 2026-10-31:
 # 1.55-1.8 s); the bound below scales with a host's own measurement.
 BASE_SECONDS = 1.8
@@ -80,7 +80,7 @@ class BoundTests(unittest.TestCase):
     @performance
     def test_many_calls_in_one_function(self) -> None:
         # The checklist's bound: 1,000 calls, each with its
-        # own format string, in one function, checked by `charmc check`
+        # own format string, in one function, checked by `charmi check`
         # (a fresh process), against the same program without them; child
         # CPU time, best of three pairs, so a loaded host does not fail it.
         def body(count: int) -> str:

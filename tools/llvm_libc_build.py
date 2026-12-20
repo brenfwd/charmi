@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds LLVM-libc (full-build mode) for `charmc build --static`.
+"""Builds LLVM-libc (full-build mode) for `charmi build --static`.
 
     uv run python tools/llvm_libc_build.py [--arch x86_64|aarch64|all]
                                            [--jobs N] [--cache DIR] [--keep-build]

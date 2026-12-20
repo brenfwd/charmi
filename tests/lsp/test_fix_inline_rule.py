@@ -46,7 +46,7 @@ pub const rules = [
 
 
 def fix(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run([compiler.charmc_binary(), "code", "fix", *args], input=stdin, capture_output=True, text=True,
+    return subprocess.run([compiler.charmi_binary(), "code", "fix", *args], input=stdin, capture_output=True, text=True,
                           timeout=300)
 
 

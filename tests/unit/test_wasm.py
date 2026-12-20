@@ -503,7 +503,7 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(p.stdout, "hello from wasm\none\ntwo\nhi\nwritten by wasm\n")
 
     def test_charmc_test_runs_the_tests_under_the_wasi_runner(self):
-        # `charmc test --target wasm32-wasi`: each test in its own process under the runtime, its
+        # `charmi test --target wasm32-wasi`: each test in its own process under the runtime, its
         # verdict through a file (a WASI module has no descriptor 3).
         need_wasm_libc(self)
         if shutil.which("wasmtime") is None and not os.environ.get("CHARMI_WASM_RUNNER"):
@@ -862,7 +862,7 @@ class SeedTests(unittest.TestCase):
 #.  It regrew unseen to 335 MiB (no gate stage ran this
 # test; the cross stage does now) and is 261 MiB once the comptime chain's stand-in BodyChecker
 # (`body.new_stand_in`) and `fnbody.RunParts` are made and freed in heap blocks by helpers rather than as frame
-# locals.  To measure it: in charmc/, `CHARMI_NO_CACHE=1 CHARMI_STACK_REPORT=1 charmc build
+# locals.  To measure it: in charmc/, `CHARMI_NO_CACHE=1 CHARMI_STACK_REPORT=1 charmi build
 # src/main_wasm.charmi` with tools/wasm_seed.py's flags (about 6 min) prints the bound, the deepest path with each
 # recursion's pieces, and the largest frames on stderr.  Raise it only deliberately, with a decision amending.
 # It regrew to 310.8 MiB on c2f79998 (the grow-stack fields and the code-2 lint walkers), 0.8 MiB over 310M, so the

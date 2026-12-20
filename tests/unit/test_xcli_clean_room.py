@@ -1,6 +1,6 @@
 """A checkout with a `.clean-room` file never shows a line of its forbidden paths through the navigation commands
 (tools/xcore/clean_room.py): default searches skip them with a note, explicit paths are refused with status 2, and
-a path that only shares a prefix (`charmc2` beside `charmc/src`) is never caught."""
+a path that only shares a prefix (`charmi` beside `charmc/src`) is never caught."""
 
 import contextlib
 import io
@@ -20,7 +20,7 @@ from xcore import clean_room, text  # noqa: E402
 FILES = {
     "charmc/src/old.charmi": "// old\npub fn secret_helper() i32 {\n    1\n}\n",
     "charmc/tests/old_test.charmi": "fn secret_helper_test() {}\n",
-    "charmc2/src/new.charmi": "// new\npub fn secret_helper() i32 {\n    2\n}\n",
+    "compiler/src/new.charmi": "// new\npub fn secret_helper() i32 {\n    2\n}\n",
     "std/lib.charmi": "// lib\npub fn secret_helper() i32 {\n    3\n}\n",
     "docs/internals/design.md": "# Design\n\nsecret_helper details\n",
     "docs/guide.md": "# Guide\n\nsecret_helper usage\n",
@@ -112,29 +112,29 @@ class CleanRoomTest(unittest.TestCase):
 
     def test_a_path_sharing_only_a_prefix_is_not_caught(self):
         self.enter()
-        code, out = self.run_x("grep", "secret_helper", "charmc2")
+        code, out = self.run_x("grep", "secret_helper", "compiler")
         self.assertEqual(code, 0)
-        self.assertIn("charmc2/src/new.charmi", out)
+        self.assertIn("compiler/src/new.charmi", out)
         self.assertNotIn("clean room", out)
-        code, out = self.run_x("outline", "charmc2/src/new.charmi")
+        code, out = self.run_x("outline", "compiler/src/new.charmi")
         self.assertEqual(code, 0)
         self.assertIn("secret_helper", out)
-        code, _ = self.run_x("at", "charmc2/src/new.charmi:2")
+        code, _ = self.run_x("at", "compiler/src/new.charmi:2")
         self.assertEqual(code, 0)
-        self.assertEqual(self.run_x("map", "charmc2")[0], 0)
+        self.assertEqual(self.run_x("map", "compiler")[0], 0)
 
     def test_a_marker_listing_only_a_prefix_does_not_forbid_the_longer_name(self):
         self.write(clean_room.MARKER, "charmc\n")
-        code, out = self.run_x("grep", "secret_helper", "charmc2", "std")
+        code, out = self.run_x("grep", "secret_helper", "compiler", "std")
         self.assertEqual(code, 0)
-        self.assertIn("charmc2/src/new.charmi", out)
+        self.assertIn("compiler/src/new.charmi", out)
         self.assertEqual(self.run_x("grep", "secret_helper", "charmc")[0], 2)
 
     def test_map_without_a_directory_skips_forbidden_folders(self):
         self.enter()
         code, out = self.run_x("map", self.root)
         self.assertEqual(code, 0)
-        self.assertIn("charmc2/src/new.charmi", out)
+        self.assertIn("compiler/src/new.charmi", out)
         self.assertIn(NOTE, out)
         self.assert_no_old_lines(out)
 
@@ -166,7 +166,7 @@ class CleanRoomTest(unittest.TestCase):
             self.assert_no_old_lines(out)
         for argv in (("find", "secret_helper"), ("sym", "secret_helper"), ("uses", "secret_helper")):
             out = self.run_x(*argv)[1]
-            self.assertIn("charmc2/src/new.charmi", out, argv)
+            self.assertIn("compiler/src/new.charmi", out, argv)
             self.assertIn("std/lib.charmi", out, argv)
 
     def test_sig_hover_def_and_sub_refuse_forbidden_paths(self):

@@ -37,7 +37,7 @@ def wasm_binary() -> str:
 
 
 def build_command() -> str:
-    """The command that builds charmc_binary()."""
+    """The command that builds charmi_binary()."""
     return "uv run python tests/charmc/wasm_build.py"
 
 
@@ -49,7 +49,7 @@ def wasm_local_binary() -> str:
     return os.path.join(ROOT, "build", "wasm-bin", ch.wasm_head_hash(ch.HEAD_LEVEL), "charmc")
 
 
-def charmc_binary() -> str:
+def charmi_binary() -> str:
     b = os.environ.get("CHARMC", "")
     if b:
         return b
@@ -60,21 +60,21 @@ def charmc_binary() -> str:
 
 def command() -> list[str]:
     """argv[0:] of the compiler (`build`, `run`, `test`, ... follow)."""
-    b = charmc_binary()
+    b = charmi_binary()
     if not os.path.isfile(b):
         raise RuntimeError(f"no charmc at {b}: set CHARMC or run ./x dev (or build it with `{build_command()}`)")
     return [b]
 
 
-def skip_without_charmc(case) -> None:
-    """Skips unittest ``case`` when no charmc is built, but fails it under ``CHARMI_REQUIRE_CHARMC=1`` (a run that
+def skip_without_charmi(case) -> None:
+    """Skips unittest ``case`` when no charmc is built, but fails it under ``CHARMI_REQUIRE_CHARMI=1`` (a run that
     must have one), where a missing charmc is a broken run, not a reason to skip.  For a module that has other
-    skips (a ``performance`` test under ``CHARMI_PERF=skip``), where the ``REQUIRES_CHARMC = True`` marker of
+    skips (a ``performance`` test under ``CHARMI_PERF=skip``), where the ``REQUIRES_CHARMI = True`` marker of
     tests/run_tests.py would count those too."""
-    if os.path.isfile(charmc_binary()):
+    if os.path.isfile(charmi_binary()):
         return
-    if os.environ.get("CHARMI_REQUIRE_CHARMC", "") == "1":
-        case.fail(f"no charmc at {charmc_binary()} (CHARMI_REQUIRE_CHARMC=1)")
+    if os.environ.get("CHARMI_REQUIRE_CHARMI", "") == "1":
+        case.fail(f"no charmc at {charmi_binary()} (CHARMI_REQUIRE_CHARMI=1)")
     case.skipTest("no charmc built")
 
 
@@ -150,9 +150,9 @@ def use_private_tmp(prefix: str) -> None:
 
 def identity() -> str:
     """What a build cache keyed on the compiler should include."""
-    return charmc_binary()
+    return charmi_binary()
 
 
 if __name__ == "__main__":
     # `python tests/compiler.py`: the charmc binary the tests use (ci.sh)
-    print(charmc_binary())
+    print(charmi_binary())

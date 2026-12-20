@@ -6,7 +6,7 @@
 * SIGTERM stops every node gracefully (exit status 0, a "stopping" line).
 
 The deterministic simulation (drops, reordering, partitions, crashes, torn writes; safety and linearizability
-checks) is the package's `charmc test`, run by examples/check.py.  Nothing here waits for a time: each step waits
+checks) is the package's `charmi test`, run by examples/check.py.  Nothing here waits for a time: each step waits
 for a line a process prints or for a process to exit; the timeouts only stop a hung run.
 """
 
