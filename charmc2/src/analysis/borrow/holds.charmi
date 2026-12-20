@@ -16,6 +16,7 @@ import analysis.borrow.loans.Loans
 import analysis.borrow.loans.Places
 import analysis.borrow.shapes.Shapes
 import analysis.borrow.shapes.fits_own
+import analysis.borrow.shapes.fits_shared
 import analysis.borrow.shapes.holes_match_own
 import analysis.borrow.shapes.owns_without_borrows
 import analysis.borrow.shapes.reaches_inline
@@ -753,7 +754,9 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 }
             }
             normalize(&mut stored)
-            self.store_through(fact, args.own(into), stored.as_slice())?
+            defer var written = Loanset.init(self.ctx.alloc())
+            let reachable = self.written_through(v, into, stored.as_slice(), &mut written)?
+            self.store_through(fact, args.own(into), reachable)?
             for loan in args.deep(into) {
                 if not self.deep_writable_target(loan)? { continue }
                 if not self.store_reaches(v, into, loan)? { continue }
@@ -762,6 +765,23 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 self.store_through(fact, &[loan], fitting.as_slice())?
             }
             Ok()
+        }
+
+        // The loans of `stored` a store through argument `into` of `v` can leave: all of them,
+        // unless the argument is a shared reference, through which only the parts of its pointee
+        // that change through one are written (`receivable`).
+        fn written_through(
+            self: &mut Self,
+            v: &Call,
+            into: usize,
+            stored: []LoanId,
+            out: &mut Loanset,
+        ) Stop![]LoanId {
+            let Some(arg) = v.args.get(into) else { return Ok(stored) }
+            if not self.through_shared(arg) { return Ok(stored) }
+            let Some(receiver) = self.receiving(arg)? else { return Ok(stored) }
+            self.receivable(receiver, true, stored, out)?
+            Ok(out.as_slice())
         }
 
         // True when a store through argument `into` of `v` can reach the place `loan` borrows:
@@ -882,22 +902,25 @@ pub fn Holds(comptime E: BorrowEnv) type {
 
         // True when a value of `holder_ty` can hold `loan`.
         fn loan_fits_holder(self: &Self, holder_ty: TypeId, loan: LoanId) Stop!bool {
-            let target = match self.setup.loans.get(loan).source {
-                .MadeUp | .Deep(_) => return Ok(true),
-                .Borrow(borrowed) => self.place_type(borrowed.place) ?? return Ok(true),
+            let target = self.loan_target(loan) ?? return Ok(true)
+            holes_match_own(E, self.env, self.ctx, self.types, self.ctx.alloc(), holder_ty, target)
+        }
+
+        // The type of the memory `loan` borrows; none when it stands for memory of any type (a
+        // made-up loan, a parameter's deep loan).
+        fn loan_target(self: &Self, loan: LoanId) ?TypeId {
+            match self.setup.loans.get(loan).source {
+                .MadeUp | .Deep(_) => None,
+                .Borrow(borrowed) => self.place_type(borrowed.place),
                 .Own(index) => {
-                    let Some(local) = self.function.params().get(index) else {
-                        return Ok(true)
-                    }
-                    let ty = self.function.local(local).ty
-                    match self.types.key(ty) {
-                        .Ref(r) => r.to,
-                        .Slice(s) => s.of,
-                        _ => return Ok(true),
+                    let local = self.function.params().get(index) ?? return None
+                    match self.types.key(self.function.local(local).ty) {
+                        .Ref(r) => Some(r.to),
+                        .Slice(s) => Some(s.of),
+                        _ => None,
                     }
                 },
             }
-            holes_match_own(E, self.env, self.ctx, self.types, self.ctx.alloc(), holder_ty, target)
         }
 
         // A call whose result is made up from a raw pointer or integer borrows every argument that
@@ -1009,13 +1032,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
             if loans.len == 0 { return Ok() }
             let arg_ty = self.operand_type(v.args.get(k) ?? return Ok()) ?? return Ok()
             if v.dst is Some(dst) and self.place_type(dst) is Some(result) {
-                if self.fits(result, arg_ty)? {
-                    if deep {
-                        self.extend_matching(result, loans, out)?
-                    } else {
-                        out.extend_from_slice(loans)?
-                    }
-                }
+                if self.fits(result, arg_ty)? { self.route(result, false, deep, loans, out)? }
             }
             for j in 0..args.count() {
                 if j == k and not self_ok { continue }
@@ -1025,37 +1042,56 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 // (4.4), so only those of a place inside a value are kept (and B0101 there).
                 defer var own_kept = Loanset.init(self.ctx.alloc())
                 let given = if j == k { self.inside_values(loans, &mut own_kept)? } else { loans }
+                let shared = self.through_shared(v.args.get(j) ?? continue)
                 defer var matching = Loanset.init(self.ctx.alloc())
-                if deep {
-                    self.extend_matching(receiver, given, &mut matching)?
-                } else {
-                    self.receivable(receiver, arg_ty, args.own(k), given, &mut matching)?
-                }
+                self.route(receiver, shared, deep, given, &mut matching)?
                 self.store_through(fact, args.own(j), matching.as_slice())?
             }
             Ok()
         }
 
-        // The loans of `given`, those of argument `k` of type `arg_ty`, that a value of `receiver`
-        // can hold.  A reference's own loans need a part of `receiver` that can point into what it
-        // refers to (4.4): `run(&mut session, &mut pool)` through a `fn` value keeps in `pool`, which
-        // only points at the `Base` the session also holds, the session's loans, never `session`.
-        fn receivable(
+        // The loans of `given` a callee keeps in `receiver`: those `receivable` there, and for a
+        // callee that keeps only deep loans, only those whose referent its type can hold.
+        fn route(
             self: &Self,
             receiver: TypeId,
-            arg_ty: TypeId,
-            own: []LoanId,
+            shared: bool,
+            deep: bool,
             given: []LoanId,
             out: &mut Loanset,
         ) Stop!void {
-            let .Ref(reference) = self.types.key(arg_ty) else {
-                return out.extend_from_slice(given)
-            }
+            if not deep { return self.receivable(receiver, shared, given, out) }
+            if not shared { return self.extend_matching(receiver, given, out) }
+            defer var written = Loanset.init(self.ctx.alloc())
+            self.receivable(receiver, true, given, &mut written)?
+            self.extend_matching(receiver, written.as_slice(), out)
+        }
+
+        // The loans of `given` that a store into a `receiver` can keep (4.4): each needs a part
+        // of `receiver` that can point into what it borrows.  `run(&mut session, &mut pool)`
+        // through a `fn` value keeps in `pool`, which only points at the `Base` the session also
+        // holds, the session's loans, never `session`.  Through a shared reference (`shared`) only
+        // the parts that change through one are written: a `&Kit` keeps nothing in its tables.
+        fn receivable(
+            self: &Self,
+            receiver: TypeId,
+            shared: bool,
+            given: []LoanId,
+            out: &mut Loanset,
+        ) Stop!void {
             let alloc = self.ctx.alloc()
-            if fits_own(self.ctx, self.types, alloc, receiver, reference.to)? {
-                return out.extend_from_slice(given)
+            for loan in given {
+                let Some(target) = self.loan_target(loan) else {
+                    out.push(loan)?
+                    continue
+                }
+                let kept = if shared {
+                    fits_shared(E, self.env, self.ctx, self.types, alloc, receiver, target)?
+                } else {
+                    fits_own(E, self.env, self.ctx, self.types, alloc, receiver, target)?
+                }
+                if kept { out.push(loan)? }
             }
-            for loan in given { if not has_loan(own, loan) { out.push(loan)? } }
             Ok()
         }
 
@@ -1064,6 +1100,14 @@ pub fn Holds(comptime E: BorrowEnv) type {
         fn receiving(self: &mut Self, operand: &Operand) Stop!?TypeId {
             let ty = self.operand_type(operand) ?? return Ok(None)
             self.receiving_type(ty)
+        }
+
+        // True when `operand` is a shared reference: what a callee stores through it lands only
+        // in the parts of its pointee that change through a shared reference.
+        fn through_shared(self: &Self, operand: &Operand) bool {
+            let ty = self.operand_type(operand) ?? return false
+            if self.types.key(ty) is .Ref(reference) { return not reference.exclusive }
+            false
         }
 
         fn receiving_type(self: &mut Self, ty: TypeId) Stop!?TypeId {
@@ -1270,10 +1314,4 @@ const ArgSets = linear struct {
         if want_own and want_deep { return self.both(k) }
         if want_own { self.own(k) } else { self.deep(k) }
     }
-}
-
-// True when `loans` has `loan`.
-fn has_loan(loans: []LoanId, loan: LoanId) bool {
-    for each in loans { if each == loan { return true } }
-    false
 }
