@@ -14,7 +14,7 @@ checked.  On every page of skills/charmi:
   one of the block before it, with `charmi` on PATH, and compares what it prints (stdout and stderr) with the lines
   under the command.  A command must exit 0 unless its output ends with `[exit N]`.
 
-references/errors.md quotes the compiler's words.  Each file or package in tests/unit/data/skill_charmi_errors
+references/errors.md quotes the compiler's words.  Each file or package in tests/unit/data/skill_charmi/reject
 triggers one row: its first diagnostic (or, for a file whose first line is `// run`, the first line its run prints
 to stderr, without the location) must appear on the page with its code, and every code in the page's table has
 such a repro.  A repro's first line is `// expect CODE` (or `// run: exit N`); a second line `// quote: TEXT`
@@ -41,7 +41,7 @@ from typing import NamedTuple
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SKILL = os.path.join(ROOT, "skills", "charmi")
 ERRORS_PAGE = os.path.join(SKILL, "references", "errors.md")
-ERROR_REPROS = os.path.join(ROOT, "tests", "unit", "data", "skill_charmi_errors")
+ERROR_REPROS = os.path.join(ROOT, "tests", "unit", "data", "skill_charmi", "reject")
 SKILL_BYTES = (12_000, 17_000)  # SKILL.md is loaded whole: dense, and no longer than this
 TIMEOUT = 300
 

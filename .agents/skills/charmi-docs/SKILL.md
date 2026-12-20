@@ -18,7 +18,7 @@ in the source.
 | Doc | Kept true by | After changing it |
 |---|---|---|
 | `docs/by-example/NN-topic.md` and its program | `tests.unit.test_by_example`: the page shows the program; it compiles, runs and prints the page's console block | edit the `.charmi`, then `./x run -- uv run python -m tests.unit.test_by_example --update NN-topic` and read the diff |
-| `skills/charmi/` (the skill `charmi`) | `tests.unit.test_skill_charmi`: every `charmi` block builds and runs (or passes `charmi test`), console blocks match, `references/errors.md` quotes the repros in `tests/unit/data/skill_charmi_errors` | `./x run -- uv run python -m tests.unit.test_skill_charmi --update` |
+| `skills/charmi/` (the skill `charmi`) | `tests.unit.test_skill_charmi`: every `charmi` block builds and runs (or passes `charmi test`), console blocks match, `references/errors.md` quotes the repros in `tests/unit/data/skill_charmi/reject` | `./x run -- uv run python -m tests.unit.test_skill_charmi --update` |
 | whole programs in `README.md`, `docs/getting-started.md` | `tests.unit.test_doc_programs` (`charmi check`) | run the test |
 | links between docs, `docs/NAME/FILE.md "Heading"` mentions | `tests.unit.test_doc_links` | run the test |
 | `examples/` | `examples/check.py` (ci.sh's `examples` stage): each program prints its `// expect-output:` block at `-O0`, `-O2`, `-Os` and `-g`; `examples/rejected/` fails with its `// expect-error:` codes | `./x run -- uv run python examples/check.py --only examples/NAME` |
