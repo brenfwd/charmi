@@ -1,0 +1,593 @@
+// code.reads: the verbs that read the program's meaning: `find`, `hover`, `doc`, `refs`, `members`
+// and `diag`.
+//
+// Exports, each imported by name (`import code.reads.run_read`): `run_read`, `reads_meaning`.
+//
+// A call opens the program its first target's file belongs to (`.` for a name, `diag`'s first
+// PATH) through the host's `api.analyzer.Analyzer`, turns each target into places
+// (`code.places`), asks `api/` about them and writes
+// rows (`code.emit`).  Statuses (docs/tooling.md): 0 answered, 1 `diag` found errors, 2 an
+// unknown or ambiguous target, 5 no semantic answer.  Limits keep an answer small: hover text
+// `MAX_HOVER_LINES`, `find` `MAX_FIND_LINES`, `doc` `MAX_DOC_LINES`, `refs` `MAX_REFS` rows,
+// `diag` `MAX_DIAGS` rows; what is left out is counted on the last line.
+
+import api.analyzer.Visit
+import api.call.Cancel
+import api.members.members_at
+import api.program.Program
+import api.query.Call
+import api.query.problems
+import api.query.symbol_at
+import api.records.Location
+import api.records.Place
+import api.records.Symbol
+import api.refs.references_at
+import code.emit.Row
+import code.emit.Rows
+import code.emit.put_number
+import code.emit.say
+import code.outline.Decl
+import code.outline.scan_decls
+import code.places.Resolver
+import code.places.program_path
+import code.places.shown
+import code.run.ANSWERED
+import code.run.Args
+import code.run.FINDINGS
+import code.run.Host
+import code.run.NO_ANSWER
+import code.run.Output
+import code.run.USAGE
+import code.target.line_of
+import code.target.line_start
+import code.verbs.Verb
+import jobs.pool.Pool
+import std.heap
+import std.mem
+import std.str
+import std.sync.Atomic
+
+// Lines of a hover's text.
+const MAX_HOVER_LINES: usize = 10
+// Lines of `find`'s text.
+const MAX_FIND_LINES: usize = 6
+// Lines of `doc`'s text.
+const MAX_DOC_LINES: usize = 40
+// Rows of `refs`.
+const MAX_REFS: usize = 20
+// Rows of `diag`.
+const MAX_DIAGS: usize = 20
+/// Files `find` names in its count of uses.
+const MAX_REF_FILES: usize = 3
+
+/// Whether `verb` is answered here.
+pub fn reads_meaning(verb: []u8) bool {
+    verb == "find" or
+        verb == "hover" or
+        verb == "doc" or
+        verb == "refs" or
+        verb == "members" or
+        verb == "actions" or
+        verb == "diag"
+}
+
+/// Runs the read verb `verb`; the status.
+pub fn run_read(host: &Host, verb: Verb, args: &Args, output: &mut Output) AllocError!u8 {
+    let Some(analyzer) = host.analyzer else {
+        say(&mut output.err, &[
+            "charmi code ",
+            verb.name,
+            ": no semantic answer: nothing opens programs here\n",
+        ])?
+        return Ok(NO_ANSWER)
+    }
+    let opened = program_path(verb.name == "diag", args)
+    output.analyses += 1
+    var reader = Reader { host, verb, args, output, status: NO_ANSWER, out_of_memory: false }
+    if not analyzer.analyze(opened, dyn Visit(&mut reader)) {
+        say(&mut reader.output.err, &[
+            "charmi code ",
+            verb.name,
+            ": no semantic answer: `",
+            opened,
+            "` could not be checked\n",
+        ])?
+        return Ok(NO_ANSWER)
+    }
+    if reader.out_of_memory { return Err(AllocError.OutOfMemory) }
+    Ok(reader.status)
+}
+
+// One verb call over an opened program.
+const Reader = @satisfies(Visit) struct {
+    host: &Host,
+    verb: Verb,
+    args: &Args,
+    output: &mut Output,
+    status: u8,
+    out_of_memory: bool,
+
+    /// Answers the verb on `program`.
+    pub fn visit(self: &mut Reader, @noescape program: &Program, @noescape pool: &mut Pool) void {
+        let Ok(made) = heap.Arena.init(self.host.alloc) else {
+            self.out_of_memory = true
+            return
+        }
+        var arena = made
+        var flag = Atomic(bool).init(false)
+        let call = Call { revision: program.revision(), cancel: Cancel.from_flag(&flag) }
+        var asked = Asking {
+            host: self.host,
+            args: self.args,
+            call,
+            alloc: arena.allocator(),
+            rows: Rows.init(self.host.alloc, self.args.has("json")),
+            output: &mut *self.output,
+        }
+        let ran = match self.verb.name {
+            "hover" => asked.hover(program, pool),
+            "find" => asked.find(program, pool, MAX_FIND_LINES, true),
+            "doc" => asked.find(program, pool, MAX_DOC_LINES, false),
+            "refs" => asked.refs(program, pool),
+            "members" => asked.members(program, pool),
+            "actions" => asked.actions(program, pool),
+            _ => asked.diag(program),
+        }
+        let finished = asked.finish()
+        arena.deinit()
+        _ = flag.into_inner()
+        if ran is Ok(status) { self.status = status }
+        self.out_of_memory = ran.is_err() or finished.is_err()
+    }
+}
+
+// What a verb call asks with.
+const Asking = linear struct {
+    host: &Host,
+    args: &Args,
+    call: Call,
+    alloc: Allocator,
+    rows: Rows,
+    output: &mut Output,
+
+    // What turns this call's targets into places.
+    fn resolver(self: &Asking) Resolver {
+        Resolver { host: self.host, call: self.call, alloc: self.alloc }
+    }
+
+    // Ends the answer (`Rows.finish`).
+    fn finish(self: Asking) AllocError!void {
+        let Asking { host: _, args: _, call: _, alloc: _, rows, output } = self
+        let finished = rows.finish(&mut output.out)
+        rows.deinit()
+        finished
+    }
+
+    // `hover TARGET...`: every name each target picks.
+    fn hover(
+        self: &mut Asking,
+        @noescape program: &Program,
+        @noescape pool: &mut Pool,
+    ) AllocError!u8 {
+        var status = ANSWERED
+        for word in self.args.words.as_slice() {
+            let places = match self.resolver().targets(program, pool, word, &mut self.output.err)? {
+                .Places(places) => places,
+                .Refused(why) => {
+                    status = max(status, why)
+                    continue
+                },
+            }
+            defer places.deinit()
+            var answered = false
+            var last: []u8 = ""
+            for asked in places.as_slice() {
+                let Ok(answer) = symbol_at(program, pool, self.call, asked.place, self.alloc) else {
+                    continue
+                }
+                let Some(found) = answer.value else { continue }
+                let text = lines_of(self.alloc, &found.symbol, MAX_HOVER_LINES)?
+                answered = true
+                if text == last { continue }
+                last = text
+                self.row("hover", &found.at, asked.word, text)?
+            }
+            if not answered { status = max(status, self.no_answer(word)?) }
+        }
+        Ok(status)
+    }
+
+    // `find` (`with_uses`) and `doc`: the declaration of the first name of each target.
+    fn find(
+        self: &mut Asking,
+        @noescape program: &Program,
+        @noescape pool: &mut Pool,
+        lines: usize,
+        with_uses: bool,
+    ) AllocError!u8 {
+        var status = ANSWERED
+        for word in self.args.words.as_slice() {
+            let asked = match self
+                .resolver()
+                .first_place(program, pool, word, &mut self.output.err)? {
+                .At(asked) => asked,
+                .Refused(why) => {
+                    status = max(status, why)
+                    continue
+                },
+            }
+            let found = symbol_at(program, pool, self.call, asked.place, self.alloc)
+            let Ok(answer) = found else {
+                status = max(status, self.no_answer(word)?)
+                continue
+            }
+            let Some(hit) = answer.value else {
+                status = max(status, self.no_answer(word)?)
+                continue
+            }
+            let at = hit.symbol.extent ?? hit.symbol.location ?? hit.at
+            let text = lines_of(self.alloc, &hit.symbol, lines)?
+            self.def_row(&at, hit.symbol.name(), text)?
+            if with_uses { self.uses_summary(program, pool, asked.place)? }
+        }
+        Ok(status)
+    }
+
+    // `  N refs in M files: a 6, b 3 (+K files)`, when there are uses.
+    fn uses_summary(
+        self: &mut Asking,
+        @noescape program: &Program,
+        @noescape pool: &mut Pool,
+        place: Place,
+    ) AllocError!void {
+        let Ok(answer) = references_at(program, pool, self.call, place, self.alloc) else {
+            return Ok()
+        }
+        let Some(found) = answer.value else { return Ok() }
+        var files = List(([]u8, u32)).init(self.alloc)
+        defer files.deinit()
+        var count: u32 = 0
+        for use in found.uses {
+            if use.is_declaration { continue }
+            count += 1
+            let path = shown(use.location.path)
+            var counted = false
+            for i in 0..files.len() {
+                let entry = files.as_mut_slice().get_mut(i) ?? break
+                if entry.0 == path {
+                    entry.1 += 1
+                    counted = true
+                }
+            }
+            if not counted { files.push((path, 1))? }
+        }
+        if count == 0 { return Ok() }
+        var note = List(u8).init(self.alloc)
+        defer note.deinit()
+        note.extend_from_slice("  ")?
+        put_number(&mut note, count)?
+        note.extend_from_slice(" refs in ")?
+        put_number(&mut note, files.len().truncate(u32))?
+        note.extend_from_slice(" files: ")?
+        for i in 0..files.len() {
+            if i == MAX_REF_FILES { break }
+            let (path, n) = *(files.as_slice().get(i) ?? break)
+            if i > 0 { note.extend_from_slice(", ")? }
+            say(&mut note, &[path, " "])?
+            put_number(&mut note, n)?
+        }
+        if files.len() > MAX_REF_FILES {
+            note.extend_from_slice(" (+")?
+            put_number(&mut note, (files.len() - MAX_REF_FILES).truncate(u32))?
+            note.extend_from_slice(" files)")?
+        }
+        self.rows.note(note.as_slice(), &mut self.output.out)
+    }
+
+    // `refs TARGET... [--in PATH]`: the declaration and every use.
+    fn refs(
+        self: &mut Asking,
+        @noescape program: &Program,
+        @noescape pool: &mut Pool,
+    ) AllocError!u8 {
+        var status = ANSWERED
+        let under = self.args.value("in") ?? ""
+        for word in self.args.words.as_slice() {
+            let asked = match self
+                .resolver()
+                .first_place(program, pool, word, &mut self.output.err)? {
+                .At(asked) => asked,
+                .Refused(why) => {
+                    status = max(status, why)
+                    continue
+                },
+            }
+            let Ok(answer) = references_at(program, pool, self.call, asked.place, self.alloc) else {
+                status = max(status, self.no_answer(word)?)
+                continue
+            }
+            let Some(found) = answer.value else {
+                status = max(status, self.no_answer(word)?)
+                continue
+            }
+            let name = found.symbol.name()
+            var shown_rows: usize = 0
+            var left: u32 = 0
+            var first_left: []u8 = ""
+            for use in found.uses {
+                let path = shown(use.location.path)
+                if not mem.starts_with(path, shown(under)) { continue }
+                if shown_rows == MAX_REFS {
+                    if left == 0 { first_left = path }
+                    left += 1
+                    continue
+                }
+                shown_rows += 1
+                let line = self.source_line(use.location.path, use.location.line)?
+                self.row("ref", &use.location, name, line)?
+            }
+            if shown_rows == 0 { self.rows.note("no references", &mut self.output.out)? }
+            if left > 0 { self.more(left, " refs: --in ", first_left)? }
+        }
+        Ok(status)
+    }
+
+    // `members TARGET`: what the type has.
+    fn members(
+        self: &mut Asking,
+        @noescape program: &Program,
+        @noescape pool: &mut Pool,
+    ) AllocError!u8 {
+        let Some(word) = self.args.words.as_slice().get(0) else { return Ok(USAGE) }
+        let places = match self.resolver().targets(program, pool, *word, &mut self.output.err)? {
+            .Places(places) => places,
+            .Refused(why) => return Ok(why),
+        }
+        defer places.deinit()
+        let Some(asked) = places.as_slice().get(0) else { return self.no_answer(*word) }
+        let Ok(answer) = members_at(program, pool, self.call, asked.place, self.alloc) else {
+            return self.no_answer(*word)
+        }
+        let Some(found) = answer.value else { return self.no_answer(*word) }
+        for member in found.members {
+            let Some(at) = member.extent ?? member.location else { continue }
+            var text = List(u8).init(self.alloc)
+            errdefer text.deinit()
+            say(&mut text, &[member.kind.word(), " ", member.signature])?
+            self.row("member", &at, member.name(), text.leak())?
+        }
+        Ok(ANSWERED)
+    }
+
+    // `actions TARGET`: the fixes of the diagnostics on the target's line, and the refactors of
+    // the name there, each with the command that applies it.
+    fn actions(
+        self: &mut Asking,
+        @noescape program: &Program,
+        @noescape pool: &mut Pool,
+    ) AllocError!u8 {
+        let Some(word) = self.args.words.as_slice().get(0) else { return Ok(USAGE) }
+        let asked = match self.resolver().first_place(program, pool, *word, &mut self.output.err)? {
+            .At(asked) => asked,
+            .Refused(why) => return Ok(why),
+        }
+        var offered: u32 = 0
+        if problems(program, self.call, asked.place.path, self.alloc) is Ok(found) {
+            for problem in found.value {
+                let Some(at) = problem.location else { continue }
+                if at.line != line_of_offset(self, asked.place)? { continue }
+                for fix in problem.fixes {
+                    let how = if fix.machine_applicable { "charmi code fix" } else { "by hand" }
+                    self.row(
+                        "action",
+                        &at,
+                        problem.code,
+                        sentence(self.alloc, &["fix: ", fix.title, " (", how, ")"])?,
+                    )?
+                    offered += 1
+                }
+            }
+        }
+        if symbol_at(program, pool, self.call, asked.place, self.alloc) is Ok(answer) and
+            answer.value is Some(found) and
+            found.symbol.location is Some(declared) and
+            program.is_own_file(declared.path, self.alloc) is Ok(true) {
+            let name = found.symbol.name()
+            self.row(
+                "action",
+                &found.at,
+                name,
+                sentence(self.alloc, &["rename: charmi code rename ", *word, " NEW"])?,
+            )?
+            offered += 1
+            if found.symbol.kind == .Function or
+                found.symbol.kind == .Constant or
+                found.symbol.kind == .Type {
+                self.row(
+                    "action",
+                    &found.at,
+                    name,
+                    sentence(self.alloc, &["move: charmi code move ", *word, " DEST.charmi"])?,
+                )?
+                offered += 1
+            }
+        }
+        if offered == 0 { self.rows.note("no actions here", &mut self.output.out)? }
+        Ok(ANSWERED)
+    }
+
+    // `diag [PATH...] [--code C] [--severity S]`: the check's diagnostics.
+    fn diag(self: &mut Asking, @noescape program: &Program) AllocError!u8 {
+        let words = self.args.words.as_slice()
+        let under = if words.get(0) is Some(path) and *path != "." { *path } else { "" }
+        let Ok(answer) = problems(program, self.call, under, self.alloc) else {
+            return self.no_answer(under)
+        }
+        let code = self.args.value("code")
+        let severity = self.args.value("severity")
+        var errors: u32 = 0
+        var files = List([]u8).init(self.alloc)
+        defer files.deinit()
+        var shown_rows: usize = 0
+        var hidden = List(u8).init(self.alloc)
+        defer hidden.deinit()
+        var left: u32 = 0
+        for problem in answer.value {
+            if code is Some(c) and problem.code != c { continue }
+            if severity is Some(s) and problem.level.word() != s { continue }
+            if problem.level == .Error { errors += 1 }
+            let Some(at) = problem.location else { continue }
+            if not contains_text(files.as_slice(), shown(at.path)) { files.push(shown(at.path))? }
+            if shown_rows == MAX_DIAGS {
+                left += 1
+                if mem.index_of_slice(u8, hidden.as_slice(), problem.code) is None {
+                    say(&mut hidden, &[" ", problem.code])?
+                }
+                continue
+            }
+            shown_rows += 1
+            var text = List(u8).init(self.alloc)
+            errdefer text.deinit()
+            say(&mut text, &[
+                problem.level.word(),
+                " ",
+                problem.code,
+                " ",
+                first_line(problem.message),
+            ])?
+            self.row("diag", &at, "", text.leak())?
+        }
+        if left > 0 { self.more(left, " more diagnostics:", hidden.as_slice())? }
+        var note = List(u8).init(self.alloc)
+        defer note.deinit()
+        put_number(&mut note, errors)?
+        note.extend_from_slice(" errors in ")?
+        put_number(&mut note, files.len().truncate(u32))?
+        note.extend_from_slice(" files")?
+        self.rows.note(note.as_slice(), &mut self.output.out)?
+        Ok(if errors > 0 { FINDINGS } else { ANSWERED })
+    }
+
+    // `  +N WHAT HOW`.
+    fn more(self: &mut Asking, left: u32, what: []u8, how: []u8) AllocError!void {
+        self.rows.left_out(left)
+        var note = List(u8).init(self.alloc)
+        defer note.deinit()
+        note.extend_from_slice("  +")?
+        put_number(&mut note, left)?
+        say(&mut note, &[what, how])?
+        self.rows.note(note.as_slice(), &mut self.output.out)
+    }
+
+    fn row(self: &mut Asking, kind: []u8, at: &Location, word: []u8, text: []u8) AllocError!void {
+        let decl = self.decl_at(at.path, at.line)?
+        let row = Row { kind, path: shown(at.path), line: at.line, decl, word, text }
+        self.rows.row(&row, &mut self.output.out)
+    }
+
+    fn def_row(self: &mut Asking, at: &Location, word: []u8, text: []u8) AllocError!void {
+        let decl = self.decl_at(at.path, at.line)?
+        let row = Row {
+            kind: "def",
+            path: shown(at.path),
+            line: at.line,
+            end: Some(at.end_line),
+            decl,
+            word,
+            text
+        }
+        self.rows.row(&row, &mut self.output.out)
+    }
+
+    // The innermost declaration of the file at `path` that holds `line`; `None` when the file
+    // cannot be read (the compiler's own standard library).
+    fn decl_at(self: &Asking, path: []u8, line: u32) AllocError!?Decl {
+        var text = List(u8).init(self.alloc)
+        if self.host.fs.read_into(path, &mut text).is_err() {
+            text.deinit()
+            return Ok(None)
+        }
+        var decls = List(Decl).init(self.alloc)
+        defer decls.deinit()
+        scan_decls(self.alloc, text.leak(), &mut decls)?
+        var best: ?Decl = None
+        for d in decls.as_slice() {
+            if d.first > line or d.last < line { continue }
+            if best is Some(b) and b.last - b.first <= d.last - d.first { continue }
+            best = Some(d)
+        }
+        Ok(best)
+    }
+
+    // The text of line `line` of the file at `path`, without the white space around it.
+    fn source_line(self: &Asking, path: []u8, line: u32) AllocError![]u8 {
+        var text = List(u8).init(self.alloc)
+        if self.host.fs.read_into(path, &mut text).is_err() {
+            text.deinit()
+            return Ok("")
+        }
+        let all = text.leak()
+        let lo = line_start(all, line) ?? return Ok("")
+        let rest = all.slice(lo as usize, all.len) ?? ""
+        let end = mem.index_of(u8, rest, b'\n') ?? rest.len
+        Ok(str.trim(rest.slice(0, end) ?? ""))
+    }
+
+    // Says that `word` got no answer; the status 5.
+    fn no_answer(self: &mut Asking, word: []u8) AllocError!u8 {
+        var note = List(u8).init(self.alloc)
+        defer note.deinit()
+        say(&mut note, &[
+            "no answer for `",
+            word,
+            "`: the file does not check, or names nothing there",
+        ])?
+        self.rows.note(note.as_slice(), &mut self.output.out)?
+        Ok(NO_ANSWER)
+    }
+}
+
+// The 1-based line of `place` in its file as the program read it.
+fn line_of_offset(asking: &Asking, place: Place) AllocError!u32 {
+    var text = List(u8).init(asking.alloc)
+    if asking.host.fs.read_into(place.path, &mut text).is_err() {
+        text.deinit()
+        return Ok(0)
+    }
+    Ok(line_of(text.leak(), place.offset))
+}
+
+fn sentence(alloc: Allocator, parts: [][]u8) AllocError![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    say(&mut out, parts)?
+    Ok(out.leak())
+}
+
+// A symbol's signature and doc, at most `limit` lines, the last `...` when cut.
+fn lines_of(alloc: Allocator, symbol: &Symbol, limit: usize) AllocError![]u8 {
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    text.extend_from_slice(symbol.signature)?
+    if symbol.doc.len > 0 { say(&mut text, &["\n", symbol.doc])? }
+    var lines: usize = 1
+    for i in 0..text.len() {
+        if text.as_slice()[i] != b'\n' { continue }
+        if lines == limit {
+            text.truncate(i)
+            text.extend_from_slice("\n...")?
+            break
+        }
+        lines += 1
+    }
+    Ok(text.leak())
+}
+
+fn first_line(text: []u8) []u8 { text.slice(0, mem.index_of(u8, text, b'\n') ?? text.len) ?? text }
+
+fn contains_text(list: [][]u8, text: []u8) bool {
+    for item in list { if item == text { return true } }
+    false
+}
+
+fn max(a: u8, b: u8) u8 { if a > b { a } else { b } }

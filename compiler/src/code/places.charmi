@@ -1,0 +1,172 @@
+// code.places: from a verb's TARGET words to the places of the program they name.
+//
+// Exports, each imported by name (`import code.places.Asked`): `Asked`, `Targeted`, `Picked`,
+// `Resolver`, `program_path`, `shown`.
+//
+// A target (`code.target`) is a position (`FILE:LINE[:WORD]`, `FILE:LINE:COL`, `FILE:A-B`) or a
+// name (`MODULE.NAME[.MEMBER]`, `FILE:NAME[.MEMBER]`, a bare `NAME`); a name becomes the places
+// of its declarations through `api.query.symbols_named`.  A target that names nothing, or a bare
+// name of several declarations, is refused with status 2 and its reason on standard error (the
+// candidates listed as `path:line:name`, each a target again).
+
+import api.program.Program
+import api.query.Call
+import api.query.Named
+import api.query.symbols_named
+import api.records.Place
+import api.records.Symbol
+import code.emit.put_number
+import code.emit.say
+import code.run.ANSWERED
+import code.run.Args
+import code.run.Host
+import code.run.NO_ANSWER
+import code.run.USAGE
+import code.target.OnLine
+import code.target.Spot
+import code.target.parse_spec
+import code.target.spots_on_line
+import jobs.pool.Pool
+import std.mem
+
+// Candidates an ambiguous name lists.
+const MAX_CANDIDATES: usize = 5
+
+/// A place to ask about and the word there.
+pub const Asked = struct {
+    pub place: Place,
+    pub word: []u8,
+}
+
+/// The places of a target, or the status that refuses it (its reason written).
+pub const Targeted = enum {
+    Places(List(Asked)),
+    Refused(u8),
+}
+
+/// The first place a target picks, or the status that refuses it.
+pub const Picked = enum {
+    At(Asked),
+    Refused(u8),
+}
+
+/// The file or directory whose program answers a verb: the first PATH of a verb of paths, else
+/// the file of the first target that names one, else `.`.
+pub fn program_path(takes_paths: bool, args: &Args) []u8 {
+    let words = args.words.as_slice()
+    if takes_paths { return if words.get(0) is Some(path) { *path } else { "." } }
+    for word in words {
+        if parse_spec(word) is Some(.OnLine(on)) { return on.path }
+        if parse_spec(word) is Some(.InFile(path, _)) { return path }
+    }
+    "."
+}
+
+/// A path as the rows print it: without a leading `./`.
+pub fn shown(path: []u8) []u8 { mem.strip_prefix(path, "./") ?? path }
+
+/// Turns targets into places for one verb call; refusals go to `err`.
+pub const Resolver = struct {
+    pub host: &Host,
+    pub call: Call,
+    /// Where the places' texts live.
+    pub alloc: Allocator,
+
+    /// The first place of `word`'s target, or the status that refuses it (`ANSWERED` when the
+    /// target has no place).
+    pub fn first_place(
+        self: &Resolver,
+        @noescape program: &Program,
+        @noescape pool: &mut Pool,
+        word: []u8,
+        err: &mut List(u8),
+    ) AllocError!Picked {
+        let places = match self.targets(program, pool, word, err)? {
+            .Places(places) => places,
+            .Refused(why) => return Ok(.Refused(why)),
+        }
+        defer places.deinit()
+        let Some(asked) = places.as_slice().get(0) else { return Ok(.Refused(ANSWERED)) }
+        Ok(.At(*asked))
+    }
+
+    /// The places `word` names: on a line of a file, or the declarations a name names.
+    pub fn targets(
+        self: &Resolver,
+        @noescape program: &Program,
+        @noescape pool: &mut Pool,
+        word: []u8,
+        err: &mut List(u8),
+    ) AllocError!Targeted {
+        let Some(spec) = parse_spec(word) else { return refuse(err, word, "is not a target") }
+        let named = match spec {
+            .OnLine(on) => return self.on_line(word, &on, err),
+            .InFile(path, name) => Named { text: name, in_file: Some(path) },
+            .Path(path) => Named { text: path },
+            .Bare(name) => Named { text: name, last_name: true },
+        }
+        let answer = match symbols_named(program, pool, self.call, named, self.alloc) {
+            Ok(answer) => answer,
+            Err(.NotFound) => return refuse(err, word, "names no file of the program"),
+            Err(_) => return Ok(.Refused(NO_ANSWER)),
+        }
+        let found = answer.value
+        if found.len == 0 {
+            return refuse(err, word, "names no module or declaration visible from here")
+        }
+        if named.last_name and found.len > 1 { return ambiguous(err, word, found) }
+        var places = List(Asked).init(self.alloc)
+        errdefer places.deinit()
+        for symbol in found {
+            let Some(at) = symbol.location else { continue }
+            places.push(Asked {
+                place: Place { path: at.path, offset: at.lo },
+                word: symbol.name()
+            })?
+        }
+        Ok(.Places(places))
+    }
+
+    fn on_line(self: &Resolver, word: []u8, on: &OnLine, err: &mut List(u8)) AllocError!Targeted {
+        var text = List(u8).init(self.alloc)
+        if self.host.fs.read_into(on.path, &mut text).is_err() {
+            text.deinit()
+            return refuse(err, word, "names a file that cannot be read")
+        }
+        let all = text.leak()
+        var spots = List(Spot).init(self.alloc)
+        defer spots.deinit()
+        if spots_on_line(all, on, &mut spots)? is Some(why) { return refuse(err, word, why) }
+        if spots.len() == 0 { return refuse(err, word, "has no name there") }
+        var places = List(Asked).init(self.alloc)
+        errdefer places.deinit()
+        for spot in spots.as_slice() {
+            places.push(Asked {
+                place: Place { path: on.path, offset: spot.offset },
+                word: spot.word
+            })?
+        }
+        Ok(.Places(places))
+    }
+}
+
+fn refuse(err: &mut List(u8), word: []u8, why: []u8) AllocError!Targeted {
+    say(err, &["error: `", word, "` ", why, "\n"])?
+    Ok(.Refused(USAGE))
+}
+
+// `NAME names N declarations; ...` and up to `MAX_CANDIDATES` of them.
+fn ambiguous(err: &mut List(u8), word: []u8, found: []Symbol) AllocError!Targeted {
+    say(err, &["error: `", word, "` names "])?
+    put_number(err, found.len.truncate(u32))?
+    err.extend_from_slice(" declarations; use FILE:NAME or FILE:LINE:WORD:\n")?
+    for i in 0..found.len {
+        if i == MAX_CANDIDATES { break }
+        let symbol = found.get(i) ?? break
+        let Some(at) = symbol.location else { continue }
+        say(err, &["  ", shown(at.path), ":"])?
+        put_number(err, at.line)?
+        say(err, &[":", symbol.name(), "\n"])?
+    }
+    Ok(.Refused(USAGE))
+}

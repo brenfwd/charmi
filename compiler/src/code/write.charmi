@@ -1,0 +1,195 @@
+// code.write: how a write verb ends: its plan printed (`--dry-run`, `--check`) or written as one
+// transaction (`code.txn`).
+//
+// Exports, each imported by name (`import code.write.commit`): `Committed`, `commit`,
+// `pending_status`, `edited_files`, `write_diffs`.
+//
+// `api/` answers an edit as byte ranges of the files as the session read them
+// (`api.records.TextEdit`); `edited_files` reads each file once and makes its new text, refusing
+// edits that overlap.  `commit` prints the unified diff of a preview, else writes every file as
+// one transaction and names it on standard error (`charmi code undo` restores it).  A file that
+// changed since it was read refuses the whole write (exit 4); a failed write restores the files.
+// A text that would not parse is never written.
+
+import api.records.Location
+import api.records.TextEdit
+import code.emit.put_number
+import code.emit.say
+import code.run.Args
+import code.run.CHANGED_SINCE
+import code.run.FINDINGS
+import code.run.Host
+import code.run.Output
+import code.run.USAGE
+import code.txn.FileEdit
+import code.txn.Journal
+import std.diff
+import std.heap
+import std.mem
+import std.testing
+
+// The diff a dry run prints without `--full`.
+const DIFF_LIMIT: usize = 12 * 1024
+
+/// What `commit` did.
+pub const Committed = enum {
+    /// The diff was printed (`--dry-run`, `--check`); nothing written.
+    Previewed,
+    /// No file changes.
+    Unchanged,
+    /// Written as the transaction of this number.
+    Written(u32),
+    /// Not written: the status; the reason is on standard error.
+    Refused(u8),
+}
+
+/// Prints the plan `edits` of the verb `verb` (`--dry-run`, `--check`) or writes it as one
+/// transaction.
+pub fn commit(
+    host: &Host,
+    args: &Args,
+    verb: []u8,
+    edits: []FileEdit,
+    output: &mut Output,
+) AllocError!Committed {
+    if edits.len == 0 { return Ok(.Unchanged) }
+    for edit in edits {
+        if not (host.parses)(host.alloc, edit.path, edit.after) {
+            say(&mut output.err, &[
+                "charmi code ",
+                verb,
+                ": `",
+                edit.path,
+                "` would not parse; nothing written\n",
+            ])?
+            return Ok(.Refused(USAGE))
+        }
+    }
+    if args.has("dry-run") or args.has("check") {
+        write_diffs(host, args.has("full"), edits, &mut output.out)?
+        return Ok(.Previewed)
+    }
+    let journal = Journal.init(host.fs, host.alloc, host.journal)
+    match journal.apply(edits) {
+        Ok(id) => {
+            say(&mut output.err, &["charmi code ", verb, ": transaction "])?
+            put_number(&mut output.err, id)?
+            say(&mut output.err, &[" (`charmi code undo` restores it)\n"])?
+            Ok(.Written(id))
+        },
+        Err(.Changed(path)) => {
+            say(&mut output.err, &[
+                "charmi code ",
+                verb,
+                ": `",
+                path,
+                "` changed since it was read; nothing written\n",
+            ])?
+            Ok(.Refused(CHANGED_SINCE))
+        },
+        Err(_) => {
+            say(&mut output.err, &[
+                "charmi code ",
+                verb,
+                ": the write failed; every file was restored\n",
+            ])?
+            Ok(.Refused(USAGE))
+        },
+    }
+}
+
+/// The status of a write verb whose plan was `committed`: 1 for `--check` with something pending.
+pub fn pending_status(args: &Args, committed: Committed) ?u8 {
+    match committed {
+        .Refused(status) => Some(status),
+        .Previewed => if args.has("check") { Some(FINDINGS) } else { None },
+        .Unchanged | .Written(_) => None,
+    }
+}
+
+/// The unified diff of each edit, its first `DIFF_LIMIT` bytes unless `full`.
+pub fn write_diffs(host: &Host, full: bool, edits: []FileEdit, out: &mut List(u8)) AllocError!void {
+    var diffs = List(u8).init(host.alloc)
+    defer diffs.deinit()
+    for edit in edits {
+        say(&mut diffs, &["--- ", edit.path, "\n+++ ", edit.path, " (edited)\n"])?
+        diff.unified(host.alloc, edit.before, edit.after, diff.CONTEXT, &mut diffs)?
+    }
+    let text = diffs.as_slice()
+    if full or text.len <= DIFF_LIMIT { return out.extend_from_slice(text) }
+    out.extend_from_slice(text.slice(0, DIFF_LIMIT) ?? text)?
+    out.extend_from_slice("\n... the diff goes on: --full prints all of it\n")
+}
+
+/// The files `edits` change, each read once from disk and given its new text, into `out` (texts
+/// in `alloc`); `Some(why)` when a file cannot be read or two edits of a file overlap.
+pub fn edited_files(
+    host: &Host,
+    alloc: Allocator,
+    edits: []TextEdit,
+    out: &mut List(FileEdit),
+) AllocError!?[]u8 {
+    var order = List(TextEdit).from_slice(alloc, edits)?
+    defer order.deinit()
+    order.sort_with(fn (a: &TextEdit, b: &TextEdit) bool {
+        if a.location.path != b.location.path {
+            return mem.compare(u8, a.location.path, b.location.path) == .Less
+        }
+        a.location.lo < b.location.lo
+    })?
+    var i: usize = 0
+    let sorted = order.as_slice()
+    while i < sorted.len {
+        let path = sorted[i].location.path
+        var end = i
+        while end < sorted.len and sorted[end].location.path == path { end += 1 }
+        var before = List(u8).init(alloc)
+        if host.fs.read_into(path, &mut before).is_err() {
+            before.deinit()
+            return Ok(Some(path))
+        }
+        let text = before.leak()
+        let Some(after) = apply_edits(alloc, text, sorted.slice(i, end) ?? &[])? else {
+            return Ok(Some(path))
+        }
+        if after != text { out.push(FileEdit { path, before: text, after })? }
+        i = end
+    }
+    Ok(None)
+}
+
+// `text` with each of `edits` (sorted by offset) applied; `None` when two overlap or one is
+// past the end.
+fn apply_edits(alloc: Allocator, text: []u8, edits: []TextEdit) AllocError!?[]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var at: u32 = 0
+    for edit in edits {
+        let lo = edit.location.lo
+        let hi = edit.location.hi
+        if lo < at or hi < lo or hi as usize > text.len {
+            out.deinit()
+            return Ok(None)
+        }
+        out.extend_from_slice(text.slice(at as usize, lo as usize) ?? "")?
+        out.extend_from_slice(edit.replacement)?
+        at = hi
+    }
+    out.extend_from_slice(text.slice(at as usize, text.len) ?? "")?
+    Ok(Some(out.leak()))
+}
+
+test "edits apply in order and overlapping ones are refused" (testing_alloc: Allocator) {
+    var arena = heap.Arena.init(testing_alloc)?
+    defer arena.deinit()
+    let alloc = arena.allocator()
+    let at = fn (lo: u32, hi: u32, replacement: []u8) TextEdit {
+        TextEdit {
+            location: Location { path: "a.charmi", lo, hi, line: 1, end_line: 1 },
+            replacement,
+        }
+    }
+    let made = apply_edits(alloc, "let a = b", &[at(4, 5, "x"), at(8, 9, "yy")])?
+    testing.expect(made == Some("let x = yy"))?
+    testing.expect(apply_edits(alloc, "let a = b", &[at(4, 6, "x"), at(5, 7, "y")])? is None)?
+}

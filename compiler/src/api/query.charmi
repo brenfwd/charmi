@@ -1,0 +1,359 @@
+// api.query: the calls a tool makes; the surface `code/`, `lsp/` and the daemon use.
+//
+// Exports, each imported by name (`import api.query.symbol_at`): `Call`, `Named`, `symbol_at`, `ask_at`,
+// `symbols_named`, `problems`.
+//
+// Every call takes the `Program` (a session at one revision and its check's report), the pool
+// the session's queries run on, a `Call` (the revision the caller read and its cancellation
+// token) and the allocator its records go into.  It is refused (`api.call.Refusal`) when the
+// session moved past the revision, when the token is set, or when the engine stops; otherwise
+// it answers with `Answer.partial` set when the program has errors (a body whose check failed
+// has no facts, so an answer may miss what is in it).
+//
+//   symbol_at(place)       what the name at a byte offset names: definition, hover, the start
+//                          of references and rename
+//   symbols_named(name)    the declarations, fields and variants a dotted path or a last name
+//                          names (`std.mem.index_of`, `util.Point.x`, `helper`)
+//   problems(path filter)  the check's diagnostics as records, in reporting order
+
+import api.call.Answer
+import api.call.Cancel
+import api.call.Refusal
+import api.call.Revision
+import api.call.current
+import api.describe.describe
+import api.entity.Entity
+import api.entity.Hit
+import api.entity.MemberOf
+import api.entity.entity_at
+import api.program.Declared
+import api.program.Program
+import api.program.location_of
+import api.program.refusal_of
+import api.records.FixRecord
+import api.records.Found
+import api.records.Level
+import api.records.Location
+import api.records.Place
+import api.records.Problem
+import api.records.Symbol
+import api.records.TextEdit
+import base.decl.DeclId
+import base.stop.Stop
+import diag.diagnostic.Placed
+import diag.diagnostic.Safety
+import index.entry.EntryId
+import jobs.job.Job
+import jobs.pool.Pool
+import sema.decl.written.Written
+import sema.queries.host.Host
+import sema.query.db.Db
+import source.span.Span
+import std.heap
+import std.mem
+
+/// What a call asks at: the revision its caller read and the token that cancels it.
+pub const Call = struct {
+    pub revision: Revision,
+    pub cancel: Cancel,
+
+    /// Refused when the program is past the revision or the token is set.
+    pub fn check(self: &Call, program: &Program) Refusal!void {
+        current(self.revision, program.revision().number)?
+        self.cancel.check()
+    }
+}
+
+/// What the name at `place` names, with the syntax there that names it; `None` when nothing at
+/// the place names anything the program knows.
+pub fn symbol_at(
+    @noescape program: &Program,
+    @noescape pool: &mut Pool,
+    call: Call,
+    place: Place,
+    alloc: Allocator,
+) Refusal!Answer(?Found) {
+    let found = ask_at(program, pool, call, place, alloc, Found, fn |program, alloc| (
+        db: &Db(Host),
+        _: &Declared,
+        hit: Hit,
+    ) Stop!?Found {
+        let Some(symbol) = describe(db, program, hit.entity, alloc)? else { return Ok(None) }
+        Ok(Some(Found { symbol, at: location_of(db.host(), hit.span, alloc)? }))
+    })?
+    Ok(Answer(?Found) { value: found, partial: program.report().failed() })
+}
+
+/// Runs `ask` in a job of `pool` on the entity the name at `place` names, with the job's
+/// database and the module of the place's file; `None` when the place names nothing.  The
+/// shared start of every call that begins at a position.
+pub fn ask_at(
+    @noescape program: &Program,
+    @noescape pool: &mut Pool,
+    call: Call,
+    place: Place,
+    alloc: Allocator,
+    comptime T: type,
+    comptime F: fn(&Db(Host), &Declared, Hit) Stop!?T,
+    ask: F,
+) Refusal!?T {
+    call.check(program)?
+    let file = program.file_named(place.path) ?? return Err(.NotFound)
+    let engine = program.engine()
+    let host = program.host()
+    let host_at = &host
+    let offset = place.offset
+    var found: ?T = None
+    let asked = pool.run(void, fn |
+        engine,
+        host_at,
+        program,
+        file,
+        offset,
+        alloc,
+        var ask,
+        &mut found,
+    | (job: &Job) Stop!void {
+        let db = Db(Host).init(engine, host_at, job)?
+        defer db.finish()
+        let Some(declared) = program.source_of(file, alloc)? else { return Ok() }
+        let Some(hit) = entity_at(&db, &declared, offset)? else { return Ok() }
+        found = ask(&db, &declared, hit)?
+        Ok()
+    })
+    if asked is Err(stop) { return Err(refusal_of(stop)) }
+    Ok(found)
+}
+
+/// The check's diagnostics whose file's path starts with `under` (every one for an empty
+/// `under`), in reporting order, as records in `alloc`.
+pub fn problems(
+    @noescape program: &Program,
+    call: Call,
+    under: []u8,
+    alloc: Allocator,
+) Refusal!Answer([]Problem) {
+    call.check(program)?
+    let host = program.host()
+    var out = List(Problem).init(alloc)
+    errdefer out.deinit()
+    let wanted = mem.strip_prefix(under, "./") ?? under
+    for placed in program.report().diagnostics.as_slice() {
+        let location = if placed.primary is Some(label) {
+            Some(located(&host, label.at, alloc)?)
+        } else {
+            None
+        }
+        if wanted.len > 0 {
+            let Some(at) = location else { continue }
+            let path = mem.strip_prefix(at.path, "./") ?? at.path
+            if not mem.starts_with(path, wanted) { continue }
+        }
+        out.push(Problem {
+            code: copy(alloc, placed.code.text())?,
+            level: if placed.severity == .Error { Level.Error } else { Level.Warning },
+            message: copy(alloc, placed.message)?,
+            location,
+            help: copy(alloc, placed.help ?? "")?,
+            fixes: fixes_of(&host, &placed, alloc)?,
+        })?
+    }
+    Ok(Answer([]Problem) { value: out.leak(), partial: false })
+}
+
+fn fixes_of(host: &Host, placed: &Placed, alloc: Allocator) Refusal![]FixRecord {
+    var out = List(FixRecord).init(alloc)
+    errdefer out.deinit()
+    for fix in placed.fixes {
+        var edits = List(TextEdit).init(alloc)
+        errdefer edits.deinit()
+        for edit in fix.edits {
+            let location = located(host, edit.at, alloc)?
+            edits.push(TextEdit { location, replacement: copy(alloc, edit.replacement)? })?
+        }
+        out.push(FixRecord {
+            title: copy(alloc, fix.title)?,
+            machine_applicable: fix.safety == Safety.MachineApplicable,
+            edits: edits.leak(),
+        })?
+    }
+    Ok(out.leak())
+}
+
+fn located(host: &Host, span: Span, alloc: Allocator) Refusal!Location {
+    Ok(location_of(host, span, alloc)?)
+}
+
+fn copy(alloc: Allocator, text: []u8) Refusal![]u8 { Ok(List(u8).from_slice(alloc, text)?.leak()) }
+
+/// What `symbols_named` looks for.
+pub const Named = struct {
+    /// A dotted path (`util.helper`, `std.mem.index_of`, `Point.x` with `in_file`), or a last name.
+    pub text: []u8,
+    /// Only the declarations of this file, `text` written from its module: `FILE:NAME`.
+    pub in_file: ?[]u8 = None,
+    /// `text` is a last name: every declaration of the program's own package with that name.
+    pub last_name: bool = false,
+}
+
+/// The declarations, fields and variants `named` names, in module order, as records in `alloc`.
+pub fn symbols_named(
+    @noescape program: &Program,
+    @noescape pool: &mut Pool,
+    call: Call,
+    named: Named,
+    alloc: Allocator,
+) Refusal!Answer([]Symbol) {
+    call.check(program)?
+    let in_file = if named.in_file is Some(path) {
+        Some(program.file_named(path) ?? return Err(.NotFound))
+    } else {
+        None
+    }
+    let engine = program.engine()
+    let host = program.host()
+    let host_at = &host
+    var found = List(Symbol).init(alloc)
+    errdefer found.deinit()
+    let asked = pool.run(void, fn |engine, host_at, program, in_file, named, alloc, &mut found| (
+        job: &Job,
+    ) Stop!void {
+        let db = Db(Host).init(engine, host_at, job)?
+        defer db.finish()
+        defer var scratch = heap.Arena.init(alloc)?
+        defer var modules = List(DeclId).init(scratch.allocator())
+        program.modules(&mut modules)?
+        for module in modules.as_slice() {
+            let declared = program.declared(module) ?? continue
+            if in_file is Some(file) and
+                host_at.files.latest(declared.file()) != host_at.files.latest(file) {
+                continue
+            }
+            if not in_scope(program, module, named.last_name) { continue }
+            let prefix = if in_file is Some(_) {
+                program.path_of(module, scratch.allocator())?
+            } else {
+                ""
+            }
+            collect_named(
+                &db,
+                program,
+                &declared,
+                prefix,
+                &named,
+                &mut found,
+                scratch.allocator(),
+                alloc,
+            )?
+        }
+        Ok()
+    })
+    if asked is Err(stop) { return Err(refusal_of(stop)) }
+    Ok(Answer([]Symbol) { value: found.leak(), partial: program.report().failed() })
+}
+
+// A last name is looked for in the program's own package only.
+fn in_scope(program: &Program, module: DeclId, last_name: bool) bool {
+    if not last_name { return true }
+    let host = program.host()
+    let Some(root) = program.root_module() else { return true }
+    package_of(&host, module) == package_of(&host, root)
+}
+
+fn package_of(host: &Host, decl: DeclId) DeclId {
+    var at = decl
+    while host.decls.parent(at) is Some(outer) { at = outer }
+    at
+}
+
+// The module itself, its declarations and their fields and variants that `named` names.
+fn collect_named(
+    db: &Db(Host),
+    program: &Program,
+    declared: &Declared,
+    prefix: []u8,
+    named: &Named,
+    out: &mut List(Symbol),
+    scratch: Allocator,
+    alloc: Allocator,
+) Stop!void {
+    if prefix.len == 0 and not named.last_name {
+        if program.path_of(declared.module, scratch)? == named.text {
+            push_symbol(db, program, .Decl(declared.module), out, alloc)?
+        }
+    }
+    for i in 0..declared.entries().len {
+        let id = EntryId.try_from(i.truncate(u32)) ?? break
+        let decl = declared.decl_of(id)
+        let path = program.path_of(decl, scratch)?
+        if names(named, prefix, path) { push_symbol(db, program, .Decl(decl), out, alloc)? }
+        collect_members(db, program, decl, prefix, path, named, out, alloc)?
+    }
+    Ok()
+}
+
+fn collect_members(
+    db: &Db(Host),
+    program: &Program,
+    owner: DeclId,
+    prefix: []u8,
+    owner_path: []u8,
+    named: &Named,
+    out: &mut List(Symbol),
+    alloc: Allocator,
+) Stop!void {
+    let Some(written) = Written.find(db, owner)? else { return Ok() }
+    let Some((body, _)) = written.body() else { return Ok() }
+    var index: u32 = 0
+    for member in written.index.members() {
+        if member.body != body { continue }
+        let at = index
+        index += 1
+        let name = db.host().symbols.text(member.name)
+        if not member_named(named, prefix, owner_path, name) { continue }
+        push_symbol(
+            db,
+            program,
+            .Member(MemberOf { owner, index: at, kind: member.kind }),
+            out,
+            alloc,
+        )?
+    }
+    Ok()
+}
+
+// Whether the declaration at `path` is the one `named` names: its whole path, the path after the
+// module `prefix` (`FILE:NAME`), or its last name.
+fn names(named: &Named, prefix: []u8, path: []u8) bool {
+    if named.last_name { return last_segment(path) == named.text }
+    if prefix.len == 0 { return path == named.text }
+    let Some(rest) = mem.strip_prefix(path, prefix) else { return false }
+    rest.len == named.text.len + 1 and
+        rest[0] == b'.' and
+        (rest.slice(1, rest.len) ?? "") == named.text
+}
+
+fn member_named(named: &Named, prefix: []u8, owner_path: []u8, name: []u8) bool {
+    if named.last_name { return name == named.text }
+    let dot = mem.last_index_of(u8, named.text, b'.') ?? return false
+    let owner = named.text.slice(0, dot) ?? return false
+    let member = named.text.slice(dot + 1, named.text.len) ?? return false
+    member == name and
+        names(&Named { text: owner, in_file: named.in_file, last_name: false }, prefix, owner_path)
+}
+
+fn last_segment(path: []u8) []u8 {
+    let dot = mem.last_index_of(u8, path, b'.') ?? return path
+    path.slice(dot + 1, path.len) ?? path
+}
+
+fn push_symbol(
+    db: &Db(Host),
+    program: &Program,
+    entity: Entity,
+    out: &mut List(Symbol),
+    alloc: Allocator,
+) Stop!void {
+    if describe(db, program, entity, alloc)? is Some(symbol) { out.push(symbol)? }
+    Ok()
+}

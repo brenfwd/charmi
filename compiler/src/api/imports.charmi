@@ -1,0 +1,301 @@
+// api.imports: the `import` lines the modules miss, and each module's imports in order.
+//
+// Exports, each imported by name (`import api.imports.missing_imports`): `Imports`,
+// `missing_imports`, `organized`, `import_block`.
+//
+// A name the check could not find (N0001) gets an import when exactly one thing answers it: a
+// module of the program whose last name it is (`import std.mem` for `mem`), else a declaration
+// of the program's own package of that name in another module (`import util.helper`).  A name
+// with no candidate, or with several, gets a note and no import.  Each file under the path
+// asked about, and each file that gets an import, has its leading run of `import` lines sorted
+// and its duplicates dropped; a file without imports gets them after its leading comment.
+// Precedent: gopls `organizeImports` (goimports: add the missing, sort, drop duplicates),
+// rust-analyzer's `auto_import` (applied for one candidate, offered for several).
+
+import api.call.Answer
+import api.call.Refusal
+import api.program.Program
+import api.program.location_of
+import api.program.refusal_of
+import api.query.Call
+import api.query.Named
+import api.query.problems
+import api.query.symbols_named
+import api.records.Location
+import api.records.SymbolKind
+import api.records.TextEdit
+import base.decl.DeclId
+import jobs.pool.Pool
+import source.files.FileId
+import source.span.Span
+import std.heap
+import std.mem
+import std.testing
+
+// The code of a name that is not found.
+const NOT_FOUND: []u8 = "N0001"
+// What a line of the import block starts with.
+const IMPORT: []u8 = "import "
+const PUB_IMPORT: []u8 = "pub import "
+
+/// The edits of `imports` and what could not be added.
+pub const Imports = struct {
+    /// At most one edit per file: its import block, rewritten.
+    pub edits: []TextEdit,
+    /// One line per name left without an import: `path:line: NAME: why`.
+    pub notes: [][]u8,
+}
+
+/// The imports the modules under `under` (every own module for an empty one) miss, and their
+/// import blocks sorted.
+pub fn missing_imports(
+    @noescape program: &Program,
+    @noescape pool: &mut Pool,
+    call: Call,
+    under: []u8,
+    alloc: Allocator,
+) Refusal!Answer(Imports) {
+    let found = problems(program, call, under, alloc)?
+    var added = List(Added).init(alloc)
+    defer added.deinit()
+    var notes = List([]u8).init(alloc)
+    errdefer notes.deinit()
+    let host = program.host()
+    for problem in found.value {
+        if problem.code != NOT_FOUND { continue }
+        let Some(at) = problem.location else { continue }
+        let Some(file) = program.file_named(at.path) else { continue }
+        let name = host.files.bytes(file).slice(at.lo as usize, at.hi as usize) ?? continue
+        match candidate(program, pool, call, file, name, alloc)? {
+            .One(path) => added.push(Added { file, line: line_of(alloc, path)? })?,
+            .Refused(why) => notes.push(note(alloc, &at, name, why)?)?,
+        }
+    }
+    var edits = List(TextEdit).init(alloc)
+    errdefer edits.deinit()
+    var files = List(FileId).init(alloc)
+    defer files.deinit()
+    own_files_under(program, under, alloc, &mut files)?
+    for add in added.as_slice() {
+        if not mem.contains(FileId, files.as_slice(), add.file) { files.push(add.file)? }
+    }
+    for file in files.as_slice() {
+        var lines = List([]u8).init(alloc)
+        defer lines.deinit()
+        for add in added.as_slice() {
+            if add.file == file { lines.push(add.line)? }
+        }
+        let text = host.files.bytes(file)
+        let (lo, hi) = import_block(text)
+        let block = text.slice(lo, hi) ?? ""
+        let made = organized(alloc, block, lines.as_slice(), lo == hi and lo > 0)?
+        if made == block { continue }
+        let span = Span.init(file, lo.truncate(u32), hi.truncate(u32))
+        edits.push(TextEdit { location: location_of(&host, span, alloc)?, replacement: made })?
+    }
+    Ok(Answer(Imports) {
+        value: Imports { edits: edits.leak(), notes: notes.leak() },
+        partial: found.partial,
+    })
+}
+
+// An import a file gets: its line, `import a.b`.
+const Added = struct {
+    file: FileId,
+    line: []u8,
+}
+
+// What answers a missing name.
+const Candidate = enum {
+    /// The dotted path to import.
+    One([]u8),
+    /// Why none is added.
+    Refused([]u8),
+}
+
+// The one module or declaration `name` can mean in `file`.
+fn candidate(
+    @noescape program: &Program,
+    @noescape pool: &mut Pool,
+    call: Call,
+    file: FileId,
+    name: []u8,
+    alloc: Allocator,
+) Refusal!Candidate {
+    var modules = List(DeclId).init(alloc)
+    defer modules.deinit()
+    if program.modules(&mut modules) is Err(stop) { return Err(refusal_of(stop)) }
+    var found = List([]u8).init(alloc)
+    defer found.deinit()
+    for module in modules.as_slice() {
+        let path = program.path_of(module, alloc)?
+        if last_segment(path) == name and not mem.contains([]u8, found.as_slice(), path) {
+            found.push(path)?
+        }
+    }
+    if found.len() == 0 {
+        let own = program.file_module(file, alloc)?
+        let named = symbols_named(
+            program,
+            pool,
+            call,
+            Named { text: name, last_name: true },
+            alloc,
+        )?
+        for symbol in named.value {
+            if not importable(symbol.kind) { continue }
+            let Some(at) = symbol.location else { continue }
+            let Some(declaring) = program.file_named(at.path) else { continue }
+            if program.file_module(declaring, alloc)? == own { continue }
+            found.push(symbol.path)?
+        }
+    }
+    match found.len() {
+        0 => Ok(.Refused("nothing of that name to import")),
+        1 => Ok(.One(*(found.as_slice().get(0) ?? return Err(.NotFound)))),
+        _ => {
+            var why = List(u8).init(alloc)
+            errdefer why.deinit()
+            why.extend_from_slice("several candidates:")?
+            for path in found.as_slice() {
+                why.extend_from_slice(" ")?
+                why.extend_from_slice(path)?
+            }
+            Ok(.Refused(why.leak()))
+        },
+    }
+}
+
+// A module-level declaration: what an `import a.b.NAME` can name.
+fn importable(kind: SymbolKind) bool {
+    match kind {
+        .Function | .Constant | .Type => true,
+        .Module | .Method | .Field | .Variant | .Local | .Test | .Comptime | .Anonymous => false,
+    }
+}
+
+// The files of the program's own modules whose path starts with `under`.
+fn own_files_under(
+    program: &Program,
+    under: []u8,
+    alloc: Allocator,
+    out: &mut List(FileId),
+) Refusal!void {
+    let host = program.host()
+    let wanted = mem.strip_prefix(under, "./") ?? under
+    var modules = List(DeclId).init(alloc)
+    defer modules.deinit()
+    if program.modules(&mut modules) is Err(stop) { return Err(refusal_of(stop)) }
+    for module in modules.as_slice() {
+        if not program.is_own(module) { continue }
+        let declared = program.declared(module) ?? continue
+        let path = host.files.path(declared.file())
+        let shown = mem.strip_prefix(path, "./") ?? path
+        if wanted != "." and not mem.starts_with(shown, wanted) { continue }
+        out.push(declared.file())?
+    }
+    Ok()
+}
+
+/// The import block `block` with `adding` (whole lines, `import a.b`) put in, sorted, each line
+/// once.  `after_comment`: the block is empty and follows the file's leading comment, so the
+/// new one is set off by a blank line.
+pub fn organized(
+    alloc: Allocator,
+    block: []u8,
+    adding: [][]u8,
+    after_comment: bool,
+) AllocError![]u8 {
+    var lines = List([]u8).init(alloc)
+    defer lines.deinit()
+    var rest = block
+    while rest.len > 0 {
+        let end = mem.index_of(u8, rest, b'\n') ?? rest.len
+        let line = rest.slice(0, end) ?? ""
+        if line.len > 0 { lines.push(line)? }
+        rest = rest.slice(end + 1, rest.len) ?? ""
+    }
+    lines.extend_from_slice(adding)?
+    if lines.len() == 0 { return Ok(block) }
+    lines.sort_with(fn (a: &[]u8, b: &[]u8) bool { mem.compare(u8, *a, *b) == .Less })?
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    if after_comment and block.len == 0 { out.push(b'\n')? }
+    var last: []u8 = ""
+    for line in lines.as_slice() {
+        if line == last { continue }
+        last = line
+        out.extend_from_slice(line)?
+        out.push(b'\n')?
+    }
+    if block.len == 0 { out.push(b'\n')? }
+    Ok(out.leak())
+}
+
+/// The bytes of `text`'s leading import block: its lines starting with `import` or `pub import`
+/// and the blank lines between them; an empty range after the leading comment when there is none.
+pub fn import_block(text: []u8) (usize, usize) {
+    var at: usize = 0
+    var lo: ?usize = None
+    var hi: usize = 0
+    while at < text.len {
+        let end = (mem.index_of(u8, text.slice(at, text.len) ?? "", b'\n') ?? (text.len - at)) + at
+        let line = text.slice(at, end) ?? ""
+        let next = if end < text.len { end + 1 } else { end }
+        if mem.starts_with(line, IMPORT) or mem.starts_with(line, PUB_IMPORT) {
+            if lo is None { lo = Some(at) }
+            hi = next
+        } else if lo is Some(_) and line.len > 0 {
+            break
+        } else if lo is None and not mem.starts_with(line, "//") and line.len > 0 {
+            return (at, at)
+        }
+        at = next
+    }
+    let Some(start) = lo else { return (text.len, text.len) }
+    (start, hi)
+}
+
+fn line_of(alloc: Allocator, path: []u8) AllocError![]u8 {
+    var line = List(u8).from_slice(alloc, IMPORT)?
+    errdefer line.deinit()
+    line.extend_from_slice(path)?
+    Ok(line.leak())
+}
+
+fn note(alloc: Allocator, at: &Location, name: []u8, why: []u8) AllocError![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    out.extend_from_slice(mem.strip_prefix(at.path, "./") ?? at.path)?
+    out.push(b':')?
+    if fmt("{}", at.line).append_to_bytes(&mut out).is_err() {
+        return Err(AllocError.OutOfMemory)
+    }
+    for part in [": no import for `", name, "`: ", why] { out.extend_from_slice(part)? }
+    Ok(out.leak())
+}
+
+fn last_segment(path: []u8) []u8 {
+    let Some(dot) = mem.last_index_of(u8, path, b'.') else { return path }
+    path.slice(dot + 1, path.len) ?? path
+}
+
+test "an import block is sorted, its duplicates dropped, the new lines put in" (
+    testing_alloc: Allocator,
+) {
+    var arena = heap.Arena.init(testing_alloc)?
+    defer arena.deinit()
+    let alloc = arena.allocator()
+    let made = organized(alloc, "import b\nimport a\nimport b\n", &["import c", "import a"], false)?
+    testing.expect_eq([]u8, "import a\nimport b\nimport c\n", made)?
+    testing.expect_eq([]u8, "\nimport x\n\n", organized(alloc, "", &["import x"], true)?)?
+}
+
+test "the import block is the leading run of imports, after the leading comment" {
+    let text = "// m: a module.\n\nimport b\nimport a\n\nfn f() void {}\n"
+    let (lo, hi) = import_block(text)
+    testing.expect_eq([]u8, "import b\nimport a\n", text.slice(lo, hi) ?? "")?
+    let bare = "// m: a module.\n\nfn f() void {}\n"
+    let (at, end) = import_block(bare)
+    testing.expect(at == end and at == 17)?
+}

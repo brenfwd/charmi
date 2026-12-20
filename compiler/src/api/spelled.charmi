@@ -1,0 +1,214 @@
+// api.spelled: the uses of a declaration or a member that no body fact records: names in the
+// heads of declarations and in type annotations, the last name of an `import`, and the field
+// names of struct literals.
+//
+// Exports, each imported by name (`import api.spelled.spelled_uses`): `spelled_uses`, `name_span`, `byte_at`.
+//
+// The facts of a checked body (`sema.tt.facts`) record what its expressions refer to; the heads
+// of declarations (parameter, return and field types) and the `import` lines have none.  This
+// walks one module's syntax and asks the compiler's own name lookup (`sema.queries.lookup`) about
+// each name spelled like the symbol: a `Name` that is not a local, the last name of `a.b.Name`
+// whose base is a module, the last name of an `import`; for a field, `T { name: .. }` whose `T`
+// is the field's type.  A use is what the checker's lookup resolves, never a match of text alone.
+// Precedent: rust-analyzer's `FindUsages` (a text search for the name, each hit resolved by the
+// semantic model).
+
+import api.entity.Entity
+import api.entity.MemberOf
+import api.program.Declared
+import base.decl.DeclId
+import base.stop.Stop
+import index.scope.ItemScopes
+import sema.queries.host.Host
+import sema.queries.lookup.Lookup
+import sema.queries.lookup.Meaning
+import sema.queries.lookup.Named
+import sema.query.db.Db
+import source.files.FileId
+import source.span.Span
+import std.mem
+import std.testing
+import syntax.token.Tok
+import syntax.tree.ItemId
+import syntax.tree.Node
+import syntax.tree.Syntax
+
+/// Puts into `out` the span of each name of the module `declared` spelled `name` that the
+/// compiler's lookup resolves to `entity`, a declaration or a field or variant of one.  Locals
+/// and types without a declaration have no spelled uses.
+pub fn spelled_uses(
+    db: &Db(Host),
+    declared: &Declared,
+    entity: Entity,
+    name: []u8,
+    alloc: Allocator,
+    out: &mut List(Span),
+) Stop!void {
+    if entity is .Local(_) or entity is .Type(_) { return Ok() }
+    let syn = db.host().file_syntax(db.job(), declared.file())?
+    let reader = Reader { db, declared, syn: &syn, alloc }
+    for i in 0..syn.items().len {
+        let id = ItemId.try_from(i.truncate(u32)) ?? break
+        reader.in_item(id, entity, name, out)?
+    }
+    reader.in_imports(entity, name, out)
+}
+
+/// The span of the last `name` in `span` of `bytes`: a use's own name in the syntax that refers
+/// (`util.helper` -> `helper`); `span` itself when the name is not in it.
+pub fn name_span(bytes: []u8, span: Span, name: []u8) Span {
+    let text = bytes.slice(span.lo as usize, span.hi as usize) ?? return span
+    let Some(at) = mem.last_index_of_slice(u8, text, name) else { return span }
+    let lo = span.lo + at.truncate(u32)
+    Span { file: span.file, lo, hi: lo + name.len.truncate(u32) }
+}
+
+/// The byte at `at` of `bytes`, or 0 past either end: a neighbour test that needs no bounds proof.
+pub fn byte_at(bytes: []u8, at: usize) u8 { *(bytes.get(at) ?? &0) }
+
+// What one module's walk reads.
+const Reader = struct {
+    db: &Db(Host),
+    declared: &Declared,
+    syn: &Syntax,
+    /// For the scratch lists of a lookup.
+    alloc: Allocator,
+
+    // The uses in one top-level item: its nodes are those from its first to its root.
+    fn in_item(
+        self: &Reader,
+        id: ItemId,
+        entity: Entity,
+        name: []u8,
+        out: &mut List(Span),
+    ) Stop!void {
+        let item = *(self.syn.items().get(id.raw() as usize) ?? return Ok())
+        let scopes = self.declared.index.scopes(id)
+        let at = Walk { first: item.first_node.raw(), scopes: &scopes }
+        var raw = item.first_node.raw()
+        while raw <= item.root.raw() {
+            let node = Node.try_from(raw) ?? break
+            raw += 1
+            match entity {
+                .Decl(target) => if self.names(&at, node, name)? is Some(Meaning.Decl(decl)) {
+                    if decl == target { out.push(self.syn.token_span(self.syn.main_token(node)))? }
+                },
+                .Member(member) => self.member_use(&at, node, member, name, out)?,
+                .Local(_) | .Type(_) => {},
+            }
+        }
+        Ok()
+    }
+
+    // What `node` means when it is a `Name` or `base.NAME` spelled `name`; `None` otherwise.
+    fn names(self: &Reader, at: &Walk, node: Node, name: []u8) Stop!?Meaning {
+        let kind = self.syn.kind(node)
+        if kind != .Name and kind != .Field { return Ok(None) }
+        if self.syn.token_text(self.syn.main_token(node)) != name { return Ok(None) }
+        self.meaning(at, node)
+    }
+
+    // A field written `T { name: .. }`, or a variant or field written `T.name`, where `T` is the
+    // member's declaration.
+    fn member_use(
+        self: &Reader,
+        at: &Walk,
+        node: Node,
+        member: MemberOf,
+        name: []u8,
+        out: &mut List(Span),
+    ) Stop!void {
+        match self.syn.kind(node) {
+            .StructLit => {
+                let Some(ty) = self.syn.child(node, 0) else { return Ok() }
+                if not self.is_decl(at, ty, member.owner)? { return Ok() }
+                var inits = self.syn.list(node)
+                while inits.next() is Some(init) {
+                    let tok = self.syn.main_token(init)
+                    if self.syn.kind(init) == .FieldInit and self.syn.token_text(tok) == name {
+                        out.push(self.syn.token_span(tok))?
+                    }
+                }
+            },
+            .Field => {
+                let tok = self.syn.main_token(node)
+                if self.syn.token_text(tok) != name { return Ok() }
+                let Some(base) = self.syn.child(node, 0) else { return Ok() }
+                if self.is_decl(at, base, member.owner)? { out.push(self.syn.token_span(tok))? }
+            },
+            _ => {},
+        }
+        Ok()
+    }
+
+    fn is_decl(self: &Reader, at: &Walk, node: Node, decl: DeclId) Stop!bool {
+        let Some(Meaning.Decl(found)) = self.meaning(at, node)? else { return Ok(false) }
+        Ok(found == decl)
+    }
+
+    // What a `Name` that is not a local, or `a.b.NAME` whose bases are modules, means: the
+    // first name is looked up in this module, each later one in the module before it.
+    fn meaning(self: &Reader, at: &Walk, node: Node) Stop!?Meaning {
+        var path = List(Node).init(self.alloc)
+        defer path.deinit()
+        var at_node = node
+        while self.syn.kind(at_node) == .Field {
+            path.push(at_node)?
+            at_node = self.syn.child(at_node, 0) ?? return Ok(None)
+        }
+        if self.syn.kind(at_node) != .Name { return Ok(None) }
+        // `Some(Some(local))`: a local, which no declaration's name can mean.
+        if at.scopes.binding(at_node.raw() - at.first) is Some(Some(_)) { return Ok(None) }
+        var meant = self.look_up(self.declared.module, self.text_of(at_node))?
+        var i = path.len()
+        while i > 0 {
+            i -= 1
+            let Meaning.Module(module) = meant else { return Ok(None) }
+            let field = *(path.as_slice().get(i) ?? return Ok(None))
+            meant = self.look_up(module, self.text_of(field))?
+        }
+        Ok(Some(meant))
+    }
+
+    fn text_of(self: &Reader, node: Node) []u8 { self.syn.token_text(self.syn.main_token(node)) }
+
+    fn look_up(self: &Reader, scope: DeclId, text: []u8) Stop!Meaning {
+        let name = self.db.host().symbols.intern(text)?
+        Ok(*self.db.get(Lookup, Named { scope, name })?)
+    }
+
+    // The last name of each `import a.b.NAME` (with or without `as`) that binds the declaration.
+    fn in_imports(self: &Reader, entity: Entity, name: []u8, out: &mut List(Span)) Stop!void {
+        let Entity.Decl(target) = entity else { return Ok() }
+        let index = self.declared.index
+        for found in index.imports() {
+            if found.form != .Path { continue }
+            let (_, _, bound) = index.import_site(*self.syn, &found)?
+            let Some(binds) = bound else { continue }
+            let path = index.import_path(&found)
+            let Some(last) = path.get(path.len - 1) else { continue }
+            let item = self.syn.items().get(found.item.raw() as usize) ?? continue
+            let tok = Tok.try_from(item.first_tok.raw() + last.tok) ?? continue
+            if self.syn.token_text(tok) != name { continue }
+            let meant = self.db.get(Lookup, Named { scope: self.declared.module, name: binds })?
+            if *meant is Meaning.Decl(decl) and decl == target {
+                out.push(self.syn.token_span(tok))?
+            }
+        }
+        Ok()
+    }
+}
+
+// Where an item's nodes start and the item's locals.
+const Walk = struct {
+    first: u32,
+    scopes: &ItemScopes,
+}
+
+test "a use's name is the last of its spelling" {
+    let bytes = "util.helper(1)"
+    let whole = Span.init(FileId.from(0), 0, 11)
+    let named = name_span(bytes, whole, "helper")
+    testing.expect(named.lo == 5 and named.hi == 11)?
+    testing.expect(name_span(bytes, whole, "other").lo == 0)?
+}

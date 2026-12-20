@@ -1,0 +1,271 @@
+// api.describe: the symbol record of an entity: its path, kind, place, doc, signature and type.
+//
+// Exports, each imported by name (`import api.describe.describe`): `describe`, `type_text`,
+// `doc_text`.
+//
+// The signature is the declaration as written up to its body, on one line (whitespace runs are
+// one space): `pub fn helper(n: i32) i32`, `pub const Point = struct`, `x: i32`, `Some(T)`.  A
+// local's is `name: Type` (`var name: Type` for a `var`), its type as a diagnostic writes it
+// (`types.display`, from the module that binds it).  The doc is the `///` lines before the
+// declaration without their markers.  Precedent: rust-analyzer's `HoverAction` signature +
+// docs (`hir::Function::display`), gopls `hover` (the declaration's source line, then its doc).
+
+import api.entity.Entity
+import api.entity.Local
+import api.entity.MemberOf
+import api.entity.own_span
+import api.program.Program
+import api.program.location_of
+import api.records.Symbol
+import api.records.SymbolKind
+import api.records.Visibility
+import base.decl.DeclId
+import base.stop.Stop
+import index.entry.Member
+import index.entry.MemberKind
+import sema.decl.sites.DeclSites
+import sema.decl.written.Written
+import sema.decl.written.module_of
+import sema.queries.body.Body
+import sema.queries.facts.ensure_facts
+import sema.queries.host.Host
+import sema.queries.key.Item
+import sema.queries.target.session_target
+import sema.query.db.Db
+import source.span.Span
+import std.ascii
+import std.mem
+import syntax.tree.Syntax
+import syntax.view.Decl
+import syntax.view.FnView
+import types.classify.Types
+import types.display.Display
+import types.display.Sites
+import types.facts.Table
+import types.key.TypeId
+import types.layout.Layouts
+
+/// The record of `entity`; `None` for a declaration no file writes.
+pub fn describe(db: &Db(Host), program: &Program, entity: Entity, alloc: Allocator) Stop!?Symbol {
+    match entity {
+        .Decl(decl) => describe_decl(db, program, decl, alloc),
+        .Local(local) => describe_local(db, local, alloc),
+        .Member(member) => describe_member(db, program, member, alloc),
+        .Type(ty) => {
+            let text = type_text(db, program.root_module() ?? return Ok(None), ty, alloc)?
+            Ok(Some(Symbol {
+                path: text,
+                kind: .Type,
+                visibility: .Public,
+                location: None,
+                extent: None,
+                doc: "",
+                signature: text,
+                ty: text,
+            }))
+        },
+    }
+}
+
+fn describe_decl(db: &Db(Host), program: &Program, decl: DeclId, alloc: Allocator) Stop!?Symbol {
+    let host = db.host()
+    let path = program.path_of(decl, alloc)?
+    if program.declared(decl) is Some(module) {
+        let file = module.file()
+        let whole = Span.init(file, 0, host.files.bytes(file).len.truncate(u32))
+        return Ok(Some(Symbol {
+            path,
+            kind: .Module,
+            visibility: .Public,
+            location: Some(location_of(host, whole.start(), alloc)?),
+            extent: Some(location_of(host, whole, alloc)?),
+            doc: "",
+            signature: concat(alloc, "module ", path)?,
+            ty: "",
+        }))
+    }
+    let Some(written) = Written.find(db, decl)? else { return Ok(None) }
+    let syn = written.syn()
+    let entry = written.record()
+    var kind = SymbolKind.from_entry(entry.kind, entry.body is Some(_))
+    if kind == .Constant and written.body() is Some(_) { kind = .Type }
+    let name = if written.entry_name_tok(entry) is Some(tok) {
+        Some(location_of(host, syn.token_span(tok), alloc)?)
+    } else {
+        None
+    }
+    Ok(Some(Symbol {
+        path,
+        kind,
+        visibility: Visibility.from_written(entry.vis),
+        location: name,
+        extent: Some(location_of(host, syn.span(written.view.core), alloc)?),
+        doc: doc_text(&written.view, alloc)?,
+        signature: head_text(&syn, &written.view, alloc)?,
+        ty: "",
+    }))
+}
+
+fn describe_member(
+    db: &Db(Host),
+    program: &Program,
+    member: MemberOf,
+    alloc: Allocator,
+) Stop!?Symbol {
+    let Some(written) = Written.find(db, member.owner)? else { return Ok(None) }
+    let Some(found) = nth_member(&written, member.index) else { return Ok(None) }
+    let syn = written.syn()
+    let host = db.host()
+    let Some(node) = written.member_node(found) else { return Ok(None) }
+    let name_tok = written.member_name_tok(found)
+    let name = if name_tok is Some(tok) { syn.token_text(tok) } else { "" }
+    let owner = program.path_of(member.owner, alloc)?
+    var path = List(u8).init(alloc)
+    errdefer path.deinit()
+    path.extend_from_slice(owner)?
+    path.push(b'.')?
+    path.extend_from_slice(name)?
+    let view = Decl.from(syn, node)
+    Ok(Some(Symbol {
+        path: path.leak(),
+        kind: if member.kind == MemberKind.Field { .Field } else { .Variant },
+        visibility: Visibility.from_written(found.vis),
+        location: if name_tok is Some(tok) {
+            Some(location_of(host, syn.token_span(tok), alloc)?)
+        } else {
+            None
+        },
+        extent: Some(location_of(host, syn.span(node), alloc)?),
+        doc: doc_text(&view, alloc)?,
+        signature: one_line(alloc, span_text(&syn, syn.span(node)))?,
+        ty: "",
+    }))
+}
+
+// The field or variant at `index` of the type body `written` declares, in written order.
+fn nth_member(written: &Written, index: u32) ?&Member {
+    let (body, _) = written.body()?
+    let members = written.index.members()
+    var at: u32 = 0
+    for i in 0..members.len {
+        let member = members.get(i) ?? break
+        if member.body != body { continue }
+        if at == index { return Some(member) }
+        at += 1
+    }
+    None
+}
+
+fn describe_local(db: &Db(Host), local: Local, alloc: Allocator) Stop!?Symbol {
+    let Some(written) = Written.find(db, local.owner)? else { return Ok(None) }
+    let code = db.get(Body, Item.Decl(local.owner))?
+    let Some(binding) = code.facts.binding_at(local.origin) else { return Ok(None) }
+    let syn = written.syn()
+    let host = db.host()
+    let name = if binding.name is Some(sym) { host.symbols.text(sym) } else { "_" }
+    let ty = type_text(db, local.owner, binding.ty, alloc)?
+    var signature = List(u8).init(alloc)
+    errdefer signature.deinit()
+    if binding.mutable { signature.extend_from_slice("var ")? }
+    signature.extend_from_slice(name)?
+    signature.extend_from_slice(": ")?
+    signature.extend_from_slice(ty)?
+    let place = own_span(&syn, written.record(), local.origin)
+    let location = if place is Some(span) { Some(location_of(host, span, alloc)?) } else { None }
+    Ok(Some(Symbol {
+        path: copy(alloc, name)?,
+        kind: .Local,
+        visibility: .Private,
+        location,
+        extent: location,
+        doc: "",
+        signature: signature.leak(),
+        ty,
+    }))
+}
+
+/// `ty` as a diagnostic about the module of `home` writes it, in `alloc`.
+pub fn type_text(db: &Db(Host), home: DeclId, ty: TypeId, alloc: Allocator) Stop![]u8 {
+    let host = db.host()
+    let ctx = db.ctx()
+    let target = session_target(db)?
+    defer var facts = Table.init(ctx.alloc())
+    ensure_facts(db, &mut facts, ty, ctx.alloc())?
+    let layouts = Layouts.init(Types.init(host.pool, &facts), &target, host.layouts)
+    let sites = DeclSites.init(db)
+    let module = module_of(host, home) ?? home
+    var root = module
+    while host.decls.parent(root) is Some(outer) { root = outer }
+    let display = Display.init(ctx, host.decls, &layouts, dyn Sites(&sites), root, Some(module))
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    display.write_type(&mut out, ty)?
+    Ok(out.leak())
+}
+
+/// The `///` lines before `view` without their markers, joined by line breaks, in `alloc`.
+pub fn doc_text(view: &Decl, alloc: Allocator) AllocError![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var comments = view.doc_comments()
+    while comments.next() is Some(comment) {
+        let line = view.syn.bytes.slice(comment.lo as usize + "///".len, comment.hi as usize) ?? ""
+        if out.len() > 0 { out.push(b'\n')? }
+        out.extend_from_slice(
+            if line.len > 0 and line[0] == b' ' { line.slice(1, line.len) ?? line } else { line },
+        )?
+    }
+    Ok(out.leak())
+}
+
+// The declaration up to its body, from its visibility (attributes left out), on one line.
+fn head_text(syn: &Syntax, view: &Decl, alloc: Allocator) AllocError![]u8 {
+    let lo = if view.vis() is Some(vis) { syn.span(vis.node).lo } else { syn.span(view.core).lo }
+    let core = syn.span(view.core)
+    var hi = core.hi
+    if FnView.from(*syn, view.core) is Some(function) and function.body() is Some(body) {
+        hi = syn.span(body).lo
+    } else if mem.index_of(u8, text_between(syn, lo, core.hi), b'{') is Some(brace) {
+        hi = lo + brace.truncate(u32)
+    }
+    one_line(alloc, text_between(syn, lo, hi))
+}
+
+fn text_between(syn: &Syntax, lo: u32, hi: u32) []u8 {
+    syn.bytes.slice(lo as usize, hi as usize) ?? ""
+}
+
+fn span_text(syn: &Syntax, span: Span) []u8 { text_between(syn, span.lo, span.hi) }
+
+// `text` with each run of white space one space, without white space or a `=` at either end.
+fn one_line(alloc: Allocator, text: []u8) AllocError![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var gap = false
+    for byte in text {
+        if ascii.is_space(byte) {
+            gap = out.len() > 0
+            continue
+        }
+        if gap { out.push(b' ')? }
+        gap = false
+        out.push(byte)?
+    }
+    while out.len() > 0 and
+        (out.as_slice()[out.len() - 1] == b'=' or out.as_slice()[out.len() - 1] == b' ') {
+        _ = out.pop()
+    }
+    Ok(out.leak())
+}
+
+fn concat(alloc: Allocator, a: []u8, b: []u8) AllocError![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    out.extend_from_slice(a)?
+    out.extend_from_slice(b)?
+    Ok(out.leak())
+}
+
+fn copy(alloc: Allocator, text: []u8) AllocError![]u8 {
+    Ok(List(u8).from_slice(alloc, text)?.leak())
+}

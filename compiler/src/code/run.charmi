@@ -16,10 +16,20 @@
 // exit 5 naming the call they wait for.  `outline`, `symbols`, `status`, `verbs`, `fix` (with
 // `--rule` or `-e`) and `undo` are answered here.
 
+import api.analyzer.Analyzer
+import code.edits.plans_edits
+import code.edits.run_edit
+import code.emit.Field
+import code.emit.put_lines
+import code.emit.put_number
+import code.emit.say
+import code.emit.write_record
 import code.files.collect_charmi_files
 import code.outline.Decl
 import code.outline.scan_decls
 import code.outline.subsequence
+import code.reads.reads_meaning
+import code.reads.run_read
 import code.testkit_test.contains
 import code.testkit_test.parses_always
 import code.testkit_test.parses_never
@@ -29,6 +39,9 @@ import code.txn.Journal
 import code.verbs.Verb
 import code.verbs.verb_named
 import code.verbs.write_markdown
+import code.write.Committed
+import code.write.commit
+import code.write.pending_status
 import lint.plugin.Spec
 import lint.plugin.read_rules
 import lint.plugin.split_inline
@@ -36,14 +49,9 @@ import lint.rewrite.CompileError
 import lint.rewrite.Outcome
 import lint.rewrite.Rewrite
 import lint.rewrite.rewrite_text
-import std.diff
 import std.fs.Fs
 import std.fs.TempDir
 import std.heap
-import std.json.write.ListWriter
-import std.json.write.Pretty
-import std.json.write.WriteError
-import std.json.write.Writer
 import std.mem
 import std.str.parse
 import std.testing
@@ -59,8 +67,6 @@ pub const CHANGED_SINCE: u8 = 4
 /// No semantic answer.
 pub const NO_ANSWER: u8 = 5
 
-// The diff a dry run prints without `--full`.
-const DIFF_LIMIT: usize = 12 * 1024
 // The version of the `--json` records.
 const RECORD_VERSION: u32 = 1
 
@@ -177,21 +183,26 @@ pub const Host = struct {
     pub parses: fn(Allocator, []u8, []u8) bool,
     /// The directory of the write journals.
     pub journal: []u8 = "target/charmi-code/txn",
+    /// What opens programs for the verbs that need their meaning; the front end wires in the
+    /// driver, which this directory may not import.  `None`: those verbs exit 5.
+    pub analyzer: ?dyn &Analyzer = None,
 }
 
 /// A call's standard output and standard error.
 pub const Output = linear struct {
-    pub out: List(u8),
-    pub err: List(u8),
+    pub mut out: List(u8),
+    pub mut err: List(u8),
+    /// The programs opened and checked for the call (`--stats`).
+    pub mut analyses: u32,
 
     /// Empty streams.
     pub fn init(alloc: Allocator) Output {
-        Output { out: List(u8).init(alloc), err: List(u8).init(alloc) }
+        Output { out: List(u8).init(alloc), err: List(u8).init(alloc), analyses: 0 }
     }
 
     /// Frees both.
     pub fn deinit(self: Output) void {
-        let Output { out, err } = self
+        let Output { out, err, analyses: _ } = self
         out.deinit()
         err.deinit()
     }
@@ -204,9 +215,16 @@ pub fn execute(host: &Host, verb: Verb, args: &Args, output: &mut Output) u8 {
         "status" => run_status(host, args, output),
         "outline" => run_outline(host, args, output),
         "symbols" => run_symbols(host, args, output),
-        "fix" => run_fix(host, args, output),
         "undo" => run_undo(host, args, output),
-        _ => no_answer(verb, output),
+        name => if reads_meaning(name) {
+            run_read(host, verb, args, output)
+        } else if plans_edits(name, args) {
+            run_edit(host, verb, args, output)
+        } else if name == "fix" {
+            run_fix(host, args, output)
+        } else {
+            no_answer(verb, output)
+        },
     }
     match ran {
         Ok(status) => status,
@@ -224,11 +242,6 @@ fn no_answer(verb: Verb, output: &mut Output) AllocError!u8 {
         ": no semantic answer: the compiler-as-a-service calls (api/) this verb needs are not available yet\n",
     ])?
     Ok(NO_ANSWER)
-}
-
-fn say(out: &mut List(u8), parts: [][]u8) AllocError!void {
-    for part in parts { out.extend_from_slice(part)? }
-    Ok()
 }
 
 fn run_verbs(output: &mut Output) AllocError!u8 {
@@ -340,9 +353,7 @@ fn write_decls(
         say(out, &[path, "\n"])?
         for d in decls {
             out.extend_from_slice("  ")?
-            put_number(out, d.first)?
-            out.push(b'-')?
-            put_number(out, d.last)?
+            put_lines(out, d.first, d.last)?
             say(out, &[" ", d.kind.word(), " "])?
             if d.parent.len > 0 { say(out, &[d.parent, "."])? }
             say(out, &[d.name, "\n"])?
@@ -372,54 +383,6 @@ fn write_summary(host: &Host, args: &Args, count: usize, out: &mut List(u8)) All
         &[Field { key: "count", value: .Number(count.truncate(u32)) }],
         out,
     )
-}
-
-// The value of a record's field.
-const Value = enum {
-    Text([]u8),
-    Number(u32),
-    Flag(bool),
-}
-
-// A record's field.
-const Field = struct {
-    key: []u8,
-    value: Value,
-}
-
-// Writes one `--json` record, `{"v":1,"t":KIND,FIELDS...}`, and a line break.
-fn write_record(alloc: Allocator, kind: []u8, fields: []Field, out: &mut List(u8)) AllocError!void {
-    var sink = ListWriter.init(alloc)
-    let written = record_into(&mut sink, kind, fields)
-    let copied = out.extend_from_slice(sink.bytes())
-    sink.deinit()
-    if written.is_err() { return Err(AllocError.OutOfMemory) }
-    copied?
-    out.push(b'\n')
-}
-
-fn record_into(sink: &mut ListWriter, kind: []u8, fields: []Field) WriteError!void {
-    var w = Writer.init(sink, Pretty.compact())
-    w.begin_object()?
-    w.key("v")?
-    w.int(u32, RECORD_VERSION)?
-    w.key("t")?
-    w.string(kind)?
-    for field in fields {
-        w.key(field.key)?
-        match field.value {
-            .Text(text) => w.string(text)?,
-            .Number(n) => w.int(u32, n)?,
-            .Flag(b) => w.bool_value(b)?,
-        }
-    }
-    w.end_object()?
-    w.finish()
-}
-
-fn put_number(out: &mut List(u8), n: u32) AllocError!void {
-    if fmt("{}", n).append_to_bytes(out).is_err() { return Err(AllocError.OutOfMemory) }
-    Ok()
 }
 
 // ---- fix and undo ----
@@ -516,12 +479,6 @@ fn gather_specs(
                 return Ok(Some(status))
             }
         }
-    }
-    if specs.len() == 0 {
-        say(&mut output.err, &[
-            "charmi code fix: the compiler's and the built-in lints' fixes need api/ and lint/ calls that are not available yet; give --rule or -e\n"
-        ])?
-        return Ok(Some(NO_ANSWER))
     }
     Ok(None)
 }
@@ -680,42 +637,19 @@ fn finish_fix(
     output: &mut Output,
 ) AllocError!u8 {
     output.err.extend_from_slice(plan.notes.as_slice())?
-    let preview = args.has("dry-run") or args.has("check")
-    if preview {
-        write_diffs(host, args.has("full"), plan.edits.as_slice(), &mut output.out)?
-    } else if plan.edits.len() > 0 {
-        let journal = Journal.init(host.fs, host.alloc, host.journal)
-        match journal.apply(plan.edits.as_slice()) {
-            Ok(id) => {
-                var i: usize = 0
-                for edit in plan.edits.as_slice() {
-                    say(&mut output.out, &["applied "])?
-                    put_number(&mut output.out, (plan.per_file.get(i) ?? &0).truncate(u32))?
-                    say(&mut output.out, &[" fixes to ", edit.path, "\n"])?
-                    i += 1
-                }
-                say(&mut output.err, &["charmi code fix: transaction "])?
-                put_number(&mut output.err, id)?
-                say(&mut output.err, &[" (`charmi code undo` restores it)\n"])?
-            },
-            Err(.Changed(path)) => {
-                say(&mut output.err, &[
-                    "charmi code fix: `",
-                    path,
-                    "` changed since it was read; nothing written\n",
-                ])?
-                return Ok(CHANGED_SINCE)
-            },
-            Err(_) => {
-                say(&mut output.err, &[
-                    "charmi code fix: the write failed; every file was restored\n"
-                ])?
-                return Ok(USAGE)
-            },
+    let committed = commit(host, args, "fix", plan.edits.as_slice(), output)?
+    if committed is Committed.Refused(status) { return Ok(status) }
+    if committed is Committed.Written(_) {
+        var i: usize = 0
+        for edit in plan.edits.as_slice() {
+            say(&mut output.out, &["applied "])?
+            put_number(&mut output.out, (plan.per_file.get(i) ?? &0).truncate(u32))?
+            say(&mut output.out, &[" fixes to ", edit.path, "\n"])?
+            i += 1
         }
     }
     write_fix_summary(rules, files, plan, &mut output.err)?
-    Ok(if args.has("check") and plan.edits.len() > 0 { FINDINGS } else { ANSWERED })
+    Ok(pending_status(args, committed) ?? ANSWERED)
 }
 
 // `charmi code fix: N rewrites in F of T files (rule N, ...)`.
@@ -744,20 +678,6 @@ fn write_fix_summary(
     }
     if sep == ", " { out.push(b')')? }
     out.push(b'\n')
-}
-
-// The unified diff of each edit, its first `DIFF_LIMIT` bytes unless `full`.
-fn write_diffs(host: &Host, full: bool, edits: []FileEdit, out: &mut List(u8)) AllocError!void {
-    var diffs = List(u8).init(host.alloc)
-    defer diffs.deinit()
-    for edit in edits {
-        say(&mut diffs, &["--- ", edit.path, "\n+++ ", edit.path, " (fixed)\n"])?
-        diff.unified(host.alloc, edit.before, edit.after, diff.CONTEXT, &mut diffs)?
-    }
-    let text = diffs.as_slice()
-    if full or text.len <= DIFF_LIMIT { return out.extend_from_slice(text) }
-    out.extend_from_slice(text.slice(0, DIFF_LIMIT) ?? text)?
-    out.extend_from_slice("\n... the diff goes on: --full prints all of it\n")
 }
 
 fn run_undo(host: &Host, args: &Args, output: &mut Output) AllocError!u8 {

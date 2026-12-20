@@ -1,0 +1,199 @@
+// api.program: the checked program the calls of this directory ask about.
+//
+// Exports, each imported by name (`import api.program.Program`): `Program`, `Declared`, `location_of`,
+// `refusal_of`.
+//
+// A `Program` borrows a session at one revision and the report of its check
+// (`driver.build.inspect` makes both).  Every call of this directory takes one and the pool the
+// session's queries run on, and asks them in a job of that pool (`Program.engine`,
+// `Program.host`); none keeps a table of its own.  The pool is a parameter of its own, so a job
+// can read the program while the pool runs it.  Files are named by the paths the session loaded them by; `file_named` also
+// takes the path without a leading `./`, as a command line writes it.
+
+import api.call.Refusal
+import api.call.Revision
+import api.records.Location
+import base.decl.DeclId
+import base.decl.Decls
+import base.stop.Stop
+import driver.session.report.Report
+import driver.session.session.Session
+import driver.session.sources.Source
+import index.entry.Entry
+import index.entry.EntryId
+import index.file.FileIndex
+import sema.queries.host.Host
+import sema.query.engine.Engine
+import source.files.FileId
+import source.lines.ColUnit
+import source.span.Span
+import std.mem
+
+// What a written path puts between a module and its items (`base.decl`).
+const ITEMS_MARK: []u8 = "::"
+
+/// A checked program, borrowed for the calls of one revision.
+pub const Program = struct {
+    session: &Session,
+    report: &Report,
+
+    /// The program of `session`; `report` is its check's.
+    pub fn init(session: &Session, report: &Report) Program { Program { session, report } }
+
+    /// The revision the calls are answered at.
+    pub fn revision(self: &Program) Revision { Revision { number: self.session.revision() } }
+
+    /// The engine a job asks the queries of.
+    pub fn engine(self: &Program) &Engine(Host) { self.session.engine() }
+
+    /// The host the queries read.
+    pub fn host(self: &Program) Host { self.session.host() }
+
+    /// The check's diagnostics.
+    pub fn report(self: &Program) &Report { self.report }
+
+    /// The session's modules in the module graph's order.
+    pub fn modules(self: &Program, out: &mut List(DeclId)) Stop!void {
+        self.session.module_decls(out)
+    }
+
+    /// The module whose file is `file`, with what its index declared; `alloc` for the search.
+    pub fn source_of(self: &Program, file: FileId, alloc: Allocator) Stop!?Declared {
+        let host = self.host()
+        defer var modules = List(DeclId).init(alloc)
+        self.modules(&mut modules)?
+        for module in modules.as_slice() {
+            let source = self.session.sources().get(module) ?? continue
+            if host.files.latest(source.file) != host.files.latest(file) { continue }
+            let index = host.modules.index_of(module) ?? continue
+            return Ok(Some(Declared { module, source, index }))
+        }
+        Ok(None)
+    }
+
+    /// The module whose file is `file`; `alloc` for the search.
+    pub fn file_module(self: &Program, file: FileId, alloc: Allocator) Refusal!?DeclId {
+        match self.source_of(file, alloc) {
+            Ok(found) => Ok(found.map(fn (declared: Declared) DeclId { declared.module })),
+            Err(stop) => Err(refusal_of(stop)),
+        }
+    }
+
+    /// Whether `module` is of the program's own package (not the standard library's, not a
+    /// dependency's).
+    pub fn is_own(self: &Program, module: DeclId) bool {
+        let Some(root) = self.root_module() else { return false }
+        let decls = self.host().decls
+        outermost(decls, module) == outermost(decls, root)
+    }
+
+    /// Whether the file loaded by `path` is a module of the program's own package.
+    pub fn is_own_file(self: &Program, path: []u8, alloc: Allocator) Refusal!bool {
+        let Some(file) = self.file_named(path) else { return Ok(false) }
+        let Some(module) = self.file_module(file, alloc)? else { return Ok(false) }
+        Ok(self.is_own(module))
+    }
+
+    /// The module that declares `decl`'s file, with what its index declared.
+    pub fn declared(self: &Program, module: DeclId) ?Declared {
+        let source = self.session.sources().get(module)?
+        let index = self.host().modules.index_of(module)?
+        Some(Declared { module, source, index })
+    }
+
+    /// The module of the program's entry file.  The declarations of its package are written
+    /// without the package's name (`util.helper`), as the package's own imports write them; every
+    /// other package's with it (`std.mem.index_of`).
+    pub fn root_module(self: &Program) ?DeclId { self.session.entry_module() }
+
+    /// The dotted path of `decl`, in `alloc`: `util.Point.x`, `std.mem.index_of`.
+    pub fn path_of(self: &Program, decl: DeclId, alloc: Allocator) AllocError![]u8 {
+        let host = self.host()
+        defer var written = List(u8).init(alloc)
+        host.decls.write_path(decl, host.symbols, &mut written)?
+        var own = List(u8).init(alloc)
+        defer own.deinit()
+        if self.root_module() is Some(module) {
+            var root = module
+            while host.decls.parent(root) is Some(outer) { root = outer }
+            own.extend_from_slice(host.symbols.text(host.decls.segment(root).name))?
+            own.push(b'.')?
+        }
+        let text = written.as_slice()
+        let start = if own.len() > 1 and mem.starts_with(text, own.as_slice()) {
+            own.len()
+        } else {
+            0
+        }
+        var out = List(u8).init(alloc)
+        errdefer out.deinit()
+        var i = start
+        while i < text.len {
+            if mem.starts_with(text.slice(i, text.len) ?? "", ITEMS_MARK) {
+                out.push(b'.')?
+                i += ITEMS_MARK.len
+                continue
+            }
+            out.push(text[i])?
+            i += 1
+        }
+        Ok(out.leak())
+    }
+
+    /// The file loaded by `path`, as the session names it or with a `./` before it.
+    pub fn file_named(self: &Program, path: []u8) ?FileId {
+        let wanted = mem.strip_prefix(path, "./") ?? path
+        let host = self.host()
+        var found: ?FileId = None
+        for file in host.files.ids() {
+            if host.files.latest(file) != file { continue }
+            let named = host.files.path(file)
+            if (mem.strip_prefix(named, "./") ?? named) == wanted { found = Some(file) }
+        }
+        found
+    }
+}
+
+/// A module's file and what its index declared.
+pub const Declared = struct {
+    pub module: DeclId,
+    pub source: &Source,
+    pub index: &FileIndex,
+
+    /// The file the module was loaded from.
+    pub fn file(self: &Declared) FileId { self.source.file }
+
+    /// The path of the entry `id`.
+    pub fn decl_of(self: &Declared, id: EntryId) DeclId { self.source.ids.decl_of(id) }
+
+    /// The entries of the file, each with its path.
+    pub fn entries(self: &Declared) []Entry { self.index.entries() }
+}
+
+// The package directory `decl` is in: its outermost path.
+fn outermost(decls: &Decls, decl: DeclId) DeclId {
+    var at = decl
+    while decls.parent(at) is Some(outer) { at = outer }
+    at
+}
+
+/// The record of `span`, its file's path copied into `alloc`.
+pub fn location_of(host: &Host, span: Span, alloc: Allocator) AllocError!Location {
+    let last = if span.hi > span.lo { span.hi - 1 } else { span.lo }
+    Ok(Location {
+        path: List(u8).from_slice(alloc, host.files.path(span.file))?.leak(),
+        lo: span.lo,
+        hi: span.hi,
+        line: host.files.line_col(span.file, span.lo, ColUnit.Bytes).line,
+        end_line: host.files.line_col(span.file, last, ColUnit.Bytes).line,
+    })
+}
+
+/// The refusal a stop of the engine is to a caller.
+pub fn refusal_of(stop: Stop) Refusal {
+    match stop {
+        .OutOfMemory => .OutOfMemory,
+        .Cancelled | .Abandoned => .Cancelled,
+        .Bug | .Unimplemented | .Exhausted => .Failed,
+    }
+}

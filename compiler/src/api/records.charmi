@@ -1,7 +1,8 @@
 // api.records: the typed records the calls of this directory answer with.
 //
 // Exports, each imported by name (`import api.records.Location`): `Location`, `SymbolKind`, `Visibility`,
-// `Symbol`.
+// `Symbol`, `Place`, `Found`, `TextEdit`, `Planned`, `FixRecord`, `Level`,
+// `Problem`.
 //
 // A record names files by path and declarations by their dotted path, never by an id, a type of
 // the compiler or a pointer into the session: a client keeps a record past the revision it came
@@ -11,6 +12,7 @@
 
 import index.entry.EntryKind
 import index.entry.Vis
+import std.mem
 import std.testing
 
 /// A range of bytes in a file.
@@ -21,12 +23,32 @@ pub const Location = struct {
     pub lo: u32,
     /// One past the last byte.
     pub hi: u32,
+    /// The lines of `lo` and of the last byte, from 1: what the text outputs print.
+    pub line: u32,
+    pub end_line: u32,
+}
+
+/// What a planned edit (a rename, a move) answers: its edits, or why there are none.
+pub const Planned = enum {
+    /// One edit per changed range.
+    Edits([]TextEdit),
+    /// Why the edit is refused, one sentence.
+    Refused([]u8),
 }
 
 /// What a symbol is, as an editor groups it.
 pub const SymbolKind = enum {
+    Module,
     Function,
+    /// A function declared in a type's body.
+    Method,
     Constant,
+    /// A constant whose value is a type: `const Point = struct { .. }`.
+    Type,
+    Field,
+    Variant,
+    /// A local or a parameter.
+    Local,
     /// A `test`, `bench` or `fuzz` block.
     Test,
     /// A module-level `comptime` block.
@@ -34,14 +56,31 @@ pub const SymbolKind = enum {
     /// A closure or a type body without a name of its own.
     Anonymous,
 
-    /// The kind of an index entry.
-    pub fn from_entry(kind: EntryKind) SymbolKind {
+    /// The kind of an index entry; `in_type` for one declared in a type's body.
+    pub fn from_entry(kind: EntryKind, in_type: bool) SymbolKind {
         match kind {
-            .Fn | .Family | .ExternFn => .Function,
+            .Fn | .Family | .ExternFn => if in_type { .Method } else { .Function },
             .Const | .LocalConst => .Constant,
             .Test | .Bench | .Fuzz => .Test,
             .Comptime => .Comptime,
             .Closure | .TypeBody => .Anonymous,
+        }
+    }
+
+    /// The word the text outputs write.
+    pub fn word(self: SymbolKind) []u8 {
+        match self {
+            .Module => "mod",
+            .Function => "fn",
+            .Method => "method",
+            .Constant => "const",
+            .Type => "type",
+            .Field => "field",
+            .Variant => "variant",
+            .Local => "local",
+            .Test => "test",
+            .Comptime => "comptime",
+            .Anonymous => "anonymous",
         }
     }
 }
@@ -64,23 +103,102 @@ pub const Visibility = enum {
     }
 }
 
-/// A declaration as tools see it.
+/// A declaration, a member or a local as tools see it.
 pub const Symbol = struct {
-    /// Its dotted path (`std.mem.index_of`).
+    /// Its dotted path (`std.mem.index_of`, `util.Point.x`); a local's own name.
     pub path: []u8,
     /// What it is.
     pub kind: SymbolKind,
     /// Who may see it.
     pub visibility: Visibility,
-    /// Where its name is.
-    pub location: Location,
+    /// Where its name is; `None` for a symbol no file writes (a primitive type).
+    pub location: ?Location,
+    /// The range of its whole declaration (attributes and doc comments not included).
+    pub extent: ?Location,
     /// Its `///` comment without the markers; empty when it has none.
     pub doc: []u8,
+    /// Its declaration as written up to its body, on one line: `pub fn helper(n: i32) i32`,
+    /// `pub const Point = struct`, `x: i32`; a local's `name: Type`.
+    pub signature: []u8,
+    /// The type of a constant, a local or a field, as a diagnostic writes it; empty for one
+    /// without (a function's is its signature).
+    pub ty: []u8,
+
+    /// Its own name: the last of its path.
+    pub fn name(self: &Symbol) []u8 {
+        let Some(dot) = mem.last_index_of(u8, self.path, b'.') else { return self.path }
+        self.path.slice(dot + 1, self.path.len) ?? self.path
+    }
 }
 
 test "index kinds map to the kinds editors group by" {
-    testing.expect(SymbolKind.from_entry(.Family) == .Function)?
-    testing.expect(SymbolKind.from_entry(.LocalConst) == .Constant)?
-    testing.expect(SymbolKind.from_entry(.Fuzz) == .Test)?
+    testing.expect(SymbolKind.from_entry(.Family, false) == .Function)?
+    testing.expect(SymbolKind.from_entry(.Fn, true) == .Method)?
+    testing.expect(SymbolKind.from_entry(.LocalConst, false) == .Constant)?
+    testing.expect(SymbolKind.from_entry(.Fuzz, false) == .Test)?
     testing.expect(Visibility.from_written(.Test) == .TestOnly)?
+}
+
+test "each kind has the word the text outputs write" {
+    testing.expect_eq([]u8, "fn", SymbolKind.Function.word())?
+    testing.expect_eq([]u8, "mod", SymbolKind.Module.word())?
+    testing.expect_eq([]u8, "variant", SymbolKind.Variant.word())?
+}
+
+/// A byte offset of a file: where a position question is asked.
+pub const Place = struct {
+    /// The file's path, as the session or the command line names it.
+    pub path: []u8,
+    pub offset: u32,
+}
+
+/// A symbol and the syntax that named it where the question was asked.
+pub const Found = struct {
+    pub symbol: Symbol,
+    /// The name at the place asked about: the declaration's own name on a declaration.
+    pub at: Location,
+}
+
+/// One replacement of bytes by text.
+pub const TextEdit = struct {
+    /// The bytes replaced; an empty range inserts.
+    pub location: Location,
+    pub replacement: []u8,
+}
+
+/// A change that removes a problem: edits applied all or none.
+pub const FixRecord = struct {
+    /// What applying it does, as a sentence.
+    pub title: []u8,
+    /// True when it is certainly what the author meant (it may be applied without a look).
+    pub machine_applicable: bool,
+    pub edits: []TextEdit,
+}
+
+/// How serious a problem is.
+pub const Level = enum {
+    Error,
+    Warning,
+
+    /// The word the text outputs write.
+    pub fn word(self: Level) []u8 {
+        match self {
+            .Error => "error",
+            .Warning => "warning",
+        }
+    }
+}
+
+/// A diagnostic of the check.
+pub const Problem = struct {
+    /// Its code: `T0001`.
+    pub code: []u8,
+    pub level: Level,
+    /// The header line.
+    pub message: []u8,
+    /// Where it points; `None` for a problem with no place in any file.
+    pub location: ?Location,
+    /// The `help:` line; empty when it has none.
+    pub help: []u8,
+    pub fixes: []FixRecord,
 }

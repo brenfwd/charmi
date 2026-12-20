@@ -524,8 +524,8 @@ again).
 ## `charmi code`: semantic queries
 
 `charmi code help` (or `charmi code` alone) lists the verbs and targets.  `charmi code VERB TARGET...` answers
-from the language server's engine (the same code as the editor), one-shot and in process, or through the build
-daemon (`charmi daemon start`, below and docs/design/agent-lsp-cli.md "Build daemon") with the same output.  The
+from the compiler's semantic queries (`compiler/src/api/`, the code the language server uses), one-shot and in
+process; `--daemon` and `--no-daemon` are accepted and answer the same way.  The
 verbs (the write verbs are described below; `charmi code mcp` serves them all as tools, last section):
 
 <!-- code-verbs -->
@@ -542,11 +542,11 @@ verbs (the write verbs are described below; `charmi code mcp` serves them all as
 | `actions` | read | `TARGET` | refactors and fixes offered at the place |
 | `status` | read |  | what answers: one-shot in process, or the daemon, and the standard library |
 | `q` | cli |  | one verb per stdin line, one session |
-| `fix` | write | `[PATH...] [--rule R] [-e 'P => R'] [--dry-run] [--check] [--full]` | compiler fixes and built-in lint fixes, per-site rollback |
+| `fix` | write | `[PATH...] [--rule R] [-e 'P => R'] [--dry-run] [--check] [--full]` | the compiler's fixes, or a one-off rule's rewrites |
 | `imports` | write | `[PATH...] [--dry-run] [--check] [--full]` | add the imports the program is missing |
 | `rename` | write | `TARGET NEW [PATH...] [--dry-run] [--check] [--full]` | a symbol and every reference (all or nothing) |
-| `move` | write | `[FROM] [TO] [PATH...] [--batch FILE] [--keep-forwarders] [--dry-run] [--check] [--full]` | a declaration to another module, or a module file to a new path |
-| `apply` | cli |  | `rename TARGET NEW` / `move DECL DEST` lines from stdin, planned together |
+| `move` | write | `DECL DEST.charmi [--dry-run] [--check] [--full]` | a module-level declaration to another module of its package |
+| `apply` | cli |  | `rename TARGET NEW` / `move DECL DEST` lines from stdin, in order |
 | `undo` | write | `[ID]` | restore a transaction's pre-images (default: the last) |
 | `mcp` | cli |  | serve these verbs as Model Context Protocol tools on stdio |
 | `verbs` | cli |  | print this table as Markdown |
@@ -573,21 +573,13 @@ A bare `NAME` names a declaration under the working directory; several candidate
 `path` + `LINE` is a TARGET again.  `--json` prints versioned NDJSON
 (`{"v":1,"t":"ref","path":..,"line":..,"at":"path:line:word",...}`,
 the last record `{"t":"summary"}`).  A truncated answer ends with the flag that gives the rest (`+17 refs: --in DIR`).
-`--stats` (after the verb) prints the counted work on stderr (`analyses= docs= bytes_out=`).  Exit codes: 0 answered, 1
-findings, 2 usage
-or an unknown or ambiguous target, 5 no semantic answer (the file does not analyze).  `refs` and `find` analyze every
-package file that spells the name (in the std tree: every std file), so a first one over the compiler's own tree
-takes about as long as a `charmi check`; through the daemon the next ones reuse the indexes.  `symbols` reads
-declaration lines from the text alone (formatted code), every `.charmi` file under the PATHs, no analysis.  `status`
-prints the standard library that answers.  The write verbs always run in process (`--daemon` is accepted and
-ignored); `fix` with no PATH needs a `charmi.toml` here or above.
-
-The daemon (opt in with `[daemon] enabled = true` in `$XDG_CONFIG_HOME/charmi/config.toml`, or `--daemon` on one
-command) keeps each workspace's analyses and reference indexes warm.  An edited file keeps that state (its open
-documents are re-read, the analyses that read it are redone); an added, removed or renamed `.charmi` file or a changed
-`charmi.toml` starts the workspace afresh.  `charmi daemon status` counts both (`fresh states`, `states kept across an
-edit`).  Its socket is in `$XDG_RUNTIME_DIR/charmi/` when that path is short enough for a unix socket (about 60
-bytes), else in `/tmp/charmi-<uid as 16 hex digits>/`.
+`--stats` (after the verb) prints the counted work on stderr (`stats: analyses=N bytes_out=M`).  Exit codes: 0
+answered, 1 findings, 2 usage or an unknown or ambiguous target, 5 no semantic answer (the file does not analyze).
+A verb analyzes the package the target's file is in (every file of it, with the bodies' facts recorded), so one
+over the compiler's own tree takes about as long as a `charmi check`.  `symbols` reads declaration lines from the
+text alone (formatted code), every `.charmi` file under the PATHs, no analysis.  `status` prints the standard
+library that answers.  The write verbs are below ("Renames and moves"); `fix` with no PATH needs a `charmi.toml`
+here or above.  There is no build daemon yet to keep analyses warm between commands (`compiler/src/code/TODO.md`).
 
 ### `charmi code mcp`: the verbs as MCP tools
 
@@ -680,81 +672,57 @@ value that is not a string (other than `max_file_lines`) is `K0001`.
 
 ## Renames and moves
 
-`charmi code rename` and `charmi code move` are the language server's rename and reference index behind a command, over
-every
-module file and Markdown ```` ```charmi ```` block under the given paths (default: the workspace or package here):
+`charmi code rename`, `move`, `imports`, `fix` and `actions` plan their edits from the compiler's own analysis of the
+package the target is in (`compiler/src/api/`: the checked bodies' facts and the compiler's name lookup), not from
+a text search:
 
 ```
-charmi code rename std.fs.Fs.write_file put_file      # MODULE.NAME[.MEMBER]: through an import
 charmi code rename src/util.charmi:Point.x px         # FILE:NAME[.MEMBER]: a declaration of FILE's module
 charmi code rename src/util.charmi:12:8 helper2       # FILE:LINE:COL: the symbol there
-charmi code apply - <<'EOF'                           # many at once, planned together (one analysis per package)
-rename std.fs.Fs.write_file put_file
-rename std.fs.Fs.read_file get_file
+charmi code move src/util.charmi:next src/shapes.charmi   # a module-level declaration to another module
+charmi code imports src                               # add the imports the program is missing, sorted
+charmi code actions src/main.charmi:12                # the fixes and refactors offered on the line
+charmi code apply <<'EOF'                             # several, in order
+rename src/util.charmi:origin start
+move src/util.charmi:Point src/shapes.charmi
 EOF
-charmi code move src/lexer.charmi src/front/lexer.charmi
-charmi code move src/util.charmi:next src/shapes.charmi   # a declaration to another module
-charmi code move --batch moves.tsv                         # many at once: DECL<TAB>DEST.charmi per line (or `apply -`)
-charmi code move --keep-forwarders src/util.charmi:next src/shapes.charmi   # users untouched
 ```
 
-- **Exact.**  Each file that spells the name is analyzed, and only occurrences that refer to the def are edited: a
-  same-named other symbol is left alone; a shorthand field `P { x }` becomes `P { px: x }`.  A Markdown block is
-  analyzed as a module beside its file; a block that mentions the name but does not analyze is listed, not edited.
-- **Refused, nothing written**: the editor's checks (a keyword, a built-in type name, an extern function, a name in
-  a macro's raw tokens), and a new name that is taken or would hide the def in any file that uses it.
-- **One transaction**: `--dry-run` prints the diff (`--full`: all of it), `--check` exits 1 when edits are pending, a
-  commit is compare-and-swap (a file that changed while planning: exit 4), and `charmi code undo` restores it.  The
-  report counts the errors of the checked modules before and after (`errors 0 -> 0`) and names the transaction.
-- **Verified before writing** (a rename): each analysis the plan came from is repeated in memory with the new
-  texts as overlays (the same check `charmi code fix` makes), all at once; one with more errors than before
-  refuses the rename and names the first new error, exit 1, nothing written.  A declaration move is verified the
-  same way; a module move is checked after the commit and its transaction rolled back.  Verification is not optional.
-- **Members of a constructed type** are found by the constructor's name (`std.collections.List.init_like`,
-  `mem.Box.try_init`) and linked through every instance (`List(u8).init(..)`, `xs.init_like()`, `mem.Box(T).init`).
-  A variant written `.Name` or through an inferred error set (`Fs.read_file.Error.Short`, the source type's
-  variant) is linked too; a type's `Self` and a file naming it only through its module (`sdb.Error`, beside its
-  own `DbError`) do not refuse the rename.
-- **Not yet**: a name spelled in a macro's `quote` template (`fmt`'s `format.Formatted(..).init(args)`): the
-  index does not link template tokens, so verification refuses the rename.  Edit the template by hand first,
-  then rename: the expansions' errors that edit makes are gone after the rename, so the check passes.
-- **Batch** (`charmi code apply -`, `rename TARGET NEW` and `move DECL DEST` lines on standard input; consecutive lines
-  of one verb are planned and verified together, each run is one transaction): a line that names no def, or a NEW that
-  is not beside OLD (a move), refuses the whole run with every such line.
-- **`move`** rewrites each import of the module and of its items (`import lexer.Token` becomes `import
-  front.lexer.Token`); when the last segment changes, the uses of the name a plain import binds are renamed too.
-  A relative import of the module is refused.
-- **`move DECL DEST.charmi`** (DECL as `rename` takes it: `charmi code move src/util.charmi:next src/shapes.charmi`)
-  cuts
-  the declaration with the comment (`///` and `//`) and `@attribute` lines right above it (not the file's leading
-  comment), appends it to DEST (`pub(package)` added after its attributes when it was private; `pub` when DEST is in
-  another package), and gives DEST the source's imports it uses and an `import` of each source item it uses (made
-  `pub(package)` likewise, reported; a generic fn made visible gets the generic linear pre-check, and the report
-  says so).  A fn of an `extern` block goes into an `extern` block of the same ABI at DEST (one per ABI and DEST);
-  the source's block goes when its last fn does.  A name DEST declares already refuses the move and names the
-  `charmi code rename` that clears it.  Each
-  reference elsewhere imports it from DEST: `import src.mod.next` is rewritten, a qualified `util.next` becomes
-  `dest.next` (a full path `a.util.next` becomes `a.dest.next`) and the file gets `import a.dest`, so no bare
-  name can clash; a bare use gets `import a.dest.next`.  A DEST that does not exist is created (and removed again
-  on a dry run or a refusal).  Markdown blocks are not edited by a declaration move.
-- **`--keep-forwarders`** (a declaration move, or a batch): the source keeps `const NAME = dest.NAME` (with its
-  docs and visibility; a fn with comptime or default parameters gets a wrapper fn that calls `dest.NAME`) and an
-  `import dest`, and no user is rewritten: a split of a module that keeps its API.
-- **`move --batch FILE`**: each line `DECL<TAB>DEST.charmi` (`#` comments), planned together against the files as
-  they are and verified once.  Declarations that move together keep working: a moved one that uses another is
-  given an import of it only when they go to different modules, and a reference inside a moved text is edited
-  there.  A bad line refuses the whole batch with every such `FILE:LINE`.  Cost: one analysis per package, not per
-  move; a file outside the source's package is looked at only when it mentions the source module's name.
-- Not yet: `charmi.toml` paths, a file's `package` line, `workspace/willRenameFiles`.
-- In the editor, rename edits the package's other files with the same occurrences (`maxReferenceFiles` bounds it;
-  past the bound it refuses and names `charmi code rename`).
-- Cost: one analysis per package that has a file spelling a name, from its entry module (every module whose `test`
-  blocks it checks is indexed from it), one for the standard library's files (a document importing each), one per
-  file no such analysis reached (a test file in no package), and as many again to verify; the summary counts
-  them.
-- **The tree's std**: the library is the `std` above the first PATH (else the working directory), as charmi
-  finds its own above the working directory; `CHARMI_STDLIB` still wins.  So a rename in a worktree edits that
-  worktree's `std`, whichever charmi runs it.
+- **Exact.**  A use is what the compiler resolves to the declaration: the expressions of checked bodies, the names
+  in declarations' heads and type annotations, the last name of an `import`, the field names of struct literals.  A
+  same-named other symbol is left alone; a use through an alias (`import a.Point as P`) keeps the alias; a
+  shorthand field `P { x }` becomes `P { px: x }`.
+- **Refused, nothing written** (exit 2, with the reason): a new name that is not an identifier or is a keyword, the
+  same name, a symbol outside the package (the standard library, a dependency), a name declared already beside the
+  symbol (`` `util.origin` is declared already ``), or one that already means something (an item, an import, a
+  prelude name) in a module that uses the symbol.
+- **One transaction**: `--dry-run` prints the diff (`--full`: all of it), `--check` exits 1 when edits are pending,
+  a commit is compare-and-swap (a file that changed while planning: exit 4), and `charmi code undo` restores it.
+- **Checked after writing**: the package is analyzed again; when it has more errors than before, the transaction
+  is undone and the verb exits 1 naming the first new error.  The report ends with the errors before and after
+  (`errors 0 -> 0`).  A preview is not checked.  This catches what the refusals cannot see, such as a renamed
+  local that a same-named local of the new name would hide.
+- **`move DECL DEST.charmi`** cuts the declaration with the comment (`///` and `//`) and `@attribute` lines right
+  above it and appends it to DEST, a module file of the same package that exists already (create it first; an
+  empty file is enough).  A private declaration becomes `pub(package)` so its old module still reaches it.  DEST
+  gets the source's import lines whose names the moved text uses and an `import` of each source item it uses; a
+  private one refuses the move (make it `pub(package)` or move it too).  Each use elsewhere imports it from DEST:
+  `import src.next` becomes `import dest.next`, a qualified `util.next` becomes `dest.next` and its file gets
+  `import dest`, a bare use in the source gets `import dest.next`.  Every import block it touches is sorted.
+  Refused: a name DEST declares already (rename it first), a declaration that uses itself, one that is not
+  module-level.
+- **`imports [PATH...]`** adds an import for each unknown name (N0001) that names exactly one module (by its last
+  segment) or one importable declaration of the package, and sorts the import blocks of the files under PATH;
+  a name with no candidate or several is listed, not imported.
+- **`fix`** with no `--rule`/`-e` applies the fixes the compiler attaches to its diagnostics, as one checked
+  transaction; with a rule it runs the rewrite engine ("One-off migrations").
+- **`actions TARGET`** lists, for the line of TARGET, the fixes of its diagnostics and the `rename` and `move`
+  commands its own symbols accept (`--json`: one `action` record each).
+- **`apply`** reads `rename TARGET NEW` and `move DECL DEST` lines from standard input and runs them in order, each
+  its own transaction (`charmi code undo` takes back the last; run it again for the ones before); every line is
+  validated before the first runs, and the run stops at the first line that fails.  `q` reads read-verb lines the
+  same way and prints each answer under `== LINE`.
+- Not yet: moving a module file, `--batch`, forwarders at the old place, creating DEST, Markdown blocks.
 
 ## Typed SQL in the editor
 

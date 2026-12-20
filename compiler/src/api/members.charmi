@@ -1,0 +1,99 @@
+// api.members: what a type has: its fields or variants, then the functions and constants its body
+// declares.
+//
+// Exports, each imported by name (`import api.members.members_at`): `Members`, `members_at`.
+//
+// The place names a type's declaration, or a value (a local, a field) of a declared type; for a
+// value the members are its type's.  The members are those written in the type's body, in
+// written order; members the compiler derives (equality, hashing) are left out.
+// Precedent: rust-analyzer's `hir::Adt::fields` + `Type::iterate_method_candidates` for
+// completion after `.`; gopls `fieldsAndMethods`.
+
+import api.call.Answer
+import api.call.Refusal
+import api.describe.describe
+import api.entity.Entity
+import api.entity.Hit
+import api.entity.MemberOf
+import api.entity.member_of_type
+import api.program.Declared
+import api.program.Program
+import api.query.Call
+import api.query.ask_at
+import api.records.Place
+import api.records.Symbol
+import base.decl.DeclId
+import base.stop.Stop
+import index.entry.EntryId
+import jobs.pool.Pool
+import sema.decl.written.Written
+import sema.queries.body.Body
+import sema.queries.host.Host
+import sema.queries.key.Item
+import sema.query.db.Db
+
+/// A type and its members.
+pub const Members = struct {
+    /// The type.
+    pub symbol: Symbol,
+    /// Fields or variants, then functions and constants, in written order.
+    pub members: []Symbol,
+}
+
+/// The members of the type the name at `place` names or has; `None` when it names no declared
+/// type.
+pub fn members_at(
+    @noescape program: &Program,
+    @noescape pool: &mut Pool,
+    call: Call,
+    place: Place,
+    alloc: Allocator,
+) Refusal!Answer(?Members) {
+    let found = ask_at(program, pool, call, place, alloc, Members, fn |program, alloc| (
+        db: &Db(Host),
+        _: &Declared,
+        hit: Hit,
+    ) Stop!?Members {
+        let Some(owner) = type_of_entity(db, hit.entity)? else { return Ok(None) }
+        let Some(written) = Written.find(db, owner)? else { return Ok(None) }
+        let Some((body, _)) = written.body() else { return Ok(None) }
+        let Some(symbol) = describe(db, program, .Decl(owner), alloc)? else { return Ok(None) }
+        var members = List(Symbol).init(alloc)
+        errdefer members.deinit()
+        var index: u32 = 0
+        for member in written.index.members() {
+            if member.body != body { continue }
+            let entity = Entity.Member(MemberOf { owner, index, kind: member.kind })
+            index += 1
+            if describe(db, program, entity, alloc)? is Some(row) { members.push(row)? }
+        }
+        let own = program.declared(written.module)
+            ?? return Err(db.ctx().bug("members: a type outside its module"))
+        for i in 0..own.entries().len {
+            let entry = own.entries().get(i) ?? break
+            if entry.body != Some(body) or entry.parent != Some(written.entry) { continue }
+            let id = index_entry(i) ?? continue
+            if describe(db, program, .Decl(own.decl_of(id)), alloc)? is Some(row) {
+                members.push(row)?
+            }
+        }
+        Ok(Some(Members { symbol, members: members.leak() }))
+    })?
+    Ok(Answer(?Members) { value: found, partial: program.report().failed() })
+}
+
+fn index_entry(i: usize) ?EntryId { EntryId.try_from(i.truncate(u32)) }
+
+// The declared type an entity is or has.
+fn type_of_entity(db: &Db(Host), entity: Entity) Stop!?DeclId {
+    match entity {
+        .Decl(decl) => Ok(Some(decl)),
+        .Type(ty) => Ok(member_of_type(db.host().pool, ty)),
+        .Local(local) => {
+            let code = db.get(Body, Item.Decl(local.owner))?
+            let Some(binding) = code.facts.binding_at(local.origin) else { return Ok(None) }
+            Ok(member_of_type(db.host().pool, binding.ty))
+        },
+        .Member(_) => Ok(None),
+    }
+}

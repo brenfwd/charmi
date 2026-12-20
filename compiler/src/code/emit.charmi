@@ -1,0 +1,265 @@
+// code.emit: how the verbs' answers are written: grep-shaped text for people, records for tools.
+//
+// Exports, each imported by name (`import code.emit.Rows`): `Rows`, `Row`, `Field`, `Value`, `say`,
+// `put_number`, `put_lines`, `write_record`, `RECORD_VERSION`.
+//
+// Text: a row's path once, on its own line, whenever it differs from the row before; then
+// `  LINE[-END] [DECL A-B] TEXT`, the text's later lines indented four spaces.  `DECL A-B` is the
+// declaration that holds the line and its lines (`code.outline`), so every printed path and
+// line is a target again.  `--json`: one record per line, `{"v":1,"t":KIND,...}`, the last a
+// `summary` with the number of records before it and how many were left out.
+
+import code.outline.Decl
+import std.json.write.ListWriter
+import std.json.write.Pretty
+import std.json.write.WriteError
+import std.json.write.Writer
+import std.mem
+import std.testing
+
+/// The version of the `--json` records.
+pub const RECORD_VERSION: u32 = 1
+
+/// The value of a record's field.
+pub const Value = enum {
+    Text([]u8),
+    Number(u32),
+    Flag(bool),
+    /// A declaration and its lines: `{"name":..,"start":..,"end":..}`.
+    Span([]u8, u32, u32),
+}
+
+/// A record's field.
+pub const Field = struct {
+    pub key: []u8,
+    pub value: Value,
+}
+
+/// Appends each of `parts`.
+pub fn say(out: &mut List(u8), parts: [][]u8) AllocError!void {
+    for part in parts { out.extend_from_slice(part)? }
+    Ok()
+}
+
+/// Appends `n` in decimal.
+pub fn put_number(out: &mut List(u8), n: u32) AllocError!void {
+    if fmt("{}", n).append_to_bytes(out).is_err() { return Err(AllocError.OutOfMemory) }
+    Ok()
+}
+
+/// Appends the lines `first` to `last`: `N`, or `N-M` when they differ.
+pub fn put_lines(out: &mut List(u8), first: u32, last: u32) AllocError!void {
+    put_number(out, first)?
+    if last == first { return Ok() }
+    out.push(b'-')?
+    put_number(out, last)
+}
+
+/// Writes one record, `{"v":1,"t":KIND,FIELDS...}`, and a line break.
+pub fn write_record(
+    alloc: Allocator,
+    kind: []u8,
+    fields: []Field,
+    out: &mut List(u8),
+) AllocError!void {
+    var sink = ListWriter.init(alloc)
+    let written = record_into(&mut sink, kind, fields)
+    let copied = out.extend_from_slice(sink.bytes())
+    sink.deinit()
+    if written.is_err() { return Err(AllocError.OutOfMemory) }
+    copied?
+    out.push(b'\n')
+}
+
+fn record_into(sink: &mut ListWriter, kind: []u8, fields: []Field) WriteError!void {
+    var w = Writer.init(sink, Pretty.compact())
+    w.begin_object()?
+    w.key("v")?
+    w.int(u32, RECORD_VERSION)?
+    w.key("t")?
+    w.string(kind)?
+    for field in fields {
+        w.key(field.key)?
+        match field.value {
+            .Text(text) => w.string(text)?,
+            .Number(n) => w.int(u32, n)?,
+            .Flag(b) => w.bool_value(b)?,
+            .Span(name, start, end) => {
+                w.begin_object()?
+                w.key("name")?
+                w.string(name)?
+                w.key("start")?
+                w.int(u32, start)?
+                w.key("end")?
+                w.int(u32, end)?
+                w.end_object()?
+            },
+        }
+    }
+    w.end_object()?
+    w.finish()
+}
+
+/// One row of an answer.
+pub const Row = struct {
+    /// The record's kind: `hover`, `def`, `ref`, `diag`, `member`.
+    pub kind: []u8,
+    pub path: []u8,
+    /// Its line, from 1; 0 for a row without one.
+    pub line: u32,
+    /// Its last line, when it spans several.
+    pub end: ?u32 = None,
+    /// The declaration that holds the line.
+    pub decl: ?Decl = None,
+    /// The name the row is about, as written at the line.
+    pub word: []u8 = "",
+    pub text: []u8,
+}
+
+/// The rows of one answer, in text or as records.
+pub const Rows = linear struct {
+    alloc: Allocator,
+    json: bool,
+    last_path: List(u8),
+    records: u32,
+    /// Rows left out (`more`).
+    truncated: u32,
+
+    /// Rows written as records when `json`.
+    pub fn init(alloc: Allocator, json: bool) Rows {
+        Rows { alloc, json, last_path: List(u8).init(alloc), records: 0, truncated: 0 }
+    }
+
+    /// Frees the remembered path.
+    pub fn deinit(self: Rows) void {
+        let Rows { alloc: _, json: _, last_path, records: _, truncated: _ } = self
+        last_path.deinit()
+    }
+
+    /// Writes `row`.
+    pub fn row(self: &mut Rows, row: &Row, out: &mut List(u8)) AllocError!void {
+        self.records += 1
+        if self.json { return self.row_record(row, out) }
+        if self.last_path.as_slice() != row.path {
+            say(out, &[row.path, "\n"])?
+            self.last_path.clear()
+            self.last_path.extend_from_slice(row.path)?
+        }
+        out.extend_from_slice("  ")?
+        if row.line > 0 {
+            put_lines(out, row.line, row.end ?? row.line)?
+            out.push(b' ')?
+        }
+        if row.decl is Some(decl) {
+            say(out, &["[", decl.name, " "])?
+            put_number(out, decl.first)?
+            out.push(b'-')?
+            put_number(out, decl.last)?
+            out.extend_from_slice("] ")?
+        }
+        indented(row.text, out)
+    }
+
+    fn row_record(self: &Rows, row: &Row, out: &mut List(u8)) AllocError!void {
+        var at = List(u8).init(self.alloc)
+        defer at.deinit()
+        var fields = List(Field).init(self.alloc)
+        defer fields.deinit()
+        fields.push(Field { key: "path", value: .Text(row.path) })?
+        if row.line > 0 { fields.push(Field { key: "line", value: .Number(row.line) })? }
+        if row.end is Some(end) { fields.push(Field { key: "end", value: .Number(end) })? }
+        if row.decl is Some(decl) {
+            fields.push(Field { key: "decl", value: .Span(decl.name, decl.first, decl.last) })?
+        }
+        if row.word.len > 0 {
+            fields.push(Field { key: "word", value: .Text(row.word) })?
+            say(&mut at, &[row.path, ":"])?
+            put_number(&mut at, row.line)?
+            say(&mut at, &[":", row.word])?
+            fields.push(Field { key: "at", value: .Text(at.as_slice()) })?
+        }
+        fields.push(Field { key: "text", value: .Text(row.text) })?
+        write_record(self.alloc, row.kind, fields.as_slice(), out)
+    }
+
+    /// Writes a line that is not a row: a count, a hint.  Text only; the next row names its path
+    /// again.
+    pub fn note(self: &mut Rows, text: []u8, out: &mut List(u8)) AllocError!void {
+        self.last_path.clear()
+        if self.json {
+            return write_record(
+                self.alloc,
+                "note",
+                &[Field { key: "text", value: .Text(text) }],
+                out,
+            )
+        }
+        say(out, &[text, "\n"])
+    }
+
+    /// Counts `n` rows left out.
+    pub fn left_out(self: &mut Rows, n: u32) void { self.truncated += n }
+
+    /// Ends the answer: the summary record of `--json`.
+    pub fn finish(self: &Rows, out: &mut List(u8)) AllocError!void {
+        if not self.json { return Ok() }
+        let fields = [
+            Field { key: "records", value: .Number(self.records) },
+            Field { key: "truncated", value: .Number(self.truncated) },
+        ]
+        write_record(self.alloc, "summary", &fields, out)
+    }
+}
+
+// `text` and a line break; each later line indented four spaces.
+fn indented(text: []u8, out: &mut List(u8)) AllocError!void {
+    var rest = text
+    var first = true
+    loop {
+        let end = mem.index_of(u8, rest, b'\n') ?? rest.len
+        if not first { out.extend_from_slice("    ")? }
+        out.extend_from_slice(rest.slice(0, end) ?? "")?
+        out.push(b'\n')?
+        first = false
+        if end >= rest.len { return Ok() }
+        rest = rest.slice(end + 1, rest.len) ?? ""
+    }
+}
+
+test "rows name their path once and indent the text's later lines" (alloc: Allocator) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    var rows = Rows.init(alloc, false)
+    defer rows.deinit()
+    let decl = Decl { kind: .Fn, parent: "", name: "helper", public: true, first: 2, last: 4 }
+    rows.row(
+        &Row {
+            kind: "hover",
+            path: "a.charmi",
+            line: 3,
+            decl: Some(decl),
+            text: "fn helper()\ndoc"
+        },
+        &mut out,
+    )?
+    rows.row(&Row { kind: "hover", path: "a.charmi", line: 4, text: "x" }, &mut out)?
+    testing.expect_eq(
+        []u8,
+        "a.charmi\n  3 [helper 2-4] fn helper()\n    doc\n  4 x\n",
+        out.as_slice(),
+    )?
+}
+
+test "records carry a target and end with a summary" (alloc: Allocator) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    var rows = Rows.init(alloc, true)
+    defer rows.deinit()
+    rows.row(&Row { kind: "ref", path: "a.charmi", line: 3, word: "f", text: "f()" }, &mut out)?
+    rows.finish(&mut out)?
+    testing.expect_eq(
+        []u8,
+        "{\"v\":1,\"t\":\"ref\",\"path\":\"a.charmi\",\"line\":3,\"word\":\"f\",\"at\":\"a.charmi:3:f\",\"text\":\"f()\"}\n{\"v\":1,\"t\":\"summary\",\"records\":1,\"truncated\":0}\n",
+        out.as_slice(),
+    )?
+}

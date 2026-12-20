@@ -1,0 +1,281 @@
+// cli.analyze_test: the calls of `api/` over a checked session of a small package, as the
+// command line opens it (`driver.build.wire`, facts recorded): what a place names, its uses, a
+// type's members, a name's declarations and the check's problems, each rendered as lines.
+//
+// Exports: nothing; the module is its tests.
+
+import api.call.Cancel
+import api.members.members_at
+import api.program.Program
+import api.query.Call
+import api.query.Named
+import api.query.problems
+import api.query.symbol_at
+import api.query.symbols_named
+import api.records.Place
+import api.records.Symbol
+import api.refs.references_at
+import base.stop.Stop
+import driver.build.settings.settings_of
+import driver.build.wire.WIRING
+import driver.cache.cache.NullCache
+import driver.session.base.Base
+import driver.session.inputs.Inputs
+import driver.session.inputs.Start
+import driver.session.report.Report
+import driver.session.session.Options
+import driver.session.session.Session
+import index.graph.PackageInput
+import index.lookup.RootSpec
+import jobs.pool.Config
+import jobs.pool.Pool
+import project.settings.NO_OVERRIDES
+import sema.queries.key.Item
+import source.memloader.MemLoader
+import std.heap
+import std.mem
+import std.sync.Atomic
+import std.testing
+import std.time
+
+const ROOTS: [1]RootSpec = [RootSpec { kind: .Own, dir: "src", mount: "", id: "" }]
+const PACKAGES: [1]PackageInput = [
+    PackageInput { name: "app", roots: &ROOTS, note: None, dev_dependencies: &[] },
+]
+const MANIFEST: []u8 = "[package]\nname = \"app\"\n"
+
+const MAIN: []u8 =
+    "import util\n\nfn main() i32 {\n    let p = util.Point { x: 1, y: 2 }\n    util.helper(p.x) +% util.helper(2)\n}\n"
+const UTIL: []u8 =
+    "/// Doubles `n`.\npub fn helper(n: i32) i32 { n *% 2 }\n\npub const Point = struct {\n    pub x: i32,\n    pub y: i32,\n}\n"
+const BAD: []u8 = "pub fn broken() i32 { \"text\" }\n"
+
+// The fixture: `src/main.charmi` uses `src/util.charmi`.
+const FILES: [2]([]u8, []u8) = [("src/main.charmi", MAIN), ("src/util.charmi", UTIL)]
+
+// What a test asks of the program.
+const Ask = enum {
+    SymbolAt(Place),
+    Refs(Place),
+    Members(Place),
+    Named([]u8),
+    Problems,
+}
+
+// The byte offset of the `nth` (from 0) `word` in `text`.
+fn offset_of(text: []u8, word: []u8, nth: usize) u32 {
+    var from: usize = 0
+    var left = nth
+    loop {
+        let rest = text.slice(from, text.len) ?? return 0
+        let at = mem.index_of_slice(u8, rest, word) ?? return 0
+        if left == 0 { return (from + at).truncate(u32) }
+        left -= 1
+        from += at + word.len
+    }
+}
+
+// The place of the `nth` `word` in the fixture file `path` with text `text`.
+fn place(path: []u8, text: []u8, word: []u8, nth: usize) Place {
+    Place { path, offset: offset_of(text, word, nth) }
+}
+
+// Opens `files` as a package checked as `check` does, asks `ask` and renders the answer into `out`.
+fn answer(alloc: Allocator, files: []([]u8, []u8), ask: Ask, out: &mut List(u8)) Stop!void {
+    defer var loader = MemLoader.init(alloc)
+    defer var starts = List(Start).init(alloc)
+    for (path, text) in files {
+        loader.put(path, text)?
+        starts.push(Start { pkg: 0, path })?
+    }
+    defer let settings = settings_of(alloc, MANIFEST, &NO_OVERRIDES)?
+    let inputs = Inputs {
+        packages: &PACKAGES,
+        files: starts.as_slice(),
+        modules: &[],
+        settings: &settings,
+        testing: false,
+        facts: true,
+    }
+    defer let base = Base.init()?
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(2),
+        &base.symbols,
+        &base.cancel,
+        &clock,
+        None,
+    )?
+    let cache = NullCache.init()
+    // A borrow taken after `base`: the session's borrows end before `base` is consumed.
+    let files = &loader
+    var session = Session.open(
+        alloc,
+        &base,
+        &inputs,
+        Options { wiring: WIRING },
+        &mut pool,
+        files,
+        &cache,
+    )?
+    defer session.deinit()
+    defer let report = checked(&mut session, &mut pool, alloc)?
+    let program = Program.init(&session, &report)
+    defer var arena = heap.Arena.init(alloc)?
+    var flag = Atomic(bool).init(false)
+    let call = Call { revision: program.revision(), cancel: Cancel.from_flag(&flag) }
+    let rendered = render(&program, &mut pool, call, ask, arena.allocator(), out)
+    _ = flag.into_inner()
+    rendered
+}
+
+// Every function and constant of the package checked, as `check` does.
+fn checked(session: &mut Session, pool: &mut Pool, alloc: Allocator) Stop!Report {
+    defer var roots = List(Item).init(alloc)
+    session.package_functions(0, &mut roots)?
+    defer var consts = List(Item).init(alloc)
+    session.package_consts(0, &mut consts)?
+    session.check_entry(pool)?
+    session.check_with_consts(pool, consts.as_slice(), roots.as_slice())
+}
+
+// The answer to `ask`, one line per record; `refused` when the call is refused.
+fn render(
+    @noescape program: &Program,
+    @noescape pool: &mut Pool,
+    call: Call,
+    ask: Ask,
+    alloc: Allocator,
+    out: &mut List(u8),
+) Stop!void {
+    match ask {
+        .SymbolAt(at) => {
+            let Ok(found) = symbol_at(program, pool, call, at, alloc) else {
+                return out.extend_from_slice("refused\n")
+            }
+            let Some(hit) = found.value else { return out.extend_from_slice("nothing\n") }
+            symbol_line(&hit.symbol, out)
+        },
+        .Refs(at) => {
+            let Ok(found) = references_at(program, pool, call, at, alloc) else {
+                return out.extend_from_slice("refused\n")
+            }
+            let Some(refs) = found.value else { return out.extend_from_slice("nothing\n") }
+            for use in refs.uses {
+                let mark = if use.is_declaration { " declaration" } else { "" }
+                if fmt("{}:{}{}\n", use.location.path, use.location.line, mark)
+                    .append_to_bytes(out)
+                    .is_err() {
+                    return Err(.OutOfMemory)
+                }
+            }
+            Ok()
+        },
+        .Members(at) => {
+            let Ok(found) = members_at(program, pool, call, at, alloc) else {
+                return out.extend_from_slice("refused\n")
+            }
+            let Some(members) = found.value else { return out.extend_from_slice("nothing\n") }
+            for member in members.members { symbol_line(&member, out)? }
+            Ok()
+        },
+        .Named(text) => {
+            let named = Named { text, last_name: mem.index_of(u8, text, b'.') is None }
+            let Ok(found) = symbols_named(program, pool, call, named, alloc) else {
+                return out.extend_from_slice("refused\n")
+            }
+            for symbol in found.value { symbol_line(&symbol, out)? }
+            Ok()
+        },
+        .Problems => {
+            let Ok(found) = problems(program, call, "", alloc) else {
+                return out.extend_from_slice("refused\n")
+            }
+            for problem in found.value {
+                let line = if problem.location is Some(at) { at.line } else { 0 }
+                if fmt("{} {} line {}\n", problem.level.word(), problem.code, line)
+                    .append_to_bytes(out)
+                    .is_err() {
+                    return Err(.OutOfMemory)
+                }
+            }
+            Ok()
+        },
+    }
+}
+
+// `KIND PATH: SIGNATURE (line N)`.
+fn symbol_line(symbol: &Symbol, out: &mut List(u8)) Stop!void {
+    let line = if symbol.location is Some(at) { at.line } else { 0 }
+    if fmt("{} {}: {} (line {})\n", symbol.kind.word(), symbol.path, symbol.signature, line)
+        .append_to_bytes(out)
+        .is_err() {
+        return Err(.OutOfMemory)
+    }
+    Ok()
+}
+
+// The answer to `ask` over the fixture, compared with `want`.
+fn expect_answer(alloc: Allocator, ask: Ask, want: []u8) testing.TestError!void {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    if answer(alloc, &FILES, ask, &mut out) is Err(_) {
+        return Err(testing.fail("the check or the call stopped"))
+    }
+    testing.expect_eq([]u8, want, out.as_slice())
+}
+
+test "a declared name and a use name the same function" (alloc: Allocator) {
+    let want = "fn util.helper: pub fn helper(n: i32) i32 (line 2)\n"
+    expect_answer(alloc, .SymbolAt(place("src/util.charmi", UTIL, "helper", 0)), want)?
+    expect_answer(alloc, .SymbolAt(place("src/main.charmi", MAIN, "helper", 1)), want)?
+}
+
+test "a field use names the field and a local names its binding" (alloc: Allocator) {
+    expect_answer(
+        alloc,
+        .SymbolAt(place("src/main.charmi", MAIN, "x", 1)),
+        "field util.Point.x: x: i32 (line 5)\n",
+    )?
+    expect_answer(
+        alloc,
+        .SymbolAt(place("src/main.charmi", MAIN, "p", 3)),  // `p.x`: after imPort, `p =` and helPer
+        "local p: p: util.Point (line 4)\n",
+    )?
+}
+
+test "a place on no name answers nothing" (alloc: Allocator) {
+    expect_answer(alloc, .SymbolAt(place("src/main.charmi", MAIN, "+%", 0)), "nothing\n")?
+}
+
+test "the uses of a function: the declaration first, then each call" (alloc: Allocator) {
+    let want = "src/util.charmi:2 declaration\nsrc/main.charmi:5\nsrc/main.charmi:5\n"
+    expect_answer(alloc, .Refs(place("src/main.charmi", MAIN, "helper", 0)), want)?
+}
+
+test "the members of a struct, from its name" (alloc: Allocator) {
+    let want = "field util.Point.x: x: i32 (line 5)\nfield util.Point.y: y: i32 (line 6)\n"
+    expect_answer(alloc, .Members(place("src/util.charmi", UTIL, "Point", 0)), want)?
+}
+
+test "a last name and a dotted path find their declarations" (alloc: Allocator) {
+    let want = "fn util.helper: pub fn helper(n: i32) i32 (line 2)\n"
+    expect_answer(alloc, .Named("helper"), want)?
+    expect_answer(alloc, .Named("util.helper"), want)?
+    expect_answer(alloc, .Named("util.Point.y"), "field util.Point.y: y: i32 (line 6)\n")?
+}
+
+test "the check's problems as records" (alloc: Allocator) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    if answer(
+        alloc,
+        &[("src/main.charmi", "pub fn main() i32 { 0 }\n"), ("src/bad.charmi", BAD)],
+        .Problems,
+        &mut out,
+    ) is Err(_) {
+        return Err(testing.fail("the check stopped"))
+    }
+    testing.expect_eq([]u8, "error T0001 line 1\n", out.as_slice())?
+}

@@ -1,0 +1,403 @@
+// code.edits: the write verbs whose edits `api/` plans: `rename`, `imports`, `move` and the
+// compiler's fixes of `fix`.
+//
+// Exports, each imported by name (`import code.edits.run_edit`): `run_edit`, `plans_edits`.
+//
+// A call opens the program (`api.analyzer`), asks `api/` for the edits (byte ranges of the files
+// as the check read them) and counts the check's errors; `code.write` turns the edits into the
+// files' new texts and commits them as one transaction (`charmi code undo` restores it).  A
+// written transaction is checked again: the program is opened anew, and when it has more errors
+// than before, the transaction is undone and the verb exits 1 naming the first new error.  A
+// preview (`--dry-run`, `--check`) writes nothing and is not checked again.  The report ends
+// with the errors before and after (`errors 0 -> 0`).  Statuses: 0 done, 1 refused by the check
+// (or `--check` with edits pending), 2 a refused target or name, 4 a file changed while
+// planning, 5 no semantic answer.
+
+import api.analyzer.Analyzer
+import api.analyzer.Visit
+import api.call.Answer
+import api.call.Cancel
+import api.call.Refusal
+import api.imports.missing_imports
+import api.move.move_decl
+import api.program.Program
+import api.query.Call
+import api.query.problems
+import api.records.Planned
+import api.records.Problem
+import api.records.TextEdit
+import api.rename.rename_at
+import code.emit.put_number
+import code.emit.say
+import code.places.Asked
+import code.places.Resolver
+import code.places.program_path
+import code.places.shown
+import code.run.ANSWERED
+import code.run.Args
+import code.run.FINDINGS
+import code.run.Host
+import code.run.NO_ANSWER
+import code.run.Output
+import code.run.USAGE
+import code.txn.FileEdit
+import code.txn.Journal
+import code.verbs.Verb
+import code.write.Committed
+import code.write.commit
+import code.write.edited_files
+import code.write.pending_status
+import jobs.pool.Pool
+import std.heap
+import std.mem
+import std.sync.Atomic
+
+/// Whether `verb` is planned here (`fix` only when it has no `--rule` or `-e`).
+pub fn plans_edits(verb: []u8, args: &Args) bool {
+    verb == "rename" or
+        verb == "imports" or
+        verb == "move" or
+        (verb == "fix" and args.value("rule") is None and args.value("rewrite") is None)
+}
+
+/// Runs the write verb `verb`; the status.
+pub fn run_edit(host: &Host, verb: Verb, args: &Args, output: &mut Output) AllocError!u8 {
+    let Some(analyzer) = host.analyzer else {
+        say(&mut output.err, &[
+            "charmi code ",
+            verb.name,
+            ": no semantic answer: nothing opens programs here\n",
+        ])?
+        return Ok(NO_ANSWER)
+    }
+    var arena = heap.Arena.init(host.alloc)?
+    defer arena.deinit()
+    let alloc = arena.allocator()
+    let opened = program_path(verb.name == "imports" or verb.name == "fix", args)
+    var planner = Planner {
+        host,
+        verb: verb.name,
+        args,
+        alloc,
+        edits: List(TextEdit).init(alloc),
+        err: List(u8).init(alloc),
+        out: List(u8).init(alloc),
+        errors: 0,
+        status: None,
+        out_of_memory: false,
+    }
+    output.analyses += 1
+    let analyzed = analyzer.analyze(opened, dyn Visit(&mut planner))
+    let Planner { edits, err, out, errors, status, out_of_memory, .. } = planner
+    defer edits.deinit()
+    defer err.deinit()
+    defer out.deinit()
+    output.err.extend_from_slice(err.as_slice())?
+    output.out.extend_from_slice(out.as_slice())?
+    if out_of_memory { return Err(AllocError.OutOfMemory) }
+    if not analyzed {
+        say(&mut output.err, &[
+            "charmi code ",
+            verb.name,
+            ": no semantic answer: `",
+            opened,
+            "` could not be checked\n",
+        ])?
+        return Ok(NO_ANSWER)
+    }
+    if status is Some(refused) { return Ok(refused) }
+    var files = List(FileEdit).init(alloc)
+    defer files.deinit()
+    if edited_files(host, alloc, edits.as_slice(), &mut files)? is Some(path) {
+        say(&mut output.err, &[
+            "charmi code ",
+            verb.name,
+            ": cannot edit `",
+            path,
+            "` (unreadable, or edits that overlap)\n",
+        ])?
+        return Ok(USAGE)
+    }
+    let committed = commit(host, args, verb.name, files.as_slice(), output)?
+    if pending_status(args, committed) is Some(status) { return Ok(status) }
+    let Committed.Written(id) = committed else {
+        if files.len() == 0 {
+            say(&mut output.err, &["charmi code ", verb.name, ": nothing to change\n"])?
+        }
+        return Ok(ANSWERED)
+    }
+    verify(host, analyzer, verb.name, opened, errors, id, output)
+}
+
+// Opens the program again after transaction `id`: more errors than `before` undo it.
+fn verify(
+    host: &Host,
+    analyzer: dyn &Analyzer,
+    verb: []u8,
+    opened: []u8,
+    before: u32,
+    id: u32,
+    output: &mut Output,
+) AllocError!u8 {
+    var counter = Counter { alloc: host.alloc, errors: 0, first: List(u8).init(host.alloc) }
+    output.analyses += 1
+    let checked = analyzer.analyze(opened, dyn Visit(&mut counter))
+    let Counter { alloc: _, errors: after, first } = counter
+    defer first.deinit()
+    if checked and after <= before {
+        say(&mut output.err, &["charmi code ", verb, ": errors "])?
+        put_number(&mut output.err, before)?
+        say(&mut output.err, &[" -> "])?
+        put_number(&mut output.err, after)?
+        output.err.push(b'\n')?
+        return Ok(ANSWERED)
+    }
+    var changed = List(u8).init(host.alloc)
+    defer changed.deinit()
+    let undone = Journal.init(host.fs, host.alloc, host.journal).undo(Some(id), &mut changed)
+    say(&mut output.err, &["charmi code ", verb, ": refused: the result has "])?
+    put_number(&mut output.err, after)?
+    say(&mut output.err, &[" errors, "])?
+    put_number(&mut output.err, before)?
+    say(&mut output.err, &[" before"])?
+    if first.len() > 0 { say(&mut output.err, &["; the first: ", first.as_slice()])? }
+    if undone.is_err() {
+        say(&mut output.err, &[
+            "\ncharmi code ",
+            verb,
+            ": the transaction could not be undone: `charmi code undo` it\n",
+        ])?
+    } else {
+        say(&mut output.err, &["\ncharmi code ", verb, ": transaction undone; nothing changed\n"])?
+    }
+    Ok(FINDINGS)
+}
+
+// Counts the errors of a checked program and keeps the first one's text.
+const Counter = @satisfies(Visit) struct {
+    alloc: Allocator,
+    errors: u32,
+    first: List(u8),
+
+    /// Counts `program`'s errors.
+    pub fn visit(self: &mut Counter, @noescape program: &Program, @noescape _: &mut Pool) void {
+        let Ok(made) = heap.Arena.init(self.alloc) else { return }
+        var arena = made
+        var flag = Atomic(bool).init(false)
+        let call = Call { revision: program.revision(), cancel: Cancel.from_flag(&flag) }
+        if problems(program, call, "", arena.allocator()) is Ok(answer) {
+            for problem in answer.value {
+                if problem.level != .Error { continue }
+                if self.errors == 0 { _ = describe_problem(&problem, &mut self.first) }
+                self.errors += 1
+            }
+        }
+        _ = flag.into_inner()
+        arena.deinit()
+    }
+}
+
+// `path:line: CODE message`.
+fn describe_problem(problem: &Problem, out: &mut List(u8)) AllocError!void {
+    if problem.location is Some(at) {
+        say(out, &[at.path, ":"])?
+        put_number(out, at.line)?
+        say(out, &[": "])?
+    }
+    say(out, &[problem.code, " ", problem.message])
+}
+
+// A two-word verb's words: the place the first names, and the second.
+const TwoWords = struct {
+    asked: Asked,
+    second: []u8,
+}
+
+// The words of a two-word verb, or the status that ends it.
+const Worded = enum {
+    Ready(TwoWords),
+    Done(u8),
+}
+
+// Plans one write verb on an opened program.
+const Planner = @satisfies(Visit) struct {
+    host: &Host,
+    verb: []u8,
+    args: &Args,
+    alloc: Allocator,
+    edits: List(TextEdit),
+    err: List(u8),
+    out: List(u8),
+    /// The errors of the program as read.
+    errors: u32,
+    /// Set when the verb is refused: its status (the reason is in `err`).
+    status: ?u8,
+    out_of_memory: bool,
+
+    /// Plans the verb on `program`.
+    pub fn visit(self: &mut Planner, @noescape program: &Program, @noescape pool: &mut Pool) void {
+        var flag = Atomic(bool).init(false)
+        let call = Call { revision: program.revision(), cancel: Cancel.from_flag(&flag) }
+        let planned = self.plan(program, pool, call)
+        _ = flag.into_inner()
+        if planned is Ok(Some(status)) { self.status = Some(status) }
+        self.out_of_memory = planned.is_err()
+    }
+
+    fn plan(
+        self: &mut Planner,
+        @noescape program: &Program,
+        @noescape pool: &mut Pool,
+        call: Call,
+    ) AllocError!?u8 {
+        let Ok(found) = problems(program, call, "", self.alloc) else { return Ok(Some(NO_ANSWER)) }
+        for problem in found.value {
+            if problem.level == .Error { self.errors += 1 }
+        }
+        match self.verb {
+            "rename" | "move" => self.relocate(program, pool, call),
+            "imports" => self.imports(program, pool, call),
+            _ => self.compiler_fixes(found.value),
+        }
+    }
+
+    // `rename TARGET NEW` and `move DECL DEST.charmi`.
+    fn relocate(
+        self: &mut Planner,
+        @noescape program: &Program,
+        @noescape pool: &mut Pool,
+        call: Call,
+    ) AllocError!?u8 {
+        let renames = self.verb == "rename"
+        let form = if renames { "TARGET NEW" } else { "DECL DEST.charmi" }
+        let TwoWords { asked, second } = match self.two_words(program, pool, call, form)? {
+            .Ready(words) => words,
+            .Done(status) => return Ok(Some(status)),
+        }
+        let before = self.edits.len()
+        let answer = if renames {
+            rename_at(program, pool, call, asked.place, second, self.alloc)
+        } else {
+            move_decl(program, pool, call, asked.place, second, self.alloc)
+        }
+        let nothing = if renames {
+            "names nothing that can be renamed"
+        } else {
+            "names no declaration of a module"
+        }
+        if self.take(answer, asked.word, nothing)? is Some(status) { return Ok(Some(status)) }
+        say(&mut self.out, &[self.verb, " `", asked.word, "` to `", second, "`: "])?
+        put_number(&mut self.out, (self.edits.len() - before).truncate(u32))?
+        say(&mut self.out, &[" edits\n"])?
+        Ok(None)
+    }
+
+    // `imports [PATH...]`: an `import` for each name the program misses that one module or
+    // declaration answers, each file's imports sorted.
+    fn imports(
+        self: &mut Planner,
+        @noescape program: &Program,
+        @noescape pool: &mut Pool,
+        call: Call,
+    ) AllocError!?u8 {
+        let under = if self.args.words.get(0) is Some(path) { *path } else { "" }
+        let planned = match missing_imports(program, pool, call, under, self.alloc) {
+            Ok(answer) => answer.value,
+            Err(.OutOfMemory) => return Err(AllocError.OutOfMemory),
+            Err(_) => return Ok(Some(NO_ANSWER)),
+        }
+        self.edits.extend_from_slice(planned.edits)?
+        for note in planned.notes { say(&mut self.err, &[note, "\n"])? }
+        Ok(None)
+    }
+
+    // The verb's two words (`form` names them in the usage message): the place the first
+    // names, and the second.
+    fn two_words(
+        self: &mut Planner,
+        @noescape program: &Program,
+        @noescape pool: &mut Pool,
+        call: Call,
+        form: []u8,
+    ) AllocError!Worded {
+        let words = self.args.words.as_slice()
+        let (Some(target), Some(second)) = (words.get(0), words.get(1)) else {
+            say(&mut self.err, &["charmi code ", self.verb, ": takes ", form, "\n"])?
+            return Ok(.Done(USAGE))
+        }
+        let resolver = Resolver { host: self.host, call, alloc: self.alloc }
+        match resolver.first_place(program, pool, *target, &mut self.err)? {
+            .At(asked) => Ok(.Ready(TwoWords { asked, second: *second })),
+            .Refused(status) => Ok(.Done(status)),
+        }
+    }
+
+    // Keeps a planned verb's edits; the status when it planned none (`nothing` says why a
+    // target that names nothing does).
+    fn take(
+        self: &mut Planner,
+        answer: Refusal!Answer(?Planned),
+        target: []u8,
+        nothing: []u8,
+    ) AllocError!?u8 {
+        let planned = match answer {
+            Ok(answer) => answer.value,
+            Err(.OutOfMemory) => return Err(AllocError.OutOfMemory),
+            Err(_) => return Ok(Some(NO_ANSWER)),
+        }
+        match planned {
+            None => {
+                say(&mut self.err, &[
+                    "charmi code ",
+                    self.verb,
+                    ": `",
+                    target,
+                    "` ",
+                    nothing,
+                    "\n",
+                ])?
+                Ok(Some(USAGE))
+            },
+            Some(.Refused(why)) => {
+                say(&mut self.err, &["charmi code ", self.verb, ": refused: ", why, "\n"])?
+                Ok(Some(FINDINGS))
+            },
+            Some(.Edits(edits)) => {
+                self.edits.extend_from_slice(edits)?
+                Ok(None)
+            },
+        }
+    }
+
+    // `fix [PATH...]` without rules: every machine-applicable fix of the check's diagnostics under
+    // the paths.
+    fn compiler_fixes(self: &mut Planner, found: []Problem) AllocError!?u8 {
+        let under: [][]u8 = self.args.words.as_slice()
+        var applied: u32 = 0
+        for problem in found {
+            let Some(at) = problem.location else { continue }
+            if not is_under(at.path, under) { continue }
+            for fix in problem.fixes {
+                if not fix.machine_applicable { continue }
+                self.edits.extend_from_slice(fix.edits)?
+                applied += 1
+                break
+            }
+        }
+        say(&mut self.out, &["charmi code fix: "])?
+        put_number(&mut self.out, applied)?
+        say(&mut self.out, &[" compiler fixes\n"])?
+        Ok(None)
+    }
+}
+
+// Whether `path` is under one of `roots` (every path when there is none).
+fn is_under(path: []u8, roots: [][]u8) bool {
+    if roots.len == 0 { return true }
+    let own = shown(path)
+    for root in roots {
+        let wanted = shown(root)
+        if wanted == "." or mem.starts_with(own, wanted) { return true }
+    }
+    false
+}
