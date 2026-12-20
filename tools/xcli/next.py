@@ -1,8 +1,7 @@
 """./x next: the new compiler's package (charmc2/): check, build, test, corpus and its own lint.
 
 The package's binary, build/next/charmc, is built by stage 0 (xcli/stage0.py: the pinned prebuilt `charmi`, else the
-old compiler); `check` and `test` use the installed compiler (`$CHARMC`, build/dev/charmc or the cached HEAD one: the
-same lookup as `./x check`).  `corpus` runs tests/run_tests.py with that binary and counts a
+old compiler); `check` and `test` use that binary, this tree's compiler, so no other compiler judges the package.  `corpus` runs tests/run_tests.py with that binary and counts a
 case as not yet supported when the compiler says so (`charmc: not implemented: WHAT`, exit status 70: charmc2/PLAN.md
 section 1) or does not exist, as a failure for any other wrong result.  Results are kept in build/next/corpus.json so
 the next run can name the cases that started or stopped passing; build/corpus/last.log keeps the last run per case,
@@ -12,14 +11,13 @@ reason of every case that did not pass (next_reasons); `corpus --reasons [-n TOP
 from __future__ import annotations
 
 import json
-import hashlib
 import os
 import re
 import shlex
 import subprocess
 import sys
 
-from xcli.build import find_fast_charmc, llvm_link_words, llvm_lld_words
+from xcli.build import llvm_lld_words
 from xcli import next_affected, next_gate, next_land, next_reasons, next_smoke, stage0
 from xcli.common import ROOT
 
@@ -34,13 +32,10 @@ SOURCE_CHECKS = ("clones.py", "magic_numbers.py")  # under tools/, given the sou
 CORPUS_DIR = os.path.join(ROOT, "build", "corpus")
 REASONS = os.path.join(OUT_DIR, "corpus.jsonl")  # one JSON reason per case that did not pass (next_reasons)
 LAST_LOG = os.path.join(CORPUS_DIR, "last.log")  # one `verdict<TAB>case` line per case of the last run
-USAGE = ("usage: ./x next check [--own] | build | test [--own] [DIR...] | test --affected [REV] [--dry-run] | corpus [-k PATTERN]... [-j N] [--diff OLDLOG] | corpus --reasons [-n TOP] | lint | "
+USAGE = ("usage: ./x next check | build | test [DIR...] | test --affected [REV] [--dry-run] | corpus [-k PATTERN]... [-j N] [--diff OLDLOG] | corpus --reasons [-n TOP] | lint | "
          "fmt [--write] | gate [--push] | selfhost [--backend native|llvm] | selfbuild [--prepare] | smoke | land BOOKMARK... [--dry-run] [--workspace DIR]")
 
 ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
-STEP_ERROR_LINE = re.compile(r"^error\[K\d+\]: ", re.MULTILINE)  # the manifest and its build steps
-# The state (`std_copy_state`) for which a build here last made target/embedded-std.
-STD_COPY_RECORD = os.path.join(PACKAGE, "target", "embedded-std.checked")
 TEST_BLOCK = re.compile(r'^\s*test\s+"', re.MULTILINE)
 CASE_LINE = re.compile(r"^(PASS|FAIL|TEST BUG|SKIP)\s+(\S.*)$")
 UNSUPPORTED = re.compile(r"^\s*charmc: not implemented:", re.MULTILINE)
@@ -59,8 +54,7 @@ def run(argv: list[str], cwd: str = ROOT, env: dict[str, str] | None = None) -> 
     return subprocess.run(argv, cwd=cwd, env=env or own_std_env(), check=False).returncode
 
 
-OWN = "--own"
-OWN_UNBUILT = "x next: build/next/charmc could not be built (run `./x next build`)"
+UNBUILT = "x next: build/next/charmc could not be built (run `./x next build`)"
 
 
 def split_test_words(argv: list[str]) -> tuple[list[str], list[str]]:
@@ -77,80 +71,36 @@ def split_test_words(argv: list[str]) -> tuple[list[str], list[str]]:
     return flags, dirs
 
 
-def own_test(argv: list[str]) -> int:
-    """`test --own [--no-run] [DIR...]`: this tree's compiler (build/next/charmc, made current first) runs the
-    package's tests, as `whole_package_test` and `test DIR...` run them with the installed compiler.  It reads this
-    checkout's std, skips the cache and links LLVM by handing each `--link-arg` to ld.lld (`llvm_lld_words`)."""
+def own_test(flags: list[str], files: list[str]) -> int:
+    """This tree's compiler (build/next/charmc, made current first) builds and runs the tests of `files`, or of the
+    whole package when there are none.  It reads this checkout's std, skips the cache and links LLVM by handing each
+    `--link-arg` to ld.lld (`llvm_lld_words`)."""
     if not current_binary():
-        print(OWN_UNBUILT, file=sys.stderr)
+        print(UNBUILT, file=sys.stderr)
         return 1
+    env = {**own_std_env(), "CHARMI_NO_CACHE": "1"}
+    return run([BINARY, "test", *llvm_lld_words(), *flags, *files], cwd=PACKAGE, env=env)
+
+
+def dir_test(argv: list[str]) -> int:
+    """`test [FLAGS] DIR...`: the test modules below the directories, or the whole package when none is named."""
     flags, dirs = split_test_words(argv)
     files = [f for d in dirs for f in test_files(source_dir(d))]
     if dirs and not files:
         print("0 tests (no `test` block in " + ", ".join(dirs) + ")")
         return 0
-    env = {**own_std_env(), "CHARMI_NO_CACHE": "1"}
-    return run([BINARY, "test", *llvm_lld_words(), *flags, *files], cwd=PACKAGE, env=env)
+    return own_test(flags, files)
 
 
 def cmd_check(argv: list[str]) -> int:
-    """Every module of the package, its `test` blocks included, through the front end and the CIR checks.
+    """Every module of the package, its `test` blocks included, through the front end and the CIR checks: this tree's
+    compiler builds the test executable of the whole package and runs nothing (`test --no-run`).
 
-    `charmc check` covers only what `main` reaches (nothing, while `main` is a stub), and `check --tests` stops
-    before the CIR checks (linearity, borrows).  A test build of the whole package checks every module, and its
-    calls through `dyn` views see every implementation the package has; `--no-run` stops before running.
-    A test build of one file checks only that file's program, so it can miss errors the package shows.
-    `test` does not build `bench` blocks, so `bench --list` (which builds them without running) runs beside it.
-    `--own`: this tree's compiler builds the test executable of the whole package and runs nothing (`test --own
-    --no-run`); it has no `bench` command yet, so the bench blocks are left to the installed compiler."""
-    if argv[:1] == [OWN]:
-        return own_test(["--no-run", *argv[1:]])
-    charmc = find_fast_charmc()
-    llvm = llvm_link_words()
-    steps = {
-        "test": [charmc, "test", "--no-run", *llvm, *argv],
-        "bench": [charmc, "bench", "--list", *llvm, *argv],
-    }
-    status = 0
-    for name, (out, returncode) in check_steps(steps, own_std_env()).items():
-        sys.stdout.write(out)
-        # an error line fails the step even when the compiler exits 0 for it
-        step_status = returncode or (1 if ERROR_LINE.search(out) else 0)
-        if step_status:
-            print(f"x next check: the {name} step failed (exit {returncode})", file=sys.stderr)
-        status = status or step_status
-    return status
-
-
-def std_copy_state(env: dict[str, str]) -> str:
-    """What decides whether a build runs charmc2/charmi.toml's `[[build.step]]` (the copy of std/) again."""
-    with open(os.path.join(PACKAGE, "charmi.toml"), "rb") as f:
-        return f"{env.get('CHARMC2_STD_STAMP', '')} {hashlib.sha256(f.read()).hexdigest()}\n"
-
-
-def check_steps(steps: dict[str, list[str]], env: dict[str, str]) -> dict[str, tuple[str, int]]:
-    """Runs the builds of `x next check`; returns each one's (output, exit status).
-
-    They run side by side when a build here has already made the build step's copy of this std: none runs the step
-    then.  Otherwise they run one after the other: two builds that both run the step copy into one directory at
-    once, and `cp` fails (K0206)."""
-    state = std_copy_state(env)
-    beside = os.path.isfile(STD_COPY_RECORD) and open(STD_COPY_RECORD, encoding="utf-8").read() == state
-    jobs, outputs = {}, {}
-    for name, step in steps.items():
-        jobs[name] = subprocess.Popen(step, cwd=PACKAGE, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                      text=True)
-        if not beside:
-            outputs[name], _ = jobs[name].communicate()
-    for name, job in jobs.items():
-        if name not in outputs:
-            outputs[name], _ = job.communicate()
-    # A build that reports no manifest or build-step error (K....) got past the step.
-    if not beside and not any(STEP_ERROR_LINE.search(out) for out in outputs.values()):
-        os.makedirs(os.path.dirname(STD_COPY_RECORD), exist_ok=True)
-        with open(STD_COPY_RECORD, "w", encoding="utf-8") as f:
-            f.write(state)
-    return {name: (outputs[name], job.returncode) for name, job in jobs.items()}
+    `charmi check` covers only what `main` reaches, and a test build of one file checks only that file's program, so
+    it can miss errors the package shows.  A test build of the whole package checks every module, and its calls
+    through `dyn` views see every implementation the package has.  `bench` blocks are not built: charmc2 has no
+    `bench` command yet (charmc2/src/cli/TODO.md)."""
+    return dir_test(["--no-run", *argv])
 
 
 def failed(job: subprocess.CompletedProcess[str]) -> bool:
@@ -229,44 +179,23 @@ def affected_tests(base: str) -> list[str] | None:
     return selection.tests
 
 
-def whole_package_test(extra: list[str]) -> int:
-    """One test executable for the whole package (`extra`: e.g. `--filter` words choosing the tests it runs).
-    The old compiler's whole-package test cache misses edits to `@embed_file` fixtures and replays stale
-    results; per-file runs are correct.  The old compiler is stage 0 only and is being retired, so this run
-    skips its cache rather than fixing it.  Goes with the old compiler at cutover."""
-    os.environ["CHARMI_NO_CACHE"] = "1"
-    return run([find_fast_charmc(), "test", *llvm_link_words(), *extra], cwd=PACKAGE)
-
-
 def cmd_test(argv: list[str]) -> int:
-    if argv[:1] == [OWN]:
-        return own_test(argv[1:])
-    if argv and argv[0] == "--affected":
-        base, dry_run = parse_affected(argv)
-        files = affected_tests(base)
-        if dry_run:
-            return 0
-        if files is None:
-            return whole_package_test([])
-        if not files:
-            print("x next test --affected: nothing to run (no test module imports a changed file)")
-            return 0
-        if len(files) <= next_affected.PER_FILE_MAX:
-            return run([find_fast_charmc(), "test", *llvm_link_words(), *(os.path.join(ROOT, f) for f in files)],
-                       cwd=PACKAGE)
-        print(f"x next test --affected: more than {next_affected.PER_FILE_MAX} modules: one whole-package build, "
-              "running only their tests", flush=True)
-        return whole_package_test([w for f in files for w in ("--filter", next_affected.module_filter(f))])
-    if not argv:
-        return whole_package_test([])
-    charmc = find_fast_charmc()
-    # backend/llvm calls LLVM through std.llvm, which links it statically (tools/llvm_config.py).
-    llvm = llvm_link_words()
-    files = [f for d in argv for f in test_files(source_dir(d))]
-    if not files:
-        print("0 tests (no `test` block in " + ", ".join(argv) + ")")
+    if argv[:1] != ["--affected"]:
+        return dir_test(argv)
+    base, dry_run = parse_affected(argv)
+    files = affected_tests(base)
+    if dry_run:
         return 0
-    return run([charmc, "test", *llvm, *files], cwd=PACKAGE)
+    if files is None:
+        return own_test([], [])
+    if not files:
+        print("x next test --affected: nothing to run (no test module imports a changed file)")
+        return 0
+    if len(files) <= next_affected.PER_FILE_MAX:
+        return own_test([], [os.path.join(ROOT, f) for f in files])
+    print(f"x next test --affected: more than {next_affected.PER_FILE_MAX} modules: one whole-package build, "
+          "running only their tests", flush=True)
+    return own_test([w for f in files for w in ("--filter", next_affected.module_filter(f))], [])
 
 
 def binary_is_current() -> bool:
@@ -291,13 +220,12 @@ def current_binary() -> bool:
     return not failed(job) and os.path.exists(BINARY)
 
 
-def fmt_compiler() -> str:
-    """The formatter the tree is judged by: build/next/charmc (the new compiler's own `fmt`), made current first.
-    Only when it cannot be built is the installed compiler's `fmt` used, and that is said."""
+def fmt_compiler() -> str | None:
+    """The formatter the tree is judged by: build/next/charmc (the new compiler's own `fmt`), made current first;
+    None when it cannot be built."""
     if not current_binary():
-        print("x next fmt: build/next/charmc could not be built; using the installed compiler's fmt",
-              file=sys.stderr)
-        return find_fast_charmc()
+        print(UNBUILT, file=sys.stderr)
+        return None
     return BINARY
 
 
@@ -306,7 +234,8 @@ def cmd_fmt(argv: list[str]) -> int:
     mode = [] if argv == ["--write"] else ["--check"]
     if argv not in ([], ["--write"]):
         sys.exit(f"x next fmt: unexpected {argv[0]!r}\n{USAGE}")
-    status = run([fmt_compiler(), "fmt", *mode, SOURCES], cwd=PACKAGE)
+    compiler = fmt_compiler()
+    status = run([compiler, "fmt", *mode, SOURCES], cwd=PACKAGE) if compiler else 1
     print("x next fmt: " + ("ok" if status == 0 else "FAILED (run `./x next fmt --write`)"))
     return status
 

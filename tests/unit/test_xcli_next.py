@@ -1,10 +1,9 @@
-"""./x next check (tools/xcli/next.py): a failing bench step fails the check and its errors are shown, like the test step's."""
+"""./x next (tools/xcli/next.py): check and test use this tree's compiler; a failed stage-0 build is reported."""
 
 import contextlib
 import io
 import os
 import sys
-import tempfile
 import unittest
 from unittest import mock
 
@@ -14,78 +13,6 @@ from xcli import next as xnext  # noqa: E402
 from xcli import next_gate  # noqa: E402
 
 BORROW_ERROR = "error[B0001]: cannot mutably borrow `plant` while it is mutably borrowed\n"
-
-
-class FakeJob:
-    def __init__(self, output: str, returncode: int):
-        self.output, self.returncode = output, returncode
-
-    def communicate(self):
-        return self.output, None
-
-
-def check_with(test_job: FakeJob, bench_job: FakeJob, record: str | None = None) -> tuple[int, str, str, list[str]]:
-    """Runs cmd_check with the two compiler steps replaced and the std copy's record in the file `record` (a new
-    temporary one by default); returns (status, stdout, stderr, the order the steps started and ended in)."""
-    by_subcommand = {"test": test_job, "bench": bench_job}
-    order: list[str] = []
-
-    def start(step, **_):
-        job = by_subcommand[step[1]]
-        order.append(f"start {step[1]}")
-        end = job.communicate
-        job.communicate = lambda: (order.append(f"end {step[1]}"), end())[1]
-        return job
-
-    out, err = io.StringIO(), io.StringIO()
-    with tempfile.TemporaryDirectory() as tmp, \
-            mock.patch.object(xnext, "find_fast_charmc", return_value="charmc"), \
-            mock.patch.object(xnext, "llvm_link_words", return_value=[]), \
-            mock.patch.object(xnext, "STD_COPY_RECORD", record or os.path.join(tmp, "embedded-std.checked")), \
-            mock.patch.object(xnext.subprocess, "Popen", side_effect=start), \
-            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        status = xnext.cmd_check([])
-    return status, out.getvalue(), err.getvalue(), order
-
-
-class CheckTest(unittest.TestCase):
-    def test_both_steps_pass(self):
-        status, out, _, _ = check_with(FakeJob("built 3 tests\n", 0), FakeJob("3 benchmarks\n", 0))
-        self.assertEqual(status, 0)
-        self.assertIn("3 benchmarks", out)
-
-    def test_failing_bench_step_fails_the_check_and_shows_its_errors(self):
-        status, out, err, _ = check_with(FakeJob("built 3 tests\n", 0), FakeJob(BORROW_ERROR, 1))
-        self.assertNotEqual(status, 0)
-        self.assertIn(BORROW_ERROR, out)
-        self.assertIn("bench step failed", err)
-
-    def test_bench_error_with_exit_zero_still_fails(self):
-        status, out, _, _ = check_with(FakeJob("", 0), FakeJob(BORROW_ERROR, 0))
-        self.assertNotEqual(status, 0)
-        self.assertIn(BORROW_ERROR, out)
-
-    def test_failing_test_step_fails_the_check(self):
-        status, _, err, _ = check_with(FakeJob(BORROW_ERROR, 1), FakeJob("", 0))
-        self.assertNotEqual(status, 0)
-        self.assertIn("test step failed", err)
-
-    def test_the_steps_run_one_after_the_other_until_a_build_made_the_std_copy(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            record = os.path.join(tmp, "embedded-std.checked")
-            orders = [check_with(FakeJob("", 0), FakeJob("", 0), record)[3] for _ in range(2)]
-        self.assertEqual(orders[0], ["start test", "end test", "start bench", "end bench"])
-        self.assertEqual(orders[1], ["start test", "start bench", "end test", "end bench"])
-
-    def test_a_failed_build_step_keeps_the_steps_one_after_the_other(self):
-        step_failed = "error[K0206]: the build step of `[[build.step]]` `out = \"target/embedded-std\"` failed\n"
-        with tempfile.TemporaryDirectory() as tmp:
-            record = os.path.join(tmp, "embedded-std.checked")
-            check_with(FakeJob(step_failed, 1), FakeJob("", 0), record)
-            order = check_with(FakeJob(BORROW_ERROR, 1), FakeJob("", 0), record)[3]
-            after_a_compile_error = check_with(FakeJob("", 0), FakeJob("", 0), record)[3]
-        self.assertEqual(order, ["start test", "end test", "start bench", "end bench"])
-        self.assertEqual(after_a_compile_error, ["start test", "start bench", "end test", "end bench"])
 
 
 def build_runs(*results: tuple[str, int]) -> tuple[int, str, str, list]:
@@ -114,8 +41,8 @@ def build_with(output: str, returncode: int) -> tuple[int, str, str]:
 
 
 def own_run(argv: list[str], command: str = "test", built: bool = True) -> tuple[int, list, str]:
-    """Runs `./x next COMMAND --own ARGV` with the build and the compiler run replaced; returns (status, the argv and
-    env of each compiler run, stderr)."""
+    """Runs `./x next COMMAND ARGV` with the build and the compiler run replaced; returns (status, the argv and env of
+    each compiler run, stderr)."""
     runs = []
     err = io.StringIO()
     with mock.patch.object(xnext, "current_binary", return_value=built), \
@@ -124,12 +51,12 @@ def own_run(argv: list[str], command: str = "test", built: bool = True) -> tuple
             mock.patch.object(xnext, "source_dir", side_effect=lambda d: "charmc2/src/" + d), \
             mock.patch.object(xnext, "run", side_effect=lambda a, cwd, env: runs.append((a, cwd, env)) or 0), \
             contextlib.redirect_stderr(err):
-        status = xnext.COMMANDS[command](["--own", *argv])
+        status = xnext.COMMANDS[command](argv)
     return status, runs, err.getvalue()
 
 
 class OwnCompilerTest(unittest.TestCase):
-    """`./x next test --own` and `check --own`: this tree's compiler runs the package's tests."""
+    """`./x next test` and `check`: this tree's compiler, and no other, runs the package's tests."""
 
     def test_the_whole_package_is_tested_by_build_next_charmc_uncached(self):
         status, runs, _ = own_run([])
@@ -145,7 +72,7 @@ class OwnCompilerTest(unittest.TestCase):
         [(argv, _, _)] = runs
         self.assertEqual(argv[3:], ["--filter", "cir", "charmc2/src/jobs/a_test.charmi"])
 
-    def test_check_own_builds_the_tests_and_runs_none(self):
+    def test_check_builds_the_tests_and_runs_none(self):
         _, runs, _ = own_run([], command="check")
         [(argv, _, _)] = runs
         self.assertEqual(argv[:4], [xnext.BINARY, "test", "--link-arg=libLLVM.a", "--no-run"])
@@ -205,14 +132,13 @@ class FmtCompilerTest(unittest.TestCase):
             self.assertEqual(xnext.BINARY, xnext.fmt_compiler())
         self.assertNotIn("CHARMI_NO_CACHE", run.call_args.kwargs["env"])
 
-    def test_the_installed_formatter_is_the_fallback_when_the_build_fails(self):
+    def test_fmt_fails_when_the_tree_cannot_be_built(self):
         failed = mock.Mock(returncode=1, stdout="error: x\n", stderr="")
         with mock.patch.object(xnext, "binary_is_current", return_value=False), \
-                mock.patch.object(xnext, "find_fast_charmc", return_value="/installed/charmc"), \
                 mock.patch.object(xnext.subprocess, "run", return_value=failed), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual("/installed/charmc", xnext.fmt_compiler())
-        self.assertIn("installed compiler's fmt", err.getvalue())
+            self.assertIsNone(xnext.fmt_compiler())
+        self.assertIn("could not be built", err.getvalue())
 
 
 class SelfhostStageZeroTest(unittest.TestCase):

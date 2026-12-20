@@ -138,12 +138,11 @@ class LandTest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual([s["name"] for s in verdict["attempts"][0]["stages"]], ["check"])
 
-    def test_the_real_stages_prepare_first_and_self_build_beside_the_tests(self):
-        self.assertEqual([name for name, _ in next_land.FIRST], ["check", "prepare"])
+    def test_the_real_stages_prepare_first_and_run_the_own_tests_beside_the_self_build(self):
+        self.assertEqual([name for name, _ in next_land.FIRST], ["prepare"])
+        self.assertIn(("test", ["./x", "next", "test"]), next_land.BESIDE)
         self.assertIn(("selfbuild", ["./x", "next", "selfbuild"]), next_land.BESIDE)
-        self.assertEqual(next_land.AFTER[0], ("smoke", ["./x", "next", "smoke"]))
-        self.assertEqual(next_land.SELFTEST, ("selftest", ["./x", "next", "test", "--own"]))
-        self.assertEqual(next_land.SELFTEST in next_land.AFTER, next_land.SELFTEST_ON)
+        self.assertEqual(next_land.AFTER, (("smoke", ["./x", "next", "smoke"]),))
 
     def test_after_stages_run_in_order_only_when_every_beside_stage_passed(self):
         self.lane_bookmark("a", {"a.txt": "a\n"})

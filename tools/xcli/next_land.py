@@ -3,8 +3,8 @@
 Run it from a landing workspace whose working copy is empty (`jj workspace add ../rw-land`), through a gate slot
 (`~/w19/gate-slot ./x next land ...`).  It fetches; merges every bookmark onto rewrite@origin in one commit
 (`jj new rewrite@origin B...`), stopping with the conflicted files and the bookmarks that touch each; runs the
-stages once (check, then the whole uncached test suite beside lint, fmt, preflight and the self-build, then the
-smoke run of the self-built binary and, once SELFTEST_ON, the package's tests under its own compiler); and when a stage fails,
+stages once (prepare, which builds the merged compiler; then its own uncached build and run of the package's tests
+beside lint, fmt, preflight and the self-build; then the smoke run of the self-built binary); and when a stage fails,
 re-merges halves of the bookmarks to find the culprit(s) and lands the rest.  It writes
 build/next/land-verdict.json (stages, test counts, a result per bookmark) after every run, dry or not.
 
@@ -33,9 +33,10 @@ USAGE = "usage: ./x next land BOOKMARK... [--dry-run] [--workspace DIR]"
 # Each stage: its name and command (run from the landing workspace's root, with its own `./x`).  The FIRST stages run
 # in order: nothing else is worth running when the merge does not compile, and `prepare` makes build/next/charmc and
 # target/embedded-std before the side-by-side builds read them.  The rest run side by side.
-FIRST = (("check", ["./x", "next", "check"]), ("prepare", ["./x", "next", "selfbuild", "--prepare"]))
+FIRST = (("prepare", ["./x", "next", "selfbuild", "--prepare"]),)
 BESIDE = (
-    ("test", ["./x", "next", "test"]),  # the whole package, uncached (cmd_test sets CHARMI_NO_CACHE)
+    # The whole package's tests, compiled and run by the merged compiler itself (build/next/charmc), uncached.
+    ("test", ["./x", "next", "test"]),
     ("lint", ["./x", "next", "lint"]),
     ("fmt", ["./x", "next", "fmt"]),
     ("preflight", ["./x", "preflight"]),
@@ -44,11 +45,7 @@ BESIDE = (
 )
 # After the self-build, whose binary it runs (next_smoke): the binary as a user runs it, from outside the repository.
 SMOKE = ("smoke", ["./x", "next", "smoke"])
-# The whole package's tests compiled and run by the merged charmc2 itself (build/next/charmc from `prepare`), uncached:
-# the compiler checks, builds and runs its own tests, with no other compiler involved.
-SELFTEST = ("selftest", ["./x", "next", "test", "--own"])
-SELFTEST_ON = True
-AFTER = (SMOKE, SELFTEST) if SELFTEST_ON else (SMOKE,)
+AFTER = (SMOKE,)
 # The stages that run tests: exit 0 without a `test result:` line is a crash, never a pass.
 TEST_STAGES = ("test", "selftest")
 TEST_RESULT = re.compile(r"test result: \w+\. (?P<passed>\d+) passed; (?P<failed>\d+) failed;"
