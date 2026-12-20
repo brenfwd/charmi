@@ -1,5 +1,5 @@
 #!/bin/sh
-# Regenerates std.awslc's raw aws-lc bindings with `charmc bindgen` from every public header of the pinned
+# Regenerates std.awslc's raw aws-lc bindings with `charmi bindgen` from every public header of the pinned
 # aws-lc (third_party/deps.toml, fetched and sha256-checked by tools/deps.py): std/awslc.charmi (libcrypto) and
 # std/awslc/ssl.charmi (libssl: ssl.h, tls1.h, dtls1.h, ssl3.h).
 #

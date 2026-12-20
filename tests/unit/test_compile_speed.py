@@ -1,4 +1,4 @@
-"""Compile speed guards: ``charmc check`` of a
+"""Compile speed guards: ``charmi check`` of a
 generated program must not grow quadratically with the number of comptime
 names, nor with the number of instances of one generic function.
 

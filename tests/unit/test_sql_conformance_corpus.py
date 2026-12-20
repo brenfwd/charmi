@@ -36,7 +36,7 @@ def corpus_is_relevant() -> bool:
 
 class Corpus(unittest.TestCase):
     def test_corpus_matches_expected_statuses(self):
-        compiler.skip_without_charmc(self)
+        compiler.skip_without_charmi(self)
         if not corpus_is_relevant():
             self.skipTest("no change to std/db, tests/sql or the runner")
         results = sql_conformance.run_corpus(sql_conformance.corpus_files(), JOBS)

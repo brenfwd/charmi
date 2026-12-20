@@ -1,5 +1,5 @@
 #!/bin/sh
-# Regenerates std/llvm/c.charmi, std.llvm's raw LLVM-C bindings, with `charmc bindgen` from
+# Regenerates std/llvm/c.charmi, std.llvm's raw LLVM-C bindings, with `charmi bindgen` from
 # std/llvm/llvm_c.h and the headers of the pinned LLVM (third_party/deps.toml [llvm], a commit of
 # llvm-project main; tools/llvm_config.py --include finds them).
 #

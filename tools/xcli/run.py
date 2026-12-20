@@ -94,7 +94,7 @@ def cmd_try(args: argparse.Namespace) -> int:
 
 
 def cmd_fmt_try(args: argparse.Namespace) -> int:
-    """Run an ad-hoc fmt plugin (stdin, or --rules FILE) over PATHS: `charmc fmt --rule F --check` (writes with
+    """Run an ad-hoc fmt plugin (stdin, or --rules FILE) over PATHS: `charmi fmt --rule F --check` (writes with
     --rewrite).  The rule source is kept under build/fmt-try/ so it can be moved into tools/fmt/ when it is right."""
     top = git("rev-parse", "--show-toplevel") or ROOT
     out_dir = os.path.join(top, "build", "fmt-try")

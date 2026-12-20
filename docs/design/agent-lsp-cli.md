@@ -101,7 +101,7 @@ without it, byte for byte.
 
 - **One daemon per user and compiler.**  `charmi daemon start|stop|status`, or started by the first `charmi code`
   when `[daemon] enabled = true` is in `~/.config/charmi/config.toml`.  With `build = true` (or `--daemon` on one
-  command) `charmc build|check|test|run` forward to it too.  `--no-daemon` runs in process.  A daemon of another
+  command) `charmi build|check|test|run` forward to it too.  `--no-daemon` runs in process.  A daemon of another
   compiler build never answers: the socket name holds the build id (device, inode, size and mtime of the binary), and
   the old daemon exits when its binary is replaced.
 - **Per-workspace state in one process**, keyed by the workspace root's real path, so several worktrees, agents and

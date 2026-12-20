@@ -26,7 +26,7 @@ import std.heap
 
 
 def check(body):
-    """(exit status, the error lines) of `charmc check` of PRELUDE + body."""
+    """(exit status, the error lines) of `charmi check` of PRELUDE + body."""
     with tempfile.TemporaryDirectory(prefix="charmi-mc-codec-") as tmp:
         path = os.path.join(tmp, "t.charmi")
         with open(path, "w", encoding="utf-8") as f:

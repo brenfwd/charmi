@@ -53,7 +53,7 @@ def defines(ll: str) -> dict[str, str]:
 
 class ColdAttrTests(unittest.TestCase):
     def setUp(self) -> None:
-        compiler.skip_without_charmc(self)
+        compiler.skip_without_charmi(self)
         self.tmp = tempfile.mkdtemp(prefix="charmc-cold-")
 
     def tearDown(self) -> None:

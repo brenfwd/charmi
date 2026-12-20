@@ -279,8 +279,8 @@ class FmtPluginsLspTest(unittest.TestCase):
         self.assertNotEqual((again.st_ino, again.st_mtime_ns), (stored.st_ino, stored.st_mtime_ns))
 
     def test_each_finding_is_shown_once_with_sema_types(self) -> None:
-        # The editor matches with sema's facts as `charmc check` does (a call's result is an option), and shows each
-        # finding once: `charmc check`'s X0102/X0101 are not published beside the server's own `charmi-fmt` ones.
+        # The editor matches with sema's facts as `charmi check` does (a call's result is an option), and shows each
+        # finding once: `charmi check`'s X0102/X0101 are not published beside the server's own `charmi-fmt` ones.
         with open(os.path.join(self.pkg, "rules.charmi"), "w", encoding="utf-8") as f:
             f.write('import std.syntax.Rule\n\npub const rules = [\n    Rule { name: "opt", on: .MethodOn("Option", '
                     '"is_some"), action: .Lint, message: "is_some on an option" },\n]\n')

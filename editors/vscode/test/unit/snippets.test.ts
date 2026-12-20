@@ -1,5 +1,5 @@
 // Snippets expand (with their default placeholder values) to code the real
-// compiler accepts: `charmc check` must report nothing for snippets of
+// compiler accepts: `charmi check` must report nothing for snippets of
 // implemented features, and no syntax error (S0xx) for snippets of features
 // that later phases implement (enum, match, for, defer).
 import { afterAll, describe, expect, test } from "bun:test";
@@ -80,7 +80,7 @@ const CASES: Record<string, { wrap: (s: string) => string; full: boolean }> = {
   // A macro function (comptime-only), called from a constant.
   Quote: { wrap: (s) => `${s}\n\nconst N: usize = twice(quote { x }).len()\n${MAIN}`, full: true },
   Defer: { wrap: (s) => `fn f() void {\n${s}\n}\n${MAIN}`, full: false },
-  // Test blocks are checked by `charmc check`.
+  // Test blocks are checked by `charmi check`.
   Test: { wrap: (s) => s + MAIN, full: true },
   // Std.str's `fmt`, measured (a lazy `Formatted` value).
   Fmt: {
@@ -109,7 +109,7 @@ describe("snippets", () => {
     expect(expand(["${1|a,b|} $1"])).toBe("a a");
   });
 
-  test("expanded snippets compile with charmc check", () => {
+  test("expanded snippets compile with charmi check", () => {
     const files: { name: string; file: string; full: boolean }[] = [];
     Object.entries(snippets).forEach(([name, sn], i) => {
       const file = path.join(tmp, `snippet_${i}.charmi`);

@@ -445,7 +445,7 @@ class CodeActionTest(unittest.TestCase):
             "pub fn main() void {}\n"
         )
         clean_after, _ = self.check_doc_fix(clean_src, "let b = Buf", "Add `defer b.deinit()`")
-        fmt_chk = subprocess.run([compiler.charmc_binary(), "fmt", "--check", "-"], input=clean_after, capture_output=True, text=True)
+        fmt_chk = subprocess.run([compiler.charmi_binary(), "fmt", "--check", "-"], input=clean_after, capture_output=True, text=True)
         self.assertEqual(fmt_chk.returncode, 0, fmt_chk.stdout + fmt_chk.stderr)
 
 

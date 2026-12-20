@@ -71,7 +71,7 @@ Rules:
 - **Validation**: malformed arguments (anything other than `@sealed` or `@sealed(package)`) are `I0002`.
 - **Diagnostics**: `N0102` on a `@sealed` type never suggests "or declare every field `pub`"; it points to the type
   declaration and advises calling a constructor function of `T`.
-- **Formatter & LSP**: `charmc fmt` preserves `@sealed` / `@sealed(package)` in type-attribute position; LSP hover
+- **Formatter & LSP**: `charmi fmt` preserves `@sealed` / `@sealed(package)` in type-attribute position; LSP hover
   surfaces it on the type.
 
 ### 2. Automatic consuming-function diagnostics in `L0001` and `L0002`

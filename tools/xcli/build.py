@@ -182,7 +182,7 @@ def dry_run_line(arguments: list[str], argv: list[str], unittest: bool) -> str:
 
 
 def is_charmc_module_tests(argv: list[str]) -> bool:
-    """Whether every argument is a `.charmi` file of charmc/ (its in-file `test` blocks: `charmc test FILE`)."""
+    """Whether every argument is a `.charmi` file of charmc/ (its in-file `test` blocks: `charmi test FILE`)."""
     return bool(argv) and all(a.endswith(".charmi") and a.startswith("charmc/") for a in argv)
 
 
@@ -232,7 +232,7 @@ def has_in_file_tests(path: str) -> bool:
 
 
 def std_test_files(name: str) -> list[str]:
-    """The files `charmc test` takes for std module `name`: its own file, plus the files of its sibling directory
+    """The files `charmi test` takes for std module `name`: its own file, plus the files of its sibling directory
     when the module is a facade (std/db/sqlite.charmi over std/db/sqlite/*.charmi) with no test blocks of its own."""
     stem = "std/" + name.removeprefix("std.").replace(".", "/")
     own = stem + ".charmi"
@@ -261,7 +261,7 @@ def is_pkg_target(arg: str) -> bool:
 
 
 def pkg_target_path(arg: str) -> str:
-    """The path `charmc test` takes for a pkg target: a package directory or one of its source files.  `pkg.P.M` is
+    """The path `charmi test` takes for a pkg target: a package directory or one of its source files.  `pkg.P.M` is
     `pkg/P/src/M.charmi` (nested `pkg.P.a.b` is `pkg/P/src/a/b.charmi`); TestModuleError when nothing exists there."""
     if "/" in arg:
         candidates = [arg.rstrip("/")]
@@ -277,7 +277,7 @@ def pkg_target_path(arg: str) -> str:
 
 
 def llvm_lld_words() -> list[str]:
-    """`llvm_link_words` for a compiler that hands each `--link-arg` to ld.lld itself (charmc2): the archives, objects,
+    """`llvm_link_words` for a compiler that hands each `--link-arg` to ld.lld itself (charmi): the archives, objects,
     search paths and groups, without the clang-driver words (`-B`, `-fuse-ld`) and the installed compiler's options."""
     words = []
     for word in llvm_link_words():
@@ -449,7 +449,7 @@ def unmatched_targets(groups: dict[str, list[str]]) -> list[str]:
                     unmatched.append(arg)
                     continue
                 if os.path.isdir(os.path.join(ROOT, path)):
-                    continue  # a package directory: charmc test finds its blocks
+                    continue  # a package directory: charmi test finds its blocks
             elif kind == KIND_STD:
                 try:
                     path = std_module_files([arg])[0]
@@ -466,13 +466,13 @@ def unmatched_targets(groups: dict[str, list[str]]) -> list[str]:
 def test_group_plan(kind: str, argv: list[str]) -> tuple[str, list[str]]:
     """(the dry-run line, the command) of one group of targets; TestModuleError for a bad target."""
     if kind == KIND_CHARMC:
-        return "charmc test " + " ".join(argv) + " <llvm link words>", [os.environ.get("CHARMC", "charmc"), "test", *argv]
+        return "charmi test " + " ".join(argv) + " <llvm link words>", [os.environ.get("CHARMC", "charmc"), "test", *argv]
     if kind == KIND_STD:
         files = std_module_files(argv)
-        return "charmc test " + " ".join(files), [os.environ.get("CHARMC", "charmc"), "test", *files]
+        return "charmi test " + " ".join(files), [os.environ.get("CHARMC", "charmc"), "test", *files]
     if kind == KIND_PKG:
         paths = [pkg_target_path(a) for a in argv]
-        return "charmc test " + " ".join(paths), [os.environ.get("CHARMC", "charmc"), "test", *paths]
+        return "charmi test " + " ".join(paths), [os.environ.get("CHARMC", "charmc"), "test", *paths]
     if kind == KIND_UNITTEST:
         arguments = unittest_arguments(argv)
         if arguments is None:
@@ -561,7 +561,7 @@ def cmd_check(argv: list[str]) -> int:
 
 
 def fmt_arguments(argv: list[str]) -> tuple[list[str], list[str]]:
-    """(flags, paths) for `charmc fmt`: the paths named, else the default trees.  Only .charmi files and directories
+    """(flags, paths) for `charmi fmt`: the paths named, else the default trees.  Only .charmi files and directories
     are the formatter's; any other file raises FmtPathError, so nothing is formatted."""
     flags = [a for a in argv if a.startswith("-")]
     paths = [a for a in argv if not a.startswith("-")]

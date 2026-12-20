@@ -994,11 +994,11 @@ class ExpectMessageTests(unittest.TestCase):
 
 
 class RequiredCharmcSkipTests(unittest.TestCase):
-    """The gate fails a skip in a unit module marked `REQUIRES_CHARMC = True`; local runs keep skipping."""
+    """The gate fails a skip in a unit module marked `REQUIRES_CHARMI = True`; local runs keep skipping."""
 
     def test_only_marked_modules_with_skips_are_reported(self):
         with tempfile.TemporaryDirectory() as d:
-            for name, text in (("test_marked.py", "REQUIRES_CHARMC = True\n"), ("test_plain.py", "X = 1\n")):
+            for name, text in (("test_marked.py", "REQUIRES_CHARMI = True\n"), ("test_plain.py", "X = 1\n")):
                 with open(os.path.join(d, name), "w", encoding="utf-8") as f:
                     f.write(text)
             results = [rt.ShardResult(m, True, "", 3, {"skipped": k}, 0.0)

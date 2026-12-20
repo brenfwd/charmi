@@ -1,4 +1,4 @@
-"""A minimal LSP client for the tests: runs ``charmc lsp --stdio`` as a
+"""A minimal LSP client for the tests: runs ``charmi lsp --stdio`` as a
 subprocess and speaks real ``Content-Length``-framed JSON-RPC to it.
 
 The server command is ``CHARMI_LSP_SERVER`` (split like a shell word list),
@@ -35,7 +35,7 @@ def server_argv() -> list[str]:
         return shlex.split(cmd)
     sys.path.insert(0, os.path.join(ROOT, "tests"))
     import compiler  # noqa: E402
-    return [compiler.charmc_binary(), "lsp"]
+    return [compiler.charmi_binary(), "lsp"]
 
 
 def uri_for(name: str) -> str:
@@ -61,7 +61,7 @@ class LspClient:
         if env:
             full_env.update(env)
         if argv is None:
-            # The documented launch: `charmc lsp --stdio`.
+            # The documented launch: `charmi lsp --stdio`.
             argv = server_argv() + ["--stdio"]
         self.proc = subprocess.Popen(
             argv + list(extra_args or []),
@@ -404,10 +404,10 @@ class Shared:
 
 def charmc_check(path: str, cwd: str | None = None, timeout: float = 300) -> list[tuple]:
     """[(path, 1-based line, 1-based column, severity, code, message)] of
-    `charmc check --error-format=short PATH` (the binary of the server
+    `charmi check --error-format=short PATH` (the binary of the server
     command), the protocol-level reference for the published diagnostics."""
     argv = server_argv()
-    binary = argv[0]  # `charmc lsp`: the charmc binary
+    binary = argv[0]  # `charmi lsp`: the charmc binary
     p = subprocess.run([binary, "check", "--error-format=short", path], cwd=cwd or ROOT,
                        capture_output=True, timeout=timeout)
     out = []
@@ -421,7 +421,7 @@ def charmc_check(path: str, cwd: str | None = None, timeout: float = 300) -> lis
 
 
 def check_code(d: dict) -> str | None:
-    """The code of the published diagnostic `d` as `charmc check` gives it: a fmt finding (source
+    """The code of the published diagnostic `d` as `charmi check` gives it: a fmt finding (source
     `charmi-fmt`, the rule's name as its code) is X0102, or X0101 when it is an error."""
     if d.get("source") != "charmi-fmt":
         return d.get("code")

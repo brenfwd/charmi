@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Entry point of the charmc test runner; the code is the package ``tests/corpus_runner`` (its docstring has the
+"""Entry point of the charmi test runner; the code is the package ``tests/corpus_runner`` (its docstring has the
 test kinds, directives, flags and exit codes).  This module re-exports every name of the package, so callers that
 import it (``import run_tests`` or ``from tests import run_tests``) keep working."""
 

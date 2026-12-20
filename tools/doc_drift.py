@@ -76,7 +76,7 @@ NOT_SCANNED = ("third_party/", "editors/vscode/node_modules/", "bootstrap/charmc
 
 # Inventories that cite sources in shorthand (`07:35`, `charmc/test_x.py` for a file under tests/): only the
 # internal-reference check applies to them.
-SHORTHAND_CITATIONS = ("charmc2/inventory/",)
+SHORTHAND_CITATIONS = ("compiler/inventory/",)
 
 
 def tracked_docs() -> list[str]:

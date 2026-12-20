@@ -191,7 +191,7 @@ what a sub-300 ms re-check needs.
 ## Sealed binaries: what is left
 
 A Charmi binary is fully static and every effect starts at an `Env` capability, so the compiler knows which system
-calls the program can make.  `env.seal()` installs a seccomp allowlist derived from that closure, and `charmc build
+calls the program can make.  `env.seal()` installs a seccomp allowlist derived from that closure, and `charmi build
 --seal-report` prints it ([by example 58](by-example/58-sealed-binaries.md)).  Left to build: file-path rules
 (Landlock); narrowing the allowlist to what is reachable after the `seal()` call instead of in the whole program;
 and `@seal.forbid(.Exec)`, which would make the absence of a capability a claim the compiler checks.

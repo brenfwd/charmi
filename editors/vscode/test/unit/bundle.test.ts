@@ -7,7 +7,7 @@
 //    default settings with no charmc to be found spawn nothing;
 //  * in child processes: a server that exits during startup (startup-crash.ts)
 //    and one that never answers initialize (hung-start.ts);
-//  * against the real `charmc lsp` with the default settings (charmc found in
+//  * against the real `charmi lsp` with the default settings (charmc found in
 //    the checkout's builds), if one is built and
 //    CHARMI_VSCODE_SKIP_REAL_SERVER is unset.
 import { afterAll, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
@@ -319,7 +319,7 @@ test("a server that exits during startup is reported once and not restarted", ()
   expect(starts.length).toBe(1);
   expect(res.output.some((l: string) => l.includes("failed to start: the server exited during startup"))).toBe(true);
   expect(res.output.some((l: string) => l.includes("language server started"))).toBe(false);
-  expect(res.output.some((l: string) => l.includes("error: charmc lsp failed to start"))).toBe(true); // server stderr
+  expect(res.output.some((l: string) => l.includes("error: charmi lsp failed to start"))).toBe(true); // server stderr
 });
 
 test("a server that never answers initialize can still be restarted and stopped", () => {
@@ -339,7 +339,7 @@ test("a server that never answers initialize can still be restarted and stopped"
 const realCharmc = process.env.CHARMI_VSCODE_SKIP_REAL_SERVER ? undefined : checkoutCharmc(REPO);
 
 describe.if(realCharmc !== undefined)("bundled client with the real charmc language server (default settings)", () => {
-  test("diagnostics from charmc lsp reach the editor", async () => {
+  test("diagnostics from charmi lsp reach the editor", async () => {
     const file = path.join(tmp, "unknown_name.charmi");
     const text = "pub fn main() i32 {\n    undefined_name\n}\n";
     resetState({}, [fakeDocument(file, text)]);
@@ -350,7 +350,7 @@ describe.if(realCharmc !== undefined)("bundled client with the real charmc langu
     try {
       await ext.activate(context);
       const key = fakeDocument(file, "").uri.toString();
-      await waitFor("diagnostics from charmc lsp", () => (state.diagnostics.get(key)?.length ?? 0) > 0, 60000);
+      await waitFor("diagnostics from charmi lsp", () => (state.diagnostics.get(key)?.length ?? 0) > 0, 60000);
       const diags = state.diagnostics.get(key)!;
       expect(diags.some((d) => d.range.start.line === 1)).toBe(true);
       expect(state.output.some((l) => l.includes(`${realCharmc} lsp`))).toBe(true);

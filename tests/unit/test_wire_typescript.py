@@ -21,7 +21,7 @@ class WireTypescriptTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("bun"), "bun is not installed")
     def test_typescript_codec_matches_std_wire(self) -> None:
-        compiler.skip_without_charmc(self)
+        compiler.skip_without_charmi(self)
         with tempfile.TemporaryDirectory(prefix="wire-ts-") as tmp:
             work = Path(tmp)
             exe = work / "codec"

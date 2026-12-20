@@ -37,7 +37,7 @@ def variant_argv(case: TestCase, opts: Options, flags: list[str], exe: str) -> l
 
 
 def compile_timeout(case: TestCase, opts: Options) -> float:
-    """Seconds one flag set's compile may take (``charmc test`` runs the
+    """Seconds one flag set's compile may take (``charmi test`` runs the
     tests too)."""
     if case.kind == "test":
         return opts.compile_timeout + opts.run_timeout
@@ -186,7 +186,7 @@ def bindgen_modules(case: TestCase, tmp: str, opts: Options) -> tuple[list[str],
 
 def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: str) -> list[Build]:
     """Compile ``case`` once per flag set into ``tmp``.  With several sets
-    the front end runs once (``charmc build|test --variants``): every
+    the front end runs once (``charmi build|test --variants``): every
     set's output and exit status are what its own compile prints and exits
     with, which ``judge_variant`` checks as before.
     `// c-source:` objects join each set as `--link-arg=OBJ`."""

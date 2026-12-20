@@ -30,7 +30,7 @@ fn sink(t: Ticket) u32 { t.redeem() }
 
 class MessageTestCase(unittest.TestCase):
     def setUp(self) -> None:
-        compiler.skip_without_charmc(self)  # not REQUIRES_CHARMC: its performance test skips in the unit stage
+        compiler.skip_without_charmi(self)  # not REQUIRES_CHARMI: its performance test skips in the unit stage
         self.tmp = tempfile.mkdtemp(prefix="charmc-msg-")
 
     def tearDown(self) -> None:

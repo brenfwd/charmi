@@ -412,7 +412,7 @@ read_write_paths = ["/var/cache/iso-srv"]
             'let bin = env.vars().get("ISO_SRV_BIN") ?? return Err(testing.fail("ISO_SRV_BIN unset"))',
             'let bin = testing.package_binary()?',
         )
-        # 1. Package with src/main.charmi + tests/cluster_test.charmi: `charmc test` builds main once & passes it.
+        # 1. Package with src/main.charmi + tests/cluster_test.charmi: `charmi test` builds main once & passes it.
         with tempfile.TemporaryDirectory(prefix="charmi-pkg-bin-") as pkg_dir:
             os.makedirs(os.path.join(pkg_dir, "src"), exist_ok=True)
             os.makedirs(os.path.join(pkg_dir, "tests"), exist_ok=True)

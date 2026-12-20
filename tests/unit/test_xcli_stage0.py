@@ -17,7 +17,7 @@ from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-from xcli import bootstrap, next_gate, stage0  # noqa: E402
+from xcli import bootstrap, compiler_gate, stage0  # noqa: E402
 
 deps = stage0.deps_module()
 
@@ -203,7 +203,7 @@ class PinTest(TmpCase):
 
 
 class SelfhostTest(TmpCase):
-    """next_gate.selfhost with each stage's build replaced by a copy of its compiler (plus `drift` bytes)."""
+    """compiler_gate.selfhost with each stage's build replaced by a copy of its compiler (plus `drift` bytes)."""
 
     def run_selfhost(self, drift: bytes) -> tuple[int, str]:
         def build(compiler: str, out: str, backend: str, log: str) -> tuple[int, float]:
@@ -213,18 +213,18 @@ class SelfhostTest(TmpCase):
 
         first = self.write("boot", b"boot")
         out = io.StringIO()
-        with mock.patch.object(next_gate, "build_stage", side_effect=build), contextlib.redirect_stdout(out):
-            status = next_gate.selfhost(first, os.path.join(self.tmp, "stages"), "native")
+        with mock.patch.object(compiler_gate, "build_stage", side_effect=build), contextlib.redirect_stdout(out):
+            status = compiler_gate.selfhost(first, os.path.join(self.tmp, "stages"), "native")
         return status, out.getvalue()
 
     def test_a_stage_build_never_reads_the_build_cache(self) -> None:
         # The cache key is the compiler's bytes: with the cache on, stage 3 (built by a stage 2 equal to stage 1)
         # would be stage 2's entry replayed, and stage 2 == stage 3 would hold without a compile.
-        with mock.patch.object(next_gate, "stage0") as fake_stage0, \
-                mock.patch.object(next_gate.subprocess, "run", return_value=mock.Mock(returncode=0)) as run, \
+        with mock.patch.object(compiler_gate, "stage0") as fake_stage0, \
+                mock.patch.object(compiler_gate.subprocess, "run", return_value=mock.Mock(returncode=0)) as run, \
                 mock.patch.dict(os.environ, {"CHARMI_NO_CACHE": ""}):
             fake_stage0.build_argv.return_value = ["charmi", "build"]
-            next_gate.build_stage("stage2", os.path.join(self.tmp, "stage3"), "native", os.path.join(self.tmp, "log"))
+            compiler_gate.build_stage("stage2", os.path.join(self.tmp, "stage3"), "native", os.path.join(self.tmp, "log"))
         self.assertEqual(run.call_args.kwargs["env"]["CHARMI_NO_CACHE"], "1")
 
     def test_identical_stages_pass(self) -> None:

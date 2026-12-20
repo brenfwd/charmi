@@ -1,4 +1,4 @@
-"""One front end, several back ends (``charmc build|test --variants``,
+"""One front end, several back ends (``charmi build|test --variants``,
 ``driver.compile_front`` / ``driver.compile_variant``).
 
 tests/run_tests.py builds every run and test case at -O0 and with the

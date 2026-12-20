@@ -5,7 +5,7 @@ Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API
 
 ## The rule
 
-- **Style is enforced by lints, never by documents alone.**  Rules are reported by `charmc fmt`, `charmc check`
+- **Style is enforced by lints, never by documents alone.**  Rules are reported by `charmi fmt`, `charmi check`
   (`X0102`, `X0101` for a forbid) and the language server, with the same findings.
 - **Built-in rules** are grouped as in clippy: `correctness`, `style` and `complexity` are on by default in every
   package
@@ -19,7 +19,7 @@ Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API
   the meaning and is idempotent.  A fix whose replaced span holds a comment the replacement does not repeat is
   reported without the fix.
 - **Built-in rules read the syntax tree only**, so `fmt` and `check` agree and the rules run without sema.
-  `charmc check` runs them also on a program with errors, with the config of the entry file's own package.
+  `charmi check` runs them also on a program with errors, with the config of the entry file's own package.
 - **fmt plugins** are Charmi modules holding `pub const rules = [Rule { ... }]` of `std.syntax.Rule`: a matcher
   (`.Call("std.heap.page")`, `.Method("unwrap")`, `.Literal(.Null)`, `.Import(..)`, `.Fn(NAME)`), narrowing fields and
   an action: `.Lint` (a warning), `.Forbid` (an error: `fmt` and `fmt --check` exit 1) or `.Rewrite` (a template: `$0`
@@ -28,8 +28,8 @@ Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API
   an error naming it.  A rule may add `where: fn(...)`; only plugins using it are built (cached by the build cache) and
   run as a child process over a versioned `std.syntax` tree.
 - Plugin matching is one syntactic, import-aware walk: `heap.page()` under `import std.heap` matches `std.heap.page`.
-  In `charmc check` and the editor, sema's facts (each expression's type, each call's callee) decide `.Call`,
-  `.MethodOn` and `.MatchOn` where they speak; `charmc fmt` stays syntactic, since it must work on code that does
+  In `charmi check` and the editor, sema's facts (each expression's type, each call's callee) decide `.Call`,
+  `.MethodOn` and `.MatchOn` where they speak; `charmi fmt` stays syntactic, since it must work on code that does
   not compile.
 - **Configuration** is `[fmt] plugins = [..]` and `[lints] NAME = "allow" | "lint" | "forbid"`, overriding the
   rule's own action; `[fmt.limits] fn-lines = N, cognitive-complexity = N` set the ceilings of the two size rules
@@ -37,7 +37,7 @@ Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API
   silences nothing.  **Suppression** is `// fmt-allow: NAME` at the end of the line or alone above it (above an item,
   for all of it); an unknown name is a warning.
 - Rewrites apply outermost first on the original text, then the formatter runs; a rewrite that does not parse is an
-  error naming the rule.  `charmc fmt --rule FILE` and `./x fmt-try` run one file's rules one-shot.
+  error naming the rule.  `charmi fmt --rule FILE` and `./x fmt-try` run one file's rules one-shot.
 - **The std and charmc style rules** split by what a rule can see: rules a function's own declaration decides are
   plugin rules (`tools/lint-plugin/rules.charmi`); the rest are `tools/style_lint.py` on the formatted source.
   `./x style-lint` reports both.  Existing offenders are a temporary baseline; a fixed row fails until deleted, and

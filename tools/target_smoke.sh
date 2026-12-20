@@ -15,7 +15,7 @@
 # CHARMI_SMOKE_STATIC=1 (Linux only) adds a fourth
 # part: the static hello (`--static`, LLVM-libc, static-PIE and `--no-pie`; build the cache first with
 # `uv run python tools/llvm_libc_build.py`) and std's tests built and run
-# statically (`charmc test std --static`).
+# statically (`charmi test std --static`).
 #
 # Usage: tools/target_smoke.sh [extra tests/run_tests.py arguments]
 # Exit status: 0 when all parts pass, else the first failing part's.

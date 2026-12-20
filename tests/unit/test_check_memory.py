@@ -1,6 +1,6 @@
 """The front end's memory on examples/minecraft stays bounded (memregress, 2026-11-11).
 
-`charmc check` of the Minecraft server once took 3.7 GB (allocator peak 5.1 GiB, against 0.6 GB before it moved onto
+`charmi check` of the Minecraft server once took 3.7 GB (allocator peak 5.1 GiB, against 0.6 GB before it moved onto
 std.wire): every comptime body checked alone (`lower.lower_for_checks`) built the check-only `match` of every error
 widening of the whole program, so checking grew with (comptime bodies) x (widens).  It now widens that body's own
 (`lower.widen_body`).  The bound is the allocator's peak (`CHARMI_MEM_STATS`), which does not depend on the host's
@@ -36,7 +36,7 @@ class MinecraftCheckMemory(unittest.TestCase):
         self.assertIn("sema", stages, r.stderr)
         peak = max(stages.values())
         self.assertLess(peak, PEAK_MIB_MAX,
-                        f"charmc check examples/minecraft peaked at {peak} MiB (stages: {stages}); "
+                        f"charmi check examples/minecraft peaked at {peak} MiB (stages: {stages}); "
                         "a front-end pass grew superlinearly (see this file's docstring)")
 
 

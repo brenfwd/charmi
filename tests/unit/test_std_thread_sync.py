@@ -6,7 +6,7 @@
   nesting depth 1..32 answering in linear time.
 * ReflectTests: `send`, `sync` and `result` are reflection members with
   docs (hover / completion read them).
-* Spec95Tests: `charmc check` passes on spec 9.5's text verbatim except the
+* Spec95Tests: `charmi check` passes on spec 9.5's text verbatim except the
   one line kept for later (`buf.slice(0, n) ?? break`).
 * CodegenTests: the atomics lower to LLVM `load atomic`, `store atomic`,
   `atomicrmw`, `cmpxchg` and `fence`; P0202 names a thread's closure.

@@ -71,7 +71,7 @@ class FixEngineTest(unittest.TestCase):
 
     def fix(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(
-            [compiler.charmc_binary(), "code", "fix", *args],
+            [compiler.charmi_binary(), "code", "fix", *args],
             cwd=self.root,
             capture_output=True,
             text=True,

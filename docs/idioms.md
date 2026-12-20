@@ -14,7 +14,7 @@ declarations elided.
 the code given.  Fragments elide the surrounding declarations.
 
 **Lints.**  Most rules are also lints, so a reviewer need not find them by hand: charmc's built-in rules (reported by
-`charmc fmt`, `charmc check` and the editor; `charmc fmt --list` names each rule, its group and whether it has a fix).
+`charmi fmt`, `charmi check` and the editor; `charmi fmt --list` names each rule, its group and whether it has a fix).
 `correctness`, `style` and `complexity` are on in every package; `pedantic` and `restriction` opt in through
 `[fmt] groups` or `[lints]` in `charmi.toml`; `charmi code fix` applies the fixes of every rule that is on.  For std
 and charmc, `./x style-lint` checks the naming rules of docs/style.md "Naming in the standard library".  The index
@@ -1658,7 +1658,7 @@ mechanical: add `(alloc: Allocator)` to the test head and delete the
 `let`.  Other fixtures are injected the same way, by type: a type with `pub fn test_fixture(t: &mut
 testing.Context) !Self` (std's `Rng`, `fs.TempDir`) is a test parameter like the allocator.
 
-`charmc check --tests` also type-checks the test blocks, without building them.
+`charmi check --tests` also type-checks the test blocks, without building them.
 
 <a id="T3"></a>
 

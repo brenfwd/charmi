@@ -8,7 +8,7 @@ Without a built LLVM-libc:
   `--leak-check=all` without `charmi`, `--target ...-llvm` implies static,
   the object defines the whole family exactly when `charmi`, an `extern` of
   a malloc-family name calls the export (and F0105 for a different
-  signature), the build-cache key, `charmc test std` leaves the exporting
+  signature), the build-cache key, `charmi test std` leaves the exporting
   module out.
 * LinkTests: the link command is the same for both values (fake `$CC`), the
   family check against a hand-made Scudo member, the duplicate-`malloc`

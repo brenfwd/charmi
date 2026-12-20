@@ -24,7 +24,7 @@ safety, composable, autocompleted, lean output; plus compile speed.
 
 1. **Incremental analysis.**  A one-function edit re-runs resolve, sema, comptime and lowering of the whole program
    (most of a multi-second `check` of a large package).  Per-declaration checking is the fix (see `docs/future.md`).
-2. **Parallel module codegen.**  An `-O2` charmc build spends almost all its time in `codegen` on one thread with one
+2. **Parallel module codegen.**  An `-O2` charmi build spends almost all its time in `codegen` on one thread with one
    large module.  Split the module LLVM `SplitModule`-style with deterministic output (stage 2 equals stage 3); the same
    for `-O0` dev builds: shard the `.o` partitions and cache each.
 3. **Staged analysis in the language server.**  Answer hover, completion and definition after resolve and sema, then run
@@ -164,11 +164,11 @@ safety, composable, autocompleted, lean output; plus compile speed.
 - **macOS, unverified without a Mac.**  Rerun `tools/target_smoke.sh` and record the results (case-exact lookup,
   libclang.dylib against the bindings, the SDK's `zlib.h`, the `29_env_io` cross probe); find how a macOS header
   reached the `aarch64-linux-gnu.2.35` spawn probe (rerun with `CHARMI_NO_CACHE=1`, print
-  `cheaders.preprocessor_commands`); `charmc bindgen /usr/include/X.h` mapping to the SDK; a `// run-hosts:` filter in
+  `cheaders.preprocessor_commands`); `charmi bindgen /usr/include/X.h` mapping to the SDK; a `// run-hosts:` filter in
   `tests/unit/test_cross.py` in place of `CROSS_SKIP`; AArch64 static-PIE ASLR on a real kernel; `charmi watch` on
   macOS: `proc_listchildpids` in `sys.child_pids` (a cancelled `run`'s program keeps running) and native FSEvents /
   kqueue notifications (measure first).
-- **WASI.**  `charmc test --target wasm32-wasi` should run under the WASI runner (needs `--no-run` today); F0204 at
+- **WASI.**  `charmi test --target wasm32-wasi` should run under the WASI runner (needs `--no-run` today); F0204 at
   `import std.thread` should fire only when a refused function is reached; a file-I/O `--dir` example in the docs.
 - **Remote build cache and workspaces.**  Prefetch of a `--variants` build's `obj` entries and other members' `build`
   keys; one compile of a shared path dependency across members (per-module cache entries); `build --variants` stays

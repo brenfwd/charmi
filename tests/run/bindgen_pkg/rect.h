@@ -1,4 +1,4 @@
-/* Bound into src/crect.charmi by `charmc bindgen` without `--pub`
+/* Bound into src/crect.charmi by `charmi bindgen` without `--pub`
    (`pub(package)`, used by the package's own modules); tests/unit/
    test_bindgen.py checks it is up to date. */
 #include <stdint.h>

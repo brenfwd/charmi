@@ -80,11 +80,11 @@ def prop_values(s):
     return BOOL_VALUES if s["type"] == "bool" else s["values"]
 
 
-LINE_WIDTH = 100  # charmc fmt's: a longer struct literal gets a field per line
+LINE_WIDTH = 100  # charmi fmt's: a longer struct literal gets a field per line
 
 
 def struct_row(name, fields):
-    """A struct literal as an array element, laid out as `charmc fmt` lays it out."""
+    """A struct literal as an array element, laid out as `charmi fmt` lays it out."""
     one = f"    {name} {{ {', '.join(f'{k}: {v}' for k, v in fields)} }},"
     if len(one) <= LINE_WIDTH:
         return [one]
@@ -93,7 +93,7 @@ def struct_row(name, fields):
 
 
 def numbers(xs):
-    return [f"    {x}," for x in xs]  # one to a line, as `charmc fmt` writes a long array
+    return [f"    {x}," for x in xs]  # one to a line, as `charmi fmt` writes a long array
 
 
 def render_blocks(extract):

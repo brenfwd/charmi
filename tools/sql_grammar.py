@@ -305,11 +305,11 @@ pub const SOURCE = Source {{
 """
 
 
-WIDTH = 100  # charmc fmt's line width: a longer row is written one argument per line, as fmt would
+WIDTH = 100  # charmi fmt's line width: a longer row is written one argument per line, as fmt would
 
 
 def row(call: str, args: list[str]) -> str:
-    """One table row, `    call(a, b, c),`, in charmc fmt's layout."""
+    """One table row, `    call(a, b, c),`, in charmi fmt's layout."""
     line = f"    {call}({', '.join(args)}),"
     if len(line) <= WIDTH:
         return line

@@ -164,7 +164,7 @@ class SkeletonsTest(unittest.TestCase):
             path = os.path.join(d, "skel.charmi")
             with open(path, "w") as f:
                 f.write(PROGRAM)
-            r = subprocess.run([compiler.charmc_binary(), "code", "fix", "--dry-run", path], capture_output=True, text=True,
+            r = subprocess.run([compiler.charmi_binary(), "code", "fix", "--dry-run", path], capture_output=True, text=True,
                                timeout=300)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertNotIn("would apply", r.stderr)

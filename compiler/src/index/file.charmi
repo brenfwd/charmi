@@ -1,0 +1,364 @@
+// index.file: what one file declares, read off its syntax.
+//
+// Exports, each imported by name (`import index.file.FileIndex`): `FileIndex`, `DeclTable`, `index_file`,
+// `index_fragment`.
+//
+// The index of a file is a function of the file's bytes (and, for a macro expansion, of the
+// hygiene marks of its tokens): `index_file` runs no code and reads no other file.  It holds
+//
+// - the declarations (`index.entry.Entry`): every function, constant, method, method family,
+//   `extern` function, test, bench, fuzz block, closure, block constant and extra type body, each
+//   with its kind, its visibility as written, its parent and its path segment;
+// - the type bodies and their fields and variants;
+// - the imports and the `package` line as written;
+// - the deferred items: module-level `comptime` blocks and macro calls;
+// - per top-level item, its locals, scopes and uses (`index.scope`).
+//
+// Stable identity.  Nothing in the index is a node or token number of the file: every position
+// is counted from the start of its top-level item, so an edit in one item changes no record of
+// another.  A declaration's path is made by `declare` once the module graph has given the
+// module's path: the module's `DeclId` followed by the entry's chain of segments.  Named entries
+// keep their path whatever is added, removed or moved around them; unnamed ones (tests, closures,
+// method families, extra type bodies) are numbered among their parent's of the same word, and
+// that number is the one thing an edit elsewhere in the parent can change.
+//
+// Fingerprints, for the queries of `sema`:
+//
+// - `syntax.hash.item_hash(item)`: the tokens of a top-level item; its entries' bodies, scopes and
+//   uses are a function of it;
+// - `names_fingerprint`: what `sema/decl`'s `module_items` reads: every entry's kind, visibility,
+//   segment and parent, the members, the type bodies, and the deferred items' tokens.  An edit
+//   inside a function body leaves it unchanged;
+// - `imports_fingerprint`: the imports, the `package` line and whether the file has tests: what
+//   the module graph reads of the file.
+//
+// Macro expansions.  `index_fragment` indexes an expanded tree with its tokens' marks.  A name
+// of the expansion that binds no local of the fragment is `None` there; `sema/macro` then asks
+// the enclosing item's `ItemScopes.lookup(call, name, mark)`, which honours the marks.
+//
+// `index_file` keeps nothing of the tree (`@noescape syn`): a job may index a tree another job
+// owns, and the index outlives the tree.  Parsing and indexing in parallel is `index.bench_test`'s
+// "16 threads" pass: one job per file over one file table and one symbol table, each parse on a
+// `syntax.parser.PARSE_STACK` segment.
+//
+// What it costs, on one core and on 16 threads: `charmi bench src/index/bench_test.charmi` from
+// `compiler/` ("parse and index std" against `syntax.bench_test`'s "parse std").
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.decl.Decls
+import base.decl.Segment
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import base.stop.fatal_bug
+import base.sym.Sym
+import base.symbols.Symbols
+import diag.buf.Buf
+import index.check.check_file
+import index.entry.Deferred
+import index.entry.Entry
+import index.entry.EntryId
+import index.entry.Import
+import index.entry.Member
+import index.entry.PackageLine
+import index.entry.PathSeg
+import index.entry.TypeBody
+import index.hygiene.Marks
+import index.items.index_items
+import index.scope.ItemScopes
+import index.tables.EntryHashes
+import index.tables.Tables
+import index.walk.Walker
+import source.files.FileId
+import source.span.Span
+import syntax.hash.body_hash
+import syntax.hash.head_hash
+import syntax.hash.item_hash
+import syntax.hash.node_doc_hash
+import syntax.token.Tok
+import syntax.tree.ItemId
+import syntax.tree.Syntax
+
+/// The `DeclId` of every entry of a file's index, in entry order.
+pub const DeclTable = linear struct {
+    ids: List(DeclId),
+
+    /// Frees the table.
+    pub fn deinit(self: DeclTable) void {
+        let DeclTable { ids } = self
+        ids.deinit()
+    }
+
+    /// The path of entry `id`.
+    pub fn decl_of(self: &DeclTable, id: EntryId) DeclId {
+        *(self.ids.get(id.raw() as usize) ?? fatal_bug("an entry of another file's index"))
+    }
+
+    /// Every entry's path, in entry order.
+    pub fn as_slice(self: &DeclTable) []DeclId { self.ids.as_slice() }
+}
+
+/// What one file declares.  Linear: `deinit` frees it.
+pub const FileIndex = linear struct {
+    /// The file it was built from.
+    pub file: FileId,
+    t: Tables,
+    has_tests: bool,
+
+    /// Frees the index.
+    pub fn deinit(self: FileIndex) void {
+        let FileIndex { file: _, t, has_tests: _ } = self
+        t.deinit()
+    }
+
+    /// The bytes it holds.
+    pub fn bytes(self: &FileIndex) usize { self.t.bytes() }
+
+    /// The declarations, a parent before its children, otherwise in source order.
+    pub fn entries(self: &FileIndex) []Entry { self.t.entries.as_slice() }
+
+    /// One declaration.
+    pub fn entry(self: &FileIndex, id: EntryId) &Entry {
+        self.t.entries.get(id.raw() as usize) ?? fatal_bug("an entry of another file's index")
+    }
+
+    /// The fingerprint of an entry's head: the declaration but its body (`syntax.hash.head_hash`), and
+    /// the `///` comments in it (`node_doc_hash`).
+    pub fn head_hash(self: &FileIndex, id: EntryId) Fingerprint { self.hashes_of(id).head }
+
+    /// The fingerprint of an entry's body block or initializer; `None` without one.
+    pub fn body_hash(self: &FileIndex, id: EntryId) ?Fingerprint {
+        let found = self.hashes_of(id)
+        if found.has_body { Some(found.body) } else { None }
+    }
+
+    fn hashes_of(self: &FileIndex, id: EntryId) &EntryHashes {
+        self.t.hashes.get(id.raw() as usize) ?? fatal_bug("an entry of another file's index")
+    }
+
+    /// The type bodies.
+    pub fn bodies(self: &FileIndex) []TypeBody { self.t.bodies.as_slice() }
+
+    /// The fields and variants of every type body.
+    pub fn members(self: &FileIndex) []Member { self.t.members.as_slice() }
+
+    /// The imports in source order.
+    pub fn imports(self: &FileIndex) []Import { self.t.imports.as_slice() }
+
+    /// The names of an import's path.
+    pub fn import_path(self: &FileIndex, found: &Import) []PathSeg {
+        let start = found.path_start as usize
+        self.t.paths.as_slice().slice(start, start + found.path_len as usize) ?? &[]
+    }
+
+    /// The span of an import, the span of the name it binds and that name (the alias, else the
+    /// last name of a plain path; `None` for a glob and a relative import).
+    pub fn import_site(self: &FileIndex, @noescape syn: Syntax, found: &Import) Stop!(
+        Span,
+        Span,
+        ?Sym,
+    ) {
+        let item = syn.items().get(found.item.raw() as usize) ?? return Err(.Bug)
+        var bound: ?Sym = found.alias
+        var bound_tok = found.alias_tok
+        if found.alias is None and found.form == .Path {
+            let path = self.import_path(found)
+            if path.get(path.len - 1) is Some(last) {
+                bound = Some(last.name)
+                bound_tok = last.tok
+            }
+        }
+        let bound_span = syn.token_span(
+            Tok.try_from(item.first_tok.raw() + bound_tok) ?? return Err(.Bug),
+        )
+        Ok((syn.span(item.root), bound_span, bound))
+    }
+
+    /// The file's `package` declaration; `None` when it has none.
+    pub fn package_line(self: &FileIndex) ?PackageLine { self.t.package_line }
+
+    /// The names of the `package` line.
+    pub fn package_path(self: &FileIndex) []PathSeg {
+        let line = self.t.package_line ?? return &[]
+        let start = line.path_start as usize
+        self.t.paths.as_slice().slice(start, start + line.path_len as usize) ?? &[]
+    }
+
+    /// The module-level constructs that may declare items.
+    pub fn deferred(self: &FileIndex) []Deferred { self.t.deferred.as_slice() }
+
+    /// True when the file has a `test`, `bench` or `fuzz` block (the prelude then has `testing`).
+    pub fn has_tests(self: &FileIndex) bool { self.has_tests }
+
+    /// The locals, scopes and uses of a top-level item.
+    pub fn scopes(self: &FileIndex, item: ItemId) ItemScopes {
+        let ranges = *(self.t.items.get(item.raw() as usize)
+            ?? fatal_bug("an item of another file"))
+        let locals = self.t.locals.as_slice()
+        let scopes = self.t.scopes.as_slice()
+        let uses = self.t.uses.as_slice()
+        ItemScopes {
+            locals: locals.slice(
+                ranges.locals as usize,
+                (ranges.locals + ranges.local_count) as usize
+            )
+                ?? &[],
+            scopes: scopes.slice(
+                ranges.scopes as usize,
+                (ranges.scopes + ranges.scope_count) as usize
+            )
+                ?? &[],
+            uses: uses.slice(ranges.uses as usize, (ranges.uses + ranges.use_count) as usize)
+                ?? &[],
+        }
+    }
+
+    /// The paths of the entries, below the module `module`.  An entry that `index.check` found to
+    /// repeat an earlier name gets the earlier one's path.
+    pub fn declare(
+        self: &FileIndex,
+        alloc: Allocator,
+        decls: &Decls,
+        symbols: &Symbols,
+        module: DeclId,
+    ) Stop!DeclTable {
+        var ids = List(DeclId).init(alloc)
+        errdefer ids.deinit()
+        for entry in self.t.entries.as_slice() {
+            let parent = match entry.parent {
+                Some(id) => *(ids.get(id.raw() as usize) ?? return Err(.Bug)),
+                None => module,
+            }
+            ids.push(decls.intern(symbols, Some(parent), entry.segment)?)?
+        }
+        Ok(DeclTable { ids })
+    }
+
+    /// The fingerprint of what the file declares: changed by adding, removing, renaming or
+    /// re-nesting a declaration, member or deferred item, or changing a visibility; not by an
+    /// edit inside a body.
+    pub fn names_fingerprint(self: &FileIndex, syn: Syntax, symbols: &Symbols) Fingerprint {
+        var h = Hasher.init()
+        h.update_u64(self.t.entries.len() as u64)
+        for entry in self.t.entries.as_slice() {
+            h.update_u8(entry.kind as u8)
+            h.update_u8(entry.vis as u8)
+            h.update_bool(entry.duplicate)
+            hash_segment(&mut h, symbols, &entry.segment)
+            h.update_u32(if entry.parent is Some(id) { id.raw() + 1 } else { 0 })
+            h.update_u32(if entry.body is Some(id) { id.raw() + 1 } else { 0 })
+        }
+        h.update_u64(self.t.bodies.len() as u64)
+        for body in self.t.bodies.as_slice() {
+            h.update_u8(body.kind as u8)
+            h.update_u32(if body.holder is Some(id) { id.raw() + 1 } else { 0 })
+        }
+        h.update_u64(self.t.members.len() as u64)
+        for found in self.t.members.as_slice() {
+            h.update_u8(found.kind as u8)
+            h.update_u8(found.vis as u8)
+            h.update_bool(found.mutable)
+            h.update_sym(symbols, found.name)
+            h.update_u32(found.body.raw())
+        }
+        h.update_u64(self.t.deferred.len() as u64)
+        for found in self.t.deferred.as_slice() {
+            h.update_u8(found.kind as u8)
+            h.update_fingerprint(item_hash(syn, found.item))
+        }
+        h.finish()
+    }
+
+    /// The fingerprint of what the module graph reads of the file: its imports as written, its
+    /// `package` line, and whether it has tests.
+    pub fn imports_fingerprint(self: &FileIndex, symbols: &Symbols) Fingerprint {
+        var h = Hasher.init()
+        h.update_bool(self.has_tests)
+        h.update_u64(self.t.imports.len() as u64)
+        for found in self.t.imports.as_slice() {
+            h.update_u8(found.form as u8)
+            hash_path(&mut h, symbols, self.import_path(&found))
+            h.update_bool(found.alias is Some(_))
+            if found.alias is Some(alias) { h.update_sym(symbols, alias) }
+        }
+        h.update_bool(self.t.package_line is Some(_))
+        hash_path(&mut h, symbols, self.package_path())
+        h.finish()
+    }
+}
+
+fn hash_segment(h: &mut Hasher, symbols: &Symbols, segment: &Segment) {
+    h.update_u8(segment.kind as u8)
+    h.update_sym(symbols, segment.name)
+    h.update_u32(segment.index)
+}
+
+fn hash_path(h: &mut Hasher, symbols: &Symbols, path: []PathSeg) void {
+    h.update_u64(path.len as u64)
+    for seg in path { h.update_sym(symbols, seg.name) }
+}
+
+/// The index of a source file.  Its problems (N0002, N0008) go to `diagnostics`; the index is in
+/// `alloc`, the walk's own memory in the job's scratch.
+pub fn index_file(
+    ctx: &Ctx,
+    alloc: Allocator,
+    @noescape syn: Syntax,
+    diagnostics: &mut Buf,
+) Stop!FileIndex {
+    index_fragment(ctx, alloc, syn, Marks.user(), diagnostics)
+}
+
+/// The index of a tree whose tokens carry the hygiene marks `marks`: a macro expansion.
+pub fn index_fragment(
+    ctx: &Ctx,
+    alloc: Allocator,
+    @noescape syn: Syntax,
+    marks: Marks,
+    diagnostics: &mut Buf,
+) Stop!FileIndex {
+    var t = Tables.init(alloc)
+    if build(ctx, syn, marks, &mut t, diagnostics) is Err(e) {
+        t.deinit()
+        return Err(e)
+    }
+    var has_tests = false
+    for entry in t.entries.as_slice() {
+        if entry.kind == .Test or entry.kind == .Bench or entry.kind == .Fuzz { has_tests = true }
+    }
+    Ok(FileIndex { file: syn.tree.file, t, has_tests })
+}
+
+fn build(
+    ctx: &Ctx,
+    @noescape syn: Syntax,
+    marks: Marks,
+    t: &mut Tables,
+    diagnostics: &mut Buf,
+) Stop!void {
+    ctx.check()?
+    var w = Walker.init(ctx.alloc(), syn, marks, ctx.symbols, t)
+    let walked = index_items(&mut w)
+    w.deinit()
+    walked?
+    check_file(ctx.alloc(), syn, ctx.symbols, t, diagnostics)?
+    hash_entries(ctx, syn, t)
+}
+
+// The head and body fingerprints of every entry.
+fn hash_entries(ctx: &Ctx, @noescape syn: Syntax, t: &mut Tables) Stop!void {
+    let zero = Hasher.init().finish()
+    for entry in t.entries.as_slice() {
+        ctx.check()?
+        let node = syn.node_in_item(entry.item, entry.outer) ?? return Err(.Bug)
+        // Doc comments are part of the head: reflection reads a variant's and a field's.
+        var head_hasher = Hasher.init()
+        head_hasher.update_fingerprint(head_hash(ctx.alloc(), syn, node)?)
+        head_hasher.update_fingerprint(node_doc_hash(syn, node))
+        let head = head_hasher.finish()
+        let body = body_hash(ctx.alloc(), syn, node)?
+        t.hashes.push(EntryHashes { head, body: body ?? zero, has_body: body is Some(_) })?
+    }
+    Ok()
+}

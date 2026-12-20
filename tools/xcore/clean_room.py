@@ -4,7 +4,7 @@ not show a line of those paths through any navigation command.
 Every path a command reads or searches passes through here once: `guard_file` for a single file or directory a
 command opens (`find_file`, `git show`), `guard_pathspecs` for the pathspecs handed to git (`grep`, `diff`,
 `ls-files`).  A default search skips the forbidden paths and says so in one line; an explicit forbidden path is
-refused with exit status 2.  A path matches by whole components: `charmc2/` is not inside `charmc`."""
+refused with exit status 2.  A path matches by whole components: `compiler/` is not inside `charmc`."""
 
 from __future__ import annotations
 

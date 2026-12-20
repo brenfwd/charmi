@@ -15,7 +15,7 @@ description: >-
 | Check the compiler | `./x q check` | ~10 s | no link; once per batch of edits, and before committing |
 | Build the compiler | `./x q dev` | ~90 s | `-O0` into `build/dev/charmc`; only when you must run it |
 | Run tests | `./x q test tests.unit.test_x [-k name]`, `./x q test -k NAME` | varies | a unittest module (with a filter), or corpus cases by name; any mix of kinds in one call, one summary line.  Uses `build/dev/charmc` when it is newer than `charmc/src`, else the cached HEAD compiler; `CHARMC=PATH` names another |
-| One file's `test` blocks | `./x q test std.NAME` or `std/NAME.charmi`; `./x q test charmc/src/DIR/NAME.charmi`; `./x q test pkg/web/src/oidc.charmi`, `pkg.web.oidc`, `pkg/web` | seconds to a minute | the charmc form links LLVM for you (a hand-run `charmc test` cannot) |
+| One file's `test` blocks | `./x q test std.NAME` or `std/NAME.charmi`; `./x q test charmc/src/DIR/NAME.charmi`; `./x q test pkg/web/src/oidc.charmi`, `pkg.web.oidc`, `pkg/web` | seconds to a minute | the charmc form links LLVM for you (a hand-run `charmi test` cannot) |
 | Try a small program | `./x try [run\|check\|test] <<'EOF' ... EOF` (or FILE) | seconds | 60 s limit, capped output; flags after `--` |
 | Output oracle | `./x golden [--fast] [-k PAT]` | fast set ~10 s, all ~1-4 min | after any change that must not change what charmc produces (a refactor of sema, lower, resolve): hashes of the HIR and CIR of every corpus program, example, std module and charmc against `tests/charmc/goldens/ir.tsv`; needs `./x dev` (or the HEAD build) of this tree.  A DIFF names the inputs; `./x golden -k NAME --dump DIR` writes both dumps (run it on both sides, `diff -r`).  A step that means to change output says so in its commit message and runs `./x golden --update` in the same commit |
 | Fast lints | `./x lint` | ~2 s | the diagnostic-code table, check keys, corpus rules, CLI flags; one FAIL line per check, naming the fix; `./x preflight` runs it too |
@@ -72,7 +72,7 @@ Machine load: `CHARMI_CI_JOBS=N` lowers the job count (docs/tooling.md "Job budg
 - Shell edits of repository files (`sed -i`, `perl -i`, inline python that writes one).  Scratch, ignored and
   outside files are not covered.
 - Foreground waits: a loop that sleeps, a `sleep` of 10 s or more.  Background commands pass.
-- A hand-run `charmc test charmc/src/X.charmi` (it cannot link LLVM): use `./x q test charmc/src/X.charmi`.
+- A hand-run `charmi test charmc/src/X.charmi` (it cannot link LLVM): use `./x q test charmc/src/X.charmi`.
 - Advice only, no refusal: after three lookups in a row, and for a raw `sed -n`, `grep -rn`, `cat` of a doc or a
   hand-run compiler where `./x at`, `./x grep`, `./x doc` or `./x try` does it.
 

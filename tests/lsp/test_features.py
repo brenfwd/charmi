@@ -501,7 +501,7 @@ class DiagnosticsTest(unittest.TestCase):
 
     def test_generic_precheck_and_instance_notes(self):
         # L0006, T0304 and the instance
-        # notes are published as `charmc check` reports them.
+        # notes are published as `charmi check` reports them.
         text = "pub fn keep(comptime T: type, a: T, b: T) T { a }\npub fn main() i32 { 0 }\n"
         diags = self.c.open(uri_for("generic.charmi"), text)
         self.assertEqual([d["code"] for d in diags], ["L0006"], diags)
@@ -2357,7 +2357,7 @@ pub fn main() void {
 
 
 class BindgenFeatureTest(unittest.TestCase):
-    """Modules `charmc bindgen` generated --
+    """Modules `charmi bindgen` generated --
     the zlib bindings fixture of tests/bindgen/ and a golden with structs,
     unions and their `comptime` layout assertions -- open with no
     diagnostics, and hover over generated declarations shows their doc

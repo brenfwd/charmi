@@ -43,7 +43,7 @@ def main(argv: list[str]) -> int:
         # charmc, the compiler: HEAD's charmc as the wasm route builds
         # it, against the expectations.
         import compiler as charmc_compiler
-        binary = charmc_compiler.charmc_binary()
+        binary = charmc_compiler.charmi_binary()
         if not os.path.isfile(binary):
             print(f"run_tests: no charmc at {binary}; build it with `{charmc_compiler.build_command()}`",
                   file=sys.stderr)

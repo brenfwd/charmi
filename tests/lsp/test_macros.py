@@ -1,5 +1,5 @@
 """The language server and macros: the
-diagnostics of expansions are those of `charmc check` with the expansion
+diagnostics of expansions are those of `charmi check` with the expansion
 labels as related information; hover, definition and references work on
 the caller's tokens inside `Ast(K)` and block arguments, while the tokens a
 macro's `quote` made have no occurrence or type; hover on a macro call

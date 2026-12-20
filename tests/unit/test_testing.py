@@ -1,4 +1,4 @@
-"""`test` blocks, std.testing and `charmc test` (spec 7.5, 8.4)
+"""`test` blocks, std.testing and `charmi test` (spec 7.5, 8.4)
 .
 
 * sema: the function made for a test (display, link and set names), the
@@ -203,7 +203,7 @@ class CliTests(unittest.TestCase):
                                       'test result: FAILED. 2 passed; 1 failed; 0 filtered out\n')
 
     def test_concurrent_runs_get_distinct_working_directories(self):
-        """Two `charmc test` runs of one module in one directory (ci.sh runs the `-O0` and `-O2 -g` std
+        """Two `charmi test` runs of one module in one directory (ci.sh runs the `-O0` and `-O2 -g` std
         variants so) give their test binaries each a fresh working directory and TMPDIR."""
         path = self.write("where.charmi", WHERE_AM_I)
         cmd = compiler.command() + ["test", path]
@@ -316,7 +316,7 @@ class CliTests(unittest.TestCase):
 
     def test_build_without_main(self):
         """Review 5a #4: `build` / `run` of a module without `main` is T0501
-        (at the first test, naming `charmc test`), not a linker error;
+        (at the first test, naming `charmi test`), not a linker error;
         `check` and `test` accept it."""
         path = self.write("only.charmi", 'import std.testing\n\ntest "t" { testing.expect(true)? }\n')
         for argv in (["build", path, "-o", os.path.join(self.tmp, "only"), "--error-format=short"],
@@ -333,7 +333,7 @@ class CliTests(unittest.TestCase):
         self.assertIn(f"{lib}:1:1: error[T0501]", proc.stderr)
 
     def test_a_library_main_in_a_package_is_not_checked(self):
-        """`charmc test FILE` of a package module that is not its entry: its `main`
+        """`charmi test FILE` of a package module that is not its entry: its `main`
         is a plain function, not the program's; a file in no package keeps T0501."""
         self.write("pkg/charmi.toml", '[package]\nname = "pkg"\n')
         self.write("pkg/src/main.charmi", "pub fn main() void {}\n")
@@ -348,7 +348,7 @@ class CliTests(unittest.TestCase):
         self.assertIn("error[T0501]", proc.stderr)
 
     def test_check_takes_a_package_directory(self):
-        """`charmc check DIR` is the package at DIR (as `test DIR`): `.` and a path;
+        """`charmi check DIR` is the package at DIR (as `test DIR`): `.` and a path;
         a directory without charmi.toml is a clear error with help."""
         pkg = os.path.dirname(os.path.dirname(self.write("pkg/src/main.charmi", "pub fn main() void {}\n")))
         self.write("pkg/charmi.toml", "[package]\nname = \"pkg\"\n")
@@ -456,7 +456,7 @@ class CliTests(unittest.TestCase):
         path = self.write("many.charmi", "import std.testing\n\n" + tests)
         rc, kb, out = peak_rss_kb(["test", path, "--no-run", "--no-cache"])
         self.assertEqual(rc, 0, out)
-        self.assertLess(kb, 1024 * 1024, "peak RSS of `charmc test` on 1,500 tests, in KB")
+        self.assertLess(kb, 1024 * 1024, "peak RSS of `charmi test` on 1,500 tests, in KB")
 
     def test_large_function_checks_in_linear_memory(self):
         """The linearity checker's per-block states share copy-on-write chunks of nodes: one function with
@@ -478,7 +478,7 @@ class CliTests(unittest.TestCase):
         path = self.write("large_fn.charmi", "\n".join(lines) + "\n")
         rc, kb, out = peak_rss_kb(["check", path, "--no-cache"])
         self.assertEqual(rc, 0, out)
-        self.assertLess(kb, 1024 * 1024, "peak RSS of `charmc check` on one function of 5,000 blocks, in KB")
+        self.assertLess(kb, 1024 * 1024, "peak RSS of `charmi check` on one function of 5,000 blocks, in KB")
 
 
 if __name__ == "__main__":

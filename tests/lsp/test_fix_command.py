@@ -93,7 +93,7 @@ pub fn main(env: Env) !void {
 
 
 def run(*args: str, cwd: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run([compiler.charmc_binary(), *args], cwd=cwd, capture_output=True, text=True, timeout=300)
+    return subprocess.run([compiler.charmi_binary(), *args], cwd=cwd, capture_output=True, text=True, timeout=300)
 
 
 class FixCommandTest(unittest.TestCase):
