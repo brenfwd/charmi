@@ -52,6 +52,8 @@ COMMANDS = (
             needs_slice=True),
     Command("selfbuild", "selfbuild [--prepare]", "Stage 1 alone: build/bin/charmi builds compiler/ with no diagnostic", INNER,
             "compiler", needs_slice=True),
+    Command("smoke", "smoke", "Run the self-built charmi (build/selfhost/selfbuild-native) from a fresh directory on a\n"
+            "few commands", INNER, "compiler", needs_slice=True),
     Command("land", "land BOOKMARK... [--dry-run] [--workspace DIR]",
             "Land lane bookmarks on `rewrite` in one merge and one gate run (culprits found by halving)", INNER,
             "compiler", needs_slice=True),

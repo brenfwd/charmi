@@ -16,7 +16,7 @@ from xcli import __main__ as xmain  # noqa: E402
 from xcli import coord  # noqa: E402
 from xcli import registry  # noqa: E402
 
-NEEDS_SLICE = {"check", "build", "test", "corpus", "fmt", "gate", "selfhost", "selfbuild", "land", "preflight", "regen", "run",
+NEEDS_SLICE = {"check", "build", "test", "corpus", "fmt", "gate", "selfhost", "selfbuild", "smoke", "land", "preflight", "regen", "run",
                "bootstrap", "sig", "hover", "def", "py", "tla"}
 
 
@@ -40,6 +40,19 @@ class RegistryTests(unittest.TestCase):
             # `run` and a command that is its own module (`remote`) have no table of handlers.
             if c.name != "run" and c.module != c.name:
                 self.assertIn(c.name, known, c.name)
+
+    def test_every_handler_is_a_subcommand(self):
+        # A handler missing from COMMANDS is unreachable: `./x smoke` once said "unknown subcommand" and failed the
+        # land gate's smoke stage.
+        from xcli import compiler
+        names = {c.name for c in xmain.COMMANDS if c.module == "compiler"}
+        self.assertEqual(set(compiler.HANDLERS) - names, set())
+
+    def test_land_gate_stages_are_subcommands(self):
+        from xcli import compiler_land
+        stages = [*compiler_land.FIRST, *compiler_land.BESIDE, compiler_land.SMOKE]
+        for name, argv in stages:
+            self.assertIsNotNone(xmain.lookup(argv[1]), name)
 
     def test_help_lists_every_subcommand(self):
         p = x("help")
