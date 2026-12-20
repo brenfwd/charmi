@@ -10,9 +10,9 @@ this, commit, then rebase the hand-written commits onto that commit.  docs/decis
 rewritten.
 
 Porting a branch made before the cutover (jj; PRE is the cutover's base, CUT this commit, GEN the generated one on it):
-    jj new LANE PRE -m "merge the cutover's base"      only when LANE does not already contain PRE
-    jj restore --from CUT tools/cutover.py; uv run python tools/cutover.py; jj commit -m "codemod"
-    jj new GEN; jj restore --from @--; jj commit -m "LANE across the cutover"; jj rebase -r @- -d rewrite@origin
+    jj new LANE PRE -m "merge the cutover's base"      (just `jj new LANE` when LANE already contains PRE)
+    jj restore --from CUT tools/cutover.py; uv run python tools/cutover.py; jj commit -m "LANE: codemod"   -> P
+    jj new GEN; jj restore --from P; jj commit -m "LANE across the cutover"; jj rebase -r @- -d rewrite@origin
 The restore makes the lane's own change the only difference from GEN, under the new paths; the rebase replays it on
 the cut tree like any other change."""
 
