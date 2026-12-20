@@ -29,11 +29,15 @@ MARKED_TREES = (os.path.join(PACKAGE, "src"), STD)
 
 MARKER = re.compile(r"//\s*TODO\(workaround(?:/([a-z0-9-]*))?\)")
 ROW = re.compile(r"^\|\s*([a-z0-9]+(?:-[a-z0-9]+)*)\s*\|(.*)\|$")
-REFUSED = re.compile(r"^(?://\s*)?refused: ([A-Z][0-9]{4})$")
+REFUSED = re.compile(r"^(?://\s*)?refused: ([A-Z][0-9]{4}|run)$")
+# `refused: run`: the natural form compiles, but the tests of the checked module fail when they run (a wrong result
+# of the compiler, not a refusal); the probe stays until they pass.
+FAILED_RUN = "test result: FAILED"
 CHECKED = re.compile(r"^check: (\S+)$", re.MULTILINE)
-COMMAND = re.compile(r"^command: (check|build)$", re.MULTILINE)
+COMMAND = re.compile(r"^command: (check|build|test)$", re.MULTILINE)
 CALLS = re.compile(r"^calls: (\S+?)\((.*)\)$", re.MULTILINE)
 IN_PACKAGE = re.compile(r"^(?://\s*)?compiler: in-package$", re.MULTILINE)
+TEST_BLOCK = re.compile(r'^\s*test\s+"', re.MULTILINE)
 SHIM = "probe_shim.charmi"  # in a patched copy's compiler/src, or at the root of a std-only one
 
 
@@ -120,20 +124,28 @@ def refusal(probe: str) -> tuple[int, str]:
     """Exit status and output of the pinned stage 0 checking `probe` (a program, or a patch of the checkout through
     its shim), run through `./x run`; a program is checked against the checkout's std.  A patch whose header says
     `command: build` is built instead: stage 0 finds an unknown intrinsic only when it lowers the program.  A patch
-    whose header says `compiler: in-package` is checked inside the compiler's package (`run_in_package`)."""
+    whose header says `compiler: in-package` is compiled inside the compiler's package (`run_in_package`): a test
+    build of its checked module, or with `command: test` a run of its tests (for `refused: run`)."""
     if probe.endswith(".patch"):
         with tempfile.TemporaryDirectory() as tmp:
             checked = patched_copy(probe, tmp)
             with open(probe, encoding="utf-8") as f:
                 text = f.read()
             if IN_PACKAGE.search(text):
-                return run_in_package(checked, os.path.join(tmp, "std"), os.path.join(tmp, "compiler"))
+                with open(checked, encoding="utf-8") as f:
+                    if not TEST_BLOCK.search(f.read()):
+                        raise SystemExit(f"{probe}: `check:` names {os.path.relpath(checked, tmp)}, which holds no "
+                                         "`test` block: a test build of it compiles nothing; name a test module")
+                command = COMMAND.search(text)
+                no_run = [] if command and command.group(1) == "test" else ["--no-run"]
+                return run_in_package(["test", *no_run, *llvm_lld_words(), checked], os.path.join(tmp, "std"),
+                                      os.path.join(tmp, "compiler"))
             shim, cwd = shim_for(text, checked, tmp)
             command = COMMAND.search(text)
             return run_stage0(command.group(1) if command else "check", shim, os.path.join(tmp, "std"), cwd, tmp)
     with open(probe, encoding="utf-8") as f:
         if IN_PACKAGE.search(f.read()):
-            return run_in_package(probe, STD, PACKAGE)
+            return run_in_package(["check", probe], STD, PACKAGE)
     return run_stage0("check", probe, STD, ROOT, "")
 
 
@@ -146,10 +158,19 @@ def run_stage0(command: str, file: str, stdlib: str, cwd: str, scratch: str) -> 
     return done.returncode, done.stdout + done.stderr
 
 
-def run_in_package(file: str, stdlib: str, package: str) -> tuple[int, str]:
-    """Exit status and output of the compiler checking `file` (a patched file of the compiler, or a program probe
-    that imports its modules) inside the compiler's package `package`, as `./x check FILE` does."""
-    argv = [os.path.join(ROOT, "x"), "run", "--", compiler(), "check", file]
+def llvm_lld_words() -> list[str]:
+    """The link words that make a test build of the compiler link LLVM statically (tools/xcli/build.py)."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    from xcli.build import llvm_lld_words as words
+
+    return words()
+
+
+def run_in_package(command: list[str], stdlib: str, package: str) -> tuple[int, str]:
+    """Exit status and output of `command` run by the compiler inside the compiler's package `package`: a test build
+    without a run of a patched file of the compiler (stage 0 alone builds the compiler without its tests, so a limit met
+    only in a test module shows there), or a check of a program probe that imports its modules."""
+    argv = [os.path.join(ROOT, "x"), "run", "--", compiler(), *command]
     env = {**os.environ, "CHARMI_STDLIB": stdlib}
     done = subprocess.run(argv, cwd=package, env=env, capture_output=True, text=True, check=False)
     return done.returncode, done.stdout + done.stderr
@@ -183,7 +204,8 @@ class Workarounds(unittest.TestCase):
             self.assertIsNotNone(m, f"{probe}: the first line is `// refused: CODE`")
             code, output = refusal(probe)
             self.assertNotEqual(code, 0, f"limit {ident} is gone: remove its workarounds (see WORKAROUNDS.md)")
-            self.assertIn(m.group(1), output, f"limit {ident}: the installed compiler no longer says {m.group(1)}")
+            said = FAILED_RUN if m.group(1) == "run" else m.group(1)
+            self.assertIn(said, output, f"limit {ident}: the installed compiler no longer says {said}")
 
 
 class PatchedCopy(unittest.TestCase):
