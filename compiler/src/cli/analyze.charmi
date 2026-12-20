@@ -1,0 +1,126 @@
+// cli.analyze: programs opened for `api/`'s questions by the command line's driver.
+//
+// Exports, each imported by name (`import cli.analyze.DriverAnalyzer`): `DriverAnalyzer`,
+// `program_root`.
+//
+// `charmi code` and its MCP server ask through `api.analyzer.Analyzer`; this one opens a program
+// as `charmi check` would (`driver.build.inspect`): the package whose `charmi.toml` is in
+// the path's directory or above it, else the file alone.  One check per call, in process.
+
+import api.analyzer.Analyzer
+import api.analyzer.Visit
+import api.program.Program
+import base.stop.Stop
+import driver.build.build.Task
+import driver.build.build.execute
+import driver.build.inspect.Inspect
+import driver.session.report.Report
+import driver.session.session.Session
+import jobs.pool.Pool
+import std.mem
+import std.sync.Mutex
+import std.testing
+
+// The manifest that makes a directory a package.
+const MANIFEST: []u8 = "charmi.toml"
+
+/// Opens programs with the driver `check` uses.
+pub const DriverAnalyzer = @satisfies(Analyzer) struct {
+    pub env: &Env,
+
+    pub fn analyze(self: &DriverAnalyzer, @noescape path: []u8, visit: dyn Visit) bool {
+        var root = List(u8).init(self.env.allocator())
+        defer root.deinit()
+        if program_root(self.env, path, &mut root).is_err() { return false }
+        let bridge = Bridge { visit: Mutex(dyn Visit).init(visit) }
+        let task = Task {
+            mode: .Check,
+            file: root.as_slice(),
+            output: None,
+            args: &[],
+            inspect: Some(dyn Inspect(&bridge)),
+        }
+        let status = execute(self.env, &task)
+        let Bridge { visit: lock } = bridge
+        _ = lock.into_inner()
+        status == 0
+    }
+}
+
+// Hands the driver's checked session to the client's questions.  The driver asks through a shared
+// view (a task is read, never changed); the lock gives the one call the client's mutable view.
+const Bridge = @satisfies(Inspect) linear struct {
+    visit: Mutex(dyn Visit),
+
+    pub fn inspect(
+        self: &Bridge,
+        @noescape session: &mut Session,
+        @noescape pool: &mut Pool,
+        @noescape report: &Report,
+    ) Stop!void {
+        let program = Program.init(session, report)
+        var held = self.visit.lock()
+        defer held.unlock()
+        held.get_mut().visit(&program, pool)
+        Ok()
+    }
+}
+
+/// The program `path` belongs to, into `out`: the nearest directory at or above it (`.` for a
+/// relative path's top) that holds a `charmi.toml`, else `path` itself.
+pub fn program_root(env: &Env, path: []u8, out: &mut List(u8)) AllocError!void {
+    var dir = List(u8).init(env.allocator())
+    defer dir.deinit()
+    dir.extend_from_slice(if is_dir(env, path) { path } else { parent_of(path) })?
+    loop {
+        let len = dir.len()
+        dir.extend_from_slice("/")?
+        dir.extend_from_slice(MANIFEST)?
+        let found = env.fs().stat(dir.as_slice()).is_ok()
+        dir.truncate(len)
+        if found { return out.extend_from_slice(dir.as_slice()) }
+        if not climb(env.allocator(), &mut dir)? { break }
+    }
+    out.extend_from_slice(path)
+}
+
+fn is_dir(env: &Env, path: []u8) bool {
+    match env.fs().stat(path) {
+        Ok(info) => info.kind().is(.Dir),
+        Err(_) => false,
+    }
+}
+
+// The directory above `path`: `.` for a name without one, `/` for a top-level name.
+/// Moves `dir` to the directory above it; false at the top (`.` or `/`).  `parent_of` may answer a
+/// literal (`.`, `/`) rather than a prefix of `dir`, so the parent is copied, not truncated to.
+fn climb(alloc: Allocator, dir: &mut List(u8)) AllocError!bool {
+    var up = List(u8).from_slice(alloc, parent_of(dir.as_slice()))?
+    defer up.deinit()
+    if up.as_slice() == dir.as_slice() { return Ok(false) }
+    dir.clear()
+    dir.extend_from_slice(up.as_slice())?
+    Ok(true)
+}
+
+fn parent_of(path: []u8) []u8 {
+    let trimmed = mem.strip_suffix(path, "/") ?? path
+    let Some(slash) = mem.last_index_of(u8, trimmed, b'/') else { return "." }
+    if slash == 0 { return "/" }
+    trimmed.slice(0, slash) ?? "."
+}
+
+test "the directory above a path" {
+    testing.expect_eq([]u8, "src", parent_of("src/util.charmi"))?
+    testing.expect_eq([]u8, ".", parent_of("main.charmi"))?
+    testing.expect_eq([]u8, "/", parent_of("/main.charmi"))?
+    testing.expect_eq([]u8, "a", parent_of("a/b/"))?
+}
+
+test "climbing from a relative directory reaches the top" (alloc: Allocator) {
+    var dir = List(u8).from_slice(alloc, "src")?
+    defer dir.deinit()
+    testing.expect(climb(alloc, &mut dir)?)?
+    testing.expect_eq([]u8, ".", dir.as_slice())?
+    testing.expect(not climb(alloc, &mut dir)?)?
+}

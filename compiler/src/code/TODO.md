@@ -51,7 +51,8 @@ re-parsing), records it for `undo`, and reports what changed.  Nothing else in t
 Done: the verb table (`verbs`), `run.execute` shared by every front end, the CLI (`cli/code`), `outline`,
 `symbols`, `status`, `verbs`, `fix --rule FILE|-` and `-e` (syntactic `.Code` rules, `lint/plugin` and
 `lint/rewrite`), the transactions and `undo` (`txn`), the MCP server (`mcp`, initialize-based revisions), the
-matrix test for in process against MCP.  Left: the verbs that need `api/` (they exit 5 now), typed holes and
+matrix test for in process against MCP.  `find`, `hover`, `doc`, `refs`, `members` and `diag` over `api/` (`reads`).  Left: `actions`, `imports`,
+`rename`, `move` and compiler fixes (they exit 5 now), typed holes and
 the per-site typed rollback of `fix`, compiler and built-in lint fixes, `q` and `apply`, the 2026-07-28 MCP
 revision, the daemon (and the matrix test through it).  Order: `api/` queries, `fmt` and `lint` (the fix engine), the verb table with `fix` first
 (downstream migrations at the cutover are inline `charmi code fix` rules), `doc`, the daemon, MCP, then `lsp/`.

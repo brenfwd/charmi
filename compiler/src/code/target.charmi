@@ -1,0 +1,350 @@
+// code.target: the TARGET words of the read and write verbs, and the places on a line they name.
+//
+// Exports, each imported by name (`import code.target.Spec`): `Spec`, `OnLine`, `Pick`, `Spot`,
+// `parse_spec`, `spots_on_line`, `line_start`, `line_of`.
+//
+// The forms (docs/tooling.md, "`charmi code`: semantic queries"):
+//
+//   FILE:LINE  FILE:A-B       every name on the lines (at most `MAX_LINE_NAMES`)
+//   FILE:LINE:COL             the byte column COL, from 1
+//   FILE:LINE:WORD  WORD#N    the (N-th) whole word WORD on the line
+//   FILE:LINE:'TEXT'          TEXT, once on the line; a call's callee, else its last name
+//   FILE:NAME[.MEMBER]        a declaration of the file, written from its module
+//   MODULE.NAME[.MEMBER]      a declaration by its dotted path: `util.helper`, `std.mem.index_of`
+//   NAME                      a declaration of the program's own package by its last name
+//
+// A file is recognised by `.charmi:`.  This module reads the text of the line; what a name
+// means is `api/`'s answer.
+
+import std.ascii
+import std.mem
+import std.str.parse
+import std.testing
+
+/// How many names a `FILE:LINE` target names at most.
+pub const MAX_LINE_NAMES: usize = 12
+
+/// What on the line a target picks.
+pub const Pick = enum {
+    /// Every name.
+    All,
+    /// The byte column, from 1.
+    Column(u32),
+    /// The `n`-th (from 1) whole word.
+    Word([]u8, u32),
+    /// A text that occurs once.
+    Text([]u8),
+}
+
+/// A target on lines of a file.
+pub const OnLine = struct {
+    pub path: []u8,
+    pub line: u32,
+    /// The last line of `A-B`; `line` otherwise.
+    pub last: u32,
+    pub pick: Pick,
+}
+
+/// A parsed target.
+pub const Spec = enum {
+    OnLine(OnLine),
+    /// `FILE:NAME[.MEMBER]`: the file and the name.
+    InFile([]u8, []u8),
+    /// A dotted path.
+    Path([]u8),
+    /// A last name.
+    Bare([]u8),
+}
+
+// The suffix that ends a target's file.
+const SUFFIX: []u8 = ".charmi"
+
+/// The target `text` names; `None` for an empty word.
+pub fn parse_spec(text: []u8) ?Spec {
+    if text.len == 0 { return None }
+    let Some(at) = mem.index_of_slice(u8, text, ".charmi:") else {
+        if mem.index_of(u8, text, b'.') is Some(_) { return Some(.Path(text)) }
+        return Some(.Bare(text))
+    }
+    let path = text.slice(0, at + SUFFIX.len)?
+    let rest = text.slice(at + SUFFIX.len + 1, text.len)?
+    let colon = mem.index_of(u8, rest, b':')
+    let head = if colon is Some(c) { rest.slice(0, c)? } else { rest }
+    let Some((line, last)) = line_range(head) else { return Some(.InFile(path, rest)) }
+    let Some(c) = colon else { return Some(.OnLine(OnLine { path, line, last, pick: .All })) }
+    let tail = rest.slice(c + 1, rest.len)?
+    Some(.OnLine(OnLine { path, line, last: line, pick: pick_of(tail) }))
+}
+
+fn line_range(head: []u8) ?(u32, u32) {
+    if mem.index_of(u8, head, b'-') is Some(dash) {
+        let first = parse.parse(u32, head.slice(0, dash)?, 10)?
+        let last = parse.parse(u32, head.slice(dash + 1, head.len)?, 10)?
+        return Some((first, last))
+    }
+    let line = parse.parse(u32, head, 10)?
+    Some((line, line))
+}
+
+fn pick_of(tail: []u8) Pick {
+    if tail.len >= 2 and byte_at(tail, 0) == b'\'' and byte_at(tail, tail.len - 1) == b'\'' {
+        return .Text(tail.slice(1, tail.len - 1) ?? "")
+    }
+    if parse.parse(u32, tail, 10) is Some(col) { return .Column(col) }
+    if mem.index_of(u8, tail, b'#') is Some(hash) {
+        let n = parse.parse(u32, tail.slice(hash + 1, tail.len) ?? "", 10) ?? 1
+        return .Word(tail.slice(0, hash) ?? tail, n)
+    }
+    Pick.Word(tail, 1)
+}
+
+/// A name a target picked: its offset in the file and the word there.
+pub const Spot = struct {
+    pub offset: u32,
+    pub word: []u8,
+}
+
+/// Puts the spots `target` picks in `text`, the file's contents, into `out`; why there are none
+/// when the target cannot be met (`no such word on that line`, `occurs more than once ..`).
+pub fn spots_on_line(text: []u8, target: &OnLine, out: &mut List(Spot)) AllocError!?[]u8 {
+    let Some(first) = line_start(text, target.line) else {
+        return Ok(Some("the file has no such line"))
+    }
+    let end_line = line_start(text, target.last + 1) ?? text.len.truncate(u32)
+    let line = text.slice(first as usize, end_line as usize) ?? ""
+    pick_spots(line, first, target.pick, out)
+}
+
+// Puts the spots `pick` names on `line` (which starts at byte `first`) into `out`; why there are
+// none when the target cannot be met.
+fn pick_spots(line: []u8, first: u32, pick: Pick, out: &mut List(Spot)) AllocError!?[]u8 {
+    match pick {
+        .All => names_in(line, first, out)?,
+        .Column(col) => {
+            if col == 0 or col as usize > line.len {
+                return Ok(Some("the line has no such column"))
+            }
+            let at = (col - 1) as usize
+            let (lo, hi) = word_around(line, at)
+            out.push(Spot { offset: first + lo.truncate(u32), word: line.slice(lo, hi) ?? "" })?
+        },
+        .Word(word, n) => {
+            let Some(at) = nth_word(line, word, n) else {
+                return Ok(Some("no such word on that line"))
+            }
+            out.push(Spot {
+                offset: first + at.truncate(u32),
+                word: line.slice(at, at + word.len) ?? word
+            })?
+        },
+        .Text(quoted) => {
+            let Some(at) = mem.index_of_slice(u8, line, quoted) else {
+                return Ok(Some("no such text on that line"))
+            }
+            let after = line.slice(at + 1, line.len) ?? ""
+            if mem.index_of_slice(u8, after, quoted) is Some(_) {
+                return Ok(
+                    Some(
+                        "occurs more than once on that line: use FILE:LINE:WORD#N or a longer text",
+                    ),
+                )
+            }
+            let (lo, hi) = anchor_in(quoted)
+            out.push(Spot {
+                offset: first + (at + lo).truncate(u32),
+                word: quoted.slice(lo, hi) ?? quoted
+            })?
+        },
+    }
+    Ok(None)
+}
+
+/// The offset of the first byte of line `line` (from 1); `None` past the last line.
+pub fn line_start(text: []u8, line: u32) ?u32 {
+    if line == 0 { return None }
+    var at: usize = 0
+    for _ in 1..line {
+        let rest = text.slice(at, text.len) ?? return None
+        let nl = mem.index_of(u8, rest, b'\n') ?? return None
+        at += nl + 1
+    }
+    if at > text.len { return None }
+    Some(at.truncate(u32))
+}
+
+/// The line (from 1) of byte `offset`.
+pub fn line_of(text: []u8, offset: u32) u32 {
+    var line: u32 = 1
+    for i in 0..text.len {
+        if i >= offset as usize { break }
+        if byte_at(text, i) == b'\n' { line += 1 }
+    }
+    line
+}
+
+// The words a `FILE:LINE` target names: identifiers outside comments and strings, keywords and
+// numbers left out.
+fn names_in(line: []u8, first: u32, out: &mut List(Spot)) AllocError!void {
+    var i: usize = 0
+    while i < line.len and out.len() < MAX_LINE_NAMES {
+        let c = byte_at(line, i)
+        if c == b'/' and i + 1 < line.len and byte_at(line, i + 1) == b'/' {
+            let nl = mem.index_of(u8, line.slice(i, line.len) ?? "", b'\n') ?? return Ok()
+            i += nl + 1
+            continue
+        }
+        if c == b'"' {
+            i += 1
+            while i < line.len and byte_at(line, i) != b'"' and byte_at(line, i) != b'\n' {
+                i += if byte_at(line, i) == b'\\' { 2 } else { 1 }
+            }
+            i += 1
+            continue
+        }
+        if not is_word_start(c) {
+            i += 1
+            continue
+        }
+        let (lo, hi) = word_around(line, i)
+        let word = line.slice(lo, hi) ?? ""
+        if not is_keyword(word) { out.push(Spot { offset: first + lo.truncate(u32), word })? }
+        i = hi
+    }
+    Ok()
+}
+
+// The `n`-th whole occurrence of `word` in `line`.
+fn nth_word(line: []u8, word: []u8, n: u32) ?usize {
+    if word.len == 0 { return None }
+    var seen: u32 = 0
+    var from: usize = 0
+    loop {
+        let found = mem.index_of_slice(u8, line.slice(from, line.len)?, word)?
+        let at = from + found
+        let before_ok = at == 0 or not is_word_byte(byte_at(line, at - 1))
+        let after_ok = at + word.len >= line.len or not is_word_byte(byte_at(line, at + word.len))
+        if before_ok and after_ok {
+            seen += 1
+            if seen == n { return Some(at) }
+        }
+        from = at + 1
+    }
+}
+
+// The name a quoted expression is asked about: the callee before its first `(`, else its last
+// name; as a range of `text`.
+fn anchor_in(text: []u8) (usize, usize) {
+    let end = mem.index_of(u8, text, b'(') ?? text.len
+    var hi = end
+    while hi > 0 and not is_word_byte(byte_at(text, hi - 1)) { hi -= 1 }
+    var lo = hi
+    while lo > 0 and is_word_byte(byte_at(text, lo - 1)) { lo -= 1 }
+    if lo == hi { return (0, text.len) }
+    (lo, hi)
+}
+
+// The word around byte `at` of `line`; empty at `at` when there is none.
+fn word_around(line: []u8, at: usize) (usize, usize) {
+    var lo = at
+    while lo > 0 and is_word_byte(byte_at(line, lo - 1)) { lo -= 1 }
+    var hi = at
+    while hi < line.len and is_word_byte(byte_at(line, hi)) { hi += 1 }
+    (lo, hi)
+}
+
+// The byte at `i`; 0 past the end.
+fn byte_at(text: []u8, i: usize) u8 { *(text.get(i) ?? &0) }
+
+fn is_word_start(c: u8) bool { ascii.is_alpha(c) or c == b'_' }
+
+fn is_word_byte(c: u8) bool { ascii.is_alnum(c) or c == b'_' }
+
+// The words a line's names leave out.
+const SKIPPED_WORDS: [][]u8 = &[
+    "fn",
+    "let",
+    "var",
+    "const",
+    "pub",
+    "if",
+    "else",
+    "match",
+    "for",
+    "while",
+    "return",
+    "in",
+    "is",
+    "and",
+    "or",
+    "not",
+    "as",
+    "true",
+    "false",
+    "import",
+    "mut",
+    "loop",
+    "break",
+    "continue",
+    "struct",
+    "enum",
+    "union",
+    "interface",
+    "linear",
+    "defer",
+    "errdefer",
+    "test",
+    "try",
+    "comptime",
+]
+
+fn is_keyword(word: []u8) bool {
+    for skipped in SKIPPED_WORDS { if skipped == word { return true } }
+    false
+}
+
+test "the forms of a target" {
+    testing.expect(parse_spec("util.helper") == Some(Spec.Path("util.helper")))?
+    testing.expect(parse_spec("helper") == Some(Spec.Bare("helper")))?
+    testing.expect(
+        parse_spec("src/a.charmi:Point.x") == Some(Spec.InFile("src/a.charmi", "Point.x")),
+    )?
+    let Some(.OnLine(word)) = parse_spec("src/a.charmi:12:helper#2") else {
+        return Err(testing.fail("a word"))
+    }
+    testing.expect(word.line == 12 and word.pick == Pick.Word("helper", 2))?
+    let Some(.OnLine(range)) = parse_spec("src/a.charmi:3-5") else {
+        return Err(testing.fail("a range"))
+    }
+    testing.expect(range.line == 3 and range.last == 5 and range.pick == Pick.All)?
+    let Some(.OnLine(quoted)) = parse_spec("a.charmi:2:'util.helper(1)'") else {
+        return Err(testing.fail("a text"))
+    }
+    testing.expect(quoted.pick == Pick.Text("util.helper(1)"))?
+    let Some(.OnLine(column)) = parse_spec("a.charmi:2:7") else {
+        return Err(testing.fail("a column"))
+    }
+    testing.expect(column.pick == Pick.Column(7))?
+}
+
+test "the spots of a line: every name, a word, a quoted callee, refusals" (alloc: Allocator) {
+    let text = "fn main() void {\n    let n = util.helper(1) + helper(2) // helper\n}\n"
+    let all = OnLine { path: "a.charmi", line: 2, last: 2, pick: .All }
+    defer var names = List(Spot).init(alloc)
+    testing.expect(spots_on_line(text, &all, &mut names)? is None)?
+    testing.expect(names.len() == 4)?
+    let second = OnLine { path: "a.charmi", line: 2, last: 2, pick: .Word("helper", 2) }
+    defer var word = List(Spot).init(alloc)
+    testing.expect(spots_on_line(text, &second, &mut word)? is None)?
+    testing.expect(word.as_slice().get(0).map(fn (spot: &Spot) u32 { spot.offset }) == Some(46))?
+    let quoted = OnLine { path: "a.charmi", line: 2, last: 2, pick: .Text("util.helper(1)") }
+    defer var callee = List(Spot).init(alloc)
+    testing.expect(spots_on_line(text, &quoted, &mut callee)? is None)?
+    testing.expect(
+        callee.as_slice().get(0).map(fn (spot: &Spot) []u8 { spot.word }) == Some("helper"),
+    )?
+    let twice = OnLine { path: "a.charmi", line: 2, last: 2, pick: .Text("helper") }
+    defer var none = List(Spot).init(alloc)
+    let refused = spots_on_line(text, &twice, &mut none)? ?? ""
+    testing.expect(mem.starts_with(refused, "occurs more than once"))?
+    testing.expect(line_of(text, 21) == 2 and line_start(text, 3) == Some(66))?
+}

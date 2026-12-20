@@ -1,0 +1,219 @@
+// api.entity: what a place in a file names, shared by every call that starts from a position.
+//
+// Exports, each imported by name (`import api.entity.Entity`): `Entity`, `Local`, `MemberOf`, `Hit`,
+// `entity_at`, `body_owner`, `body_owner_kind`, `own_span`, `entity_of`, `member_of_type`.
+//
+// A place is a byte offset of a loaded file.  `entity_at` reads, in this order:
+//   1. the declarations of the file's index: on a declaration's name, the declaration itself;
+//      on a field's or a variant's name, that member;
+//   2. the facts of the checked body that holds the place (`sema.tt.facts`, recorded when the
+//      session was opened for tools): the smallest piece of syntax at the place that refers to
+//      something, or that binds a local.
+// A body whose check failed has no facts: a name inside it answers nothing (the call says so).
+// Precedent: rust-analyzer's `Semantics::descend_into_macros` + `classify` (the token at the
+// offset, then the innermost node the analysis resolved); here the resolutions are the
+// checker's own facts, never a second name resolution.
+
+import api.program.Declared
+import base.decl.DeclId
+import base.stop.Stop
+import index.entry.Entry
+import index.entry.EntryId
+import index.entry.EntryKind
+import index.entry.MemberKind
+import sema.queries.body.Body
+import sema.queries.host.Host
+import sema.queries.key.Item
+import sema.query.db.Db
+import sema.tt.facts.Facts
+import sema.tt.facts.Refers
+import sema.tt.ids.OWN_SOURCE
+import sema.tt.ids.Origin
+import sema.tt.tree.Member
+import source.span.Span
+import syntax.token.Tok
+import syntax.tree.Syntax
+import types.key.TypeId
+import types.pool.Pool
+
+/// A local: the declaration whose body binds it and its binding site there.
+pub const Local = struct {
+    pub owner: DeclId,
+    pub origin: Origin,
+}
+
+/// A field or a variant: the declaration of its type and its place among the type's members.
+pub const MemberOf = struct {
+    pub owner: DeclId,
+    pub index: u32,
+    pub kind: MemberKind,
+}
+
+/// What a name of the program names.
+pub const Entity = enum {
+    /// A function, constant, type, module or macro.
+    Decl(DeclId),
+    /// A local or a parameter.
+    Local(Local),
+    /// A field or a variant of a declared type.
+    Member(MemberOf),
+    /// A type without a declaration (a primitive, a slice, ..).
+    Type(TypeId),
+}
+
+/// An entity and the syntax at the place that names it.
+pub const Hit = struct {
+    pub entity: Entity,
+    pub span: Span,
+}
+
+/// What the name at `offset` of the module file `declared` names; `None` when nothing there
+/// names anything the program knows.
+pub fn entity_at(db: &Db(Host), declared: &Declared, offset: u32) Stop!?Hit {
+    let syn = db.host().file_syntax(db.job(), declared.file())?
+    if declared_name_at(&syn, declared, offset) is Some(hit) { return Ok(Some(hit)) }
+    if member_name_at(&syn, declared, offset) is Some(hit) { return Ok(Some(hit)) }
+    let Some(owner) = body_owner(&syn, declared, offset) else { return Ok(None) }
+    let decl = declared.decl_of(owner)
+    let entry = declared.index.entry(owner)
+    let code = db.get(Body, Item.Decl(decl))?
+    Ok(fact_at(&syn, &code.facts, db.host().pool, decl, entry, offset))
+}
+
+// The declaration whose name's token holds `offset`.
+fn declared_name_at(syn: &Syntax, declared: &Declared, offset: u32) ?Hit {
+    for i in 0..declared.entries().len {
+        let entry = declared.entries().get(i) ?? break
+        let tok = token_in_item(syn, entry.item.raw(), entry.name_tok) ?? continue
+        let span = syn.token_span(tok)
+        if not span.contains(offset) or syn.token_kind(tok) != .Ident { continue }
+        let id = EntryId.try_from(i.truncate(u32)) ?? continue
+        return Some(Hit { entity: .Decl(declared.decl_of(id)), span })
+    }
+    None
+}
+
+// The field or variant whose name's token holds `offset`.
+fn member_name_at(syn: &Syntax, declared: &Declared, offset: u32) ?Hit {
+    let bodies = declared.index.bodies()
+    var place: u32 = 0
+    var last_body: ?u32 = None
+    for member in declared.index.members() {
+        let body_at = member.body.raw()
+        if last_body != Some(body_at) { place = 0 }
+        last_body = Some(body_at)
+        let index = place
+        place += 1
+        let body = bodies.get(body_at as usize) ?? continue
+        let tok = token_in_item(syn, body.item.raw(), member.name_tok) ?? continue
+        let span = syn.token_span(tok)
+        if not span.contains(offset) { continue }
+        let holder = body.holder ?? body.owner ?? continue
+        let owner = declared.decl_of(holder)
+        return Some(Hit { entity: .Member(MemberOf { owner, index, kind: member.kind }), span })
+    }
+    None
+}
+
+/// The innermost declaration of `declared` whose checked body holds `offset`: a function, a
+/// constant's initializer, a test, a module-level `comptime` block.  A closure's code is checked
+/// with the declaration it is written in.
+pub fn body_owner(syn: &Syntax, declared: &Declared, offset: u32) ?EntryId {
+    var best: ?(EntryId, u32) = None
+    for i in 0..declared.entries().len {
+        let entry = declared.entries().get(i) ?? break
+        if not body_owner_kind(entry.kind) { continue }
+        let node = syn.node_in_item(entry.item, entry.outer) ?? continue
+        let span = syn.span(node)
+        if not span.contains(offset) { continue }
+        let id = EntryId.try_from(i.truncate(u32)) ?? continue
+        if best is Some((_, len)) and len <= span.len() { continue }
+        best = Some((id, span.len()))
+    }
+    let (id, _) = best?
+    Some(id)
+}
+
+/// Whether a declaration of `kind` has code of its own that is checked as one body.
+pub fn body_owner_kind(kind: EntryKind) bool {
+    match kind {
+        .Fn | .Const | .Test | .Bench | .Fuzz | .Comptime => true,
+        .Family | .ExternFn | .Closure | .LocalConst | .TypeBody => false,
+    }
+}
+
+// The smallest syntax of the body's own code that holds `offset` and refers to something or
+// binds a local.
+fn fact_at(
+    syn: &Syntax,
+    facts: &Facts,
+    pool: &Pool,
+    owner: DeclId,
+    entry: &Entry,
+    offset: u32,
+) ?Hit {
+    var best: ?Hit = None
+    for row in facts.refers {
+        let span = own_span(syn, entry, row.origin) ?? continue
+        if not span.contains(offset) or not smaller(best, &span) { continue }
+        best = Some(Hit { entity: entity_of(pool, owner, row.to), span })
+    }
+    for row in facts.bindings {
+        let span = own_span(syn, entry, row.origin) ?? continue
+        if not span.contains(offset) or not smaller(best, &span) { continue }
+        best = Some(Hit { entity: .Local(Local { owner, origin: row.origin }), span })
+    }
+    best
+}
+
+fn smaller(best: ?Hit, span: &Span) bool {
+    match best {
+        Some(hit) => span.len() < hit.span.len(),
+        None => true,
+    }
+}
+
+/// The span of `origin` when it is syntax of the declaration's own item (not of a macro's
+/// expansion).
+pub fn own_span(syn: &Syntax, entry: &Entry, origin: Origin) ?Span {
+    if origin.source != OWN_SOURCE { return None }
+    let at = origin.syntax?
+    let node = syn.node_in_item(entry.item, at.raw())?
+    Some(syn.span(node))
+}
+
+/// The entity a fact refers to, in the body of `owner`.
+pub fn entity_of(pool: &Pool, owner: DeclId, to: Refers) Entity {
+    match to {
+        .Decl(decl) => .Decl(decl),
+        .Binding(origin) => .Local(Local { owner, origin }),
+        .Field(member) => member_entity(pool, member, .Field),
+        .Variant(member) => member_entity(pool, member, .Variant),
+        .Type(ty) => .Type(ty),
+    }
+}
+
+fn member_entity(pool: &Pool, member: Member, kind: MemberKind) Entity {
+    match member_of_type(pool, member.ty) {
+        Some(owner) => .Member(MemberOf { owner, index: member.index, kind }),
+        None => .Type(member.ty),
+    }
+}
+
+/// The declaration of a nominal type, or of the type a reference refers to.
+pub fn member_of_type(pool: &Pool, ty: TypeId) ?DeclId {
+    match pool.type_key(ty) {
+        .Nominal(nominal) => Some(nominal.decl),
+        .Ref(reference) => match pool.type_key(reference.to) {
+            .Nominal(nominal) => Some(nominal.decl),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// The token `offset` tokens after the first of item `item`.
+fn token_in_item(syn: &Syntax, item: u32, offset: u32) ?Tok {
+    let found = syn.items().get(item as usize)?
+    Tok.try_from(found.first_tok.raw() + offset)
+}

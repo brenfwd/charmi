@@ -39,3 +39,16 @@ to its own units through `source/`.
   compiler accepts; `rename` followed by a check has no new diagnostics.
 - Latency on the compiler's own sources in a warm session: position queries under 20 ms, `references` under
   200 ms, the first answer after a one-file edit under 1 s.
+
+## State
+
+Done: `program` (a checked session at one revision and its report), `entity` (the name at a byte offset: a
+declaration's own name, a member's, or a body fact), `describe` (a `Symbol` for an entity: signature, doc,
+type), `query.symbol_at`, `query.symbols_named`, `query.problems`, `refs.references_at`, `members.members_at`,
+`analyzer` (how a front end opens a program: `cli.analyze` over `driver.build.inspect`).  The facts tools read
+are recorded only when a session asks for them (`Inputs.facts`); an inspected package starts from every file.
+`charmi code` find, hover, doc, refs, members and diag answer through these (`code/reads`); tests in
+`cli/analyze_test` and `tests/lsp/test_code_cli.py` (`tests/run_lsp.py --next`).
+Left: uses in signatures and type annotations (not facts yet, so `references` is partial there), completion
+and signature help, the edits (rename, move, imports, fixes), the consistency and latency tests.
+

@@ -1,0 +1,266 @@
+// api.refs: every use of the symbol a place names.
+//
+// Exports, each imported by name (`import api.refs.references_at`): `Reference`, `References`,
+// `references_at`.
+//
+// A use is a fact of a checked body that refers to the symbol (`sema.tt.facts`): a name, a
+// callee, a field or variant, a path segment.  The bodies of the program's own package are asked
+// for (`body`; the check already computed them, so this reads results); the bodies of the other
+// packages are read only when the session computed them (`Engine.cached`): a use from a standard
+// library function the program never reaches is not listed, and the answer says it is partial.
+// A local's uses are those of the body that binds it.  The declaration itself comes first, then
+// the uses by path and offset, each once.  Uses in signatures and type annotations are not
+// facts yet: the answer misses them (`partial`).
+// Precedent: rust-analyzer's `FindAllRefs` (search scope by visibility, the declaration
+// first); gopls `references` (package-wide, then the reverse dependencies).
+
+import api.call.Answer
+import api.call.Refusal
+import api.describe.describe
+import api.entity.Entity
+import api.entity.body_owner_kind
+import api.entity.entity_at
+import api.entity.entity_of
+import api.entity.own_span
+import api.program.Declared
+import api.program.Program
+import api.program.location_of
+import api.program.refusal_of
+import api.query.Call
+import api.records.Location
+import api.records.Place
+import api.records.Symbol
+import base.decl.DeclId
+import base.stop.Stop
+import index.entry.EntryId
+import jobs.job.Job
+import jobs.pool.Pool
+import sema.queries.body.Body
+import sema.queries.body.Code
+import sema.queries.host.Host
+import sema.queries.key.Item
+import sema.query.db.Db
+import sema.query.engine.Engine
+import std.heap
+import std.mem
+import std.testing
+
+/// A use of a symbol.
+pub const Reference = struct {
+    pub location: Location,
+    /// The declaration's own name.
+    pub is_declaration: bool,
+}
+
+/// A symbol and its uses.
+pub const References = struct {
+    pub symbol: Symbol,
+    /// The declaration first, then the uses by path and offset.
+    pub uses: []Reference,
+}
+
+/// The symbol the name at `place` names and every use of it; `None` when the place names
+/// nothing.
+pub fn references_at(
+    @noescape program: &Program,
+    @noescape pool: &mut Pool,
+    call: Call,
+    place: Place,
+    alloc: Allocator,
+) Refusal!Answer(?References) {
+    call.check(program)?
+    let file = program.file_named(place.path) ?? return Err(.NotFound)
+    let engine = program.engine()
+    let host = program.host()
+    let host_at = &host
+    let offset = place.offset
+    var found: ?References = None
+    var partial = program.report().failed()
+    let asked = pool.run(void, fn |
+        engine,
+        host_at,
+        program,
+        file,
+        offset,
+        alloc,
+        &mut found,
+        &mut partial,
+    | (job: &Job) Stop!void {
+        let db = Db(Host).init(engine, host_at, job)?
+        defer db.finish()
+        let Some(declared) = program.source_of(file, alloc)? else { return Ok() }
+        let Some(hit) = entity_at(&db, &declared, offset)? else { return Ok() }
+        let Some(symbol) = describe(&db, program, hit.entity, alloc)? else { return Ok() }
+        var uses = List(Reference).init(alloc)
+        errdefer uses.deinit()
+        let scope = Scope { db: &db, engine, program, alloc }
+        if scope.collect(hit.entity, &mut uses)? { partial = true }
+        var all = List(Reference).init(alloc)
+        errdefer all.deinit()
+        if symbol.location is Some(at) {
+            all.push(Reference { location: at, is_declaration: true })?
+        }
+        sort_uses(&mut uses)?
+        for row in uses.as_slice() {
+            if all.len() > 0 and
+                all.as_slice().get(all.len() - 1) is Some(last) and
+                same_range(&last.location, &row.location) {
+                continue
+            }
+            all.push(row)?
+        }
+        uses.deinit()
+        found = Some(References { symbol, uses: all.leak() })
+        Ok()
+    })
+    if asked is Err(stop) { return Err(refusal_of(stop)) }
+    Ok(Answer(?References) { value: found, partial })
+}
+
+// Where uses are looked for.
+const Scope = struct {
+    db: &Db(Host),
+    engine: &Engine(Host),
+    program: &Program,
+    alloc: Allocator,
+
+    // Puts the uses of `entity` into `out`; whether bodies were left out (another package's that
+    // the session did not check).
+    fn collect(self: &Scope, entity: Entity, out: &mut List(Reference)) Stop!bool {
+        if entity is .Local(local) { return self.in_decl(local.owner, entity, out) }
+        defer var scratch = heap.Arena.init(self.alloc)?
+        defer var modules = List(DeclId).init(scratch.allocator())
+        self.program.modules(&mut modules)?
+        let own = self.program.root_module()
+        var skipped = false
+        for module in modules.as_slice() {
+            let declared = self.program.declared(module) ?? continue
+            let computes = if own is Some(root) {
+                same_package(self.db.host(), root, module)
+            } else {
+                false
+            }
+            if self.in_module(&declared, computes, entity, out)? { skipped = true }
+        }
+        Ok(skipped)
+    }
+
+    fn in_module(
+        self: &Scope,
+        declared: &Declared,
+        computes: bool,
+        entity: Entity,
+        out: &mut List(Reference),
+    ) Stop!bool {
+        var skipped = false
+        for i in 0..declared.entries().len {
+            let id = EntryId.try_from(i.truncate(u32)) ?? break
+            let entry = declared.index.entry(id)
+            if not body_owner_kind(entry.kind) { continue }
+            let decl = declared.decl_of(id)
+            let code = if computes {
+                Some(self.db.get(Body, Item.Decl(decl))?)
+            } else {
+                self.engine.cached(Body, Item.Decl(decl))
+            }
+            let Some(checked) = code else {
+                skipped = true
+                continue
+            }
+            self.in_code(declared, id, decl, checked, entity, out)?
+        }
+        Ok(skipped)
+    }
+
+    fn in_decl(self: &Scope, owner: DeclId, entity: Entity, out: &mut List(Reference)) Stop!bool {
+        let host = self.db.host()
+        let Some(found) = host.decl_map.find(owner) else { return Ok(true) }
+        let Some(declared) = self.program.source_of(found.file, self.alloc)? else {
+            return Ok(true)
+        }
+        let code = self.db.get(Body, Item.Decl(owner))?
+        self.in_code(&declared, found.entry, owner, code, entity, out)?
+        Ok(false)
+    }
+
+    fn in_code(
+        self: &Scope,
+        declared: &Declared,
+        id: EntryId,
+        decl: DeclId,
+        code: &Code,
+        entity: Entity,
+        out: &mut List(Reference),
+    ) Stop!void {
+        let host = self.db.host()
+        let syn = host.file_syntax(self.db.job(), declared.file())?
+        let entry = declared.index.entry(id)
+        for row in code.facts.refers {
+            if not same(entity_of(host.pool, decl, row.to), entity) { continue }
+            let span = own_span(&syn, entry, row.origin) ?? continue
+            out.push(Reference {
+                location: location_of(host, span, self.alloc)?,
+                is_declaration: false
+            })?
+        }
+        Ok()
+    }
+}
+
+fn same_package(host: &Host, a: DeclId, b: DeclId) bool {
+    package_of(host, a) == package_of(host, b)
+}
+
+fn package_of(host: &Host, decl: DeclId) DeclId {
+    var at = decl
+    while host.decls.parent(at) is Some(outer) { at = outer }
+    at
+}
+
+/// Whether two entities are the same symbol.
+fn same(a: Entity, b: Entity) bool {
+    match (a, b) {
+        (.Decl(x), .Decl(y)) => x == y,
+        (.Local(x), .Local(y)) => x.owner == y.owner and
+            x.origin.source == y.origin.source and
+            x.origin.syntax == y.origin.syntax,
+        (.Member(x), .Member(y)) => x.owner == y.owner and x.index == y.index and x.kind == y.kind,
+        (.Type(x), .Type(y)) => x == y,
+        _ => false,
+    }
+}
+
+// By path, then offset.
+fn sort_uses(uses: &mut List(Reference)) AllocError!void {
+    uses.sort_with(fn (a: &Reference, b: &Reference) bool { before(&a.location, &b.location) })
+}
+
+fn before(a: &Location, b: &Location) bool {
+    if a.path != b.path { return mem.compare(u8, a.path, b.path) == .Less }
+    a.lo < b.lo
+}
+
+fn same_range(a: &Location, b: &Location) bool {
+    a.path == b.path and a.lo == b.lo and a.hi == b.hi
+}
+
+test "uses sort by path and offset" (alloc: Allocator) {
+    var uses = List(Reference).init(alloc)
+    defer uses.deinit()
+    let at = fn (path: []u8, lo: u32) Reference {
+        Reference {
+            location: Location { path, lo, hi: lo + 1, line: 1, end_line: 1 },
+            is_declaration: false
+        }
+    }
+    uses.push(at("b.charmi", 3))?
+    uses.push(at("a.charmi", 9))?
+    uses.push(at("a.charmi", 2))?
+    uses.push(at("a.charmi", 9))?
+    sort_uses(&mut uses)?
+    testing.expect(uses.len() == 4)?
+    testing.expect(uses.as_slice().get(0).map(fn (r: &Reference) u32 { r.location.lo }) == Some(2))?
+    testing.expect(
+        uses.as_slice().get(3).map(fn (r: &Reference) []u8 { r.location.path }) == Some("b.charmi"),
+    )?
+}
