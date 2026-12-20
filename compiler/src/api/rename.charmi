@@ -1,0 +1,218 @@
+// api.rename: the edits that rename a symbol and every use of it, or why it may not be renamed.
+//
+// Exports, each imported by name (`import api.rename.rename_at`): `rename_at`.
+//
+// The uses are `api.refs.references_at`'s: the body facts and the spelled names (heads,
+// annotations, imports, struct literals' fields).  Refused, nothing edited: a new name that is
+// not an identifier or is a keyword; a symbol no file declares or one declared outside the
+// program's own package (the standard library, a dependency); a declaration or member beside
+// which the new name is declared already; a declaration of a module when the new name already
+// means something (an item, an import, a prelude name) in a module that uses it, where the
+// renamed name would clash or be hidden.  A use spelled through an alias (`import a.Point as P`,
+// then `P { .. }`) keeps the alias; a shorthand field `P { x }` becomes `P { px: x }`.  What
+// these checks cannot see (a local of the new name in a body that uses a renamed local) is
+// found by the client's check of the result (`code.edits` rolls back a rename that adds an
+// error).  Precedent: rust-analyzer's `rename` (refused on a conflict, a shorthand field
+// expanded), gopls `rename` (refused when the new name is shadowed at a use).
+
+import api.call.Answer
+import api.call.Refusal
+import api.program.Program
+import api.program.refusal_of
+import api.query.Call
+import api.query.Named
+import api.query.symbols_named
+import api.records.Place
+import api.records.Planned
+import api.records.Symbol
+import api.records.SymbolKind
+import api.records.TextEdit
+import api.refs.Reference
+import api.refs.References
+import api.refs.references_at
+import api.spelled.byte_at
+import base.stop.Stop
+import jobs.job.Job
+import jobs.pool.Pool
+import sema.queries.host.Host
+import sema.queries.lookup.Lookup
+import sema.queries.lookup.Meaning
+import sema.queries.lookup.Named as LookupKey
+import sema.query.db.Db
+import std.ascii
+import std.mem
+import std.str
+import std.testing
+import syntax.token.keyword
+
+/// The edits that rename the symbol the name at `place` names to `new_name`; `None` when the
+/// place names nothing.
+pub fn rename_at(
+    @noescape program: &Program,
+    @noescape pool: &mut Pool,
+    call: Call,
+    place: Place,
+    new_name: []u8,
+    alloc: Allocator,
+) Refusal!Answer(?Planned) {
+    let refs = references_at(program, pool, call, place, alloc)?
+    let Some(found) = refs.value else {
+        return Ok(Answer(?Planned) { value: None, partial: refs.partial })
+    }
+    let renamed = if refusal_of_name(new_name) is Some(why) {
+        Planned.Refused(why)
+    } else if refused(program, pool, call, &found, new_name, alloc)? is Some(why) {
+        Planned.Refused(why)
+    } else {
+        Planned.Edits(edits_of(program, &found, new_name, alloc)?)
+    }
+    Ok(Answer(?Planned) { value: Some(renamed), partial: refs.partial })
+}
+
+// Why `name` cannot name anything.
+fn refusal_of_name(name: []u8) ?[]u8 {
+    let Some(first) = name.get(0) else { return Some("the new name is empty") }
+    if not (ascii.is_alpha(*first) or *first == b'_') {
+        return Some("the new name does not start with a letter or `_`")
+    }
+    for c in name {
+        if not (ascii.is_alnum(c) or c == b'_') {
+            return Some("the new name is not one identifier")
+        }
+    }
+    if keyword(name).is_keyword() { return Some("the new name is a keyword") }
+    None
+}
+
+// Why the symbol of `found` may not be renamed to `new_name`.
+fn refused(
+    @noescape program: &Program,
+    @noescape pool: &mut Pool,
+    call: Call,
+    found: &References,
+    new_name: []u8,
+    alloc: Allocator,
+) Refusal!?[]u8 {
+    let symbol = &found.symbol
+    let old = symbol.name()
+    if old == new_name {
+        return Ok(Some(str.concat(alloc, &["`", symbol.path, "` already has that name"])?))
+    }
+    let Some(declared_at) = symbol.location else {
+        return Ok(Some(str.concat(alloc, &["`", symbol.path, "` is declared by no file"])?))
+    }
+    if not program.is_own_file(declared_at.path, alloc)? {
+        return Ok(
+            Some(str.concat(alloc, &["`", symbol.path, "` is declared outside this package"])?),
+        )
+    }
+    if symbol.kind == .Local { return Ok(None) }
+    let parent = symbol.path.slice(0, symbol.path.len - old.len) ?? ""
+    let beside = str.concat(alloc, &[parent, new_name])?
+    let taken = symbols_named(program, pool, call, Named { text: beside }, alloc)?
+    if taken.value.get(0) is Some(other) {
+        return Ok(Some(str.concat(alloc, &["`", other.path, "` is declared already"])?))
+    }
+    if symbol.kind == .Field or symbol.kind == .Variant or symbol.kind == .Method {
+        return Ok(None)
+    }
+    hidden_at_a_use(program, pool, found.uses, new_name, alloc)
+}
+
+// The first module that uses the symbol in which `new_name` already means something.
+fn hidden_at_a_use(
+    @noescape program: &Program,
+    @noescape pool: &mut Pool,
+    uses: []Reference,
+    new_name: []u8,
+    alloc: Allocator,
+) Refusal!?[]u8 {
+    let engine = program.engine()
+    let host = program.host()
+    let host_at = &host
+    var why: ?[]u8 = None
+    let asked = pool.run(void, fn |engine, host_at, program, uses, new_name, alloc, &mut why| (
+        job: &Job,
+    ) Stop!void {
+        let db = Db(Host).init(engine, host_at, job)?
+        defer db.finish()
+        let name = host_at.symbols.intern(new_name)?
+        for use in uses {
+            let file = program.file_named(use.location.path) ?? continue
+            let Some(declared) = program.source_of(file, alloc)? else { continue }
+            let meant = db.get(Lookup, LookupKey { scope: declared.module, name })?
+            if *meant is Meaning.None(.Missing, _) { continue }
+            why = Some(
+                str.concat(alloc, &[
+                    "`",
+                    new_name,
+                    "` already means something in `",
+                    use.location.path,
+                    "`: the renamed name would clash with it or be hidden",
+                ])?,
+            )
+            return Ok()
+        }
+        Ok()
+    })
+    if asked is Err(stop) { return Err(refusal_of(stop)) }
+    Ok(why)
+}
+
+// One edit per use spelled with the old name.
+fn edits_of(
+    @noescape program: &Program,
+    found: &References,
+    new_name: []u8,
+    alloc: Allocator,
+) Refusal![]TextEdit {
+    let old = found.symbol.name()
+    let member = found.symbol.kind == .Field
+    let host = program.host()
+    var edits = List(TextEdit).init(alloc)
+    errdefer edits.deinit()
+    for use in found.uses {
+        let file = program.file_named(use.location.path) ?? continue
+        let bytes = host.files.bytes(file)
+        let at = use.location
+        // A use through an alias keeps the alias.
+        if (bytes.slice(at.lo as usize, at.hi as usize) ?? "") != old { continue }
+        let replacement = if member and
+            not use.is_declaration and
+            is_shorthand(bytes, at.lo, at.hi) {
+            str.concat(alloc, &[new_name, ": ", old])?
+        } else {
+            new_name
+        }
+        edits.push(TextEdit { location: at, replacement })?
+    }
+    Ok(edits.leak())
+}
+
+// Whether the name at `lo..hi` is a shorthand field of a struct literal: `{ x }`, `{ a, x, b }`.
+fn is_shorthand(bytes: []u8, lo: u32, hi: u32) bool {
+    var before = lo as usize
+    while before > 0 and ascii.is_space(byte_at(bytes, before - 1)) { before -= 1 }
+    var after = hi as usize
+    while after < bytes.len and ascii.is_space(byte_at(bytes, after)) { after += 1 }
+    let opens = before > 0 and
+        (byte_at(bytes, before - 1) == b'{' or byte_at(bytes, before - 1) == b',')
+    let closes = byte_at(bytes, after) == b'}' or byte_at(bytes, after) == b','
+    opens and closes
+}
+
+test "a new name is one identifier and no keyword" {
+    testing.expect(refusal_of_name("helper2") is None)?
+    testing.expect(refusal_of_name("_x") is None)?
+    testing.expect(refusal_of_name("2x") is Some(_))?
+    testing.expect(refusal_of_name("a.b") is Some(_))?
+    testing.expect(refusal_of_name("fn") is Some(_))?
+    testing.expect(refusal_of_name("") is Some(_))?
+}
+
+test "a shorthand field is a name alone between braces or commas" {
+    testing.expect(is_shorthand("P { x }", 4, 5))?
+    testing.expect(is_shorthand("P { a: 1, x, b: 2 }", 10, 11))?
+    testing.expect(not is_shorthand("P { x: 1 }", 4, 5))?
+    testing.expect(not is_shorthand("{ p.x }", 4, 5))?
+}

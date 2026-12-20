@@ -5,7 +5,7 @@
 //
 // A call opens the program its first target's file belongs to (`.` for a name, `diag`'s first
 // PATH) through the host's `api.analyzer.Analyzer`, turns each target into places
-// (`code.target`; a name through `api.query.symbols_named`), asks `api/` about them and writes
+// (`code.places`), asks `api/` about them and writes
 // rows (`code.emit`).  Statuses (docs/tooling.md): 0 answered, 1 `diag` found errors, 2 an
 // unknown or ambiguous target, 5 no semantic answer.  Limits keep an answer small: hover text
 // `MAX_HOVER_LINES`, `find` `MAX_FIND_LINES`, `doc` `MAX_DOC_LINES`, `refs` `MAX_REFS` rows,
@@ -16,10 +16,8 @@ import api.call.Cancel
 import api.members.members_at
 import api.program.Program
 import api.query.Call
-import api.query.Named
 import api.query.problems
 import api.query.symbol_at
-import api.query.symbols_named
 import api.records.Location
 import api.records.Place
 import api.records.Symbol
@@ -30,6 +28,9 @@ import code.emit.put_number
 import code.emit.say
 import code.outline.Decl
 import code.outline.scan_decls
+import code.places.Resolver
+import code.places.program_path
+import code.places.shown
 import code.run.ANSWERED
 import code.run.Args
 import code.run.FINDINGS
@@ -37,11 +38,8 @@ import code.run.Host
 import code.run.NO_ANSWER
 import code.run.Output
 import code.run.USAGE
-import code.target.OnLine
-import code.target.Spot
+import code.target.line_of
 import code.target.line_start
-import code.target.parse_spec
-import code.target.spots_on_line
 import code.verbs.Verb
 import jobs.pool.Pool
 import std.heap
@@ -49,16 +47,16 @@ import std.mem
 import std.str
 import std.sync.Atomic
 
-/// Lines of a hover's text.
-pub const MAX_HOVER_LINES: usize = 10
-/// Lines of `find`'s text.
-pub const MAX_FIND_LINES: usize = 6
-/// Lines of `doc`'s text.
-pub const MAX_DOC_LINES: usize = 40
-/// Rows of `refs`.
-pub const MAX_REFS: usize = 20
-/// Rows of `diag`.
-pub const MAX_DIAGS: usize = 20
+// Lines of a hover's text.
+const MAX_HOVER_LINES: usize = 10
+// Lines of `find`'s text.
+const MAX_FIND_LINES: usize = 6
+// Lines of `doc`'s text.
+const MAX_DOC_LINES: usize = 40
+// Rows of `refs`.
+const MAX_REFS: usize = 20
+// Rows of `diag`.
+const MAX_DIAGS: usize = 20
 /// Files `find` names in its count of uses.
 const MAX_REF_FILES: usize = 3
 
@@ -69,6 +67,7 @@ pub fn reads_meaning(verb: []u8) bool {
         verb == "doc" or
         verb == "refs" or
         verb == "members" or
+        verb == "actions" or
         verb == "diag"
 }
 
@@ -82,7 +81,8 @@ pub fn run_read(host: &Host, verb: Verb, args: &Args, output: &mut Output) Alloc
         ])?
         return Ok(NO_ANSWER)
     }
-    let opened = program_path(verb, args)
+    let opened = program_path(verb.name == "diag", args)
+    output.analyses += 1
     var reader = Reader { host, verb, args, output, status: NO_ANSWER, out_of_memory: false }
     if not analyzer.analyze(opened, dyn Visit(&mut reader)) {
         say(&mut reader.output.err, &[
@@ -98,17 +98,6 @@ pub fn run_read(host: &Host, verb: Verb, args: &Args, output: &mut Output) Alloc
     Ok(reader.status)
 }
 
-// The file or directory whose program answers.
-fn program_path(verb: Verb, args: &Args) []u8 {
-    let words = args.words.as_slice()
-    if verb.name == "diag" { return if words.get(0) is Some(path) { *path } else { "." } }
-    for word in words {
-        if parse_spec(word) is Some(.OnLine(on)) { return on.path }
-        if parse_spec(word) is Some(.InFile(path, _)) { return path }
-    }
-    "."
-}
-
 // One verb call over an opened program.
 const Reader = @satisfies(Visit) struct {
     host: &Host,
@@ -118,6 +107,7 @@ const Reader = @satisfies(Visit) struct {
     status: u8,
     out_of_memory: bool,
 
+    /// Answers the verb on `program`.
     pub fn visit(self: &mut Reader, @noescape program: &Program, @noescape pool: &mut Pool) void {
         let Ok(made) = heap.Arena.init(self.host.alloc) else {
             self.out_of_memory = true
@@ -140,6 +130,7 @@ const Reader = @satisfies(Visit) struct {
             "doc" => asked.find(program, pool, MAX_DOC_LINES, false),
             "refs" => asked.refs(program, pool),
             "members" => asked.members(program, pool),
+            "actions" => asked.actions(program, pool),
             _ => asked.diag(program),
         }
         let finished = asked.finish()
@@ -150,18 +141,6 @@ const Reader = @satisfies(Visit) struct {
     }
 }
 
-// A place to ask about and the word there.
-const Asked = struct {
-    place: Place,
-    word: []u8,
-}
-
-// The places of a target, or the status that refuses it (its reason written).
-const Targeted = enum {
-    Places(List(Asked)),
-    Refused(u8),
-}
-
 // What a verb call asks with.
 const Asking = linear struct {
     host: &Host,
@@ -170,6 +149,11 @@ const Asking = linear struct {
     alloc: Allocator,
     rows: Rows,
     output: &mut Output,
+
+    // What turns this call's targets into places.
+    fn resolver(self: &Asking) Resolver {
+        Resolver { host: self.host, call: self.call, alloc: self.alloc }
+    }
 
     // Ends the answer (`Rows.finish`).
     fn finish(self: Asking) AllocError!void {
@@ -187,7 +171,7 @@ const Asking = linear struct {
     ) AllocError!u8 {
         var status = ANSWERED
         for word in self.args.words.as_slice() {
-            let places = match self.targets(program, pool, word)? {
+            let places = match self.resolver().targets(program, pool, word, &mut self.output.err)? {
                 .Places(places) => places,
                 .Refused(why) => {
                     status = max(status, why)
@@ -223,15 +207,15 @@ const Asking = linear struct {
     ) AllocError!u8 {
         var status = ANSWERED
         for word in self.args.words.as_slice() {
-            let places = match self.targets(program, pool, word)? {
-                .Places(places) => places,
+            let asked = match self
+                .resolver()
+                .first_place(program, pool, word, &mut self.output.err)? {
+                .At(asked) => asked,
                 .Refused(why) => {
                     status = max(status, why)
                     continue
                 },
             }
-            defer places.deinit()
-            let Some(asked) = places.as_slice().get(0) else { continue }
             let found = symbol_at(program, pool, self.call, asked.place, self.alloc)
             let Ok(answer) = found else {
                 status = max(status, self.no_answer(word)?)
@@ -243,7 +227,7 @@ const Asking = linear struct {
             }
             let at = hit.symbol.extent ?? hit.symbol.location ?? hit.at
             let text = lines_of(self.alloc, &hit.symbol, lines)?
-            self.def_row(&at, last_name(hit.symbol.path), text)?
+            self.def_row(&at, hit.symbol.name(), text)?
             if with_uses { self.uses_summary(program, pool, asked.place)? }
         }
         Ok(status)
@@ -309,15 +293,15 @@ const Asking = linear struct {
         var status = ANSWERED
         let under = self.args.value("in") ?? ""
         for word in self.args.words.as_slice() {
-            let places = match self.targets(program, pool, word)? {
-                .Places(places) => places,
+            let asked = match self
+                .resolver()
+                .first_place(program, pool, word, &mut self.output.err)? {
+                .At(asked) => asked,
                 .Refused(why) => {
                     status = max(status, why)
                     continue
                 },
             }
-            defer places.deinit()
-            let Some(asked) = places.as_slice().get(0) else { continue }
             let Ok(answer) = references_at(program, pool, self.call, asked.place, self.alloc) else {
                 status = max(status, self.no_answer(word)?)
                 continue
@@ -326,7 +310,7 @@ const Asking = linear struct {
                 status = max(status, self.no_answer(word)?)
                 continue
             }
-            let name = last_name(found.symbol.path)
+            let name = found.symbol.name()
             var shown_rows: usize = 0
             var left: u32 = 0
             var first_left: []u8 = ""
@@ -355,7 +339,7 @@ const Asking = linear struct {
         @noescape pool: &mut Pool,
     ) AllocError!u8 {
         let Some(word) = self.args.words.as_slice().get(0) else { return Ok(USAGE) }
-        let places = match self.targets(program, pool, *word)? {
+        let places = match self.resolver().targets(program, pool, *word, &mut self.output.err)? {
             .Places(places) => places,
             .Refused(why) => return Ok(why),
         }
@@ -370,8 +354,65 @@ const Asking = linear struct {
             var text = List(u8).init(self.alloc)
             errdefer text.deinit()
             say(&mut text, &[member.kind.word(), " ", member.signature])?
-            self.row("member", &at, last_name(member.path), text.leak())?
+            self.row("member", &at, member.name(), text.leak())?
         }
+        Ok(ANSWERED)
+    }
+
+    // `actions TARGET`: the fixes of the diagnostics on the target's line, and the refactors of
+    // the name there, each with the command that applies it.
+    fn actions(
+        self: &mut Asking,
+        @noescape program: &Program,
+        @noescape pool: &mut Pool,
+    ) AllocError!u8 {
+        let Some(word) = self.args.words.as_slice().get(0) else { return Ok(USAGE) }
+        let asked = match self.resolver().first_place(program, pool, *word, &mut self.output.err)? {
+            .At(asked) => asked,
+            .Refused(why) => return Ok(why),
+        }
+        var offered: u32 = 0
+        if problems(program, self.call, asked.place.path, self.alloc) is Ok(found) {
+            for problem in found.value {
+                let Some(at) = problem.location else { continue }
+                if at.line != line_of_offset(self, asked.place)? { continue }
+                for fix in problem.fixes {
+                    let how = if fix.machine_applicable { "charmi code fix" } else { "by hand" }
+                    self.row(
+                        "action",
+                        &at,
+                        problem.code,
+                        sentence(self.alloc, &["fix: ", fix.title, " (", how, ")"])?,
+                    )?
+                    offered += 1
+                }
+            }
+        }
+        if symbol_at(program, pool, self.call, asked.place, self.alloc) is Ok(answer) and
+            answer.value is Some(found) and
+            found.symbol.location is Some(declared) and
+            program.is_own_file(declared.path, self.alloc) is Ok(true) {
+            let name = found.symbol.name()
+            self.row(
+                "action",
+                &found.at,
+                name,
+                sentence(self.alloc, &["rename: charmi code rename ", *word, " NEW"])?,
+            )?
+            offered += 1
+            if found.symbol.kind == .Function or
+                found.symbol.kind == .Constant or
+                found.symbol.kind == .Type {
+                self.row(
+                    "action",
+                    &found.at,
+                    name,
+                    sentence(self.alloc, &["move: charmi code move ", *word, " DEST.charmi"])?,
+                )?
+                offered += 1
+            }
+        }
+        if offered == 0 { self.rows.note("no actions here", &mut self.output.out)? }
         Ok(ANSWERED)
     }
 
@@ -504,90 +545,24 @@ const Asking = linear struct {
         self.rows.note(note.as_slice(), &mut self.output.out)?
         Ok(NO_ANSWER)
     }
-
-    // The places `word` names: on a line of a file, or the declarations a name names.
-    fn targets(
-        self: &mut Asking,
-        @noescape program: &Program,
-        @noescape pool: &mut Pool,
-        word: []u8,
-    ) AllocError!Targeted {
-        let Some(spec) = parse_spec(word) else { return self.refuse(word, "is not a target") }
-        let named = match spec {
-            .OnLine(on) => return self.on_line(word, &on),
-            .InFile(path, name) => Named { text: name, in_file: Some(path) },
-            .Path(path) => Named { text: path },
-            .Bare(name) => Named { text: name, last_name: true },
-        }
-        let answer = match symbols_named(program, pool, self.call, named, self.alloc) {
-            Ok(answer) => answer,
-            Err(.NotFound) => return self.refuse(word, "names no file of the program"),
-            Err(_) => return Ok(.Refused(NO_ANSWER)),
-        }
-        let found = answer.value
-        if found.len == 0 {
-            return self.refuse(word, "names no module or declaration visible from here")
-        }
-        if named.last_name and found.len > 1 { return self.ambiguous(word, found) }
-        var places = List(Asked).init(self.alloc)
-        errdefer places.deinit()
-        for symbol in found {
-            let Some(at) = symbol.location else { continue }
-            places.push(Asked {
-                place: Place { path: at.path, offset: at.lo },
-                word: last_name(symbol.path)
-            })?
-        }
-        Ok(.Places(places))
-    }
-
-    fn on_line(self: &mut Asking, word: []u8, on: &OnLine) AllocError!Targeted {
-        var text = List(u8).init(self.alloc)
-        if self.host.fs.read_into(on.path, &mut text).is_err() {
-            text.deinit()
-            return self.refuse(word, "names a file that cannot be read")
-        }
-        let all = text.leak()
-        var spots = List(Spot).init(self.alloc)
-        defer spots.deinit()
-        if spots_on_line(all, on, &mut spots)? is Some(why) { return self.refuse(word, why) }
-        if spots.len() == 0 { return self.refuse(word, "has no name there") }
-        var places = List(Asked).init(self.alloc)
-        errdefer places.deinit()
-        for spot in spots.as_slice() {
-            places.push(Asked {
-                place: Place { path: on.path, offset: spot.offset },
-                word: spot.word
-            })?
-        }
-        Ok(.Places(places))
-    }
-
-    fn refuse(self: &mut Asking, word: []u8, why: []u8) AllocError!Targeted {
-        say(&mut self.output.err, &["error: `", word, "` ", why, "\n"])?
-        Ok(.Refused(USAGE))
-    }
-
-    // `NAME names N declarations; ...` and up to five of them.
-    fn ambiguous(self: &mut Asking, word: []u8, found: []Symbol) AllocError!Targeted {
-        let err = &mut self.output.err
-        say(err, &["error: `", word, "` names "])?
-        put_number(err, found.len.truncate(u32))?
-        err.extend_from_slice(" declarations; use FILE:NAME or FILE:LINE:WORD:\n")?
-        for i in 0..found.len {
-            if i == MAX_CANDIDATES { break }
-            let symbol = found.get(i) ?? break
-            let Some(at) = symbol.location else { continue }
-            say(err, &["  ", shown(at.path), ":"])?
-            put_number(err, at.line)?
-            say(err, &[":", last_name(symbol.path), "\n"])?
-        }
-        Ok(.Refused(USAGE))
-    }
 }
 
-// Candidates an ambiguous name lists.
-const MAX_CANDIDATES: usize = 5
+// The 1-based line of `place` in its file as the program read it.
+fn line_of_offset(asking: &Asking, place: Place) AllocError!u32 {
+    var text = List(u8).init(asking.alloc)
+    if asking.host.fs.read_into(place.path, &mut text).is_err() {
+        text.deinit()
+        return Ok(0)
+    }
+    Ok(line_of(text.leak(), place.offset))
+}
+
+fn sentence(alloc: Allocator, parts: [][]u8) AllocError![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    say(&mut out, parts)?
+    Ok(out.leak())
+}
 
 // A symbol's signature and doc, at most `limit` lines, the last `...` when cut.
 fn lines_of(alloc: Allocator, symbol: &Symbol, limit: usize) AllocError![]u8 {
@@ -609,14 +584,6 @@ fn lines_of(alloc: Allocator, symbol: &Symbol, limit: usize) AllocError![]u8 {
 }
 
 fn first_line(text: []u8) []u8 { text.slice(0, mem.index_of(u8, text, b'\n') ?? text.len) ?? text }
-
-fn last_name(path: []u8) []u8 {
-    let dot = mem.last_index_of(u8, path, b'.') ?? return path
-    path.slice(dot + 1, path.len) ?? path
-}
-
-// A path as the rows print it: without a leading `./`.
-fn shown(path: []u8) []u8 { mem.strip_prefix(path, "./") ?? path }
 
 fn contains_text(list: [][]u8, text: []u8) bool {
     for item in list { if item == text { return true } }

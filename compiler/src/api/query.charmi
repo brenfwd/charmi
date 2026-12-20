@@ -1,6 +1,6 @@
 // api.query: the calls a tool makes; the surface `code/`, `lsp/` and the daemon use.
 //
-// Exports, each imported by name (`import api.query.symbol_at`): `Call`, `Named`, `symbol_at`,
+// Exports, each imported by name (`import api.query.symbol_at`): `Call`, `Named`, `symbol_at`, `ask_at`,
 // `symbols_named`, `problems`.
 //
 // Every call takes the `Program` (a session at one revision and its check's report), the pool
@@ -23,6 +23,7 @@ import api.call.Revision
 import api.call.current
 import api.describe.describe
 import api.entity.Entity
+import api.entity.Hit
 import api.entity.MemberOf
 import api.entity.entity_at
 import api.program.Declared
@@ -72,26 +73,56 @@ pub fn symbol_at(
     place: Place,
     alloc: Allocator,
 ) Refusal!Answer(?Found) {
+    let found = ask_at(program, pool, call, place, alloc, Found, fn |program, alloc| (
+        db: &Db(Host),
+        _: &Declared,
+        hit: Hit,
+    ) Stop!?Found {
+        let Some(symbol) = describe(db, program, hit.entity, alloc)? else { return Ok(None) }
+        Ok(Some(Found { symbol, at: location_of(db.host(), hit.span, alloc)? }))
+    })?
+    Ok(Answer(?Found) { value: found, partial: program.report().failed() })
+}
+
+/// Runs `ask` in a job of `pool` on the entity the name at `place` names, with the job's
+/// database and the module of the place's file; `None` when the place names nothing.  The
+/// shared start of every call that begins at a position.
+pub fn ask_at(
+    @noescape program: &Program,
+    @noescape pool: &mut Pool,
+    call: Call,
+    place: Place,
+    alloc: Allocator,
+    comptime T: type,
+    comptime F: fn(&Db(Host), &Declared, Hit) Stop!?T,
+    ask: F,
+) Refusal!?T {
     call.check(program)?
     let file = program.file_named(place.path) ?? return Err(.NotFound)
     let engine = program.engine()
     let host = program.host()
     let host_at = &host
     let offset = place.offset
-    var found: ?Found = None
-    let asked = pool.run(void, fn |engine, host_at, program, file, offset, alloc, &mut found| (
-        job: &Job,
-    ) Stop!void {
+    var found: ?T = None
+    let asked = pool.run(void, fn |
+        engine,
+        host_at,
+        program,
+        file,
+        offset,
+        alloc,
+        var ask,
+        &mut found,
+    | (job: &Job) Stop!void {
         let db = Db(Host).init(engine, host_at, job)?
         defer db.finish()
         let Some(declared) = program.source_of(file, alloc)? else { return Ok() }
         let Some(hit) = entity_at(&db, &declared, offset)? else { return Ok() }
-        let Some(symbol) = describe(&db, program, hit.entity, alloc)? else { return Ok() }
-        found = Some(Found { symbol, at: location_of(host_at, hit.span, alloc)? })
+        found = ask(&db, &declared, hit)?
         Ok()
     })
     if asked is Err(stop) { return Err(refusal_of(stop)) }
-    Ok(Answer(?Found) { value: found, partial: program.report().failed() })
+    Ok(found)
 }
 
 /// The check's diagnostics whose file's path starts with `under` (every one for an empty

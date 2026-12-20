@@ -1,0 +1,442 @@
+// api.move: the edits that move a module-level declaration to another module of its package, and
+// make every use of it find it there.
+//
+// Exports, each imported by name (`import api.move.move_decl`): `move_decl`.
+//
+// The declaration is cut with the `///` and `//` comment and `@attribute` lines right above it
+// and appended to DEST (`pub(package)` put before it when it was private, so its old module can
+// still name it).  DEST gets the source's import lines whose names the moved text spells, and an
+// import of each item of the source module it spells.  Each use elsewhere finds it at DEST, the
+// uses being `api.refs.references_at`'s: an `import src.NAME` line becomes `import dest.NAME`, a
+// qualified `src.NAME` becomes `dest.NAME` and its file gets `import dest`, and a bare use in the
+// source module gets `import dest.NAME`.  Every file's import block is then sorted
+// (`api.imports.organized`).  Refused, nothing edited: a declaration that is not module-level, is
+// outside the program's own package or is used inside itself; a DEST that is the source, is not a
+// loaded module of the package (create the file first; an empty one is enough) or already
+// declares the name (`charmi code rename` clears it); a moved text that spells a private item of
+// the source module.  Precedent: rust-analyzer's `move_item_to_module` assist, IntelliJ's "Move
+// members" (users' imports rewritten, the target made visible).
+
+import api.call.Answer
+import api.call.Refusal
+import api.imports.import_block
+import api.imports.organized
+import api.program.Program
+import api.program.location_of
+import api.query.Call
+import api.query.Named
+import api.query.symbols_named
+import api.records.Location
+import api.records.Place
+import api.records.Planned
+import api.records.Symbol
+import api.records.TextEdit
+import api.records.Visibility
+import api.refs.References
+import api.refs.references_at
+import api.spelled.byte_at
+import jobs.pool.Pool
+import source.files.FileId
+import source.span.Span
+import std.ascii
+import std.heap
+import std.mem
+import std.str
+import std.testing
+
+/// The edits that move the declaration the name at `place` names to the module file `dest`;
+/// `None` when the place names nothing.
+pub fn move_decl(
+    program: &Program,
+    @noescape pool: &mut Pool,
+    call: Call,
+    place: Place,
+    dest: []u8,
+    alloc: Allocator,
+) Refusal!Answer(?Planned) {
+    let refs = references_at(program, pool, call, place, alloc)?
+    let moved = if refs.value is Some(found) {
+        Some(plan_move(program, pool, call, &found, dest, alloc)?)
+    } else {
+        None
+    }
+    Ok(Answer(?Planned) { value: moved, partial: refs.partial })
+}
+
+// The move of `found`'s declaration to `dest`, or why it is refused.
+fn plan_move(
+    program: &Program,
+    @noescape pool: &mut Pool,
+    call: Call,
+    found: &References,
+    dest: []u8,
+    alloc: Allocator,
+) Refusal!Planned {
+    let planner = Planner { program, alloc, found }
+    match planner.sides(dest)? {
+        .Refused(why) => Ok(.Refused(why)),
+        .Ready(sides) => {
+            let named = str.concat(alloc, &[sides.dest_module, ".", found.symbol.name()])?
+            let taken = symbols_named(program, pool, call, Named { text: named }, alloc)?
+            if taken.value.len > 0 {
+                return Ok(
+                    .Refused(
+                        str.concat(alloc, &[
+                            "`",
+                            named,
+                            "` is declared already: `charmi code rename` one of them first",
+                        ])?,
+                    ),
+                )
+            }
+            planner.edits(&sides, pool, call)
+        },
+    }
+}
+
+// The two modules of a move.
+const Sides = struct {
+    source: FileId,
+    dest: FileId,
+    /// The dotted paths of the modules, as the package's imports write them.
+    source_module: []u8,
+    dest_module: []u8,
+    /// The bytes cut from the source: the declaration with its comment and attribute lines.
+    lo: u32,
+    hi: u32,
+}
+
+const Checked = enum {
+    Ready(Sides),
+    Refused([]u8),
+}
+
+// A line a file's import block gets: a new one, or one that replaces the line `old`.
+const ImportLine = struct {
+    file: FileId,
+    old: ?[]u8,
+    line: []u8,
+}
+
+const Planner = struct {
+    program: &Program,
+    alloc: Allocator,
+    found: &References,
+
+    // The modules of the move, or why it is refused.
+    fn sides(self: &Planner, dest: []u8) Refusal!Checked {
+        let symbol = &self.found.symbol
+        let name = symbol.name()
+        if not (symbol.kind == .Function or symbol.kind == .Constant or symbol.kind == .Type) {
+            return self.refuse(&["`", symbol.path, "` is not a module-level declaration"])
+        }
+        let (Some(at), Some(extent)) = (symbol.location, symbol.extent) else {
+            return self.refuse(&["`", symbol.path, "` is declared by no file"])
+        }
+        if not self.program.is_own_file(at.path, self.alloc)? {
+            return self.refuse(&["`", symbol.path, "` is declared outside this package"])
+        }
+        let Some(source) = self.program.file_named(at.path) else { return Err(.NotFound) }
+        let Some(target) = self.program.file_named(dest) else {
+            return self.refuse(&[
+                "`",
+                dest,
+                "` is not a module of this package (create it first; an empty file is enough)",
+            ])
+        }
+        let host = self.program.host()
+        if host.files.latest(source) == host.files.latest(target) {
+            return self.refuse(&["`", dest, "` is the module `", name, "` is in"])
+        }
+        let source_module = symbol.path.slice(0, symbol.path.len - name.len - 1) ?? ""
+        let Some(dest_module) = module_path(at.path, source_module, dest, self.alloc)? else {
+            return self.refuse(&["`", dest, "` is not under the source root of `", at.path, "`"])
+        }
+        let bytes = host.files.bytes(source)
+        let lo = leading_lines(bytes, extent.lo)
+        let hi = after_line(bytes, extent.hi)
+        for use in self.found.uses {
+            if use.is_declaration or use.location.path != at.path { continue }
+            if use.location.lo >= lo and use.location.hi <= hi {
+                return self.refuse(&["`", symbol.path, "` is used inside itself; move it by hand"])
+            }
+        }
+        Ok(.Ready(Sides { source, dest: target, source_module, dest_module, lo, hi }))
+    }
+
+    fn refuse(self: &Planner, parts: [][]u8) Refusal!Checked {
+        Ok(.Refused(str.concat(self.alloc, parts)?))
+    }
+
+    // The edits of a checked move.
+    fn edits(self: &Planner, sides: &Sides, @noescape pool: &mut Pool, call: Call) Refusal!Planned {
+        let host = self.program.host()
+        let symbol = &self.found.symbol
+        let name = symbol.name()
+        let source_bytes = host.files.bytes(sides.source)
+        let dest_bytes = host.files.bytes(sides.dest)
+        var edits = List(TextEdit).init(self.alloc)
+        errdefer edits.deinit()
+        var blocks = List(ImportLine).init(self.alloc)
+        defer blocks.deinit()
+        let cut = source_bytes.slice(sides.lo as usize, sides.hi as usize) ?? ""
+        edits.push(self.edit(sides.source, sides.lo, sides.hi, "")?)?
+        var moved = List(u8).init(self.alloc)
+        errdefer moved.deinit()
+        if dest_bytes.len > 0 and not mem.ends_with(dest_bytes, "\n\n") { moved.push(b'\n')? }
+        moved.extend_from_slice(made_visible(self.alloc, cut, symbol)?)?
+        if not mem.ends_with(moved.as_slice(), "\n") { moved.push(b'\n')? }
+        let end = dest_bytes.len.truncate(u32)
+        edits.push(self.edit(sides.dest, end, end, moved.leak())?)?
+        // DEST gets what the moved text spells of the source module: its imports and items.
+        let (block_lo, block_hi) = import_block(source_bytes)
+        let source_imports = source_bytes.slice(block_lo, block_hi) ?? ""
+        for line in lines(source_imports) {
+            if line.len > 0 and spells(cut, bound_name(line)) {
+                blocks.push(ImportLine { file: sides.dest, old: None, line })?
+            }
+        }
+        let items = symbols_named(
+            self.program,
+            pool,
+            call,
+            Named { text: sides.source_module },
+            self.alloc,
+        )?
+        for item in items.value {
+            let item_name = item.name()
+            if item_name == name or not spells(cut, item_name) { continue }
+            if item.visibility == .Private {
+                edits.deinit()
+                return Ok(
+                    .Refused(
+                        str.concat(self.alloc, &[
+                            "the moved text uses `",
+                            item.path,
+                            "`, which is private: make it `pub(package)` or move it too",
+                        ])?,
+                    ),
+                )
+            }
+            let line = str.concat(self.alloc, &["import ", sides.source_module, ".", item_name])?
+            blocks.push(ImportLine { file: sides.dest, old: None, line })?
+        }
+        // Each use elsewhere finds the declaration at DEST.
+        for use in self.found.uses {
+            if use.is_declaration { continue }
+            let Some(file) = self.program.file_named(use.location.path) else { continue }
+            let bytes = host.files.bytes(file)
+            let at = use.location
+            let line = line_around(bytes, at.lo)
+            if mem.starts_with(line, "import ") or mem.starts_with(line, "pub import ") {
+                let old = str.concat(self.alloc, &[sides.source_module, ".", name])?
+                let new = str.concat(self.alloc, &[sides.dest_module, ".", name])?
+                let Some(rewritten) = replaced(self.alloc, line, old, new)? else { continue }
+                blocks.push(ImportLine { file, old: Some(line), line: rewritten })?
+            } else if qualifier(bytes, at.lo) is Some((lo, hi)) {
+                edits.push(self.edit(file, lo, hi, last_segment(sides.dest_module))?)?
+                let line = str.concat(self.alloc, &["import ", sides.dest_module])?
+                blocks.push(ImportLine { file, old: None, line })?
+            } else if file == sides.source {
+                let line = str.concat(self.alloc, &["import ", sides.dest_module, ".", name])?
+                blocks.push(ImportLine { file, old: None, line })?
+            }
+        }
+        var done = List(FileId).init(self.alloc)
+        defer done.deinit()
+        for import_line in blocks.as_slice() {
+            if mem.contains(FileId, done.as_slice(), import_line.file) { continue }
+            done.push(import_line.file)?
+            if self.block_edit(import_line.file, blocks.as_slice())? is Some(edit) {
+                edits.push(edit)?
+            }
+        }
+        Ok(.Edits(edits.leak()))
+    }
+
+    // The edit of `file`'s import block: its lines of `changes`, sorted with the others.
+    fn block_edit(self: &Planner, file: FileId, changes: []ImportLine) Refusal!?TextEdit {
+        let bytes = self.program.host().files.bytes(file)
+        let (lo, hi) = import_block(bytes)
+        let text = bytes.slice(lo, hi) ?? ""
+        var kept = List(u8).init(self.alloc)
+        errdefer kept.deinit()
+        var adding = List([]u8).init(self.alloc)
+        defer adding.deinit()
+        for change in changes {
+            if change.file == file and change.old is None { adding.push(change.line)? }
+        }
+        for line in lines(text) {
+            var written = line
+            for change in changes {
+                if change.file == file and change.old == Some(line) { written = change.line }
+            }
+            kept.extend_from_slice(written)?
+            kept.push(b'\n')?
+        }
+        let made = organized(self.alloc, kept.leak(), adding.as_slice(), lo == hi and lo > 0)?
+        if made == text { return Ok(None) }
+        Ok(Some(self.edit(file, lo.truncate(u32), hi.truncate(u32), made)?))
+    }
+
+    fn edit(self: &Planner, file: FileId, lo: u32, hi: u32, replacement: []u8) Refusal!TextEdit {
+        let host = self.program.host()
+        let location = location_of(&host, Span.init(file, lo, hi), self.alloc)?
+        Ok(TextEdit { location, replacement })
+    }
+}
+
+// The module path of the file `dest`, beside the module `source_module` of the file `source`:
+// both below the same source root (`src/util.charmi` is `util`, so `src/a/b.charmi` is `a.b`).
+fn module_path(source: []u8, source_module: []u8, dest: []u8, alloc: Allocator) AllocError!?[]u8 {
+    let source_file = mem.strip_prefix(source, "./") ?? source
+    let dest_file = mem.strip_prefix(dest, "./") ?? dest
+    let Some(source_stem) = mem.strip_suffix(source_file, ".charmi") else { return Ok(None) }
+    let Some(dest_stem) = mem.strip_suffix(dest_file, ".charmi") else { return Ok(None) }
+    // The source's module path is the tail of its stem, a `/` for each `.`.
+    var tail = List(u8).from_slice(alloc, source_module)?
+    defer tail.deinit()
+    for i in 0..tail.len() {
+        if tail.as_slice()[i] == b'.' { tail.as_mut_slice()[i] = b'/' }
+    }
+    let Some(root) = mem.strip_suffix(source_stem, tail.as_slice()) else { return Ok(None) }
+    let Some(rest) = mem.strip_prefix(dest_stem, root) else { return Ok(None) }
+    if rest.len == 0 { return Ok(None) }
+    var out = List(u8).from_slice(alloc, rest)?
+    errdefer out.deinit()
+    for i in 0..out.len() {
+        if out.as_slice()[i] == b'/' { out.as_mut_slice()[i] = b'.' }
+    }
+    Ok(Some(out.leak()))
+}
+
+// The start of the comment and attribute lines right above the line of `lo`.
+fn leading_lines(bytes: []u8, lo: u32) u32 {
+    var start = line_start(bytes, lo as usize)
+    while start > 0 {
+        let above = line_start(bytes, start - 1)
+        let line = str.trim_start(bytes.slice(above, start - 1) ?? "")
+        if not (mem.starts_with(line, "//") or mem.starts_with(line, "@")) { break }
+        start = above
+    }
+    start.truncate(u32)
+}
+
+// The end of the line `hi` ends on, and one blank line after it.
+fn after_line(bytes: []u8, hi: u32) u32 {
+    var at = hi as usize
+    while at < bytes.len and bytes[at] != b'\n' { at += 1 }
+    if at < bytes.len { at += 1 }
+    if at < bytes.len and bytes[at] == b'\n' { at += 1 }
+    at.truncate(u32)
+}
+
+fn line_start(bytes: []u8, at: usize) usize {
+    var i = at
+    while i > 0 and byte_at(bytes, i - 1) != b'\n' { i -= 1 }
+    i
+}
+
+// The line that holds `at`, without its line break.
+fn line_around(bytes: []u8, at: u32) []u8 {
+    let lo = line_start(bytes, at as usize)
+    let rest = bytes.slice(lo, bytes.len) ?? ""
+    rest.slice(0, mem.index_of(u8, rest, b'\n') ?? rest.len) ?? rest
+}
+
+// The qualifier before the name at `at` (`util` of `util.helper`): its bytes.
+fn qualifier(bytes: []u8, at: u32) ?(u32, u32) {
+    let dot = at as usize
+    if dot == 0 or byte_at(bytes, dot - 1) != b'.' { return None }
+    var lo = dot - 1
+    while lo > 0 and is_word(byte_at(bytes, lo - 1)) { lo -= 1 }
+    if lo == dot - 1 { return None }
+    Some((lo.truncate(u32), (dot - 1).truncate(u32)))
+}
+
+// The cut text with `pub(package)` before the declaration when it was private.
+fn made_visible(alloc: Allocator, cut: []u8, symbol: &Symbol) AllocError![]u8 {
+    if symbol.visibility != Visibility.Private { return Ok(cut) }
+    // The declaration's first line is the first that is not a comment or an attribute.
+    var at: usize = 0
+    for line in lines(cut) {
+        let trimmed = str.trim_start(line)
+        if not (mem.starts_with(trimmed, "//") or mem.starts_with(trimmed, "@")) { break }
+        at += line.len + 1
+    }
+    str.concat(alloc, &[cut.slice(0, at) ?? "", "pub(package) ", cut.slice(at, cut.len) ?? ""])
+}
+
+// The name an import line binds: after `as`, else its last name.
+fn bound_name(line: []u8) []u8 {
+    let alias = " as "
+    if mem.last_index_of_slice(u8, line, alias) is Some(at) {
+        return str.trim(line.slice(at + alias.len, line.len) ?? "")
+    }
+    last_segment(str.trim(line))
+}
+
+// Whether `text` holds `name` as a whole identifier.
+fn spells(text: []u8, name: []u8) bool {
+    if name.len == 0 { return false }
+    var from: usize = 0
+    while mem.index_of_slice(u8, text.slice(from, text.len) ?? "", name) is Some(found) {
+        let lo = from + found
+        let hi = lo + name.len
+        let before = lo == 0 or not is_word(byte_at(text, lo - 1))
+        let after = not is_word(byte_at(text, hi))
+        if before and after { return true }
+        from = lo + 1
+    }
+    false
+}
+
+fn is_word(c: u8) bool { ascii.is_alnum(c) or c == b'_' }
+
+// `line` with its `old` (a whole dotted path) replaced by `new`; `None` when it has none.
+fn replaced(alloc: Allocator, line: []u8, old: []u8, new: []u8) AllocError!?[]u8 {
+    let Some(at) = mem.index_of_slice(u8, line, old) else { return Ok(None) }
+    Ok(
+        Some(
+            str.concat(alloc, &[
+                line.slice(0, at) ?? "",
+                new,
+                line.slice(at + old.len, line.len) ?? "",
+            ])?,
+        ),
+    )
+}
+
+fn lines(text: []u8) str.ByteLines { str.lines(text) }
+
+fn last_segment(path: []u8) []u8 {
+    let Some(dot) = mem.last_index_of(u8, path, b'.') else { return path }
+    path.slice(dot + 1, path.len) ?? path
+}
+
+test "a module's path beside another's, below one source root" (testing_alloc: Allocator) {
+    var arena = heap.Arena.init(testing_alloc)?
+    defer arena.deinit()
+    let alloc = arena.allocator()
+    testing.expect(
+        module_path("src/util.charmi", "util", "src/shapes.charmi", alloc)? == Some("shapes"),
+    )?
+    testing.expect(module_path("./src/a/b.charmi", "a.b", "src/c/d.charmi", alloc)? == Some("c.d"))?
+    testing.expect(module_path("src/util.charmi", "util", "lib/x.charmi", alloc)? is None)?
+}
+
+test "a cut starts at the comments and attributes above and takes one blank line after" {
+    let text = "fn a() void {}\n\n/// Doc.\n@inline\nfn b() void {}\n\nfn c() void {}\n"
+    let b = (mem.index_of_slice(u8, text, "fn b") ?? 0).truncate(u32)
+    let lo = leading_lines(text, b)
+    testing.expect(lo == 16)?
+    let hi = after_line(text, b + 14)
+    testing.expect_eq([]u8, "fn c() void {}\n", text.slice(hi as usize, text.len) ?? "")?
+}
+
+test "a name is spelled as a whole identifier" {
+    testing.expect(spells("let x = helper(1)", "helper"))?
+    testing.expect(not spells("let x = helpers(1)", "helper"))?
+    testing.expect(bound_name("import std.mem") == "mem")?
+    testing.expect(bound_name("import a.b as c") == "c")?
+}

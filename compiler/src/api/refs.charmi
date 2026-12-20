@@ -18,22 +18,23 @@ import api.call.Answer
 import api.call.Refusal
 import api.describe.describe
 import api.entity.Entity
+import api.entity.Hit
 import api.entity.body_owner_kind
-import api.entity.entity_at
 import api.entity.entity_of
 import api.entity.own_span
 import api.program.Declared
 import api.program.Program
 import api.program.location_of
-import api.program.refusal_of
 import api.query.Call
+import api.query.ask_at
 import api.records.Location
 import api.records.Place
 import api.records.Symbol
+import api.spelled.name_span
+import api.spelled.spelled_uses
 import base.decl.DeclId
 import base.stop.Stop
 import index.entry.EntryId
-import jobs.job.Job
 import jobs.pool.Pool
 import sema.queries.body.Body
 import sema.queries.body.Code
@@ -41,6 +42,7 @@ import sema.queries.host.Host
 import sema.queries.key.Item
 import sema.query.db.Db
 import sema.query.engine.Engine
+import source.span.Span
 import std.heap
 import std.mem
 import std.testing
@@ -68,32 +70,17 @@ pub fn references_at(
     place: Place,
     alloc: Allocator,
 ) Refusal!Answer(?References) {
-    call.check(program)?
-    let file = program.file_named(place.path) ?? return Err(.NotFound)
-    let engine = program.engine()
-    let host = program.host()
-    let host_at = &host
-    let offset = place.offset
-    var found: ?References = None
     var partial = program.report().failed()
-    let asked = pool.run(void, fn |
-        engine,
-        host_at,
+    let found = ask_at(program, pool, call, place, alloc, References, fn |
         program,
-        file,
-        offset,
         alloc,
-        &mut found,
         &mut partial,
-    | (job: &Job) Stop!void {
-        let db = Db(Host).init(engine, host_at, job)?
-        defer db.finish()
-        let Some(declared) = program.source_of(file, alloc)? else { return Ok() }
-        let Some(hit) = entity_at(&db, &declared, offset)? else { return Ok() }
-        let Some(symbol) = describe(&db, program, hit.entity, alloc)? else { return Ok() }
+    | (db: &Db(Host), _: &Declared, hit: Hit) Stop!?References {
+        let Some(symbol) = describe(db, program, hit.entity, alloc)? else { return Ok(None) }
         var uses = List(Reference).init(alloc)
         errdefer uses.deinit()
-        let scope = Scope { db: &db, engine, program, alloc }
+        let name = symbol.name()
+        let scope = Scope { db, engine: program.engine(), program, alloc, name }
         if scope.collect(hit.entity, &mut uses)? { partial = true }
         var all = List(Reference).init(alloc)
         errdefer all.deinit()
@@ -110,10 +97,8 @@ pub fn references_at(
             all.push(row)?
         }
         uses.deinit()
-        found = Some(References { symbol, uses: all.leak() })
-        Ok()
-    })
-    if asked is Err(stop) { return Err(refusal_of(stop)) }
+        Ok(Some(References { symbol, uses: all.leak() }))
+    })?
     Ok(Answer(?References) { value: found, partial })
 }
 
@@ -123,6 +108,8 @@ const Scope = struct {
     engine: &Engine(Host),
     program: &Program,
     alloc: Allocator,
+    /// The symbol's own name: a use's span is narrowed to it.
+    name: []u8,
 
     // Puts the uses of `entity` into `out`; whether bodies were left out (another package's that
     // the session did not check).
@@ -169,6 +156,7 @@ const Scope = struct {
             }
             self.in_code(declared, id, decl, checked, entity, out)?
         }
+        if computes { self.in_spelling(declared, entity, out)? }
         Ok(skipped)
     }
 
@@ -198,11 +186,29 @@ const Scope = struct {
         for row in code.facts.refers {
             if not same(entity_of(host.pool, decl, row.to), entity) { continue }
             let span = own_span(&syn, entry, row.origin) ?? continue
-            out.push(Reference {
-                location: location_of(host, span, self.alloc)?,
-                is_declaration: false
-            })?
+            self.push(name_span(syn.bytes, span, self.name), out)?
         }
+        Ok()
+    }
+
+    // The uses no body fact records: heads, annotations, imports, struct literals' fields.
+    fn in_spelling(
+        self: &Scope,
+        declared: &Declared,
+        entity: Entity,
+        out: &mut List(Reference),
+    ) Stop!void {
+        defer var spans = List(Span).init(self.alloc)
+        spelled_uses(self.db, declared, entity, self.name, self.alloc, &mut spans)?
+        for span in spans.as_slice() { self.push(span, out)? }
+        Ok()
+    }
+
+    fn push(self: &Scope, span: Span, out: &mut List(Reference)) Stop!void {
+        out.push(Reference {
+            location: location_of(self.db.host(), span, self.alloc)?,
+            is_declaration: false
+        })?
         Ok()
     }
 }
