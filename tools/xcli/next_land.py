@@ -4,7 +4,7 @@ Run it from a landing workspace whose working copy is empty (`jj workspace add .
 (`~/w19/gate-slot ./x next land ...`).  It fetches; merges every bookmark onto rewrite@origin in one commit
 (`jj new rewrite@origin B...`), stopping with the conflicted files and the bookmarks that touch each; runs the
 stages once (check, then the whole uncached test suite beside lint, fmt, preflight and the self-build, then the
-smoke run of the self-built binary); and when a stage fails,
+smoke run of the self-built binary and, once SELFTEST_ON, the package's tests under its own compiler); and when a stage fails,
 re-merges halves of the bookmarks to find the culprit(s) and lands the rest.  It writes
 build/next/land-verdict.json (stages, test counts, a result per bookmark) after every run, dry or not.
 
@@ -43,7 +43,14 @@ BESIDE = (
     ("selfbuild", ["./x", "next", "selfbuild"]),
 )
 # After the self-build, whose binary it runs (next_smoke): the binary as a user runs it, from outside the repository.
-AFTER = (("smoke", ["./x", "next", "smoke"]),)
+SMOKE = ("smoke", ["./x", "next", "smoke"])
+# The whole package's tests compiled and run by the merged charmc2 itself (build/next/charmc from `prepare`), uncached.
+# Off until that run is green on rewrite (lane SELF1: ~/w19/self1-findings.md); turning it on is this one line.
+SELFTEST = ("selftest", ["./x", "next", "test", "--own"])
+SELFTEST_ON = False
+AFTER = (SMOKE, SELFTEST) if SELFTEST_ON else (SMOKE,)
+# The stages that run tests: exit 0 without a `test result:` line is a crash, never a pass.
+TEST_STAGES = ("test", "selftest")
 TEST_RESULT = re.compile(r"test result: \w+\. (?P<passed>\d+) passed; (?P<failed>\d+) failed;"
                          r"(?: (?P<skipped>\d+) skipped;)? (?P<filtered>\d+) filtered out")
 
@@ -203,12 +210,13 @@ class Lander:
         stray = self.repo.own_changes("@")
         if stray:  # a stage wrote files git does not ignore: they would land inside the merge
             attempt.stages.append(Stage("clean-tree", 1, 0.0, "stages wrote unignored files: " + ", ".join(stray)))
-        test = next((s for s in attempt.stages if s.name == "test"), None)
-        if test:
-            attempt.counts = test_counts(os.path.join(self.repo.root, test.log))
-            if test.status == 0 and not attempt.counts["results"]:
-                test.status = 1  # exit 0 without a summary line is a crash, never a pass
-                attempt.stages.append(Stage("test-summary", 1, 0.0, f"no `test result:` line in {test.log}"))
+        for test in [s for s in attempt.stages if s.name in TEST_STAGES]:
+            counts = test_counts(os.path.join(self.repo.root, test.log))
+            if test.name == "test":
+                attempt.counts = counts
+            if test.status == 0 and not counts["results"]:
+                test.status = 1
+                attempt.stages.append(Stage(f"{test.name}-summary", 1, 0.0, f"no `test result:` line in {test.log}"))
 
     def give_back(self, attempt: Attempt) -> None:
         """Drops an attempt's merge (the workspace moves to a new empty commit on its parents)."""

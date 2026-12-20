@@ -141,7 +141,9 @@ class LandTest(unittest.TestCase):
     def test_the_real_stages_prepare_first_and_self_build_beside_the_tests(self):
         self.assertEqual([name for name, _ in next_land.FIRST], ["check", "prepare"])
         self.assertIn(("selfbuild", ["./x", "next", "selfbuild"]), next_land.BESIDE)
-        self.assertEqual(next_land.AFTER, (("smoke", ["./x", "next", "smoke"]),))
+        self.assertEqual(next_land.AFTER[0], ("smoke", ["./x", "next", "smoke"]))
+        self.assertEqual(next_land.SELFTEST, ("selftest", ["./x", "next", "test", "--own"]))
+        self.assertEqual(next_land.SELFTEST in next_land.AFTER, next_land.SELFTEST_ON)
 
     def test_after_stages_run_in_order_only_when_every_beside_stage_passed(self):
         self.lane_bookmark("a", {"a.txt": "a\n"})
@@ -224,6 +226,14 @@ class LandTest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(verdict["bookmarks"]["a"]["result"], "culprit")
         self.assertEqual(verdict["attempts"][0]["stages"][-1]["name"], "test-summary")
+
+    def test_a_selftest_stage_without_a_summary_fails(self):
+        self.lane_bookmark("a", {"a.txt": "a\n"})
+        repo = next_land.Repo(self.land_dir)
+        lander = next_land.Lander(repo, FAKE_CHECK, FAKE_BESIDE, (("selftest", ["true"]),))
+        status, verdict = next_land.land(repo, ["a"], False, lander)
+        self.assertEqual(status, 1)
+        self.assertEqual(verdict["attempts"][0]["stages"][-1]["name"], "selftest-summary")
 
     def test_a_dirty_working_copy_is_refused(self):
         self.lane_bookmark("a", {"a.txt": "a\n"})
