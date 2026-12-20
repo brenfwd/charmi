@@ -212,22 +212,51 @@ fn assoc_member_type(
         is_abstract_assoc_type(w.db, decl)? {
         return Ok(.Generic)
     }
-    if host.pool.type_key(on_ty) is .Nominal(nom) and
-        nom.args.len > 0 and
-        written_type(w.db, decl)? is None {
-        let id = host.pool.intern_instance(host.decls, PoolInstanceKey {
-            template: decl,
-            args: nom.args
-        })?
-        let constant = w.db.get(ConstValue, ConstKey.value_of(.Instance(id)))?
-        if constant.value is None and (constant.ty == TYPE or constant.ty == ERROR) {
-            return Ok(.Known(ERROR))
-        }
-        if constant.value is Some(value) and host.pool.value_key(value) is .Type(ty) {
-            return Ok(.Known(ty))
+    if instance_assoc_type(w, on_ty, decl)? is Some(ty) { return Ok(.Known(ty)) }
+    decl_type(w, out, node, decl, &Meaning.Decl(decl), written)
+}
+
+// The type an associated constant `decl` of the generic instance `on_ty` holds, evaluated in that
+// instance (`pub const Def = D` of `Binding(D)`); `ERROR` when its evaluation failed, `None` when
+// `on_ty` is no instance or the constant holds no type.
+fn instance_assoc_type(w: &Walk, on_ty: TypeId, decl: DeclId) Stop!?TypeId {
+    let host = w.db.host()
+    let .Nominal(nom) = host.pool.type_key(on_ty) else { return Ok(None) }
+    if nom.args.len == 0 or written_type(w.db, decl)? is Some(_) { return Ok(None) }
+    let id = host.pool.intern_instance(host.decls, PoolInstanceKey {
+        template: decl,
+        args: nom.args
+    })?
+    let constant = w.db.get(ConstValue, ConstKey.value_of(.Instance(id)))?
+    if constant.value is Some(value) and host.pool.value_key(value) is .Type(ty) {
+        return Ok(Some(ty))
+    }
+    if constant.value is None and (constant.ty == TYPE or constant.ty == ERROR) {
+        return Ok(Some(ERROR))
+    }
+    Ok(None)
+}
+
+// `follow` over `names` from `first`, where an associated constant of a generic instance met before
+// the last name is evaluated in that instance and the path goes on from the type it holds
+// (`SV.Binding.Def.Roles`, `Def` a member of `Binding(Def(u8))`).
+fn follow_instances(
+    w: &Walk,
+    site: &UseSite,
+    start: Reached,
+    names: []Sym,
+    first: usize,
+) Deep!Reached {
+    var reached = start
+    for at in first..names.len {
+        let Some(upto) = names.slice(0, at + 1) else { break }
+        reached = follow(w.db, site, reached, upto, at)?
+        if at + 1 == names.len { break }
+        if reached is .Member(on_ty, found) and found.found is .Assoc(decl) {
+            if instance_assoc_type(w, on_ty, decl)? is Some(ty) { reached = .Type(ty) }
         }
     }
-    decl_type(w, out, node, decl, &Meaning.Decl(decl), written)
+    Ok(reached)
 }
 
 fn is_abstract_assoc_type(db: &Db(Host), decl: DeclId) Stop!bool {
@@ -440,7 +469,7 @@ fn path_type(
         Some(.Known(ty)) => {
             if ty == ERROR { return Ok(.Known(ERROR)) }
             if call_result(w, ty, names)? is Some(result) { return Ok(.Known(result)) }
-            let reached = follow(w.db, &site, .Type(ty), names, 1)?
+            let reached = follow_instances(w, &site, .Type(ty), names, 1)?
             // `T.child`, a reflection member (3.2) when the type has no associated item of that name.
             if reached is .Stuck(_, _) and child_chain(w, ty, names) is Some(child) {
                 return Ok(.Known(child))
@@ -450,7 +479,16 @@ fn path_type(
             reached
         },
         Some(.Generic) => return Ok(.Generic),
-        None => path(w.db, &site, names)?,
+        None => {
+            // A head no scope names is a module path (`std.units.Meters`), which `path` follows.
+            let Some(head_name) = names.slice(0, 1) else { return Ok(.Known(ERROR)) }
+            let head_reached = path(w.db, &site, head_name)?
+            if head_reached is .Stuck(_, _) {
+                path(w.db, &site, names)?
+            } else {
+                follow_instances(w, &site, head_reached, names, 1)?
+            }
+        },
     }
     // `A.Index` of an array or vector type: the indices proven in range (3.6, 5.3).
     if reached is .Stuck(at, .NoMember(on)) and at as usize + 1 == names.len {

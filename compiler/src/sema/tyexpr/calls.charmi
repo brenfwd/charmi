@@ -51,6 +51,7 @@ import types.key.InstanceKey
 import types.key.IntKind
 import types.key.IntValue
 import types.key.RangeKey
+import types.key.SOME_CASE
 import types.key.TYPE
 import types.key.TypeId
 import types.key.ValueId
@@ -344,7 +345,12 @@ fn instance(w: &Walk, out: &mut Out, node: Node, template: DeclId, args: []Node)
     defer values.deinit()
     for (i, param) in sig.params.enumerate() {
         let value = match args.get(i) {
-            Some(arg) => argument(w, out, *arg, param.ty)?,
+            Some(arg) => argument(
+                w,
+                out,
+                *arg,
+                given_type(w, template, param.ty, values.as_slice())?,
+            )?,
             None => default_of(w, out, template, i, param.has_default, values.as_slice())?,
         }
         match value {
@@ -361,6 +367,7 @@ fn instance(w: &Walk, out: &mut Out, node: Node, template: DeclId, args: []Node)
             ),
         }
     }
+
     let host = w.db.host()
     if not host.pending.may_instantiate(w.site.env) {
         out.report(instantiation_too_deep(w.db.ctx().alloc(), w.pos(node)))
@@ -384,6 +391,24 @@ fn instance(w: &Walk, out: &mut Out, node: Node, template: DeclId, args: []Node)
 }
 
 // What one argument of a type function is.
+// The type of a parameter of `template` written with an earlier type parameter (`comptime level: ?R`
+// of `Auth(comptime R: type, ..)`), with the arguments `given` so far in place; any other type as
+// it is.
+fn given_type(w: &Walk, template: DeclId, ty: ?TypeId, given: []ValueId) Stop!?TypeId {
+    let Some(written) = ty else { return Ok(None) }
+    let host = w.db.host()
+    let (param_ty, optional) = match host.pool.type_key(written) {
+        .Option(inner) => (inner, true),
+        _ => (written, false),
+    }
+    let .Param(param) = host.pool.type_key(param_ty) else { return Ok(ty) }
+    if param.template != template { return Ok(ty) }
+    let Some(value) = given.get(param.index as usize) else { return Ok(ty) }
+    let .Type(bound) = host.pool.value_key(*value) else { return Ok(ty) }
+    if not optional { return Ok(Some(bound)) }
+    Ok(Some(host.pool.intern_type(w.db.ctx(), host.decls, .Option(bound))?))
+}
+
 const Argument = enum {
     Value(ValueId),
     Generic,
@@ -423,10 +448,20 @@ fn argument(w: &Walk, out: &mut Out, node: Node, ty: ?TypeId) Deep!Argument {
 // `comptime role: Role`).  `None` for another argument or name, which `value_of` evaluates (and
 // reports) as before.
 fn enum_literal(w: &Walk, node: Node, ty: ?TypeId) Deep!?ValueId {
-    let Some(target) = ty else { return Ok(None) }
+    let Some(wanted) = ty else { return Ok(None) }
+    let host = w.db.host()
+    // `.V` for a `?E` parameter is `Some(E.V)`, as a call checked in a body takes it.
+    let .Option(inner) = host.pool.type_key(wanted) else { return enum_case(w, node, wanted) }
+    let Some(case) = enum_case(w, node, inner)? else { return Ok(None) }
+    let some = CaseValue { ty: wanted, index: SOME_CASE, payload: Some(case) }
+    Ok(Some(host.pool.intern_value(w.db.ctx(), host.decls, .Case(some))?))
+}
+
+// `.V` as the payload-free case `V` of the enum `target`; `None` for another node or type.
+fn enum_case(w: &Walk, node: Node, target: TypeId) Deep!?ValueId {
+    let host = w.db.host()
     let syn = w.syn()
     let Some(view) = NamedView.from(syn, node, .DotName) else { return Ok(None) }
-    let host = w.db.host()
     let .Nominal(nominal) = host.pool.type_key(target) else { return Ok(None) }
     if nominal.kind != .Enum { return Ok(None) }
     let decl = w.db.get(TypeOfDecl, TypeKey.from(target))?
