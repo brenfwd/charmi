@@ -756,7 +756,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
             normalize(&mut stored)
             defer var written = Loanset.init(self.ctx.alloc())
             let reachable = self.written_through(v, into, stored.as_slice(), &mut written)?
-            self.store_through(fact, args.own(into), reachable)?
+            self.store_into_own(fact, v, into, args.own(into), reachable)?
             for loan in args.deep(into) {
                 if not self.deep_writable_target(loan)? { continue }
                 if not self.store_reaches(v, into, loan)? { continue }
@@ -765,6 +765,48 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 self.store_through(fact, &[loan], fitting.as_slice())?
             }
             Ok()
+        }
+
+        // Stores `stored` through argument `into` of `v`, whose own loans are `targets`.  The
+        // store writes the argument's pointee, so a target keeps it only when that pointee can lie
+        // in the target's memory: an element got from a list points into the list, not into a
+        // kit whose borrow an earlier store left in the elements, nor into the `Allocator` the
+        // list was made with (4.4).  A borrow through a reference stands for where the
+        // reference's own loans lead, each checked the same way.  A parameter's deep loan stands
+        // for memory behind the parameter's references, which keeps only what a store there can
+        // hold (`fitting_target`).
+        fn store_into_own(
+            self: &mut Self,
+            fact: &mut Fact,
+            v: &Call,
+            into: usize,
+            targets: []LoanId,
+            stored: []LoanId,
+        ) Stop!void {
+            let pointee = if v.args.get(into) is Some(arg) { self.receiving(arg)? } else { None }
+            defer var direct = Loanset.init(self.ctx.alloc())
+            defer var work = Loanset.from_slice(self.ctx.alloc(), targets)?
+            defer var seen = BitSet.init(self.ctx.alloc(), self.setup.loans.len())?
+            while work.pop() is Some(target) {
+                if not seen.insert(target.raw() as usize) { continue }
+                if self.setup.loans.get(target).source is .Deep(_) {
+                    defer var fitting = Loanset.init(self.ctx.alloc())
+                    self.fitting_target(target, stored, &mut fitting)?
+                    self.store_through(fact, &[target], fitting.as_slice())?
+                } else if not self.target_holds(target, pointee)? {
+                    continue
+                } else if not self.tables().leads_on(fact, target, &mut work)? {
+                    direct.push(target)?
+                }
+            }
+            self.store_through(fact, direct.as_slice(), stored)
+        }
+
+        // True unless `target` is known to borrow memory that cannot hold a `pointee` inline.
+        fn target_holds(self: &mut Self, target: LoanId, pointee: ?TypeId) Stop!bool {
+            let Some(written) = pointee else { return Ok(true) }
+            let Some(memory) = self.target_type(target)? else { return Ok(true) }
+            reaches_inline(self.ctx, self.types, self.ctx.alloc(), &[memory], written)
         }
 
         // The loans of `stored` a store through argument `into` of `v` can leave: all of them,
@@ -859,11 +901,15 @@ pub fn Holds(comptime E: BorrowEnv) type {
             if found.borrowed() is Some(borrowed) { return Ok(self.place_type(borrowed.place)) }
             let .Own(index) | .Deep(index) = found.source else { return Ok(None) }
             let Some(param) = self.function.params().get(index) else { return Ok(None) }
+            let ty = self.function.local(param).ty
             Ok(
-                match self.types.key(self.function.local(param).ty) {
+                match self.types.key(ty) {
                     .Ref(r) => Some(r.to),
                     .Slice(s) => Some(s.of),
-                    _ => None,
+                    // A parameter held by value (an `Allocator`): its own loan stands for its own
+                    // memory, its deep loan for what lies behind its references, as for the
+                    // pointee of a reference parameter.
+                    _ => Some(ty),
                 },
             )
         }
@@ -1045,7 +1091,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 let shared = self.through_shared(v.args.get(j) ?? continue)
                 defer var matching = Loanset.init(self.ctx.alloc())
                 self.route(receiver, shared, deep, given, &mut matching)?
-                self.store_through(fact, args.own(j), matching.as_slice())?
+                self.store_into_own(fact, v, j, args.own(j), matching.as_slice())?
             }
             Ok()
         }
