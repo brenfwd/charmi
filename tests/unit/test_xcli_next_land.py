@@ -141,6 +141,17 @@ class LandTest(unittest.TestCase):
     def test_the_real_stages_prepare_first_and_self_build_beside_the_tests(self):
         self.assertEqual([name for name, _ in next_land.FIRST], ["check", "prepare"])
         self.assertIn(("selfbuild", ["./x", "next", "selfbuild"]), next_land.BESIDE)
+        self.assertEqual(next_land.AFTER, (("smoke", ["./x", "next", "smoke"]),))
+
+    def test_after_stages_run_in_order_only_when_every_beside_stage_passed(self):
+        self.lane_bookmark("a", {"a.txt": "a\n"})
+        repo = next_land.Repo(self.land_dir)
+        after = (("smoke", ["true"]),)
+        _, verdict = next_land.land(repo, ["a"], True, next_land.Lander(repo, FAKE_CHECK, FAKE_BESIDE, after))
+        self.assertEqual([s["name"] for s in verdict["attempts"][0]["stages"]], ["check", "test", "lint", "smoke"])
+        self.lane_bookmark("bad", {"bad": "x\n"})
+        _, verdict = next_land.land(repo, ["bad"], True, next_land.Lander(repo, FAKE_CHECK, FAKE_BESIDE, after))
+        self.assertNotIn("smoke", [s["name"] for s in verdict["attempts"][0]["stages"]])
 
     def test_a_conflict_names_files_and_bookmarks_and_lands_nothing(self):
         before = self.remote_rewrite()
@@ -199,7 +210,8 @@ class LandTest(unittest.TestCase):
 
     def test_workspace_option_lands_from_another_checkout(self):
         self.lane_bookmark("a", {"a.txt": "a\n"})
-        with mock.patch.object(next_land, "FIRST", FAKE_CHECK), mock.patch.object(next_land, "BESIDE", FAKE_BESIDE):
+        with (mock.patch.object(next_land, "FIRST", FAKE_CHECK), mock.patch.object(next_land, "BESIDE", FAKE_BESIDE),
+              mock.patch.object(next_land, "AFTER", ())):
             status = next_land.main(["a", "--dry-run", "--workspace", self.land_dir], ROOT)
         self.assertEqual(status, 0)
         self.assertTrue(os.path.exists(os.path.join(self.land_dir, next_land.VERDICT)))

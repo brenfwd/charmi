@@ -65,6 +65,7 @@ Build and check (everything through `./x`; never run a compiler by hand):
 | formatting, preflight, doc drift | `./x next fmt`, `./x preflight`, `python3 tools/doc_drift.py` (prints nothing) |
 | self-survey: roots charmc2 cannot check in its own sources (~10 min) | "Self-host commands" below |
 | stages 1-3 and the byte compare of stage 2 and 3 | `./x next selfhost [--backend native\|llvm]` |
+| the self-built binary as a user runs it: copied outside the repo, `--version`, `run`, `build -o`, `check`, `test` of a file and of a two-module package, no `CHARMI_STDLIB`/`CHARMC` (the land stage `smoke`, after `selfbuild`) | `./x next smoke` |
 | the landing gate (every stage below, one summary line, logs in `build/gate/`) | `./x next gate [--push]` |
 
 The lane process:

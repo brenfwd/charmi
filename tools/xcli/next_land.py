@@ -3,7 +3,8 @@
 Run it from a landing workspace whose working copy is empty (`jj workspace add ../rw-land`), through a gate slot
 (`~/w19/gate-slot ./x next land ...`).  It fetches; merges every bookmark onto rewrite@origin in one commit
 (`jj new rewrite@origin B...`), stopping with the conflicted files and the bookmarks that touch each; runs the
-stages once (check, then the whole uncached test suite beside lint, fmt and preflight); and when a stage fails,
+stages once (check, then the whole uncached test suite beside lint, fmt, preflight and the self-build, then the
+smoke run of the self-built binary); and when a stage fails,
 re-merges halves of the bookmarks to find the culprit(s) and lands the rest.  It writes
 build/next/land-verdict.json (stages, test counts, a result per bookmark) after every run, dry or not.
 
@@ -41,6 +42,8 @@ BESIDE = (
     # stage 1 of the self-host: the merged charmc2 builds charmc2, uncached, with no diagnostic (next_gate)
     ("selfbuild", ["./x", "next", "selfbuild"]),
 )
+# After the self-build, whose binary it runs (next_smoke): the binary as a user runs it, from outside the repository.
+AFTER = (("smoke", ["./x", "next", "smoke"]),)
 TEST_RESULT = re.compile(r"test result: \w+\. (?P<passed>\d+) passed; (?P<failed>\d+) failed;"
                          r"(?: (?P<skipped>\d+) skipped;)? (?P<filtered>\d+) filtered out")
 
@@ -157,9 +160,11 @@ def test_counts(log: str) -> dict[str, int]:
 
 
 class Lander:
-    def __init__(self, repo: Repo, first: tuple | None = None, beside: tuple | None = None):
-        """`first`: the stages run in order before the `beside` ones, which run side by side."""
+    def __init__(self, repo: Repo, first: tuple | None = None, beside: tuple | None = None, after: tuple | None = None):
+        """`first`: the stages run in order before the `beside` ones, which run side by side; `after` run in order
+        when every `beside` stage passed (they use what the self-build wrote)."""
         self.repo, self.first, self.beside = repo, first or FIRST, beside or BESIDE
+        self.after = after if after is not None else AFTER if first is None and beside is None else ()
         self.attempts: list[Attempt] = []
         self.base = ""
         self.heads: dict[str, str] = {}
@@ -191,6 +196,10 @@ class Lander:
         else:
             with ThreadPoolExecutor(len(self.beside)) as pool:
                 attempt.stages += pool.map(lambda s: run_stage(self.repo.root, s[0], s[1], log_dir), self.beside)
+            for name, argv in self.after:
+                if any(s.status for s in attempt.stages):
+                    break
+                attempt.stages.append(run_stage(self.repo.root, name, argv, log_dir))
         stray = self.repo.own_changes("@")
         if stray:  # a stage wrote files git does not ignore: they would land inside the merge
             attempt.stages.append(Stage("clean-tree", 1, 0.0, "stages wrote unignored files: " + ", ".join(stray)))
