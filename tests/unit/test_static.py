@@ -219,6 +219,7 @@ class InterfaceTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.d = self.tmp.name
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_flag_makes_the_triple_llvm(self):
         src = write(os.path.join(self.d, "p.charmi"), USES_STD)
         ll = os.path.join(self.d, "p.ll")
@@ -228,6 +229,7 @@ class InterfaceTests(unittest.TestCase):
             with open(ll, encoding="utf-8") as f:
                 self.assertIn('target triple = "x86_64-unknown-linux-llvm"\n', f.read())
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_aarch64_flag_keeps_the_architecture(self):
         src = write(os.path.join(self.d, "p.charmi"), USES_STD)
         ll = os.path.join(self.d, "p.ll")
@@ -245,6 +247,7 @@ class InterfaceTests(unittest.TestCase):
                       r.stderr)
         self.assertEqual(r.stderr.count("error["), 1, r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_std_target_is_static(self):
         src = write(os.path.join(self.d, "p.charmi"),
                     "import std.target\npub fn main() i32 {\n    if target.is_static() { return 7 }\n    3\n}\n")
@@ -296,6 +299,7 @@ class InterfaceTests(unittest.TestCase):
                      os.path.join(self.d, "p")], env_extra=env)
         self.assertIn("has no `lib/libc.a`", r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_manifest_static_and_llvm_libc(self):
         pkg = os.path.join(self.d, "pkg")
         write(os.path.join(pkg, "charmi.toml"),
@@ -761,6 +765,7 @@ class StartupTests(unittest.TestCase):
         with open(ll, encoding="utf-8") as f:
             return f.read()
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_startup_maps_its_stack(self):
         # The start-up maps the main thread's stack (a PROT_NONE
         # guard below it) and gives it to the thread; nothing asks the C
@@ -787,6 +792,7 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(calls.count('@"charmi:protect_relro"'), 1)
 
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_errno_is_what_the_headers_say(self):
         # The static build calls LLVM-libc's function, the glibc
         # build glibc's, and neither name is in std

@@ -189,7 +189,6 @@ that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the wo
 - gap: a type that names itself through `List` (false T0002)
 - gap: diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py
 - gap: docs/by-example programs and `charmi test` names
-- gap: docs/llms.md programs (T0006 on ranges)
 - gap: examples/notes (N0001 `std`)
 - gap: not implemented: `?` in a closure whose result is not written
 - gap: not implemented: `@embed_dir` in a program that does not import `std.embed`

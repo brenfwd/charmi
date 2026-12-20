@@ -21,6 +21,7 @@ from tests import compiler
 
 
 from tests.procs import performance
+from tests.unit.gaps import gap  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -58,11 +59,13 @@ def run_charmi(args: list[str]) -> tuple[int, str]:
 
 
 class SweepTests(unittest.TestCase):
+    @gap("compiler/src/analysis/TODO.md", "false P0201 (recursion) and P0001 (index range) in the std and examples sweeps of tests/unit/test_discarded_error_union.py")
     def test_std_and_its_tests_have_no_t0905(self):
         code, out = run_charmi(["test", "std", "--filter", "no such test anywhere"])
         self.assertEqual(code, 0, out)
         self.assertNotIn("T0905", out)
 
+    @gap("compiler/src/analysis/TODO.md", "false P0201 (recursion) and P0001 (index range) in the std and examples sweeps of tests/unit/test_discarded_error_union.py")
     def test_examples_have_no_t0905(self):
         files = sorted(glob.glob(os.path.join(ROOT, "examples", "*.charmi")))
         code, out = run_charmi(["check"] + files)

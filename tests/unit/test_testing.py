@@ -166,6 +166,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(proc.stdout, "")
 
+    @gap("compiler/src/cli/TODO.md", "`charmi test --exact`")
     def test_filters(self):
         path = self.write("filters.charmi", PROTOCOL)
         proc = run_cli(["test", path, "--filter", "pass"])

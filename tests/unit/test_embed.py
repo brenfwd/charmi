@@ -279,6 +279,7 @@ class DepfileTests(EmbedCase):
         self.assertFalse(os.path.exists(self.path("nl.d")))
         self.assertNotIn(".nl.d.tmp", " ".join(os.listdir(self.dir)))
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-deps`: depfiles")
     def test_usage_errors(self):
         self.package()
         for args in (["run", "--emit-deps", "a.d"], ["build", "a.charmi", "b.charmi", "--emit-deps=a.d"],

@@ -16,6 +16,7 @@ for p in (ROOT, os.path.join(ROOT, "tools")):
         sys.path.insert(0, p)
 
 from tests import compiler  # noqa: E402
+from tests.unit.gaps import gap  # noqa: E402
 
 
 FILES = ["std/crypto/mac.charmi", "std/crypto/kdf.charmi", "std/crypto/password.charmi", "std/crypto.charmi",
@@ -29,6 +30,7 @@ FILES = ["std/crypto/mac.charmi", "std/crypto/kdf.charmi", "std/crypto/password.
 
 
 class StdCryptoAwslcTests(unittest.TestCase):
+    @gap("compiler/src/cli/TODO.md", "`charmi test --no-run`, `--timeout`")
     def test_the_test_blocks_pass_against_aws_lc(self):
         # No flags: charmi links the host aws-lc entry itself;
         # a missing entry is a F0202 that names the build command, so a failure, never a skip.

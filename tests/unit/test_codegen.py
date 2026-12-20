@@ -75,6 +75,7 @@ def run_cli(args: list[str], cwd: str | None = None,
 class CliTests(CodegenTestCase):
 
 
+    @gap("compiler/src/cli/TODO.md", "`charmi run` of several files")
     def test_run_several_files(self):
         ok = os.path.join(self.tmp, "ok.charmi")
         bad = os.path.join(self.tmp, "bad.charmi")

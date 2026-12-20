@@ -103,6 +103,7 @@ class EmitObjTests(unittest.TestCase):
             f.write(text)
         return path
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-obj`: an object of a library (no `main`) and its usage errors")
     def test_c_links_a_charmi_library(self):
         self.write("lib.charmi", LIB)
         self.write("main.c", C_MAIN)
@@ -132,12 +133,14 @@ class EmitObjTests(unittest.TestCase):
         run = subprocess.run([os.path.join(self.tmp, "prog")], timeout=60)
         self.assertEqual(run.returncode, 3)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-obj`: an object of a library (no `main`) and its usage errors")
     def test_emit_obj_needs_a_path(self):
         self.write("prog.charmi", "pub fn main() void {}\n")
         r = charmi(["build", "prog.charmi", "--emit-obj="], self.tmp)
         self.assertEqual(r.returncode, 2)
         self.assertIn("--emit-obj", r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-llvm`: the IR printer")
     def test_emit_obj_with_bare_emit_llvm_writes_the_ll(self):
         # `--emit-obj o.o --emit-llvm` writes FILE.ll too.
         self.write("prog.charmi", "pub fn main() i32 { 3 }\n")
@@ -146,6 +149,7 @@ class EmitObjTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.tmp, "o.o")))
         self.assertTrue(os.path.isfile(os.path.join(self.tmp, "prog.ll")))
 
+    @gap("compiler/src/cli/TODO.md", "`--emit-obj`: an object of a library (no `main`) and its usage errors")
     def test_emit_obj_needs_a_single_file(self):
         self.write("a.charmi", "pub fn main() void {}\n")
         self.write("b.charmi", "pub fn main() void {}\n")

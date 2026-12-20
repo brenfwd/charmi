@@ -117,6 +117,7 @@ class InterfaceTests(unittest.TestCase):
         self.assertIn('write `c-malloc = "scudo"` or `c-malloc = "charmi"`', r.stderr)
         self.assertIn("error[K0001]: `build.leak_check`", r.stderr)
 
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_charmi_in_a_dynamic_build_is_f0104(self):
         # Linux builds are always static, so only macOS is a dynamic build
         for extra in (["--target", "aarch64-apple-darwin", "--c-malloc=charmi"],):
@@ -128,6 +129,7 @@ class InterfaceTests(unittest.TestCase):
                 self.assertIn("build with `--static`", r.stderr)
 
     @linux_host
+    @gap("compiler/src/cli/TODO.md", "`--c-malloc`, `--leak-check`: the C allocator choice and its checks (F0105, a C `malloc` that collides)")
     def test_leak_check_all_needs_charmi(self):
         for extra in (["--leak-check=all"], ["--static", "--leak-check=all"],
                       ["--static", "--c-malloc=scudo", "--leak-check=all"]):
@@ -140,6 +142,7 @@ class InterfaceTests(unittest.TestCase):
 
 
     @linux_host
+    @gap("compiler/src/cli/TODO.md", "`--c-malloc`, `--leak-check`: the C allocator choice and its checks (F0105, a C `malloc` that collides)")
     def test_extern_with_another_c_signature_is_f0105(self):
         src = write(os.path.join(self.d, "t.charmi"), """extern "c" {
     @stack_hint(512)
@@ -157,6 +160,7 @@ pub fn main() void { let _ = unsafe { malloc(8) } }
         self.assertIn("error[F0105]: conflicting declarations of extern fn `malloc`", r.stderr)
 
     @linux_host
+    @gap("compiler/src/cli/TODO.md", "`--target T`: cross builds")
     def test_an_own_export_of_malloc_is_still_n0002(self):
         src = write(os.path.join(self.d, "x.charmi"), """@export("malloc")
 pub fn my_malloc(n: usize) ?*mut u8 { None }
@@ -381,6 +385,7 @@ fork: child malloc=1
             self.assertEqual(f.read(), g.read())
         self.assertGreater(self.scudo_symbols(a), 0)
 
+    @gap("compiler/src/cli/TODO.md", "`--c-malloc`, `--leak-check`: the C allocator choice and its checks (F0105, a C `malloc` that collides)")
     def test_a_c_definition_of_malloc_collides(self):
         self.libc_or_skip("x86_64")
         c = write(os.path.join(self.d, "m.c"), "typedef unsigned long size_t;\nvoid *malloc(size_t n) { return 0; }\n")

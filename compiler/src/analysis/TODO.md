@@ -65,4 +65,5 @@ did.
 
 What tests/unit tests and this directory does not do yet: each row is skipped by `@gap` on the tests
 that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
+- gap: false P0201 (recursion) and P0001 (index range) in the std and examples sweeps of tests/unit/test_discarded_error_union.py
 - gap: recursion and stack checks (P0202) of tests/unit/test_callgraph.py

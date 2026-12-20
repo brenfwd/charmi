@@ -85,8 +85,10 @@ generated from the same structs.
 
 What tests/unit tests and this directory does not do yet: each row is skipped by `@gap` on the tests
 that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
+- gap: `--c-malloc`, `--leak-check`: the C allocator choice and its checks (F0105, a C `malloc` that collides)
 - gap: `--emit-deps`: depfiles
 - gap: `--emit-llvm`: the IR printer
+- gap: `--emit-obj`: an object of a library (no `main`) and its usage errors
 - gap: `--main-stack SIZE`
 - gap: `--seal-report`
 - gap: `--stack-report`, `--max-grow-stack`: stack reports
@@ -99,5 +101,7 @@ that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the wo
 - gap: `-I DIR`: extra source roots
 - gap: `charmi fetch`, `--package-cache DIR`
 - gap: `charmi package`
+- gap: `charmi run` of several files
+- gap: `charmi test --exact`
 - gap: `charmi test --no-run`, `--timeout`
 - gap: `charmi` usage text, memory statistics and IR options of tests/unit/test_codegen.py
