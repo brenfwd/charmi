@@ -1,16 +1,25 @@
 // backend.abi.positions: where in the source the code of each function comes from, for the
 // positions trap messages print and for debug lines.
 //
-// Exports, each imported by name (`import backend.abi.positions.Positions`): `Positions`, `Position`.
+// Exports, each imported by name (`import backend.abi.positions.Positions`): `Positions`, `Position`,
+// `Operator`.
 //
 // The driver fills the table before code generation, from the files it read; both back ends read
 // it and never change it.  A CIR span is a pair of byte offsets from the first byte of its
 // function's declaration (`cir.func.Span`), so a function's entry is its file, the line and column
 // of that first byte, and where each later line of the declaration begins.  Lines and columns
 // count from 1; a column counts bytes.
+//
+// It also keeps where the operator of each trapping operation is written, so both back ends write
+// the same trap message (`write_trap`): `PATH:LINE:COL: arithmetic overflow in `OP`` at the
+// operator for an overflow (10.3.3 rule 1), the kind's text at the operation for the others.
 
+import backend.abi.runtime.TrapKind
+import backend.abi.runtime.trap_message
 import base.stop.Stop
 import base.sym.Sym
+import base.symbols.Symbols
+import base.text
 import std.testing
 
 /// A place in a file.
@@ -24,6 +33,24 @@ pub const Position = struct {
     pub fn eq(self: &Position, other: &Position) bool {
         self.file == other.file and self.line == other.line and self.col == other.col
     }
+}
+
+/// Where the operator of a trapping operation (`a + b`, `-a`, `a += b`) is written.  Offsets are
+/// bytes from the first byte of the function's declaration.
+pub const Operator = struct {
+    /// The operation's span.
+    pub lo: u32,
+    pub hi: u32,
+    /// The operator's first byte.
+    pub at: u32,
+    /// Its text: `+`, `-`, `*`, `+=`.
+    pub text: Sym,
+}
+
+// The run of a function's operators in `Positions.operators`: its first index and length.
+const Run = struct {
+    first: u32,
+    count: u32,
 }
 
 // One function: its file, the place of its declaration, and its line starts in `Positions.breaks`.
@@ -41,17 +68,79 @@ pub const Positions = linear struct {
     // The line starts of every function, one run each: byte offsets from the declaration's first
     // byte, ascending.
     breaks: List(u32),
+    // The operators of every function, one run each (`runs`).
+    operators: List(Operator),
+    runs: Map(Sym, Run),
 
     /// An empty table allocating from `alloc`.
     pub fn init(alloc: Allocator) Positions {
-        Positions { origins: Map(Sym, Origin).init(alloc), breaks: List(u32).init(alloc) }
+        Positions {
+            origins: Map(Sym, Origin).init(alloc),
+            breaks: List(u32).init(alloc),
+            operators: List(Operator).init(alloc),
+            runs: Map(Sym, Run).init(alloc),
+        }
     }
 
     /// Frees the table.
     pub fn deinit(self: Positions) void {
-        let Positions { origins, breaks } = self
+        let Positions { origins, breaks, operators, runs } = self
         origins.deinit()
         breaks.deinit()
+        operators.deinit()
+        runs.deinit()
+    }
+
+    /// Records the operators of the trapping operations of `function`.
+    pub fn record_operators(self: &mut Positions, function: Sym, operators: []Operator) Stop!void {
+        let first = self.operators.len().truncate(u32)
+        self.operators.extend_from_slice(operators)?
+        _ = self.runs.insert(function, Run { first, count: operators.len.truncate(u32) })?
+        Ok()
+    }
+
+    /// The operator of the operation of `function` that spans `lo..hi`, when it has one.
+    pub fn operator(self: &Positions, function: Sym, lo: u32, hi: u32) ?Operator {
+        let run = *self.runs.get(&function)?
+        let first = run.first as usize
+        for each in self.operators.as_slice().slice(first, first + run.count as usize)? {
+            if each.lo == lo and each.hi == hi { return Some(each) }
+        }
+        None
+    }
+
+    /// Appends the message of a trap of `kind` at the operation of `function` that spans
+    /// `lo..hi`, and a newline: `PATH:LINE:COL: ` when the function has a place (at its operator
+    /// when it has one), then `arithmetic overflow in `OP`` for an overflow whose operator is
+    /// known, else the kind's text (`trap_message`).
+    pub fn write_trap(
+        self: &Positions,
+        symbols: &Symbols,
+        function: Sym,
+        span: (u32, u32),
+        kind: TrapKind,
+        out: &mut List(u8),
+    ) Stop!void {
+        let (lo, hi) = span
+        let operator = self.operator(function, lo, hi)
+        let at = if operator is Some(op) { op.at } else { lo }
+        if self.position(function, at) is Some(place) {
+            out.extend_from_slice(symbols.text(place.file))?
+            out.push(b':')?
+            text.push_u64_decimal(out, place.line as u64)?
+            out.push(b':')?
+            text.push_u64_decimal(out, place.col as u64)?
+            out.extend_from_slice(": ")?
+        }
+        let overflow = kind == .Overflow or kind == .Negation
+        if overflow and operator is Some(op) {
+            out.extend_from_slice("arithmetic overflow in `")?
+            out.extend_from_slice(symbols.text(op.text))?
+            out.push(b'`')?
+        } else {
+            out.extend_from_slice(trap_message(kind))?
+        }
+        Ok(out.push(b'\n')?)
     }
 
     /// Records that `function` is declared in `file` at (`line`, `col`), and that the later lines
@@ -112,4 +201,28 @@ test "a span offset is placed on the declaration's lines" (alloc: Allocator) {
         )?
     }
     testing.expect_eq(?Position, None, table.position(file, 0))?
+}
+
+test "a trap message is placed at its operator, and names it for an overflow only" (
+    alloc: Allocator,
+) {
+    defer let symbols = Symbols.init()?
+    defer var table = Positions.init(alloc)
+    let file = symbols.intern("src/main.charmi")?
+    let function = symbols.intern("main")?
+    // `pub fn main() i32 {\n    a + b\n}`: the sum spans offsets 24..29, its `+` is at 26.
+    table.record(function, file, (3, 1), &[20, 30])?
+    table.record_operators(function, &[
+        Operator { lo: 24, hi: 29, at: 26, text: symbols.intern("+")? }
+    ])?
+    let cases: [_]((u32, u32), TrapKind, []u8) = [
+        ((24, 29), .Overflow, "src/main.charmi:4:7: arithmetic overflow in `+`\n"),
+        ((24, 28), .Overflow, "src/main.charmi:4:5: this operation overflows\n"),
+        ((24, 29), .Index, "src/main.charmi:4:7: index out of bounds\n"),
+    ]
+    for (span, kind, want) in &cases {
+        defer var out = List(u8).init(alloc)
+        table.write_trap(&symbols, function, span, kind, &mut out)?
+        testing.expect_eq([]u8, want, out.as_slice())?
+    }
 }

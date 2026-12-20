@@ -715,8 +715,9 @@ with the compiler: they change together.
 2. There is no run-time trap for division, remainder, shifts, indexing or slicing: their obligations are proven at
    compile time (5.2, 5.3) or the operation is a checked one returning `?T`.
 3. `std.process.fatal(fmt, args..)` is a std macro: it writes `PATH:LINE:COL: fatal: `, the formatted message and
-   `\n` to descriptor 2 and calls `_exit(101)` (5.6).  Its `PATH` is the call site's comptime `span.file`, which names
-   the file as item 1 does, so `fatal` and a trap name a file alike.
+   `\n` to descriptor 2 and calls `_exit(101)` (5.6).  `PATH:LINE:COL` is the call's `@caller_span()` (its `span.file`
+   names the file as item 1 does, and `LINE:COL` is where the call is written), so `fatal` and a trap name a place
+   alike; a macro that reads `@caller_span()` is expanded once per call site.
 4. F0204 (an unavailable std module on wasm32, `@recursive(grow)`) is a compile-time error only; no run-time stub
    exists.
 5. Status values a program can show: 0 (success), 1 (`main`'s `Err`, a leak), 2 (a test executable run with arguments
