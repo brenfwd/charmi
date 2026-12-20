@@ -5,7 +5,8 @@ marker; each row has a probe (charmc2/tests/workarounds/<id>.charmi) that the in
 refuses with the code on the probe's first line (`// refused: CODE`).  A probe that compiles fails the test:
 "limit <id> is gone: remove its workarounds".  A bare `TODO(workaround)` or an unknown id fails.
 
-Run: `python3 charmc2/tests/workarounds.py` (or `./x next lint`).  The compiler is `$CHARMC`, else the cached one.
+Run: `python3 charmc2/tests/workarounds.py` (or `./x next lint`).  The compiler is `$CHARMC`, else the pinned stage 0 (`charmi`);
+a probe marked `compiler: next-check` is compiled by the compiler of `./x next check` (`run_next_check`).
 """
 
 from __future__ import annotations
@@ -30,6 +31,10 @@ MARKER = re.compile(r"//\s*TODO\(workaround(?:/([a-z0-9-]*))?\)")
 ROW = re.compile(r"^\|\s*([a-z0-9]+(?:-[a-z0-9]+)*)\s*\|(.*)\|$")
 REFUSED = re.compile(r"^(?://\s*)?refused: ([A-Z][0-9]{4})$")
 CHECKED = re.compile(r"^check: (\S+)$", re.MULTILINE)
+COMMAND = re.compile(r"^command: (check|build)$", re.MULTILINE)
+CALLS = re.compile(r"^calls: (\S+?)\((.*)\)$", re.MULTILINE)
+NEXT_CHECK = re.compile(r"^(?://\s*)?compiler: next-check$", re.MULTILINE)
+SHIM = "probe_shim.charmi"  # in a patched copy's charmc2/src, or at the root of a std-only one
 
 
 def table() -> dict[str, str]:
@@ -66,9 +71,12 @@ def compiler() -> str:
     if os.environ.get("CHARMC"):
         return os.environ["CHARMC"]
     sys.path.insert(0, os.path.join(ROOT, "tools"))
-    from xcli.build import find_fast_charmc
+    from xcli.stage0 import pinned_stage0
 
-    return find_fast_charmc()
+    pinned = pinned_stage0()
+    if pinned is None:
+        raise SystemExit("workarounds: no pinned stage 0 for this host (third_party/deps.toml [stage0-HOST])")
+    return pinned
 
 
 def probe_file(ident: str) -> str:
@@ -91,15 +99,70 @@ def patched_copy(patch: str, into: str) -> str:
     return os.path.join(into, CHECKED.search(text).group(1))
 
 
-def refusal(probe: str, stdlib: str = "") -> tuple[int, str]:
-    """Exit status and output of the installed compiler checking `probe` against `stdlib` (the checkout's std
-    unless given), run through `./x run`."""
-    env = {**os.environ, "CHARMI_STDLIB": stdlib or STD}
+def shim_for(patch_text: str, checked: str, copy: str) -> tuple[str, str]:
+    """The program that makes a stage-0 check reach the patched file, and the directory to run it in.
+
+    Stage 0 cannot check a file inside a package, so a patched file is checked through a shim that imports and calls
+    what the patch's `calls: MODULE.fn(ARGS)` line names: in the copy's charmc2/src (the package's source root) for a
+    patch of charmc2, at the copy's root (the std there is the stdlib) for a patch of std."""
+    call = CALLS.search(patch_text)
+    if call is None:
+        raise SystemExit(f"{checked}: a patch probe needs a `calls: MODULE.fn(ARGS)` line for its shim")
+    item = call.group(1).rsplit(".", 1)[1]
+    body = f"import {call.group(1)}\n\npub fn main() void {{\n    _ = {item}({call.group(2)})\n}}\n"
+    in_std = os.path.relpath(checked, copy).startswith("std" + os.sep)
+    folder = os.path.join(copy, "shim") if in_std else os.path.join(copy, "charmc2", "src")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, SHIM)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(body)
+    return path, folder if in_std else os.path.join(copy, "charmc2")
+
+
+def refusal(probe: str) -> tuple[int, str]:
+    """Exit status and output of the pinned stage 0 checking `probe` (a program, or a patch of the checkout through
+    its shim), run through `./x run`; a program is checked against the checkout's std.  A patch whose header says
+    `command: build` is built instead: stage 0 finds an unknown intrinsic only when it lowers the program.  A patch
+    whose header says `compiler: next-check` is checked as `./x next check` checks charmc2 (`run_next_check`)."""
     if probe.endswith(".patch"):
         with tempfile.TemporaryDirectory() as tmp:
-            return refusal(patched_copy(probe, tmp), os.path.join(tmp, "std"))
-    argv = [os.path.join(ROOT, "x"), "run", "--", compiler(), "check", probe]
-    done = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+            checked = patched_copy(probe, tmp)
+            with open(probe, encoding="utf-8") as f:
+                text = f.read()
+            if NEXT_CHECK.search(text):
+                return run_next_check(["test", "--no-run", checked], os.path.join(tmp, "std"), os.path.join(tmp, "charmc2"))
+            shim, cwd = shim_for(text, checked, tmp)
+            command = COMMAND.search(text)
+            return run_stage0(command.group(1) if command else "check", shim, os.path.join(tmp, "std"), cwd, tmp)
+    with open(probe, encoding="utf-8") as f:
+        if NEXT_CHECK.search(f.read()):
+            return run_next_check(["check", probe], STD, ROOT)
+    code, output = run_stage0("check", probe, STD, ROOT, "")
+    # charmc2 is compiled by stage 0 and, for `./x next check` and `./x next test`, by another compiler: a limit is
+    # gone only when both accept the natural form.
+    return (code, output) if code != 0 else run_next_check(["check", probe], STD, ROOT)
+
+
+def run_stage0(command: str, file: str, stdlib: str, cwd: str, scratch: str) -> tuple[int, str]:
+    env = {**os.environ, "CHARMI_STDLIB": stdlib}
+    argv = [os.path.join(ROOT, "x"), "run", "--", compiler(), command, file]
+    if command == "build":
+        argv += ["-o", os.path.join(scratch, "probe.out")]
+    done = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, check=False)
+    return done.returncode, done.stdout + done.stderr
+
+
+def run_next_check(command: list[str], stdlib: str, cwd: str) -> tuple[int, str]:
+    """Exit status and output of `command` (a test build without a run of a patched file of charmc2 in its package,
+    or a check of a program probe that imports charmc2's modules) by the compiler `./x next check` and `./x next test`
+    use: the limit of a `compiler: next-check` probe is that compiler's, met where it compiles charmc2 and its tests
+    (stage 0 alone builds charmc2 without them)."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    from xcli.build import find_fast_charmc, llvm_link_words
+
+    argv = [os.path.join(ROOT, "x"), "run", "--", find_fast_charmc(), *command[:-1], *llvm_link_words(), command[-1]]
+    env = {**os.environ, "CHARMI_STDLIB": stdlib}
+    done = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, check=False)
     return done.returncode, done.stdout + done.stderr
 
 
