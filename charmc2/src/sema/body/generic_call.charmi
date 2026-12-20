@@ -39,6 +39,8 @@ import sema.body.callee.check_loosely
 import sema.body.callee.count_report
 import sema.body.callee.finish_call
 import sema.body.callee.function_label
+import sema.body.comptime_arg.compile_time_argument
+import sema.body.comptime_arg.frozen_slice
 import sema.body.derived.template_fn_of
 import sema.body.generic_args.Kind
 import sema.body.generic_args.Site
@@ -56,8 +58,6 @@ import sema.body.impl_fn.fn_type_with_result
 import sema.body.impl_fn.resolve_impl_result
 import sema.body.macro_body.in_compile_time_fn
 import sema.body.macro_body.in_macro_body
-import sema.body.region.run_region
-import sema.body.region.subject_of
 import sema.body.static_slice.Wanted
 import sema.body.static_slice.close_literal
 import sema.body.static_slice.element_count
@@ -67,9 +67,8 @@ import sema.body.template.closure_bound_of
 import sema.body.template.is_closure_bound
 import sema.body.typevalue.uses_local
 import sema.body.unsatisfied.require_satisfies
-import sema.body.words.Report
 import sema.body.words.pointee_level
-import sema.body.words.source_text
+import sema.closure.bound.check_bound
 import sema.closure.literal.closure_for_bound
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
@@ -103,7 +102,6 @@ import types.key.ERROR
 import types.key.FnValue
 import types.key.InstanceId
 import types.key.InstanceKey as PoolInstanceKey
-import types.key.SliceValue
 import types.key.TYPE
 import types.key.TypeId
 import types.key.ValueId
@@ -704,81 +702,6 @@ fn leaf_argument(@noescape cx: &mut Cx, arg: Node, ty: TypeId, later: bool) Stop
             None => .Failed,
         },
     )
-}
-
-/// The compile-time value of `node`, the checked argument written at `arg`, as a `ty`: a constant, the
-/// text of a string literal, or the run of a call (`widen(code(order))` with a `comptime order`) or of a struct or tuple literal.  `None`
-/// after a report: the argument is no compile-time value, or its run failed.
-pub fn compile_time_argument(
-    @noescape cx: &mut Cx,
-    arg: Node,
-    node: NodeId,
-    ty: TypeId,
-) Stop!?ValueId {
-    if cx.tree().node(node) is .Const(c) { return Ok(Some(c.value)) }
-    if frozen_slice(cx, node)? is Some(slice) { return Ok(Some(slice)) }
-    let loaded_place = match cx.tree().node(node) {
-        .Load(load) => not (cx.tree().node(load.place) is .Local(_)),
-        _ => false,
-    }
-    let runnable = cx.tree().node(node) is .Call(_) or
-        cx.tree().node(node) is .Aggregate(_) or
-        cx.tree().node(node) is .Block(_) or
-        cx.tree().node(node) is .Convert(_) or
-        cx.tree().node(node) is .Borrow(_) or
-        cx.tree().node(node) is .Len(_) or
-        cx.tree().node(node) is .Field(_) or
-        loaded_place or
-        cx.tree().node(node) is .If(_) or
-        cx.tree().node(node) is .Match(_) or
-        cx.tree().node(node) is .Binary(_) or
-        cx.tree().node(node) is .Unary(_)
-    if runnable and not cx.mode().is_template() {
-        let found = run_region(cx, arg, arg, Expect.init(ty, Why.rule(.Arg)), subject_of(cx, arg))?
-        return Ok(if found is Some(done) { Some(done.value) } else { None })
-    }
-    report_not_comptime(cx, arg)?
-    Ok(None)
-}
-
-// The slice value of `node` when it is a frozen array's reference widened to a slice (a string
-// literal given for a `[]u8` parameter); `None` for any other node.
-pub fn frozen_slice(cx: &Cx, node: NodeId) Stop!?ValueId {
-    let .Convert(convert) = cx.tree().node(node) else { return Ok(None) }
-    if convert.conv != .Cast(.ArrayToSlice) { return Ok(None) }
-    let .Const(inner) = cx.tree().node(convert.operand) else { return Ok(None) }
-    let pool = cx.pool()
-    let .Pointer(pointer) = pool.value_key(inner.value) else { return Ok(None) }
-    let .Ref(reference) = pool.type_key(pointer.ty) else { return Ok(None) }
-    let .Array(array) = pool.type_key(reference.to) else { return Ok(None) }
-    let host = cx.host()
-    let slice_ty = pool.slice_of(array.of, false)?
-    Ok(Some(host.pool.intern_value(cx.ctx(), host.decls, .Slice(SliceValue {
-                ty: slice_ty,
-                base: pointer.base,
-                offset: pointer.offset,
-                len: array.len
-            }))?))
-}
-
-// C0003: a compile-time parameter was given a run-time value.
-pub fn report_not_comptime(@noescape cx: &mut Cx, arg: Node) Stop!void {
-    let alloc = cx.scratch()
-    let shown = source_text(cx, alloc, arg)
-    let report = Report {
-        code: .NotComptimeEvaluable,
-        at: cx.pos(arg),
-        label: "not known at compile time",
-        message: formatted_message(
-            alloc,
-            fmt("`{}` is a run-time value; it is not known at compile time", shown)
-        ),
-        help: Some(
-            "compile-time code can use constants, comptime parameters and its own locals; pass the value as an argument at run time instead",
-        ),
-    }
-    report.send(cx)
-    Ok()
 }
 
 // The default of compile-time parameter `i`; `None` when it has none (the count was checked).
@@ -1392,6 +1315,7 @@ fn self_of_default(
 
 // The call of the instance `plan` names, its arguments checked against the instance's signature.
 fn call_instance(@noescape cx: &mut Cx, site: &Site, plan: &Planned, want: Expect) Stop!NodeId {
+    if not bounds_met(cx, site, plan)? { return cx.error_node(site.at) }
     let host = cx.host()
     if not host.pending.may_instantiate(cx.item()) {
         cx.report(instantiation_too_deep(cx.scratch(), cx.pos(site.at)))
@@ -1478,4 +1402,39 @@ fn instance_target(
         return Ok(None)
     }
     Ok(Some((ty, resolved)))
+}
+
+// T0001 for each closure bound whose argument's type is not exactly the bound's (3.3), before an
+// instance is made; true when every bound is met.  `plan.values` holds one value for each
+// compile-time parameter, after the enclosing type functions' ones.
+fn bounds_met(@noescape cx: &mut Cx, site: &Site, plan: &Planned) Stop!bool {
+    var value_at = plan.enclosing
+    var met = true
+    for (i, kind) in site.kinds.enumerate() {
+        if kind is .Runtime { continue }
+        value_at += 1
+        if not is_bound_param(cx, site, i)? { continue }
+        let Some(value) = plan.values.get(value_at - 1) else { return Ok(met) }
+        let .Type(given) = cx.pool().value_key(*value) else { continue }
+        let Some(param) = site.params.get(i) else { continue }
+        let earlier = plan.values.as_slice().slice(0, value_at - 1) ?? &[]
+        let bound = param.ty ?? comptime_param_type(cx.db(), site.decl, earlier, i + site.skip)?
+        if given == ERROR or bound == ERROR { continue }
+        let at = bound_argument(cx, site, plan, i)? ?? site.at
+        if not check_bound(cx, at, param.name, given, bound)? { met = false }
+    }
+    Ok(met)
+}
+
+// The written argument of the run-time parameter that the closure bound `bound` types.
+fn bound_argument(@noescape cx: &mut Cx, site: &Site, plan: &Planned, bound: usize) Stop!?Node {
+    var runtime: usize = 0
+    for (j, kind) in site.kinds.enumerate() {
+        if not (kind is .Runtime) { continue }
+        if closure_bound_of(cx.db(), site.decl, j + site.skip)? == Some(bound + site.skip) {
+            return Ok(if plan.runtime.get(runtime) is Some(arg) { Some(*arg) } else { None })
+        }
+        runtime += 1
+    }
+    Ok(None)
 }
