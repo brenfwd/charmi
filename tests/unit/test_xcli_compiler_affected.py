@@ -155,7 +155,7 @@ class RunTest(unittest.TestCase):
         files = [f"compiler/src/m{i}.charmi" for i in range(affected.PER_FILE_MAX + 1)]
         argv, no_cache = self.run_affected(files)
         self.assertEqual(argv[:3], [xcompiler.BINARY, "test", "-L"])
-        self.assertEqual(argv[3:5], ["--filter", "m0: "])
+        self.assertEqual(argv[3:5], ["--filter", "m0\t"])
         self.assertEqual(argv.count("--filter"), len(files))
         self.assertEqual(no_cache, "1")
 
@@ -164,7 +164,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual((argv, no_cache), ([xcompiler.BINARY, "test", "-L"], "1"))
 
     def test_module_filter_names_the_module(self):
-        self.assertEqual(affected.module_filter("compiler/src/cli/lsp.charmi"), "cli.lsp: ")
+        self.assertEqual(affected.module_filter("compiler/src/cli/lsp.charmi"), "cli.lsp\t")
 
 
 class ParseTest(unittest.TestCase):

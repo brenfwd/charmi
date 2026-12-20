@@ -156,8 +156,9 @@ def changed_files(root: str, base: str) -> list[str]:
 
 
 def module_filter(test: str) -> str:
-    """The `charmi test --filter` text that matches exactly the tests of module file `test` (`MODULE: name`)."""
-    return os.path.relpath(test, SOURCE_DIR)[: -len(".charmi")].replace(os.sep, ".") + ": "
+    """The `charmi test --filter` text that matches exactly the tests of module file `test`: the start of their lines
+    in the test table, `MODULE<tab>NAME` (compiler/src/driver/test/run.charmi `selected`)."""
+    return os.path.relpath(test, SOURCE_DIR)[: -len(".charmi")].replace(os.sep, ".") + "\t"
 
 
 def report(selection: Selection, changed: list[str], total: int) -> list[str]:
