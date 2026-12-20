@@ -1,0 +1,172 @@
+// index.written: the name a build gives a source file in the program it makes.
+//
+// Exports, each imported by name (`import index.written.WrittenPaths`): `WrittenPaths`,
+// `write_path`, `std_package`.
+//
+// A program's trap messages and debug information name the files it was compiled from.  So that
+// its bytes do not depend on where the checkout is (Go's `-trimpath` and rustc's
+// `--remap-path-prefix`, here the default; specification 10.3.3), a file is named below the home
+// of the package that holds it (`PackageInput.home`): a file of the root package relative to the
+// package root (`src/main.charmi`), one of the standard library as `std/diff.charmi`, one of a
+// dependency as `ID@VERSION/src/lib.charmi`.  The innermost home wins, so a path dependency inside
+// the package's directory names its files as the dependency's.  A file below no home (the
+// runtime's virtual `/charmi-runtime/..`, an `-I` root outside the package) keeps its path,
+// normalized.  Diagnostics do not come here: they name the files as the compiler read them.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import base.sym.Sym
+import index.graph.PackageInput
+import index.lookup.RootSpec
+import index.lookup.path_below
+import source.files.FileId
+import source.files.Files
+import source.loader.normalize
+import std.mem.AllocError
+import std.testing
+
+// What the program writes for the standard library's directory (`PackageInput.written_as`).
+const STD_WRITTEN_AS: []u8 = "std"
+
+/// The standard library's package: its `roots`, and its directory `dir` (normalized) as the home
+/// its files are written below, as `std/..`.
+pub fn std_package(roots: []RootSpec, dir: []u8) PackageInput {
+    PackageInput {
+        name: "std",
+        roots,
+        note: None,
+        dev_dependencies: &[],
+        home: Some(dir),
+        written_as: STD_WRITTEN_AS,
+    }
+}
+
+/// The name of each file of one build, made once per file.  Linear: freed with `deinit`.
+pub const WrittenPaths = linear struct {
+    packages: []PackageInput,
+    by_file: Map(FileId, Sym),
+
+    /// The names of the files of a build of `packages` (the caller's, outliving it).
+    pub fn init(alloc: Allocator, packages: []PackageInput) WrittenPaths {
+        WrittenPaths { packages, by_file: Map(FileId, Sym).init(alloc) }
+    }
+
+    /// Frees the table.
+    pub fn deinit(self: WrittenPaths) void {
+        let WrittenPaths { packages: _, by_file } = self
+        by_file.deinit()
+    }
+
+    /// The name of `file` of `files`, interned in the symbols of `ctx`.
+    pub fn file(self: &mut WrittenPaths, ctx: &Ctx, files: &Files, file: FileId) Stop!Sym {
+        if self.by_file.get(&file) is Some(known) { return Ok(*known) }
+        let named = self.path(ctx, files.path(file))?
+        _ = self.by_file.insert(file, named)?
+        Ok(named)
+    }
+
+    /// The name of the file at `path`, interned in the symbols of `ctx`.
+    pub fn path(self: &WrittenPaths, ctx: &Ctx, path: []u8) Stop!Sym {
+        defer var text = List(u8).init(ctx.alloc())
+        write_path(ctx.alloc(), self.packages, path, &mut text)?
+        Ok(ctx.symbols.intern(text.as_slice())?)
+    }
+}
+
+/// Appends to `out` the name `path` has in a program built from `packages`: its place below the
+/// innermost package home that holds it, after the package's `written_as`; else `path`
+/// normalized.
+pub fn write_path(
+    alloc: Allocator,
+    packages: []PackageInput,
+    path: []u8,
+    out: &mut List(u8),
+) AllocError!void {
+    let plain = normalize(alloc, path)?
+    defer plain.deinit()
+    let text = plain.as_slice()
+    var holder: ?(PackageInput, []u8) = None
+    for input in packages {
+        let Some(home) = input.home else { continue }
+        let Some(rest) = path_below(home, text) else { continue }
+        // The innermost home leaves the shortest rest.
+        if holder is Some((_, known)) and known.len <= rest.len { continue }
+        holder = Some((input, rest))
+    }
+    let Some((input, rest)) = holder else { return out.extend_from_slice(text) }
+    out.extend_from_slice(input.written_as)?
+    if input.written_as.len > 0 and rest.len > 0 { out.push(b'/')? }
+    out.extend_from_slice(rest)
+}
+
+// The root package at `/work/app`, the standard library at `/opt/std`, a dependency inside the
+// package's directory, and the runtime, which has no home.
+const SAMPLE: [4]PackageInput = [
+    PackageInput {
+        name: "app",
+        roots: &[],
+        note: None,
+        dev_dependencies: &[],
+        home: Some("/work/app"),
+    },
+    PackageInput {
+        name: "std",
+        roots: &[],
+        note: None,
+        dev_dependencies: &[],
+        home: Some("/opt/std"),
+        written_as: STD_WRITTEN_AS,
+    },
+    PackageInput {
+        name: "lib",
+        roots: &[],
+        note: None,
+        dev_dependencies: &[],
+        home: Some("/work/app/deps/lib"),
+        written_as: "org.example.lib@0.2.0",
+    },
+    PackageInput { name: "runtime", roots: &[], note: None, dev_dependencies: &[] },
+]
+
+// Expects each `(given, want)` of `cases` to be named `want` in a build of `packages`.
+fn expect_names(alloc: Allocator, packages: []PackageInput, cases: []([]u8, []u8)) !void {
+    for (given, want) in cases {
+        defer var out = List(u8).init(alloc)
+        write_path(alloc, packages, given, &mut out)?
+        testing.expect_eq([]u8, want, out.as_slice())?
+    }
+    Ok()
+}
+
+test "a file is named below the innermost package home that holds it" (alloc: Allocator) {
+    let cases = [
+        ("/work/app/src/main.charmi", "src/main.charmi"),
+        ("/work/app//src/./util/../main.charmi", "src/main.charmi"),
+        ("/opt/std/diff.charmi", "std/diff.charmi"),
+        ("/work/app/deps/lib/src/lib.charmi", "org.example.lib@0.2.0/src/lib.charmi"),
+        // Below no home: the path, normalized; a sibling with the home's name as a prefix too.
+        ("/charmi-runtime/start.charmi", "/charmi-runtime/start.charmi"),
+        ("/work/application/x.charmi", "/work/application/x.charmi"),
+        ("/work/other/../app2/x.charmi", "/work/app2/x.charmi"),
+    ]
+    expect_names(alloc, &SAMPLE, &cases)
+}
+
+test "the working directory as a home holds the relative paths that stay in it" (alloc: Allocator) {
+    let here = [
+        PackageInput {
+            name: "prog",
+            roots: &[],
+            note: None,
+            dev_dependencies: &[],
+            home: Some("."),
+        },
+    ]
+    let cases = [
+        ("./prog.charmi", "prog.charmi"),
+        ("sub/x.charmi", "sub/x.charmi"),
+        ("../lib/x.charmi", "../lib/x.charmi"),
+        ("/abs/x.charmi", "/abs/x.charmi"),
+    ]
+    expect_names(alloc, &here, &cases)
+}
