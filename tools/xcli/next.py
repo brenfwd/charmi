@@ -168,15 +168,6 @@ def build_binary(argv: list[str], env: dict[str, str]) -> subprocess.CompletedPr
     command = [*stage0.build_argv(compiler, BINARY), *argv]
     job = subprocess.run(command, cwd=PACKAGE, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          check=False)
-    if compiler.kind == stage0.CHARMI and failed(job) and not env.get("CHARMI_NO_CACHE"):
-        # The pinned stage 0 (7fd9b834cb95) validates a check that holds a closure through the instance the closure
-        # was handed to, which asks for that check again: a false T0002 ("the instance of `f` depends on itself")
-        # on a build from its saved query table.  charmc2 has the fix (sema/ctx/cx.charmi `define_nominal`,
-        # driver/build/warm_edits_test.charmi "closure-owner-untouched"); drop this retry when stage 0 is re-pinned
-        # to a build with it.
-        print("x next: stage 0 failed with its saved query table; building again without its cache", file=sys.stderr)
-        job = subprocess.run(command, cwd=PACKAGE, env={**env, "CHARMI_NO_CACHE": "1"}, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, check=False)
     return job
 
 

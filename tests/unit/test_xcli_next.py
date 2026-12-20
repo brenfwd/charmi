@@ -88,10 +88,6 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(after_a_compile_error, ["start test", "start bench", "end test", "end bench"])
 
 
-# What the pinned stage 0 reports from a saved query table (the false cycle of a check and its closure's instance).
-FALSE_CYCLE = "error[T0002]: the instance of `lend_from` depends on itself\n"
-
-
 def build_runs(*results: tuple[str, int]) -> tuple[int, str, str, list]:
     """Runs cmd_build with stage 0 replaced, its runs giving `results` (output, exit status) in turn; returns (status,
     stdout, stderr, the environment of each run)."""
@@ -112,9 +108,8 @@ def build_runs(*results: tuple[str, int]) -> tuple[int, str, str, list]:
 
 
 def build_with(output: str, returncode: int) -> tuple[int, str, str]:
-    """Runs cmd_build with stage 0 giving `output` and `returncode`, with its cache and without (a failed build is
-    run again without it); returns (status, stdout, stderr)."""
-    status, out, err, _ = build_runs((output, returncode), (output, returncode))
+    """Runs cmd_build with one stage 0 run that gives `output` and `returncode`; returns (status, stdout, stderr)."""
+    status, out, err, _ = build_runs((output, returncode))
     return status, out, err
 
 
@@ -178,26 +173,9 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(status, 3)
         self.assertIn("FAILED (exit 3)", err)
 
-    def test_a_good_build_runs_stage0_once(self):
-        _, _, _, envs = build_runs(("", 0))
+    def test_a_failed_build_runs_stage0_once(self):
+        _, _, _, envs = build_runs((BORROW_ERROR, 1))
         self.assertEqual(len(envs), 1)
-
-    def test_a_build_that_fails_on_the_saved_table_is_built_again_without_the_cache(self):
-        died = "charmc: internal error (internal compiler error): body\n"
-        for output, returncode in ((died, 101), (FALSE_CYCLE, 1), (FALSE_CYCLE, 0)):
-            status, out, err, envs = build_runs((output, returncode), ("", 0))
-            self.assertEqual(status, 0)
-            self.assertIn("x next build: ok", out)
-            self.assertIn("building again without its cache", err)
-            self.assertEqual([env.get("CHARMI_NO_CACHE") for env in envs], [None, "1"])
-
-    def test_a_failure_without_the_cache_fails_the_build(self):
-        status, out, err, envs = build_runs((FALSE_CYCLE, 1), (BORROW_ERROR, 1))
-        self.assertEqual(status, 1)
-        self.assertEqual(len(envs), 2)
-        self.assertIn(BORROW_ERROR, out)
-        self.assertNotIn(FALSE_CYCLE, out)
-        self.assertIn("FAILED (exit 1)", err)
 
 
 class FmtCompilerTest(unittest.TestCase):
