@@ -44,10 +44,10 @@ BESIDE = (
 )
 # After the self-build, whose binary it runs (next_smoke): the binary as a user runs it, from outside the repository.
 SMOKE = ("smoke", ["./x", "next", "smoke"])
-# The whole package's tests compiled and run by the merged charmc2 itself (build/next/charmc from `prepare`), uncached.
-# Off until that run is green on rewrite (lane SELF1: ~/w19/self1-findings.md); turning it on is this one line.
+# The whole package's tests compiled and run by the merged charmc2 itself (build/next/charmc from `prepare`), uncached:
+# the compiler checks, builds and runs its own tests, with no other compiler involved.
 SELFTEST = ("selftest", ["./x", "next", "test", "--own"])
-SELFTEST_ON = False
+SELFTEST_ON = True
 AFTER = (SMOKE, SELFTEST) if SELFTEST_ON else (SMOKE,)
 # The stages that run tests: exit 0 without a `test result:` line is a crash, never a pass.
 TEST_STAGES = ("test", "selftest")
