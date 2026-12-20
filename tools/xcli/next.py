@@ -18,7 +18,7 @@ import shlex
 import subprocess
 import sys
 
-from xcli.build import find_fast_charmc, llvm_link_words
+from xcli.build import find_fast_charmc, llvm_link_words, llvm_lld_words
 from xcli import next_affected, next_gate, next_land, next_reasons, next_smoke, stage0
 from xcli.common import ROOT
 
@@ -34,7 +34,7 @@ SOURCE_CHECKS = ("clones.py", "magic_numbers.py")  # under tools/, given the sou
 CORPUS_DIR = os.path.join(ROOT, "build", "corpus")
 REASONS = os.path.join(OUT_DIR, "corpus.jsonl")  # one JSON reason per case that did not pass (next_reasons)
 LAST_LOG = os.path.join(CORPUS_DIR, "last.log")  # one `verdict<TAB>case` line per case of the last run
-USAGE = ("usage: ./x next check | build | test [DIR...] | test --affected [REV] [--dry-run] | corpus [-k PATTERN]... [-j N] [--diff OLDLOG] | corpus --reasons [-n TOP] | lint | "
+USAGE = ("usage: ./x next check [--own] | build | test [--own] [DIR...] | test --affected [REV] [--dry-run] | corpus [-k PATTERN]... [-j N] [--diff OLDLOG] | corpus --reasons [-n TOP] | lint | "
          "fmt [--write] | gate [--push] | selfhost [--backend native|llvm] | selfbuild [--prepare] | smoke | land BOOKMARK... [--dry-run] [--workspace DIR]")
 
 ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
@@ -56,6 +56,40 @@ def run(argv: list[str], cwd: str = ROOT, env: dict[str, str] | None = None) -> 
     return subprocess.run(argv, cwd=cwd, env=env or own_std_env(), check=False).returncode
 
 
+OWN = "--own"
+OWN_UNBUILT = "x next: build/next/charmc could not be built (run `./x next build`)"
+
+
+def split_test_words(argv: list[str]) -> tuple[list[str], list[str]]:
+    """The options of a `test` command line (`--no-run`, `--filter TEXT`, ...) and its directories."""
+    flags, dirs = [], []
+    words = iter(argv)
+    for word in words:
+        if word == "--filter":
+            flags += [word, next(words, "")]
+        elif word.startswith("-"):
+            flags.append(word)
+        else:
+            dirs.append(word)
+    return flags, dirs
+
+
+def own_test(argv: list[str]) -> int:
+    """`test --own [--no-run] [DIR...]`: this tree's compiler (build/next/charmc, made current first) runs the
+    package's tests, as `whole_package_test` and `test DIR...` run them with the installed compiler.  It reads this
+    checkout's std, skips the cache and links LLVM by handing each `--link-arg` to ld.lld (`llvm_lld_words`)."""
+    if not current_binary():
+        print(OWN_UNBUILT, file=sys.stderr)
+        return 1
+    flags, dirs = split_test_words(argv)
+    files = [f for d in dirs for f in test_files(source_dir(d))]
+    if dirs and not files:
+        print("0 tests (no `test` block in " + ", ".join(dirs) + ")")
+        return 0
+    env = {**own_std_env(), "CHARMI_NO_CACHE": "1"}
+    return run([BINARY, "test", *llvm_lld_words(), *flags, *files], cwd=PACKAGE, env=env)
+
+
 def cmd_check(argv: list[str]) -> int:
     """Every module of the package, its `test` blocks included, through the front end and the CIR checks.
 
@@ -63,7 +97,11 @@ def cmd_check(argv: list[str]) -> int:
     before the CIR checks (linearity, borrows).  A test build of the whole package checks every module, and its
     calls through `dyn` views see every implementation the package has; `--no-run` stops before running.
     A test build of one file checks only that file's program, so it can miss errors the package shows.
-    `test` does not build `bench` blocks, so `bench --list` (which builds them without running) runs beside it."""
+    `test` does not build `bench` blocks, so `bench --list` (which builds them without running) runs beside it.
+    `--own`: this tree's compiler builds the test executable of the whole package and runs nothing (`test --own
+    --no-run`); it has no `bench` command yet, so the bench blocks are left to the installed compiler."""
+    if argv[:1] == [OWN]:
+        return own_test(["--no-run", *argv[1:]])
     charmc = find_fast_charmc()
     llvm = llvm_link_words()
     steps = {
@@ -173,6 +211,8 @@ def whole_package_test(extra: list[str]) -> int:
 
 
 def cmd_test(argv: list[str]) -> int:
+    if argv[:1] == [OWN]:
+        return own_test(argv[1:])
     if argv and argv[0] == "--affected":
         base, dry_run = parse_affected(argv)
         files = affected_tests(base)

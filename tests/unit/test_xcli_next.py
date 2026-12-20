@@ -83,6 +83,49 @@ def build_with(output: str, returncode: int) -> tuple[int, str, str]:
     return status, out, err
 
 
+def own_run(argv: list[str], command: str = "test", built: bool = True) -> tuple[int, list, str]:
+    """Runs `./x next COMMAND --own ARGV` with the build and the compiler run replaced; returns (status, the argv and
+    env of each compiler run, stderr)."""
+    runs = []
+    err = io.StringIO()
+    with mock.patch.object(xnext, "current_binary", return_value=built), \
+            mock.patch.object(xnext, "llvm_lld_words", return_value=["--link-arg=libLLVM.a"]), \
+            mock.patch.object(xnext, "test_files", side_effect=lambda d: [d + "/a_test.charmi"]), \
+            mock.patch.object(xnext, "source_dir", side_effect=lambda d: "charmc2/src/" + d), \
+            mock.patch.object(xnext, "run", side_effect=lambda a, cwd, env: runs.append((a, cwd, env)) or 0), \
+            contextlib.redirect_stderr(err):
+        status = xnext.COMMANDS[command](["--own", *argv])
+    return status, runs, err.getvalue()
+
+
+class OwnCompilerTest(unittest.TestCase):
+    """`./x next test --own` and `check --own`: this tree's compiler runs the package's tests."""
+
+    def test_the_whole_package_is_tested_by_build_next_charmc_uncached(self):
+        status, runs, _ = own_run([])
+        self.assertEqual(status, 0)
+        [(argv, cwd, env)] = runs
+        self.assertEqual(argv, [xnext.BINARY, "test", "--link-arg=libLLVM.a"])
+        self.assertEqual(cwd, xnext.PACKAGE)
+        self.assertEqual(env["CHARMI_NO_CACHE"], "1")
+        self.assertEqual(env["CHARMI_STDLIB"], os.path.join(xnext.ROOT, "std"))
+
+    def test_directories_and_filters_pass_through(self):
+        _, runs, _ = own_run(["--filter", "cir", "jobs"])
+        [(argv, _, _)] = runs
+        self.assertEqual(argv[3:], ["--filter", "cir", "charmc2/src/jobs/a_test.charmi"])
+
+    def test_check_own_builds_the_tests_and_runs_none(self):
+        _, runs, _ = own_run([], command="check")
+        [(argv, _, _)] = runs
+        self.assertEqual(argv[:4], [xnext.BINARY, "test", "--link-arg=libLLVM.a", "--no-run"])
+
+    def test_a_compiler_that_cannot_be_built_fails_before_any_run(self):
+        status, runs, err = own_run([], built=False)
+        self.assertEqual((status, runs), (1, []))
+        self.assertIn("could not be built", err)
+
+
 class BuildTest(unittest.TestCase):
     def test_a_good_build_says_so(self):
         status, out, _ = build_with("", 0)
