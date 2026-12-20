@@ -12,6 +12,7 @@ reason of every case that did not pass (next_reasons); `corpus --reasons [-n TOP
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import shlex
@@ -22,7 +23,6 @@ from xcli.build import find_fast_charmc, llvm_link_words, llvm_lld_words
 from xcli import next_affected, next_gate, next_land, next_reasons, next_smoke, stage0
 from xcli.common import ROOT
 
-STAGE0_INTERNAL_ERROR = 101  # charmc2's exit status for an internal compiler error
 PACKAGE = os.path.join(ROOT, "charmc2")
 SOURCES = os.path.join(PACKAGE, "src")
 OUT_DIR = os.path.join(ROOT, "build", "next")
@@ -38,6 +38,9 @@ USAGE = ("usage: ./x next check [--own] | build | test [--own] [DIR...] | test -
          "fmt [--write] | gate [--push] | selfhost [--backend native|llvm] | selfbuild [--prepare] | smoke | land BOOKMARK... [--dry-run] [--workspace DIR]")
 
 ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
+STEP_ERROR_LINE = re.compile(r"^error\[K\d+\]: ", re.MULTILINE)  # the manifest and its build steps
+# The state (`std_copy_state`) for which a build here last made target/embedded-std.
+STD_COPY_RECORD = os.path.join(PACKAGE, "target", "embedded-std.checked")
 TEST_BLOCK = re.compile(r'^\s*test\s+"', re.MULTILINE)
 CASE_LINE = re.compile(r"^(PASS|FAIL|TEST BUG|SKIP)\s+(\S.*)$")
 UNSUPPORTED = re.compile(r"^\s*charmc: not implemented:", re.MULTILINE)
@@ -108,18 +111,51 @@ def cmd_check(argv: list[str]) -> int:
         "test": [charmc, "test", "--no-run", *llvm, *argv],
         "bench": [charmc, "bench", "--list", *llvm, *argv],
     }
-    jobs = {name: subprocess.Popen(step, cwd=PACKAGE, env=own_std_env(), stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, text=True) for name, step in steps.items()}
     status = 0
-    for name, job in jobs.items():  # the builds run side by side; their output is printed one after the other
-        out, _ = job.communicate()
+    for name, (out, returncode) in check_steps(steps, own_std_env()).items():
         sys.stdout.write(out)
         # an error line fails the step even when the compiler exits 0 for it
-        step_status = job.returncode or (1 if ERROR_LINE.search(out) else 0)
+        step_status = returncode or (1 if ERROR_LINE.search(out) else 0)
         if step_status:
-            print(f"x next check: the {name} step failed (exit {job.returncode})", file=sys.stderr)
+            print(f"x next check: the {name} step failed (exit {returncode})", file=sys.stderr)
         status = status or step_status
     return status
+
+
+def std_copy_state(env: dict[str, str]) -> str:
+    """What decides whether a build runs charmc2/charmi.toml's `[[build.step]]` (the copy of std/) again."""
+    with open(os.path.join(PACKAGE, "charmi.toml"), "rb") as f:
+        return f"{env.get('CHARMC2_STD_STAMP', '')} {hashlib.sha256(f.read()).hexdigest()}\n"
+
+
+def check_steps(steps: dict[str, list[str]], env: dict[str, str]) -> dict[str, tuple[str, int]]:
+    """Runs the builds of `x next check`; returns each one's (output, exit status).
+
+    They run side by side when a build here has already made the build step's copy of this std: none runs the step
+    then.  Otherwise they run one after the other: two builds that both run the step copy into one directory at
+    once, and `cp` fails (K0206)."""
+    state = std_copy_state(env)
+    beside = os.path.isfile(STD_COPY_RECORD) and open(STD_COPY_RECORD, encoding="utf-8").read() == state
+    jobs, outputs = {}, {}
+    for name, step in steps.items():
+        jobs[name] = subprocess.Popen(step, cwd=PACKAGE, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True)
+        if not beside:
+            outputs[name], _ = jobs[name].communicate()
+    for name, job in jobs.items():
+        if name not in outputs:
+            outputs[name], _ = job.communicate()
+    # A build that reports no manifest or build-step error (K....) got past the step.
+    if not beside and not any(STEP_ERROR_LINE.search(out) for out in outputs.values()):
+        os.makedirs(os.path.dirname(STD_COPY_RECORD), exist_ok=True)
+        with open(STD_COPY_RECORD, "w", encoding="utf-8") as f:
+            f.write(state)
+    return {name: (outputs[name], job.returncode) for name, job in jobs.items()}
+
+
+def failed(job: subprocess.CompletedProcess[str]) -> bool:
+    """Whether a build of the compiler failed: its status, or an error line in what it printed."""
+    return bool(job.returncode or ERROR_LINE.search(job.stdout))
 
 
 def build_binary(argv: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -132,12 +168,14 @@ def build_binary(argv: list[str], env: dict[str, str]) -> subprocess.CompletedPr
     command = [*stage0.build_argv(compiler, BINARY), *argv]
     job = subprocess.run(command, cwd=PACKAGE, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          check=False)
-    if compiler.kind == stage0.CHARMI and job.returncode == STAGE0_INTERNAL_ERROR and not env.get("CHARMI_NO_CACHE"):
-        # The pinned stage 0 trusts a saved query table that another tree left in the shared cache: a computation
-        # that reads a type's annotations or a type function's members stays green when they changed, and its
-        # recomputation then dies (`internal error ...: body`).  charmc2 reads them since the fix in
-        # sema/decl/written.charmi `Written.of_type`; drop this retry when stage 0 is re-pinned to a build with it.
-        print("x next: stage 0 died on its saved query table; building again without its cache", file=sys.stderr)
+    if compiler.kind == stage0.CHARMI and failed(job) and not env.get("CHARMI_NO_CACHE"):
+        # The pinned stage 0 trusts a saved query table that an earlier tree left in the shared cache: a computation
+        # that reads a type's annotations, a type function's members or a closure's shape stays green when they
+        # changed, so it dies (`internal error ...: body`) or reports a method or a type the edit made right (N0004,
+        # T0001).  charmc2 has the fixes (sema/decl/written.charmi `Written.of_type`, sema/decl/typedecl.charmi
+        # `closure_decl`; driver/build/warm_edits_test.charmi); drop this retry when stage 0 is re-pinned to a build
+        # with them.
+        print("x next: stage 0 failed with its saved query table; building again without its cache", file=sys.stderr)
         job = subprocess.run(command, cwd=PACKAGE, env={**env, "CHARMI_NO_CACHE": "1"}, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True, check=False)
     return job
@@ -260,7 +298,7 @@ def current_binary() -> bool:
         return True
     env = {k: v for k, v in own_std_env().items() if k != "CHARMI_NO_CACHE"}
     job = build_binary([], env)
-    return not (job.returncode or ERROR_LINE.search(job.stdout)) and os.path.exists(BINARY)
+    return not failed(job) and os.path.exists(BINARY)
 
 
 def fmt_compiler() -> str:

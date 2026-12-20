@@ -1,0 +1,140 @@
+// driver.build.warm_edits_test: a compile after an edit, from the table and entries the compile
+// before it left, gives what a compile without the cache gives: the same status, the same
+// diagnostics and, for `build`, the same executable (spec 8.7).  Each edit changes one input that
+// a cached result could be keyed or validated without: a type's shape, a generic argument, a
+// closure's parameter types, the types it captures, its body, a generic type's members, an
+// import.
+
+import driver.build.build.Task
+import driver.build.build.execute_observed
+import driver.build.build_kit_test.write_file_at as write_in
+import driver.build.caching.Observed
+import driver.build.caching_test.same_text
+import driver.build.toolchain.find_libc
+import std.fs.TempDir
+import std.testing
+
+// A program before and after one edit.
+const Edit = struct {
+    name: []u8,
+    before: []u8,
+    after: []u8,
+}
+
+// `List(T).sort_with` with a closure that captures a local: the element type goes from a tuple to
+// a struct, so the closure's parameter types change while its text and position do not.
+const CLOSURE_TUPLE: []u8 =
+    "import std.heap\n\nfn less(arena: &List(u8), a: &(u32, u32), b: &(u32, u32)) bool {\n    a.0 < b.0 and arena.len() == 0\n}\n\npub fn main() void {\n    var entries = List((u32, u32)).init(heap.page())\n    let steps = List(u8).init(heap.page())\n    entries.push((3, 0)).ok()\n    let arena = &steps\n    entries.sort_with(fn |arena| (a, b) { less(arena, a, b) }).ok()\n    entries.deinit()\n    steps.deinit()\n}\n"
+const CLOSURE_STRUCT: []u8 =
+    "import std.heap\n\nconst Key = struct {\n    local: u32,\n    first: u32,\n}\n\nfn less(arena: &List(u8), a: &Key, b: &Key) bool {\n    a.local < b.local and arena.len() == 0\n}\n\npub fn main() void {\n    var entries = List(Key).init(heap.page())\n    let steps = List(u8).init(heap.page())\n    entries.push(Key { local: 3, first: 0 }).ok()\n    let arena = &steps\n    entries.sort_with(fn |arena| (a, b) { less(arena, a, b) }).ok()\n    entries.deinit()\n    steps.deinit()\n}\n"
+
+// A closure passed to a generic function: the type of what it captures changes, its `fn` type
+// does not.
+const CAPTURE_U8: []u8 =
+    "fn apply(comptime F: fn(u32) u32, f: F, x: u32) u32 { f(x) }\n\npub fn main() i32 {\n    let step: u8 = 7\n    let r = apply(fn |step| (x) { x + step as u32 }, 1)\n    if r > 7 { 1 } else { 0 }\n}\n"
+const CAPTURE_U16: []u8 =
+    "fn apply(comptime F: fn(u32) u32, f: F, x: u32) u32 { f(x) }\n\npub fn main() i32 {\n    let step: u16 = 7\n    let r = apply(fn |step| (x) { x + step as u32 }, 1)\n    if r > 7 { 1 } else { 0 }\n}\n"
+// The same closure with another body.
+const CLOSURE_BODY_EDITED: []u8 =
+    "fn apply(comptime F: fn(u32) u32, f: F, x: u32) u32 { f(x) }\n\npub fn main() i32 {\n    let step: u8 = 7\n    let r = apply(fn |step| (x) { x * step as u32 }, 1)\n    if r > 7 { 1 } else { 0 }\n}\n"
+
+// A generic function instantiated with another argument.
+const GENERIC_U8: []u8 =
+    "fn twice(comptime T: type, x: T) T { x + x }\n\npub fn main() i32 {\n    if twice(u8, 5) == 10 { 1 } else { 0 }\n}\n"
+const GENERIC_U16: []u8 =
+    "fn twice(comptime T: type, x: T) T { x + x }\n\npub fn main() i32 {\n    if twice(u16, 5) == 10 { 1 } else { 0 }\n}\n"
+
+// A struct whose field changes type under functions whose text does not change.
+const SHAPE_U32: []u8 =
+    "const P = struct {\n    x: u32,\n}\n\nfn big(p: &P) bool { p.x > 3 }\n\npub fn main() i32 {\n    let p = P { x: 4 }\n    if big(&p) { 1 } else { 0 }\n}\n"
+const SHAPE_U64: []u8 =
+    "const P = struct {\n    x: u64,\n}\n\nfn big(p: &P) bool { p.x > 3 }\n\npub fn main() i32 {\n    let p = P { x: 4 }\n    if big(&p) { 1 } else { 0 }\n}\n"
+
+// A module imported, then replaced by another.
+const IMPORT_MEM: []u8 =
+    "import std.mem\n\npub fn main() i32 {\n    if mem.eql(u8, \"a\", \"a\") { 1 } else { 0 }\n}\n"
+const IMPORT_ASCII: []u8 =
+    "import std.ascii\n\npub fn main() i32 {\n    if ascii.is_digit(b'1') { 1 } else { 0 }\n}\n"
+
+// Nested closures handed to `thread.scope` and `spawn`: the program is replaced by another whose
+// closures have the same names (`main.closure#0.closure#0`) and other captures.
+const NESTED_ATOMIC: []u8 =
+    "import std.sync.Atomic\nimport std.thread\n\npub fn main(env: &Env) !void {\n    let data = [1u32, 2, 3, 4]\n    let total = Atomic(u64).init(0)\n    thread.scope(env.allocator(), fn |&data, &total| (g) {\n        let part = data.slice(0, 2) ?? return\n        g.spawn(fn |part, &total| () {\n            var sum: u64 = 0\n            for x in part { sum += x as u64 }\n            _ = total.fetch_add(sum, .Relaxed)\n        })\n    })\n    env.stdout().println(\"{}\", total.into_inner())?\n}\n"
+const NESTED_MUTEX: []u8 =
+    "import std.sync.Mutex\nimport std.thread\n\npub fn main(env: &Env) !void {\n    let hits = Mutex(u32).init(0)\n    thread.scope(env.allocator(), fn |&hits| (g) {\n        g.spawn(fn |&hits| () { hits.with(fn (n) { *n += 1 }) })\n    })\n    env.stdout().println(\"{}\", hits.into_inner())?\n}\n"
+
+// A generic struct gains a method that an old method and `main` call: the members of an
+// instance kept from the compile before do not have it.
+const GENERIC_STRUCT: []u8 =
+    "const Env = interface {\n    fn weight(self: &Self) u32\n}\n\nfn Holds(comptime E: Env) type {\n    struct {\n        env: E,\n        total: u32,\n\n        fn add(self: &mut Self) void { self.total += self.env.weight() }\n    }\n}\n\nconst One = struct {\n    fn weight(self: &One) u32 { 1 }\n}\n\npub fn main() i32 {\n    var h = Holds(One) { env: One {}, total: 0 }\n    h.add()\n    if h.total == 1 { 1 } else { 0 }\n}\n"
+const GENERIC_STRUCT_METHOD: []u8 =
+    "const Env = interface {\n    fn weight(self: &Self) u32\n}\n\nfn Holds(comptime E: Env) type {\n    struct {\n        env: E,\n        total: u32,\n\n        fn add(self: &mut Self) void { self.total += self.env.weight() + self.doubled() }\n\n        fn doubled(self: &Self) u32 { self.total * 2 }\n    }\n}\n\nconst One = struct {\n    fn weight(self: &One) u32 { 1 }\n}\n\npub fn main() i32 {\n    var h = Holds(One) { env: One {}, total: 0 }\n    h.add()\n    if h.doubled() == 2 { 1 } else { 0 }\n}\n"
+
+const EDITS: [_]Edit = [
+    Edit { name: "closure-params", before: CLOSURE_TUPLE, after: CLOSURE_STRUCT },
+    Edit { name: "closure-params-back", before: CLOSURE_STRUCT, after: CLOSURE_TUPLE },
+    Edit { name: "closure-captures", before: CAPTURE_U8, after: CAPTURE_U16 },
+    Edit { name: "nested-closures", before: NESTED_ATOMIC, after: NESTED_MUTEX },
+    Edit { name: "closure-body", before: CAPTURE_U8, after: CLOSURE_BODY_EDITED },
+    Edit { name: "generic-argument", before: GENERIC_U8, after: GENERIC_U16 },
+    Edit { name: "generic-method", before: GENERIC_STRUCT, after: GENERIC_STRUCT_METHOD },
+    Edit { name: "type-shape", before: SHAPE_U32, after: SHAPE_U64 },
+    Edit { name: "import", before: IMPORT_MEM, after: IMPORT_ASCII },
+]
+
+// One command on `file`: `check` when `out` is `None`, else `build` into it; with the cache in
+// `cache`, or none when that is `None`.  Its status.
+fn run(env: &Env, file: []u8, out: ?[]u8, cache: ?[]u8, seen: &mut Observed) u8 {
+    let task = Task {
+        mode: if out is Some(_) { .Build } else { .Check },
+        file,
+        output: out,
+        args: &[],
+        cache_dir: cache,
+        no_cache: Some(cache is None),
+    }
+    execute_observed(env, &task, seen)
+}
+
+// Runs `edit.before` then `edit.after` on one cache directory, and `edit.after` with no cache: the
+// last two agree.  With `build`, their executables are the same bytes.
+fn expect_warm_is_cold(env: &Env, dir: &TempDir, edit: &Edit, build: bool) !void {
+    let alloc = env.allocator()
+    defer let cache = dir.join(alloc, edit.name)?
+    defer let warm_exe = dir.join(alloc, "warm")?
+    defer let cold_exe = dir.join(alloc, "cold")?
+    let warm_out: ?[]u8 = if build { Some(warm_exe.as_slice()) } else { None }
+    let cold_out: ?[]u8 = if build { Some(cold_exe.as_slice()) } else { None }
+    defer let file = write_in(env, dir, "edited.charmi", edit.before)?
+    var first = Observed.init()
+    let first_status = run(env, file.as_slice(), warm_out, Some(cache.as_slice()), &mut first)
+    testing.expect_msg(first_status == 0, edit.name)?
+    env.fs().write_file(file.as_slice(), edit.after)?
+    var warm = Observed.init()
+    var cold = Observed.init()
+    let warm_status = run(env, file.as_slice(), warm_out, Some(cache.as_slice()), &mut warm)
+    let cold_status = run(env, file.as_slice(), cold_out, None, &mut cold)
+    testing.expect_msg(warm.loaded, edit.name)?
+    testing.expect_msg(warm_status == cold_status and same_text(&warm, &cold), edit.name)?
+    if not build { return Ok() }
+    defer let warm_bytes = env.fs().read_file(alloc, warm_exe.as_slice())?
+    defer let cold_bytes = env.fs().read_file(alloc, cold_exe.as_slice())?
+    testing.expect_msg(warm_bytes.as_slice() == cold_bytes.as_slice(), edit.name)
+}
+
+test "a check after an edit, from a warm cache, is the check without one" (
+    env: &Env,
+    dir: TempDir,
+) {
+    for edit in EDITS { expect_warm_is_cold(env, &dir, &edit, false)? }
+}
+
+test "a build after an edit, from a warm cache, is the build without one" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let libc = find_libc(env, env.allocator())?
+        ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    libc.deinit()
+    for edit in EDITS { expect_warm_is_cold(env, &dir, &edit, true)? }
+}

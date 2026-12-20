@@ -80,6 +80,10 @@ compiler's own sources on 16 cores: elaboration under 1.5 s.
   are counted by the stage that owns them, as a function of the key.
 - Long-lived sessions reuse results by reference across revisions (immutable generations); a cold process
   reuses them through the saved table.  Both go through the same verification.
+- Verification trusts a result whose recorded reads are unchanged, so every input is a `get`.  A computation
+  that must read what no `get` records (a closure type reads the shape its owner's check, still running, has
+  made) calls `Db.read_untracked`: its record says `rerun`, and every later session computes it again, as it
+  does a member of a cycle.  `driver/build/warm_edits_test.charmi` holds one edit per input that was once missed.
 
 ## Decided with the typed tree and the query declarations (this wins over the text above)
 
