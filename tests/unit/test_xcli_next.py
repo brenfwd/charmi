@@ -58,20 +58,29 @@ class CheckTest(unittest.TestCase):
         self.assertIn("test step failed", err)
 
 
-def build_with(output: str, returncode: int) -> tuple[int, str, str]:
-    """Runs cmd_build with the compiler replaced; returns (status, stdout, stderr)."""
-    done = mock.Mock(stdout=output, returncode=returncode)
+def build_runs(*results: tuple[str, int]) -> tuple[int, str, str, list]:
+    """Runs cmd_build with stage 0 replaced, its runs giving `results` (output, exit status) in turn; returns (status,
+    stdout, stderr, the environment of each run)."""
+    jobs = iter([mock.Mock(stdout=output, returncode=returncode) for output, returncode in results])
     out, err = io.StringIO(), io.StringIO()
     compiler = xnext.stage0.Stage0("charmi", xnext.stage0.CHARMI, "a test")
     with mock.patch.object(xnext.stage0, "for_next", return_value=compiler), \
             mock.patch.object(xnext.stage0, "build_argv", return_value=["charmi", "build"]), \
             mock.patch.object(xnext.stage0, "embed_std"), \
             mock.patch.object(xnext.os, "makedirs"), \
-            mock.patch.object(xnext.subprocess, "run", return_value=done) as run, \
+            mock.patch.object(xnext.subprocess, "run", side_effect=lambda *_, **__: next(jobs)) as run, \
+            mock.patch.dict(xnext.os.environ, {}, clear=False), \
             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        xnext.os.environ.pop("CHARMI_NO_CACHE", None)
         status = xnext.cmd_build([])
-    assert run.call_args.args[0] == ["charmi", "build"], "stage 0's command builds build/next/charmc"
-    return status, out.getvalue(), err.getvalue()
+    assert all(call.args[0] == ["charmi", "build"] for call in run.call_args_list), "stage 0 builds build/next/charmc"
+    return status, out.getvalue(), err.getvalue(), [call.kwargs["env"] for call in run.call_args_list]
+
+
+def build_with(output: str, returncode: int) -> tuple[int, str, str]:
+    """Runs cmd_build with one stage 0 run that gives `output` and `returncode`; returns (status, stdout, stderr)."""
+    status, out, err, _ = build_runs((output, returncode))
+    return status, out, err
 
 
 class BuildTest(unittest.TestCase):
@@ -90,6 +99,21 @@ class BuildTest(unittest.TestCase):
         status, _, err = build_with("", 3)
         self.assertEqual(status, 3)
         self.assertIn("FAILED (exit 3)", err)
+
+    def test_a_stage0_internal_error_is_built_again_without_the_cache(self):
+        died = "charmc: internal error (internal compiler error): body\n"
+        status, out, err, envs = build_runs((died, xnext.STAGE0_INTERNAL_ERROR), ("", 0))
+        self.assertEqual(status, 0)
+        self.assertIn("x next build: ok", out)
+        self.assertIn("building again without its cache", err)
+        self.assertEqual([env.get("CHARMI_NO_CACHE") for env in envs], [None, "1"])
+
+    def test_an_internal_error_without_the_cache_fails_the_build(self):
+        died = "charmc: internal error (internal compiler error): body\n"
+        status, _, err, envs = build_runs((died, xnext.STAGE0_INTERNAL_ERROR), (died, xnext.STAGE0_INTERNAL_ERROR))
+        self.assertEqual(status, xnext.STAGE0_INTERNAL_ERROR)
+        self.assertEqual(len(envs), 2)
+        self.assertIn("FAILED (exit 101)", err)
 
 
 class FmtCompilerTest(unittest.TestCase):
