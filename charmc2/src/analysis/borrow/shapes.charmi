@@ -2,7 +2,7 @@
 //
 // Exports, each imported by name (`import analysis.borrow.shapes.Shapes`): `Shapes`, `Part`, `parts`, `fits`,
 // `Mark`, `holds_mark`, `counted_fits_own`, `owns_without_borrows`, `holes_match_own`,
-// `writable_behind`, `reaches_inline`, `fits_own`.
+// `writable_behind`, `reaches_inline`, `fits_own`, `fits_shared`.
 //
 // A type is seen as its parts (`parts`): what it holds by value, what its references, slices and
 // views point at, and its raw pointers.  A standard-library type marked `OWNS_POINTEE` (7.4)
@@ -125,19 +125,23 @@ pub const Mark = enum(u8) {
     InteriorMut,
 }
 
+// True when the nominal type `ty` itself carries `mark`.
+fn has_mark(ctx: &Ctx, types: &Types, ty: TypeId, mark: Mark) Stop!bool {
+    let marks = types.facts.marks(ctx, ty)?
+    Ok(
+        match mark {
+            .Counted => marks.counted,
+            .InteriorMut => marks.interior_mut,
+        },
+    )
+}
+
 /// True when some part of `ty` held by value is a nominal type with `mark`.
 pub fn holds_mark(ctx: &Ctx, types: &Types, alloc: Allocator, ty: TypeId, mark: Mark) Stop!bool {
     defer var walk = Walk.init(alloc)
     _ = walk.push(ty)?
     while walk.next() is Some(at) {
-        if types.key(at) is .Nominal(_) {
-            let marks = types.facts.marks(ctx, at)?
-            let found = match mark {
-                .Counted => marks.counted,
-                .InteriorMut => marks.interior_mut,
-            }
-            if found { return Ok(true) }
-        }
+        if types.key(at) is .Nominal(_) and has_mark(ctx, types, at, mark)? { return Ok(true) }
         defer var found = List(Part).init(alloc)
         parts(ctx, types, at, &mut found)?
         for part in found.as_slice() { if part is .Inline(inner) { _ = walk.push(inner)? } }
@@ -244,19 +248,7 @@ pub fn counted_fits_own(
     holder: TypeId,
     target: TypeId,
 ) Stop!bool {
-    defer var walk = Walk.init(alloc)
-    _ = walk.push(holder)?
-    while walk.next() is Some(at) {
-        if types.key(at) is .Nominal(_) and types.facts.marks(ctx, at)?.counted {
-            if holes_match_own(E, env, ctx, types, alloc, at, target)? { return Ok(true) }
-            continue
-        }
-        defer var found = List(Part).init(alloc)
-        parts(ctx, types, at, &mut found)?
-        for part in found.as_slice() { if part is .Inline(inner) { _ = walk.push(inner)? } }
-        if walk.exhausted() { return Ok(true) }
-    }
-    Ok(false)
+    marked_part_fits(E, env, ctx, types, alloc, holder, target, .Counted)
 }
 
 /// True when `ty` contains an `OWNS_POINTEE` owner and carries no borrows other than
@@ -287,21 +279,85 @@ pub fn owns_without_borrows(ctx: &Ctx, types: &Types, alloc: Allocator, ty: Type
 
 /// The type-based rule of 4.4 for a reference argument's own loans: true when a value of `holder`
 /// can hold a reference into the memory of a `target` (one of the types `target` holds inline).
-/// `fits` asks the same of what an argument refers to; a holder whose holes stand for every type
-/// (a byte pointer, a writable view) can hold anything.
+/// `fits` asks the same of what an argument refers to; a holder with a raw byte pointer can hold
+/// an address of anything (tests/reject/b0101_byte_ptr_owner_beside_field.charmi), and a `dyn`
+/// view only one of a type implementing its interface.
 pub fn fits_own(
+    comptime E: BorrowEnv,
+    env: &E,
     ctx: &Ctx,
     types: &Types,
     alloc: Allocator,
     holder: TypeId,
     target: TypeId,
 ) Stop!bool {
+    if holds_raw_bytes(ctx, types, alloc, holder)? { return Ok(true) }
+    holes_match_own(E, env, ctx, types, alloc, holder, target)
+}
+
+/// `fits_own` for a store through a shared reference to `holder`: only its parts that change
+/// through a shared reference (`INTERIOR_MUT`: a `Mutex`, a `Cell`) are written, so only their
+/// holes count (4.4).  The rest of `holder` is never written through a shared reference.
+pub fn fits_shared(
+    comptime E: BorrowEnv,
+    env: &E,
+    ctx: &Ctx,
+    types: &Types,
+    alloc: Allocator,
+    holder: TypeId,
+    target: TypeId,
+) Stop!bool {
+    marked_part_fits(E, env, ctx, types, alloc, holder, target, .InteriorMut)
+}
+
+// True when a part of `holder` with `mark`, reached by value, can hold a borrow of `target`
+// (`fits_own`; for `@counted` parts, `holes_match_own`, which a raw byte pointer does not widen).
+fn marked_part_fits(
+    comptime E: BorrowEnv,
+    env: &E,
+    ctx: &Ctx,
+    types: &Types,
+    alloc: Allocator,
+    holder: TypeId,
+    target: TypeId,
+    mark: Mark,
+) Stop!bool {
+    defer var walk = Walk.init(alloc)
+    _ = walk.push(holder)?
+    while walk.next() is Some(at) {
+        if types.key(at) is .Nominal(_) and has_mark(ctx, types, at, mark)? {
+            if part_fits(E, env, ctx, types, alloc, at, target, mark)? { return Ok(true) }
+            continue
+        }
+        defer var found = List(Part).init(alloc)
+        parts(ctx, types, at, &mut found)?
+        for part in found.as_slice() { if part is .Inline(inner) { _ = walk.push(inner)? } }
+        if walk.exhausted() { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// `marked_part_fits` at one part with the mark.
+fn part_fits(
+    comptime E: BorrowEnv,
+    env: &E,
+    ctx: &Ctx,
+    types: &Types,
+    alloc: Allocator,
+    part: TypeId,
+    target: TypeId,
+    mark: Mark,
+) Stop!bool {
+    if mark == .Counted { return holes_match_own(E, env, ctx, types, alloc, part, target) }
+    fits_own(E, env, ctx, types, alloc, part, target)
+}
+
+// True when `holder` holds, inline or behind an exclusive reference, a raw pointer to bytes that
+// is not a foreign object's handle: an address that may be of anything.
+fn holds_raw_bytes(ctx: &Ctx, types: &Types, alloc: Allocator, holder: TypeId) Stop!bool {
     defer var holes = Reached.init(alloc)
     holes_of(ctx, types, alloc, holder, &mut holes)?
-    if holes.any { return Ok(true) }
-    if holes.types.is_empty() { return Ok(false) }
-    defer var own = Reached.init(alloc)
-    own_in_holes(ctx, types, alloc, target, &holes, &mut own)
+    Ok(holes.raw_bytes)
 }
 
 /// The inline types of `target` into `own`; true when one of them is in `holes` or they stand for
@@ -460,11 +516,15 @@ fn inline_types(
 const Reached = linear struct {
     types: List(TypeId),
     any: bool,
+    /// A raw byte pointer that is not a foreign handle was reached: an address of anything.
+    raw_bytes: bool,
 
-    fn init(alloc: Allocator) Reached { Reached { types: List(TypeId).init(alloc), any: false } }
+    fn init(alloc: Allocator) Reached {
+        Reached { types: List(TypeId).init(alloc), any: false, raw_bytes: false }
+    }
 
     fn deinit(self: Reached) void {
-        let Reached { types, any: _ } = self
+        let Reached { types, any: _, raw_bytes: _ } = self
         types.deinit()
     }
 
@@ -497,6 +557,7 @@ fn record_fit_hole_part(
         .Raw(pointee) => {
             if is_foreign_handle(ctx, types, pointee)? { return Ok() }
             out.add(pointee)?
+            if pointee == U8 { out.raw_bytes = true }
             if pointee == U8 or pointee_is_unknown(ctx, types, pointee)? { out.any = true }
         },
     }
