@@ -204,7 +204,7 @@ class CliTests(unittest.TestCase):
                                       '\n'
                                       'test result: FAILED. 2 passed; 1 failed; 0 filtered out\n')
 
-    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing")
+    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing.py")
     def test_concurrent_runs_get_distinct_working_directories(self):
         """Two `charmi test` runs of one module in one directory (ci.sh runs the `-O0` and `-O2 -g` std
         variants so) give their test binaries each a fresh working directory and TMPDIR."""
@@ -228,7 +228,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(cwd, tmpdir)
             self.assertFalse(os.path.exists(cwd), "removed with the run")
 
-    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing")
+    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing.py")
     def test_several_files(self):
         a = self.write("a.charmi", 'import std.testing\ntest "a" { testing.expect(true)? }\n')
         b = self.write("b.charmi", 'import std.testing\ntest "b" { testing.expect(false)? }\n')
@@ -237,7 +237,7 @@ class CliTests(unittest.TestCase):
         self.assertIn(f"==> {a} <==\ntest a: \"a\" ... ok", proc.stdout)
         self.assertIn(f"==> {b} <==\ntest b: \"b\" ... FAILED", proc.stdout)
 
-    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing")
+    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing.py")
     def test_std_file_by_path(self):
         """A std file given by path keeps its owner markers."""
         proc = run_cli(["test", os.path.join(ROOT, "std", "collections.charmi")])
@@ -255,7 +255,7 @@ class CliTests(unittest.TestCase):
             self.assertIn("test std.testing: ", proc.stdout)
             self.assertIn("test result: ok.", proc.stdout)
 
-    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing")
+    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing.py")
     def test_package_order(self):
         """A package is one executable: modules by path, tests in source
         order; `tests/` is searched after `src`."""
@@ -288,7 +288,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("1 passed", proc.stdout)
 
-    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing")
+    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing.py")
     def test_usage_errors(self):
         # `--target` of another OS than the host's needs `--no-run`
         path = self.write("u.charmi", 'test "u" {}\n')
@@ -299,7 +299,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, argv)
             self.assertIn("usage:", proc.stderr)
 
-    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing")
+    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing.py")
     def test_check_tests_catches_a_type_error_only_a_test_file_has(self):
         """`check --tests`: the package and its test files, front end only; same diagnostics as `test`, and JSON."""
         root = os.path.join(self.tmp, "pkgchk")
@@ -323,7 +323,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(good.returncode, 0, good.stderr)
         self.assertIn("front end only", good.stdout)
 
-    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing")
+    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing.py")
     def test_build_without_main(self):
         """Review 5a #4: `build` / `run` of a module without `main` is T0501
         (at the first test, naming `charmi test`), not a linker error;
@@ -342,7 +342,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn(f"{lib}:1:1: error[T0501]", proc.stderr)
 
-    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing")
+    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing.py")
     def test_a_library_main_in_a_package_is_not_checked(self):
         """`charmi test FILE` of a package module that is not its entry: its `main`
         is a plain function, not the program's; a file in no package keeps T0501."""
@@ -358,7 +358,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("error[T0501]", proc.stderr)
 
-    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing")
+    @gap("compiler/src/driver/test/TODO.md", "`charmi test` command-line behaviour of tests/unit/test_testing.py")
     def test_check_takes_a_package_directory(self):
         """`charmi check DIR` is the package at DIR (as `test DIR`): `.` and a path;
         a directory without charmi.toml is a clear error with help."""

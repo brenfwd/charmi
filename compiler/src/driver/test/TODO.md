@@ -65,4 +65,4 @@ Open, in order: JSON events; verdict caching and `--affected` (needs cache lane 
 
 What tests/unit tests and this directory does not do yet: each row is skipped by `@gap` on the tests
 that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
-- gap: `charmi test` command-line behaviour of tests/unit/test_testing
+- gap: `charmi test` command-line behaviour of tests/unit/test_testing.py

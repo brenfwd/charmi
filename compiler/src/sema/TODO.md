@@ -167,7 +167,7 @@ that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the wo
 - gap: `@embed_dir` options, links and depfiles
 - gap: `@embed_file` options and diagnostics
 - gap: a type that names itself through `List` (false T0002)
-- gap: diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages
+- gap: diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py
 - gap: docs/by-example programs and `charmi test` names
 - gap: docs/llms.md programs (T0006 on ranges)
 - gap: examples/notes (N0001 `std`)
@@ -175,6 +175,6 @@ that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the wo
 - gap: not implemented: `@embed_dir` in a program that does not import `std.embed`
 - gap: not implemented: a type body outside a declaration
 - gap: not implemented: or_dispose of a generic type
-- gap: std rules: SAFETY comments check of tests/unit/test_std
+- gap: std rules: SAFETY comments check of tests/unit/test_std.py
 - gap: std.json `Formatted.write_to` (false T0101)
 - gap: std.pipe layers of an `Io` stack (C0005)

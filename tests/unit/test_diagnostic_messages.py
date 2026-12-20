@@ -106,7 +106,7 @@ class SemaMessageTests(MessageTestCase):
         d = self.only("pub fn main() i32 {\n    let x: u32 = 1\n    let r = &mut x\n    0\n}\n", "T0602")
         self.assertIn("declare `x` with `var`", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_p0101_compound_assignment(self):
         # Reported by the range analysis at the operator, with sema's help.
         d = self.only("@no_trap\nfn f(a: u32, b: u32) u32 {\n    var v: u32 = b\n    v += a\n    v\n}\n", "P0101")
@@ -116,7 +116,7 @@ class SemaMessageTests(MessageTestCase):
         self.assertIn("saturating_add", d.help)
         self.assertTrue(any("[0, 4294967295]" in n for n in d.notes), d.notes)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_t0103_explains_the_self_parameter(self):
         src = ("const P = struct {\n    x: u32,\n    fn wrong(self: u32) u32 { self }\n"
                "    fn second(a: u32, self: Self) u32 { a }\n}\n"
@@ -126,28 +126,28 @@ class SemaMessageTests(MessageTestCase):
         self.assertIn("has type `u32`", ds[0].message)
         self.assertIn("not the first parameter", ds[1].message)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_t0002_once_per_cycle(self):
         ds = self.check("const X = Y\nconst Y = X\npub fn main() i32 { 0 }\n")
         self.assertEqual([(d.code, d.span.line) for d in ds], [("T0002", 2)])
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_return_value_on_next_line_help(self):
         d = self.only("fn f() u32 {\n    return\n        5\n}\n", "T0001")
         self.assertIn("same line", d.help)
         self.assertNotRegex(d.help, r"\bD-[0-9]+\b")  # decision numbers are not shown to users
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_bang_is_not_negation(self):
         d = self.only("fn f(a: bool) bool { !a }\n", "N0006")
         self.assertIn("`not a`", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_underscore_compound_assignment_is_t0601(self):
         d = self.only("pub fn main() i32 {\n    _ += 1\n    0\n}\n", "T0601")
         self.assertIn("`_`", d.message)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_p_error_in_const_has_no_i0002_cascade(self):
         ds = self.check("const MIN8: i8 = -128\nconst R = MIN8 / -1\npub fn main() i32 { 0 }\n")
         self.assertEqual([d.code for d in ds], ["P0103"])
@@ -181,7 +181,7 @@ class ComptimeMessageTests(MessageTestCase):
         self.assertEqual(labels, want)
         self.assertIn("... 2 more frames", d.notes)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_the_site_call_is_not_a_hidden_frame(self):
         # f(9, 1) is the evaluation site, then 9 recursive calls and `bottom`:
         # 10 call labels plus the site's own label, nothing hidden; the
@@ -196,7 +196,7 @@ class ComptimeMessageTests(MessageTestCase):
         d = self.only(src.replace("f(9, 1)", "f(14, 1)"), "C0004")
         self.assertIn("... 5 more frames", d.notes)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_c0003_for_a_comptime_argument_computed_by_comptime_code(self):
         # The signature names `T`, so the call is checked eagerly.
         d = self.only("fn pick(comptime T: type, x: T) T { x }\n"
@@ -214,12 +214,12 @@ class ComptimeMessageTests(MessageTestCase):
         self.assertEqual(d.message, "the capture `base` is a run-time value; it is not known at compile time")
         self.assertEqual([(lab.span.line, lab.span.col) for lab in d.secondary], [(3, 18)])
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_a_template_main_is_t0501(self):
         d = self.only("pub fn main(comptime n: i32) i32 { n }\n", "T0501")
         self.assertTrue(any("`comptime` parameters" in n for n in d.notes), d.notes)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_c0003_labels_the_declaration_and_the_parameter(self):
         d = self.only("fn zeros(comptime n: usize) [n]u8 { [0] ** n }\n"
                       "fn f(k: usize) usize { zeros(k).len }\npub fn main() i32 { 0 }\n", "C0003")
@@ -227,7 +227,7 @@ class ComptimeMessageTests(MessageTestCase):
         self.assertEqual([(lab.span.line, lab.message) for lab in d.secondary],
                          [(1, "the comptime parameter `n`"), (2, "`k` declared here")])
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_c0001_and_c0002_carry_the_frame_labels(self):
         d = self.only('extern "c" { fn puts(s: *u8) i32 }\nfn say() i32 { unsafe { puts("x".ptr) } }\n'
                       "const S: i32 = {\n    say()\n}\npub fn main() i32 { 0 }\n", "C0001")
@@ -239,7 +239,7 @@ class ComptimeMessageTests(MessageTestCase):
         self.assertEqual([lab.span.line for lab in d.secondary], [2, 4])
         self.assertIn("bounded by the call depth", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_errors_in_an_instance_name_it(self):
         src = ("fn narrow(comptime n: u32) u8 {\n    let x: u8 = n\n    x\n}\n"
                "pub fn main() i32 {\n    let a = narrow(3)\n    let b = narrow(3)\n    0\n}\n")
@@ -250,7 +250,7 @@ class ComptimeMessageTests(MessageTestCase):
         self.assertTrue(notes[0].startswith("in the instance `narrow(n = 3)`, first instantiated at "), notes)
         self.assertTrue(notes[0].endswith("t.charmi:6:13"), notes)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_long_struct_argument_is_abbreviated_in_the_instance_note(self):
         # A comptime struct argument too long to read is
         # `Table { .. }`, not the start of its bytes.
@@ -279,7 +279,7 @@ class UserSpanTests(MessageTestCase):
         self.assertTrue(ds[0].span.path.endswith("t.charmi"), ds[0].span)
         self.assertEqual(ds[0].span.line, 8)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_recursion_a_dyn_conversion_closes_is_reported_once_at_it(self):
         # backlog T6: a ZlibWriter nested in a ZlibWriter through `dyn io.Writer` (checked, never run).
         src = ("import std.compress.deflate\nimport std.compress.zlib\nimport std.fs.File\nimport std.io\n\n"
@@ -300,7 +300,7 @@ class UserSpanTests(MessageTestCase):
 
 
 class SyntaxMessageTests(MessageTestCase):
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_struct_literal_in_if_head(self):
         src = ("const P = struct { x: u32 }\npub fn main() i32 {\n"
                "    if 1 == P { x: 1 }.x { return 1 }\n    0\n}\n")
@@ -308,7 +308,7 @@ class SyntaxMessageTests(MessageTestCase):
         self.assertIn("not allowed in `if` heads", d.message)
         self.assertIn("(P { ... })", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_c_style_operators(self):
         ds = self.check("fn f(a: bool, b: bool) bool { a && b }\nfn g(a: bool, b: bool) bool { a || b }\n")
         self.assertEqual([d.code for d in ds], ["S0001", "S0001"])
@@ -316,12 +316,12 @@ class SyntaxMessageTests(MessageTestCase):
         self.assertEqual(ds[0].span.end - ds[0].span.start, 2)
         self.assertIn("use `or`", ds[1].message)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_one_s0201_per_chain(self):
         ds = self.check("fn f(a: i32) bool {\n    a < a < a < a\n}\n")
         self.assertEqual([(d.code, d.span.col) for d in ds], [("S0201", 11)])
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_invalid_leading_digit(self):
         ds = self.check("pub fn main() i32 {\n    let a: u32 = 0o8\n    0\n}\n")
         self.assertEqual([d.code for d in ds], ["S0005"])
@@ -352,7 +352,7 @@ class CheckerMessageTests(MessageTestCase):
         d = self.only("fn f(out: &mut &i32) void {\n    let x: i32 = 5\n    *out = &x\n}\n", "B0101")
         self.assertIn("outlives this function", d.notes[0])
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_b0102_reference_to_temporary(self):
         # Decisions: a returned reference to a temporary is B0102 (was B0101).
         d = self.only("fn five() i32 { 5 }\nfn f() &i32 {\n    &five()\n}\n", "B0102")
@@ -363,13 +363,13 @@ class CheckerMessageTests(MessageTestCase):
         self.assertEqual([(lab.span.line, lab.message) for lab in d.secondary],
                          [(3, "borrows a temporary, dropped at the end of the function")])
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_b0101_temporary_stored_outside(self):
         d = self.only("fn five() i32 { 5 }\nfn f(out: &mut &i32) void {\n    *out = &five()\n}\n", "B0101")
         self.assertIn("temporary", d.message)
         self.assertEqual(d.span.line, 4)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_b0102_reference_to_local(self):
         d = self.only("fn f() &i32 {\n    let x = 5\n    &x\n}\n", "B0102")
         self.assertIn("`x`", d.label)
@@ -378,7 +378,7 @@ class CheckerMessageTests(MessageTestCase):
         self.assertEqual([(lab.span.line, lab.message) for lab in d.secondary],
                          [(3, "borrows `x`, dropped at the end of the function")])
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_places_through_references_use_auto_deref(self):
         # `r.x`, not `(*r).x`; a raw pointer keeps `(*p).x`.
         src = ("const S = struct { x: i32, y: i32 }\n"
@@ -389,7 +389,7 @@ class CheckerMessageTests(MessageTestCase):
         d2 = self.only(src2, "B0001")
         self.assertIn("`r[0]`", d2.message)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_places_auto_deref_through_several_references(self):
         # Decisions: `rr.a[1]` for `rr: &mut &mut S`, as written.
         src = ("const S = struct { x: i32, a: [2]i32 }\n"
@@ -402,7 +402,7 @@ class CheckerMessageTests(MessageTestCase):
         d = self.only(src, "B0001")
         self.assertIn("`rr.a[1]`", d.message)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_one_conflict_per_place_and_position(self):
         # Decisions: `match o.t` by value reads the tag and moves the
         # payload; it is one error, not B0001 and B0002.
@@ -429,7 +429,7 @@ class GenericMessageTests(MessageTestCase):
     """The instance notes, their chain
     and count, L0006's label and help, T0304's span and label."""
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_instance_note_names_types(self):
         src = ("fn max(comptime T: type, a: T, b: T) T { if a > b { a } else { b } }\n"
                "const P = struct { x: u8 }\n"
@@ -440,7 +440,7 @@ class GenericMessageTests(MessageTestCase):
         self.assertTrue(d.notes[0].startswith("in the instance `max(T = P)`, first instantiated at "), d.notes)
         self.assertTrue(d.notes[0].endswith(":3:22"), d.notes)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_library_internal_instance_adds_no_note_at_user_code(self):
         # ergo-staticmap: `static_map` instantiates `StaticMap.init` inside the
         # library; its duplicate-key C0005 at the user's code names only the
@@ -455,7 +455,7 @@ class GenericMessageTests(MessageTestCase):
         self.assertTrue(notes[0].startswith("in the instance `std.collections.static_map(K = []u8, V = i32, "), notes)
         self.assertTrue(notes[0].endswith("t.charmi:2:11"), notes)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_nested_instances_chain_innermost_first(self):
         src = ("fn inner(comptime T: type, a: T) bool { a > a }\n"
                "fn outer(comptime T: type, a: T) bool { inner(T, a) }\n"
@@ -467,7 +467,7 @@ class GenericMessageTests(MessageTestCase):
         self.assertTrue(d.notes[0].endswith(":2:41"), d.notes)
         self.assertTrue(d.notes[1].startswith("in the instance `outer(T = P)`, first instantiated at "))
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_the_chain_shows_at_most_eight(self):
         src = "fn g0(comptime T: type, a: T) bool { a > a }\n"
         for i in range(1, 12):
@@ -479,7 +479,7 @@ class GenericMessageTests(MessageTestCase):
         self.assertTrue(instance_notes[0].startswith("in the instance `g0(T = P)`"))
         self.assertIn("... in more instances", d.notes)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_same_error_of_two_instances_is_counted(self):
         src = ("fn f(comptime T: type, x: T) u8 { let a: u8 = 300 a }\n"
                "fn g() u8 { f(i32, 1) +% f(u16, 2) +% f(bool, true) }\n")
@@ -487,7 +487,7 @@ class GenericMessageTests(MessageTestCase):
         self.assertTrue(d.notes[0].startswith("in the instance `f(T = i32)`"), d.notes)
         self.assertIn("also reported for 2 more instances", d.notes)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_l0006_label_and_help(self):
         d = self.only("pub fn keep(comptime T: type, a: T, b: T) T { a }\n", "L0006")
         self.assertIn("`keep` fails the linear pre-check (L0001)", d.message)
@@ -498,7 +498,7 @@ class GenericMessageTests(MessageTestCase):
         self.assertEqual((name.span.line, name.span.col), (1, 8))
         self.assertIn("comptime assert_free(T)", d.help or "")
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_t0304_at_the_type_argument(self):
         src = (TICKET +
                "fn dup(comptime T: type, x: T) (T, T) {\n"
@@ -521,7 +521,7 @@ class GenericMessageFixTests(MessageTestCase):
     CIR errors, bounded names, help texts that name writable types, C003s
     first, type names after the call."""
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_constructor_body_errors_are_counted_with_a_note(self):
         src = ("const Cfg = struct { t: type, n: usize }\n"
                "fn G(comptime c: Cfg) type { return struct { x: c.n } }\n"
@@ -536,7 +536,7 @@ class GenericMessageFixTests(MessageTestCase):
         self.assertTrue(d.notes[0].startswith("in the instance `G(c = Cfg { t: u8, n: 1 })`"), d.notes)
         self.assertIn("also reported for 1 more instance", d.notes)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_constructed_type_const_gets_a_member_note(self):
         src = ("fn W(comptime n: u8) type {\n"
                "    return struct {\n"
@@ -548,7 +548,7 @@ class GenericMessageFixTests(MessageTestCase):
         d = self.only(src, "T0401")
         self.assertTrue(d.notes[0].startswith("in `W(3).BIG`, a member of `W(3)`, made at "), d.notes)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_closure_errors_of_an_instance_get_its_note(self):
         src = (TICKET +
                "fn mk(comptime T: type, x: T) u32 {\n"
@@ -559,7 +559,7 @@ class GenericMessageFixTests(MessageTestCase):
         d = self.only(src, "L0001")
         self.assertTrue(any(n.startswith("in the instance `mk(T = Ticket)`") for n in d.notes), d.notes)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_cir_error_chain_has_the_trailer(self):
         src = TICKET + "fn f0(comptime T: type, x: T) void { }\n"
         for i in range(1, 12):
@@ -570,7 +570,7 @@ class GenericMessageFixTests(MessageTestCase):
         self.assertEqual(len(instance_notes), 8)
         self.assertEqual(d.notes[-1], "... in more instances")
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_c0002_depth_message_is_bounded(self):
         src = "fn F(comptime T: type) type { return F(?T) }\nfn f() void { let x: F(u8) = 1 }\n"
         ds = [d for d in self.check(src) if d.code == "C0002"]
@@ -586,7 +586,7 @@ class GenericMessageFixTests(MessageTestCase):
         self.assertLess(len(d.message), 160)
         self.assertLess(time.process_time() - t0, 10.0)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_error_set_help_names_no_instance_set(self):
         src = ("const E = enum { Bad }\n"
                "fn parse(comptime T: type, x: T) !T { if x > 3 { return Err(E.Bad) } Ok(x) }\n"
@@ -600,7 +600,7 @@ class GenericMessageFixTests(MessageTestCase):
         self.assertNotIn("return `parse(u8).Error!U`", d.help or "")
         self.assertIn("cannot be named", d.help or "")
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_second_type_of_a_call_is_numbered(self):
         src = ("fn E(comptime T: type) type {\n"
                "    const ts = [struct { v: T }, struct { w: T }]\n"
@@ -621,7 +621,7 @@ class GenericMessageFixTests(MessageTestCase):
         self.assertIn("found `E(u8).struct#2`", msgs[0])
         self.assertIn("found `F(u8)`", msgs[1])  # its result expression: named after the call
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_t0001_nominal_names_for_anon_derived_consts_and_tail_ctors(self):
         src = (
             "fn Service(comptime S: type) type { return struct { pub const Spec = S } }\n"
@@ -641,7 +641,7 @@ class GenericMessageFixTests(MessageTestCase):
         self.assertNotIn("{struct@", d.message)
         self.assertNotIn(".struct#", d.message)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_l0006_comes_before_instance_errors(self):
         src = TICKET
         for i in range(60):
@@ -663,7 +663,7 @@ class HelpTextTests(MessageTestCase):
         self.assertTrue(ds, code)
         return ds[0]
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_t0201_tuple_arity_help(self):
         d = self.diag("fn f() i32 {\n    let (a, b) = (1, 2, 3)\n    0\n}\n", "T0201")
         self.assertIn("add a `_` for each element", d.help)
@@ -681,7 +681,7 @@ class HelpTextTests(MessageTestCase):
             self.assertIn("exactly representable", help)
             self.assertNotIn("round_from", help)  # `round_from` makes floats, not integers
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_t0402_lossy_enum_cast_help(self):
         src = "const S = enum(u8) { A = 0, B = 200 }\nfn f() i8 { S.B as i8 }\n"
         self.assertIn("wider integer type", self.diag(src, "T0402").help)
@@ -690,12 +690,12 @@ class HelpTextTests(MessageTestCase):
         d = self.diag("fn f() void {\n    1 = 2\n}\n", "T0601")
         self.assertIn("a variable, a field or an index", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_p0001_constant_index_help(self):
         d = self.diag("fn f() i32 {\n    let xs = [1, 2, 3]\n    xs[3]\n}\n", "P0001")
         self.assertIn("valid indexes are 0..=2", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_t0006_str_index_help(self):
         src = "import std.str.Str\nfn f() void {\n    let s = Str.lit(\"abc\")\n    let _ = s[0]\n}\n"
         self.assertIn("s.as_bytes()[i]", self.diag(src, "T0006").help)
@@ -706,12 +706,12 @@ class HelpTextTests(MessageTestCase):
         d = self.diag("fn f(c: bool) i32 {\n    let x: i32 = if c { 1 } else { }\n    x\n}\n", "T0001")
         self.assertIn("end the block with an expression of type `i32`", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_s0002_unclosed_delimiter_help(self):
         d = self.diag("fn f() void {\n    let x = 1\n", "S0002")
         self.assertIn("closing delimiter", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_s0007_hex_byte_string_help(self):
         # a bad digit and an odd group each name the fix
         d = self.diag("const A: []u8 = x\"de ag\"\n", "S0007")
@@ -724,20 +724,20 @@ class HelpTextTests(MessageTestCase):
         d = self.diag("const A: []u8 = x\"0a aff\"\n", "S0007")
         self.assertIn("whitespace may separate bytes but not split one", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_s0007_uppercase_hex_prefix(self):
         # ergo-sweep: `X"..."` names the lowercase prefix instead of N0001 for `X` (and a did-you-mean)
         d = self.diag("fn f() void {\n    let b = X\"de ad\"\n}\n", "S0007")
         self.assertEqual(d.message, "a hex byte string starts with a lowercase `x`")
         self.assertEqual(d.help, "write `x\"...\"`")
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_s0007_in_a_raw_group_keeps_its_help(self):
         # ergo-sweep: an S0007 kept on a token of a raw brace group is reported with its help when the group is code
         d = self.diag("fn takes(x: []u8) usize { x.len }\nfn f() void {\n    let a = takes({ x\"zz\" })\n}\n", "S0007")
         self.assertIn("hex digits are `0-9 a-f A-F`", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_t0101_comptime_help_written_and_extra(self):
         # a call that wrote every comptime parameter gets no all-or-none rule, and a call
         # with too many arguments says which have no parameter
@@ -757,13 +757,13 @@ class HelpTextTests(MessageTestCase):
         d = self.diag("fn f(xs: []u8) void {\n    let _ = xs.get(0, 1)\n}\n", "T0101")
         self.assertIn("remove the last argument", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_t0001_option_pattern_wording(self):
         d = self.diag("fn f(n: u32) bool {\n    n is Some(_)\n}\n", "T0001")
         self.assertIn("only matches an optional", d.message)
         self.assertIn("drop the pattern", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_n0004_does_not_show_instance_counter(self):
         src = (
             "const Shape = interface { fn area(self: &Self) u32 }\n"
@@ -799,13 +799,13 @@ class HelpTextTests(MessageTestCase):
         d = self.diag("fn f(p: *u8) void {\n    unsafe { let _ = p.add() }\n}\n", "T0101")
         self.assertIn("pass the missing argument", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_n0004_local_shadowing_an_import_alias(self):
         src = "import std.io\nconst Cfg = struct { a: u32 }\nfn f(io: Cfg) void {\n    io.println(\"x\")\n}\n"
         d = self.diag(src, "N0004")
         self.assertIn("a local here, so it hides the imported module `io`", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_l0101_part_assignment_help(self):
         src = (
             TICKET
@@ -816,7 +816,7 @@ class HelpTextTests(MessageTestCase):
         self.assertIn("was consumed on line 13", d.help)
         self.assertIn("assign a whole new value", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_user_messages_hide_the_instance_counter(self):
         src = (
             "const Shape = interface { fn area(self: &Self) u32 }\n"
@@ -829,7 +829,7 @@ class HelpTextTests(MessageTestCase):
         d = self.diag(TICKET + "fn twice() u32 {\n    let t = Ticket.new(7)\n    let a = t.redeem()\n    a +% t.redeem()\n}\n", "L0101")
         self.assertIn("was consumed on line 13", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_l0205_retire_fn_help(self):
         same_mod = (
             "const Handle = linear struct { fd: i32 }\n"
@@ -864,7 +864,7 @@ class HelpTextTests(MessageTestCase):
         self.assertEqual([d.code for d in ds], ["L0205"], [d.message for d in ds])
         self.assertIn("defer res.retire_token(tok)", ds[0].help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_k0205_names_both_sources_across_cli_app_structs(self):
         pkg_dir = os.path.join(self.tmp, "cli_k0205")
         os.makedirs(os.path.join(pkg_dir, "src"), exist_ok=True)
@@ -915,7 +915,7 @@ const Writer = interface {
 fn greet(comptime W: Writer, w: &mut W) void {}
 """
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_several_mismatches_are_one_error_with_a_note_each(self):
         d = self.only(self.WRITER + """
 const File = struct {
@@ -943,7 +943,7 @@ pub fn main() i32 {
         self.assertEqual(labels.count("required here"), 4)
         self.assertEqual(labels.count("declared here"), 3)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_conflict_at_the_interface_labels_the_earlier_member(self):
         d = self.only("""
 const A = interface { fn f(self: &Self) u32 }
@@ -958,7 +958,7 @@ pub fn main() i32 { 0 }
         self.assertEqual([lab.message for lab in d.secondary], ["`f` first declared here"])
         self.assertEqual(d.secondary[0].span.line, 2)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_t0302_names_the_interface(self):
         d = self.only("""
 const Writer = interface { fn write(self: &mut Self, b: u8) u32 }
@@ -969,7 +969,7 @@ pub fn main() i32 { 0 }
         self.assertEqual(d.label, "not a member of `Writer`")
         self.assertEqual(d.span.line, 3)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_default_method_help_on_a_concrete_type(self):
         d = self.only("""
 const Writer = interface {
@@ -985,7 +985,7 @@ pub fn main() i32 {
 """, "N0004")
         self.assertIn("`twice` is a default method of `Writer`; call `Writer.twice(&mut f, ...)`", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_default_method_help_for_a_reference_receiver(self):
         # The receiver is already a `&mut File`: no second borrow, and no
         # `...` for a default without arguments.
@@ -1000,7 +1000,7 @@ pub fn main() i32 { 0 }
 """, "N0004")
         self.assertIn("call `Wr.twice(t)`", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_t0302_wording_for_uses_that_are_no_member(self):
         # A member used as a value is labelled as such; a value of a
         # constrained type used as another type, and an opaque `S.Item`
@@ -1034,7 +1034,7 @@ pub fn main() i32 { 0 }
         self.assertEqual(d.message, "`double` is not a member of `S.Item`")
         self.assertEqual(d.label, "`S.Item` has no members")
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_constant_notes(self):
         d = self.only("""
 const Db = interface { const D: f64 }
@@ -1048,7 +1048,7 @@ pub fn main() i32 {
         self.assertEqual(d.notes, ["`Int.D` is the integer constant 16, which is no float (write `16.0`); `Db` "
                                    "requires `const D: f64`"])
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_return_type_on_the_next_line(self):
         d = self.only("""
 const B = interface {
@@ -1059,7 +1059,7 @@ pub fn main() i32 { 0 }
 """, "N0005")
         self.assertIn("write `fn c(self: &Self) u32` on one line", d.help)
 
-    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages")
+    @gap("compiler/src/sema/TODO.md", "diagnostic texts, codes and notes of tests/unit/test_diagnostic_messages.py")
     def test_interface_as_a_value_type(self):
         d = self.only("""
 const Writer = interface { fn write(self: &mut Self, b: u8) u32 }

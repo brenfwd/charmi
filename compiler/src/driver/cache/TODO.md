@@ -86,4 +86,4 @@ long-lived session a file's tree and index are kept by content key.  `index/` re
 
 What tests/unit tests and this directory does not do yet: each row is skipped by `@gap` on the tests
 that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
-- gap: build-cache counters, store layout and invalidation of tests/unit/test_incremental
+- gap: build-cache counters, store layout and invalidation of tests/unit/test_incremental.py

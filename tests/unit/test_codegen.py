@@ -91,7 +91,7 @@ class CliTests(CodegenTestCase):
         self.assertIn("error[N0001]", proc.stderr)
         self.assertIn("==> tests/run/hello.charmi <==", proc.stdout)
 
-    @gap("compiler/src/cli/TODO.md", "`charmi` usage text, memory statistics and IR options of tests/unit/test_codegen")
+    @gap("compiler/src/cli/TODO.md", "`charmi` usage text, memory statistics and IR options of tests/unit/test_codegen.py")
     def test_cli_exit_codes(self):
         proc = run_cli(["frob"])
         self.assertEqual(proc.returncode, 2)
@@ -161,7 +161,7 @@ class SmokeTests(CodegenTestCase):
         self.assertEqual(proc.returncode, 3)
 
 
-    @gap("compiler/src/cli/TODO.md", "`charmi` usage text, memory statistics and IR options of tests/unit/test_codegen")
+    @gap("compiler/src/cli/TODO.md", "`charmi` usage text, memory statistics and IR options of tests/unit/test_codegen.py")
     def test_cross_target_emits_foreign_ir(self):
         ll = os.path.join(self.tmp, "cross.ll")
         out = os.path.join(self.tmp, "cross")
@@ -194,7 +194,7 @@ class MemoryTests(CodegenTestCase):
         with open(whole, "rb") as a, open(spilled, "rb") as b:
             self.assertEqual(a.read(), b.read())
 
-    @gap("compiler/src/cli/TODO.md", "`charmi` usage text, memory statistics and IR options of tests/unit/test_codegen")
+    @gap("compiler/src/cli/TODO.md", "`charmi` usage text, memory statistics and IR options of tests/unit/test_codegen.py")
     def test_spilled_ir_unwritable_path_is_k0301(self):
         bad = os.path.join(self.tmp, "no-such-dir", "x.ll")
         proc = run_cli(["build", "tests/run/hello.charmi", "-o", os.path.join(self.tmp, "unused"),
@@ -214,7 +214,7 @@ class MemoryTests(CodegenTestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("error[T0501]", proc.stderr)
 
-    @gap("compiler/src/cli/TODO.md", "`charmi` usage text, memory statistics and IR options of tests/unit/test_codegen")
+    @gap("compiler/src/cli/TODO.md", "`charmi` usage text, memory statistics and IR options of tests/unit/test_codegen.py")
     def test_mem_stats_lines(self):
         # No build cache: a hit replays the compile and runs no stage.
         proc = run_cli(["check", "tests/run/hello.charmi"],

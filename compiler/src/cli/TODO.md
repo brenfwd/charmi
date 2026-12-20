@@ -90,4 +90,4 @@ that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the wo
 - gap: `charmi fetch`, `--package-cache DIR`
 - gap: `charmi package`
 - gap: `charmi test --no-run`, `--timeout`
-- gap: `charmi` usage text, memory statistics and IR options of tests/unit/test_codegen
+- gap: `charmi` usage text, memory statistics and IR options of tests/unit/test_codegen.py
