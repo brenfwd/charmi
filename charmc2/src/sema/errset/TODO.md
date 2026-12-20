@@ -91,5 +91,5 @@ Left:
 Each is a named gap a program can reach today; the row names its message, files and owning directory.
 `charmc2/tests/patterns.py` (`unimplemented-stub`) checks that every stub message has a row here or in an ancestor.
 
-- "`?` in a closure whose result is not written": only a `?` the closure's own syntax does not show (one a macro expansion in its body makes) reaches it; a `?` written in the body makes the result `!T` (`sema/closure/try_result`).  Left there: a bare `return` (T0001 in `sema/body/block`, `needs_value`), `?` on `?T` and `None` name no closure header in their T0002 help; owner: `sema/errset`.
+- "`?` in a closure whose result is not written": only a `?` the closure's own syntax does not show (one a macro expansion in its body makes) reaches it; a `?` written in the body makes the result `!T` (`sema/closure/try_result`).  Left there: a bare `return` (T0001 in `sema/body/block`, `needs_value`); owner: `sema/errset`.
 - "`?` out of an inferred error set still being checked": a set whose function's check is running (recursion through a closure) is not known yet (narrow); owner: `sema/errset`.
