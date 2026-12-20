@@ -55,7 +55,7 @@ def charmi(args: list[str], env: dict[str, str] | None = None) -> subprocess.Com
 
 
 class StdRulesTests(unittest.TestCase):
-    @gap("compiler/src/sema/TODO.md", "std rules: SAFETY comments check of tests/unit/test_std")
+    @gap("compiler/src/sema/TODO.md", "std rules: SAFETY comments check of tests/unit/test_std.py")
     def test_safety_comments(self):
         # Spec 7.1: std code with `unsafe` carries a `// SAFETY:` comment.  The
         # check is `charmi audit std`, which

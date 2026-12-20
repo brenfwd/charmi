@@ -65,4 +65,4 @@ did.
 
 What tests/unit tests and this directory does not do yet: each row is skipped by `@gap` on the tests
 that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
-- gap: recursion and stack checks (P0202) of tests/unit/test_callgraph
+- gap: recursion and stack checks (P0202) of tests/unit/test_callgraph.py

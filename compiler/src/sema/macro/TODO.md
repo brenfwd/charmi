@@ -105,5 +105,5 @@ What tests/unit tests and this directory does not do yet: each row is skipped by
 that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
 - gap: macro-made code: spans and help texts
 - gap: not implemented: a macro whose parameters need type arguments
-- gap: std.sql conformance corpus statuses
+- gap: SQL conformance corpus statuses
 - gap: std.sqlite3 fmt placeholders (C0005)

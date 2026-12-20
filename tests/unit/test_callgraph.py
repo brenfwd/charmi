@@ -204,7 +204,7 @@ class FrameSizeTests(unittest.TestCase):
         err = self.stack_report(FULL_DEPTH)
         self.assertRegex(err, r"path: main -> show -> depth \(recursion, bounded by its `@recursive` counts\)")
 
-    @gap("compiler/src/analysis/TODO.md", "recursion and stack checks (P0202) of tests/unit/test_callgraph")
+    @gap("compiler/src/analysis/TODO.md", "recursion and stack checks (P0202) of tests/unit/test_callgraph.py")
     def test_stack_report_lists_the_whole_path(self):
         # CHARMI_STACK_REPORT: the entry's bound, each recursion's pieces and the largest frames on stderr,
         # also when the bound fits.
@@ -457,7 +457,7 @@ class GrowFrontEndTests(unittest.TestCase):
             self.assertIn("error[P0202]: a grown segment of `big_frame`", r2.stderr)
             self.assertIn("max-grow-stack", r2.stderr)
 
-    @gap("compiler/src/analysis/TODO.md", "recursion and stack checks (P0202) of tests/unit/test_callgraph")
+    @gap("compiler/src/analysis/TODO.md", "recursion and stack checks (P0202) of tests/unit/test_callgraph.py")
     def test_p0202_help_suggests_max_depth_only_on_recursion(self):
         # Recursive P0202 suggests `@recursive(max_depth = N)`.
         rec_path = os.path.join(ROOT, "tests", "reject", "p0202_recursion_depth.charmi")

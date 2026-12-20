@@ -22,7 +22,7 @@ JOBS = 3
 
 
 class Corpus(unittest.TestCase):
-    @gap("compiler/src/sema/macro/TODO.md", "std.sql conformance corpus statuses")
+    @gap("compiler/src/sema/macro/TODO.md", "SQL conformance corpus statuses")
     def test_corpus_matches_expected_statuses(self):
         compiler.skip_without_charmi(self)
         results = sql_conformance.run_corpus(sql_conformance.corpus_files(), JOBS)
