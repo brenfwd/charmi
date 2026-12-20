@@ -1,6 +1,6 @@
 // cli.lsp: the command `charmi lsp`, the language server on standard input and output.
 //
-// Exports, each imported by name (`import cli.lsp.run_lsp`): `run_lsp`.
+// Exports, each imported by name (`import cli.lsp.run_lsp`): `run_lsp`, `LspCommand`.
 //
 // The message loop of `lsp.server`: it reads framed messages from standard input, hands each to
 // the server and writes what the server answers; it stops at `exit` (status 0 after `shutdown`,
@@ -20,6 +20,8 @@ import lsp.server.Tools
 import lsp.text.frame_body
 import source.anchor.Anchors
 import source.files.Files
+import std.cli
+import std.fs.File
 import std.heap
 import std.testing
 import syntax.parser.parse
@@ -27,9 +29,19 @@ import syntax.parser.parse
 // How much of standard input one read takes.
 const CHUNK: usize = 65536
 
+/// What `charmi lsp` was asked to do.
+@cli.arg("Run the language server on standard input and output")
+pub const LspCommand = struct {
+    @cli.arg("Talk over standard input and output (the only transport)") pub stdio: bool,
+    @cli.arg("Write every message received and sent to PATH", value_name = "PATH")
+    pub log_file: ?[]u8,
+}
+
 /// Serves the language server protocol until `exit` or the end of standard input; the status.
-pub fn run_lsp(env: &Env) u8 {
+pub fn run_lsp(env: &Env, command: &LspCommand) u8 {
     let alloc = env.allocator()
+    var log = Log.open(env, command.log_file) ?? return 1
+    defer log.close()
     var server = Server.init(alloc, Tools { check: syntax_problems, format: formatted })
     defer server.deinit()
     var pending = List(u8).init(alloc)
@@ -42,7 +54,9 @@ pub fn run_lsp(env: &Env) u8 {
         while frame_body(pending.as_slice()) is Some((lo, hi)) {
             out.clear()
             let body = pending.as_slice().slice(lo, hi) ?? ""
+            log.record("<-", body)
             if server.handle(body, &mut out).is_err() { return 1 }
+            log.record("->", out.as_slice())
             _ = env.stdout().write_all(out.as_slice())
             if server.exited { return server.exit_status() }
             if drop_front(&mut pending, hi).is_err() { return 1 }
@@ -50,6 +64,38 @@ pub fn run_lsp(env: &Env) u8 {
         let Ok(n) = input.read(&mut buf) else { return 1 }
         if n == 0 { return server.exit_status() }
         if pending.extend_from_slice(buf.slice(0, n) ?? "").is_err() { return 1 }
+    }
+}
+
+// The file `--log-file` names, when given: one line per message, `<-` for the client's and `->` for the
+// server's.
+const Log = linear struct {
+    file: ?File,
+
+    // The log of `path` (none when not given); `None` after saying why it cannot be written.
+    fn open(env: &Env, path: ?[]u8) ?Log {
+        let Some(name) = path else { return Some(Log { file: None }) }
+        match File.create(env.fs(), name) {
+            Ok(file) => Some(Log { file: Some(file) }),
+            Err(_) => {
+                env.eprintln("error: cannot write `{}`", name)
+                None
+            },
+        }
+    }
+
+    fn record(self: &mut Log, arrow: []u8, message: []u8) void {
+        if self.file.as_mut() is Some(file) {
+            _ = file.write_all(arrow)
+            _ = file.write_all(" ")
+            _ = file.write_all(message)
+            _ = file.write_all("\n")
+        }
+    }
+
+    fn close(self: Log) void {
+        let Log { file } = self
+        if file is Some(f) { _ = f.close() }
     }
 }
 

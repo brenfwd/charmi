@@ -22,6 +22,7 @@ from xcli.build import find_fast_charmc, llvm_link_words
 from xcli import next_affected, next_gate, next_land, next_reasons, stage0
 from xcli.common import ROOT
 
+STAGE0_INTERNAL_ERROR = 101  # charmc2's exit status for an internal compiler error
 PACKAGE = os.path.join(ROOT, "charmc2")
 SOURCES = os.path.join(PACKAGE, "src")
 OUT_DIR = os.path.join(ROOT, "build", "next")
@@ -90,8 +91,18 @@ def build_binary(argv: list[str], env: dict[str, str]) -> subprocess.CompletedPr
     if compiler.kind == stage0.CHARMI:
         stage0.embed_std(PACKAGE, os.path.join(ROOT, "std"))
     os.makedirs(OUT_DIR, exist_ok=True)
-    return subprocess.run([*stage0.build_argv(compiler, BINARY), *argv], cwd=PACKAGE, env=env,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+    command = [*stage0.build_argv(compiler, BINARY), *argv]
+    job = subprocess.run(command, cwd=PACKAGE, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         check=False)
+    if compiler.kind == stage0.CHARMI and job.returncode == STAGE0_INTERNAL_ERROR and not env.get("CHARMI_NO_CACHE"):
+        # The pinned stage 0 trusts a saved query table that another tree left in the shared cache: a computation
+        # that reads a type's annotations or a type function's members stays green when they changed, and its
+        # recomputation then dies (`internal error ...: body`).  charmc2 reads them since the fix in
+        # sema/decl/written.charmi `Written.of_type`; drop this retry when stage 0 is re-pinned to a build with it.
+        print("x next: stage 0 died on its saved query table; building again without its cache", file=sys.stderr)
+        job = subprocess.run(command, cwd=PACKAGE, env={**env, "CHARMI_NO_CACHE": "1"}, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, check=False)
+    return job
 
 
 def cmd_build(argv: list[str]) -> int:
