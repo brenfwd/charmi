@@ -121,7 +121,7 @@ def commands(console: str) -> list[Command]:
 
 
 def compiler() -> str | None:
-    built = os.path.join(ROOT, "build", "next", "charmc")
+    built = os.path.join(ROOT, "build", "bin", "charmi")
     return built if os.access(built, os.X_OK) else shutil.which("charmi")
 
 

@@ -14,7 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 from xcli import compiler as xcompiler  # noqa: E402
 
-CHARMC = os.path.join(ROOT, "build", "next", "charmc")
+CHARMC = xcompiler.BINARY
 HELLO = 'pub fn main(env: &Env) !void { env.stdout().write_all("Hello\\n")? }\n'
 UNIT = 'test "adds" { expect 2 + 2 == 4 }\n'
 TIMEOUT = 300  # only stops a hung compile

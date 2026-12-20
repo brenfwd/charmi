@@ -978,9 +978,14 @@ and `build` always report it.
 
 ## charmi explain
 
-`charmi explain CODE|NAME...` says what a diagnostic code means: `charmi explain T0001`, `charmi explain
+`charmi explain CODE|NAME...` says what a diagnostic code means: `charmi explain T0001` (any case), `charmi explain
 type-mismatch`.  A code is a letter (the checker that reports it) and four digits (block, number); every code has a
-kebab-case name.
+kebab-case name.  It prints the code's name, severity, family and summary, then, for a code whose diagnostics end
+with `= for more: charmi explain CODE`, the long explanation: what it means, an example, the fix and the spec
+section.  Any other word lists the codes whose name or summary holds it (`charmi explain borrow`), and `charmi
+explain` alone lists every code.  A word that matches nothing is an error that offers the codes it is nearest to,
+by text or by name (`charmi explain t9001`, `charmi explain type-mismach`: `did you mean T0001 (type-mismatch)?`).
+Exit status: 0, or 1 when a word matches nothing.
 
 ## The other commands
 
@@ -1007,11 +1012,14 @@ the version.
   writes nothing, prints a diff and exits 1 if a file would change; `--list` lists the rules; `--rule` and `--examples`
   are the plugin tools above.  A file with `// fmt: ignore-file` as its first or last line is skipped.  Exit status:
   0 formatted, 1 unformatted (`--check`) or a syntax error or a `forbid` finding, 2 usage, I/O or internal errors.
-- **`charmi watch [--no-clear] [-q] [--ignore GLOB]... [CMD [ARGS...]]`** runs `CMD` (`check` by default; also
-  `build`, `run`, `test`, `bench`, `fmt`) again each time a file of the package changes (not `target/`, `.git/`,
-  hidden or ignored files; in a workspace the other members and their path dependencies too).  A change while `run`
-  or `test` is running stops it and starts again.  Watch's options come before `CMD`; an option after it is `CMD`'s
-  own: `charmi watch test -q` quiets the tests, not watch.
+- **`charmi watch [CMD [ARGS...]]`** runs `charmi CMD ARGS` (`check` by default: `charmi watch test --filter
+  parse`, `charmi watch run -- --port 8080`) again each time a file below the current directory changes, but not
+  `target/`, hidden files and directories (`.git/`) or editors' backups (`*~`, `*.swp`); a burst of saves is one
+  run.  Every word after `watch` is `CMD`'s, and the command line is checked before anything runs, so a typo is
+  refused at once with the nearest command or flag.  A change while `run` or `test` runs stops it (and what it
+  started) and starts it again; the other commands finish first.  On standard error it prints `[Running charmi
+  CMD]`, `[Finished: ok]` (or `failed (exit N)`), `Waiting for changes...` and `[Run N, changed PATH]`.  Ctrl-C
+  stops the run and the watch (status 130).  Idle, it costs nothing (inotify on Linux, kqueue on macOS).
 - **`charmi fuzz [NAME] [FILE...|DIR] [--cases N] [--time SECS] [--seed S] [-j N] [--filter TEXT]... [--json]`**
   builds the program's `fuzz` blocks (`fuzz "name" (n: u32) { .. }`, with `import std.testing`) and runs them until a
   counterexample fails, `--cases` or `--time` is reached, or Ctrl-C.  Failing inputs are saved under
@@ -1043,8 +1051,8 @@ the version.
   each (`x86_64-linux`, `aarch64-linux`, `aarch64-macos`, `wasm32-wasi`).  `--target` installs a missing one on first
   use; `CHARMI_NO_AUTO_TARGET=1` requires `charmi target add`.
 - **`charmi cache dir|stats|verify|clean [--dry-run]`** shows, checks and empties the build cache
-  (`$XDG_CACHE_HOME/charmi`; limit `CHARMI_CACHE_MAX`, default 10G).  `charmi clean [--cache]` removes `target/` (and
-  the cache).  `--no-cache` (or `CHARMI_NO_CACHE=1`) turns the cache off for one command and `--explain-cache` says why
+  (`$XDG_CACHE_HOME/charmi`; limit `CHARMI_CACHE_MAX`, default 10G).  `charmi clean [--dry-run]`, in the package's
+  directory, removes `target/` and nothing else (`--dry-run` only says what would go).  `--no-cache` (or `CHARMI_NO_CACHE=1`) turns the cache off for one command and `--explain-cache` says why
   a compile missed.
 - **`charmi tree`, `query`, `update`, `fetch`, `vendor`** work on dependencies.  `tree [-p NAME] [--depth N]
   [--features] [--outdated] [--why NAME] [--json]` prints the dependency tree from `charmi.lock` and the package cache
@@ -1077,6 +1085,16 @@ the version.
 - **`charmi debug WHAT [FILE...]`** prints the compiler's internal views of a file or package: `tokens`, `ast`,
   `modules`, `test-modules`, `hir`, `cir`, `cir-lowered`, `llvm-raw PATH`.
 - **`charmi gdb`, `charmi lldb`** start the debugger with Charmi's pretty-printers loaded (docs/debugging.md).
+- **`charmi new PATH`, `charmi init [PATH]` `[--lib] [--name NAME] [--no-git]`** make a package that builds, runs,
+  tests, formats and lints clean as it is: `charmi.toml` (the name, `version = "0.1.0"`, `[lints] max_file_lines =
+  1000`, `[audit] deny_unsafe = true`), `src/main.charmi` (a program and its test) or, with `--lib`,
+  `src/NAME.charmi` (a library module and its test; `-` in NAME is `_`), `.gitignore` (`/target/`) and a git
+  repository unless the directory is inside one already, git is missing or `--no-git` is given.  `new` makes the
+  directory PATH and refuses one that exists; `init` works in an existing directory (`.` by default) and
+  overwrites no file.  The name is the directory's unless `--name` says otherwise.
+- **`charmi completions bash|zsh|fish`** prints the shell's completion script for every command and flag
+  (`charmi completions bash >> ~/.bashrc`; zsh: into a file named `_charmi` on `$fpath`; fish: into
+  `~/.config/fish/completions/charmi.fish`).
 - **`charmi lsp [--stdio] [--log-file PATH]`** is the language server (docs/lsp.md); editors start it.
 
 ## Job budget

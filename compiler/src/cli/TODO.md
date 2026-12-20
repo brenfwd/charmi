@@ -73,7 +73,9 @@ generated from the same structs.
 - `--fix`: `lint` applies the findings' fixes and writes the files back.
 - `--locked`, `--offline`, `--verify`, `--dry-run`, `--insecure-transports`: `charmi pkg` switches: change no lock,
   use only the cache, hash cached files again, write nothing, allow unencrypted git transports; `--dry-run` is also
-  `cache clean`'s, which only reports what it would remove.
+  `cache clean`'s and `clean`'s, which only report what they would remove.
+- `--lib`, `--name`, `--no-git`: `new` and `init`: a library instead of a program, the package's name, no git
+  repository.
 - `--package-cache`, `--manifest-dir`: `charmi pkg` directories: the package cache, the directory of `charmi.toml`.
 - `--tag`, `--rev`, `--branch`: the reference `charmi pkg add` records for a git dependency.
 - `--open`, `--private`, `--text`: `charmi doc` switches: show the page in a browser, include private items, write plain text.

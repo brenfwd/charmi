@@ -1,0 +1,243 @@
+// cli.explain: the command `charmi explain [CODE|NAME|WORD]...`.
+//
+// Exports, each imported by name (`import cli.explain.ExplainCommand`): `ExplainCommand`, `run_explain`.
+//
+// A code (`T0001`, any case) or a code's name (`type-mismatch`) prints its record from the registry
+// (`diag.codes`: code, name, severity, family, summary) and its long explanation (`diag.explain`) when it
+// has one.  Any other word lists the codes whose name or summary holds it (`charmi explain borrow`), and no
+// word lists every code.  Status: 0 when each word matched, 1 when one matched nothing.
+
+import diag.codes.COUNT
+import diag.codes.Code
+import diag.explain.explain
+import sema.resolve.near.distance
+import std.ascii
+import std.cli
+import std.mem
+import std.testing
+
+/// What `charmi explain` was asked.
+@cli.arg(
+    "Say what a diagnostic code means: `explain T0001`, `explain type-mismatch`, `explain borrow`",
+)
+pub const ExplainCommand = struct {
+    @cli.arg("Codes, names, or words to search for (every code when none)", positional)
+    pub words: [][]u8,
+}
+
+// The statuses of `charmi explain`.
+const FOUND: u8 = 0
+const NOT_FOUND: u8 = 1
+const OUT_OF_MEMORY: u8 = 2
+
+/// Runs `charmi explain`; the exit status.
+pub fn run_explain(env: &Env, command: &ExplainCommand) u8 {
+    var out = List(u8).init(env.allocator())
+    defer out.deinit()
+    if command.words.len == 0 {
+        if list_matching(&mut out, "").is_err() { return OUT_OF_MEMORY }
+        _ = env.stdout().write_all(out.as_slice())
+        return FOUND
+    }
+    var status = FOUND
+    for (i, word) in command.words.enumerate() {
+        if i > 0 and out.push(b'\n').is_err() { return OUT_OF_MEMORY }
+        let Ok(found) = explain_word(&mut out, word) else { return OUT_OF_MEMORY }
+        if not found {
+            if report_unknown(env, word).is_err() { return OUT_OF_MEMORY }
+            status = NOT_FOUND
+        }
+    }
+    _ = env.stdout().write_all(out.as_slice())
+    status
+}
+
+// Writes what `word` stands for to `out`: the code it names, or the codes it matches; false for none.
+fn explain_word(out: &mut List(u8), word: []u8) !bool {
+    if named(word) is Some(code) {
+        write_record(out, code)?
+        return Ok(true)
+    }
+    list_matching(out, word)
+}
+
+// The code `word` names: its text in any case (`t0001`), or its name.
+fn named(word: []u8) ?Code {
+    var upper: [CODE_LEN]u8 = [0u8] ** CODE_LEN
+    if word.len == CODE_LEN {
+        for (i, c) in word.enumerate() { upper[i] = ascii.to_upper(c) }
+        if Code.from_text(&upper) is Some(code) { return Some(code) }
+    }
+    Code.from_name(word)
+}
+
+// A code's text: a letter and four digits.
+const CODE_LEN: usize = 5
+
+// `T0001 type-mismatch (error, types)`, the summary, then the explanation without its heading.
+fn write_record(out: &mut List(u8), code: Code) !void {
+    out.extend_from_slice(code.text())?
+    out.push(b' ')?
+    out.extend_from_slice(code.name())?
+    out.extend_from_slice(" (")?
+    out.extend_from_slice(code.default_severity().text())?
+    out.extend_from_slice(", ")?
+    out.extend_from_slice(code.family().text())?
+    out.extend_from_slice(")\n  ")?
+    out.extend_from_slice(code.summary())?
+    out.push(b'\n')?
+    let long = explain(code)
+    if long.len > 0 {
+        out.push(b'\n')?
+        out.extend_from_slice(without_heading(long))?
+    }
+    Ok()
+}
+
+// One line per code whose name or summary holds `word` (every code for the empty word); false for none.
+fn list_matching(out: &mut List(u8), word: []u8) !bool {
+    var any = false
+    for index in 0..COUNT {
+        let Some(code) = Code.nth(index) else { break }
+        if not holds(code.name(), word) and not holds(code.summary(), word) { continue }
+        out.extend_from_slice(code.text())?
+        out.push(b' ')?
+        out.extend_from_slice(code.name())?
+        out.extend_from_slice(": ")?
+        out.extend_from_slice(code.summary())?
+        out.push(b'\n')?
+        any = true
+    }
+    Ok(any)
+}
+
+// The error for a word that names no code and is in no summary, with the codes it may be a typo of.
+fn report_unknown(env: &Env, word: []u8) !void {
+    env.eprintln("error: no diagnostic code, name or summary holds `{}`", word)
+    var near = List(u8).init(env.allocator())
+    defer near.deinit()
+    if write_near(&mut near, word)? {
+        env.eprintln("  = help: did you mean {}?", near.as_slice())
+    } else {
+        env.eprintln(
+            "  = help: `charmi explain` lists every code; `charmi explain WORD` searches them",
+        )
+    }
+    Ok()
+}
+
+/// A typo changes at most a third of a word (the compiler's "did you mean" rule, sema.resolve.near).
+const TYPO_SHARE: usize = 3
+
+/// The most codes a "did you mean" offers.
+const MOST_NEAR: usize = 4
+
+// `T0001 (type-mismatch), ...`: the codes whose text or name is nearest to `word` and close enough
+// to be a typo of it (the compiler's own "did you mean" distance), in registry order; false for none.
+fn write_near(out: &mut List(u8), word: []u8) !bool {
+    var upper: [CODE_LEN]u8 = [0u8] ** CODE_LEN
+    let as_code = word.len == CODE_LEN
+    if as_code {
+        for (i, c) in word.enumerate() { upper[i] = ascii.to_upper(c) }
+    }
+    var best = usize.MAX
+    for index in 0..COUNT {
+        let Some(code) = Code.nth(index) else { break }
+        best = best.min(nearness(code, word, &upper, as_code) ?? usize.MAX)
+    }
+    if best == usize.MAX { return Ok(false) }
+    var offered: usize = 0
+    for index in 0..COUNT {
+        let Some(code) = Code.nth(index) else { break }
+        if offered == MOST_NEAR { break }
+        if nearness(code, word, &upper, as_code) != Some(best) { continue }
+        if offered > 0 { out.extend_from_slice(", ")? }
+        out.extend_from_slice(code.text())?
+        out.extend_from_slice(" (")?
+        out.extend_from_slice(code.name())?
+        out.push(b')')?
+        offered += 1
+    }
+    Ok(true)
+}
+
+// How far `word` is from `code`: from its text when `word` is shaped as a code (`upper` holds it in
+// upper case), else from its name; None when it is too far to be a typo (more than a third of the
+// longer of the two, and at least 1).
+fn nearness(code: Code, word: []u8, upper: &[CODE_LEN]u8, as_code: bool) ?usize {
+    let theirs = if as_code { code.text() } else { code.name() }
+    let mine: []u8 = if as_code { upper } else { word }
+    let d = distance(theirs, mine)? as usize
+    let longer = theirs.len.max(mine.len)
+    if d <= (longer / TYPO_SHARE).max(1) { Some(d) } else { None }
+}
+
+fn holds(text: []u8, word: []u8) bool { mem.index_of_slice(u8, text, word) is Some(_) }
+
+// `text` after its first line when that line is the `# CODE: name` heading, and the blank line after it.
+fn without_heading(text: []u8) []u8 {
+    if not mem.starts_with(u8, text, "# ") { return text }
+    let Some(end) = mem.index_of(u8, text, b'\n') else { return "" }
+    let rest = text.slice(end + 1, text.len) ?? ""
+    if mem.starts_with(u8, rest, "\n") { rest.slice(1, rest.len) ?? "" } else { rest }
+}
+
+test "a code in any case and its name explain the same code" (alloc: Allocator) {
+    defer var by_code = List(u8).init(alloc)
+    defer var by_name = List(u8).init(alloc)
+    testing.expect(explain_word(&mut by_code, "t0001")?)?
+    testing.expect(explain_word(&mut by_name, "type-mismatch")?)?
+    testing.expect_eq([]u8, by_code.as_slice(), by_name.as_slice())?
+    testing.expect(
+        mem.starts_with(u8, by_code.as_slice(), "T0001 type-mismatch (error, types)\n  "),
+    )?
+    testing.expect(holds(by_code.as_slice(), "## Example"))?
+    testing.expect(not holds(by_code.as_slice(), "# T0001"))?
+}
+
+test "a code without a long explanation prints its record" (alloc: Allocator) {
+    defer var out = List(u8).init(alloc)
+    testing.expect(explain_word(&mut out, "S0001")?)?
+    testing.expect_eq(
+        []u8,
+        "S0001 unexpected-token (error, syntax)\n  unexpected token\n",
+        out.as_slice(),
+    )?
+}
+
+test "another word lists the codes that hold it; nothing matches nothing" (alloc: Allocator) {
+    defer var out = List(u8).init(alloc)
+    testing.expect(explain_word(&mut out, "borrow")?)?
+    testing.expect(holds(out.as_slice(), "B0001 "))?
+    out.clear()
+    testing.expect(not explain_word(&mut out, "zzqqxx")?)?
+    testing.expect_eq(usize, 0, out.len())?
+}
+
+test "a typo of a code or a name is offered the nearest codes" (alloc: Allocator) {
+    defer var out = List(u8).init(alloc)
+    testing.expect(write_near(&mut out, "t9001")?)?
+    testing.expect(holds(out.as_slice(), "T0001 (type-mismatch)"))?
+    out.clear()
+    testing.expect(write_near(&mut out, "type-mismach")?)?
+    testing.expect_eq([]u8, "T0001 (type-mismatch)", out.as_slice())?
+    out.clear()
+    testing.expect(not write_near(&mut out, "zzqqxx")?)?
+    testing.expect_eq(usize, 0, out.len())?
+}
+
+test "no word lists every code" (alloc: Allocator) {
+    defer var out = List(u8).init(alloc)
+    testing.expect(list_matching(&mut out, "")?)?
+    var lines: usize = 0
+    for byte in out.as_slice() {
+        if byte == b'\n' { lines += 1 }
+    }
+    testing.expect_eq(usize, COUNT, lines)?
+}
+
+test "explain reads its words" (alloc: Allocator) {
+    defer let given = cli.expect_parsed(ExplainCommand, alloc, &["explain", "T0001", "borrow"])?
+    testing.expect_eq(usize, 2, given.get().words.len)?
+    cli.expect_refused(ExplainCommand, alloc, &["explain", "--all"], .Unknown)?
+}

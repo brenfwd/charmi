@@ -1,0 +1,340 @@
+// dev.new: the commands `charmi new PATH` and `charmi init [PATH]`.
+//
+// Exports, each imported by name (`import dev.new.NewCommand`): `NewCommand`, `InitCommand`, `Shape`,
+// `run_new`, `run_init`.
+//
+// Both make a package that builds, runs, tests, formats and lints clean with no further step:
+// `charmi.toml` (`[package] name` and `version`, a file-length limit, `deny_unsafe`), `src/main.charmi`
+// (a program with a test) or, with `--lib`, `src/KEY.charmi` (a library module with a test; KEY is the
+// name with `-` as `_`), `.gitignore` (`/target/`) and a git repository when git is installed and the
+// directory is not inside a work tree already.  `new` makes the directory and refuses one that exists;
+// `init` works in an existing directory (`.` by default) and overwrites no file.  Nothing touches the
+// network.  Status: 0 made, 1 refused (an existing package or file, a bad name, a write that failed).
+
+import project.refs.valid_dependency_key
+import std.cli
+import std.mem
+import std.process.Command
+import std.testing
+
+/// What both commands take.
+@cli.arg("The package")
+pub const Shape = struct {
+    @cli.arg("A library (src/NAME.charmi, imported as `import NAME`) instead of a program")
+    pub lib: bool,
+    @cli.arg("The package's name (the directory's name by default)", value_name = "NAME")
+    pub name: ?[]u8,
+    @cli.arg("Make no git repository") pub no_git: bool,
+}
+
+/// `charmi new`.
+@cli.arg("Make a package in the new directory PATH: charmi.toml, src/main.charmi and a test")
+pub const NewCommand = struct {
+    @cli.arg(flatten) pub shape: Shape,
+    @cli.arg("The directory to make", positional) pub path: []u8,
+}
+
+/// `charmi init`.
+@cli.arg("Make a package in an existing directory (`.` by default), overwriting no file")
+pub const InitCommand = struct {
+    @cli.arg(flatten) pub shape: Shape,
+    @cli.arg("The directory", positional) pub path: ?[]u8,
+}
+
+// The statuses of both commands.
+const MADE: u8 = 0
+const REFUSED: u8 = 1
+
+/// Runs `charmi new`; the exit status.
+pub fn run_new(env: &Env, command: &NewCommand) u8 {
+    let dir = trimmed(command.path)
+    if env.fs().exists(dir) {
+        env.eprintln("error: `{}` already exists", dir)
+        env.eprintln(
+            "  = help: pick another directory, or make the package in this one with `charmi init {}`",
+            dir,
+        )
+        return REFUSED
+    }
+    make(env, dir, &command.shape)
+}
+
+/// Runs `charmi init`; the exit status.
+pub fn run_init(env: &Env, command: &InitCommand) u8 {
+    make(env, trimmed(command.path ?? "."), &command.shape)
+}
+
+// `path` without trailing slashes (`/` stays).
+fn trimmed(path: []u8) []u8 {
+    var end = path.len
+    while end > 1 and path[end - 1] == b'/' { end -= 1 }
+    path.slice(0, end) ?? path
+}
+
+// Makes the package in `dir`; the status.
+fn make(env: &Env, dir: []u8, shape: &Shape) u8 {
+    let alloc = env.allocator()
+    var names = Names.init(alloc)
+    defer names.deinit()
+    if names.fill(env, dir, shape.name).is_err() { return out_of_memory(env) }
+    if not valid_dependency_key(names.key.as_slice()) {
+        env.eprintln("error: `{}` cannot name a package", names.name.as_slice())
+        env.eprintln(
+            "  = help: a name starts with a letter and holds letters, digits, `_` and `-`, and is not `std`, `charmi` or a keyword; {}",
+            if shape.name is Some(_) { "pass another `--name`" } else { "pass `--name NAME`" },
+        )
+        return REFUSED
+    }
+    var files = Files.init(alloc)
+    defer files.deinit()
+    if files.plan(dir, shape.lib, names.key.as_slice()).is_err() { return out_of_memory(env) }
+    if env.fs().exists(files.manifest.as_slice()) {
+        env.eprintln("error: `{}` already holds a package", dir)
+        env.eprintln(
+            "  = help: build it with `charmi build`, or make a new one with `charmi new PATH`",
+        )
+        return REFUSED
+    }
+    if env.fs().exists(files.module.as_slice()) {
+        env.eprintln("error: `{}` already exists", files.module.as_slice())
+        env.eprintln("  = help: move it away first: `charmi init` overwrites no file")
+        return REFUSED
+    }
+    if write_package(env, &files, &names, shape.lib).is_err() {
+        env.eprintln("error: cannot write the package's files below `{}`", dir)
+        env.eprintln("  = help: check that the directory's parent exists and is writable")
+        return REFUSED
+    }
+    if not shape.no_git { git_init(env, dir) }
+    say_made(env, dir, names.name.as_slice(), shape.lib)
+    MADE
+}
+
+// The package's name as given and as a module path (`-` as `_`).
+const Names = linear struct {
+    name: List(u8),
+    key: List(u8),
+
+    fn init(alloc: Allocator) Names {
+        Names { name: List(u8).init(alloc), key: List(u8).init(alloc) }
+    }
+
+    // The name `given`, else the last part of `dir` (of the working directory for `.`).
+    fn fill(self: &mut Names, env: &Env, dir: []u8, given: ?[]u8) !void {
+        if given is Some(name) {
+            self.name.extend_from_slice(name)?
+        } else if dir == "." {
+            let here = env.current_dir(env.allocator())?
+            defer here.deinit()
+            self.name.extend_from_slice(last_part(here.as_slice()))?
+        } else {
+            self.name.extend_from_slice(last_part(dir))?
+        }
+        key_of(self.name.as_slice(), &mut self.key)
+    }
+
+    fn deinit(self: Names) void {
+        let Names { name, key } = self
+        name.deinit()
+        key.deinit()
+    }
+}
+
+// The module path of the package `name`: each `-` written `_`.
+fn key_of(name: []u8, out: &mut List(u8)) !void {
+    for c in name { out.push(if c == b'-' { b'_' } else { c })? }
+    Ok()
+}
+
+// The part of `path` after its last `/`.
+fn last_part(path: []u8) []u8 {
+    match mem.last_index_of(u8, path, b'/') {
+        Some(at) => path.slice(at + 1, path.len) ?? path,
+        None => path,
+    }
+}
+
+// The paths of the files a package is made of.
+const Files = linear struct {
+    src: List(u8),
+    manifest: List(u8),
+    module: List(u8),
+    ignore: List(u8),
+
+    fn init(alloc: Allocator) Files {
+        Files {
+            src: List(u8).init(alloc),
+            manifest: List(u8).init(alloc),
+            module: List(u8).init(alloc),
+            ignore: List(u8).init(alloc),
+        }
+    }
+
+    // The paths below `dir`: the module is `src/main.charmi`, or `src/KEY.charmi` for a library.
+    fn plan(self: &mut Files, dir: []u8, lib: bool, key: []u8) !void {
+        join(&mut self.src, dir, "src")?
+        join(&mut self.manifest, dir, "charmi.toml")?
+        join(&mut self.ignore, dir, ".gitignore")?
+        join(&mut self.module, self.src.as_slice(), if lib { key } else { "main" })?
+        self.module.extend_from_slice(".charmi")?
+        Ok()
+    }
+
+    fn deinit(self: Files) void {
+        let Files { src, manifest, module, ignore } = self
+        src.deinit()
+        manifest.deinit()
+        module.deinit()
+        ignore.deinit()
+    }
+}
+
+// `dir/rest` into `out`.
+fn join(out: &mut List(u8), dir: []u8, rest: []u8) !void {
+    out.extend_from_slice(dir)?
+    if not mem.ends_with(u8, dir, "/") { out.push(b'/')? }
+    out.extend_from_slice(rest)?
+    Ok()
+}
+
+// Writes the manifest, the module and, when there is none, `.gitignore`.
+fn write_package(env: &Env, files: &Files, names: &Names, lib: bool) !void {
+    let fs = env.fs()
+    fs.create_dir_all(files.src.as_slice())?
+    var text = List(u8).init(env.allocator())
+    defer text.deinit()
+    manifest_text(&mut text, names.name.as_slice())?
+    fs.write_file(files.manifest.as_slice(), text.as_slice())?
+    text.clear()
+    if lib {
+        library_text(&mut text, names.key.as_slice())?
+    } else {
+        text.extend_from_slice(PROGRAM)?
+    }
+    fs.write_file(files.module.as_slice(), text.as_slice())?
+    if not fs.exists(files.ignore.as_slice()) { fs.write_file(files.ignore.as_slice(), IGNORED)? }
+    Ok()
+}
+
+// `charmi.toml`: the name and version, files kept under 1000 lines, no `unsafe` without an allowance.
+fn manifest_text(out: &mut List(u8), name: []u8) !void {
+    out.extend_from_slice("[package]\nname = \"")?
+    out.extend_from_slice(name)?
+    out.extend_from_slice(
+        "\"\nversion = \"0.1.0\"\n\n[lints]\nmax_file_lines = 1000\n\n[audit]\ndeny_unsafe = true\n",
+    )?
+    Ok()
+}
+
+// The library module: a function and its test, and how a dependent imports it.
+fn library_text(out: &mut List(u8), key: []u8) !void {
+    out.extend_from_slice(
+        "// The library's root module: a package that depends on this one writes `import ",
+    )?
+    out.extend_from_slice(key)?
+    out.extend_from_slice("`.\n")?
+    out.extend_from_slice(LIBRARY_BODY)?
+    Ok()
+}
+
+const IGNORED: []u8 = "/target/\n"
+
+const PROGRAM: []u8 =
+    \\// `charmi run` builds and runs this program; `charmi test` runs its tests.
+    \\
+    \\pub fn main(env: &Env) !void {
+    \\    env.stdout().write_all(greeting())?
+    \\}
+    \\
+    \\fn greeting() []u8 { "Hello, world!\n" }
+    \\
+    \\test "greeting" {
+    \\    expect greeting() == "Hello, world!\n"
+    \\}
+    \\
+
+const LIBRARY_BODY: []u8 =
+    \\
+    \\/// `a + b`, or `None` when the sum does not fit a `u32`.
+    \\pub fn add(a: u32, b: u32) ?u32 { a.checked_add(b) }
+    \\
+    \\test "add" {
+    \\    expect add(2, 3) == Some(5)
+    \\    expect add(4000000000, 4000000000) is None
+    \\}
+    \\
+
+// `git init` in `dir` unless it is inside a work tree already; nothing when git is not installed.
+fn git_init(env: &Env, dir: []u8) void {
+    var inside = Command.init(&["git", "rev-parse", "--is-inside-work-tree"])
+    inside.cwd = Some(dir)
+    let Ok(probe) = env.spawner().output(env.allocator(), &inside) else { return }
+    let already = probe.status.success()
+    probe.deinit()
+    if already { return }
+    var init = Command.init(&["git", "init", "--quiet"])
+    init.cwd = Some(dir)
+    init.stdout = .Null
+    let _ = env.spawner().status(env.allocator(), &init)
+}
+
+// What was made and the commands to try next, on standard error as status lines are.
+fn say_made(env: &Env, dir: []u8, name: []u8, lib: bool) {
+    let kind = if lib { "library" } else { "program" }
+    if dir == "." {
+        env.eprintln("     Created {} package `{}`", kind, name)
+    } else {
+        env.eprintln("     Created {} package `{}` in {}/", kind, name, dir)
+    }
+    let next = if lib { "charmi test" } else { "charmi run (and `charmi test`)" }
+    if dir == "." {
+        env.eprintln("        Next: {}", next)
+    } else {
+        env.eprintln("        Next: cd {} && {}", dir, next)
+    }
+}
+
+fn out_of_memory(env: &Env) u8 {
+    env.eprintln("error: out of memory")
+    REFUSED
+}
+
+test "a package name is a module path once `-` is `_`" (alloc: Allocator) {
+    for good in ["hello", "my-tool_2", "Http"] {
+        var key = List(u8).init(alloc)
+        defer key.deinit()
+        key_of(good, &mut key)?
+        testing.expect(valid_dependency_key(key.as_slice()))?
+    }
+    for bad in ["2fast", "std", "charmi", "fn", "a.b", ""] {
+        testing.expect(not valid_dependency_key(bad))?
+    }
+}
+
+test "a library's module is named by its key" (alloc: Allocator) {
+    var files = Files.init(alloc)
+    defer files.deinit()
+    files.plan("out/", true, "my_lib")?
+    testing.expect_eq([]u8, "out/src/my_lib.charmi", files.module.as_slice())?
+    testing.expect_eq([]u8, "out/charmi.toml", files.manifest.as_slice())?
+}
+
+test "new needs a path; init does not" (alloc: Allocator) {
+    defer let made = cli.expect_parsed(NewCommand, alloc, &[
+        "new",
+        "hello",
+        "--lib",
+        "--name",
+        "hi",
+    ])?
+    testing.expect(made.get().shape.lib and made.get().path == "hello")?
+    cli.expect_refused(NewCommand, alloc, &["new"], .Required)?
+    defer let here = cli.expect_parsed(InitCommand, alloc, &["init", "--no-git"])?
+    testing.expect(here.get().path is None and here.get().shape.no_git)?
+}
+
+test "the last part of a path names the package" {
+    testing.expect_eq([]u8, "hello", last_part("/tmp/x/hello"))?
+    testing.expect_eq([]u8, "hello", last_part("hello"))?
+    testing.expect_eq([]u8, "a", trimmed("a//"))?
+}

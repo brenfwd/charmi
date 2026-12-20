@@ -1,0 +1,300 @@
+// cli.watch: the command `charmi watch [CMD [ARGS...]]`.
+//
+// Exports, each imported by name (`import cli.watch.WatchCommand`): `WatchCommand`, `run_watch`.
+//
+// Runs `charmi CMD ARGS` (`charmi check` by default), then again each time a file of the package
+// changes: every file below the working directory but `target/`, hidden files and directories
+// (`.git/`) and editors' backups (`*~`, `*.swp`).  The command line is read by the same table as
+// `charmi` itself before anything runs, so a typo is refused at once with the nearest names.
+//
+// A change while `run` or `test` runs stops it (its whole process group) and starts it again; the
+// other commands finish first, so their outputs are written whole.  A burst of saves gives one run:
+// a run starts once no file has changed for `QUIET`.  SIGINT, SIGTERM and SIGHUP stop the run, then
+// the watch (status 130).  Its own lines go to standard error, the command's output is its own.
+//
+// The watcher is `std.fs.watch` (inotify on Linux, kqueue on macOS): idle, it costs nothing.  The
+// child and the signals are looked at every `TICK` while a run lasts.
+
+import cli.options.Charmi
+import cli.options.Command
+import std.cli
+import std.fs.watch
+import std.fs.watch.Watcher
+import std.mem
+import std.os.signal
+import std.os.signal.Signal
+import std.process
+import std.process.ExitStatus
+import std.process.Waited
+import std.sync.Channel
+import std.sync.Receiver
+import std.testing
+import std.time.Duration
+
+/// What `charmi watch` was asked.
+@cli.arg(
+    "Run a command again on every change: `charmi watch`, `charmi watch test --filter parse`, `charmi watch run`",
+)
+pub const WatchCommand = struct {
+    @cli.arg("The command and its own arguments (`check` by default)", positional, remainder)
+    pub words: [][]u8,
+}
+
+/// The command run when none is named.
+const DEFAULT_WORDS: [][]u8 = &["check"]
+
+/// A run starts once no file has changed for this long.
+const QUIET: Duration = Duration.from_millis(100)
+/// How often a running child and the signals are looked at.
+const TICK: Duration = Duration.from_millis(50)
+
+const STOPPED: u8 = 130
+const USAGE: u8 = 2
+const FAILED: u8 = 1
+
+/// Runs `charmi watch`; the exit status (130 once stopped by a signal).
+pub fn run_watch(env: &Env, command: &WatchCommand) u8 {
+    let words = if command.words.len == 0 { DEFAULT_WORDS } else { command.words }
+    let Some(restart) = checked(env, words) else { return USAGE }
+    let alloc = env.allocator()
+    let Ok(exe) = env.current_exe(alloc) else {
+        env.eprintln("error: cannot find the `charmi` executable to run")
+        return FAILED
+    }
+    defer exe.deinit()
+    var argv = List([]u8).init(alloc)
+    defer argv.deinit()
+    if argv.push(exe.as_slice()).is_err() or argv.extend_from_slice(words).is_err() {
+        return FAILED
+    }
+    var watcher = match watch.open_recursive(env.fs(), alloc, ".") {
+        Ok(opened) => opened,
+        Err(_) => {
+            env.eprintln("error: cannot watch the files below the working directory")
+            env.eprintln("  = help: on Linux, raise `fs.inotify.max_user_watches`")
+            return FAILED
+        },
+    }
+    defer watcher.close()
+    var signals = match Channel(Signal).init(alloc, SIGNAL_ROOM) {
+        Ok(made) => made,
+        Err(_) => return FAILED,
+    }
+    defer signals.deinit()
+    let Ok(listening) = signal.listen(env.signals(), &signals, &[
+        .Interrupt,
+        .Terminate,
+        .Hangup,
+    ]) else {
+        env.eprintln("error: cannot listen for Ctrl-C")
+        return FAILED
+    }
+    defer listening.stop()
+    var inbox = signals.receiver() ?? return FAILED
+    defer inbox.close()
+    var shown = List(u8).init(alloc)
+    defer shown.deinit()
+    var last = List(u8).init(alloc)
+    defer last.deinit()
+    if join_words(&mut shown, words).is_err() { return FAILED }
+    var session = Session {
+        env,
+        watcher: &mut watcher,
+        inbox: &mut inbox,
+        restart,
+        last: &mut last,
+    }
+    session.repeat(argv.as_slice(), shown.as_slice())
+}
+
+// `words`, one space between each, into `out`.
+fn join_words(out: &mut List(u8), words: [][]u8) !void {
+    for (i, word) in words.enumerate() {
+        if i > 0 { out.push(b' ')? }
+        out.extend_from_slice(word)?
+    }
+    Ok()
+}
+
+// Room for signals not yet looked at; more of the same are merged, as the OS does.
+const SIGNAL_ROOM: usize = 4
+
+// Whether `charmi WORDS` is a command line `charmi` takes (an error printed when not), and then
+// whether a change restarts it (`run`, `test`) instead of waiting for its end.
+fn checked(env: &Env, words: [][]u8) ?bool {
+    var line = List([]u8).init(env.allocator())
+    defer line.deinit()
+    if line.push("charmi").is_err() or line.extend_from_slice(words).is_err() { return None }
+    let argv = cli.Argv { words: line.as_slice(), env: &[] }
+    match cli.try_parse(Charmi, &argv, env.allocator()) {
+        Ok(parsed) => {
+            defer parsed.deinit()
+            match parsed.get().command {
+                Some(.Watch(_)) => {
+                    env.eprintln("error: `charmi watch` cannot watch itself")
+                    env.eprintln("  = help: name the command to repeat: `charmi watch test`")
+                    None
+                },
+                Some(.Run(_)) | Some(.Test(_)) => Some(true),
+                _ => Some(false),
+            }
+        },
+        Err(e) => {
+            let _ = cli.report(Charmi, &argv, &e, env)
+            None
+        },
+    }
+}
+
+// How a run ended.
+const Ended = enum {
+    /// The command exited on its own, no file having changed meanwhile.
+    Finished,
+    /// A file changed: the command is to run again (stopped first if it was still running).
+    Restarted,
+    /// A signal asked the watch to stop.
+    Stopped,
+}
+
+// What the watch waits on: the files and the signals; whether a change restarts a run, and the
+// path of the last change.
+const Session = struct {
+    env: &Env,
+    watcher: &mut Watcher,
+    inbox: &mut Receiver(Signal),
+    restart: bool,
+    last: &mut List(u8),
+
+    // Runs `argv` again after each change until a signal stops the watch; the status.  `shown` is
+    // the command as its lines name it.
+    fn repeat(self: &mut Session, argv: [][]u8, shown: []u8) u8 {
+        var number: usize = 1
+        loop {
+            self.env.eprintln("[Running charmi {}]", shown)
+            match self.run_once(argv) {
+                .Stopped => return STOPPED,
+                .Restarted => self.settle(),
+                .Finished => {
+                    self.env.eprintln("Waiting for changes...")
+                    if not self.await_change() { return STOPPED }
+                },
+            }
+            number += 1
+            self.env.eprintln("[Run {}, changed {}]", number, self.last.as_slice())
+        }
+    }
+
+    // Starts `argv` and supervises it until it ends, a change restarts it or a signal stops it.
+    fn run_once(self: &mut Session, argv: [][]u8) Ended {
+        var line = process.Command.init(argv)
+        line.new_group = true
+        let Ok(started) = self.env.spawner().spawn(self.env.allocator(), &line) else {
+            self.env.eprintln("error: cannot start `charmi` again")
+            return .Stopped
+        }
+        var child = started
+        var changed = false
+        loop {
+            match child.try_wait() {
+                Err(_) => {
+                    self.env.eprintln("error: lost the run of `charmi`")
+                    return .Stopped
+                },
+                Ok(Waited.Exited(status)) => {
+                    say_finished(self.env, status)
+                    return if changed { .Restarted } else { .Finished }
+                },
+                Ok(Waited.Running(running)) => { child = running },
+            }
+            if self.signalled() or (self.restart and changed) {
+                let _ = child.kill_group()
+                let _ = child.wait()
+                return if changed { .Restarted } else { .Stopped }
+            }
+            if self.next_change(TICK) { changed = true }
+        }
+    }
+
+    // Waits for a change, a burst of them taken as one; false when a signal came first.
+    fn await_change(self: &mut Session) bool {
+        loop {
+            if self.signalled() { return false }
+            if self.next_change(TICK) { break }
+        }
+        self.settle()
+        true
+    }
+
+    // Takes the rest of a burst of changes: returns once none has come for `QUIET`.
+    fn settle(self: &mut Session) void {
+        while self.next_change(QUIET) {}
+    }
+
+    // Whether a file the watch cares about changed within `wait`; ignored paths are skipped.
+    fn next_change(self: &mut Session, wait: Duration) bool {
+        loop {
+            let Ok(Some(event)) = self.watcher.next_timeout(wait) else { return false }
+            if ignored(event.path) { continue }
+            self.last.clear()
+            // the path is only shown: a name too long to keep is shown cut
+            let _ = self.last.extend_from_slice(relative(event.path))
+            return true
+        }
+    }
+
+    fn signalled(self: &mut Session) bool { self.inbox.try_recv().is_ok() }
+}
+
+// `[Finished: ok]`, `[Finished: failed (exit 1)]` or `[Finished: killed by signal 9]`.
+fn say_finished(env: &Env, status: ExitStatus) void {
+    match status {
+        .Exited(0) => env.eprintln("[Finished: ok]"),
+        .Exited(code) => env.eprintln("[Finished: failed (exit {})]", code),
+        .Signaled(number) => env.eprintln("[Finished: killed by signal {}]", number),
+    }
+}
+
+// `path` without a leading `./`.
+fn relative(path: []u8) []u8 {
+    if mem.starts_with(u8, path, "./") { path.slice(2, path.len) ?? path } else { path }
+}
+
+// Whether a change of `path` is none of the package's: below `target/`, hidden (a part starting
+// with `.`, as `.git/` and emacs's `.#name`), or an editor's backup or swap file.
+fn ignored(path: []u8) bool {
+    let rest = relative(path)
+    if rest == "target" or mem.starts_with(u8, rest, "target/") { return true }
+    if mem.starts_with(u8, rest, ".") or mem.index_of_slice(u8, rest, "/.") is Some(_) {
+        return true
+    }
+    mem.ends_with(u8, rest, "~") or
+        mem.ends_with(u8, rest, ".swp") or
+        mem.ends_with(u8, rest, ".swx")
+}
+
+test "the build's outputs, hidden files and editors' backups are not changes" {
+    for path in [
+        "./target/dev/app",
+        "target",
+        ".git/index",
+        "src/.#main.charmi",
+        "src/main.charmi~",
+    ] {
+        expect ignored(path)
+    }
+    for path in ["./src/main.charmi", "charmi.toml", "src/targets.charmi", "tests/a.charmi"] {
+        expect not ignored(path)
+    }
+}
+
+test "watch takes the command's own flags as its words" (alloc: Allocator) {
+    defer let given = cli.expect_parsed(WatchCommand, alloc, &[
+        "watch",
+        "test",
+        "--filter",
+        "parse",
+    ])?
+    expect given.get().words.len == 3
+    defer let bare = cli.expect_parsed(WatchCommand, alloc, &["watch"])?
+    expect bare.get().words.len == 0
+}
