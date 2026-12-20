@@ -135,6 +135,18 @@ compiler's own sources on 16 cores: elaboration under 1.5 s.
 - A type nested deeper than `tyexpr.site.NESTING` (32) stops the computation (`Exhausted`) instead
   of a diagnostic at the type.
 
+## Type bodies a macro expansion writes (`sema/queries/expanded`, `sema/macro/bodies`)
+
+- Identity: `<macro module>::expansion#N`, `N` = low 32 bits of the fingerprint of the expansion's
+  text and the body's offset in it (next free number on a collision).  One call key is one
+  expansion, so every check that reads it names the same nominal type (`NominalKey`, no args).
+- Kept: `body/macro_call` keeps each outermost body of an expansion it reads as `Derived` items
+  (`const expansion = <body>`, one per declaration inside), so `Written`, `type_of_decl` and member
+  checks read it like a written item; `tyexpr.declared.body_type` finds it again from the syntax.
+- Diagnostics name it by that path.  Open: hygiene (the kept text is read with the user's mark in
+  the macro's module, so a name an argument brought in is not found) and captures of the
+  expansion's block locals (`const $Db = ..` named inside the body): both still N0001.
+
 ## Deliberate stubs (`unimplemented(..)`)
 
 Each is a named gap a program can reach today; the row names its message, files and owning directory.
@@ -143,7 +155,6 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "lower: a spawn of a closure made elsewhere": not handled yet (call); owner: `sema/lower`.
 - "lower: this runtime builtin as a call": not handled yet (call); owner: `sema/lower`.
 - "compiling on this host": not handled yet (target); owner: `sema/queries`.
-- "a type body outside a declaration": not handled yet (declared); owner: `sema/tyexpr`.
 - "the compile-time-only built-in types": not handled yet (names); owner: `sema/tyexpr`.
 - "units of measure in a type": not handled yet (walk); owner: `sema/tyexpr`.
 
