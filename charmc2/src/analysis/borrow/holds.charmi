@@ -15,8 +15,10 @@ import analysis.borrow.loans.LoanId
 import analysis.borrow.loans.Loans
 import analysis.borrow.loans.Places
 import analysis.borrow.shapes.Shapes
+import analysis.borrow.shapes.fits_own
 import analysis.borrow.shapes.holes_match_own
 import analysis.borrow.shapes.owns_without_borrows
+import analysis.borrow.shapes.reaches_inline
 import analysis.borrow.shapes.writable_behind
 import analysis.borrow.summary.ParamFlow
 import analysis.borrow.summary.Stored
@@ -754,11 +756,29 @@ pub fn Holds(comptime E: BorrowEnv) type {
             self.store_through(fact, args.own(into), stored.as_slice())?
             for loan in args.deep(into) {
                 if not self.deep_writable_target(loan)? { continue }
+                if not self.store_reaches(v, into, loan)? { continue }
                 defer var fitting = Loanset.init(self.ctx.alloc())
                 self.fitting_target(loan, stored.as_slice(), &mut fitting)?
                 self.store_through(fact, &[loan], fitting.as_slice())?
             }
             Ok()
+        }
+
+        // True when a store through argument `into` of `v` can reach the place `loan` borrows:
+        // one held in memory a store through the argument's type writes (`writable_behind`).  A
+        // callee that pushes into `out: &mut List(Reported)` writes the list, never the memory its
+        // elements' slices borrow (a context's arena).
+        fn store_reaches(self: &mut Self, v: &Call, into: usize, loan: LoanId) Stop!bool {
+            let Some(borrowed) = self.setup.loans.get(loan).borrowed() else { return Ok(true) }
+            let Some(target) = self.place_type(borrowed.place) else { return Ok(true) }
+            let Some(arg) = v.args.get(into) else { return Ok(true) }
+            let Some(receiver) = self.receiving(arg)? else { return Ok(true) }
+            let alloc = self.ctx.alloc()
+            defer var holders = List(TypeId).init(alloc)
+            if not writable_behind(self.ctx, self.types, alloc, receiver, &mut holders)? {
+                return Ok(true)
+            }
+            reaches_inline(self.ctx, self.types, alloc, holders.as_slice(), target)
         }
 
         // The loans among `stored` that the memory `target` refers to can hold: a store into what
@@ -1005,14 +1025,37 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 // (4.4), so only those of a place inside a value are kept (and B0101 there).
                 defer var own_kept = Loanset.init(self.ctx.alloc())
                 let given = if j == k { self.inside_values(loans, &mut own_kept)? } else { loans }
+                defer var matching = Loanset.init(self.ctx.alloc())
                 if deep {
-                    defer var matching = Loanset.init(self.ctx.alloc())
                     self.extend_matching(receiver, given, &mut matching)?
-                    self.store_through(fact, args.own(j), matching.as_slice())?
                 } else {
-                    self.store_through(fact, args.own(j), given)?
+                    self.receivable(receiver, arg_ty, args.own(k), given, &mut matching)?
                 }
+                self.store_through(fact, args.own(j), matching.as_slice())?
             }
+            Ok()
+        }
+
+        // The loans of `given`, those of argument `k` of type `arg_ty`, that a value of `receiver`
+        // can hold.  A reference's own loans need a part of `receiver` that can point into what it
+        // refers to (4.4): `run(&mut session, &mut pool)` through a `fn` value keeps in `pool`, which
+        // only points at the `Base` the session also holds, the session's loans, never `session`.
+        fn receivable(
+            self: &Self,
+            receiver: TypeId,
+            arg_ty: TypeId,
+            own: []LoanId,
+            given: []LoanId,
+            out: &mut Loanset,
+        ) Stop!void {
+            let .Ref(reference) = self.types.key(arg_ty) else {
+                return out.extend_from_slice(given)
+            }
+            let alloc = self.ctx.alloc()
+            if fits_own(self.ctx, self.types, alloc, receiver, reference.to)? {
+                return out.extend_from_slice(given)
+            }
+            for loan in given { if not has_loan(own, loan) { out.push(loan)? } }
             Ok()
         }
 
@@ -1227,4 +1270,10 @@ const ArgSets = linear struct {
         if want_own and want_deep { return self.both(k) }
         if want_own { self.own(k) } else { self.deep(k) }
     }
+}
+
+// True when `loans` has `loan`.
+fn has_loan(loans: []LoanId, loan: LoanId) bool {
+    for each in loans { if each == loan { return true } }
+    false
 }

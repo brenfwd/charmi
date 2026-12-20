@@ -14,12 +14,14 @@
 
 import analysis.borrow.loans.Borrowed
 import base.ctx.Ctx
+import base.sym.Sym
 import cir.func.Function
 import cir.ids.InstId
 import cir.ids.LocalId
 import cir.ids.PlaceId
 import cir.ids.SpanId
 import cir.inst.BorrowKind
+import cir.inst.Projection
 import cir.types.Types
 import cir.typing
 import diag.buf.Buf
@@ -76,6 +78,14 @@ const ConflictText = struct {
     help: []u8,
 }
 
+// The capture `capture_step` found: its name, the type of what it refers to, and the index of the
+// first step past it.
+const CaptureStep = struct {
+    name: Sym,
+    ty: TypeId,
+    next: usize,
+}
+
 /// Builds the diagnostics of one function.
 pub const Reporter = struct {
     ctx: &Ctx,
@@ -105,15 +115,22 @@ pub const Reporter = struct {
         Some(self.ctx.symbols.text(sym))
     }
 
-    /// `place` as the program writes it; `a temporary` for a value without a name.
+    /// `place` as the program writes it; `a temporary` for a value without a name.  In a closure's
+    /// body a place reached through its environment is named after the capture: `d.name`.
     pub fn place_name(self: &Reporter, place: PlaceId) []u8 {
         let view = self.function.place(place)
-        let name = self.local_name(view.local) ?? return "a temporary"
+        var ty: ?TypeId = Some(self.function.local(view.local).ty)
+        var first: usize = 0
+        let name = self.local_name(view.local) ?? {
+            let capture = self.capture_step(view.path, ty) ?? return "a temporary"
+            ty = Some(capture.ty)
+            first = capture.next
+            self.ctx.symbols.text(capture.name)
+        }
         var text = List(u8).init(self.ctx.alloc())
         _ = text.extend_from_slice(name)
         var deref_last = false
-        var ty: ?TypeId = Some(self.function.local(view.local).ty)
-        for step in view.path {
+        for step in view.path.slice(first, view.path.len) ?? &[] {
             deref_last = false
             let before = ty ?? break
             match step {
@@ -138,6 +155,37 @@ pub const Reporter = struct {
         let written = text.leak()
         if deref_last { return self.text(fmt("*{}", written).to_string(self.alloc())) }
         written
+    }
+
+    // The capture a path from a closure's environment goes through: past the dereferences of the
+    // environment, a field of the closure, then the dereference of a capture by reference.
+    fn capture_step(self: &Reporter, path: []Projection, env: ?TypeId) ?CaptureStep {
+        var ty = env ?? return None
+        for (at, step) in path.enumerate() {
+            match step {
+                .Deref => {
+                    let stepped = typing.step_type(self.ctx, self.types, ty, &step).ok()
+                        ?? return None
+                    ty = stepped ?? return None
+                },
+                .Field(index) => {
+                    let found = self.types.closure_of(self.ctx, ty).ok() ?? return None
+                    let closure = found ?? return None
+                    let capture = closure.captures.get(index as usize)?
+                    var next = at + 1
+                    var held = capture.ty
+                    if path.get(next) is Some(then) and
+                        *then is .Deref and
+                        self.types.key(held) is .Ref(reference) {
+                        held = reference.to
+                        next += 1
+                    }
+                    return Some(CaptureStep { name: capture.name, ty: held, next })
+                },
+                .Payload(_, _) | .ConstIndex(_) | .Index(_) => return None,
+            }
+        }
+        None
     }
 
     /// The text of a formatted message, in the job's memory.

@@ -183,10 +183,15 @@ pub fn match_value(l: &mut Lowerer, n: NodeId, m: Match, dst: Dst) Deep!void {
 }
 
 /// `let pat = scrutinee` and `let pat = scrutinee else |other| { .. }`: the names are bound in
-/// the enclosing block's scope.
+/// the enclosing block's scope.  The temporaries the scrutinee borrows live there too, as those of
+/// a `let name = ..` do: `let (xs, n) = match k { .A => (&[v], 1), .. }` keeps `[v]` with `xs`.
 pub fn let_pattern(l: &mut Lowerer, n: NodeId, v: LetPat) Deep!void {
     let destructures = destructuring(l, v.pat)
-    var subject = subject_of(l, v.scrutinee, v.subject, v.decision, destructures)?
+    let outer = l.let_scope
+    l.let_scope = Some(l.scopes.depth() - 1)
+    let made = subject_of(l, v.scrutinee, v.subject, v.decision, destructures)
+    l.let_scope = outer
+    var subject = made?
     subject.kept_on_failure = v.other is Some(_)
     let after = l.block()?
     // The `else` block is written first: the names the leaves bind are not in its scope.
@@ -559,7 +564,9 @@ fn target(l: &Lowerer, blocks: &Map(u32, BlockId), id: DecId) Deep!BlockId {
     Ok(*(blocks.get(&id.raw()) ?? return Err(l.bug("lower: a decision not reached"))))
 }
 
-// A leaf: its bindings, the subject's rest, then the arm.
+// A leaf: its bindings, the subject's rest, then the arm.  A leaf that binds the whole subject
+// by move (`other => other.deinit()` beside `.Batch(l) => ..`) hands it on whole, so nothing of
+// it is left to destructure.
 fn take_leaf(
     l: &mut Lowerer,
     n: NodeId,
@@ -568,21 +575,36 @@ fn take_leaf(
     site: Site,
     bound: &mut List(List(LocalId)),
 ) Deep!void {
+    var rest = subject
+    if moves_whole(l, leaf) { rest.consumes = false }
     let arms = match site {
         .Branch(branch) => {
             for binding in leaf.lets { expr.statement(l, binding)? }
-            destructure_subject(l, n, subject)?
+            destructure_subject(l, n, rest)?
             return Ok(l.goto(branch.yes, None)?)
         },
         .Arms(arms) => arms,
     }
     l.scopes.open()?
     for binding in leaf.lets { expr.statement(l, binding)? }
-    destructure_subject(l, n, subject)?
+    destructure_subject(l, n, rest)?
     let names = bound.get_mut(leaf.arm as usize) ?? return Err(l.bug("lower: a leaf of no arm"))
     l.scopes.take_locals(names)?
     let arm = *(arms.get(leaf.arm as usize) ?? return Err(l.bug("lower: a leaf of no arm")))
     Ok(l.goto(arm, None)?)
+}
+
+// True when one of the leaf's bindings moves the subject itself, not a part of it, into a name.
+fn moves_whole(l: &Lowerer, leaf: Leaf) bool {
+    for binding in leaf.lets {
+        if l.tree.node(binding) is .Let(v) and
+            l.tree.node(v.init) is .Load(load) and
+            load.mode == .Move and
+            l.tree.node(load.place) is .Local(_) {
+            return true
+        }
+    }
+    false
 }
 
 // `switch_int`: small ranges value by value, wide ones as a chain of comparisons from the
