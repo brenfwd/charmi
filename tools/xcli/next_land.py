@@ -309,6 +309,7 @@ def land(repo: Repo, bookmarks: list[str], dry_run: bool, lander: Lander | None 
     landed = final.bookmarks if final else []
     pushed = ""
     if final:
+        refuse_rewritten(repo, lander, final)
         repo.jj("edit", final.change)
         if not dry_run:
             pushed = publish(repo, final, lander.base, landed)
@@ -320,6 +321,15 @@ def land(repo: Repo, bookmarks: list[str], dry_run: bool, lander: Lander | None 
     print(f"x next land: {'pushed ' + pushed if pushed else 'dry run, nothing pushed' if dry_run else 'nothing pushed'}"
           f"; verdict {path}")
     return (0 if set(landed) == set(bookmarks) else 1), verdict
+
+
+def refuse_rewritten(repo: Repo, lander: Lander, final: Attempt) -> None:
+    """Raises when a landed bookmark's commit is no longer under the green merge: its lane amended a commit it had
+    pushed, jj rebased the merge onto the new one, and the stages ran on the files of the old one."""
+    rewritten = [b for b in final.bookmarks if not repo.is_ancestor(lander.heads[b], final.change)]
+    if rewritten:
+        raise LandError(f"{', '.join(rewritten)} changed during the run (a commit the stages ran on was amended): "
+                        "nothing landed; push the lane again and run again")
 
 
 def publish(repo: Repo, final: Attempt, base: str, landed: list[str]) -> str:

@@ -4,6 +4,7 @@ import contextlib
 import io
 import os
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -23,39 +24,72 @@ class FakeJob:
         return self.output, None
 
 
-def check_with(test_job: FakeJob, bench_job: FakeJob) -> tuple[int, str, str]:
-    """Runs cmd_check with the two compiler steps replaced; returns (status, stdout, stderr)."""
+def check_with(test_job: FakeJob, bench_job: FakeJob, record: str | None = None) -> tuple[int, str, str, list[str]]:
+    """Runs cmd_check with the two compiler steps replaced and the std copy's record in the file `record` (a new
+    temporary one by default); returns (status, stdout, stderr, the order the steps started and ended in)."""
     by_subcommand = {"test": test_job, "bench": bench_job}
+    order: list[str] = []
+
+    def start(step, **_):
+        job = by_subcommand[step[1]]
+        order.append(f"start {step[1]}")
+        end = job.communicate
+        job.communicate = lambda: (order.append(f"end {step[1]}"), end())[1]
+        return job
+
     out, err = io.StringIO(), io.StringIO()
-    with mock.patch.object(xnext, "find_fast_charmc", return_value="charmc"), \
+    with tempfile.TemporaryDirectory() as tmp, \
+            mock.patch.object(xnext, "find_fast_charmc", return_value="charmc"), \
             mock.patch.object(xnext, "llvm_link_words", return_value=[]), \
-            mock.patch.object(xnext.subprocess, "Popen", side_effect=lambda step, **_: by_subcommand[step[1]]), \
+            mock.patch.object(xnext, "STD_COPY_RECORD", record or os.path.join(tmp, "embedded-std.checked")), \
+            mock.patch.object(xnext.subprocess, "Popen", side_effect=start), \
             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         status = xnext.cmd_check([])
-    return status, out.getvalue(), err.getvalue()
+    return status, out.getvalue(), err.getvalue(), order
 
 
 class CheckTest(unittest.TestCase):
     def test_both_steps_pass(self):
-        status, out, _ = check_with(FakeJob("built 3 tests\n", 0), FakeJob("3 benchmarks\n", 0))
+        status, out, _, _ = check_with(FakeJob("built 3 tests\n", 0), FakeJob("3 benchmarks\n", 0))
         self.assertEqual(status, 0)
         self.assertIn("3 benchmarks", out)
 
     def test_failing_bench_step_fails_the_check_and_shows_its_errors(self):
-        status, out, err = check_with(FakeJob("built 3 tests\n", 0), FakeJob(BORROW_ERROR, 1))
+        status, out, err, _ = check_with(FakeJob("built 3 tests\n", 0), FakeJob(BORROW_ERROR, 1))
         self.assertNotEqual(status, 0)
         self.assertIn(BORROW_ERROR, out)
         self.assertIn("bench step failed", err)
 
     def test_bench_error_with_exit_zero_still_fails(self):
-        status, out, _ = check_with(FakeJob("", 0), FakeJob(BORROW_ERROR, 0))
+        status, out, _, _ = check_with(FakeJob("", 0), FakeJob(BORROW_ERROR, 0))
         self.assertNotEqual(status, 0)
         self.assertIn(BORROW_ERROR, out)
 
     def test_failing_test_step_fails_the_check(self):
-        status, _, err = check_with(FakeJob(BORROW_ERROR, 1), FakeJob("", 0))
+        status, _, err, _ = check_with(FakeJob(BORROW_ERROR, 1), FakeJob("", 0))
         self.assertNotEqual(status, 0)
         self.assertIn("test step failed", err)
+
+    def test_the_steps_run_one_after_the_other_until_a_build_made_the_std_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            record = os.path.join(tmp, "embedded-std.checked")
+            orders = [check_with(FakeJob("", 0), FakeJob("", 0), record)[3] for _ in range(2)]
+        self.assertEqual(orders[0], ["start test", "end test", "start bench", "end bench"])
+        self.assertEqual(orders[1], ["start test", "start bench", "end test", "end bench"])
+
+    def test_a_failed_build_step_keeps_the_steps_one_after_the_other(self):
+        step_failed = "error[K0206]: the build step of `[[build.step]]` `out = \"target/embedded-std\"` failed\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            record = os.path.join(tmp, "embedded-std.checked")
+            check_with(FakeJob(step_failed, 1), FakeJob("", 0), record)
+            order = check_with(FakeJob(BORROW_ERROR, 1), FakeJob("", 0), record)[3]
+            after_a_compile_error = check_with(FakeJob("", 0), FakeJob("", 0), record)[3]
+        self.assertEqual(order, ["start test", "end test", "start bench", "end bench"])
+        self.assertEqual(after_a_compile_error, ["start test", "start bench", "end test", "end bench"])
+
+
+# What the pinned stage 0 reports from a saved query table that an edit made stale.
+STALE_METHOD = "error[N0004]: no method named `doubled` on type `Holds(One)`\n"
 
 
 def build_runs(*results: tuple[str, int]) -> tuple[int, str, str, list]:
@@ -78,8 +112,9 @@ def build_runs(*results: tuple[str, int]) -> tuple[int, str, str, list]:
 
 
 def build_with(output: str, returncode: int) -> tuple[int, str, str]:
-    """Runs cmd_build with one stage 0 run that gives `output` and `returncode`; returns (status, stdout, stderr)."""
-    status, out, err, _ = build_runs((output, returncode))
+    """Runs cmd_build with stage 0 giving `output` and `returncode`, with its cache and without (a failed build is
+    run again without it); returns (status, stdout, stderr)."""
+    status, out, err, _ = build_runs((output, returncode), (output, returncode))
     return status, out, err
 
 
@@ -100,20 +135,26 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(status, 3)
         self.assertIn("FAILED (exit 3)", err)
 
-    def test_a_stage0_internal_error_is_built_again_without_the_cache(self):
-        died = "charmc: internal error (internal compiler error): body\n"
-        status, out, err, envs = build_runs((died, xnext.STAGE0_INTERNAL_ERROR), ("", 0))
-        self.assertEqual(status, 0)
-        self.assertIn("x next build: ok", out)
-        self.assertIn("building again without its cache", err)
-        self.assertEqual([env.get("CHARMI_NO_CACHE") for env in envs], [None, "1"])
+    def test_a_good_build_runs_stage0_once(self):
+        _, _, _, envs = build_runs(("", 0))
+        self.assertEqual(len(envs), 1)
 
-    def test_an_internal_error_without_the_cache_fails_the_build(self):
+    def test_a_build_that_fails_on_the_saved_table_is_built_again_without_the_cache(self):
         died = "charmc: internal error (internal compiler error): body\n"
-        status, _, err, envs = build_runs((died, xnext.STAGE0_INTERNAL_ERROR), (died, xnext.STAGE0_INTERNAL_ERROR))
-        self.assertEqual(status, xnext.STAGE0_INTERNAL_ERROR)
+        for output, returncode in ((died, 101), (STALE_METHOD, 1), (STALE_METHOD, 0)):
+            status, out, err, envs = build_runs((output, returncode), ("", 0))
+            self.assertEqual(status, 0)
+            self.assertIn("x next build: ok", out)
+            self.assertIn("building again without its cache", err)
+            self.assertEqual([env.get("CHARMI_NO_CACHE") for env in envs], [None, "1"])
+
+    def test_a_failure_without_the_cache_fails_the_build(self):
+        status, out, err, envs = build_runs((STALE_METHOD, 1), (BORROW_ERROR, 1))
+        self.assertEqual(status, 1)
         self.assertEqual(len(envs), 2)
-        self.assertIn("FAILED (exit 101)", err)
+        self.assertIn(BORROW_ERROR, out)
+        self.assertNotIn(STALE_METHOD, out)
+        self.assertIn("FAILED (exit 1)", err)
 
 
 class FmtCompilerTest(unittest.TestCase):

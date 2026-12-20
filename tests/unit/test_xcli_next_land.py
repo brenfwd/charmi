@@ -189,6 +189,21 @@ class LandTest(unittest.TestCase):
         with self.assertRaisesRegex(next_land.LandError, "not a fast-forward"):
             next_land.land(repo, ["a"], False, lander)
 
+    def test_a_bookmark_amended_during_the_run_is_refused(self):
+        self.lane_bookmark("a", {"a.txt": "a\n"})
+        repo = next_land.Repo(self.land_dir)
+        lander = next_land.Lander(repo, FAKE_CHECK, FAKE_BESIDE)
+        real_stages = lander.stages
+
+        def stages_then_the_lane_amends(attempt):
+            real_stages(attempt)
+            self.jj("describe", "-r", "a", "-m", "a, amended")
+
+        lander.stages = stages_then_the_lane_amends
+        with self.assertRaisesRegex(next_land.LandError, "a changed during the run"):
+            next_land.land(repo, ["a"], False, lander)
+        self.assertNotIn("amended", self.jj("log", "--no-graph", "-r", "rewrite@origin", "-T", "description"))
+
     def test_a_conflicted_commit_in_a_bookmark_is_refused(self):
         self.lane_bookmark("one", {"base.txt": "one\n"})
         self.jj("new", "rewrite@origin")
