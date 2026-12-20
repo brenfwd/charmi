@@ -168,16 +168,6 @@ def build_binary(argv: list[str], env: dict[str, str]) -> subprocess.CompletedPr
     command = [*stage0.build_argv(compiler, BINARY), *argv]
     job = subprocess.run(command, cwd=PACKAGE, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          check=False)
-    if compiler.kind == stage0.CHARMI and failed(job) and not env.get("CHARMI_NO_CACHE"):
-        # The pinned stage 0 trusts a saved query table that an earlier tree left in the shared cache: a computation
-        # that reads a type's annotations, a type function's members or a closure's shape stays green when they
-        # changed, so it dies (`internal error ...: body`) or reports a method or a type the edit made right (N0004,
-        # T0001).  charmc2 has the fixes (sema/decl/written.charmi `Written.of_type`, sema/decl/typedecl.charmi
-        # `closure_decl`; driver/build/warm_edits_test.charmi); drop this retry when stage 0 is re-pinned to a build
-        # with them.
-        print("x next: stage 0 failed with its saved query table; building again without its cache", file=sys.stderr)
-        job = subprocess.run(command, cwd=PACKAGE, env={**env, "CHARMI_NO_CACHE": "1"}, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, check=False)
     return job
 
 
