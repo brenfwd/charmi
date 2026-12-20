@@ -5,7 +5,7 @@ the source of truth for the language.  The trunk is `main` (scripts read its nam
 happens on a branch, in its own worktree when several agents work at once; a maintainer lands it.
 
 Procedures are skills, `.agents/skills/<name>/SKILL.md` (`.claude/skills` links there; `.agents/skills/README.md`
-is the index): `charmi` (writing, reading and debugging Charmi code; it is `docs/llms.md`), `charmi-nav`,
+is the index): `charmi` (writing, reading and debugging Charmi code; it links to `skills/charmi`), `charmi-nav`,
 `charmi-inner-loop`, `charmi-language-feature`, `charmi-docs`, `charmi-seed`, `charmi-tla`.  Load the one that fits
 before you start; if your harness does not load skills, read the file.
 

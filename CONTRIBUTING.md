@@ -74,8 +74,8 @@ These are short here; [AGENTS.md](AGENTS.md) has them in full, and they bind peo
 The repository is set up for them.  [AGENTS.md](AGENTS.md) (also `CLAUDE.md`) is the ground every agent reads
 first, and [.agents/skills](.agents/skills/README.md) holds task-specific procedures: finding code without
 reading whole files, the edit-check-test loop, the definition of done for a language feature, keeping docs true,
-refreshing the seed, model checking concurrent code.  [docs/llms.md](docs/llms.md) is a compact, compiled
-reference for writing Charmi itself; give it to an agent that works on a Charmi project of your own.  Claude Code
+refreshing the seed, model checking concurrent code.  [skills/charmi](skills/charmi/SKILL.md) is a compact, compiled
+skill for writing Charmi itself; give it to an agent that works on a Charmi project of your own.  Claude Code
 also loads the hooks in `.claude/hooks`, which refuse unchecked shell edits of repository files and foreground
 waits.
 
