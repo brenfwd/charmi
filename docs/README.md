@@ -29,7 +29,7 @@ one another.
 
 | | |
 |---|---|
-| [llms.md](llms.md) | A compact reference for writing, reading and debugging Charmi, in which every program is compiled by the test suite.  It is also the skill `charmi`. |
+| [The `charmi` skill](../skills/charmi/SKILL.md) | A compact reference for writing, reading and debugging Charmi, in which every program is compiled by the test suite. |
 | [AGENTS.md](../AGENTS.md) and [the skills](../.agents/skills/README.md) | The rules and task procedures for agents that work on Charmi itself. |
 
 ## How Charmi is built
