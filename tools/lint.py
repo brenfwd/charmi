@@ -42,6 +42,8 @@ LINT_CHECKS = (
               "make docs/by-example/NN-topic.charmi match the page's code block (or run the test with --update)"),
     LintCheck("std module tests", "tests.unit.test_std_tests",
               "give the std module the failing test names a `test` block"),
+    LintCheck("charmi skill", "tests.unit.test_skill_charmi.SkillShape",
+              "fix the skills/charmi page, link, path or errors.md row the failing test names (a row needs a repro)"),
     LintCheck("std.str source", "tests.unit.test_std_str.StdStrSource",
               "add the `///` doc comment (or remove the extern/unsafe) the failing test names in std/str.charmi"),
 )

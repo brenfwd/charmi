@@ -188,7 +188,7 @@ completion, format on save and quick fixes. Any other LSP editor can run `charmi
 | [Language specification](docs/spec/index.md) | the source of truth for the language |
 | [Standard library guide](docs/std/index.md) | `std`, module by module; the first-party packages are in [pkg/](pkg/) |
 | [Tooling](docs/tooling.md) · [Debugging](docs/debugging.md) · [Language server](docs/lsp.md) | lints and fixes, `charmi code`, packaging, lldb and gdb |
-| [For coding agents](docs/llms.md) | a compact, compiled reference for writing and debugging Charmi; it is also the `charmi` skill in [.agents/skills](.agents/skills/README.md) |
+| [For coding agents](skills/charmi/SKILL.md) | the `charmi` skill: a compact, compiled reference for writing and debugging Charmi (also in [.agents/skills](.agents/skills/README.md)) |
 | [Design notes](docs/design/README.md) · [Compiler internals](docs/internals/index.md) · [Bootstrap](docs/bootstrap.md) | why things are the way they are, and how the compiler works |
 
 The full map is [docs/README.md](docs/README.md).

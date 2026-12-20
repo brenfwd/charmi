@@ -7,7 +7,7 @@ of task, loaded only when the task calls for it.  Each skill is a directory with
 
 | Skill | Load it when you |
 |---|---|
-| [charmi](charmi/SKILL.md) | write, read, review or debug Charmi code: the language itself (this is [docs/llms.md](../../docs/llms.md)) |
+| [charmi](charmi/SKILL.md) | write, read, review or debug Charmi code: the language itself (a link to [skills/charmi](../../skills/charmi/SKILL.md)) |
 | [charmi-nav](charmi-nav/SKILL.md) | need to find code, a declaration or a doc section here without reading whole files |
 | [charmi-inner-loop](charmi-inner-loop/SKILL.md) | edit, type-check, build or test the compiler, std, the tests or the examples |
 | [charmi-language-feature](charmi-language-feature/SKILL.md) | design or change syntax, semantics, a diagnostic, a lint or a user-facing std API |
@@ -24,12 +24,12 @@ as Model Context Protocol tools: register `charmi code mcp` with the harness ([d
 - **Other agents** (Codex, Cursor, Gemini CLI, and any tool that reads `AGENTS.md`): AGENTS.md names the skills,
   so an agent that follows it reads the `SKILL.md` it needs.  A tool with its own skills directory can be pointed
   at this one with a link, as `.claude/skills` is.
-- **In your own Charmi project** only the `charmi` skill matters, and it is one self-contained file.  Copy it
+- **In your own Charmi project** only the `charmi` skill matters: one directory, `skills/charmi`.  Copy it
   where your agent looks for skills, or reference it from your project's `AGENTS.md`:
 
   ```sh
-  mkdir -p .claude/skills/charmi
-  cp /path/to/charmi/docs/llms.md .claude/skills/charmi/SKILL.md
+  mkdir -p .claude/skills
+  cp -r /path/to/charmi/skills/charmi .claude/skills/charmi
   ```
 
 ## Changing them
@@ -40,4 +40,5 @@ as Model Context Protocol tools: register `charmi code mcp` with the harness ([d
   checks the front matter, this table and the `./x` commands, and `tests/unit/test_docs_drift.py` the paths, std
   names and diagnostic codes the skills mention.
 - Say what to do now.  History, reasons that no longer apply and notes to particular people do not belong here.
-- `charmi/SKILL.md` is a link to `docs/llms.md`; edit that file (skill `charmi-docs` says how it is tested).
+- `charmi` is a link to `skills/charmi` (its SKILL.md and references); edit those files (skill `charmi-docs` says how
+  they are tested).

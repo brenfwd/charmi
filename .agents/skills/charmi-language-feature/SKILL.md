@@ -40,7 +40,7 @@ The change (its pull request, and the design note when it has one) shows each of
 4. **Compared with other languages.**  The design note (docs/design/) says how Rust, Swift, Zig, and F# or Ada
    where relevant, spell it, and why Charmi's spelling is at least as easy.
 5. **Taught.**  The rule in `docs/spec/`, a short idiomatic example in `docs/by-example/`, a line in
-   `docs/llms.md` when agents must know it, and the std guide (`docs/std/`) for a library API; the formatter and
+   `skills/charmi/` when agents must know it, and the std guide (`docs/std/`) for a library API; the formatter and
    the language server (hover, completion) handle new syntax in the same change.  Skill `charmi-docs` has the
    tests that keep these true.
 6. **Reviewed for ergonomics.**  A reviewer writes a small program with the feature from the docs alone and
@@ -54,7 +54,7 @@ The change (its pull request, and the design note when it has one) shows each of
 | Meaning | `frontend/resolve`, `sema/` (`hir`, `types`); lowering in `middle/`; the checkers in `checkers/` (`linearity`, `borrow`, `ranges`) |
 | Errors | a new code is an entry of the registry `charmc/src/codes.charmi` (`./x doc internals "Error codes"`), with a `tests/reject/` case and, when it explains itself, a page in `charmc/explain/` |
 | Editor | `charmc/src/lsp/` (hover, completion, actions), `tests/lsp/`, the VS Code snapshots (`./x regen`) |
-| Docs | `docs/spec/`, `docs/by-example/`, `docs/std/`, `docs/llms.md`; a design note in `docs/design/` for a rule worth its reasons |
+| Docs | `docs/spec/`, `docs/by-example/`, `docs/std/`, `skills/charmi/`; a design note in `docs/design/` for a rule worth its reasons |
 | Tests | `tests/run/` (it works), `tests/reject/` (its diagnostics), `tests/test/`; curated compiler dump goldens with `golden.py --update`; snapshots with `./x regen` |
 
 ## Using the feature inside charmc or std: two phases

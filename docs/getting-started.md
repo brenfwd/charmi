@@ -413,7 +413,7 @@ test "rust mapping demo" (alloc: Allocator) {
 - [idioms.md](idioms.md): "Effective Charmi", rules for idiomatic code, each with a before and after.
 - [spec/index.md](spec/index.md): the language specification, the source of truth.
 - [std/index.md](std/index.md): the standard library, module by module.
-- [llms.md](llms.md): a compact reference to hand to a coding agent that writes Charmi.
+- [The `charmi` skill](../skills/charmi/SKILL.md): a compact reference to hand to a coding agent that writes Charmi.
 - [examples/](../examples/README.md): longer programs (an HTTP static site, a fiber echo server, compression,
   crypto, a Minecraft server in `examples/minecraft`). Cryptography, RSA and TLS are `std.crypto` (aws-lc, built
   in): `import std.crypto.sign.rsa`, `import std.crypto.tls`; nothing to install.
