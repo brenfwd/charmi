@@ -30,12 +30,12 @@ class Command:
 
 COMMANDS = (
     Command("check", "check [FILE.charmi...]",
-            "`charmi check` by stage 0 of each FILE; no FILE: stage 0 builds the package (as `./x build`)", INNER,
+            "`charmi check` of each FILE by build/bin/charmi; no FILE: the whole package's test build, run nothing", INNER,
             "compiler", needs_slice=True),
     Command("build", "build", "Stage 0 (the pinned `charmi`) builds this tree's compiler/ into build/bin/charmi", INNER,
             "compiler", needs_slice=True),
     Command("test", "test [DIR|FILE|UNITTEST...] | test --affected [REV] [--dry-run]",
-            "`charmi test` by stage 0: the whole compiler package, compiler source directories (`sema`), any .charmi\n"
+            "`charmi test` by build/bin/charmi, uncached: the whole compiler package, compiler source directories (`sema`), any .charmi\n"
             "file or directory, tests/unit modules; --affected: the modules a change reaches (prints why)", INNER,
             "compiler", needs_slice=True),
     Command("corpus", "corpus [-k PAT]... [-j N] [--diff OLDLOG] | corpus --reasons [-n TOP]",

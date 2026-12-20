@@ -1,5 +1,5 @@
 """The frozen bootstrap's tool logic (tools/xcli/stage0.py, tools/xcli/bootstrap.py): the chain cache, the order in
-which `./x next` picks stage 0, the stage-0 pin round trip through deps.toml and the deps cache, and the stage 2 ==
+which `./x build` picks stage 0, the stage-0 pin round trip through deps.toml and the deps cache, and the stage 2 ==
 stage 3 verdict.  No compiler is built: fake scripts and copies stand in for them."""
 
 from __future__ import annotations

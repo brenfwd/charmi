@@ -11,10 +11,10 @@ description: >-
 
 | Step | Command | Time | Notes |
 |---|---|---|---|
-| Check one file | `./x check FILE.charmi [...]` | ~1 s (files of the checker ~10 s) | the language server's diagnostics (`charmi code diag`); **file-local**: it does not see other files' edits.  Exit 3: no answer, not checked |
-| Check the compiler | `./x check` | ~10 s | `charmi check` of the compiler package by stage 0; no link; once per batch of edits, and before committing |
+| Check one file | `./x check FILE.charmi [...]` | seconds | `charmi check FILE` by `build/bin/charmi` (rebuilt first when `compiler/src` is newer) |
+| Check the compiler | `./x check` | minutes | the whole package's test build by `build/bin/charmi`, run nothing; once per batch of edits, and before committing |
 | Build the compiler | `./x build` | minutes | stage 0 (the pinned prebuilt `charmi`) builds `compiler/` into `build/bin/charmi`; only when you must run it |
-| Run tests | `./x test [DIR\|FILE\|UNITTEST...]`, `./x test --affected [REV]`, `./x corpus [-k PAT]` | varies | `charmi test` by stage 0: the whole package, a compiler source dir (`sema`), any `.charmi` file or directory, or a `tests/unit` module (`tests.unit.test_x`); `corpus` runs the run/reject cases with `build/bin/charmi` |
+| Run tests | `./x test [DIR\|FILE\|UNITTEST...]`, `./x test --affected [REV]`, `./x corpus [-k PAT]` | varies | `charmi test` by `build/bin/charmi`, uncached: the whole package, a compiler source dir (`sema`), any `.charmi` file or directory, or a `tests/unit` module (`tests.unit.test_x`); `corpus` runs the run/reject cases with `build/bin/charmi` |
 | One file's `test` blocks | `./x test std.NAME` or `std/NAME.charmi`; `./x test compiler/src/DIR/NAME.charmi`; `./x test pkg/web/src/oidc.charmi`, `pkg.web.oidc`, `pkg/web` | seconds to a minute | |
 | Try a small program | `./x try [run\|check\|test] <<'EOF' ... EOF` (or FILE) | seconds | 60 s limit, capped output; flags after `--` |
 | Fast lints | `./x lint` | ~2 s | the compiler's lints and `tools/lint.py` (diagnostic-code table, check keys, corpus rules, CLI flags); one FAIL line per check, naming the fix; `./x preflight` runs it too |
