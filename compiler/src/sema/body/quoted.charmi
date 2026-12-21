@@ -21,6 +21,7 @@ import base.decl.DeclId
 import base.stop.Stop
 import base.sym.Sym
 import diag.codes.Code
+import diag.diagnostic.Pos
 import diag.diagnostic.formatted_message
 import index.entry.EntryKind
 import index.hygiene.USER
@@ -28,6 +29,7 @@ import sema.body.host_call.call_host
 import sema.body.names.decl_value
 import sema.body.names.function_value
 import sema.body.place.temp
+import sema.body.reflect_rows.meta_type
 import sema.body.words.Report
 import sema.body.words.bytes_slice_node
 import sema.body.words.int_const
@@ -53,9 +55,11 @@ import sema.tt.node.Let
 import sema.tt.node.Load
 import sema.tt.node.Use
 import sema.tt.tree.Local
+import std.str.parse_int
 import syntax.lexer.GroupToken
 import syntax.tree.Node
 import syntax.view.GroupView
+import types.key.TYPE
 import types.key.TypeId
 import types.key.TypeKey
 import types.key.U32
@@ -107,6 +111,18 @@ pub fn quote_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     let q = quoter(cx, at, want, copy.as_slice(), lo)?
     let made = emit(cx, &q, toks.as_slice(), lo, hi, &[])?
     cx.convert(made, want)
+}
+
+// N0001 at the name of a splice that names nothing.
+fn report_unknown_splice(@noescape cx: &mut Cx, at: Pos) Stop!void {
+    let built = cx.diag_at(
+        .UnknownName,
+        at,
+        "no such name",
+        "no parameter, `let` or constant of this name is in scope for the `$`",
+    )?
+    cx.report(built.finish())
+    Ok()
 }
 
 // The quoter of `at`: the three functions' references and the types.
@@ -163,6 +179,8 @@ const Segment = enum {
 // The tokens of a `$` splice after the `$`: the name, then the `.field` steps read from it, as
 // pairs of a `.` and a field name.
 const SplicePath = struct {
+    /// The first byte of the `$`.
+    lo: u32,
     name: GroupToken,
     steps: []GroupToken,
     /// One past the last byte of the path.
@@ -179,6 +197,8 @@ const Span = struct {
 }
 
 const Group = struct {
+    /// The first byte of the `$` that opens the repetition.
+    open: u32,
     inner: []GroupToken,
     lo: u32,
     hi: u32,
@@ -213,6 +233,7 @@ fn segments(
             },
             .Ident => {
                 var path = splice_path(toks, i + 1, next)
+                path.lo = tok.lo
                 let before = if i == 0 { edge_needs(edges) } else { needs_after(toks.get(i - 1)) }
                 let after = match toks.get(i + 2 + path.steps.len) {
                     Some(tok) => needs_before(tok),
@@ -229,7 +250,7 @@ fn segments(
                 if after.kind != .Star { return Err(unterminated(cx)) }
                 let inner = toks.slice(i + 2, close) ?? return Err(cx.ctx().bug("quote: tokens"))
                 let end = (*(toks.get(close) ?? return Err(cx.ctx().bug("quote: a token")))).lo
-                out.push(.Repeat(Group { inner, lo: next.hi, hi: end }))?
+                out.push(.Repeat(Group { open: tok.lo, inner, lo: next.hi, hi: end }))?
                 copied = after.hi
                 i = close + 2
             },
@@ -241,17 +262,23 @@ fn segments(
 }
 
 // The splice whose name is `toks[at]`: the name and the `.field` steps written right after it, each
-// `.` and field name touching what is before it (`$b.lhs`, not `$b .lhs`).
+// `.` and field name or tuple index touching what is before it (`$b.lhs`, `$p.0`, not `$b .lhs`).
 fn splice_path(toks: []GroupToken, at: usize, name: GroupToken) SplicePath {
     var end = at + 1
     var reached = name.hi
     while toks.get(end) is Some(dot) and dot.kind == .Dot and dot.lo == reached {
         let Some(field) = toks.get(end + 1) else { break }
-        if field.kind != .Ident or field.lo != dot.hi { break }
+        if (field.kind != .Ident and field.kind != .Index) or field.lo != dot.hi { break }
         reached = field.hi
         end += 2
     }
-    SplicePath { name, steps: toks.slice(at + 1, end) ?? &[], hi: reached, needs: OPERAND }
+    SplicePath {
+        lo: name.lo,
+        name,
+        steps: toks.slice(at + 1, end) ?? &[],
+        hi: reached,
+        needs: OPERAND
+    }
 }
 
 // What a place at the start or the end of the tokens needs: nothing at an edge of the whole quote,
@@ -295,21 +322,45 @@ fn emit(
     defer var parts = List(NodeId).init(cx.scratch())
     for segment in found.as_slice() {
         match segment {
-            .Repeat(group) => parts.push(repeat(cx, q, group, reps)?)?,
+            .Repeat(group) => parts.push(repeat(cx, q, group, reps, MAX_REPEAT_DEPTH - 1)?)?,
             _ => push_leaf(cx, q, segment, reps, &mut parts)?,
         }
     }
     join_all(cx, q, parts.as_slice())
 }
 
-// `emit` inside a repetition, where a further repetition is not supported.
-fn emit_inside(@noescape cx: &mut Cx, q: &Quoter, group: Group, reps: []Repeated) Stop!NodeId {
+// `emit` inside a repetition: a nested repetition walks the elements of the element its own
+// repetition is at (`$( ( $( $rows )* ) )*` over a slice of slices).
+// `deeper` is how many more repetitions may nest inside this one: each depth is an instance of its
+// own, so the checker sees no recursion.
+fn emit_inside(
+    @noescape cx: &mut Cx,
+    q: &Quoter,
+    group: Group,
+    reps: []Repeated,
+    comptime deeper: usize,
+) Stop!NodeId {
     defer var found = List(Segment).init(cx.scratch())
     segments(cx, group.inner, group.lo, group.hi, false, &mut found)?
     defer var parts = List(NodeId).init(cx.scratch())
     for segment in found.as_slice() {
-        if segment is .Repeat(_) { return Err(cx.unimplemented("nested repetitions in a quote")) }
-        push_leaf(cx, q, segment, reps, &mut parts)?
+        match segment {
+            .Repeat(inner) => {
+                comptime if deeper == 0 {
+                    let built = cx.diag_at(
+                        .ImplementationLimit,
+                        splice_pos(cx, q, inner.open, inner.lo),
+                        "one repetition too deep",
+                        "`$( .. )*` repetitions nest at most 4 deep",
+                    )?
+                    cx.report(built.finish())
+                    return cx.error_node(q.at)
+                } else {
+                    parts.push(repeat(cx, q, inner, reps, deeper - 1)?)?
+                }
+            },
+            _ => push_leaf(cx, q, segment, reps, &mut parts)?,
+        }
     }
     join_all(cx, q, parts.as_slice())
 }
@@ -402,58 +453,138 @@ fn join(@noescape cx: &mut Cx, q: &Quoter, a: NodeId, b: NodeId) Stop!NodeId {
 // walks, as a `Tokens` part.
 fn splice_name(@noescape cx: &mut Cx, q: &Quoter, path: SplicePath, reps: []Repeated) Stop!NodeId {
     let sym = cx.ctx().symbols.intern(spelling(cx, q, path.name)?)?
+    let at = splice_pos(cx, q, path.name.lo, path.name.hi)
     let named = match walked(reps, sym) {
         Some(each) => element(cx, q, each)?,
         None => {
             let Some(found) = name_value(cx, q, sym)? else {
-                let built = cx.diag(
-                    .UnknownName,
-                    q.at,
-                    "no such name",
-                    "no parameter, `let` or constant of this name is in scope for the `$`",
-                )?
-                cx.report(built.finish())
+                report_unknown_splice(cx, at)?
                 return cx.error_node(q.at)
             }
             found
         },
     }
-    let value = read_fields(cx, q, named, path.steps)?
+    let whole = splice_pos(cx, q, path.lo, path.hi)
+    let ty = cx.tree().ty(named)
+    if cx.is_error(ty) { return Ok(named) }
+    if ty == TYPE {
+        if path.steps.len == 0 { return Err(cx.unimplemented("a splice of a `type`")) }
+        return report_bad_splice(cx, q, path, ty, whole)
+    }
+    let value = read_fields(cx, q, named, path.steps, whole)?
     let ty = cx.tree().ty(value)
     if cx.is_error(ty) { return Ok(value) }
     match cx.pool().type_key(ty) {
         .Code(.Tokens) => Ok(value),
+        .Code(.Span) | .Code(.EnumLiteral) => report_bad_splice(cx, q, path, ty, whole),
         .Code(_) => call(cx, q, q.splice, &[value, int_const(cx, q.at, U8, path.needs as u128)?]),
         _ => {
+            if is_token_tree(cx, ty)? {
+                return call(cx, q, q.splice, &[value, int_const(cx, q.at, U8, path.needs as u128)?])
+            }
             if q.lit is Some(lit) and is_literal_type(cx, ty) {
                 return call_host(cx, q.at, lit, &[value], q.tokens)
             }
-            let built = cx.diag(
-                .InvalidQuoteSplice,
-                q.at,
-                "this cannot be spliced",
-                "a `$` splices code (a `Tokens` or an `Ast(K)`), or text, a number or a `bool` as a literal",
-            )?
-            cx.report(built.finish())
-            cx.error_node(q.at)
+            report_bad_splice(cx, q, path, ty, whole)
         },
     }
 }
 
+// Whether `ty` is `std.meta`'s `Group` or `TokenTree`, which a `$` writes with its delimiters.
+fn is_token_tree(@noescape cx: &mut Cx, ty: TypeId) Stop!bool {
+    for name in &["Group", "TokenTree"] {
+        if meta_type(cx, name)? == Some(ty) { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// M0004 at the splice `path` of a value of type `ty`, which is no code (6.4: a `$` splices a
+// `Tokens`, an `Ast`, a token, or text, a number or a `bool` as the literal `std.meta.lit` makes).
+fn report_bad_splice(
+    @noescape cx: &mut Cx,
+    q: &Quoter,
+    path: SplicePath,
+    ty: TypeId,
+    at: Pos,
+) Stop!NodeId {
+    let text = q.bytes.slice((path.name.lo - q.from) as usize, (path.hi - q.from) as usize) ?? ""
+    let shown = cx.type_text(cx.scratch(), ty)?
+    let (message, label, help): ([]u8, []u8, []u8) = if cx.pool().type_key(ty) is .Slice(_) or
+        cx.pool().type_key(ty) is .Array(_) {
+        (
+            formatted_message(
+                cx.scratch(),
+                fmt("cannot splice the slice `${}` of type `{}` outside `$( ... )*`", text, shown),
+            ),
+            "a slice is spliced element by element",
+            formatted_message(cx.scratch(), fmt("repeat over its elements: `$( ${} )*`", text)),
+        )
+    } else if path.steps.get(1) is Some(member) {
+        let base = q.bytes.slice(
+            (path.name.lo - q.from) as usize,
+            (member.lo - 1 - q.from) as usize,
+        )
+            ?? ""
+        let name = spelling(cx, q, *member)?
+        (
+            formatted_message(
+                cx.scratch(),
+                fmt("cannot splice `${}` of type `{}`: it is not code", text, shown),
+            ),
+            "not `Tokens`, a token, an `Ast` or a type",
+            formatted_message(
+                cx.scratch(),
+                fmt(
+                    "a splice takes its whole path; to splice `${}` and use its member `{}`, parenthesize the splice: `(${}).{}`",
+                    base,
+                    name,
+                    base,
+                    name,
+                ),
+            ),
+        )
+    } else {
+        (
+            formatted_message(
+                cx.scratch(),
+                fmt("cannot splice `${}` of type `{}`: it is not code", text, shown),
+            ),
+            "not `Tokens`, a token, an `Ast` or a type",
+            "a `$` splices `Tokens`, `Token`, `Group`, `TokenTree`, `Ast(K)` and `type` values, and text, numbers and `bool`s as literals",
+        )
+    }
+    var built = cx.diag_at(.InvalidQuoteSplice, at, label, message)?
+    built.help(help)
+    cx.report(built.finish())
+    cx.error_node(q.at)
+}
+
+// Where the bytes `[lo, hi)` of the quote are: in an expansion, its call; otherwise the bytes
+// relative to the item.
+fn splice_pos(@noescape cx: &Cx, q: &Quoter, lo: u32, hi: u32) Pos {
+    let source = cx.source()
+    if source.site is Some(_) { return cx.pos(q.at) }
+    Pos.rel(lo.saturating_sub(source.base), hi.saturating_sub(source.base))
+}
+
 // The field `steps` name (pairs of a `.` and a name) read in turn from `value`, as `value.a.b` reads.
-fn read_fields(@noescape cx: &mut Cx, q: &Quoter, value: NodeId, steps: []GroupToken) Stop!NodeId {
+fn read_fields(
+    @noescape cx: &mut Cx,
+    q: &Quoter,
+    value: NodeId,
+    steps: []GroupToken,
+    pos: Pos,
+) Stop!NodeId {
     var made = value
     var at: usize = 1
     while steps.get(at) is Some(field) {
         at += STEP_TOKENS
         let ty = cx.tree().ty(made)
         if cx.is_error(ty) { return Ok(made) }
-        let name = cx.ctx().symbols.intern(spelling(cx, q, *field)?)?
-        let found = cx.member(MemberKey { ty, name, on_type: false, called: false })?
-        let (.Field(index), Some(field_ty), 0) = (found.found, found.ty, found.steps.len) else {
-            let built = cx.diag(
+        let Some((index, field_ty)) = field_of(cx, q, ty, *field)? else {
+            let built = cx.diag_at(
                 .InvalidQuoteSplice,
-                q.at,
+                pos,
                 "no such field",
                 "a `$` reads fields of the spliced value only: `$x.name` with `name` a field of `x`'s type",
             )?
@@ -463,6 +594,27 @@ fn read_fields(@noescape cx: &mut Cx, q: &Quoter, value: NodeId, steps: []GroupT
         made = field_value(cx, q, made, index, field_ty)?
     }
     Ok(made)
+}
+
+// The radix of a tuple index.
+const DECIMAL: u32 = 10
+
+// The number and the type of the field `field` names in a value of type `ty`: a field of a struct,
+// or an element of a tuple by its index.
+fn field_of(@noescape cx: &mut Cx, q: &Quoter, ty: TypeId, field: GroupToken) Stop!?(u32, TypeId) {
+    let text = spelling(cx, q, field)?
+    if field.kind == .Index {
+        let .Tuple(elems) = cx.pool().type_key(ty) else { return Ok(None) }
+        let Some(index) = parse_int(text, DECIMAL) else { return Ok(None) }
+        let Some(elem) = elems.get(index.truncate(usize)) else { return Ok(None) }
+        return Ok(Some((index.truncate(u32), *elem)))
+    }
+    let name = cx.ctx().symbols.intern(text)?
+    let found = cx.member(MemberKey { ty, name, on_type: false, called: false })?
+    let (.Field(index), Some(field_ty), 0) = (found.found, found.ty, found.steps.len) else {
+        return Ok(None)
+    }
+    Ok(Some((index, field_ty)))
 }
 
 // The tokens of one `.field` step of a splice.
@@ -503,9 +655,15 @@ fn is_literal_type(@noescape cx: &Cx, ty: TypeId) bool {
     }
 }
 
-// The repetition entry of `name`.
+// The repetition entry of `name`: the innermost repetition's, where a nested one walks the element
+// an outer one is at.
 fn walked(reps: []Repeated, name: Sym) ?Repeated {
-    for each in reps { if each.name == name { return Some(each) } }
+    var i = reps.len
+    while i > 0 {
+        i -= 1
+        let each = *(reps.get(i) ?? break)
+        if each.name == name { return Some(each) }
+    }
     None
 }
 
@@ -583,9 +741,18 @@ fn element(@noescape cx: &mut Cx, q: &Quoter, each: Repeated) Stop!NodeId {
     cx.node(each.element, q.at, .Load(Load { place, mode }))
 }
 
+// How deep `$( .. )*` repetitions nest inside one another (I0102 beyond).
+const MAX_REPEAT_DEPTH: usize = 4
+
 // `$( inner )*`: a counted loop over the slices of code the inside splices, joining the inside once
 // per element.
-fn repeat(@noescape cx: &mut Cx, q: &Quoter, group: Group, reps: []Repeated) Stop!NodeId {
+fn repeat(
+    @noescape cx: &mut Cx,
+    q: &Quoter,
+    group: Group,
+    reps: []Repeated,
+    comptime deeper: usize,
+) Stop!NodeId {
     let inner = group.inner
     let counter = hidden(cx, q, USIZE, false)?
     defer var names = List(Repeated).init(cx.scratch())
@@ -594,11 +761,21 @@ fn repeat(@noescape cx: &mut Cx, q: &Quoter, group: Group, reps: []Repeated) Sto
     defer var stmts = List(NodeId).init(cx.scratch())
     collect(cx, q, inner, counter, &mut names, &mut stmts)?
     let Some(first) = names.get(outer) else {
-        return Err(cx.unimplemented("a repetition over no slice of code"))
+        var built = cx.diag_at(
+            .InvalidQuoteSplice,
+            splice_pos(cx, q, group.open, group.lo),
+            "`$( ... )*` without a slice",
+            "this repetition names no comptime slice to repeat over",
+        )?
+        built.help(
+            "a repetition emits its body once per element of the slices its splices name: `$( $xs, )*` with `xs: []Tokens`; `Tokens` values never drive one",
+        )
+        cx.report(built.finish())
+        return cx.error_node(q.at)
     }
     let first = *first
     let label = cx.enter_loop(.For, q.at, Expect.infer())?
-    let one = emit_inside(cx, q, group, names.as_slice())
+    let one = emit_inside(cx, q, group, names.as_slice(), deeper)
     _ = cx.leave_loop()?
     let acc = hidden(cx, q, q.result, true)?
     let step = join(cx, q, load_local(cx, q, acc)?, one?)?
@@ -666,7 +843,14 @@ fn collect(
         if tok.kind != .Dollar or next.kind != .Ident { continue }
         let reads_field = splice_path(inner, at, next).steps.len > 0
         let sym = cx.ctx().symbols.intern(spelling(cx, q, next)?)?
-        if walked(names.as_slice(), sym) is Some(_) { continue }
+        if walked(names.as_slice(), sym) is Some(each) {
+            if element_type(cx, each.element, reads_field) is Some(inner) {
+                let slice = hidden(cx, q, each.element, false)?
+                lets.push(cx.made(VOID, .Let(Let { local: slice, init: element(cx, q, each)? }))?)?
+                names.push(Repeated { name: sym, slice, counter, element: inner })?
+            }
+            continue
+        }
         let Some(found) = cx.outer_binding_slot(q.at, sym, USER) else { continue }
         match found.binding {
             .Local(slice) => {
@@ -688,8 +872,28 @@ fn collect(
     Ok()
 }
 
-// The element type of a slice a repetition walks: of code, or of any type when `reads_field`.
+// The element type of a slice or an array a repetition walks: of code, of slices of code (which a
+// nested repetition walks), or of any type when `reads_field`.
 fn element_type(@noescape cx: &Cx, ty: TypeId, reads_field: bool) ?TypeId {
-    let TypeKey.Slice(key) = cx.pool().type_key(ty) else { return None }
-    if reads_field or cx.pool().type_key(key.of) is .Code(_) { Some(key.of) } else { None }
+    let of = elements_of(cx, ty)?
+    if reads_field or is_code_or_slices(cx, of) { Some(of) } else { None }
+}
+
+// Whether `ty` is code, or a slice or an array of it (or of those, as deep as repetitions nest).
+fn is_code_or_slices(@noescape cx: &Cx, ty: TypeId) bool {
+    var at = ty
+    for _level in 0..MAX_REPEAT_DEPTH {
+        if cx.pool().type_key(at) is .Code(_) { return true }
+        at = elements_of(cx, at) ?? return false
+    }
+    false
+}
+
+// The element type of a slice or an array.
+fn elements_of(@noescape cx: &Cx, ty: TypeId) ?TypeId {
+    match cx.pool().type_key(ty) {
+        .Slice(key) => Some(key.of),
+        .Array(key) => Some(key.of),
+        _ => None,
+    }
 }

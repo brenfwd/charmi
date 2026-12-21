@@ -358,10 +358,10 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "a pattern where a value is expected": not handled yet (dispatch); owner: `sema/body`.
 - "a release method whose receiver is no `Self` or reference to it": not handled yet (defers); owner: `sema/body`.
 - "a repetition count known only while compile-time code runs": not handled yet (ops); owner: `sema/body`.
-- "a repetition over no slice of code": not handled yet (quoted); owner: `sema/body`.
 - "a repetition that does not close in a quote": not handled yet (quoted); owner: `sema/body`.
 - "a repetition that does not end in `*`": not handled yet (quoted); owner: `sema/body`.
 - "a splice of a capture": not handled yet (quoted); owner: `sema/body`.
+- "a splice of a `type`": `$T` of a `type` value, an identifier that names exactly that type where the expansion lands (spec 6.4 gap 3; run/macro_splice_type) (quoted); owner: `sema/body`.
 - "a statement where a value is expected": not handled yet (dispatch); owner: `sema/body`.
 - "a tuple pattern of another length": not handled yet (foreach); owner: `sema/body`.
 - "a tuple pattern over an item that is no tuple": not handled yet (foreach); owner: `sema/body`.
@@ -392,7 +392,6 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "inline for": not handled yet (flow); owner: `sema/body`.
 - "items without syntax": not handled yet (job); owner: `sema/body`.
 - "members of a type function called by name": not handled yet (generic_call); owner: `sema/body`.
-- "nested repetitions in a quote": not handled yet (quoted); owner: `sema/body`.
 - "or_dispose of a linear part that is no named type": not handled yet (builtins); owner: `sema/body`.
 - "or_dispose of a linear part without a release method": not handled yet (builtins); owner: `sema/body`.
 - "this built-in method's result": not handled yet (builtins); owner: `sema/body`.

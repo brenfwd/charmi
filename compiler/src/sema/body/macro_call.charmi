@@ -60,6 +60,7 @@ import sema.queries.key.Item
 import sema.queries.signature.Param
 import sema.queries.signature.Signature
 import sema.tt.ids.NodeId
+import sema.tyexpr.declared.declared_type
 import source.span.Span
 import syntax.parser.Fragment
 import syntax.token.Tok
@@ -147,12 +148,24 @@ fn expand_macro_call(
     if not has_arity(cx, at, &shape, args.len) { return cx.error_node(at) }
     if cx.mode().is_template() { return cx.unknown_node(at) }
     defer var items = List(Arg).init(alloc)
-    if not collect_args(cx, alloc, decl, &shape, args, borrow_receiver, &mut items)? {
+    if not collect_args(cx, alloc, at, decl, &shape, args, borrow_receiver, &mut items)? {
         return cx.error_node(at)
     }
     let target = macro_item(cx, decl, owner, &shape, items.as_slice())?
     if target is .Instance(id) { host.pending.record_site(id, cx.item(), cx.pos(at))? }
-    try_expand(cx, at, decl, target, items.as_slice(), want)
+    let self_type = match owner {
+        Some(ty) => Some(ty),
+        None => body_type(cx, decl)?,
+    }
+    try_expand(cx, at, decl, target, self_type, items.as_slice(), want)
+}
+
+// The type whose body declares `decl` when that body is no type function's: what `Self` names in
+// the code the macro writes, when the call did not name the type (`m(..)` inside the body).
+fn body_type(@noescape cx: &mut Cx, decl: DeclId) Stop!?TypeId {
+    let Some(up) = cx.host().decls.parent(decl) else { return Ok(None) }
+    if cx.host().decl_map.kind(up) != Some(.Const) { return Ok(None) }
+    declared_type(cx.db(), up)
 }
 
 // Tries expanding `target` first as an expression, then as statements.
@@ -161,11 +174,16 @@ fn try_expand(
     at: Node,
     decl: DeclId,
     target: Item,
+    owner: ?TypeId,
     items: []Arg,
     want: Expect,
 ) Stop!NodeId {
-    if expand_call(cx, at, decl, target, items, .Expr, want)? is .Done(made) { return Ok(made) }
-    if expand_call(cx, at, decl, target, items, .Stmts, want)? is .Done(made) { return Ok(made) }
+    if expand_call(cx, at, decl, target, owner, items, .Expr, want)? is .Done(made) {
+        return Ok(made)
+    }
+    if expand_call(cx, at, decl, target, owner, items, .Stmts, want)? is .Done(made) {
+        return Ok(made)
+    }
     report(
         cx,
         at,
@@ -180,6 +198,7 @@ fn try_expand(
 fn collect_args(
     @noescape cx: &mut Cx,
     alloc: Allocator,
+    at: Node,
     decl: DeclId,
     shape: &Shape,
     args: []Node,
@@ -193,7 +212,14 @@ fn collect_args(
                 let code = if i == 0 and borrow_receiver {
                     borrowed_code_of(cx, alloc, node, form)?
                 } else {
-                    let Some(made) = code_of(cx, alloc, node, form, variadic)? else {
+                    let Some(made) = code_of(
+                        cx,
+                        alloc,
+                        node,
+                        node.raw() == at.raw(),
+                        form,
+                        variadic,
+                    )? else {
                         return Ok(false)
                     }
                     made
@@ -305,16 +331,20 @@ fn eval_value_arg(@noescape cx: &mut Cx, param_ty: ?TypeId, node: Node) Stop!?Va
 // The code of the argument `node`: its text, a mark for each token.  A gap between tokens has the
 // mark of the token before it.  Returns `None` after reporting `M0001` if a brace group fails to
 // parse as `form`.
+// The code argument `node` passes, as `form`.  `trailing` says that `node` is the call itself: a
+// struct literal whose braces follow the macro's name or its call (`m { a: 1 }`, `m(0) { a: 1 }`),
+// which passes what its braces hold.
 fn code_of(
     @noescape cx: &mut Cx,
     alloc: Allocator,
     node: Node,
+    trailing: bool,
     form: Form,
     variadic: bool,
 ) Stop!?Code {
     let syn = cx.source().syntax
     let first = syn.tree.first_token(node)
-    if syn.kind(node) == .StructLit and first.raw() == syn.main_token(node).raw() {
+    if syn.kind(node) == .StructLit and (trailing or first.raw() == syn.main_token(node).raw()) {
         return struct_lit_brace_code(cx, alloc, node, form, variadic)
     }
     let last = syn.tree.last_token(node)
@@ -544,6 +574,7 @@ fn expand_call(
     at: Node,
     decl: DeclId,
     target: Item,
+    owner: ?TypeId,
     items: []Arg,
     wanted: Wanted,
     want: Expect,
@@ -573,7 +604,7 @@ fn expand_call(
     let read = read_expansion(cx.db().job(), cx.scratch(), &expanded, wanted)?
         ?? return Ok(Tried.NotSyntax)
     keep_type_bodies(cx.db(), module_of(host, decl) ?? decl, read, call)?
-    let made = check_opened(cx, at, decl, &key, &expanded, read, wanted, want)?
+    let made = check_opened(cx, at, decl, owner, &key, &expanded, read, wanted, want)?
     Ok(Tried.Done(made))
 }
 
@@ -582,6 +613,7 @@ fn check_opened(
     @noescape cx: &mut Cx,
     at: Node,
     decl: DeclId,
+    owner: ?TypeId,
     key: &CallKey,
     expanded: &Expanded,
     opened: &Opened,
@@ -603,6 +635,7 @@ fn check_opened(
         marks: Marks.of_tokens(expanded.marks),
         own: own_mark(cx.host(), key),
         module,
+        owner,
         number: cx.tree().source_count().truncate(u32),
     }
     cx.check_expansion(entered, root, wanted == .Stmts, want)

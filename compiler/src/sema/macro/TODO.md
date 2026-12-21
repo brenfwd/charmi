@@ -47,13 +47,13 @@ Done: the `expansion` query (`expand`) runs the macro's lowered body in the inte
 (`consteval.evaluate_call`, `MetaHost` answering the code operations).  `sema/body` checks a macro body
 as any function (`job`: its `comptime` parameters are ordinary values, a `..Ast(.Expr)` one a slice) and
 `body/quoted` turns `quote { .. }` into calls of `std.meta.quote_text`, `quote_splice` and `quote_join`
-(`$x`, `$$`, `$( .. )*` as a counted loop over the first slice it splices, nested repetitions not yet);
+(`$x`, `$x.a.0` field and tuple paths, `$$`, `$( .. )*` as a counted loop over the first slice or array it splices, nested up to `MAX_REPEAT_DEPTH`; a `Token`, `Group` or `TokenTree` splices with its delimiters; M0004 and N0001 at the splice);
 parenthesising of a non-operand splice (`splice`); hygiene by marks on the text (`code` runs,
 `fragment.token_marks`); a macro call `m(args..)` in `sema/body/macro_call` (arity, M0003 depth,
 Expr then Stmts reading, `Cx.check_expansion`); caller names in arguments resolve at the call
 (`Cx.binding`, `Cx.module_of`); `meta.lit/ident/ident_at/gensym` are `.Host` intrinsics typed by their row
 (`body/host_call`; `HOST_FUNCTIONS` has 7 rows), `$x` of a `[]u8`, integer or bool is `meta.lit`; method
-macros (`x.m(..)` passes the receiver first, `method_macro_call`); string-literal arguments for `comptime`
+macros (`x.m(..)` passes the receiver first, `method_macro_call`; `Self` in their quotes is the type whose body declares them, `Sources.macro_self`); string-literal arguments for `comptime`
 `[]u8` parameters; a helper called from a macro body is an ordinary call of code values
 (`macro_body.in_macro_body`), also over `[]Ast(.Expr)`; `Token` is `Tokens`; `@compile_error` in a macro is C0005 from its own check.  The
 syntactic evaluator (`eval`, `value`, `env`, `template`) is gone.  End-to-end tests and fixtures are in
