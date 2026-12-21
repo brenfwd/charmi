@@ -105,6 +105,22 @@ pub fn applied_body(
     function: DeclId,
     body_node: ?Node,
 ) Stop!?AppliedBody {
+    let wanted = if body_node is Some(node) { BodyWanted.At(node) } else { BodyWanted.Own }
+    body_of(db, module, function, wanted)
+}
+
+// Which type body of a type function `body_of` looks for.
+const BodyWanted = enum {
+    // The function's own body.
+    Own,
+    // The body written at a node: the own one or a later one.
+    At(Node),
+    // A later body, by its `TypeBody` entry.
+    Entry(DeclId),
+}
+
+// The type body of `function` (declared in `module`) that `wanted` names.
+fn body_of(db: &Db(Host), module: DeclId, function: DeclId, wanted: BodyWanted) Stop!?AppliedBody {
     let host = db.host()
     let Some(found) = host.item(db.job(), function)? else { return Ok(None) }
     let Some(index) = host.modules.index_of(module) else { return Ok(None) }
@@ -112,12 +128,15 @@ pub fn applied_body(
         let Some(entry) = body.holder else { continue }
         if body.item != found.item { continue }
         let decl = entry_decl(db, module, index, entry)?
-        let later = body_node is Some(_) and
-            host.decl_map.kind(decl) == Some(.TypeBody) and
+        let later = host.decl_map.kind(decl) == Some(.TypeBody) and
             host.decls.parent(decl) == Some(function)
-        if decl != function and not later { continue }
         let Some(node) = found.syntax.node_in_item(body.item, body.node) else { continue }
-        if body_node is Some(wanted) and not same_body(found.syntax, wanted, node) { continue }
+        let matches = match wanted {
+            .Own => decl == function,
+            .At(at) => (decl == function or later) and same_body(found.syntax, at, node),
+            .Entry(owner) => later and decl == owner,
+        }
+        if not matches { continue }
         let Some(kind) = body_kind(found.syntax, node) else { return Ok(None) }
         return Ok(Some(AppliedBody { kind, decl }))
     }
@@ -142,17 +161,23 @@ pub fn applied_type(
 }
 
 // `Self` in a member of a later type body of a type function (after a `return` in a `comptime if`):
-// that body, `owner`, applied to the function's arguments and the body's captures.
-fn later_body_self(db: &Db(Host), owner: DeclId, member: DeclId, args: []ValueId) Stop!?TypeId {
+// that body, `owner`, applied to the function's arguments and the body's captures.  `module`
+// declares the function.
+fn later_body_self(
+    db: &Db(Host),
+    module: DeclId,
+    owner: DeclId,
+    member: DeclId,
+    args: []ValueId,
+) Stop!?TypeId {
     let host = db.host()
     let Some(function) = later_body_function(host, owner) else { return Ok(None) }
-    let Some(written) = declared_type(db, owner)? else { return Ok(None) }
-    let .Nominal(template) = host.pool.type_key(written) else { return Ok(None) }
+    let Some(body) = body_of(db, module, function, .Entry(owner))? else { return Ok(None) }
     let params = comptime_params(db, function)?
     if args.len < params { return Ok(None) }
     let count = params + captures_present(db, member, args, params)?
     let own_args = args.slice(0, count) ?? return Ok(None)
-    let key = NominalKey { kind: template.kind, decl: owner, args: own_args }
+    let key = NominalKey { kind: body.kind, decl: owner, args: own_args }
     Ok(Some(host.pool.intern_type(db.ctx(), host.decls, .Nominal(key))?))
 }
 
@@ -164,7 +189,7 @@ pub fn member_self(db: &Db(Host), module: DeclId, member: DeclId, args: []ValueI
     let host = db.host()
     let Some(owner) = host.decls.parent(member) else { return Ok(None) }
     if owner == module { return Ok(None) }
-    if later_body_self(db, owner, member, args)? is Some(ty) { return Ok(Some(ty)) }
+    if later_body_self(db, module, owner, member, args)? is Some(ty) { return Ok(Some(ty)) }
     if declared_type(db, owner)? is Some(ty) {
         if host.pool.type_key(ty) is .Nominal(key) and key.kind == .Interface {
             let own = comptime_params(db, member)?
