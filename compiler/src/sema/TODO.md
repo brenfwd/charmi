@@ -171,12 +171,6 @@ Each is a named gap a program can reach today; the row names its message, files 
 
 Each blocks one std test file (`./x test std/<file>`); the design is what the fix needs.
 
-- std/rpc: B0103 in `transport.identity_of`.  `x509.Chain.leaf()` gives an owned `?Cert` whose handle went
-  through `pem.detached` (an integer round trip, which carries no loan), but the borrow analysis reads no summary
-  for a callee in another module of the package and falls to the type-based rule: the raw pointer in `Cert` fits
-  anything, so the result borrows `peer` and `leaf.deinit()` keeps it.  Repro: `fn f(@noescape chain: &x509.Chain) u32
-  { let leaf = chain.leaf() ?? return 0; leaf.deinit(); 1 }` (a same-module copy of the types passes).  Owner:
-  `analysis/borrow` (summaries across modules), not sema.
 - std/units: `x.to(U)` (T1102) and the rounding forms `to_round`/`to_floor`/`to_ceil`/`checked_to`, plus
   product units in scale expressions (`*` of two types, T0006).  Adapt the old compiler's
   `charmc/src/sema/distinct.charmi` `check_to`/`to_target`/`exact_to`/`check_to_mode` (2d9c9721): resolve `U`
@@ -190,11 +184,6 @@ Each blocks one std test file (`./x test std/<file>`); the design is what the fi
   parameter types, as a call does) and a function value of that instance.
 - std/syntax: "a function value in a frozen object" (`driver/build/object.charmi`): a comptime table holding
   `fn` values needs the object writer to emit a relocation to the function's symbol for a `.Fn` value.
-- A member of a later type body (after `return struct { .. }` in a `comptime if`) that reads a field of `Self`
-  when the body has a field typed by a parameter (`tag: T`) ICEs in layout ("a type parameter of a template has no
-  layout") while lowering the instance; the same member without the `T` field, or in the first body, works.
-  `Self` in the instance is a generic (`sema.decl.sig.site_of`, `sema.tyexpr.declared.later_body_self`); the
-  remaining `Param` comes from elsewhere in the instance body.
 
 ## Error tolerance (after the cutover; `compiler/ROADMAP.md` area 8)
 
