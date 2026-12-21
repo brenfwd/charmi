@@ -26,6 +26,7 @@ import sema.resolve.path.may_be_constant
 import sema.resolve.path.type_value
 import sema.tyexpr.captures.captures_present
 import sema.tyexpr.captures.comptime_params
+import sema.tyexpr.captures.later_body_function
 import sema.tyexpr.site.Deep
 import sema.tyexpr.site.Out
 import sema.tyexpr.site.Typed
@@ -88,22 +89,37 @@ fn body_kind(syn: Syntax, node: Node) ?NominalKind {
     }
 }
 
-/// The kind of type body written at `body_node` inside `function`, without interning a nominal type.
-pub fn applied_body_kind(
+/// A type body a type function makes: its kind and the declaration of the nominal type, the
+/// function for its own body, the `TypeBody` entry under it for a later one (`return struct { .. }`
+/// in a `comptime if`, then the tail `struct { .. }`).
+pub const AppliedBody = struct {
+    pub kind: NominalKind,
+    pub decl: DeclId,
+}
+
+/// The type body written at `body_node` inside `function` (its own body when `body_node` is
+/// `None`), without interning a nominal type.
+pub fn applied_body(
     db: &Db(Host),
     module: DeclId,
     function: DeclId,
     body_node: ?Node,
-) Stop!?NominalKind {
+) Stop!?AppliedBody {
     let host = db.host()
     let Some(found) = host.item(db.job(), function)? else { return Ok(None) }
     let Some(index) = host.modules.index_of(module) else { return Ok(None) }
     for body in index.bodies() {
         let Some(entry) = body.holder else { continue }
-        if body.item != found.item or entry_decl(db, module, index, entry)? != function { continue }
+        if body.item != found.item { continue }
+        let decl = entry_decl(db, module, index, entry)?
+        let later = body_node is Some(_) and
+            host.decl_map.kind(decl) == Some(.TypeBody) and
+            host.decls.parent(decl) == Some(function)
+        if decl != function and not later { continue }
         let Some(node) = found.syntax.node_in_item(body.item, body.node) else { continue }
         if body_node is Some(wanted) and not same_body(found.syntax, wanted, node) { continue }
-        return Ok(body_kind(found.syntax, node))
+        let Some(kind) = body_kind(found.syntax, node) else { return Ok(None) }
+        return Ok(Some(AppliedBody { kind, decl }))
     }
     Ok(None)
 }
@@ -119,9 +135,24 @@ pub fn applied_type(
     args: []ValueId,
     body_node: ?Node,
 ) Stop!?TypeId {
-    let Some(kind) = applied_body_kind(db, module, function, body_node)? else { return Ok(None) }
+    let Some(body) = applied_body(db, module, function, body_node)? else { return Ok(None) }
     let host = db.host()
-    let key = NominalKey { kind, decl: function, args }
+    let key = NominalKey { kind: body.kind, decl: body.decl, args }
+    Ok(Some(host.pool.intern_type(db.ctx(), host.decls, .Nominal(key))?))
+}
+
+// `Self` in a member of a later type body of a type function (after a `return` in a `comptime if`):
+// that body, `owner`, applied to the function's arguments and the body's captures.
+fn later_body_self(db: &Db(Host), owner: DeclId, member: DeclId, args: []ValueId) Stop!?TypeId {
+    let host = db.host()
+    let Some(function) = later_body_function(host, owner) else { return Ok(None) }
+    let Some(written) = declared_type(db, owner)? else { return Ok(None) }
+    let .Nominal(template) = host.pool.type_key(written) else { return Ok(None) }
+    let params = comptime_params(db, function)?
+    if args.len < params { return Ok(None) }
+    let count = params + captures_present(db, member, args, params)?
+    let own_args = args.slice(0, count) ?? return Ok(None)
+    let key = NominalKey { kind: template.kind, decl: owner, args: own_args }
     Ok(Some(host.pool.intern_type(db.ctx(), host.decls, .Nominal(key))?))
 }
 
@@ -133,6 +164,7 @@ pub fn member_self(db: &Db(Host), module: DeclId, member: DeclId, args: []ValueI
     let host = db.host()
     let Some(owner) = host.decls.parent(member) else { return Ok(None) }
     if owner == module { return Ok(None) }
+    if later_body_self(db, owner, member, args)? is Some(ty) { return Ok(Some(ty)) }
     if declared_type(db, owner)? is Some(ty) {
         if host.pool.type_key(ty) is .Nominal(key) and key.kind == .Interface {
             let own = comptime_params(db, member)?

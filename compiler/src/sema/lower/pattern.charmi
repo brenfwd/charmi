@@ -32,11 +32,13 @@ import cir.ids.SpanId
 import cir.inst.Assign
 import cir.inst.Binary
 import cir.inst.BinaryOp
+import cir.inst.BorrowKind
 import cir.inst.Branch
 import cir.inst.CaseArm
 import cir.inst.IntArm
 import cir.inst.Intrinsic
 import cir.inst.Operand
+import cir.inst.Ref
 import cir.inst.SwitchCase
 import cir.inst.SwitchInt
 import sema.lower.control
@@ -312,22 +314,65 @@ fn take_payload(
 
 /// `operand ?? alt` into `dst`.
 pub fn or_else(l: &mut Lowerer, n: NodeId, o: OrElse, dst: Dst) Deep!void {
+    if l.types.key(l.tree.ty(o.operand)) is .Ref(_) { return or_else_through(l, n, o, dst) }
     let (from, ty) = scrutinee(l, o.operand)?
-    let (some, none, join) = (l.block()?, l.block()?, l.block()?)
-    switch_two(l, n, from, (SOME_CASE, some), (NONE_CASE, none))?
-    l.open(some)?
+    let (none, join) = open_some(l, n, from)?
     if l.tree.ty(n) == ty {
         // `?T ?? ?T`: the option itself.
         expr.write(l, n, dst, l.read(from, ty)?)?
     } else {
         take_payload(l, n, from, ty, SOME_CASE, dst)?
     }
+    alt_branch(l, o.alt, dst, none, join)
+}
+
+// Switches on the option at `from` and opens its `Some` block; the `None` block and the join
+// block after both.
+fn open_some(l: &mut Lowerer, n: NodeId, from: PlaceId) Deep!(BlockId, BlockId) {
+    let (some, none, join) = (l.block()?, l.block()?, l.block()?)
+    switch_two(l, n, from, (SOME_CASE, some), (NONE_CASE, none))?
+    l.open(some)?
+    Ok((none, join))
+}
+
+// `operand ?? alt` on a reference to an option (`&?T`, through any number of references): a
+// reference to the payload (wrapped in `Some` when the value is a `?&T`); nothing is moved.
+fn or_else_through(l: &mut Lowerer, n: NodeId, o: OrElse, dst: Dst) Deep!void {
+    var from = inline.place_of_operand(l, o.operand)?
+    var ty = l.tree.ty(o.operand)
+    // `&opt` is lowered to the place `opt` itself: one reference fewer to follow.
+    if l.tree.node(o.operand) is .Borrow(_) and l.types.key(ty) is .Ref(r) { ty = r.to }
+    var exclusive = true
+    while l.types.key(ty) is .Ref(r) {
+        exclusive = exclusive and r.exclusive
+        from = l.project(from, .Deref)?
+        ty = r.to
+    }
+    let value_ty = l.tree.ty(n)
+    let borrowed = if l.types.key(value_ty) is .Option(inner) { inner } else { value_ty }
+    let span = l.span(n)?
+    let (none, join) = open_some(l, n, from)?
+    let reference = l.temp_place(borrowed)?
+    let kind: BorrowKind = if exclusive { .Exclusive } else { .Shared }
+    let payload = l.project(from, .Payload(SOME_CASE, 0))?
+    _ = l.push(.Ref(Ref { dst: reference, of: payload, kind }), span)?
+    if value_ty == borrowed {
+        expr.write(l, n, dst, l.read(reference, borrowed)?)?
+    } else {
+        let wrapped = l.temp_place(value_ty)?
+        kit.build_case(l, n, wrapped, value_ty, SOME_CASE, l.read(reference, borrowed)?)?
+        expr.write(l, n, dst, l.read(wrapped, value_ty)?)?
+    }
+    alt_branch(l, o.alt, dst, none, join)
+}
+
+// Ends the `Some` branch of a `??` at `join`, then evaluates `alt` into `dst` in the block `none`.
+fn alt_branch(l: &mut Lowerer, alt: NodeId, dst: Dst, none: BlockId, join: BlockId) Deep!void {
     l.goto(join, None)?
     l.open(none)?
-    expr.value_into(l, o.alt, dst)?
+    expr.value_into(l, alt, dst)?
     l.goto(join, None)?
-    l.open(join)?
-    Ok()
+    l.open(join)
 }
 
 // ---- the subject and the decision

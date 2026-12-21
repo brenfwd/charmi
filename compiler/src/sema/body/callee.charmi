@@ -302,24 +302,32 @@ fn report_brace_after_non_macro(
 }
 
 /// Calls `decl` with already-checked runtime arguments `checked`.
+/// One syntax node per checked argument into `out`: `written` when it has one each, else the call
+/// `at` (a node a failed call never checks again: each argument is checked).
+pub fn push_written(out: &mut List(Node), at: Node, written: []Node, count: usize) Stop!void {
+    for i in 0..count { out.push(if written.len == count { written[i] } else { at })? }
+    Ok()
+}
+
 pub fn direct_call_checked(
     @noescape cx: &mut Cx,
     at: Node,
     decl: DeclId,
     receiver: ?NodeId,
+    written: []Node,
     checked: []NodeId,
     want: Expect,
 ) Stop!NodeId {
     let sig = cx.db().get(Signature, DeclKey.from(decl))?
     let shown = function_label(cx, cx.scratch(), decl)?
     if receiver is Some(_) and is_type_function_member(cx.host(), decl) {
-        return generic_call_checked(cx, at, decl, receiver, checked, want)
+        return generic_call_checked(cx, at, decl, receiver, written, checked, want)
     }
     let Some((_, function)) = function_value(cx, decl)? else {
-        return generic_call_checked(cx, at, decl, receiver, checked, want)
+        return generic_call_checked(cx, at, decl, receiver, written, checked, want)
     }
     defer var dummy_args = List(Node).init(cx.scratch())
-    for _ in checked { dummy_args.push(at)? }
+    push_written(&mut dummy_args, at, written, checked.len)?
     let result = sig.result ?? ERROR
     finish_decl_call(
         cx,
@@ -453,6 +461,37 @@ pub fn value_call(
     args: []Node,
     want: Expect,
 ) Stop!NodeId {
+    value_call_with(cx, at, callee, args, &[], want)
+}
+
+/// The value `callee` called with arguments already checked, as `@call` passes a tuple's elements.
+pub fn value_call_checked(
+    @noescape cx: &mut Cx,
+    at: Node,
+    callee: Node,
+    written: []Node,
+    checked: []NodeId,
+    want: Expect,
+) Stop!NodeId {
+    defer var counted = List(Node).init(cx.scratch())
+    push_written(&mut counted, at, written, checked.len)?
+    value_call_with(cx, at, callee, counted.as_slice(), checked, want)
+}
+
+// The arguments of a call that fails, checked for their own diagnostics unless they are checked.
+fn check_unless_checked(@noescape cx: &mut Cx, args: []Node, checked: []NodeId) Stop!void {
+    if checked.len == 0 { check_loosely(cx, args)? }
+    Ok()
+}
+
+fn value_call_with(
+    @noescape cx: &mut Cx,
+    at: Node,
+    callee: Node,
+    args: []Node,
+    checked: []NodeId,
+    want: Expect,
+) Stop!NodeId {
     var place = cx.place(callee, .Read)?
     // A reference to a function or callable struct/closure calls through the reference.
     while cx.pool().type_key(cx.tree().ty(place)) is .Ref(held) {
@@ -463,21 +502,21 @@ pub fn value_call(
     }
     let ty = cx.tree().ty(place)
     if ty == ERROR {
-        check_loosely(cx, args)?
+        check_unless_checked(cx, args, checked)?
         return cx.error_node(at)
     }
     if cx.is_duck(ty) {
-        check_loosely(cx, args)?
+        check_unless_checked(cx, args, checked)?
         return cx.unknown_node(at)
     }
     if call_shape(cx, ty)? is Some(shape) {
-        return closure_call(cx, at, callee, place, shape, args, want)
+        return closure_call(cx, at, callee, place, shape, args, checked, want)
     }
     if not (cx.pool().type_key(ty) is .Fn(_)) {
-        let called = callable_struct_call(cx, at, callee, place, ty, args, want)?
+        let called = callable_struct_call(cx, at, callee, place, ty, args, checked, want)?
         if called is Some(node) { return Ok(node) }
         report_not_callable(cx, callee, ty)?
-        check_loosely(cx, args)?
+        check_unless_checked(cx, args, checked)?
         return cx.error_node(at)
     }
     let value = read_place(cx, callee, place)?
@@ -490,7 +529,7 @@ pub fn value_call(
         args,
         owner: None,
         variadic: key.variadic,
-        checked: &[]
+        checked
     }
     defer var formals = List(Formal).init(cx.scratch())
     for (i, param) in key.params.enumerate() {
@@ -512,6 +551,7 @@ fn callable_struct_call(
     place: NodeId,
     ty: TypeId,
     args: []Node,
+    checked: []NodeId,
     want: Expect,
 ) Stop!?NodeId {
     let call_sym = cx.ctx().symbols.intern("call")?
@@ -522,6 +562,9 @@ fn callable_struct_call(
     if member_visible(host, found.vis, module_of(host, decl), &site) != .Allowed { return Ok(None) }
     let receiver = receiver_node(cx, callee, place, found.steps, "call")?
     if cx.tree().ty(receiver) == ERROR { return Ok(Some(receiver)) }
+    if checked.len > 0 {
+        return Ok(Some(direct_call_checked(cx, at, decl, Some(receiver), args, checked, want)?))
+    }
     Ok(Some(direct_call(cx, at, decl, Some(receiver), None, args, want)?))
 }
 
@@ -542,13 +585,14 @@ fn closure_call(
     place: NodeId,
     shape: CallShape,
     args: []Node,
+    checked: []NodeId,
     want: Expect,
 ) Stop!NodeId {
     let held = cx.tree().ty(place)
     let receiver = match shape.receiver {
         .Value => {
             if not check_receiver(cx, callee, place, "linear closure ")? {
-                check_loosely(cx, args)?
+                check_unless_checked(cx, args, checked)?
                 return cx.error_node(at)
             }
             read_place(cx, callee, place)?
@@ -557,7 +601,7 @@ fn closure_call(
         .Exclusive => {
             let word = if shape.changes is Some(.RefMut) { "`&mut`" } else { "`var`" }
             if not require_mutable_call(cx, callee, place, word)? {
-                check_loosely(cx, args)?
+                check_unless_checked(cx, args, checked)?
                 return cx.error_node(at)
             }
             closure_borrow(cx, callee, place, held, .Reserved)?
@@ -572,7 +616,7 @@ fn closure_call(
         args,
         owner: None,
         variadic: false,
-        checked: &[]
+        checked
     }
     defer var formals = List(Formal).init(cx.scratch())
     for (i, param) in key.params.enumerate() {
@@ -751,8 +795,13 @@ fn check_arguments(
         }
     }
     if written.len > formals.len {
-        for extra in written.slice(formals.len, written.len) ?? &[] {
-            out.push(variadic_argument(cx, extra)?)?
+        for (i, extra) in written.enumerate() {
+            if i < formals.len { continue }
+            if checked_arg(site, i) is Some(done) {
+                out.push(done)?
+            } else {
+                out.push(variadic_argument(cx, extra)?)?
+            }
         }
     }
     let given = written.len

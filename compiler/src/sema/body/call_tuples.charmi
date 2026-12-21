@@ -1,0 +1,249 @@
+// `@call`: a call whose arguments are the elements of tuples (spec 3.2, 03-type-system.md).
+//
+//   @call(f, args, ..)         `f(..)` with the elements of the tuples `args, ..`, in order
+//   @call(x, name, args, ..)   the method call `x.name(..)`, `name` a compile-time `[]u8`
+//
+// It is checked as the block `{ let t0 = args0; ..; f(t0.0, .., t1.0, ..) }`: each tuple is
+// evaluated once, in order, before the call, and its elements are moved into the call, each
+// converted to its parameter as a written argument is.  `{}` is the tuple of no elements.  With
+// more than two arguments the second one decides the form: a tuple (or `{}`) is the first tuple of
+// a function call, anything else the name of a method.
+
+import base.stop.Stop
+import diag.diagnostic.Pos
+import diag.diagnostic.formatted_message
+import sema.body.builtin_node.nth
+import sema.body.callee.check_loosely
+import sema.body.callee.direct_call_checked
+import sema.body.callee.value_call_checked
+import sema.body.generic_call.compile_time_of
+import sema.body.method.function_named
+import sema.body.method.method_base
+import sema.body.method.receiver_node
+import sema.body.method.takes_self
+import sema.body.words.Report
+import sema.consteval.frozen.text_of
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.queries.key.DeclKey
+import sema.queries.member.MemberKey
+import sema.queries.signature.Signature
+import sema.tt.ids.NodeId
+import sema.tt.node.Block
+import sema.tt.node.Field
+import sema.tt.node.Let
+import sema.tt.node.Load
+import sema.tt.node.Use
+import sema.tt.tree.Local
+import sema.tt.tree.LocalKind
+import syntax.tree.Node
+import types.key.ERROR
+import types.key.TypeId
+import types.key.U8
+import types.key.VOID
+
+const CALL_HELP: []u8 =
+    "write `@call(f, (a, b))`, or `@call(x, \"name\", (a, b))` for the method call `x.name(a, b)`: the tuple holds one value per parameter, `(a,)` for one and `{}` for none; several tuples pass their elements in order, `@call(f, (auth,), args)`"
+
+/// `@call(..)` with its arguments `args` (at least two: `open` counted them).
+pub fn call_value(@noescape cx: &mut Cx, at: Node, args: []Node) Stop!NodeId {
+    let callee = nth(cx, args, 0)?
+    var first_tuple: usize = 1
+    var method: ?[]u8 = None
+    // The second argument, checked once: the first tuple, or the method's name.
+    var second: ?NodeId = None
+    if args.len > 2 {
+        let checked = cx.value(args[1], Expect.infer())?
+        let ty = cx.tree().ty(checked)
+        if ty == ERROR or cx.is_duck(ty) { return loose(cx, at, args, 2, ty) }
+        if is_tuple_like(cx, ty) {
+            second = Some(checked)
+        } else {
+            let Some(name) = method_name(cx, args[1], checked)? else {
+                return loose(cx, at, args, 2, ERROR)
+            }
+            method = Some(name)
+            first_tuple = 2
+        }
+    }
+    // The `let` of each tuple, the elements read from them and the tuple each is written in.
+    defer var lets = List(NodeId).init(cx.scratch())
+    defer var elements = List(NodeId).init(cx.scratch())
+    defer var written = List(Node).init(cx.scratch())
+    var failed = false
+    for i in first_tuple..args.len {
+        let tuple_at = args[i]
+        let tuple = if i == 1 and second is Some(done) {
+            done
+        } else {
+            cx.value(tuple_at, Expect.infer())?
+        }
+        let ty = cx.tree().ty(tuple)
+        if cx.is_duck(ty) { return loose(cx, at, args, i + 1, ty) }
+        if not spread_tuple(cx, tuple_at, tuple, &mut lets, &mut elements, &mut written)? {
+            failed = true
+        }
+    }
+    if failed {
+        _ = cx.value(callee, Expect.infer())?
+        return cx.error_node(at)
+    }
+    let call = match method {
+        Some(name) => method_call(
+            cx,
+            at,
+            callee,
+            nth(cx, args, 1)?,
+            name,
+            written.as_slice(),
+            elements.as_slice(),
+        )?,
+        None => function_call(cx, at, callee, written.as_slice(), elements.as_slice())?,
+    }
+    cx.node(cx.tree().ty(call), at, .Block(Block {
+        stmts: lets.as_slice(),
+        tail: Some(call),
+        is_unsafe: false,
+    }))
+}
+
+// A call that cannot be checked yet or at all: the arguments from `from` on checked loosely, the
+// callee too, and an unknown value in a generic's definition check (`ty` a placeholder type), else
+// an error.
+fn loose(@noescape cx: &mut Cx, at: Node, args: []Node, from: usize, ty: TypeId) Stop!NodeId {
+    check_loosely(cx, args.slice(from, args.len) ?? &[])?
+    _ = cx.value(nth(cx, args, 0)?, Expect.infer())?
+    if ty != ERROR and cx.is_duck(ty) { return cx.unknown_node(at) }
+    cx.error_node(at)
+}
+
+// A tuple type, or `void` (`{}`: no arguments).
+fn is_tuple_like(cx: &Cx, ty: TypeId) bool {
+    ty == VOID or cx.pool().type_key(ty) is .Tuple(_)
+}
+
+// The method name `checked` (written at `name_at`) as compile-time text; `None` when reported.
+fn method_name(@noescape cx: &mut Cx, name_at: Node, checked: NodeId) Stop!?[]u8 {
+    let bytes = cx.pool().slice_of(U8, false)?
+    let Some(value) = compile_time_of(cx, name_at, checked, bytes)? else { return Ok(None) }
+    Ok(Some(text_of(cx.pool(), cx.ctx(), value)?))
+}
+
+// The tuple `tuple` bound to a hidden local by a `let` pushed to `lets`, its elements read from it
+// into `elements` and its syntax into `written` once per element; false when it is not a tuple
+// (T0001, reported).
+fn spread_tuple(
+    @noescape cx: &mut Cx,
+    at: Node,
+    tuple: NodeId,
+    lets: &mut List(NodeId),
+    elements: &mut List(NodeId),
+    written: &mut List(Node),
+) Stop!bool {
+    let ty = cx.tree().ty(tuple)
+    if ty == ERROR { return Ok(false) }
+    if ty == VOID {
+        lets.push(tuple)?
+        return Ok(true)
+    }
+    let .Tuple(element_types) = cx.pool().type_key(ty) else {
+        report_not_tuple(cx, at, ty)?
+        return Ok(false)
+    }
+    let origin = cx.origin(at)
+    let local = cx.local(Local {
+        name: None,
+        ty,
+        syntax: origin.syntax,
+        source: origin.source,
+        kind: LocalKind.Hidden,
+        mutable: false,
+    })?
+    lets.push(cx.node(VOID, at, .Let(Let { local, init: tuple }))?)?
+    for (index, element_ty) in element_types.enumerate() {
+        let base = cx.node(ty, at, .Local(local))?
+        let place = cx.node(element_ty, at, .Field(Field { base, index: index.truncate(u32) }))?
+        let mode = if cx.is_copyable(element_ty)? { Use.Copy } else { Use.Move }
+        elements.push(cx.node(element_ty, at, .Load(Load { place, mode }))?)?
+        written.push(at)?
+    }
+    Ok(true)
+}
+
+fn report_not_tuple(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(at),
+        label: "not a tuple",
+        message: formatted_message(
+            alloc,
+            fmt("`@call` takes the arguments as tuples, but this is `{}`", shown)
+        ),
+        help: Some(CALL_HELP),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// `callee(elements..)`: a function named directly, else a value called (a closure, a function value).
+fn function_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    callee: Node,
+    written: []Node,
+    elements: []NodeId,
+) Stop!NodeId {
+    if function_named(cx, callee)? is Some(decl) {
+        if cx.host().decl_kind(decl) is Some(kind) and (kind == .Fn or kind == .ExternFn) {
+            return direct_call_checked(cx, at, decl, None, written, elements, Expect.infer())
+        }
+    }
+    value_call_checked(cx, at, callee, written, elements, Expect.infer())
+}
+
+// `base.name(elements..)` for the method named by the text `name` (written at `name_at`).
+fn method_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    base_at: Node,
+    name_at: Node,
+    name: []u8,
+    written: []Node,
+    elements: []NodeId,
+) Stop!NodeId {
+    let base = method_base(cx, base_at)?
+    let base_ty = cx.tree().ty(base)
+    if base_ty == ERROR { return cx.error_node(at) }
+    if cx.is_duck(base_ty) { return cx.unknown_node(at) }
+    let sym = cx.ctx().symbols.intern(name)?
+    let found = cx.member(MemberKey { ty: base_ty, name: sym, on_type: false, called: true })?
+    let .Method(decl) = found.found else {
+        report_no_method(cx, cx.pos(name_at), name, base_ty)?
+        return cx.error_node(at)
+    }
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    if not sig.failed and not takes_self(sig.params) {
+        report_no_method(cx, cx.pos(name_at), name, base_ty)?
+        return cx.error_node(at)
+    }
+    let receiver = receiver_node(cx, base_at, base, found.steps, name)?
+    if cx.tree().ty(receiver) == ERROR { return Ok(receiver) }
+    direct_call_checked(cx, at, decl, Some(receiver), written, elements, Expect.infer())
+}
+
+fn report_no_method(@noescape cx: &mut Cx, at: Pos, name: []u8, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let report = Report {
+        code: .UnknownMember,
+        at,
+        label: "method not found",
+        message: formatted_message(alloc, fmt("no method named `{}` on `{}`", name, shown)),
+        help: Some(CALL_HELP),
+    }
+    report.send(cx)
+    Ok()
+}

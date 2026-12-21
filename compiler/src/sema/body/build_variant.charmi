@@ -26,11 +26,13 @@ import sema.queries.type_of_decl.TypeOfDecl
 import sema.tt.ids.NodeId
 import sema.tt.node.Agg
 import sema.tt.node.Aggregate
+import sema.tt.node.Block
 import sema.tt.node.Part
 import syntax.tree.Node
 import syntax.view.ClosureView
 import types.key.ERROR
 import types.key.TypeId
+import types.key.VOID
 import types.key.ValueId
 
 // The places of the parts of a `std.meta.Variant` row (`reflect_rows.variant_row`).
@@ -76,11 +78,25 @@ pub fn build_variant(@noescape cx: &mut Cx, at: Node, args: []Node, want: Expect
     cx.convert(made, want)
 }
 
+// The constant `node` is: a constant, or the read of one a fold left in a temporary (an element
+// of a constant slice indexed by a constant, `E.variants[0]`).
+fn constant_of(@noescape cx: &Cx, node: NodeId) ?ValueId {
+    var at = node
+    loop {
+        at = match cx.tree().node(at) {
+            .Const(held) => return Some(held.value),
+            .Load(read) => read.place,
+            .Temp(inner) => inner,
+            _ => return None,
+        }
+    }
+}
+
 // The row a node holds, when it is a frozen `Variant`.
 fn row_of(@noescape cx: &mut Cx, node: NodeId) ?Row {
-    let .Const(held) = cx.tree().node(node) else { return None }
+    let held = constant_of(cx, node)?
     let pool = cx.pool()
-    let .Aggregate(parts) = pool.value_key(held.value) else { return None }
+    let .Aggregate(parts) = pool.value_key(held) else { return None }
     if parts.elems.len <= OWNER_PART { return None }
     let .Type(owner) = pool.value_key(parts.elems[OWNER_PART]) else { return None }
     let .Type(payload) = pool.value_key(parts.elems[PAYLOAD_PART]) else { return None }
@@ -90,7 +106,7 @@ fn row_of(@noescape cx: &mut Cx, node: NodeId) ?Row {
 }
 
 /// `std.meta.build.build(P, fn (comptime f) { .. })` at `at`, converted to `want` (spec 3.2):
-/// expands the closure's body once per field of struct `P` in the enclosing function's scope.
+/// expands the closure's body once per field of struct `P` (element of tuple `P`) in the enclosing function's scope.
 pub fn build_struct(@noescape cx: &mut Cx, at: Node, args: []Node, want: Expect) Stop!NodeId {
     if cx.mode().is_template() { return cx.unknown_node(at) }
     if args.len != 2 {
@@ -102,8 +118,14 @@ pub fn build_struct(@noescape cx: &mut Cx, at: Node, args: []Node, want: Expect)
     }
     let ty = type_of(cx, args[0])?
     if ty == ERROR { return cx.error_node(at) }
-    let .Struct(shape) = cx.db().get(TypeOfDecl, QueryType.from(ty))?.shape else {
-        return misused_build(cx, args[0], "not a struct type")
+    // `{}`, the tuple of no elements (a function without parameters): the closure is never run.
+    if ty == VOID {
+        let empty = cx.node(VOID, at, .Block(Block { stmts: &[], tail: None, is_unsafe: false }))?
+        return cx.convert(empty, want)
+    }
+    defer var field_types = List(TypeId).init(cx.scratch())
+    let Some(kind) = parts_of(cx, ty, &mut field_types)? else {
+        return misused_build(cx, args[0], "not a struct or tuple type")
     }
     let Some((param, body)) = builder_closure(cx, args[1]) else {
         return misused_build(cx, args[1], "not a one-parameter closure written in place")
@@ -111,14 +133,27 @@ pub fn build_struct(@noescape cx: &mut Cx, at: Node, args: []Node, want: Expect)
     defer var rows = List(ValueId).init(cx.scratch())
     if not field_rows(cx, ty, &mut rows)? { return cx.error_node(at) }
     defer var parts = List(Part).init(cx.scratch())
-    for (slot, field) in shape.fields.enumerate() {
+    for (slot, field_ty) in field_types.as_slice().enumerate() {
         let row = *(rows.get(slot) ?? return cx.error_node(at))
         cx.bind(param, .Const(row))?
-        let value = cx.value(body, Expect.init(field.ty, Why.rule(.Field)))?
+        let value = cx.value(body, Expect.init(field_ty, Why.rule(.Field)))?
         parts.push(Part { slot: slot.truncate(u32), value })?
     }
-    let made = cx.node(ty, at, .Aggregate(Aggregate { kind: Agg.Struct, parts: parts.as_slice() }))?
+    let made = cx.node(ty, at, .Aggregate(Aggregate { kind, parts: parts.as_slice() }))?
     cx.convert(made, want)
+}
+
+// The types of the fields of struct `ty`, or the elements of tuple `ty`, into `out`, and the
+// aggregate that builds it; `None` for another type.
+fn parts_of(@noescape cx: &mut Cx, ty: TypeId, out: &mut List(TypeId)) Stop!?Agg {
+    if cx.pool().type_key(ty) is .Tuple(elements) {
+        out.extend_from_slice(elements)?
+        return Ok(Some(Agg.Tuple))
+    }
+    if not (cx.pool().type_key(ty) is .Nominal(_)) { return Ok(None) }
+    let .Struct(shape) = cx.db().get(TypeOfDecl, QueryType.from(ty))?.shape else { return Ok(None) }
+    for field in shape.fields { out.push(field.ty)? }
+    Ok(Some(Agg.Struct))
 }
 
 // The single parameter local and body of the closure literal `at`.
