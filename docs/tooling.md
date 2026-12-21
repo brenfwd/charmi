@@ -1205,7 +1205,8 @@ credentials; the full key table is in `compiler/src/dist/`).  A service that set
   Opt out per key in `[package.service]`: `hardening = false`, `user = "NAME"|"root"`, `state = false`, `logs = false`,
   `protect_system = "full"|"yes"|"no"`, `protect_home = "read-only"|"tmpfs"|"no"`, `private_tmp = false`,
   `private_devices = false`, `no_new_privileges = false`, `capabilities = ["CAP_NET_BIND_SERVICE"]`,
-  `read_write_paths = ["/path"]`.
+  `read_write_paths = ["/path"]`, and `network = ["unix", "inet", "inet6"]` (`RestrictAddressFamilies=`; any of
+  `unix`, `inet`, `inet6`, `bluetooth`, `netlink`, `packet`; absent means no limit).
 - **Man page, default config, `[package.dist] etc`, and completions**: `@cli.app` programs automatically emit
   `share/man/man1/NAME.1` (flags, environment variables, config layering and instances; referenced by
   `Documentation=man:NAME(1)`), `etc/NAME/FILE.toml` (every config field with its doc comment and commented-out

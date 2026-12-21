@@ -1,7 +1,7 @@
 // sema.tyexpr.declared: the type a declaration stands for.
 //
 // Exports, each imported by name (`import sema.tyexpr.declared.declared_type`): `declared_type`,
-// `written_type`, `body_type`, `inferred_result`, `entry_decl`.
+// `written_type`, `body_type`, `inferred_result`, `entry_decl`, `local_const_decl`, `block_type`.
 //
 // A constant whose value is a type body (`struct`, `enum`, `union`, `interface`, `distinct`,
 // after its attributes and `pub destructure`) is a nominal type of its own: the pool's key is the
@@ -16,6 +16,7 @@ import base.decl.DeclId
 import base.decl.Segment
 import base.stop.Stop
 import index.entry.EntryId
+import index.entry.next_id
 import index.file.FileIndex
 import sema.queries.expanded.body_text
 import sema.queries.expanded.expanded_body
@@ -26,11 +27,13 @@ import sema.resolve.path.may_be_constant
 import sema.resolve.path.type_value
 import sema.tyexpr.captures.captures_present
 import sema.tyexpr.captures.comptime_params
+import sema.tyexpr.captures.enclosing_params
 import sema.tyexpr.captures.later_body_function
 import sema.tyexpr.site.Deep
 import sema.tyexpr.site.Out
 import sema.tyexpr.site.Typed
 import sema.tyexpr.walk.Walk
+import syntax.tree.ItemId
 import syntax.tree.Node
 import syntax.tree.NodeKind
 import syntax.tree.Syntax
@@ -91,7 +94,8 @@ fn body_kind(syn: Syntax, node: Node) ?NominalKind {
 
 /// A type body a type function makes: its kind and the declaration of the nominal type, the
 /// function for its own body, the `TypeBody` entry under it for a later one (`return struct { .. }`
-/// in a `comptime if`, then the tail `struct { .. }`).
+/// in a `comptime if`, then the tail `struct { .. }`), the block `const` that holds one written in a
+/// block (`const Box = struct { v: T }`).
 pub const AppliedBody = struct {
     pub kind: NominalKind,
     pub decl: DeclId,
@@ -119,6 +123,16 @@ const BodyWanted = enum {
     Entry(DeclId),
 }
 
+// Whether `decl` is declared inside `function`'s body.
+fn is_below(host: &Host, decl: DeclId, function: DeclId) bool {
+    var at = host.decls.parent(decl)
+    while at is Some(up) {
+        if up == function { return true }
+        at = host.decls.parent(up)
+    }
+    false
+}
+
 // The type body of `function` (declared in `module`) that `wanted` names.
 fn body_of(db: &Db(Host), module: DeclId, function: DeclId, wanted: BodyWanted) Stop!?AppliedBody {
     let host = db.host()
@@ -128,8 +142,12 @@ fn body_of(db: &Db(Host), module: DeclId, function: DeclId, wanted: BodyWanted) 
         let Some(entry) = body.holder else { continue }
         if body.item != found.item { continue }
         let decl = entry_decl(db, module, index, entry)?
-        let later = host.decl_map.kind(decl) == Some(.TypeBody) and
-            host.decls.parent(decl) == Some(function)
+        let later = match host.decl_map.kind(decl) {
+            Some(.TypeBody) => host.decls.parent(decl) == Some(function),
+            // A block's `const Box = struct { .. }`: one type per instance, as the function's own.
+            Some(.LocalConst) => is_below(host, decl, function),
+            _ => false,
+        }
         let Some(node) = found.syntax.node_in_item(body.item, body.node) else { continue }
         let matches = match wanted {
             .Own => decl == function,
@@ -175,10 +193,37 @@ fn later_body_self(
     let Some(body) = body_of(db, module, function, .Entry(owner))? else { return Ok(None) }
     let params = comptime_params(db, function)?
     if args.len < params { return Ok(None) }
+    applied_nominal(db, body.kind, owner, member, args, params)
+}
+
+// The type `owner` of kind `kind` made for the leading `params` arguments of `args` and the
+// captures of the body that holds `member` after them.
+fn applied_nominal(
+    db: &Db(Host),
+    kind: NominalKind,
+    owner: DeclId,
+    member: DeclId,
+    args: []ValueId,
+    params: usize,
+) Stop!?TypeId {
+    let host = db.host()
     let count = params + captures_present(db, member, args, params)?
     let own_args = args.slice(0, count) ?? return Ok(None)
-    let key = NominalKey { kind: body.kind, decl: owner, args: own_args }
+    let key = NominalKey { kind, decl: owner, args: own_args }
     Ok(Some(host.pool.intern_type(db.ctx(), host.decls, .Nominal(key))?))
+}
+
+/// The type a block's `const` (`owner`, `const Pair = struct { .. }` in a function with
+/// compile-time parameters) holds in an instance of `member` (the type's member, or the function)
+/// with the arguments `args`: one type per instance, keyed by the enclosing functions' arguments,
+/// then the captures of the body.  `None` when `owner` is no such constant.
+pub fn block_type(db: &Db(Host), owner: DeclId, member: DeclId, args: []ValueId) Stop!?TypeId {
+    let host = db.host()
+    if host.decl_map.kind(owner) != Some(.LocalConst) { return Ok(None) }
+    let params = enclosing_params(db, owner)?
+    if params == 0 or args.len < params { return Ok(None) }
+    let Some(kind) = written_kind(db, owner)? else { return Ok(None) }
+    applied_nominal(db, kind, owner, member, args, params)
 }
 
 /// What `Self` is in the member `member` (declared in `module`) of a type: the type itself, `SELF`
@@ -190,6 +235,7 @@ pub fn member_self(db: &Db(Host), module: DeclId, member: DeclId, args: []ValueI
     let Some(owner) = host.decls.parent(member) else { return Ok(None) }
     if owner == module { return Ok(None) }
     if later_body_self(db, module, owner, member, args)? is Some(ty) { return Ok(Some(ty)) }
+    if block_type(db, owner, member, args)? is Some(ty) { return Ok(Some(ty)) }
     if declared_type(db, owner)? is Some(ty) {
         if host.pool.type_key(ty) is .Nominal(key) and key.kind == .Interface {
             let own = comptime_params(db, member)?
@@ -258,6 +304,17 @@ fn holder_of(w: &Walk, node: Node) Deep!?DeclId {
         if body.item != w.site.syntax.item or body.node != offset { continue }
         let Some(entry) = body.holder else { return Ok(None) }
         return Ok(Some(entry_decl(w.db, w.site.module, index, entry)?))
+    }
+    Ok(None)
+}
+
+/// The declaration of the block `const` that `module`'s item `item` writes at `node` (a local's
+/// `node`, an offset in the item); `None` when the index has no such entry.
+pub fn local_const_decl(db: &Db(Host), module: DeclId, item: ItemId, node: u32) Stop!?DeclId {
+    let Some(index) = db.host().modules.index_of(module) else { return Ok(None) }
+    for (i, entry) in index.entries().enumerate() {
+        if entry.kind != .LocalConst or entry.item != item or entry.node != node { continue }
+        return Ok(Some(entry_decl(db, module, index, next_id(EntryId, i)?)?))
     }
     Ok(None)
 }

@@ -70,6 +70,11 @@ Left, in order (each is a named stop today):
 6. `@thread_spawn` C0005/B0101 notes and T0109 (stack size) wait on builtin calls; parameters typed by another
    parameter wait on generic functions (`body/job.charmi` `param_type`).  An enum discriminant that calls a function
    evaluates here; the installed compiler rejects it (T0505 "not a constant integer").
+7. A run restarts from scratch for every instance it names that does not exist yet (`QueryHost.instance` stops
+   with RESTART, `eval.charmi` `attempt` reruns with one more function in `Reach`): n new instances cost n runs,
+   so the work is quadratic.  fridgie's check still restarts 1786 times (std helpers with `comptime` string
+   parameters: `ascii_char`, `cat`, `upper`, `quoted`).  The fix is a resumable run: keep the `Machine`, record
+   the pending call when `calls.perform` stops, add the function to `Reach`, and perform that call first on resume.
 
 ## Owns
 

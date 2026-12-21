@@ -196,6 +196,8 @@ import sema.queries.checked.Checked
 import sema.queries.checked.ClosureCallee
 import sema.queries.checked.ClosureRaise
 import sema.queries.checked.keep_facts
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
 import sema.queries.error_set.ErrorMember
 import sema.queries.host.Host
 import sema.queries.instance.Instance
@@ -221,9 +223,12 @@ import sema.tt.tree.Body
 import sema.tt.tree.Local
 import sema.tt.tree.Tree
 import sema.tyexpr.captures.Captured
+import sema.tyexpr.captures.captured_locals
 import sema.tyexpr.captures.captures_present
+import sema.tyexpr.captures.enclosing_params
 import sema.tyexpr.captures.member_captures
 import sema.tyexpr.declared.declared_type
+import sema.tyexpr.declared.local_const_decl
 import syntax.tree.Node
 import syntax.view.ConstView
 import syntax.view.Decl
@@ -236,6 +241,7 @@ import types.key.FnKey
 import types.key.FnRef
 import types.key.FnValue
 import types.key.InstanceId
+import types.key.InstanceKey as MadeInstance
 import types.key.NAMED_ERROR_SOURCE
 import types.key.NominalKey
 import types.key.TypeId
@@ -315,7 +321,8 @@ fn check_here(db: &Db(Host), item: Item, evaluator: dyn &Evaluator) Stop!Check {
     let code = match item {
         .Decl(_) => code_of(db, decl, &syntax)?,
         .Instance(instance) => {
-            if db.host().decl_kind(decl) == Some(.Const) {
+            let kind = db.host().decl_kind(decl)
+            if kind == Some(.Const) or kind == Some(.LocalConst) {
                 .Constant(Decl.from(syntax.syntax, syntax.node).core)
             } else {
                 instance_code(db, instance, &syntax)? ?? return Ok(Check.failed_check())
@@ -709,12 +716,12 @@ fn code_of(db: &Db(Host), decl: DeclId, syntax: &ItemSyntax) Stop!Code {
     let core = Decl.from(syntax.syntax, syntax.node).core
     match kind {
         .Fn => function_code(db, decl, core),
-        .Const => Ok(.Constant(core)),
+        .Const | .LocalConst => Ok(.Constant(core)),
         .Test => Ok(.Test(core)),
         .Fuzz => Ok(.Fuzz(core)),
         .Comptime => Ok(.Comptime(core)),
         .ExternFn | .Family => Ok(.Bodiless),
-        .Bench | .Closure | .LocalConst | .TypeBody => {
+        .Bench | .Closure | .TypeBody => {
             Err(db.ctx().unimplemented("checking this kind of item"))
         },
     }
@@ -726,7 +733,7 @@ fn function_code(db: &Db(Host), decl: DeclId, core: Node) Stop!Code {
     if not sig.has_body { return Ok(.Bodiless) }
     let host = db.host()
     // A member of a type function stands for the type its parameters make (`Self`).
-    if is_member_of_type_function(host, decl) { return template_code(db, decl) }
+    if enclosing_params(db, decl)? > 0 { return template_code(db, decl) }
     if sig.form.is_impl() {
         if sig.is_template(host.pool) { return template_code(db, decl) }
         let result = sig.result ?? return template_code(db, decl)
@@ -739,16 +746,6 @@ fn function_code(db: &Db(Host), decl: DeclId, core: Node) Stop!Code {
     let result = sig.result ?? return template_code(db, decl)
     if has_value_template(db, decl)? { return Ok(.Bodiless) }
     Ok(.Function(core, result, ty))
-}
-
-// Whether a type function's body holds `decl`.
-fn is_member_of_type_function(host: &Host, decl: DeclId) bool {
-    var at = host.decls.parent(decl)
-    while at is Some(up) {
-        if host.decl_map.kind(up) == Some(.Fn) { return true }
-        at = host.decls.parent(up)
-    }
-    false
 }
 
 // A generic function's code for its definition-time check (6.2): its signature as the instance
@@ -776,6 +773,7 @@ fn checked_instance(db: &Db(Host), item: Item) Stop!?InstanceId {
 
 // Checks the item's code into the tree: its body, with its parameters bound.
 fn walk(@noescape cx: &mut Cx, decl: DeclId, code: Code) Stop!Body {
+    bind_block_constants(cx, decl)?
     match code {
         .Function(core, result, ty) => function_body(cx, decl, core, result, ty),
         .ImplFunction(core, constraint, sig_form) => impl_function_body(
@@ -798,6 +796,42 @@ fn walk(@noescape cx: &mut Cx, decl: DeclId, code: Code) Stop!Body {
             Err(cx.ctx().bug("body: code that is not walked is not checked"))
         },
     }
+}
+
+// A declaration written in a block of a function (a method of `const Q = struct { .. }`, or that
+// block `const` itself) reads the block constants around it: each one its code names is bound to
+// that constant's value, the declaration the index made of it (`sema.tyexpr.declared`).  In an
+// instance, a constant of a function with compile-time parameters is the instance the enclosing
+// functions' arguments make of it.
+fn bind_block_constants(@noescape cx: &mut Cx, decl: DeclId) Stop!void {
+    let Some(found) = cx.host().item(cx.db().job(), decl)? else { return Ok() }
+    let core = Decl.from(cx.source().syntax, found.node).core
+    defer var captured = List(Captured).init(cx.scratch())
+    captured_locals(cx.scratch(), cx.source().syntax, &cx.source().scopes, core, &mut captured)?
+    for each in captured.as_slice() {
+        let local = cx.source().scopes.local(each.local)
+        if local.kind != .LocalConst { continue }
+        let item = cx.source().item
+        let Some(held) = local_const_decl(cx.db(), cx.module(), item, local.node)? else { continue }
+        let constant = cx
+            .db()
+            .get(ConstValue, ConstKey.value_of(block_constant(cx, held, each.at)?))?
+        cx.bind(each.local, if constant.value is Some(value) { .Const(value) } else { .Failed })?
+    }
+    Ok()
+}
+
+// The item that evaluates the block constant `held`, named at `at`: the instance made of it for the
+// arguments of the enclosing functions' parameters, the leading arguments of an instance.
+fn block_constant(@noescape cx: &Cx, held: DeclId, at: Node) Stop!Item {
+    let .Instance(id) = cx.item() else { return Ok(.Decl(held)) }
+    let params = enclosing_params(cx.db(), held)?
+    if params == 0 { return Ok(.Decl(held)) }
+    let pool = cx.host().pool
+    let Some(args) = pool.instance_key(id).args.slice(0, params) else { return Ok(.Decl(held)) }
+    let made = pool.intern_instance(cx.host().decls, MadeInstance { template: held, args })?
+    cx.host().pending.record_site(made, cx.item(), cx.pos(at))?
+    Ok(.Instance(made))
 }
 
 fn decl_fn_type(@noescape cx: &Cx, decl: DeclId) Stop!?TypeId {
