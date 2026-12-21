@@ -171,7 +171,7 @@ Each is a named gap a program can reach today; the row names its message, files 
 
 Each blocks one std test file (`./x test std/<file>`); the design is what the fix needs.
 
-- std/units: `x.to(U)` (T1102) and the rounding forms `to_round`/`to_floor`/`to_ceil`/`checked_to`, plus
+- std/units.charmi: `x.to(U)` (T1102) and the rounding forms `to_round`/`to_floor`/`to_ceil`/`checked_to`, plus
   product units in scale expressions (`*` of two types, T0006).  Adapt the old compiler's
   `charmc/src/sema/distinct.charmi` `check_to`/`to_target`/`exact_to`/`check_to_mode` (2d9c9721): resolve `U`
   as a type argument, require the same root quantity (`sema.body.units.same_quantity`), fold the scale ratio
@@ -179,7 +179,7 @@ Each blocks one std test file (`./x test std/<file>`); the design is what the fi
   `sema.body.method.report_distinct_method`, `sema.body.units`, `sema.body.operand.Numbered.scale`.
 - std/build: "compile-time builtins and reflection" (`sema/consteval/host.charmi`): the build script's
   comptime host calls.  Needs the host-call table to answer the `std.build` reflection rows; not contained.
-- std/fiber/wake: "generic functions as values" (`sema/body/names.charmi` `decl_value`): taking a generic
+- std/fiber/wake.charmi: "generic functions as values" (`sema/body/names.charmi` `decl_value`): taking a generic
   function as a value needs an instance chosen by the expected `fn` type (infer the comptime arguments from the
   parameter types, as a call does) and a function value of that instance.
 - std/syntax: "a function value in a frozen object" (`driver/build/object.charmi`): a comptime table holding

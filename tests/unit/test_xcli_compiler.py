@@ -42,6 +42,19 @@ def build_with(output: str, returncode: int) -> tuple[int, str, str]:
     return status, out, err
 
 
+class OptimizedBuildTest(unittest.TestCase):
+    def test_optimized_is_llvm_at_o2_and_the_default_is_native(self):
+        calls = []
+        with mock.patch.object(xcompiler.stage0, "find", return_value=STAGE0), \
+                mock.patch.object(xcompiler.stage0, "embed_std"), \
+                mock.patch.object(xcompiler.stage0, "build_argv", side_effect=lambda c, out, backend: [backend]), \
+                mock.patch.object(xcompiler.subprocess, "run", side_effect=lambda argv, **_: calls.append(argv)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            xcompiler.build_binary([], {})
+            xcompiler.build_binary(["--optimized", "--timings"], {})
+        self.assertEqual(calls, [["native"], ["llvm", "-O2", "--timings"]])
+
+
 def own_run(argv: list[str], command: str = "test", built: bool = True) -> tuple[int, list, str]:
     """Runs `./x COMMAND ARGV` with the build and the compiler run replaced; returns (status, the argv and env of
     each compiler run, stderr)."""

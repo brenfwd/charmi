@@ -4,7 +4,8 @@ Run it from a landing workspace whose working copy is empty (`jj workspace add .
 (`~/w19/gate-slot ./x land ...`).  It fetches; merges every bookmark onto rewrite@origin in one commit
 (`jj new rewrite@origin B...`), stopping with the conflicted files and the bookmarks that touch each; runs the
 stages once (prepare, which builds the merged compiler; then its own uncached build and run of the package's tests
-beside lint, fmt, preflight and the self-build; then the smoke run of the self-built binary); and when a stage fails,
+beside lint, fmt, preflight, tests/unit and the self-build; then the smoke run of the self-built binary, and the corpus, in which
+no case that passed at the last landing may fail); and when a stage fails,
 re-merges halves of the bookmarks to find the culprit(s) and lands the rest.  It writes
 build/compiler/land-verdict.json (stages, test counts, a result per bookmark) after every run, dry or not.
 
@@ -17,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -31,21 +33,28 @@ LOG_DIR = os.path.join("build", "compiler", "land")
 USAGE = "usage: ./x land BOOKMARK... [--dry-run] [--workspace DIR]"
 
 # Each stage: its name and command (run from the landing workspace's root, with its own `./x`).  The FIRST stages run
-# in order: nothing else is worth running when the merge does not compile, and `prepare` makes build/bin/charmi and
-# target/embedded-std before the side-by-side builds read them.  The rest run side by side.
-FIRST = (("prepare", ["./x", "selfbuild", "--prepare"]),)
+# in order: nothing else is worth running when the merge does not compile, and `prepare` makes build/bin/charmi (at -O2:
+# every later stage runs it) and target/embedded-std before the side-by-side builds read them.  The rest run side by side.
+FIRST = (("prepare", ["./x", "build", "--optimized"]),)
 BESIDE = (
     # The whole package's tests, compiled and run by the merged compiler itself (build/bin/charmi), uncached.
     ("test", ["./x", "test"]),
     ("lint", ["./x", "lint"]),
     ("fmt", ["./x", "fmt"]),
     ("preflight", ["./x", "preflight"]),
+    # Every module of tests/unit: the tools, the docs against the tree, and the end-to-end tests of the built binary.
+    ("unit", ["uv", "run", "python", "-m", "unittest", "discover", "-s", "tests/unit"]),
     # stage 1 of the self-host: the merged charmi builds charmi, uncached, with no diagnostic (compiler_gate)
     ("selfbuild", ["./x", "selfbuild"]),
 )
 # After the self-build, whose binary it runs (compiler_smoke): the binary as a user runs it, from outside the repository.
 SMOKE = ("smoke", ["./x", "smoke"])
-AFTER = (SMOKE,)
+# The corpus against its results at the last landing from this workspace (CORPUS_TIP, build output that `publish` writes;
+# the first run has nothing to compare with).
+CORPUS = "corpus"
+CORPUS_LAST = os.path.join("build", "corpus", "last.log")  # compiler.LAST_LOG, from the workspace's root
+CORPUS_TIP = os.path.join("build", "compiler", "corpus-tip.log")
+AFTER = (SMOKE, (CORPUS, ["./x", "corpus", "--no-regressions", CORPUS_TIP]))
 # The stages that run tests: exit 0 without a `test result:` line is a crash, never a pass.
 TEST_STAGES = ("test", "selftest")
 TEST_RESULT = re.compile(r"test result: \w+\. (?P<passed>\d+) passed; (?P<failed>\d+) failed;"
@@ -203,7 +212,11 @@ class Lander:
             for name, argv in self.after:
                 if any(s.status for s in attempt.stages):
                     break
+                if name == CORPUS:
+                    self.corpus_tip()
                 attempt.stages.append(run_stage(self.repo.root, name, argv, log_dir))
+                if name == CORPUS and attempt.stages[-1].status == 0:
+                    shutil.copyfile(os.path.join(self.repo.root, CORPUS_LAST), self.corpus_results(attempt))
         stray = self.repo.own_changes("@")
         if stray:  # a stage wrote files git does not ignore: they would land inside the merge
             attempt.stages.append(Stage("clean-tree", 1, 0.0, "stages wrote unignored files: " + ", ".join(stray)))
@@ -214,6 +227,24 @@ class Lander:
             if test.status == 0 and not counts["results"]:
                 test.status = 1
                 attempt.stages.append(Stage(f"{test.name}-summary", 1, 0.0, f"no `test result:` line in {test.log}"))
+
+    def corpus_results(self, attempt: Attempt) -> str:
+        """Where the attempt's verdict per corpus case is kept, until `publish` makes it the tip's."""
+        return os.path.join(self.repo.root, LOG_DIR, attempt.change[:12], "corpus-results.log")
+
+    def corpus_tip(self) -> None:
+        """Makes CORPUS_TIP exist: empty (no case passed yet) before the first landing with a corpus stage."""
+        path = os.path.join(self.repo.root, CORPUS_TIP)
+        if not os.path.exists(path):
+            print(f"x land: no corpus results of the tip ({CORPUS_TIP}): this run records them, it cannot compare")
+            with open(path, "w", encoding="utf-8"):
+                pass
+
+    def record_corpus(self, attempt: Attempt) -> None:
+        """The landed attempt's corpus results are the tip's from now on."""
+        results = self.corpus_results(attempt)
+        if os.path.exists(results):
+            shutil.copyfile(results, os.path.join(self.repo.root, CORPUS_TIP))
 
     def give_back(self, attempt: Attempt) -> None:
         """Drops an attempt's merge (the workspace moves to a new empty commit on its parents)."""
@@ -318,6 +349,7 @@ def land(repo: Repo, bookmarks: list[str], dry_run: bool, lander: Lander | None 
         repo.jj("edit", final.change)
         if not dry_run:
             pushed = publish(repo, final, lander.base, landed)
+            lander.record_corpus(final)
     verdict = verdict_of(lander, bookmarks, landed, dry_run, pushed)
     path = write_verdict(repo.root, verdict)
     for b, entry in verdict["bookmarks"].items():

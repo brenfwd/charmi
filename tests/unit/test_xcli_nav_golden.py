@@ -1,10 +1,10 @@
 """The navigation commands that moved into the xcore core (outline, at, map, grep, find, uses, sym, changed, doc, q)
-print byte for byte what Charmi's own implementation printed.
+print byte for byte what is recorded.
 
-`data/xcli_nav/cases.json` holds the outputs of the pre-split `./x` (tools/xcli/nav.py, docs.py, run.py of the previous implementation)
-for fixed invocations on the fixture repository in `data/xcli_nav/files`.  The test builds that repository in a
-temporary directory, runs this checkout's `./x` and compares.  To record again from another checkout:
-`uv run python tests/unit/test_xcli_nav_golden.py --record CHECKOUT` (its tools/xcli and x run the cases)."""
+`data/xcli_nav/cases.json` holds the outputs of `./x` for fixed invocations on the fixture repository in
+`data/xcli_nav/files`.  The test builds that repository in a temporary directory, runs this checkout's `./x` and
+compares.  To record this checkout's outputs: `uv run python tests/unit/test_xcli_nav_golden.py --record`; every
+changed line of the diff must be intended."""
 
 import json
 import os
@@ -51,11 +51,11 @@ CASE_ARGS = [
 ]
 
 
-def copy_tools(source: str, fixture: str, with_core: bool) -> None:
+def copy_tools(source: str, fixture: str) -> None:
     os.makedirs(os.path.join(fixture, "tools"), exist_ok=True)
     # tools/trunk.py and tools/TRUNK: the trunk branch name tools/xcli imports (trunk-const).
     trunk = (os.path.join("tools", "trunk.py"), os.path.join("tools", "TRUNK"))
-    for name in ("x", os.path.join("tools", "xcli")) + trunk + ((os.path.join("tools", "xcore"), ".xcli") if with_core else ()):
+    for name in ("x", os.path.join("tools", "xcli"), os.path.join("tools", "xcore"), ".xcli") + trunk:
         src, dst = os.path.join(source, name), os.path.join(fixture, name)
         if os.path.isdir(src):
             shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__"))
@@ -67,9 +67,9 @@ def sh(fixture: str, *argv: str) -> None:
     subprocess.run(argv, cwd=fixture, check=True, capture_output=True, env={**os.environ, **GIT_ENV})
 
 
-def build_fixture(fixture: str, source: str, with_core: bool) -> None:
+def build_fixture(fixture: str, source: str) -> None:
     shutil.copytree(os.path.join(DATA, "files"), fixture, dirs_exist_ok=True)
-    copy_tools(source, fixture, with_core)
+    copy_tools(source, fixture)
     sh(fixture, "git", "init", "-q")
     with open(os.path.join(fixture, ".git", "info", "exclude"), "w", encoding="utf-8") as f:
         f.write("/x\n/.xcli/\n/tools/xcli/\n/tools/xcore/\n/tools/trunk.py\n/tools/TRUNK\n")  # the implementation under test is not fixture content
@@ -95,10 +95,10 @@ def run_case(fixture: str, argv: list[str]) -> dict:
     return {"argv": argv, "code": done.returncode, "out": re.sub(r"log=\S+", "log=LOG", out)}
 
 
-def run_all(source: str, with_core: bool) -> list[dict]:
+def run_all(source: str) -> list[dict]:
     with tempfile.TemporaryDirectory() as tmp:
         fixture = os.path.join(tmp, "repo")
-        build_fixture(fixture, source, with_core)
+        build_fixture(fixture, source)
         return [run_case(fixture, argv) for argv in CASE_ARGS]
 
 
@@ -107,15 +107,16 @@ class NavGoldenTest(unittest.TestCase):
         with open(CASES, encoding="utf-8") as f:
             expected = json.load(f)
         self.assertEqual([c["argv"] for c in expected], CASE_ARGS, "cases.json is out of date: record it again")
-        for want, got in zip(expected, run_all(ROOT, with_core=True)):
+        for want, got in zip(expected, run_all(ROOT)):
             with self.subTest(argv=" ".join(want["argv"])):
                 self.assertEqual((got["code"], got["out"]), (want["code"], want["out"]))
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--record"]:
+        recorded = run_all(ROOT)
         with open(CASES, "w", encoding="utf-8") as f:
-            json.dump(run_all(os.path.abspath(sys.argv[2]), with_core=False), f, indent=1, ensure_ascii=False)
+            json.dump(recorded, f, indent=1, ensure_ascii=False)
             f.write("\n")
     else:
         unittest.main()

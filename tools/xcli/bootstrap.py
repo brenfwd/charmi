@@ -7,8 +7,8 @@ frozen bootstrap").
                                boot  the old compiler builds that commit's charmc2/ (its `charmi`)
                              then boot builds this tree's compiler/ (stage 1), which builds itself twice (stages 2
                              and 3, build/bootstrap/); exits 0 only when stages 2 and 3 are byte-identical
-    ./x bootstrap --pin      the same, then stage 2 becomes this host's pinned stage 0: build/bootstrap/charmi-HOST.gz,
-                             deps.toml [stage0-HOST] (url of its release asset, sha256), adopted into the deps cache;
+    ./x bootstrap --pin      the same, then stage 2 builds the tree at -O2, and that `charmi` (it must build the tree to
+                             stage 2's bytes) becomes this host's pinned stage 0: build/bootstrap/charmi-HOST.gz, deps.toml [stage0-HOST] (url of its release asset, sha256), adopted into the deps cache;
                              prints the command that publishes the asset
     ./x bootstrap --old      only the old compiler; prints its path
 
@@ -29,6 +29,7 @@ from xcli.common import ROOT
 HELP = __doc__
 OUT_DIR = os.path.join(ROOT, "build", "bootstrap")
 BACKEND = "native"
+OPTIMIZED = os.path.join(OUT_DIR, "stage2-optimized")  # the pin: it compiles over four times faster than stage 2
 RELEASES = "https://github.com/brenfwd/charmi/releases/download"
 USAGE = "usage: ./x bootstrap [--pin | --old]"
 
@@ -47,6 +48,23 @@ def chain() -> str | None:
     if timed("stages 1-3", lambda: compiler_gate.selfhost(boot, OUT_DIR, BACKEND)) != 0:
         return None
     return os.path.join(OUT_DIR, f"stage2-{BACKEND}")
+
+
+def optimized(stage2: str) -> str | None:
+    """This tree's `charmi` built by `stage2` at -O2; None when it does not build, or when the tree it builds in turn
+    is not byte-identical to `stage2` (the optimizer changed what the compiler does)."""
+    check = OPTIMIZED + "-check"
+    for compiler, out, backend, flags in ((stage2, OPTIMIZED, "llvm", ("-O2",)), (OPTIMIZED, check, BACKEND, ())):
+        status, seconds = compiler_gate.build_stage(compiler, out, backend, out + ".log", flags)
+        if status != 0 or not os.path.exists(out):
+            print(f"{os.path.basename(out)}: FAILED (exit {status}, {seconds:.0f} s); log {os.path.relpath(out, ROOT)}.log")
+            return None
+        print(f"{os.path.basename(out)}: {os.path.getsize(out)} bytes, {seconds:.0f} s")
+    if compiler_gate.sha256(check) != compiler_gate.sha256(stage2):
+        print("the optimized charmi builds other bytes than stage 2: not pinned")
+        return None
+    print("the optimized charmi builds stage 2's bytes: identical")
+    return OPTIMIZED
 
 
 def head_version() -> str:
@@ -73,12 +91,12 @@ def write_pin(manifest_path: str, name: str, version: str, url: str, sha: str) -
         f.write(text)
 
 
-def pin(stage2: str, manifest_path: str = "") -> str:
-    """Makes `stage2` this host's pinned stage 0 (the module doc); returns the publishing command."""
+def pin(binary: str, manifest_path: str = "") -> str:
+    """Makes `binary` this host's pinned stage 0 (the module doc); returns the publishing command."""
     deps = stage0.deps_module()
     name, version = stage0.pin_entry(), head_version()
-    asset = os.path.join(os.path.dirname(stage2), f"charmi-{stage0.host()}.gz")
-    with open(stage2, "rb") as f, gzip.GzipFile(asset, "wb", mtime=0) as out:  # mtime 0: the same bytes each time
+    asset = os.path.join(os.path.dirname(binary), f"charmi-{stage0.host()}.gz")
+    with open(binary, "rb") as f, gzip.GzipFile(asset, "wb", mtime=0) as out:  # mtime 0: the same bytes each time
         shutil.copyfileobj(f, out)
     sha = stage0.sha256_file(asset)
     tag = f"stage0-{version}"
@@ -106,7 +124,10 @@ def main(cmd: str, argv: list[str]) -> int:
         return 1
     print(f"charmi: {os.path.relpath(stage2, ROOT)}")
     if argv == ["--pin"]:
-        command = pin(stage2)
+        fast = timed("optimized charmi", lambda: optimized(stage2))
+        if fast is None:
+            return 1
+        command = pin(fast)
         print(f"pinned [{stage0.pin_entry()}] in third_party/deps.toml; publish the asset with:\n  {command}")
     return 0
 

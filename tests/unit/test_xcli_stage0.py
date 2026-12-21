@@ -187,6 +187,30 @@ class PinTest(TmpCase):
             with open(stage0.pinned_stage0(), "rb") as f:
                 self.assertEqual(f.read(), b"two")
 
+    def optimized(self, check: bytes) -> str | None:
+        """bootstrap.optimized with fake builds: stage 2 writes the -O2 charmi, which writes `check`."""
+        stage2 = self.write("stage2-native", b"stage 2", 0o755)
+        fast = os.path.join(self.tmp, "stage2-optimized")
+        built: list[tuple[str, str, str, tuple[str, ...]]] = []
+
+        def build(compiler: str, out: str, backend: str, log: str, flags: tuple[str, ...]) -> tuple[int, float]:
+            built.append((compiler, out, backend, flags))
+            with open(out, "wb") as f:
+                f.write(b"fast" if out == fast else check)
+            return 0, 0.0
+
+        with mock.patch.object(bootstrap, "OPTIMIZED", fast), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(compiler_gate, "build_stage", side_effect=build):
+            got = bootstrap.optimized(stage2)
+        self.assertEqual(built, [(stage2, fast, "llvm", ("-O2",)), (fast, fast + "-check", "native", ())])
+        return got
+
+    def test_the_pin_is_optimized_and_builds_stage_2(self) -> None:
+        self.assertEqual(self.optimized(b"stage 2"), os.path.join(self.tmp, "stage2-optimized"))
+
+    def test_an_optimized_charmi_that_builds_other_bytes_is_not_pinned(self) -> None:
+        self.assertIsNone(self.optimized(b"other"))
+
     def test_no_pin_is_none(self) -> None:
         self.assertIsNone(stage0.pinned_stage0())
 

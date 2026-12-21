@@ -151,7 +151,7 @@ The path from nothing goes through one frozen commit:
 
 ```
 ./x bootstrap          # seed -> old compiler (pinned commit) -> its charmi -> this tree's charmi, stage 2 == stage 3
-./x bootstrap --pin    # the same, then stage 2 becomes this host's pinned stage 0 (below)
+./x bootstrap --pin    # the same, then an -O2 build by stage 2 becomes this host's pinned stage 0 (below)
 ./x bootstrap --old    # only the old compiler; prints its path
 ```
 
@@ -191,7 +191,10 @@ the seed, unpacked once into the chain cache); the chain's boot compiler (step 2
 
 ### Refreshing the pin
 
-`./x bootstrap --pin` writes `build/bootstrap/charmi-HOST.gz` (gzip with mtime 0), sets `[stage0-HOST]` (version:
+After stage 2 == stage 3, `./x bootstrap --pin` has stage 2 build the tree once more at `-O2`.  That `charmi` is the pin:
+it builds the compiler over four times faster than stage 2, which the native back end compiles at `-O0`.  It is pinned
+only when the `compiler/` it builds natively is byte-identical to stage 2.  The command writes
+`build/bootstrap/charmi-HOST.gz` (gzip with mtime 0), sets `[stage0-HOST]` (version:
 HEAD's commit; url: the release asset `stage0-<version>/charmi-HOST.gz`; sha256), adopts the file into the deps cache
 (so this host uses it before the asset is published) and prints the `gh release create` command that publishes it.
 Refresh it when `compiler/` or `std/` starts using something the pinned stage 0 refuses ("The rule: a feature lands

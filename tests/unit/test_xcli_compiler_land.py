@@ -83,6 +83,28 @@ class LandTest(unittest.TestCase):
         lander = compiler_land.Lander(repo, FAKE_CHECK, FAKE_BESIDE)
         return compiler_land.land(repo, list(bookmarks), dry_run, lander)
 
+    def land_with_corpus(self, *bookmarks: str) -> tuple[int, dict]:
+        """`land` with a corpus stage that passes, or fails, as the merged tree's `corpus` file says."""
+        stage = ("corpus", ["sh", "-c", f"mkdir -p build/corpus; cp corpus {compiler_land.CORPUS_LAST}; "
+                                        f"test -e {compiler_land.CORPUS_TIP} && ! grep -q regressed corpus"])
+        repo = compiler_land.Repo(self.land_dir)
+        lander = compiler_land.Lander(repo, FAKE_CHECK, FAKE_BESIDE, (stage,))
+        return compiler_land.land(repo, list(bookmarks), False, lander)
+
+    def corpus_tip(self) -> str:
+        with open(os.path.join(self.land_dir, compiler_land.CORPUS_TIP), encoding="utf-8") as f:
+            return f.read()
+
+    def test_a_landing_records_the_corpus_results_and_a_regression_does_not(self):
+        self.lane_bookmark("a", {"corpus": "pass\tx\n"})
+        self.assertEqual(self.land_with_corpus("a")[0], 0)
+        self.assertEqual(self.corpus_tip(), "pass\tx\n")
+        tip = self.remote_rewrite()
+        self.lane_bookmark("b", {"corpus": "regressed\tx\n"})
+        status, verdict = self.land_with_corpus("b")
+        self.assertEqual((status, verdict["bookmarks"]["b"]["result"]), (1, "culprit"))
+        self.assertEqual((self.corpus_tip(), self.remote_rewrite()), ("pass\tx\n", tip))
+
     def files_at_remote_rewrite(self) -> list[str]:
         out = subprocess.run(["git", "--git-dir", self.remote, "ls-tree", "--name-only", "rewrite"],
                              capture_output=True, text=True, check=True).stdout
@@ -142,7 +164,7 @@ class LandTest(unittest.TestCase):
         self.assertEqual([name for name, _ in compiler_land.FIRST], ["prepare"])
         self.assertIn(("test", ["./x", "test"]), compiler_land.BESIDE)
         self.assertIn(("selfbuild", ["./x", "selfbuild"]), compiler_land.BESIDE)
-        self.assertEqual(compiler_land.AFTER, (("smoke", ["./x", "smoke"]),))
+        self.assertEqual([name for name, _ in compiler_land.AFTER], ["smoke", "corpus"])
 
     def test_after_stages_run_in_order_only_when_every_beside_stage_passed(self):
         self.lane_bookmark("a", {"a.txt": "a\n"})

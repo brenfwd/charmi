@@ -86,10 +86,6 @@ class SelfbuildTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("no binary written", shown)
 
-    def test_prepare_only_embeds_std(self):
-        code, built, embedded, _ = self.run_selfbuild(["--prepare"])
-        self.assertEqual((code, built, embedded), (0, [], True))
-
 
 class FirstPartyTest(unittest.TestCase):
     def test_the_gate_verifies_every_package_directory_with_a_manifest(self):
@@ -156,6 +152,16 @@ class PushGuardTest(unittest.TestCase):
 
 
 class CorpusTest(unittest.TestCase):
+    def test_no_regressions_fails_only_for_a_case_that_passed_before(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".log") as old:
+            old.write("pass\trun/a\nfail\trun/b\n")
+            old.flush()
+            still_red = self.run_corpus(["--no-regressions", old.name], lines=["PASS run/a", "FAIL run/b", "FAIL run/new"])
+            regressed = self.run_corpus(["--no-regressions", old.name], lines=["FAIL run/a", "PASS run/b"])
+            crashed = self.run_corpus(["--no-regressions", old.name])
+        self.assertEqual((still_red[0], regressed[0], crashed[0]), (0, 1, 1))
+        self.assertIn("newly failing: 1\n  run/a\n", regressed[1])
+
     def run_corpus(self, argv, problem="", lines=()):
         out, err = io.StringIO(), io.StringIO()
         with tempfile.TemporaryDirectory() as tmp, \

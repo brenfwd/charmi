@@ -32,13 +32,14 @@ COMMANDS = (
     Command("check", "check [FILE.charmi...]",
             "`charmi check` of each FILE by build/bin/charmi; no FILE: the whole package's test build, run nothing", INNER,
             "compiler", needs_slice=True),
-    Command("build", "build", "Stage 0 (the pinned `charmi`) builds this tree's compiler/ into build/bin/charmi", INNER,
+    Command("build", "build [--optimized]", "Stage 0 (the pinned `charmi`) builds this tree's compiler/ into build/bin/charmi;\n"
+            "--optimized: at -O2, slower to build, over four times faster to run", INNER,
             "compiler", needs_slice=True),
     Command("test", "test [DIR|FILE|UNITTEST...] | test --affected [REV] [--dry-run]",
             "`charmi test` by build/bin/charmi, uncached: the whole compiler package, compiler source directories (`sema`), any .charmi\n"
             "file or directory, tests/unit modules; --affected: the modules a change reaches (prints why)", INNER,
             "compiler", needs_slice=True),
-    Command("corpus", "corpus [-k PAT]... [-j N] [--diff OLDLOG] | corpus --reasons [-n TOP]",
+    Command("corpus", "corpus [-k PAT]... [-j N] [--diff OLDLOG] [--no-regressions OLDLOG] | corpus --reasons [-n TOP]",
             "The corpus (tests/run_tests.py) with build/bin/charmi: pass, fail and not-yet-supported counts, changes\n"
             "since the last run", INNER, "compiler", needs_slice=True),
     Command("lint", "lint", "Seconds: the compiler's lints (layers, sizes, patterns, workarounds, ...), clones, magic numbers\n"
@@ -50,7 +51,7 @@ COMMANDS = (
     Command("selfhost", "selfhost [--backend native|llvm]",
             "build/bin/charmi builds compiler/ three times (uncached); 0 when stage 2 == stage 3", INNER, "compiler",
             needs_slice=True),
-    Command("selfbuild", "selfbuild [--prepare]", "Stage 1 alone: build/bin/charmi builds compiler/ with no diagnostic", INNER,
+    Command("selfbuild", "selfbuild", "Stage 1 alone: build/bin/charmi builds compiler/ with no diagnostic", INNER,
             "compiler", needs_slice=True),
     Command("smoke", "smoke", "Run the self-built charmi (build/selfhost/selfbuild-native) from a fresh directory on a\n"
             "few commands", INNER, "compiler", needs_slice=True),

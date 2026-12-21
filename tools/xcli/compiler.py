@@ -8,7 +8,8 @@ tests/run_tests.py with that binary and counts a case as not yet supported when 
 (`charmi: not implemented: WHAT`, exit status 70: compiler/PLAN.md section 1), as a failure for any other wrong
 result.  Results are kept in build/compiler/corpus.json so the next run can name the cases that started or stopped
 passing; build/corpus/last.log keeps the last run per case, and `--diff OLDLOG` names the cases that fail or pass now
-against such a log.  build/compiler/corpus.jsonl keeps the reason of every case that did not pass (compiler_reasons);
+against such a log.  `--no-regressions OLDLOG` does the same and judges only that: it exits 1 when a case that passed
+in OLDLOG does not pass now (the land gate's corpus stage).  build/compiler/corpus.jsonl keeps the reason of every case that did not pass (compiler_reasons);
 `corpus --reasons [-n TOP]` prints their histogram."""
 
 from __future__ import annotations
@@ -35,10 +36,12 @@ SOURCE_CHECKS = ("clones.py", "magic_numbers.py")  # under tools/, given the sou
 CORPUS_DIR = os.path.join(ROOT, "build", "corpus")
 REASONS = os.path.join(OUT_DIR, "corpus.jsonl")  # one JSON reason per case that did not pass (compiler_reasons)
 LAST_LOG = os.path.join(CORPUS_DIR, "last.log")  # one `verdict<TAB>case` line per case of the last run
-USAGE = ("usage: ./x check [FILE...] | build | test [--no-run] [--filter TEXT] [DIR|FILE|UNITTEST...] | "
-         "test --affected [REV] [--dry-run] | corpus [-k PATTERN]... [-j N] [--diff OLDLOG] | corpus --reasons [-n TOP] | "
-         "lint | fmt [--write] | gate [--push] | selfhost [--backend native|llvm] | selfbuild [--prepare] | smoke | "
+USAGE = ("usage: ./x check [FILE...] | build [--optimized] | test [--no-run] [--filter TEXT] [DIR|FILE|UNITTEST...] | "
+         "test --affected [REV] [--dry-run] | corpus [-k PATTERN]... [-j N] [--diff OLDLOG] [--no-regressions OLDLOG] | "
+         "corpus --reasons [-n TOP] | "
+         "lint | fmt [--write] | gate [--push] | selfhost [--backend native|llvm] | selfbuild | smoke | "
          "land BOOKMARK... [--dry-run] [--workspace DIR]")
+OPTIMIZED = "--optimized"
 UNBUILT = "x: build/bin/charmi could not be built (run `./x build`)"
 
 ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
@@ -91,13 +94,17 @@ def cmd_check(argv: list[str]) -> int:
 
 
 def build_binary(argv: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    """Stage 0 builds build/bin/charmi, `argv` passed on; its output is captured."""
+    """Stage 0 builds build/bin/charmi, `argv` passed on; its output is captured.  `--optimized` builds it at -O2: four
+    times slower to build than the native back end's -O0, over four times faster to run, so it pays when the whole
+    corpus and the whole package's tests follow (the land gate)."""
+    backend = "llvm" if OPTIMIZED in argv else "native"
+    flags = ["-O2" if a == OPTIMIZED else a for a in argv]
     compiler = stage0.find()
     print(f"x build: stage 0 is {compiler.origin} ({compiler.path})", file=sys.stderr)
     if compiler.kind == stage0.CHARMI:
         stage0.embed_std(PACKAGE, os.path.join(ROOT, "std"))
     os.makedirs(os.path.dirname(BINARY), exist_ok=True)
-    return subprocess.run([*stage0.build_argv(compiler, BINARY), *argv], cwd=PACKAGE, env=env,
+    return subprocess.run([*stage0.build_argv(compiler, BINARY, backend), *flags], cwd=PACKAGE, env=env,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
 
 
@@ -295,20 +302,24 @@ def cmd_lint(argv: list[str]) -> int:
 
 
 class CorpusArgs:
-    """The words of `corpus`: what is forwarded to the runner, the `--diff` log, `--reasons` and its `-n` row count."""
+    """The words of `corpus`: what is forwarded to the runner, the `--diff` log (and whether only regressions
+    against it fail the run), `--reasons` and its `-n` row count."""
 
-    def __init__(self, forwarded: list[str], diff: str, reasons: bool, top: int, rest: list[str]):
+    def __init__(self, forwarded: list[str], diff: str, reasons: bool, top: int, rest: list[str],
+                 regressions_only: bool = False):
         self.forwarded, self.diff, self.reasons, self.top, self.rest = forwarded, diff, reasons, top, rest
+        self.regressions_only = regressions_only
 
 
 def parse_corpus_args(argv: list[str]) -> CorpusArgs:
     """`-k` and `-j` are forwarded; `--reasons` prints the histogram of the last run's reasons (after a run when others are given)."""
     forwarded: list[str] = []
     diff = ""
+    regressions_only = False
     reasons = False
     top = DEFAULT_TOP
     rest = list(argv)
-    while rest and rest[0] in ("-k", "-j", "--diff", "--reasons", "-n"):
+    while rest and rest[0] in ("-k", "-j", "--diff", "--no-regressions", "--reasons", "-n"):
         flag = rest[0]
         if flag == "--reasons":
             reasons = True
@@ -316,14 +327,15 @@ def parse_corpus_args(argv: list[str]) -> CorpusArgs:
             continue
         if len(rest) < 2:
             sys.exit(f"x corpus: {flag} needs a value")
-        if flag == "--diff":
+        if flag in ("--diff", "--no-regressions"):
             diff = rest[1]
+            regressions_only = flag == "--no-regressions"
         elif flag == "-n":
             top = parse_top(rest[1])
         else:
             forwarded += rest[:2]
         rest = rest[2:]
-    return CorpusArgs(forwarded, diff, reasons, top, rest)
+    return CorpusArgs(forwarded, diff, reasons, top, rest, regressions_only)
 
 
 def parse_top(word: str) -> int:
@@ -352,12 +364,14 @@ def diff_logs(old: dict[str, str], new: dict[str, str]) -> tuple[list[str], list
     return failing, passing
 
 
-def show_diff(old: dict[str, str], new: dict[str, str]) -> None:
+def show_diff(old: dict[str, str], new: dict[str, str]) -> list[str]:
+    """Prints both lists of `diff_logs`; the newly failing cases."""
     failing, passing = diff_logs(old, new)
     for label, names in (("newly failing", failing), ("newly passing", passing)):
         print(f"{label}: {len(names)}")
         for n in names:
             print("  " + n)
+    return failing
 
 
 def binary_problem() -> str:
@@ -476,10 +490,11 @@ def cmd_corpus(argv: list[str]) -> int:
     cases = split_cases(runner_lines(["--compiler", shlex.quote(BINARY), *args.forwarded], own_std_env()))
     results = classify(cases)
     before = load_results()
+    regressed: list[str] = []
     counts = {v: sum(1 for r in results.values() if r == v) for v in (PASS, FAIL, NOT_YET)}
     show_changes(before, results)
     if args.diff:
-        show_diff(read_log(args.diff), results)
+        regressed = show_diff(read_log(args.diff), results)
     for name in (n for n, v in results.items() if v == FAIL):
         print(f"FAIL {name}")
     print(f"{counts[PASS]} passed, {counts[FAIL]} failed, {counts[NOT_YET]} not yet supported (of {len(results)})")
@@ -490,6 +505,10 @@ def cmd_corpus(argv: list[str]) -> int:
         f.write(format_log(results))
     if args.reasons:
         show_reasons(args.top)
+    if args.regressions_only:
+        if not results:
+            print("x corpus: the runner reported no case", file=sys.stderr)
+        return 1 if regressed or not results else 0
     return 0 if counts[FAIL] == 0 else 1
 
 
