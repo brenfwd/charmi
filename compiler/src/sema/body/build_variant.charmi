@@ -9,14 +9,17 @@
 // A row that is no variant row, and a payload that is missing or extra, are C0102.
 
 import base.stop.Stop
+import base.text.push_u64_decimal
 import diag.codes.Code
 import diag.diagnostic.Builder
 import index.scope.LocalId as ScopeLocal
 import sema.body.access.use_site
 import sema.body.block.type_of
+import sema.body.builtin_calls.frozen_text
 import sema.body.reflect_rows.fields_of
 import sema.body.tuple_payload.case_aggregate
 import sema.body.tuple_payload.single_tuple_case
+import sema.body.tuple_payload.split_tuple_case
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
@@ -36,6 +39,7 @@ import types.key.VOID
 import types.key.ValueId
 
 // The places of the parts of a `std.meta.Variant` row (`reflect_rows.variant_row`).
+const NAME_PART: usize = 0
 const PAYLOAD_PART: usize = 1
 const HAS_PAYLOAD_PART: usize = 2
 const TAG_PART: usize = 3
@@ -44,6 +48,7 @@ const OWNER_PART: usize = 4
 // What a variant row says.
 const Row = struct {
     owner: TypeId,
+    name: []u8,
     tag: u32,
     payload: TypeId,
     has_payload: bool,
@@ -53,29 +58,46 @@ const Row = struct {
 pub fn build_variant(@noescape cx: &mut Cx, at: Node, args: []Node, want: Expect) Stop!NodeId {
     let Some(first) = args.get(0) else { return misused(cx, at, "the variant row is missing") }
     let row_node = cx.value(*first, Expect.infer())?
-    let Some(row) = row_of(cx, row_node) else {
-        return misused(cx, *first, "this is not a variant row known at compile time")
-    }
+    let Some(row) = row_of(cx, row_node) else { return not_a_row(cx, *first, row_node) }
     let values = args.slice(1, args.len) ?? &[]
     // A variant of several values takes them one by one, `E.V(a, b)` (3.2), or as one tuple.
     let several = if cx.pool().type_key(row.payload) is .Tuple(types) { types } else { &[] }
-    let fits = if row.has_payload {
-        values.len == 1 or values.len == several.len
-    } else {
-        values.len == 0
+    if row.has_payload == (values.len == 0) { return wrong_payload(cx, at, &row) }
+    if values.len > 1 and values.len != several.len {
+        return wrong_count(cx, at, &row, several, values.len)
     }
-    if not fits { return misused(cx, at, "the payload does not match the variant") }
     let made = if values.len == 0 {
         case_node(cx, row.owner, Some(at), row.tag, None)?
     } else if several.len > 1 and values.len == several.len {
         case_aggregate(cx, at, row.owner, row.tag, several, values)?
     } else if several.len > 1 {
-        single_tuple_case(cx, at, row.owner, row.tag, row.payload, several, values[0])?
+        let Some(made) = one_tuple_case(cx, at, &row, several, values[0])? else {
+            return wrong_count(cx, at, &row, several, 1)
+        }
+        made
     } else {
         let payload = cx.value(values[0], Expect.init(row.payload, Why.rule(.Arg)))?
         case_node(cx, row.owner, Some(at), row.tag, Some(payload))?
     }
     cx.convert(made, want)
+}
+
+// The case of a variant of several values given one argument: a tuple of them, written in place
+// or a value of a tuple type.  `None` for a value of another type.
+fn one_tuple_case(
+    @noescape cx: &mut Cx,
+    at: Node,
+    row: &Row,
+    several: []TypeId,
+    arg: Node,
+) Stop!?NodeId {
+    if cx.source().syntax.kind(arg) == .Tuple {
+        return Ok(Some(single_tuple_case(cx, at, row.owner, row.tag, row.payload, several, arg)?))
+    }
+    let value = cx.value(arg, Expect.infer())?
+    if not (cx.pool().type_key(cx.tree().ty(value)) is .Tuple(_)) { return Ok(None) }
+    let payload = cx.convert(value, Expect.init(row.payload, Why.rule(.Payload)))?
+    Ok(Some(split_tuple_case(cx, at, row.owner, row.tag, several, payload)?))
 }
 
 // The constant `node` is: a constant, or the read of one a fold left in a temporary (an element
@@ -102,7 +124,8 @@ fn row_of(@noescape cx: &mut Cx, node: NodeId) ?Row {
     let .Type(payload) = pool.value_key(parts.elems[PAYLOAD_PART]) else { return None }
     let .Bool(has_payload) = pool.value_key(parts.elems[HAS_PAYLOAD_PART]) else { return None }
     let .Int(tag) = pool.value_key(parts.elems[TAG_PART]) else { return None }
-    Some(Row { owner, tag: tag.bits.truncate(u32), payload, has_payload })
+    let name = frozen_text(cx, parts.elems[NAME_PART])?
+    Some(Row { owner, name, tag: tag.bits.truncate(u32), payload, has_payload })
 }
 
 /// `std.meta.build.build(P, fn (comptime f) { .. })` at `at`, converted to `want` (spec 3.2):
@@ -193,14 +216,78 @@ fn misused_build(@noescape cx: &mut Cx, at: Node, label: []u8) Stop!NodeId {
     cx.error_node(at)
 }
 
+// How `build_variant` is called, the help of its C0102s.
+const USAGE: []u8 =
+    "`build_variant(v)` takes a variant row, then the payload when the variant has one"
+
 fn misused(@noescape cx: &mut Cx, at: Node, label: []u8) Stop!NodeId {
-    let made = Builder.init(
-        cx.scratch(),
-        Code.MisusedReflectiveBuild,
-        cx.pos(at),
-        label,
-        "`build_variant(v)` takes a variant row, then the payload when the variant has one",
-    )
+    let made = Builder.init(cx.scratch(), Code.MisusedReflectiveBuild, cx.pos(at), label, USAGE)
+    cx.report(made.finish())
+    cx.error_node(at)
+}
+
+// The first argument is no variant row: one of another type, or a row not known at compile time.
+fn not_a_row(@noescape cx: &mut Cx, at: Node, row_node: NodeId) Stop!NodeId {
+    let ty = cx.tree().ty(row_node)
+    if ty == ERROR { return cx.error_node(at) }
+    let is_row_type = constant_of(cx, row_node) is None and cx.pool().type_key(ty) is .Nominal(_)
+    if is_row_type { return misused(cx, at, "this is not a variant row known at compile time") }
+    defer var message = List(u8).init(cx.scratch())
+    message.extend_from_slice(
+        "the first argument of `build_variant` must be a row of `E.variants`, but it has type `",
+    )?
+    cx.write_type(&mut message, ty)?
+    message.push(b'`')?
+    report(cx, at, "not a variant row", message.as_slice())
+}
+
+// "`Shape.Circle` ": the variant as the program names it, starting a message.
+fn variant_message(@noescape cx: &mut Cx, row: &Row) Stop!List(u8) {
+    var out = List(u8).init(cx.scratch())
+    errdefer out.deinit()
+    out.push(b'`')?
+    cx.write_type(&mut out, row.owner)?
+    out.push(b'.')?
+    out.extend_from_slice(row.name)?
+    out.extend_from_slice("` ")?
+    Ok(out)
+}
+
+// A payload given to a variant without one, or none to a variant with one.
+fn wrong_payload(@noescape cx: &mut Cx, at: Node, row: &Row) Stop!NodeId {
+    defer var message = variant_message(cx, row)?
+    if row.has_payload {
+        message.extend_from_slice("takes a payload of type `")?
+        cx.write_type(&mut message, row.payload)?
+        message.extend_from_slice("`, but `build_variant` was given none")?
+    } else {
+        message.extend_from_slice("has no payload, but `build_variant` was given one")?
+    }
+    report(cx, at, "the payload does not match the variant", message.as_slice())
+}
+
+// A variant of `several` values given `given` arguments.
+fn wrong_count(
+    @noescape cx: &mut Cx,
+    at: Node,
+    row: &Row,
+    several: []TypeId,
+    given: usize,
+) Stop!NodeId {
+    defer var message = variant_message(cx, row)?
+    message.extend_from_slice("takes ")?
+    push_u64_decimal(&mut message, several.len as u64)?
+    message.extend_from_slice(" values `")?
+    cx.write_type(&mut message, row.payload)?
+    message.extend_from_slice("`, but `build_variant` was given ")?
+    push_u64_decimal(&mut message, given as u64)?
+    report(cx, at, "the payload does not match the variant", message.as_slice())
+}
+
+// C0102 at `at`, with `label` under it and the general help.
+fn report(@noescape cx: &mut Cx, at: Node, label: []u8, message: []u8) Stop!NodeId {
+    var made = Builder.init(cx.scratch(), Code.MisusedReflectiveBuild, cx.pos(at), label, message)
+    made.help(USAGE)
     cx.report(made.finish())
     cx.error_node(at)
 }
