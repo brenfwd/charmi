@@ -826,13 +826,12 @@ pub fn Holds(comptime E: BorrowEnv) type {
             Ok(out.as_slice())
         }
 
-        // True when a store through argument `into` of `v` can reach the place `loan` borrows:
-        // one held in memory a store through the argument's type writes (`writable_behind`).  A
-        // callee that pushes into `out: &mut List(Reported)` writes the list, never the memory its
-        // elements' slices borrow (a context's arena).
+        // True when a store through argument `into` of `v` can reach the memory `loan` stands for:
+        // memory of a type a store through the argument's type writes (`writable_behind`), or that
+        // lies in one.  A callee that pushes into `out: &mut List(Reported)` writes the
+        // list, never the memory its elements' slices borrow (a context's arena); one that pushes
+        // a `JoinHandle` into a list never writes what the fibers of the list's handles borrow.
         fn store_reaches(self: &mut Self, v: &Call, into: usize, loan: LoanId) Stop!bool {
-            let Some(borrowed) = self.setup.loans.get(loan).borrowed() else { return Ok(true) }
-            let Some(target) = self.place_type(borrowed.place) else { return Ok(true) }
             let Some(arg) = v.args.get(into) else { return Ok(true) }
             let Some(receiver) = self.receiving(arg)? else { return Ok(true) }
             let alloc = self.ctx.alloc()
@@ -840,7 +839,41 @@ pub fn Holds(comptime E: BorrowEnv) type {
             if not writable_behind(self.ctx, self.types, alloc, receiver, &mut holders)? {
                 return Ok(true)
             }
-            reaches_inline(self.ctx, self.types, alloc, holders.as_slice(), target)
+            defer var memory = List(TypeId).init(alloc)
+            if not self.memory_of(loan, &mut memory)? { return Ok(true) }
+            for target in memory.as_slice() {
+                if reaches_inline(self.ctx, self.types, alloc, holders.as_slice(), target)? {
+                    return Ok(true)
+                }
+                // A parameter's memory is known only by the type it is reached through, so a store
+                // into a part of it counts too.
+                if self.setup.loans.param_of(loan) is None { continue }
+                for holder in holders.as_slice() {
+                    if reaches_inline(self.ctx, self.types, alloc, &[target], holder)? {
+                        return Ok(true)
+                    }
+                }
+            }
+            Ok(false)
+        }
+
+        // The types of the memory `loan` stands for that a store can write, into `out`; false when
+        // they are not known.  A place's loan and a reference parameter's own loan stand for one
+        // value; a deep loan, and the own loan of a parameter held by value, for what lies behind
+        // references.
+        fn memory_of(self: &mut Self, loan: LoanId, out: &mut List(TypeId)) Stop!bool {
+            let Some(target) = self.target_type(loan)? else { return Ok(false) }
+            let source = self.setup.loans.get(loan).source
+            if not (source is .Deep(_)) { out.push(target)? }
+            let one_value = if source is .Own(index) {
+                let Some(param) = self.function.params().get(index) else { return Ok(false) }
+                let ty = self.types.key(self.function.local(param).ty)
+                ty is .Ref(_) or ty is .Slice(_)
+            } else {
+                source is .Borrow(_)
+            }
+            if one_value { return Ok(true) }
+            writable_behind(self.ctx, self.types, self.ctx.alloc(), target, out)
         }
 
         // The loans among `stored` that the memory `target` refers to can hold: a store into what
@@ -883,7 +916,6 @@ pub fn Holds(comptime E: BorrowEnv) type {
             Ok()
         }
 
-        // The type of the memory `loan` refers to; `None` when it is not known.
         // The loans among `loans` that are not borrows of a whole local, into `out`; its slice.
         fn inside_values(self: &Self, loans: []LoanId, out: &mut Loanset) Stop![]LoanId {
             for loan in loans {
@@ -896,6 +928,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
             Ok(out.as_slice())
         }
 
+        // The type of the memory `loan` refers to; `None` when it is not known.
         fn target_type(self: &mut Self, loan: LoanId) Stop!?TypeId {
             let found = self.setup.loans.get(loan)
             if found.borrowed() is Some(borrowed) { return Ok(self.place_type(borrowed.place)) }

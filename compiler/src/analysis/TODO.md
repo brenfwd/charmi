@@ -67,10 +67,3 @@ What tests/unit tests and this directory does not do yet: each row is skipped by
 that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the work lands.
 - gap: false P0201 (recursion) and P0001 (index range) in the std and examples sweeps of tests/unit/test_discarded_error_union.py
 - gap: recursion and stack checks (P0202) of tests/unit/test_callgraph.py
-
-## Open refusals
-
-- A server whose state holds a `web.Push` is refused in `std/http/server.charmi` (L0104 and B0101 at `stop_all`,
-  B0001 and B0101 at `decoded`): the summaries of the calls that serve a connection say that borrows of the stop
-  channel and of the body buffer may be stored behind the state, which the code does not do.  The same server
-  without the `web.Push` field is accepted.
