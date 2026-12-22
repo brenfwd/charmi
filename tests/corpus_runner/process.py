@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import threading
 import time
 
 from .constants import DEFAULT_COMPILE_TIMEOUT, DEFAULT_RUN_TIMEOUT, ROOT
@@ -124,6 +125,22 @@ def run_process(argv: list[str], timeout: float, cwd: str, stdin: str | None = N
     return res
 
 
+def feed(proc: subprocess.Popen[bytes], data: bytes) -> None:
+    """Writes ``data`` to the process from a thread: ``communicate`` drops what it had not sent when a timeout ends it,
+    and `run_once` calls it once per look at the memory."""
+    pipe, proc.stdin = proc.stdin, None
+    assert pipe is not None
+
+    def write() -> None:
+        try:
+            with pipe:
+                pipe.write(data)
+        except OSError:
+            pass  # it ended, or closed its input, without reading everything
+
+    threading.Thread(target=write, daemon=True).start()
+
+
 def run_once(argv: list[str], timeout: float, cwd: str, stdin: str | None, env: dict[str, str] | None) -> ProcResult:
     res = ProcResult()
     try:
@@ -133,17 +150,17 @@ def run_once(argv: list[str], timeout: float, cwd: str, stdin: str | None, env: 
     except OSError as e:
         res.start_error = f"cannot execute {argv[0]}: {e}"
         return res
-    given = None if stdin is None else stdin.encode("utf-8")
+    if stdin is not None:
+        feed(proc, stdin.encode("utf-8"))
     deadline = time.monotonic() + timeout
     with proc:
         while True:
             try:
-                out, err = proc.communicate(given, timeout=max(0.0, min(MEMORY_POLL, deadline - time.monotonic())))
+                out, err = proc.communicate(timeout=max(0.0, min(MEMORY_POLL, deadline - time.monotonic())))
                 break
             except subprocess.TimeoutExpired:
                 over = resident_bytes(proc.pid) > MEMORY_LIMIT
                 if not over and time.monotonic() < deadline:
-                    given = None  # handed over already: communicate takes it once
                     continue
                 if over:
                     res.start_error = f"{os.path.basename(argv[0])} was stopped: it used more than {MEMORY_LIMIT >> 20} MiB of memory"

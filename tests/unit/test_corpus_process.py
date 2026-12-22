@@ -26,8 +26,11 @@ class RunProcessTest(unittest.TestCase):
         self.assertEqual((got.timed_out, got.start_error), (False, ""))
 
     def test_input_reaches_a_process_that_outlives_many_looks_at_its_memory(self):
-        with mock.patch.object(process, "MEMORY_POLL", 0.0):
+        with mock.patch.object(process, "MEMORY_POLL", 0.001):
             self.assertEqual(run("import sys; print(sys.stdin.read())", stdin="late").stdout, "late\n")
+            big = "x" * (1 << 20)  # more than a pipe holds
+            self.assertEqual(run("import sys; print(len(sys.stdin.read()))", stdin=big).stdout, f"{1 << 20}\n")
+            self.assertEqual(run("print(1)", stdin=big).stdout, "1\n")  # ends without reading it
 
     def test_a_missing_program_is_a_start_error(self):
         got = process.run_process(["/no/such/program"], HANG, ROOT)
