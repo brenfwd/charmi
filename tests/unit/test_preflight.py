@@ -35,6 +35,20 @@ class OnlyTest(unittest.TestCase):
             code = preflight.run_preflight(self.root, quiet=quiet, only=set(only) or None)
         return code, err.getvalue()
 
+    def test_a_tracked_executable_fails_and_a_fixture_does_not(self):
+        os.makedirs(os.path.join(self.root, "src", "fixtures"))
+        for path, data in (("src/fixtures/a.o", b"\x7fELF"), ("src/a.charmi", b"fn"), ("src/probe", b"\x7fELF...")):
+            with open(os.path.join(self.root, path), "wb") as f:
+                f.write(data)
+        subprocess.run(["git", "add", "src/fixtures", "src/a.charmi"], cwd=self.root, check=True)
+        self.assertEqual(self.run_only("scratch")[0], 0)
+        subprocess.run(["git", "add", "src/probe"], cwd=self.root, check=True)
+        code, err = self.run_only("scratch")
+        self.assertEqual(code, 1)
+        self.assertIn("tracked executables", err)
+        self.assertIn("src/probe", err)
+        self.assertNotIn("a.o", err)
+
     def test_only_lint_does_not_run_fmt(self):
         code, err = self.run_only("lint")
         self.assertEqual(code, 0)

@@ -2,7 +2,8 @@
 """10-second fail-fast preflight check for `./x preflight` (and the gate).
 
 Catches the high-frequency slips before a long build or test run:
-  1. Tracked files under `scratch/` (`git add -f scratch/...` leaks).
+  1. Tracked files under `scratch/` (`git add -f scratch/...` leaks), and tracked executables: jj tracks every file it
+     finds, so a binary a build leaves in the tree is committed unseen.
   2. The fast lint tests (tools/lint.py).
   3. Formatting of the Charmi trees outside compiler/ (`charmi fmt --check`) with this tree's build/bin/charmi, when it
      is built and current (`./x fmt` checks compiler/ itself; preflight never builds).
@@ -37,6 +38,20 @@ def check_scratch_tracked(root: str = ROOT) -> list[str]:
     if r.returncode != 0:
         return []
     return sorted({ln.strip() for ln in r.stdout.splitlines() if ln.strip()})
+
+
+def check_binaries_tracked(root: str = ROOT) -> list[str]:
+    """Return the tracked ELF and Mach-O files outside a `fixtures/` directory (must be empty)."""
+    r = _git("ls-files", root=root)
+    found = []
+    for path in r.stdout.splitlines() if r.returncode == 0 else []:
+        full = os.path.join(root, path)
+        if "/fixtures/" in f"/{path}" or not os.path.isfile(full):
+            continue
+        with open(full, "rb") as f:
+            if f.read(4) in (b"\x7fELF", b"\xcf\xfa\xed\xfe"):
+                found.append(path)
+    return found
 
 
 def newest_source(root: str) -> float:
@@ -100,6 +115,7 @@ def run_preflight(root: str = ROOT, skip_fmt: bool = False, quiet: bool = False,
         return only is None or check in only
 
     tracked_scratch = check_scratch_tracked(root) if wanted("scratch") else []
+    binaries = check_binaries_tracked(root) if wanted("scratch") else []
     if wanted("scratch"):
         lap.done("scratch")
     if tracked_scratch:
@@ -107,6 +123,10 @@ def run_preflight(root: str = ROOT, skip_fmt: bool = False, quiet: bool = False,
               + " ".join(tracked_scratch[:5]) + "`):", file=sys.stderr)
         for p in tracked_scratch:
             print(f"  {p}", file=sys.stderr)
+        return 1
+    if binaries:
+        print("preflight: FAIL: tracked executables (delete them; a build wrote them into the tree): "
+              + ", ".join(binaries), file=sys.stderr)
         return 1
 
     if wanted("lint"):
