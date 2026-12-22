@@ -73,4 +73,4 @@ that need it (tests/unit/gaps.py).  A row goes, with its decorators, when the wo
 - A server whose state holds a `web.Push` is refused in `std/http/server.charmi` (L0104 and B0101 at `stop_all`,
   B0001 and B0101 at `decoded`): the summaries of the calls that serve a connection say that borrows of the stop
   channel and of the body buffer may be stored behind the state, which the code does not do.  The same server
-  without the `web.Push` field is accepted.  It is what `charmi check` of fridgie ends with.
+  without the `web.Push` field is accepted.
