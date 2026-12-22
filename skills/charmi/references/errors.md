@@ -35,13 +35,13 @@ types, `L` linear values, `B` borrows, `P` proofs, `C` compile-time code (also f
 | `T0301` `main.Sq` does not satisfy the interface `main.Shape` (1 member missing or different) | A value passed as `dyn &Shape` or to `comptime T: Shape` lacks a method, or its signature differs (`self: &Self` vs `&mut Self`). | Add the method with the exact signature the note shows |
 | `T0101` `f` takes 1 argument but 2 were given | Arity. | Match the signature; parameters may have defaults (`b: u32 = 0`) |
 | `T0002` cannot infer the element type of the empty array `[]` | `[]` alone has no type. | `&[]` where a `[]T` is expected, or `let xs: []u32 = &[]` |
-| `T0907` an inferred error set `!T` is written only as the result of a function | Usually `!x` written for "not x": `!` makes an error-union type. | `not x` |
 | `N0001` cannot find value `File` in this scope | The item is not imported.  The help names the import when std has it. | `import std.fs.File` |
 | `N0001` cannot find value `std` in this scope | A path like `std.process.exit(1)` used without an import. | `import std.process`, then `process.exit(1)` |
 | `N0001` cannot find `NoSuchThing` in module `std.io` | Misspelled, or not `pub` there. | Look the name up (std.md, "Finding more") |
 | `N0001` cannot find value `totl` in this scope | A typo, or a local from another scope or closure. | Fix the name; a closure must capture it |
 | `N0004` no method named `unwrap` on type `?u32` | Options and results have no `unwrap`. | `o ?? d`, `o?`, `if o is Some(v)`, `match`; the help lists the methods |
 | `N0003` no field `y` on type `main.P` | Misspelled field, or a method called without `()`. | The field's name; `p.len()` for a method |
+| `N0006` expected a value, found the error-union type `!a` | `!` is not negation: `!T` is an error-union type. | `not a` |
 | `N0101` `go` is private to module `helpers` | Items are private to their file. | `pub fn go()` (or `pub(package)`) |
 | `N0201` cannot find module `nosuchpkg` on the search path | No `src/nosuchpkg.charmi`, and no dependency of that name. | Create the module, fix the path (absolute, dotted: `import geo.point`), or `charmi pkg add PATH` |
 | `P0001` index into `xs` is not proven in range | The compiler cannot see `i < xs.len` where `xs[i]` runs. | `if i < xs.len { xs[i] }`, `for i in 0..xs.len`, or `xs.get(i)` (a `?&T`) |
