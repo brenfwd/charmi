@@ -27,12 +27,15 @@ import base.sym.NONE
 import base.sym.OK
 import base.sym.SOME
 import base.sym.Sym
+import diag.buf.Buf
 import diag.diagnostic.formatted_message
 import index.entry.EntryKind
 import index.scope
+import sema.closure.written.code_decl
 import sema.ctx.cx.CHECK_STACK
 import sema.ctx.cx.Cx
 import sema.ctx.frames.Binding
+import sema.pattern.apart.check_field
 import sema.pattern.deconstruct.copy
 import sema.pattern.deconstruct.declared_fields
 import sema.pattern.errset.ErrorSetMatch
@@ -40,6 +43,7 @@ import sema.pattern.errset.is_error_set
 import sema.pattern.errset.match_bare_error_set
 import sema.pattern.errset.match_qualified_error_set
 import sema.pattern.errset.names_nominal_type
+import sema.pattern.opaque.fail_names
 import sema.pattern.usefulness.Deep
 import sema.pattern.words.Report
 import sema.pattern.words.invalid
@@ -49,6 +53,8 @@ import sema.queries.const_value.ConstValue
 import sema.queries.items.collect_call_args
 import sema.queries.member.MemberKey
 import sema.resolve.lookup.prelude_decl
+import sema.resolve.report.Scene
+import sema.resolve.report.report_unfound
 import sema.tt.ids.LocalId
 import sema.tt.ids.PatId
 import sema.tt.pat.Bind
@@ -62,6 +68,7 @@ import sema.tt.pat.ValuePat
 import sema.tt.tree.Local
 import sema.tt.tree.LocalKind
 import syntax.tree.Node
+import syntax.tree.NodeKind
 import syntax.view.ConstView
 import syntax.view.FieldView
 import syntax.view.HeadedView
@@ -231,6 +238,10 @@ fn one_level(
 ) Deep!PatId {
     let syn = cx.source().syntax
     if ty == ERROR { return Ok(cx.pat(ERROR, node, Pat.Error)?) }
+    if cx.is_duck(ty) and not is_plain(syn.kind(node)) {
+        fail_names(cx, node)?
+        return Ok(cx.pat(ty, node, Pat.Error)?)
+    }
     match syn.kind(node) {
         .Underscore => Ok(cx.pat(ty, node, Pat.Wild)?),
         .Name => name_pattern(cx, names, node, ty, mode),
@@ -242,6 +253,11 @@ fn one_level(
         .OrPat => or_pattern(cx, names, node, ty, mode),
         _ => through_references(cx, names, node, ty, mode),
     }
+}
+
+// Whether a pattern of this kind matches a value of any type: a name or `_`.
+fn is_plain(kind: NodeKind) bool {
+    kind == .Underscore or kind == .Name or kind == .VarPat or kind == .Paren or kind == .OrPat
 }
 
 // A pattern that looks at the value: through a reference first.
@@ -416,6 +432,29 @@ fn named_constant(@noescape cx: &mut Cx, node: Node) Stop!?(?DeclId, TypeId, ?Va
     Ok(Some((Some(decl), found_ty, found_value)))
 }
 
+// N0204 for a pattern name that several on-demand imports supply, a constant among them: with any one
+// of them it is that constant, so it must not become a binding that matches everything.
+fn reports_ambiguous(@noescape cx: &mut Cx, node: Node) Stop!bool {
+    let name = name_symbol(cx, node)?
+    let module = cx.module_of(cx.source().syntax.main_token(node))?
+    let meaning = cx.lookup(module, name)?
+    let .None(.Ambiguous, candidates) = meaning else { return Ok(false) }
+    var is_constant = false
+    for decl in candidates {
+        if cx.host().decl_kind(decl) == Some(EntryKind.Const) { is_constant = true }
+    }
+    if not is_constant { return Ok(false) }
+    let scene = Scene { module, wanted: .Value, locals: &[], self_type: None }
+    let db = cx.db()
+    var out = Buf.for_decl(db.ctx().alloc(), db.host().decls.fingerprint(code_decl(cx)))
+    let reported = report_unfound(db, &mut out, cx.pos(node), &scene, name, &meaning)
+    cx.report_all(&out)
+    out.deinit()
+    reported?
+    if cx.declared(node) is Some(index_local) { cx.bind(index_local, Binding.Failed)? }
+    Ok(true)
+}
+
 // The value of the block's `const` that the pattern name at `node` hides, if it hides one, and
 // whether the `const` writes its type (`const ONE = 1` holds a `comptime_int`).
 fn block_constant(cx: &Cx, node: Node) ?(ValueId, bool) {
@@ -479,6 +518,7 @@ fn bind_name(
     mode: BindMode,
     is_var: bool,
 ) Deep!PatId {
+    if not is_var and reports_ambiguous(cx, node)? { return Ok(cx.pat(ty, node, Pat.Error)?) }
     if not is_var and constant_pattern(cx, node, ty)? is Some(pat) { return Ok(pat) }
     let Some(index_local) = cx.declared(node) else {
         // `.Sq(var a) | .Line(var a)`: a later alternative names the first one's local again.
@@ -1355,6 +1395,7 @@ fn field_pattern(
             return Ok(None)
         }
     }
+    check_field(cx, item, ty, index.truncate(u32))?
     let field_ty = (declared.get(index) ?? return Ok(None)).ty
     let pat = match view.value() {
         Some(inner) => pattern(cx, names, inner, field_ty, mode)?,

@@ -1,0 +1,95 @@
+// sema.pattern.apart: the types a by-value pattern takes apart (4.1 rule 4).
+//
+// Exports, each imported by name (`import sema.pattern.apart.check_by_value`): `check_by_value`,
+// `check_field`.
+//
+// The patterns of a site are checked first; a site that matches by value then asks, for each struct
+// and variant pattern above every reference, whether the code may take that type apart (L0103).  A
+// test that binds nothing only reads its scrutinee and does not ask.
+
+import base.stop.Stop
+import diag.codes.Code
+import diag.diagnostic.formatted_message
+import sema.closure.apart.Apart
+import sema.closure.apart.check_apart
+import sema.closure.apart.stands_in
+import sema.closure.apart.use_site_at
+import sema.ctx.cx.Cx
+import sema.pattern.deconstruct.copy
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.resolve.visible.Access
+import sema.resolve.visible.field_visible
+import sema.resolve.visible.module_of
+import sema.tt.ids.PatId
+import syntax.tree.Node
+import types.key.TypeId
+
+/// Reports L0103 for each pattern of `pats`, or below one, that takes apart by value a linear type
+/// this code may not take apart.
+pub fn check_by_value(@noescape cx: &mut Cx, pats: []PatId) Stop!void {
+    defer var work = List(PatId).init(cx.scratch())
+    // Popped last first, so that the reports are in source order.
+    push_reversed(&mut work, pats)?
+    while work.pop() is Some(id) {
+        match cx.tree().pat(id) {
+            .Case(c) => {
+                push_reversed(&mut work, c.pats)?
+                ask(cx, id, .Enum)?
+            },
+            .Struct(s) => {
+                var at = s.fields.len
+                while at > 0 {
+                    at -= 1
+                    work.push(s.fields[at].pat)?
+                }
+                ask(cx, id, .Struct)?
+            },
+            .Tuple(parts) | .Or(parts) => push_reversed(&mut work, parts)?,
+            _ => {},
+        }
+    }
+    Ok()
+}
+
+/// Reports N0102 (N0103 for a `pub(test)` one) at the field pattern `item` when the field `index` of
+/// the struct `ty` is hidden from this code, which may leave it out with `..`.
+pub fn check_field(@noescape cx: &mut Cx, item: Node, ty: TypeId, index: u32) Stop!void {
+    let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok() }
+    let module = module_of(cx.host(), nominal.decl)
+    if stands_in(cx, module) { return Ok() }
+    let decl = cx.db().get(TypeOfDecl, QueryType.from(ty))?
+    let Some(info) = decl.fields.get(index as usize) else { return Ok() }
+    let site = use_site_at(cx, cx.source().syntax.main_token(item))?
+    let seen = field_visible(cx.host(), info.vis, module, &site)
+    if seen == Access.Allowed { return Ok() }
+    let alloc = cx.scratch()
+    let syn = cx.source().syntax
+    let name = copy(alloc, u8, syn.token_text(syn.main_token(item)))?
+    let shown = cx.type_text(alloc, ty)?
+    let hidden = seen == .Private
+    let kind = if hidden { "private" } else { "test-only (`pub(test)`)" }
+    cx.report_node(
+        if hidden { Code.PrivateField } else { Code.TestOnly },
+        item,
+        if hidden { "private field" } else { "test-only field" },
+        formatted_message(alloc, fmt("field `{}` of `{}` is {}", name, shown, kind)),
+        Some("leave the fields this code may not see out of the pattern with `..`"),
+    )
+}
+
+fn ask(@noescape cx: &mut Cx, id: PatId, how: Apart) Stop!void {
+    let ty = cx.tree().pat_ty(id)
+    let Some(at) = cx.origin_node(cx.tree().pat_origin(id)) else { return Ok() }
+    _ = check_apart(cx, at, ty, how)?
+    Ok()
+}
+
+fn push_reversed(work: &mut List(PatId), pats: []PatId) Stop!void {
+    var at = pats.len
+    while at > 0 {
+        at -= 1
+        work.push(pats[at])?
+    }
+    Ok()
+}

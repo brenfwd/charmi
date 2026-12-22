@@ -23,11 +23,14 @@ import cir.inst.BorrowKind
 import sema.ctx.cx.Cx
 import sema.pattern.deconstruct.biased
 import sema.pattern.deconstruct.copy
+import sema.pattern.deconstruct.describe
 import sema.pattern.deconstruct.int_info
 import sema.pattern.deconstruct.unbiased
 import sema.pattern.deconstruct.variant_count
 import sema.pattern.usefulness.Deep
 import sema.pattern.usefulness.IntInfo
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.type_of_decl.TypeOfDecl
 import sema.tt.ids.DecId
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
@@ -60,12 +63,24 @@ import types.key.ValueId
 /// The decision that tests `arms` (checked patterns, in order) against the place `subject`: its
 /// leaves name the arm by position; a value no arm matches reaches a `Fail`.  Nodes it makes are
 /// attributed to `at`.
-pub fn compile(@noescape cx: &mut Cx, at: Node, subject: NodeId, arms: []PatId) Deep!DecId {
+///
+/// With `takes`, the site takes the subject: a leaf reads by value each linear part that a `_` of
+/// its arm covers, at the `_`, so that the part is reported discarded there (L0004) unless the path
+/// to the leaf shows that it holds nothing linear (`Some(t) => .., _ => ..`).
+pub fn compile(
+    @noescape cx: &mut Cx,
+    at: Node,
+    subject: NodeId,
+    arms: []PatId,
+    takes: bool,
+) Deep!DecId {
     let alloc = cx.scratch()
     var places = Map(Step, NodeId).init(alloc)
-    var made = Compiler { at, alloc, places: &mut places, failure: None }
+    var known = List(Narrowed).init(alloc)
+    var made = Compiler { at, alloc, places: &mut places, known: &mut known, failure: None, takes }
     let result = made.run(cx, subject, arms)
     places.deinit()
+    known.deinit()
     result
 }
 
@@ -94,11 +109,29 @@ const Test = struct {
     pat: PatId,
 }
 
-// A name bound on the way, with the place its value is in.
+// What a name bound on the way, or a `_`, takes: the place its value is in and how it is taken.
 const Held = struct {
-    local: LocalId,
     place: NodeId,
-    mode: BindMode,
+    taken: Taken,
+}
+
+const Taken = enum {
+    Named(LocalId, BindMode),
+    // A `_` over a linear value of the subject.
+    Dropped(PatId),
+}
+
+// What the tests on the path being built say of the place `place`: it holds one of the variants
+// `variants`, or (`excluded`) none of them.
+const Narrowed = struct {
+    place: NodeId,
+    variants: []u32,
+    excluded: bool,
+
+    fn allows(self: &Narrowed, variant: u32) bool {
+        for each in self.variants { if each == variant { return not self.excluded } }
+        self.excluded
+    }
 }
 
 // The state of one arm on a path: tests to make, names bound.
@@ -144,7 +177,10 @@ const Compiler = struct {
     at: Node,
     alloc: Allocator,
     places: &mut Map(Step, NodeId),
+    // The variant tests on the path from the root to the decision being built.
+    known: &mut List(Narrowed),
     failure: ?DecId,
+    takes: bool,
 
     fn run(self: &mut Compiler, @noescape cx: &mut Cx, subject: NodeId, arms: []PatId) Deep!DecId {
         defer var rows = List(Row).init(self.alloc)
@@ -217,9 +253,17 @@ const Compiler = struct {
         for (i, item) in row.items.enumerate() {
             let pat = cx.tree().pat(item.pat)
             match pat {
-                .Wild | .Error => self.replace(cx, row, i, &[], None, out)?,
+                .Error => self.replace(cx, row, i, &[], None, out)?,
+                .Wild => {
+                    let held = if self.drops(cx, item)? {
+                        Some(Held { place: item.place, taken: .Dropped(item.pat) })
+                    } else {
+                        None
+                    }
+                    self.replace(cx, row, i, &[], held, out)?
+                },
                 .Bind(b) => {
-                    let held = Held { local: b.local, place: item.place, mode: b.mode }
+                    let held = Held { place: item.place, taken: .Named(b.local, b.mode) }
                     self.replace(cx, row, i, &[], Some(held), out)?
                 },
                 .Deref(inner) => {
@@ -308,7 +352,7 @@ const Compiler = struct {
     @recursive(max_depth = NESTING)
     fn build(self: &mut Compiler, @noescape cx: &mut Cx, rows: []Row) Deep!DecId {
         let Some(first) = rows.get(0) else { return Ok(self.fail(cx)?) }
-        let Some(head) = first.items.get(0) else { return Ok(self.leaf(cx, *first)?) }
+        let Some(head) = first.items.get(0) else { return self.leaf(cx, *first) }
         match cx.tree().pat(head.pat) {
             .Case(_) => self.switch(cx, rows, head.place),
             .Value(v) => match cx.pool().value_key(v.value) {
@@ -334,22 +378,99 @@ const Compiler = struct {
     }
 
     // A row with no test left: its names are bound and its arm taken.
-    fn leaf(self: &mut Compiler, @noescape cx: &mut Cx, row: Row) Stop!DecId {
+    fn leaf(self: &mut Compiler, @noescape cx: &mut Cx, row: Row) Deep!DecId {
         defer var lets = List(NodeId).init(self.alloc)
-        for each in row.held { lets.push(self.bind(cx, each)?)? }
-        cx.decision(Decision.Leaf(Leaf { arm: row.arm, lets: lets.as_slice() }))
+        for each in row.held {
+            match each.taken {
+                .Named(local, mode) => lets.push(self.bind(cx, local, each.place, mode)?)?,
+                .Dropped(pat) => if self.holds_linear(cx, each.place)? {
+                    lets.push(self.drop(cx, each.place, pat)?)?
+                },
+            }
+        }
+        Ok(cx.decision(Decision.Leaf(Leaf { arm: row.arm, lets: lets.as_slice() }))?)
     }
 
     // `let name = <the place>`, by value or as a reference.
-    fn bind(self: &mut Compiler, @noescape cx: &mut Cx, held: Held) Stop!NodeId {
-        let ty = cx.tree().local(held.local).ty
-        let init = match held.mode {
-            .Move => cx.node(ty, self.at, .Load(Load { place: held.place, mode: .Move }))?,
-            .Copy => cx.node(ty, self.at, .Load(Load { place: held.place, mode: .Copy }))?,
-            .Ref => self.borrow(cx, ty, held.place, .Shared)?,
-            .RefMut => self.borrow(cx, ty, held.place, .Exclusive)?,
+    fn bind(
+        self: &mut Compiler,
+        @noescape cx: &mut Cx,
+        local: LocalId,
+        place: NodeId,
+        mode: BindMode,
+    ) Stop!NodeId {
+        let ty = cx.tree().local(local).ty
+        let init = match mode {
+            .Move => cx.node(ty, self.at, .Load(Load { place, mode: .Move }))?,
+            .Copy => cx.node(ty, self.at, .Load(Load { place, mode: .Copy }))?,
+            .Ref => self.borrow(cx, ty, place, .Shared)?,
+            .RefMut => self.borrow(cx, ty, place, .Exclusive)?,
         }
-        cx.node(VOID, self.at, .Let(Let { local: held.local, init }))
+        cx.node(VOID, self.at, .Let(Let { local, init }))
+    }
+
+    // ---- what a `_` drops
+
+    // Whether the `_` of `item` covers a linear value that the site takes: not one reached through a
+    // reference.
+    fn drops(self: &Compiler, @noescape cx: &mut Cx, item: Item) Stop!bool {
+        if not self.takes or not cx.is_linear(cx.tree().ty(item.place))? { return Ok(false) }
+        var node = item.place
+        loop {
+            match cx.tree().node(node) {
+                .Field(field) => { node = field.base },
+                .Payload(payload) => { node = payload.base },
+                .Deref(_) => return Ok(false),
+                _ => return Ok(true),
+            }
+        }
+    }
+
+    // The value at `place`, which the `_` of `pat` covers, taken and discarded there.
+    fn drop(self: &Compiler, @noescape cx: &mut Cx, place: NodeId, pat: PatId) Stop!NodeId {
+        let ty = cx.tree().ty(place)
+        let at = cx.origin_node(cx.tree().pat_origin(pat)) ?? self.at
+        cx.node(ty, at, .Load(Load { place, mode: .Move }))
+    }
+
+    // Whether the place `place` may hold something linear, given the variant tests on the path: of
+    // a type that is not itself declared linear, only the payloads of the variants left count.
+    @recursive(max_depth = NESTING)
+    fn holds_linear(self: &Compiler, @noescape cx: &mut Cx, place: NodeId) Deep!bool {
+        let ty = cx.tree().ty(place)
+        if not cx.is_linear(ty)? { return Ok(false) }
+        if cx.pool().type_key(ty) is .Nominal(_) and
+            cx.db().get(TypeOfDecl, QueryType.from(ty))?.marks.is_linear {
+            return Ok(true)
+        }
+        cx.ensure_facts(ty)?
+        let .Variants(found) = describe(cx, self.alloc, ty)? else { return Ok(true) }
+        for (i, variant) in found.items.enumerate() {
+            let index = i.truncate(u32)
+            if not self.may_be(place, index) { continue }
+            for (k, field) in variant.fields.enumerate() {
+                let step = Step {
+                    base: place,
+                    kind: .Payload,
+                    variant: index,
+                    index: k.truncate(u32)
+                }
+                let held = match self.places.get(&step) {
+                    Some(part) => self.holds_linear(cx, *part)?,
+                    None => cx.is_linear(field)?,
+                }
+                if held { return Ok(true) }
+            }
+        }
+        Ok(false)
+    }
+
+    // Whether the tests on the path leave `variant` possible for the place `place`.
+    fn may_be(self: &Compiler, place: NodeId, variant: u32) bool {
+        for each in self.known.as_slice() {
+            if each.place == place and not each.allows(variant) { return false }
+        }
+        true
     }
 
     fn borrow(
@@ -379,10 +500,21 @@ const Compiler = struct {
         for variant in named.as_slice() {
             defer var kept = List(Row).init(self.alloc)
             for row in rows { self.open_variant(cx, row, place, variant, &mut kept)? }
-            let then = self.build(cx, kept.as_slice())?
-            arms.push(CaseArm { variant, then })?
+            let only = copy(self.alloc, u32, &[variant])?
+            self.known.push(Narrowed { place, variants: only, excluded: false })?
+            let then = self.build(cx, kept.as_slice())
+            _ = self.known.pop()
+            arms.push(CaseArm { variant, then: then? })?
         }
-        let default = if named.len() < total { Some(self.rest(cx, rows, place)?) } else { None }
+        let default = if named.len() < total {
+            let others = copy(self.alloc, u32, named.as_slice())?
+            self.known.push(Narrowed { place, variants: others, excluded: true })?
+            let made = self.rest(cx, rows, place)
+            _ = self.known.pop()
+            Some(made?)
+        } else {
+            None
+        }
         Ok(cx.decision(Decision.Switch(Switch { place, arms: arms.as_slice(), default }))?)
     }
 

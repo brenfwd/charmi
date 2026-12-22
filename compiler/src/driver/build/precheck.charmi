@@ -1,0 +1,143 @@
+// driver.build.precheck: the linear pre-check of the package's generic functions (6.2).
+//
+// Exports, each imported by name (`import driver.build.precheck.precheck_templates`):
+// `precheck_templates`.
+//
+// The definition check of a generic (`sema.body.template`) walks its body once with each type
+// parameter an opaque type.  Here the CIR of that walk goes through the linearity analysis, with the
+// parameters linear except those the body asserts free, and so do the borrows of what it consumes
+// (L0104); each error is one L0006 at the definition.  The code is never analyzed further or compiled: every instance is, on its real
+// types.  A body the definition check could not follow, or that has an error of its own, says nothing.
+
+import analysis.borrow.borrow.check_function
+import analysis.borrow.env.Promise
+import analysis.borrow.summary.Summary
+import analysis.flow.flow.FnFlow
+import analysis.linearity.linearity.check
+import analysis.linearity.report.Options
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.types.Types
+import diag.buf.Buf
+import driver.build.analyze.Findings
+import driver.build.analyze.LinearCallees
+import driver.build.consumers.Program
+import driver.build.object.decl_key
+import sema.body.template.asserted_free
+import sema.body.template.is_prechecked
+import sema.body.template.template_instance
+import sema.queries.body.Body
+import sema.queries.checked.Checked
+import sema.queries.facts.Covered
+import sema.queries.facts.grow_pool_facts
+import sema.queries.host.Host
+import sema.queries.key.Item
+import sema.query.db.Db
+import types.facts.Table
+import types.key.TypeId
+import types.key.ValueId
+
+/// Pre-checks each generic function among `roots`; what it finds goes to `findings`.
+pub fn precheck_templates(db: &Db(Host), roots: []Item, findings: &mut Findings) Stop!void {
+    let host = db.host()
+    defer var facts = Table.init(db.ctx().alloc())
+    var covered = Covered.NONE
+    for root in roots {
+        let .Decl(decl) = root else { continue }
+        if host.decl_kind(decl) != Some(.Fn) { continue }
+        let own = template_instance(db, decl)? ?? continue
+        if not is_prechecked(db, decl)? { continue }
+        let item = Item.Instance(own)
+        if db.get(Checked, item)?.failed { continue }
+        let code = db.get(Body, item)?
+        if code.failed or code.functions.len == 0 { continue }
+        covered = grow_pool_facts(db, &mut facts, covered, db.ctx().alloc())?
+        let whole = Types { pool: host.pool, decls: host.decls, facts: &facts }
+        let types = whole.assuming_free(asserted_free(db, decl)?)
+        let program = Program.seen_from(db, decl)
+        for function in code.functions { precheck(db, &types, &program, function, findings)? }
+    }
+    Ok()
+}
+
+fn precheck(
+    db: &Db(Host),
+    types: &Types,
+    program: &Program,
+    function: &Function,
+    findings: &mut Findings,
+) Stop!void {
+    let ctx = db.ctx()
+    let key = decl_key(db.host(), function)
+    var found = Buf.for_decl(ctx.alloc(), key)
+    defer found.deinit()
+    defer var flow = FnFlow.build(ctx, function, types)?
+    let env = LinearCallees.of(program, types, ctx.symbols)
+    let options = Options { precheck: true }
+    let decided = check(LinearCallees, ctx, function, &flow, types, &env, options, &mut found)?
+    let (defers, consumed) = decided.into_parts()
+    consumed.deinit()
+    defer defers.deinit()
+    var borrows = Buf.for_decl(ctx.alloc(), key)
+    defer borrows.deinit()
+    defer let none = Summary.init(ctx.alloc(), most_arguments(function))?
+    let flowless = Flowless { none: &none }
+    check_function(
+        Flowless,
+        ctx,
+        function,
+        &flow,
+        types,
+        &flowless,
+        &defers,
+        &mut borrows,
+    )?.deinit()
+    for each in borrows.as_slice() {
+        if each.code != .ConsumedWhileBorrowed { continue }
+        var made = each
+        made.code = .GenericLinearPrecheckFailed
+        found.report(made)
+    }
+    if found.len() > 0 { findings.record(Some(key), &found)? }
+    Ok()
+}
+
+// The most arguments one call in `function` has.
+fn most_arguments(function: &Function) usize {
+    var most: usize = 0
+    for id in function.insts().iter() {
+        if function.inst(id) is .Call(call) { most = most.max(call.args.len) }
+    }
+    most
+}
+
+// The callees of a definition as the borrow analysis sees them: none keeps or returns a borrow.  What
+// one does with an argument of an opaque type is known per instance, where it is checked.
+const Flowless = struct {
+    none: &Summary,
+
+    /// `BorrowEnv.summary`: no flow.
+    pub fn summary(self: &Flowless, callee: ValueId) ?&Summary { Some(self.none) }
+
+    /// `BorrowEnv.member`: no flow.
+    pub fn member(self: &Flowless, iface: TypeId, slot: u32) ?&Summary { Some(self.none) }
+
+    /// `BorrowEnv.fits`: a closure called through its value keeps nothing either.
+    pub fn fits(self: &Flowless, ctx: &Ctx, types: &Types, holder: TypeId, arg: TypeId) Stop!bool {
+        Ok(false)
+    }
+
+    /// `BorrowEnv.promises`: checked per instance.
+    pub fn promises(self: &Flowless, function: ValueId, out: &mut List(Promise)) Stop!void { Ok() }
+
+    /// `BorrowEnv.write_fn_name`: only a broken promise names the function.
+    pub fn write_fn_name(
+        self: &Flowless,
+        ctx: &Ctx,
+        out: &mut List(u8),
+        function: ValueId,
+    ) Stop!void {
+        Ok()
+    }
+}

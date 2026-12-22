@@ -1,0 +1,254 @@
+// analysis.linearity.affine: L0101 for the free values that are moved, not copied (3, 4.2).
+//
+// Exports, each imported by name (`import analysis.linearity.affine.check_moves`): `check_moves`.
+//
+// A `&mut T` is free, so nothing has to consume it, and not copyable: the borrow is in one place, and a
+// second use after a move is L0101.  The linear problem follows only what must be consumed; this
+// one is its smaller neighbour, a forward union problem over bit sets of the move paths that some
+// path to the point has moved out of:
+//
+//   Assign n, move p  of a `&mut` local p to a named local n: p joins the set
+//   Write p                                   what is at or below p leaves it
+//   StorageLive l, StorageDead l              what is of l leaves it
+//   everything else                           nothing: an argument, a conversion (`let all: []mut u8 =
+//                                             buf`) and a field borrow through p
+//
+// A use (a read, borrow or move) of p is refused when p, a part of it or what holds it is in the set
+// before it; one report per local.  A reborrow (`f(m)` of a `m: &mut T`) borrows through `m` and
+// moves nothing.  A function without a `&mut` of its own solves nothing.  An exclusive slice or view is not
+// followed: reading its pointer or passing it on takes it whole in CIR, and is no move of the program's.
+
+import analysis.flow.access.Access
+import analysis.flow.access.Accesses
+import analysis.flow.access.inst_accesses
+import analysis.flow.flow.FnFlow
+import analysis.flow.paths.PathId
+import analysis.flow.paths.Paths
+import analysis.flow.solve.solve
+import analysis.linearity.naming.Subject
+import analysis.linearity.report.Reporter
+import analysis.linearity.walk.Moved
+import analysis.linearity.walk.Walk
+import base.bitset.BitSet
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.func.Site
+import cir.ids.BlockId
+import cir.ids.InstId
+import cir.ids.SpanId
+import cir.inst.Inst
+import cir.inst.IntrinsicOp
+import cir.inst.Operand
+import cir.types.Types
+
+// The set of moved paths as a flow problem.
+const MovedPaths = struct {
+    alloc: Allocator,
+    function: &Function,
+    paths: &Paths,
+    // The paths a move takes a value out of for good.
+    affine: &BitSet,
+
+    /// Nothing moved.
+    pub fn bottom(self: &mut MovedPaths) Stop!BitSet {
+        Ok(BitSet.init(self.alloc, self.paths.len())?)
+    }
+
+    /// Nothing is moved where the function begins.
+    pub fn boundary(self: &mut MovedPaths) Stop!BitSet { self.bottom() }
+
+    /// A copy of `fact`.
+    pub fn clone(self: &mut MovedPaths, fact: &BitSet) Stop!BitSet { Ok(fact.clone(self.alloc)?) }
+
+    /// Frees `fact`.
+    pub fn deinit_fact(self: &mut MovedPaths, fact: BitSet) void { fact.deinit() }
+
+    /// Moved on some path: union.
+    pub fn join(self: &mut MovedPaths, into: &mut BitSet, from: &BitSet) Stop!bool {
+        Ok(into.union_with(from))
+    }
+
+    /// The lattice is finite: widening is the join.
+    pub fn widen(self: &mut MovedPaths, into: &mut BitSet, from: &BitSet) Stop!bool {
+        Ok(into.union_with(from))
+    }
+
+    /// Edges change nothing.
+    pub fn edge(self: &mut MovedPaths, fact: &mut BitSet, from: BlockId, to: BlockId) Stop!void {
+        Ok()
+    }
+
+    /// The transfer: each access in order.
+    pub fn accesses(
+        self: &mut MovedPaths,
+        fact: &mut BitSet,
+        site: Site,
+        list: []Access,
+    ) Stop!void {
+        var binds = false
+        if site is .Inst(id) { binds = binds_name(self.function, &self.function.inst(id)) }
+        for access in list { self.step(fact, &access, binds) }
+        Ok()
+    }
+
+    // The step of one access, of an instruction that `binds` a name or not.
+    fn step(self: &MovedPaths, fact: &mut BitSet, access: &Access, binds: bool) void {
+        match *access {
+            .Read(_) | .Borrow(_, _) | .Address(_, _) => {},
+            .Move(path) => if binds and self.affine.contains(path.raw() as usize) {
+                _ = fact.insert(path.raw() as usize)
+            },
+            .Write(path) | .StorageLive(path) | .StorageDead(path) => {
+                for below in self.paths.subtree(path) { _ = fact.remove(below.raw() as usize) }
+            },
+        }
+    }
+}
+
+const MovedProblem = Accesses(BitSet, MovedPaths)
+
+/// Reports through `reporter` each use of a `&mut` after it was moved.
+pub fn check_moves(
+    ctx: &Ctx,
+    function: &Function,
+    flow: &FnFlow,
+    types: &Types,
+    walk: &Walk,
+    reporter: &mut Reporter,
+) Stop!void {
+    let paths = flow.paths()
+    var affine = BitSet.init(ctx.alloc(), paths.len())?
+    defer affine.deinit()
+    var any = false
+    for path in paths.ids() {
+        let ty = paths.ty(path) ?? continue
+        let .Ref(held) = types.key(ty) else { continue }
+        // A whole local: a reference held in a part of a value is moved out with it.
+        if paths.parent(path) is Some(_) or not held.exclusive { continue }
+        _ = affine.insert(path.raw() as usize)
+        any = true
+    }
+    if not any { return Ok() }
+    let client = MovedPaths { alloc: ctx.alloc(), function, paths, affine: &affine }
+    var problem = MovedProblem.init(ctx.alloc(), client, function, paths)
+    defer _ = problem.into_client()
+    var reported = BitSet.init(ctx.alloc(), function.locals().len as usize)?
+    defer reported.deinit()
+    var solution = solve(BitSet, MovedProblem, &mut problem, .Forward, function, flow, ctx)?
+    defer solution.deinit(MovedProblem, &mut problem)
+    defer var list = List(Access).init(ctx.alloc())
+    let graph = flow.graph()
+    for position in 0..graph.reachable_count() {
+        ctx.check()?
+        let block = graph.rpo(position) ?? continue
+        var fact = solution.input(block).clone(ctx.alloc())?
+        defer fact.deinit()
+        for id in function.block_insts(block).iter() {
+            let inst = function.inst(id)
+            list.clear()
+            inst_accesses(function, paths, &inst, &mut list)?
+            let binds = binds_name(function, &inst)
+            for access in list.as_slice() {
+                if not walk.skipped(id) and not is_destructure(&inst) {
+                    if used_path(&access) is Some(path) and
+                        moved_part(paths, &fact, path) is Some(gone) and
+                        reported.insert(paths.local(path).raw() as usize) {
+                        report(function, paths, reporter, id, path, gone)?
+                    }
+                }
+                problem.client().step(&mut fact, &access, binds)
+            }
+        }
+    }
+    Ok()
+}
+
+// Whether `inst` gives the value of a local to a named one: `let b = m`.
+fn binds_name(function: &Function, inst: &Inst) bool {
+    let .Assign(made) = *inst else { return false }
+    let dst = function.place(made.dst)
+    dst.path.len == 0 and function.local(dst.local).name is Some(_)
+}
+
+// The path an access reads the value of.
+fn used_path(access: &Access) ?PathId {
+    match *access {
+        .Read(path) | .Move(path) | .Borrow(path, _) | .Address(path, _) => Some(path),
+        .Write(_) | .StorageLive(_) | .StorageDead(_) => None,
+    }
+}
+
+// A moved path that is `path`, a part of it or what holds it.
+fn moved_part(paths: &Paths, fact: &BitSet, path: PathId) ?PathId {
+    if fact.is_empty() { return None }
+    for below in paths.subtree(path) {
+        if fact.contains(below.raw() as usize) { return Some(below) }
+    }
+    var up = paths.parent(path)
+    while up is Some(above) {
+        if fact.contains(above.raw() as usize) { return Some(above) }
+        up = paths.parent(above)
+    }
+    None
+}
+
+fn is_destructure(inst: &Inst) bool {
+    let Inst.Intrinsic(v) = *inst else { return false }
+    v.op == IntrinsicOp.PatternDestructure or v.op == IntrinsicOp.PatternDrop
+}
+
+// L0101 at instruction `id`, which uses `path` after `gone` was moved.
+fn report(
+    function: &Function,
+    paths: &Paths,
+    reporter: &mut Reporter,
+    id: InstId,
+    path: PathId,
+    gone: PathId,
+) Stop!void {
+    let used = operand_at(function, paths, reporter, id, path)?
+    let at = reporter.pos(used ?? function.inst_span(id))
+    reporter.moved_again(
+        &Subject.from(paths, gone),
+        at,
+        first_move(function, paths, reporter, gone)?,
+    )
+}
+
+// The span of the operand of `id` that reads `path`.
+fn operand_at(
+    function: &Function,
+    paths: &Paths,
+    reporter: &Reporter,
+    id: InstId,
+    path: PathId,
+) Stop!?SpanId {
+    var operands = List(Operand).init(reporter.alloc())
+    defer operands.deinit()
+    function.inst(id).operands(&mut operands)?
+    for (number, operand) in operands.as_slice().enumerate() {
+        let place = operand.place() ?? continue
+        if paths.of_place(place) == path {
+            return Ok(function.operand_span(id, number.truncate(u32)))
+        }
+    }
+    Ok(None)
+}
+
+// The first instruction that moves `path`.
+fn first_move(function: &Function, paths: &Paths, reporter: &Reporter, path: PathId) Stop!?Moved {
+    var operands = List(Operand).init(reporter.alloc())
+    defer operands.deinit()
+    for id in function.insts().iter() {
+        operands.clear()
+        function.inst(id).operands(&mut operands)?
+        for (number, operand) in operands.as_slice().enumerate() {
+            let .Move(place) = operand else { continue }
+            if paths.of_place(place) == path {
+                return Ok(Some(Moved { at: id, operand: number.truncate(u32) }))
+            }
+        }
+    }
+    Ok(None)
+}

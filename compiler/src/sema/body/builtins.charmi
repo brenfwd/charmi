@@ -82,6 +82,8 @@ import sema.tt.node.Block
 import sema.tt.node.Call
 import sema.tt.node.Const
 import sema.tt.node.Convert
+import sema.tt.node.Let
+import sema.tt.tree.Local
 import syntax.tree.Node
 import types.key.ArrayKey
 import types.key.BOOL
@@ -291,27 +293,22 @@ fn finish(
     want: Expect,
 ) Stop!NodeId {
     let checked = check_row_arguments(cx, cx.scratch(), made, args, want)?
-    if not checked.ok { return cx.error_node(made.at) }
-    let Some(result) = result_type(cx, made.row, made.subject, checked.named, checked.nodes)? else {
-        return Err(cx.unimplemented("this built-in method's result"))
+    if not checked.ok {
+        defer var operands = List(NodeId).init(cx.scratch())
+        if receiver is Some(node) { operands.push(node)? }
+        operands.extend_from_slice(checked.nodes)?
+        return cx.unknown_of(made.at, operands.as_slice())
     }
     defer var nodes = List(NodeId).init(cx.scratch())
     if receiver is Some(node) { nodes.push(node)? }
     for node in checked.nodes { nodes.push(node)? }
     for node in nodes.as_slice() {
         if never_ends(cx, node) {
-            defer var stmts = List(NodeId).init(cx.scratch())
-            for each in nodes.as_slice() {
-                let cur = if cx.tree().node(each) is .Temp(inner) { inner } else { each }
-                if cx.tree().node(cur).kind().category() != .Place { stmts.push(cur)? }
-            }
-            let block = cx.node(NEVER, made.at, .Block(Block {
-                stmts: stmts.as_slice(),
-                tail: None,
-                is_unsafe: false
-            }))?
-            return cx.convert(block, want)
+            return cx.convert(left_call(cx, made.at, nodes.as_slice())?, want)
         }
+    }
+    let Some(result) = result_type(cx, made.row, made.subject, checked.named, checked.nodes)? else {
+        return Err(cx.unimplemented("this built-in method's result"))
     }
     let node = match made.row.lowering {
         .Intrinsic(op) => cx.node(result, made.at, .Call(Call {
@@ -324,6 +321,41 @@ fn finish(
         .Inline(form) => inline_node(cx, made, result, form, nodes.as_slice()),
     }?
     cx.convert(node, want)
+}
+
+// A call that is never made, one of its operands `nodes` leaves: the operands in order.  A place read
+// as an operand is left as it is; a linear value made for the call is held when the operand leaves
+// (L0001).
+fn left_call(@noescape cx: &mut Cx, at: Node, nodes: []NodeId) Stop!NodeId {
+    defer var stmts = List(NodeId).init(cx.scratch())
+    for each in nodes {
+        let value = made_value(cx, each)
+        let node = cx.tree().node(value)
+        if node.kind().category() == .Place or node is .Load(_) { continue }
+        let ty = cx.tree().ty(value)
+        if not cx.is_linear(ty)? {
+            stmts.push(value)?
+            continue
+        }
+        let origin = cx.origin(at)
+        let held = cx.local(Local {
+            name: None,
+            ty,
+            syntax: origin.syntax,
+            source: origin.source,
+            kind: .Hidden,
+            mutable: false,
+        })?
+        stmts.push(cx.made(VOID, .Let(Let { local: held, init: value }))?)?
+    }
+    cx.node(NEVER, at, .Block(Block { stmts: stmts.as_slice(), tail: None, is_unsafe: false }))
+}
+
+// The value the operand `node` gives storage to and reads, or the operand itself.
+fn made_value(cx: &Cx, node: NodeId) NodeId {
+    let tree = cx.tree()
+    let held = if tree.node(node) is .Load(load) { load.place } else { node }
+    if tree.node(held) is .Temp(inner) { inner } else { node }
 }
 
 // A `Binary` of the receiver and the one argument.

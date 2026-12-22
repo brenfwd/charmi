@@ -26,6 +26,7 @@ import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
 import sema.ctx.frames.Binding
+import sema.pattern.apart.check_by_value
 import sema.pattern.awaiting.awaits_match_arm
 import sema.pattern.awaiting.is_untyped_number
 import sema.pattern.check.Checked
@@ -38,6 +39,8 @@ import sema.pattern.deconstruct.deconstruct
 import sema.pattern.deconstruct.describe
 import sema.pattern.known.Known
 import sema.pattern.known.known
+import sema.pattern.opaque.is_opaque
+import sema.pattern.opaque.opaque_match
 import sema.pattern.usefulness.Deep
 import sema.pattern.usefulness.Dp
 import sema.pattern.usefulness.Env
@@ -88,6 +91,8 @@ const Subject = struct {
     ty: TypeId,
     local: LocalId,
     place: NodeId,
+    // The scrutinee is owned here: a pattern may move its parts out, and `_` drops what it covers.
+    owned: bool,
 }
 
 // How a pattern site treats a pattern that is not covered.
@@ -152,7 +157,25 @@ fn subject_from(@noescape cx: &mut Cx, at: Node, scrutinee: NodeId) Stop!Subject
         mutable: false,
     })?
     let place = cx.node(ty, at, .Local(local))?
-    Ok(Subject { scrutinee, ty, local, place })
+    Ok(Subject { scrutinee, ty, local, place, owned: is_owned(cx, scrutinee) })
+}
+
+// Whether `place` is no part of what a reference, a pointer or a slice reaches.
+fn is_owned(cx: &Cx, place: NodeId) bool {
+    let tree = cx.tree()
+    var node = place
+    loop {
+        match tree.node(node) {
+            .Field(field) => { node = field.base },
+            .Payload(payload) => { node = payload.base },
+            .Index(index) => {
+                if cx.pool().type_key(tree.ty(index.base)) is .Slice(_) { return false }
+                node = index.base
+            },
+            .Deref(_) => return false,
+            _ => return true,
+        }
+    }
 }
 
 // A compile-time number matched takes its default type.
@@ -336,9 +359,17 @@ fn refutable_let(@noescape cx: &mut Cx, written: []Node, witness: []u8) Stop!voi
     )
 }
 
-// The decision for `pats` against the subject.
-fn decide(@noescape cx: &mut Cx, at: Node, subject: Subject, pats: []PatId) Stop!DecId {
-    match compile(cx, at, subject.place, pats) {
+// The decision for `pats` against the subject; when the site takes the subject (`takes`), what a `_`
+// covers is dropped at it, and the types the patterns take apart must allow it (L0103).
+fn decide(
+    @noescape cx: &mut Cx,
+    at: Node,
+    subject: Subject,
+    pats: []PatId,
+    takes: bool,
+) Stop!DecId {
+    if takes { check_by_value(cx, pats)? }
+    match compile(cx, at, subject.place, pats, takes) {
         Ok(made) => Ok(made),
         Err(deep) => Err(stopped(cx, deep)),
     }
@@ -350,6 +381,9 @@ fn decide(@noescape cx: &mut Cx, at: Node, subject: Subject, pats: []PatId) Stop
 pub fn match_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     let Some(operand) = child_of(cx, at, 0) else { return cx.error_node(at) }
     let subject = subject_of(cx, at, operand)?
+    if is_opaque(cx, subject.ty) {
+        return opaque_match(cx, at, subject.scrutinee, subject.ty, want)
+    }
     defer var pats = List(PatId).init(cx.scratch())
     defer var written = List(Node).init(cx.scratch())
     defer var bodies = List(NodeId).init(cx.scratch())
@@ -357,7 +391,7 @@ pub fn match_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
         return cx.error_node(at)
     }
     cover(cx, at, subject.ty, pats.as_slice(), written.as_slice(), .Every)?
-    let decision = decide(cx, at, subject, pats.as_slice())?
+    let decision = decide(cx, at, subject, pats.as_slice(), subject.owned)?
     let ty = join_arms(cx, want, &mut bodies)?
     defer var arms = List(Arm).init(cx.scratch())
     for (i, pat) in pats.as_slice().enumerate() {
@@ -385,7 +419,7 @@ pub fn match_checked(
     ty: TypeId,
 ) Stop!NodeId {
     let subject = subject_from(cx, at, scrutinee)?
-    let decision = decide(cx, at, subject, pats)?
+    let decision = decide(cx, at, subject, pats, false)?
     defer var arms = List(Arm).init(cx.scratch())
     for (i, pat) in pats.enumerate() {
         let Some(body) = bodies.get(i) else {
@@ -810,7 +844,9 @@ fn test(@noescape cx: &mut Cx, at: Node, may_bind: bool) Stop!NodeId {
     let subject = subject_of(cx, at, operand)?
     let checked = check_pattern(cx, pat_at, subject.ty, .Move)?
     if checked.binds > 0 and not may_bind { binds_outside_condition(cx, pat_at)? }
-    let decision = decide(cx, at, subject, &[checked.pat])?
+    // A test that binds nothing only reads its scrutinee (4.1 rule 4).
+    let takes = subject.owned and checked.binds > 0
+    let decision = decide(cx, at, subject, &[checked.pat], takes)?
     cx.node(BOOL, at, .Test(Test {
         scrutinee: subject.scrutinee,
         subject: subject.local,
@@ -869,7 +905,7 @@ pub fn let_pattern(@noescape cx: &mut Cx, at: Node, written: ?TypeId) Stop!NodeI
     let checked = let_checked(cx, parts, subject.ty)?
     let need = if has_else { Need.Nothing } else { Need.Irrefutable }
     cover(cx, at, subject.ty, &[checked.pat], &[parts.pat], need)?
-    let decision = decide(cx, at, subject, &[checked.pat])?
+    let decision = decide(cx, at, subject, &[checked.pat], subject.owned)?
     let (block, other) = match parts.block {
         Some(written) => {
             let made = else_part(cx, parts, written, subject)?

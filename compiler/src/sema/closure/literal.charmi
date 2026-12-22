@@ -102,6 +102,7 @@ pub fn closure_against(@noescape cx: &mut Cx, at: Node, fn_type: ?TypeId) Stop!N
     defer var stored = List(Capture).init(cx.scratch())
     defer var operands = List(Part).init(cx.scratch())
     defer var locals = List(FrameCapture).init(cx.scratch())
+    check_names(cx, listed.as_slice(), params.as_slice())?
     capture_list(cx, listed.as_slice(), &mut stored, &mut operands, &mut locals)?
     let decl = closure_decl(cx, at)?
     let ty = closure_type(cx, decl)?
@@ -150,6 +151,72 @@ pub fn closure_against(@noescape cx: &mut Cx, at: Node, fn_type: ?TypeId) Stop!N
     let id = cx.closure_body(made)?
     let literal = Aggregate { kind: Agg.Closure(id), parts: operands.as_slice() }
     cx.node(ty, at, .Aggregate(literal))
+}
+
+// N0002 for a name that the captures `listed` and the parameters `params` of a closure declare twice.
+fn check_names(@noescape cx: &mut Cx, listed: []Node, params: []Node) Stop!void {
+    defer var seen = List((Tok, Node)).init(cx.scratch())
+    for (i, node) in listed.enumerate() {
+        let syn = cx.source().syntax
+        let named = NamedView.from(syn, node, .Capture) ?? continue
+        declare_once(cx, &mut seen, named.name(), listed[i], "captured")?
+    }
+    for param in params {
+        let core = Decl.from(cx.source().syntax, param).core
+        let (_, tok) = param_parts(cx, core)
+        declare_once(cx, &mut seen, tok, core, "a parameter")?
+    }
+    Ok()
+}
+
+// Adds the name at `written`, declared at `at` as `how` says, to `seen`, or reports it (N0002).
+fn declare_once(
+    @noescape cx: &mut Cx,
+    seen: &mut List((Tok, Node)),
+    written: Tok,
+    at: Node,
+    how: []u8,
+) Stop!void {
+    let syn = cx.source().syntax
+    let name = syn.token_text(written)
+    if name == "_" { return Ok() }
+    for (earlier, first) in seen.as_slice() {
+        // The same word from two expansions is two names (6.4 "Hygiene").
+        if syn.token_text(earlier) != name or cx.mark_of(earlier)? != cx.mark_of(written)? {
+            continue
+        }
+        let alloc = cx.scratch()
+        var made = cx.diag(
+            .DuplicateDefinition,
+            at,
+            formatted_message(alloc, fmt("`{}` is {} here too", name, how)),
+            formatted_message(alloc, fmt("the closure declares `{}` twice", name)),
+        )?
+        made.label(cx.pos(first), "first declared here")
+        made.help(
+            "the captures and the parameters of a closure share one scope: rename one of them",
+        )
+        cx.report(made.finish())
+        return Ok()
+    }
+    seen.push((written, at))?
+    Ok()
+}
+
+// T0104: the capture at `at` names an item of the module, which the body sees without a capture.
+fn report_captured_item(@noescape cx: &mut Cx, at: Node) Stop!void {
+    let alloc = cx.scratch()
+    let syn = cx.source().syntax
+    let name = syn.token_text(syn.main_token(at))
+    cx.report_node(
+        .InvalidClosureCapture,
+        at,
+        "not a local variable",
+        formatted_message(alloc, fmt("`{}` cannot be captured: it is not a local variable", name)),
+        Some(
+            "only local variables are captured; remove it from the list, the body can name it directly",
+        ),
+    )
 }
 
 // The nodes of the literal: its parameters and captures into the lists, the rest as `Written`.
@@ -224,7 +291,12 @@ fn stored_mode(mode: CaptureMode) StoredMode {
 // The value the closure stores for the capture `capture`: a copy or move of the local, or a borrow.
 fn capture_node(@noescape cx: &mut Cx, capture: Node, mode: CaptureMode) Stop!NodeId {
     let exclusive = match mode {
-        .Value | .Var => return cx.value(capture, Expect.infer()),
+        .Value | .Var => {
+            let value = captured_value(cx, capture)?
+            if cx.tree().ty(value) == ERROR or cx.binding(capture) is Some(_) { return Ok(value) }
+            report_captured_item(cx, capture)?
+            return cx.error_node(capture)
+        },
         .Ref => false,
         .RefMut => true,
     }
@@ -234,6 +306,18 @@ fn capture_node(@noescape cx: &mut Cx, capture: Node, mode: CaptureMode) Stop!No
     if ty == ERROR { return cx.error_node(capture) }
     let held = cx.pool().ref_to(ty, exclusive)?
     cx.node(held, capture, .Borrow(Borrow { place, kind, implicit: false }))
+}
+
+// The value at `capture`; a `&mut` that the closure around captured is borrowed through, as an
+// argument is: that closure keeps it.
+fn captured_value(@noescape cx: &mut Cx, capture: Node) Stop!NodeId {
+    if cx.binding(capture) is Some(.Capture(n)) {
+        let held = cx.body_frame()?.captures.get(n as usize)
+        if held is Some(outer) and cx.pool().type_key(outer.capture.ty) is .Ref(r) and r.exclusive {
+            return cx.value(capture, Expect.init(outer.capture.ty, Why.rule(.Arg)))
+        }
+    }
+    cx.value(capture, Expect.infer())
 }
 
 // How the closure's function takes the closure: by value when it holds a linear capture, by `&mut`
