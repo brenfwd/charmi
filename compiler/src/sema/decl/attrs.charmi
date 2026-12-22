@@ -1,7 +1,7 @@
 // sema.decl.attrs: the attributes written before declarations, fields, variants and parameters.
 //
 // Exports, each imported by name (`import sema.decl.attrs.Said`): `Said`, `AttrUse`, `Spot`,
-// `check_attrs`, `attributes`, `intrinsic_of`, `extern_link`, `in_std`.
+// `check_attrs`, `check_link`, `attributes`, `intrinsic_of`, `extern_link`, `in_std`.
 //
 // Every `@name` is either one of the compiler's attributes (`sema.builtin.attributes`) or a user
 // annotation: a path to an annotation type (3.2).  `check_attrs` checks the attributes of one place against the table:
@@ -31,6 +31,7 @@ import cir.inst.SpawnKind
 import diag.buf.Buf
 import diag.codes.Code
 import diag.diagnostic.Builder
+import diag.diagnostic.Pos
 import diag.diagnostic.message_of
 import project.refs.START_UP_PACKAGE
 import sema.builtin.attributes.Args
@@ -46,6 +47,8 @@ import sema.decl.attr_texts.UNSUPPORTED_HELP
 import sema.decl.attr_texts.bare_help
 import sema.decl.attr_texts.misplaced
 import sema.decl.attr_texts.reserved_help
+import sema.decl.c_names.is_c_identifier
+import sema.decl.c_names.link_name_fault
 import sema.decl.written.Written
 import sema.queries.const_value.ConstKey
 import sema.queries.const_value.ConstValue
@@ -83,13 +86,15 @@ import types.key.ValueKey
 pub const Said = struct {
     /// `@repr(c)`, `@repr(c, packed)`.
     pub repr: Repr,
+    /// The `@repr(..)` node, for the type's own checks.
+    pub repr_at: ?Node,
     pub send: Declared,
     pub sync: Declared,
     /// `@release`.
     pub release: bool,
     /// `@linear(manual)`: no derived `deinit`.
     pub manual: bool,
-    /// The `@recursive(..)` node: the result must be an error union (T0707).
+    /// The `@recursive(max_depth = N)` node: the result must be an error union (T0707).
     pub recursive: ?Node,
     /// `@noescape`, `@escapes`.
     pub noescape: bool,
@@ -105,6 +110,7 @@ pub const Said = struct {
     /// What a place without attributes says.
     pub const NOTHING: Said = Said {
         repr: .Auto,
+        repr_at: None,
         send: .Computed,
         sync: .Computed,
         release: false,
@@ -225,7 +231,7 @@ pub fn recursion_of(db: &Db(Host), decl: DeclId) Stop!RecursiveAttr {
     while attrs.next() is Some(view) {
         if find(bare_name(&view)) != Some(.Recursive) { continue }
         let args = Arguments.of(syn, &view)
-        if args.count == 1 and args.word(0) == Some("grow") { return Ok(.Grow) }
+        if args.word(0) == Some("grow") { return Ok(.Grow) }
         let Some(node) = args.get(0) else { return Ok(.None) }
         let Some(assign) = PairView.from(syn, node, .Assign) else { return Ok(.None) }
         let Some(value) = assign.right() else { return Ok(.None) }
@@ -242,6 +248,12 @@ pub fn recursion_of(db: &Db(Host), decl: DeclId) Stop!RecursiveAttr {
 pub fn export_name_of(db: &Db(Host), decl: DeclId) Stop!?[]u8 {
     let Some((_, args)) = find_attr_args(db, decl, .Export)? else { return Ok(None) }
     Ok(intrinsic_name(&args))
+}
+
+/// Whether `decl` replaces a function of the C library: `@export("NAME", replace_libc)`.
+pub fn replaces_libc(db: &Db(Host), decl: DeclId) Stop!bool {
+    let Some((_, args)) = find_attr_args(db, decl, .Export)? else { return Ok(false) }
+    Ok(args.word(1) == Some("replace_libc"))
 }
 
 /// The library `@link("NAME")` names before the `extern` block that declares the function `decl`;
@@ -356,6 +368,8 @@ pub fn check_runs(
                 check_annotation(db, written, out, &view, spot)?
                 continue
             }
+            // The module's, whatever it stands before: `sema.entry.unreached` checks it.
+            if attribute == .Link { continue }
             if first.repeats(attribute, view.node) is Some(earlier) {
                 repeated(db, written, out, &view, attribute, earlier)
                 continue
@@ -452,6 +466,7 @@ fn is_item(place: Place) bool {
             .Enum |
             .Union |
             .Unit |
+            .Const |
             .AnyItem |
             .InterfaceMember => true,
         .Field | .Variant | .Param | .FnTypeParam | .InterfaceParam => false,
@@ -518,7 +533,7 @@ fn report_misplaced(
     if attribute == .Noescape or attribute == .Escapes {
         return not_here(db, written, out, view, name)
     }
-    if misplaced(attribute) is Some(words) {
+    if misplaced(attribute, spot.place) is Some(words) {
         report(db, written, out, view.node, words.code, words.message, words.label, words.help)
         return Ok()
     }
@@ -657,7 +672,23 @@ fn in_scope(db: &Db(Host), written: &Written, name: []u8) Stop!bool {
         if entry.parent is None and entry.segment.name == sym { return Ok(true) }
     }
     let Some(id) = host.graph.find(written.module) else { return Ok(false) }
-    for each in host.graph.imports_of(id) { if each.bound == Some(sym) { return Ok(true) } }
+    for each in host.graph.imports_of(id) {
+        if each.bound == Some(sym) { return Ok(true) }
+        let .ModuleGlob(module) = each.target else { continue }
+        if exports(db, host.graph.module(module).decl, sym)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// Whether the file of `module` declares `name` as `pub`: what `import a.b.*` brings.
+fn exports(db: &Db(Host), module: DeclId, name: Sym) Stop!bool {
+    _ = db.get(ModuleIndex, DeclKey.from(module))?
+    let Some(index) = db.host().modules.index_of(module) else { return Ok(false) }
+    for entry in index.entries() {
+        if entry.parent is None and entry.segment.name == name and entry.vis == .Pub {
+            return Ok(true)
+        }
+    }
     Ok(false)
 }
 
@@ -846,7 +877,9 @@ fn check_string(
                 DOC_HELP,
             )
         },
-        _ => if not one {
+        _ => if one {
+            if attribute == .Export { check_export_name(db, written, out, args) }
+        } else {
             let r = row(attribute)
             malformed(
                 db,
@@ -858,6 +891,57 @@ fn check_string(
             )
         },
     }
+}
+
+// The text of the string literal argument 0, and its node.
+fn string_argument(args: &Arguments) ?(Node, []u8) { Some((args.get(0)?, intrinsic_name(args)?)) }
+
+// `@export("sym")`: the symbol is a C identifier.
+fn check_export_name(db: &Db(Host), written: &Written, out: &mut Buf, args: &Arguments) void {
+    let Some((at, name)) = string_argument(args) else { return }
+    if is_c_identifier(name) { return }
+    let message = text(
+        db,
+        fmt("`@export(\"{}\")`: the symbol must be a C identifier", name).to_string(
+            db.ctx().alloc(),
+        ),
+    )
+    report(
+        db,
+        written,
+        out,
+        at,
+        .MalformedReprOrExport,
+        message,
+        "not a C identifier",
+        "letters, digits and `_`, not starting with a digit",
+    )
+}
+
+/// `@link("name")`, an attribute of the file `syn`, names a library, not a linker option or a file
+/// (7.2).  Its positions are absolute.
+pub fn check_link(db: &Db(Host), syn: Syntax, view: &AttrView, out: &mut Buf) void {
+    let args = Arguments.of(syn, view)
+    let literal = if args.count == 1 { string_argument(&args) } else { None }
+    let (at, label, message, help): (Node, []u8, []u8, []u8) = if literal is Some((node, name)) {
+        let fault = link_name_fault(name) ?? return
+        (
+            node,
+            "not a library name",
+            text(db, fmt("invalid `@link` library name: it {}", fault).to_string(db.ctx().alloc())),
+            "`@link(\"z\")` passes `-lz` to the linker; give a library file or a linker option with `--link-arg FLAG` or `[build] link_args` in charmi.toml",
+        )
+    } else {
+        (
+            view.node,
+            "expected one string argument",
+            "`@link` expects one string argument: `@link(\"z\")`",
+            "write `@link(\"z\")` with the library name in quotes",
+        )
+    }
+    var b = Builder.init(db.ctx().alloc(), Code.TypeMismatch, Pos.Abs(syn.span(at)), label, message)
+    b.help(help)
+    out.report(b.finish())
 }
 
 const DOC_HELP: []u8 =
@@ -942,6 +1026,7 @@ fn check_repr(
     spot: Spot,
     said: &mut Said,
 ) void {
+    said.repr_at = Some(view.node)
     let c = args.word(0) == Some("c")
     let packed = args.count == 2 and args.word(1) == Some("packed")
     if spot.place == .Enum {
@@ -963,6 +1048,17 @@ fn check_repr(
     }
     if c and args.count == 1 {
         said.repr = .C
+    } else if c and packed and spot.place == .Union {
+        report(
+            db,
+            written,
+            out,
+            view.node,
+            .MalformedReprOrExport,
+            "a `union` cannot be `packed`: its members all start at offset 0",
+            "`packed` on a union",
+            "write `@repr(c)`: a union has no padding between its members to remove",
+        )
     } else if c and packed {
         said.repr = .Packed
     } else {
@@ -979,10 +1075,6 @@ fn check_repr(
     }
 }
 
-// `@send(b)`, `@sync(b)`: a literal `true` or `false`; anything else needs the interpreter.
-// `@send(b)`, `@sync(b)`: one `bool` expression.  A literal says it here; any other expression
-// (`@send(T.send)` in a generic type) is a compile-time condition, evaluated per instance by
-// `sema/consteval`, which does not exist yet: that is `Unimplemented`, never a guess.
 // Whether the `bool` expression `node` of an attribute is true: a literal, or its value in `spot.env`.
 fn condition_holds(db: &Db(Host), syn: Syntax, spot: Spot, node: Node) Stop!bool {
     if syn.kind(node) == .BoolLit { return Ok(syn.token_text(syn.main_token(node)) == "true") }
@@ -1026,11 +1118,6 @@ fn check_bool(
     Ok()
 }
 
-// `@satisfies(I, ..)`: at least one argument, each an interface.  Only names of the module's own
-// types and the primitive types are known to be no interface until `lookup` exists.
-// `@satisfies(I, ..)`: at least one argument, each an interface the place lists once (every
-// argument is read, however many).  An argument is a type expression (`io.Reader`); `Self`
-// does not name the type there (3.5 "Declared satisfaction").
 // The arguments of one `@satisfies`: at least one, each a type expression (every argument is
 // read, however many), not `name = I` and not `Self` (3.5 "Declared satisfaction").  The type
 // expressions join `interfaces`, for `check_interfaces`.
@@ -1178,16 +1265,15 @@ fn node_text(db: &Db(Host), written: &Written, node: Node) []u8 {
     db.host().files.bytes(span.file).slice(span.lo as usize, span.hi as usize) ?? ""
 }
 
-// False for a name known to be no interface: a primitive type or a type the module declares
-// that is not an interface.
 // Whether `ty` is an interface.
 fn is_interface(db: &Db(Host), ty: TypeId) bool {
     if db.host().pool.type_key(ty) is .Nominal(key) and key.kind == .Interface { return true }
     false
 }
 
-// `@recursive(max_depth = N)` with N from 1 to `u32` max (a literal or a constant expression), or
-// `@recursive(grow)`; false after reporting any other form.
+// `@recursive(max_depth = N)` with N from 1 to `u32` max (a literal or a constant expression),
+// `@recursive(grow)`, or both.  True when it caps the depth, so that the function must be able to
+// fail with `StackExhausted`; false for `grow` alone, and after reporting any other form.
 fn check_recursive(
     db: &Db(Host),
     written: &Written,
@@ -1196,9 +1282,11 @@ fn check_recursive(
     args: &Arguments,
     spot: Spot,
 ) Stop!bool {
-    if args.count == 1 and args.word(0) == Some("grow") { return Ok(true) }
+    let grows = args.word(0) == Some("grow")
+    if grows and args.count == 1 { return Ok(false) }
     let syn = written.syn()
-    let Some(node) = args.get(0) else { return Ok(expects_depth(db, written, out, view)) }
+    let count: usize = if grows { 2 } else { 1 }
+    let Some(node) = args.get(count - 1) else { return Ok(expects_depth(db, written, out, view)) }
     let pair = PairView.from(syn, node, .Assign)
     let Some(assign) = pair else { return Ok(expects_depth(db, written, out, view)) }
     let named = if assign.left() is Some(left) {
@@ -1207,7 +1295,7 @@ fn check_recursive(
         false
     }
     let Some(value) = assign.right() else { return Ok(expects_depth(db, written, out, view)) }
-    if args.count != 1 or not named { return Ok(expects_depth(db, written, out, view)) }
+    if args.count != count or not named { return Ok(expects_depth(db, written, out, view)) }
     let depth = match depth_of(db, syn, spot, value)? {
         .Number(n) => n,
         .Failed => return Ok(false),

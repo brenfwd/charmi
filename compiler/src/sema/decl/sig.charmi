@@ -31,16 +31,20 @@ import base.stop.Stop
 import base.sym.SELF_TYPE
 import base.sym.SELF_VALUE
 import base.sym.Sym
+import cir.types.Types
 import diag.buf.Buf
 import diag.codes.Code
 import diag.diagnostic.Builder
+import diag.diagnostic.Pos
 import diag.diagnostic.formatted_message
 import index.scope.ItemScopes
 import sema.builtin.attributes.Place
+import sema.decl.attr_texts.misplaced
 import sema.decl.attrs.Spot
 import sema.decl.attrs.check_attrs
 import sema.decl.attrs.intrinsic_of
 import sema.decl.written.Written
+import sema.queries.facts.ensure_held_facts
 import sema.queries.host.Host
 import sema.queries.item_head.ItemHead
 import sema.queries.key.DeclKey
@@ -54,8 +58,11 @@ import sema.tyexpr.captures.Captured
 import sema.tyexpr.captures.later_body_function
 import sema.tyexpr.captures.member_captures
 import sema.tyexpr.declared.declared_type
+import sema.tyexpr.ffi.c_parameter_problem
+import sema.tyexpr.ffi.c_result_problem
 import sema.tyexpr.site.Site
 import sema.tyexpr.site.Typed
+import sema.tyexpr.spelled.type_words
 import sema.tyexpr.walk.type_of_syntax
 import std.str.fmt
 import syntax.tree.Node
@@ -64,6 +71,7 @@ import syntax.view.Decl
 import syntax.view.FnView
 import syntax.view.ParamView
 import syntax.view.TestView
+import types.facts.Table
 import types.key.BOOL
 import types.key.CallConv
 import types.key.ERROR
@@ -117,10 +125,16 @@ fn head(db: &Db(Host), written: &Written, view: &FnView, out: &mut Buf) Stop!FnS
     let declares_intrinsic = intrinsic_of(db, written.decl)? is Some(_)
     let params = params_of(db, written, view, &site, declares_intrinsic, out)?
     if said.release { check_release(db, written, params, out) }
+    let is_extern = place == .ExternFn
     let exported = check_export(db, written, view, out)
     let (result, form) = result_of(db, written, view, &site, out)?
-    if said.recursive is Some(attr) { check_recursive_result(db, written, view, attr, result, out) }
-    let is_extern = place == .ExternFn
+    if is_extern or exported or view.abi() is Some(_) {
+        check_c_function(db, written, view, params, result, is_extern, out)?
+    }
+    if said.recursive is Some(attr) {
+        check_recursive_result(db, written, view, attr, result, out)?
+        check_recursive_params(db, written, view, attr, params, out)?
+    }
     let conv: CallConv = if is_extern or exported or view.abi() is Some(_) { .C } else { .Charmi }
     let variadic = if view.params() is Some(list) { list.is_variadic() } else { false }
     Ok(FnSig {
@@ -600,34 +614,146 @@ fn release_node(written: &Written) ?Node {
     None
 }
 
-// T0001: `@export` on a function that is not `pub`.  True when the function is exported.
+// T0001: `@export` on a function that is not `pub` or that is `unsafe`; T0702: on a method.  True
+// when the function is exported.
 fn check_export(db: &Db(Host), written: &Written, view: &FnView, out: &mut Buf) bool {
     var attrs = written.view.attrs()
-    var exported = false
-    while attrs.next() is Some(attr) { if attr.name() == "@export" { exported = true } }
-    if exported and written.view.vis() is None { not_pub(db, written, view, out) }
-    exported
+    let alloc = db.ctx().alloc()
+    while attrs.next() is Some(attr) {
+        if attr.name() != "@export" { continue }
+        if written.record().body is Some(_) {
+            let Some(words) = misplaced(.Export, .Fn) else { return true }
+            var b = Builder.init(
+                alloc,
+                words.code,
+                written.at(attr.node),
+                words.label,
+                words.message,
+            )
+            b.help(words.help)
+            out.report(b.finish())
+            return true
+        }
+        let fault: ?[]u8 = match (written.view.vis() is Some(_), view.is_unsafe()) {
+            (true, false) => None,
+            (false, false) => Some("it is not `pub`"),
+            (true, true) => Some("it is `unsafe`"),
+            (false, true) => Some("it is not `pub`, it is `unsafe`"),
+        }
+        if fault is Some(why) {
+            let message = formatted_message(
+                alloc,
+                fmt("`{}` cannot be exported: {}", function_name(written, view), why),
+            )
+            entry_point_error(
+                db,
+                written,
+                view,
+                "cannot be exported",
+                message,
+                "`@export(\"sym\")` applies to a safe, non-generic `pub fn` with an FFI-safe signature (spec 7.2)",
+                out,
+            )
+        }
+        return true
+    }
+    false
 }
 
-fn not_pub(db: &Db(Host), written: &Written, view: &FnView, out: &mut Buf) void {
+// The name the function is declared with.
+fn function_name(written: &Written, view: &FnView) []u8 {
+    if view.name() is Some(tok) { written.syn().token_text(tok) } else { "" }
+}
+
+// T0001 at the name of a function that C calls.
+fn entry_point_error(
+    db: &Db(Host),
+    written: &Written,
+    view: &FnView,
+    label: []u8,
+    message: []u8,
+    help: []u8,
+    out: &mut Buf,
+) void {
     let Some(tok) = view.name() else { return }
+    var b = Builder.init(db.ctx().alloc(), Code.TypeMismatch, written.at_token(tok), label, message)
+    b.help(help)
+    out.report(b.finish())
+}
+
+// The rules of a function with C's calling convention (7.2): one signature, of FFI-safe types, and
+// a definition with `extern "c"` is safe.
+fn check_c_function(
+    db: &Db(Host),
+    written: &Written,
+    view: &FnView,
+    params: []Param,
+    result: ?TypeId,
+    is_extern: bool,
+    out: &mut Buf,
+) Stop!void {
+    var generic = false
+    for param in params { generic = generic or param.is_comptime }
+    let defines = not is_extern and view.abi() is Some(_)
+    if generic and not is_extern {
+        entry_point_error(
+            db,
+            written,
+            view,
+            "a generic C entry point",
+            if defines {
+                "an `extern \"c\" fn` cannot have `comptime` parameters"
+            } else {
+                "an `@export` function cannot have `comptime` parameters"
+            },
+            "C calls one function with one signature: declare a non-generic function that calls the generic one",
+            out,
+        )
+        return Ok()
+    }
+    if defines and view.is_unsafe() {
+        entry_point_error(
+            db,
+            written,
+            view,
+            "`unsafe` here",
+            "an `extern \"c\" fn` cannot be `unsafe`",
+            "C calls it without any `unsafe` context; write a safe body that uses `unsafe` blocks",
+            out,
+        )
+    }
+    check_c_types(db, written, view, params, result, not is_extern, out)
+}
+
+// Reports each type of the function's head that may not cross the C ABI; `called_by_c`: C calls it.
+fn check_c_types(
+    db: &Db(Host),
+    written: &Written,
+    view: &FnView,
+    params: []Param,
+    result: ?TypeId,
+    called_by_c: bool,
+    out: &mut Buf,
+) Stop!void {
     let syn = written.syn()
     let alloc = db.ctx().alloc()
-    let message = formatted_message(
-        alloc,
-        fmt("`{}` cannot be exported: it is not `pub`", syn.token_text(tok)),
-    )
-    var b = Builder.init(
-        alloc,
-        Code.TypeMismatch,
-        written.at_token(tok),
-        "cannot be exported",
-        message,
-    )
-    b.help(
-        "`@export(\"sym\")` applies to a safe, non-generic `pub fn` with an FFI-safe signature (spec 7.2)",
-    )
-    out.report(b.finish())
+    if view.params() is Some(list) {
+        var each = list.iter()
+        for param in params {
+            let node = each.next() ?? break
+            let Some(ty) = param.ty else { continue }
+            let core = ParamView.from(syn, Decl.from(syn, node).core) ?? continue
+            let at = core.ty() ?? continue
+            if c_parameter_problem(db, ty, written.module, called_by_c)? is Some(problem) {
+                out.report(problem.at(alloc, written.at(at)).finish())
+            }
+        }
+    }
+    let (Some(ty), Some(at)) = (result, view.result()) else { return Ok() }
+    if c_result_problem(db, ty, written.module)? is Some(problem) {
+        out.report(problem.at(alloc, written.at(at)).finish())
+    }
+    Ok()
 }
 
 // The result type and its form.
@@ -705,13 +831,15 @@ fn impl_target(
         "expected a `fn` type",
         message,
     )
-    b.help("write `impl fn(Args) Ret` to return a capturing closure")
+    b.help(
+        "write `impl fn(Args) Ret` to return a capturing closure; for any other type, write the type itself",
+    )
     out.report(b.finish())
     Ok(Some(ERROR))
 }
 
-// T0707: a `@recursive` function whose result is not an error union (its depth cap fails with
-// `StackExhausted`).
+// T0707: a `@recursive(max_depth = N)` function whose result cannot be `StackExhausted`, what its
+// depth cap fails with: no error union, or an error enum without that variant.
 fn check_recursive_result(
     db: &Db(Host),
     written: &Written,
@@ -719,28 +847,146 @@ fn check_recursive_result(
     attr: Node,
     result: ?TypeId,
     out: &mut Buf,
-) void {
-    let Some(ty) = result else { return }
-    if ty == ERROR or db.host().pool.type_key(ty) is .ErrorUnion(_) { return }
-    let syn = written.syn()
-    let (at, spelled) = match view.result() {
-        Some(node) => {
-            let span = syn.span(node)
-            (written.at(node), syn.bytes.slice(span.lo as usize, span.hi as usize) ?? "")
-        },
-        None => (written.at(written.view.core), "void"),
-    }
+) Stop!void {
+    let Some(ty) = result else { return Ok() }
+    if ty == ERROR { return Ok() }
+    let host = db.host()
     let alloc = db.ctx().alloc()
-    let message = formatted_message(
-        alloc,
-        fmt("a `@recursive` function must return an error union, not `{}`", spelled),
+    let syn = written.syn()
+    let at = written.at(view.result() ?? written.view.core)
+    let .ErrorUnion(sides) = host.pool.type_key(ty) else {
+        let spelled = if view.result() is Some(node) { node_text(syn, node) } else { "void" }
+        let message = formatted_message(
+            alloc,
+            fmt("a `@recursive` function must return an error union, not `{}`", spelled),
+        )
+        recursive_error(
+            db,
+            written,
+            attr,
+            at,
+            "not an error union",
+            message,
+            STACK_FAILS,
+            "return `!T` (the error set then holds `StackExhausted`), or `E!T` where the enum `E` has a variant `StackExhausted`",
+            out,
+        )
+        return Ok()
+    }
+    let .Nominal(set) = host.pool.type_key(sides.err) else { return Ok() }
+    if set.kind != .Enum { return Ok() }
+    let .Enum(shape) = db.get(TypeOfDecl, TypeKey.from(sides.err))?.shape else { return Ok() }
+    var payload = false
+    for case in shape.cases {
+        if host.symbols.text(case.name) != "StackExhausted" { continue }
+        if case.payload is None { return Ok() }
+        payload = true
+    }
+    let name = host.symbols.text(host.decls.segment(set.decl).name)
+    let (label, message): ([]u8, []u8) = if payload {
+        (
+            "`StackExhausted` must have no payload",
+            formatted_message(
+                alloc,
+                fmt(
+                    "the error type `{}` of a `@recursive` function has a variant `StackExhausted` with a payload",
+                    name,
+                ),
+            ),
+        )
+    } else {
+        (
+            "no `StackExhausted` here",
+            formatted_message(
+                alloc,
+                fmt(
+                    "the error type `{}` of a `@recursive` function has no variant `StackExhausted`",
+                    name,
+                ),
+            ),
+        )
+    }
+    recursive_error(
+        db,
+        written,
+        attr,
+        at,
+        label,
+        message,
+        STACK_FAILS,
+        "add a variant `StackExhausted` to the error enum, or return `!T` so that the inferred error set holds it",
+        out,
     )
-    var b = Builder.init(alloc, Code.InvalidRecursive, at, "not an error union", message)
+    Ok()
+}
+
+const STACK_FAILS: []u8 = "when the stack check fails, the function returns `error.StackExhausted`"
+
+// The source text of `node`.
+fn node_text(syn: Syntax, node: Node) []u8 {
+    let span = syn.span(node)
+    syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+}
+
+// T0707: a linear parameter of a `@recursive(max_depth = N)` function, which the rejected call would
+// neither use nor give back.
+fn check_recursive_params(
+    db: &Db(Host),
+    written: &Written,
+    view: &FnView,
+    attr: Node,
+    params: []Param,
+    out: &mut Buf,
+) Stop!void {
+    let Some(list) = view.params() else { return Ok() }
+    let host = db.host()
+    let alloc = db.ctx().alloc()
+    let syn = written.syn()
+    defer var facts = Table.init(alloc)
+    var each = list.iter()
+    for param in params {
+        let node = each.next() ?? break
+        let Some(ty) = param.ty else { continue }
+        if ty == ERROR { continue }
+        ensure_held_facts(db, &mut facts, ty, alloc)?
+        let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
+        if not types.is_linear(db.ctx(), ty)? { continue }
+        let core = Decl.from(syn, node).core
+        let name = syn.token_text(syn.main_token(core))
+        recursive_error(
+            db,
+            written,
+            attr,
+            written.at(core),
+            formatted_message(alloc, fmt("linear `{}`", type_words(db, ty, written.module)?)),
+            formatted_message(
+                alloc,
+                fmt("a `@recursive` function cannot take the linear parameter `{}`", name),
+            ),
+            "when the stack check fails, the function returns `error.StackExhausted` before its body runs, so the value would never be consumed",
+            "pass it by reference (`&mut`), or keep the linear value in a caller that is not `@recursive`",
+            out,
+        )
+    }
+    Ok()
+}
+
+// T0707 at `at`, with the attribute `attr` as its other place.
+fn recursive_error(
+    db: &Db(Host),
+    written: &Written,
+    attr: Node,
+    at: Pos,
+    label: []u8,
+    message: []u8,
+    note: []u8,
+    help: []u8,
+    out: &mut Buf,
+) void {
+    var b = Builder.init(db.ctx().alloc(), Code.InvalidRecursive, at, label, message)
     b.label(written.at(attr), "`@recursive` here")
-    b.note("when the stack check fails, the function returns `error.StackExhausted`")
-    b.help(
-        "return `!T` (the error set then holds `StackExhausted`), or `E!T` where the enum `E` has a variant `StackExhausted`",
-    )
+    b.note(note)
+    b.help(help)
     out.report(b.finish())
 }
 

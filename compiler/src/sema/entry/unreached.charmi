@@ -1,0 +1,311 @@
+// sema.entry.unreached: what is checked of a package's declarations although nothing reaches them.
+//
+// Exports, each imported by name (`import sema.entry.unreached.check_package`): `check_package`.
+//
+// A check asks for every function's body and every module-level constant's value (the session's
+// roots).  What only a use would ask for is asked here, for each module of the entry module's
+// package, so that a problem in it is reported once, where it is written:
+//
+// - a `@link` line: a library's name (T0001, 7.2);
+// - an import of an item: the module declares it (N0001) and shows it to this one (N0101); only an
+//   import of a module can be `pub` (I0002, 7.6);
+// - an `extern` function: its signature (`signature`);
+// - a constant: the attributes written on it, when its value is no type body written there
+//   (`check_attrs`), else the type it declares (`type_of_decl`);
+// - the C symbols the package exports, each defined once and not also imported (N0002, 7.2).
+//
+// The module graph names the package's modules, and positions in imports are absolute: a result
+// with a problem of either is computed again by the next session (`Db.untracked`).
+
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.Sym
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import diag.diagnostic.formatted_message
+import index.entry.Entry
+import index.entry.EntryId
+import index.file.FileIndex
+import index.resolved.ModuleId
+import index.resolved.Resolved
+import sema.decl.attrs.Spot
+import sema.decl.attrs.check_attrs
+import sema.decl.attrs.check_link
+import sema.decl.attrs.export_name_of
+import sema.decl.attrs.replaces_libc
+import sema.decl.written.Written
+import sema.decl.written.entry_decl
+import sema.queries.cycles.name_span
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.key.Item
+import sema.queries.key.TypeKey
+import sema.queries.lookup.Lookup
+import sema.queries.lookup.Named
+import sema.queries.module_index.ModuleIndex
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.resolve.report.Scene
+import sema.resolve.report.report_unfound
+import sema.tyexpr.declared.written_type
+import std.str.fmt
+import syntax.tree.Syntax
+import syntax.view.Decl
+
+// A C symbol of the package: the function that defines or declares it.
+const Symbol = struct {
+    name: []u8,
+    decl: DeclId,
+}
+
+// What the walk over the package found for the checks between modules.
+const Symbols = linear struct {
+    exports: List(Symbol),
+    externs: List(Symbol),
+
+    fn init(alloc: Allocator) Symbols {
+        Symbols { exports: List(Symbol).init(alloc), externs: List(Symbol).init(alloc) }
+    }
+
+    fn deinit(self: Symbols) void {
+        let Symbols { exports, externs } = self
+        exports.deinit()
+        externs.deinit()
+    }
+}
+
+/// Checks what nothing reaches in the modules of the package that owns the module `entry`.
+pub fn check_package(db: &Db(Host), entry: DeclId) Stop!void {
+    let host = db.host()
+    let graph = host.graph
+    let Some(start) = graph.find(entry) else { return Ok() }
+    let owner = graph.module(start).owner
+    var modules = List(ModuleId).init(db.ctx().alloc())
+    defer modules.deinit()
+    graph.sorted(&mut modules)?
+    defer var symbols = Symbols.init(db.ctx().alloc())
+    for id in modules.as_slice() {
+        let module = graph.module(id)
+        if module.owner != owner { continue }
+        db.ctx().check()?
+        _ = db.get(ModuleIndex, DeclKey.from(module.decl))?
+        let Some(index) = host.modules.index_of(module.decl) else { continue }
+        check_imports(db, module.decl, index, graph.imports_of(id))?
+        check_entries(db, module.decl, index, &mut symbols)?
+    }
+    check_symbols(db, &symbols)
+}
+
+// The imports of `module`, resolved as `resolved`.
+fn check_imports(db: &Db(Host), module: DeclId, index: &FileIndex, resolved: []Resolved) Stop!void {
+    if resolved.len == 0 { return Ok() }
+    let host = db.host()
+    var out = Buf.for_file(db.ctx().alloc())
+    defer out.deinit()
+    let syn = host.file_syntax(db.job(), index.file)?
+    for (i, written) in index.imports().enumerate() {
+        let Some(found) = resolved.get(i) else { break }
+        let is_pub = if syn.items().get(written.item.raw() as usize) is Some(item) {
+            Decl.from(syn, item.root).vis() is Some(_)
+        } else {
+            false
+        }
+        match found.target {
+            .Item(item) => {
+                if is_pub {
+                    module_only(
+                        db,
+                        found,
+                        "a single item cannot be re-exported",
+                        ITEM_HELP,
+                        &mut out,
+                    )
+                } else if host.graph.module(item.module).file is Some(_) {
+                    check_item(db, module, found, item.name, &mut out)?
+                }
+            },
+            .ModuleGlob(_) | .PackageGlob(_) => if is_pub {
+                module_only(db, found, "an on-demand import cannot be `pub`", GLOB_HELP, &mut out)
+            },
+            .Module(_) | .Unresolved => {},
+        }
+    }
+    check_links(db, syn, &mut out)
+    keep_absolute(db, &out)
+}
+
+// Keeps what `out` holds, whose positions are absolute: an edit above them moves them.
+fn keep_absolute(db: &Db(Host), out: &Buf) Stop!void {
+    if out.len() == 0 { return Ok() }
+    db.untracked()
+    db.report(out.kept(db.ctx().alloc())?)
+}
+
+const ITEM_HELP: []u8 =
+    "only a module import (`pub import a.b`) can be re-exported; import the item where it is used"
+const GLOB_HELP: []u8 = "only a module import (`pub import a.b`) can be re-exported"
+
+// I0002: `pub` before an import that is not of a module.
+fn module_only(db: &Db(Host), found: &Resolved, message: []u8, help: []u8, out: &mut Buf) void {
+    let label = "`pub` on an import that is not of a module"
+    var b = Builder.init(db.ctx().alloc(), Code.NotImplemented, Pos.Abs(found.span), label, message)
+    b.help(help)
+    out.report(b.finish())
+}
+
+// An import of the item `name`: its module declares it and shows it to `module`.
+fn check_item(db: &Db(Host), module: DeclId, found: &Resolved, name: Sym, out: &mut Buf) Stop!void {
+    let meaning = *db.get(Lookup, Named { scope: module, name: found.bound ?? name })?
+    let scene = Scene { module, wanted: .Value, locals: &[], self_type: None }
+    report_unfound(db, out, Pos.Abs(found.span), &scene, name, &meaning)
+}
+
+// The `@link` lines of a file: they are the module's, whatever they stand before (7.2).
+fn check_links(db: &Db(Host), syn: Syntax, out: &mut Buf) void {
+    for item in syn.items() {
+        var attrs = Decl.from(syn, item.root).attrs()
+        while attrs.next() is Some(view) {
+            if view.name() == "@link" { check_link(db, syn, &view, out) }
+        }
+    }
+}
+
+// The declarations of `module` that a check asks for only when they are used.
+fn check_entries(
+    db: &Db(Host),
+    module: DeclId,
+    index: &FileIndex,
+    symbols: &mut Symbols,
+) Stop!void {
+    let host = db.host()
+    let ctx = db.ctx()
+    for (i, entry) in index.entries().enumerate() {
+        if entry.duplicate or not is_declared(index, &entry) { continue }
+        let id = EntryId.try_from(i.truncate(u32)) ?? return Err(ctx.bug("an entry number"))
+        let decl = entry_decl(host, ctx, index, module, id)?
+        let name = host.symbols.text(entry.segment.name)
+        match entry.kind {
+            .ExternFn => {
+                _ = db.get(Signature, DeclKey.from(decl))?
+                symbols.externs.push(Symbol { name, decl })?
+            },
+            .Fn => if export_name_of(db, decl)? is Some(symbol) and not replaces_libc(db, decl)? {
+                symbols.exports.push(Symbol { name: symbol, decl })?
+            },
+            .Const => check_constant(db, decl, name)?,
+            .Family | .Test | .Bench | .Fuzz | .Comptime | .Closure | .LocalConst | .TypeBody => {},
+        }
+    }
+    Ok()
+}
+
+// Whether an entry is one declaration, not one per instance of a type function around it: it is
+// written at module level or in the types of constants.
+fn is_declared(index: &FileIndex, entry: &Entry) bool {
+    var at = entry.parent
+    while at is Some(up) {
+        if index.entry(up).kind != .Const { return false }
+        at = index.entry(up).parent
+    }
+    true
+}
+
+// The type a constant declares, or the attributes of one that declares none.
+fn check_constant(db: &Db(Host), decl: DeclId, name: []u8) Stop!void {
+    if written_type(db, decl)? is Some(ty) {
+        _ = db.get(TypeOfDecl, TypeKey.from(ty))?
+        return Ok()
+    }
+    let Some(written) = Written.of_type(db, decl)? else { return Ok() }
+    var out = Buf.for_decl(db.ctx().alloc(), db.host().decls.fingerprint(decl))
+    let checked = check_attrs(db, &written, &mut out, written.view.attrs(), Spot {
+        place: .Const,
+        name,
+        env: Some(Item.Decl(decl)),
+    })
+    db.report(out)?
+    _ = checked?
+    Ok()
+}
+
+// N0002 for a C symbol the package exports twice, exports and declares `extern`, or that is `main`.
+fn check_symbols(db: &Db(Host), symbols: &Symbols) Stop!void {
+    let alloc = db.ctx().alloc()
+    var out = Buf.for_file(alloc)
+    defer out.deinit()
+    for (i, export) in symbols.exports.as_slice().enumerate() {
+        let before = symbols.exports.as_slice().slice(0, i) ?? &[]
+        if symbol_named(before, export.name) is Some(first) {
+            clash(
+                db,
+                &export,
+                Some((first, "first exported here")),
+                "exported again",
+                formatted_message(alloc, fmt("the C symbol `{}` is exported twice", export.name)),
+                "each `@export` names its own C symbol",
+                &mut out,
+            )?
+        } else if symbol_named(symbols.externs.as_slice(), export.name) is Some(declared) {
+            clash(
+                db,
+                &export,
+                Some((declared, "declared as an extern here")),
+                "exported here",
+                formatted_message(
+                    alloc,
+                    fmt("the C symbol `{}` is both exported and declared `extern`", export.name),
+                ),
+                "a program cannot import the symbol it defines; call the Charmi function directly, or write `@export(\"name\", replace_libc)` if this function replaces the C library's (spec 7.2)",
+                &mut out,
+            )?
+        } else if export.name == "main" {
+            clash(
+                db,
+                &export,
+                None,
+                "the C `main`",
+                "`@export(\"main\")` would define the program's C entry point `main`",
+                "choose another symbol; a C program linking Charmi code calls it from its own `main`",
+                &mut out,
+            )?
+        }
+    }
+    keep_absolute(db, &out)
+}
+
+// The first of `symbols` that is called `name`.
+fn symbol_named(symbols: []Symbol, name: []u8) ?DeclId {
+    for each in symbols { if each.name == name { return Some(each.decl) } }
+    None
+}
+
+// N0002 at the `@export` of `export`, with a label at the other declaration.
+fn clash(
+    db: &Db(Host),
+    export: &Symbol,
+    other: ?(DeclId, []u8),
+    label: []u8,
+    message: []u8,
+    help: []u8,
+    out: &mut Buf,
+) Stop!void {
+    var at = name_span(db, export.decl)?
+    if Written.find(db, export.decl)? is Some(written) {
+        var attrs = written.view.attrs()
+        while attrs.next() is Some(view) {
+            if view.name() == "@export" { at = Pos.Abs(written.syn().span(view.node)) }
+        }
+    }
+    let seen: ?(Pos, []u8) = match other {
+        Some((decl, words)) => Some((name_span(db, decl)?, words)),
+        None => None,
+    }
+    var b = Builder.init(db.ctx().alloc(), Code.DuplicateDefinition, at, label, message)
+    if seen is Some((place, words)) { b.label(place, words) }
+    b.help(help)
+    out.report(b.finish())
+    Ok()
+}

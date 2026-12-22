@@ -185,7 +185,7 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
 ## Part 1, body-core (M1).  Needs: `sema/ctx`, `resolve` (`lookup`), `tyexpr`, `decl` (`signature`)
 
 - [x] `job.charmi`: the design comment, `checked`'s job function `check` and the tests' registration
-  (`provide(engine)`).  `sema/decl/sites.charmi`: `DeclSites` (`Sites`) over the queries.
+  (`provide(engine)`).  `sema/tyexpr/sites.charmi`: `DeclSites` (`Sites`) over the queries.
 - [x] `dispatch.charmi`: the `Checker` implementation; `value`/`place`/`block` exhaustive over `NodeKind`, every
   kind of a later part routed to `cx.unimplemented("KIND")`.
 - [x] Blocks and scopes, `let`/`var` without patterns, names (locals through `cx.binding`; items through `lookup`:
