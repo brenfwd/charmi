@@ -467,7 +467,7 @@ def store_results(results: dict[str, str]) -> None:
 def show_changes(before: dict[str, str], now: dict[str, str]) -> None:
     gained = [n for n, v in now.items() if v == PASS and before.get(n, NOT_YET) != PASS]
     lost = [n for n, v in now.items() if v != PASS and before.get(n) == PASS]
-    for label, names in (("newly passing", gained), ("no longer passing", lost)):
+    for label, names in (("passing, not in this checkout's last run", gained), ("no longer passing", lost)):
         if names:
             print(f"{label}: {len(names)}")
             for n in names[:20]:
