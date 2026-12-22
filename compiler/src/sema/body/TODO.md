@@ -382,10 +382,9 @@ Each is a named gap a program can reach today; the row names its message, files 
 - "compile-time functions called with a macro's values": not handled yet (generic_call); owner: `sema/body`.
 - "compile-time integers wider than 128 bits": not handled yet (cast, ops); owner: `sema/body`.
 - "compile-time parameters of a default method": not handled yet (generic_call); owner: `sema/body`.
-- "deferred calls with parameters left to defaults": not handled yet (generic_call); owner: `sema/body`.
+- "a default that names an argument only the run knows": a call that compile-time code makes with a value of the run, leaving out a parameter whose default names it (generic_deferred); owner: `sema/body`.
 - "`@embed_file(fetch = ..)`": a fetched file is not handled yet (embedded); owner: `sema/body`.
 - "`@embed_dir` in a macro expansion": the scan reads the macro body but the table is keyed by the call site (embedded_dir); owner: `sema/body`.
-- "the build step of `@embed_dir`": `build`, `inputs` and `env` options are not run (embedded_dir); owner: `sema/body`.
 - "an `@embed_dir` the load stage did not find": the call came from a spliced path the scan did not see (embedded_dir); owner: `sema/body`.
 - "an `@embed_file` the load stage did not find": the load-stage scan sees literal paths only (embedscan); owner: `sema/body`.
 - "generic functions as values": not handled yet (names); owner: `sema/body`.

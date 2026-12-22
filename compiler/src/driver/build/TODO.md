@@ -15,7 +15,10 @@ Behaviour: section 7.6 and 8.3 of the specification, the tooling documentation, 
   toolchain cache that the repository's setup builds); `--cpu` and features, with `native` resolved once here.
 - **Outputs**: `target/<profile>/<triple>/` layout, the executable, and the `--emit-*` artifacts.  `--emit-llvm`
   for a native-backend build says that the build used the native back end and how to get LLVM output.
-- **Build steps and generators** (section 7.6): running them, their keys and their part in the input log.
+- **Build steps and generators** (section 7.6).  The steps of `@embed_dir` calls run (`steps`, `stepkey`).  Left:
+  `[[build.step]]` entries of a manifest, which are read and never run (`compiler/charmi.toml` has one, whose copy
+  `./x` makes); a step of a member of the workspace whose root is above the package built (refused unless
+  `allow_dep_steps` lists it); the language server's note at a directory whose step would run; generators.
 - **C in a package**: compiling C sources and linking vendored C libraries as the documentation describes;
   **header probing** (section 8.3: facts taken from the target's C headers by running the preprocessor or
   compiling a probe, cached).
@@ -113,7 +116,7 @@ N0001 on `TargetOs`:
 - Deferred calls: done.  A macro body's call of a plain function whose compile-time parameters are all values it
   computes (`format.width_names(f)` in `std.str::fmt`) is a call of the template itself (`generic_call.call_deferred`);
   `QueryHost.callee` answers `Template(mask)`, `QueryHost.instance` names the instance, and a run that meets an
-  instance outside its set stops with `RESTART` and runs again with it included (`Reach.want`, `eval.add_wanted`).
+  instance outside its set stops with `WAIT` and goes on with it included (`Reach.want`, `eval.add_wanted`).
   Left: a deferred callee with type or interface parameters, a method, an enclosing type function, or defaults.
   `comptime assert_free(T)` is honoured by the definition check (`Cx.assume_free`, `body/assumed`): the false L0106 on
   `StaticMap.get` is gone.  Survey of `examples/01_hello.charmi` (2,550 roots): before 1,494 clean (947 roots stopped at

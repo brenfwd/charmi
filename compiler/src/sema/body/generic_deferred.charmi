@@ -5,7 +5,6 @@
 
 import base.stop.Stop
 import diag.diagnostic.formatted_message
-import sema.body.block.type_of
 import sema.body.callee.CallSite
 import sema.body.callee.Formal
 import sema.body.callee.argument
@@ -13,7 +12,6 @@ import sema.body.callee.finish_call
 import sema.body.derived.template_fn_of
 import sema.body.generic_args.Site
 import sema.body.generic_args.param_name
-import sema.body.typevalue.uses_local
 import sema.body.words.Report
 import sema.body.words.source_text
 import sema.ctx.cx.Cx
@@ -34,8 +32,8 @@ import syntax.view.FnView
 import syntax.view.ParamView
 import types.key.FnKey
 import types.key.FnValue
+import types.key.InstanceKey
 import types.key.Param as FnParam
-import types.key.TYPE
 import types.key.TypeId
 import types.key.ValueId
 
@@ -45,31 +43,42 @@ pub const LaterArg = struct {
     pub arg: Node,
 }
 
-/// Checks a deferred generic call whose compile-time arguments are not all known at check time.
+/// Checks a deferred generic call whose compile-time arguments are not all known at check time: `values`
+/// are those of the compile-time parameters (an error for each of `later_args`), `runtime` the written
+/// arguments of the others.
 pub fn call_deferred(
     @noescape cx: &mut Cx,
     site: &Site,
     values: []ValueId,
+    runtime: []Node,
     later_args: []LaterArg,
     want: Expect,
 ) Stop!NodeId {
     let sig = cx.db().get(Signature, DeclKey.from(site.decl))?
-    if site.args.len != site.params.len {
-        return Err(cx.unimplemented("deferred calls with parameters left to defaults"))
-    }
     if not check_deferred_signature(cx, site, sig, later_args)? { return cx.error_node(site.at) }
     let result = sig.result ?? comptime_result_type(cx.db(), site.decl, values)?
     defer var formals = List(Formal).init(cx.scratch())
     defer var checked = List(NodeId).init(cx.scratch())
     let function = deferred_function(cx, site, sig, values, result, &mut formals)?
-    check_deferred_arguments(cx, site, &formals, &mut checked)?
+    defer var written = List(Node).init(cx.scratch())
+    let given = GivenArgs { values, runtime, later: later_args }
+    check_deferred_arguments(cx, site, &formals, &given, &mut written, &mut checked)?
+    if default_names_deferred(cx, site, later_args, checked.len())? {
+        return Err(cx.unimplemented("a default that names an argument only the run knows"))
+    }
+    let host = cx.host()
     let call = CallSite {
         at: site.at,
         shown: site.shown,
-        args: site.args,
+        args: written.as_slice(),
         owner: Some(site.decl),
         variadic: false,
-        checked: checked.as_slice()
+        checked: checked.as_slice(),
+        // What the defaults left out are evaluated with.
+        instance: Some(host.pool.intern_instance(host.decls, InstanceKey {
+                template: site.decl,
+                args: values
+            })?)
     }
     finish_call(cx, &call, formals.as_slice(), None, .Fn(function), result, want)
 }
@@ -240,28 +249,71 @@ fn deferred_function(
     host.pool.intern_value(cx.ctx(), host.decls, .Fn(FnValue { ty, target: .Decl(site.decl) }))
 }
 
-// Every argument of a deferred call as a node.  The compile-time ones were checked to find that
-// the run must give them (and reported then); checking them again makes their nodes.
+// Whether a parameter from the `first`th on, all left out, has a default that names a deferred one.
+fn default_names_deferred(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    later_args: []LaterArg,
+    first: usize,
+) Stop!bool {
+    let fn_info = template_fn_of(cx.db(), site.decl)?
+    let syn = fn_info.found.syntax
+    let Some(list) = fn_info.view.params() else { return Ok(false) }
+    for (i, node) in list.iter().enumerate() {
+        if i < site.skip + first { continue }
+        let Some(param) = ParamView.from(syn, Decl.from(syn, node).core) else { continue }
+        let Some(default) = param.default() else { continue }
+        if find_deferred_mention(cx, site, &syn, default, later_args)? is Some(_) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// The arguments of a deferred call, as the plan of the call found them.
+const GivenArgs = struct {
+    values: []ValueId,
+    runtime: []Node,
+    later: []LaterArg,
+
+    // The written argument of the compile-time parameter `param`, when only the run knows it.
+    fn later_of(self: &GivenArgs, param: usize) ?Node {
+        for each in self.later { if each.param == param { return Some(each.arg) } }
+        None
+    }
+}
+
+// The arguments of a deferred call as nodes, with where each is written, up to the first run-time one
+// left out: from there on the defaults are taken.  An argument only the run knows was checked to find
+// that (and reported then); checking it again makes its node.
 fn check_deferred_arguments(
     @noescape cx: &mut Cx,
     site: &Site,
     formals: &List(Formal),
+    given: &GivenArgs,
+    written: &mut List(Node),
     out: &mut List(NodeId),
 ) Stop!void {
+    var values: usize = 0
+    var runtime: usize = 0
     for (i, formal) in formals.as_slice().enumerate() {
-        let arg = site.args.get(i)
-            ?? return Err(cx.ctx().bug("sema.body.generic_deferred: a deferred call's argument"))
-        if formal.ty == TYPE {
-            if uses_local(cx, *arg)? {
-                out.push(argument(cx, *arg, Expect.init(TYPE, Why.rule(.Arg)))?)?
-            } else {
-                let held = type_of(cx, *arg)?
-                let host = cx.host()
-                let value = host.pool.intern_value(cx.ctx(), host.decls, .Type(held))?
-                out.push(cx.node(TYPE, *arg, .Const(Const { value, decl: None }))?)?
-            }
+        let param = site.params.get(i) ?? break
+        let want = Expect.init(formal.ty, Why.rule(.Arg))
+        if not param.is_comptime {
+            let arg = *(given.runtime.get(runtime) ?? break)
+            runtime += 1
+            written.push(arg)?
+            out.push(argument(cx, arg, want)?)?
+            continue
+        }
+        let value = *(given.values.get(values) ?? break)
+        values += 1
+        if given.later_of(i) is Some(arg) {
+            written.push(arg)?
+            out.push(argument(cx, arg, want)?)?
         } else {
-            out.push(argument(cx, *arg, Expect.init(formal.ty, Why.rule(.Arg)))?)?
+            written.push(site.at)?
+            out.push(cx.node(formal.ty, site.at, .Const(Const { value, decl: None }))?)?
         }
     }
     Ok()

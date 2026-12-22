@@ -24,11 +24,11 @@ import interp.host.Mode
 import interp.report.diagnostic
 import interp.repr.Env
 import interp.run.Request
-import interp.run.run
+import interp.run.Running
 import interp.trap.Quotas
 import sema.consteval.answers.Answers
 import sema.consteval.host.QueryHost
-import sema.consteval.host.RESTART
+import sema.consteval.host.WAIT
 import sema.consteval.reach.Reach
 import sema.queries.host.Host
 import sema.queries.key.Item
@@ -248,49 +248,7 @@ fn run_reach(
     answers: ?dyn &Answers,
     reach: &mut Reach,
 ) Stop!Evaluation {
-    loop {
-        reach.close(db)?
-        if reach.failed { return Ok(.Failed(None)) }
-        match attempt(db, home, caller, entry, args, answers, reach)? {
-            .Done(evaluation) => return Ok(evaluation),
-            .Again => add_wanted(db, reach)?,
-        }
-    }
-}
-
-// How one run of the interpreter ended.
-const Attempt = enum {
-    /// Its outcome.
-    Done(Evaluation),
-    /// It asked for a function the set lacked (`QueryHost.wanted`): add it and run again.
-    Again,
-}
-
-// Adds the function the last run asked for.  An evaluation is a function of its code, so the run
-// that follows is the same one with the function in the set: it asks for one function at a time.
-fn add_wanted(db: &Db(Host), reach: &mut Reach) Stop!void {
-    let name = reach.take_wanted()
-        ?? return Err(db.ctx().bug("consteval: a run asked again for nothing"))
-    reach.include(db, name)?
-    if reach.find(name) is None and not reach.failed {
-        return Err(db.ctx().bug("consteval: a function asked for has no code"))
-    }
-    Ok()
-}
-
-fn attempt(
-    db: &Db(Host),
-    home: DeclId,
-    caller: Item,
-    entry: ValueId,
-    args: []ValueId,
-    answers: ?dyn &Answers,
-    reach: &Reach,
-) Stop!Attempt {
     let target = session_target(db)?
-    let types = reach.types(db)
-    let host = QueryHost { db, reach, home, caller, answers }
-    let view = dyn InterpHost(&host)
     let request = Request {
         entry,
         args,
@@ -300,15 +258,55 @@ fn attempt(
         observe: &[],
         keep: Keep.Locals,
     }
-    match run(db.ctx(), types, view, &request) {
+    defer var running = Running.init(&request)
+    loop {
+        reach.close(db)?
+        if reach.failed { return Ok(.Failed(None)) }
+        let host = QueryHost { db, reach, home, caller, answers }
+        match advance(db, &mut running, &host, &request)? {
+            .Done(evaluation) => return Ok(evaluation),
+            .Waiting => add_wanted(db, reach)?,
+        }
+    }
+}
+
+// How far the interpreter came.
+const Progress = enum {
+    /// To the end: its outcome.
+    Done(Evaluation),
+    /// To a call of an instance the set lacks (`Reach.want`): add it and go on.
+    Waiting,
+}
+
+// Adds the function the run waits for.
+fn add_wanted(db: &Db(Host), reach: &mut Reach) Stop!void {
+    let name = reach.take_wanted()
+        ?? return Err(db.ctx().bug("consteval: a run that waits for nothing"))
+    reach.include(db, name)?
+    if reach.find(name) is None and not reach.failed {
+        return Err(db.ctx().bug("consteval: a function asked for has no code"))
+    }
+    Ok()
+}
+
+// Runs until the evaluation ends or waits for an instance.
+fn advance(
+    db: &Db(Host),
+    @noescape running: &mut Running,
+    host: &QueryHost,
+    request: &Request,
+) Stop!Progress {
+    let types = host.reach.types(db)
+    let view = dyn InterpHost(host)
+    match running.go(db.ctx(), types, view, request) {
         Ok(.Value(done)) => Ok(.Done(.Value(done.value))),
         Ok(.Failed(failure)) => {
-            let word = target.pointer_bytes().truncate(u8)
+            let word = request.target.pointer_bytes().truncate(u8)
             let env = Env { types, host: view, mode: Mode.CompileTime, word }
             Ok(.Done(.Failed(Some(diagnostic(db.ctx(), env, &failure)?))))
         },
         Err(stop) => {
-            if stop == RESTART and reach.has_wanted() { return Ok(.Again) }
+            if stop == WAIT and host.reach.has_wanted() { return Ok(.Waiting) }
             Err(stop)
         },
     }

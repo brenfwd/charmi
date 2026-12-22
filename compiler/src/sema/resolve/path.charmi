@@ -1,7 +1,8 @@
 // sema.resolve.path: a dotted path, segment by segment (`a.b.Item`, `Shape.Circle`, `T.Elem`).
 //
 // Exports, each imported by name (`import sema.resolve.path.path`): `path`, `follow`, `Reached`,
-// `Stuck`, `type_value`, `may_be_constant`.
+// `Stuck`, `type_value`, `may_be_constant`, `applied_constant`, `constant_type`,
+// `applied_type_key`, `member_instance`.
 //
 // The first segment is a name that is not a local: its meaning is `lookup`'s, or the start of the
 // full path of a module the module imports.  Each further
@@ -29,6 +30,7 @@ import sema.queries.const_value.ConstValue
 import sema.queries.host.Host
 import sema.queries.item_head.ItemHead
 import sema.queries.key.DeclKey
+import sema.queries.key.Item
 import sema.queries.lookup.Lookup
 import sema.queries.lookup.Meaning
 import sema.queries.lookup.Named
@@ -42,6 +44,9 @@ import sema.resolve.lookup.is_module
 import sema.resolve.visible.UseSite
 import sema.resolve.visible.visible
 import types.key.ERROR
+import types.key.InstanceId
+import types.key.InstanceKey
+import types.key.NominalKey
 import types.key.TYPE
 import types.key.TypeId
 
@@ -127,8 +132,12 @@ pub fn follow(
         reached = match reached {
             .Meaning(.Module(module)) => in_module(db, from, module, *name, at)?,
             .Meaning(.Decl(decl)) => of_decl(db, decl, *name, at)?,
-            .Member(_, found) => match found.found {
-                .Assoc(decl) | .Method(decl) => of_decl(db, decl, *name, at)?,
+            .Member(on, found) => match found.found {
+                .Assoc(decl) => match applied_constant(db, on, decl)? {
+                    Some(item) => of_item(db, item, *name, at)?,
+                    None => of_decl(db, decl, *name, at)?,
+                },
+                .Method(decl) => of_decl(db, decl, *name, at)?,
                 _ => .Stuck(at, .NotANamespace),
             },
             .Type(ty) => of_type(db, ty, *name, at)?,
@@ -160,8 +169,36 @@ fn of_decl(db: &Db(Host), decl: DeclId, name: Sym, at: u32) Stop!Reached {
     if db.host().symbols.text(name) == "Error" {
         if fn_error_type(db, decl)? is Some(err) { return Ok(.Type(err)) }
     }
-    let Some(ty) = type_value(db, decl)? else { return Ok(.Stuck(at, .NotANamespace)) }
-    of_type(db, ty, name, at)
+    if not may_be_constant(db, decl)? { return Ok(.Stuck(at, .NotANamespace)) }
+    of_item(db, .Decl(decl), name, at)
+}
+
+// The member `name` of the type that the constant `item` holds.
+fn of_item(db: &Db(Host), item: Item, name: Sym, at: u32) Stop!Reached {
+    match constant_type(db, item)? {
+        Some(ty) => of_type(db, ty, name, at),
+        None => Ok(.Stuck(at, .NotANamespace)),
+    }
+}
+
+/// The associated constant `decl` of `on` as an item of its own, when `on` is a type made for arguments:
+/// the constant is written with them (`Self`, a type parameter), so each such type has its own.
+pub fn applied_constant(db: &Db(Host), on: TypeId, decl: DeclId) Stop!?Item {
+    let owner = applied_type_key(db, on) ?? return Ok(None)
+    if db.host().decls.parent(decl) != Some(owner.decl) { return Ok(None) }
+    Ok(Some(.Instance(member_instance(db, decl, owner)?)))
+}
+
+/// What `ty` is made of, when it is a type made for arguments.
+pub fn applied_type_key(db: &Db(Host), ty: TypeId) ?NominalKey {
+    let .Nominal(nominal) = db.host().pool.type_key(ty) else { return None }
+    if nominal.args.len > 0 { Some(nominal) } else { None }
+}
+
+/// The instance of `decl`, a member of the type `owner`, for the arguments that `owner` was made for.
+pub fn member_instance(db: &Db(Host), decl: DeclId, owner: NominalKey) Stop!InstanceId {
+    let host = db.host()
+    host.pool.intern_instance(host.decls, InstanceKey { template: decl, args: owner.args })
 }
 
 // The error type `E` of a function `decl` returning `!T` or `E!T` (`f.Error`, spec 5.1).
@@ -185,8 +222,15 @@ fn of_type(db: &Db(Host), ty: TypeId, name: Sym, at: u32) Stop!Reached {
 /// head says what it is: a function is asked nothing).
 pub fn type_value(db: &Db(Host), decl: DeclId) Stop!?TypeId {
     if not may_be_constant(db, decl)? { return Ok(None) }
-    let constant = db.get(ConstValue, ConstKey.value_of(.Decl(decl)))?
-    if constant.value is None and constant.ty == TYPE { return Ok(Some(ERROR)) }
+    constant_type(db, .Decl(decl))
+}
+
+/// The type that the constant `item` holds; `None` when its value is none.
+pub fn constant_type(db: &Db(Host), item: Item) Stop!?TypeId {
+    let constant = db.get(ConstValue, ConstKey.value_of(item))?
+    // An instance whose evaluation failed reported why: what follows it is not reported again.
+    let failed = constant.ty == TYPE or (item is .Instance(_) and constant.ty == ERROR)
+    if constant.value is None and failed { return Ok(Some(ERROR)) }
     let Some(value) = constant.value else { return Ok(None) }
     Ok(
         match db.host().pool.value_key(value) {

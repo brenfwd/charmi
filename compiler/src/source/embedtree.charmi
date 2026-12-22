@@ -8,15 +8,22 @@
 // named by the file that holds it and the number of its builtin token (a directory has options, so
 // its path alone is no key).  The table is part of what `fingerprint` hashes, so a file added to,
 // removed from or edited in the directory invalidates exactly what embedded it.
+//
+// A call with a build step (`source.embedstep`) may name a directory that is not there yet: its tree
+// is read again when the driver has run the step (`settle_step`).
 
 import base.hash.Fingerprint
 import base.hash.Hasher
 import base.stop.Stop
 import source.embedpath.inside_package
+import source.embedpath.is_below
 import source.embedpath.is_relative
 import source.embedpath.lists_below
 import source.embedpath.package_dir
 import source.embedpath.target
+import source.embedstep.StepFault
+import source.embedstep.StepSpec
+import source.embedstep.StepView
 import source.embedwalk.Spec
 import source.embedwalk.TreeError
 import source.embedwalk.Walked
@@ -47,6 +54,9 @@ pub const Refusal = struct {
     pub home: []u8,
     /// The number of the token to point at.
     pub blame: u32,
+    /// The note and the help of `TreeError.StepFailed`, whose message is `detail` (empty: none).
+    pub note: []u8,
+    pub help: []u8,
 }
 
 /// What a call names.
@@ -63,12 +73,17 @@ const PATH_AFTER_CALL: u32 = 2
 const Tree = linear struct {
     owner: List(u8),
     call: u32,
+    literal: List(u8),
     target: List(u8),
     home: List(u8),
     spec: Spec,
+    step: StepSpec,
     blob: List(u8),
     failure: ?TreeError,
     detail: List(u8),
+    // The note and the help of a step that failed.
+    note: List(u8),
+    help: List(u8),
     blame: u32,
     // False when the options or the path already failed: nothing to read again.
     walks: bool,
@@ -84,6 +99,7 @@ const Tree = linear struct {
             },
         )
         hasher.update_bytes(self.detail.as_slice())
+        hasher.update_bytes(self.note.as_slice())
         hasher.update_key(&content_key(self.blob.as_slice()))
         hasher.finish()
     }
@@ -98,6 +114,29 @@ const Tree = linear struct {
         Ok(not before.eql(&self.print()))
     }
 
+    // Whether a build step makes the directory and has not yet: its path has no links to resolve.
+    fn is_unmade(self: &Tree, loader: dyn &Loader) bool {
+        let target = self.target.as_slice()
+        self.step.is_written() and
+            is_relative(self.literal.as_slice()) and
+            is_below(self.home.as_slice(), target) and
+            not loader.exists(target)
+    }
+
+    // Reads what the path names now, when it is inside the package.
+    fn read(self: &mut Tree, alloc: Allocator, loader: dyn &Loader) Stop!void {
+        self.walks = false
+        let blame = self.call + PATH_AFTER_CALL
+        if self.is_unmade(loader) { return Ok(self.fail(.Missing, "", blame)?) }
+        if not is_relative(self.literal.as_slice()) or
+            not inside_package(alloc, loader, self.home.as_slice(), self.target.as_slice())? {
+            return Ok(self.fail(.Escapes, "", blame)?)
+        }
+        self.walks = true
+        _ = self.read_again(alloc, loader)?
+        Ok()
+    }
+
     // Records why the call has no table.
     fn fail(self: &mut Tree, why: TreeError, detail: []u8, blame: u32) AllocError!void {
         self.failure = Some(why)
@@ -110,21 +149,29 @@ const Tree = linear struct {
         let Tree {
             owner,
             call: _,
+            literal,
             target,
             home,
             spec,
+            step,
             blob,
             failure: _,
             detail,
+            note,
+            help,
             blame: _,
             walks: _,
         } = self
         owner.deinit()
+        literal.deinit()
         target.deinit()
         home.deinit()
         spec.deinit()
+        step.deinit()
         blob.deinit()
         detail.deinit()
+        note.deinit()
+        help.deinit()
     }
 
     // Keeps a walk's table and trouble in place of the old ones.
@@ -149,7 +196,7 @@ pub const Trees = linear struct {
     }
 
     /// Reads what `@embed_dir(literal, ..)` at `call` names, unless it is there; `spec` is what its
-    /// options select, or `problem` what is wrong with them.  An empty or absolute `literal` names
+    /// options select and `step` how it is made, or `problem` what is wrong with them.  An empty or absolute `literal` names
     /// nothing and is kept as one that leaves the package (the checker words it).
     pub fn put(
         self: &mut Trees,
@@ -157,42 +204,46 @@ pub const Trees = linear struct {
         call: TreeCall,
         literal: []u8,
         spec: Spec,
+        step: StepSpec,
         problem: ?Problem,
     ) Stop!void {
         if self.index_of(call) is Some(_) {
             spec.deinit()
+            step.deinit()
             return Ok()
         }
         let alloc = self.alloc
         errdefer spec.deinit()
+        errdefer step.deinit()
         let path = target(alloc, call.from, literal)?
         errdefer path.deinit()
         let home = package_dir(alloc, loader, call.from)?
         errdefer home.deinit()
-        var owner = List(u8).init(alloc)
+        let owner = List(u8).from_slice(alloc, call.from)?
         errdefer owner.deinit()
-        owner.extend_from_slice(call.from)?
+        let written = List(u8).from_slice(alloc, literal)?
+        errdefer written.deinit()
         var tree = Tree {
             owner,
             call: call.token,
+            literal: written,
             target: path,
             home,
             spec,
+            step,
             blob: List(u8).init(alloc),
             failure: None,
             detail: List(u8).init(alloc),
+            note: List(u8).init(alloc),
+            help: List(u8).init(alloc),
             blame: call.token + PATH_AFTER_CALL,
             walks: false,
         }
         errdefer tree.free()
         if problem is Some(found) {
             tree.fail(found.why, found.detail, found.blame)?
-        } else if is_relative(literal) and
-            inside_package(alloc, loader, tree.home.as_slice(), tree.target.as_slice())? {
-            tree.walks = true
-            _ = tree.read_again(alloc, loader)?
         } else {
-            tree.fail(.Escapes, "", tree.blame)?
+            tree.read(alloc, loader)?
         }
         if self.entries.try_push(tree) is Err((_, back)) {
             back.free()
@@ -214,6 +265,37 @@ pub const Trees = linear struct {
         Ok(changed)
     }
 
+    /// The build step of the `i`-th directory; `None` when its call writes none, or a path or an option
+    /// that names nothing.
+    pub fn step(self: &Trees, i: usize) ?StepView {
+        let tree = self.entries.get(i)?
+        let ready = tree.failure is None or tree.failure == Some(TreeError.Missing) or tree.walks
+        if not tree.step.is_written() or not ready { return None }
+        Some(StepView {
+            spec: &tree.step,
+            literal: tree.literal.as_slice(),
+            from: tree.owner.as_slice(),
+            target: tree.target.as_slice(),
+            home: tree.home.as_slice(),
+        })
+    }
+
+    /// Notes how the build step of the `i`-th directory ended: `fault`, or the directory is read again.
+    pub fn settle_step(
+        self: &mut Trees,
+        i: usize,
+        loader: dyn &Loader,
+        fault: ?StepFault,
+    ) Stop!void {
+        let alloc = self.alloc
+        let Some(tree) = self.entries.get_mut(i) else { return Ok() }
+        let Some(found) = fault else { return tree.read(alloc, loader) }
+        tree.fail(.StepFailed, found.message, tree.call + PATH_AFTER_CALL)?
+        tree.note.extend_from_slice(found.note)?
+        tree.help.extend_from_slice(found.help)?
+        Ok()
+    }
+
     /// The table of the call `call`; `None` when no call at that token was met.
     pub fn get(self: &Trees, call: TreeCall) ?Table {
         let tree = self.entries.get(self.index_of(call)?)?
@@ -223,6 +305,8 @@ pub const Trees = linear struct {
             detail: tree.detail.as_slice(),
             home: tree.home.as_slice(),
             blame: tree.blame,
+            note: tree.note.as_slice(),
+            help: tree.help.as_slice(),
         }))
     }
 

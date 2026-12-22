@@ -79,6 +79,7 @@ long-lived session a file's tree and index are kept by content key.  `index/` re
 | `Function` summaries | the entry holds an empty summary and no diagnostics: store the borrow summary and the diagnostics of a function with errors once `driver/build` schedules summaries bottom-up | `driver/build` |
 | `Shard` frames | the entry holds the object only: add LLVM's frame sizes when the stack-bound check reads them; several shards when `driver/build` assigns them | `driver/build` |
 | test verdicts | `TestVerdict` has its byte form (lane 1) and no producer: needs the test runner | `driver/test` |
+| build steps | `Step` has no producer that `--explain-cache` prints: `driver.build.steps` stores a step's key and prints `Building ..` when it runs one | `driver/build` |
 | input log | the `Build` key hashes the files the session loaded; reads after the load (`@embed_file`, build steps, header probes) join it when `sema` and `driver/build` read through `source.inputlog` | `driver/build` |
 | edit-suite budgets | the budgets in Acceptance, measured on the compiler's own sources | cache lane 4 |
 

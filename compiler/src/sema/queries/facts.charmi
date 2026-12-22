@@ -25,6 +25,7 @@ import sema.queries.key.TypeKey as QueryType
 import sema.queries.signature.Signature
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
+import std.collections.Set
 import types.facts.Case
 import types.facts.Marks
 import types.facts.Shape
@@ -59,16 +60,17 @@ pub fn ensure_check_facts(db: &Db(Host), table: &mut Table, ty: TypeId, temp: Al
 }
 
 /// `ensure_facts` for compile-time evaluation inside checks: types whose shapes are not answered
-/// yet are left out (`Reading.Answered`) to avoid closing a cycle through a running check.
+/// yet are left out (`Reading.Answered`) to avoid closing a cycle through a running check, and added to
+/// `left_out`.
 pub fn ensure_answered_facts(
     db: &Db(Host),
     table: &mut Table,
     ty: TypeId,
     pending: &mut List(TypeId),
+    left_out: &mut Set(TypeId),
     temp: Allocator,
 ) Stop!void {
-    _ = facts_of_with(db, table, ty, pending, temp, .Answered)?
-    Ok()
+    facts_of_with(db, table, ty, pending, left_out, temp, .Answered)
 }
 
 // `facts_of` without what it leaves out: the body of the `ensure_*` functions.
@@ -113,27 +115,29 @@ fn facts_of(
 ) Stop!bool {
     if table.has(ty) { return Ok(false) }
     defer var pending = List(TypeId).init(temp)
-    facts_of_with(db, table, ty, &mut pending, temp, reading)
+    defer var left_out = Set(TypeId).init(temp)
+    facts_of_with(db, table, ty, &mut pending, &mut left_out, temp, reading)?
+    Ok(left_out.len() > 0)
 }
 
-// `facts_of` reusing `pending` as its work list.
+// `facts_of` reusing `pending` as its work list; the types it leaves out go to `left_out`.
 fn facts_of_with(
     db: &Db(Host),
     table: &mut Table,
     ty: TypeId,
     pending: &mut List(TypeId),
+    left_out: &mut Set(TypeId),
     temp: Allocator,
     reading: Reading,
-) Stop!bool {
-    if table.has(ty) { return Ok(false) }
-    var left_out = false
+) Stop!void {
+    if table.has(ty) { return Ok() }
     pending.clear()
     pending.push(ty)?
     while pending.pop() is Some(next) {
         match db.host().pool.type_key(next) {
             .Nominal(nominal) => {
                 if visit_nominal(db, table, next, &nominal, pending, temp, reading)? {
-                    left_out = true
+                    _ = left_out.insert(next)?
                 }
             },
             key => {
@@ -145,7 +149,7 @@ fn facts_of_with(
             },
         }
     }
-    Ok(left_out)
+    Ok()
 }
 
 // Defines `next` in `table` and queues its nested types; returns `true` when `reading` left it out.
@@ -371,14 +375,12 @@ fn cover(
     let pool = db.host().pool
     let (types, values) = (pool.type_count(), pool.value_count())
     defer var pending = List(TypeId).init(temp)
-    var first_left_out: ?usize = None
+    defer var left_out = Set(TypeId).init(temp)
     for at in covered.types..types {
         let ty = TypeId.try_from(at.truncate(u32))
             ?? return Err(db.ctx().bug("facts: a type id out of range"))
         if table.has(ty) or is_unwritten(db, ty) { continue }
-        if facts_of_with(db, table, ty, &mut pending, temp, reading)? and first_left_out is None {
-            first_left_out = Some(at)
-        }
+        facts_of_with(db, table, ty, &mut pending, &mut left_out, temp, reading)?
     }
     for at in covered.values..values {
         let value = ValueId.try_from(at.truncate(u32))
@@ -386,11 +388,14 @@ fn cover(
         let .Fn(made) = pool.value_key(value) else { continue }
         let .Decl(decl) = made.target else { continue }
         // A constant or a test is named by a function value too, which has no signature.
-        let kind = db.host().decl_map.kind(decl)
+        let kind = db.host().decl_kind(decl)
         if kind != Some(.Fn) and kind != Some(.ExternFn) { continue }
         if db.get(Signature, DeclKey.from(decl))?.is_extern { table.mark_extern(decl)? }
     }
-    Ok(Covered { types: first_left_out ?? types, values })
+    // A type left out may have been interned before the one that holds it.
+    var next = types
+    for ty in &left_out { next = next.min(ty.raw() as usize) }
+    Ok(Covered { types: next, values })
 }
 
 /// Extends `table` to the types and values the pool gained beyond `covered` (a body checked since

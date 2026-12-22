@@ -1,7 +1,7 @@
 // sema.tyexpr.names: names and dotted paths in a type position.
 //
 // Exports, each imported by name (`import sema.tyexpr.names.name_type`): `name_type`,
-// `field_type`, `primitive`, `path_names`, `PathForm`.
+// `field_type`, `primitive`, `callee_path`, `CalleePath`.
 //
 // A name, in order: a local of the item (`Site.uses`: a compile-time parameter, else N0005), a
 // compile-time parameter of a declaration's head (`Site.generics`: `Generic`), `Self`, a
@@ -11,8 +11,8 @@
 // nothing is reported by `sema.resolve.report`, with its help.
 
 import base.decl.DeclId
-import base.decl.Segment
 import base.stop.Stop
+import base.sym.SELF_TYPE
 import base.sym.Sym
 import diag.codes.Code
 import diag.diagnostic.formatted_message
@@ -30,13 +30,18 @@ import sema.queries.lookup.Named
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
 import sema.resolve.path.Reached
+import sema.resolve.path.applied_type_key
 import sema.resolve.path.follow
+import sema.resolve.path.member_instance
 import sema.resolve.path.path
 import sema.resolve.visible.UseSite
 import sema.tyexpr.captures.capture_argument
 import sema.tyexpr.captures.captures_present
+import sema.tyexpr.declared.block_type
 import sema.tyexpr.declared.declared_type
 import sema.tyexpr.declared.entry_decl
+import sema.tyexpr.declared.local_const_decl
+import sema.tyexpr.declared.own_index
 import sema.tyexpr.declared.written_type
 import sema.tyexpr.site.Deep
 import sema.tyexpr.site.Out
@@ -62,7 +67,6 @@ import types.key.I64
 import types.key.I8
 import types.key.ISIZE
 import types.key.InstanceId
-import types.key.InstanceKey as PoolInstanceKey
 import types.key.IntValue
 import types.key.NEVER
 import types.key.ParamKey
@@ -115,8 +119,16 @@ pub fn name_type(w: &Walk, out: &mut Out, node: Node) Deep!Typed {
     for generic in w.site.generics { if generic == name { return Ok(.Generic) } }
     if text == "Self" { return self_type(w, out, node) }
     if primitive(text) is Some(ty) { return Ok(.Known(ty)) }
-    let meaning = *w.db.get(Lookup, Named { scope: w.site.module, name })?
+    let meaning = *w.db.get(Lookup, Named { scope: module_at(w, node), name })?
     meaning_type(w, out, node, name, &meaning, text)
+}
+
+/// The module that the name at `node` is looked up in.
+pub fn module_at(w: &Walk, node: Node) DeclId {
+    if w.site.modules.len > 0 and w.syn().offset_in_item(node) is Some(offset) {
+        for each in w.site.modules { if each.at == offset { return each.module } }
+    }
+    w.site.module
 }
 
 // The local the name at `node` is bound to, when the site knows the item's locals.
@@ -188,7 +200,7 @@ fn decl_type(
 }
 
 fn is_failed_const(db: &Db(Host), decl: DeclId) Stop!bool {
-    let kind = db.host().decl_map.kind(decl)
+    let kind = db.host().decl_kind(decl)
     if kind != Some(.Const) and kind != Some(.LocalConst) { return Ok(false) }
     let constant = db.get(ConstValue, ConstKey.value_of(.Decl(decl)))?
     Ok(constant.value is None and constant.ty == ERROR)
@@ -221,12 +233,9 @@ fn assoc_member_type(
 // `on_ty` is no instance or the constant holds no type.
 fn instance_assoc_type(w: &Walk, on_ty: TypeId, decl: DeclId) Stop!?TypeId {
     let host = w.db.host()
-    let .Nominal(nom) = host.pool.type_key(on_ty) else { return Ok(None) }
-    if nom.args.len == 0 or written_type(w.db, decl)? is Some(_) { return Ok(None) }
-    let id = host.pool.intern_instance(host.decls, PoolInstanceKey {
-        template: decl,
-        args: nom.args
-    })?
+    let owner = applied_type_key(w.db, on_ty) ?? return Ok(None)
+    if written_type(w.db, decl)? is Some(_) { return Ok(None) }
+    let id = member_instance(w.db, decl, owner)?
     let constant = w.db.get(ConstValue, ConstKey.value_of(.Instance(id)))?
     if constant.value is Some(value) and host.pool.value_key(value) is .Type(ty) {
         return Ok(Some(ty))
@@ -235,28 +244,6 @@ fn instance_assoc_type(w: &Walk, on_ty: TypeId, decl: DeclId) Stop!?TypeId {
         return Ok(Some(ERROR))
     }
     Ok(None)
-}
-
-// `follow` over `names` from `first`, where an associated constant of a generic instance met before
-// the last name is evaluated in that instance and the path goes on from the type it holds
-// (`SV.Binding.Def.Roles`, `Def` a member of `Binding(Def(u8))`).
-fn follow_instances(
-    w: &Walk,
-    site: &UseSite,
-    start: Reached,
-    names: []Sym,
-    first: usize,
-) Deep!Reached {
-    var reached = start
-    for at in first..names.len {
-        let Some(upto) = names.slice(0, at + 1) else { break }
-        reached = follow(w.db, site, reached, upto, at)?
-        if at + 1 == names.len { break }
-        if reached is .Member(on_ty, found) and found.found is .Assoc(decl) {
-            if instance_assoc_type(w, on_ty, decl)? is Some(ty) { reached = .Type(ty) }
-        }
-    }
-    Ok(reached)
 }
 
 fn is_abstract_assoc_type(db: &Db(Host), decl: DeclId) Stop!bool {
@@ -328,41 +315,41 @@ fn builtin_type(
 
 /// The type a dotted path (`a.b.C`, `Shape.Inner`, `T.Elem`) stands for.
 pub fn field_type(w: &Walk, out: &mut Out, node: Node) Deep!Typed {
-    let alloc = w.db.ctx().alloc()
-    var names = List(Sym).init(alloc)
-    defer names.deinit()
-    var nodes = List(Node).init(alloc)
-    defer nodes.deinit()
-    match path_names(w, node, &mut names, &mut nodes)? {
+    defer let written = WrittenPath.read(w, node)?
+    match written.form {
         .Named => {},
         .Computed => return w.evaluated(out, node),
         .Broken => return Ok(.Known(ERROR)),
     }
-    let head = *(nodes.as_slice().get(0) ?? return Ok(.Known(ERROR)))
+    let head = written.head() ?? return Ok(.Known(ERROR))
     // `f.ty`, `f` a local of the body: the body's checker evaluates it (a field of a value).
-    if w.leaves is Some(_) and is_value_local(w, out, head) { return w.evaluated(out, node) }
-    path_type(w, out, node, names.as_slice(), nodes.as_slice(), head)
+    if w.leaves is Some(_) and is_value_local(w, out, head)? { return w.evaluated(out, node) }
+    path_type(w, out, node, written.names.as_slice(), written.nodes.as_slice(), head)
 }
 
 // Whether the name at `node` is a local of the body that stands for no type (not a type-valued
 // compile-time parameter of the instance, not a block constant bound to a type).
-fn is_value_local(w: &Walk, out: &mut Out, node: Node) bool {
-    let Some(id) = bound_local(w, out, node) else { return false }
-    let Some(uses) = w.site.uses else { return false }
+fn is_value_local(w: &Walk, out: &mut Out, node: Node) Stop!bool {
+    let Some(id) = bound_local(w, out, node) else { return Ok(false) }
+    let Some(uses) = w.site.uses else { return Ok(false) }
     for fixed in w.site.fixed {
-        if fixed.local == id { return not (w.db.host().pool.value_key(fixed.value) is .Type(_)) }
+        if fixed.local == id {
+            return Ok(not (w.db.host().pool.value_key(fixed.value) is .Type(_)))
+        }
     }
     let local = uses.local(id)
-    if local.kind != LocalKind.ComptimeParam { return true }
-    let .Instance(instance) = w.site.env else { return false }
-    let index = enclosing_count(w, uses.locals, local) + position(uses.locals, local, true)
+    // A signature knows no `fixed`: whether a block's constant is a type is found by reading it as one.
+    if local.kind == LocalKind.LocalConst and w.leaves is None { return Ok(false) }
+    if local.kind != LocalKind.ComptimeParam { return Ok(true) }
+    let .Instance(instance) = w.site.env else { return Ok(false) }
+    let index = argument_index(w, uses.locals, local, instance)?
     let key = w.db.host().pool.instance_key(instance)
-    let Some(value) = key.args.get(index) else { return true }
-    not (w.db.host().pool.value_key(*value) is .Type(_))
+    let Some(value) = key.args.get(index) else { return Ok(true) }
+    Ok(not (w.db.host().pool.value_key(*value) is .Type(_)))
 }
 
 /// How a dotted expression (`a.b.C`) reads as a path.
-pub const PathForm = enum {
+const PathForm = enum {
     /// A path from a name: its names and nodes were collected.
     Named,
     /// The path starts at an expression other than a name (`f().T`).
@@ -371,14 +358,38 @@ pub const PathForm = enum {
     Broken,
 }
 
-/// Collects the names of the dotted path at `node` into `names`, first to last, and the nodes
-/// they are written at into `nodes` (the head name first, `node` last).
-pub fn path_names(
-    w: &Walk,
-    node: Node,
-    names: &mut List(Sym),
-    nodes: &mut List(Node),
-) Stop!PathForm {
+// A dotted path as it is written.
+const WrittenPath = linear struct {
+    form: PathForm,
+    /// The names of the path, first to last.
+    names: List(Sym),
+    /// The nodes they are written at: the head name first, the whole path last.
+    nodes: List(Node),
+
+    /// The path at `node`.
+    fn read(w: &Walk, node: Node) Stop!WrittenPath {
+        let alloc = w.db.ctx().alloc()
+        var names = List(Sym).init(alloc)
+        errdefer names.deinit()
+        var nodes = List(Node).init(alloc)
+        errdefer nodes.deinit()
+        let form = path_names(w, node, &mut names, &mut nodes)?
+        Ok(WrittenPath { form, names, nodes })
+    }
+
+    fn deinit(self: WrittenPath) void {
+        let WrittenPath { form: _, names, nodes } = self
+        names.deinit()
+        nodes.deinit()
+    }
+
+    /// The node of the first name.
+    fn head(self: &WrittenPath) ?Node { Some(*self.nodes.as_slice().get(0)?) }
+}
+
+// Collects the names of the dotted path at `node` into `names`, first to last, and the nodes
+// they are written at into `nodes` (the head name first, `node` last).
+fn path_names(w: &Walk, node: Node, names: &mut List(Sym), nodes: &mut List(Node)) Stop!PathForm {
     let syn = w.syn()
     let symbols = w.db.host().symbols
     var at = node
@@ -466,12 +477,12 @@ fn path_type(
     nodes: []Node,
     head: Node,
 ) Deep!Typed {
-    let site = UseSite { module: w.site.module, test: false }
+    let site = UseSite { module: module_at(w, head), test: false }
     let reached = match head_type(w, out, head)? {
         Some(.Known(ty)) => {
             if ty == ERROR { return Ok(.Known(ERROR)) }
             if call_result(w, ty, names)? is Some(result) { return Ok(.Known(result)) }
-            let reached = follow_instances(w, &site, .Type(ty), names, 1)?
+            let reached = follow(w.db, &site, .Type(ty), names, 1)?
             // `T.child`, a reflection member (3.2) when the type has no associated item of that name.
             if reached is .Stuck(_, _) and child_chain(w, ty, names) is Some(child) {
                 return Ok(.Known(child))
@@ -481,22 +492,53 @@ fn path_type(
             reached
         },
         Some(.Generic) => return Ok(.Generic),
-        None => {
-            // A head no scope names is a module path (`std.units.Meters`), which `path` follows.
-            let Some(head_name) = names.slice(0, 1) else { return Ok(.Known(ERROR)) }
-            let head_reached = path(w.db, &site, head_name)?
-            if head_reached is .Stuck(_, _) {
-                path(w.db, &site, names)?
-            } else {
-                follow_instances(w, &site, head_reached, names, 1)?
-            }
-        },
+        None => module_path(w, &site, names)?,
     }
     // `A.Index` of an array or vector type: the indices proven in range (3.6, 5.3).
     if reached is .Stuck(at, .NoMember(on)) and at as usize + 1 == names.len {
         if index_type(w, on, names)? is Some(index) { return Ok(.Known(index)) }
     }
     reached_type(w, out, node, names, nodes, &reached)
+}
+
+/// Where the callee of a call in a type leads.
+pub const CalleePath = enum {
+    To(Reached),
+    /// It is no path, or its head is a local that holds a value: the call is an expression to evaluate.
+    Computed,
+    /// Its head is a generic of the definition checked: every instance has its own.
+    Generic,
+    /// Its head was wrong (reported).
+    Failed,
+}
+
+/// Where `callee`, the callee of a call in a type, leads.
+pub fn callee_path(w: &Walk, out: &mut Out, callee: Node) Deep!CalleePath {
+    defer let written = WrittenPath.read(w, callee)?
+    if written.form != .Named { return Ok(.Computed) }
+    let names = written.names.as_slice()
+    let head = written.head() ?? return Ok(.Failed)
+    let site = UseSite { module: module_at(w, head), test: false }
+    // A name alone is no path: a function, or a compile-time value that the call evaluates.
+    if names.len == 1 { return Ok(.To(path(w.db, &site, names)?)) }
+    if is_value_local(w, out, head)? { return Ok(.Computed) }
+    match head_type(w, out, head)? {
+        Some(.Known(ty)) => {
+            if ty == ERROR { return Ok(.Failed) }
+            Ok(.To(follow(w.db, &site, .Type(ty), names, 1)?))
+        },
+        Some(.Generic) => Ok(.Generic),
+        None => Ok(.To(module_path(w, &site, names)?)),
+    }
+}
+
+// What a path reaches whose head no scope of the item names: an item of the module, or a module path
+// (`std.units.Meters`), which `path` follows.
+fn module_path(w: &Walk, site: &UseSite, names: []Sym) Deep!Reached {
+    let Some(head) = names.slice(0, 1) else { return Ok(path(w.db, site, names)?) }
+    let reached = path(w.db, site, head)?
+    if reached is .Stuck(_, _) { return Ok(path(w.db, site, names)?) }
+    Ok(follow(w.db, site, reached, names, 1)?)
 }
 
 // Whether `ty` is a type parameter of a definition check with no interface bound: its members are
@@ -572,6 +614,11 @@ fn local_type(w: &Walk, out: &mut Out, node: Node, id: LocalId) Deep!Typed {
         if fixed.local == id { return value_type(w, out, node, fixed.value) }
     }
     let local = uses.local(id)
+    // A signature's definition reads the compile-time parameters around it, and the locals the type
+    // body it is in closes over, as generics.
+    if w.site.env is .Decl(_) {
+        for generic in w.site.generics { if generic == local.name { return Ok(.Generic) } }
+    }
     if local.kind != LocalKind.ComptimeParam and w.site.env is .Instance(instance) {
         // A capture of the type body the member is written in: the type's argument.
         let key = w.db.host().pool.instance_key(instance)
@@ -600,23 +647,32 @@ fn local_type(w: &Walk, out: &mut Out, node: Node, id: LocalId) Deep!Typed {
     }
 }
 
-// The type a `const` written in a block of an enclosing function stands for: the declaration of
-// that name among the constants of the functions around the one the type is written in.
+// The type a `const` written in a block of an enclosing function stands for: the declaration the
+// index made of it; in an instance, the type made for the instance's arguments (`block_type`).
 fn local_const_type(w: &Walk, out: &mut Out, node: Node, local: &Local) Deep!Typed {
-    let host = w.db.host()
-    let here = match w.site.env {
+    let declared = match own_index(w)? {
+        Some((home, _)) => local_const_decl(w.db, home, w.site.syntax.item, local.node)?,
+        None => None,
+    }
+    let Some(decl) = declared else {
+        not_a_type_value(w, out, node)
+        return Ok(.Known(ERROR))
+    }
+    // In a member of the type the constant holds, its name means `Self` (a generic in the
+    // definition check of a member of a type made per instance).
+    let member = match w.site.env {
         .Decl(decl) => decl,
-        .Instance(instance) => host.pool.instance_key(instance).template,
+        .Instance(instance) => w.db.host().pool.instance_key(instance).template,
     }
-    var scope = host.decls.parent(here)
-    while scope is Some(up) {
-        let child = host.decls.intern(host.symbols, Some(up), Segment.item(local.name))?
-        if host.decl_map.kind(child) == Some(.LocalConst) and
-            declared_type(w.db, child)? is Some(ty) {
-            return Ok(.Known(ty))
-        }
-        scope = host.decls.parent(up)
+    if w.db.host().decls.parent(member) == Some(decl) {
+        if w.site.self_type is Some(ty) { return Ok(.Known(ty)) }
+        for generic in w.site.generics { if generic == SELF_TYPE { return Ok(.Generic) } }
     }
+    if w.site.env is .Instance(instance) {
+        let key = w.db.host().pool.instance_key(instance)
+        if block_type(w.db, decl, key.template, key.args)? is Some(ty) { return Ok(.Known(ty)) }
+    }
+    if declared_type(w.db, decl)? is Some(ty) { return Ok(.Known(ty)) }
     not_a_type_value(w, out, node)
     Ok(.Known(ERROR))
 }
@@ -633,21 +689,31 @@ fn argument_type(
     instance: InstanceId,
 ) Deep!Typed {
     let key = w.db.host().pool.instance_key(instance)
-    let enclosing = enclosing_count(w, locals, local)
-    // A member's own parameters come after the captures of the type body it is written in.
-    let captures = if enclosing > 0 {
-        captures_present(w.db, key.template, key.args, enclosing)?
-    } else {
-        0
-    }
-    let index = enclosing + captures + position(locals, local, true)
-    let Some(value) = key.args.get(index) else {
+    let Some(value) = key.args.get(argument_index(w, locals, local, instance)?) else {
         if w.leaves is Some(_) { return w.evaluated(out, node) }
         return Err(
             .Stop(w.db.ctx().bug("sema.tyexpr: an instance without an argument for its parameter")),
         )
     }
     value_type(w, out, node, *value)
+}
+
+// The place of the argument for the compile-time parameter `local` among those of `instance`.
+fn argument_index(w: &Walk, locals: []Local, local: &Local, instance: InstanceId) Stop!usize {
+    let host = w.db.host()
+    let key = host.pool.instance_key(instance)
+    let enclosing = enclosing_count(w, locals, local)?
+    let is_own = match host.index_entry(key.template) {
+        Some((_, entry)) => local.owner == Some(entry),
+        None => false,
+    }
+    // A member's own parameters come after the captures of the type body it is written in.
+    let captures = if is_own {
+        captures_present(w.db, key.template, key.args, enclosing)?
+    } else {
+        0
+    }
+    Ok(enclosing + captures + position(locals, local, true))
 }
 
 // The type the compile-time value `value` is, or N0005 when it is no type.
@@ -686,13 +752,13 @@ fn parameter_type(
 fn owner_decl(w: &Walk, local: &Local, fallback: DeclId) Deep!DeclId {
     let host = w.db.host()
     let Some(entry) = local.owner else { return Ok(fallback) }
-    let Some(index) = host.modules.index_of(w.site.module) else { return Ok(fallback) }
-    Ok(entry_decl(w.db, w.site.module, index, entry)?)
+    let Some((home, _)) = own_index(w)? else { return Ok(fallback) }
+    Ok(entry_decl(w.db, home, entry)?)
 }
 
 // How many compile-time parameters the functions that enclose the owner of `local` declare.
-fn enclosing_count(w: &Walk, locals: []Local, local: &Local) usize {
-    let Some(index) = w.db.host().modules.index_of(w.site.module) else { return 0 }
+fn enclosing_count(w: &Walk, locals: []Local, local: &Local) Stop!usize {
+    let Some((_, index)) = own_index(w)? else { return Ok(0) }
     var count: usize = 0
     var at = local.owner
     while at is Some(entry) {
@@ -703,7 +769,7 @@ fn enclosing_count(w: &Walk, locals: []Local, local: &Local) usize {
             if other.owner == Some(up) and other.kind == LocalKind.ComptimeParam { count += 1 }
         }
     }
-    count
+    Ok(count)
 }
 
 // The place of a parameter among its function's parameters (`comptime_only`: among its

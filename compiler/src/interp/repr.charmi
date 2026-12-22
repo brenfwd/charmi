@@ -1,6 +1,6 @@
 // interp.repr: how the interpreter holds a value of each type.
 //
-// Exports, each imported by name (`import interp.repr.Reprs`): `Reprs`, `Repr`, `Shape`, `Scalar`,
+// Exports, each imported by name (`import interp.repr.Reprs`): `Reprs`, `Repr`, `Shape`, `Offsets`, `Scalar`,
 // `ScalarKind`, `TagShape`, `Env`, `Nested`, `HANDLE_BYTES`, `case_numbers`, `case_number`, `case_of_number`,
 // `BYTE_BITS`, `WIDEST_BYTES`, `WIDEST_BITS`.
 //
@@ -92,6 +92,16 @@ pub const TagShape = struct {
     pub payload: u64,
 }
 
+/// Where the offsets of a type's fields are (`Reprs.offset`): a run of the evaluation's table, so that
+/// nothing the machine keeps borrows from a layout.
+pub const Offsets = struct {
+    first: u32,
+    pub len: u32,
+
+    /// No fields.
+    pub const NONE: Offsets = Offsets { first: 0, len: 0 }
+}
+
 /// What a value is made of.
 pub const Shape = enum {
     /// Nothing: no bytes.
@@ -103,7 +113,7 @@ pub const Shape = enum {
     /// A view: the data pointer at offset 0, the table's pointer last.
     View(DynMode),
     /// The offset of each field, as declared.
-    Fields([]u64),
+    Fields(Offsets),
     Array(Elements),
     Tagged(TagShape),
     /// `?T` of a type with a niche: the payload at offset 0; `None` is the niche's pattern.
@@ -205,14 +215,31 @@ pub const Nested = enum {
 /// The representations of the types of one evaluation.  Linear: freed with `deinit`.
 pub const Reprs = linear struct {
     known: Map(TypeId, Repr),
+    offsets: List(u64),
 
     /// No representation yet.
-    pub fn init(alloc: Allocator) Reprs { Reprs { known: Map(TypeId, Repr).init(alloc) } }
+    pub fn init(alloc: Allocator) Reprs {
+        Reprs { known: Map(TypeId, Repr).init(alloc), offsets: List(u64).init(alloc) }
+    }
 
     /// Frees the table.
     pub fn deinit(self: Reprs) void {
-        let Reprs { known } = self
+        let Reprs { known, offsets } = self
         known.deinit()
+        offsets.deinit()
+    }
+
+    /// The offset of the field `index` of `fields`.
+    pub fn offset(self: &Reprs, fields: Offsets, index: usize) ?u64 {
+        if index >= fields.len as usize { return None }
+        Some(*(self.offsets.get(fields.first as usize + index)?))
+    }
+
+    // Keeps `offsets`.
+    fn keep(self: &mut Reprs, offsets: []u64) AllocError!Offsets {
+        let first = self.offsets.len().truncate(u32)
+        for at in offsets { self.offsets.push(at)? }
+        Ok(Offsets { first, len: self.offsets.len().truncate(u32) - first })
     }
 
     /// How a value of `ty` is held.
@@ -356,8 +383,7 @@ pub const Reprs = linear struct {
         var private = false
         for part in parts { private = private or part.private }
         if not private { return self.from_target(ctx, env, ty, None) }
-        var offsets = List(u64).init(ctx.alloc())
-        errdefer offsets.deinit()
+        defer var offsets = List(u64).init(ctx.alloc())
         var end: u64 = 0
         var align: u32 = 1
         for part in parts {
@@ -367,8 +393,7 @@ pub const Reprs = linear struct {
             align = align.max(part.align)
         }
         let size = align_up(end, align)
-        // The offsets live as long as the job: a representation never leaves its evaluation.
-        let kept: []u64 = offsets.leak()
+        let kept = self.keep(offsets.as_slice())?
         Ok(Repr {
             size,
             align,
@@ -452,7 +477,7 @@ pub const Reprs = linear struct {
                 match key {
                     .Slice(_) => (Scalar.NONE, Shape.Slice),
                     .Dyn(view) => (Scalar.NONE, Shape.View(view.mode)),
-                    _ => (Scalar.NONE, Shape.Fields(fields.offsets)),
+                    _ => (Scalar.NONE, Shape.Fields(self.keep(fields.offsets)?)),
                 },
             ),
             .Array(elements) => Ok((Scalar.NONE, Shape.Array(elements))),

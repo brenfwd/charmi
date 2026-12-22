@@ -17,7 +17,6 @@
 
 import base.decl.DeclId
 import base.stop.Stop
-import base.sym.Sym
 import diag.codes.Code
 import diag.diagnostic.formatted_message
 import diag.diagnostic.message_of
@@ -30,11 +29,10 @@ import sema.queries.lookup.Named
 import sema.queries.pending.instantiation_too_deep
 import sema.queries.signature.Signature
 import sema.queries.type_of_decl.TypeOfDecl
-import sema.resolve.path.path
-import sema.resolve.visible.UseSite
 import sema.tyexpr.captures.enclosing_params
+import sema.tyexpr.names.callee_path
+import sema.tyexpr.names.module_at
 import sema.tyexpr.names.not_a_type_value
-import sema.tyexpr.names.path_names
 import sema.tyexpr.param_type.comptime_param_type
 import sema.tyexpr.site.Deep
 import sema.tyexpr.site.Out
@@ -88,8 +86,12 @@ pub fn call_type(w: &Walk, out: &mut Out, node: Node) Deep!Typed {
         if is_builtin and text == "Vector" { return vector(w, out, node, args.as_slice()) }
         if is_builtin and text == "Range" { return range(w, out, node, args.as_slice()) }
     }
-    let Some(template) = callee_decl(w, out, callee)? else { return w.evaluated(out, node) }
-    instance(w, out, node, template, args.as_slice())
+    match called_by(w, out, callee)? {
+        .Function(called) => instance(w, out, node, &called, args.as_slice()),
+        .Computed => w.evaluated(out, node),
+        .Generic => Ok(.Generic),
+        .Failed => Ok(.Known(ERROR)),
+    }
 }
 
 // Whether a name means the built-in constructor (no item or import of the module hides it).
@@ -97,26 +99,48 @@ fn is_builtin_name(w: &Walk, out: &mut Out, name: Node) Deep!bool {
     let syn = w.syn()
     let sym = w.db.host().symbols.intern(syn.token_text(syn.main_token(name)))?
     let meaning = w.db.get(Lookup, Named {
-        scope: w.site.module,
+        scope: module_at(w, name),
         name: sym,
     })?
     Ok(meaning is .Builtin(_))
 }
 
-// The function a callee names (`F`, `m.F`), when a name or a path names one.
-fn callee_decl(w: &Walk, out: &mut Out, callee: Node) Deep!?DeclId {
-    let alloc = w.db.ctx().alloc()
-    var names = List(Sym).init(alloc)
-    defer names.deinit()
-    var nodes = List(Node).init(alloc)
-    defer nodes.deinit()
-    if path_names(w, callee, &mut names, &mut nodes)? != .Named { return Ok(None) }
-    let site = UseSite { module: w.site.module, test: false }
+// A function that a call in a type names.
+const Callee = struct {
+    template: DeclId,
+    /// The arguments of the type the function is a member of, which its instances take first.
+    enclosing: []ValueId,
+}
+
+// What a call in a type calls.
+const Called = enum {
+    Function(Callee),
+    /// Not a function by its name: the call is an expression to evaluate.
+    Computed,
+    Generic,
+    Failed,
+}
+
+// What a callee (`F`, `m.F`, `Map(u8).Entry`) names.
+fn called_by(w: &Walk, out: &mut Out, callee: Node) Deep!Called {
+    let reached = match callee_path(w, out, callee)? {
+        .To(reached) => reached,
+        .Computed => return Ok(.Computed),
+        .Generic => return Ok(.Generic),
+        .Failed => return Ok(.Failed),
+    }
     Ok(
-        match path(w.db, &site, names.as_slice())? {
-            .Meaning(.Decl(decl)) => Some(decl),
-            .Member(_, found) => if found.found is .Method(decl) { Some(decl) } else { None },
-            .Meaning(_) | .Type(_) | .Stuck(_, _) => None,
+        match reached {
+            .Meaning(.Decl(decl)) => .Function(Callee { template: decl, enclosing: &[] }),
+            .Member(on, found) => match (found.found, w.db.host().pool.type_key(on)) {
+                (.Method(decl), .Nominal(owner)) => .Function(Callee {
+                    template: decl,
+                    enclosing: owner.args,
+                }),
+                (.Method(decl), _) => .Function(Callee { template: decl, enclosing: &[] }),
+                _ => .Computed,
+            },
+            .Meaning(_) | .Type(_) | .Stuck(_, _) => .Computed,
         },
     )
 }
@@ -338,21 +362,23 @@ fn not_constant(w: &Walk, out: &mut Out, node: Node) Deep!Length {
     Ok(.Failed)
 }
 
-// A call of the type function `template`: the instance's value.
-fn instance(w: &Walk, out: &mut Out, node: Node, template: DeclId, args: []Node) Deep!Typed {
+// A call of the type function `called`: the instance's value.
+fn instance(w: &Walk, out: &mut Out, node: Node, called: &Callee, args: []Node) Deep!Typed {
+    let template = called.template
     let sig = w.db.get(Signature, DeclKey.from(template))?
     if args.len > sig.params.len {
         return wrong_count(w, out, node, w.text(node), sig.params.len, args.len)
     }
     var values = List(ValueId).init(w.db.ctx().alloc())
     defer values.deinit()
+    values.extend_from_slice(called.enclosing)?
     for (i, param) in sig.params.enumerate() {
         let value = match args.get(i) {
             Some(arg) => argument(
                 w,
                 out,
                 *arg,
-                given_type(w, template, param.ty, values.as_slice(), i)?,
+                given_type(w, called, param.ty, values.as_slice(), i)?,
             )?,
             None => default_of(w, out, template, i, param.has_default, values.as_slice())?,
         }
@@ -393,17 +419,18 @@ fn instance(w: &Walk, out: &mut Out, node: Node, template: DeclId, args: []Node)
     }
 }
 
-// What one argument of a type function is.
 // The type of parameter `index` of `template` written with an earlier type parameter (`comptime
 // level: ?R` of `Auth(comptime R: type, ..)`, which `signature` leaves `None`), with the arguments
-// `given` so far in place; any other type as it is.
+// `values` so far (the enclosing ones first) in place; any other type as it is.
 fn given_type(
     w: &Walk,
-    template: DeclId,
+    called: &Callee,
     ty: ?TypeId,
-    given: []ValueId,
+    values: []ValueId,
     index: usize,
 ) Stop!?TypeId {
+    let template = called.template
+    let given = values.slice(called.enclosing.len, values.len) ?? &[]
     let Some(written) = ty else {
         // A member of a type function would need the enclosing function's arguments too.
         if enclosing_params(w.db, template)? > 0 { return Ok(None) }
@@ -422,6 +449,7 @@ fn given_type(
     Ok(Some(host.pool.intern_type(w.db.ctx(), host.decls, .Option(bound))?))
 }
 
+// What one argument of a type function is.
 const Argument = enum {
     Value(ValueId),
     Generic,

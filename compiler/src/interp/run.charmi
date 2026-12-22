@@ -1,7 +1,7 @@
 // interp.run: the interpreter over CIR: the entry point of an evaluation and its design.
 //
-// Exports, each imported by name (`import interp.run.run`): `run`, `Request`, `Outcome`, `Done`. The rest of
-// the surface: `interp.host` (`Host`, `Callee`, `Body`, `MachineOp`, `Answer`, `Located`, `Mode`) and
+// Exports, each imported by name (`import interp.run.run`): `run`, `Running`, `Request`, `Outcome`,
+// `Done`.  The rest of the surface: `interp.host` (`Host`, `Callee`, `Body`, `MachineOp`, `Answer`, `Located`, `Mode`) and
 // `interp.trap` (`Trap`, `Failure`, `Site`, `Quotas`).
 //
 // The interpreter is two things: the compile-time evaluator of the language (chapter 6), which
@@ -177,6 +177,7 @@ import base.ctx.Ctx
 import base.stop.Stop
 import cir.types.Types
 import interp.calls
+import interp.code.CallOp
 import interp.constant
 import interp.exec.Machine
 import interp.freeze.Keep
@@ -192,6 +193,7 @@ import interp.trap.Quotas
 import interp.trap.Site
 import interp.trap.Trap
 import interp.vector
+import std.heap
 import targets.target.Target
 import types.key.ValueId
 
@@ -233,20 +235,93 @@ pub const Outcome = enum {
 /// Evaluates `request.entry` on its arguments.  `Err` only for the compiler's own stops; a
 /// program that fails is `Outcome.Failed`.  The slices of the outcome live in the job's memory.
 pub fn run(ctx: &Ctx, types: Types, host: dyn &Host, request: &Request) Stop!Outcome {
-    // `Memory` reads and writes numbers little-endian, the byte order of every `targets.Arch`.
-    if request.target.endian() == .Big {
-        return Err(ctx.bug("interp: a big-endian target, whose byte order memory does not keep"))
-    }
-    let word = request.target.pointer_bytes()
-    let env = Env { types, host, mode: request.mode, word: word.truncate(u8) }
-    var machine = Machine.init(ctx.alloc(), word, request.quotas)
-    let outcome = evaluate(ctx, env, &mut machine, request)
-    machine.deinit()
-    outcome
+    defer var running = Running.init(request)
+    running.go(ctx, types, host, request)
 }
 
-fn evaluate(ctx: &Ctx, env: Env, machine: &mut Machine, request: &Request) Stop!Outcome {
-    match finish(ctx, env, machine, request) {
+/// An evaluation that goes on after a stop of `Host.instance`: a host that lacks the instance a
+/// call asks for stops the run, gets it, and calls `go` again, which makes that call first.  What
+/// the program did before the call is not done again, so an evaluation that asks for n instances
+/// costs one run, not n.
+pub const Running = linear struct {
+    machine: Machine,
+    entered: bool,
+    // The call that the machine handed out and the host stopped.
+    waiting: ?(CallOp, u32),
+
+    /// The evaluation `request`, not begun.
+    pub fn init(request: &Request) Running {
+        // The machine's memory comes from the page allocator and goes back when the evaluation
+        // ends: the job's scratch frees nothing before the job ends, and one job makes many
+        // evaluations (each constant of a module).
+        let word = request.target.pointer_bytes()
+        Running {
+            machine: Machine.init(heap.page(), word, request.quotas),
+            entered: false,
+            waiting: None,
+        }
+    }
+
+    /// Frees the evaluation's memory.
+    pub fn deinit(self: Running) void {
+        let Running { machine, entered: _, waiting: _ } = self
+        machine.deinit()
+    }
+
+    /// Runs `request`, the one given to `init`, to the end, or to the next stop of the host, which is
+    /// `Err`.  `types` and `host` may hold more than at the last call, and answer as they did then.
+    pub fn go(
+        self: &mut Running,
+        ctx: &Ctx,
+        types: Types,
+        host: dyn &Host,
+        request: &Request,
+    ) Stop!Outcome {
+        // `Memory` reads and writes numbers little-endian, the byte order of every `targets.Arch`.
+        if request.target.endian() == .Big {
+            return Err(
+                ctx.bug("interp: a big-endian target, whose byte order memory does not keep"),
+            )
+        }
+        let word = request.target.pointer_bytes().truncate(u8)
+        let env = Env { types, host, mode: request.mode, word }
+        evaluate(ctx, env, self, request)
+    }
+
+    // Begins the evaluation, or makes the call it stopped at, and executes to the return of the
+    // entry function.
+    fn execute(self: &mut Running, ctx: &Ctx, env: Env, request: &Request) Halt!void {
+        let machine = &mut self.machine
+        if not self.entered {
+            self.entered = true
+            machine.keep = request.keep
+            for object in request.observe {
+                let found = constant.object_of(ctx, env, &mut machine.image, object)?
+                machine.image.memory.set_writable(found.prov, true)
+            }
+            machine.enter(ctx, env, request.entry, request.args)?
+        }
+        loop {
+            if self.waiting is Some((call, link)) {
+                calls.perform(machine, ctx, env, &call, link)?
+                self.waiting = None
+            }
+            match machine.execute(ctx, env)? {
+                .Done => return Ok(),
+                .Intrinsic(v) => intrinsic.perform(machine, ctx, env, &v)?,
+                .Call(v, link) => {
+                    self.waiting = Some((v, link))
+                },
+                .Vector(v) => vector.operate(machine, ctx, env, &v)?,
+            }
+        }
+    }
+}
+
+fn evaluate(ctx: &Ctx, env: Env, running: &mut Running, request: &Request) Stop!Outcome {
+    let ended = finish(ctx, env, running, request)
+    let machine = &mut running.machine
+    match ended {
         Ok(done) => {
             var found = done
             found.reads = reads(ctx, machine)?
@@ -264,7 +339,8 @@ fn evaluate(ctx: &Ctx, env: Env, machine: &mut Machine, request: &Request) Stop!
                 trap,
                 stack: stack.leak(),
                 quotas: request.quotas,
-                reads: entered
+                reads: entered,
+                refusal: if halt is .Refused(given) { Some(*given) } else { None },
             }))
         },
     }
@@ -285,21 +361,9 @@ fn reads(ctx: &Ctx, machine: &Machine) Stop![]ValueId {
     Ok(out.leak())
 }
 
-fn finish(ctx: &Ctx, env: Env, machine: &mut Machine, request: &Request) Halt!Done {
-    machine.keep = request.keep
-    for object in request.observe {
-        let found = constant.object_of(ctx, env, &mut machine.image, object)?
-        machine.image.memory.set_writable(found.prov, true)
-    }
-    machine.enter(ctx, env, request.entry, request.args)?
-    loop {
-        match machine.execute(ctx, env)? {
-            .Done => break,
-            .Intrinsic(v) => intrinsic.perform(machine, ctx, env, &v)?,
-            .Call(v, link) => calls.perform(machine, ctx, env, &v, link)?,
-            .Vector(v) => vector.operate(machine, ctx, env, &v)?,
-        }
-    }
+fn finish(ctx: &Ctx, env: Env, running: &mut Running, request: &Request) Halt!Done {
+    running.execute(ctx, env, request)?
+    let machine = &mut running.machine
     let (reg, at, ty) = machine.result()
     let value = match freeze(ctx, env, &mut machine.image, ty, reg, at, request.keep)? {
         .Value(value) => value,

@@ -1,8 +1,8 @@
 // sema.tyexpr.captures: the locals of a type function that the type it makes closes over.
 //
 // Exports, each imported by name (`import sema.tyexpr.captures.captured_locals`): `Captured`,
-// `captured_locals`, `member_captures`, `captures_present`, `capture_argument`,
-// `enclosing_params`, `type_function_params`, `comptime_params`.
+// `captured_locals`, `Brought`, `Closed`, `closing_text`, `origin_of`, `member_captures`, `captures_present`, `capture_argument`,
+// `enclosing_params`, `type_function_params`, `comptime_params`, `has_local`, `is_made_per_instance`.
 //
 // A type body written in a type function may name the function's locals other than its
 // compile-time parameters (`let MAX = comptime limit(L)`, `const N = L.fields.len`, `let T: type =
@@ -32,9 +32,14 @@
 import base.decl.DeclId
 import base.hash.Fingerprint
 import base.stop.Stop
+import index.hygiene.Mark
+import index.hygiene.Marks
+import index.hygiene.USER
 import index.scope.ItemScopes
 import index.scope.LocalId
 import index.scope.LocalKind
+import sema.queries.expanded.KeptText
+import sema.queries.expanded.body_origin
 import sema.queries.host.Host
 import sema.queries.items.ItemSyntax
 import sema.queries.items.push_children_rev
@@ -43,7 +48,7 @@ import sema.queries.key_codec.PartCodec
 import sema.queries.stable.Feed
 import sema.query.db.Db
 import sema.query.decl.Info
-import sema.resolve.visible.module_of
+import syntax.token.Tok
 import syntax.tree.Node
 import syntax.tree.NodeKind
 import syntax.tree.Syntax
@@ -58,6 +63,35 @@ pub const Captured = struct {
     pub at: Node,
 }
 
+// A name used in a type body, and the local of its item that it refers to.
+const NameUse = struct {
+    local: ?LocalId,
+    at: Node,
+}
+
+// Appends to `out` the names used in `body`, pre-order; the offset of the first node of `body`.
+fn names_in(
+    alloc: Allocator,
+    syn: Syntax,
+    scopes: &ItemScopes,
+    body: Node,
+    out: &mut List(NameUse),
+) Stop!u32 {
+    var first = syn.offset_in_item(body) ?? 0
+    defer var stack = List(Node).init(alloc)
+    stack.push(body)?
+    while stack.pop() is Some(cur) {
+        let Some(offset) = syn.offset_in_item(cur) else { continue }
+        if offset < first { first = offset }
+        if syn.kind(cur) == NodeKind.Name {
+            out.push(NameUse { local: scopes.binding(offset) ?? None, at: cur })?
+            continue
+        }
+        push_children_rev(alloc, syn, cur, &mut stack)?
+    }
+    Ok(first)
+}
+
 /// Appends to `out` the captures of the type body `body` (a node of `syn`, whose item's locals
 /// are `scopes`), in the order of their first use.
 pub fn captured_locals(
@@ -69,36 +103,206 @@ pub fn captured_locals(
 ) Stop!void {
     // Nodes are numbered children first: the body's subtree is its smallest offset to its own.
     let Some(last) = syn.offset_in_item(body) else { return Ok() }
-    var first = last
-    defer var names = List(Captured).init(alloc)
-    defer var stack = List(Node).init(alloc)
-    stack.push(body)?
-    while stack.pop() is Some(cur) {
-        let Some(offset) = syn.offset_in_item(cur) else { continue }
-        if offset < first { first = offset }
-        if syn.kind(cur) == NodeKind.Name {
-            let bound = scopes.binding(offset) ?? None
-            if bound is Some(local) { names.push(Captured { local, at: cur })? }
-            continue
-        }
-        push_children_rev(alloc, syn, cur, &mut stack)?
-    }
+    defer var names = List(NameUse).init(alloc)
+    let first = names_in(alloc, syn, scopes, body, &mut names)?
     for name in names.as_slice() {
-        let local = scopes.local(name.local)
+        let Some(id) = name.local else { continue }
+        let local = scopes.local(id)
         if local.kind == LocalKind.ComptimeParam { continue }
         if local.node >= first and local.node <= last { continue }
-        if has_local(out.as_slice(), name.local) { continue }
-        out.push(name)?
+        // The block `const` that holds the body is the type itself (`self: Pair` in a method of
+        // `const Pair = struct { .. }`), no value the type closes over.
+        if local.kind == LocalKind.LocalConst and holds(syn, body, local.node) { continue }
+        if has_local(out.as_slice(), id) { continue }
+        out.push(Captured { local: id, at: name.at })?
     }
     Ok()
 }
 
-fn has_local(list: []Captured, local: LocalId) bool {
+// Whether the node at the offset `holder` in `body`'s item is `body` or holds it.
+fn holds(syn: Syntax, body: Node, holder: u32) bool {
+    let Some(item) = syn.item_of(body) else { return false }
+    let Some(node) = syn.node_in_item(item, holder) else { return false }
+    let Some(first) = syn.offset_in_item(syn.subtree_first(node)) else { return false }
+    let Some(at) = syn.offset_in_item(body) else { return false }
+    first <= at and at <= holder
+}
+
+/// Whether `list` holds the local `local`.
+pub fn has_local(list: []Captured, local: LocalId) bool {
     for each in list { if each.local == local { return true } }
     false
 }
 
-/// The captures of the type body that holds a member of a type function, in the order of their
+/// A name in a type body of a macro's expansion that the call's arguments wrote, and what of the path
+/// it starts is a type or a constant where the call is: `wire.Item` in `wire.Item.new(..)`.
+pub const Brought = struct {
+    pub head: Node,
+    pub path: Node,
+}
+
+/// What a kept type body closes over (`closing_text`).
+pub const Closed = enum {
+    /// A local of the expansion.
+    Local(Captured),
+    /// What a name of the call means there: the path that writes it.
+    Brought(Node),
+}
+
+/// The text the type body `body` of the expansion `syn`, whose tokens have the hygiene `marks`, is kept
+/// as, what it closes over named before it (`sema.queries.expanded`): its captures (`scopes` are the
+/// expansion's locals) and the names `brought` in by the call, which the module that the kept text is
+/// read in does not know.  They go to `closed`, in the order of their first use, which is the order
+/// `captured_locals` finds them in the kept text.  A path that the call brought in is one name there,
+/// its last (`Item` for `wire.Item`), with a mark of its own.
+pub fn closing_text(
+    alloc: Allocator,
+    syn: Syntax,
+    scopes: &ItemScopes,
+    marks: &Marks,
+    body: Node,
+    brought: []Brought,
+    closed: &mut List(Closed),
+) Stop!KeptText {
+    defer var captured = List(Captured).init(alloc)
+    captured_locals(alloc, syn, scopes, body, &mut captured)?
+    defer var uses = List(NameUse).init(alloc)
+    _ = names_in(alloc, syn, scopes, body, &mut uses)?
+    defer var paths = List(PathUse).init(alloc)
+    for each in uses.as_slice() {
+        let place = place_of(syn, captured.as_slice(), brought, &each, closed)?
+        if place is Some(at) and path_from(brought, each.at) is Some(path) {
+            paths.push(PathUse {
+                first: syn.tree.first_token(path).raw(),
+                last: syn.tree.last_token(path),
+                mark: mark_of_path(at)
+            })?
+        }
+    }
+    var kept = KeptText.init(alloc, closed.len() > 0)?
+    errdefer kept.deinit()
+    for (at, each) in closed.as_slice().enumerate() {
+        match each {
+            .Local(held) => {
+                kept.close_over(name_text(syn, held.at), scopes.local(held.local).mark)?
+            },
+            .Brought(path) => {
+                kept.close_over(syn.token_text(syn.tree.last_token(path)), mark_of_path(at))?
+            },
+        }
+    }
+    push_body(syn, marks, body, paths.as_slice(), &mut kept)?
+    if closed.len() > 0 { kept.push("\n}", USER)? }
+    Ok(kept)
+}
+
+// A path that the call brought into a body: its tokens, and the mark of the name that stands for it.
+const PathUse = struct {
+    first: u32,
+    last: Tok,
+    mark: Mark,
+}
+
+// The mark of the name that stands for a path, the entry `at` of what the body closes over.  The marks
+// of expansions have their high bit set (`sema.macro.expand.own_mark`), and `USER` is 0.
+fn mark_of_path(at: usize) Mark { Mark.from(at.truncate(u32) + 1) }
+
+// Appends the text of `body` to `kept`, each token with its mark, and each of `paths` as its last token.
+fn push_body(
+    syn: Syntax,
+    marks: &Marks,
+    body: Node,
+    paths: []PathUse,
+    kept: &mut KeptText,
+) Stop!void {
+    let end = syn.tree.last_token(body).raw()
+    var at = syn.tree.first_token(body).raw()
+    while at <= end {
+        let tok = Tok.try_from(at) ?? return Err(.Bug)
+        var written = tok
+        var mark = marks.mark_of(tok)?
+        for path in paths {
+            if path.first == at {
+                written = path.last
+                mark = path.mark
+            }
+        }
+        kept.push(syn.token_text(written), mark)?
+        at = written.raw() + 1
+        // The gap after the token: a statement ends at its line.
+        if at <= end {
+            let next = Tok.try_from(at) ?? return Err(.Bug)
+            let gap = syn.bytes.slice(
+                syn.token_span(written).hi as usize,
+                syn.token_span(next).lo as usize,
+            )
+            kept.push(gap ?? "", mark)?
+        }
+    }
+    Ok()
+}
+
+/// What the type body `body` of the expansion `syn` is known by (`sema.queries.expanded.body_origin`).
+/// The paths `brought` in are part of it: the same expansion may mean other things at another call.
+pub fn origin_of(
+    alloc: Allocator,
+    syn: Syntax,
+    marks: &Marks,
+    body: Node,
+    brought: []Brought,
+) Stop!Fingerprint {
+    defer var all = List(Mark).init(alloc)
+    for raw in syn.tree.first_token(body).raw()..syn.tree.last_token(body).raw() + 1 {
+        all.push(marks.mark_of(Tok.try_from(raw) ?? return Err(.Bug))?)?
+    }
+    for each in brought {
+        all.push(Mark.from(syn.offset_in_item(each.head) ?? 0))?
+        all.push(Mark.from(syn.offset_in_item(each.path) ?? 0))?
+    }
+    Ok(body_origin(syn.bytes, syn.offset_in_item(body) ?? 0, all.as_slice()))
+}
+
+// The place in `closed` of what the name `used` closes over, added when it is the first; `None` for a
+// name that means the same in the kept text.
+fn place_of(
+    syn: Syntax,
+    captured: []Captured,
+    brought: []Brought,
+    used: &NameUse,
+    closed: &mut List(Closed),
+) Stop!?usize {
+    if used.local is Some(local) {
+        if not has_local(captured, local) { return Ok(None) }
+        for (i, each) in closed.as_slice().enumerate() {
+            if each is .Local(held) and held.local == local { return Ok(Some(i)) }
+        }
+        closed.push(.Local(Captured { local, at: used.at }))?
+        return Ok(Some(closed.len() - 1))
+    }
+    let Some(path) = path_from(brought, used.at) else { return Ok(None) }
+    for (i, each) in closed.as_slice().enumerate() {
+        if each is .Brought(held) and node_text(syn, held) == node_text(syn, path) {
+            return Ok(Some(i))
+        }
+    }
+    closed.push(.Brought(path))?
+    Ok(Some(closed.len() - 1))
+}
+
+// The path that the name `head` starts, when the call brought it in.
+fn path_from(brought: []Brought, head: Node) ?Node {
+    for each in brought { if each.head == head { return Some(each.path) } }
+    None
+}
+
+fn name_text(syn: Syntax, at: Node) []u8 { syn.token_text(syn.main_token(at)) }
+
+fn node_text(syn: Syntax, at: Node) []u8 {
+    let span = syn.span(at)
+    syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+}
+
+/// The captures of the type body that holds a member of a type made per instance, in the order of their
 /// first use; none for any other declaration.  `Volatile`: it reads the item's syntax and index
 /// from the host, not through a query, so a later session computes it again.  It asks nothing,
 /// so it is never on a cycle.
@@ -123,20 +327,33 @@ pub const MemberCaptures = struct {
     }
 }
 
-// The type function whose body declares `member`: its parent, or for a later body the function
-// of that body.
-fn holding_function(host: &Host, member: DeclId) ?DeclId {
-    let up = host.decls.parent(member)?
-    if host.decl_map.kind(up) == Some(.Fn) { return Some(up) }
-    later_body_function(host, up)
+// The declaration whose code writes the type body that declares `member`, when that type is made
+// per instance: the type function, or the block's constant.
+fn holding_code(db: &Db(Host), member: DeclId) Stop!?DeclId {
+    let host = db.host()
+    let Some(up) = host.decls.parent(member) else { return Ok(None) }
+    if not is_made_per_instance(db, up)? { return Ok(None) }
+    Ok(Some(later_body_function(host, up) ?? up))
+}
+
+/// Whether the type that `owner` holds takes arguments (those of the functions around it, then its
+/// captures): the body of a type function, a later body of one, or the body of a block's constant in
+/// a function with compile-time parameters.
+pub fn is_made_per_instance(db: &Db(Host), owner: DeclId) Stop!bool {
+    match db.host().decl_kind(owner) {
+        Some(.Fn) => Ok(true),
+        Some(.TypeBody) => Ok(later_body_function(db.host(), owner) is Some(_)),
+        Some(.LocalConst) => Ok(enclosing_params(db, owner)? > 0),
+        _ => Ok(false),
+    }
 }
 
 /// The type function of `body` when it is a later type body of one (written after a
 /// `return struct { .. }` in a `comptime if`): its `TypeBody` entry sits under the function.
 pub fn later_body_function(host: &Host, body: DeclId) ?DeclId {
-    if host.decl_map.kind(body) != Some(.TypeBody) { return None }
+    if host.decl_kind(body) != Some(.TypeBody) { return None }
     let function = host.decls.parent(body)?
-    if host.decl_map.kind(function) == Some(.Fn) { Some(function) } else { None }
+    if host.decl_kind(function) == Some(.Fn) { Some(function) } else { None }
 }
 
 /// Computes `MemberCaptures` (registered with `instance` by `sema.generic.instance.provide`).
@@ -145,12 +362,10 @@ pub fn compute_member_captures(db: &Db(Host), key: &DeclKey) Stop![]Captured {
     errdefer found.deinit()
     let host = db.host()
     let member = key.id
-    let Some(function) = holding_function(host, member) else { return Ok(found.leak()) }
+    let Some(holder) = holding_code(db, member)? else { return Ok(found.leak()) }
     let Some(item) = host.item(db.job(), member)? else { return Ok(found.leak()) }
-    let Some(owner) = host.item(db.job(), function)? else { return Ok(found.leak()) }
-    let Some(index) = host.modules.index_of(module_of(host, member)) else {
-        return Ok(found.leak())
-    }
+    let Some(owner) = host.item(db.job(), holder)? else { return Ok(found.leak()) }
+    let Some((index, _)) = host.index_entry(member) else { return Ok(found.leak()) }
     let Some(body) = holding_body(db, &owner, item.node)? else { return Ok(found.leak()) }
     let scopes = index.scopes(item.item)
     captured_locals(db.ctx().alloc(), item.syntax, &scopes, body, &mut found)?
@@ -208,7 +423,7 @@ pub fn enclosing_params(db: &Db(Host), decl: DeclId) Stop!usize {
     var count: usize = 0
     var at = host.decls.parent(decl)
     while at is Some(up) {
-        if host.decl_map.kind(up) == Some(.Fn) { count += comptime_params(db, up)? }
+        if host.decl_kind(up) == Some(.Fn) { count += comptime_params(db, up)? }
         at = host.decls.parent(up)
     }
     Ok(count)

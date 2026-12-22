@@ -151,10 +151,14 @@ compiler's own sources on 16 cores: elaboration under 1.5 s.
   expansion, so every check that reads it names the same nominal type (`NominalKey`, no args).
 - Kept: `body/macro_call` keeps each outermost body of an expansion it reads as `Derived` items
   (`const expansion = <body>`, one per declaration inside), so `Written`, `type_of_decl` and member
-  checks read it like a written item; `tyexpr.declared.body_type` finds it again from the syntax.
+  checks read it like a written item; `tyexpr.declared.expanded_type` finds it again from the syntax.
+- A body that names locals of the expansion (`const $Db = ..`) closes over them, as one written in a
+  type function does: it is kept as `fn expansion() type { let Db = 0 <body> }`, which never runs, and
+  the locals' values are the type's arguments (`body/typevalue.body_value`, `tyexpr/captures`).
 - Diagnostics name it by that path.  Open: hygiene (the kept text is read with the user's mark in
-  the macro's module, so a name an argument brought in is not found) and captures of the
-  expansion's block locals (`const $Db = ..` named inside the body): both still N0001.
+  the macro's module, so a name an argument brought in is not found: N0001).
+- "a type annotation whose `struct` names a macro's constant that is no type": not handled yet
+  (`tyexpr/declared.expanded_type`); owner: `sema/tyexpr`.
 
 ## Deliberate stubs (`unimplemented(..)`)
 

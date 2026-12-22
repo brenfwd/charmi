@@ -73,6 +73,7 @@ import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
 import sema.tyexpr.captures.Captured
 import sema.tyexpr.captures.captured_locals
+import sema.tyexpr.captures.is_made_per_instance
 import sema.tyexpr.site.FixedLocal
 import sema.tyexpr.site.Site
 import sema.tyexpr.walk.type_of_syntax
@@ -100,6 +101,7 @@ import types.key.NominalKind
 import types.key.SELF
 import types.key.TypeId
 import types.key.ValueId
+import types.pool.Pool
 
 /// What the nominal type `key` is made of.
 pub fn type_of_decl(db: &Db(Host), key: &TypeKey) Stop!TypeDecl {
@@ -231,11 +233,11 @@ fn under_attributes(syn: Syntax, body: Node) Node {
 // Whether the type declared by `decl` is written in a function: the function's own type body, a
 // later body of it (`TypeBody`), or a block-local constant.
 fn is_in_function(db: &Db(Host), decl: DeclId) bool {
-    let map = db.host().decl_map
-    match map.kind(decl) {
+    let host = db.host()
+    match host.decl_kind(decl) {
         Some(.Fn | .LocalConst) => true,
-        Some(.TypeBody) => match db.host().decls.parent(decl) {
-            Some(up) => map.kind(up) is Some(.Fn | .LocalConst),
+        Some(.TypeBody) => match host.decls.parent(decl) {
+            Some(up) => host.decl_kind(up) is Some(.Fn | .LocalConst),
             None => false,
         },
         _ => false,
@@ -268,7 +270,7 @@ fn build(
     let scopes = written.index.scopes(written.source.item)
     let in_function = is_in_function(db, written.decl)
     defer var fixed_locals = List(FixedLocal).init(db.ctx().alloc())
-    if in_function and nominal.args.len > 0 {
+    if is_made_per_instance(db, written.decl)? {
         collect_fixed_locals(db, written, inner.core, &scopes, nominal.args, &mut fixed_locals)?
     }
     let site = Site {
@@ -288,7 +290,7 @@ fn build(
 
 // Pairs the captures of the type body `body` (`sema.tyexpr.captures`: types, lengths) with the
 // values `MakeNominal` appended to `nominal.args` after the parameters' arguments.  A definition
-// check's type (arguments that are type parameters) has none.
+// check's type (arguments that are type parameters, or no captures) has none: their uses give `ERROR`.
 fn collect_fixed_locals(
     db: &Db(Host),
     written: &Written,
@@ -297,19 +299,31 @@ fn collect_fixed_locals(
     args: []ValueId,
     out: &mut List(FixedLocal),
 ) Stop!void {
-    let pool = db.host().pool
-    for arg in args {
-        if pool.value_key(arg) is .Type(ty) and pool.type_key(ty) is .Param(_) { return Ok() }
-    }
+    let host = db.host()
     defer var captured = List(Captured).init(db.ctx().alloc())
     captured_locals(db.ctx().alloc(), written.syn(), scopes, body, &mut captured)?
-    if args.len < captured.len() { return Ok() }
-    let start = args.len - captured.len()
+    let values = if has_type_parameter(host.pool, args) or args.len < captured.len() {
+        None
+    } else {
+        args.slice(args.len - captured.len(), args.len)
+    }
     for (i, each) in captured.as_slice().enumerate() {
-        let Some(value) = args.get(start + i) else { break }
-        out.push(FixedLocal { local: each.local, value: *value })?
+        let known = if values is Some(list) { list.get(i) } else { None }
+        let value = match known {
+            Some(value) => *value,
+            None => host.pool.intern_value(db.ctx(), host.decls, .Type(ERROR))?,
+        }
+        out.push(FixedLocal { local: each.local, value })?
     }
     Ok()
+}
+
+// Whether an argument is a type parameter: those of a definition check.
+fn has_type_parameter(pool: &Pool, args: []ValueId) bool {
+    for arg in args {
+        if pool.value_key(arg) is .Type(ty) and pool.type_key(ty) is .Param(_) { return true }
+    }
+    false
 }
 
 // The type from its parts: the member table, the marks and the destructuring visibility.  Apart

@@ -28,6 +28,8 @@ import sema.ctx.expect.Expect
 import sema.ctx.expect.Mode
 import sema.ctx.expect.Why
 import sema.errset.construct.construct
+import sema.macro.bodies.keep_body
+import sema.queries.expanded.expanded_body
 import sema.queries.host.Host
 import sema.queries.key.Item
 import sema.query.db.Db
@@ -36,10 +38,17 @@ import sema.tt.ids.NodeId
 import sema.tt.node.Const
 import sema.tt.node.Load
 import sema.tt.node.Use
+import sema.tyexpr.captures.Brought
 import sema.tyexpr.captures.Captured
+import sema.tyexpr.captures.Closed
 import sema.tyexpr.captures.captured_locals
+import sema.tyexpr.captures.closing_text
+import sema.tyexpr.captures.is_made_per_instance
+import sema.tyexpr.captures.origin_of
+import sema.tyexpr.declared.AppliedBody
 import sema.tyexpr.declared.applied_body
 import sema.tyexpr.declared.applied_type
+import sema.tyexpr.declared.body_kind
 import syntax.tree.Node
 import syntax.view.ArrayTypeView
 import syntax.view.ClosureView
@@ -168,26 +177,124 @@ pub fn body_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     // apart).
     let core = Decl.from(cx.source().syntax, at).core
     captured_locals(cx.scratch(), cx.source().syntax, &cx.source().scopes, core, &mut captured)?
+    if cx.source().site is Some(_) {
+        defer var brought = List(Brought).init(cx.scratch())
+        brought_names(cx, core, &mut brought)?
+        if captured.len() + brought.len() > 0 {
+            return expanded_value(cx, at, core, brought.as_slice(), want)
+        }
+    }
     if captured.len() == 0 or is_definition_check(cx) {
-        let Some(ty) = made_type(cx.db(), cx.item(), cx.module(), at)? else {
+        let Some(ty) = made_type(cx.db(), cx.item(), at)? else {
             return type_value(cx, at, want)
         }
         let base = const_node(cx, at, TYPE, .Type(ty))?
         return cx.convert(base, want)
     }
-    let .Instance(instance) = cx.item() else { return type_value(cx, at, want) }
-    let inst_key = cx.pool().instance_key(instance)
-    let Some(body) = applied_body(cx.db(), cx.module(), inst_key.template, Some(at))? else {
+    defer var base_args = List(ValueId).init(cx.scratch())
+    let function = match cx.item() {
+        .Decl(decl) => decl,
+        .Instance(instance) => {
+            let key = cx.pool().instance_key(instance)
+            for arg in key.args { base_args.push(arg)? }
+            key.template
+        },
+    }
+    let Some(body) = applied_body(cx.db(), function, Some(at))? else {
         return type_value(cx, at, want)
     }
+    if not is_made_per_instance(cx.db(), body.decl)? { return type_value(cx, at, want) }
+    defer var closed = List(Closed).init(cx.scratch())
+    for each in captured.as_slice() { closed.push(.Local(each))? }
+    closed_nominal(cx, at, body, base_args.as_slice(), closed.as_slice(), want)
+}
+
+// The type body `core` of a macro's expansion, which closes over locals of the expansion or over
+// names the call `brought` in.  It is kept as a declaration of its own (`sema.queries.expanded`), read
+// in the macro's module, and takes what it closes over as arguments.
+fn expanded_value(
+    @noescape cx: &mut Cx,
+    at: Node,
+    core: Node,
+    brought: []Brought,
+    want: Expect,
+) Stop!NodeId {
+    let source = cx.source()
+    let syn = source.syntax
+    let Some(kind) = body_kind(syn, core) else { return cx.error_node(at) }
+    let marks = source.marks
+    defer var closed = List(Closed).init(cx.scratch())
+    defer let text = closing_text(
+        cx.scratch(),
+        syn,
+        &source.scopes,
+        &marks,
+        core,
+        brought,
+        &mut closed,
+    )?
+    let origin = origin_of(cx.scratch(), syn, &marks, core, brought)?
+    let found = expanded_body(cx.db(), source.module, origin)?
+    if not found.kept { keep_body(cx.db(), found.decl, origin, &text, cx.call_span(at))? }
+    let body = AppliedBody { kind, decl: found.decl }
+    closed_nominal(cx, at, body, &[], closed.as_slice(), want)
+}
+
+// Appends to `out` the names in the type body `core` that the call of the expansion wrote and that mean
+// a type or a constant there: the module the kept body is read in does not know them.
+fn brought_names(@noescape cx: &mut Cx, core: Node, out: &mut List(Brought)) Stop!void {
+    let syn = cx.source().syntax
+    // Each field access under `core`, by the node it accesses.
+    defer var above = Map(Node, Node).init(cx.scratch())
+    defer var heads = List(Node).init(cx.scratch())
+    defer var nodes = Subtree.init(cx, core)?
+    while nodes.next(cx)? is Some(node) {
+        if syn.kind(node) == .Field and syn.child(node, 0) is Some(base) {
+            _ = above.insert(base, node)?
+        }
+        if syn.kind(node) != .Name or cx.local_of(node) is Some(_) { continue }
+        if cx.mark_of(syn.main_token(node))? != cx.source().own { heads.push(node)? }
+    }
+    for head in heads.as_slice() {
+        var path = head
+        loop {
+            if brought_value(cx, path)? is Some(_) {
+                out.push(Brought { head, path })?
+                break
+            }
+            path = *(above.get(&path) ?? break)
+        }
+    }
+    Ok()
+}
+
+// The type, or the constant bound by a block of the caller, that `path` means; `None` for anything else.
+fn brought_value(@noescape cx: &mut Cx, path: Node) Stop!?ValueId {
+    if cx.source().syntax.kind(path) == .Name and cx.binding(path) is Some(binding) {
+        return Ok(if binding is .Const(value) { Some(value) } else { None })
+    }
+    let Some(ty) = known_type(cx, path)? else { return Ok(None) }
+    if ty == ERROR { return Ok(None) }
+    let host = cx.host()
+    Ok(Some(host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?))
+}
+
+// The type the body `body`, written at `at`, makes for the arguments `base_args` and the values of
+// what it closes over.
+fn closed_nominal(
+    @noescape cx: &mut Cx,
+    at: Node,
+    body: AppliedBody,
+    base_args: []ValueId,
+    closed: []Closed,
+    want: Expect,
+) Stop!NodeId {
     // Pass an Opaque carrier so nothing interns or queries TypeOfDecl on the incomplete nominal.
     let host = cx.host()
-    defer var base_args = List(ValueId).init(cx.scratch())
-    for arg in inst_key.args { base_args.push(arg)? }
     let carrier = host.pool.intern_type(cx.ctx(), host.decls, .Nominal(NominalKey {
         kind: .Opaque,
         decl: body.decl,
-        args: base_args.as_slice(),
+        args: base_args,
     }))?
     let base = type_const(cx, at, carrier)?
     let kind_val = host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue {
@@ -198,8 +305,17 @@ pub fn body_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     defer var args = List(NodeId).init(cx.scratch())
     args.push(base)?
     args.push(kind_node)?
-    for each in captured.as_slice() {
-        let Some(value) = captured_value(cx, each.at)? else { return cx.error_node(at) }
+    for each in closed {
+        let made = match each {
+            .Local(local) => captured_value(cx, local.at)?,
+            .Brought(path) => match brought_value(cx, path)? {
+                Some(value) => Some(
+                    cx.made(cx.pool().type_of(value), .Const(Const { value, decl: None }))?,
+                ),
+                None => None,
+            },
+        }
+        let Some(value) = made else { return cx.error_node(at) }
         args.push(value)?
     }
     let built = make_call(cx, at, .MakeNominal, args.as_slice())?
@@ -508,12 +624,12 @@ fn make_call(@noescape cx: &mut Cx, at: Node, op: HostBuiltin, args: []NodeId) S
 
 // The type the type function `item` is an instance of makes at the body `at`; `None` outside a type
 // function.  The arguments are copied, so that the answer borrows nothing of the check.
-fn made_type(db: &Db(Host), item: Item, module: DeclId, at: Node) Stop!?TypeId {
+fn made_type(db: &Db(Host), item: Item, at: Node) Stop!?TypeId {
     let .Instance(instance) = item else { return Ok(None) }
     let key = db.host().pool.instance_key(instance)
     defer var args = List(ValueId).init(db.ctx().alloc())
     for arg in key.args { args.push(arg)? }
-    applied_type(db, module, key.template, args.as_slice(), Some(at))
+    applied_type(db, key.template, args.as_slice(), Some(at))
 }
 
 /// The built-in name written at `at` (a name, or a call of it): a type, or a constructor.

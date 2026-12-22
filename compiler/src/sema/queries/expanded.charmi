@@ -1,7 +1,7 @@
 // sema.queries.expanded: the declaration of a type body that a macro expansion writes.
 //
 // Exports, each imported by name (`import sema.queries.expanded.expanded_body`): `expanded_body`,
-// `ExpandedBody`, `body_text`.
+// `ExpandedBody`, `KeptText`, `body_origin`.
 //
 // An expansion is text that no file holds and no module's index lists, and the check that reads it
 // frees it when it is done.  A `struct`, `enum`, `union` or `interface` it writes is a nominal type
@@ -11,29 +11,40 @@
 // synthesized item (`Derived`, `is_macro_item`): the text `const expansion = <body>` read as one item,
 // whose constant is the declaration `<module>::expansion#N`, with one more item under that path for
 // each declaration inside the body.  `<module>` is the module whose names the expansion sees (the
-// macro's), and `N` is the low 32 bits of the fingerprint of the expansion's text and of the body's
-// offset in it: every check that reads the same expansion (one call key, `sema.queries.expansion`)
+// macro's), and `N` is the low 32 bits of the fingerprint of the expansion's text, of the body's
+// offset in it and of its tokens' hygiene marks (`body_origin`): every check that reads the same expansion (one call key, `sema.queries.expansion`)
 // names the same type, which the type walk (`sema.tyexpr.declared.body_type`) finds again from the
-// expansion's syntax alone.  A body whose number is already another text's takes the next number.
+// expansion's syntax alone.  A body that names locals of the expansion (`const $Db = Self` before
+// it) closes over them, as one written in a type function does (`sema.tyexpr.captures`): it is kept
+// as the body of a function without parameters whose locals have those names, `fn expansion() type
+// { let Db = 0 <body> }`.  The function never runs: the check of the expansion makes the type with
+// the locals' values as its arguments, where its members read them.  A body whose number is already another's takes the next number.
 // Precedent: Zig names a type made inside comptime code after where it is made (`T__struct_N`), and
 // rustc names an item a macro expansion defines by the expansion's `ExpnId`; here the expansion's
 // text stands for the place, since equal expansions are one expansion.
 
 import base.decl.DeclId
 import base.decl.Segment
+import base.hash.Fingerprint
 import base.hash.Hasher
 import base.stop.Stop
+import index.hygiene.Mark
+import index.hygiene.USER
 import sema.queries.host.Host
 import sema.query.db.Db
 import std.collections.List
-import syntax.tree.Node
-import syntax.tree.Syntax
+import syntax.token.Tok
+import syntax.tree.Tree
 
 /// The word of the segment of an expanded type body's declaration.
 const EXPANSION_WORD: []u8 = "expansion"
 
 /// What a kept body's text starts with: a constant, so that the body is its value.
 const BODY_PREFIX: []u8 = "const expansion = "
+
+/// What the text of a kept body that names locals of the expansion starts with: a type function,
+/// whose locals of those names the body closes over.
+const FUNCTION_PREFIX: []u8 = "fn expansion() type {\n"
 
 /// How many numbers after its own an expanded body tries before it gives up (a collision of 32-bit
 /// fingerprints between different bodies is rare; this many in a row is a bug).
@@ -45,38 +56,81 @@ pub const ExpandedBody = struct {
     pub kept: bool,
 }
 
-/// The text the type body `node` of the expansion `syn` is kept as: `const expansion = <body>`.
-pub fn body_text(alloc: Allocator, syn: Syntax, node: Node) Stop!List(u8) {
-    let span = syn.span(node)
-    var text = List(u8).init(alloc)
-    errdefer text.deinit()
-    text.extend_from_slice(BODY_PREFIX)?
-    text.extend_from_slice(syn.bytes.slice(span.lo as usize, span.hi as usize) ?? "")?
-    Ok(text)
+/// The text a type body is kept as, and the hygiene mark of each byte: what tells two names of one
+/// spelling apart in the expansion does so in the kept text (each `meta.gensym("value")` is a name of
+/// its own).
+pub const KeptText = linear struct {
+    pub text: List(u8),
+    // Runs of bytes of one mark: where each ends, and its mark.
+    runs: List((usize, Mark)),
+
+    /// `const expansion = `, or, for a body that closes over something, `fn expansion() type {`.
+    pub fn init(alloc: Allocator, closes: bool) Stop!KeptText {
+        var made = KeptText { text: List(u8).init(alloc), runs: List((usize, Mark)).init(alloc) }
+        errdefer made.deinit()
+        made.push(if closes { FUNCTION_PREFIX } else { BODY_PREFIX }, USER)?
+        Ok(made)
+    }
+
+    /// Frees the text.
+    pub fn deinit(self: KeptText) void {
+        let KeptText { text, runs } = self
+        text.deinit()
+        runs.deinit()
+    }
+
+    /// Appends `bytes`, which the context `mark` wrote.
+    pub fn push(self: &mut KeptText, bytes: []u8, mark: Mark) Stop!void {
+        self.text.extend_from_slice(bytes)?
+        self.runs.push((self.text.len(), mark))?
+        Ok()
+    }
+
+    /// Names what the body closes over next: a local `name` of the context `mark`.
+    pub fn close_over(self: &mut KeptText, name: []u8, mark: Mark) Stop!void {
+        self.push("let ", USER)?
+        self.push(name, mark)?
+        self.push(" = 0\n", USER)
+    }
+
+    /// The mark of each token of `tree`, which reads the text.
+    pub fn marks_of(self: &KeptText, tree: &Tree, alloc: Allocator) Stop![]Mark {
+        var marks = List(Mark).init(alloc)
+        errdefer marks.deinit()
+        var at: usize = 0
+        for n in 0..tree.token_count() {
+            let start = tree.token_start(Tok.try_from(n) ?? return Err(.Bug)) as usize
+            while self.runs.get(at) is Some((end, _)) and *end <= start { at += 1 }
+            marks.push(if self.runs.get(at) is Some((_, mark)) { *mark } else { USER })?
+        }
+        Ok(marks.leak())
+    }
 }
 
-/// The declaration of the type body at `offset` in the expansion whose text is `expansion`, kept
-/// as `text` (`body_text`) under `module`: the first number from the body's own that is free or
-/// already holds `text`.
-pub fn expanded_body(
-    db: &Db(Host),
-    module: DeclId,
-    expansion: []u8,
-    offset: u32,
-    text: []u8,
-) Stop!ExpandedBody {
-    let host = db.host()
+/// What a type body of an expansion is known by: the text of the expansion, the body's `offset` in
+/// it, and the mark of each token of the body, in order.
+pub fn body_origin(expansion: []u8, offset: u32, marks: []Mark) Fingerprint {
     var hasher = Hasher.init()
     hasher.update_bytes(expansion)
     hasher.update_u32(offset)
-    var number = hasher.finish().hash().truncate(u32)
+    for mark in marks { hasher.update_u32(mark.raw()) }
+    hasher.finish()
+}
+
+/// The declaration under `module` of the type body known by `origin`: the first number from its own
+/// that is free or already holds it.
+pub fn expanded_body(db: &Db(Host), module: DeclId, origin: Fingerprint) Stop!ExpandedBody {
+    let host = db.host()
+    var number = origin.hash().truncate(u32)
     let word = host.symbols.intern(EXPANSION_WORD)?
     for _ in 0..MAX_PROBES {
         let decl = host.decls.intern(host.symbols, Some(module), Segment.unnamed(word, number))?
         let Some(made) = host.items.derived_of(decl) else {
             return Ok(ExpandedBody { decl, kept: false })
         }
-        if made.text == text { return Ok(ExpandedBody { decl, kept: true }) }
+        if made.origin is Some(held) and held.eql(&origin) {
+            return Ok(ExpandedBody { decl, kept: true })
+        }
         number +%= 1
     }
     Err(db.ctx().bug("sema.queries.expanded: no free number for a type body"))

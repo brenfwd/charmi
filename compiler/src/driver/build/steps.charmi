@@ -1,0 +1,346 @@
+// driver.build.steps: running the build steps of a program (spec 7.6 "Build steps"): the commands that make
+// the directories it embeds.
+//
+//     const WEB = @embed_dir("../web/dist", build = "bun run build")
+//
+// Exports, each imported by name (`import driver.build.steps.run_steps`): `run_steps`.
+//
+// The load stage has met every `@embed_dir` call and kept the step each writes (`source.embedstep`).
+// Before the check, `run_steps` runs each step whose key (`driver.build.stepkey`: its inputs' content, its
+// command, its program's version and its declared variables) is not the one the build cache keeps for
+// it (`cache.Kind.Step`), or whose directory is missing or empty; then the tree is read again.  The
+// command runs with `sh -c` in the directory's parent, inherits the environment, and is stopped after
+// `STEP_LIMIT`.  Steps are cached, not sandboxed.
+//
+// A step that fails is no stop: its tree keeps the fault, and the check of the call reports it
+// (K0206, `sema.body.embedded_dir`).  A dependency's step is refused unless the root manifest allows it
+// (`PackageInput.runs_steps`), and every path of a step stays inside its package.
+//
+// Precedent: Cargo runs a build script again when an input it names changed, not by the age of its
+// output; the key here is the inputs' content, as Bazel's action key is.
+
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import diag.diagnostic.formatted_message
+import driver.build.stepkey.Exec
+import driver.build.stepkey.Ran
+import driver.build.stepkey.StepKey
+import driver.build.stepkey.key_of
+import driver.build.stepkey.program_of
+import driver.cache.store.Store
+import index.graph.PackageInput
+import source.embedpath.directory_of
+import source.embedpath.inside_package
+import source.embedpath.is_below
+import source.embeds.Embeds
+import source.embedstep.StepFault
+import source.embedstep.StepView
+import source.loader.Loader
+import std.heap
+import std.mem
+import std.str
+import std.str.fmt
+import std.testing
+
+/// The seconds a step's command may run before it is stopped.
+const STEP_LIMIT: u64 = 1800
+/// How many lines of a failed command's output a diagnostic shows.
+const TAIL_LINES: usize = 15
+
+/// Brings the directories of `embeds` that a build step makes up to date, in the order the program
+/// names them, and reads each again through `loader`.  `cache` keeps the keys (without one every step
+/// runs); `packages` are the program's.
+pub fn run_steps(
+    env: &Env,
+    packages: []PackageInput,
+    embeds: &mut Embeds,
+    loader: dyn &Loader,
+    cache: ?&Store,
+    alloc: Allocator,
+) Stop!void {
+    for i in 0..embeds.directories().len() {
+        if embeds.directories().step(i) is None { continue }
+        // Everything a step's run makes, its fault included, lives as long as the run.
+        defer var arena = heap.Arena.init(alloc)?
+        let runner = Runner {
+            exec: Exec { env, alloc: arena.allocator() },
+            loader,
+            cache,
+            packages
+        }
+        let fault = match embeds.directories().step(i) {
+            Some(step) => runner.bring(&step)?,
+            None => None,
+        }
+        embeds.directories_mut().settle_step(i, loader, fault)?
+    }
+    Ok()
+}
+
+const Runner = struct {
+    exec: Exec,
+    loader: dyn &Loader,
+    cache: ?&Store,
+    packages: []PackageInput,
+
+    // Runs `step` when it is out of date; why it made nothing, or `None`.
+    fn bring(self: &Runner, step: &StepView) Stop!?StepFault {
+        let alloc = self.exec.alloc
+        let dir = directory_of(step.target)
+        if refused(self.packages, step) is Some(owner) { return Ok(Some(self.refuse(step, owner))) }
+        if not inside_package(alloc, self.loader, step.home, dir)? {
+            return Ok(
+                Some(
+                    self.fault(
+                        step,
+                        fmt("runs in `{}`, which is no directory of its package", dir),
+                        "",
+                        "keep the embedded directory inside the package, in a directory that exists",
+                    ),
+                ),
+            )
+        }
+        for input in step.spec.inputs.as_slice() {
+            if leaves(input.as_slice()) {
+                return Ok(
+                    Some(
+                        self.fault(
+                            step,
+                            fmt(
+                                "has the input `{}`, which leaves the step's directory",
+                                input.as_slice(),
+                            ),
+                            "",
+                            "name inputs by paths and globs below the directory the command runs in",
+                        ),
+                    ),
+                )
+            }
+        }
+        let key = key_of(&self.exec, step)?
+        let stamp = stamp_of(step)
+        if self.is_stamped(stamp, &key) and self.is_made(step.target) { return Ok(None) }
+        let program = program_of(step.spec.command.as_slice())
+        if not self.exec.can_start(program, dir)? { return Ok(Some(self.missing(step, program))) }
+        self.exec.env.eprintln("    Building {} ({})", step.target, step.spec.command.as_slice())
+        let ran = self.exec.run(&["sh", "-c", step.spec.command.as_slice()], None, dir, STEP_LIMIT)
+        if not ran.is_ok() { return Ok(Some(self.failed(step, &ran))) }
+        if not self.is_made(step.target) { return Ok(Some(self.empty(step))) }
+        // An input that changed while the command ran leaves the step without a stamp: its output was
+        // made from the older input, so it runs again next time.
+        let after = key_of(&self.exec, step)?
+        if after == key and self.cache is Some(store) { store.put(.Step, stamp, &key) }
+        Ok(None)
+    }
+
+    fn is_stamped(self: &Runner, stamp: Fingerprint, key: &StepKey) bool {
+        let Some(store) = self.cache else { return false }
+        let Some(kept) = store.get(self.exec.alloc, .Step, stamp) else { return false }
+        defer kept.deinit()
+        kept.as_slice() == key
+    }
+
+    // Whether the directory `path` is there with something in it.
+    fn is_made(self: &Runner, path: []u8) bool {
+        let Ok(listing) = self.exec.env.fs().read_dir(path) else { return false }
+        var open = listing
+        var found = false
+        while open.next() is Ok(Some(entry)) {
+            if entry.name() != "." and entry.name() != ".." {
+                found = true
+                break
+            }
+        }
+        _ = open.close()
+        found
+    }
+
+    // The step's fault: `the build step of `@embed_dir("..")` WHAT`.
+    fn fault(
+        self: &Runner,
+        comptime What: type,
+        step: &StepView,
+        what: What,
+        note: []u8,
+        help: []u8,
+    ) StepFault {
+        StepFault {
+            message: formatted_message(
+                self.exec.alloc,
+                fmt("the build step of `@embed_dir(\"{}\")` {}", step.literal, what),
+            ),
+            note,
+            help,
+        }
+    }
+
+    // The note that shows the command.
+    fn command_note(self: &Runner, step: &StepView) []u8 {
+        formatted_message(
+            self.exec.alloc,
+            fmt("the step's command is `{}`", step.spec.command.as_slice()),
+        )
+    }
+
+    fn refuse(self: &Runner, step: &StepView, owner: []u8) StepFault {
+        self.fault(
+            step,
+            fmt("belongs to the dependency `{}`, which is not allowed to run build steps", owner),
+            self.command_note(step),
+            formatted_message(
+                self.exec.alloc,
+                fmt(
+                    "if you trust `{}`, add `allow_dep_steps = [\"{}\"]` under `[build]` in charmi.toml (or `[workspace.build]` in the workspace root)",
+                    owner,
+                    owner,
+                ),
+            ),
+        )
+    }
+
+    fn missing(self: &Runner, step: &StepView, program: []u8) StepFault {
+        self.fault(
+            step,
+            fmt("runs `{}`, which is not installed or not on PATH", program),
+            self.command_note(step),
+            install_help(self.exec.alloc, program),
+        )
+    }
+
+    fn failed(self: &Runner, step: &StepView, ran: &Ran) StepFault {
+        let alloc = self.exec.alloc
+        let command = step.spec.command.as_slice()
+        // The error output, or the standard output of a program that reports its errors there.
+        let shown = if ran.err.len > 0 { ran.err } else { ran.out }
+        let end = last_lines(shown, TAIL_LINES)
+        let note = if end.len > 0 {
+            formatted_message(alloc, fmt("its output ends with:\n{}", end))
+        } else {
+            ""
+        }
+        let how = if ran.timed_out {
+            formatted_message(alloc, fmt("did not finish in {} s and was stopped", STEP_LIMIT))
+        } else if ran.started {
+            formatted_message(alloc, fmt("exited with status {}", ran.status))
+        } else {
+            "could not be started (no `sh`)"
+        }
+        self.fault(
+            step,
+            fmt("failed: `{}` {}", command, how),
+            note,
+            formatted_message(
+                alloc,
+                fmt(
+                    "fix the step's error (run `{}` in `{}` to see all of it); the step runs again on the next build",
+                    command,
+                    directory_of(step.target),
+                ),
+            ),
+        )
+    }
+
+    fn empty(self: &Runner, step: &StepView) StepFault {
+        self.fault(
+            step,
+            fmt(
+                "ran `{}`, but `{}` is missing or empty afterwards",
+                step.spec.command.as_slice(),
+                step.target,
+            ),
+            "",
+            formatted_message(
+                self.exec.alloc,
+                fmt("make the command write `{}`, or name the directory it writes", step.target),
+            ),
+        )
+    }
+}
+
+// The name of the dependency that writes `step` when it may run none; the innermost package whose
+// directory holds the calling file decides.
+fn refused(packages: []PackageInput, step: &StepView) ?[]u8 {
+    var owner: ?PackageInput = None
+    var depth: usize = 0
+    for candidate in packages {
+        let Some(home) = candidate.home else { continue }
+        if not is_below(home, step.from) { continue }
+        if owner is None or home.len > depth {
+            owner = Some(candidate)
+            depth = home.len
+        }
+    }
+    let Some(found) = owner else { return None }
+    if found.runs_steps { None } else { Some(found.name) }
+}
+
+// Whether the input pattern `path` is absolute or climbs out with `..`.
+fn leaves(path: []u8) bool {
+    if path.len == 0 or path[0] == b'/' { return true }
+    for part in str.split(path, b'/') { if part == ".." { return true } }
+    false
+}
+
+// The cache entry of a step: its directory and its command (two steps that make one directory keep
+// their own).
+fn stamp_of(step: &StepView) Fingerprint {
+    var hasher = Hasher.init()
+    hasher.update_bytes(step.target)
+    hasher.update_bytes(step.spec.command.as_slice())
+    hasher.finish()
+}
+
+// The last `count` lines of `text` that hold something, with what is between them.
+fn last_lines(text: []u8, count: usize) []u8 {
+    var start = text.len
+    var seen: usize = 0
+    var end = text.len
+    while end > 0 and seen < count {
+        let line = mem.last_index_of(u8, text.slice(0, end) ?? "", b'\n')
+        let from = if line is Some(at) { at + 1 } else { 0 }
+        if str.trim(text.slice(from, end) ?? "").len > 0 {
+            seen += 1
+            start = from
+        }
+        end = if from > 0 { from - 1 } else { 0 }
+    }
+    str.trim(text.slice(start, text.len) ?? "")
+}
+
+// How to install a program a step runs.
+fn install_help(alloc: Allocator, program: []u8) []u8 {
+    let known: ?[]u8 = match program {
+        "bun" | "bunx" => Some(
+            "install Bun (https://bun.sh: `curl -fsSL https://bun.sh/install | bash`)",
+        ),
+        "node" | "npm" | "npx" => Some(
+            "install Node.js (https://nodejs.org), which brings `npm` and `npx`",
+        ),
+        "pnpm" => Some("install pnpm (https://pnpm.io/installation)"),
+        "yarn" => Some("install Yarn (https://yarnpkg.com/getting-started/install)"),
+        "deno" => Some("install Deno (https://deno.land)"),
+        "make" => Some("install make (your system's build tools)"),
+        "cargo" => Some("install Rust (https://rustup.rs)"),
+        "go" => Some("install Go (https://go.dev/dl)"),
+        _ => None,
+    }
+    match known {
+        Some(how) => formatted_message(alloc, fmt("{}, then build again", how)),
+        None => formatted_message(
+            alloc,
+            fmt("install `{}` and put it on PATH, or change the step's command", program),
+        ),
+    }
+}
+
+test "the end of an output is its last lines that hold something" {
+    testing.expect_eq([]u8, "c\nd", last_lines("a\nb\n\nc\nd\n", 2))?
+    testing.expect_eq([]u8, "b\n\nc", last_lines("a\nb\n\nc", 2))?
+    testing.expect_eq([]u8, "", last_lines("\n \n", 2))?
+}
+
+test "an input is a path below the step's directory" {
+    expect not leaves("src/**") and not leaves("a..b")
+    expect leaves("../x") and leaves("src/../../x") and leaves("/etc") and leaves("")
+}

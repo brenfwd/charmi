@@ -1,0 +1,379 @@
+// driver.build.stepkey: when a build step must run again, and the programs that asking starts.
+//
+// Exports, each imported by name (`import driver.build.stepkey.key_of`): `StepKey`, `key_of`,
+// `program_of`, `Exec`, `Ran`.
+//
+// A step's key is the sha256 of its command, its program's `--version` (best effort), the values of the
+// variables it declares, and the path and the sha256 of each of its inputs.  No modification time is
+// read: a step whose inputs hash the same does not run.
+//
+// The inputs are files below the step's directory: those the declared `inputs` (paths and globs)
+// select of all that are there, so that a git-ignored file can be one; or by default those git
+// tracks or would track (`git ls-files --cached --others --exclude-standard`), and all of them where
+// there is no git.  The directory the step makes, `node_modules` and a top-level `target` never are.
+
+import base.stop.Stop
+import source.embedpath.directory_of
+import source.embedstep.StepView
+import source.glob.Glob
+import std.ascii
+import std.crypto
+import std.mem
+import std.process.Command
+import std.process.pump
+import std.str
+import std.testing
+
+/// A step's key.
+pub const StepKey = [32]u8
+
+// Written into every key: a new number when what a key covers changes.
+const FORMAT: []u8 = "charmi build step 1"
+// The seconds `PROGRAM --version` and `git ls-files` may take.
+const QUERY_LIMIT: u64 = 20
+// The most bytes kept of a command's output.
+const OUTPUT_LIMIT: usize = 16 * 1024 * 1024
+// What a shell gives a program it cannot start, and one a signal ended (plus the signal).
+const NOT_STARTED: u32 = 127
+const SIGNAL_BASE: u32 = 128
+const SIGNAL_MASK: i32 = 0x7F
+// Any of the three execute bits of a file's mode.
+const EXECUTABLE: u32 = 0o111
+
+// Words a shell runs itself: no program on PATH to look for, none whose version could be asked.
+const SHELL_WORDS: [_][]u8 = [
+    "cd",
+    "exec",
+    "set",
+    "export",
+    "true",
+    "false",
+    "test",
+    "[",
+    "echo",
+    ":",
+    ".",
+    "source",
+    "if",
+    "for",
+    "while",
+    "case",
+    "{",
+    "(",
+    "!",
+    "exit",
+    "umask",
+    "ulimit",
+]
+
+// `git ls-files` with nothing of the repository's configuration run, NUL after each path.
+const LIST_FILES: [][]u8 = &[
+    "git",
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "ls-files",
+    "-z",
+    "--cached",
+    "--others",
+    "--exclude-standard",
+]
+
+/// How a command ended and what it wrote.
+pub const Ran = struct {
+    /// Whether it could be started.
+    pub started: bool,
+    pub status: u32,
+    pub timed_out: bool,
+    pub out: []u8,
+    pub err: []u8,
+
+    /// Whether it ran to the end and succeeded.
+    pub fn is_ok(self: &Ran) bool { self.started and not self.timed_out and self.status == 0 }
+}
+
+/// Starts the programs of a step; what they write lives in `alloc`, an arena.
+pub const Exec = struct {
+    pub env: &Env,
+    pub alloc: Allocator,
+
+    /// Runs `argv` in `dir` for at most `limit` seconds, without input, with the variables `vars` (the
+    /// compiler's own when `None`).
+    pub fn run(self: &Exec, argv: [][]u8, vars: ?[][]u8, dir: []u8, limit: u64) Ran {
+        var ran = Ran { started: false, status: NOT_STARTED, timed_out: false, out: "", err: "" }
+        var command = Command.init(argv)
+        command.env = vars
+        command.cwd = Some(dir)
+        command.stdin = .Null
+        command.stdout = .Pipe
+        command.stderr = .Pipe
+        command.new_group = true
+        let Ok(started) = self.env.spawner().spawn(self.alloc, &command) else { return ran }
+        var child = started
+        ran.started = true
+        var written = List(u8).init(self.alloc)
+        var errors = List(u8).init(self.alloc)
+        match (child.take_stdout(), child.take_stderr()) {
+            (Some(out), Some(err)) => {
+                let ended = pump.pump(
+                    self.env,
+                    &mut child,
+                    true,
+                    out,
+                    err,
+                    limit,
+                    OUTPUT_LIMIT,
+                    pump.NO_WATCH,
+                    &mut written,
+                    &mut errors,
+                )
+                ran.timed_out = ended.timed_out
+            },
+            (Some(out), None) => { _ = out.close() },
+            (None, Some(err)) => { _ = err.close() },
+            (None, None) => {},
+        }
+        ran.status = match child.wait() {
+            Ok(.Exited(code)) => code as u32,
+            Ok(.Signaled(signal)) => SIGNAL_BASE + (signal & SIGNAL_MASK).bit_cast(u32),
+            Err(_) => NOT_STARTED,
+        }
+        ran.out = written.leak()
+        ran.err = errors.leak()
+        ran
+    }
+
+    /// Whether `program` can be started in `dir`: a name with a `/` is a file there, another is looked
+    /// up in `PATH`; "" (nothing to look up) can.
+    pub fn can_start(self: &Exec, program: []u8, dir: []u8) Stop!bool {
+        if program.len == 0 { return Ok(true) }
+        if mem.index_of(u8, program, b'/') is None { return Ok(self.find(program)? is Some(_)) }
+        if program[0] == b'/' { return Ok(self.is_executable(program)) }
+        Ok(self.is_executable(joined(self.alloc, &[dir, "/", program])?))
+    }
+
+    // The file `PATH` gives for the bare name `program`.  Only absolute entries are searched, so that
+    // no directory of the package is.
+    fn find(self: &Exec, program: []u8) Stop!?[]u8 {
+        for dir in str.split(self.env.vars().get("PATH") ?? "", b':') {
+            if dir.len == 0 or dir[0] != b'/' { continue }
+            let path = joined(self.alloc, &[dir, "/", program])?
+            if self.is_executable(path) { return Ok(Some(path)) }
+        }
+        Ok(None)
+    }
+
+    fn is_executable(self: &Exec, path: []u8) bool {
+        let Ok(found) = self.env.fs().stat(path) else { return false }
+        found.kind() == .File and found.mode() & EXECUTABLE != 0
+    }
+
+    // The first line of `PROGRAM --version`, "" when it cannot be asked.  A program named by a path is
+    // not asked: a script might build; below the step's directory it is an input.
+    fn version(self: &Exec, program: []u8, dir: []u8) Stop![]u8 {
+        if program.len == 0 or mem.index_of(u8, program, b'/') is Some(_) { return Ok("") }
+        let Some(path) = self.find(program)? else { return Ok("") }
+        let ran = self.run(&[path, "--version"], None, dir, QUERY_LIMIT)
+        if ran.timed_out { return Ok("") }
+        for text in [ran.out, ran.err] {
+            for line in str.lines(text) {
+                if str.trim(line).len > 0 { return Ok(str.trim(line)) }
+            }
+        }
+        Ok("")
+    }
+
+    // The variables of the compiler without git's own (`GIT_DIR` would name another repository).
+    fn vars_without_git(self: &Exec) Stop![][]u8 {
+        var out = List([]u8).init(self.alloc)
+        errdefer out.deinit()
+        var vars = self.env.vars()
+        while vars.next() is Some((name, value)) {
+            if mem.starts_with(name, "GIT_") { continue }
+            out.push(joined(self.alloc, &[name, "=", value])?)?
+        }
+        Ok(out.leak())
+    }
+}
+
+// The concatenation of `parts`, in the arena `alloc`.
+fn joined(alloc: Allocator, parts: [][]u8) Stop![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    for part in parts { out.extend_from_slice(part)? }
+    Ok(out.leak())
+}
+
+/// The program the shell command `command` starts: its first word after any `NAME=value`; "" for a
+/// word the shell runs itself or one that is quoted.
+pub fn program_of(command: []u8) []u8 {
+    var rest = str.trim_start(command)
+    while rest.len > 0 {
+        var end: usize = 0
+        while end < rest.len and not ends_word(rest[end]) { end += 1 }
+        let word = rest.slice(0, end) ?? ""
+        if mem.index_of(u8, word, b'=') is Some(at) and at > 0 {
+            rest = str.trim_start(rest.slice(end, rest.len) ?? "")
+            continue
+        }
+        for byte in word { if byte == b'"' or byte == b'\'' or byte == b'$' { return "" } }
+        if mem.index_of([]u8, &SHELL_WORDS, word) is Some(_) { return "" }
+        return word
+    }
+    ""
+}
+
+fn ends_word(byte: u8) bool {
+    ascii.is_space(byte) or byte == b';' or byte == b'&' or byte == b'|'
+}
+
+/// The key of `step` now.
+pub fn key_of(exec: &Exec, step: &StepView) Stop!StepKey {
+    let dir = directory_of(step.target)
+    let command = step.spec.command.as_slice()
+    defer var text = List(u8).init(exec.alloc)
+    push_field(&mut text, FORMAT)?
+    push_field(&mut text, command)?
+    push_field(&mut text, exec.version(program_of(command), dir)?)?
+    for name in step.spec.env.as_slice() {
+        push_field(&mut text, name.as_slice())?
+        match exec.env.vars().get(name.as_slice()) {
+            Some(value) => {
+                push_field(&mut text, "=")?
+                push_field(&mut text, value)?
+            },
+            None => push_field(&mut text, "unset")?,
+        }
+    }
+    for input in inputs_of(exec, step, dir)? {
+        push_field(&mut text, input)?
+        let path = joined(exec.alloc, &[dir, "/", input])?
+        // A file that went away, or a link to nothing, is an input that cannot be read.
+        let Ok(bytes) = exec.env.fs().read_file(exec.alloc, path) else {
+            push_field(&mut text, "unreadable")?
+            continue
+        }
+        defer bytes.deinit()
+        text.extend_from_slice(crypto.sha256(bytes.as_slice()).as_bytes())?
+    }
+    Ok(*crypto.sha256(text.as_slice()).as_bytes())
+}
+
+// Appends `field` and what ends it.
+fn push_field(text: &mut List(u8), field: []u8) Stop!void {
+    text.extend_from_slice(field)?
+    text.push(0)?
+    Ok()
+}
+
+// The inputs of `step`, relative to its directory `dir`, in byte order.
+fn inputs_of(exec: &Exec, step: &StepView, dir: []u8) Stop![][]u8 {
+    let declared = step.spec.inputs.as_slice()
+    let made = step.target.slice(dir.len, step.target.len) ?? step.target
+    let output = if dir == "." { step.target } else { mem.strip_prefix(made, "/") ?? made }
+    let tracked = if declared.len == 0 { git_files(exec, dir)? } else { None }
+    var out = List([]u8).init(exec.alloc)
+    errdefer out.deinit()
+    for path in (tracked ?? all_files(exec, dir)?) {
+        if never_input(path, output) { continue }
+        if declared.len == 0 or selects(exec.alloc, declared, path)? { out.push(path)? }
+    }
+    out.sort_with(fn (a, b) { mem.compare(*a, *b) == .Less })?
+    Ok(out.leak())
+}
+
+// The files git tracks or would track below `dir`; `None` outside a work tree or without git.
+fn git_files(exec: &Exec, dir: []u8) Stop!?[][]u8 {
+    let ran = exec.run(LIST_FILES, Some(exec.vars_without_git()?), dir, QUERY_LIMIT)
+    if not ran.is_ok() { return Ok(None) }
+    var out = List([]u8).init(exec.alloc)
+    errdefer out.deinit()
+    for path in str.split_terminator(ran.out, 0) { if path.len > 0 { out.push(path)? } }
+    Ok(Some(out.leak()))
+}
+
+// Every file below `dir`, without what is in `.git`, `node_modules` or a top-level `target`.
+fn all_files(exec: &Exec, dir: []u8) Stop![][]u8 {
+    var out = List([]u8).init(exec.alloc)
+    errdefer out.deinit()
+    defer var pending = List([]u8).init(exec.alloc)
+    pending.push("")?
+    while pending.pop() is Some(below) {
+        let Ok(listing) = exec.env.fs().read_dir(joined(exec.alloc, &[dir, "/", below])?) else {
+            continue
+        }
+        var open = listing
+        defer _ = open.close()
+        while open.next() is Ok(Some(entry)) {
+            let name = entry.name()
+            if name == "." or name == ".." or name == ".git" or name == "node_modules" { continue }
+            if below.len == 0 and name == "target" { continue }
+            if entry.kind() == .Dir {
+                pending.push(joined(exec.alloc, &[below, name, "/"])?)?
+            } else {
+                out.push(joined(exec.alloc, &[below, name])?)?
+            }
+        }
+    }
+    Ok(out.leak())
+}
+
+// Whether `path` is `dir` or below it.
+fn is_under(path: []u8, dir: []u8) bool {
+    let Some(rest) = mem.strip_prefix(path, dir) else { return false }
+    rest.len == 0 or rest[0] == b'/'
+}
+
+// The directory the step makes, a `node_modules` and a top-level `target` hold no input.
+fn never_input(path: []u8, output: []u8) bool {
+    if is_under(path, output) or is_under(path, "target") { return true }
+    for part in str.split(path, b'/') { if part == "node_modules" { return true } }
+    false
+}
+
+// Whether one of the declared inputs names `path`: the path, a directory above it, or a glob.
+fn selects(alloc: Allocator, declared: []List(u8), path: []u8) Stop!bool {
+    for each in declared {
+        let written = mem.strip_prefix(each.as_slice(), "./") ?? each.as_slice()
+        let pattern = mem.strip_suffix(written, "/") ?? written
+        if is_under(path, pattern) { return Ok(true) }
+        let Some(glob) = Glob.compile(alloc, pattern)? else { continue }
+        defer glob.deinit()
+        if glob.matches(alloc, path)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
+test "the program of a command" {
+    testing.expect_eq([]u8, "bun", program_of("bun run build"))?
+    testing.expect_eq([]u8, "npm", program_of("  NODE_ENV=production npm run build"))?
+    testing.expect_eq([]u8, "", program_of("cd web && bun run build"))?
+    testing.expect_eq([]u8, "./build.sh", program_of("./build.sh"))?
+    testing.expect_eq([]u8, "make", program_of("make;ls"))?
+    testing.expect_eq([]u8, "", program_of("\"$TOOL\" x"))?
+    testing.expect_eq([]u8, "", program_of(""))?
+}
+
+test "what is never an input" {
+    expect never_input("dist/index.html", "dist") and never_input("target/x", "dist")
+    expect never_input("node_modules/x/y.js", "dist") and never_input("a/node_modules/y.js", "dist")
+    expect not never_input("distro/a.txt", "dist") and not never_input("src/target/a", "dist")
+}
+
+test "a declared input is a path, a directory or a glob" (alloc: Allocator) {
+    let cases: [_]([]u8, []u8, bool) = [
+        ("src", "src/app.ts", true),
+        ("./src/", "src/a/b.ts", true),
+        ("*.html", "index.html", true),
+        ("*.html", "public/index.html", false),
+        ("src", "source.ts", false),
+    ]
+    for (pattern, path, selected) in cases {
+        var declared = List(List(u8)).init(alloc)
+        defer declared.drain_into(fn (each) { each.deinit() })
+        declared.push(List(u8).from_slice(alloc, pattern)?)?
+        testing.expect_eq(selected, selects(alloc, declared.as_slice(), path)?)?
+    }
+}

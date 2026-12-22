@@ -64,7 +64,7 @@ pub const SourceFrame = struct {
     pub id: SourceId,
     /// The module whose names it sees: the item's, or the macro's for an expansion.
     pub module: DeclId,
-    /// The hygiene marks of its tokens (every token of an item's own source is the user's).
+    /// The hygiene marks of its tokens (every token of a file is the user's).
     pub marks: Marks,
     /// The mark of the names the macro's own `quote`s wrote: `USER` for an item's own source.  A
     /// name with another mark came in through an argument, from the source the call is in.
@@ -88,21 +88,37 @@ pub const BoundSlot = struct {
     pub region: u8,
 }
 
+// A name that a macro called as a statement declares in the block of its call: `const $name = ..` in
+// the expansion of `row({ Row })`, whose token `Row` the call wrote.
+const Given = struct {
+    // The source of the call, by its place in the stack.
+    frame: usize,
+    name: Sym,
+    mark: Mark,
+    slot: BoundSlot,
+}
+
 /// The stack of sources and the bindings of their locals.
 pub const Sources = linear struct {
     frames: List(SourceFrame),
     bindings: List(?BoundSlot),
+    given: List(Given),
 
     /// No source yet; memory from `alloc`.
     pub fn init(alloc: Allocator) Sources {
-        Sources { frames: List(SourceFrame).init(alloc), bindings: List(?BoundSlot).init(alloc) }
+        Sources {
+            frames: List(SourceFrame).init(alloc),
+            bindings: List(?BoundSlot).init(alloc),
+            given: List(Given).init(alloc),
+        }
     }
 
     /// Frees the stacks.
     pub fn deinit(self: Sources) void {
-        let Sources { frames, bindings } = self
+        let Sources { frames, bindings, given } = self
         frames.deinit()
         bindings.deinit()
+        given.deinit()
     }
 
     /// Enters `frame`, with none of its locals bound.
@@ -182,7 +198,8 @@ pub const Sources = linear struct {
         let top = self.top()
         let kind = top.syntax.kind(at)
         let shorthand = kind == .FieldInit and top.syntax.child(at, 0) is None
-        if top.site is None or (kind != .Name and kind != .Capture and not shorthand) {
+        if (top.site is None and self.given.is_empty()) or
+            (kind != .Name and kind != .Capture and not shorthand) {
             return None
         }
         let tok = if kind == .Capture {
@@ -215,10 +232,59 @@ pub const Sources = linear struct {
                     ?? return None
                 return *slot
             }
+            if self.given_slot(index, name, mark) is Some(slot) { return Some(slot) }
             if frame.site is None { return None }
             offset = frame.call_offset
         }
         None
+    }
+
+    // The binding of the name that a statement macro gave the source at `frame`; the last one given.
+    fn given_slot(self: &Sources, frame: usize, name: Sym, mark: Mark) ?BoundSlot {
+        var i = self.given.len()
+        while i > 0 {
+            i -= 1
+            let found = self.given.get(i)?
+            if found.frame == frame and found.name == name and found.mark == mark {
+                return Some(found.slot)
+            }
+        }
+        None
+    }
+
+    /// Gives the source of the innermost expansion's call the names that the expansion's outermost
+    /// block `root` declares and the call's arguments wrote: the call is a statement, and they are
+    /// names of its block (6.4).  A name the macro wrote stays inside (hygiene).
+    pub fn give_names(self: &mut Sources, root: Node) Stop!void {
+        let top = *self.top()
+        let Some(caller) = self.frames.len().checked_sub(2) else { return Ok() }
+        let Some(offset) = top.syntax.offset_in_item(root) else { return Ok() }
+        let Some(block) = top.scopes.scope_at(offset) else { return Ok() }
+        for (at, local) in top.scopes.locals.enumerate() {
+            if local.scope != block or local.mark == top.own { continue }
+            let Some(Some(slot)) = self.bindings.get(top.first as usize + at) else { continue }
+            self.given.push(Given {
+                frame: caller,
+                name: local.name,
+                mark: local.mark,
+                slot: *slot
+            })?
+        }
+        Ok()
+    }
+
+    /// How many names statement macros gave the blocks being checked.
+    pub fn given_count(self: &Sources) usize { self.given.len() }
+
+    /// Forgets the names given after the first `count`: their block ends.
+    pub fn forget_given(self: &mut Sources, count: usize) void { self.given.truncate(count) }
+
+    /// The source the token `tok` of the innermost source was written in: that source, unless it is
+    /// an expansion and `tok` came in through the call's arguments; then the source the call is in.
+    pub fn written_in(self: &Sources, tok: Tok) Stop!&SourceFrame {
+        let top = self.top()
+        if top.site is None or self.mark_of(tok)? == top.own { return Ok(top) }
+        Ok(self.frames.get(self.frames.len() - 2) ?? top)
     }
 
     /// The mark of the token `tok` of the innermost source.
@@ -366,6 +432,7 @@ pub const Sources = linear struct {
         item: ItemId,
         node: Node,
         scopes: ItemScopes,
+        marks: Marks,
         module: DeclId,
     ) SourceFrame {
         SourceFrame {
@@ -374,7 +441,7 @@ pub const Sources = linear struct {
             scopes,
             id: OWN_SOURCE,
             module,
-            marks: Marks.user(),
+            marks,
             own: USER,
             base: syntax.span(node).lo,
             site: None,

@@ -11,13 +11,16 @@
 // with the token to point at; the checker words it (`sema.body.embedded_dir`).
 
 import base.stop.Stop
+import base.text.push_unescaped
 import source.embedpath.plain_literal
 import source.embeds.Embeds
+import source.embedstep.StepSpec
 import source.embedtree.Problem
 import source.embedtree.TreeCall
 import source.embedwalk.Spec
 import source.embedwalk.TreeError
 import source.loader.Loader
+import std.mem
 import syntax.lexer.GroupTokens
 import syntax.token.Tok
 import syntax.token.TokenKind
@@ -25,11 +28,6 @@ import syntax.tree.Syntax
 
 const FILE_CALL = "@embed_file"
 const DIR_CALL = "@embed_dir"
-
-const OPTION_INCLUDE = "include"
-const OPTION_EXCLUDE = "exclude"
-const OPTION_HIDDEN = "hidden"
-const OPTIONS_OF_BUILD = ["build", "inputs", "env"]
 
 // The tokens of a call, read one at a time: `at` counts tokens from the call.
 const Cursor = struct {
@@ -84,8 +82,10 @@ fn read_call(
     cursor.at += 1
     var spec = embeds.new_spec()
     errdefer spec.deinit()
-    let problem = read_options(&mut spec, &mut cursor)?
-    embeds.put_tree(loader, TreeCall { from, token: call.raw() }, literal, spec, problem)
+    var step = embeds.new_step()
+    errdefer step.deinit()
+    let problem = read_options(&mut spec, &mut step, &mut cursor)?
+    embeds.put_tree(loader, TreeCall { from, token: call.raw() }, literal, spec, step, problem)
 }
 
 // The `@embed_file("path")` calls among the tokens of a code group; where each is in the group
@@ -110,62 +110,103 @@ fn read_group(embeds: &mut Embeds, loader: dyn &Loader, from: []u8, text: []u8) 
     Ok()
 }
 
-// Which options were written, to refuse a second one.
-const Seen = struct {
-    include: bool,
-    exclude: bool,
-    hidden: bool,
-}
-
 // `, name = value` until the `)`; the first fault, or `None`.
-fn read_options(spec: &mut Spec, cursor: &mut Cursor) Stop!?Problem {
-    var seen = Seen { include: false, exclude: false, hidden: false }
+fn read_options(spec: &mut Spec, step: &mut StepSpec, cursor: &mut Cursor) Stop!?Problem {
+    defer var seen = List([]u8).init(step.alloc)
+    // The first option that only a step has, and its token.
+    var of_step: ?([]u8, u32) = None
     while cursor.eat(.Comma) and cursor.kind() == .Ident {
         let name = cursor.text()
         let at = cursor.number()
         cursor.at += 1
         if not cursor.eat(.Eq) { break }
-        let fault = read_option(spec, cursor, &mut seen, name, at)?
+        if mem.index_of([]u8, seen.as_slice(), name) is Some(_) {
+            return Ok(Some(problem(.DuplicateOption, name, at)))
+        }
+        seen.push(name)?
+        if of_step is None and (name == "inputs" or name == "env") {
+            of_step = Some((name, at))
+        }
+        let fault = read_option(spec, step, cursor, name, at)?
         if fault is Some(_) { return Ok(fault) }
+    }
+    if of_step is Some((name, at)) and not step.is_written() {
+        return Ok(Some(problem(.NoCommand, name, at)))
     }
     Ok(None)
 }
 
 fn read_option(
     spec: &mut Spec,
+    step: &mut StepSpec,
     cursor: &mut Cursor,
-    seen: &mut Seen,
     name: []u8,
     at: u32,
 ) Stop!?Problem {
-    if name == OPTION_INCLUDE or name == OPTION_EXCLUDE {
-        let twice = if name == OPTION_INCLUDE { seen.include } else { seen.exclude }
-        if twice { return Ok(Some(problem(.DuplicateOption, name, at))) }
-        if name == OPTION_INCLUDE { seen.include = true } else { seen.exclude = true }
-        return read_patterns(spec, cursor, name)
+    match name {
+        "include" | "exclude" => read_patterns(spec, cursor, name),
+        "hidden" => {
+            let value = cursor.kind()
+            if value != .KwTrue and value != .KwFalse {
+                return Ok(Some(problem(.BadHidden, name, cursor.number())))
+            }
+            spec.set_hidden(value == .KwTrue)
+            cursor.at += 1
+            Ok(None)
+        },
+        "build" => {
+            if cursor.kind() != .Str or
+                not push_literal(cursor.text(), &mut step.command)? or
+                not step.is_written() {
+                return Ok(Some(problem(.BadCommand, name, cursor.number())))
+            }
+            cursor.at += 1
+            Ok(None)
+        },
+        "inputs" => read_texts(step.alloc, &mut step.inputs, cursor, name),
+        "env" => read_texts(step.alloc, &mut step.env, cursor, name),
+        _ => Ok(Some(problem(.UnknownOption, name, at))),
     }
-    if name == OPTION_HIDDEN {
-        if seen.hidden { return Ok(Some(problem(.DuplicateOption, name, at))) }
-        seen.hidden = true
-        let value = cursor.kind()
-        if value != .KwTrue and value != .KwFalse {
-            return Ok(Some(problem(.BadHidden, name, cursor.number())))
+}
+
+// Appends the text the string token `token` writes; false for a bad escape.
+fn push_literal(token: []u8, out: &mut List(u8)) Stop!bool {
+    let inner = token.slice(1, token.len.saturating_sub(1)) ?? return Ok(false)
+    match push_unescaped(out, inner) {
+        Ok(_) => Ok(true),
+        Err(.OutOfMemory) => Err(.OutOfMemory),
+        Err(_) => Ok(false),
+    }
+}
+
+// `["a", "b"]` into `out`, the texts of the option `name`.
+fn read_texts(
+    alloc: Allocator,
+    out: &mut List(List(u8)),
+    cursor: &mut Cursor,
+    name: []u8,
+) Stop!?Problem {
+    if not cursor.eat(.LBracket) { return Ok(Some(problem(.BadList, name, cursor.number()))) }
+    while cursor.kind() == .Str {
+        var text = List(u8).init(alloc)
+        errdefer text.deinit()
+        if not push_literal(cursor.text(), &mut text)? {
+            text.deinit()
+            return Ok(Some(problem(.BadList, name, cursor.number())))
         }
-        spec.set_hidden(value == .KwTrue)
+        out.push(text)?
         cursor.at += 1
-        return Ok(None)
+        if not cursor.eat(.Comma) { break }
     }
-    for build in OPTIONS_OF_BUILD {
-        if name == build { return Ok(Some(problem(.BuildStep, name, at))) }
-    }
-    Ok(Some(problem(.UnknownOption, name, at)))
+    if not cursor.eat(.RBracket) { return Ok(Some(problem(.BadList, name, cursor.number()))) }
+    Ok(None)
 }
 
 fn problem(why: TreeError, detail: []u8, blame: u32) Problem { Problem { why, detail, blame } }
 
 // `["a", "b"]` into the patterns of the option `name`.
 fn read_patterns(spec: &mut Spec, cursor: &mut Cursor, name: []u8) Stop!?Problem {
-    let include = name == OPTION_INCLUDE
+    let include = name == "include"
     if not cursor.eat(.LBracket) { return Ok(Some(problem(.BadList, name, cursor.number()))) }
     while cursor.kind() != .RBracket {
         let plain = if cursor.kind() == .Str { plain_literal(cursor.text()) } else { None }

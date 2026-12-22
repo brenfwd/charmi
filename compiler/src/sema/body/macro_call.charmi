@@ -1,6 +1,7 @@
 // sema.body.macro_call: a call whose callee is a macro (6.5).
 //
-// Exports, each imported by name (`import sema.body.macro_call.macro_call`): `macro_call`.
+// Exports, each imported by name (`import sema.body.macro_call.macro_call`): `macro_call`,
+// `method_macro_call`, `code_argument`, `MAX_DEPTH`.
 //
 // A macro call is an ordinary call `m(args..)` whose callee has `Signature.is_macro` (the spec has
 // no `m!(..)`).  The checker turns the arguments into code values (their text, with the hygiene
@@ -30,6 +31,7 @@ import sema.body.generic_call.compile_time_argument
 import sema.body.scalars.plain_string
 import sema.consteval.frozen.freeze_text
 import sema.ctx.cx.Cx
+import sema.ctx.cx.Reading
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
 import sema.ctx.sources.Expansion as Entered
@@ -52,6 +54,7 @@ import sema.macro.shape.Form
 import sema.macro.shape.Shape
 import sema.macro.shape.Take
 import sema.macro.shape.shape_of
+import sema.macro.values.freeze
 import sema.queries.expansion.CallKey
 import sema.queries.expansion.Expanded
 import sema.queries.expansion.Expansion
@@ -60,12 +63,14 @@ import sema.queries.key.Item
 import sema.queries.signature.Param
 import sema.queries.signature.Signature
 import sema.tt.ids.NodeId
+import sema.tt.node.Const
 import sema.tyexpr.declared.declared_type
 import source.span.Span
 import syntax.parser.Fragment
 import syntax.token.Tok
 import syntax.tree.ItemId
 import syntax.tree.Node
+import types.key.CodeKind
 import types.key.ERROR
 import types.key.I64
 import types.key.InstanceKey
@@ -119,6 +124,8 @@ fn expand_macro_call(
     borrow_receiver: bool,
     want: Expect,
 ) Stop!NodeId {
+    let is_statement = cx.statement == Some(at)
+    cx.statement = None
     if cx.expansion_depth() >= MAX_DEPTH {
         report(
             cx,
@@ -157,18 +164,19 @@ fn expand_macro_call(
         Some(ty) => Some(ty),
         None => body_type(cx, decl)?,
     }
-    try_expand(cx, at, decl, target, self_type, items.as_slice(), want)
+    let block: Reading = if is_statement { .Statements } else { .Block }
+    try_expand(cx, at, decl, target, self_type, items.as_slice(), block, want)
 }
 
 // The type whose body declares `decl` when that body is no type function's: what `Self` names in
 // the code the macro writes, when the call did not name the type (`m(..)` inside the body).
 fn body_type(@noescape cx: &mut Cx, decl: DeclId) Stop!?TypeId {
     let Some(up) = cx.host().decls.parent(decl) else { return Ok(None) }
-    if cx.host().decl_map.kind(up) != Some(.Const) { return Ok(None) }
+    if cx.host().decl_kind(up) != Some(.Const) { return Ok(None) }
     declared_type(cx.db(), up)
 }
 
-// Tries expanding `target` first as an expression, then as statements.
+// Tries expanding `target` first as an expression, then as statements, read as `block`.
 fn try_expand(
     @noescape cx: &mut Cx,
     at: Node,
@@ -176,12 +184,13 @@ fn try_expand(
     target: Item,
     owner: ?TypeId,
     items: []Arg,
+    block: Reading,
     want: Expect,
 ) Stop!NodeId {
-    if expand_call(cx, at, decl, target, owner, items, .Expr, want)? is .Done(made) {
+    if expand_call(cx, at, decl, target, owner, items, .Value, want)? is .Done(made) {
         return Ok(made)
     }
-    if expand_call(cx, at, decl, target, owner, items, .Stmts, want)? is .Done(made) {
+    if expand_call(cx, at, decl, target, owner, items, block, want)? is .Done(made) {
         return Ok(made)
     }
     report(
@@ -331,6 +340,28 @@ fn eval_value_arg(@noescape cx: &mut Cx, param_ty: ?TypeId, node: Node) Stop!?Va
 // The code of the argument `node`: its text, a mark for each token.  A gap between tokens has the
 // mark of the token before it.  Returns `None` after reporting `M0001` if a brace group fails to
 // parse as `form`.
+/// The argument `node`, a brace group, of a call of a function that is no macro, for a parameter of
+/// the code type `kind`: the code it holds (6.4).
+pub fn code_argument(@noescape cx: &mut Cx, node: Node, kind: CodeKind, want: Expect) Stop!NodeId {
+    let form: Form = match kind {
+        .Tokens => .Tokens,
+        .Expr => .Expr,
+        .Stmt => .Stmt,
+        .Block => .Block,
+        .Item => .Item,
+        .Type => .Type,
+        .Pattern => .Pattern,
+        .Span | .EnumLiteral | .Token => return cx.error_node(node),
+    }
+    let Some(code) = code_of(cx, cx.scratch(), node, false, form, false)? else {
+        return cx.error_node(node)
+    }
+    let host = cx.host()
+    let value = freeze(host.pool, host.decls, cx.ctx(), &code, kind)?
+    let made = cx.node(host.pool.type_of(value), node, .Const(Const { value, decl: None }))?
+    cx.convert(made, want)
+}
+
 // The code argument `node` passes, as `form`.  `trailing` says that `node` is the call itself: a
 // struct literal whose braces follow the macro's name or its call (`m { a: 1 }`, `m(0) { a: 1 }`),
 // which passes what its braces hold.
@@ -534,7 +565,7 @@ fn macro_item(
     defer var inst_args = List(ValueId).init(cx.scratch())
     if owner is Some(ty) and
         host.decls.parent(decl) is Some(up) and
-        host.decl_map.kind(up) == Some(.Fn) {
+        host.decl_kind(up) == Some(.Fn) {
         if cx.pool().type_key(ty) is .Nominal(key) and key.decl == up and key.args.len > 0 {
             inst_args.extend_from_slice(key.args)?
         }
@@ -576,9 +607,10 @@ fn expand_call(
     target: Item,
     owner: ?TypeId,
     items: []Arg,
-    wanted: Wanted,
+    reading: Reading,
     want: Expect,
 ) Stop!Tried {
+    let wanted: Wanted = if reading == .Value { .Expr } else { .Stmts }
     let host = cx.host()
     let ctx = cx.ctx()
     let call = cx.call_span(at)
@@ -603,8 +635,9 @@ fn expand_call(
     if expanded.failed { return Ok(Tried.Done(cx.error_node(at)?)) }
     let read = read_expansion(cx.db().job(), cx.scratch(), &expanded, wanted)?
         ?? return Ok(Tried.NotSyntax)
-    keep_type_bodies(cx.db(), module_of(host, decl) ?? decl, read, call)?
-    let made = check_opened(cx, at, decl, owner, &key, &expanded, read, wanted, want)?
+    let marks = Marks.of_tokens(expanded.marks)
+    keep_type_bodies(cx.db(), module_of(host, decl) ?? decl, read, &marks, call)?
+    let made = check_opened(cx, at, decl, owner, &key, &expanded, read, reading, want)?
     Ok(Tried.Done(made))
 }
 
@@ -617,7 +650,7 @@ fn check_opened(
     key: &CallKey,
     expanded: &Expanded,
     opened: &Opened,
-    wanted: Wanted,
+    reading: Reading,
     want: Expect,
 ) Stop!NodeId {
     let syntax = opened.syntax()
@@ -638,7 +671,7 @@ fn check_opened(
         owner,
         number: cx.tree().source_count().truncate(u32),
     }
-    cx.check_expansion(entered, root, wanted == .Stmts, want)
+    cx.check_expansion(entered, root, reading, want)
 }
 
 // A diagnostic `code` at the call.

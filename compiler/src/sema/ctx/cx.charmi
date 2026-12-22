@@ -43,6 +43,7 @@ import diag.diagnostic
 import diag.diagnostic.Diagnostic
 import diag.diagnostic.message_of
 import index.hygiene.Mark
+import index.hygiene.Marks as TokenMarks
 import index.scope
 import index.scope.ItemScopes
 import sema.ctx.diag
@@ -153,6 +154,8 @@ pub const Parts = struct {
     /// The declaration's syntax, its scopes, and the module whose names it sees.
     pub syntax: ItemSyntax,
     pub scopes: ItemScopes,
+    /// The hygiene marks of its tokens: those of an expansion for a declaration a macro wrote.
+    pub marks: TokenMarks = TokenMarks.user(),
     pub module: DeclId,
     pub mode: Mode,
     pub checker: dyn &Checker,
@@ -179,6 +182,17 @@ const Step = enum {
 const Deep = enum {
     @from Stopped(Stop),
     StackExhausted,
+}
+
+/// How the text of an expansion is read (6.4).
+pub const Reading = enum {
+    /// As an expression.
+    Value,
+    /// As statements where a value is wanted: a block.
+    Block,
+    /// As statements in the place of a statement: the names they declare that the call wrote are
+    /// names of the block around it.
+    Statements,
 }
 
 /// The state of one check.
@@ -218,6 +232,11 @@ pub const Cx = linear struct {
     /// The `comptime` blocks checked in place around the code being checked: in code that runs at
     /// compile time anyway (a constant's value, a macro's body), a block is no region of its own.
     pub mut comptime_blocks: u32,
+    /// The call that is the statement being checked, until a macro call takes it (`body.block`).
+    pub mut statement: ?Node,
+    /// How many operands of `@type_of` the check is inside of: they are typed and never run, so a
+    /// run-time local may stand in one that compile-time code writes.
+    pub mut typing: u32,
 
     /// A check of `parts.item`, its own source entered.
     pub fn init(parts: Parts) Stop!Cx {
@@ -228,6 +247,7 @@ pub const Cx = linear struct {
             parts.syntax.item,
             parts.syntax.node,
             parts.scopes,
+            parts.marks,
             parts.module,
         )
         if built_sources.push(own) is Err(stop) {
@@ -270,6 +290,8 @@ pub const Cx = linear struct {
             topic: None,
             pattern_levels: 0,
             comptime_blocks: 0,
+            statement: None,
+            typing: 0,
         })
     }
 
@@ -332,6 +354,8 @@ pub const Cx = linear struct {
             topic: _,
             pattern_levels: _,
             comptime_blocks: _,
+            statement: _,
+            typing: _,
         } = self
         regions.abandon()
         nominal.deinit()
@@ -631,6 +655,9 @@ pub const Cx = linear struct {
     /// The hygiene mark of the token `tok` of the current source.
     pub fn mark_of(self: &Cx, tok: Tok) Stop!Mark { self.sources.mark_of(tok) }
 
+    /// The source the token `tok` was written in (`Sources.written_in`).
+    pub fn written_in(self: &Cx, tok: Tok) Stop!&SourceFrame { self.sources.written_in(tok) }
+
     /// What a name that is not a local means in `scope_decl` (the `lookup` query, asked once per
     /// check and name).
     pub fn lookup(self: &mut Cx, scope_decl: DeclId, name: Sym) Stop!Meaning {
@@ -642,6 +669,12 @@ pub const Cx = linear struct {
         self.memo.member(self.queries, key)
     }
 
+    /// How many names statement macros gave the blocks being checked (`Sources.give_names`).
+    pub fn given_count(self: &Cx) usize { self.sources.given_count() }
+
+    /// Forgets the names given after the first `count`: their block ends.
+    pub fn forget_given(self: &mut Cx, count: usize) void { self.sources.forget_given(count) }
+
     // ---- sources
 
     /// Enters a macro expansion: its records name a new source, its diagnostics are placed at
@@ -651,17 +684,17 @@ pub const Cx = linear struct {
         self.sources.enter_expansion(builder, &expansion)
     }
 
-    /// Checks the node `root` of `expansion` in place of the call: as a block when `as_block`, else
-    /// as an expression, converted to `want`.
+    /// Checks the node `root` of `expansion` in place of the call, converted to `want`.
     pub fn check_expansion(
         @noescape self: &mut Cx,
         expansion: Expansion,
         root: Node,
-        as_block: bool,
+        reading: Reading,
         want: Expect,
     ) Stop!NodeId {
         self.enter_expansion(expansion)?
-        let made = if as_block { self.block(root, want) } else { self.value(root, want) }
+        let made = if reading == .Value { self.value(root, want) } else { self.block(root, want) }
+        if reading == .Statements { self.sources.give_names(root)? }
         let left = self.leave_expansion()
         let node = made?
         left?

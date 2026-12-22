@@ -24,6 +24,7 @@ import sema.tt.ids.OWN_SOURCE
 import sema.tyexpr.declared.member_self
 import sema.tyexpr.site.FixedLocal
 import sema.tyexpr.site.Leaf
+import sema.tyexpr.site.NameModule
 import sema.tyexpr.site.OuterType
 import sema.tyexpr.site.Site
 import sema.tyexpr.walk.Counted
@@ -97,26 +98,36 @@ fn fixed_locals(@noescape cx: &Cx, alloc: Allocator) Stop![]FixedLocal {
     Ok(found.leak())
 }
 
-// The names of the type written at `at`, in an expansion, that the source which called it binds to
-// a type.
-fn outer_types(@noescape cx: &Cx, at: Node, alloc: Allocator) Stop![]OuterType {
-    if cx.expansion_depth() == 0 { return Ok(&[]) }
-    var found = List(OuterType).init(alloc)
-    errdefer found.deinit()
+// What the names of a type mean that another source than the current one gives a meaning.
+const Elsewhere = struct {
+    outer: []OuterType,
+    modules: []NameModule,
+}
+
+// The names of the type written at `at`, in the code of `module`, that are not that module's to look up:
+// those another source binds to a type (in an expansion the source that called it, elsewhere the
+// expansion of a statement macro called before), and, in an expansion, those whose token another module
+// wrote.
+fn names_elsewhere(@noescape cx: &Cx, at: Node, module: DeclId, alloc: Allocator) Stop!Elsewhere {
+    let expanded = cx.expansion_depth() > 0
+    if not expanded and cx.given_count() == 0 { return Ok(Elsewhere { outer: &[], modules: &[] }) }
+    var outer = List(OuterType).init(alloc)
+    errdefer outer.deinit()
+    var modules = List(NameModule).init(alloc)
+    errdefer modules.deinit()
     let syn = cx.source().syntax
-    var first = at
-    while syn.children(first).next() is Some(child) { first = child }
-    // A node's descendants are numbered just before it.
-    for raw in first.raw()..at.raw() + 1 {
+    for raw in syn.subtree_first(at).raw()..at.raw() + 1 {
         let node = Node.try_from(raw) ?? continue
         if syn.kind(node) != .Name { continue }
-        let Some(.Const(value)) = cx.binding(node) else { continue }
-        let held = cx.pool().value_key(value)
-        if held is .Type(ty) {
-            found.push(OuterType { at: syn.offset_in_item(node) ?? continue, ty })?
+        let offset = syn.offset_in_item(node) ?? continue
+        if cx.binding(node) is Some(.Const(value)) and cx.pool().value_key(value) is .Type(ty) {
+            outer.push(OuterType { at: offset, ty })?
         }
+        if not expanded { continue }
+        let own = cx.module_of(syn.main_token(node))?
+        if own != module { modules.push(NameModule { at: offset, module: own })? }
     }
-    Ok(found.leak())
+    Ok(Elsewhere { outer: outer.leak(), modules: modules.leak() })
 }
 
 // The most expressions of one type the body's checker evaluates (`Site.leaves`).
@@ -180,15 +191,19 @@ fn read_once(
     let db = cx.db()
     let syntax = source_syntax(cx, code_decl(cx))?
     let scopes = cx.source().scopes
+    let module = cx.module_of(syntax.syntax.main_token(at))?
+    let elsewhere = names_elsewhere(cx, at, module, db.ctx().alloc())?
     let site = Site {
         syntax,
-        module: cx.module_of(syntax.syntax.main_token(at))?,
+        module,
         self_type: cx.macro_self(syntax.syntax.main_token(at))? ?? self_here(cx)?,
         generics: &[],
         env: cx.item(),
         uses: Some(&scopes),
         fixed: fixed_locals(cx, db.ctx().alloc())?,
-        outer: outer_types(cx, at, db.ctx().alloc())?
+        outer: elsewhere.outer,
+        modules: elsewhere.modules,
+        marks: cx.source().marks,
     }
     var problems = Buf.for_decl(db.ctx().alloc(), db.host().decls.fingerprint(code_decl(cx)))
     let walked: Stop!Walked = walk_type(

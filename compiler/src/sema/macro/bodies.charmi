@@ -1,12 +1,13 @@
 // sema.macro.bodies: the type bodies a macro expansion writes, kept as declarations.
 //
 // Exports, each imported by name (`import sema.macro.bodies.keep_type_bodies`): `keep_type_bodies`,
-// `read_item`.
+// `keep_body`, `read_item`.
 //
 // The check of an expansion frees its tree when it is done, but a type the expansion writes is read
 // later (its fields, its members' checks and their lowering).  Each type body of the expansion that
 // is in no other body is kept as a synthesized item (`sema.queries.expanded`, which names it): its
-// text `const expansion = <body>` read as one item and kept in `ItemSource` under the body's
+// text `const expansion = <body>` (or the body of a function, when it names the expansion's locals)
+// read as one item and kept in `ItemSource` under the body's
 // declaration, and each declaration inside the body (a method, a constant, a nested body) kept the
 // same way under its path below it, so that `Written.find`, `Signature`, `TypeOfDecl`, `Checked`
 // and `Body` read them as they read a written item.  Each declaration keeps a tree of its own
@@ -14,18 +15,23 @@
 // kept text are looked up in the module the expansion sees (the macro's).
 
 import base.decl.DeclId
+import base.hash.Fingerprint
 import base.stop.Stop
 import diag.buf.Buf
 import index.entry.EntryId
 import index.file.FileIndex
+import index.hygiene.Mark
 import index.hygiene.Marks
 import sema.macro.fragment.Opened
-import sema.queries.expanded.body_text
+import sema.queries.expanded.KeptText
 import sema.queries.expanded.expanded_body
 import sema.queries.host.Host
 import sema.queries.items.Derived
 import sema.queries.shape.kept
 import sema.query.db.Db
+import sema.tyexpr.captures.Closed
+import sema.tyexpr.captures.closing_text
+import sema.tyexpr.captures.origin_of
 import source.span.Span
 import std.collections.List
 import syntax.parser.Fragment
@@ -36,10 +42,16 @@ const NOT_SYNTAX: []u8 = "an expanded type body's text is not syntax"
 
 /// Keeps each type body of the expansion `opened` that is in no other body, under `module`, the
 /// module whose names the expansion sees, its diagnostics placed at `site` (the call); a body kept
-/// by an earlier read stays.
-pub fn keep_type_bodies(db: &Db(Host), module: DeclId, opened: &Opened, site: Span) Stop!void {
-    let host = db.host()
+/// by an earlier read stays.  `marks` are the hygiene marks of the expansion's tokens.
+pub fn keep_type_bodies(
+    db: &Db(Host),
+    module: DeclId,
+    opened: &Opened,
+    marks: &Marks,
+    site: Span,
+) Stop!void {
     let syn = opened.syntax()
+    let scopes = opened.scopes()
     let alloc = db.ctx().alloc()
     // The end of the last body kept: a body that starts before it is inside it.
     var outer_end: u32 = 0
@@ -48,19 +60,33 @@ pub fn keep_type_bodies(db: &Db(Host), module: DeclId, opened: &Opened, site: Sp
         let span = syn.span(node)
         if span.lo < outer_end { continue }
         outer_end = span.hi
-        var text = body_text(alloc, syn, node)?
-        defer text.deinit()
-        let found = expanded_body(db, module, syn.bytes, body.node, text.as_slice())?
-        if not found.kept { keep_body(db, found.decl, text.as_slice(), site)? }
+        let origin = origin_of(alloc, syn, marks, node, &[])?
+        let found = expanded_body(db, module, origin)?
+        if found.kept { continue }
+        defer var closed = List(Closed).init(alloc)
+        defer let text = closing_text(alloc, syn, &scopes, marks, node, &[], &mut closed)?
+        keep_body(db, found.decl, origin, &text, site)?
     }
     Ok()
 }
 
-// Keeps `text` (`const expansion = <body>`) as the declaration `decl`, and each declaration inside it
-// under its path below `decl`.
-fn keep_body(db: &Db(Host), decl: DeclId, text: []u8, site: Span) Stop!void {
-    let saved = kept(u8, db.keep(), text)?
-    let first = read_item(db, saved, NOT_SYNTAX)?
+/// Keeps `text` (`sema.tyexpr.captures.closing_text`) as the declaration `decl`, and each declaration
+/// inside it under its path below `decl`, known by `origin`; their diagnostics are placed at `site`,
+/// the call.
+pub fn keep_body(
+    db: &Db(Host),
+    decl: DeclId,
+    origin: Fingerprint,
+    text: &KeptText,
+    site: Span,
+) Stop!void {
+    let saved = kept(u8, db.keep(), text.text.as_slice())?
+    // The marks of the tokens are known once the text is read.
+    let plain = read_item(db, saved, Marks.user(), NOT_SYNTAX)?
+    let told = text.marks_of(plain.syntax().tree, db.keep())
+    plain.deinit()
+    let marks = told?
+    let first = read_item(db, saved, Marks.of_tokens(marks), NOT_SYNTAX)?
     let paths = entry_decls(db, decl, first.index())
     first.deinit()
     var decls = paths?
@@ -71,7 +97,8 @@ fn keep_body(db: &Db(Host), decl: DeclId, text: []u8, site: Span) Stop!void {
     while number > 0 {
         number -= 1
         let Some(each) = all[number] else { continue }
-        keep_entry(db, each, read_item(db, saved, NOT_SYNTAX)?, number, site)?
+        let read = read_item(db, saved, Marks.of_tokens(marks), NOT_SYNTAX)?
+        keep_entry(db, each, read, number, Kept { site, origin, marks })?
     }
     Ok()
 }
@@ -102,8 +129,15 @@ fn entry_decls(db: &Db(Host), decl: DeclId, index: &FileIndex) Stop!List(?DeclId
     Ok(decls)
 }
 
+// What the declarations of one kept body share.
+const Kept = struct {
+    site: Span,
+    origin: Fingerprint,
+    marks: []Mark,
+}
+
 // Keeps the entry `number` of `read` as the declaration `decl`.
-fn keep_entry(db: &Db(Host), decl: DeclId, read: Opened, number: usize, site: Span) Stop!void {
+fn keep_entry(db: &Db(Host), decl: DeclId, read: Opened, number: usize, of: Kept) Stop!void {
     let (tree, index, text) = read.into_parts()
     let found = EntryId.try_from(number.truncate(u32))
     let item = ItemId.try_from(0)
@@ -121,20 +155,22 @@ fn keep_entry(db: &Db(Host), decl: DeclId, read: Opened, number: usize, site: Sp
             entry,
             kind,
             is_macro_item: true,
-            site: Some(site),
+            site: Some(of.site),
+            origin: Some(of.origin),
+            marks: Some(of.marks),
         })
 }
 
-/// `text`, which the compiler wrote, read as one module-level item with the user's hygiene mark;
-/// text that is not syntax is a bug, which `not_syntax` describes.
-pub fn read_item(db: &Db(Host), text: []u8, comptime not_syntax: []u8) Stop!Opened {
+/// `text`, which the compiler wrote, read as one module-level item whose tokens have the hygiene
+/// `marks`; text that is not syntax is a bug, which `not_syntax` describes.
+pub fn read_item(db: &Db(Host), text: []u8, marks: Marks, comptime not_syntax: []u8) Stop!Opened {
     var problems = Buf.for_file(db.ctx().alloc())
     defer problems.deinit()
     let opened = Opened.open_as(
         db.job(),
         db.host().backing,
         text,
-        Marks.user(),
+        marks,
         Fragment.Item,
         &mut problems,
     )?

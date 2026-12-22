@@ -1,7 +1,7 @@
 # sema/macro/: macros
 
 Layer 5.  Depends on: layers 0-4, `syntax` (the parser, re-entered on expansions), `interp`, `sema/query`,
-`sema/consteval`, `sema/resolve`.  Milestone 3.  Specification: section 6.4; inventory sections 1.10 and 9.5.
+`sema/consteval`, `sema/resolve`, `sema/tyexpr` (what a type body closes over).  Milestone 3.  Specification: section 6.4; inventory sections 1.10 and 9.5.
 
 A macro is a compile-time function that takes or returns code.  Expansion is: check and lower the macro like
 any function, run it in the interpreter with the call's arguments as code values, parse what it returns, and
@@ -61,8 +61,9 @@ syntactic evaluator (`eval`, `value`, `env`, `template`) is gone.  End-to-end te
 
 ## Left
 
-- **Statement macros bind no names in the caller's block.**  A statement-position expansion is read as a
-  block (`Wanted.Stmts`) and checked as one, so a `let` it writes stays inside it; `children`, `as_binary`
+- Statement macros: a name the call wrote and the expansion declares (`const $name = ..`) is a name of the
+  caller's block (`Sources.give_names`, `body/block.splice`).  Open: it does not hide an earlier local of
+  the caller with its name, and a closure written after the call does not capture it.  `children`, `as_binary`
   and `as_call` of `Ast(.Stmt)` / `Ast(.Item)` read (an expression statement is its expression; `pub` and
   attributes are looked through).  Module-level item expansions wait for `module_items` (`sema/decl`).
 

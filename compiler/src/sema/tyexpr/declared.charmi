@@ -1,7 +1,7 @@
 // sema.tyexpr.declared: the type a declaration stands for.
 //
 // Exports, each imported by name (`import sema.tyexpr.declared.declared_type`): `declared_type`,
-// `written_type`, `body_type`, `inferred_result`, `entry_decl`.
+// `written_type`, `body_type`, `inferred_result`, `entry_decl`, `local_const_decl`, `block_type`.
 //
 // A constant whose value is a type body (`struct`, `enum`, `union`, `interface`, `distinct`,
 // after its attributes and `pub destructure`) is a nominal type of its own: the pool's key is the
@@ -16,21 +16,27 @@ import base.decl.DeclId
 import base.decl.Segment
 import base.stop.Stop
 import index.entry.EntryId
+import index.entry.next_id
 import index.file.FileIndex
-import sema.queries.expanded.body_text
+import index.scope.LocalId
 import sema.queries.expanded.expanded_body
 import sema.queries.host.Host
 import sema.queries.items.ItemSyntax
 import sema.query.db.Db
 import sema.resolve.path.may_be_constant
 import sema.resolve.path.type_value
+import sema.tyexpr.captures.Captured
+import sema.tyexpr.captures.captured_locals
 import sema.tyexpr.captures.captures_present
 import sema.tyexpr.captures.comptime_params
+import sema.tyexpr.captures.enclosing_params
 import sema.tyexpr.captures.later_body_function
+import sema.tyexpr.captures.origin_of
 import sema.tyexpr.site.Deep
 import sema.tyexpr.site.Out
 import sema.tyexpr.site.Typed
 import sema.tyexpr.walk.Walk
+import syntax.tree.ItemId
 import syntax.tree.Node
 import syntax.tree.NodeKind
 import syntax.tree.Syntax
@@ -77,8 +83,8 @@ fn same_body(syn: Syntax, a: Node, b: Node) bool {
     Decl.from(syn, a).core == Decl.from(syn, b).core
 }
 
-// The nominal kind of a type body node.
-fn body_kind(syn: Syntax, node: Node) ?NominalKind {
+/// The nominal kind of a type body node.
+pub fn body_kind(syn: Syntax, node: Node) ?NominalKind {
     match syn.kind(node) {
         .StructType => Some(.Struct),
         .EnumType => Some(.Enum),
@@ -91,7 +97,8 @@ fn body_kind(syn: Syntax, node: Node) ?NominalKind {
 
 /// A type body a type function makes: its kind and the declaration of the nominal type, the
 /// function for its own body, the `TypeBody` entry under it for a later one (`return struct { .. }`
-/// in a `comptime if`, then the tail `struct { .. }`).
+/// in a `comptime if`, then the tail `struct { .. }`), the block `const` that holds one written in a
+/// block (`const Box = struct { v: T }`).
 pub const AppliedBody = struct {
     pub kind: NominalKind,
     pub decl: DeclId,
@@ -99,14 +106,9 @@ pub const AppliedBody = struct {
 
 /// The type body written at `body_node` inside `function` (its own body when `body_node` is
 /// `None`), without interning a nominal type.
-pub fn applied_body(
-    db: &Db(Host),
-    module: DeclId,
-    function: DeclId,
-    body_node: ?Node,
-) Stop!?AppliedBody {
+pub fn applied_body(db: &Db(Host), function: DeclId, body_node: ?Node) Stop!?AppliedBody {
     let wanted = if body_node is Some(node) { BodyWanted.At(node) } else { BodyWanted.Own }
-    body_of(db, module, function, wanted)
+    body_of(db, function, wanted)
 }
 
 // Which type body of a type function `body_of` looks for.
@@ -119,21 +121,25 @@ const BodyWanted = enum {
     Entry(DeclId),
 }
 
-// The type body of `function` (declared in `module`) that `wanted` names.
-fn body_of(db: &Db(Host), module: DeclId, function: DeclId, wanted: BodyWanted) Stop!?AppliedBody {
+// The type body of `function` that `wanted` names.
+fn body_of(db: &Db(Host), function: DeclId, wanted: BodyWanted) Stop!?AppliedBody {
     let host = db.host()
     let Some(found) = host.item(db.job(), function)? else { return Ok(None) }
-    let Some(index) = host.modules.index_of(module) else { return Ok(None) }
+    let Some((index, own)) = host.index_entry(function) else { return Ok(None) }
     for body in index.bodies() {
         let Some(entry) = body.holder else { continue }
-        if body.item != found.item { continue }
-        let decl = entry_decl(db, module, index, entry)?
-        let later = host.decl_map.kind(decl) == Some(.TypeBody) and
-            host.decls.parent(decl) == Some(function)
+        if body.item != found.item or not index_holds(index, own, entry) { continue }
+        let later = match index.entry(entry).kind {
+            .TypeBody => index.entry(entry).parent == Some(own),
+            // A block's `const Box = struct { .. }`: one type per instance, as the function's own.
+            .LocalConst => entry != own,
+            _ => false,
+        }
         let Some(node) = found.syntax.node_in_item(body.item, body.node) else { continue }
+        let decl = entry_decl(db, function, entry)?
         let matches = match wanted {
-            .Own => decl == function,
-            .At(at) => (decl == function or later) and same_body(found.syntax, at, node),
+            .Own => entry == own,
+            .At(at) => (entry == own or later) and same_body(found.syntax, at, node),
             .Entry(owner) => later and decl == owner,
         }
         if not matches { continue }
@@ -143,42 +149,67 @@ fn body_of(db: &Db(Host), module: DeclId, function: DeclId, wanted: BodyWanted) 
     Ok(None)
 }
 
+// Whether the entry `inner` of `index` is `outer` or is declared inside it.
+fn index_holds(index: &FileIndex, outer: EntryId, inner: EntryId) bool {
+    var at = inner
+    while at != outer { at = index.entry(at).parent ?? return false }
+    true
+}
+
 /// The type the type function `function` makes for `args`, when its result is a type body written
 /// in it (`fn List(comptime T: type) type { struct { .. } }`); `None` when it has no such body.
-/// `module` is the module that declares it; `body_node` limits the answer to the type body written
-/// at that node (a function may hold several).
+/// `body_node` limits the answer to the type body written at that node (a function may hold several).
 pub fn applied_type(
     db: &Db(Host),
-    module: DeclId,
     function: DeclId,
     args: []ValueId,
     body_node: ?Node,
 ) Stop!?TypeId {
-    let Some(body) = applied_body(db, module, function, body_node)? else { return Ok(None) }
+    let Some(body) = applied_body(db, function, body_node)? else { return Ok(None) }
     let host = db.host()
     let key = NominalKey { kind: body.kind, decl: body.decl, args }
     Ok(Some(host.pool.intern_type(db.ctx(), host.decls, .Nominal(key))?))
 }
 
 // `Self` in a member of a later type body of a type function (after a `return` in a `comptime if`):
-// that body, `owner`, applied to the function's arguments and the body's captures.  `module`
-// declares the function.
-fn later_body_self(
+// that body, `owner`, applied to the function's arguments and the body's captures.
+fn later_body_self(db: &Db(Host), owner: DeclId, member: DeclId, args: []ValueId) Stop!?TypeId {
+    let host = db.host()
+    let Some(function) = later_body_function(host, owner) else { return Ok(None) }
+    let Some(body) = body_of(db, function, .Entry(owner))? else { return Ok(None) }
+    let params = comptime_params(db, function)?
+    if args.len < params { return Ok(None) }
+    applied_nominal(db, body.kind, owner, member, args, params)
+}
+
+// The type `owner` of kind `kind` made for the leading `params` arguments of `args` and the
+// captures of the body that holds `member` after them.
+fn applied_nominal(
     db: &Db(Host),
-    module: DeclId,
+    kind: NominalKind,
     owner: DeclId,
     member: DeclId,
     args: []ValueId,
+    params: usize,
 ) Stop!?TypeId {
     let host = db.host()
-    let Some(function) = later_body_function(host, owner) else { return Ok(None) }
-    let Some(body) = body_of(db, module, function, .Entry(owner))? else { return Ok(None) }
-    let params = comptime_params(db, function)?
-    if args.len < params { return Ok(None) }
     let count = params + captures_present(db, member, args, params)?
     let own_args = args.slice(0, count) ?? return Ok(None)
-    let key = NominalKey { kind: body.kind, decl: owner, args: own_args }
+    let key = NominalKey { kind, decl: owner, args: own_args }
     Ok(Some(host.pool.intern_type(db.ctx(), host.decls, .Nominal(key))?))
+}
+
+/// The type a block's `const` (`owner`, `const Pair = struct { .. }` in a function with
+/// compile-time parameters) holds in an instance of `member` (the type's member, or the function)
+/// with the arguments `args`: one type per instance, keyed by the enclosing functions' arguments,
+/// then the captures of the body.  `None` when `owner` is no such constant.
+pub fn block_type(db: &Db(Host), owner: DeclId, member: DeclId, args: []ValueId) Stop!?TypeId {
+    let host = db.host()
+    if host.decl_kind(owner) != Some(.LocalConst) { return Ok(None) }
+    let params = enclosing_params(db, owner)?
+    if params == 0 or args.len < params { return Ok(None) }
+    let Some(kind) = written_kind(db, owner)? else { return Ok(None) }
+    applied_nominal(db, kind, owner, member, args, params)
 }
 
 /// What `Self` is in the member `member` (declared in `module`) of a type: the type itself, `SELF`
@@ -189,7 +220,8 @@ pub fn member_self(db: &Db(Host), module: DeclId, member: DeclId, args: []ValueI
     let host = db.host()
     let Some(owner) = host.decls.parent(member) else { return Ok(None) }
     if owner == module { return Ok(None) }
-    if later_body_self(db, module, owner, member, args)? is Some(ty) { return Ok(Some(ty)) }
+    if later_body_self(db, owner, member, args)? is Some(ty) { return Ok(Some(ty)) }
+    if block_type(db, owner, member, args)? is Some(ty) { return Ok(Some(ty)) }
     if declared_type(db, owner)? is Some(ty) {
         if host.pool.type_key(ty) is .Nominal(key) and key.kind == .Interface {
             let own = comptime_params(db, member)?
@@ -205,7 +237,7 @@ pub fn member_self(db: &Db(Host), module: DeclId, member: DeclId, args: []ValueI
     if args.len < params { return Ok(None) }
     let count = params + captures_present(db, member, args, params)?
     let own_args = args.slice(0, count) ?? return Ok(None)
-    let Some(ty) = applied_type(db, module, owner, own_args, None)? else { return Ok(None) }
+    let Some(ty) = applied_type(db, owner, own_args, None)? else { return Ok(None) }
     if host.pool.type_key(ty) is .Nominal(key) and key.kind == .Interface {
         let own = comptime_params(db, member)?
         if args.get(count + own) is Some(value) and host.pool.value_key(*value) is .Type(made_for) {
@@ -223,57 +255,112 @@ pub fn body_type(w: &Walk, out: &mut Out, node: Node) Deep!Typed {
     let Some(kind) = body_kind(syn, node) else {
         return Err(.Stop(w.db.ctx().bug("sema.tyexpr: a type body of no kind")))
     }
-    let decl = match holder_of(w, node)? {
-        Some(holder) => holder,
-        None => expanded_decl(w, node)?,
+    if holder_of(w, node)? is Some(decl) {
+        return Ok(.Known(w.intern(.Nominal(NominalKey { kind, decl, args: &[] }))?))
     }
-    let key = NominalKey { kind, decl, args: &[] }
-    Ok(.Known(w.intern(.Nominal(key))?))
+    expanded_type(w, node, kind)
 }
 
-// The declaration of a type body that a macro expansion writes: the reader of the expansion kept it
-// (`sema.queries.expanded`).
-fn expanded_decl(w: &Walk, node: Node) Deep!DeclId {
-    let syn = w.syn()
+// The type of a type body that a macro expansion writes, which the reader of the expansion kept
+// (`sema.queries.expanded`); its arguments are the values of the expansion's locals it names.
+fn expanded_type(w: &Walk, node: Node, kind: NominalKind) Deep!Typed {
     let ctx = w.db.ctx()
-    let Some(offset) = syn.offset_in_item(node) else {
-        return Err(.Stop(ctx.bug("sema.tyexpr: a type body outside its item")))
-    }
-    var text = body_text(ctx.alloc(), syn, node)?
-    defer text.deinit()
-    let found = expanded_body(w.db, w.site.module, syn.bytes, offset, text.as_slice())?
+    let origin = origin_of(ctx.alloc(), w.syn(), &w.site.marks, node, &[])?
+    let found = expanded_body(w.db, w.site.module, origin)?
     if not found.kept {
         return Err(.Stop(ctx.bug("sema.tyexpr: a type body no declaration or expansion holds")))
     }
-    Ok(found.decl)
+    defer var captured = List(Captured).init(ctx.alloc())
+    if w.site.uses is Some(uses) {
+        captured_locals(ctx.alloc(), w.syn(), uses, node, &mut captured)?
+    }
+    defer var args = List(ValueId).init(ctx.alloc())
+    for each in captured.as_slice() {
+        let Some(value) = fixed_value(w, each.local) else {
+            return Err(
+                .Stop(
+                    ctx.unimplemented(
+                        "a type annotation whose `struct` names a macro's constant that is no type",
+                    ),
+                ),
+            )
+        }
+        args.push(value)?
+    }
+    Ok(.Known(w.intern(.Nominal(NominalKey { kind, decl: found.decl, args: args.as_slice() }))?))
 }
 
-// The declaration a type body's members belong to, from the module's index.
+fn fixed_value(w: &Walk, local: LocalId) ?ValueId {
+    for fixed in w.site.fixed { if fixed.local == local { return Some(fixed.value) } }
+    None
+}
+
+// The declaration a type body's members belong to, from the index of the item that writes it;
+// `None` for a type body of a macro expansion.
 fn holder_of(w: &Walk, node: Node) Deep!?DeclId {
-    let host = w.db.host()
-    let syn = w.syn()
-    let Some(index) = host.modules.index_of(w.site.module) else { return Ok(None) }
-    let Some(offset) = syn.offset_in_item(node) else { return Ok(None) }
+    let Some((home, index)) = own_index(w)? else { return Ok(None) }
+    let Some(offset) = w.syn().offset_in_item(node) else { return Ok(None) }
     for body in index.bodies() {
         if body.item != w.site.syntax.item or body.node != offset { continue }
         let Some(entry) = body.holder else { return Ok(None) }
-        return Ok(Some(entry_decl(w.db, w.site.module, index, entry)?))
+        return Ok(Some(entry_decl(w.db, home, entry)?))
     }
     Ok(None)
 }
 
-/// The declaration of an entry of `module`'s index: its path, from the module down.
-pub fn entry_decl(db: &Db(Host), module: DeclId, index: &FileIndex, entry: EntryId) Stop!DeclId {
+/// The declaration the type expression of `w` belongs to and the index of the text that writes it;
+/// `None` in a macro expansion, whose text no index of the session records.
+pub fn own_index(w: &Walk) Stop!?(DeclId, &FileIndex) {
+    let host = w.db.host()
+    let home = match w.site.env {
+        .Decl(decl) => decl,
+        .Instance(instance) => host.pool.instance_key(instance).template,
+    }
+    let Some((index, _)) = host.index_entry(home) else { return Ok(None) }
+    let Some(found) = host.item(w.db.job(), home)? else { return Ok(None) }
+    if found.syntax.bytes.ptr != w.syn().bytes.ptr { return Ok(None) }
+    Ok(Some((home, index)))
+}
+
+/// The declaration of the block `const` that the item `item` writes at `node` (a local's `node`, an
+/// offset in the item), in the index that records `home`; `None` when it has no such entry.
+pub fn local_const_decl(db: &Db(Host), home: DeclId, item: ItemId, node: u32) Stop!?DeclId {
+    let Some((index, _)) = db.host().index_entry(home) else { return Ok(None) }
+    for (i, entry) in index.entries().enumerate() {
+        if entry.kind != .LocalConst or entry.item != item or entry.node != node { continue }
+        return Ok(Some(entry_decl(db, home, next_id(EntryId, i)?)?))
+    }
+    Ok(None)
+}
+
+/// The declaration of the entry `entry` of the index that records `home`.  Both paths are walked up
+/// to the top of their items: a synthesized item's top entry is the declaration it is kept as, not
+/// the name its text writes.
+pub fn entry_decl(db: &Db(Host), home: DeclId, entry: EntryId) Stop!DeclId {
     let host = db.host()
+    let Some((index, own)) = host.index_entry(home) else {
+        return Err(db.ctx().bug("sema.tyexpr: a declaration in no index"))
+    }
+    var top = home
+    var top_entry = own
+    while index.entry(top_entry).parent is Some(up) {
+        top_entry = up
+        top = host.decls.parent(top)
+            ?? return Err(db.ctx().bug("sema.tyexpr: an entry above a module"))
+    }
     var chain = List(Segment).init(db.ctx().alloc())
     defer chain.deinit()
-    var at: ?EntryId = Some(entry)
-    while at is Some(id) {
-        let found = index.entry(id)
+    var at = entry
+    while at != top_entry {
+        let found = index.entry(at)
         chain.push(found.segment)?
-        at = found.parent
+        at = found.parent ?? {
+            // Another item of the same module.
+            top = host.decls.parent(top) ?? top
+            break
+        }
     }
-    var decl = module
+    var decl = top
     while chain.pop() is Some(segment) {
         decl = host.decls.intern(host.symbols, Some(decl), segment)?
     }
