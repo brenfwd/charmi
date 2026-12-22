@@ -13,16 +13,25 @@ import base.ctx.Ctx
 import base.decl.DeclId
 import base.decl.Segment
 import base.stop.Stop
+import base.sym.Sym
 import index.decls.DeclRef
 import sema.queries.host.EXPANSION_WORD
 import sema.queries.host.Host
 import sema.query.db.Db
 import sema.tyexpr.captures.type_function_params
+import sema.tyexpr.declared.body_kind
+import sema.tyexpr.declared.const_value_node
 import sema.tyexpr.declared.declared_type
 import source.lines.ColUnit
 import std.mem
+import syntax.tree.Node
+import syntax.view.CallView
+import syntax.view.Decl
+import syntax.view.FnView
+import types.display.CalledAs
 import types.display.ProductName
 import types.display.Site
+import types.key.NominalKey
 import types.key.TypeId
 
 /// What the spelling of types needs to know of declarations, from the index and the syntax.
@@ -140,6 +149,59 @@ pub const DeclSites = struct {
             above = host.decls.parent(outer)
         }
         Ok(found)
+    }
+
+    /// The constant that holds `nominal`, a type its initializer makes by calling a type function with
+    /// a type body (`const Kv = Service(struct { .. })`, whose body belongs to `Kv`), or the function
+    /// whose last expression names the block constant that declares it.  Read off the syntax: a
+    /// message must not evaluate the constant it is about.
+    pub fn called(@noescape self: &Self, @noescape ctx: &Ctx, nominal: &NominalKey) Stop!CalledAs {
+        _ = ctx
+        let host = self.db.host()
+        if host.decl_kind(nominal.decl) == Some(.LocalConst) {
+            let function = host.decls.parent(nominal.decl) ?? return Ok(.Itself)
+            let returned = self.ends_with(function, host.decls.segment(nominal.decl).name)?
+            return Ok(if returned { .Result(function) } else { .Itself })
+        }
+        let name = host.symbols.text(host.decls.segment(nominal.decl).name)
+        for arg in nominal.args {
+            let .Type(held) = host.pool.value_key(arg) else { continue }
+            let .Nominal(body) = host.pool.type_key(held) else { continue }
+            if host.decl_kind(body.decl) == Some(.Const) and self.calls(body.decl, name)? {
+                return Ok(.Constant(body.decl))
+            }
+        }
+        Ok(.Itself)
+    }
+
+    // Whether the value of the constant `decl` is a call of a function called `name` with a type body
+    // among its arguments.
+    fn calls(@noescape self: &Self, decl: DeclId, name: []u8) Stop!bool {
+        let Some((found, value)) = const_value_node(self.db, decl)? else { return Ok(false) }
+        let syn = found.syntax
+        let Some(view) = CallView.from(syn, value) else { return Ok(false) }
+        let Some(callee) = view.callee() else { return Ok(false) }
+        if syn.token_text(syn.tree.last_token(callee)) != name { return Ok(false) }
+        for arg in view.args() {
+            if body_kind(syn, Decl.from(syn, arg).core) is Some(_) { return Ok(true) }
+        }
+        Ok(false)
+    }
+
+    // Whether the last expression of the function `decl` is the name `name`.
+    fn ends_with(@noescape self: &Self, decl: DeclId, name: Sym) Stop!bool {
+        let host = self.db.host()
+        let Some((found, core)) = host.item_core(self.db.job(), decl)? else { return Ok(false) }
+        let syn = found.syntax
+        let Some(view) = FnView.from(syn, core) else { return Ok(false) }
+        let Some(block) = view.body() else { return Ok(false) }
+        var last: ?Node = None
+        for each in syn.children(block) { last = Some(each) }
+        let tail = last ?? return Ok(false)
+        Ok(
+            syn.kind(tail) == .Name and
+                syn.token_text(syn.main_token(tail)) == host.symbols.text(name),
+        )
     }
 
     // Whether the declaration `alias` names the type `decl` (see `public_name`).

@@ -53,6 +53,8 @@ import sema.body.code_ops.is_span
 import sema.body.code_ops.literal_field
 import sema.body.code_ops.span_file
 import sema.body.code_ops.span_position
+import sema.body.error_name.named_error
+import sema.body.error_name.report_error_name
 import sema.body.foreach.called
 import sema.body.generic_call.frozen_slice
 import sema.body.literal.array_ref
@@ -156,16 +158,19 @@ pub fn field_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
 
 // `error.Name` where an inferred error set `f.Error` is expected (outside `Err(..)` of the body's
 // own `!T`, which `sema.errset.construct` handles): looks up `Name` in that resolved error set.
+// Anywhere else the name is no value.
 fn error_set_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!?NodeId {
-    let syn = cx.source().syntax
-    let Some((tok, base)) = field_of_name(syn, at) else { return Ok(None) }
-    if syn.token_text(syn.main_token(base)) != "error" { return Ok(None) }
-    if cx.binding(base) is Some(_) { return Ok(None) }
-    var ty = want.ty ?? return Ok(None)
-    while cx.pool().type_key(ty) is .Option(inner) { ty = inner }
-    let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(None) }
-    if nominal.kind != .ErrorSet { return Ok(None) }
-    Ok(Some(type_member(cx, at, ty, field_name(cx, tok)?, want)?))
+    let Some(name) = named_error(cx, at)? else { return Ok(None) }
+    if want.ty is Some(wanted) {
+        var ty = wanted
+        while cx.pool().type_key(ty) is .Option(inner) { ty = inner }
+        if cx.pool().type_key(ty) is .Nominal(nominal) and nominal.kind == .ErrorSet {
+            let Some((tok, _)) = field_of_name(cx.source().syntax, at) else { return Ok(None) }
+            return Ok(Some(type_member(cx, at, ty, field_name(cx, tok)?, want)?))
+        }
+    }
+    report_error_name(cx, at, name, want)?
+    Ok(Some(cx.error_node(at)?))
 }
 
 // A dotted type path (`parse.Error`, `Lexer.next.Error`) read as a `type` value.
@@ -338,7 +343,8 @@ pub fn named_field(
         },
         .Method(decl) => {
             if name.text != "len" {
-                return Err(cx.unimplemented("a method named without a call"))
+                report_no_field(cx, at, name, base_ty)?
+                return Ok(.Value(cx.error_node(at)?))
             }
             Ok(.Value(len_call(cx, at, base_at, base, found, decl)?))
         },
@@ -481,11 +487,25 @@ fn field_node(
             match field_visible(host, member.vis, module_of(host, nominal.decl), &site) {
                 .Allowed => {},
                 .Private => {
-                    report_hidden_field(cx, member.name_tok, owner_ty, index, false)?
+                    report_hidden_field(
+                        cx,
+                        member.name_tok,
+                        owner_ty,
+                        index,
+                        false,
+                        access.needs_mut(),
+                    )?
                     return Ok(.Value(cx.error_node(at)?))
                 },
                 .TestOnly => {
-                    report_hidden_field(cx, member.name_tok, owner_ty, index, true)?
+                    report_hidden_field(
+                        cx,
+                        member.name_tok,
+                        owner_ty,
+                        index,
+                        true,
+                        access.needs_mut(),
+                    )?
                     return Ok(.Value(cx.error_node(at)?))
                 },
             }
@@ -673,13 +693,15 @@ fn pointee_of(cx: &Cx, ty: TypeId) TypeId {
 }
 
 // N0102, or N0103 for a `pub(test)` field (`test_only`): a field of another module's struct that
-// this code may not read, with a second label at the field's declaration (another file).
+// this code may not read, or change (`writes`: a plain `pub` field is read-only outside its module), with
+// a second label at the field's declaration (another file).
 fn report_hidden_field(
     @noescape cx: &mut Cx,
     name_tok: Tok,
     owner: TypeId,
     index: u32,
     test_only: bool,
+    writes: bool,
 ) Stop!void {
     let alloc = cx.scratch()
     let shown = cx.type_text(alloc, owner)?
@@ -720,9 +742,11 @@ fn report_hidden_field(
                 formatted_message(
                     alloc,
                     fmt(
-                        "only code in `{}` can use it; declare it `pub {}: ...` there to read it from other modules",
+                        "only code in `{}` can use it; declare it `pub {}{}: ...` there to {} it from other modules",
                         file,
-                        name
+                        if writes { "mut " } else { "" },
+                        name,
+                        if writes { "change" } else { "read" }
                     )
                 )
             ),
