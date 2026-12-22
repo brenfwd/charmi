@@ -1,0 +1,105 @@
+// sema.body.untaken: the names of code that is never checked.
+//
+// Exports, each imported by name (`import sema.body.untaken.resolve_names`): `resolve_names`.
+//
+// The branch a `comptime if` does not take, the body of a `comptime for` without a round and what
+// follows a `comptime` statement that always leaves are not type-checked and not evaluated, but
+// their names are resolved (6.1), so that a misspelled name is an error whatever the target or the
+// arguments: a name that is no local and means nothing is N0001, a module's item that does not
+// exist N0001, one that is private N0101.  What follows an item in a path (`T.size`, `x.field`)
+// depends on a type and is not looked at.
+//
+// The locals are the index's (`index.scope`): every name of the item has its use there, so nothing
+// is bound here.  The code a macro call in such a branch would expand to is not made.
+
+import base.stop.Stop
+import base.sym.Sym
+import sema.body.call.segments_of
+import sema.body.names.private_to_macro
+import sema.body.names.report_path_stuck
+import sema.body.names.report_unfound_value
+import sema.closure.apart.use_site_at
+import sema.ctx.cx.Cx
+import sema.resolve.path.path
+import sema.tyexpr.names.primitive
+import std.collections.Set
+import syntax.tree.Node
+import syntax.view.FieldView
+import syntax.view.PairView
+
+/// Resolves every name in the code at `at`, which is not checked.
+pub fn resolve_names(@noescape cx: &mut Cx, at: Node) Stop!void {
+    let syn = cx.source().syntax
+    // The nodes a larger node judges: the inner fields of a path, the name of a named argument.
+    defer var judged = Set(Node).init(cx.scratch())
+    // Parents come after their children, so the walk goes from `at` down.
+    let first = syn.subtree_first(at).raw()
+    for back in 0..at.raw() - first + 1 {
+        let node = Node.try_from(at.raw() - back) ?? continue
+        let is_judged = judged.contains(&node)
+        match syn.kind(node) {
+            .Field => {
+                let view = FieldView.from(syn, node) ?? continue
+                let base = view.base() ?? continue
+                if not is_judged and not resolve_path(cx, node)? { continue }
+                _ = judged.insert(base)?
+            },
+            .Assign => {
+                let pair = PairView.from(syn, node, .Assign) ?? continue
+                if pair.left() is Some(left) { _ = judged.insert(left)? }
+            },
+            .Name => if not is_judged { resolve_name(cx, node)? },
+            _ => {},
+        }
+    }
+    Ok()
+}
+
+// The name alone at `at`.
+fn resolve_name(@noescape cx: &mut Cx, at: Node) Stop!void {
+    if cx.binding(at) is Some(_) { return Ok() }
+    let tok = cx.source().syntax.main_token(at)
+    let text = cx.source().syntax.token_text(tok)
+    if primitive(text) is Some(_) or text == "Self" or text == "_" { return Ok() }
+    let name = cx.ctx().symbols.intern(text)?
+    match cx.lookup(cx.module_of(tok)?, name)? {
+        .None(why, candidates) => report_unfound_value(cx, at, name, .None(why, candidates)),
+        .Decl(decl) => {
+            _ = private_to_macro(cx, at, decl)?
+            Ok()
+        },
+        _ => Ok(),
+    }
+}
+
+// The path at `at` as far as it goes through modules: `true` when its head is such a name, so that
+// the names inside the path are judged here.
+fn resolve_path(@noescape cx: &mut Cx, at: Node) Stop!bool {
+    defer var names = List(Sym).init(cx.scratch())
+    defer var nodes = List(Node).init(cx.scratch())
+    if not segments_of(cx, at, &mut names, &mut nodes)? { return Ok(false) }
+    let head = *(nodes.get(0) ?? return Ok(false))
+    let tok = cx.source().syntax.main_token(head)
+    if is_known_word(cx.source().syntax.token_text(tok)) { return Ok(true) }
+    let site = use_site_at(cx, tok)?
+    for count in 1..names.len() + 1 {
+        let reached = path(cx.db(), &site, names.as_slice().slice(0, count) ?? &[])?
+        match reached {
+            .Meaning(.Module(_)) => {},
+            .Stuck(index, why) => {
+                // A module's full path (`std.heap.page`) means nothing until it is whole.
+                if index == 0 and count < names.len() { continue }
+                if not (why is .Unfound(_) | .Private(_) | .NotInModule(_)) { return Ok(true) }
+                let place = *(nodes.get(index as usize) ?? &head)
+                let pos = cx.pos(place)
+                report_path_stuck(cx, head, pos, names.as_slice(), index, &why)?
+                return Ok(true)
+            },
+            _ => return Ok(true),
+        }
+    }
+    Ok(true)
+}
+
+// A head that no scope declares: a primitive type, `Self`, and `error` of `error.Name`.
+fn is_known_word(text: []u8) bool { primitive(text) is Some(_) or text is "Self" | "error" }

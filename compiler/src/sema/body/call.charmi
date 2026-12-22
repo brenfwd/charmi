@@ -28,12 +28,15 @@ import sema.body.builtins.builtin_associated
 import sema.body.callee.check_loosely
 import sema.body.callee.direct_call
 import sema.body.callee.value_call
+import sema.body.error_name.named_error
+import sema.body.error_name.report_error_called
 import sema.body.literal.case_call
 import sema.body.literal.case_call_on
 import sema.body.literal.case_of
 import sema.body.literal.token_symbol
 import sema.body.literal.type_base
 import sema.body.method.method_call
+import sema.body.names.private_to_macro
 import sema.body.names.report_path_stuck
 import sema.body.names.report_unfound_value
 import sema.body.reflect.known_type
@@ -41,12 +44,14 @@ import sema.body.reflect.reflect_call
 import sema.body.typevalue.builtin_value
 import sema.body.words.Report
 import sema.closure.apart.use_site_at
+import sema.closure.hidden.hidden_member
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.queries.items.collect_call_args
 import sema.queries.items.field_chain_nodes
 import sema.queries.member.Found
 import sema.queries.member.MemberKey
+import sema.queries.member.Resolved
 import sema.resolve.path.Stuck
 import sema.resolve.path.path
 import sema.tt.ids.NodeId
@@ -144,7 +149,13 @@ fn name_call(
     let name = token_symbol(cx, syn.main_token(callee))?
     let bare_free = syn.token_text(syn.main_token(callee)) == "assert_free"
     match cx.lookup(cx.module_of(syn.main_token(callee))?, name)? {
-        .Decl(decl) => declared_call(cx, at, callee, decl, args, want),
+        .Decl(decl) => {
+            if private_to_macro(cx, callee, decl)? {
+                check_loosely(cx, args)?
+                return cx.error_node(at)
+            }
+            declared_call(cx, at, callee, decl, args, want)
+        },
         .Module(_) => Err(cx.unimplemented("a module called")),
         .Builtin(id) => builtin_value(cx, at, id, want),
         .None(why, candidates) => {
@@ -187,6 +198,11 @@ fn field_call(
     args: []Node,
     want: Expect,
 ) Stop!NodeId {
+    if named_error(cx, callee)? is Some(name) {
+        report_error_called(cx, callee, name)
+        check_loosely(cx, args)?
+        return cx.error_node(at)
+    }
     defer var names = List(Sym).init(cx.scratch())
     defer var nodes = List(Node).init(cx.scratch())
     if not segments_of(cx, callee, &mut names, &mut nodes)? {
@@ -210,7 +226,10 @@ fn field_call(
     match reached {
         .Meaning(.Decl(decl)) => declared_call(cx, at, callee, decl, args, want),
         .Meaning(_) => Err(cx.unimplemented("a module or a built-in name called")),
-        .Member(ty, found) => member_call(cx, at, callee, ty, found.found, args, want),
+        .Member(ty, found) => {
+            let seen = seen_member(cx, callee, &found)?
+            member_call(cx, at, callee, ty, seen, args, want)
+        },
         .Type(_) => Err(cx.ctx().bug("body: a path that reached a type from a name")),
         .Stuck(index, why) => {
             // `v.f(..)` or `v.a.b.f(..)` after the value `v`: fields of it, then a method.
@@ -250,7 +269,7 @@ fn written_member(@noescape cx: &mut Cx, callee: Node, name: ?&Sym) Stop!?(TypeI
     let Some(member) = name else { return Ok(None) }
     let found = cx.member(MemberKey { ty, name: *member, on_type: true, called: false })?
     if found.found is .None(_) { return Ok(None) }
-    Ok(Some((ty, found.found)))
+    Ok(Some((ty, seen_member(cx, callee, &found)?)))
 }
 
 // `P.name(args..)` where `P` is a primitive type: a built-in associated function (`u8.try_from(x)`),
@@ -269,9 +288,52 @@ fn primitive_call(
     if found.found is .Builtin(id) {
         return builtin_associated(cx, at, callee, ty, id, args, want)
     }
-    report_no_associated(cx, callee, ty)?
+    if not report_conversion_target(cx, callee, ty, cx.ctx().symbols.text(*member))? {
+        report_no_associated(cx, callee, ty)?
+    }
     check_loosely(cx, args)?
     cx.error_node(at)
+}
+
+// T0001 for `P.try_from` or `P.round_from` (`name`) of a primitive type `P` that is no target of the
+// conversion; false for another name.
+fn report_conversion_target(@noescape cx: &mut Cx, callee: Node, ty: TypeId, name: []u8) Stop!bool {
+    if not (name is "try_from" | "round_from") { return Ok(false) }
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let report = if name == "round_from" {
+        Report {
+            code: .TypeMismatch,
+            at: cx.pos(callee),
+            label: "expected `f32` or `f64`",
+            message: formatted_message(
+                alloc,
+                fmt("`round_from` rounds into a float type, found `{}`", shown)
+            ),
+            help: Some(
+                formatted_message(
+                    alloc,
+                    fmt(
+                        "`{}.round_from(x)` does not exist; for an integer target use `U.try_from(x)` or `x.truncate(U)`",
+                        shown
+                    )
+                )
+            ),
+        }
+    } else {
+        Report {
+            code: .TypeMismatch,
+            at: cx.pos(callee),
+            label: "expected a numeric type",
+            message: formatted_message(
+                alloc,
+                fmt("`{}.try_from` converts into an integer or float type", shown)
+            ),
+            help: Some("`try_from` exists for the integer and float types"),
+        }
+    }
+    report.send(cx)
+    Ok(true)
 }
 
 // I0002: `P.name` where the primitive type `P` has no such associated function.
@@ -306,6 +368,14 @@ fn report_no_associated(@noescape cx: &mut Cx, callee: Node, ty: TypeId) Stop!vo
     Ok()
 }
 
+// What `found`, the member that `callee` names, is to the code here: `None(NotVisible)` after
+// reporting one it may not use.
+fn seen_member(@noescape cx: &mut Cx, callee: Node, found: &Resolved) Stop!Found {
+    let name = cx.source().syntax.tree.last_token(callee)
+    if hidden_member(cx, name, found)? { return Ok(.None(.NotVisible)) }
+    Ok(found.found)
+}
+
 // A call of the member `found` of the type `ty`, asked on the type.
 fn member_call(
     @noescape cx: &mut Cx,
@@ -317,6 +387,10 @@ fn member_call(
     want: Expect,
 ) Stop!NodeId {
     match found {
+        .None(.NotVisible) => {
+            check_loosely(cx, args)?
+            cx.error_node(at)
+        },
         .Variant(_) => case_call_on(cx, at, ty, want),
         .Method(decl) => direct_call(cx, at, decl, None, Some(ty), args, want),
         .Builtin(id) => builtin_associated(cx, at, callee, ty, id, args, want),

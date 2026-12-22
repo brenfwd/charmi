@@ -1,0 +1,185 @@
+// sema.closure.hidden: the members and variants a body names that its module may not see (7.3, 7.6).
+//
+// Exports, each imported by name (`import sema.closure.hidden.hidden_member`): `hidden_member`,
+// `hidden_variant`, `hidden_widening`.
+//
+// `member` answers whoever asks; what the code here may use of the answer is asked in this module,
+// the one place that `sema/body`, `sema/pattern` and `sema/errset` share for it.  A method or an
+// associated item has a visibility of its own (N0101).  A variant has its enum's: the shorthand
+// `.V` needs the enum to be visible as `E.V` does, and an enum that widens into an inferred error
+// set hands each of its variants to whoever matches the set (5.1).
+//
+// An instance is not asked: its code names members of the types it is given, and those of its own
+// module were judged in the template or are the module's.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Pos
+import diag.diagnostic.formatted_message
+import index.entry.Vis
+import sema.closure.apart.use_site
+import sema.closure.apart.use_site_at
+import sema.closure.written.code_decl
+import sema.ctx.cx.Cx
+import sema.queries.member.Resolved
+import sema.queries.module_items.items_of
+import sema.resolve.path.type_value
+import sema.resolve.report.report_access
+import sema.resolve.visible.member_visible
+import sema.resolve.visible.module_of
+import std.str.fmt
+import syntax.token.Tok
+import syntax.tree.Node
+import syntax.view.ConstView
+import syntax.view.Decl
+import types.key.TypeId
+
+// Whether the item being checked is an instance.
+fn is_instance(cx: &Cx) bool {
+    match cx.item() {
+        .Instance(_) => true,
+        .Decl(_) => false,
+    }
+}
+
+/// Reports the member `found`, named at the token `tok`, when the code there may not use it; true
+/// after reporting.
+pub fn hidden_member(@noescape cx: &mut Cx, tok: Tok, found: &Resolved) Stop!bool {
+    let decl = match found.found {
+        .Method(decl) | .Assoc(decl) | .Macro(decl) => decl,
+        _ => return Ok(false),
+    }
+    if found.vis == .Pub or is_instance(cx) { return Ok(false) }
+    let site = use_site_at(cx, tok)?
+    let access = member_visible(cx.host(), found.vis, module_of(cx.host(), decl), &site)
+    if access == .Allowed { return Ok(false) }
+    let at = token_pos(cx, tok)
+    let db = cx.db()
+    var out = Buf.for_decl(db.ctx().alloc(), cx.host().decls.fingerprint(code_decl(cx)))
+    let reported = report_access(db, &mut out, at, decl, access)
+    cx.report_all(&out)
+    out.deinit()
+    reported?
+    Ok(true)
+}
+
+// The place of `tok`, which an expansion has at the macro's call.
+fn token_pos(cx: &Cx, tok: Tok) Pos {
+    let source = cx.source()
+    if source.site is Some(call) { return call }
+    let span = source.syntax.token_span(tok)
+    Pos.rel(span.lo.saturating_sub(source.base), span.hi.saturating_sub(source.base))
+}
+
+/// Reports the shorthand `.name` at `at` of a variant of the enum `ty` when the code there may not name
+/// the enum; true after reporting.
+pub fn hidden_variant(@noescape cx: &mut Cx, at: Node, name: []u8, ty: TypeId) Stop!bool {
+    let access = enum_access(cx, ty)?
+    if access == .Allowed { return Ok(false) }
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let message = formatted_message(
+        alloc,
+        fmt("variant `.{}` of `{}` cannot be used here: {}", name, shown, reason(access)),
+    )
+    refuse(cx, at, ty, access, message, "variant of a private enum")
+}
+
+/// Reports the widening of the error enum `err` into the inferred set `set` at `at` when the code
+/// there may not name the enum; true after reporting.
+pub fn hidden_widening(@noescape cx: &mut Cx, at: Node, err: TypeId, set: TypeId) Stop!bool {
+    let access = enum_access(cx, err)?
+    if access == .Allowed { return Ok(false) }
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, err)?
+    let message = formatted_message(
+        alloc,
+        fmt(
+            "cannot widen `{}` into the inferred error set `{}`: {}",
+            shown,
+            cx.type_text(alloc, set)?,
+            reason(access),
+        ),
+    )
+    refuse(cx, at, err, access, message, "uses the variants of a private enum")
+}
+
+// Who may name an enum: like `Access`, with the two private levels apart for the words.
+const EnumAccess = enum(u8) { Allowed, Module, Package, Test }
+
+fn reason(access: EnumAccess) []u8 {
+    match access {
+        .Package => "the enum is visible only in its package",
+        .Test => "the enum is test-only (`pub(test)`)",
+        .Module | .Allowed => "the enum is private to its module",
+    }
+}
+
+// N0101 (N0103 for a test-only enum) at `at` for the enum `ty`.
+fn refuse(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    access: EnumAccess,
+    message: []u8,
+    label: []u8,
+) Stop!bool {
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let code: Code = if access == .Test { .TestOnly } else { .PrivateItem }
+    let help = formatted_message(
+        alloc,
+        fmt("declare `{}` `pub` in its module to use its variants from other modules", shown),
+    )
+    cx.report_node(code, at, label, message, Some(help))?
+    Ok(true)
+}
+
+// Whether the code being checked may name the enum `ty`: every declaration around it is visible
+// here, or a `pub` constant of its module is another name of it.
+fn enum_access(@noescape cx: &mut Cx, ty: TypeId) Stop!EnumAccess {
+    let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(.Allowed) }
+    if nominal.kind != .Enum or is_instance(cx) { return Ok(.Allowed) }
+    let host = cx.host()
+    let owner = module_of(host, nominal.decl)
+    let site = use_site(cx)
+    if owner == site.module { return Ok(.Allowed) }
+    var narrowest = EnumAccess.Allowed
+    var at = nominal.decl
+    while at != owner {
+        let Some((index, entry)) = host.index_entry(at) else { return Ok(.Allowed) }
+        let found = index.entry(entry)
+        // An enum written in a function has no name outside it.
+        if not (found.kind is .Const | .Fn) { return Ok(.Allowed) }
+        match member_visible(host, found.vis, owner, &site) {
+            .Allowed => {},
+            .TestOnly => { narrowest = .Test },
+            .Private => if narrowest == .Allowed {
+                narrowest = if found.vis == .Package { .Package } else { .Module }
+            },
+        }
+        at = host.decls.parent(at) ?? return Ok(.Allowed)
+    }
+    if narrowest == .Allowed or has_public_alias(cx, owner, ty)? { return Ok(.Allowed) }
+    Ok(narrowest)
+}
+
+// Whether `module` has a `pub` constant at its top whose value names the type `ty`
+// (`pub const Color = Shade`).
+fn has_public_alias(@noescape cx: &mut Cx, module: DeclId, ty: TypeId) Stop!bool {
+    let db = cx.db()
+    for named in items_of(db, module)?.names {
+        if named.vis != Vis.Pub or named.kind != .Const { continue }
+        let Some((found, core)) = db.host().item_core(db.job(), named.decl)? else { continue }
+        let view = ConstView.from(found.syntax, core) ?? continue
+        let value = view.value() ?? continue
+        // Only a path or a call can name a type declared elsewhere: nothing else is evaluated.
+        if not (found.syntax.kind(Decl.from(found.syntax, value).core) is .Name | .Field | .Call) {
+            continue
+        }
+        if type_value(db, named.decl)? == Some(ty) { return Ok(true) }
+    }
+    Ok(false)
+}
