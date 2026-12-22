@@ -32,6 +32,7 @@ import base.decl.DeclId
 import base.decl.Segment
 import base.stop.Stop
 import base.sym.Sym
+import cir.types.Types
 import diag.buf.Buf
 import diag.codes.Code
 import diag.diagnostic.Builder
@@ -60,6 +61,7 @@ import sema.queries.const_value.ConstKey
 import sema.queries.const_value.ConstValue
 import sema.queries.error_set.ErrorSet as ErrorSetQuery
 import sema.queries.error_set.set_item
+import sema.queries.facts.ensure_held_facts
 import sema.queries.host.Host
 import sema.queries.instance.Instance
 import sema.queries.key.DeclKey
@@ -76,6 +78,7 @@ import sema.tyexpr.captures.captured_locals
 import sema.tyexpr.captures.is_made_per_instance
 import sema.tyexpr.site.FixedLocal
 import sema.tyexpr.site.Site
+import sema.tyexpr.spelled.type_words
 import sema.tyexpr.walk.type_of_syntax
 import std.str.fmt
 import syntax.tree.Node
@@ -85,6 +88,7 @@ import syntax.view.ClosureView
 import syntax.view.ConstView
 import syntax.view.Decl
 import syntax.view.FnView
+import syntax.view.MemberView
 import syntax.view.ParamView
 import types.facts.AssocConst
 import types.facts.Case
@@ -93,6 +97,7 @@ import types.facts.InterfaceShape
 import types.facts.Method
 import types.facts.Shape
 import types.facts.StructShape
+import types.facts.Table as FactTable
 import types.facts.push_payloads
 import types.key.ERROR
 import types.key.InstanceKey
@@ -356,6 +361,7 @@ fn assemble(
     }
     let table: Table = member_table(db, written, site, kind, is_linear, &parts.shape, said, out)?
     hold_by_value(db, &parts.shape)?
+    linear_defaults(db, written, &parts, out)?
     let destructure = if inner.vis() is Some(vis) and vis.is_destructure() {
         vis_of(&vis)
     } else {
@@ -447,7 +453,10 @@ fn is_unit(syn: Syntax, node: Node) bool {
     if syn.kind(options) != .DistinctOptions { return false }
     var each = syn.list(options)
     while each.next() is Some(option) {
-        if syn.token_text(syn.main_token(option)) == "additive" { return true }
+        // The option's main token is its `.`; the name follows it.
+        if syn.token_text(syn.token_after(syn.main_token(option), 1)) == "additive" {
+            return true
+        }
     }
     false
 }
@@ -659,11 +668,13 @@ fn hold_by_value(db: &Db(Host), shape: &Shape) Stop!void {
         .Union(fields) => for field in fields { work.push(field.ty)? },
         .Enum(e) => push_payloads(e.cases, &mut work)?,
         .ErrorSet(members) => push_payloads(members, &mut work)?,
-        .Interface(_) | .Distinct(_) | .Closure(_) | .Opaque => {},
+        // An interface is made of the interfaces it embeds: one that embeds itself is a cycle.
+        .Interface(shape) => work.extend_from_slice(shape.embeds)?,
+        .Distinct(_) | .Closure(_) | .Opaque => {},
     }
     while work.pop() is Some(ty) {
         match pool.type_key(ty) {
-            .Nominal(key) => if key.kind == .Struct or key.kind == .Enum or key.kind == .Union {
+            .Nominal(key) => if key.kind is .Struct | .Enum | .Union | .Interface {
                 _ = db.get(TypeOfDecl, TypeKey.from(ty))?
             },
             .Array(array) => work.push(array.of)?,
@@ -677,4 +688,59 @@ fn hold_by_value(db: &Db(Host), shape: &Shape) Stop!void {
         }
     }
     Ok()
+}
+
+// T0506 for a default on a field of a linear type: a default is a constant copied into every
+// literal, and a linear value is made by code.
+fn linear_defaults(db: &Db(Host), written: &Written, parts: &Parts, out: &mut Buf) Stop!void {
+    let .Struct(shape) = parts.shape else { return Ok() }
+    let host = db.host()
+    let alloc = db.ctx().alloc()
+    defer var facts = FactTable.init(alloc)
+    for (i, field) in shape.fields.enumerate() {
+        let Some(info) = parts.fields.get(i) else { break }
+        if not info.has_default or field.ty == ERROR { continue }
+        ensure_held_facts(db, &mut facts, field.ty, alloc)?
+        let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
+        if not types.is_linear(db.ctx(), field.ty)? { continue }
+        let Some(value) = field_default_node(written, field.name) else { continue }
+        let name = host.symbols.text(field.name)
+        let message = formatted_message(
+            alloc,
+            fmt(
+                "field `{}` of the linear type `{}` cannot have a default",
+                name,
+                type_words(db, field.ty, written.module)?,
+            ),
+        )
+        var b = Builder.init(
+            alloc,
+            Code.DefaultNotAllowed,
+            written.at(value),
+            "a default of a linear type",
+            message,
+        )
+        b.help(
+            formatted_message(
+                alloc,
+                fmt(
+                    "a default is a constant copied into each literal, and a linear value is made by code: remove `= ...` and set `{}` in each literal, or add a constructor function",
+                    name,
+                ),
+            ),
+        )
+        out.report(b.finish())
+    }
+    Ok()
+}
+
+// The default written for the field `name` of the type `written` declares.
+fn field_default_node(written: &Written, name: Sym) ?Node {
+    let (body, _) = written.body()?
+    for member in written.index.members() {
+        if member.body != body or member.duplicate or member.name != name { continue }
+        let core = Decl.from(written.syn(), written.member_node(&member)?).core
+        return (MemberView.from(written.syn(), core)?).value()
+    }
+    None
 }

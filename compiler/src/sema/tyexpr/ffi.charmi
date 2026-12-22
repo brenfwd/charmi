@@ -1,0 +1,361 @@
+// sema.tyexpr.ffi: which types may cross the C ABI (spec 7.2).
+//
+// Exports, each imported by name (`import sema.tyexpr.ffi.check_c_fn_type`): `Problem`,
+// `check_c_fn_type`, `c_parameter_problem`, `c_result_problem`.
+//
+// A type is FFI-safe when C has it: an integer, a float, `bool`, a raw pointer (or `?*T`), an
+// `extern "c" fn`, a `@repr(c)` enum, a `distinct` type over one of those, and a `@repr(c)` struct
+// or union that is not linear and holds only those (there also an array).  A type that is not is
+// T0001 where it is written, a vector F0102.  A struct's problem names the field that has it, and
+// the help is that of the innermost type.
+//
+// `Look` says how much a check may ask.  A `fn` type is read while types are being made: the struct
+// that a field `cb: extern "c" fn(S)` belongs to has no shape yet, so there only what a type's key
+// says is judged.  A function's own signature is judged whole.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import diag.diagnostic.formatted_message
+import sema.queries.host.Host
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.tyexpr.spelled.type_words
+import std.collections.Set
+import std.str.fmt
+import types.facts.Field
+import types.key.ERROR
+import types.key.FnKey
+import types.key.NEVER
+import types.key.NominalKind
+import types.key.TypeId
+import types.key.VOID
+
+/// Why a type may not cross the C ABI.
+pub const Problem = struct {
+    pub code: Code,
+    pub message: []u8,
+    pub help: []u8,
+
+    /// The diagnostic of the problem at `at`.
+    pub fn at(self: &Problem, alloc: Allocator, at: Pos) Builder {
+        var b = Builder.init(alloc, self.code, at, "not FFI-safe", self.message)
+        b.help(self.help)
+        b
+    }
+}
+
+/// How much a check may ask about a type.
+pub const Look = enum {
+    /// What the type's key says: no declaration is read.
+    Key,
+    /// The declarations of the types it holds by value too.
+    Whole,
+}
+
+// What one type says before its parts are looked at.
+const Verdict = enum {
+    Safe,
+    Unsafe(Problem),
+    /// It is as safe as these fields of the struct or union (the word) it is.
+    Fields([]u8, []Field),
+    /// It is as safe as this type.
+    Same(TypeId),
+}
+
+// A type still to judge, and the outermost struct's field that holds it.
+const Held = struct {
+    ty: TypeId,
+    field: Field,
+}
+
+const Checker = struct {
+    db: &Db(Host),
+    look: Look,
+    /// The module the types are written in.
+    module: DeclId,
+
+    // Why `root` is not FFI-safe, if it is not.
+    fn problem(self: &Checker, root: TypeId) Stop!?Problem {
+        var top = root
+        let (word, fields) = loop {
+            match self.judge(top, false)? {
+                .Safe => return Ok(None),
+                .Unsafe(problem) => return Ok(Some(problem)),
+                .Same(under) => { top = under },
+                .Fields(word, fields) => break (word, fields),
+            }
+        }
+        let alloc = self.db.ctx().alloc()
+        defer var seen = Set(TypeId).init(alloc)
+        _ = seen.insert(top)?
+        for field in fields {
+            defer var work = List(Held).init(alloc)
+            work.push(Held { ty: field.ty, field })?
+            while work.pop() is Some(held) {
+                if not seen.insert(held.ty)? { continue }
+                match self.judge(held.ty, true)? {
+                    .Safe => {},
+                    .Same(under) => work.push(Held { ty: under, field })?,
+                    .Fields(_, inner) => for each in inner {
+                        work.push(Held { ty: each.ty, field })?
+                    },
+                    .Unsafe(inner) => {
+                        let name = self.db.host().symbols.text(field.name)
+                        return Ok(Some(Problem {
+                            code: inner.code,
+                            message: formatted_message(
+                                alloc,
+                                fmt(
+                                    "{} `{}` is not FFI-safe: its field `{}` has the type `{}`",
+                                    word,
+                                    self.spell(top)?,
+                                    name,
+                                    self.spell(field.ty)?,
+                                ),
+                            ),
+                            help: inner.help,
+                        }))
+                    },
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    // `ty` in the program's words, in the job's memory.
+    fn spell(self: &Checker, ty: TypeId) Stop![]u8 { type_words(self.db, ty, self.module) }
+
+    // A T0001 whose message is "type `T` is not FFI-safe".
+    fn refused(self: &Checker, ty: TypeId, help: []u8) Stop!Verdict {
+        let alloc = self.db.ctx().alloc()
+        let message = formatted_message(alloc, fmt("type `{}` is not FFI-safe", self.spell(ty)?))
+        Ok(.Unsafe(Problem { code: .TypeMismatch, message, help }))
+    }
+
+    // What `ty` says of itself; `as_field`: it is held by a struct, where C has arrays.
+    fn judge(self: &Checker, ty: TypeId, as_field: bool) Stop!Verdict {
+        let pool = self.db.host().pool
+        let alloc = self.db.ctx().alloc()
+        match pool.type_key(ty) {
+            .Int(_) | .Float(_) | .Bool | .Ptr(_) | .Error | .Param(_) | .SelfType => Ok(.Safe),
+            .Fn(key) => if key.conv == .C { Ok(.Safe) } else { self.refused(ty, FN_HELP) },
+            .Option(of) => match pool.type_key(of) {
+                .Ptr(_) => Ok(.Safe),
+                .Fn(key) => if key.conv == .C { Ok(.Safe) } else { self.refused(ty, FN_HELP) },
+                _ => self.refused(ty, TYPES_HELP),
+            },
+            .Range(key) => {
+                let help = formatted_message(
+                    alloc,
+                    fmt(
+                        "C code cannot promise the bounds of `{}`: use `{}`",
+                        self.spell(ty)?,
+                        self.spell(key.of)?,
+                    ),
+                )
+                self.refused(ty, help)
+            },
+            .Vector(_) => Ok(.Unsafe(Problem {
+                code: .VectorInCSignature,
+                message: formatted_message(
+                    alloc,
+                    fmt("the vector `{}` cannot cross the C ABI", self.spell(ty)?),
+                ),
+                help: VECTOR_HELP,
+            })),
+            .Array(key) => if as_field and key.len > 0 {
+                Ok(.Same(key.of))
+            } else {
+                self.refused(ty, ARRAY_HELP)
+            },
+            .Slice(_) => self.refused(ty, SLICE_HELP),
+            .Ref(key) => self.refused(
+                ty,
+                if pool.type_key(key.to) is .Array(_) { SLICE_HELP } else { REF_HELP },
+            ),
+            .Dyn(_) => self.refused(ty, DYN_HELP),
+            .Units(key) => Ok(.Same(key.number)),
+            .Nominal(key) => self.nominal(ty, key.kind),
+            _ => self.refused(ty, TYPES_HELP),
+        }
+    }
+
+    // `judge` of a nominal type.
+    fn nominal(self: &Checker, ty: TypeId, kind: NominalKind) Stop!Verdict {
+        let alloc = self.db.ctx().alloc()
+        match kind {
+            .Closure => return Ok(.Unsafe(Problem {
+                code: .TypeMismatch,
+                message: formatted_message(
+                    alloc,
+                    fmt("the closure type `{}` is not FFI-safe", self.spell(ty)?),
+                ),
+                help: "a closure is a Charmi value; pass an item-level `extern \"c\" fn` instead",
+            })),
+            .Interface | .ErrorSet | .Opaque => return self.refused(ty, TYPES_HELP),
+            .Struct | .Enum | .Union | .Distinct => {},
+        }
+        if self.look == .Key { return Ok(.Safe) }
+        let decl = self.db.get(TypeOfDecl, QueryType.from(ty))?
+        let (word, fields): ([]u8, []Field) = match decl.shape {
+            .Distinct(shape) => return Ok(.Same(shape.base)),
+            .Enum(shape) => return if shape.repr_c {
+                Ok(.Safe)
+            } else {
+                self.refused(ty, TYPES_HELP)
+            },
+            .Union(members) => ("union", members),
+            .Struct(shape) => {
+                if shape.repr == .Auto {
+                    let shown = self.spell(ty)?
+                    return Ok(.Unsafe(Problem {
+                        code: .TypeMismatch,
+                        message: formatted_message(
+                            alloc,
+                            fmt("struct `{}` is not FFI-safe: its layout is Charmi's", shown),
+                        ),
+                        help: formatted_message(
+                            alloc,
+                            fmt(
+                                "declare it `@repr(c)` to give it C layout (`const {} = @repr(c) struct {{ .. }}`; spec 7.2)",
+                                shown,
+                            ),
+                        ),
+                    }))
+                }
+                ("struct", shape.fields)
+            },
+            .Interface(_) | .ErrorSet(_) | .Closure(_) | .Opaque => {
+                return self.refused(ty, TYPES_HELP)
+            },
+        }
+        let (fault, help): ([]u8, []u8) = if decl.marks.is_linear {
+            ("it is linear", LINEAR_HELP)
+        } else if fields.len == 0 {
+            ("it has no data", "C has no empty structs; leave the parameter out")
+        } else {
+            return Ok(.Fields(word, fields))
+        }
+        let message = formatted_message(
+            alloc,
+            fmt("{} `{}` is not FFI-safe: {}", word, self.spell(ty)?, fault),
+        )
+        Ok(.Unsafe(Problem { code: .TypeMismatch, message, help }))
+    }
+
+    // The first `@repr(c)` enum that `ty`, an FFI-safe type, is or holds by value: such a type holds
+    // itself only behind a pointer, so the walk over its parts ends.
+    fn c_enum_in(self: &Checker, ty: TypeId) Stop!?TypeId {
+        defer var parts = List(TypeId).init(self.db.ctx().alloc())
+        parts.push(ty)?
+        var next: usize = 0
+        while parts.get(next) is Some(part) {
+            let held = *part
+            next += 1
+            let key = match self.db.host().pool.type_key(held) {
+                .Array(array) => {
+                    parts.push(array.of)?
+                    continue
+                },
+                .Nominal(nominal) => nominal,
+                _ => continue,
+            }
+            if not (key.kind is .Struct | .Enum | .Union) { continue }
+            match self.db.get(TypeOfDecl, QueryType.from(held))?.shape {
+                .Enum(shape) => if shape.repr_c { return Ok(Some(held)) },
+                .Struct(shape) => for field in shape.fields { parts.push(field.ty)? },
+                .Union(fields) => for field in fields { parts.push(field.ty)? },
+                .Interface(_) | .ErrorSet(_) | .Distinct(_) | .Closure(_) | .Opaque => {},
+            }
+        }
+        Ok(None)
+    }
+
+    // T0001 for a parameter of a function C calls that may be a `@repr(c)` enum: C can pass a
+    // number no variant has into safe code.
+    fn c_input(self: &Checker, ty: TypeId) Stop!?Problem {
+        let Some(found) = self.c_enum_in(ty)? else { return Ok(None) }
+        let .Enum(shape) = self.db.get(TypeOfDecl, QueryType.from(found))?.shape else {
+            return Ok(None)
+        }
+        let alloc = self.db.ctx().alloc()
+        let name = self.spell(found)?
+        let held = if found == ty {
+            ""
+        } else {
+            formatted_message(alloc, fmt(", held in `{}`", self.spell(ty)?))
+        }
+        Ok(Some(Problem {
+            code: .TypeMismatch,
+            message: formatted_message(
+                alloc,
+                fmt(
+                    "C may pass a value that is no variant of the `@repr(c)` enum `{}`{}",
+                    name,
+                    held,
+                ),
+            ),
+            help: formatted_message(
+                alloc,
+                fmt(
+                    "declare the C value with the tag type `{}` and convert it in the body: `{}.try_from(n)` is `None` for a value no variant has",
+                    self.spell(shape.tag ?? ERROR)?,
+                    name,
+                ),
+            ),
+        }))
+    }
+}
+
+const TYPES_HELP: []u8 =
+    "extern signatures may use integers, floats, `bool`, raw pointers, `extern \"c\" fn` pointers, `@repr(c)` enums, and `@repr(c)` structs and unions of those"
+const FN_HELP: []u8 =
+    "a Charmi `fn` value cannot be passed to C: declare the function as `extern \"c\" fn name(..) R { .. }` and use its `extern \"c\" fn(..) R` type"
+const VECTOR_HELP: []u8 =
+    "vectors have no C ABI: pass `v.to_array()` through a pointer, or the lanes one by one (spec 3.6)"
+const ARRAY_HELP: []u8 =
+    "C passes arrays as pointers: pass the data pointer (`xs.ptr`, a `*T`) and the length separately, or put the array in a `@repr(c)` struct"
+const SLICE_HELP: []u8 = "pass the data pointer (`s.ptr`, a `*T`) and the length separately"
+const REF_HELP: []u8 = "C cannot uphold the borrow rules: pass a raw pointer (`&x as *T`) instead"
+const DYN_HELP: []u8 =
+    "a `dyn` view is a Charmi value (a reference and a table): pass a raw pointer and a C callback instead"
+const LINEAR_HELP: []u8 =
+    "C code could copy or drop it: only free structs cross the C ABI; pass a raw pointer to it instead"
+
+// Whether a result of `ty` is none for C, so that it needs no C type.
+fn is_no_result(ty: TypeId) bool { ty == VOID or ty == NEVER }
+
+/// Why the type `ty` of a C function's parameter may not cross the C ABI, if it may not.  `called_by_c`:
+/// C calls the function (it has a body), so its parameters may hold no `@repr(c)` enum either.
+pub fn c_parameter_problem(
+    db: &Db(Host),
+    ty: TypeId,
+    module: DeclId,
+    called_by_c: bool,
+) Stop!?Problem {
+    let checker = Checker { db, look: .Whole, module }
+    if checker.problem(ty)? is Some(problem) { return Ok(Some(problem)) }
+    if called_by_c { checker.c_input(ty) } else { Ok(None) }
+}
+
+/// Why the type `ty` of a C function's result may not cross the C ABI, if it may not.
+pub fn c_result_problem(db: &Db(Host), ty: TypeId, module: DeclId) Stop!?Problem {
+    if is_no_result(ty) { return Ok(None) }
+    Checker { db, look: .Whole, module }.problem(ty)
+}
+
+/// The first type of the `extern "c" fn` type `key` that no C function has, and which part it is:
+/// the number of a parameter, or `None` for the result.  `module` is where the type is written.
+pub fn check_c_fn_type(db: &Db(Host), key: &FnKey, module: DeclId) Stop!?(?usize, Problem) {
+    let checker = Checker { db, look: .Key, module }
+    for (i, param) in key.params.enumerate() {
+        if checker.problem(param.ty)? is Some(problem) { return Ok(Some((Some(i), problem))) }
+    }
+    if is_no_result(key.result) { return Ok(None) }
+    let Some(problem) = checker.problem(key.result)? else { return Ok(None) }
+    Ok(Some((None, problem)))
+}

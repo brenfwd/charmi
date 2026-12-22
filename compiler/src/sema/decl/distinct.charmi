@@ -6,7 +6,7 @@
 // comparison and hashing), the niche (`.niche` is the base's largest value, `.niche = expr`
 // evaluated through `const_value`) and the scale (`.scale = U * num / den` for a unit `U` and
 // positive integer factors).  The rules of 3 "Distinct types" that need the base's facts (a niche
-// on a float, a niche out of range: T1103) are checked where the type is used.
+// on a float, a niche out of range: T1103) are checked here, where the type is declared.
 
 import base.decl.DeclId
 import base.stop.Stop
@@ -19,8 +19,11 @@ import sema.decl.written.Written
 import sema.queries.const_value.ConstKey
 import sema.queries.const_value.ConstValue
 import sema.queries.host.Host
+import sema.queries.key.TypeKey
+import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
 import sema.tyexpr.site.Site
+import sema.tyexpr.spelled.type_words
 import std.str.fmt
 import syntax.literal.int_value
 import syntax.tree.Node
@@ -33,13 +36,14 @@ import types.facts.Scale
 import types.key.COMPTIME_INT
 import types.key.ERROR
 import types.key.Factor
+import types.key.IntKind
 import types.key.IntValue
 import types.key.TypeId
 import types.key.UnitsKey
 import types.key.ValueId
-import types.text.Printer
 
-/// The shape of the `distinct` type expression `node`.
+/// The shape of the `distinct` type expression `node`.  An option that breaks a rule is reported and
+/// left out, a base that is none is the error type, so that the uses of the type report nothing more.
 pub fn distinct_shape(
     db: &Db(Host),
     written: &Written,
@@ -48,10 +52,11 @@ pub fn distinct_shape(
     out: &mut Buf,
 ) Stop!DistinctShape {
     let syn = written.syn()
-    let base = field_type(db, site, syn.child(node, 1), out)?
+    let base = base_of(db, written, site, syn.child(node, 1), out)?
     var shape = DistinctShape { base, ops: .Comparison, niche: None, scale: None }
     let Some(options) = syn.child(node, 0) else { return Ok(shape) }
     var each = syn.list(options)
+    var niche_opt: ?(Node, ?Node) = None
     var scale_opt: ?(Node, ?Node) = None
     while each.next() is Some(option) {
         // The option's main token is its `.`; the name follows it.
@@ -64,9 +69,39 @@ pub fn distinct_shape(
         } else if name == "secret" {
             shape.ops = .Secret
         } else if name == "niche" {
-            shape.niche = niche_of(db, written, base, value)?
+            niche_opt = Some((option, value))
         } else if name == "scale" {
             scale_opt = Some((option, value))
+        }
+    }
+    if shape.ops == .Secret and base != ERROR and not is_integer(db, base) {
+        if syn.child(node, 1) is Some(at) { report_secret_float(db, written, at, base, out)? }
+    }
+    if niche_opt is Some((opt, value)) {
+        if scale_opt is Some(_) {
+            report(
+                db,
+                written,
+                value ?? opt,
+                .InvalidNiche,
+                "niche on a scaled unit",
+                "a unit of measure has no niche: `.niche` and `.scale` do not combine",
+                "unit arithmetic could reach the niche: drop `.niche` and let `?T` keep its tag, or drop `.additive` and `.scale` for an id",
+                out,
+            )
+        } else if shape.ops != .Comparison {
+            report(
+                db,
+                written,
+                value ?? opt,
+                .InvalidNiche,
+                "niche with an operator set",
+                "a distinct type with a niche has comparison only: arithmetic could reach the niche",
+                "drop `.additive` / `.all` (ids need no arithmetic) and compute on the base value: `NodeId.try_from(n.raw() + 1)`",
+                out,
+            )
+        } else {
+            shape.niche = niche_of(db, written, base, opt, value, out)?
         }
     }
     if scale_opt is Some((opt, expr_opt)) {
@@ -88,29 +123,208 @@ pub fn distinct_shape(
     Ok(shape)
 }
 
-// The niche value: the base's largest value, or the literal written.
-fn niche_of(db: &Db(Host), written: &Written, base: TypeId, value: ?Node) Stop!?ValueId {
+// The base type written at `node`: an integer or float type.  A distinct type is T1101, any other
+// type I0002; a unit whose number type is not known here (a type parameter) stands.
+fn base_of(db: &Db(Host), written: &Written, site: &Site, node: ?Node, out: &mut Buf) Stop!TypeId {
+    let base = field_type(db, site, node, out)?
+    let at = node ?? return Ok(base)
+    let key = db.host().pool.type_key(base)
+    if key is .Int(_) | .Float(_) | .Param(_) | .Error { return Ok(base) }
+    let alloc = db.ctx().alloc()
+    let shown = type_words(db, base, written.module)?
+    if key is .Nominal(nominal) and nominal.kind == .Distinct {
+        let .Distinct(inner) = db.get(TypeOfDecl, TypeKey.from(base))?.shape else {
+            return Ok(ERROR)
+        }
+        report(
+            db,
+            written,
+            at,
+            .DistinctTypeMixed,
+            "already a distinct type",
+            formatted_message(alloc, fmt("`distinct` of the distinct type `{}`", shown)),
+            formatted_message(
+                alloc,
+                fmt(
+                    "write `distinct {}` for a new type over the same base",
+                    type_words(db, inner.base, written.module)?,
+                ),
+            ),
+            out,
+        )
+        return Ok(ERROR)
+    }
+    report(
+        db,
+        written,
+        at,
+        .NotImplemented,
+        "not an integer or float type",
+        formatted_message(
+            alloc,
+            fmt("`distinct` takes an integer or float type, found `{}`", shown),
+        ),
+        "for other types declare a struct with one field: `struct { value: T }`",
+        out,
+    )
+    Ok(ERROR)
+}
+
+fn is_integer(db: &Db(Host), ty: TypeId) bool {
+    db.host().pool.type_key(ty) is .Int(_) | .Param(_)
+}
+
+// T1104: float operations take variable time on subnormals.
+fn report_secret_float(
+    db: &Db(Host),
+    written: &Written,
+    at: Node,
+    base: TypeId,
+    out: &mut Buf,
+) Stop!void {
+    let message = formatted_message(
+        db.ctx().alloc(),
+        fmt(
+            "`distinct(.secret)` takes an integer type, found `{}`",
+            type_words(db, base, written.module)?,
+        ),
+    )
+    report(
+        db,
+        written,
+        at,
+        .SecretValueRevealed,
+        "not an integer type",
+        message,
+        "floating-point operations can take longer on some values (subnormals): keep secrets in integers such as `distinct(.secret) u64`",
+        out,
+    )
+    Ok()
+}
+
+// The niche value: the base's largest value for a bare `.niche` (the option `option`), or the
+// value written; `None` after T1103 for a base without one or a value that is not the base's.
+fn niche_of(
+    db: &Db(Host),
+    written: &Written,
+    base: TypeId,
+    option: Node,
+    value: ?Node,
+    out: &mut Buf,
+) Stop!?ValueId {
     let host = db.host()
-    let .Int(kind) = host.pool.type_key(base) else { return Ok(None) }
+    let alloc = db.ctx().alloc()
+    if base == ERROR { return Ok(None) }
+    let at = value ?? option
+    let shown = type_words(db, base, written.module)?
+    let .Int(kind) = host.pool.type_key(base) else {
+        let message = formatted_message(
+            alloc,
+            fmt("`{}` has no niche: `.niche = N` needs an integer base type", shown),
+        )
+        report(
+            db,
+            written,
+            at,
+            .InvalidNiche,
+            "a niche needs an integer type",
+            message,
+            "remove `.niche`; `?T` of a float type keeps its tag",
+            out,
+        )
+        return Ok(None)
+    }
+    if kind.bits() > MAX_NICHE_BITS {
+        let message = formatted_message(
+            alloc,
+            fmt(
+                "`{}` is too wide for a niche: `.niche = N` takes an integer base of at most 64 bits",
+                shown,
+            ),
+        )
+        report(
+            db,
+            written,
+            at,
+            .InvalidNiche,
+            "a niche needs at most 64 bits",
+            message,
+            "use a `u64` (or narrower) base for an id type",
+            out,
+        )
+        return Ok(None)
+    }
     let bits: u128 = match value {
         None => largest(kind.bits(), kind.signed()),
-        Some(at) => {
-            let syn = written.syn()
-            if syn.kind(at) == .IntLit {
-                int_value(syn.token_text(syn.main_token(at)))
-                    ?? return Err(db.ctx().unimplemented("a niche literal of this form"))
-            } else {
-                let Some(offset) = syn.offset_in_item(at) else { return Ok(None) }
-                let key = ConstKey { item: .Decl(written.decl), slot: .Expr(offset) }
-                let made = *db.get(ConstValue, key)?
-                let Some(id) = made.value else { return Ok(None) }
-                let .Int(int) = host.pool.value_key(id) else { return Ok(None) }
-                int.bits
+        Some(node) => {
+            let Some(offset) = written.syn().offset_in_item(node) else { return Ok(None) }
+            let key = ConstKey { item: .Decl(written.decl), slot: .Expr(offset) }
+            let made = *db.get(ConstValue, key)?
+            let id = made.value ?? return Ok(None)
+            let .Int(int) = host.pool.value_key(id) else {
+                let message = formatted_message(
+                    alloc,
+                    fmt(
+                        "the niche of a distinct type must be an integer known at compile time, found `{}`",
+                        type_words(db, made.ty, written.module)?,
+                    ),
+                )
+                report(
+                    db,
+                    written,
+                    at,
+                    .InvalidNiche,
+                    "expected an integer",
+                    message,
+                    "write the value that is never a valid id, usually the bare `.niche` (the base's `MAX`)",
+                    out,
+                )
+                return Ok(None)
             }
+            if not holds(kind, int.bits) {
+                let text = written.syn().span(node)
+                report(
+                    db,
+                    written,
+                    at,
+                    .InvalidNiche,
+                    "out of range",
+                    formatted_message(
+                        alloc,
+                        fmt(
+                            "the niche {} is not a value of `{}`",
+                            written.syn().bytes.slice(text.lo as usize, text.hi as usize) ?? "",
+                            shown,
+                        ),
+                    ),
+                    formatted_message(
+                        alloc,
+                        fmt(
+                            "pick a value of `{}` that is never a valid value of the type, usually `{}.MAX`",
+                            shown,
+                            shown,
+                        ),
+                    ),
+                    out,
+                )
+                return Ok(None)
+            }
+            int.bits
         },
     }
     Ok(Some(host.pool.intern_value(db.ctx(), host.decls, .Int(IntValue { ty: base, bits }))?))
 }
+
+// Whether the integer type `kind` has the value `bits` (two's complement over 128 bits).
+fn holds(kind: IntKind, bits: u128) bool {
+    let most = largest(kind.bits(), kind.signed())
+    if bits <= most { return true }
+    // A negative value: the complement of one from 0 to `most`.
+    kind.signed() and u128.MAX - bits <= most
+}
+
+// The widest base with a niche, in bits.
+const MAX_NICHE_BITS: u32 = u64.BITS
 
 const U128_BITS: u32 = 128
 const SCALE_STACK_BYTES: usize = 262144
@@ -375,14 +589,9 @@ fn report_non_unit(
     ty: TypeId,
     out: &mut Buf,
 ) Stop!void {
-    let host = db.host()
     let alloc = db.ctx().alloc()
-    defer var shown = List(u8).init(alloc)
-    Printer.init(db.ctx(), host.pool, host.decls).write_type(&mut shown, ty)?
-    let msg = formatted_message(
-        alloc,
-        fmt("`.scale` names a unit of measure, found `{}`", shown.as_slice()),
-    )
+    let shown = type_words(db, ty, written.module)?
+    let msg = formatted_message(alloc, fmt("`.scale` names a unit of measure, found `{}`", shown))
     report(
         db,
         written,

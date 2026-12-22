@@ -1,0 +1,96 @@
+// sema.tyexpr.spelled: the spelling of a type in a message about a declaration.
+//
+// Exports, each imported by name (`import sema.tyexpr.spelled.type_words`): `type_words`.
+//
+// It is the spelling a check's messages have (`types.display`), relative to the module of the
+// declaration.  A declaration is read while types are being made, so nothing is asked that could
+// need the type being made: a type that is spelled from its parts (an inferred error set, a product
+// of units, a value) is written in the text form of `types.text` instead.
+
+import base.decl.DeclId
+import base.stop.Stop
+import sema.queries.host.Host
+import sema.queries.key.TypeKey
+import sema.queries.target.session_target
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.tyexpr.sites.DeclSites
+import std.collections.Set
+import types.classify.Types
+import types.display.Display
+import types.display.Sites
+import types.facts.Table
+import types.key.TypeId
+import types.layout.Layouts
+import types.text.Printer
+
+/// `ty` as a message about a declaration of `module` writes it, in the job's memory.
+pub fn type_words(db: &Db(Host), ty: TypeId, module: DeclId) Stop![]u8 {
+    let host = db.host()
+    let ctx = db.ctx()
+    var out = List(u8).init(ctx.alloc())
+    errdefer out.deinit()
+    defer var facts = Table.init(ctx.alloc())
+    if not names_only(db, &mut facts, ty)? {
+        Printer.init(ctx, host.pool, host.decls).write_type(&mut out, ty)?
+        return Ok(out.leak())
+    }
+    let target = session_target(db)?
+    let layouts = Layouts.init(Types.init(host.pool, &facts), &target, host.layouts)
+    let sites = DeclSites.init(db)
+    Display
+        .init(
+            ctx,
+            host.decls,
+            &layouts,
+            dyn Sites(&sites),
+            host.decls.root_of(module),
+            Some(module),
+        )
+        .write_type(&mut out, ty)?
+    Ok(out.leak())
+}
+
+// Whether the spelling of `ty` reads only names, and, for a `distinct` type, whether it is a unit: its
+// declaration goes into `facts`.
+fn names_only(db: &Db(Host), facts: &mut Table, ty: TypeId) Stop!bool {
+    let pool = db.host().pool
+    let alloc = db.ctx().alloc()
+    defer var work = List(TypeId).init(alloc)
+    defer var seen = Set(TypeId).init(alloc)
+    work.push(ty)?
+    while work.pop() is Some(next) {
+        if not seen.insert(next)? { continue }
+        match pool.type_key(next) {
+            .Ref(key) => work.push(key.to)?,
+            .Ptr(key) => work.push(key.to)?,
+            .Slice(key) => work.push(key.of)?,
+            .Array(key) => work.push(key.of)?,
+            .Option(of) => work.push(of)?,
+            .Tuple(elems) => work.extend_from_slice(elems)?,
+            .Dyn(key) => work.push(key.iface)?,
+            .ErrorUnion(key) => {
+                work.push(key.err)?
+                work.push(key.ok)?
+            },
+            .Fn(key) => {
+                for param in key.params { work.push(param.ty)? }
+                work.push(key.result)?
+            },
+            .Units(_) => return Ok(false),
+            .Nominal(key) => {
+                if key.kind == .ErrorSet { return Ok(false) }
+                if key.kind == .Distinct {
+                    let decl = db.get(TypeOfDecl, TypeKey.from(next))?
+                    facts.define(next, decl.shape, decl.marks)?
+                }
+                for arg in key.args {
+                    let .Type(inner) = pool.value_key(arg) else { return Ok(false) }
+                    work.push(inner)?
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok(true)
+}

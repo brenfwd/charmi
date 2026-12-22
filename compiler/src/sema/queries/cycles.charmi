@@ -8,8 +8,8 @@
 // file path, then item, then node; a member with no syntax after every member with syntax; equal
 // places by their order in the chain).  The chain is the same from every entry point and on every
 // schedule (`sema.query.cycle`), so the reporter and the text are too.  The diagnostic sits at
-// that declaration's name; the stage that sees the cyclic use may add a label at the use later,
-// through the same buffer.  A cycle of `type_of_decl` alone is a type that holds itself by value:
+// the use that closes the cycle, where the last declaration of the chain names the first, with a
+// label at the first one's name.  A cycle of `type_of_decl` alone is a type that holds itself by value:
 // `sema.queries.infinite` reports it (T0502).  An inferred error set that reaches itself is not an error (5.1):
 // `error_set`'s `recover` reports nothing.
 
@@ -64,18 +64,64 @@ pub fn report_cycle(db: &Db(Host), cycle: &Cycle) Stop!void {
     let alloc = db.ctx().alloc()
     let name = host.symbols.text(host.decls.segment(decl).name)
     let at = name_span(db, decl)?
-    if all_types(cycle) { return report_infinite(db, cycle, reporter, decl, at) }
+    if all_types(cycle) and not is_interface(host, cycle, reporter) {
+        return report_infinite(db, cycle, reporter, decl, at)
+    }
     let message = formatted_message(
         alloc,
         fmt("{} `{}` depends on itself", subject(cycle.name(reporter)), name),
     )
     let chain = chain_text(alloc, host, cycle, reporter)?
-    var b = Builder.init(alloc, Code.TypeNotInferred, at, "defined here", message)
+    let closing = closing_use(db, cycle, reporter, decl)?
+    var b = match closing {
+        Some(use) => {
+            var b = Builder.init(alloc, Code.TypeNotInferred, use, "cyclic reference", message)
+            b.label(at, "defined here")
+            b
+        },
+        None => Builder.init(alloc, Code.TypeNotInferred, at, "defined here", message),
+    }
     b.note(formatted_message(alloc, fmt("the cycle: {}", chain)))
     b.help("break the cycle: compute one of them without using the other")
     var buf = Buf.for_decl(alloc, host.decls.fingerprint(decl))
     buf.report(b.finish())
     db.report(buf)
+}
+
+// Whether link `i` of a cycle of types is an interface, which holds nothing by value: it embeds.
+fn is_interface(host: &Host, cycle: &Cycle, i: usize) bool {
+    let key = cycle.key(TypeOfDecl, i) ?? return false
+    match host.pool.type_key(key.id) {
+        .Nominal(nominal) => nominal.kind == .Interface,
+        _ => false,
+    }
+}
+
+// The use that closes the cycle: where the last declaration before link `first` in the chain names
+// `decl`, the declaration of `first`; `None` when no name of it is written there (a use through
+// `Self` or a macro).
+fn closing_use(db: &Db(Host), cycle: &Cycle, first: usize, decl: DeclId) Stop!?Pos {
+    let host = db.host()
+    let name = host.symbols.text(host.decls.segment(decl).name)
+    for back in 1..cycle.len() + 1 {
+        let link = (first + cycle.len() - back) % cycle.len()
+        let user = link_decl(host, cycle, link) ?? continue
+        let Some(found) = host.item(db.job(), user)? else { continue }
+        // Several links are about one declaration: the use is in the last one that is another.
+        if user == decl and back < cycle.len() { continue }
+        let syn = found.syntax
+        var own_name = user == decl
+        for tok in syn.tokens(found.node) {
+            if syn.token_text(tok) != name { continue }
+            if own_name {
+                own_name = false
+                continue
+            }
+            return Ok(Some(Pos.Abs(syn.token_span(tok))))
+        }
+        return Ok(None)
+    }
+    Ok(None)
 }
 
 /// The declaration link `i` of a cycle is about; `None` for a query about no declaration.

@@ -1,13 +1,15 @@
 // sema.body.spawn: `@thread_spawn` call-site checks and `ScopedHandle` erasure checks (7.4, 10.3.7).
 //
 // Exports, each imported by name (`import sema.body.spawn.check_spawn_call`): `check_spawn_call`,
-// `holds_scoped_handle`.
+// `holds_scoped_handle`, `refuse_shared_mutable`.
 
 import base.decl.DeclId
 import base.stop.Stop
 import base.sym.Sym
 import cir.inst.SpawnKind
+import diag.codes.Code
 import diag.diagnostic.Builder
+import diag.diagnostic.formatted_message
 import sema.body.callee.CallSite
 import sema.body.callee.Formal
 import sema.ctx.cx.Cx
@@ -19,6 +21,7 @@ import sema.tt.ids.NodeId
 import sema.tt.node.Spawn
 import std.collections.List
 import std.collections.Set
+import std.str.fmt
 import syntax.tree.Node
 import types.facts.Capture
 import types.key.ERROR
@@ -452,6 +455,52 @@ fn holds_interior_mut_ref(@noescape cx: &mut Cx, root: TypeId) Stop!bool {
         }
     }
     Ok(false)
+}
+
+/// Whether a value of `root` holds or refers to one that is updated through shared references
+/// (`Marks.interior_mut`: an atomic, a lock, a metrics counter).
+pub fn reaches_interior_mut(@noescape cx: &mut Cx, root: TypeId) Stop!bool {
+    walk_types(cx, root, fn (cx, ty, todo) Stop!bool {
+        match cx.pool().type_key(ty) {
+            .Ref(r) => todo.push(r.to)?,
+            .Slice(s) => todo.push(s.of)?,
+            .Nominal(_) => {
+                cx.ensure_facts(ty)?
+                if cx.types().facts.marks(cx.ctx(), ty)?.interior_mut { return Ok(true) }
+                push_nominal_fields(cx, ty, todo)?
+            },
+            _ => push_children(cx, ty, todo)?,
+        }
+        Ok(false)
+    })
+}
+
+/// T0507 for the constant `name` of the type `ty`, written at `at`, when it is updated through shared
+/// references: a constant is one read-only static that every use borrows.  True after reporting.
+pub fn refuse_shared_mutable(@noescape cx: &mut Cx, name: []u8, ty: TypeId, at: Node) Stop!bool {
+    if ty == ERROR or not reaches_interior_mut(cx, ty)? { return Ok(false) }
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let message = formatted_message(
+        alloc,
+        fmt(
+            "the constant `{}` has the type `{}`, which is updated through shared references",
+            name,
+            shown,
+        ),
+    )
+    let help = formatted_message(
+        alloc,
+        fmt(
+            "a constant is read-only data shared by every use: make the `{}` at run time (a `let` in `main`, or a field of the state you already pass) and pass a `&` to it to the code that updates it, or write a function that returns a fresh one",
+            shown,
+        ),
+    )
+    let label = "updated in place, so it cannot be a constant"
+    var b = Builder.init(alloc, Code.ConstOfSharedMutable, cx.pos(at), label, message)
+    b.help(help)
+    cx.report_continuing(b.finish())
+    Ok(true)
 }
 
 fn push_children(@noescape cx: &mut Cx, ty: TypeId, out: &mut List(TypeId)) Stop!void {
