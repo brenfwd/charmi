@@ -1,0 +1,187 @@
+// analysis.linearity.forward: where the paths of a function first disagree about a value.
+//
+// Exports, each imported by name (`import analysis.linearity.forward.Forward`): `Forward`,
+// `Disagreement`.
+//
+// The solution of the linear problem is a fixed point: a value consumed in one round of a loop is of
+// both states everywhere in the loop, so no join in it has a live side and a consumed side left.
+// This pass visits the reachable blocks once, in reverse post-order, and joins only the
+// predecessors already visited: the facts of the paths that take no edge back.  A join there whose
+// sides differ is an L0002, and the value is of both states from there on, so it is met once.  The
+// edges back are looked at last: a value live where the loop is entered and consumed at an edge
+// back is an L0102 at the loop.  When neither finds anything, the forward facts are the fixed point.
+
+import analysis.flow.paths.PathId
+import analysis.linearity.fact.Fact
+import analysis.linearity.fact.State
+import analysis.linearity.walk.Walk
+import analysis.linearity.walk.free_facts
+import base.stop.Stop
+import cir.ids.BlockId
+
+/// A value the paths into `block` disagree about.
+pub const Disagreement = struct {
+    pub block: BlockId,
+    /// The path of the value, or of the part of it that differs.
+    pub path: PathId,
+    /// A predecessor of `block` where it is consumed.
+    pub dead: BlockId,
+    /// `dead` is the end of a round of the loop whose header is `block`.
+    pub looped: bool,
+}
+
+/// The disagreements of one function: those of the joins in reverse post-order, then the loops'.
+pub const Forward = linear struct {
+    pub found: List(Disagreement),
+
+    /// Frees the list.
+    pub fn deinit(self: Forward) void {
+        let Forward { found } = self
+        found.deinit()
+    }
+
+    /// The disagreements of the function `walk` replayed.
+    pub fn solve(walk: &Walk) Stop!Forward {
+        let alloc = walk.ctx.alloc()
+        let graph = walk.flow.graph()
+        var made = Forward { found: List(Disagreement).init(alloc) }
+        errdefer made.deinit()
+        var outs = List(Fact).init(alloc)
+        defer free_facts(outs)
+        for position in 0..graph.reachable_count() {
+            walk.ctx.check()?
+            let block = graph.rpo(position) ?? continue
+            var fact = made.entry(walk, block, outs.as_slice())?
+            errdefer fact.deinit()
+            for id in walk.function.block_insts(block).iter() { walk.step(&mut fact, id)? }
+            walk.step_term(&mut fact, block)?
+            if outs.try_push(fact) is Err((e, back)) {
+                back.deinit()
+                return Err(e)
+            }
+        }
+        for position in 0..graph.reachable_count() {
+            let block = graph.rpo(position) ?? continue
+            made.rounds(walk, block, position, outs.as_slice())?
+        }
+        Ok(made)
+    }
+
+    // The fact at the start of `block` from the predecessors visited before it, whose
+    // disagreements are recorded.
+    fn entry(self: &mut Forward, walk: &Walk, block: BlockId, outs: []Fact) Stop!Fact {
+        let alloc = walk.ctx.alloc()
+        var fact = Fact.empty(alloc, walk.tracked.linear_count(), walk.tracked.option_count())?
+        errdefer fact.deinit()
+        var entered = false
+        for pred in walk.flow.graph().preds(block) {
+            var end = (out(walk, outs, pred) ?? continue).clone(alloc)?
+            walk.problem.narrow(&mut end, pred, block)
+            _ = fact.join(&end)
+            end.deinit()
+            entered = true
+        }
+        // The entry of the function.
+        if not entered { fact.assign(walk.solution.input(block)) }
+        if fact.has_mixed() { self.sides(walk, block, outs)? }
+        Ok(fact)
+    }
+
+    // Records each value live at the end of one predecessor of `block` and consumed at another,
+    // one per local.
+    fn sides(self: &mut Forward, walk: &Walk, block: BlockId, outs: []Fact) Stop!void {
+        let before = self.found.len()
+        for slot in 0..walk.tracked.linear_count().truncate(u32) {
+            let path = walk.tracked.linear_path(slot)
+            var live = false
+            var mixed = false
+            var dead: ?BlockId = None
+            for pred in walk.flow.graph().preds(block) {
+                match state_on(walk, out(walk, outs, pred) ?? continue, slot, pred, block) {
+                    .Live => { live = true },
+                    .Dead => if dead is None { dead = Some(pred) },
+                    .Mixed => { mixed = true },
+                    .Unreached => {},
+                }
+            }
+            if mixed or not live { continue }
+            let from = dead ?? continue
+            if self.has_local(walk, before, path) { continue }
+            self.found.push(Disagreement { block, path, dead: from, looped: false })?
+        }
+        Ok()
+    }
+
+    // Records each value live where the loop of header `block` is entered and consumed at an edge
+    // back to it.
+    fn rounds(
+        self: &mut Forward,
+        walk: &Walk,
+        block: BlockId,
+        position: u32,
+        outs: []Fact,
+    ) Stop!void {
+        let before = self.found.len()
+        for back in walk.flow.graph().preds(block) {
+            if (walk.flow.graph().rpo_index(back) ?? continue) < position { continue }
+            let end = out(walk, outs, back) ?? continue
+            for slot in 0..walk.tracked.linear_count().truncate(u32) {
+                if state_on(walk, end, slot, back, block) != .Dead { continue }
+                let path = walk.tracked.linear_path(slot)
+                if self.has_local(walk, before, path) { continue }
+                if not entered_live(walk, slot, block, position, outs) { continue }
+                self.found.push(Disagreement { block, path, dead: back, looped: true })?
+            }
+        }
+        Ok()
+    }
+
+    // True when the disagreements from number `from` on have one of the local of `path`.
+    fn has_local(self: &Forward, walk: &Walk, from: usize, path: PathId) bool {
+        let paths = walk.flow.paths()
+        for i in from..self.found.len() {
+            let each = self.found.get(i) ?? break
+            if paths.local(each.path) == paths.local(path) { return true }
+        }
+        false
+    }
+}
+
+// The forward fact at the end of `block`; `None` when it is not visited yet.  `outs` is in reverse
+// post-order.
+fn out(walk: &Walk, outs: []Fact, block: BlockId) ?&Fact {
+    outs.get(walk.flow.graph().rpo_index(block)? as usize)
+}
+
+// True when `slot` is live on every edge into the header `block` from before the loop that says
+// anything of it.
+fn entered_live(walk: &Walk, slot: u32, block: BlockId, position: u32, outs: []Fact) bool {
+    var live = false
+    for pred in walk.flow.graph().preds(block) {
+        if (walk.flow.graph().rpo_index(pred) ?? continue) >= position { continue }
+        match state_on(walk, out(walk, outs, pred) ?? continue, slot, pred, block) {
+            .Live => { live = true },
+            .Dead | .Mixed => return false,
+            .Unreached => {},
+        }
+    }
+    live
+}
+
+// The state of `slot` on the edge from `pred`, whose fact at its end is `fact`, into `block`.  An
+// edge on which the value is known `None` holds nothing and takes no side.
+fn state_on(walk: &Walk, fact: &Fact, slot: u32, pred: BlockId, block: BlockId) State {
+    let state = fact.state(slot)
+    if state != .Live { return state }
+    let paths = walk.flow.paths()
+    let edge = walk.tracked.none_edge(pred)
+    var at: ?PathId = Some(walk.tracked.linear_path(slot))
+    while at is Some(here) {
+        if walk.tracked.option_slot(here) is Some(option) and fact.is_none(option) {
+            return .Unreached
+        }
+        if edge is Some(e) and e.to == block and e.option == here { return .Unreached }
+        at = paths.parent(here)
+    }
+    state
+}

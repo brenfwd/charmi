@@ -2,7 +2,8 @@
 //
 // Exports, each imported by name (`import analysis.borrow.shapes.Shapes`): `Shapes`, `Part`, `parts`, `fits`,
 // `Mark`, `holds_mark`, `counted_fits_own`, `owns_without_borrows`, `holes_match_own`,
-// `writable_behind`, `reaches_inline`, `fits_own`, `fits_shared`.
+// `writable_behind`, `reaches_inline`, `fits_own`, `fits_shared`, `Room`,
+// `room_in`.
 //
 // A type is seen as its parts (`parts`): what it holds by value, what its references, slices and
 // views point at, and its raw pointers.  A standard-library type marked `OWNS_POINTEE` (7.4)
@@ -24,6 +25,7 @@ import analysis.borrow.env.BorrowEnv
 import base.ctx.Ctx
 import base.stop.Stop
 import cir.types.Types
+import types.key.DynMode
 import types.key.NominalKind
 import types.key.TypeId
 import types.key.U8
@@ -37,8 +39,8 @@ pub const Part = enum {
     Inline(TypeId),
     /// What a reference or slice points at; true when it may be written through.
     Points(TypeId, bool),
-    /// A view of `iface`: true when it may be written through.
-    View(TypeId, bool),
+    /// A view of an interface, with its mode.
+    View(TypeId, DynMode),
     /// What a raw pointer points at.
     Raw(TypeId),
     /// An opaque type: nothing is known of it.
@@ -50,7 +52,7 @@ pub fn parts(ctx: &Ctx, types: &Types, ty: TypeId, out: &mut List(Part)) Stop!vo
     match types.key(ty) {
         .Ref(reference) => out.push(.Points(reference.to, reference.exclusive))?,
         .Slice(slice) => out.push(.Points(slice.of, slice.mutable))?,
-        .Dyn(view) => out.push(.View(view.iface, view.mode != .Shared))?,
+        .Dyn(view) => out.push(.View(view.iface, view.mode))?,
         .Ptr(pointer) => out.push(.Raw(pointer.to))?,
         .Array(array) => out.push(.Inline(array.of))?,
         .Tuple(elems) => for elem in elems { out.push(.Inline(elem))? },
@@ -277,6 +279,25 @@ pub fn owns_without_borrows(ctx: &Ctx, types: &Types, alloc: Allocator, ty: Type
     Ok(saw_owned)
 }
 
+/// What a value may hold of a borrow no type tells of, one made up from a raw pointer.
+pub const Room = enum {
+    /// No borrow: it has no reference, and a raw pointer to a known type carries none (7.1).
+    Nothing,
+    /// A borrow, behind a reference or slice of a known type.
+    Pointer,
+    /// Any borrow: behind a view, or a pointer to a type nothing is known of.
+    View,
+}
+
+/// The room a value of `holder` has for a made-up borrow.
+pub fn room_in(ctx: &Ctx, types: &Types, alloc: Allocator, holder: TypeId) Stop!Room {
+    defer var holes = Reached.init(alloc)
+    defer var ifaces = List(TypeId).init(alloc)
+    holder_holes(ctx, types, alloc, holder, &mut holes, &mut ifaces)?
+    if holes.any or not ifaces.is_empty() { return Ok(.View) }
+    Ok(if holes.types.is_empty() { .Nothing } else { .Pointer })
+}
+
 /// The type-based rule of 4.4 for a reference argument's own loans: true when a value of `holder`
 /// can hold a reference into the memory of a `target` (one of the types `target` holds inline).
 /// `fits` asks the same of what an argument refers to; a holder with a raw byte pointer can hold
@@ -451,6 +472,9 @@ fn record_hole_part(
             if pointee_is_unknown(ctx, types, pointee)? { out.any = true }
             if exclusive { _ = walk.push(pointee)? }
         },
+        // A `linear dyn` holds a value moved into it, with whatever that value borrows; another
+        // view refers to one.
+        .View(_, .Linear) => { out.any = true },
         .View(iface, _) => { if not ifaces.contains(&iface) { ifaces.push(iface)? } },
         .Unknown => { out.any = true },
         // A raw pointer carries no lifetime (7.1): a borrow ends at the cast that makes one, so a
@@ -503,7 +527,8 @@ fn inline_types(
         for part in found.as_slice() {
             match part {
                 .Inline(inner) => { _ = walk.push(inner)? },
-                .Unknown => { out.any = true },
+                // A `linear dyn` owns the value behind it, whose type is not known here.
+                .Unknown | .View(_, .Linear) => { out.any = true },
                 .Points(_, _) | .View(_, _) | .Raw(_) => {},
             }
         }
@@ -628,8 +653,8 @@ fn behind_step(
             }
             Ok(Some((pointee, true)))
         },
-        .View(_, writable) => {
-            if through == .Read or writable { out.any = true }
+        .View(_, mode) => {
+            if through == .Read or mode != .Shared { out.any = true }
             Ok(None)
         },
         .Unknown => {

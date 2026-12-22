@@ -11,7 +11,7 @@
 //   SwitchInt    `switch_int copy p { k => .. }`, one arm per value; a range of more than
 //                `INT_ARM_LIMIT` values is a `ge` and `le` chain from the default instead
 //   Guard        its condition branches to the two decisions
-//   Leaf         the leaf's `Let`s, then what the site does with the arm
+//   Leaf         the leaf's `Let`s and `pattern.drop`s, then what the site does with the arm
 //   Fail         what the site does when nothing matched
 //
 // A site consumes its subject when the subject's type is linear and a leaf moves out of it, or the
@@ -188,13 +188,16 @@ pub fn match_value(l: &mut Lowerer, n: NodeId, m: Match, dst: Dst) Deep!void {
 /// the enclosing block's scope.  The temporaries the scrutinee borrows live there too, as those of
 /// a `let name = ..` do: `let (xs, n) = match k { .A => (&[v], 1), .. }` keeps `[v]` with `xs`.
 pub fn let_pattern(l: &mut Lowerer, n: NodeId, v: LetPat) Deep!void {
-    let destructures = destructuring(l, v.pat)
+    let destructures = destructuring(l, v.pat) or (v.otherwise is None and is_compound(l, v.pat))
     let outer = l.let_scope
     l.let_scope = Some(l.scopes.depth() - 1)
     let made = subject_of(l, v.scrutinee, v.subject, v.decision, destructures)
     l.let_scope = outer
     var subject = made?
     subject.kept_on_failure = v.other is Some(_)
+    if l.tree.pat(v.pat) is .Wild and l.tree.kind(v.scrutinee).category() == .Place {
+        read_borrow(l, n, subject)?
+    }
     let after = l.block()?
     // The `else` block is written first: the names the leaves bind are not in its scope.
     let fail = if v.otherwise is Some(otherwise) {
@@ -205,6 +208,20 @@ pub fn let_pattern(l: &mut Lowerer, n: NodeId, v: LetPat) Deep!void {
     defer var unused = List(List(LocalId)).init(l.ctx.alloc())
     decide(l, n, subject, v.decision, Site.Branch(Exits { yes: after, no: fail }), &mut unused)?
     l.open(after)?
+    Ok()
+}
+
+// `let _ = p` of a place that holds a shared reference or slice reads it: what it borrows must be alive.
+fn read_borrow(l: &mut Lowerer, n: NodeId, subject: Subject) Deep!void {
+    let is_shared = match l.types.key(subject.ty) {
+        .Ref(reference) => not reference.exclusive,
+        .Slice(slice) => not slice.mutable,
+        _ => false,
+    }
+    if not is_shared { return Ok() }
+    let read = l.fresh_local(subject.ty, l.span(n)?)?
+    let dst = l.place_of(read)?
+    _ = l.push(.Assign(Assign { dst, src: .Copy(subject.place) }), l.span(n)?)?
     Ok()
 }
 
@@ -406,15 +423,15 @@ fn moves_out(l: &Lowerer, root: DecId) Deep!bool {
     reachable(l, root, &mut order)?
     for id in order.as_slice() {
         let .Leaf(leaf) = l.tree.decision(id) else { continue }
-        for binding in leaf.lets {
-            if l.tree.node(binding) is .Let(v) and
-                l.tree.node(v.init) is .Load(load) and
-                load.mode == .Move {
-                return Ok(true)
-            }
-        }
+        for binding in leaf.lets { if moved_by(l, binding) is Some(_) { return Ok(true) } }
     }
     Ok(false)
+}
+
+// The place the binding `binding` of a leaf moves out of: into its name, or away for a `_`.
+fn moved_by(l: &Lowerer, binding: NodeId) ?NodeId {
+    let taken = if l.tree.node(binding) is .Let(v) { v.init } else { binding }
+    if l.tree.node(taken) is .Load(load) and load.mode == .Move { Some(load.place) } else { None }
 }
 
 // A `let` pattern that takes a struct or tuple apart: it consumes a linear subject whatever its
@@ -624,14 +641,14 @@ fn take_leaf(
     if moves_whole(l, leaf) { rest.consumes = false }
     let arms = match site {
         .Branch(branch) => {
-            for binding in leaf.lets { expr.statement(l, binding)? }
+            for binding in leaf.lets { bind_leaf(l, binding)? }
             destructure_subject(l, n, rest)?
             return Ok(l.goto(branch.yes, None)?)
         },
         .Arms(arms) => arms,
     }
     l.scopes.open()?
-    for binding in leaf.lets { expr.statement(l, binding)? }
+    for binding in leaf.lets { bind_leaf(l, binding)? }
     destructure_subject(l, n, rest)?
     let names = bound.get_mut(leaf.arm as usize) ?? return Err(l.bug("lower: a leaf of no arm"))
     l.scopes.take_locals(names)?
@@ -639,15 +656,19 @@ fn take_leaf(
     Ok(l.goto(arm, None)?)
 }
 
-// True when one of the leaf's bindings moves the subject itself, not a part of it, into a name.
+// A leaf's binding: the `let` of a name, or `pattern.drop` of the place a `_` covers.
+fn bind_leaf(l: &mut Lowerer, binding: NodeId) Deep!void {
+    let .Load(load) = l.tree.node(binding) else { return expr.statement(l, binding) }
+    let of = expr.place(l, load.place)?
+    let drop = Intrinsic { dst: None, op: .PatternDrop, args: l.one(.Move(of))? }
+    _ = l.push(.Intrinsic(drop), l.span(binding)?)?
+    Ok()
+}
+
+// True when one of the leaf's bindings moves the subject itself, not a part of it, away.
 fn moves_whole(l: &Lowerer, leaf: Leaf) bool {
     for binding in leaf.lets {
-        if l.tree.node(binding) is .Let(v) and
-            l.tree.node(v.init) is .Load(load) and
-            load.mode == .Move and
-            l.tree.node(load.place) is .Local(_) {
-            return true
-        }
+        if moved_by(l, binding) is Some(place) and l.tree.node(place) is .Local(_) { return true }
     }
     false
 }

@@ -34,6 +34,7 @@ import sema.errset.shape.is_pending_ok
 import sema.errset.shape.load_local
 import sema.errset.shape.option_payload
 import sema.errset.shape.result_of
+import sema.errset.widen.check_widens
 import sema.errset.widen.take_in
 import sema.errset.widen.widen_error
 import sema.errset.words.Report
@@ -41,15 +42,20 @@ import sema.queries.key.DeclKey
 import sema.queries.signature.Signature
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
+import sema.tt.node.Block
 import sema.tt.node.Call
 import sema.tt.node.Const
 import sema.tt.node.Field
+import sema.tt.node.If
+import sema.tt.node.Let
 import sema.tt.node.Load
 import sema.tt.node.Try
 import sema.tt.node.Use
+import sema.tt.tree.Local
 import source.lines.ColUnit
 import std.str.fmt
 import syntax.tree.Node
+import types.key.BOOL
 import types.key.BytesValue
 import types.key.ERROR
 import types.key.ERR_CASE
@@ -59,6 +65,7 @@ import types.key.NONE_CASE
 import types.key.SliceValue
 import types.key.TypeId
 import types.key.U8
+import types.key.VOID
 
 /// The `?` or `try` expression `at`, converted to `want`.
 pub fn propagate(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
@@ -72,7 +79,7 @@ pub fn propagate(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
 /// success payload's type.  `for try` calls it on each `it.next()` (5.1).
 pub fn propagate_checked(@noescape cx: &mut Cx, at: Node, operand: NodeId) Stop!NodeId {
     let ty = cx.tree().ty(operand)
-    if ty == ERROR { return cx.error_node(at) }
+    if ty == ERROR or cx.is_duck(ty) { return opaque_try(cx, at, operand) }
     match cx.pool().type_key(ty) {
         .ErrorUnion(_) => propagate_error(cx, at, operand),
         .Option(_) => propagate_none(cx, at, operand),
@@ -84,6 +91,30 @@ pub fn propagate_checked(@noescape cx: &mut Cx, at: Node, operand: NodeId) Stop!
 }
 
 // `e?` on an `E!T`: the `Err(e)` of the same error type leaves.
+// `operand?` in a definition check where the operand's type is not known: it is taken, and the body
+// may leave here (6.2).
+fn opaque_try(@noescape cx: &mut Cx, at: Node, operand: NodeId) Stop!NodeId {
+    let value = cx.unknown_of(at, &[operand])?
+    if cx.failed() { return Ok(value) }
+    let result = body_result(cx)? ?? return Ok(value)
+    let cond = cx.unknown_as(BOOL, at)?
+    let given = if result == VOID { None } else { Some(cx.unknown_as(result, at)?) }
+    let leave = cx.node(NEVER, at, .Return(given))?
+    let exit = cx.node(VOID, at, .If(If { cond, then: leave, otherwise: None }))?
+    let taken = cx.local(Local {
+        name: None,
+        ty: ERROR,
+        syntax: None,
+        source: cx.origin(at).source,
+        kind: .Hidden,
+        mutable: false,
+    })?
+    let bound = cx.made(VOID, .Let(Let { local: taken, init: value }))?
+    let place = cx.made(ERROR, .Local(taken))?
+    let read = cx.node(ERROR, at, .Load(Load { place, mode: .Copy }))?
+    cx.node(ERROR, at, .Block(Block { stmts: &[bound, exit], tail: Some(read), is_unsafe: false }))
+}
+
 fn propagate_error(@noescape cx: &mut Cx, at: Node, operand: NodeId) Stop!NodeId {
     let ty = cx.tree().ty(operand)
     let Some(sides) = result_of(cx, ty) else { return cx.error_node(at) }
@@ -121,6 +152,7 @@ fn propagate_error(@noescape cx: &mut Cx, at: Node, operand: NodeId) Stop!NodeId
         report_cannot_leave(cx, at, err, ty, result, .Error)?
         return cx.error_node(at)
     }
+    if infers and target.err != err { check_widens(cx, at, err, target.err)? }
     let failure = hidden_local(cx, at, sides.err)?
     var error = if handed is Some(_) {
         first_part(cx, failure, err)?

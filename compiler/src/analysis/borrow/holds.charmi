@@ -20,6 +20,7 @@ import analysis.borrow.shapes.fits_shared
 import analysis.borrow.shapes.holes_match_own
 import analysis.borrow.shapes.owns_without_borrows
 import analysis.borrow.shapes.reaches_inline
+import analysis.borrow.shapes.room_in
 import analysis.borrow.shapes.writable_behind
 import analysis.borrow.summary.ParamFlow
 import analysis.borrow.summary.Stored
@@ -222,6 +223,8 @@ pub fn Holds(comptime E: BorrowEnv) type {
         holders: Holders,
         /// Parameter loans kept and returned through raw pointers.
         pub escaped: BitSet,
+        /// Parameter loans that a made-up result borrows (`apply_made_up`).
+        pub tied: BitSet,
         // The type questions this problem asks itself.
         shapes: Shapes,
         /// Per loan: the first instruction that let it escape.
@@ -241,6 +244,8 @@ pub fn Holds(comptime E: BorrowEnv) type {
         ) Stop!Self {
             let escaped = BitSet.init(ctx.alloc(), setup.loans.len())?
             errdefer escaped.deinit()
+            let tied = BitSet.init(ctx.alloc(), setup.loans.len())?
+            errdefer tied.deinit()
             var escape_at = List(?InstId).init(ctx.alloc())
             errdefer escape_at.deinit()
             escape_at.push_n(setup.loans.len(), None)?
@@ -253,6 +258,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 function,
                 holders,
                 escaped,
+                tied,
                 shapes: Shapes.init(ctx.alloc()),
                 escape_at,
                 at: None,
@@ -269,11 +275,13 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 function: _,
                 holders: _,
                 escaped,
+                tied,
                 shapes,
                 escape_at,
                 at: _,
             } = self
             escaped.deinit()
+            tied.deinit()
             shapes.deinit()
             escape_at.deinit()
         }
@@ -346,7 +354,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 // interface) holds what its referent's reference holds.
                 .Repeat(v) => self.gather(fact, v.dst, &[v.arg]),
                 .MakeView(v) => self.gather(fact, v.dst, &[v.arg]),
-                .ViewUpcast(v) => self.gather(fact, v.dst, &[v.arg]),
+                .ViewUpcast(v) => self.upcast(fact, &v),
                 .Call(v) => self.call(fact, at, &v),
                 .Intrinsic(v) => self.intrinsic(fact, at, &v),
                 // A local's storage begins or ends: it holds nothing.
@@ -609,6 +617,22 @@ pub fn Holds(comptime E: BorrowEnv) type {
             self.store(fact, dst, value.as_slice())
         }
 
+        // `dyn I(&mut v)` of a view that is not shared lends it: the result holds what `v` holds and
+        // the reference it was made through (3.5 "Upcasts").
+        fn upcast(self: &mut Self, fact: &mut Fact, v: &ViewUpcast) Stop!void {
+            defer var lent = Loanset.init(self.ctx.alloc())
+            if v.arg.place() is Some(place) and
+                self.place_type(place) is Some(ty) and
+                self.types.key(ty) is .Dyn(view) and
+                view.mode != .Shared {
+                self.tables().through(fact, place, &mut lent)?
+            }
+            self.tables().operand(fact, &v.arg, &mut lent)?
+            normalize(&mut lent)
+            self.moved(fact, &v.arg)?
+            self.store(fact, v.dst, lent.as_slice())
+        }
+
         // The destination holds the union of what the operands hold.
         fn gather(self: &mut Self, fact: &mut Fact, dst: PlaceId, args: []Operand) Stop!void {
             defer var value = Loanset.init(self.ctx.alloc())
@@ -709,9 +733,11 @@ pub fn Holds(comptime E: BorrowEnv) type {
             // What the callee keeps of a parameter of this function, this function keeps.
             if flow.kept.own { self.keep_params(fact, args.own(k))? }
             if flow.kept.deep { self.keep_params(fact, args.deep(k))? }
-            if flow.returned.own {
+            if flow.returned.own and flow.tied {
+                self.tie(v, args.own(k), out)?
+            } else if flow.returned.own {
                 if v.dst is Some(dst) and self.place_type(dst) is Some(result_ty) {
-                    self.extend_matching(result_ty, args.own(k), out)?
+                    self.extend_result(result_ty, args.own(k), out)?
                 } else {
                     out.extend_from_slice(args.own(k))?
                 }
@@ -933,6 +959,36 @@ pub fn Holds(comptime E: BorrowEnv) type {
             Ok(false)
         }
 
+        // The result of call `v` is made up from what `loans` borrow (4.4): it holds them whatever its type
+        // points at, unless it is a mere raw pointer (7.1).
+        fn tie(self: &mut Self, v: &Call, loans: []LoanId, out: &mut Loanset) Stop!void {
+            for loan in loans { _ = self.tied.insert(loan.raw() as usize) }
+            if v.dst is Some(dst) and self.place_type(dst) is Some(result_ty) {
+                if room_in(self.ctx, self.types, self.ctx.alloc(), result_ty)? == .Nothing {
+                    return Ok()
+                }
+            }
+            Ok(out.extend_from_slice(loans)?)
+        }
+
+        // Appends every loan of an argument a call's result of type `result_ty` can hold: a made-up value
+        // behind a view keeps its loan wherever the view goes.
+        fn extend_result(
+            self: &Self,
+            result_ty: TypeId,
+            loans: []LoanId,
+            out: &mut Loanset,
+        ) Stop!void {
+            let viewed = room_in(self.ctx, self.types, self.ctx.alloc(), result_ty)? == .View
+            for loan in loans {
+                if viewed and self.tied.contains(loan.raw() as usize) or
+                    self.loan_fits_holder(result_ty, loan)? {
+                    out.push(loan)?
+                }
+            }
+            Ok()
+        }
+
         // Appends every loan in `loans` whose referent type can live in a value of `holder_ty`.
         fn extend_matching(
             self: &Self,
@@ -974,7 +1030,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
         // made of (`List.leak`'s allocator, a `JoinHandle`'s scope).  Only when no argument carries
         // a loan does the made-up bit propagate out.
         fn apply_made_up(
-            self: &Self,
+            self: &mut Self,
             v: &Call,
             args: &ArgSets,
             sig: ?TypeId,
@@ -985,7 +1041,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 if self.promised(sig, k) { continue }
                 let own = args.own(k)
                 if own.len > 0 {
-                    out.extend_from_slice(own)?
+                    self.tie(v, own, out)?
                     tied = true
                 }
             }
@@ -1245,7 +1301,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
                     for k in 1..args.count() { self.escape(args.both(k)) }
                     self.result_by_type(v, &args, out)?
                 },
-                .MemCopy | .MemSet | .MemLeak | .PatternDestructure => {},
+                .MemCopy | .MemSet | .MemLeak | .PatternDestructure | .PatternDrop => {},
                 _ => self.result_by_type(v, &args, out)?,
             }
             normalize(out)

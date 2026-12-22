@@ -49,6 +49,7 @@ import sema.ctx.cx.Cx
 import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
+import sema.ctx.frames.Takes
 import sema.errset.propagate.propagate_checked
 import sema.pattern.drain.Drain
 import sema.pattern.drain.DrainLocals
@@ -99,6 +100,8 @@ const Parts = struct {
     source: Node,
     /// `Read`, or the exclusive borrow `&mut xs` takes.
     access: Access,
+    /// `&xs`: the items are lent, never taken.
+    lends: bool,
     /// `.enumerate()`: the pattern is `(round, item)`.
     counted: bool,
     /// `for try`: each `next()` is an `E!?X` whose error leaves the function.
@@ -148,13 +151,15 @@ fn parts_of(cx: &Cx, at: Node) ?Parts {
         counted = true
     }
     var access = Access.Read
+    var lends = false
     if syn.kind(source) == .RefMut {
         access = Access.Borrow(BorrowKind.Exclusive)
         source = unparen(cx, syn.child(source, 0)?)
     } else if syn.kind(source) == .Ref {
+        lends = true
         source = unparen(cx, syn.child(source, 0)?)
     }
-    Some(Parts { pattern, body, source, access, counted, fallible: view.is_try() })
+    Some(Parts { pattern, body, source, access, lends, counted, fallible: view.is_try() })
 }
 
 // The `xs` of `xs.enumerate()`.
@@ -185,11 +190,16 @@ fn each(@noescape cx: &mut Cx, at: Node, p: &Parts) Stop!NodeId {
     let (target, derefs) = peel(cx, ty)
     let looped = match cx.pool().type_key(target) {
         .Array(array) => {
-            let holder = anchor(cx, p.source, place, derefs, &mut stmts)?
+            let takes = p.access == .Read and
+                not p.lends and
+                derefs == 0 and
+                cx.is_linear(array.of)?
+            let held = if takes { taken(cx, p.source, place, &mut stmts)? } else { place }
+            if cx.tree().ty(held) == ERROR { return cx.error_node(at) }
+            let holder = anchor(cx, p.source, held, derefs, &mut stmts)?
             const MAX_UNROLL_LINEAR_ARRAY: u64 = 64
 
-            if p.access == .Read and
-                cx.is_linear(array.of)? and
+            if takes and
                 cx.tree().node(holder) is .Local(_) and
                 array.len <= MAX_UNROLL_LINEAR_ARRAY {
                 unroll_linear_array(cx, at, p, holder, array.of, array.len, &mut stmts)?
@@ -256,6 +266,16 @@ fn anchor(
     through_derefs(cx, at, base, derefs)
 }
 
+// The array place `place` whose linear elements a loop takes: a local as it is, a part of another
+// value moved into a hidden local first (L0103, L0106 where it may not be).
+fn taken(@noescape cx: &mut Cx, at: Node, place: NodeId, stmts: &mut List(NodeId)) Stop!NodeId {
+    if cx.tree().node(place) is .Local(_) or cx.tree().node(place) is .Temp(_) { return Ok(place) }
+    let ty = cx.tree().ty(place)
+    let value = load(cx, at, place)?
+    if cx.tree().ty(value) == ERROR { return Ok(value) }
+    kept_in_local(cx, at, ty, value, stmts)
+}
+
 // Anchors a slice expression into a hidden local when it is not already a plain local (e.g.
 // `self.function.place(p).path`), so the loop evaluates it once and range analysis sees one local.
 fn anchor_slice(
@@ -270,6 +290,17 @@ fn anchor_slice(
     if mutable or cx.tree().node(holder) is .Local(_) { return Ok(holder) }
     let ty = cx.tree().ty(holder)
     let value = load(cx, at, holder)?
+    kept_in_local(cx, at, ty, value, stmts)
+}
+
+// A hidden local that holds `value`, of type `ty`, from here on.
+fn kept_in_local(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    value: NodeId,
+    stmts: &mut List(NodeId),
+) Stop!NodeId {
     let kept = hidden(cx, at, ty, false)?
     stmts.push(cx.made(VOID, .Let(Let { local: kept, init: value }))?)?
     cx.node(ty, at, .Local(kept))
@@ -300,19 +331,47 @@ fn unroll_linear_array(
     stmts: &mut List(NodeId),
 ) Stop!NodeId {
     if p.fallible { return refuse_try(cx, at, p.source, SEQUENCE) }
+    let takes = if len > 1 { Takes.Elements(p.source) } else { Takes.Nothing }
     for i in 0..len {
         let index = usize_node(cx, p.source, i as u128)?
         let slot = cx.node(element, p.source, .Index(Index { base: holder, index }))?
         let item = cx.node(element, at, .Load(Load { place: slot, mode: .Move }))?
         defer var round = List(NodeId).init(cx.scratch())
         bind_round(cx, at, p, Round { item, item_ty: element, number: Some(index) }, &mut round)?
-        let body = cx.block(p.body, Expect.init(VOID, Why.rule(.Tail)))?
-        round.push(body)?
-        stmts.push(
-            cx.made(VOID, .Block(Block { stmts: round.as_slice(), tail: None, is_unsafe: false }))?,
-        )?
+        stmts.push(one_round(cx, at, p, takes, &mut round)?)?
     }
     cx.node(VOID, at, .Block(Block { stmts: &[], tail: None, is_unsafe: false }))
+}
+
+// One written-out round, whose binding is in `round`: a loop left at its end, so that a `continue`
+// of the body goes on with the next round.
+fn one_round(
+    @noescape cx: &mut Cx,
+    at: Node,
+    p: &Parts,
+    takes: Takes,
+    round: &mut List(NodeId),
+) Stop!NodeId {
+    let label = cx.enter_loop(.For, at, Expect.infer())?
+    if cx.innermost_loop() is Some(open) {
+        open.takes = takes
+        open.one_round = true
+    }
+    let body = cx.block(p.body, Expect.init(VOID, Why.rule(.Tail)))
+    _ = cx.leave_loop()?
+    round.push(body?)?
+    let turn = cx.node(VOID, p.body, .Block(Block {
+        stmts: round.as_slice(),
+        tail: None,
+        is_unsafe: false
+    }))?
+    let leave = cx.made(NEVER, .Break(Break { label, value: None }))?
+    let inner = cx.made(VOID, .Block(Block {
+        stmts: &[turn, leave],
+        tail: None,
+        is_unsafe: false
+    }))?
+    cx.node(VOID, at, .Loop(Loop { label, body: inner }))
 }
 
 // The loop over the elements of the array or slice place `holder`.
@@ -341,7 +400,7 @@ fn sequence(
     _ = cx.leave_loop()?
     bound?
     round.push(body?)?
-    let inner = cx.made(VOID, .Block(Block {
+    let inner = cx.node(VOID, p.body, .Block(Block {
         stmts: round.as_slice(),
         tail: None,
         is_unsafe: false
@@ -373,7 +432,7 @@ fn element_item(
     }
     // An element that is not copyable is lent, unless the loop takes the array's elements.
     if not cx.is_copyable(element)? {
-        if takes_elements(cx, holder, element)? {
+        if not p.lends and takes_elements(cx, holder, element)? {
             return cx.node(element, at, .Load(Load { place, mode: .Move }))
         }
         return borrow_of(cx, p.source, place, BorrowKind.Shared, true)
@@ -619,8 +678,9 @@ fn end_loop(
     round: &mut List(NodeId),
 ) Stop!NodeId {
     _ = cx.leave_loop()?
-    round.push(body?)?
-    let inner = cx.made(VOID, .Block(Block {
+    let body = body?
+    round.push(body)?
+    let inner = cx.node(VOID, cx.syntax_of(body) ?? at, .Block(Block {
         stmts: round.as_slice(),
         tail: None,
         is_unsafe: false
@@ -870,6 +930,8 @@ fn with_default_type(ty: TypeId) TypeId {
 
 // T0001: the iterated value fits no form.
 fn not_iterable(@noescape cx: &mut Cx, at: Node, p: &Parts, ty: TypeId) Stop!NodeId {
+    // What an opaque type parameter yields is known per instance (6.2).
+    if cx.is_duck(peel(cx, ty).0) { return cx.error_node(at) }
     let alloc = cx.scratch()
     let shown = cx.type_text(alloc, with_default_type(ty))?
     let message = formatted_message(alloc, fmt("cannot iterate over a value of type `{}`", shown))
@@ -901,6 +963,7 @@ fn drain(
     let step = cx.tree().ty(call)
     let Some(shape) = drain_shape(cx, step, ty)? else { return not_iterable(cx, at, p, ty) }
     let label = cx.enter_loop(.For, at, Expect.infer())?
+    if cx.is_linear(ty)? and cx.innermost_loop() is Some(open) { open.takes = .Drain(p.source) }
     let round = drain_round(cx, at, p, &shape, cursor, counter, label)
     _ = cx.leave_loop()?
     let (on_item, on_done, locals) = round?
@@ -936,7 +999,7 @@ fn drain_round(
     round.push(cx.made(VOID, .Assign(Assign { place: cursor_place, value: rest_value }))?)?
     let body = cx.block(p.body, Expect.init(VOID, Why.rule(.Tail)))?
     round.push(body)?
-    let on_item = cx.made(VOID, .Block(Block {
+    let on_item = cx.node(VOID, p.body, .Block(Block {
         stmts: round.as_slice(),
         tail: None,
         is_unsafe: false

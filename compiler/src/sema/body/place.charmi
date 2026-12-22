@@ -43,7 +43,6 @@ import sema.body.access.module_text
 import sema.body.access.require_mutable
 import sema.body.access.require_unsafe
 import sema.body.access.require_unsafe_at
-import sema.body.access.use_site_at
 import sema.body.block.never_ends
 import sema.body.block.with_default
 import sema.body.code_ops.code_field
@@ -67,6 +66,7 @@ import sema.body.macro_body.in_compile_time_fn
 import sema.body.macro_body.in_macro_body
 import sema.body.method.len_call
 import sema.body.modpath.module_value
+import sema.body.opaque.opaque_operand
 import sema.body.reflect.dynamic_reflect
 import sema.body.reflect.reflect_member
 import sema.body.reflect.reflect_value
@@ -80,6 +80,7 @@ import sema.body.words.const_node
 import sema.body.words.copied
 import sema.body.words.source_text
 import sema.body.words.token_pos
+import sema.closure.apart.use_site_at
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
@@ -300,7 +301,7 @@ pub fn named_field(
 ) Stop!Projected {
     let base = cx.place(base_at, .Read)?
     let base_ty = cx.tree().ty(base)
-    if base_ty == ERROR { return Ok(.Value(cx.error_node(at)?)) }
+    if base_ty == ERROR { return Ok(.Value(cx.unknown_of(at, &[])?)) }
     if base_ty == NEVER { return Ok(.Value(load(cx, at, base)?)) }
     if base_ty == TYPE and type_value_member(cx, at, base_at, base, name)? is Some(member) {
         return Ok(.Value(member))
@@ -330,7 +331,7 @@ pub fn named_field(
             if fallback is Some(node) { return Ok(.Value(node)) }
             field_node(cx, at, Member { name_tok, index, ty, vis }, owner, access)
         },
-        .None(.Unknown) => Ok(.Value(cx.error_node(at)?)),
+        .None(.Unknown) => Ok(.Value(opaque_field(cx, at, base)?)),
         .None(_) => {
             report_no_field(cx, at, name, base_ty)?
             Ok(.Value(cx.error_node(at)?))
@@ -616,11 +617,14 @@ fn report_no_field(@noescape cx: &mut Cx, at: Node, name: FieldName, base_ty: Ty
     let shown = cx.type_text(alloc, level)?
     let fielded = match cx.pool().type_key(level) {
         .Tuple(elems) => Some(elems.len),
-        .Nominal(nominal) => if nominal.kind == .Struct or nominal.kind == .Union {
+        .Nominal(nominal) => if nominal.kind == .Struct or
+            nominal.kind == .Union or
+            nominal.kind == .Closure {
             Some(0)
         } else {
             None
         },
+        .Slice(_) | .Array(_) => Some(0),
         _ => None,
     }
     let Some(arity) = fielded else {
@@ -762,6 +766,7 @@ fn element_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId {
     // A base that never finishes (`(return k)[0]`) is the place read, as for a field.
     if cx.tree().ty(base) == NEVER { return Ok(base) }
     let index = index_operand(cx, index_at)?
+    if cx.tree().ty(base) == ERROR { return cx.unknown_of(at, &[index]) }
     let Some(sequence) = sequence_of(cx, at, base_at, base, access.needs_mut(), true)? else {
         return cx.error_node(at)
     }
@@ -989,13 +994,21 @@ pub fn deref_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId 
             if not require_unsafe(cx, at, RAW_DEREF)? { return cx.error_node(at) }
             p.to
         },
-        .Error => return cx.error_node(at),
+        .Error => return cx.unknown_of(at, &[]),
         _ => {
+            if cx.is_duck(ty) { return opaque_field(cx, at, holder) }
             report_not_pointer(cx, at, ty)?
             return cx.error_node(at)
         },
     }
     cx.node(to, at, .Deref(Deref { base: holder, implicit: false }))
+}
+
+// What a definition check makes of `x.f` or `*x` for `x` of a type parameter: a value of no known
+// type that borrows `x`.
+fn opaque_field(@noescape cx: &mut Cx, at: Node, base: NodeId) Stop!NodeId {
+    let held = opaque_operand(cx, at, base)?
+    cx.unknown_of(at, &[held])
 }
 
 /// `*p` read as a value, converted to `want`.
@@ -1203,6 +1216,8 @@ pub fn reborrow_view(@noescape cx: &mut Cx, at: Node, place: NodeId) Stop!NodeId
 /// one the language allows (L0106, I0002; the `Error` node then).
 pub fn load(@noescape cx: &mut Cx, at: Node, place: NodeId) Stop!NodeId {
     let ty = cx.tree().ty(place)
+    // An unknown value of a definition check stands for itself.
+    if ty == ERROR and cx.tree().node(place) is .Call(_) { return Ok(place) }
     if ty == ERROR { return cx.error_node(at) }
     if cx.is_copyable(ty)? { return cx.node(ty, at, .Load(Load { place, mode: .Copy })) }
     if not check_move(cx, at, place)? { return cx.error_node(at) }

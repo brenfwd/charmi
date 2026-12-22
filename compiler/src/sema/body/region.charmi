@@ -29,6 +29,7 @@ import sema.body.flow.if_parts
 import sema.body.flow.indexes_with
 import sema.body.macro_body.in_compile_time_fn
 import sema.body.macro_body.in_macro_body
+import sema.body.opaque.opaque_if
 import sema.body.typevalue.names_local
 import sema.body.words.void_const
 import sema.ctx.cx.Cx
@@ -79,13 +80,40 @@ import types.key.ValueId
 pub fn comptime_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     let Some(inner) = cx.source().syntax.child(at, 0) else { return cx.error_node(at) }
     // The definition check cannot run code that may depend on a type parameter.
-    if cx.mode().is_template() { return cx.unknown_node(at) }
+    if cx.mode().is_template() {
+        // A type function is code that runs itself: nothing in it is followed.
+        if not cx.checks_definition() or in_compile_time_fn(cx)? { return cx.unknown_node(at) }
+        if cx.source().syntax.kind(inner) == .If { return opaque_if(cx, at, inner, want) }
+        // Code of the run in it, unrolled or picked, may consume and may leave.
+        if touches_run(cx, inner)? { return cx.unknown_node(at) }
+        if cx.statement == Some(at) or want.ty == Some(VOID) { return empty(cx, at, want) }
+        return cx.unknown_of(at, &[])
+    }
     match cx.source().syntax.kind(inner) {
         .If => comptime_if(cx, at, inner, want),
         .Match => comptime_match(cx, at, inner, want),
         .For => comptime_for(cx, at, inner, want),
         _ => block_value(cx, at, inner, want),
     }
+}
+
+// Whether the compile-time form `inner` of a definition check has code of the run that names a linear
+// local or leaves the function: a `comptime for` writes its body out, a `comptime match` picks an arm.
+fn touches_run(@noescape cx: &mut Cx, inner: Node) Stop!bool {
+    defer var pending = List(Node).init(cx.scratch())
+    pending.push(inner)?
+    while pending.pop() is Some(next) {
+        let syn = cx.source().syntax
+        match syn.kind(next) {
+            .Return | .Try | .Propagate | .Break | .Continue => return Ok(true),
+            .Name => if cx.binding(next) is Some(.Local(local)) {
+                if cx.is_linear(cx.tree().local(local).ty)? { return Ok(true) }
+            },
+            _ => {},
+        }
+        for child in syn.children(next) { pending.push(child)? }
+    }
+    Ok(false)
 }
 
 // A `comptime if` in a macro's own body (outside any region) is an ordinary `if`: its condition may use the
@@ -1039,8 +1067,8 @@ fn comptime_if(@noescape cx: &mut Cx, at: Node, first: Node, want: Expect) Stop!
     }
 }
 
-// The `if` that has no branch to take is `void`.
-fn empty(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+/// The `if` that has no branch to take is `void`.
+pub fn empty(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     let made = void_const(cx, at)?
     cx.convert(made, want)
 }

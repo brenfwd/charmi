@@ -649,7 +649,6 @@ all of compiler/src; its real-tree test holds the rest of the tree to zero and c
 - T1009 vector-lane-address: no emit site
 - T1105 invalid-unit: no test expects it
 - L0005 test-drops-linear-payload: no emit site
-- L0103 foreign-destructure: no emit site
 - L0107 repeat-not-copyable: no test expects it
 - L0107 repeat-not-copyable: no emit site
 - L0203 redundant-release: no test expects it
