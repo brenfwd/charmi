@@ -13,14 +13,17 @@
 //     edges    u32 record numbers: what each record read, in first-read order
 //     index    u32 slots, open addressing over (query slot, stable key): a record number plus
 //              one, 0 for a free slot; at most half full
-//     blobs    key bytes (`Q.KeyCodec.save`), diagnostics (`diag.codec`), values (`Q.save`)
+//     blobs    key bytes (`Q.KeyCodec.save`), diagnostics (`diag.codec`), values (`Q.save`); equal
+//              ones are one blob: the checks, bodies and signature of an instance each have its
+//              key, which holds the text of its compile-time arguments (a whole schema)
 //
 // A stable key is the fingerprint of the key bytes: content only, the same in every session.
 // A table whose header does not match the engine that loads it, or whose content does not match
 // the header's fingerprint of it (a damaged file), is ignored: everything is computed.
 //
 // A record is written for every node that is valid in the generation when it is saved (computed,
-// or validated, with everything it read); what the session never reached is not carried over.
+// or validated, with everything it read); what the session never reached is not carried over, and
+// neither is a node whose key has too many bytes to save (`Ops.save_key`).
 
 import base.hash.Fingerprint
 import base.hash.Hasher
@@ -315,11 +318,25 @@ pub(package) fn schema_of(comptime H: type, gen: &Gen(H)) Fingerprint {
 
 // -- writing ----------------------------------------------------------------------------------
 
+// The least bytes for which a blob is looked for among those written: a shorter one is not worth the
+// entry that finds it.
+const SHARED_BLOB: usize = 64
+
+// The key of a record: its stable key, and where its bytes are among the blobs.
+const SavedKey = struct {
+    stable: Fingerprint,
+    blob: (u32, u32),
+}
+
 // What a writer gathers: the parts of the table, each in its own list.
 const Parts = linear struct {
     records: List(u8),
     edges: List(u8),
     blobs: List(u8),
+    /// Of each record, in order: its key.
+    keys: List(SavedKey),
+    // Where each blob of `SHARED_BLOB` bytes or more is, by its fingerprint.
+    placed: Map(Fingerprint, u32),
     /// Per slot: the record number plus one of each key's node; 0: the node is not saved.
     numbers: List(List(u32)),
     count: u32,
@@ -329,16 +346,20 @@ const Parts = linear struct {
             records: List(u8).init(alloc),
             edges: List(u8).init(alloc),
             blobs: List(u8).init(alloc),
+            keys: List(SavedKey).init(alloc),
+            placed: Map(Fingerprint, u32).init(alloc),
             numbers: List(List(u32)).init(alloc),
             count: 0,
         }
     }
 
     fn deinit(self: Parts) void {
-        let Parts { records, edges, blobs, numbers, count: _ } = self
+        let Parts { records, edges, blobs, keys, placed, numbers, count: _ } = self
         records.deinit()
         edges.deinit()
         blobs.deinit()
+        keys.deinit()
+        placed.deinit()
         var lists = numbers
         while lists.pop() is Some(list) { list.deinit() }
         lists.deinit()
@@ -349,17 +370,23 @@ const Parts = linear struct {
         (*list.get(node.key() as usize)?).checked_sub(1)
     }
 
-    // Appends a blob; its (offset, length) for the record.
+    // Appends a blob, unless an equal one is there; its (offset, length) for the record.
     fn put_blob(self: &mut Parts, bytes: []u8) Stop!(u32, u32) {
         let offset = u32.try_from(self.blobs.len()) ?? return Err(.OutOfMemory)
+        if bytes.len >= SHARED_BLOB {
+            var hasher = Hasher.init()
+            hasher.update_bytes(bytes)
+            let print = hasher.finish()
+            if self.placed.get(&print) is Some(at) { return Ok((*at, bytes.len.truncate(u32))) }
+            _ = self.placed.insert(print, offset)?
+        }
         self.blobs.extend_from_slice(bytes)?
         Ok((offset, bytes.len.truncate(u32)))
     }
 
-    // Appends the record, edges and blobs of `row`, which it consumes.
-    fn put(self: &mut Parts, row: Row) Stop!void {
+    // Appends the next record, that of `key`, with the edges and blobs of `row`, which it consumes.
+    fn put(self: &mut Parts, key: &SavedKey, row: Row) Stop!void {
         defer row.deinit()
-        let key_blob = self.put_blob(row.key.as_slice())?
         let diag_blob = self.put_blob(row.diagnostics.as_slice())?
         var value_blob = (0u32, 0u32)
         var flags: u32 = if row.rerun { SAVED_RERUN as u32 } else { 0 }
@@ -376,22 +403,29 @@ const Parts = linear struct {
         put_u32(&mut self.records, row.slot | flags << 16)?
         put_u32(&mut self.records, first_edge)?
         put_u32(&mut self.records, row.reads.len.truncate(u32))?
-        self.records.extend_from_slice(&stable_key(row.key.as_slice()).to_bytes())?
+        self.records.extend_from_slice(&key.stable.to_bytes())?
         self.records.extend_from_slice(&row.fingerprint.to_bytes())?
-        let words = [key_blob.0, key_blob.1, diag_blob.0, diag_blob.1, value_blob.0, value_blob.1]
+        let words = [key.blob.0, key.blob.1, diag_blob.0, diag_blob.1, value_blob.0, value_blob.1]
         for word in words { put_u32(&mut self.records, word)? }
         put_u32(&mut self.records, row.session_bytes)
     }
 }
 
 /// Appends to `out` the table of every node that is valid in the generation `db` asks.
-pub(package) fn write_table(comptime H: type, db: &Db(H), out: &mut List(u8)) Stop!void {
+/// The parts of the table are gathered in `alloc`; what one record takes of the job's scratch memory goes
+/// back once it is written.
+pub(package) fn write_table(
+    comptime H: type,
+    db: &Db(H),
+    alloc: Allocator,
+    out: &mut List(u8),
+) Stop!void {
     let gen = db.generation()
-    let alloc = db.ctx().alloc()
     var parts = Parts.init(alloc)
     defer parts.deinit()
     for slot in 0..MAX_QUERIES {
-        parts.numbers.push(numbers_of(H, gen, alloc, slot, &mut parts.count)?)?
+        let numbers = save_keys(H, db, alloc, slot, &mut parts)?
+        parts.numbers.push(numbers)?
     }
     for slot in 0..MAX_QUERIES {
         let Some(ops) = gen.ops_in(slot) else { continue }
@@ -399,8 +433,11 @@ pub(package) fn write_table(comptime H: type, db: &Db(H), out: &mut List(u8)) St
         for key in 0..key_count(gen.shared()) {
             db.ctx().check()?
             let node = Node.init(slot, key)
-            if parts.number_of(node) is None { continue }
-            parts.put(row_of(H, db, ops, node)?)?
+            let number = parts.number_of(node) ?? continue
+            let saved = *(parts.keys.get(number as usize) ?? return Err(.Bug))
+            let before = db.ctx().scratch.mark()
+            parts.put(&saved, row_of(H, db, ops, node, &parts)?)?
+            db.ctx().scratch.free_since(before)
         }
     }
     assemble(schema_of(H, gen), &parts, out)
@@ -412,15 +449,16 @@ fn body_of(comptime H: type, gen: &Gen(H), node: Node) ?&RecordBody {
     record.body.get()
 }
 
-// For each key of the query in `slot`, in order: the next record number (counted in `count`) when
-// its node is valid, 0 when it is not.
-fn numbers_of(
+// Writes the keys of the valid nodes of the query in `slot`.  For each of its keys, in order: the next
+// record number plus one when its node is valid and its key can be saved, 0 when not.
+fn save_keys(
     comptime H: type,
-    gen: &Gen(H),
+    db: &Db(H),
     alloc: Allocator,
     slot: usize,
-    count: &mut u32,
+    parts: &mut Parts,
 ) Stop!List(u32) {
+    let gen = db.generation()
     var numbers = List(u32).init(alloc)
     errdefer numbers.deinit()
     let Some(ops) = gen.ops_in(slot) else { return Ok(numbers) }
@@ -428,11 +466,33 @@ fn numbers_of(
     let keys = key_count(gen.shared())
     numbers.reserve(keys as usize)?
     for key in 0..keys {
-        let valid = body_of(H, gen, Node.init(slot, key)) is Some(_)
-        if valid { *count += 1 }
-        numbers.push(if valid { *count } else { 0 })?
+        db.ctx().check()?
+        let is_saved = body_of(H, gen, Node.init(slot, key)) is Some(_) and
+            save_key_of(H, db, ops, key, parts)?
+        if is_saved { parts.count += 1 }
+        numbers.push(if is_saved { parts.count } else { 0 })?
     }
     Ok(numbers)
+}
+
+// Writes the key `number` of a query; false when it has too many bytes.
+fn save_key_of(
+    comptime H: type,
+    db: &Db(H),
+    ops: &Ops(H),
+    number: u32,
+    parts: &mut Parts,
+) Stop!bool {
+    let before = db.ctx().scratch.mark()
+    let save_key = ops.save_key
+    let Some(bytes) = save_key(db, number)? else {
+        db.ctx().scratch.free_since(before)
+        return Ok(false)
+    }
+    defer bytes.deinit()
+    let blob = parts.put_blob(bytes.as_slice())?
+    parts.keys.push(SavedKey { stable: stable_key(bytes.as_slice()), blob })?
+    Ok(true)
 }
 
 fn put_u32(out: &mut List(u8), x: u32) Stop!void {
@@ -451,7 +511,6 @@ const Row = linear struct {
     fingerprint: Fingerprint,
     session_bytes: u32,
     reads: []u32,
-    key: List(u8),
     diagnostics: List(u8),
     value: ?List(u8),
 
@@ -462,28 +521,27 @@ const Row = linear struct {
             fingerprint: _,
             session_bytes: _,
             reads: _,
-            key,
             diagnostics,
             value,
         } = self
-        key.deinit()
         diagnostics.deinit()
         if value is Some(bytes) { bytes.deinit() }
     }
 }
 
-// The row of a valid node: its key bytes, its diagnostics and, for a `.Value` query, its value.
-// A node that is run again by every session (`rerun`) keeps only its key and fingerprint.
-fn row_of(comptime H: type, db: &Db(H), ops: &Ops(H), node: Node) Stop!Row {
+// The row of a valid node: its diagnostics and, for a `.Value` query, its value.  A node that is run
+// again by every session (`rerun`) keeps only its key and fingerprint: one that says so, and one
+// that read a node, or has a diagnostic, that is not saved.
+fn row_of(comptime H: type, db: &Db(H), ops: &Ops(H), node: Node, parts: &Parts) Stop!Row {
     let body = body_of(H, db.generation(), node) ?? return Err(.Bug)
     let alloc = db.ctx().alloc()
-    let save_key = ops.save_key
-    var key = save_key(db, node.key())?
-    errdefer key.deinit()
     var diagnostics = List(u8).init(alloc)
     errdefer diagnostics.deinit()
     let stored = encode_groups(db.core(), alloc, body.diags, &mut diagnostics)?
-    let rerun = body.flags.rerun or ops.store is .Volatile or not stored
+    let rerun = body.flags.rerun or
+        ops.store is .Volatile or
+        not stored or
+        not saved_reads(body, parts)?
     if rerun { diagnostics.clear() }
     let value: ?List(u8) = if rerun { None } else { value_of(H, db, ops, node, body)? }
     Ok(Row {
@@ -492,10 +550,18 @@ fn row_of(comptime H: type, db: &Db(H), ops: &Ops(H), node: Node) Stop!Row {
         fingerprint: body.fingerprint,
         session_bytes: body.bytes,
         reads: if rerun { &[] } else { body.reads },
-        key,
         diagnostics,
         value,
     })
+}
+
+// Whether every node that the node of `body` read is saved.
+fn saved_reads(body: &RecordBody, parts: &Parts) Stop!bool {
+    for number in body.reads {
+        let node = Node.from_number(number) ?? return Err(.Bug)
+        if parts.number_of(node) is None { return Ok(false) }
+    }
+    Ok(true)
 }
 
 // The value bytes of a `.Value` node: from its cell when the value is in memory, else from the
@@ -657,4 +723,17 @@ test "a table that is not one, or whose content is not what its header says, is 
     defer table.deinit()
     expect table.count == 0
     expect table.find(0, &schema) is None
+}
+
+test "equal long blobs are one blob, and short ones are written as they come" (alloc: Allocator) {
+    defer var parts = Parts.init(alloc)
+    let long = [b'x'] ** SHARED_BLOB
+    let (first, len) = parts.put_blob(&long)?
+    let (again, _) = parts.put_blob(&long)?
+    testing.expect_eq(first, again)?
+    testing.expect_eq(SHARED_BLOB, len as usize)?
+    testing.expect_eq(SHARED_BLOB, parts.blobs.len())?
+    _ = parts.put_blob("ab")?
+    _ = parts.put_blob("ab")?
+    testing.expect_eq(SHARED_BLOB + 4, parts.blobs.len())?
 }
