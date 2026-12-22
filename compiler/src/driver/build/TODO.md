@@ -17,7 +17,11 @@ Behaviour: section 7.6 and 8.3 of the specification, the tooling documentation, 
   for a native-backend build says that the build used the native back end and how to get LLVM output.
 - **Build steps and generators** (section 7.6).  The steps of `@embed_dir` calls run (`steps`, `stepkey`).  Left:
   `[[build.step]]` entries of a manifest, which are read and never run (`compiler/charmi.toml` has one, whose copy
-  `./x` makes); a step of a member of the workspace whose root is above the package built (refused unless
+  `./x` makes).  They run before the program is read, since `@embed_file` can name what they make: from
+  `pkg.assemble_parts`, which has the manifests, their positions and `runs_steps`, on `steps.Runner` with a
+  `StepView` whose directory is the package's.  First the copy in `compiler/charmi.toml` must replace its output in
+  one step: the land gate's `test` and `selfbuild` compile the compiler side by side, uncached, so each would delete
+  the tree the other reads.  Also left: a step of a member of the workspace whose root is above the package built (refused unless
   `allow_dep_steps` lists it); the language server's note at a directory whose step would run; generators.
 - **C in a package**: compiling C sources and linking vendored C libraries as the documentation describes;
   **header probing** (section 8.3: facts taken from the target's C headers by running the preprocessor or
