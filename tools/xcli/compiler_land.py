@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass, field
 
 TRUNK = "rewrite"
 REMOTE = "origin"
-TRAILER = "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+TRAILER = "Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>"
 VERDICT = os.path.join("build", "compiler", "land-verdict.json")
 LOG_DIR = os.path.join("build", "compiler", "land")
 USAGE = "usage: ./x land BOOKMARK... [--dry-run] [--workspace DIR]"
