@@ -44,8 +44,11 @@ import std.testing
 import types.grow.GROWN_ROUNDS
 import types.grow.Grower
 import types.grow.expect_grown
+import types.key.BytesValue
 import types.key.FnRef
 import types.key.InstanceId
+import types.key.InstanceKey
+import types.key.U8
 import types.key.ValueId
 import types.kit.Kit
 import types.pool.Pool
@@ -155,9 +158,7 @@ pub const Mangler = struct {
                 self.write_path(out, key.template)?
                 let before_arguments = out.len()
                 out.push(b'(')?
-                self.write_arguments(out, instance)?
-                out.push(b')')?
-                if out.len() - start <= LIMIT { return Ok() }
+                if self.write_arguments(out, start, instance)? { return Ok() }
                 out.truncate(before_arguments)
                 out.extend_from_slice("(#")?
                 out.extend_from_slice(&self.pool.stable_hash(instance).to_hex())?
@@ -198,17 +199,31 @@ pub const Mangler = struct {
         Ok(push_tight(out, text.slice(modules + "::".len, text.len) ?? "")?)
     }
 
-    // The arguments of `instance` in the text form, tight, separated by `,`.
-    fn write_arguments(self: &Mangler, out: &mut List(u8), instance: InstanceId) Stop!void {
-        let printer = Printer.init(self.ctx, self.pool, self.decls)
+    // The arguments of `instance` in the text form, tight, separated by `,`, and the closing
+    // parenthesis; false when the symbol, which begins at `start`, is longer than `LIMIT`.  An
+    // argument can be an embedded file of megabytes, so no more of one is written than decides that:
+    // the tight form leaves out at most the space after each comma, half of the text.
+    fn write_arguments(
+        self: &Mangler,
+        out: &mut List(u8),
+        start: usize,
+        instance: InstanceId,
+    ) Stop!bool {
+        let printer = Printer.bounded(self.ctx, self.pool, self.decls, 2 * LIMIT)
         defer var loose = List(u8).init(self.ctx.alloc())
         for (index, argument) in self.pool.instance_key(instance).args.enumerate() {
             if index > 0 { out.push(b',')? }
             loose.clear()
-            printer.write_value(&mut loose, argument)?
+            match printer.write_value(&mut loose, argument) {
+                Ok(_) => {},
+                Err(.Exhausted) => return Ok(false),
+                Err(stop) => return Err(stop),
+            }
             push_tight(out, loose.as_slice())?
+            if out.len() - start > LIMIT { return Ok(false) }
         }
-        Ok()
+        out.push(b')')?
+        Ok(out.len() - start <= LIMIT)
     }
 }
 
@@ -467,6 +482,35 @@ test "the symbols of generated functions and instances read back as them: no two
     alloc: Allocator,
 ) {
     _ = expect_grown(alloc, 0x6d61_6e67, symbols_read_back, "not read back")?
+}
+
+const EMBEDDED: usize = 1 << 20
+
+// The symbol of an instance of the fixture's `id` with a text of `EMBEDDED` bytes as its argument, and
+// the job's memory it took.
+fn embedded_symbol(kit: &Kit, ctx: &Ctx, out: &mut List(u8)) Stop!usize {
+    defer var file = List(u8).init(ctx.alloc())
+    file.push_n(EMBEDDED, b'x')?
+    let ty = kit.pool.array_of(U8, EMBEDDED as u64)?
+    let bytes = file.as_slice()
+    let value = kit.pool.intern_value(ctx, &kit.decls, .Bytes(BytesValue { ty, bytes }))?
+    let template = kit.decls.parse_path("app.main::id", &kit.symbols)?
+        ?? return Err(ctx.bug("a malformed path"))
+    let key = InstanceKey { template, args: &[value] }
+    let instance = kit.pool.intern_instance(&kit.decls, key)?
+    let before = ctx.scratch.used()
+    Mangler.init(ctx, &kit.pool, &kit.decls).write_fn(out, .Instance(instance))?
+    Ok(ctx.scratch.used() - before)
+}
+
+test "a symbol over an embedded file is made without writing the file out" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    defer var out = List(u8).init(alloc)
+    let ctx = kit.ctx()
+    let taken = embedded_symbol(&kit, &ctx, &mut out)
+    expect ctx.finish() is None
+    expect taken? < 64 * 1024
+    expect mem.index_of_slice(u8, &out, "(#") is Some(_)
 }
 
 test "the tight form holds no space and no `@`, and reads back but for the space after a comma" (

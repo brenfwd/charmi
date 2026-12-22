@@ -79,6 +79,7 @@ import driver.build.traps.trap_routine
 import index.written.WrittenPaths
 import sema.queries.host.Host
 import sema.query.db.Db
+import std.heap
 import std.mem
 import targets.features.Features
 import targets.target.Target
@@ -145,16 +146,20 @@ pub fn program_object(
     // A function the analyses reject has no code: the program is not linked, its findings are
     // the result.
     if findings.rejects() { return Ok(List(u8).init(out)) }
-    var obj = ObjectBuilder.init(alloc)
+    // What the object is made from keeps its own memory, so that each function's code, in the job's
+    // scratch memory, is freed once it is in the object (`add_functions`).
+    defer var object_memory = heap.Arena.init(heap.page())?
+    let kept = object_memory.allocator()
+    var obj = ObjectBuilder.init(kept)
     defer obj.deinit()
     defer var rules = List(PrefixRule).init(alloc)
     for word in debug.maps { if parse_rule(word) is Some(rule) { rules.push(rule)? } }
-    defer var sink = DebugSink.init(alloc, debug, rules.as_slice(), &positions)
-    defer var describer = TypeDescriber.init(alloc)
+    defer var sink = DebugSink.init(kept, debug, rules.as_slice(), &positions)
+    defer var describer = TypeDescriber.init(kept)
     let source = Source { types, layouts: &layouts }
-    var symbols = Map(Sym, ObjSymbol).init(alloc)
+    var symbols = Map(Sym, ObjSymbol).init(kept)
     defer symbols.deinit()
-    var pending = List(Pending).init(alloc)
+    var pending = List(Pending).init(kept)
     defer pending.deinit()
     add_functions(
         db,
@@ -171,6 +176,7 @@ pub fn program_object(
         &mut facts,
         findings,
         reuse,
+        kept,
     )?
     let shared = Shared { mangler: &mangler, session: &session, types, layouts: &layouts }
     add_tables(ctx, &shared, tables, &mut frozen, &mut obj, &mut symbols, &mut pending)?
@@ -231,7 +237,8 @@ fn add_routine(
 
 // Lowers and adds every function, with its trap messages, then the routines they call: the one of
 // the trap sites and the one of `fiber.switch`, which names the activation counter of every
-// `@recursive` function.
+// `@recursive` function.  `kept` is the memory `obj`, `symbols`, `pending`, `sink` and `describer`
+// are in; what a function's code takes in the job's scratch memory is freed after it.
 fn add_functions(
     db: &Db(Host),
     env: &Env,
@@ -247,40 +254,85 @@ fn add_functions(
     facts: &mut List(?Analyzed),
     findings: &mut Findings,
     reuse: &Reuse,
+    kept: Allocator,
 ) Stop!void {
     let ctx = db.ctx()
     let host = db.host()
     let machine = X86.init(Features.empty())
+    let tools = Tools { ctx, host, machine: &machine, env, positions, source, reuse }
     var sites: usize = 0
-    defer var counters = List(Sym).init(ctx.alloc())
+    defer var counters = List(Sym).init(kept)
     for (at, function) in functions.enumerate() {
-        defer var label = List(u8).init(ctx.alloc())
-        path_of(host, function, &mut label)?
         let Some(slot) = facts.get_mut(at) else {
             return Err(ctx.bug("object: a function without its analyses"))
         }
         let Some(decided) = mem.replace(?Analyzed, slot, None) else { continue }
-        let (made, rows, data) = lowered_function(ctx, env, function, decided, findings)?
-        var lir = made
-        defer rows.deinit()
-        defer data.deinit()
-        defer lir.deinit()
-        define_data(ctx, obj, symbols, data.as_slice())?
-        for each in data.as_slice() {
-            if mem.starts_with(ctx.symbols.text(each.name), runtime.DEPTH_PREFIX) {
-                counters.push(each.name)?
-            }
-        }
-        define_messages(ctx, positions, obj, symbols, &mut lir, rows.as_slice())?
-        defer let code = machine_code(reuse, ctx, host, &machine, &lir, label.as_slice())?
-        let shown = shown_name(host, function)
-        defer var vars = List(VariableDebug).init(ctx.alloc())
-        sink.variables(ctx, describer, source, function, &lir, &code, &mut vars)?
-        add_function(ctx, obj, symbols, pending, sink, lir.name, shown, &code, vars.as_slice())?
-        sites += rows.len()
+        let made_from = ctx.scratch.mark()
+        sites += add_lowered(
+            &tools,
+            function,
+            decided,
+            obj,
+            symbols,
+            pending,
+            sink,
+            describer,
+            &mut counters,
+            findings,
+        )?
+        // Everything the function's code needs is in the object's memory now.
+        ctx.scratch.free_since(made_from)
     }
     if sites > 0 { add_trap_routine(ctx, obj, symbols, pending, sink)? }
     add_switch_routine(ctx, obj, symbols, pending, sink, counters.as_slice())
+}
+
+// What making the code of every function reads.
+const Tools = struct {
+    ctx: &Ctx,
+    host: &Host,
+    machine: &X86,
+    env: &Env,
+    positions: &Positions,
+    source: &Source,
+    reuse: &Reuse,
+}
+
+// Lowers `function` and adds its code, its data and its trap messages; the number of its trap sites.
+// The activation counter of a `@recursive` function is added to `counters`.
+fn add_lowered(
+    tools: &Tools,
+    function: &Function,
+    decided: Analyzed,
+    obj: &mut ObjectBuilder,
+    symbols: &mut Map(Sym, ObjSymbol),
+    pending: &mut List(Pending),
+    sink: &mut DebugSink,
+    describer: &mut TypeDescriber,
+    counters: &mut List(Sym),
+    findings: &mut Findings,
+) Stop!usize {
+    let Tools { ctx, host, machine, env, positions, source, reuse } = *tools
+    let (made, rows, data) = lowered_function(ctx, env, function, decided, findings)?
+    var lir = made
+    defer rows.deinit()
+    defer data.deinit()
+    defer lir.deinit()
+    defer var label = List(u8).init(ctx.alloc())
+    path_of(host, function, &mut label)?
+    define_data(ctx, obj, symbols, data.as_slice())?
+    for each in data.as_slice() {
+        if mem.starts_with(ctx.symbols.text(each.name), runtime.DEPTH_PREFIX) {
+            counters.push(each.name)?
+        }
+    }
+    define_messages(ctx, positions, obj, symbols, &mut lir, rows.as_slice())?
+    defer let code = machine_code(reuse, ctx, host, machine, &lir, label.as_slice())?
+    let shown = shown_name(host, function)
+    defer var vars = List(VariableDebug).init(ctx.alloc())
+    sink.variables(ctx, describer, source, function, &lir, &code, &mut vars)?
+    add_function(ctx, obj, symbols, pending, sink, lir.name, shown, &code, vars.as_slice())?
+    Ok(rows.len())
 }
 
 /// The key of the declaration `function` was written in (`source_decl`).
