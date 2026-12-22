@@ -9,7 +9,7 @@ tests/run_tests.py with that binary and counts a case as not yet supported when 
 result.  Results are kept in build/compiler/corpus.json so the next run can name the cases that started or stopped
 passing; build/corpus/last.log keeps the last run per case, and `--diff OLDLOG` names the cases that fail or pass now
 against such a log.  `--no-regressions OLDLOG` does the same and judges only that: it exits 1 when a case that passed
-in OLDLOG does not pass now (the land gate's corpus stage).  build/compiler/corpus.jsonl keeps the reason of every case that did not pass (compiler_reasons);
+in OLDLOG does not pass now, after a second run alone of those that timed out (the land gate's corpus stage).  build/compiler/corpus.jsonl keeps the reason of every case that did not pass (compiler_reasons);
 `corpus --reasons [-n TOP]` prints their histogram."""
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
 TEST_BLOCK = re.compile(r'^\s*test\s+"', re.MULTILINE)
 CASE_LINE = re.compile(r"^(PASS|FAIL|TEST BUG|SKIP)\s+(\S.*)$")
 UNSUPPORTED = re.compile(r"^\s*charmi: not implemented:", re.MULTILINE)
+TIMED_OUT = re.compile(r"\btimed out after [\d.]+s$", re.MULTILINE)  # tests/corpus_runner/judge.py
 STATUS_70 = re.compile(r"(?:exit|status)[^\n]*\b70\b")
 
 PASS, FAIL, NOT_YET = "pass", "fail", "not yet supported"
@@ -476,6 +477,18 @@ def show_changes(before: dict[str, str], now: dict[str, str]) -> None:
                 print(f"  ... and {len(names) - 20} more")
 
 
+def rerun_timeouts(cases: dict[str, tuple[str, str]], old: dict[str, str], env: dict[str, str]) -> None:
+    """Runs the cases that passed in `old` and timed out now again, one at a time, and puts their second results in
+    `cases`: a loaded machine makes a case slow, only a hang times out twice.  Any other failure stands."""
+    slow = [n for n, (_, detail) in cases.items() if old.get(n) == PASS and TIMED_OUT.search(detail)]
+    if not slow:
+        return
+    print("timed out, run again one at a time: " + ", ".join(slow))
+    picks = [word for name in slow for word in ("-k", name.removesuffix(".charmi").rstrip("/"))]
+    again = split_cases(runner_lines(["--compiler", shlex.quote(BINARY), "-j", "1", *picks], env))
+    cases.update({name: again[name] for name in slow if name in again})
+
+
 def cmd_corpus(argv: list[str]) -> int:
     args = parse_corpus_args(argv)
     if args.rest:
@@ -488,6 +501,8 @@ def cmd_corpus(argv: list[str]) -> int:
         print(f"x corpus: {problem}", file=sys.stderr)
         return 1
     cases = split_cases(runner_lines(["--compiler", shlex.quote(BINARY), *args.forwarded], own_std_env()))
+    if args.regressions_only:
+        rerun_timeouts(cases, read_log(args.diff), own_std_env())
     results = classify(cases)
     before = load_results()
     regressed: list[str] = []

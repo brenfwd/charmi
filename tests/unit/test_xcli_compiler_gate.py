@@ -162,6 +162,18 @@ class CorpusTest(unittest.TestCase):
         self.assertEqual((still_red[0], regressed[0], crashed[0]), (0, 1, 1))
         self.assertIn("newly failing: 1\n  run/a\n", regressed[1])
 
+    def test_only_a_timed_out_case_gets_a_second_run(self):
+        first = ["FAIL run/slow", "    program timed out after 10s", "FAIL run/hang", "    program timed out after 10s",
+                 "FAIL run/wrong", "    stdout differs"]
+        second = ["PASS run/slow", "FAIL run/hang", "    program timed out after 10s", "PASS run/wrong"]
+        cases = xcompiler.split_cases(first)
+        old = {"run/slow": "pass", "run/hang": "pass", "run/wrong": "pass"}
+        with mock.patch.object(xcompiler, "runner_lines", return_value=second) as run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            xcompiler.rerun_timeouts(cases, old, {})
+        self.assertEqual(run.call_args.args[0][2:], ["-j", "1", "-k", "run/hang", "-k", "run/slow"])
+        self.assertEqual(xcompiler.classify(cases), {"run/slow": "pass", "run/hang": "fail", "run/wrong": "fail"})
+
     def run_corpus(self, argv, problem="", lines=()):
         out, err = io.StringIO(), io.StringIO()
         with tempfile.TemporaryDirectory() as tmp, \
