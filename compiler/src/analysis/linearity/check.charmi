@@ -14,6 +14,8 @@ import analysis.flow.paths.PathId
 import analysis.flow.paths.Paths
 import analysis.linearity.env.LinearEnv
 import analysis.linearity.fact.Fact
+import analysis.linearity.forward.Disagreement
+import analysis.linearity.forward.Forward
 import analysis.linearity.naming.Subject
 import analysis.linearity.report.Consumption
 import analysis.linearity.report.Reporter
@@ -76,10 +78,7 @@ pub const Checker = linear struct {
             let block = graph.rpo(position) ?? continue
             self.block(block, walk, consumed)?
         }
-        for position in 0..graph.reachable_count() {
-            let block = graph.rpo(position) ?? continue
-            self.join(E, env, block, walk)?
-        }
+        if walk.has_mixed() { self.joins(E, env, walk)? }
         self.report_leaks(E, env, walk)
     }
 
@@ -89,6 +88,7 @@ pub const Checker = linear struct {
         let alloc = self.reporter.alloc()
         defer var done = BitSet.init(alloc, walk.function.locals().len as usize)?
         defer var others = List(Pos).init(alloc)
+        defer var reported = List(Leak).init(alloc)
         for leak in self.leaks.as_slice() {
             if not done.insert(leak.local.raw() as usize) { continue }
             var first = leak
@@ -97,6 +97,9 @@ pub const Checker = linear struct {
                 if other.local != leak.local { continue }
                 if earlier(&other.at, &first.at) { first = other }
             }
+            // The rounds of a `for` written out one by one (each with locals of its own) report once.
+            if reported_at(walk, reported.as_slice(), &first) { continue }
+            reported.push(first)?
             for other in self.leaks.as_slice() {
                 if other.local == leak.local and not same_pos(&other.at, &first.at) {
                     others.push(other.at)?
@@ -108,6 +111,7 @@ pub const Checker = linear struct {
                 &subject(walk, first.path),
                 first.at,
                 first.partly,
+                first.discarded,
                 others.as_slice(),
             )?
         }
@@ -143,7 +147,7 @@ pub const Checker = linear struct {
             let at = self.reporter.pos(walk.function.term_span(block))
             for local in walk.function.locals().iter() {
                 if local == walk.function.result() { continue }
-                self.leak(&fact, local, at, walk)?
+                self.leak(&fact, local, at, false, walk)?
             }
         }
         Ok()
@@ -170,6 +174,7 @@ pub const Checker = linear struct {
             ),
             .Move(path) => {
                 let paths = walk.flow.paths()
+                if is_op(inst, .PatternDrop) { return self.dropped(fact, path, at, walk) }
                 if not paths.owned(path) and
                     not paths.behind_raw(path) and
                     self.is_linear(path, walk)? {
@@ -182,7 +187,9 @@ pub const Checker = linear struct {
                     not walk.tracked.linear_of(paths, path).is_empty() {
                     consumed.push(Consumption { local: paths.local(path), at: at.id })?
                 }
-                if is_destructure(inst) { return self.destructured(fact, path, at, inst, walk) }
+                if is_op(inst, .PatternDestructure) {
+                    return self.destructured(fact, path, at, inst, walk)
+                }
                 self.use_of(fact, path, at, inst, is_callee(paths, inst, path), walk)
             },
             .Write(path) => self.write(fact, path, at, walk),
@@ -190,11 +197,23 @@ pub const Checker = linear struct {
                 // A scope end lowering wrote without syntax (a loop's binding, at the end of
                 // each turn) is placed at the local's declaration.
                 let local = walk.flow.paths().local(path)
-                let span = walk.function.inst_span(at.id) ?? walk.function.local(local).span
-                self.leak(fact, local, self.reporter.pos(span), walk)
+                let ended = walk.function.inst_span(at.id)
+                let span = ended ?? walk.function.local(local).span
+                self.leak(fact, local, self.reporter.pos(span), ended is None, walk)
             },
             .StorageLive(_) => Ok(),
         }
+    }
+
+    // L0004 for a `_` over `path`: nothing to say when it was consumed before the pattern.
+    fn dropped(self: &mut Checker, fact: &Fact, path: PathId, at: &Point, walk: &Walk) Stop!void {
+        let slots = walk.tracked.linear_of(walk.flow.paths(), path)
+        if not fact.any(slots, .Live) { return Ok() }
+        if walk.tracked.option_slot(path) is Some(slot) and fact.is_none(slot) { return Ok() }
+        self.reporter.dropped(
+            &subject(walk, path),
+            self.reporter.pos(walk.function.inst_span(at.id)),
+        )
     }
 
     // L0101 for the destructuring of `path` after its whole was consumed: its fields may be gone,
@@ -237,7 +256,13 @@ pub const Checker = linear struct {
             let part = walk.tracked.linear_path(slot)
             if part == path or fact.state(slot) != .Live { continue }
             let at = self.reporter.pos(walk.function.inst_span(at.id))
-            self.leaks.push(Leak { local: paths.local(path), path: part, at, partly: false })?
+            self.leaks.push(Leak {
+                local: paths.local(path),
+                path: part,
+                at,
+                partly: false,
+                discarded: false
+            })?
             return Ok()
         }
         Ok()
@@ -331,74 +356,68 @@ pub const Checker = linear struct {
         Ok(false)
     }
 
-    // L0001 / L0004: `local` goes out of scope at `at` holding a live value.
-    fn leak(self: &mut Checker, fact: &Fact, local: LocalId, at: Pos, walk: &Walk) Stop!void {
+    // L0001: `local` goes out of scope at `at` holding a live value; L0004 when it is a temporary
+    // `discarded` there: lowering ends it without syntax right after it wrote it.
+    fn leak(
+        self: &mut Checker,
+        fact: &Fact,
+        local: LocalId,
+        at: Pos,
+        discarded: bool,
+        walk: &Walk,
+    ) Stop!void {
         let root = walk.flow.paths().root(local)
         let slots = walk.tracked.linear_of(walk.flow.paths(), root)
         if fact.any(slots, .Mixed) or not fact.any(slots, .Live) { return Ok() }
         if walk.tracked.option_slot(root) is Some(slot) and fact.is_none(slot) { return Ok() }
         let partly = fact.any(slots, .Dead)
-        Ok(self.leaks.push(Leak { local, path: root, at, partly })?)
+        Ok(self.leaks.push(Leak { local, path: root, at, partly, discarded })?)
     }
 
-    // L0002 / L0102 at `block`: a value live on one incoming edge and consumed on another.
-    fn join(
-        self: &mut Checker,
-        comptime E: LinearEnv,
-        env: &E,
-        block: BlockId,
-        walk: &Walk,
-    ) Stop!void {
-        let graph = walk.flow.graph()
-        var reached: usize = 0
-        for pred in graph.preds(block) { if walk.out(pred) is Some(_) { reached += 1 } }
-        if reached < 2 { return Ok() }
-        var reported: ?LocalId = None
-        for slot in 0..walk.tracked.linear_count().truncate(u32) {
-            let path = walk.tracked.linear_path(slot)
-            let local = walk.flow.paths().local(path)
-            if reported == Some(local) { continue }
-            let (live, dead) = self.sides(block, slot, walk) ?? continue
-            reported = Some(local)
-            let looped = walk.flow.dominates(block, dead) and not walk.flow.dominates(block, live)
-            let moved = walk.find_move(slot, dead, walk.function.block_insts(dead).len)?
-            let at = if looped {
-                self.reporter.pos(walk.function.term_span(dead))
-            } else {
-                let opener = walk.flow.doms().idom(graph, block) ?? block
-                self.reporter.pos(walk.function.term_span(opener))
+    // L0102 / L0002: a value live on one path into a block and consumed on another.  The solution
+    // carries a disagreement round every loop it is in, so it does not say where it began; the
+    // forward facts (`Forward`) do: each value is reported at the first join that sees both states,
+    // and is of both states from there on.  A loop that consumes a value from outside it (L0102)
+    // also leaves the paths out of it in disagreement, which is not reported again.
+    fn joins(self: &mut Checker, comptime E: LinearEnv, env: &E, walk: &Walk) Stop!void {
+        let forward = Forward.solve(walk)?
+        defer forward.deinit()
+        defer var looped = BitSet.init(self.reporter.alloc(), walk.function.locals().len as usize)?
+        for each in forward.found.as_slice() {
+            if not each.looped { continue }
+            if not looped.insert(walk.flow.paths().local(each.path).raw() as usize) { continue }
+            self.disagree(E, env, &each, walk)?
+        }
+        for each in forward.found.as_slice() {
+            if each.looped or looped.contains(walk.flow.paths().local(each.path).raw() as usize) {
+                continue
             }
-            self.reporter.disagree(
-                E,
-                env,
-                &subject(walk, walk.flow.paths().root(local)),
-                at,
-                moved,
-                looped,
-            )?
+            self.disagree(E, env, &each, walk)?
         }
         Ok()
     }
 
-    // A predecessor of `block` where `slot` is live and one where it is consumed, when the two
-    // exist and none is already of both states.  An edge on which the value is known `None`
-    // holds nothing and takes no side.
-    fn sides(self: &Checker, block: BlockId, slot: u32, walk: &Walk) ?(BlockId, BlockId) {
-        var live: ?BlockId = None
-        var dead: ?BlockId = None
-        let path = walk.tracked.linear_path(slot)
-        for pred in walk.flow.graph().preds(block) {
-            let fact = walk.out(pred) ?? continue
-            var state = fact.state(slot)
-            if state == .Live and holds_none(walk, fact, path, pred, block) { state = .Unreached }
-            match state {
-                .Live => if live is None { live = Some(pred) },
-                .Dead => if dead is None { dead = Some(pred) },
-                .Mixed => return None,
-                .Unreached => {},
-            }
-        }
-        Some((live?, dead?))
+    // The report of one disagreement, at the terminator that led to the join: the branch where the
+    // paths part, or the entry of the loop.
+    fn disagree(
+        self: &mut Checker,
+        comptime E: LinearEnv,
+        env: &E,
+        found: &Disagreement,
+        walk: &Walk,
+    ) Stop!void {
+        let slot = walk.tracked.linear_slot(found.path) ?? return Ok()
+        let dead = found.dead
+        let moved = walk.find_move(slot, dead, walk.function.block_insts(dead).len)?
+        let opener = walk.flow.doms().idom(walk.flow.graph(), found.block) ?? found.block
+        self.reporter.disagree(
+            E,
+            env,
+            &subject(walk, walk.flow.paths().root(walk.flow.paths().local(found.path))),
+            self.reporter.pos(walk.function.term_span(opener)),
+            moved,
+            found.looped,
+        )
     }
 
     // L0202 for the group the marker `marker` opens, when its verdict is one.
@@ -475,6 +494,22 @@ const Leak = struct {
     path: PathId,
     at: Pos,
     partly: bool,
+    discarded: bool,
+}
+
+// True when a leak of `reported` is of the same declaration as `leak`, at the same place.
+fn reported_at(walk: &Walk, reported: []Leak, leak: &Leak) bool {
+    let declared = walk.function.local(leak.local)
+    let at = walk.function.pos(declared.span)
+    for each in reported {
+        let other = walk.function.local(each.local)
+        if other.name == declared.name and
+            same_pos(&walk.function.pos(other.span), &at) and
+            same_pos(&each.at, &leak.at) {
+            return true
+        }
+    }
+    false
 }
 
 // True when `a` comes before `b` in the source: positions in the declaration first.
@@ -514,22 +549,8 @@ fn is_callee(paths: &Paths, inst: &Inst, path: PathId) bool {
 // What the messages need of `path`.
 fn subject(walk: &Walk, path: PathId) Subject { Subject.from(walk.flow.paths(), path) }
 
-// True when `inst` is the destructuring of a pattern.
-fn is_destructure(inst: &Inst) bool {
+// True when `inst` is the operation `op`.
+fn is_op(inst: &Inst, op: IntrinsicOp) bool {
     let Inst.Intrinsic(v) = *inst else { return false }
-    v.op == IntrinsicOp.PatternDestructure
-}
-
-// True when `path`, or an option that holds it, holds `None` at the end of `pred` or on its edge
-// into `block`: it holds nothing to consume.
-fn holds_none(walk: &Walk, fact: &Fact, path: PathId, pred: BlockId, block: BlockId) bool {
-    let paths = walk.flow.paths()
-    let edge = walk.tracked.none_edge(pred)
-    var at: ?PathId = Some(path)
-    while at is Some(here) {
-        if walk.tracked.option_slot(here) is Some(slot) and fact.is_none(slot) { return true }
-        if edge is Some(e) and e.to == block and e.option == here { return true }
-        at = paths.parent(here)
-    }
-    false
+    v.op == op
 }

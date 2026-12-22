@@ -1,7 +1,7 @@
 // driver.build.compile: a program's checked code as one object.
 //
 // Exports, each imported by name (`import driver.build.compile.compile`): `compile`, `Outcome`, `Goal`,
-// `check_analyses`, `check_reached_instances`.
+// `check_analyses`.
 //
 // The entry module's `main` (`sema.entry.main`) is the root; the worklist asks each reached
 // function's `body` and follows its direct calls to functions with code (`reachable`).  Only
@@ -31,6 +31,7 @@ import driver.build.object.analyze_program
 import driver.build.object.fn_target
 import driver.build.object.program_object
 import driver.build.object.release_facts
+import driver.build.precheck.precheck_templates
 import driver.build.reuse.Reuse
 import driver.build.thunks.ThunkSpec
 import driver.build.thunks.build_unbox_thunk
@@ -41,6 +42,7 @@ import driver.session.session.Session
 import jobs.job.Job
 import jobs.pool.Pool
 import project.manifest.OptLevel
+import sema.body.template.template_instance
 import sema.consteval.builtin_ops.op_of as builtin_op_of
 import sema.consteval.machine_ops.op_of as machine_op_of
 import sema.consteval.tables.default_instance
@@ -877,11 +879,14 @@ fn failed_body_bug(db: &Db(Host), item: Item) Stop!Stop {
 }
 
 /// Runs the CIR analyses (borrow, linearity, ranges, recursion) over `roots` and the callees they
-/// reach, returning the combined report (including any analysis findings).
+/// reach (those without an error in their code), returning the combined report (including any analysis
+/// findings).  Recursion is judged only of a program that is `sound`, one without an error so far: the
+/// call graph is not whole otherwise.
 pub fn check_analyses(
     @noescape session: &mut Session,
     pool: &mut Pool,
     roots: []Item,
+    sound: bool,
     reuse: &Reuse,
     alloc: Allocator,
 ) Stop!Report {
@@ -890,41 +895,28 @@ pub fn check_analyses(
     let engine = session.engine()
     let host = session.host()
     let out = &mut findings
-    pool.run(void, fn |engine, &host, roots, out, reuse, alloc| (job: &Job) Stop!void {
+    pool.run(void, fn |engine, &host, roots, sound, out, reuse, alloc| (job: &Job) Stop!void {
         let db = Db(Host).init(engine, &host, job)?
         defer db.finish()
-        job.grow_stack_sized(OBJECT_STACK, void, fn |&db, roots, out, reuse, alloc| (_) Stop!void {
-            analyze_roots(&db, roots, out, reuse, alloc)
+        job.grow_stack_sized(OBJECT_STACK, void, fn |&db, roots, sound, out, reuse, alloc| (
+            _,
+        ) Stop!void {
+            analyze_roots(&db, roots, sound, out, reuse, alloc)
         })
     })?
     if findings.items.len() == 0 { return session.report(pool) }
     session.report_with(pool, &findings.items)
 }
 
-/// Checks all reachable generic/function instances called from non-failed `roots` without running
-/// CIR analyses (used when checking already reported an error on a sibling root).
-pub fn check_reached_instances(
-    @noescape session: &mut Session,
-    pool: &mut Pool,
+// Walks what `roots` reach; the items whose bodies failed are pushed to `failed`.  Returns how many of
+// the items code without an error reaches: they come first.  After them come those only a failed body
+// names, which are checked but not analyzed: the call may have been one that runs at compile time.
+fn walk_reached(
+    db: &Db(Host),
     roots: []Item,
-    alloc: Allocator,
-) Stop!Report {
-    let engine = session.engine()
-    let host = session.host()
-    pool.run(void, fn |engine, &host, roots, alloc| (job: &Job) Stop!void {
-        let db = Db(Host).init(engine, &host, job)?
-        defer db.finish()
-        job.grow_stack_sized(OBJECT_STACK, void, fn |&db, roots, alloc| (_) Stop!void {
-            var reached = Reached.init(alloc)
-            defer reached.deinit()
-            _ = walk_reached(&db, roots, &mut reached)?
-            Ok()
-        })
-    })?
-    session.report(pool)
-}
-
-fn walk_reached(db: &Db(Host), roots: []Item, reached: &mut Reached) Stop!bool {
+    reached: &mut Reached,
+    failed: &mut Set(Item),
+) Stop!usize {
     var seen = Set(Item).init(db.ctx().alloc())
     defer seen.deinit()
     let host = db.host()
@@ -933,12 +925,21 @@ fn walk_reached(db: &Db(Host), roots: []Item, reached: &mut Reached) Stop!bool {
     defer var facts = Table.init(db.ctx().alloc())
     var covered = grow_pool_facts(db, &mut facts, Covered.NONE, db.ctx().alloc())?
     for root in roots {
+        // Generic code calls instances of its own type parameters, which are no code; the pre-check
+        // looks at it (`precheck_templates`).
+        if root is .Decl(decl) and
+            host.decl_kind(decl) == Some(.Fn) and
+            template_instance(db, decl)? is Some(_) {
+            continue
+        }
         if seen.insert(root)? { reached.items.push(root)? }
     }
-    var any_failed = false
     var next: usize = 0
     var next_table: usize = 0
     var asked: usize = 0
+    var callers = List(Item).init(db.ctx().alloc())
+    defer callers.deinit()
+    var called: ?usize = None
     loop {
         if next < reached.items.len() {
             ask_wave(db, reached.items.as_slice(), next, &mut asked)?
@@ -946,8 +947,8 @@ fn walk_reached(db: &Db(Host), roots: []Item, reached: &mut Reached) Stop!bool {
             next += 1
             let code = db.get(Body, item)?
             if code.failed {
-                any_failed = true
-                enqueue_pending_callees(db, item, &mut seen, reached)?
+                _ = failed.insert(item)?
+                callers.push(item)?
                 continue
             }
             covered = grow_pool_facts(db, &mut facts, covered, db.ctx().alloc())?
@@ -960,10 +961,12 @@ fn walk_reached(db: &Db(Host), roots: []Item, reached: &mut Reached) Stop!bool {
             next_table += 1
             add_table(db, None, pair, &mut seen, reached, &mut wanted)?
         } else {
-            break
+            if called is None { called = Some(reached.items.len()) }
+            let caller = callers.pop() ?? break
+            enqueue_pending_callees(db, caller, &mut seen, reached)?
         }
     }
-    Ok(any_failed)
+    Ok(called ?? reached.items.len())
 }
 
 // Enqueues generic/type-function instances recorded in `Host.pending` for a user caller whose own
@@ -1000,22 +1003,29 @@ fn enqueue_pending_callees(
 fn analyze_roots(
     db: &Db(Host),
     roots: []Item,
+    sound: bool,
     findings: &mut Findings,
     reuse: &Reuse,
     alloc: Allocator,
 ) Stop!void {
     var reached = Reached.init(alloc)
     defer reached.deinit()
-    let any_failed = walk_reached(db, roots, &mut reached)?
-    if any_failed { return Ok() }
+    var failed = Set(Item).init(db.ctx().alloc())
+    defer failed.deinit()
+    let called = walk_reached(db, roots, &mut reached, &mut failed)?
     defer var facts = Table.init(db.ctx().alloc())
     _ = grow_pool_facts(db, &mut facts, Covered.NONE, db.ctx().alloc())?
     let host = db.host()
+    let whole = sound and failed.is_empty()
+    if not failed.is_empty() {
+        let shapes = Types { pool: host.pool, decls: host.decls, facts: &facts }
+        add_callers(db, &shapes, reached.items.as_slice(), &mut failed)?
+    }
     var functions = List(&Function).init(db.ctx().alloc())
     defer functions.deinit()
-    for item in reached.items.as_slice() {
+    for item in reached.items.as_slice().slice(0, called) ?? &[] {
+        if failed.contains(&item) { continue }
         let code = db.get(Body, item)?
-        if code.failed { continue }
         for function in code.functions { functions.push(function)? }
     }
     defer var tables = reached.defs(db.ctx().alloc())?
@@ -1025,9 +1035,39 @@ fn analyze_roots(
         &types,
         functions.as_slice(),
         tables.as_slice(),
+        whole,
         findings,
         reuse,
     )?
     release_facts(analyzed)
+    precheck_templates(db, roots, findings)
+}
+
+// Adds to `failed` every item of `items` that calls one of `failed`, directly or through others: the
+// analyses know nothing of a function without a body, and what they assume of it would be reported
+// at its callers.
+fn add_callers(db: &Db(Host), types: &Types, items: []Item, failed: &mut Set(Item)) Stop!void {
+    let alloc = db.ctx().alloc()
+    defer var calls = List((Item, Item)).init(alloc)
+    var needed = List(Symbol).init(alloc)
+    defer needed.deinit()
+    for item in items {
+        if failed.contains(&item) { continue }
+        for function in db.get(Body, item)?.functions {
+            needed.clear()
+            needs(db.ctx(), function, types, &mut needed)?
+            for symbol in needed.as_slice() {
+                let .Function(callee) = symbol else { continue }
+                if callee_item(db, None, callee)? is Some(found) { calls.push((item, found))? }
+            }
+        }
+    }
+    var grew = true
+    while grew {
+        grew = false
+        for (caller, callee) in calls.as_slice() {
+            if failed.contains(&callee) and failed.insert(caller)? { grew = true }
+        }
+    }
     Ok()
 }

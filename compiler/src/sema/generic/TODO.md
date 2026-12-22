@@ -62,16 +62,18 @@ Left, each named `unimplemented` or a TODO (the owners are the later pieces):
 - Definition-time checks (6.2).  Done (`body/template.charmi`, `body/job.charmi`): `checked(template)` is the check of
   the instance whose arguments are the template's own type parameters (`TypeKey.Param`), in `Mode.Template(.Bounded)`
   when every parameter is `comptime T: I` and `.Duck` otherwise (`comptime T: type`, a closure bound `comptime F: fn(..)
-  R` named by a later parameter's type).  In `.Duck` a call of a value of an unconstrained parameter type and every
-  `comptime` region are unknown (`Cx.unknown_node`: no diagnostic, the check does not fail).  Only a `pub` duck-typed
+  R` named by a later parameter's type).  In `.Duck` what a value of an unconstrained parameter type is asked for (a call, a
+  member, an operator, a pattern of a `match`) and every `comptime` region are unknown (`Cx.unknown_of`,
+  `body/opaque.charmi`, `pattern/opaque.charmi`: no diagnostic, the check does not fail, and linearity follows the
+  operands); `driver/build/precheck.charmi` then reports L0006.  Only a `pub` duck-typed
   template is pre-checked (6.2); a private one is not.  Fixture `template_duck`.
   Members of type functions are definition-checked: a `pub` member of a `pub` type function is the instance whose arguments
   are the type function's parameters, then its own (`body/template.charmi` `function_chain`); `Self` is `applied_type`,
   `T` binds as an argument (`bind_enclosing_params`).  Not definition-checked yet (the check is empty, `Code.Bodiless`): templates with a value parameter (`comptime N:
   usize`, needs an opaque value; also a code one of a function that returns no code: the names of its quotes
   are not checked until a call, reject/n0001_quote_splice_name line 16), results written as `comptime if` (`std.math.isqrt`),
-  and the rest of the duck-typed operations: members, operators and indexing of an unconstrained parameter's values
-  still report (only calls are unknown); L0006 (`analysis/linearity` reads the tree through `sema/wire`).
+  signatures that name an associated type of a parameter (`?Svc.Roles`, `S.Item`), and an `is` or a `for` over an opaque
+  value (the check of the body then says nothing).
   An instance whose arguments contain a parameter type is checked in `Mode.Template` (`has_parameter_argument`).
 - Parameters bounded by an interface, parameters typed by another parameter (`x: T` with `comptime x: T`), array
   lengths that are compile-time parameters (`[N]u8` needs `const_value(instance, .Expr)`, `comptime`), type functions

@@ -11,16 +11,19 @@
 // a reference that every use reads through (`Deref`), so that the body writes `x`, not `*x`.
 
 import base.stop.Stop
+import cir.inst.BorrowKind
 import diag.diagnostic.formatted_message
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.frames.FrameCapture
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
+import sema.tt.node.Borrow
 import sema.tt.node.Deref
 import sema.tt.node.Load
 import sema.tt.node.Use
 import syntax.tree.Node
+import types.key.TypeId
 
 /// The place the running closure's capture `n` names at `at`: the stored field for a capture by
 /// value, what a borrowed capture points to otherwise.
@@ -38,9 +41,56 @@ pub fn capture_place(@noescape cx: &mut Cx, at: Node, n: u32) Stop!NodeId {
 pub fn capture_value(@noescape cx: &mut Cx, at: Node, n: u32, want: Expect) Stop!NodeId {
     let place = capture_place(cx, at, n)?
     let ty = cx.tree().ty(place)
+    if cx.pool().type_key(ty) is .Ref(held) and held.exclusive {
+        // As an argument a captured `&mut` is borrowed through, like a local one (4.4).
+        if want.ty is Some(wanted) and cx.pool().type_key(wanted) is .Ref(to) {
+            let through = cx.node(held.to, at, .Deref(Deref { base: place, implicit: true }))?
+            let kind = if to.exclusive { BorrowKind.Reserved } else { BorrowKind.Shared }
+            let again = cx.pool().ref_to(held.to, to.exclusive)?
+            let borrow = cx.node(again, at, .Borrow(Borrow {
+                place: through,
+                kind,
+                implicit: true
+            }))?
+            return cx.convert(borrow, want)
+        }
+        if not takes_captures(cx)? {
+            report_moved_capture(cx, at, ty)?
+            return cx.error_node(at)
+        }
+    }
     let mode = if cx.is_copyable(ty)? { Use.Copy } else { Use.Move }
     let read = cx.node(ty, at, .Load(Load { place, mode }))?
     cx.convert(read, want)
+}
+
+// Whether a call of the running closure takes the closure, so that its body may move a capture out:
+// one of a closure that captured a linear value.
+fn takes_captures(@noescape cx: &mut Cx) Stop!bool {
+    let captures = cx.body_frame()?.captures
+    for held in captures { if cx.is_linear(held.capture.ty)? { return Ok(true) } }
+    Ok(false)
+}
+
+// L0106: the body moves out the capture named at `at`, a `&mut` of type `ty`.
+fn report_moved_capture(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let syn = cx.source().syntax
+    let name = syn.token_text(syn.main_token(at))
+    cx.report_node(
+        .CannotMoveOut,
+        at,
+        "moved out of the closure",
+        formatted_message(
+            alloc,
+            fmt(
+                "cannot move the capture `{}` (type `{}`) out of its closure, which may be called again",
+                name,
+                cx.type_text(alloc, ty)?,
+            ),
+        ),
+        Some(formatted_message(alloc, fmt("borrow through it instead: `&mut *{}`", name))),
+    )
 }
 
 // The capture `n` of the innermost body.

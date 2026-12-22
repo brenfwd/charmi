@@ -42,6 +42,7 @@ import sema.body.foreach.iterates_values
 import sema.body.foreach.refuse_try
 import sema.body.region.comptime_for
 import sema.body.words.Subtree
+import sema.body.words.source_text
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
@@ -76,6 +77,18 @@ import types.key.VOID
 pub fn if_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     let Some((cond_at, then_at, written_else)) = if_parts(cx, at) else { return cx.error_node(at) }
     let cond = condition(cx, cond_at)?
+    if_with(cx, at, cond, then_at, written_else, want)
+}
+
+/// The `if` at `at` with the checked condition `cond` and the written branches, converted to `want`.
+pub fn if_with(
+    @noescape cx: &mut Cx,
+    at: Node,
+    cond: NodeId,
+    then_at: Node,
+    written_else: ?Node,
+    want: Expect,
+) Stop!NodeId {
     let Some(else_at) = written_else else { return if_without_else(cx, at, cond, then_at, want) }
     if want.ty is Some(expected) {
         let then = cx.value(then_at, want)?
@@ -708,11 +721,17 @@ pub fn break_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
         frame.break_ty,
         frame.in_condition,
     )
+    let takes = frame.takes
     if cx.defer_left_by_jump() is Some(left) {
         report_jump_out(cx, at, "break", left)?
         return cx.error_node(at)
     }
     if in_condition { return in_while_condition(cx, at, "break") }
+    match takes {
+        .Nothing => {},
+        .Elements(source) => return leaves_elements(cx, at, source),
+        .Drain(source) => return leaves_drain(cx, at, source),
+    }
     let value = match cx.source().syntax.child(at, 0) {
         Some(written) => {
             if kind != .Loop { return break_value_in(cx, at) }
@@ -781,30 +800,79 @@ fn break_value_in(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
 /// `continue`: the next round of the innermost loop; `never`, converted to `want`.
 pub fn continue_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     let Some(frame) = cx.innermost_loop() else { return outside_loop(cx, at, "continue") }
-    let (label, in_condition) = (frame.label, frame.in_condition)
+    let (label, in_condition, one_round) = (frame.label, frame.in_condition, frame.one_round)
     if cx.defer_left_by_jump() is Some(left) {
         report_jump_out(cx, at, "continue", left)?
         return cx.error_node(at)
     }
     if in_condition { return in_while_condition(cx, at, "continue") }
-    let made = cx.node(NEVER, at, .Continue(label))?
+    let made = if one_round {
+        cx.node(NEVER, at, .Break(Break { label, value: None }))?
+    } else {
+        cx.node(NEVER, at, .Continue(label))?
+    }
     cx.convert(made, want)
+}
+
+// L0001: the `break` at `at` leaves a `for` over the linear elements of the array `source` before
+// it took them all.
+fn leaves_elements(@noescape cx: &mut Cx, at: Node, source: Node) Stop!NodeId {
+    let name = source_text(cx, cx.scratch(), source)
+    leaves_early(cx, at, source, Left {
+        whole: name,
+        made: "its elements are taken by this `for`",
+        rule: "a `for` over an array of linear values takes every element",
+        remedy: "consume every element: test inside the body and `continue`, or take the elements one by one by their index",
+    })
+}
+
+// L0001: the `break` at `at` leaves a `for` over the drain `source`, which keeps the rest alive.
+fn leaves_drain(@noescape cx: &mut Cx, at: Node, source: Node) Stop!NodeId {
+    leaves_early(cx, at, source, Left {
+        whole: "the drain",
+        made: "the drain created here",
+        rule: "a drain `for` takes every element: leaving it early (`break`, `return`, `?`) keeps the rest of the drain alive",
+        remedy: "to keep some elements, take them with `pop()` or `remove()` instead, or hand each one to a function with `drain_each(f)`",
+    })
+}
+
+// What a `break` leaves behind, in the words of its L0001.
+const Left = struct {
+    whole: []u8,
+    // The label at the source of the loop.
+    made: []u8,
+    rule: []u8,
+    remedy: []u8,
+}
+
+fn leaves_early(@noescape cx: &mut Cx, at: Node, source: Node, left: Left) Stop!NodeId {
+    let alloc = cx.scratch()
+    var made = cx.diag(
+        .ValueNotReleased,
+        at,
+        formatted_message(alloc, fmt("`break` leaves the rest of `{}` here", left.whole)),
+        formatted_message(
+            alloc,
+            fmt("linear value `{}` is not fully consumed on this path", left.whole),
+        ),
+    )?
+    made.label(cx.pos(source), left.made)
+    made.note(left.rule)
+    made.help(left.remedy)
+    cx.report(made.finish())
+    cx.error_node(at)
 }
 
 // T0802: `word` (`break`, `continue`) outside every loop of the body.
 fn outside_loop(@noescape cx: &mut Cx, at: Node, comptime word: []u8) Stop!NodeId {
     let alloc = cx.scratch()
     let message = formatted_message(alloc, fmt("`{}` outside of a loop", word))
-    let help = formatted_message(
-        alloc,
-        fmt(
-            "put the `{}` inside a `while`, `for` or `loop` body, or write `return` to leave the function",
-            word,
-        ),
+    let help = fmt(
+        "put the `{}` inside a `while`, `for` or `loop` body, or write `return` to leave the function",
+        word,
     )
-    var made = cx.diag(.BreakOutsideLoop, at, "not inside a loop", message)?
-    made.help(help)
-    cx.report(made.finish())
+    let shown = Some(formatted_message(alloc, help))
+    cx.report_node(.BreakOutsideLoop, at, "not inside a loop", message, shown)?
     cx.error_node(at)
 }
 
@@ -812,10 +880,8 @@ fn outside_loop(@noescape cx: &mut Cx, at: Node, comptime word: []u8) Stop!NodeI
 fn in_while_condition(@noescape cx: &mut Cx, at: Node, comptime word: []u8) Stop!NodeId {
     let alloc = cx.scratch()
     let message = formatted_message(alloc, fmt("`{}` in the condition of a `while` loop", word))
-    var made = cx.diag(.BreakInWhileCondition, at, "in the `while` condition", message)?
-    made.help(
-        "the condition is evaluated outside the loop body, so it would leave the enclosing loop, not this `while`; test inside a `loop` instead: `let c = cond ?? break`, then `if not c { break }`",
-    )
-    cx.report(made.finish())
+    let help =
+        "the condition is evaluated outside the loop body, so it would leave the enclosing loop, not this `while`; test inside a `loop` instead: `let c = cond ?? break`, then `if not c { break }`"
+    cx.report_node(.BreakInWhileCondition, at, "in the `while` condition", message, Some(help))?
     cx.error_node(at)
 }

@@ -8,6 +8,7 @@
 // program writes it (`analysis.linearity.naming`); "consumed here" points at the operand that moved
 // the value when lowering gave it a span, else at its instruction.
 
+import analysis.linearity.env.Consumer
 import analysis.linearity.env.LinearEnv
 import analysis.linearity.naming.Namer
 import analysis.linearity.naming.Subject
@@ -29,7 +30,9 @@ import diag.diagnostic.LineAt
 import diag.diagnostic.Pos
 import diag.diagnostic.formatted_message
 import types.key.TypeId
-import types.key.ValueId
+
+// The most consuming calls a help lists.
+const CONSUMERS_SHOWN: usize = 4
 
 /// How the analysis is run.
 pub const Options = struct {
@@ -92,6 +95,19 @@ pub const Reporter = struct {
         Builder.init(alloc, used, at, label, message)
     }
 
+    // True when the pre-check does not follow `subject`: its address was taken for a call that a
+    // definition check cannot type, which may have consumed it.
+    fn unfollowed(self: &Reporter, subject: &Subject) bool {
+        if not self.options.precheck { return false }
+        for id in self.function.insts().iter() {
+            if self.function.inst(id) is .RawAddr(taken) and
+                self.function.place(taken.of).local == subject.local {
+                return true
+            }
+        }
+        false
+    }
+
     /// Reports `b`.
     pub fn emit(self: &mut Reporter, b: Builder) void { self.out.report(b.finish()) }
 
@@ -117,30 +133,22 @@ pub const Reporter = struct {
     /// The job's memory.
     pub fn alloc(self: &Reporter) Allocator { self.ctx.alloc() }
 
-    /// The calls that would consume the value `name` of type of `path`, written for a help.
-    pub fn consumers(
+    // The calls that would consume the value of `subject`.
+    fn consumers(
         self: &Reporter,
         comptime E: LinearEnv,
         env: &E,
         subject: &Subject,
-        name: []u8,
-    ) Stop![][]u8 {
-        let alloc = self.ctx.alloc()
-        var texts = List([]u8).init(alloc)
-        errdefer texts.deinit()
-        let ty = subject.ty ?? return Ok(texts.leak())
-        defer var callees = List(ValueId).init(alloc)
-        env.consumers(ty, &mut callees)?
-        for callee in callees.as_slice() {
-            if callee == self.function.name { continue }
-            let call = env.call_name(callee) ?? continue
-            texts.push(self.namer.consumer(&call, name)?)?
-        }
-        Ok(texts.leak())
+    ) Stop![]Consumer {
+        var found = List(Consumer).init(self.ctx.alloc())
+        errdefer found.deinit()
+        if subject.ty is Some(ty) { env.consumers(ty, &mut found)? }
+        Ok(found.leak())
     }
 
-    /// L0001 (or L0004 for a temporary): `path`'s value reaches `at`, where its local goes out
-    /// of scope, live; also at the exits `others`, each labelled.
+    /// L0001: `path`'s value reaches `at`, where its local goes out of scope, live; also at the
+    /// exits `others`, each labelled.  L0004 when the local is a temporary `discarded` where it was
+    /// made.
     pub fn leak(
         self: &mut Reporter,
         comptime E: LinearEnv,
@@ -148,17 +156,20 @@ pub const Reporter = struct {
         subject: &Subject,
         at: Pos,
         partly: bool,
+        discarded: bool,
         others: []Pos,
     ) Stop!void {
+        if self.unfollowed(subject) { return Ok() }
         let local = self.function.local(subject.local)
         let whole = if subject.place is Some(place) {
             self.function.place(place).path.len == 0
         } else {
             true
         }
-        if whole and (local.kind == LocalKind.Temp or local.name is None) {
-            return self.discarded(subject)
-        }
+        let unnamed = whole and (local.kind == LocalKind.Temp or local.name is None)
+        if unnamed and partly { return self.taken_in_part(subject) }
+        if unnamed and discarded { return self.discarded(subject) }
+        if unnamed { return self.held(subject, at) }
         let name = self.namer.value(subject)?
         let help = self.leak_help(E, env, subject, name)?
         var b = self.start(
@@ -203,55 +214,159 @@ pub const Reporter = struct {
         subject: &Subject,
         name: []u8,
     ) Stop![]u8 {
-        let calls = self.consumers(E, env, subject, name)?
+        let alloc = self.alloc()
+        let is_param = self.function.local(subject.local).kind == LocalKind.Param
+        let place = if is_param {
+            "at the top of the body"
+        } else {
+            "right after it is created"
+        }
+        if self.is_closure(subject)? {
+            return Ok(
+                formatted_message(
+                    alloc,
+                    fmt(
+                        "call `{}` before this point: a linear closure is consumed by its call",
+                        name,
+                    ),
+                ),
+            )
+        }
+        let found = self.consumers(E, env, subject)?
+        for each in found {
+            if not each.releases { continue }
+            let call = self.namer.consumer(&each, name)?
+            return Ok(
+                formatted_message(
+                    alloc,
+                    fmt(
+                        "release `{}` with `{}`, or write `defer {}` {}: it runs at every exit where the value is still live",
+                        name,
+                        call,
+                        call,
+                        place,
+                    ),
+                ),
+            )
+        }
+        let opens = if subject.ty is Some(ty) { env.opens(ty)? } else { true }
+        let other = if opens {
+            "pass it by value, return it, or destructure it"
+        } else {
+            "pass it by value or return it"
+        }
+        if found.len == 0 {
+            return Ok(
+                formatted_message(
+                    alloc,
+                    fmt(
+                        "consume `{}` ({}) before this point; or write `defer <a call consuming {}>` {}: it runs at every exit where the value is still live",
+                        name,
+                        other,
+                        name,
+                        place,
+                    ),
+                ),
+            )
+        }
+        defer var calls = List([]u8).init(alloc)
+        for each in found.slice(0, found.len.min(CONSUMERS_SHOWN)) ?? &[] {
+            calls.push(self.namer.consumer(&each, name)?)?
+        }
+        let listed = alternatives(alloc, calls.as_slice())?
         Ok(
-            if calls.len == 1 {
-                let call = calls[0]
-                formatted_message(
-                    self.alloc(),
-                    fmt(
-                        "release `{}` with `{}`, or write `defer {}` right after it is created: it runs at every exit where the value is still live",
-                        name,
-                        call,
-                        call,
-                    ),
-                )
-            } else if calls.len > 0 {
-                let listed = alternatives(self.alloc(), calls)?
-                formatted_message(
-                    self.alloc(),
-                    fmt(
-                        "consume `{}` with {} (or consume it otherwise: pass it by value, return it, or destructure it) before this point",
-                        name,
-                        listed,
-                    ),
-                )
-            } else {
-                formatted_message(
-                    self.alloc(),
-                    fmt(
-                        "consume `{}` (pass it by value, return it, or destructure it) before this point; or write `defer <a call consuming {}>` right after it is created: it runs at every exit where the value is still live",
-                        name,
-                        name,
-                    ),
-                )
-            },
+            formatted_message(
+                alloc,
+                fmt("consume `{}` with {} (or {}) before this point", name, listed, other),
+            ),
         )
     }
 
-    // L0004: a temporary of a linear type is never consumed.
+    // L0004: a value of a linear type is dropped where it was made: the value of an expression
+    // statement, of `_ = e`, or what a `_` pattern covers.
     fn discarded(self: &mut Reporter, subject: &Subject) Stop!void {
         let local = self.function.local(subject.local)
         let at = self.pos(local.span)
-        let ty = self.namer.type_text(local.ty)?
+        let source = self.moved_into(subject.local)
+        let name = if source is Some(of) { self.namer.value(&of)? } else { "" }
+        let message = if source is Some(_) {
+            formatted_message(self.alloc(), fmt("linear value `{}` is discarded", name))
+        } else {
+            formatted_message(
+                self.alloc(),
+                fmt("linear temporary of type `{}` is discarded", self.namer.type_text(local.ty)?),
+            )
+        }
+        var b = self.start(.LinearValueDiscarded, at, "value discarded here", message)
+        if source is Some(of) {
+            self.created(&mut b, &of, name)
+            b.help(
+                formatted_message(
+                    self.alloc(),
+                    fmt("linear values must be consumed: pass, return, or destructure `{}`", name),
+                ),
+            )
+        } else {
+            b.help(
+                "linear values must be consumed: bind it to a name, then pass, return or destructure it",
+            )
+        }
+        self.emit(b)
+        Ok()
+    }
+
+    // L0004: a part of a temporary is read or moved out, and nothing can consume the rest:
+    // `make()[0]`.
+    fn taken_in_part(self: &mut Reporter, subject: &Subject) Stop!void {
+        let local = self.function.local(subject.local)
         var b = self.start(
             .LinearValueDiscarded,
-            at,
-            "value discarded here",
-            formatted_message(self.alloc(), fmt("linear temporary of type `{}` is discarded", ty)),
+            self.pos(local.span),
+            "the rest of this value is discarded",
+            formatted_message(
+                self.alloc(),
+                fmt(
+                    "linear temporary of type `{}` is consumed only in part",
+                    self.namer.type_text(local.ty)?,
+                ),
+            ),
         )
-        b.label(at, "temporary created here")
-        b.help("linear values must be consumed: pass, return, or destructure the temporary")
+        b.help("bind the value with `let` first, then consume every part of it")
+        self.emit(b)
+        Ok()
+    }
+
+    // The named value a discarded temporary was made from: `k` for the statement `k`.
+    fn moved_into(self: &Reporter, temporary: LocalId) ?Subject {
+        for id in self.function.insts().iter() {
+            let .Assign(made) = self.function.inst(id) else { continue }
+            if self.function.place(made.dst).local != temporary { continue }
+            let place = made.src.place() ?? return None
+            let local = self.function.place(place).local
+            if self.function.local(local).name is None { return None }
+            return Some(Subject { local, place: Some(place), ty: None })
+        }
+        None
+    }
+
+    // L0001: a temporary of a linear type, held for an expression that is still being evaluated, is
+    // live where the exit at `at` leaves.
+    fn held(self: &mut Reporter, subject: &Subject, at: Pos) Stop!void {
+        let local = self.function.local(subject.local)
+        let shown = self.namer.type_text(local.ty)?
+        var b = self.start(
+            .ValueNotReleased,
+            at,
+            "leaves here while the value is held",
+            formatted_message(
+                self.alloc(),
+                fmt("linear temporary of type `{}` is not consumed on this path", shown),
+            ),
+        )
+        if local.span is Some(_) { b.label(self.pos(local.span), "temporary created here") }
+        b.help(
+            "bind the value to a name before the expression that may leave, and consume it on that path too (`defer` or `errdefer` a call that consumes it)",
+        )
         self.emit(b)
         Ok()
     }
@@ -265,6 +380,7 @@ pub const Reporter = struct {
         moved: ?Moved,
         call: bool,
     ) Stop!void {
+        if self.unfollowed(subject) { return Ok() }
         let name = self.namer.value(subject)?
         let closure = call and self.is_closure(subject)?
         var b = if closure {
@@ -315,6 +431,60 @@ pub const Reporter = struct {
         Ok()
     }
 
+    /// L0101 for a `&mut`: the reference at `subject` is used at `at` after it was moved at `moved`.
+    pub fn moved_again(self: &mut Reporter, subject: &Subject, at: Pos, moved: ?Moved) Stop!void {
+        let name = self.namer.value(subject)?
+        let shown = self.namer.type_text(subject.ty ?? return Ok())?
+        var b = self.start(
+            .UseAfterMove,
+            at,
+            "used here after the move",
+            formatted_message(
+                self.alloc(),
+                fmt("`{}` (type `{}`) is used after being moved", name, shown),
+            ),
+        )
+        if moved is Some(site) {
+            b.label(
+                self.moved_pos(&site),
+                formatted_message(self.alloc(), fmt("`{}` moved here", name)),
+            )
+        }
+        b.help(
+            formatted_message(
+                self.alloc(),
+                fmt(
+                    "a `&mut` is moved, not copied: borrow through it again instead of moving it (`&mut *{}`), or use the new name",
+                    name,
+                ),
+            ),
+        )
+        self.emit(b)
+        Ok()
+    }
+
+    /// L0004: the `_` at `at` of a pattern covers the linear value `subject`.
+    pub fn dropped(self: &mut Reporter, subject: &Subject, at: Pos) Stop!void {
+        let message = if self.namer.local_name(subject.local) is Some(_) {
+            formatted_message(
+                self.alloc(),
+                fmt("linear value `{}` is discarded by `_`", self.namer.value(subject)?),
+            )
+        } else {
+            formatted_message(
+                self.alloc(),
+                fmt(
+                    "linear value of type `{}` is discarded by `_`",
+                    self.namer.type_text(subject.ty ?? return Ok())?,
+                ),
+            )
+        }
+        var b = self.start(.LinearValueDiscarded, at, "discarded here", message)
+        b.help("bind it to a name and consume it")
+        self.emit(b)
+        Ok()
+    }
+
     /// True when values of type `ty` are linear.
     pub fn is_linear(self: &Reporter, ty: TypeId) Stop!bool { self.types.is_linear(self.ctx, ty) }
 
@@ -326,6 +496,7 @@ pub const Reporter = struct {
 
     /// L0106: a linear value moved out from behind a reference.
     pub fn moved_out_of_ref(self: &mut Reporter, subject: &Subject, at: Pos) Stop!void {
+        if self.unfollowed(subject) { return Ok() }
         let name = self.namer.value(subject)?
         let ty = self.namer.type_text(subject.ty ?? return Ok())?
         var b = self.start(
@@ -348,6 +519,7 @@ pub const Reporter = struct {
 
     /// L0003: an assignment at `at` overwrites the live value at `path`.
     pub fn overwrite(self: &mut Reporter, subject: &Subject, at: Pos) Stop!void {
+        if self.unfollowed(subject) { return Ok() }
         let name = self.namer.value(subject)?
         var b = self.start(
             .OverwritesUnreleasedValue,
@@ -387,8 +559,8 @@ pub const Reporter = struct {
                 ),
             )
         }
-        let calls = self.consumers(E, env, subject, name)?
-        if calls.get(0) is Some(first) {
+        if self.consumers(E, env, subject)?.get(0) is Some(found) {
+            let first = self.namer.consumer(found, name)?
             return Ok(
                 formatted_message(
                     alloc,
@@ -410,6 +582,7 @@ pub const Reporter = struct {
         moved: ?Moved,
         looped: bool,
     ) Stop!void {
+        if self.unfollowed(subject) { return Ok() }
         let name = self.namer.value(subject)?
         let help = self.join_help(E, env, subject, name, looped)?
         var b = if looped {

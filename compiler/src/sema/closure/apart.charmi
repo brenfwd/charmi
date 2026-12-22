@@ -1,0 +1,175 @@
+// sema.closure.apart: where the checked code stands, and who may take a linear value apart (4.1).
+//
+// Exports, each imported by name (`import sema.closure.apart.check_apart`): `use_site`,
+// `use_site_at`, `stands_in`, `owns`, `Apart`, `check_apart`.
+//
+// A linear value is destructured, matched by value or has a field moved out only in the module
+// that defines its type, or where the declaration opens it (`pub destructure` and its scoped forms):
+// L0103.  Patterns, field moves and the widening of an error enum into an inferred set all ask
+// here, the lowest directory that `sema/body`, `sema/pattern` and `sema/errset` share.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.diagnostic.formatted_message
+import index.entry.Vis
+import sema.closure.written.code_decl
+import sema.ctx.cx.Cx
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.resolve.visible.Access
+import sema.resolve.visible.UseSite
+import sema.resolve.visible.is_test_module
+import sema.resolve.visible.member_visible
+import sema.resolve.visible.module_of
+import syntax.token.Tok
+import syntax.tree.Node
+import syntax.view.Decl
+import types.key.TypeId
+
+/// `use_site` with the module of the token `tok`: code an expansion took from its call stands there.
+pub fn use_site_at(cx: &Cx, tok: Tok) Stop!UseSite {
+    let module = cx.module_of(tok)?
+    Ok(UseSite { module, test: in_test_context(cx, module) })
+}
+
+/// Where the code being checked stands, for visibility: its module, and whether it is a test
+/// context (a test block, or a test module).
+pub fn use_site(cx: &Cx) UseSite {
+    UseSite { module: cx.module(), test: in_test_context(cx, cx.module()) }
+}
+
+// Whether code of `module` is a test context here: the module is a test module, or the item being
+// checked is a test block (whose expansions stand in other modules).
+fn in_test_context(cx: &Cx, module: DeclId) bool {
+    let host = cx.host()
+    is_test_module(host, module) or host.decl_kind(code_decl(cx)) is Some(.Test) or in_test_item(cx)
+}
+
+// Whether the top-level item being checked is declared `pub(test)`.
+fn in_test_item(cx: &Cx) bool {
+    let top = cx.source()
+    let Some(item) = top.syntax.items().get(top.item.raw() as usize) else { return false }
+    let decl = Decl.from(top.syntax, item.root)
+    match decl.vis() {
+        Some(written) => match written.scope() {
+            .Test => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// Whether the item being checked is of `module`: also an expansion in it, which stands in the macro's
+/// module, and a member derived for a type of it, whose text is read in `std.meta`.
+pub fn stands_in(cx: &Cx, module: DeclId) bool {
+    module == cx.item_module() or module == module_of(cx.host(), code_decl(cx))
+}
+
+/// Whether the code being checked may take a value of type `ty` apart: a type without a
+/// declaration (`?T`, a tuple) always.
+pub fn owns(@noescape cx: &mut Cx, ty: TypeId) Stop!bool {
+    let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(true) }
+    if nominal.kind != .Struct and nominal.kind != .Enum { return Ok(true) }
+    let module = module_of(cx.host(), nominal.decl)
+    if stands_in(cx, module) { return Ok(true) }
+    let opened = cx.db().get(TypeOfDecl, QueryType.from(ty))?.destructure
+    Ok(member_visible(cx.host(), opened, module, &use_site(cx)) == Access.Allowed)
+}
+
+/// How a value is taken apart, for the words of L0103.
+pub const Apart = enum {
+    /// A struct pattern, by value.
+    Struct,
+    /// A variant pattern, by value.
+    Enum,
+    /// The field of this name is moved out.
+    Field([]u8),
+    /// The errors of the enum join the inferred set of this type.
+    Widen(TypeId),
+}
+
+// The words of an L0103: what is refused, its label, what only the module may do, and more help.
+const Words = struct {
+    what: []u8,
+    label: []u8,
+    act: []u8,
+    more: []u8,
+}
+
+/// Whether the linear type `ty` may be taken apart at `at`; reports L0103 when it may not.
+pub fn check_apart(@noescape cx: &mut Cx, at: Node, ty: TypeId, how: Apart) Stop!bool {
+    if not cx.is_linear(ty)? or owns(cx, ty)? { return Ok(true) }
+    let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(true) }
+    let alloc = cx.scratch()
+    let host = cx.host()
+    let opened = cx.db().get(TypeOfDecl, QueryType.from(ty))?.destructure
+    let shown = cx.type_text(alloc, ty)?
+    var path = List(u8).init(alloc)
+    defer path.deinit()
+    host.decls.write_path(module_of(host, nominal.decl), cx.ctx().symbols, &mut path)?
+    let outside = if opened == .Package { "its package" } else { "its defining module" }
+    let words = match how {
+        .Struct => Words {
+            what: formatted_message(alloc, fmt("cannot destructure linear type `{}`", shown)),
+            label: "destructured here",
+            act: formatted_message(alloc, fmt("destructure `{}`", shown)),
+            more: "",
+        },
+        .Enum => Words {
+            what: formatted_message(alloc, fmt("cannot destructure linear enum `{}`", shown)),
+            label: "destructured here",
+            act: formatted_message(alloc, fmt("match `{}` by value", shown)),
+            more: "; match on a reference (`match &x`) to inspect it",
+        },
+        .Field(name) => Words {
+            what: formatted_message(
+                alloc,
+                fmt("cannot move field `{}` out of linear type `{}`", name, shown),
+            ),
+            label: "field moved out here",
+            act: formatted_message(alloc, fmt("move fields out of `{}`", shown)),
+            more: "",
+        },
+        .Widen(set) => Words {
+            what: formatted_message(
+                alloc,
+                fmt(
+                    "cannot widen linear enum `{}` into the inferred error set `{}`",
+                    shown,
+                    cx.type_text(alloc, set)?,
+                ),
+            ),
+            label: "taken apart here",
+            act: formatted_message(alloc, fmt("widen `{}` into an inferred error set", shown)),
+            more: "; widening rebuilds each variant as a variant of the set",
+        },
+    }
+    cx.report_node(
+        .ForeignDestructure,
+        at,
+        words.label,
+        formatted_message(alloc, fmt("{} outside {}", words.what, outside)),
+        Some(
+            formatted_message(
+                alloc,
+                fmt(
+                    "only code in `{}`{} may {}; call one of its consuming methods, or declare the type `pub destructure` to allow it in every module{}",
+                    path.as_slice(),
+                    opened_text(opened),
+                    words.act,
+                    words.more,
+                ),
+            ),
+        ),
+    )?
+    Ok(false)
+}
+
+// Who else a scoped `destructure` lets take the type apart, for the help of L0103.
+fn opened_text(opened: Vis) []u8 {
+    match opened {
+        .Package => " and its package (it is `pub(package) destructure`)",
+        .Test => " and test code (it is `pub(test) destructure`)",
+        .Pub | .Private => "",
+    }
+}
