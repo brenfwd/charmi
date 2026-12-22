@@ -189,7 +189,8 @@ broken literal.
 
 A closure, block, struct or array literal, or raw brace group as the last
 argument keeps its opening bracket on the call's line when the other
-arguments fit there (the last-argument hug):
+arguments fit there (the last-argument hug).  A list with a comment inside
+one of its elements breaks, unless that element is hugged:
 
 ```charmi before
 fn f() void {
