@@ -88,6 +88,9 @@ pub(package) const Want = enum {
     Value,
     /// Valid in this generation; the value may stay out of memory.
     Valid,
+    /// As `Value`, but a wait that would close a cycle is refused instead: `Abandoned`, with no
+    /// computation abandoned.
+    ValueOffCycle,
 }
 
 // What `descend` fails with: a stop, or its own refusal to nest deeper on this stack.
@@ -180,6 +183,19 @@ pub fn Db(comptime H: type) type {
             cell.value.get().ok_or(Stop.Bug)
         }
 
+        /// As `get`, but `None`, and no read, when asking would close a cycle: `Q` for `key` is being
+        /// computed on this job's stack, or by a job whose waits lead back to this one.  For a
+        /// computation that has an answer of its own for that case.  The other jobs of the cycle
+        /// go on when this computation is done.
+        pub fn get_off_cycle(self: &Self, comptime Q: type, key: Q.Key) Stop!?&Q.Result {
+            comptime check_query(Q)
+            match self.demand(self.node_for(Q, key)?, Want.ValueOffCycle) {
+                Ok(_) => Ok(Some(self.get(Q, key)?)),
+                Err(.Abandoned) => if self.abandoned() { Err(.Abandoned) } else { Ok(None) },
+                Err(stop) => Err(stop),
+            }
+        }
+
         /// Asks `Q` for every key of `keys` in parallel, one job each, and returns when all are
         /// settled: this job's own `get`s of them then find them computed.  It records no read and
         /// reports no stop (a key whose computation stops is computed again by the `get` that
@@ -205,15 +221,6 @@ pub fn Db(comptime H: type) type {
                 }
                 Ok()
             })
-        }
-
-        /// True while this job is computing `Q` for `key`: asking for it now would be a cycle.
-        pub fn is_computing(self: &Self, comptime Q: type, key: Q.Key) Stop!bool {
-            comptime check_query(Q)
-            let place = self.gen.place(self.node_for(Q, key)?)?
-            if not (State.from(place.state.load(.Acquire)) is .Running) { return Ok(false) }
-            let (owner, _) = frame_of(place.record.claim.load(.Acquire))
-            Ok(owner == self.number)
         }
 
         /// True when the result of `Q` for `key` is already computed in this generation.
@@ -450,7 +457,7 @@ pub fn Db(comptime H: type) type {
                             if self.produce(node, &place, want)? { return Ok() }
                         }
                     },
-                    .Running => self.attend(node, &place, word)?,
+                    .Running => self.attend(node, &place, word, want)?,
                     .Member(group) => cycle.attend_member(H, self, node, &place, word, group)?,
                     .Done => {},
                 }
@@ -706,7 +713,7 @@ pub fn Db(comptime H: type) type {
 
         // `node` is running (state word `word`).  On this job's own stack that is a cycle; in
         // another job it is waited for.
-        fn attend(self: &Self, node: Node, place: &Place, word: u64) Stop!void {
+        fn attend(self: &Self, node: Node, place: &Place, word: u64, want: Want) Stop!void {
             let claim = place.record.claim.load(.Acquire)
             let (owner, index) = frame_of(claim)
             let frame: ?&QueryFrame = if claim == 0 {
@@ -720,8 +727,11 @@ pub fn Db(comptime H: type) type {
                 return Ok()
             }
             if running.node.load(.Acquire) != node.number() { return Ok() }
-            if owner == self.number { return cycle.on_stack(H, self, index) }
-            self.sleep_on(node, place, word, claim, running.job.load(.Acquire))
+            if owner == self.number {
+                if want is .ValueOffCycle { return Err(.Abandoned) }
+                return cycle.on_stack(H, self, index)
+            }
+            self.sleep_on(node, place, word, claim, running.job.load(.Acquire), want)
         }
 
         /// The frame at `index` of the job state `owner`.
@@ -739,6 +749,7 @@ pub fn Db(comptime H: type) type {
             word: u64,
             claim: u64,
             producer: u64,
+            want: Want,
         ) Stop!void {
             let record = place.record
             var token = record.future.load(.Acquire)
@@ -766,7 +777,12 @@ pub fn Db(comptime H: type) type {
             match self.job.wait(void, future) {
                 .Done(_) => Ok(),
                 .Stopped(e) => Err(e),
-                .Cycle(_) => cycle.across(H, self, node, place.state, word),
+                .Cycle(_) => {
+                    if want is .ValueOffCycle and place.state.load(.Acquire) == word {
+                        return Err(.Abandoned)
+                    }
+                    cycle.across(H, self, node, place.state, word)
+                },
             }
         }
     }

@@ -31,7 +31,7 @@ Left, in order (each is a named stop today):
 2. Done: `sema/wire/const_value` (registered in `wire/register`): slots `Value`, `Expr` (array lengths, `**` counts),
    `Default` (parameter and field defaults) and `Discriminant` (`decl/enums` asks it for a non-literal number), through
    `body.job.check_expression` (`Mode.Const`).  `AttrArg` is a named stop.  Fixtures: `sema/wire/fixtures/*.src`.
-   `cover_pool` skips a type whose `type_of_decl` this job is computing (`Db.is_computing`): an enum's own
+   `cover_pool` skips a type whose `type_of_decl` is being computed around it (`Db.get_off_cycle`): an enum's own
    discriminant evaluation would otherwise cycle through the pool's types.
 3. Done: `.Comptime` blocks and `comptime if` (`body/region.charmi`), `[N]T` with a computed `N`, `a ** N`, C0003 for a
    run-time local in a region, the C0004 evaluation labels (`evaluate_reported`).  Left: `comptime match`,
