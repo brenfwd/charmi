@@ -16,15 +16,17 @@ import backend.lir.lower.lower
 import backend.native.compile.MachFunction
 import backend.x86_64.machine.X86
 import base.ctx.Ctx
-import base.ctx.Scratch
 import base.once.Once
 import base.stop.Stop
 import cir.func.Function
 import driver.build.analyze.Analyzed
 import driver.build.memo.machine_code
+import driver.build.object.path_of
 import driver.build.reuse.Reuse
 import driver.build.traps.Message
 import driver.build.traps.message_texts
+import jobs.arenas.Arenas
+import jobs.arenas.each_in_arena
 import jobs.job.Job
 import sema.queries.host.Host
 import std.mem
@@ -85,16 +87,16 @@ fn free_made(items: List(?Made)) void {
 /// The code of the functions `from..to`: `made` has one entry per function, `None` where the
 /// function has no analyses.  Release it with `deinit` once the code is added.
 pub const Window = linear struct {
-    scratches: List(Scratch),
+    arenas: Arenas,
     chunks: List(Once(Chunk)),
     pub made: List(?Made),
 
     /// Frees the code and the arenas it lives in.
     pub fn deinit(self: Window) void {
-        let Window { scratches, chunks, made } = self
+        let Window { arenas, chunks, made } = self
         free_made(made)
         free_chunks(chunks)
-        free_scratches(scratches)
+        arenas.deinit()
     }
 }
 
@@ -106,14 +108,10 @@ fn free_chunks(chunks: List(Once(Chunk))) void {
     rest.free_empty()
 }
 
-fn free_scratches(scratches: List(Scratch)) void {
-    var list = scratches
-    let rest = for scratch in list.drain() { scratch.deinit() }
-    rest.free_empty()
-}
-
 /// Where the window that starts at function `from` ends.
-pub fn window_end(from: usize, len: usize) usize { if len - from > WINDOW { from + WINDOW } else { len } }
+pub fn window_end(from: usize, len: usize) usize {
+    if len - from > WINDOW { from + WINDOW } else { len }
+}
 
 /// Lowers and compiles the functions `from..to` on the pool.  `stopped_in` is set to the function
 /// a stop came from.
@@ -126,7 +124,7 @@ pub fn compile_window(
 ) Stop!Window {
     let size = if work.reuse.explains() { WINDOW } else { CHUNK }
     var window = Window {
-        scratches: List(Scratch).init(job.heap()),
+        arenas: Arenas.init(job.heap()),
         chunks: List(Once(Chunk)).init(job.heap()),
         made: List(?Made).init(job.heap()),
     }
@@ -143,6 +141,25 @@ pub fn compile_window(
     Ok(window)
 }
 
+// What the jobs of a window share: chunk `i` is the functions from `from + i * size`.
+const Span = struct {
+    work: &Work,
+    chunks: &List(Once(Chunk)),
+    from: usize,
+    to: usize,
+    size: usize,
+}
+
+fn compile_span(job: &Job, ctx: &Ctx, span: &Span, index: usize) Stop!void {
+    let Some(slot) = span.chunks.get(index) else { return Err(ctx.bug("codegen: no such chunk")) }
+    let first = span.from + index * span.size
+    let end = if span.to - first > span.size { first + span.size } else { span.to }
+    var chunk = Chunk { items: List(?Made).init(job.heap()), stopped_in: None }
+    let done = compile_chunk(ctx, span.work, first, end, &mut chunk)
+    if slot.set(chunk) is Some(lost) { lost.deinit() }
+    done
+}
+
 fn run_chunks(
     job: &Job,
     work: &Work,
@@ -153,36 +170,15 @@ fn run_chunks(
 ) Stop!void {
     var at = from
     while at < to {
-        let scratch = Scratch.init(job.heap())?
-        if window.scratches.try_push(scratch) is Err((_, lost)) {
-            lost.deinit()
-            return Err(.OutOfMemory)
-        }
         if window.chunks.try_push(Once(Chunk).init()) is Err((_, lost)) {
             if lost.into_inner() is Some(chunk) { chunk.deinit() }
             return Err(.OutOfMemory)
         }
         at += size
     }
-    let scratches = &window.scratches
-    let chunks = &window.chunks
-    job.scope(fn |work, scratches, chunks, from, to, size| (s) Stop!void {
-        for index in 0..chunks.len() {
-            s.spawn(fn |work, scratches, chunks, from, to, size, index| (job: &Job) Stop!void {
-                let Some(scratch) = scratches.get(index) else { return Err(.Bug) }
-                let Some(slot) = chunks.get(index) else { return Err(.Bug) }
-                let first = from + index * size
-                let end = if to - first > size { first + size } else { to }
-                let ctx = job.ctx.beside(scratch)
-                var chunk = Chunk { items: List(?Made).init(job.heap()), stopped_in: None }
-                let done = compile_chunk(&ctx, work, first, end, &mut chunk)
-                if slot.set(chunk) is Some(lost) { lost.deinit() }
-                if ctx.finish() is Some(reason) { return Err(job.ctx.forward(reason)) }
-                done
-            })?
-        }
-        Ok()
-    })?
+    _ = window.arenas.add(window.chunks.len())?
+    let span = Span { work, chunks: &window.chunks, from, to, size }
+    each_in_arena(Span, job, &window.arenas, 0, &span, compile_span)?
     for index in 0..window.chunks.len() {
         let Some(slot) = window.chunks.get_mut(index) else { return Err(.Bug) }
         let Some(chunk) = mem.replace(Once(Chunk), slot, Once(Chunk).init()).into_inner() else {
@@ -240,8 +236,13 @@ fn compile_one(
     function: &Function,
     decided: &Analyzed,
 ) Stop!Made {
-    let (lowered, rows, data) =
-        lower(ctx, work.env, function, &decided.proofs, &decided.defers)?.into_parts()
+    let (lowered, rows, data) = lower(
+        ctx,
+        work.env,
+        function,
+        &decided.proofs,
+        &decided.defers,
+    )?.into_parts()
     var lir = lowered
     defer rows.deinit()
     errdefer data.deinit()

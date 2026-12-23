@@ -26,8 +26,6 @@ import backend.lir.lower.Data
 import backend.lir.lower.Env
 import backend.lir.lower.Named
 import backend.lir.lower.Names
-import backend.lir.lower.TrapRow
-import backend.lir.lower.lower
 import backend.llvm.lower.consts.RelocTarget
 import backend.llvm.lower.consts.encode_frozen
 import backend.llvm.lower.session.Level
@@ -64,13 +62,15 @@ import driver.build.analyze.Findings
 import driver.build.analyze.borrow_summary_only
 import driver.build.backend.Debug
 import driver.build.callgraph.check_callgraph
+import driver.build.codegen.Work
+import driver.build.codegen.compile_window
+import driver.build.codegen.window_end
 import driver.build.consumers.Program
 import driver.build.debug.DebugSink
 import driver.build.debug.parse_rule
 import driver.build.debug_types.Source
 import driver.build.debug_types.TypeDescriber
 import driver.build.memo.analyses
-import driver.build.memo.machine_code
 import driver.build.places.record_place
 import driver.build.reuse.Reuse
 import driver.build.summaries.Summaries
@@ -259,81 +259,53 @@ fn add_functions(
 ) Stop!void {
     let ctx = db.ctx()
     let host = db.host()
-    let machine = X86.init(Features.empty())
-    let tools = Tools { ctx, host, machine: &machine, env, positions, source, reuse }
     var sites: usize = 0
     defer var counters = List(Sym).init(kept)
-    for (at, function) in functions.enumerate() {
-        let Some(slot) = facts.get_mut(at) else {
-            return Err(ctx.bug("object: a function without its analyses"))
+    let work = Work { env, host, positions, reuse, functions, decided: &*facts }
+    var from: usize = 0
+    while from < functions.len {
+        let to = window_end(from, functions.len)
+        var stopped_in: ?ValueId = None
+        let window = compile_window(db.job(), &work, from, to, &mut stopped_in)
+        if stopped_in is Some(name) { findings.lowering = Some(name) }
+        defer let window = window?
+        for index in 0..window.made.len() {
+            let Some(slot) = window.made.get(index) else { break }
+            let Some(made) = slot else { continue }
+            let Some(function) = functions.get(from + index) else {
+                return Err(ctx.bug("object: code past the functions"))
+            }
+            let made_from = ctx.scratch.mark()
+            define_data(ctx, obj, symbols, made.data.as_slice())?
+            for each in made.data.as_slice() {
+                if mem.starts_with(ctx.symbols.text(each.name), runtime.DEPTH_PREFIX) {
+                    counters.push(each.name)?
+                }
+            }
+            define_messages(ctx, obj, symbols, made.messages.as_slice())?
+            let shown = shown_name(host, *function)
+            defer var vars = List(VariableDebug).init(ctx.alloc())
+            sink.variables(ctx, describer, source, *function, &made.lir, &made.code, &mut vars)?
+            add_function(
+                ctx,
+                obj,
+                symbols,
+                pending,
+                sink,
+                made.lir.name,
+                shown,
+                &made.code,
+                vars.as_slice(),
+            )?
+            sites += made.messages.len()
+            // Everything the function needs is in the object's memory now.
+            ctx.scratch.free_since(made_from)
         }
-        let Some(decided) = mem.replace(?Analyzed, slot, None) else { continue }
-        let made_from = ctx.scratch.mark()
-        sites += add_lowered(
-            &tools,
-            function,
-            decided,
-            obj,
-            symbols,
-            pending,
-            sink,
-            describer,
-            &mut counters,
-            findings,
-        )?
-        // Everything the function's code needs is in the object's memory now.
-        ctx.scratch.free_since(made_from)
+        from = to
     }
+    release_analyses(facts)
     if sites > 0 { add_trap_routine(ctx, obj, symbols, pending, sink)? }
     add_switch_routine(ctx, obj, symbols, pending, sink, counters.as_slice())
-}
-
-// What making the code of every function reads.
-const Tools = struct {
-    ctx: &Ctx,
-    host: &Host,
-    machine: &X86,
-    env: &Env,
-    positions: &Positions,
-    source: &Source,
-    reuse: &Reuse,
-}
-
-// Lowers `function` and adds its code, its data and its trap messages; the number of its trap sites.
-// The activation counter of a `@recursive` function is added to `counters`.
-fn add_lowered(
-    tools: &Tools,
-    function: &Function,
-    decided: Analyzed,
-    obj: &mut ObjectBuilder,
-    symbols: &mut Map(Sym, ObjSymbol),
-    pending: &mut List(Pending),
-    sink: &mut DebugSink,
-    describer: &mut TypeDescriber,
-    counters: &mut List(Sym),
-    findings: &mut Findings,
-) Stop!usize {
-    let Tools { ctx, host, machine, env, positions, source, reuse } = *tools
-    let (made, rows, data) = lowered_function(ctx, env, function, decided, findings)?
-    var lir = made
-    defer rows.deinit()
-    defer data.deinit()
-    defer lir.deinit()
-    defer var label = List(u8).init(ctx.alloc())
-    path_of(host, function, &mut label)?
-    define_data(ctx, obj, symbols, data.as_slice())?
-    for each in data.as_slice() {
-        if mem.starts_with(ctx.symbols.text(each.name), runtime.DEPTH_PREFIX) {
-            counters.push(each.name)?
-        }
-    }
-    define_messages(ctx, positions, obj, symbols, &mut lir, rows.as_slice())?
-    defer let code = machine_code(reuse, ctx, host, machine, &lir, label.as_slice())?
-    let shown = shown_name(host, function)
-    defer var vars = List(VariableDebug).init(ctx.alloc())
-    sink.variables(ctx, describer, source, function, &lir, &code, &mut vars)?
-    add_function(ctx, obj, symbols, pending, sink, lir.name, shown, &code, vars.as_slice())?
-    Ok(rows.len())
 }
 
 /// The key of the declaration `function` was written in (`source_decl`).
@@ -493,22 +465,6 @@ fn frozen_name(ctx: &Ctx, mangler: &Mangler, value: ValueId) Stop!Sym {
     defer text.deinit()
     mangler.write_frozen(&mut text, value)?
     ctx.symbols.intern(text.as_slice())
-}
-
-// `function` as LIR with its trap sites, from the decisions of its analyses: the obligations the
-// range analysis proves have none, and the linearity analysis decided every deferred group.
-fn lowered_function(
-    ctx: &Ctx,
-    env: &Env,
-    function: &Function,
-    decided: Analyzed,
-    findings: &mut Findings,
-) Stop!(LirFunction, List(TrapRow), List(Data)) {
-    defer decided.deinit()
-    findings.lowering = Some(function.name)
-    let made = lower(ctx, env, function, &decided.proofs, &decided.defers)?
-    findings.lowering = None
-    Ok(made.into_parts())
 }
 
 /// The analyses of every function of `functions`: callee first, so that each sees the summaries of
@@ -676,6 +632,14 @@ fn analyze_in_order(
         }
     }
     Ok()
+}
+
+// Frees the analyses once every function has its code.
+fn release_analyses(facts: &mut List(?Analyzed)) void {
+    for at in 0..facts.len() {
+        let Some(slot) = facts.get_mut(at) else { break }
+        if mem.replace(?Analyzed, slot, None) is Some(done) { done.deinit() }
+    }
 }
 
 /// Frees the analyses `analyze_program` made and lowering has not taken.

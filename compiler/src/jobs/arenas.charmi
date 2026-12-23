@@ -1,0 +1,93 @@
+// jobs.arenas: jobs that each fill an arena of the caller's, so that what they make is still
+// there when they have ended.
+//
+// Exports, each imported by name (`import jobs.arenas.Arenas`): `Arenas`, `each_in_arena`.
+
+import base.ctx.Ctx
+import base.ctx.Scratch
+import base.stop.Stop
+import base.symbols.Symbols
+import jobs.core.core_at
+import jobs.job.Job
+import std.collections.List
+import std.sync.Atomic
+import std.testing
+
+/// Arenas that outlive the jobs that fill them, one job's each.  Release it with `deinit` once
+/// nothing allocated from them is used.
+pub const Arenas = linear struct {
+    backing: Allocator,
+    all: List(Scratch),
+
+    /// No arena yet; each takes its chunks from `backing`, which every thread may use.
+    pub fn init(backing: Allocator) Arenas { Arenas { backing, all: List(Scratch).init(backing) } }
+
+    /// Frees every arena.
+    pub fn deinit(self: Arenas) void {
+        let Arenas { backing: _, all } = self
+        var list = all
+        let rest = for scratch in list.drain() { scratch.deinit() }
+        rest.free_empty()
+    }
+
+    /// The number of arenas.
+    pub fn len(self: &Arenas) usize { self.all.len() }
+
+    /// Adds `count` empty arenas; the index of the first.
+    pub fn add(self: &mut Arenas, count: usize) Stop!usize {
+        let first = self.all.len()
+        for _ in 0..count {
+            let scratch = Scratch.init(self.backing)?
+            if self.all.try_push(scratch) is Err((_, lost)) {
+                lost.deinit()
+                return Err(.OutOfMemory)
+            }
+        }
+        Ok(first)
+    }
+}
+
+/// Runs `body(job, ctx, work, index)` once for each arena of `arenas` from `first` on, in
+/// parallel, `ctx` being the job's context over arena `first + index`: what `body` allocates from
+/// it lasts as long as the arena.
+/// Returns when every job has ended; the first one's stop, with its reason, in the order of the
+/// arenas.
+pub fn each_in_arena(
+    comptime W: type,
+    job: &Job,
+    arenas: &Arenas,
+    first: usize,
+    work: &W,
+    comptime body: fn(&Job, &Ctx, &W, usize) Stop!void,
+) Stop!void {
+    // An arena is one job's at a time, which no type says: each job gets its own by address.
+    var addresses = List(usize).init(job.heap())
+    defer addresses.deinit()
+    for at in first..arenas.len() {
+        let Some(arena) = arenas.all.get(at) else { break }
+        // SAFETY: an address only; `arenas` is borrowed until every job has ended.
+        addresses.push(unsafe { @bit_cast(usize, arena as *Scratch) })?
+    }
+    let all = &addresses
+    job.scope(fn |all, work| (s) Stop!void {
+        for index in 0..all.len() {
+            s.spawn(fn |all, work, index| (job: &Job) Stop!void {
+                let Some(address) = all.get(index) else { return Err(.Bug) }
+                // SAFETY: the arena at this address is this job's alone and outlives the scope,
+                // as the session's symbols and its cancellation flag do.
+                let ctx = unsafe {
+                    let core = core_at(job.core)
+                    Ctx.init(
+                        &*@bit_cast(*Scratch, *address),
+                        &*@bit_cast(*Symbols, core.symbols),
+                        &*@bit_cast(*Atomic(bool), core.cancel),
+                    )
+                }
+                let done = body(job, &ctx, work, index)
+                if ctx.finish() is Some(reason) { return Err(job.ctx.forward(reason)) }
+                done
+            })?
+        }
+        Ok()
+    })
+}
