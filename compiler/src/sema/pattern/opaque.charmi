@@ -1,0 +1,131 @@
+// sema.pattern.opaque: patterns over a value whose type the definition check of a generic cannot know
+// (6.2).
+//
+// Exports, each imported by name (`import sema.pattern.opaque.opaque_match`): `is_opaque`,
+// `opaque_match`, `fail_names`.
+//
+// The linear pre-check takes the arms of a `match` over an opaque value as paths, any of which may
+// run: a chain of `if`s with unknown conditions, each arm's names bound to parts of the value (linear
+// for a linear parameter, of no known type otherwise).  What the patterns match is checked per
+// instance.  Elsewhere (`is`, `let`) the names have no meaning here, and the pre-check says nothing.
+
+import base.stop.Stop
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.frames.Binding
+import sema.tt.ids.NodeId
+import sema.tt.node.Block
+import sema.tt.node.If
+import sema.tt.node.Let
+import sema.tt.node.Load
+import sema.tt.tree.Local
+import syntax.tree.Node
+import types.key.BOOL
+import types.key.ERROR
+import types.key.TypeId
+import types.key.VOID
+
+/// Whether a value of type `ty` is opaque here: of an unconstrained type parameter, or of no known
+/// type in a definition check that has not failed.
+pub fn is_opaque(cx: &Cx, ty: TypeId) bool {
+    if not cx.mode().is_template() { return false }
+    cx.is_duck(ty) or ty == ERROR and not cx.failed()
+}
+
+/// `match` at `at` over the opaque scrutinee `subject` of type `ty`, converted to `want`.
+pub fn opaque_match(
+    @noescape cx: &mut Cx,
+    at: Node,
+    subject: NodeId,
+    ty: TypeId,
+    want: Expect,
+) Stop!NodeId {
+    let taken = if cx.tree().node(subject).kind().category() == .Place {
+        cx.node(ty, at, .Load(Load { place: subject, mode: .Move }))?
+    } else {
+        subject
+    }
+    let first = cx.unknown_of(at, &[taken])?
+    defer var arms = List(Node).init(cx.scratch())
+    for arm in cx.source().syntax.list(at) { arms.push(arm)? }
+    defer var bodies = List(NodeId).init(cx.scratch())
+    for arm in arms.as_slice() {
+        let Some((pattern, written)) = cx.two_children(arm) else { return cx.error_node(at) }
+        defer var stmts = List(NodeId).init(cx.scratch())
+        bind_parts(cx, pattern, ty, &mut stmts)?
+        let body = cx.value(written, want)?
+        bodies.push(cx.node(cx.tree().ty(body), arm, .Block(Block {
+                stmts: stmts.as_slice(),
+                tail: Some(body),
+                is_unsafe: false
+            }))?)?
+    }
+    if cx.failed() { return cx.error_node(at) }
+    let result = want.ty ?? ERROR
+    var chain: ?NodeId = None
+    while bodies.pop() is Some(body) {
+        chain = Some(
+            match chain {
+                None => body,
+                Some(rest) => {
+                    let cond = cx.unknown_as(BOOL, at)?
+                    cx.node(result, at, .If(If { cond, then: body, otherwise: Some(rest) }))?
+                },
+            },
+        )
+    }
+    let picked = chain ?? return Ok(first)
+    if result == VOID {
+        return cx.node(VOID, at, .Block(Block {
+            stmts: &[first, picked],
+            tail: None,
+            is_unsafe: false
+        }))
+    }
+    cx.node(result, at, .Block(Block { stmts: &[first], tail: Some(picked), is_unsafe: false }))
+}
+
+// Binds each name the pattern `pattern` declares to an unknown part, of type `ty`, of the value.
+fn bind_parts(@noescape cx: &mut Cx, pattern: Node, ty: TypeId, out: &mut List(NodeId)) Stop!void {
+    defer var names = List(Node).init(cx.scratch())
+    declared_names(cx, pattern, &mut names)?
+    for name in names.as_slice() {
+        let Some(declared) = cx.declared(name) else { continue }
+        let origin = cx.origin(name)
+        let local = cx.local(Local {
+            name: Some(cx.source().scopes.local(declared).name),
+            ty,
+            syntax: origin.syntax,
+            source: origin.source,
+            kind: .Named,
+            mutable: true,
+        })?
+        cx.bind(declared, Binding.Local(local))?
+        let init = cx.unknown_as(ty, name)?
+        out.push(cx.made(VOID, .Let(Let { local, init }))?)?
+    }
+    Ok()
+}
+
+/// Gives the names of `pattern`, which matches an opaque value, no meaning, and the definition check
+/// no verdict.
+pub fn fail_names(@noescape cx: &mut Cx, pattern: Node) Stop!void {
+    defer var names = List(Node).init(cx.scratch())
+    declared_names(cx, pattern, &mut names)?
+    for name in names.as_slice() {
+        if cx.declared(name) is Some(declared) { cx.bind(declared, Binding.Failed)? }
+    }
+    cx.fail()
+    Ok()
+}
+
+// The nodes of `pattern` that declare a name.
+fn declared_names(cx: &Cx, pattern: Node, out: &mut List(Node)) Stop!void {
+    defer var pending = List(Node).init(cx.scratch())
+    pending.push(pattern)?
+    while pending.pop() is Some(next) {
+        if cx.declared(next) is Some(_) { out.push(next)? }
+        for child in cx.source().syntax.children(next) { pending.push(child)? }
+    }
+    Ok()
+}

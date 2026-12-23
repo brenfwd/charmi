@@ -223,6 +223,8 @@ pub const Cx = linear struct {
     // The type parameters, by position, that the function asserts free (`assert_free`): their opaque
     // types are plain, copyable values.
     free: u64,
+    // The branches of undecided `comptime if`s a definition check is in (`enter_guarded`).
+    guarded: u32,
     // Concrete result type settled by an `impl fn` body (`None` for any other item).
     impl_result: ?TypeId,
     pub mut topic: ?Topic,
@@ -286,6 +288,7 @@ pub const Cx = linear struct {
             failure: false,
             halted: false,
             free: 0,
+            guarded: 0,
             impl_result: None,
             topic: None,
             pattern_levels: 0,
@@ -542,6 +545,56 @@ pub const Cx = linear struct {
         let origin = self.origin(at)
         self.builder().error(origin)
     }
+
+    /// What a template's definition check knows of an operation on `operands` whose type depends on a
+    /// type parameter: it takes them, in order, and gives a value of no known type (`ERROR`, which
+    /// reports nothing), so that the linear pre-check still follows them.  Outside a definition
+    /// check, or once it failed, an operand's own error: the `Error` record.
+    pub fn unknown_of(self: &mut Cx, at: Node, operands: []NodeId) Stop!NodeId {
+        if not self.kind.is_template() or self.failed() or not self.checks_definition() {
+            return self.error_node(at)
+        }
+        // Code that would run now has no value to run on.
+        let origin = self.origin(at)
+        if self.in_region() { return self.builder().error(origin) }
+        let name = self.ctx().symbols.intern("unknown")?
+        let call = node.Call { callee: .Duck(name), args: operands, spawn: None }
+        self.builder().node(ERROR, origin, .Call(call))
+    }
+
+    /// Whether the item is generic code checked on its own parameters, not an instance some other
+    /// definition check needs for its parameters.
+    pub fn checks_definition(self: &Cx) bool {
+        let .Instance(instance) = self.item() else { return true }
+        let (pool, decls) = (self.pool(), self.host().decls)
+        let key = pool.instance_key(instance)
+        for arg in key.args {
+            let .Type(ty) = pool.value_key(arg) else { continue }
+            let .Param(param) = pool.type_key(ty) else { continue }
+            var owner = Some(key.template)
+            while owner is Some(decl) and decl != param.template { owner = decls.parent(decl) }
+            if owner is None { return false }
+        }
+        true
+    }
+
+    /// A value of the type `ty` that a template's definition check cannot know, at `at`.
+    pub fn unknown_as(self: &mut Cx, ty: TypeId, at: Node) Stop!NodeId {
+        let name = self.ctx().symbols.intern("unknown")?
+        let origin = self.origin(at)
+        self.builder().node(ty, origin, .Call(node.Call {
+                callee: .Duck(name),
+                args: &[],
+                spawn: None
+            }))
+    }
+
+    /// Enters a branch of a `comptime if` that a definition check walks without knowing whether it is
+    /// taken: only its linearity errors are the author's, any other makes the check say nothing.
+    pub fn enter_guarded(self: &mut Cx) void { self.guarded += 1 }
+
+    /// Leaves the innermost such branch.
+    pub fn leave_guarded(self: &mut Cx) void { self.guarded -= 1 }
 
     /// True when `ty` is a type parameter of an unconstrained `comptime T: type` in a template's
     /// definition check: its members and operations are not known there.
@@ -959,9 +1012,20 @@ pub const Cx = linear struct {
     }
 
     /// Reports `diagnostic`.
+    ///
+    /// In a definition check a linearity error is one of the pre-check (L0006, 6.2).
     pub fn report(self: &mut Cx, made: Diagnostic) void {
         if made.code == .UserCompileError { self.halted = true }
-        self.buf.report(made)
+        var kept = made
+        if self.kind.is_template() and made.severity == .Error {
+            if made.code.family() == .Linearity {
+                kept.code = .GenericLinearPrecheckFailed
+            } else if self.guarded > 0 {
+                self.failure = true
+                return
+            }
+        }
+        self.buf.report(kept)
     }
 
     /// Reports a diagnostic at position `at` with optional `help`.
@@ -1147,6 +1211,9 @@ pub const Cx = linear struct {
             self.free |= 1u64.shl_wrapping(key.index as u64)
         }
     }
+
+    /// `assume_free` for each type parameter of the checked definition whose position has its bit in `mask`.
+    pub fn assume_free_parameters(self: &mut Cx, mask: u64) void { self.free |= mask }
 
     /// Whether a by-value use of `ty` copies it; its facts ensured first.
     pub fn is_copyable(@noescape self: &mut Cx, ty: TypeId) Stop!bool {

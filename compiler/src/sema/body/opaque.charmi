@@ -1,0 +1,178 @@
+// sema.body.opaque: values and calls whose type the definition check of a generic cannot know (6.2).
+//
+// Exports, each imported by name (`import sema.body.opaque.opaque_call`): `opaque_call`, `unresolved_call`,
+// `opaque_receiver`, `opaque_operand`, `opaque_if`.
+//
+// The linear pre-check walks the body of a generic once with each type parameter an opaque linear
+// type.  What such a value is asked for (a method, a field, an operator) is known per instance only;
+// for linearity it is a call that takes its operands and gives something free (`Cx.unknown_of`), so
+// the values around it are still followed.  A receiver is the exception: whether the method takes
+// or borrows it is not known, so its address is taken and the pre-check follows it no more
+// (`analysis.linearity`, `Options.precheck`).
+//
+// `comptime if` is decided where the condition is about being linear (`T.linear`, `T.copyable`); any
+// other condition may be either, and both branches are paths of the pre-check.  A branch is written for
+// the types its condition lets through, so what else is wrong in it is not reported: the pre-check
+// then says nothing of the function (`Cx.enter_guarded`).
+
+import base.stop.Stop
+import sema.body.flow.if_parts
+import sema.body.flow.if_with
+import sema.body.region.empty
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.tt.ids.NodeId
+import sema.tt.node.Borrow
+import sema.tt.node.Load
+import sema.tt.node.RawAddr
+import syntax.tree.Node
+import syntax.view.BinOp
+import syntax.view.FieldView
+import types.key.BOOL
+import types.key.ERROR
+import types.key.TypeId
+
+/// A call at `at` that a definition check cannot type: `args` checked on their own and taken by
+/// value, the receiver `base` followed no more.  Outside a definition check an operand failed, and so
+/// does the call.
+pub fn opaque_call(@noescape cx: &mut Cx, at: Node, base: ?NodeId, args: []Node) Stop!NodeId {
+    defer var operands = List(NodeId).init(cx.scratch())
+    if cx.mode().is_template() and base is Some(place) {
+        if opaque_receiver(cx, at, place)? is Some(node) { operands.push(node)? }
+    }
+    for arg in args {
+        let kind = cx.source().syntax.kind(arg)
+        if kind == .NullLit or kind == .RawGroup or kind == .DotName { continue }
+        operands.push(cx.value(arg, Expect.infer())?)?
+    }
+    cx.unknown_of(at, operands.as_slice())
+}
+
+/// `opaque_call` of arguments of which the first are `checked` already.
+pub fn unresolved_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    base: ?NodeId,
+    checked: []NodeId,
+    args: []Node,
+) Stop!NodeId {
+    if checked.len == 0 { return opaque_call(cx, at, base, args) }
+    defer var operands = List(NodeId).init(cx.scratch())
+    if base is Some(node) { operands.push(node)? }
+    operands.extend_from_slice(checked)?
+    for arg in args.slice(checked.len, args.len) ?? &[] {
+        operands.push(cx.value(arg, Expect.infer())?)?
+    }
+    cx.unknown_of(at, operands.as_slice())
+}
+
+/// The receiver `place` of an opaque call: its address, or its value when it is no place.
+pub fn opaque_receiver(@noescape cx: &mut Cx, at: Node, place: NodeId) Stop!?NodeId {
+    let ty = cx.tree().ty(place)
+    if ty == ERROR { return Ok(None) }
+    let node = cx.tree().node(place)
+    if node.kind().category() != .Place { return Ok(Some(place)) }
+    if node is .Temp(value) { return Ok(Some(value)) }
+    let address = cx.pool().ptr_to(ty, true)?
+    Ok(Some(cx.node(address, at, .RawAddr(RawAddr { place, mutable: true }))?))
+}
+
+/// The place `place` read as an operand of an opaque operation (`*x`, `x.field`): borrowed.
+pub fn opaque_operand(@noescape cx: &mut Cx, at: Node, place: NodeId) Stop!NodeId {
+    let ty = cx.tree().ty(place)
+    if ty == ERROR { return cx.unknown_of(at, &[]) }
+    if cx.is_copyable(ty)? { return cx.node(ty, at, .Load(Load { place, mode: .Copy })) }
+    let held = cx.pool().ref_to(ty, false)?
+    cx.node(held, at, .Borrow(Borrow { place, kind: .Shared, implicit: true }))
+}
+
+/// `comptime if` in a definition check, converted to `want`: the branch a condition on being linear
+/// takes, or both as the branches of an ordinary `if`.
+pub fn opaque_if(@noescape cx: &mut Cx, at: Node, first: Node, want: Expect) Stop!NodeId {
+    cx.enter_guarded()
+    let made = guarded_if(cx, at, first, want)
+    cx.leave_guarded()
+    made
+}
+
+fn guarded_if(@noescape cx: &mut Cx, at: Node, first: Node, want: Expect) Stop!NodeId {
+    var link = first
+    loop {
+        let Some((cond_at, then_at, otherwise)) = if_parts(cx, link) else {
+            return cx.error_node(at)
+        }
+        let Some(taken) = decided_or_open(cx, cond_at)? else {
+            let cond = cx.unknown_as(BOOL, cond_at)?
+            return if_with(cx, link, cond, then_at, otherwise, want)
+        }
+        if taken { return cx.value(then_at, want) }
+        let next = otherwise ?? return empty(cx, at, want)
+        if cx.source().syntax.kind(next) != .If { return cx.value(next, want) }
+        link = next
+    }
+}
+
+// How deep a condition is followed.
+const NESTING: u32 = 64
+
+// `decided`, undecided for a condition nested too deep to follow.
+fn decided_or_open(@noescape cx: &mut Cx, at: Node) Stop!?bool {
+    match decided(cx, at) {
+        Ok(known) => Ok(known),
+        Err(.StackExhausted) => Ok(None),
+        Err(.Stop(stop)) => Err(stop),
+    }
+}
+
+const Deep = enum {
+    StackExhausted,
+    @from Stop(Stop),
+}
+
+// What the condition `at` is for every type the parameters may be here, linear ones unless the
+// function asserts them free; `None` when that depends on the type.
+@recursive(max_depth = NESTING)
+fn decided(@noescape cx: &mut Cx, at: Node) Deep!?bool {
+    let syn = cx.source().syntax
+    match syn.kind(at) {
+        .Paren => {
+            let inner = syn.child(at, 0) ?? return Ok(None)
+            decided(cx, inner)
+        },
+        .Not => {
+            let inner = syn.child(at, 0) ?? return Ok(None)
+            let held = decided(cx, inner)? ?? return Ok(None)
+            Ok(Some(not held))
+        },
+        .Binary => {
+            let op = BinOp.of_token(syn.token_kind(syn.main_token(at))) ?? return Ok(None)
+            let ends = match op {
+                .And => false,
+                .Or => true,
+                _ => return Ok(None),
+            }
+            let (Some(left), Some(right)) = (syn.child(at, 0), syn.child(at, 1)) else {
+                return Ok(None)
+            }
+            let (l, r) = (decided(cx, left)?, decided(cx, right)?)
+            if l == Some(ends) or r == Some(ends) { return Ok(Some(ends)) }
+            Ok(if l is None or r is None { None } else { Some(not ends) })
+        },
+        .Field => {
+            let view = FieldView.from(syn, at) ?? return Ok(None)
+            let word = syn.token_text(view.name())
+            if word != "linear" and word != "copyable" { return Ok(None) }
+            let base = view.base() ?? return Ok(None)
+            let ty = parameter(cx, base) ?? return Ok(None)
+            Ok(Some(cx.is_linear(ty)? == (word == "linear")))
+        },
+        _ => Ok(None),
+    }
+}
+
+// The type parameter the name `at` is bound to.
+fn parameter(cx: &Cx, at: Node) ?TypeId {
+    let Some(.Const(value)) = cx.binding(at) else { return None }
+    let .Type(ty) = cx.pool().value_key(value) else { return None }
+    if cx.pool().type_key(ty) is .Param(_) { Some(ty) } else { None }
+}

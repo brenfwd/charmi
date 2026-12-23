@@ -65,6 +65,7 @@ import sema.queries.signature.Signature
 import sema.resolve.member.view_order
 import sema.resolve.member.with_self
 import sema.tt.ids.NodeId
+import sema.tt.node.Borrow
 import sema.tt.node.Callee
 import sema.tt.node.Convert
 import sema.tt.node.Load
@@ -209,14 +210,28 @@ fn view_of_view_ref(
     let .Dyn(held) = cx.pool().type_key(source.to) else {
         return Err(cx.ctx().bug("body: a view of a reference to no view"))
     }
-    let place = through_derefs(cx, at, temp(cx, at, node)?, 1)?
-    let lent = cx.node(source.to, at, .Load(Load { place, mode: .Copy }))?
     let mode = if source.exclusive and held.mode != .Shared {
         DynMode.Exclusive
     } else {
         DynMode.Shared
     }
-    upcast(cx, at, written, lent, held.iface, mode, iface)
+    lent_view(cx, at, written, node, held.iface, mode, iface)
+}
+
+// The view of `iface` with the mode `mode` that the view of `from` behind the reference `node` lends.
+fn lent_view(
+    @noescape cx: &mut Cx,
+    at: Node,
+    written: Node,
+    node: NodeId,
+    from: TypeId,
+    mode: DynMode,
+    iface: TypeId,
+) Stop!NodeId {
+    let place = through_derefs(cx, at, temp(cx, at, node)?, 1)?
+    let held = cx.tree().ty(place)
+    let lent = cx.node(held, at, .Load(Load { place, mode: .Copy }))?
+    upcast(cx, at, written, lent, from, mode, iface)
 }
 
 // `dyn I(v)` with `v` a view of the interface `from` (3.5, "Upcasts"): a view of the same value with
@@ -427,8 +442,8 @@ pub fn view_call(
         check_loosely(cx, call.args)?
         return cx.error_node(call.at)
     }
-    let receiver = view_receiver(cx, call, owner, &slot, view.mode)?
-    let sig = view_sig(cx, slot.sig, ty)?
+    let receiver = view_receiver(cx, call, owner, &slot, view)?
+    let sig = view_sig(cx, slot.sig, cx.tree().ty(receiver))?
     slot_call(cx, call, &slot, receiver, sig, false, want)
 }
 
@@ -559,16 +574,27 @@ fn shown_name(cx: &Cx, slot: &Slot) Stop![]u8 {
     Ok(copied(alloc, cx.host().symbols.text(slot.name)))
 }
 
-// The view as the first argument: reborrowed, or moved by a consuming call of a `linear dyn`.
+// The view as the first argument: reborrowed, or moved by a consuming call of a `linear dyn`.  Another
+// call of a `linear dyn` lends it: what the method returns may refer to the value it owns.
 fn view_receiver(
     @noescape cx: &mut Cx,
     call: &Invocation,
     owner: NodeId,
     slot: &Slot,
-    mode: DynMode,
+    view: DynKey,
 ) Stop!NodeId {
-    if slot.receiver == .Value and mode == .Linear { return load(cx, call.base_at, owner) }
     let ty = cx.tree().ty(owner)
+    if view.mode == .Linear {
+        if slot.receiver == .Value { return load(cx, call.base_at, owner) }
+        // Shared for a `&mut self` method too: the call's arguments may read the value (4.4).
+        let lent = cx.node(cx.pool().ref_to(ty, false)?, call.base_at, .Borrow(Borrow {
+            place: owner,
+            kind: .Shared,
+            implicit: true
+        }))?
+        let mode = if slot.receiver == .Exclusive { DynMode.Exclusive } else { DynMode.Shared }
+        return lent_view(cx, call.base_at, call.base_at, lent, view.iface, mode, view.iface)
+    }
     cx.node(ty, call.base_at, .Load(Load { place: owner, mode: .Copy }))
 }
 

@@ -106,7 +106,7 @@ row and becomes the row's `Op`, `Inline`, `Convert` or `Binary`; a `Macro` is ex
 `None(..)` is N0004 with the data `member` returned for the help.
 
 **Statements and control flow.**  A block is a scope; a statement's value must be discardable (T0905, T0908
-warnings; linear L0004; a variant alone T0108).  `let`/`var` with a type check the initializer against it,
+warnings; a linear one is linearity's L0004; a variant alone T0108).  `let`/`var` with a type check the initializer against it,
 without one infer it and default its literal.  Patterns (`let` patterns, `let .. else`, `is`, `match`) go to
 `pattern/`.  `defer`/`errdefer` forms and their rules (T0803, T0806, L0201, L0205) are checked here; what runs
 at each exit is lowering's, from the scopes.  `if` without `else` is `void` (T0801); a diverging expression has
@@ -117,7 +117,7 @@ type `never`; the statements after it are still checked.  `while` is `Loop` of `
 T: type` is its `TypeKey.Param` (bounded or not).  Reported in this mode: T0302, and every rule whose answer does
 not involve a duck-typed value; a construct whose operand is duck-typed is checked only for what linearity needs.
 `comptime if T.linear { @compile_error(..) }` is `Unavailable` and ends the walk for the linear case.  The tree
-goes to `analysis/linearity` only (L0006), through `sema/wire`.
+goes to the linearity and borrow analyses only (L0006), through `driver/build/precheck.charmi`.
 
 **How the siblings plug in.**  This directory calls `pattern/`, `errset/` and `closure/` at the syntax kinds
 they own, passing `&mut Cx`.  They build their nodes with `cx`, bind locals with `cx.bind`, and check

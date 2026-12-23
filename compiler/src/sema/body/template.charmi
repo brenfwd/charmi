@@ -2,7 +2,7 @@
 // needs only interfaces.
 //
 // Exports, each imported by name (`import sema.body.template.template_instance`):
-// `template_instance`.
+// `template_instance`, `asserted_free`.
 //
 // A generic function whose every compile-time parameter is `comptime T: I` (a type bounded by an
 // interface) is checked once, in `Mode.Template`, as if it were an instance whose arguments are the
@@ -20,11 +20,16 @@
 
 import base.decl.DeclId
 import base.stop.Stop
+import base.sym.Sym
+import sema.body.assumed.ASSERT_FREE
+import sema.body.assumed.asserted_names
 import sema.ctx.expect.TemplateKind
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
+import sema.queries.module_items.ModuleItems
 import sema.queries.signature.Signature
 import sema.query.db.Db
+import sema.resolve.visible.module_of
 import syntax.tree.Node
 import syntax.tree.Syntax
 import syntax.view.Decl
@@ -126,6 +131,54 @@ pub fn is_prechecked(db: &Db(Host), decl: DeclId) Stop!bool {
     Ok(true)
 }
 
+// The parameters a mask of `asserted_free` has room for; a later one stays linear.
+const MASK_BITS: usize = 64
+
+/// The type parameters, by position, that the generic function `decl`, or a type function around it,
+/// begins by asserting free (`comptime assert_free(T)`), as `Types.assuming_free` takes them.
+pub fn asserted_free(db: &Db(Host), decl: DeclId) Stop!u64 {
+    let alloc = db.ctx().alloc()
+    defer var chain = List(DeclId).init(alloc)
+    function_chain(db, decl, &mut chain)?
+    var free: u64 = 0
+    for asserting in chain.as_slice() {
+        let (syn, view) = written_fn(db, asserting)? ?? continue
+        let body = view.body() ?? continue
+        if shadows_assert_free(db, asserting)? { continue }
+        defer var named = List(Node).init(alloc)
+        asserted_names(syn, body, &mut named)?
+        for node in named.as_slice() {
+            let sym = db.ctx().symbols.intern(syn.token_text(syn.main_token(node)))?
+            free |= parameters_named(db, chain.as_slice(), sym)?
+        }
+    }
+    Ok(free)
+}
+
+// The bits of the compile-time parameters `name` of `functions`.
+fn parameters_named(db: &Db(Host), functions: []DeclId, name: Sym) Stop!u64 {
+    var found: u64 = 0
+    for function in functions {
+        for (i, param) in db.get(Signature, DeclKey.from(function))?.params.enumerate() {
+            if param.is_comptime and param.name == Some(name) and i < MASK_BITS {
+                found |= 1u64.shl_wrapping(i as u64)
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether the module of `decl` declares an `assert_free` of its own, which then says nothing to the
+/// pre-check.
+pub fn shadows_assert_free(db: &Db(Host), decl: DeclId) Stop!bool {
+    let host = db.host()
+    let module = module_of(host, decl)
+    for item in db.get(ModuleItems, DeclKey.from(module))?.names {
+        if host.symbols.text(item.name) == ASSERT_FREE { return Ok(true) }
+    }
+    Ok(false)
+}
+
 // Whether `decl` is written `pub`.
 fn is_public(db: &Db(Host), decl: DeclId) Stop!bool {
     let found = db.host().item(db.job(), decl)?
@@ -151,11 +204,17 @@ pub fn template_kind(db: &Db(Host), decl: DeclId) Stop!TemplateKind {
     Ok(.Bounded)
 }
 
-fn collect_fn_params(db: &Db(Host), decl: DeclId, out: &mut List(Node)) Stop!?Syntax {
+// The function `decl` as written; `None` for another item.
+fn written_fn(db: &Db(Host), decl: DeclId) Stop!?(Syntax, FnView) {
     let found = db.host().item(db.job(), decl)?
         ?? return Err(db.ctx().bug("body: a template without syntax"))
     let syn = found.syntax
-    let Some(view) = FnView.from(syn, Decl.from(syn, found.node).core) else { return Ok(None) }
+    let view = FnView.from(syn, Decl.from(syn, found.node).core) ?? return Ok(None)
+    Ok(Some((syn, view)))
+}
+
+fn collect_fn_params(db: &Db(Host), decl: DeclId, out: &mut List(Node)) Stop!?Syntax {
+    let (syn, view) = written_fn(db, decl)? ?? return Ok(None)
     let Some(list) = view.params() else { return Ok(None) }
     var each = list.iter()
     while each.next() is Some(node) { out.push(node)? }

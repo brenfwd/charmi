@@ -1,0 +1,172 @@
+// driver.build.consumers: the calls that would consume a linear value, for the help of L0001 and L0002.
+//
+// Exports, each imported by name (`import driver.build.consumers.Program`): `Program`.
+//
+// The linearity analysis asks what consumes a value of a type and can be named where the value is
+// (`LinearEnv.consumers`): the methods of the type that take `self` by value, else the functions
+// of the module that declares the type, and of its types, that take a value of it.  Private helpers
+// of another module are left out, and so is the function being analyzed.  The queries are asked only
+// when a diagnostic is written, so a program without one pays nothing.
+
+import analysis.linearity.env.Consumer
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.Sym
+import index.entry.Vis
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.key.TypeKey
+import sema.queries.member.Member
+import sema.queries.member.MemberKey
+import sema.queries.module_items.ModuleItems
+import sema.queries.signature.FnSig
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.resolve.visible.UseSite
+import sema.resolve.visible.is_test_module
+import sema.resolve.visible.member_visible
+import sema.resolve.visible.module_of
+import sema.tyexpr.declared.declared_type
+import types.key.TypeId
+import types.key.VOID
+
+/// The program as the messages about one function need it.
+pub const Program = struct {
+    db: &Db(Host),
+    // The declaration the function is written in.
+    from: DeclId,
+
+    /// The program seen from the function written in `from`.
+    pub fn seen_from(db: &Db(Host), from: DeclId) Program { Program { db, from } }
+
+    /// Whether the function may take a value of `ty` apart: its type's own module, or `destructure`.
+    pub fn opens(self: &Program, ty: TypeId) Stop!bool {
+        let host = self.db.host()
+        let .Nominal(nominal) = host.pool.type_key(ty) else { return Ok(true) }
+        if nominal.kind != .Struct and nominal.kind != .Enum { return Ok(true) }
+        let opened = self.db.get(TypeOfDecl, TypeKey.from(ty))?.destructure
+        Ok(self.sees(opened, module_of(host, nominal.decl)))
+    }
+
+    /// Pushes the calls that consume a value of `ty`: those that give nothing back first, each
+    /// group in declaration order.
+    pub fn consumers(self: &Program, ty: TypeId, out: &mut List(Consumer)) Stop!void {
+        let host = self.db.host()
+        let .Nominal(nominal) = host.pool.type_key(ty) else { return Ok() }
+        if nominal.kind != .Struct and nominal.kind != .Enum { return Ok() }
+        let owner = module_of(host, nominal.decl)
+        for gives_nothing in [true, false] { self.methods(ty, owner, gives_nothing, out)? }
+        if out.len() > 0 { return Ok() }
+        for gives_nothing in [true, false] { self.functions(ty, owner, gives_nothing, out)? }
+        Ok()
+    }
+
+    fn sees(self: &Program, vis: Vis, owner: DeclId) bool {
+        let host = self.db.host()
+        let module = module_of(host, self.from)
+        let test = is_test_module(host, module) or host.decl_kind(self.from) is Some(.Test)
+        member_visible(host, vis, owner, &UseSite { module, test }) == .Allowed
+    }
+
+    // The methods of `ty` that take `self` by value and return nothing (`gives_nothing`), or
+    // something.
+    fn methods(
+        self: &Program,
+        ty: TypeId,
+        owner: DeclId,
+        gives_nothing: bool,
+        out: &mut List(Consumer),
+    ) Stop!void {
+        let decl = self.db.get(TypeOfDecl, TypeKey.from(ty))?
+        for row in decl.members {
+            if row.kind != .Method or row.derived or row.decl == self.from { continue }
+            if not self.sees(row.vis, owner) { continue }
+            let key = MemberKey { ty, name: row.name, on_type: false, called: true }
+            let found = self.db.get(Member, key)?
+            if not (found.found is .Method(_)) or found.steps.len > 0 { continue }
+            let sig = self.db.get(Signature, DeclKey.from(row.decl))?
+            if (sig.result == Some(VOID)) != gives_nothing { continue }
+            let callee = self.db.host().symbols.text(row.name)
+            let params = self.names(sig)?
+            let releases = gives_nothing and params.len == 1
+            out.push(Consumer { callee, method: true, params, at: 0, releases })?
+        }
+        Ok()
+    }
+
+    // The functions of the module `owner`, and of the types it declares, that take a `ty` by value.
+    fn functions(
+        self: &Program,
+        ty: TypeId,
+        owner: DeclId,
+        gives_nothing: bool,
+        out: &mut List(Consumer),
+    ) Stop!void {
+        for item in self.db.get(ModuleItems, DeclKey.from(owner))?.names {
+            if not self.sees(item.vis, owner) { continue }
+            if item.kind == .Fn {
+                self.function(ty, item.decl, gives_nothing, out)?
+                continue
+            }
+            if item.kind != .Const { continue }
+            let holder = declared_type(self.db, item.decl)? ?? continue
+            let .Nominal(nominal) = self.db.host().pool.type_key(holder) else { continue }
+            if nominal.decl != item.decl or nominal.kind == .Interface { continue }
+            for row in self.db.get(TypeOfDecl, TypeKey.from(holder))?.members {
+                if row.derived or not (row.kind == .Function or row.kind == .Method) { continue }
+                if self.sees(row.vis, owner) { self.function(ty, row.decl, gives_nothing, out)? }
+            }
+        }
+        Ok()
+    }
+
+    // Pushes the function `decl` when it takes a `ty` by value.
+    fn function(
+        self: &Program,
+        ty: TypeId,
+        decl: DeclId,
+        gives_nothing: bool,
+        out: &mut List(Consumer),
+    ) Stop!void {
+        if decl == self.from { return Ok() }
+        let sig = self.db.get(Signature, DeclKey.from(decl))?
+        if (sig.result == Some(VOID)) != gives_nothing { return Ok() }
+        for (at, param) in sig.params.enumerate() {
+            if param.is_comptime or param.ty != Some(ty) { continue }
+            let params = self.names(sig)?
+            let releases = gives_nothing and params.len == 1
+            let callee = self.path(decl)?
+            out.push(Consumer { callee, method: false, params, at: at.truncate(u32), releases })?
+            return Ok()
+        }
+        Ok()
+    }
+
+    // The names of the parameters of `sig`.
+    fn names(self: &Program, sig: &FnSig) Stop![][]u8 {
+        var names = List([]u8).init(self.db.ctx().alloc())
+        errdefer names.deinit()
+        for param in sig.params {
+            names.push(if param.name is Some(sym) { self.text(sym) } else { "_" })?
+        }
+        Ok(names.leak())
+    }
+
+    fn text(self: &Program, sym: Sym) []u8 { self.db.host().symbols.text(sym) }
+
+    // The function `decl` as the analyzed one names it: its items, after the name of its module when
+    // that is another one (`proto.Ledger.init`).
+    fn path(self: &Program, decl: DeclId) Stop![]u8 {
+        let host = self.db.host()
+        var out = List(u8).init(self.db.ctx().alloc())
+        errdefer out.deinit()
+        let module = module_of(host, decl)
+        if module != module_of(host, self.from) {
+            out.extend_from_slice(self.text(host.decls.segment(module).name))?
+            out.push(b'.')?
+        }
+        host.decls.write_items(decl, host.symbols, &mut out)?
+        Ok(out.leak())
+    }
+}

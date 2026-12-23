@@ -77,6 +77,7 @@ import sema.tt.node.Defer
 import sema.tt.node.Load
 import sema.tt.node.Use
 import sema.tt.tree.Local
+import sema.tt.walk
 import syntax.tree.Node
 import syntax.view.FnView
 import syntax.view.LetView
@@ -517,11 +518,12 @@ fn binding_keyword(cx: &Cx, binding: Node) []u8 {
 
 // `defer { .. }`: the block, checked in a defer frame; then L0201 for the linear locals it names.
 fn defer_block(@noescape cx: &mut Cx, at: Node, block: Node) Stop!NodeId {
+    let outside = cx.tree().local_ids().len
     cx.enter_defer(at, .Block)?
     let body = cx.block(block, Expect.init(VOID, Why.rule(.Tail)))
     _ = cx.leave_defer()?
     let body = body?
-    report_linear_mentions(cx, at, block)?
+    report_linear_mentions(cx, at, block, body, outside)?
     report_nested_jumps(cx, block)?
     cx.node(VOID, at, .Defer(Defer { body, on_error: false }))
 }
@@ -638,14 +640,26 @@ fn report_nested_jump(@noescape cx: &mut Cx, jump: Node, nested: Node) Stop!void
     Ok()
 }
 
-// L0201 for each linear local the `defer` block `block` names, at its first mention.
-fn report_linear_mentions(@noescape cx: &mut Cx, at: Node, block: Node) Stop!void {
+// L0201 for what the `defer` block `block` mentions of linear type: each linear value its checked
+// code `body` makes, at the outermost expression, and each linear local or topic from outside it, at its
+// first mention.  A place behind a reference is no mention; one behind a raw pointer is.
+fn report_linear_mentions(
+    @noescape cx: &mut Cx,
+    at: Node,
+    block: Node,
+    body: NodeId,
+    outside: u32,
+) Stop!void {
+    defer var made = List(Node).init(cx.scratch())
+    linear_values(cx, body, outside, &mut made)?
     let syn = cx.source().syntax
     defer var reported = List(LocalId).init(cx.scratch())
     defer var pending = List(Node).init(cx.scratch())
     pending.push(block)?
     defer var names = List(Node).init(cx.scratch())
     while pending.pop() is Some(next) {
+        // Reported whole, or by the check of a `defer` block in this one.
+        if made.contains(&next) or is_defer_block(cx, next) { continue }
         // A name that a binding declares is no mention.
         if syn.kind(next) == .Name and cx.declared(next) is None { names.push(next)? }
         for child in syn.children(next) { pending.push(child)? }
@@ -655,26 +669,65 @@ fn report_linear_mentions(@noescape cx: &mut Cx, at: Node, block: Node) Stop!voi
     for name in names.as_slice() {
         let Some(.Local(local)) = cx.binding(name) else { continue }
         let local_ty = cx.tree().local(local).ty
-        if reported.contains(&local) or not cx.is_linear(local_ty)? {
+        if local.raw() >= outside or reported.contains(&local) or not cx.is_linear(local_ty)? {
             continue
         }
         reported.push(local)?
-        report_linear_mention(cx, at, block, name)?
+        report_linear_mention(cx, at, name, true)?
+    }
+    for value in made.as_slice() { report_linear_mention(cx, at, value, false)? }
+    Ok()
+}
+
+// Whether `at` is a `defer` in its block form.
+fn is_defer_block(cx: &Cx, at: Node) bool {
+    let syn = cx.source().syntax
+    syn.kind(at) == .Defer and
+        (if syn.child(at, 0) is Some(what) { syn.kind(what) == .Block } else { false })
+}
+
+// Pushes the syntax of each outermost expression below `body` that gives a linear value: a call or a
+// literal, the topic `_` of a pipeline around the `defer`, a dereferenced raw pointer.  The locals
+// numbered from `outside` on are the block's own.
+fn linear_values(
+    @noescape cx: &mut Cx,
+    body: NodeId,
+    outside: u32,
+    out: &mut List(Node),
+) Stop!void {
+    defer var pending = List(NodeId).init(cx.scratch())
+    pending.push(body)?
+    while pending.pop() is Some(next) {
+        let node = cx.tree().node(next)
+        if node is .Defer(nested) and cx.tree().node(nested.body) is .Block(_) { continue }
+        let found = match node {
+            .Local(local) => local.raw() < outside and
+                cx.tree().local(local).kind == .Hidden and
+                cx.is_linear(cx.tree().ty(next))?,
+            .Deref(d) => cx.pool().type_key(cx.tree().ty(d.base)) is .Ptr(_) and
+                cx.is_linear(cx.tree().ty(next))?,
+            .Load(_) | .Const(_) | .Error => false,
+            _ => node.kind().category() == .Value and cx.is_linear(cx.tree().ty(next))?,
+        }
+        if found and cx.syntax_of(next) is Some(written) {
+            if not out.contains(&written) { out.push(written)? }
+            continue
+        }
+        walk.children(cx.tree(), next, &mut pending)?
     }
     Ok()
 }
 
-// L0201: the name `name` in the block `block` of the `defer` at `at` reads a linear local.
-fn report_linear_mention(@noescape cx: &mut Cx, at: Node, block: Node, name: Node) Stop!void {
+// L0201: the expression `value` in the block of the `defer` at `at` is of linear type; `named` when
+// it is a local.
+fn report_linear_mention(@noescape cx: &mut Cx, at: Node, value: Node, named: bool) Stop!void {
     let alloc = cx.scratch()
-    let shown = name_text(cx, name)
+    let shown = source_text(cx, alloc, value)
     let message = formatted_message(
         alloc,
         fmt("`defer` block mentions the linear value `{}`", shown),
     )
-    let help = if declared_inside(cx, name, block) {
-        "a `defer` block may only mention free values (spec 4.6); move the code that uses linear values into a function and defer a call to it, `defer cleanup(..)`"
-    } else {
+    let help = if named {
         formatted_message(
             alloc,
             fmt(
@@ -682,10 +735,12 @@ fn report_linear_mention(@noescape cx: &mut Cx, at: Node, block: Node, name: Nod
                 shown,
             ),
         )
+    } else {
+        "a `defer` block may only mention free values (spec 4.6); move the code that uses linear values into a function and defer a call to it, `defer cleanup(..)`"
     }
     var made = cx.diag(
         .DeferMentionsLinear,
-        name,
+        value,
         "linear value used in a deferred block",
         message,
     )?
@@ -693,17 +748,6 @@ fn report_linear_mention(@noescape cx: &mut Cx, at: Node, block: Node, name: Nod
     made.help(help)
     cx.report(made.finish())
     Ok()
-}
-
-// Whether the local the name `name` reads is declared inside `block`.
-fn declared_inside(cx: &Cx, name: Node, block: Node) bool {
-    let source = cx.source()
-    let Some(local) = cx.local_of(name) else { return false }
-    let offset = source.scopes.local(local).node
-    let Some(declared) = source.syntax.node_in_item(source.item, offset) else { return false }
-    let inner = source.syntax.span(declared)
-    let outer = source.syntax.span(block)
-    inner.lo >= outer.lo and inner.hi <= outer.hi
 }
 
 // `defer <call>` / `errdefer <call>` (`dropped`: written `defer _ = <call>`): the call, checked in
