@@ -143,6 +143,12 @@ def test_files(directory: str) -> list[str]:
     return found
 
 
+def test_folders(directory: str) -> list[str]:
+    """The directories below `directory` with a module that holds `test` blocks: `charmi test DIR` builds one executable
+    of a directory's own modules, where a file each is an executable each."""
+    return sorted({os.path.dirname(path) for path in test_files(directory)})
+
+
 def read_text(path: str) -> str:
     with open(path, encoding="utf-8") as f:
         return f.read()
@@ -180,12 +186,16 @@ def own_test(flags: list[str], files: list[str]) -> int:
     return run([BINARY, "test", *llvm_lld_words(), *flags, *files], cwd=PACKAGE, env=env)
 
 
+# The options of `charmi test` whose value is the next word.
+VALUE_FLAGS = ("--filter", "-j", "--jobs", "-o", "--output")
+
+
 def split_test_words(argv: list[str]) -> tuple[list[str], list[str]]:
     """The options of a `test` command line (`--no-run`, `--filter TEXT`, ...) and its other words."""
     flags, words = [], []
     rest = iter(argv)
     for word in rest:
-        if word == "--filter":
+        if word in VALUE_FLAGS:
             flags += [word, next(rest, "")]
         elif word.startswith("-"):
             flags.append(word)
@@ -199,9 +209,9 @@ def charmi_target(arg: str) -> list[str] | None:
     (std/, tests/); None when it names none (it may be a unittest module)."""
     found = source_dir(arg)
     if found is not None:
-        return test_files(found)
+        return test_folders(found)
     if os.path.isdir(arg):
-        return test_files(os.path.abspath(arg))
+        return test_folders(os.path.abspath(arg))
     if arg.endswith(".charmi") and os.path.isfile(arg):
         return [os.path.abspath(arg)]
     return None

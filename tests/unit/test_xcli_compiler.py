@@ -107,7 +107,10 @@ class OwnCompilerTest(unittest.TestCase):
     def test_directories_and_filters_pass_through(self):
         _, runs, _ = own_run(["--filter", "cir", "jobs"])
         [(argv, _, _)] = runs
-        self.assertEqual(argv[3:], ["--filter", "cir", "compiler/src/jobs/a_test.charmi"])
+        self.assertEqual(argv[3:], ["--filter", "cir", "compiler/src/jobs"])
+
+    def test_an_option_keeps_its_value(self):
+        self.assertEqual(xcompiler.split_test_words(["-j", "4", "sema", "--no-run"]), (["-j", "4", "--no-run"], ["sema"]))
 
     def test_check_builds_the_tests_and_runs_none(self):
         _, runs, _ = own_run([], command="check")
