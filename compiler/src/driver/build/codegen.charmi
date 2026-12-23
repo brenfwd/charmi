@@ -1,0 +1,255 @@
+// driver.build.codegen: the native code of a program's functions, lowered and compiled on the
+// pool a window at a time; the caller adds each window's code to the object in program order.
+//
+// Exports, each imported by name (`import driver.build.codegen.compile_window`):
+// `compile_window`, `window_end`, `Work`, `Window`, `Made`.
+//
+// A window's jobs take a chunk of functions each.  A chunk's code lives in the chunk's own arena,
+// which lasts until the caller has added the window, so the memory held is the window's, not the
+// program's.  With `--explain-cache` a window is one chunk, so the cache's lines keep their order.
+
+import backend.abi.positions.Positions
+import backend.lir.function.Function as LirFunction
+import backend.lir.lower.Data
+import backend.lir.lower.Env
+import backend.lir.lower.lower
+import backend.native.compile.MachFunction
+import backend.x86_64.machine.X86
+import base.ctx.Ctx
+import base.ctx.Scratch
+import base.once.Once
+import base.stop.Stop
+import cir.func.Function
+import driver.build.analyze.Analyzed
+import driver.build.memo.machine_code
+import driver.build.reuse.Reuse
+import driver.build.traps.Message
+import driver.build.traps.message_texts
+import jobs.job.Job
+import sema.queries.host.Host
+import std.mem
+import targets.features.Features
+import types.key.ValueId
+
+// The functions compiled before any of them is added to the object, and the functions of a job.
+const WINDOW: usize = 1024
+const CHUNK: usize = 32
+
+/// What the jobs read.  `decided` holds each function's analyses (`None`: it has no code).
+pub const Work = struct {
+    pub env: &Env,
+    pub host: &Host,
+    pub positions: &Positions,
+    pub reuse: &Reuse,
+    pub functions: []&Function,
+    pub decided: &List(?Analyzed),
+}
+
+/// The code of one function, waiting for its place in the object.
+pub const Made = linear struct {
+    pub lir: LirFunction,
+    pub code: MachFunction,
+    pub data: List(Data),
+    /// The message of each trap site, in the sites' order.
+    pub messages: List(Message),
+
+    /// Frees the four.
+    pub fn deinit(self: Made) void {
+        let Made { lir, code, data, messages } = self
+        code.deinit()
+        lir.deinit()
+        data.deinit()
+        messages.deinit()
+    }
+}
+
+// What a job made of its functions, in order, and the function it stopped in.
+const Chunk = linear struct {
+    items: List(?Made),
+    stopped_in: ?ValueId,
+
+    fn deinit(self: Chunk) void {
+        let Chunk { items, stopped_in: _ } = self
+        free_made(items)
+    }
+}
+
+fn free_made(items: List(?Made)) void {
+    var list = items
+    let rest = for item in list.drain() {
+        if item is Some(made) { made.deinit() }
+    }
+    rest.free_empty()
+}
+
+/// The code of the functions `from..to`: `made` has one entry per function, `None` where the
+/// function has no analyses.  Release it with `deinit` once the code is added.
+pub const Window = linear struct {
+    scratches: List(Scratch),
+    chunks: List(Once(Chunk)),
+    pub made: List(?Made),
+
+    /// Frees the code and the arenas it lives in.
+    pub fn deinit(self: Window) void {
+        let Window { scratches, chunks, made } = self
+        free_made(made)
+        free_chunks(chunks)
+        free_scratches(scratches)
+    }
+}
+
+fn free_chunks(chunks: List(Once(Chunk))) void {
+    var list = chunks
+    let rest = for slot in list.drain() {
+        if slot.into_inner() is Some(chunk) { chunk.deinit() }
+    }
+    rest.free_empty()
+}
+
+fn free_scratches(scratches: List(Scratch)) void {
+    var list = scratches
+    let rest = for scratch in list.drain() { scratch.deinit() }
+    rest.free_empty()
+}
+
+/// Where the window that starts at function `from` ends.
+pub fn window_end(from: usize, len: usize) usize { if len - from > WINDOW { from + WINDOW } else { len } }
+
+/// Lowers and compiles the functions `from..to` on the pool.  `stopped_in` is set to the function
+/// a stop came from.
+pub fn compile_window(
+    job: &Job,
+    work: &Work,
+    from: usize,
+    to: usize,
+    stopped_in: &mut ?ValueId,
+) Stop!Window {
+    let size = if work.reuse.explains() { WINDOW } else { CHUNK }
+    var window = Window {
+        scratches: List(Scratch).init(job.heap()),
+        chunks: List(Once(Chunk)).init(job.heap()),
+        made: List(?Made).init(job.heap()),
+    }
+    if run_chunks(job, work, from, to, size, &mut window) is Err(stop) {
+        for slot in window.chunks.as_slice() {
+            if slot.get() is Some(chunk) and chunk.stopped_in is Some(name) {
+                *stopped_in = Some(name)
+                break
+            }
+        }
+        window.deinit()
+        return Err(stop)
+    }
+    Ok(window)
+}
+
+fn run_chunks(
+    job: &Job,
+    work: &Work,
+    from: usize,
+    to: usize,
+    size: usize,
+    window: &mut Window,
+) Stop!void {
+    var at = from
+    while at < to {
+        let scratch = Scratch.init(job.heap())?
+        if window.scratches.try_push(scratch) is Err((_, lost)) {
+            lost.deinit()
+            return Err(.OutOfMemory)
+        }
+        if window.chunks.try_push(Once(Chunk).init()) is Err((_, lost)) {
+            if lost.into_inner() is Some(chunk) { chunk.deinit() }
+            return Err(.OutOfMemory)
+        }
+        at += size
+    }
+    let scratches = &window.scratches
+    let chunks = &window.chunks
+    job.scope(fn |work, scratches, chunks, from, to, size| (s) Stop!void {
+        for index in 0..chunks.len() {
+            s.spawn(fn |work, scratches, chunks, from, to, size, index| (job: &Job) Stop!void {
+                let Some(scratch) = scratches.get(index) else { return Err(.Bug) }
+                let Some(slot) = chunks.get(index) else { return Err(.Bug) }
+                let first = from + index * size
+                let end = if to - first > size { first + size } else { to }
+                let ctx = job.ctx.beside(scratch)
+                var chunk = Chunk { items: List(?Made).init(job.heap()), stopped_in: None }
+                let done = compile_chunk(&ctx, work, first, end, &mut chunk)
+                if slot.set(chunk) is Some(lost) { lost.deinit() }
+                if ctx.finish() is Some(reason) { return Err(job.ctx.forward(reason)) }
+                done
+            })?
+        }
+        Ok()
+    })?
+    for index in 0..window.chunks.len() {
+        let Some(slot) = window.chunks.get_mut(index) else { return Err(.Bug) }
+        let Some(chunk) = mem.replace(Once(Chunk), slot, Once(Chunk).init()).into_inner() else {
+            return Err(job.ctx.bug("codegen: a job left no code"))
+        }
+        let Chunk { items, stopped_in: _ } = chunk
+        append(&mut window.made, items)?
+    }
+    Ok()
+}
+
+fn append(into: &mut List(?Made), items: List(?Made)) Stop!void {
+    var list = items
+    var failed = false
+    let rest = for item in list.drain() {
+        if into.try_push(item) is Err((_, lost)) {
+            if lost is Some(made) { made.deinit() }
+            failed = true
+        }
+    }
+    rest.free_empty()
+    if failed { return Err(.OutOfMemory) }
+    Ok()
+}
+
+fn compile_chunk(ctx: &Ctx, work: &Work, from: usize, to: usize, chunk: &mut Chunk) Stop!void {
+    let machine = X86.init(Features.empty())
+    for at in from..to {
+        let Some(function) = work.functions.get(at) else {
+            return Err(ctx.bug("codegen: a window past the functions"))
+        }
+        let Some(slot) = work.decided.get(at) else {
+            return Err(ctx.bug("codegen: a function without its analyses"))
+        }
+        var made: ?Made = None
+        if slot is Some(decided) {
+            chunk.stopped_in = Some(function.name)
+            made = Some(compile_one(ctx, work, &machine, *function, decided)?)
+            chunk.stopped_in = None
+        }
+        if chunk.items.try_push(made) is Err((_, lost)) {
+            if lost is Some(dropped) { dropped.deinit() }
+            return Err(.OutOfMemory)
+        }
+    }
+    Ok()
+}
+
+// `function` as machine code, from the decisions of its analyses: the obligations the range
+// analysis proves have no trap site, and the linearity analysis decided every deferred group.
+fn compile_one(
+    ctx: &Ctx,
+    work: &Work,
+    machine: &X86,
+    function: &Function,
+    decided: &Analyzed,
+) Stop!Made {
+    let (lowered, rows, data) =
+        lower(ctx, work.env, function, &decided.proofs, &decided.defers)?.into_parts()
+    var lir = lowered
+    defer rows.deinit()
+    errdefer data.deinit()
+    errdefer lir.deinit()
+    let messages = message_texts(ctx, work.positions, &mut lir, rows.as_slice())?
+    errdefer messages.deinit()
+    defer var label = List(u8).init(ctx.alloc())
+    path_of(work.host, function, &mut label)?
+    let code = machine_code(work.reuse, ctx, work.host, machine, &lir, label.as_slice())?
+    Ok(Made { lir, code, data, messages })
+}
