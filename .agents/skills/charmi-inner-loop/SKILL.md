@@ -14,6 +14,8 @@ once before you start:
 
 - For the compiler it is `./x build` and then the smallest thing that shows the behaviour: `./x try` on a five-line program, one
   corpus case (`./x corpus -k NAME`) or the tests of one file.  About a minute together.
+- `./x loop -k CASE FILE...` is that whole turn: it builds when a source is newer, runs the cases and the tests named, stops at the
+  first failure and prints the time of each step.
 - A step is small enough when a failure can have one cause.  A refactor and a change of behaviour are two steps.
 - Commit each time the tree works.
 - When a loop takes much longer than a minute, make it shorter before going on: a smaller program, one test instead of a

@@ -20,6 +20,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 
 from xcli.build import llvm_lld_words, unittest_arguments
 from xcli import compiler_affected, compiler_gate, compiler_land, compiler_reasons, compiler_smoke, stage0
@@ -42,6 +43,7 @@ USAGE = ("usage: ./x check [FILE...] | build [--optimized] | test [--no-run] [--
          "lint | fmt [--write] | gate [--push] | selfhost [--backend native|llvm] | selfbuild | smoke | "
          "land BOOKMARK... [--dry-run] [--workspace DIR]")
 OPTIMIZED = "--optimized"
+LOOP_USAGE = "usage: ./x loop [-k CASE]... [FILE|DIR|UNITTEST...]"
 UNBUILT = "x: build/bin/charmi could not be built (run `./x build`)"
 
 ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
@@ -527,7 +529,41 @@ def cmd_corpus(argv: list[str]) -> int:
     return 0 if counts[FAIL] == 0 else 1
 
 
-HANDLERS = {"check": cmd_check, "build": cmd_build, "test": cmd_test, "corpus": cmd_corpus, "lint": cmd_lint, "fmt": cmd_fmt,
+def loop_steps(argv: list[str]) -> list[tuple[str, object]]:
+    """What `./x loop` runs after the build: the corpus cases of the `-k` words together, then the tests of each file or
+    directory (and tests/unit module) named."""
+    cases, targets, rest = [], [], list(argv)
+    while rest:
+        word = rest.pop(0)
+        if word == "-k" and rest:
+            cases += ["-k", rest.pop(0)]
+        elif word.startswith("-"):
+            sys.exit(f"x loop: unknown option {word}\n{LOOP_USAGE}")
+        else:
+            targets.append(word)
+    steps: list[tuple[str, object]] = [("corpus", lambda: cmd_corpus(cases))] if cases else []
+    return steps + [(f"test {t}", lambda t=t: cmd_test([t])) for t in targets]
+
+
+def cmd_loop(argv: list[str]) -> int:
+    """One turn of the inner loop: the compiler made current, then the named cases and tests, stopping at the first
+    step that fails; the last line gives the time of each step."""
+    steps = loop_steps(argv)
+    if not steps:
+        print(LOOP_USAGE, file=sys.stderr)
+        return 2
+    times, status = [], 0
+    for name, step in [("build", lambda: 0 if current_binary() else 1), *steps]:
+        began = time.monotonic()
+        status = step()
+        times.append(f"{name} {time.monotonic() - began:.0f} s")
+        if status:
+            break
+    print(f"x loop: {'FAILED' if status else 'ok'} ({', '.join(times)})")
+    return status
+
+
+HANDLERS = {"loop": cmd_loop, "check": cmd_check, "build": cmd_build, "test": cmd_test, "corpus": cmd_corpus, "lint": cmd_lint, "fmt": cmd_fmt,
             "gate": compiler_gate.cmd_gate, "selfhost": compiler_gate.cmd_selfhost,
             "selfbuild": compiler_gate.cmd_selfbuild, "smoke": compiler_smoke.cmd_smoke,
             "land": lambda argv: compiler_land.main(argv, ROOT)}

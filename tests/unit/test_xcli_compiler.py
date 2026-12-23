@@ -42,6 +42,28 @@ def build_with(output: str, returncode: int) -> tuple[int, str, str]:
     return status, out, err
 
 
+class LoopTest(unittest.TestCase):
+    def loop(self, argv, built=True, corpus=0, test=0):
+        calls, out = [], io.StringIO()
+        with mock.patch.object(xcompiler, "current_binary", side_effect=lambda: calls.append("build") or built), \
+                mock.patch.object(xcompiler, "cmd_corpus", side_effect=lambda a: calls.append(a) or corpus), \
+                mock.patch.object(xcompiler, "cmd_test", side_effect=lambda a: calls.append(a) or test), \
+                contextlib.redirect_stdout(out):
+            status = xcompiler.cmd_loop(argv)
+        return status, calls, out.getvalue()
+
+    def test_it_builds_then_runs_the_cases_together_and_each_target(self):
+        status, calls, out = self.loop(["-k", "run/a", "std/str.charmi", "-k", "run/b"])
+        self.assertEqual((status, calls), (0, ["build", ["-k", "run/a", "-k", "run/b"], ["std/str.charmi"]]))
+        self.assertRegex(out, r"x loop: ok \(build \d+ s, corpus \d+ s, test std/str.charmi \d+ s\)")
+
+    def test_it_stops_at_the_first_failure(self):
+        self.assertEqual(self.loop(["-k", "a", "t"], built=False)[:2], (1, ["build"]))
+        status, calls, out = self.loop(["-k", "a", "t"], corpus=1)
+        self.assertEqual((status, calls), (1, ["build", ["-k", "a"]]))
+        self.assertIn("x loop: FAILED", out)
+
+
 class OptimizedBuildTest(unittest.TestCase):
     def test_optimized_is_llvm_at_o2_and_the_default_is_native(self):
         calls = []
