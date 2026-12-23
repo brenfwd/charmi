@@ -9,11 +9,25 @@ description: >-
 
 # The inner loop
 
+**One small change, checked, then the next.**  Know the command that shows whether your next edit works, and time it
+once before you start:
+
+- For the compiler it is `./x build` and then the smallest thing that shows the behaviour: `./x try` on a five-line program, one
+  corpus case (`./x corpus -k NAME`) or the tests of one file.  About a minute together.
+- A step is small enough when a failure can have one cause.  A refactor and a change of behaviour are two steps.
+- Commit each time the tree works.
+- When a loop takes much longer than a minute, make it shorter before going on: a smaller program, one test instead of a
+  directory, a saved input instead of the whole run.  If that fails, say so with the number.
+- What runs the whole program (`./x check`, `./x test --affected`, the full corpus) belongs to the end of a finished piece, on
+  `./x build --optimized`: slower to build, over four times faster to run.
+- **Test the callers you changed, not only the module you wrote**: `./x test --affected --dry-run` lists them.
+
 | Step | Command | Time | Notes |
 |---|---|---|---|
 | Check one file | `./x check FILE.charmi [...]` | seconds | `charmi check FILE` by `build/bin/charmi` (rebuilt first when `compiler/src` is newer) |
-| Check the compiler | `./x check` | minutes | the whole package's test build by `build/bin/charmi`, run nothing; once per batch of edits, and before committing |
-| Build the compiler | `./x build` | minutes | stage 0 (the pinned prebuilt `charmi`) builds `compiler/` into `build/bin/charmi`; only when you must run it |
+| Build the compiler | `./x build` | 30-60 s | stage 0 (the pinned prebuilt `charmi`) builds `compiler/` into `build/bin/charmi`: the step of the loop after each edit of the compiler |
+| Check the compiler with itself | `./x check` | under 3 min; 6-12 without `./x build --optimized` first | the whole package's test build by `build/bin/charmi`, run nothing; once per finished piece |
+| Some corpus cases | `./x corpus -k NAME [-k NAME]` | seconds | the whole corpus is 2-3 min, at the end of a piece |
 | Run tests | `./x test [DIR\|FILE\|UNITTEST...]`, `./x test --affected [REV]`, `./x corpus [-k PAT]` | varies | `charmi test` by `build/bin/charmi`, uncached: the whole package, a compiler source dir (`sema`), any `.charmi` file or directory, or a `tests/unit` module (`tests.unit.test_x`); `corpus` runs the run/reject cases with `build/bin/charmi` |
 | One file's `test` blocks | `./x test std.NAME` or `std/NAME.charmi`; `./x test compiler/src/DIR/NAME.charmi`; `./x test pkg/web/src/oidc.charmi`, `pkg.web.oidc`, `pkg/web` | seconds to a minute | |
 | Try a small program | `./x try [run\|check\|test] <<'EOF' ... EOF` (or FILE) | seconds | 60 s limit, capped output; flags after `--` |
@@ -80,16 +94,16 @@ the same.
 
 ## Rules
 
-- **Batch.**  All the edits for one idea, then one check; chain dependent steps:
-  `./x check && ./x build && ./x test tests.unit.test_x`.
+- **Chain dependent steps with `&&`** (`./x build && ./x corpus -k NAME`), never `;`, and never a pipe that hides the exit status: a
+  commit must not follow a failed check.  Checks that do not depend on each other run side by side.
 - **Long jobs** (over about 90 s) run as `./x q -t SECS ...` in the background (your harness's background mode);
   do other work, then `./x q --last` when it has finished.  To be woken by something you did not start, `./x wait
   FILE -k REGEX` (or `--pid PID`), also in the background (exit 124 means "timed out", not a result).  Never wrap
   it in an outer `timeout` shorter than `-t`.  Exit 124 from a test is a hang, not slowness; exit 137 is a kill by
   the memory cap: report both as findings.
-- **Before pushing a compiler change:** `./x check`, `./x lint`, `./x fmt`, `./x test --affected`; `./x gate` is the full run.
+- **Before pushing a compiler change** (once, on `./x build --optimized`): `./x check`, `./x lint`, `./x fmt`, `./x test --affected`; `./x gate` is the full run.
 - **Work on std or examples only** needs no compiler build: `./x test` runs under stage 0.
-- **Tests you add:** no wall-clock assertions, no `sleep` to synchronize, small inputs (100, 1,000).
+- **Tests you add:** name the mistake the test catches, and see it fail for that reason before the fix; no wall-clock assertions, no `sleep` to synchronize, small inputs (100, 1,000).
 
 ## Where a test goes
 
