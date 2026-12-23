@@ -7,8 +7,8 @@
 // `MODULE<tab>NAME` line per test).  Test N is run as `exe N` under `timeout`, with stdout, stderr
 // and descriptor 3 (the verdict record, specification 10.3.2 rule 5) redirected to files by the
 // shell that starts it; the first line of the verdict file is the verdict.  A test with no record
-// failed: the process ended by a trap or a signal, or timed out.  The tests run one after the
-// other, in table order, and the output is in that order.
+// failed: the process ended by a trap or a signal, or timed out.  As many tests run at once as the
+// machine has processors (`--jobs`); the output is in table order whichever ends first.
 
 import backend.lir.lower.push_decimal
 import driver.build.build.TABLE_SUFFIX
@@ -22,12 +22,15 @@ import std.process
 import std.process.Command
 import std.process.ExitStatus
 import std.testing
+import std.thread
 
 /// Where the executable, its table and the verdict files are made.
 const DIR_PREFIX: []u8 = "/tmp/charmi-test-"
 /// The shell that runs a test with stdout, stderr and descriptor 3 on files: `$0` is the
 /// executable, `$1` the table index, `$2` verdict, `$3` stdout, `$4` stderr.
 const SHELL_SCRIPT: []u8 = "exec timeout 120 \"$0\" \"$1\" 1>\"$3\" 2>\"$4\" 3>\"$2\""
+/// How many tests a wave holds for each of the tests that run at once.
+const TESTS_PER_JOB: usize = 8
 /// The status of a test run that could not be set up.
 const SETUP_FAILED: u8 = 101
 
@@ -54,10 +57,24 @@ const SkippedTest = struct {
     reason: []u8,
 }
 
-const RunOutcome = struct {
-    verdict: []u8,
-    stdout: []u8,
-    stderr: []u8,
+/// How the process of one test ended and what it wrote.
+const Ended = linear struct {
+    record: List(u8),
+    stdout: List(u8),
+    stderr: List(u8),
+    /// `None` when the process did not start.
+    status: ?ExitStatus,
+
+    /// A list of these may be dropped as a whole (`List.deinit`).
+    pub const DISPOSABLE = true
+
+    /// Frees what the test wrote.
+    pub fn deinit(self: Ended) void {
+        let Ended { record, stdout, stderr, status: _ } = self
+        record.deinit()
+        stdout.deinit()
+        stderr.deinit()
+    }
 }
 
 /// Builds the tests of `task.file` (a file or a directory), runs them and prints one line each and
@@ -78,7 +95,9 @@ pub fn run_tests(env: &Env, task: &Task) u8 {
 fn build_and_run(env: &Env, task: &Task, dir: []u8, alloc: Allocator) u8 {
     var exe = List(u8).init(alloc)
     defer exe.deinit()
-    if exe.extend_from_slice(dir).is_err() or exe.extend_from_slice("/tests").is_err() {
+    if task.output is Some(output) {
+        if exe.extend_from_slice(output).is_err() { return SETUP_FAILED }
+    } else if exe.extend_from_slice(dir).is_err() or exe.extend_from_slice("/tests").is_err() {
         return SETUP_FAILED
     }
     let built = task.as_test_build(exe.as_slice())
@@ -93,7 +112,6 @@ fn build_and_run(env: &Env, task: &Task, dir: []u8, alloc: Allocator) u8 {
     run_table(env, task, exe.as_slice(), table.as_slice(), dir, alloc)
 }
 
-// Runs the tests the lines of `table` name.
 // True when a test's table line (`MODULE<tab>NAME`) holds one of `filters` (every test without any).
 fn selected(filters: [][]u8, line: []u8) bool {
     if filters.len == 0 { return true }
@@ -101,6 +119,12 @@ fn selected(filters: [][]u8, line: []u8) bool {
         if mem.index_of_slice(u8, line, filter) is Some(_) { return true }
     }
     false
+}
+
+// A test to run: its place in the table and its line there.
+const Row = struct {
+    index: usize,
+    line: []u8,
 }
 
 fn run_table(env: &Env, task: &Task, exe: []u8, table: []u8, dir: []u8, alloc: Allocator) u8 {
@@ -115,23 +139,46 @@ fn run_table(env: &Env, task: &Task, exe: []u8, table: []u8, dir: []u8, alloc: A
     defer failures.deinit()
     var skips = List(SkippedTest).init(a)
     defer skips.deinit()
-    var index: usize = 0
+    var rows = List(Row).init(alloc)
+    defer rows.deinit()
+    var total: usize = 0
     var rest = table
     while rest.len > 0 {
         let end = mem.index_of(u8, rest, b'\n') ?? rest.len
         let line = rest.slice(0, end) ?? break
         rest = rest.slice(end + 1, rest.len) ?? ""
         if selected(task.filters, line) {
-            run_one(env, exe, index, line, dir, a, alloc, &mut counts, &mut failures, &mut skips)
+            if rows.push(Row { index: total, line }).is_err() { return SETUP_FAILED }
         } else {
             counts.filtered += 1
         }
-        index += 1
+        total += 1
     }
-    if index == 0 { env.println("no tests found") }
+    let jobs = task.test_jobs ?? thread.available_parallelism()
+    let pool = thread.Pool.init_threads(alloc, jobs)
+    defer pool.deinit()
+    // A wave at a time, so that the verdicts appear, in table order, while later tests still run.
+    let wave_len = jobs.max(1) * TESTS_PER_JOB
+    var start: usize = 0
+    while start < rows.len() {
+        let end = (start + wave_len).min(rows.len())
+        let wave = rows.as_slice().slice(start, end) ?? break
+        start = end
+        let ran = pool.map(Row, wave, fn |env, exe, dir| (row) Ended {
+            run_one(env, exe, row.index, dir)
+        })
+        let Ok(made) = ran else { return SETUP_FAILED }
+        let ended = made
+        for (at, one) in ended.as_slice().enumerate() {
+            let row = wave.get(at) ?? break
+            take_verdict(env, row.line, one, a, &mut counts, &mut failures, &mut skips)
+        }
+        ended.deinit()
+    }
+    if total == 0 { env.println("no tests found") }
     print_skips(env, skips.as_slice())
     print_failures(env, failures.as_slice())
-    print_summary(env, index, &counts)
+    print_summary(env, total, &counts)
     if counts.failed == 0 { 0 } else { 1 }
 }
 
@@ -213,21 +260,20 @@ fn format_leak(a: Allocator, rest: []u8) ?[]u8 {
     Some(out.leak())
 }
 
-// Runs test `index` (the table line `line`) and prints its verdict.
-fn run_one(
+// Prints the verdict of the test of table line `line` and counts it; what the summary shows of it is
+// copied to `a`.
+fn take_verdict(
     env: &Env,
-    exe: []u8,
-    index: usize,
     line: []u8,
-    dir: []u8,
+    one: &Ended,
     a: Allocator,
-    alloc: Allocator,
     counts: &mut Counts,
     failures: &mut List(FailedTest),
     skips: &mut List(SkippedTest),
 ) void {
-    let outcome = verdict_of(env, exe, index, dir, a, alloc)
-    let text = outcome.verdict
+    let record = one.record.as_slice()
+    let first = record.slice(0, mem.index_of(u8, record, b'\n') ?? record.len) ?? ""
+    let text = if first.len > 0 { dupe(a, first) } else { no_record(a, one.status) }
     let place = mem.index_of(u8, line, b'\t') ?? line.len
     let module = display_module(line.slice(0, place) ?? line)
     let name = line.slice(place + 1, line.len) ?? ""
@@ -246,62 +292,55 @@ fn run_one(
             module: dupe(a, module),
             name: dupe(a, name),
             reason: fail_reason(a, text),
-            stdout: outcome.stdout,
-            stderr: outcome.stderr,
+            stdout: dupe(a, one.stdout.as_slice()),
+            stderr: dupe(a, one.stderr.as_slice()),
         })
     }
 }
 
-// The first line of the verdict file of test `index`, plus captured stdout/stderr.
-fn verdict_of(
-    env: &Env,
-    exe: []u8,
-    index: usize,
-    dir: []u8,
-    a: Allocator,
-    alloc: Allocator,
-) RunOutcome {
+// Runs test `index` in a process of its own, on files named after it, which are gone afterwards.
+fn run_one(env: &Env, exe: []u8, index: usize, dir: []u8) Ended {
+    let alloc = env.allocator()
     var number = List(u8).init(alloc)
     defer number.deinit()
     _ = push_decimal(&mut number, index as u64)
-    let vpath = join_file(alloc, dir, "/verdict")
-    defer vpath.deinit()
-    let out_path = join_file(alloc, dir, "/stdout")
-    defer out_path.deinit()
-    let err_path = join_file(alloc, dir, "/stderr")
-    defer err_path.deinit()
+    let stem = join_file(alloc, dir, "/")
+    defer stem.deinit()
+    let own = join_file(alloc, stem.as_slice(), number.as_slice())
+    defer own.deinit()
+    let record = join_file(alloc, own.as_slice(), ".verdict")
+    defer record.deinit()
+    let stdout = join_file(alloc, own.as_slice(), ".stdout")
+    defer stdout.deinit()
+    let stderr = join_file(alloc, own.as_slice(), ".stderr")
+    defer stderr.deinit()
     let words = [
         "/bin/sh",
         "-c",
         SHELL_SCRIPT,
         exe,
         number.as_slice(),
-        vpath.as_slice(),
-        out_path.as_slice(),
-        err_path.as_slice(),
+        record.as_slice(),
+        stdout.as_slice(),
+        stderr.as_slice(),
     ]
-    let ended = env.spawner().status(alloc, &Command.init(&words))
-    let verdict = read_verdict(env, a, vpath.as_slice(), ended)
-    let stdout = read_stream(env, a, out_path.as_slice())
-    let stderr = read_stream(env, a, err_path.as_slice())
-    RunOutcome { verdict, stdout, stderr }
+    let status = env.spawner().status(alloc, &Command.init(&words)).ok()
+    Ended {
+        record: take_file(env, record.as_slice()),
+        stdout: take_file(env, stdout.as_slice()),
+        stderr: take_file(env, stderr.as_slice()),
+        status
+    }
 }
 
-fn read_verdict(env: &Env, a: Allocator, path: []u8, ended: IoError!ExitStatus) []u8 {
-    if env.fs().read_file(a, path) is Ok(bytes) {
-        let s = bytes.leak()
-        let end = mem.index_of(u8, s, b'\n') ?? s.len
-        let first = s.slice(0, end) ?? ""
-        if first.len > 0 { return first }
+// The bytes of the file, which is removed; none when there is no such file.
+fn take_file(env: &Env, path: []u8) List(u8) {
+    let bytes = match env.fs().read_file(env.allocator(), path) {
+        Ok(read) => read,
+        Err(_) => List(u8).init(env.allocator()),
     }
-    no_record(a, ended)
-}
-
-fn read_stream(env: &Env, a: Allocator, path: []u8) []u8 {
-    match env.fs().read_file(a, path) {
-        Ok(bytes) => bytes.leak(),
-        Err(_) => "",
-    }
+    _ = env.fs().remove_file(path)
+    bytes
 }
 
 fn join_file(alloc: Allocator, dir: []u8, suffix: []u8) List(u8) {
@@ -326,17 +365,17 @@ const SIG_SEGV: i32 = 11
 const SIG_TERM: i32 = 15
 
 // What a test that wrote no record says: how its process ended.
-fn no_record(a: Allocator, ended: IoError!ExitStatus) []u8 {
-    match ended {
-        Ok(ExitStatus.Exited(EXIT_TIMEOUT)) => "no verdict: timed out",
-        Ok(ExitStatus.Exited(code)) => {
+fn no_record(a: Allocator, status: ?ExitStatus) []u8 {
+    match status {
+        Some(ExitStatus.Exited(EXIT_TIMEOUT)) => "no verdict: timed out",
+        Some(ExitStatus.Exited(code)) => {
             var out = List(u8).init(a)
             _ = out.extend_from_slice("exited with status ")
             if code >= 0 { _ = push_decimal(&mut out, code as u64) }
             _ = out.extend_from_slice(" before reporting a verdict")
             out.leak()
         },
-        Ok(ExitStatus.Signaled(sig)) => {
+        Some(ExitStatus.Signaled(sig)) => {
             var out = List(u8).init(a)
             _ = out.extend_from_slice("killed by signal ")
             if sig >= 0 { _ = push_decimal(&mut out, sig as u64) }
@@ -347,7 +386,7 @@ fn no_record(a: Allocator, ended: IoError!ExitStatus) []u8 {
             }
             out.leak()
         },
-        Err(_) => "no verdict: the process did not start",
+        None => "no verdict: the process did not start",
     }
 }
 
@@ -368,7 +407,7 @@ fn remove_dir(env: &Env, dir: []u8, alloc: Allocator) void {
     let fs = env.fs()
     var path = List(u8).init(alloc)
     defer path.deinit()
-    for name in ["/tests", "/tests.tests", "/verdict", "/stdout", "/stderr"] {
+    for name in ["/tests", "/tests.tests"] {
         path.clear()
         if path.extend_from_slice(dir).is_err() or path.extend_from_slice(name).is_err() { return }
         _ = fs.remove_file(path.as_slice())
@@ -390,12 +429,12 @@ test "display_module and verdict helpers format names and reasons" (alloc: Alloc
     testing.expect_eq(
         []u8,
         "exited with status 0 before reporting a verdict",
-        no_record(a, Ok(ExitStatus.Exited(0))),
+        no_record(a, Some(ExitStatus.Exited(0))),
     )?
     testing.expect_eq(
         []u8,
         "killed by signal 11 (SIGSEGV)",
-        no_record(a, Ok(ExitStatus.Signaled(11))),
+        no_record(a, Some(ExitStatus.Signaled(11))),
     )?
 }
 

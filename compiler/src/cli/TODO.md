@@ -66,6 +66,7 @@ generated from the same structs.
 - `--c-malloc`: `scudo` or `charmi`; `charmi` is refused as not available yet (`std.heap.cexport` is not added).
 - `--emit-obj`: `build` writes the object file to the path and stops before the link.
 - `--filter`: `test` runs only the tests whose module or name holds the text (repeatable); `check` and `test` take several files, each run on its own.
+- `-j`, `--jobs`: `test` runs at most this many tests at once (one per processor by default); the output is in table order.
 - `--no-run`: `test` builds the test executable (every module checked and linked) and runs none of its tests; `./x check` is the whole package's.
 - `--stdio`, `--log-file`: `lsp` talks over standard input and output; `--log-file PATH` records each message.
 - `--output`, `-o`: the output of build and test (the executable), doc (the site's directory) and bindgen (the module).

@@ -1012,6 +1012,9 @@ the version.
   writes nothing, prints a diff and exits 1 if a file would change; `--list` lists the rules; `--rule` and `--examples`
   are the plugin tools above.  A file with `// fmt: ignore-file` as its first or last line is skipped.  Exit status:
   0 formatted, 1 unformatted (`--check`) or a syntax error or a `forbid` finding, 2 usage, I/O or internal errors.
+- **`charmi test [FILE|DIR...] [-j N] [--filter TEXT]... [--no-run] [-o OUT]`** builds one executable from the tests and runs
+  each test in a process of its own, one per processor at once (`-j N`: at most N).  The verdicts print in the order of
+  the source, whichever test ends first.  `-o OUT` keeps the executable.
 - **`charmi watch [CMD [ARGS...]]`** runs `charmi CMD ARGS` (`check` by default: `charmi watch test --filter
   parse`, `charmi watch run -- --port 8080`) again each time a file below the current directory changes, but not
   `target/`, hidden files and directories (`.git/`) or editors' backups (`*~`, `*.swp`); a burst of saves is one
