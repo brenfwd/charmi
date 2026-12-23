@@ -162,6 +162,14 @@ class CheckFileTest(unittest.TestCase):
         _, commands, _, _ = check_with("", 0, ["a.charmi", "b.charmi"])
         self.assertEqual(commands, [[xcompiler.BINARY, "check", os.path.abspath(f)] for f in ("a.charmi", "b.charmi")])
 
+    def test_a_file_of_the_compiler_is_checked_by_stage_0_without_a_build(self):
+        own = os.path.join(xcompiler.PACKAGE, "src", "main.charmi")
+        with mock.patch.object(xcompiler.stage0, "find", return_value=STAGE0), \
+                mock.patch.object(xcompiler, "build_binary") as build:
+            _, commands, _, _ = check_with("", 0, [own])
+        self.assertEqual(commands, [[STAGE0.path, "check", own]])
+        build.assert_not_called()
+
     def test_an_error_line_fails_even_with_exit_zero(self):
         status, _, out, err = check_with(BORROW_ERROR, 0, ["a.charmi"])
         self.assertEqual(status, 1)

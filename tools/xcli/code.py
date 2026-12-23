@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 
+from xcli import stage0
 from xcli.charmi_lang import CHARMI_DECL
 from xcli.common import ROOT, Entry, entries_of, git, pick_compiler, read_lines, resolve
 from xcore import text as xtext
@@ -25,10 +26,10 @@ def top_level() -> str:
     return git("rev-parse", "--show-toplevel") or ROOT
 
 
-def run_code(args: list[str], top: str | None = None) -> int:
-    """`charmi code ARGS` with the repository's compiler; its output goes straight through."""
+def run_code(args: list[str], top: str | None = None, compiler: str | None = None) -> int:
+    """`charmi code ARGS` with `compiler`, else the repository's; its output goes straight through."""
     top = top or top_level()
-    compiler, stale = pick_compiler(top)
+    compiler, stale = (compiler, False) if compiler else pick_compiler(top)
     if not compiler:
         print("no compiler built (./x build)")
         return NOT_CHECKED
@@ -47,9 +48,12 @@ def run_code(args: list[str], top: str | None = None) -> int:
 
 
 def check_files(files: list[str]) -> int:
-    """`./x check FILE.charmi...`: `charmi code diag`.  Exit 0 clean, 1 diagnostics, 3 not checked."""
+    """`./x check FILE.charmi...`: `charmi code diag`, by stage 0 when every file is the compiler's own (stage 0 builds
+    it, and is optimized).  Exit 0 clean, 1 diagnostics, 3 not checked."""
     top = top_level()
-    code = run_code(["diag", *[os.path.relpath(os.path.abspath(resolve(f)), top) for f in files]], top)
+    paths = [os.path.relpath(os.path.abspath(resolve(f)), top) for f in files]
+    own = top == ROOT and all(path.startswith("compiler" + os.sep) for path in paths)
+    code = run_code(["diag", *paths], top, stage0.find().path if own else None)
     return NOT_CHECKED if code == NO_ANSWER else code
 
 
