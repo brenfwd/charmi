@@ -90,6 +90,8 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   exits).  For something you did not start (a log line, a process): `./x wait FILE -k REGEX | --pid PID`, also in
   the background, or your harness's monitor; never a hand-written `until ...; do sleep N; done`.  End when the
   work is pushed, done or blocked on someone else, not after every small step.
+- **Fast loop.**  One small change, checked in about a minute, then the next; commit each time the tree works.  The whole-program
+  checks run once per finished piece, not after each edit (skill `charmi-inner-loop`).
 - **Done means committed and pushed** on a branch, after the cheap checks: `./x preflight`, `./x regen` when the
   spec's examples changed, your own tests (`./x test <your tests>`) and, for a compiler change, `./x check` and `./x lint`.
   A maintainer lands it: contributors open a pull request against `main`.
