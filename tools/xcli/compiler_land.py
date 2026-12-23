@@ -43,7 +43,7 @@ BESIDE = (
     ("fmt", ["./x", "fmt"]),
     ("preflight", ["./x", "preflight"]),
     # Every module of tests/unit: the tools, the docs against the tree, and the end-to-end tests of the built binary.
-    ("unit", ["uv", "run", "python", "-m", "unittest", "discover", "-s", "tests/unit"]),
+    ("unit", ["uv", "run", "python", "tests/run_unit.py"]),
     # stage 1 of the self-host: the merged charmi builds charmi, uncached, with no diagnostic (compiler_gate)
     ("selfbuild", ["./x", "selfbuild"]),
 )

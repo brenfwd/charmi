@@ -16,7 +16,7 @@ from xcli import __main__ as xmain  # noqa: E402
 from xcli import coord  # noqa: E402
 from xcli import registry  # noqa: E402
 
-NEEDS_SLICE = {"check", "build", "test", "corpus", "fmt", "gate", "selfhost", "selfbuild", "smoke", "land", "preflight", "regen", "run",
+NEEDS_SLICE = {"loop", "check", "build", "test", "corpus", "fmt", "gate", "selfhost", "selfbuild", "smoke", "land", "preflight", "regen", "run",
                "bootstrap", "sig", "hover", "def", "py", "tla"}
 
 

@@ -29,6 +29,9 @@ class Command:
 
 
 COMMANDS = (
+    Command("loop", "loop [-k CASE]... [FILE|DIR|UNITTEST...]",
+            "One turn of the inner loop: build when a source is newer, then the corpus cases (-k) and tests named;\n"
+            "stops at the first failure and prints the time of each step", INNER, "compiler", needs_slice=True),
     Command("check", "check [FILE.charmi...]",
             "`charmi check` of each FILE by build/bin/charmi; no FILE: the whole package's test build, run nothing", INNER,
             "compiler", needs_slice=True),
