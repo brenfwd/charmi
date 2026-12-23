@@ -3,7 +3,7 @@
 // Exports, each imported by name (`import analysis.borrow.shapes.Shapes`): `Shapes`, `Part`, `parts`, `fits`,
 // `Mark`, `holds_mark`, `counted_fits_own`, `owns_without_borrows`, `holes_match_own`,
 // `writable_behind`, `storable_behind`, `reaches_inline`, `fits_own`, `fits_shared`, `Room`,
-// `room_in`.
+// `room_in`, `refers_to`, `shows`, `holds_raw_bytes`.
 //
 // A type is seen as its parts (`parts`): what it holds by value, what its references, slices and
 // views point at, and its raw pointers.  A standard-library type marked `OWNS_POINTEE` (7.4)
@@ -283,6 +283,8 @@ pub fn owns_without_borrows(ctx: &Ctx, types: &Types, alloc: Allocator, ty: Type
 pub const Room = enum {
     /// No borrow: it has no reference, and a raw pointer to a known type carries none (7.1).
     Nothing,
+    /// Only what an `Allocator` in it views.
+    Allocator,
     /// A borrow, behind a reference or slice of a known type.
     Pointer,
     /// Any borrow: behind a view, or a pointer to a type nothing is known of.
@@ -293,9 +295,58 @@ pub const Room = enum {
 pub fn room_in(ctx: &Ctx, types: &Types, alloc: Allocator, holder: TypeId) Stop!Room {
     defer var holes = Reached.init(alloc)
     defer var ifaces = List(TypeId).init(alloc)
-    holder_holes(ctx, types, alloc, holder, &mut holes, &mut ifaces)?
-    if holes.any or not ifaces.is_empty() { return Ok(.View) }
-    Ok(if holes.types.is_empty() { .Nothing } else { .Pointer })
+    holder_holes(ctx, types, alloc, holder, &[], &mut holes, &mut ifaces)?
+    if holes.any { return Ok(.View) }
+    if ifaces.is_empty() { return Ok(if holes.types.is_empty() { .Nothing } else { .Pointer }) }
+    let only_allocators = holes.types.is_empty() and
+        ifaces.len() == 1 and
+        views_allocator(ctx, types, ifaces.as_slice())?
+    Ok(if only_allocators { .Allocator } else { .View })
+}
+
+/// True when the type `holder` shows that its values refer to a whole `target`.
+pub fn refers_to(
+    ctx: &Ctx,
+    types: &Types,
+    alloc: Allocator,
+    holder: TypeId,
+    target: TypeId,
+) Stop!bool {
+    defer var holes = Reached.init(alloc)
+    defer var ifaces = List(TypeId).init(alloc)
+    holder_holes(ctx, types, alloc, holder, &[], &mut holes, &mut ifaces)?
+    Ok(holes.types.contains(&target))
+}
+
+/// True when the type `holder` of a call's result shows that it may view `target`: by a reference to a
+/// part of it, or by an `Allocator`, which may be made from anything.  A handle that keeps an address
+/// (a fiber's `JoinHandle`) shows nothing, nor do its parts of the types `given`, which are arguments
+/// of the call (the closure a `Task` hands back).
+pub fn shows(
+    ctx: &Ctx,
+    types: &Types,
+    alloc: Allocator,
+    holder: TypeId,
+    given: []TypeId,
+    target: TypeId,
+) Stop!bool {
+    defer var holes = Reached.init(alloc)
+    defer var ifaces = List(TypeId).init(alloc)
+    holder_holes(ctx, types, alloc, holder, given, &mut holes, &mut ifaces)?
+    if views_allocator(ctx, types, ifaces.as_slice())? { return Ok(true) }
+    defer var own = Reached.init(alloc)
+    own_in_holes(ctx, types, alloc, target, &holes, &mut own)
+}
+
+// True when one of `ifaces` is what an `Allocator` views.
+fn views_allocator(ctx: &Ctx, types: &Types, ifaces: []TypeId) Stop!bool {
+    let raw_allocator = types.decls.parse_path("std.mem::RawAllocator", ctx.symbols)?
+    for iface in ifaces {
+        if types.key(iface) is .Nominal(nom) and raw_allocator == Some(nom.decl) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
 }
 
 /// The type-based rule of 4.4 for a reference argument's own loans: true when a value of `holder`
@@ -373,9 +424,9 @@ fn part_fits(
     fits_own(E, env, ctx, types, alloc, part, target)
 }
 
-// True when `holder` holds, inline or behind an exclusive reference, a raw pointer to bytes that
-// is not a foreign object's handle: an address that may be of anything.
-fn holds_raw_bytes(ctx: &Ctx, types: &Types, alloc: Allocator, holder: TypeId) Stop!bool {
+/// True when `holder` holds, inline or behind an exclusive reference, a raw pointer to bytes that
+/// is not a foreign object's handle: an address that may be of anything.
+pub fn holds_raw_bytes(ctx: &Ctx, types: &Types, alloc: Allocator, holder: TypeId) Stop!bool {
     defer var holes = Reached.init(alloc)
     holes_of(ctx, types, alloc, holder, &mut holes)?
     Ok(holes.raw_bytes)
@@ -472,7 +523,7 @@ pub fn holes_match_own(
 ) Stop!bool {
     defer var holes = Reached.init(alloc)
     defer var ifaces = List(TypeId).init(alloc)
-    holder_holes(ctx, types, alloc, holder, &mut holes, &mut ifaces)?
+    holder_holes(ctx, types, alloc, holder, &[], &mut holes, &mut ifaces)?
     if holes.any { return Ok(true) }
     if holes.types.is_empty() and ifaces.is_empty() { return Ok(false) }
     defer var own = Reached.init(alloc)
@@ -515,17 +566,26 @@ fn record_hole_part(
     Ok()
 }
 
+fn is_among(ty: TypeId, types: []TypeId) bool {
+    for other in types { if other == ty { return true } }
+    false
+}
+
+// The types references in a value of `holder` refer to, and the interfaces of its views, but for what
+// its parts of the types `skipped` hold.
 fn holder_holes(
     ctx: &Ctx,
     types: &Types,
     alloc: Allocator,
     holder: TypeId,
+    skipped: []TypeId,
     out: &mut Reached,
     ifaces: &mut List(TypeId),
 ) Stop!void {
     defer var walk = Walk.init(alloc)
     _ = walk.push(holder)?
     while walk.next() is Some(at) {
+        if is_among(at, skipped) { continue }
         defer var found = List(Part).init(walk.alloc)
         parts(ctx, types, at, &mut found)?
         for part in found.as_slice() {

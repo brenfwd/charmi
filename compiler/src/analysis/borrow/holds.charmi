@@ -8,19 +8,25 @@
 // escape (4.4 "a parameter whose value is written through a raw pointer ... or turned into one
 // counts as kept and returned").  The set only grows, so replaying a block adds nothing new.
 
+import analysis.borrow.args.ArgSets
 import analysis.borrow.env.BorrowEnv
 import analysis.borrow.fact.Fact
 import analysis.borrow.fact.Holders
+import analysis.borrow.lent.Lent
 import analysis.borrow.loans.LoanId
 import analysis.borrow.loans.Loans
 import analysis.borrow.loans.Places
+import analysis.borrow.shapes.Room
 import analysis.borrow.shapes.Shapes
 import analysis.borrow.shapes.fits_own
 import analysis.borrow.shapes.fits_shared
+import analysis.borrow.shapes.holds_raw_bytes
 import analysis.borrow.shapes.holes_match_own
 import analysis.borrow.shapes.owns_without_borrows
 import analysis.borrow.shapes.reaches_inline
+import analysis.borrow.shapes.refers_to
 import analysis.borrow.shapes.room_in
+import analysis.borrow.shapes.shows
 import analysis.borrow.shapes.storable_behind
 import analysis.borrow.shapes.writable_behind
 import analysis.borrow.summary.ParamFlow
@@ -226,6 +232,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
         pub escaped: BitSet,
         /// Parameter loans that a made-up result borrows (`apply_made_up`).
         pub tied: BitSet,
+        lent: Lent,
         // The type questions this problem asks itself.
         shapes: Shapes,
         /// Per loan: the first instruction that let it escape.
@@ -247,6 +254,8 @@ pub fn Holds(comptime E: BorrowEnv) type {
             errdefer escaped.deinit()
             let tied = BitSet.init(ctx.alloc(), setup.loans.len())?
             errdefer tied.deinit()
+            let lent = Lent.init(ctx.alloc(), setup.loans.len())?
+            errdefer lent.deinit()
             var escape_at = List(?InstId).init(ctx.alloc())
             errdefer escape_at.deinit()
             escape_at.push_n(setup.loans.len(), None)?
@@ -260,6 +269,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 holders,
                 escaped,
                 tied,
+                lent,
                 shapes: Shapes.init(ctx.alloc()),
                 escape_at,
                 at: None,
@@ -277,12 +287,14 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 holders: _,
                 escaped,
                 tied,
+                lent,
                 shapes,
                 escape_at,
                 at: _,
             } = self
             escaped.deinit()
             tied.deinit()
+            lent.deinit()
             shapes.deinit()
             escape_at.deinit()
         }
@@ -734,8 +746,9 @@ pub fn Holds(comptime E: BorrowEnv) type {
             // What the callee keeps of a parameter of this function, this function keeps.
             if flow.kept.own { self.keep_params(fact, args.own(k))? }
             if flow.kept.deep { self.keep_params(fact, args.deep(k))? }
+            if flow.returned.own { self.note_lent(v, k, args.own(k))? }
             if flow.returned.own and flow.tied {
-                self.tie(v, args.own(k), out)?
+                self.tie(v, k, args.own(k), out)?
             } else if flow.returned.own {
                 if v.dst is Some(dst) and self.place_type(dst) is Some(result_ty) {
                     self.extend_result(result_ty, args.own(k), out)?
@@ -993,16 +1006,71 @@ pub fn Holds(comptime E: BorrowEnv) type {
             Ok(false)
         }
 
-        // The result of call `v` is made up from what `loans` borrow (4.4): it holds them whatever its type
-        // points at, unless it is a mere raw pointer (7.1).
-        fn tie(self: &mut Self, v: &Call, loans: []LoanId, out: &mut Loanset) Stop!void {
-            for loan in loans { _ = self.tied.insert(loan.raw() as usize) }
-            if v.dst is Some(dst) and self.place_type(dst) is Some(result_ty) {
-                if room_in(self.ctx, self.types, self.ctx.alloc(), result_ty)? == .Nothing {
-                    return Ok()
-                }
+        // The result of call `v` is made up from what argument `k` borrows, `loans` (4.4): it holds them
+        // whatever its type points at, unless it is a mere raw pointer (7.1), or an `Allocator` read out
+        // through a handle passed by value (`Lent`).
+        fn tie(self: &mut Self, v: &Call, k: usize, loans: []LoanId, out: &mut Loanset) Stop!void {
+            let result = self.result_type(v)
+            let room = if result is Some(ty) {
+                room_in(self.ctx, self.types, self.ctx.alloc(), ty)?
+            } else {
+                Room.View
             }
-            Ok(out.extend_from_slice(loans)?)
+            let by_value = self.value_type(v, k) is Some(_)
+            for loan in loans {
+                _ = self.tied.insert(loan.raw() as usize)
+                if room == .Nothing { continue }
+                if by_value and
+                    room == .Allocator and
+                    self.lent.only_pointed_at(loan) and
+                    result is Some(ty) and
+                    not self.loan_fits_holder(ty, loan)? {
+                    continue
+                }
+                out.push(loan)?
+            }
+            Ok()
+        }
+
+        // Notes how the result of call `v` lends `loans`, those of argument `k`.
+        fn note_lent(self: &mut Self, v: &Call, k: usize, loans: []LoanId) Stop!void {
+            let result = self.result_type(v) ?? return Ok()
+            let alloc = self.ctx.alloc()
+            let value = self.value_type(v, k)
+            defer var others = List(TypeId).init(alloc)
+            for i in 0..v.args.len as usize {
+                if self.value_type(v, i) is Some(ty) { others.push(ty)? }
+            }
+            for loan in loans {
+                let given = if self.loan_target(loan) is Some(target) {
+                    if value is Some(ty) {
+                        if not refers_to(self.ctx, self.types, alloc, ty, target)? { continue }
+                        holds_raw_bytes(self.ctx, self.types, alloc, target)?
+                    } else {
+                        shows(self.ctx, self.types, alloc, result, others.as_slice(), target)?
+                    }
+                } else {
+                    true
+                }
+                self.lent.note(loan, given)
+            }
+            Ok()
+        }
+
+        // The type of what call `v` gives, when it is used.
+        fn result_type(self: &Self, v: &Call) ?TypeId {
+            let dst = v.dst ?? return None
+            self.place_type(dst)
+        }
+
+        // The type of argument `k` of call `v`, when it is no reference, slice or view.
+        fn value_type(self: &Self, v: &Call, k: usize) ?TypeId {
+            let operand = v.args.get(k) ?? return None
+            let ty = self.operand_type(operand) ?? return None
+            match self.types.key(ty) {
+                .Ref(_) | .Slice(_) | .Dyn(_) => None,
+                _ => Some(ty),
+            }
         }
 
         // Appends every loan of an argument a call's result of type `result_ty` can hold: a made-up value
@@ -1013,10 +1081,15 @@ pub fn Holds(comptime E: BorrowEnv) type {
             loans: []LoanId,
             out: &mut Loanset,
         ) Stop!void {
-            let viewed = room_in(self.ctx, self.types, self.ctx.alloc(), result_ty)? == .View
+            let room = room_in(self.ctx, self.types, self.ctx.alloc(), result_ty)?
             for loan in loans {
-                if viewed and self.tied.contains(loan.raw() as usize) or
-                    self.loan_fits_holder(result_ty, loan)? {
+                let tied = self.tied.contains(loan.raw() as usize)
+                let kept = match room {
+                    .View => tied,
+                    .Allocator => tied and not self.lent.only_pointed_at(loan),
+                    .Nothing | .Pointer => false,
+                }
+                if kept or self.loan_fits_holder(result_ty, loan)? {
                     out.push(loan)?
                 }
             }
@@ -1075,7 +1148,8 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 if self.promised(sig, k) { continue }
                 let own = args.own(k)
                 if own.len > 0 {
-                    self.tie(v, own, out)?
+                    self.note_lent(v, k, own)?
+                    self.tie(v, k, own, out)?
                     tied = true
                 }
             }
@@ -1278,7 +1352,10 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 return self.pool_spawn_result(v, args, out)
             }
             if v.dst is Some(dst) and self.place_type(dst) is Some(ty) and ty != VOID {
-                for k in 0..args.count() { out.extend_from_slice(args.both(k))? }
+                for k in 0..args.count() {
+                    self.note_lent(v, k, args.own(k))?
+                    out.extend_from_slice(args.both(k))?
+                }
                 return Ok()
             }
             if spawn.kind == .Thread {
@@ -1399,55 +1476,5 @@ pub fn Holds(comptime E: BorrowEnv) type {
         pub fn fits(self: &Self, holder: TypeId, arg: TypeId) Stop!bool {
             self.env.fits(self.ctx, self.types, holder, arg)
         }
-    }
-}
-
-// Per operand of a call: the loans its value holds, then those deep behind it, in one list.
-const ArgSets = linear struct {
-    all: Loanset,
-    // Per operand: where its own loans start, where its deep loans start; then the end.
-    bounds: List(u32),
-
-    fn init(alloc: Allocator) ArgSets {
-        var bounds = List(u32).init(alloc)
-        _ = bounds.push(0)
-        ArgSets { all: Loanset.init(alloc), bounds }
-    }
-
-    fn deinit(self: ArgSets) void {
-        let ArgSets { all, bounds } = self
-        all.deinit()
-        bounds.deinit()
-    }
-
-    fn push(self: &mut ArgSets, own: []LoanId, deep: []LoanId) Stop!void {
-        self.all.extend_from_slice(own)?
-        self.bounds.push(self.all.len().truncate(u32))?
-        self.all.extend_from_slice(deep)?
-        self.bounds.push(self.all.len().truncate(u32))?
-        Ok()
-    }
-
-    fn count(self: &ArgSets) usize { self.bounds.len() / 2 }
-
-    fn range(self: &ArgSets, first: usize, end: usize) []LoanId {
-        let lo = *(self.bounds.get(first) ?? &0) as usize
-        let hi = *(self.bounds.get(end) ?? &0) as usize
-        self.all.as_slice().slice(lo, hi) ?? &[]
-    }
-
-    // The loans argument `k`'s value holds.
-    fn own(self: &ArgSets, k: usize) []LoanId { self.range(2 * k, 2 * k + 1) }
-
-    // The loans held by the memory argument `k` refers to.
-    fn deep(self: &ArgSets, k: usize) []LoanId { self.range(2 * k + 1, 2 * k + 2) }
-
-    // Both.
-    fn both(self: &ArgSets, k: usize) []LoanId { self.range(2 * k, 2 * k + 2) }
-
-    // The loans of argument `k` selected by a reach's `own`/`deep` flags.
-    fn by_reach(self: &ArgSets, k: usize, want_own: bool, want_deep: bool) []LoanId {
-        if want_own and want_deep { return self.both(k) }
-        if want_own { self.own(k) } else { self.deep(k) }
     }
 }
