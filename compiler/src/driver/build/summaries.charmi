@@ -357,13 +357,29 @@ pub const Sccs = linear struct {
     members: List(usize),
     bounds: List(usize),
     cyclic: List(bool),
+    // The components by depth: those of depth `d` are `ordered[starts[d]..starts[d + 1]]`.
+    ordered: List(usize),
+    starts: List(usize),
 
     /// Frees the lists.
     pub fn deinit(self: Sccs) void {
-        let Sccs { members, bounds, cyclic } = self
+        let Sccs { members, bounds, cyclic, ordered, starts } = self
+        ordered.deinit()
+        starts.deinit()
         members.deinit()
         bounds.deinit()
         cyclic.deinit()
+    }
+
+    /// The greatest depth: a component that calls no other is at depth 0, any other one deeper
+    /// than the deepest it calls.
+    pub fn deepest(self: &Sccs) usize {
+        if self.starts.len() < 2 { 0 } else { self.starts.len() - 2 }
+    }
+
+    /// The components at `depth`, in order: none of them calls another.
+    pub fn at_depth(self: &Sccs, depth: usize) []usize {
+        run_of(&self.starts, &self.ordered, depth)
     }
 
     /// How many components were found.
@@ -371,15 +387,20 @@ pub const Sccs = linear struct {
 
     /// The function indices belonging to component `i`.
     pub fn component(self: &Sccs, i: usize) []usize {
-        let lo = *(self.bounds.get(i) ?? &0)
-        let hi = *(self.bounds.get(i + 1) ?? &0)
-        self.members.as_slice().slice(lo, hi) ?? &[]
+        run_of(&self.bounds, &self.members, i)
     }
 
     /// True when component `i` is recursive (more than one function, or calls itself).
     pub fn is_cyclic(self: &Sccs, i: usize) bool {
         if self.cyclic.get(i) is Some(c) { *c } else { false }
     }
+}
+
+// Run `i` of `items`: `items[starts[i]..starts[i + 1]]`, empty past the last run.
+fn run_of(starts: &List(usize), items: &List(usize), i: usize) []usize {
+    let lo = *(starts.get(i) ?? &0)
+    let hi = *(starts.get(i + 1) ?? &0)
+    items.as_slice().slice(lo, hi) ?? &[]
 }
 
 /// The strongly connected components of `functions` (over direct calls and interface method
@@ -395,9 +416,65 @@ pub fn callee_sccs_with_members(
         free_call_graph(calls)
         return Err(stop)
     }
-    let result = tarjan_sccs(ctx, calls.as_slice())
+    var sccs = tarjan_sccs(ctx, calls.as_slice()) else |stop| {
+        free_call_graph(calls)
+        return Err(stop)
+    }
+    let ordered = order_by_depth(ctx.alloc(), calls.as_slice(), &mut sccs)
     free_call_graph(calls)
-    result
+    if ordered is Err(stop) {
+        sccs.deinit()
+        return Err(stop)
+    }
+    Ok(sccs)
+}
+
+// Fills `ordered` and `starts` of `sccs`, whose components are callee-first.
+fn order_by_depth(alloc: Allocator, calls: []List(usize), sccs: &mut Sccs) Stop!void {
+    var component_of = List(usize).init(alloc)
+    defer component_of.deinit()
+    for _ in 0..calls.len { component_of.push(0)? }
+    for c in 0..sccs.len() {
+        for member in sccs.component(c) {
+            if component_of.get_mut(member) is Some(s) { *s = c }
+        }
+    }
+    var depth = List(usize).init(alloc)
+    defer depth.deinit()
+    var deepest: usize = 0
+    for c in 0..sccs.len() {
+        var own: usize = 0
+        for member in sccs.component(c) {
+            let Some(callees) = calls.get(member) else { continue }
+            for callee in callees.as_slice() {
+                let k = *(component_of.get(callee) ?? return Err(.Bug))
+                if k == c { continue }
+                let below = *(depth.get(k) ?? return Err(.Bug))
+                if below >= own { own = below + 1 }
+            }
+        }
+        depth.push(own)?
+        if own > deepest { deepest = own }
+    }
+    // A counting sort of the components by depth.
+    for _ in 0..deepest + 2 { sccs.starts.push(0)? }
+    for d in depth.as_slice() {
+        if sccs.starts.get_mut(d + 1) is Some(n) { *n += 1 }
+    }
+    for d in 1..sccs.starts.len() {
+        let below = *(sccs.starts.get(d - 1) ?? &0)
+        if sccs.starts.get_mut(d) is Some(n) { *n += below }
+    }
+    var next = sccs.starts.clone()?
+    defer next.deinit()
+    for _ in 0..sccs.len() { sccs.ordered.push(0)? }
+    for c in 0..sccs.len() {
+        let d = *(depth.get(c) ?? &0)
+        let Some(at) = next.get_mut(d) else { continue }
+        if sccs.ordered.get_mut(*at) is Some(s) { *s = c }
+        *at += 1
+    }
+    Ok()
 }
 
 const TarjanState = linear struct {
@@ -515,6 +592,8 @@ fn tarjan_sccs(ctx: &Ctx, calls: []List(usize)) Stop!Sccs {
         members: List(usize).init(alloc),
         bounds: List(usize).init(alloc),
         cyclic: List(bool).init(alloc),
+        ordered: List(usize).init(alloc),
+        starts: List(usize).init(alloc),
     }
     errdefer out.deinit()
     out.bounds.push(0)?
@@ -657,4 +736,30 @@ test "the walk puts each callee before its callers and breaks a cycle" (alloc: A
     let walked = walk(&ctx, calls.as_slice(), &mut order)
     TestCtx.done(ctx, walked)?
     testing.expect(order.as_slice() == &[2usize, 1, 0, 3])?
+}
+
+test "a component is one deeper than the deepest it calls, those of one depth listed together" (
+    alloc: Allocator,
+) {
+    // 0 calls 1 and 3; 1 and 2 call each other, and 2 calls 3; 3 calls none; 4 calls 0.
+    let calls = call_lists(alloc, &[&[1usize, 3], &[2], &[1, 3], &[], &[0]])?
+    defer free_lists(calls)
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    var sccs = tarjan_sccs(&ctx, calls.as_slice()) else |stop| {
+        TestCtx.done(ctx, Err(stop))?
+        return Err(testing.fail("no components"))
+    }
+    defer sccs.deinit()
+    let ordered = order_by_depth(ctx.alloc(), calls.as_slice(), &mut sccs)
+    TestCtx.done(ctx, ordered)?
+    testing.expect_eq(3usize, sccs.deepest())?
+    for (depth, first) in [3usize, 1, 0, 4].enumerate() {
+        let here = sccs.at_depth(depth)
+        testing.expect_eq(1usize, here.len)?
+        let members = sccs.component(*(here.get(0) ?? &0))
+        var holds = false
+        for member in members { if member == first { holds = true } }
+        testing.expect(holds)?
+    }
 }

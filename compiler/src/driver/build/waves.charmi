@@ -1,0 +1,297 @@
+// driver.build.waves: the analyses of a program's functions, callees first.  A wave is the
+// components of the call graph at one depth (`Sccs.depths`): none calls another, so their
+// functions are analyzed on the pool, each reading the summaries of the waves before.  A wave's
+// summaries join the table, in order, before the next starts.  A recursive component reaches its
+// fixed point and is analyzed on the calling job first.
+//
+// Exports, each imported by name (`import driver.build.waves.analyze_in_waves`):
+// `analyze_in_waves`.
+//
+// The diagnostics are recorded once every function is analyzed, in the order of the components,
+// so they do not depend on the waves or the threads.
+
+import base.ctx.Ctx
+import base.once.Once
+import base.stop.Stop
+import cir.func.Function
+import cir.types.Types
+import diag.buf.Buf
+import driver.build.analyze.Analyzed
+import driver.build.analyze.Findings
+import driver.build.analyze.borrow_summary_only
+import driver.build.consumers.Program
+import driver.build.memo.decided_analyses
+import driver.build.memo.record_summaries
+import driver.build.object.decl_key
+import driver.build.object.path_of
+import driver.build.object.source_decl
+import driver.build.reuse.Reuse
+import driver.build.summaries.Sccs
+import driver.build.summaries.Summaries
+import driver.build.summaries.callee_sccs_with_members
+import jobs.arenas.Arenas
+import sema.queries.host.Host
+import sema.query.db.Db
+import std.mem
+import types.key.ValueId
+
+// The functions of one job.
+const CHUNK: usize = 8
+
+const MAX_BORROW_ROUNDS: usize = 16
+
+// What the analyses made of one function.
+const Outcome = linear struct {
+    decided: Analyzed,
+    found: Buf,
+
+    fn deinit(self: Outcome) void {
+        let Outcome { decided, found } = self
+        decided.deinit()
+        found.deinit()
+    }
+}
+
+// What the whole run reads.
+const Run = struct {
+    db: &Db(Host),
+    types: &Types,
+    functions: []&Function,
+    sccs: &Sccs,
+    outcomes: &List(Once(Outcome)),
+    stopped_in: &Once(ValueId),
+    reuse: &Reuse,
+
+    fn as_wave(self: &Run, summaries: &Summaries, wave: &List(usize), size: usize) Wave {
+        Wave {
+            functions: self.functions,
+            types: self.types,
+            summaries,
+            reuse: self.reuse,
+            wave,
+            size,
+            outcomes: self.outcomes,
+            stopped_in: self.stopped_in,
+        }
+    }
+}
+
+// What the jobs of a wave read and write: chunk `i` is the functions of `wave` from
+// `i * size`; `outcomes` has a place per function of the program.
+const Wave = struct {
+    functions: []&Function,
+    types: &Types,
+    summaries: &Summaries,
+    reuse: &Reuse,
+    wave: &List(usize),
+    size: usize,
+    outcomes: &List(Once(Outcome)),
+    // The function a stop came from.
+    stopped_in: &Once(ValueId),
+}
+
+/// Analyzes each function after its callees, into its slot of `facts`, allocated from `arenas`,
+/// which the caller keeps as long as the decisions.  A function the analyses reject has no entry;
+/// its diagnostics go to `findings`.
+pub fn analyze_in_waves(
+    db: &Db(Host),
+    types: &Types,
+    functions: []&Function,
+    facts: &mut List(?Analyzed),
+    summaries: &mut Summaries,
+    findings: &mut Findings,
+    reuse: &Reuse,
+    arenas: &mut Arenas,
+) Stop!void {
+    let ctx = db.ctx()
+    defer var sccs = callee_sccs_with_members(ctx, functions, types, summaries)?
+    var outcomes = List(Once(Outcome)).init(ctx.alloc())
+    defer free_outcomes(outcomes)
+    for _ in functions {
+        if outcomes.try_push(Once(Outcome).init()) is Err((_, lost)) {
+            if lost.into_inner() is Some(outcome) { outcome.deinit() }
+            return Err(.OutOfMemory)
+        }
+    }
+    let stopped_in = Once(ValueId).init()
+    defer stopped_in.deinit()
+    let run = Run {
+        db,
+        types,
+        functions,
+        sccs: &sccs,
+        outcomes: &outcomes,
+        stopped_in: &stopped_in,
+        reuse
+    }
+    if run_waves(&run, summaries, arenas) is Err(stop) {
+        if stopped_in.get() is Some(name) { findings.lowering = Some(*name) }
+        return Err(stop)
+    }
+    record(db, functions, &sccs, &mut outcomes, facts, findings)
+}
+
+fn run_waves(run: &Run, summaries: &mut Summaries, arenas: &mut Arenas) Stop!void {
+    let ctx = run.db.ctx()
+    var wave = List(usize).init(ctx.alloc())
+    defer wave.deinit()
+    for depth in 0..run.sccs.deepest() + 1 {
+        wave.clear()
+        for component in run.sccs.at_depth(depth) {
+            let members = run.sccs.component(component)
+            if not run.sccs.is_cyclic(component) {
+                for at in members { wave.push(at)? }
+                continue
+            }
+            converge_borrow_scc(ctx, run.types, run.functions, members, summaries)?
+            for at in members {
+                analyze_one(run.db, ctx, &run.as_wave(summaries, &wave, 0), at)?
+                add_summaries(run, summaries, at)?
+            }
+        }
+        // With `--explain-cache` a wave is one job, so the cache's lines keep their order.
+        let size = if run.reuse.explains() { wave.len() } else { CHUNK }
+        if wave.len() == 0 or size == 0 { continue }
+        let chunks = (wave.len() - 1) / size + 1
+        let first = arenas.add(chunks)?
+        let shared = run.as_wave(summaries, &wave, size)
+        run.db.on_arenas(Wave, arenas, first, &shared, analyze_chunk)?
+        for at in wave.as_slice() { add_summaries(run, summaries, at)? }
+    }
+    Ok()
+}
+
+fn analyze_chunk(db: &Db(Host), ctx: &Ctx, wave: &Wave, index: usize) Stop!void {
+    let from = index * wave.size
+    let to = if wave.wave.len() - from > wave.size { from + wave.size } else { wave.wave.len() }
+    for k in from..to {
+        let Some(at) = wave.wave.get(k) else { return Err(ctx.bug("waves: a job past its wave")) }
+        analyze_one(db, ctx, wave, *at)?
+    }
+    Ok()
+}
+
+// Analyzes function `at` into its place, in `ctx`'s memory.
+fn analyze_one(db: &Db(Host), ctx: &Ctx, wave: &Wave, at: usize) Stop!void {
+    let host = db.host()
+    let Some(function) = wave.functions.get(at) else {
+        return Err(ctx.bug("waves: an order past the functions"))
+    }
+    let Some(slot) = wave.outcomes.get(at) else {
+        return Err(ctx.bug("waves: a function without its place"))
+    }
+    var found = Buf.for_decl(ctx.alloc(), decl_key(host, *function))
+    errdefer found.deinit()
+    defer var label = List(u8).init(ctx.alloc())
+    path_of(host, *function, &mut label)?
+    let program = Program.seen_from(db, source_decl(host, *function))
+    let decided = decided_analyses(
+        wave.reuse,
+        ctx,
+        &program,
+        *function,
+        wave.types,
+        wave.summaries,
+        label.as_slice(),
+        &mut found,
+    ) else |stop| {
+        if wave.stopped_in.set(function.name) is Some(_) {}
+        return Err(stop)
+    }
+    if slot.set(Outcome { decided, found }) is Some(lost) {
+        lost.deinit()
+        return Err(ctx.bug("waves: a function analyzed twice"))
+    }
+    Ok()
+}
+
+// Puts the summaries of function `at` in the table.
+fn add_summaries(run: &Run, summaries: &mut Summaries, at: usize) Stop!void {
+    let ctx = run.db.ctx()
+    let Some(function) = run.functions.get(at) else {
+        return Err(ctx.bug("waves: an order past the functions"))
+    }
+    let Some(slot) = run.outcomes.get(at) else {
+        return Err(ctx.bug("waves: a function without its place"))
+    }
+    let Some(outcome) = slot.get() else { return Err(ctx.bug("waves: a job left no outcome")) }
+    record_summaries(ctx, summaries, function.name, &outcome.decided)
+}
+
+// Moves what was decided into `facts` and the diagnostics into `findings`, callee first.
+fn record(
+    db: &Db(Host),
+    functions: []&Function,
+    sccs: &Sccs,
+    outcomes: &mut List(Once(Outcome)),
+    facts: &mut List(?Analyzed),
+    findings: &mut Findings,
+) Stop!void {
+    let ctx = db.ctx()
+    for component in 0..sccs.len() {
+        for at in sccs.component(component) {
+            let Some(function) = functions.get(at) else {
+                return Err(ctx.bug("waves: an order past the functions"))
+            }
+            let Some(place) = outcomes.get_mut(at) else {
+                return Err(ctx.bug("waves: a function without its place"))
+            }
+            let Some(outcome) = mem
+                .replace(Once(Outcome), place, Once(Outcome).init())
+                .into_inner() else {
+                return Err(ctx.bug("waves: a job left no outcome"))
+            }
+            let Outcome { decided, found } = outcome
+            defer found.deinit()
+            if found.len() > 0 and
+                findings.record(Some(decl_key(db.host(), *function)), &found) is Err(stop) {
+                decided.deinit()
+                return Err(stop)
+            }
+            if found.error_count() > 0 {
+                decided.deinit()
+                continue
+            }
+            let Some(slot) = facts.get_mut(at) else {
+                decided.deinit()
+                return Err(ctx.bug("waves: a function without its analyses slot"))
+            }
+            if mem.replace(?Analyzed, slot, Some(decided)) is Some(stale) { stale.deinit() }
+        }
+    }
+    Ok()
+}
+
+// Computes the least fixed point of borrow summaries for a recursive SCC before final checking.
+fn converge_borrow_scc(
+    ctx: &Ctx,
+    types: &Types,
+    functions: []&Function,
+    members: []usize,
+    summaries: &mut Summaries,
+) Stop!void {
+    for at in members {
+        let Some(function) = functions.get(at) else { continue }
+        summaries.seed_borrow(ctx.alloc(), function.name, function.params().len as usize)?
+    }
+    for _ in 0..MAX_BORROW_ROUNDS {
+        var changed = false
+        for at in members {
+            let Some(function) = functions.get(at) else { continue }
+            let fresh = borrow_summary_only(ctx, *function, types, summaries)?
+            let grew = summaries.join_borrow(function.name, &fresh)
+            fresh.deinit()
+            if grew? { changed = true }
+        }
+        if not changed { break }
+    }
+    Ok()
+}
+
+fn free_outcomes(outcomes: List(Once(Outcome))) void {
+    var list = outcomes
+    let rest = for slot in list.drain() {
+        if slot.into_inner() is Some(outcome) { outcome.deinit() }
+    }
+    rest.free_empty()
+}

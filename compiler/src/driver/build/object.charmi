@@ -59,7 +59,6 @@ import cir.types.Types
 import diag.buf.Buf
 import driver.build.analyze.Analyzed
 import driver.build.analyze.Findings
-import driver.build.analyze.borrow_summary_only
 import driver.build.backend.Debug
 import driver.build.callgraph.check_callgraph
 import driver.build.codegen.Work
@@ -70,14 +69,14 @@ import driver.build.debug.DebugSink
 import driver.build.debug.parse_rule
 import driver.build.debug_types.Source
 import driver.build.debug_types.TypeDescriber
-import driver.build.memo.analyses
 import driver.build.places.record_place
 import driver.build.reuse.Reuse
 import driver.build.summaries.Summaries
-import driver.build.summaries.callee_sccs_with_members
 import driver.build.traps.define_messages
 import driver.build.traps.trap_routine
+import driver.build.waves.analyze_in_waves
 import index.written.WrittenPaths
+import jobs.arenas.Arenas
 import sema.queries.host.Host
 import sema.query.db.Db
 import std.heap
@@ -142,7 +141,8 @@ pub fn program_object(
     }
     name_tables(ctx, &session, tables, &mut names)?
     let env = Env { types, layouts: &layouts, names: &names, named_in_memory: debug.on }
-    var facts = analyze_program(db, types, functions, tables, true, findings, reuse)?
+    defer var arenas = Arenas.init(db.job().heap())
+    var facts = analyze_program(db, types, functions, tables, true, findings, reuse, &mut arenas)?
     defer release_facts(facts)
     // A function the analyses reject has no code: the program is not linked, its findings are
     // the result.
@@ -468,9 +468,10 @@ fn frozen_name(ctx: &Ctx, mangler: &Mangler, value: ValueId) Stop!Sym {
 }
 
 /// The analyses of every function of `functions`: callee first, so that each sees the summaries of
-/// the functions it calls (`driver.build.summaries`), and listed in the order of `functions`.  A
+/// the functions it calls (`driver.build.waves`), and listed in the order of `functions`.  A
 /// function the analyses reject has no entry; its diagnostics go to `findings`.  Without `whole`
-/// (functions are left out, their bodies having failed) the call graph is not checked.
+/// (functions are left out, their bodies having failed) the call graph is not checked.  The
+/// decisions live in `arenas`, which the caller keeps as long as them.
 pub fn analyze_program(
     db: &Db(Host),
     types: &Types,
@@ -479,6 +480,7 @@ pub fn analyze_program(
     whole: bool,
     findings: &mut Findings,
     reuse: &Reuse,
+    arenas: &mut Arenas,
 ) Stop!List(?Analyzed) {
     let ctx = db.ctx()
     var facts = List(?Analyzed).init(ctx.alloc())
@@ -499,7 +501,7 @@ pub fn analyze_program(
         release_facts(facts)
         return Err(stop)
     }
-    if analyze_in_order(
+    let made = analyze_in_waves(
         db,
         types,
         functions,
@@ -507,7 +509,9 @@ pub fn analyze_program(
         &mut summaries,
         findings,
         reuse,
-    ) is Err(stop) {
+        arenas,
+    )
+    if made is Err(stop) {
         release_facts(facts)
         return Err(stop)
     }
@@ -543,92 +547,6 @@ fn register_tables(
             if found is Some(func) {
                 summaries.register_member_impl(alloc, table.iface, slot.truncate(u32), *func)?
             }
-        }
-    }
-    Ok()
-}
-
-const MAX_BORROW_ROUNDS: usize = 16
-
-// Computes the least fixed point of borrow summaries for a recursive SCC before final checking.
-fn converge_borrow_scc(
-    ctx: &Ctx,
-    types: &Types,
-    functions: []&Function,
-    members: []usize,
-    summaries: &mut Summaries,
-) Stop!void {
-    for at in members {
-        let Some(function) = functions.get(at) else { continue }
-        summaries.seed_borrow(ctx.alloc(), function.name, function.params().len as usize)?
-    }
-    for _ in 0..MAX_BORROW_ROUNDS {
-        var changed = false
-        for at in members {
-            let Some(function) = functions.get(at) else { continue }
-            let fresh = borrow_summary_only(ctx, *function, types, summaries)?
-            let grew = summaries.join_borrow(function.name, &fresh)
-            fresh.deinit()
-            if grew? { changed = true }
-        }
-        if not changed { break }
-    }
-    Ok()
-}
-
-// Analyzes each function after its callees, into its slot of `facts`.
-fn analyze_in_order(
-    db: &Db(Host),
-    types: &Types,
-    functions: []&Function,
-    facts: &mut List(?Analyzed),
-    summaries: &mut Summaries,
-    findings: &mut Findings,
-    reuse: &Reuse,
-) Stop!void {
-    let ctx = db.ctx()
-    let host = db.host()
-    defer var sccs = callee_sccs_with_members(ctx, functions, types, summaries)?
-    for scc in 0..sccs.len() {
-        let members = sccs.component(scc)
-        if sccs.is_cyclic(scc) {
-            converge_borrow_scc(ctx, types, functions, members, summaries)?
-        }
-        for at in members {
-            let Some(function) = functions.get(at) else {
-                return Err(ctx.bug("object: an order past the functions"))
-            }
-            var found = Buf.for_decl(ctx.alloc(), decl_key(host, *function))
-            defer found.deinit()
-            defer var label = List(u8).init(ctx.alloc())
-            path_of(host, *function, &mut label)?
-            findings.lowering = Some(function.name)
-            let decided = analyses(
-                reuse,
-                ctx,
-                &Program.seen_from(db, source_decl(host, *function)),
-                *function,
-                types,
-                summaries,
-                label.as_slice(),
-                &mut found,
-            )?
-            findings.lowering = None
-            if found.len() > 0 and
-                findings.record(Some(decl_key(host, *function)), &found) is Err(stop) {
-                decided.deinit()
-                return Err(stop)
-            }
-            if found.error_count() > 0 {
-                decided.deinit()
-                continue
-            }
-            let Some(slot) = facts.get_mut(at) else {
-                decided.deinit()
-                return Err(ctx.bug("object: a function without its analyses slot"))
-            }
-            let old = mem.replace(?Analyzed, slot, Some(decided))
-            if old is Some(stale) { stale.deinit() }
         }
     }
     Ok()

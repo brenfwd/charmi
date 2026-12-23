@@ -10,6 +10,7 @@ import base.symbols.Symbols
 import jobs.core.core_at
 import jobs.job.Job
 import std.collections.List
+import std.mem.Box
 import std.sync.Atomic
 import std.testing
 
@@ -17,16 +18,19 @@ import std.testing
 /// nothing allocated from them is used.
 pub const Arenas = linear struct {
     backing: Allocator,
-    all: List(Scratch),
+    // Boxed: an allocator points at its arena, which must not move when the list grows.
+    all: List(Box(Scratch)),
 
     /// No arena yet; each takes its chunks from `backing`, which every thread may use.
-    pub fn init(backing: Allocator) Arenas { Arenas { backing, all: List(Scratch).init(backing) } }
+    pub fn init(backing: Allocator) Arenas {
+        Arenas { backing, all: List(Box(Scratch)).init(backing) }
+    }
 
     /// Frees every arena.
     pub fn deinit(self: Arenas) void {
         let Arenas { backing: _, all } = self
         var list = all
-        let rest = for scratch in list.drain() { scratch.deinit() }
+        let rest = for boxed in list.drain() { boxed.unbox().deinit() }
         rest.free_empty()
     }
 
@@ -38,8 +42,13 @@ pub const Arenas = linear struct {
         let first = self.all.len()
         for _ in 0..count {
             let scratch = Scratch.init(self.backing)?
-            if self.all.try_push(scratch) is Err((_, lost)) {
+            let boxed = Box(Scratch).try_init(self.backing, scratch) else |failed| {
+                let (_, lost) = failed
                 lost.deinit()
+                return Err(.OutOfMemory)
+            }
+            if self.all.try_push(boxed) is Err((_, lost)) {
+                lost.unbox().deinit()
                 return Err(.OutOfMemory)
             }
         }
@@ -66,7 +75,7 @@ pub fn each_in_arena(
     for at in first..arenas.len() {
         let Some(arena) = arenas.all.get(at) else { break }
         // SAFETY: an address only; `arenas` is borrowed until every job has ended.
-        addresses.push(unsafe { @bit_cast(usize, arena as *Scratch) })?
+        addresses.push(unsafe { @bit_cast(usize, arena.get() as *Scratch) })?
     }
     let all = &addresses
     job.scope(fn |all, work| (s) Stop!void {
