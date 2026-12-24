@@ -205,7 +205,9 @@ only when the `compiler/` it builds natively is byte-identical to stage 2.  The 
 HEAD's commit; url: the release asset `stage0-<version>/charmi-HOST.gz`; sha256), adopts the file into the deps cache
 (so this host uses it before the asset is published) and prints the `gh release create` command that publishes it.
 Refresh it when `compiler/` or `std/` starts using something the pinned stage 0 refuses ("The rule: a feature lands
-after a stage-0 re-pin").  tests/unit/test_xcli_stage0.py covers the cache, the stage-0 order, the pin round trip and
+after a stage-0 re-pin").  After a re-pin, `./x lint` names every workaround whose natural form the new pin accepts
+(`compiler/WORKAROUNDS.md`): retire it in the same change.  Once the tree uses something only the new pin accepts, add
+the pin's commit as the next `[bootstrap-step-N]`, so that the chain from the seed still reaches the tree.  tests/unit/test_xcli_stage0.py covers the cache, the stage-0 order, the pin round trip and
 the stage 2 == stage 3 verdict.
 
 ## Packagers
