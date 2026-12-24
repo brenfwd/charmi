@@ -160,6 +160,19 @@ fn subject_from(@noescape cx: &mut Cx, at: Node, scrutinee: NodeId) Stop!Subject
     Ok(Subject { scrutinee, ty, local, place, owned: is_owned(cx, scrutinee) })
 }
 
+// The pattern no value of the scrutinee matches, when it is a narrowed `other` itself.
+fn ruled_out(cx: &Cx, scrutinee: NodeId) ?PatId {
+    var node = scrutinee
+    if cx.tree().node(node) is .Borrow(borrow) { node = borrow.place }
+    if cx.tree().node(node) is .Load(load) { node = load.place }
+    let .Local(local) = cx.tree().node(node) else { return None }
+    for held in cx.narrowed.iter() {
+        let (of, pat) = *held
+        if of == local { return Some(pat) }
+    }
+    None
+}
+
 // Whether `place` is no part of what a reference, a pointer or a slice reaches.
 fn is_owned(cx: &Cx, place: NodeId) bool {
     let tree = cx.tree()
@@ -260,22 +273,36 @@ fn has_error(@noescape cx: &mut Cx, alloc: Allocator, pats: []PatId) Stop!bool {
 fn cover(
     @noescape cx: &mut Cx,
     at: Node,
-    ty: TypeId,
-    pats: []PatId,
+    subject: Subject,
+    arms: []PatId,
     written: []Node,
     need: Need,
 ) Stop!void {
     let alloc = cx.scratch()
+    let ty = subject.ty
+    // What a narrowed `other` cannot hold counts as matched before the first arm.
+    defer var pats = List(PatId).init(alloc)
+    if ruled_out(cx, subject.scrutinee) is Some(never) {
+        // `match &other` looks at what the pattern of `other` did through a reference.
+        let through = cx.tree().pat_ty(never) != ty
+        pats.push(if through { cx.pat(ty, at, Pat.Deref(never))? } else { never })?
+    }
+    let ahead = pats.len().truncate(u32)
+    pats.extend_from_slice(arms)?
     // A pattern already reported would only add noise: its error stands for any value.
-    if has_error(cx, alloc, pats)? { return Ok() }
-    let found = match analyse(cx, alloc, ty, pats) {
+    if has_error(cx, alloc, pats.as_slice())? { return Ok() }
+    let found = match analyse(cx, alloc, ty, pats.as_slice()) {
         Ok(found) => found,
         Err(deep) => return Err(stopped(cx, deep)),
     }
-    for each in found.redundant { unreachable_arm(cx, written, each, need)? }
+    for each in found.redundant {
+        if each.arm < ahead { continue }
+        let own = Unreachable { arm: each.arm - ahead, alt: each.alt }
+        unreachable_arm(cx, written, own, need)?
+    }
     let Some(witness) = found.missing else { return Ok() }
     match need {
-        .Every => not_exhaustive(cx, at, ty, witness, found.opaque or pats.len == 0),
+        .Every => not_exhaustive(cx, at, ty, witness, found.opaque or arms.len == 0),
         .Irrefutable => refutable_let(cx, written, witness),
         .Nothing => Ok(),
     }
@@ -399,7 +426,7 @@ pub fn match_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     if not check_arms(cx, at, subject.ty, want, &mut pats, &mut written, &mut bodies)? {
         return cx.error_node(at)
     }
-    cover(cx, at, subject.ty, pats.as_slice(), written.as_slice(), .Every)?
+    cover(cx, at, subject, pats.as_slice(), written.as_slice(), .Every)?
     let decision = decide(cx, at, subject, pats.as_slice(), subject.owned)?
     let ty = join_arms(cx, want, &mut bodies)?
     defer var arms = List(Arm).init(cx.scratch())
@@ -920,11 +947,11 @@ pub fn let_pattern(@noescape cx: &mut Cx, at: Node, written: ?TypeId) Stop!NodeI
     let has_else = parts.block is Some(_)
     let checked = let_checked(cx, parts, subject.ty)?
     let need = if has_else { Need.Nothing } else { Need.Irrefutable }
-    cover(cx, at, subject.ty, &[checked.pat], &[parts.pat], need)?
+    cover(cx, at, subject, &[checked.pat], &[parts.pat], need)?
     let decision = decide(cx, at, subject, &[checked.pat], subject.owned)?
     let (block, other) = match parts.block {
         Some(written) => {
-            let made = else_part(cx, parts, written, subject)?
+            let made = else_part(cx, parts, written, subject, checked.pat)?
             (Some(made.block), made.other)
         },
         None => (None, None),
@@ -975,12 +1002,24 @@ const Else = struct {
 
 // The `else` of a `let`, with the name between its bars bound (spec 2, "`let .. else`"): the error
 // of an unwrapped result, the whole value that did not match for any other pattern.
-fn else_part(@noescape cx: &mut Cx, parts: LetParts, block_at: Node, subject: Subject) Stop!Else {
+fn else_part(
+    @noescape cx: &mut Cx,
+    parts: LetParts,
+    block_at: Node,
+    subject: Subject,
+    matched: PatId,
+) Stop!Else {
     let (Some(tok), Some(else_at)) = (parts.capture, parts.otherwise) else {
         return Ok(Else { block: else_block(cx, block_at)?, other: None })
     }
     if not unwraps(cx, parts, subject.ty) {
         let other = capture_local(cx, else_at, tok, subject.ty)?
+        // A write through a `&mut` can change which case it is.
+        let written_through = match cx.pool().type_key(subject.ty) {
+            .Ref(held) => held.exclusive,
+            _ => false,
+        }
+        if not written_through { cx.narrowed.push((other, matched))? }
         return Ok(Else { block: else_block(cx, block_at)?, other: Some(other) })
     }
     let .ErrorUnion(sides) = cx.pool().type_key(subject.ty) else {
