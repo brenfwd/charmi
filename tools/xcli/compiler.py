@@ -71,8 +71,17 @@ def failed(job: subprocess.CompletedProcess[str]) -> bool:
     return bool(job.returncode or ERROR_LINE.search(job.stdout))
 
 
+def checker_of(target: str) -> str | None:
+    """The compiler `./x check FILE` runs: stage 0 for a file of compiler/, which is written in the language stage 0
+    accepts and is built by it (optimized, so seconds; no build first); this tree's compiler for any other file.
+    None when that one could not be built."""
+    if target.startswith(PACKAGE + os.sep):
+        return stage0.find().path
+    return BINARY if current_binary() else None
+
+
 def cmd_check(argv: list[str]) -> int:
-    """`charmi check` of each FILE given, by this tree's compiler.  No FILE: every module of the package, its `test`
+    """`charmi check` of each FILE given (`checker_of` says by which compiler).  No FILE: every module of the package, its `test`
     blocks included, through the front end and the CIR checks: the compiler builds the test executable of the whole
     package and runs nothing (`test --no-run`).
 
@@ -82,12 +91,13 @@ def cmd_check(argv: list[str]) -> int:
     `bench` command yet (compiler/src/cli/TODO.md)."""
     if not argv:
         return own_test(["--no-run"], [])
-    if not current_binary():
-        print(UNBUILT, file=sys.stderr)
-        return 1
     status = 0
     for target in (os.path.abspath(f) for f in argv):
-        done = subprocess.run([BINARY, "check", target], cwd=PACKAGE, env=own_std_env(), stdout=subprocess.PIPE,
+        compiler = checker_of(target)
+        if not compiler:
+            print(UNBUILT, file=sys.stderr)
+            return 1
+        done = subprocess.run([compiler, "check", target], cwd=PACKAGE, env=own_std_env(), stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, check=False)
         sys.stdout.write(done.stdout)
         if failed(done):

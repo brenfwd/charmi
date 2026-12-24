@@ -871,7 +871,7 @@ fn failed_body_bug(db: &Db(Host), item: Item) Stop!Stop {
     let host = db.host()
     let ctx = db.ctx()
     defer var msg = List(u8).init(ctx.alloc())
-    msg.extend_from_slice("emit: reached item has failed body: ")?
+    msg.extend_from_slice("a body that is reached failed without a diagnostic: ")?
     let decl = match item {
         .Decl(d) => d,
         .Instance(inst) => host.pool.instance_key(inst).template,
@@ -883,7 +883,8 @@ fn failed_body_bug(db: &Db(Host), item: Item) Stop!Stop {
 /// Runs the CIR analyses (borrow, linearity, ranges, recursion) over `roots` and the callees they
 /// reach (those without an error in their code), returning the combined report (including any analysis
 /// findings).  Recursion is judged only of a program that is `sound`, one without an error so far: the
-/// call graph is not whole otherwise.
+/// call graph is not whole otherwise.  A body that failed without any error in the report is a bug of
+/// the compiler, never a program that passes.
 pub fn check_analyses(
     @noescape session: &mut Session,
     pool: &mut Pool,
@@ -897,17 +898,47 @@ pub fn check_analyses(
     let engine = session.engine()
     let host = session.host()
     let out = &mut findings
-    pool.run(void, fn |engine, &host, roots, sound, out, reuse, alloc| (job: &Job) Stop!void {
+    var first_failed: ?Item = None
+    let failed_out = &mut first_failed
+    pool.run(void, fn |engine, &host, roots, sound, out, reuse, alloc, failed_out| (
+        job: &Job,
+    ) Stop!void {
         let db = Db(Host).init(engine, &host, job)?
         defer db.finish()
-        job.grow_stack_sized(OBJECT_STACK, void, fn |&db, roots, sound, out, reuse, alloc| (
-            _,
-        ) Stop!void {
-            analyze_roots(&db, roots, sound, out, reuse, alloc)
+        job.grow_stack_sized(OBJECT_STACK, void, fn |
+            &db,
+            roots,
+            sound,
+            out,
+            reuse,
+            alloc,
+            failed_out,
+        | (_) Stop!void {
+            *failed_out = analyze_roots(&db, roots, sound, out, reuse, alloc)?
+            Ok()
         })
     })?
-    if findings.items.len() == 0 { return session.report(pool) }
-    session.report_with(pool, &findings.items)
+    let report = if findings.items.len() == 0 {
+        session.report(pool)?
+    } else {
+        session.report_with(pool, &findings.items)?
+    }
+    if first_failed is Some(item) and not report.failed() {
+        report.deinit()
+        return Err(silent_failure(session, pool, item)?)
+    }
+    Ok(report)
+}
+
+// The bug that `item`'s body failed though nothing was reported.
+fn silent_failure(@noescape session: &mut Session, pool: &mut Pool, item: Item) Stop!Stop {
+    let engine = session.engine()
+    let host = session.host()
+    pool.run(Stop, fn |engine, &host, item| (job: &Job) Stop!Stop {
+        let db = Db(Host).init(engine, &host, job)?
+        defer db.finish()
+        failed_body_bug(&db, item)
+    })
 }
 
 // Walks what `roots` reach; the items whose bodies failed are pushed to `failed`.  Returns how many of
@@ -1002,6 +1033,12 @@ fn enqueue_pending_callees(
     Ok()
 }
 
+fn first_in(items: []Item, wanted: &Set(Item)) ?Item {
+    for item in items { if wanted.contains(&item) { return Some(item) } }
+    None
+}
+
+// Analyzes what `roots` reach.  Returns the first item reached whose body failed, if any.
 fn analyze_roots(
     db: &Db(Host),
     roots: []Item,
@@ -1009,7 +1046,7 @@ fn analyze_roots(
     findings: &mut Findings,
     reuse: &Reuse,
     alloc: Allocator,
-) Stop!void {
+) Stop!?Item {
     var reached = Reached.init(alloc)
     defer reached.deinit()
     var failed = Set(Item).init(db.ctx().alloc())
@@ -1019,6 +1056,7 @@ fn analyze_roots(
     _ = grow_pool_facts(db, &mut facts, Covered.NONE, db.ctx().alloc())?
     let host = db.host()
     let whole = sound and failed.is_empty()
+    let first_failed = first_in(reached.items.as_slice(), &failed)
     if not failed.is_empty() {
         let shapes = Types { pool: host.pool, decls: host.decls, facts: &facts }
         add_callers(db, &shapes, reached.items.as_slice(), &mut failed)?
@@ -1044,7 +1082,8 @@ fn analyze_roots(
         &mut arenas,
     )?
     release_facts(analyzed)
-    precheck_templates(db, roots, findings)
+    precheck_templates(db, roots, findings)?
+    Ok(first_failed)
 }
 
 // Adds to `failed` every item of `items` that calls one of `failed`, directly or through others: the
