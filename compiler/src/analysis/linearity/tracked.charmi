@@ -1,7 +1,7 @@
 // analysis.linearity.tracked: the move paths the analysis follows, and where options become `None`.
 //
 // Exports, each imported by name (`import analysis.linearity.tracked.Tracked`): `Tracked`, `Slots`,
-// `NoneEdge`.
+// `NoneEdge`, `NoneMade`.
 //
 // Two sets of move paths get dense numbers ("slots") in `PathId` order, so the slots of a
 // subtree are one range: the linear paths (owned, of a linear type) and the option paths (of
@@ -37,6 +37,7 @@ import cir.typing
 import types.key.NONE_CASE
 import types.key.SOME_CASE
 import types.key.TypeId
+import types.key.ValueId
 import types.key.ValueKey
 
 /// A range of slots, `first` included, `end` not.
@@ -55,6 +56,15 @@ pub const NoneEdge = struct {
 }
 
 /// The tracked paths of one function and the places where options become `None`.
+/// What an instruction leaves holding `None`.
+pub const NoneMade = struct {
+    /// The path whose options are `None`.
+    pub path: PathId,
+    /// Nothing is left to consume in it either, so its linear slots are empty.
+    pub vacates: bool,
+}
+
+/// The slots of the move paths of one function, and where its options become `None`.
 pub const Tracked = linear struct {
     // Per path, the number of linear (option) paths with smaller ids; one more entry at the end.
     linear_before: List(u32),
@@ -65,7 +75,7 @@ pub const Tracked = linear struct {
     index_first: List(u32),
     indexed: List(PathId),
     // Per instruction: the path whose options it leaves `None`.
-    none_gen: List(?PathId),
+    none_gen: List(?NoneMade),
     // Per block: the edge out of it on which an option is `None`.
     none_edge: List(?NoneEdge),
 
@@ -85,17 +95,23 @@ pub const Tracked = linear struct {
             linear_paths: List(PathId).init(alloc),
             index_first: List(u32).init(alloc),
             indexed: List(PathId).init(alloc),
-            none_gen: List(?PathId).init(alloc),
+            none_gen: List(?NoneMade).init(alloc),
             none_edge: List(?NoneEdge).init(alloc),
         }
         errdefer tracked.deinit()
         tracked.number(ctx, function, paths, types)?
         tracked.index(ctx, function, paths)?
         defer var refs = ref_places(ctx, function)?
+        defer var empty = Emptied.of(ctx, function, types)?
         for id in function.insts().iter() {
-            let made = none_made(ctx, function, types, env, &refs, id)?
+            let made = none_made(ctx, function, types, env, &refs, &empty, id)?
             tracked.none_gen.push(
-                if made is Some(place) { Some(paths.of_place(place)) } else { None },
+                if made is Some((place, vacates)) {
+                    empty.note(function, place)
+                    Some(NoneMade { path: paths.of_place(place), vacates })
+                } else {
+                    None
+                },
             )?
         }
         for block in function.blocks().iter() {
@@ -158,7 +174,7 @@ pub const Tracked = linear struct {
     }
 
     /// The path whose options instruction `id` leaves holding `None`.
-    pub fn none_made(self: &Tracked, id: InstId) ?PathId {
+    pub fn none_made(self: &Tracked, id: InstId) ?NoneMade {
         *(self.none_gen.get(id.raw() as usize) ?? return None)
     }
 
@@ -274,13 +290,9 @@ fn ref_places(ctx: &Ctx, function: &Function) Stop!List(?PlaceId) {
     }
     for id in function.insts().iter() {
         let inst = function.inst(id)
-        if written_whole(function, &inst) is Some(local) {
-            if writes.get_mut(local.raw() as usize) is Some(n) { *n +%= 1 }
-        }
-        if escaped(function, &inst) is Some(local) {
-            // Counted twice, so the local never maps to a place.
-            if writes.get_mut(local.raw() as usize) is Some(n) { *n +%= 2 }
-        }
+        if written_whole(function, &inst) is Some(local) { count(&mut writes, local, 1) }
+        // An escape counts twice, so the local never maps to a place.
+        if escaped(function, &inst) is Some(local) { count(&mut writes, local, 2) }
         let Inst.Ref(v) = inst else { continue }
         let dst = function.place(v.dst)
         if dst.path.len != 0 { continue }
@@ -290,6 +302,11 @@ fn ref_places(ctx: &Ctx, function: &Function) Stop!List(?PlaceId) {
         if n != 1 and places.get_mut(at) is Some(slot) { *slot = None }
     }
     Ok(places)
+}
+
+// Adds `by` to the writes of `local`.
+fn count(writes: &mut List(u32), local: LocalId, by: u32) void {
+    if writes.get_mut(local.raw() as usize) is Some(n) { *n +%= by }
 }
 
 // The local `inst` writes whole, when its destination is a bare local.
@@ -325,7 +342,95 @@ fn escaped(function: &Function, inst: &Inst) ?LocalId {
     Some(place.local)
 }
 
-// The place whose options instruction `id` leaves holding `None`.
+// True when the constant `value` holds an option and every option in it is `None`: an array or
+// struct the compile-time evaluator folded, such as `[None] ** 4`.
+fn empties_options(ctx: &Ctx, types: &Types, value: ValueId) Stop!bool {
+    defer var left = List(ValueId).init(ctx.alloc())
+    left.push(value)?
+    var found = false
+    while left.pop() is Some(next) {
+        match types.pool.value_key(next) {
+            .Case(case) => {
+                if case.index != NONE_CASE or not (types.key(case.ty) is .Option(_)) {
+                    return Ok(false)
+                }
+                found = true
+            },
+            .Aggregate(made) => { for elem in made.elems { left.push(elem)? } },
+            _ => {},
+        }
+    }
+    Ok(found)
+}
+
+// The locals that hold a value with every option in it `None`: written whole, once, and by an
+// instruction that leaves it so.  A value moved out of such a local carries that with it.
+const Emptied = linear struct {
+    // Per local, how often it is written, at any path, or may be written through a borrow.
+    writes: List(u32),
+    empty: List(bool),
+    types: &Types,
+    ctx: &Ctx,
+
+    fn of(ctx: &Ctx, function: &Function, types: &Types) Stop!Emptied {
+        var writes = List(u32).init(ctx.alloc())
+        errdefer writes.deinit()
+        var empty = List(bool).init(ctx.alloc())
+        errdefer empty.deinit()
+        for _ in function.locals().iter() {
+            writes.push(0)?
+            empty.push(false)?
+        }
+        for id in function.insts().iter() {
+            let inst = function.inst(id)
+            if inst.dst() is Some(dst) { count(&mut writes, function.place(dst).local, 1) }
+            if escaped(function, &inst) is Some(local) { count(&mut writes, local, 2) }
+        }
+        Ok(Emptied { writes, empty, types, ctx })
+    }
+
+    fn deinit(self: Self) void {
+        let Emptied { writes, empty, types: _, ctx: _ } = self
+        writes.deinit()
+        empty.deinit()
+    }
+
+    // Records that an instruction leaves `dst` with every option `None`.
+    fn note(self: &mut Emptied, function: &Function, dst: PlaceId) void {
+        let place = function.place(dst)
+        let at = place.local.raw() as usize
+        if place.path.len != 0 or *(self.writes.get(at) ?? return) != 1 { return }
+        if self.empty.get_mut(at) is Some(slot) { *slot = true }
+    }
+
+    // True when `operand` is `None`, or a value moved from a local whose options all are.
+    fn holds(self: &Emptied, function: &Function, operand: &Operand) Stop!bool {
+        if *operand is .Const(value) { return empties_options(self.ctx, self.types, value) }
+        let id = operand.place() ?? return Ok(false)
+        let place = function.place(id)
+        let at = place.local.raw() as usize
+        Ok(place.path.len == 0 and *(self.empty.get(at) ?? return Ok(false)))
+    }
+
+    // True when a value built of `parts` has every option `None`: some part has, and no other
+    // part is linear, so none holds a value that must be consumed or an option that is `Some`.
+    fn all(self: &Emptied, function: &Function, parts: []Operand) Stop!bool {
+        var some = false
+        for part in parts {
+            if self.holds(function, &part)? {
+                some = true
+                continue
+            }
+            let id = part.place() ?? continue
+            let ty = typing.place_type(self.ctx, function, self.types, id)? ?? return Ok(false)
+            if self.types.is_linear(self.ctx, ty)? { return Ok(false) }
+        }
+        Ok(some)
+    }
+}
+
+// The place whose options instruction `id` leaves holding `None`, and whether its linear parts
+// hold nothing either (so a `?T` slot is free to be written).
 fn none_made(
     comptime E: LinearEnv,
     ctx: &Ctx,
@@ -333,34 +438,41 @@ fn none_made(
     types: &Types,
     env: &E,
     refs: &List(?PlaceId),
+    empty: &Emptied,
     id: InstId,
-) Stop!?PlaceId {
+) Stop!?(PlaceId, bool) {
     match function.inst(id) {
-        .Assign(v) => Ok(if is_none_constant(types, &v.src) { Some(v.dst) } else { None }),
-        .Aggregate(v) => {
-            var made = false
-            if v.kind is .Case(case) { made = case == NONE_CASE }
-            Ok(
-                if made and is_option_place(ctx, function, types, v.dst)? {
-                    Some(v.dst)
-                } else {
-                    None
-                },
-            )
+        .Assign(v) => {
+            if not empty.holds(function, &v.src)? { return Ok(None) }
+            let option = is_none_constant(types, &v.src) or
+                is_option_place(ctx, function, types, v.dst)?
+            Ok(Some((v.dst, option)))
         },
-        .Repeat(v) => Ok(if is_none_constant(types, &v.arg) { Some(v.dst) } else { None }),
+        .Aggregate(v) => {
+            if v.kind is .Case(case) {
+                let none = case == NONE_CASE and is_option_place(ctx, function, types, v.dst)?
+                return Ok(if none { Some((v.dst, true)) } else { None })
+            }
+            let none = empty.all(function, v.args)?
+            Ok(if none { Some((v.dst, false)) } else { None })
+        },
+        .Repeat(v) => Ok(if empty.holds(function, &v.arg)? { Some((v.dst, true)) } else { None }),
         .Call(v) => {
             let Callee.Direct(callee) = v.callee else { return Ok(None) }
             let after = env.none_after(callee, v.args) ?? return Ok(None)
+            if after.if_none is Some(value) {
+                let given = v.args.get(value as usize) ?? return Ok(None)
+                if not empty.holds(function, given)? { return Ok(None) }
+            }
             let arg = v.args.get(after.arg as usize) ?? return Ok(None)
             let borrow = arg.place() ?? return Ok(None)
             let place = function.place(borrow)
             if place.path.len != 0 { return Ok(None) }
             if *(refs.get(place.local.raw() as usize) ?? return Ok(None)) is Some(of) {
-                return Ok(Some(of))
+                return Ok(Some((of, true)))
             }
             // A `&mut ?T` the function was given, passed on: the option is what it points at.
-            Ok(pointee(function, place.local))
+            Ok(if pointee(function, place.local) is Some(of) { Some((of, true)) } else { None })
         },
         .Ref(_) |
             .RawAddr(_) |
@@ -400,7 +512,8 @@ fn none_edge(
     }
 }
 
-// The `None` arm of a `SwitchCase` on an option, when no other arm goes to its block.
+// The `None` arm of a `SwitchCase` on an option, when no other arm goes to its block.  Where only
+// `Some` is listed (`if o is Some(_) {..} else {..}`), the default is the `None` arm.
 fn case_edge(
     ctx: &Ctx,
     function: &Function,
@@ -410,10 +523,14 @@ fn case_edge(
 ) Stop!?NoneEdge {
     if not is_option_place(ctx, function, types, v.of)? { return Ok(None) }
     var target: ?BlockId = None
-    for arm in v.arms { if arm.variant == NONE_CASE { target = Some(arm.target) } }
-    let to = target ?? return Ok(None)
+    var some_listed = false
+    for arm in v.arms {
+        if arm.variant == NONE_CASE { target = Some(arm.target) } else { some_listed = true }
+    }
+    let listed = target is Some(_)
+    let to = target ?? (if some_listed { v.default ?? return Ok(None) } else { return Ok(None) })
     for arm in v.arms { if arm.variant != NONE_CASE and arm.target == to { return Ok(None) } }
-    if v.default == Some(to) { return Ok(None) }
+    if listed and v.default == Some(to) { return Ok(None) }
     Ok(Some(NoneEdge { option: paths.of_place(v.of), to }))
 }
 
