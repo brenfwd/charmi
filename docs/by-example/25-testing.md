@@ -65,7 +65,7 @@ test result: ok. 6 passed; 0 failed; 0 filtered out
 
 - `expect COND` checks a condition. A failing comparison prints what you wrote and both values:
   `expect failed: digit(b'9')? == 8 (left 9, right 8), line 25`. Each side runs once and is borrowed; a literal
-  side (`3`, `.BadDigit`, `None`, `Some(2)`) takes the other side's type. `expect` needs `import std.testing`.
+  side (`3`, `.BadDigit`, `None`, `Some(2)`) takes the other side's type. It needs no import.
 - A test body returns `!void`: `?` fails the test with the error.
 - `std.testing` has `expect`, `expect_eq(T, expected, actual)`, `expect_some`, `expect_ok`, `expect_err` and
   more. Each returns an error to `?`.  `expect_eq` of two long texts shows both whole and where they first differ.
