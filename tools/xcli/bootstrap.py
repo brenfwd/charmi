@@ -5,7 +5,8 @@ frozen bootstrap").
                                old   the wasm seed -> stage 1 -> the old compiler of the pinned bootstrap commit
                                      (third_party/deps.toml [bootstrap]; bootstrap/wasm_bootstrap.sh --head-src)
                                boot  the old compiler builds that commit's charmc2/ (its `charmi`)
-                             then boot builds this tree's compiler/ (stage 1), which builds itself twice (stages 2
+                               steps each commit of [bootstrap-step-N] is built by the compiler before it
+                             then the last one builds this tree's compiler/ (stage 1), which builds itself twice (stages 2
                              and 3, build/bootstrap/); exits 0 only when stages 2 and 3 are byte-identical
     ./x bootstrap --pin      the same, then stage 2 builds the tree at -O2, and that `charmi` (it must build the tree to
                              stage 2's bytes) becomes this host's pinned stage 0: build/bootstrap/charmi-HOST.gz, deps.toml [stage0-HOST] (url of its release asset, sha256), adopted into the deps cache;
@@ -45,7 +46,8 @@ def chain() -> str | None:
     """The whole chain; the verified stage-2 `charmi`, or None when stages 2 and 3 differ or a stage failed."""
     old = timed("old compiler", stage0.old_compiler)
     boot = timed("boot charmi", lambda: stage0.boot_compiler(old))
-    if timed("stages 1-3", lambda: compiler_gate.selfhost(boot, OUT_DIR, BACKEND)) != 0:
+    last = timed("steps", lambda: stage0.chain_compiler(boot))
+    if timed("stages 1-3", lambda: compiler_gate.selfhost(last, OUT_DIR, BACKEND)) != 0:
         return None
     return os.path.join(OUT_DIR, f"stage2-{BACKEND}")
 

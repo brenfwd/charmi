@@ -161,13 +161,18 @@ The path from nothing goes through one frozen commit:
    checkout is never touched.  `sh bootstrap/wasm_bootstrap.sh --stop-after head --head-src DIR` is the step itself.
 2. **boot**: that old compiler builds the same commit's new compiler (`charmc2/` there, its `charmi`) with the same
    commit's std/, so a later std/ that the old compiler would refuse never stops the chain.
-3. **stages 1-3**: boot builds this tree's `charmi` (stage 1, native backend), which builds itself twice; the
-   command exits 0 only when stages 2 and 3 are byte-identical (`build/bootstrap/stage{1,2,3}-native`).
+3. **steps**: `third_party/deps.toml [bootstrap-step-1]`, `[bootstrap-step-2]`, ... are later commits.  The compiler
+   before it builds each one's `charmi`, with that commit's std/.  When stage 1 fails because the last compiler of the
+   chain refuses this tree, add a step: a commit it still builds and whose `charmi` builds the tree (the commit of the
+   pinned stage 0, `[stage0-HOST]`'s version, is one).
+4. **stages 1-3**: the last of these builds this tree's `charmi` (stage 1, native backend), which builds itself
+   twice; the command exits 0 only when stages 2 and 3 are byte-identical (`build/bootstrap/stage{1,2,3}-native`).
 
-Steps 1 and 2 are cached in `~/.cache/charmi-chain/bootstrap/<key>/` (`charmc`, `charmi`, each beside its sha256,
-used only when the entry is this user's and the bytes still match), keyed by the commit, the seed's stage 1 (which
-names the seed, the host's C facts and LLVM) and the recipe; stages 1-3 always run, with the build cache off (its key
-is the compiler's bytes, so a cached stage 3 would replay stage 2).
+Steps 1 to 3 are cached in `~/.cache/charmi-chain/bootstrap/<key>/` (`charmc`, `charmi`, each beside its sha256,
+used only when the entry is this user's and the bytes still match), keyed by the commit, the recipe and what builds
+it: the seed's stage 1 (which names the seed, the host's C facts and LLVM), or for a step the compiler before it.
+Stages 1-3 always run, with the build cache off (its key is the compiler's bytes, so a cached stage 3 would replay
+stage 2).
 
 Measured on a 16-core x86-64 Linux host, `make vendored` done:
 
@@ -177,6 +182,7 @@ Measured on a 16-core x86-64 Linux host, `make vendored` done:
 | seed stages 0 and 1 (above; cached after the first run) | about 3 min |
 | old: stage 1 builds the bootstrap commit's old compiler at -O2 (cold) | 23 min |
 | boot: the old compiler builds `charmi` (cold) | 2 min |
+| each step (cold) | about 10 min |
 | stages 1, 2, 3 (each uncached: `CHARMI_NO_CACHE=1`) | 10 + 8 + 7 min |
 | `./x bootstrap` from nothing | about 53 min; 26 min with old and boot cached |
 | `make compiler` with a pinned stage 0 | a few minutes |
@@ -187,7 +193,8 @@ one.
 **Stage 0 day to day.**  `./x build`, `./x check`, `./x test`, `./x selfhost` and `./x fmt` (which builds
 build/bin/charmi first) use stage 0: the pinned stage 0, `third_party/deps.toml [stage0-HOST]`
 (`stage0-x86_64-linux`, ...: one gzip'd `charmi`, a release asset fetched and sha256-checked into the deps cache like
-the seed, unpacked once into the chain cache); the chain's boot compiler (step 2, built when missing).  A pin that cannot be fetched is said and skipped.
+the seed, unpacked once into the chain cache), else the chain's last compiler (step 3, built when missing).  A pin that
+cannot be fetched is said and skipped.
 
 ### Refreshing the pin
 
