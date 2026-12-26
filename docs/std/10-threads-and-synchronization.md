@@ -60,7 +60,7 @@
   waiting scope runs queued tasks itself.  A `spawn_sized` task bigger than `GROUP_STACK` gets its own thread.
   `pool.threads_started()` counts the threads the pool created.  The one-call forms (`thread.par_map`, ...) make a
   pool per call; keep a `Pool` for repeated work.  Protocol: specs/tla/sync/PoolScope.tla.
-* `thread.available_parallelism()` and `thread.yield_now()`.
+* `thread.available_parallelism()` (on Linux the processors the thread may run on, so `taskset` and a container's cpuset count) and `thread.yield_now()`.
 * Collections and threads: `List`, `Map`, `Set`, `Deque`, `Slab`, `PriorityQueue` are `Send` / `Sync` exactly when
   their elements (and keys) are, so a pool task may capture `&m` of a shared map.  Disjoint mutable parts:
   `pool.for_each_entry_mut(&mut m, fn (k, v) { .. })` (each entry's value to one task; keys and shape fixed),
