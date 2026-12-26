@@ -11,6 +11,7 @@
 // nothing is reported by `sema.resolve.report`, with its help.
 
 import base.decl.DeclId
+import base.decl.Segment
 import base.stop.Stop
 import base.sym.SELF_TYPE
 import base.sym.Sym
@@ -23,14 +24,17 @@ import sema.builtin.index.RowId
 import sema.queries.const_value.ConstKey
 import sema.queries.const_value.ConstValue
 import sema.queries.host.Host
+import sema.queries.key.DeclKey
 import sema.queries.key.TypeKey
 import sema.queries.lookup.Lookup
 import sema.queries.lookup.Meaning
 import sema.queries.lookup.Named
 import sema.queries.member.Member
 import sema.queries.member.MemberKey
+import sema.queries.signature.Signature
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
+import sema.resolve.member.view_order
 import sema.resolve.path.Reached
 import sema.resolve.path.applied_type_key
 import sema.resolve.path.follow
@@ -50,6 +54,7 @@ import sema.tyexpr.site.Out
 import sema.tyexpr.site.Typed
 import sema.tyexpr.spelled.type_words
 import sema.tyexpr.walk.Walk
+import std.collections.List
 import std.collections.map.StaticMap
 import std.str.fmt
 import syntax.tree.Node
@@ -561,11 +566,18 @@ fn path_type(
     let reached = match head_type(w, out, head)? {
         Some(.Known(ty)) => {
             if ty == ERROR { return Ok(.Known(ERROR)) }
+            // `Self.Item` in an interface is the satisfying type's: known per instance.
+            if ty == SELF and names.get(1) is Some(item) and is_interface_const(w, *item)? {
+                return Ok(.Generic)
+            }
             if call_result(w, ty, names)? is Some(result) { return Ok(.Known(result)) }
             let reached = follow(w.db, &site, .Type(ty), names, 1)?
             // `T.child`, a reflection member (3.2) when the type has no associated item of that name.
             if reached is .Stuck(_, _) and child_chain(w, ty, names) is Some(child) {
                 return Ok(.Known(child))
+            }
+            if reached is .Stuck(_, _) and names.len == 2 and names.get(1) is Some(item) {
+                if bound_default_type(w, head, *item)? is Some(ty) { return Ok(.Known(ty)) }
             }
             // A member of an unbounded type parameter (`F.result`) is known per instance.
             if reached is .Stuck(_, _) and is_open_parameter(w, ty) { return Ok(.Generic) }
@@ -583,6 +595,61 @@ fn path_type(
         if index_type(w, on, names)? is Some(index) { return Ok(.Known(index)) }
     }
     reached_type(w, out, node, names, nodes, &reached)
+}
+
+// Whether `name` is an associated constant of the interface this member is written in.  True also
+// when the interface is made by a type function, whose members are looked up per instance.
+// By declaration, not by the interface's shape: the shape asks for this very signature.
+fn is_interface_const(w: &Walk, name: Sym) Stop!bool {
+    let .Decl(member) = w.site.env else { return Ok(true) }
+    let host = w.db.host()
+    let owner = host.decls.parent(member) ?? return Ok(true)
+    let item = host.decls.intern(host.symbols, Some(owner), Segment.item(name))?
+    Ok(host.decl_kind(item) == Some(.Const))
+}
+
+// `S.Item` or `Self.Item` in an instance, where the type given for `S` declares no `Item`: the default of the
+// interface that bounds `S` (spec 3.5).
+fn bound_default_type(w: &Walk, head: Node, name: Sym) Stop!?TypeId {
+    let .Instance(instance) = w.site.env else { return Ok(None) }
+    let host = w.db.host()
+    let syn = w.syn()
+    let written = host.symbols.intern(syn.token_text(syn.main_token(head)))?
+    let template = host.pool.instance_key(instance).template
+    // `Self` of an interface's own method, made for one satisfying type: that interface.
+    if written == SELF_TYPE {
+        let owner = host.decls.parent(template) ?? return Ok(None)
+        let bound = declared_type(w.db, owner)? ?? return Ok(None)
+        return default_type(w.db, bound, name)
+    }
+    let sig = w.db.get(Signature, DeclKey.from(template))?
+    for param in sig.params {
+        if param.name != Some(written) { continue }
+        let bound = param.ty ?? return Ok(None)
+        return default_type(w.db, bound, name)
+    }
+    Ok(None)
+}
+
+// The type the interface `bound` gives its `const name: type = T`; `None` when `bound` is no
+// interface or declares no such default.
+fn default_type(db: &Db(Host), bound: TypeId, name: Sym) Stop!?TypeId {
+    let pool = db.host().pool
+    let .Nominal(key) = pool.type_key(bound) else { return Ok(None) }
+    if key.kind != .Interface { return Ok(None) }
+    var order = List(TypeId).init(db.ctx().alloc())
+    defer order.deinit()
+    view_order(db, bound, &mut order)?
+    for each in order.as_slice() {
+        let .Interface(shape) = db.get(TypeOfDecl, TypeKey.from(each))?.shape else { continue }
+        for constant in shape.consts {
+            if constant.name != name { continue }
+            let value = constant.default ?? return Ok(None)
+            let .Type(ty) = pool.value_key(value) else { return Ok(None) }
+            return Ok(Some(ty))
+        }
+    }
+    Ok(None)
 }
 
 /// Where the callee of a call in a type leads.

@@ -1,0 +1,124 @@
+// sema.decl.deferred: `@send` and `@sync` conditions over a type's own arguments, answered when the
+// property is asked (`types.facts.Declared.ArgsSend`) rather than when the type is made, so that
+// `List(N)` inside `N` asks nothing of `N`.
+//
+// Exports, each imported by name: `condition_holds`, `of_arguments`.
+
+import base.stop.Stop
+import sema.decl.attrs.Spot
+import sema.decl.attrs.eval_attr_expr
+import sema.queries.host.Host
+import sema.query.db.Db
+import syntax.tree.Node
+import syntax.tree.NodeKind
+import syntax.tree.Syntax
+import syntax.view.FieldView
+import types.facts.Declared
+import types.key.TypeId
+import types.key.ValueId
+import types.key.ValueKey
+import types.pool.Pool
+
+/// Whether the `bool` expression `node` of an attribute is true: a literal, or its value in `spot.env`.
+pub fn condition_holds(db: &Db(Host), syn: Syntax, spot: Spot, node: Node) Stop!bool {
+    if syn.kind(node) == .BoolLit { return Ok(syn.token_text(syn.main_token(node)) == "true") }
+    let env = spot.env
+        ?? return Err(
+            db.ctx().unimplemented("an `@send` or `@sync` condition that needs evaluating"),
+        )
+    let Some(value) = eval_attr_expr(
+        db,
+        syn,
+        env,
+        node,
+        "sema.decl.attrs: a condition outside its item",
+    )? else {
+        return Ok(false)
+    }
+    Ok(db.host().pool.value_key(value) == ValueKey.Bool(true))
+}
+
+/// A condition that is an `and` of `A.send` and `B.sync` and asks the same of each of the type's
+/// arguments, as what it asks of them (`types.classify` reads it back off them); `None` for any
+/// other condition, which is evaluated when the type is made.
+pub fn of_arguments(db: &Db(Host), syn: Syntax, spot: Spot, node: Node) Stop!?Declared {
+    var asked = Asked {
+        sends: List(TypeId).init(db.ctx().alloc()),
+        syncs: List(TypeId).init(db.ctx().alloc())
+    }
+    defer asked.deinit()
+    var parts = List(Node).init(db.ctx().alloc())
+    defer parts.deinit()
+    parts.push(node)?
+    while parts.pop() is Some(part) {
+        if syn.kind(part) == .Binary and syn.token_text(syn.main_token(part)) == "and" {
+            let (Some(left), Some(right)) = (syn.child(part, 0), syn.child(part, 1)) else {
+                return Ok(None)
+            }
+            parts.push(left)?
+            parts.push(right)?
+            continue
+        }
+        if not asked_member(db, syn, spot, part, &mut asked)? { return Ok(None) }
+    }
+    let of_sends = are_the_type_arguments(db, asked.sends.as_slice(), spot.type_args)
+    let of_syncs = are_the_type_arguments(db, asked.syncs.as_slice(), spot.type_args)
+    Ok(
+        if of_sends and of_syncs {
+            Some(.ArgsBoth)
+        } else if of_sends and asked.syncs.is_empty() {
+            Some(.ArgsSend)
+        } else if of_syncs and asked.sends.is_empty() {
+            Some(.ArgsSync)
+        } else {
+            None
+        },
+    )
+}
+
+// The types a condition asks `.send` of, and `.sync` of.
+const Asked = linear struct {
+    sends: List(TypeId),
+    syncs: List(TypeId),
+}
+
+// Adds what `node` asks to `asked`; false when it is neither `A.send` nor `A.sync`.
+fn asked_member(db: &Db(Host), syn: Syntax, spot: Spot, node: Node, asked: &mut Asked) Stop!bool {
+    let Some(field) = FieldView.from(syn, node) else { return Ok(false) }
+    let which = syn.token_text(field.name())
+    if which != "send" and which != "sync" { return Ok(false) }
+    let (Some(base), Some(env)) = (field.base(), spot.env) else { return Ok(false) }
+    let value = eval_attr_expr(db, syn, env, base, "sema.decl.attrs: a condition outside its item")?
+        ?? return Ok(false)
+    let .Type(ty) = db.host().pool.value_key(value) else { return Ok(false) }
+    let list = if which == "send" { &mut asked.sends } else { &mut asked.syncs }
+    list.push(ty)?
+    Ok(true)
+}
+
+// Whether `asked` holds each type among `args` and nothing else.
+fn are_the_type_arguments(db: &Db(Host), asked: []TypeId, args: []ValueId) bool {
+    let pool = db.host().pool
+    for arg in args {
+        let .Type(ty) = pool.value_key(arg) else { continue }
+        if not holds(asked, ty) { return false }
+    }
+    for ty in asked {
+        if not is_argument(pool, args, ty) { return false }
+    }
+    asked.len > 0
+}
+
+fn is_argument(pool: &Pool, args: []ValueId, ty: TypeId) bool {
+    for arg in args {
+        if pool.value_key(arg) == ValueKey.Type(ty) { return true }
+    }
+    false
+}
+
+fn holds(types: []TypeId, ty: TypeId) bool {
+    for each in types {
+        if each == ty { return true }
+    }
+    false
+}

@@ -39,6 +39,7 @@ import sema.pattern.deconstruct.deconstruct
 import sema.pattern.deconstruct.describe
 import sema.pattern.known.Known
 import sema.pattern.known.known
+import sema.pattern.literal.is_prelude
 import sema.pattern.opaque.is_opaque
 import sema.pattern.opaque.opaque_match
 import sema.pattern.usefulness.Deep
@@ -127,7 +128,11 @@ fn is_place(cx: &Cx, at: Node) bool {
     var node = at
     while syn.kind(node) == .Paren { node = syn.child(node, 0) ?? return false }
     match syn.kind(node) {
-        .Name => cx.local_of(node) is Some(_),
+        // A name in an expansion may be its caller's: `binding_slot` looks there too.
+        .Name | .Capture => match cx.binding_slot(node) {
+            Some(found) => found.binding is .Local(_),
+            None => false,
+        },
         .Field | .Index | .Deref => true,
         _ => false,
     }
@@ -148,6 +153,37 @@ fn subject_of(@noescape cx: &mut Cx, at: Node, operand: Node) Stop!Subject {
 fn typed_subject(@noescape cx: &mut Cx, at: Node, operand: Node, ty: TypeId) Stop!Subject {
     let scrutinee = cx.value(operand, Expect.init(ty, Why.rule(.Let)))?
     subject_from(cx, at, scrutinee)
+}
+
+// A `String` matched against a string literal is read through its `as_str()` view (spec 9.1):
+// the arms test and bind a `Str`, and the match takes nothing from the string.
+fn text_view(@noescape cx: &mut Cx, at: Node, operand: Node, patterns: []Node) Stop!Subject {
+    if is_place(cx, operand) and writes_text(cx, patterns)? {
+        let place = cx.place(operand, Access.Read)?
+        var ty = cx.tree().ty(place)
+        while cx.pool().type_key(ty) is .Ref(reference) { ty = reference.to }
+        if is_prelude(cx, ty, "String")? {
+            if cx.method_of(at, place, "as_str")? is Some(view) {
+                return subject_from(cx, at, view)
+            }
+        }
+    }
+    subject_of(cx, at, operand)
+}
+
+// Whether a string literal is one of `patterns`, or an alternative of one.
+fn writes_text(@noescape cx: &mut Cx, patterns: []Node) Stop!bool {
+    defer var pending = List(Node).init(cx.scratch())
+    for pattern in patterns { pending.push(pattern)? }
+    let syn = cx.source().syntax
+    while pending.pop() is Some(next) {
+        let kind = syn.kind(next)
+        if kind == .StrLit or kind == .RawStrLit { return Ok(true) }
+        if kind != .OrPat and kind != .Paren { continue }
+        if syn.child(next, 1) is Some(right) { pending.push(right)? }
+        if syn.child(next, 0) is Some(left) { pending.push(left)? }
+    }
+    Ok(false)
 }
 
 // The local that holds what `scrutinee` evaluates to.
@@ -475,7 +511,11 @@ fn decide(
 /// `match scrutinee { pat => body, .. }`, converted to `want`.
 pub fn match_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     let Some(operand) = child_of(cx, at, 0) else { return cx.error_node(at) }
-    let subject = subject_of(cx, at, operand)?
+    defer var heads = List(Node).init(cx.scratch())
+    for arm in cx.source().syntax.list(at) {
+        if child_of(cx, arm, 0) is Some(head) { heads.push(head)? }
+    }
+    let subject = text_view(cx, at, operand, heads.as_slice())?
     if is_opaque(cx, subject.ty) {
         return opaque_match(cx, at, subject.scrutinee, subject.ty, want)
     }
@@ -943,7 +983,7 @@ fn conjuncts(@noescape cx: &mut Cx, at: Node) Deep!NodeId {
 // The `Test` node of `operand is pattern`.
 fn test(@noescape cx: &mut Cx, at: Node, may_bind: bool) Stop!NodeId {
     let Some((operand, pat_at)) = cx.two_children(at) else { return cx.error_node(at) }
-    let subject = subject_of(cx, at, operand)?
+    let subject = text_view(cx, at, operand, &[pat_at])?
     let checked = check_pattern(cx, pat_at, subject.ty, .Move)?
     if checked.binds > 0 and not may_bind { binds_outside_condition(cx, pat_at)? }
     // A test that binds nothing only reads its scrutinee (4.1 rule 4).

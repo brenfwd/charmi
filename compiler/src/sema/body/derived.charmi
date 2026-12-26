@@ -23,10 +23,17 @@ import sema.decl.written.Written
 import sema.generic.instance.TemplateFn
 import sema.macro.bodies.read_item
 import sema.queries.host.Host
-import sema.queries.host.VARIANT_WORD
+import sema.queries.host.VARIANT_SOME
+import sema.queries.host.VARIANT_SPLIT
+import sema.queries.host.variant_shape
 import sema.queries.items.Derived
 import sema.queries.items.ItemSyntax
+import sema.queries.key.TypeKey
+import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
+import sema.tyexpr.declared.declared_type
+import std.str.String
+import std.str.format.FormatError
 import syntax.tree.ItemId
 
 /// The names the derived `deinit` is written with.
@@ -58,7 +65,8 @@ pub fn derived_syntax(db: &Db(Host), decl: DeclId) Stop!?ItemSyntax {
     if host.items.derived_of(decl) is None {
         let segment = host.decls.segment(decl)
         let word = host.symbols.text(segment.name)
-        if word != "deinit" and not (segment.kind == .Unnamed and word == VARIANT_WORD) {
+        let shape = if segment.kind == .Unnamed { variant_shape(word) } else { None }
+        if word != "deinit" and shape is None {
             return Ok(None)
         }
         let owner = host.decls.parent(decl)
@@ -66,7 +74,7 @@ pub fn derived_syntax(db: &Db(Host), decl: DeclId) Stop!?ItemSyntax {
         let text = if word == "deinit" {
             deinit_text(db, owner)?
         } else {
-            variant_text(db, owner, segment.index)?
+            variant_text(db, owner, segment.index, shape ?? 0)?
         }
         let made = open_function(db, text)?
         host.items.provide_derived(decl, made)?
@@ -107,22 +115,70 @@ fn deinit_text(db: &Db(Host), owner: DeclId) Stop![]u8 {
 
 // `fn variant(payload: Self.variants[N].payload) Self { Self.Name(payload) }`: the variant `index`
 // of the enum `owner` as a function (5.1).
-fn variant_text(db: &Db(Host), owner: DeclId, index: u32) Stop![]u8 {
+fn variant_text(db: &Db(Host), owner: DeclId, index: u32, shape: usize) Stop![]u8 {
+    let split = shape & VARIANT_SPLIT != 0
+    let some = shape & VARIANT_SOME != 0
+    let (result, open, close): ([]u8, []u8, []u8) = if some {
+        ("?Self", "Some(", ")")
+    } else {
+        ("Self", "", "")
+    }
     let host = db.host()
     defer var names = member_names(db, owner, .Variant)?
     let name = names.get(index as usize)
         ?? return Err(db.ctx().bug("a variant function without a variant"))
     var text = List(u8).init(db.keep())
     errdefer text.deinit()
-    text.extend_from_slice("pub fn variant(payload: Self.variants[")?
-    defer var digits = fmt("{}", index).to_string(db.ctx().alloc()) else |_| {
-        return Err(Stop.OutOfMemory)
+    text.extend_from_slice("pub fn variant(")?
+    if split {
+        let count = value_count(db, owner, index)?
+        for k in 0..count {
+            let part = fmt("p{}: Self.variants[{}].payload.fields[{}].ty, ", k, index, k)
+            append(&mut text, part.to_string(db.ctx().alloc()))?
+        }
+        open_body(&mut text, result, open, host.symbols.text(*name))?
+        for k in 0..count {
+            append(&mut text, fmt("p{}, ", k).to_string(db.ctx().alloc()))?
+        }
+    } else {
+        let part = fmt("payload: Self.variants[{}].payload", index)
+        append(&mut text, part.to_string(db.ctx().alloc()))?
+        open_body(&mut text, result, open, host.symbols.text(*name))?
+        text.extend_from_slice("payload")?
     }
-    text.extend_from_slice(digits.as_bytes())?
-    text.extend_from_slice("].payload) Self {\n    Self.")?
-    text.extend_from_slice(host.symbols.text(*name))?
-    text.extend_from_slice("(payload)\n}\n")?
+    text.extend_from_slice(")")?
+    text.extend_from_slice(close)?
+    text.extend_from_slice("\n}\n")?
     Ok(text.leak())
+}
+
+// Appends the end of a variant function's head and the start of the call of `variant`.
+fn open_body(text: &mut List(u8), result: []u8, open: []u8, variant: []u8) Stop!void {
+    let parts = [") ", result, " {\n    ", open, "Self.", variant, "("]
+    for part in parts[..] { text.extend_from_slice(part)? }
+    Ok()
+}
+
+// Appends the formatted `made` to `text`, and releases it.
+fn append(text: &mut List(u8), made: FormatError!String) Stop!void {
+    defer var owned = made else |_| { return Err(Stop.OutOfMemory) }
+    text.extend_from_slice(owned.as_bytes())?
+    Ok()
+}
+
+// How many values the variant `index` of the enum `owner` carries.
+fn value_count(db: &Db(Host), owner: DeclId, index: u32) Stop!usize {
+    let ty = declared_type(db, owner)?
+        ?? return Err(db.ctx().bug("a variant function of a generic enum"))
+    let .Enum(shape) = db.get(TypeOfDecl, TypeKey.from(ty))?.shape else {
+        return Err(db.ctx().bug("a variant function of a type that is no enum"))
+    }
+    let payload = if shape.cases.get(index as usize) is Some(case) { case.payload } else { None }
+    let Some(of) = payload else { return Err(db.ctx().bug("a variant function without a payload")) }
+    let .Tuple(elems) = db.host().pool.type_key(of) else {
+        return Err(db.ctx().bug("a variant function of one value, split"))
+    }
+    Ok(elems.len)
 }
 
 // `f` and the number: the local a field is bound to.

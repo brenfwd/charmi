@@ -46,6 +46,9 @@ import sema.decl.attrs.intrinsic_of
 import sema.decl.written.Written
 import sema.queries.facts.ensure_held_facts
 import sema.queries.host.Host
+import sema.queries.host.VARIANT_SOME
+import sema.queries.host.VARIANT_SPLIT
+import sema.queries.host.variant_shape
 import sema.queries.item_head.ItemHead
 import sema.queries.key.DeclKey
 import sema.queries.key.TypeKey
@@ -117,7 +120,8 @@ fn head(db: &Db(Host), written: &Written, view: &FnView, out: &mut Buf) Stop!FnS
     let said = check_attrs(db, written, out, written.view.attrs(), Spot {
         place,
         name,
-        env: .Decl(written.decl)
+        env: .Decl(written.decl),
+        type_args: &[],
     })?
     let scopes = written.index.scopes(written.source.item)
     let site = site_of(db, written, view, Some(&scopes))?
@@ -218,7 +222,9 @@ fn derived_signature(db: &Db(Host), decl: DeclId) Stop!FnSig {
     }
     let self_type = declared_type(db, owner)?
     if host.decls.segment(decl).kind == .Unnamed {
-        return variant_signature(db, owner, decl, self_type)
+        let word = host.symbols.text(host.decls.segment(decl).name)
+        let shape = variant_shape(word) ?? return Err(ctx.bug("an unnamed derived member"))
+        return variant_signature(db, owner, decl, self_type, shape)
     }
     if self_type is Some(ty) and not is_derived_row(db, ty, decl)? {
         return Err(ctx.bug("sema.decl.sig: the signature of a function no file declares"))
@@ -242,7 +248,15 @@ fn derived_signature(db: &Db(Host), decl: DeclId) Stop!FnSig {
 
 // `fn(payload) Self` of the function derived for the variant `decl` (`host.VARIANT_WORD`) of the
 // enum `owner`: the payload is the variant's.
-fn variant_signature(db: &Db(Host), owner: DeclId, decl: DeclId, self_type: ?TypeId) Stop!FnSig {
+// `words` is the function's `VARIANT_WORDS` index: split takes one parameter for each value of
+// the payload, some returns an option.
+fn variant_signature(
+    db: &Db(Host),
+    owner: DeclId,
+    decl: DeclId,
+    self_type: ?TypeId,
+    words: usize,
+) Stop!FnSig {
     let ctx = db.ctx()
     let host = db.host()
     let Some(ty) = self_type else { return Err(ctx.bug("a variant function of a generic enum")) }
@@ -255,8 +269,26 @@ fn variant_signature(db: &Db(Host), owner: DeclId, decl: DeclId, self_type: ?Typ
     }
     var params = List(Param).init(db.keep())
     errdefer params.deinit()
-    params.push(derived_param(host.symbols.intern("payload")?, case.payload))?
-    Ok(FnSig.plain(params.leak(), Some(ty)))
+    if words & VARIANT_SPLIT != 0 {
+        let payload = case.payload ?? return Err(ctx.bug("a variant function without a payload"))
+        let .Tuple(elems) = host.pool.type_key(payload) else {
+            return Err(ctx.bug("a variant function of one value, split"))
+        }
+        for (k, elem) in elems.enumerate() {
+            defer var name = fmt("p{}", k).to_string(ctx.alloc()) else |_| {
+                return Err(Stop.OutOfMemory)
+            }
+            params.push(derived_param(host.symbols.intern(name.as_bytes())?, Some(elem)))?
+        }
+    } else {
+        params.push(derived_param(host.symbols.intern("payload")?, case.payload))?
+    }
+    let result = if words & VARIANT_SOME != 0 {
+        host.pool.intern_type(ctx, host.decls, .Option(ty))?
+    } else {
+        ty
+    }
+    Ok(FnSig.plain(params.leak(), Some(result)))
 }
 
 // Whether `decl` is a derived member of the type `ty`.
@@ -411,7 +443,8 @@ fn params_of(
         let said = check_attrs(db, written, out, decl.attrs(), Spot {
             place: .Param,
             name: text,
-            env: None
+            env: None,
+            type_args: &[],
         })?
         let ty = if declares_intrinsic and is_anytype(syn, &param) {
             // Any compile-time value (10.1): the type that is compatible with every type.

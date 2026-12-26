@@ -1,0 +1,131 @@
+// sema.body.iface_method: what tells an interface's methods from other functions, for the calls of
+// them by name (`I.m(x, ..)`, made by `sema.body.generic_call.interface_call`).
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.diagnostic.formatted_message
+import sema.body.callee.argument
+import sema.body.callee.check_loosely
+import sema.body.unsatisfied.require_satisfies
+import sema.body.words.pointee_level
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.queries.key.DeclKey
+import sema.queries.key.TypeKey
+import sema.queries.member.MemberKey
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.resolve.member.view_order
+import sema.tt.ids.NodeId
+import sema.tyexpr.declared.declared_type
+import std.collections.List
+import std.str.fmt
+import syntax.tree.Node
+import types.key.ERROR
+import types.key.TypeId
+
+// What `Self` is when an argument of type `ty` is written for the receiver of `decl`: `&Self` and
+// `&mut Self` take one reference off, so that `I.m(&r)` with `r: &S` is made for `&S`.
+fn self_of_receiver(@noescape cx: &mut Cx, decl: DeclId, ty: TypeId) Stop!TypeId {
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    let Some(first) = sig.params.get(0) else { return Ok(ty) }
+    let Some(written) = first.ty else { return Ok(pointee_level(cx, ty)) }
+    if not (cx.pool().type_key(written) is .Ref(_)) { return Ok(ty) }
+    let .Ref(reference) = cx.pool().type_key(ty) else { return Ok(ty) }
+    Ok(reference.to)
+}
+
+/// The interface whose default method `decl` is: such a method is called through an instance made for the
+/// type `Self` stands for (`interface_call`).  `None` for any other function.
+pub fn default_method_of(@noescape cx: &mut Cx, decl: DeclId) Stop!?TypeId {
+    let Some(method) = interface_member(cx, decl)? else { return Ok(None) }
+    if not method.has_body { return Ok(None) }
+    Ok(Some(method.iface))
+}
+
+/// The interface whose method `decl` is, with a body or without one: a call of it goes through
+/// `interface_call`.  `None` for any other function, and for a macro or a method that failed.
+pub fn interface_of_method(@noescape cx: &mut Cx, decl: DeclId) Stop!?TypeId {
+    let Some(method) = interface_member(cx, decl)? else { return Ok(None) }
+    Ok(if method.called_by_name { Some(method.iface) } else { None })
+}
+
+// What `interface_member` finds.
+const Member = struct {
+    iface: TypeId,
+    has_body: bool,
+    /// Neither a macro nor failed.
+    called_by_name: bool,
+}
+
+// The member `decl` of an interface; `None` when `decl` is no interface's.
+fn interface_member(@noescape cx: &mut Cx, decl: DeclId) Stop!?Member {
+    let host = cx.host()
+    let Some(owner) = host.decls.parent(decl) else { return Ok(None) }
+    if host.decl_kind(owner) != Some(.Const) { return Ok(None) }
+    let Some(iface) = declared_type(cx.db(), owner)? else { return Ok(None) }
+    let .Nominal(key) = cx.pool().type_key(iface) else { return Ok(None) }
+    if key.kind != .Interface { return Ok(None) }
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    let called_by_name = not (sig.failed or sig.is_macro or sig.splices_code(cx.pool()))
+    Ok(Some(Member { iface, has_body: sig.has_body, called_by_name }))
+}
+
+/// What a call of an interface's method turned out to be.
+pub const Qualified = enum {
+    /// The call of the default method, made for `Self`.
+    Made(NodeId),
+    /// `I.m(x, ..)` where the type of `x` has its own `m`: that method, with `x` checked as written.
+    Own((DeclId, NodeId)),
+}
+
+// The method of `made_for` itself that has the name of the interface method `decl`.
+pub fn own_method(@noescape cx: &mut Cx, made_for: TypeId, decl: DeclId) Stop!?DeclId {
+    let name = cx.host().decls.segment(decl).name
+    let found = cx.member(MemberKey { ty: made_for, name, on_type: true, called: false })?
+    let .Method(own) = found.found else { return Ok(None) }
+    Ok(if own == decl { None } else { Some(own) })
+}
+
+// The type a default method's instance is made for; `None` after a report.
+pub fn self_of_call(
+    @noescape cx: &mut Cx,
+    decl: DeclId,
+    iface: TypeId,
+    receiver: ?NodeId,
+    owner: ?TypeId,
+    args: []Node,
+    checked: &mut List(NodeId),
+) Stop!?TypeId {
+    if receiver is Some(node) { return Ok(Some(pointee_level(cx, cx.tree().ty(node)))) }
+    if owner is Some(named) and named != iface { return Ok(Some(named)) }
+    let Some(first) = args.get(0) else {
+        return Err(cx.unimplemented("a default method called with no argument to take `Self` from"))
+    }
+    let node = argument(cx, *first, Expect.infer())?
+    let ty = cx.tree().ty(node)
+    if ty == ERROR {
+        check_loosely(cx, args.slice(1, args.len) ?? &[])?
+        return Ok(None)
+    }
+    checked.push(node)?
+    let made_for = self_of_receiver(cx, decl, ty)?
+    let alloc = cx.scratch()
+    let label = formatted_message(
+        alloc,
+        fmt("`Self` is taken from this argument, `{}`", cx.type_text(alloc, made_for)?),
+    )
+    if require_satisfies(cx, cx.pos(*first), made_for, iface, label)? {
+        check_loosely(cx, args.slice(1, args.len) ?? &[])?
+        return Ok(None)
+    }
+    Ok(Some(made_for))
+}
+
+/// Puts the interfaces of the view of `bound`, embedded ones first, into `order`; nothing when
+/// `bound` is no interface.
+pub fn view_of_bound(@noescape cx: &mut Cx, bound: TypeId, order: &mut List(TypeId)) Stop!void {
+    let .Nominal(key) = cx.pool().type_key(bound) else { return Ok() }
+    if key.kind != .Interface { return Ok() }
+    view_order(cx.db(), bound, order)
+}

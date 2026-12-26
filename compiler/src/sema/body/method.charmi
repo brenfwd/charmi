@@ -42,7 +42,8 @@ import sema.body.code_ops.code_method
 import sema.body.code_ops.is_code
 import sema.body.defers.forwarded_release
 import sema.body.defers.optional_release
-import sema.body.generic_call.default_method_of
+import sema.body.iface_method.default_method_of
+import sema.body.iface_method.view_of_bound
 import sema.body.literal.case_call_on
 import sema.body.literal.token_symbol
 import sema.body.macro_call.method_macro_call
@@ -88,6 +89,7 @@ import sema.queries.satisfies.Pair
 import sema.queries.satisfies.Satisfies
 import sema.queries.signature.Param
 import sema.queries.signature.Signature
+import sema.queries.type_of_decl.MemberRow
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.resolve.member.view_order
 import sema.resolve.path.path
@@ -410,7 +412,7 @@ fn iface_macro_named(@noescape cx: &mut Cx, iface: TypeId, name: Sym) Stop!?Decl
     Ok(None)
 }
 
-// In an instance, `x.m(..)` with `x` a reference to the argument of a compile-time parameter bounded
+// In an instance, `x.m(..)` with `x` the argument, or a reference to it, of a compile-time parameter bounded
 // by an interface (`comptime S: Shape`, `s: &S`) names the interface's default method `m` when the
 // type does not list `m` itself, as the generic definition's check found it through the bound (3.5).
 // The parameter is the instance's own or one of the type functions it is a member of
@@ -424,7 +426,7 @@ fn bound_default_call(
     want: Expect,
 ) Stop!?NodeId {
     let .Instance(instance) = cx.item() else { return Ok(None) }
-    if not (cx.pool().type_key(base_ty) is .Ref(_)) { return Ok(None) }
+    let by_reference = cx.pool().type_key(base_ty) is .Ref(_)
     let level = pointee_level(cx, base_ty)
     let key = cx.host().pool.instance_key(instance)
     defer var chain = List(DeclId).init(cx.scratch())
@@ -439,7 +441,9 @@ fn bound_default_call(
             let (Some(bound), Some(value)) = (param.ty, arg) else { continue }
             if cx.host().pool.value_key(*value) != .Type(level) { continue }
             if bound_default(cx, bound, name)? is Some(decl) {
-                let steps = through_reference(cx, decl)?
+                var steps = through_reference(cx, decl)?
+                // A value of `S` (a field `inner: W`) is borrowed with nothing to look through.
+                if not by_reference { steps = steps.slice(1, steps.len) ?? &[] }
                 return Ok(Some(declared_method(cx, call, decl, steps, want)?))
             }
         }
@@ -466,17 +470,25 @@ fn through_reference(@noescape cx: &mut Cx, decl: DeclId) Stop![]Step {
     )
 }
 
-// The default method `name` of the interface `bound`; `None` when `bound` is no interface or its
-// `name` has no default.
+// The default method `name` of the interface `bound` or of one it embeds; `None` when `bound` is no
+// interface or gives `name` no default.
 fn bound_default(@noescape cx: &mut Cx, bound: TypeId, name: Sym) Stop!?DeclId {
-    let is_interface = match cx.pool().type_key(bound) {
-        .Nominal(key) => key.kind == .Interface,
-        _ => false,
+    defer var order = List(TypeId).init(cx.scratch())
+    view_of_bound(cx, bound, &mut order)?
+    for each in order.as_slice() {
+        let members = cx.db().get(TypeOfDecl, TypeKey.from(each))?.members
+        if default_among(cx, members, name)? is Some(decl) { return Ok(Some(decl)) }
     }
-    if not is_interface { return Ok(None) }
-    let found = cx.member(MemberKey { ty: bound, name, on_type: true, called: false })?
-    let .Method(decl) = found.found else { return Ok(None) }
-    Ok(if default_method_of(cx, decl)? is Some(_) { Some(decl) } else { None })
+    Ok(None)
+}
+
+// The default method `name` among one interface's own members.
+fn default_among(@noescape cx: &mut Cx, members: []MemberRow, name: Sym) Stop!?DeclId {
+    for row in members {
+        if row.name != name or row.kind != .Method { continue }
+        if default_method_of(cx, row.decl)? is Some(_) { return Ok(Some(row.decl)) }
+    }
+    Ok(None)
 }
 
 // In an instance of a default method, `self.other(..)` names another default method of the interface,
@@ -672,19 +684,16 @@ fn declared_method(
         check_loosely(cx, call.args)?
         return Ok(receiver)
     }
-    if sig.params.get(0) is Some(first) and first.is_comptime {
+    // A `comptime self` by value is an argument like any other; by reference the generic call
+    // takes the receiver.
+    if sig.params.get(0) is Some(first) and
+        first.is_comptime and
+        not (cx.pool().type_key(first.ty ?? ERROR) is .Ref(_)) {
         defer var all = List(Node).init(cx.scratch())
         all.push(call.base_at)?
         for arg in call.args { all.push(arg)? }
-        return direct_call(
-            cx,
-            call.at,
-            decl,
-            None,
-            Some(cx.tree().ty(receiver)),
-            all.as_slice(),
-            want,
-        )
+        let owner = Some(cx.tree().ty(receiver))
+        return direct_call(cx, call.at, decl, None, owner, all.as_slice(), want)
     }
     direct_call(cx, call.at, decl, Some(receiver), None, call.args, want)
 }
