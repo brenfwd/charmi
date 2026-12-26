@@ -7,12 +7,19 @@
 //
 //     env = from_os(argc, argv, envp)
 //     switch runner_select(&env):            (the table index in the first argument)
+//         i => status = tests_N(env, i)     (the function of the chunk of the table `i` is in)
+//         else => status = 2                 (no such test: the usage status)
+//
+//     tests_N(env, index):
+//     switch index:
 //         i => out = test_i()
 //              finish(env)
 //              Ok     => runner_pass()
 //              Err(e) => runner_fail("", f)  for `TestFailed(f)`, else runner_error("", "Variant")
-//         else => status = 2                 (no such test: the usage status)
 //     status = 0                             (the verdict is the record on descriptor 3)
+//
+// One function for the whole table would cost its analyses memory and time quadratic in the number
+// of tests.
 //
 // Each test is the function of its `test` block, of type `fn() E!void` with `E` the inferred
 // error set of its body (`sema.body.job.test_body`).  The tests are in table order.  A test with
@@ -21,7 +28,10 @@
 
 import base.decl.DeclId
 import base.stop.Stop
+import cir.func.Attrs
 import cir.func.Builder
+import cir.func.Function
+import cir.ids.BlockId
 import cir.ids.PlaceId
 import cir.inst.Assign
 import cir.inst.CaseArm
@@ -38,6 +48,7 @@ import sema.decl.test_fixture.fixture_of
 import sema.entry.start.Arguments
 import sema.entry.start.Writer
 import sema.entry.start.call_env_from_os
+import sema.entry.start.fn_value
 import sema.entry.start.format_member
 import sema.entry.start.prepare_error_formats
 import sema.entry.start.startup_of
@@ -51,17 +62,24 @@ import sema.queries.signature.FnSig
 import sema.queries.signature.Signature
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
+import std.io
+import std.str.StrBuf
 import syntax.view.Decl
 import syntax.view.TestView
 import types.key.ERR_CASE
+import types.key.FnKey
 import types.key.FnValue
 import types.key.I32
 import types.key.IntValue
 import types.key.OK_CASE
+import types.key.Param
 import types.key.TypeId
 import types.key.TypeKey
 import types.key.USIZE
 import types.key.ValueId
+
+// The tests of one chunk function.
+const CHUNK_TESTS: usize = 32
 
 // The status a test executable ends with when the table has no test of the asked index.
 const USAGE_STATUS: u128 = 2
@@ -109,35 +127,129 @@ pub fn prepare(db: &Db(Host), tests: Tests) Stop!void {
 }
 
 /// Fills `b`, whose parameters and result are declared and whose current block is open, with the
-/// entry of the tests `tests`.
+/// entry of the tests `tests`; the chunk functions it calls are appended to `chunks`.
 pub fn fill_tests(
     db: &Db(Host),
     types: &Types,
     b: &mut Builder,
     tests: Tests,
     args: Arguments,
+    chunks: &mut List(Function),
 ) Stop!void {
     let ctx = db.ctx()
     var w = Writer { db, types, b, status: args.status, exit: args.exit }
     let (env, env_ty) = call_env_from_os(&mut w, args)?
     let index = select(&mut w, env, env_ty)?
-    var arms = List(IntArm).init(ctx.alloc())
+    var blocks = List(BlockId).init(ctx.alloc())
+    defer blocks.deinit()
+    var targets = List(BlockId).init(ctx.alloc())
+    defer targets.deinit()
+    for at in 0..tests.decls.len {
+        if at % CHUNK_TESTS == 0 { blocks.push(w.b.block()?)? }
+        let block = blocks.get(at / CHUNK_TESTS) ?? return Err(ctx.bug("tests: no chunk"))
+        targets.push(*block)?
+    }
+    switch_table(&mut w, env, index, 0, targets.as_slice())?
+    for (number, block) in blocks.as_slice().enumerate() {
+        let chunk = chunk_function(db, types, tests, number, env_ty)?
+        let callee = chunk.name
+        if chunks.try_push(chunk) is Err((_, back)) {
+            back.deinit()
+            return Err(.OutOfMemory)
+        }
+        w.b.switch_to(block)?
+        let given = [Operand.Move(env), Operand.Copy(index)]
+        w.call(callee, Some(w.status), &given, false)?
+        w.leave()?
+    }
+    Ok()
+}
+
+// `tests_N(env, index) i32`: the tests of chunk `number` of the table.
+fn chunk_function(
+    db: &Db(Host),
+    types: &Types,
+    tests: Tests,
+    number: usize,
+    env_ty: TypeId,
+) Stop!Function {
+    let ctx = db.ctx()
+    let host = db.host()
+    let attrs = Attrs.plain()
+    let params = [Param { ty: env_ty, escape: .May }, Param { ty: USIZE, escape: .May }]
+    let ty = host.pool.intern_type(ctx, host.decls, .Fn(FnKey {
+        params: &params,
+        result: I32,
+        conv: attrs.conv,
+        variadic: false
+    }))?
+    var label = StrBuf(32).init()
+    _ = dyn io.Writer(&mut label).print("tests_{}", number)
+    var b = Builder.init(ctx, fn_value(ctx, host, label.as_str().as_bytes(), ty)?, attrs)
+    if fill_chunk(db, types, &mut b, tests, number, env_ty) is Err(stop) {
+        b.abandon()
+        return Err(stop)
+    }
+    b.finish(types)
+}
+
+fn fill_chunk(
+    db: &Db(Host),
+    types: &Types,
+    b: &mut Builder,
+    tests: Tests,
+    number: usize,
+    env_ty: TypeId,
+) Stop!void {
+    let ctx = db.ctx()
+    let env_local = b.param(env_ty, None, true, None)?
+    let index_local = b.param(USIZE, None, false, None)?
+    let result = b.result(I32)?
+    let env = b.place(env_local)?
+    let index = b.place(index_local)?
+    let status = b.place(result)?
+    let block = b.block()?
+    b.switch_to(block)?
+    var w = Writer { db, types, b, status, exit: None }
+    let first = number * CHUNK_TESTS
+    let end = if tests.decls.len - first > CHUNK_TESTS {
+        first + CHUNK_TESTS
+    } else {
+        tests.decls.len
+    }
+    let decls = tests.decls.slice(first, end) ?? return Err(ctx.bug("tests: no such chunk"))
+    var targets = List(BlockId).init(ctx.alloc())
+    defer targets.deinit()
+    for _ in decls { targets.push(w.b.block()?)? }
+    switch_table(&mut w, env, index, first, targets.as_slice())?
+    for (at, decl) in decls.enumerate() {
+        let target = targets.get(at) ?? return Err(ctx.bug("tests: a missing arm"))
+        w.b.switch_to(*target)?
+        run_test(&mut w, decl, env, env_ty)?
+    }
+    Ok()
+}
+
+// Ends the block with a jump to `targets[index - first]`; an index outside them is the usage
+// status.
+fn switch_table(
+    w: &mut Writer,
+    env: PlaceId,
+    index: PlaceId,
+    first: usize,
+    targets: []BlockId,
+) Stop!void {
+    var arms = List(IntArm).init(w.db.ctx().alloc())
     defer arms.deinit()
     let none = w.b.block()?
-    for at in 0..tests.decls.len {
-        arms.push(IntArm { value: int_value(&w, USIZE, at as u128)?, target: w.b.block()? })?
+    for (at, target) in targets.enumerate() {
+        arms.push(IntArm { value: int_value(w, USIZE, (first + at) as u128)?, target })?
     }
     let jump = SwitchInt { value: Operand.Copy(index), arms: arms.as_slice(), default: none }
     w.b.end(.SwitchInt(jump), None)?
     w.b.switch_to(none)?
-    finish_env(&mut w, env)?
-    end_with(&mut w, USAGE_STATUS)?
-    for (at, decl) in tests.decls.enumerate() {
-        let arm = arms.get(at) ?? return Err(ctx.bug("tests: a missing arm"))
-        w.b.switch_to(arm.target)?
-        run_test(&mut w, decl, env, env_ty)?
-    }
-    Ok()
+    finish_env(w, env)?
+    end_with(w, USAGE_STATUS)
 }
 
 // A fresh mutable local of `ty`.
