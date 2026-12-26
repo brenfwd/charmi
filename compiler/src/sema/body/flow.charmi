@@ -41,6 +41,7 @@ import sema.body.defers.report_leaves_comptime
 import sema.body.foreach.foreach_value
 import sema.body.foreach.iterates_values
 import sema.body.foreach.refuse_try
+import sema.body.ops.constant_bool
 import sema.body.region.comptime_for
 import sema.body.words.Subtree
 import sema.body.words.source_text
@@ -81,6 +82,20 @@ pub fn if_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     if_with(cx, at, cond, then_at, written_else, want)
 }
 
+// One written branch of an `if`; `dead` when its constant condition never takes it.
+const Arm = struct {
+    at: Node,
+    dead: bool,
+
+    fn check(self: &Arm, @noescape cx: &mut Cx, want: Expect) Stop!NodeId {
+        if not self.dead { return cx.value(self.at, want) }
+        cx.unreached +%= 1
+        let made = cx.value(self.at, want)
+        cx.unreached -%= 1
+        made
+    }
+}
+
 /// The `if` at `at` with the checked condition `cond` and the written branches, converted to `want`.
 pub fn if_with(
     @noescape cx: &mut Cx,
@@ -90,10 +105,13 @@ pub fn if_with(
     written_else: ?Node,
     want: Expect,
 ) Stop!NodeId {
-    let Some(else_at) = written_else else { return if_without_else(cx, at, cond, then_at, want) }
+    let truth = constant_bool(cx, cond)
+    let then_arm = Arm { at: then_at, dead: truth == Some(false) }
+    let Some(else_at) = written_else else { return if_without_else(cx, at, cond, then_arm, want) }
+    let else_arm = Arm { at: else_at, dead: truth == Some(true) }
     if want.ty is Some(expected) {
-        let then = cx.value(then_at, want)?
-        let otherwise = cx.value(else_at, want)?
+        let then = then_arm.check(cx, want)?
+        let otherwise = else_arm.check(cx, want)?
         let ty = if diverges(cx, then) and diverges(cx, otherwise) { NEVER } else { expected }
         let made = cx.node(ty, at, .If(If { cond, then, otherwise: Some(otherwise) }))?
         return cx.convert(made, want)
@@ -103,12 +121,12 @@ pub fn if_with(
     let else_waits = awaits_arm(cx, else_at)
     let arm_infer = Expect { ty: None, why: Why.rule(.Arm) }
     let (first, second) = if then_waits and not else_waits {
-        ordered_arms(cx, then_at, else_at, arm_infer, false)?
+        ordered_arms(cx, then_arm, else_arm, arm_infer, false)?
     } else if else_waits and not then_waits {
-        ordered_arms(cx, else_at, then_at, arm_infer, true)?
+        ordered_arms(cx, else_arm, then_arm, arm_infer, true)?
     } else {
-        let first = cx.value(then_at, arm_infer)?
-        (first, cx.value(else_at, arm_infer)?)
+        let first = then_arm.check(cx, arm_infer)?
+        (first, else_arm.check(cx, arm_infer)?)
     }
     let (then, otherwise) = join(cx, first, second)?
     let ty = joined_type(cx, then, otherwise)
@@ -117,14 +135,14 @@ pub fn if_with(
 
 fn ordered_arms(
     @noescape cx: &mut Cx,
-    waiting_at: Node,
-    other_at: Node,
+    waiting_arm: Arm,
+    other_arm: Arm,
     arm_infer: Expect,
     swap: bool,
 ) Stop!(NodeId, NodeId) {
-    let other = cx.value(other_at, arm_infer)?
+    let other = other_arm.check(cx, arm_infer)?
     let arm_ty = widen_arm_range(cx, cx.tree().ty(other))
-    let waiting = cx.value(waiting_at, Expect.init(arm_ty, Why.rule(.Arm)))?
+    let waiting = waiting_arm.check(cx, Expect.init(arm_ty, Why.rule(.Arm)))?
     Ok(if swap { (other, waiting) } else { (waiting, other) })
 }
 
@@ -146,14 +164,14 @@ fn if_without_else(
     @noescape cx: &mut Cx,
     at: Node,
     cond: NodeId,
-    then_at: Node,
+    then_arm: Arm,
     want: Expect,
 ) Stop!NodeId {
     if want.ty == Some(VOID) {
-        let then = cx.value(then_at, want)?
+        let then = then_arm.check(cx, want)?
         return cx.node(VOID, at, .If(If { cond, then, otherwise: None }))
     }
-    let then = cx.value(then_at, Expect.infer())?
+    let then = then_arm.check(cx, Expect.infer())?
     let ty = cx.tree().ty(then)
     if ty != VOID and ty != NEVER and ty != ERROR {
         report_if_without_else(cx, at, ty)?
