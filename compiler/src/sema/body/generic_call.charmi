@@ -107,6 +107,7 @@ import types.key.ERROR
 import types.key.FnValue
 import types.key.InstanceId
 import types.key.InstanceKey as PoolInstanceKey
+import types.key.PointerValue
 import types.key.SliceValue
 import types.key.TYPE
 import types.key.TypeId
@@ -215,6 +216,14 @@ fn run_generic_call(
     let params = sig.params.slice(skip, sig.params.len) ?? &[]
     defer var kinds = List(Kind).init(cx.scratch())
     classify(cx, decl, skip, params, sig, &mut kinds)?
+    // A `comptime self: &Self` is an argument of the instance, a reference to the frozen receiver,
+    // not a value the call passes.
+    var folded_self: ?ValueId = None
+    var passed = receiver
+    if receiver is Some(node) and sig.params.get(0) is Some(own) and own.is_comptime {
+        folded_self = Some(self_value(cx, at, node)? ?? return cx.error_node(at))
+        passed = None
+    }
     let shown = function_label(cx, cx.scratch(), decl)?
     let site = Site {
         at,
@@ -222,7 +231,7 @@ fn run_generic_call(
         params,
         skip,
         kinds: kinds.as_slice(),
-        receiver,
+        receiver: passed,
         args,
         shown,
         alloc: cx.scratch(),
@@ -230,6 +239,7 @@ fn run_generic_call(
     defer var plan = Planned.init(site.alloc)
     if not enclosing_arguments(cx, &site, receiver, owner, &mut plan)? { return cx.error_node(at) }
     plan.enclosing = plan.values.len()
+    if folded_self is Some(value) { plan.values.push(value)? }
     if use_checked {
         push_written(&mut plan.runtime, at, args, checked.len)?
         plan.checked.extend_from_slice(checked)?
@@ -1426,7 +1436,7 @@ fn call_instance(@noescape cx: &mut Cx, site: &Site, plan: &Planned, want: Expec
         target: .Instance(id)
     }))?
     defer var formals = List(Formal).init(cx.scratch())
-    var next: usize = site.skip
+    var next: usize = if site.receiver is Some(_) { site.skip } else { 0 }
     for (i, kind) in site.kinds.enumerate() {
         if not (kind is .Runtime) { continue }
         let param = found.sig.params.get(next)
@@ -1452,6 +1462,22 @@ fn call_instance(@noescape cx: &mut Cx, site: &Site, plan: &Planned, want: Expec
         instance: Some(id),
     }
     finish_call(cx, &call, formals.as_slice(), site.receiver, .Fn(function), result, want)
+}
+
+// A reference to the compile-time value of the receiver `node`, as `&V` of a constant is.
+fn self_value(@noescape cx: &mut Cx, at: Node, node: NodeId) Stop!?ValueId {
+    let syntax = cx.syntax_of(node) ?? at
+    let Some(done) = run_region(cx, syntax, syntax, Expect.infer(), subject_of(cx, syntax))? else {
+        return Ok(None)
+    }
+    if cx.pool().type_key(done.ty) is .Ref(_) { return Ok(Some(done.value)) }
+    let host = cx.host()
+    let address = PointerValue {
+        ty: host.pool.ref_to(done.ty, false)?,
+        base: .Frozen(done.value),
+        offset: 0,
+    }
+    Ok(Some(host.pool.intern_value(cx.ctx(), host.decls, .Pointer(address))?))
 }
 
 // The concrete `fn` type and result type of an instance call (`None` on failure).
