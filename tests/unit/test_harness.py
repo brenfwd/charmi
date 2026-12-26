@@ -560,6 +560,8 @@ def build_one(flags, out):
         for p in printed:
             if p == "HANG":
                 f.write("time.sleep(60)\\n")
+            elif p == "FOLDER":
+                f.write("import os; print(os.path.dirname(os.getcwd()))\\n")
             else:
                 f.write("print(" + repr(p) + ", flush=True)\\n")
         f.write("sys.exit(" + str(status) + ")\\n")
@@ -645,6 +647,13 @@ class FakeCompilerTests(unittest.TestCase):
             "// expect-exit: 3\n// expect-output:\n// hello\n// world\n\n"
             "// fake-stdout: hello\n// fake-stdout: world\n// fake-exit: 3\n",
         )
+        r = rt.run_case(c, self.opts)
+        self.assertEqual(r.status, rt.PASS, r.detail)
+
+    @unittest.skipUnless(os.access("/dev/shm", os.W_OK), "no folder in memory on this host")
+    def test_run_in_memory(self):
+        """A program's folder is in memory: one that syncs its files timed out while the disk was busy."""
+        c = self.case("run", "folder.charmi", "// expect-output:\n// /dev/shm\n\n// fake-stdout: FOLDER\n")
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.PASS, r.detail)
 

@@ -18,6 +18,7 @@ except ImportError:  # imported as tests.run_tests
 
 from .constants import FAIL, PASS, ROOT, TESTS_DIR
 from .diagnostics import clip
+from .util import memory_folder
 
 
 # Seconds each shard took (measured 2026-11-03 by ./ci.sh's full tier on a
@@ -159,13 +160,11 @@ def parse_unittest_tail(text: str) -> tuple[int | None, dict[str, int], str]:
 # Tests that force many small writes to disk (commits, a write-ahead log), which takes minutes on a busy one: their
 # files are made in memory where there is a tmpfs.
 SYNCING_TESTS = ("tests.unit.test_vcs", "tests.unit.test_xcli_compiler_land", "tests.unit.test_raft_kv_example")
-SHARED_MEMORY = "/dev/shm"
 
 
 def shard_tmp(target: str) -> str:
     """A fresh TMPDIR for the shard `target`."""
-    in_memory = target.startswith(SYNCING_TESTS) and os.access(SHARED_MEMORY, os.W_OK)
-    return tempfile.mkdtemp(prefix="charmi-shard-", dir=SHARED_MEMORY if in_memory else None)
+    return tempfile.mkdtemp(prefix="charmi-shard-", dir=memory_folder() if target.startswith(SYNCING_TESTS) else None)
 
 
 def run_test_module(module: str, verbose: bool, names: list[str] | None = None) -> ShardResult:

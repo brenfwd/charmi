@@ -17,14 +17,12 @@ from .util import command_line, read_file, read_source
 class Build:
     """One flag set's compile of a run/test case: the command line it
     stands for (``cmd``), what the compiler printed and exited with
-    (``comp``), and for ``build`` the executable it was asked to write and
-    the directory the program runs in."""
+    (``comp``), and for ``build`` the executable it was asked to write."""
 
-    def __init__(self, cmd: str, comp: ProcResult, exe: str, run_dir: str) -> None:
+    def __init__(self, cmd: str, comp: ProcResult, exe: str) -> None:
         self.cmd = cmd
         self.comp = comp
         self.exe = exe
-        self.run_dir = run_dir
 
 
 def variant_argv(case: TestCase, opts: Options, flags: list[str], exe: str) -> list[str]:
@@ -197,7 +195,7 @@ def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: 
             comp = ProcResult()
             comp.returncode = 2
             comp.stderr = "the `// c-source:` helper did not compile:\n" + c_error
-            failed.append(Build("cc", comp, "", tmp))
+            failed.append(Build("cc", comp, ""))
         return failed
     bind_flags, bind_error = bindgen_modules(case, tmp, opts)
     if bind_error != "":
@@ -206,7 +204,7 @@ def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: 
             comp = ProcResult()
             comp.returncode = 2
             comp.stderr = "the `// c-bindgen:` bindings were not generated:\n" + bind_error
-            failed.append(Build("bindgen", comp, "", tmp))
+            failed.append(Build("bindgen", comp, ""))
         return failed
     with_c: list[list[str]] = []
     for k, flags in enumerate(sets):
@@ -220,7 +218,7 @@ def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: 
             exe = os.path.join(d, "a.out")
             args = variant_argv(case, opts, flags, exe) + bind_flags
             comp = run_compiler(opts, args, compile_timeout(case, opts), case.cwd)
-            builds.append(Build(command_line(opts.compiler + args), comp, exe, d))
+            builds.append(Build(command_line(opts.compiler + args), comp, exe))
         return builds
     vdir = os.path.join(tmp, "variants")
     args = [case.kind if case.kind == "test" else "build"] + case.target() + ["--error-format=short", "--variants",
@@ -255,5 +253,5 @@ def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: 
             # charmi.toml, a crash): what the compiler printed, as a compile
             # with only this set's flags would have.
             comp = whole
-        builds.append(Build(cmd, comp, exe, base))
+        builds.append(Build(cmd, comp, exe))
     return builds
