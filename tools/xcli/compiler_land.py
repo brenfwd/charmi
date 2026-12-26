@@ -4,8 +4,8 @@ Run it from a landing workspace whose working copy is empty (`jj workspace add .
 (`~/w19/gate-slot ./x land ...`).  It fetches; merges every bookmark onto rewrite@origin in one commit
 (`jj new rewrite@origin B...`), stopping with the conflicted files and the bookmarks that touch each; runs the
 stages once (prepare, which builds the merged compiler; then its own uncached build and run of the package's tests
-beside lint, fmt, preflight, tests/unit and the self-build; then the smoke run of the self-built binary, and the corpus, in which
-no case that passed at the last landing may fail); and when a stage fails,
+beside lint, fmt, preflight and tests/unit; then the self-build, the smoke run of the self-built binary, and the corpus,
+in which no case that passed at the last landing may fail); and when a stage fails,
 re-merges halves of the bookmarks to find the culprit(s) and lands the rest.  It writes
 build/compiler/land-verdict.json (stages, test counts, a result per bookmark) after every run, dry or not.
 
@@ -44,9 +44,10 @@ BESIDE = (
     ("preflight", ["./x", "preflight"]),
     # Every module of tests/unit: the tools, the docs against the tree, and the end-to-end tests of the built binary.
     ("unit", ["uv", "run", "python", "tests/run_unit.py"]),
-    # stage 1 of the self-host: the merged charmi builds charmi, uncached, with no diagnostic (compiler_gate)
-    ("selfbuild", ["./x", "selfbuild"]),
 )
+# Stage 1 of the self-host: the merged charmi builds charmi, uncached, with no diagnostic (compiler_gate).  Not beside
+# `test`: the two together take more memory than the 8 GB the landing's scope has.
+SELFBUILD = ("selfbuild", ["./x", "selfbuild"])
 # After the self-build, whose binary it runs (compiler_smoke): the binary as a user runs it, from outside the repository.
 SMOKE = ("smoke", ["./x", "smoke"])
 # The corpus against its results at the last landing from this workspace (CORPUS_TIP, build output that `publish` writes;
@@ -54,7 +55,7 @@ SMOKE = ("smoke", ["./x", "smoke"])
 CORPUS = "corpus"
 CORPUS_LAST = os.path.join("build", "corpus", "last.log")  # compiler.LAST_LOG, from the workspace's root
 CORPUS_TIP = os.path.join("build", "compiler", "corpus-tip.log")
-AFTER = (SMOKE, (CORPUS, ["./x", "corpus", "--no-regressions", CORPUS_TIP]))
+AFTER = (SELFBUILD, SMOKE, (CORPUS, ["./x", "corpus", "--no-regressions", CORPUS_TIP]))
 # The stages that run tests: exit 0 without a `test result:` line is a crash, never a pass.
 TEST_STAGES = ("test", "selftest")
 TEST_RESULT = re.compile(r"test result: \w+\. (?P<passed>\d+) passed; (?P<failed>\d+) failed;"
@@ -173,7 +174,7 @@ def test_counts(log: str) -> dict[str, int]:
 class Lander:
     def __init__(self, repo: Repo, first: tuple | None = None, beside: tuple | None = None, after: tuple | None = None):
         """`first`: the stages run in order before the `beside` ones, which run side by side; `after` run in order
-        when every `beside` stage passed (they use what the self-build wrote)."""
+        when every `beside` stage passed."""
         self.repo, self.first, self.beside = repo, first or FIRST, beside or BESIDE
         self.after = after if after is not None else AFTER if first is None and beside is None else ()
         self.attempts: list[Attempt] = []
