@@ -49,6 +49,8 @@ import sema.decl.attr_texts.misplaced
 import sema.decl.attr_texts.reserved_help
 import sema.decl.c_names.is_c_identifier
 import sema.decl.c_names.link_name_fault
+import sema.decl.deferred.condition_holds
+import sema.decl.deferred.of_arguments
 import sema.decl.lifts.example_source
 import sema.decl.written.Written
 import sema.queries.const_value.ConstKey
@@ -91,6 +93,9 @@ pub const Said = struct {
     pub repr_at: ?Node,
     pub send: Declared,
     pub sync: Declared,
+    /// The types the `.send` and `.sync` of those conditions ask about, when they are deferred to
+    /// the type's arguments (`Declared.ArgsSend`), in the job's memory.
+    pub asked: []TypeId,
     /// `@release`.
     pub release: bool,
     /// `@linear(manual)`: no derived `deinit`.
@@ -114,6 +119,7 @@ pub const Said = struct {
         repr_at: None,
         send: .Computed,
         sync: .Computed,
+        asked: &[],
         release: false,
         manual: false,
         recursive: None,
@@ -1076,25 +1082,6 @@ fn check_repr(
     }
 }
 
-// Whether the `bool` expression `node` of an attribute is true: a literal, or its value in `spot.env`.
-fn condition_holds(db: &Db(Host), syn: Syntax, spot: Spot, node: Node) Stop!bool {
-    if syn.kind(node) == .BoolLit { return Ok(syn.token_text(syn.main_token(node)) == "true") }
-    let env = spot.env
-        ?? return Err(
-            db.ctx().unimplemented("an `@send` or `@sync` condition that needs evaluating"),
-        )
-    let Some(value) = eval_attr_expr(
-        db,
-        syn,
-        env,
-        node,
-        "sema.decl.attrs: a condition outside its item",
-    )? else {
-        return Ok(false)
-    }
-    Ok(db.host().pool.value_key(value) == ValueKey.Bool(true))
-}
-
 fn check_bool(
     db: &Db(Host),
     written: &Written,
@@ -1114,7 +1101,17 @@ fn check_bool(
         malformed(db, written, out, view, attribute, message)
         return Ok()
     }
-    let said_yes: Declared = if condition_holds(db, args.syn, spot, node)? { .Yes } else { .No }
+    var asked = List(TypeId).init(db.ctx().alloc())
+    errdefer asked.deinit()
+    asked.extend_from_slice(said.asked)?
+    let said_yes: Declared = if of_arguments(db, args.syn, spot, node, &mut asked)? is Some(of) {
+        of
+    } else if condition_holds(db, args.syn, spot, node)? {
+        .Yes
+    } else {
+        .No
+    }
+    said.asked = asked.leak()
     if attribute == .Send { said.send = said_yes } else { said.sync = said_yes }
     Ok()
 }
@@ -1453,7 +1450,7 @@ fn check_promise(
     said.promise = Some(view.node)
 }
 
-fn eval_attr_expr(
+pub(package) fn eval_attr_expr(
     db: &Db(Host),
     syn: Syntax,
     env: Item,

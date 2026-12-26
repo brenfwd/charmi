@@ -1,0 +1,119 @@
+// sema.decl.deferred: `@send` and `@sync` conditions over a type's own arguments, answered when the
+// property is asked (`types.facts.Declared.ArgsSend`) rather than when the type is made, so that
+// `List(N)` inside `N` asks nothing of `N`.
+//
+// Exports, each imported by name: `condition_holds`, `of_arguments`, `check_asked`.
+
+import base.stop.Stop
+import sema.decl.attrs.Said
+import sema.decl.attrs.Spot
+import sema.decl.attrs.eval_attr_expr
+import sema.queries.host.Host
+import sema.query.db.Db
+import sema.tyexpr.site.Site
+import syntax.tree.Node
+import syntax.tree.NodeKind
+import syntax.tree.Syntax
+import syntax.view.FieldView
+import types.facts.Declared
+import types.key.TypeId
+import types.key.ValueKey
+
+/// Whether the `bool` expression `node` of an attribute is true: a literal, or its value in `spot.env`.
+pub fn condition_holds(db: &Db(Host), syn: Syntax, spot: Spot, node: Node) Stop!bool {
+    if syn.kind(node) == .BoolLit { return Ok(syn.token_text(syn.main_token(node)) == "true") }
+    let env = spot.env
+        ?? return Err(
+            db.ctx().unimplemented("an `@send` or `@sync` condition that needs evaluating"),
+        )
+    let Some(value) = eval_attr_expr(
+        db,
+        syn,
+        env,
+        node,
+        "sema.decl.attrs: a condition outside its item",
+    )? else {
+        return Ok(false)
+    }
+    Ok(db.host().pool.value_key(value) == ValueKey.Bool(true))
+}
+
+/// A condition that is `A.send`, `B.sync` or an `and` of these, as what it asks of the type's
+// arguments, the types asked about appended to `asked`; `None` for any other condition.
+// A condition that is `A.send`, `B.sync` or an `and` of these, as what it asks of the type's
+// arguments, the types asked about appended to `asked`; `None` for any other condition.
+pub fn of_arguments(
+    db: &Db(Host),
+    syn: Syntax,
+    spot: Spot,
+    node: Node,
+    asked: &mut List(TypeId),
+) Stop!?Declared {
+    var parts = List(Node).init(db.ctx().alloc())
+    defer parts.deinit()
+    parts.push(node)?
+    var found: ?Declared = None
+    while parts.pop() is Some(part) {
+        if syn.kind(part) == .Binary and syn.token_text(syn.main_token(part)) == "and" {
+            let (Some(left), Some(right)) = (syn.child(part, 0), syn.child(part, 1)) else {
+                return Ok(None)
+            }
+            parts.push(left)?
+            parts.push(right)?
+            continue
+        }
+        let Some(one) = asked_member(db, syn, spot, part, asked)? else { return Ok(None) }
+        found = Some(if found is Some(other) and other != one { .ArgsBoth } else { one })
+    }
+    Ok(found)
+}
+
+// `of_arguments` of one `A.send` or `A.sync`.
+fn asked_member(
+    db: &Db(Host),
+    syn: Syntax,
+    spot: Spot,
+    node: Node,
+    asked: &mut List(TypeId),
+) Stop!?Declared {
+    let Some(field) = FieldView.from(syn, node) else { return Ok(None) }
+    let which = syn.token_text(field.name())
+    if which != "send" and which != "sync" { return Ok(None) }
+    let (Some(base), Some(env)) = (field.base(), spot.env) else { return Ok(None) }
+    let value = eval_attr_expr(db, syn, env, base, "sema.decl.attrs: a condition outside its item")?
+        ?? return Ok(None)
+    let .Type(ty) = db.host().pool.value_key(value) else { return Ok(None) }
+    asked.push(ty)?
+    Ok(Some(if which == "send" { .ArgsSend } else { .ArgsSync }))
+}
+
+/// A deferred `@send` or `@sync` condition is read back off the type's arguments (`types.classify`),
+/// so it must ask about exactly those.
+pub fn check_asked(db: &Db(Host), site: &Site, said: Said) Stop!void {
+    if said.asked.len == 0 { return Ok() }
+    let pool = db.host().pool
+    let self_type = site.self_type ?? return Ok()
+    let .Nominal(nominal) = pool.type_key(self_type) else { return Ok() }
+    var types = List(TypeId).init(db.ctx().alloc())
+    defer types.deinit()
+    for arg in nominal.args {
+        if pool.value_key(arg) is .Type(ty) { types.push(ty)? }
+    }
+    for ty in types.as_slice() {
+        if not holds(said.asked, ty) { return Err(db.ctx().bug(UNASKED)) }
+    }
+    for ty in said.asked {
+        if not holds(types.as_slice(), ty) { return Err(db.ctx().bug(UNASKED)) }
+    }
+    Ok()
+}
+
+fn holds(types: []TypeId, ty: TypeId) bool {
+    for each in types {
+        if each == ty { return true }
+    }
+    false
+}
+
+const UNASKED: []u8 =
+    "an `@send` or `@sync` condition that does not ask about exactly the type's arguments"
