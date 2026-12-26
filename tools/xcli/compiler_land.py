@@ -112,18 +112,16 @@ class Repo:
     def commit_of(self, rev: str) -> str:
         return self.jj("log", "--no-graph", "-r", rev, "-T", 'commit_id ++ "\\n"').strip()
 
-    def exists(self, rev: str) -> bool:
-        try:
-            return bool(self.commit_of(rev))
-        except LandError:
-            return False
-
     def resolve_bookmark(self, name: str) -> str:
-        """The bookmark's pushed head (`NAME@origin`), else its local one."""
-        for rev in (f'remote_bookmarks(exact:"{name}", remote=exact:"{REMOTE}")', f'bookmarks(exact:"{name}")'):
-            if self.exists(rev):
-                return self.commit_of(rev)
-        raise LandError(f"no bookmark {name!r} (neither {name}@{REMOTE} nor a local one)")
+        """The bookmark's pushed head (`NAME@origin`), else its local one; an error when the two differ."""
+        pushed = self.commit_of(f'remote_bookmarks(exact:"{name}", remote=exact:"{REMOTE}")')
+        local = self.commit_of(f'bookmarks(exact:"{name}")')
+        if not (pushed or local):
+            raise LandError(f"no bookmark {name!r} (neither {name}@{REMOTE} nor a local one)")
+        if pushed and local and pushed != local:
+            raise LandError(f"{name} is {local[:12]} here and {pushed[:12]} at {REMOTE}: push it, or take another name "
+                            "if an old bookmark has this one")
+        return pushed or local
 
     def is_ancestor(self, older: str, newer: str) -> bool:
         return bool(self.jj("log", "--no-graph", "-r", f"{older} & ::{newer}", "-T", "commit_id").strip())
@@ -329,6 +327,8 @@ def land(repo: Repo, bookmarks: list[str], dry_run: bool, lander: Lander | None 
     lander.base = repo.commit_of(f"{TRUNK}@{REMOTE}")
     for b in bookmarks:
         lander.heads[b] = repo.resolve_bookmark(b)
+        if repo.is_ancestor(lander.heads[b], lander.base):
+            raise LandError(f"{b} ({lander.heads[b][:12]}) is already in {TRUNK}: nothing to land")
         bad = repo.conflicted_ancestors(lander.base, lander.heads[b])
         if bad:
             raise LandError(f"{b} holds conflicted commits ({', '.join(bad)}): resolve them in the lane first")

@@ -271,6 +271,25 @@ class LandTest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(verdict["attempts"][0]["stages"][-1]["name"], "selftest-summary")
 
+    def test_a_bookmark_already_in_rewrite_is_refused(self):
+        self.lane_bookmark("a", {"a.txt": "a\n"})
+        self.assertEqual(self.land("a")[0], 0)
+        tip = self.remote_rewrite()
+        with self.assertRaisesRegex(compiler_land.LandError, "already in rewrite: nothing to land"):
+            self.land("a")
+        self.assertEqual(self.remote_rewrite(), tip)
+
+    def test_a_bookmark_that_is_not_what_origin_has_is_refused(self):
+        self.lane_bookmark("a", {"a.txt": "a\n"})
+        self.jj("new", "a")
+        self.write("more.txt", "more\n")
+        self.jj("commit", "-m", "not pushed")
+        self.jj("bookmark", "set", "a", "-r", "@-")
+        tip = self.remote_rewrite()
+        with self.assertRaisesRegex(compiler_land.LandError, "push it"):
+            self.land("a")
+        self.assertEqual(self.remote_rewrite(), tip)
+
     def test_a_dirty_working_copy_is_refused(self):
         self.lane_bookmark("a", {"a.txt": "a\n"})
         with open(os.path.join(self.land_dir, "stray.txt"), "w", encoding="utf-8") as f:
