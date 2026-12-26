@@ -6,7 +6,8 @@ Day to day, stage 0 is a pinned prebuilt `charmi`: third_party/deps.toml `[stage
 it is the bootstrap commit's own `charmi` (`[bootstrap]`, a `fetch = "git"` pin: the last commit with the old
 compiler, so its tree is `charmc/` and `charmc2/`): the wasm seed builds that commit's old compiler
 (bootstrap/wasm_bootstrap.sh `--head-src` over its charmc/ and std/, taken with `git archive` into the cache; the
-checkout is never touched), which builds that commit's charmc2/.
+checkout is never touched), which builds that commit's charmc2/.  Then come the steps (`[bootstrap-step-1]`, `-2`, ...):
+commits whose compiler/ the compiler before them builds, so the tree may use what the bootstrap commit's refuses.
 
 `find()` is what `./x build` and `./x selfhost` build with: the pinned stage 0, else the chain's `charmi` (built
 when missing)."""
@@ -30,6 +31,7 @@ CHARMI = "charmi"  # the new compiler: `build src/main.charmi --backend native`,
 OLD = "old"  # the bootstrap commit's old compiler: `build --bin charmc`, LLVM linked by clang-driver words
 
 BOOTSTRAP_ENTRY = "bootstrap"  # deps.toml: the commit whose charmc/ the seed builds and whose charmc2/ that builds
+STEP_ENTRY = "bootstrap-step-"  # deps.toml: the commits built after it, numbered from 1
 # The bootstrap commit predates the cutover: its new compiler is the package charmc2/, whose binary is `charmc`.
 PINNED_PACKAGE = "charmc2"
 PINNED_BIN = "charmc"
@@ -38,6 +40,7 @@ CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.ex
                      "charmi-chain", "bootstrap")
 WASM_BOOTSTRAP = os.path.join(ROOT, "bootstrap", "wasm_bootstrap.sh")
 SOURCE_PATHS = ("charmc", PINNED_PACKAGE, "std", "tools/lint-plugin")  # what the chain compiles from the pinned commit
+STEP_PATHS = ("compiler", "std")  # what a step's compiler is built from
 OLD_LEVEL = "O2"  # the old compiler builds charmc2 once per chain: -O2 builds it faster than an -O0 old compiler
 
 
@@ -162,23 +165,30 @@ def git(*args: str, **kw) -> subprocess.CompletedProcess:  # type: ignore[no-unt
     return subprocess.run(["git", "-C", ROOT, *args], check=False, **kw)
 
 
-def pinned_sources(commit: str) -> str:
-    """The pinned commit's charmc/, compiler/, std/ and lint plugin, extracted once into the cache (`git archive`; the
-    commit is fetched from origin when this clone lacks it)."""
+def step_commits() -> list[str]:
+    """The commits of `[bootstrap-step-1]`, `[bootstrap-step-2]`, ..., in order."""
+    pins = manifest()
+    names = sorted((n for n in pins if n.startswith(STEP_ENTRY)), key=lambda n: int(n.removeprefix(STEP_ENTRY)))
+    return [pins[name]["commit"] for name in names]
+
+
+def pinned_sources(commit: str, paths: tuple[str, ...] = SOURCE_PATHS) -> str:
+    """The `paths` of a pinned commit, extracted once into the cache (`git archive`; the commit is fetched from origin
+    when this clone lacks it)."""
     tree = os.path.join(CACHE, f"src-{commit[:12]}")
     if os.path.isfile(os.path.join(tree, "COMPLETE")):
         return tree
     if git("cat-file", "-e", f"{commit}^{{commit}}", stderr=subprocess.DEVNULL).returncode != 0:
         say(f"fetching the bootstrap commit {commit[:12]} from origin")
         if git("fetch", "-q", "origin", commit).returncode != 0:
-            sys.exit(f"x bootstrap: cannot fetch the bootstrap commit {commit} (deps.toml [{BOOTSTRAP_ENTRY}])")
+            sys.exit(f"x bootstrap: cannot fetch the commit {commit} (deps.toml [{BOOTSTRAP_ENTRY}*])")
     os.makedirs(CACHE, exist_ok=True)
     staged = tempfile.mkdtemp(prefix="src-", dir=CACHE)
-    archive = subprocess.Popen(["git", "-C", ROOT, "archive", commit, *SOURCE_PATHS], stdout=subprocess.PIPE)
+    archive = subprocess.Popen(["git", "-C", ROOT, "archive", commit, *paths], stdout=subprocess.PIPE)
     unpacked = subprocess.run(["tar", "-x", "-C", staged], stdin=archive.stdout, check=False).returncode
     if archive.wait() != 0 or unpacked != 0:
         shutil.rmtree(staged, ignore_errors=True)
-        sys.exit(f"x bootstrap: cannot extract {', '.join(SOURCE_PATHS)} of {commit}")
+        sys.exit(f"x bootstrap: cannot extract {', '.join(paths)} of {commit}")
     with open(os.path.join(staged, "COMPLETE"), "w", encoding="utf-8") as f:
         f.write(commit + "\n")
     shutil.rmtree(tree, ignore_errors=True)  # a leftover without COMPLETE
@@ -278,12 +288,44 @@ def boot_compiler(old: str) -> str:
     return path
 
 
+def step_compiler(commit: str, builder: str) -> str:
+    """The `charmi` of a step's commit, built by the chain's compiler before it with that commit's std; cached by both."""
+    entry = os.path.join(CACHE, key(commit, sha256_file(builder)))
+    cached = cached_binary(entry, "charmi")
+    if cached:
+        return cached
+    source = pinned_sources(commit, STEP_PATHS)
+    package, std = os.path.join(source, "compiler"), os.path.join(source, "std")
+    embed_std(package, std)
+    os.makedirs(CACHE, exist_ok=True)
+    work = tempfile.mkdtemp(prefix="step-", dir=CACHE)
+    out, log = os.path.join(work, "charmi"), os.path.join(work, "log")
+    say(f"building the charmi of {commit[:12]} (about ten minutes; log {log})")
+    env = {**os.environ, "CHARMI_STDLIB": std, "CHARMI_STD_STAMP": std_stamp(source), "CHARMI_NO_CACHE": "1"}
+    with open(log, "w", encoding="utf-8") as f:
+        status = subprocess.run(build_argv(Stage0(builder, CHARMI, ""), out), cwd=package, env=env, stdout=f,
+                                stderr=subprocess.STDOUT, check=False).returncode
+    if status != 0 or not os.path.isfile(out):
+        sys.exit(f"x bootstrap: the charmi of {commit[:12]} did not build (exit {status}); log {log}")
+    path = store_binary(out, entry, "charmi")
+    shutil.rmtree(work, ignore_errors=True)
+    return path
+
+
+def chain_compiler(boot: str) -> str:
+    """The last compiler of the chain: `boot`, or the last step's, each step built by the one before."""
+    compiler = boot
+    for commit in step_commits():
+        compiler = step_compiler(commit, compiler)
+    return compiler
+
+
 def find() -> Stage0:
     """The compiler `./x build` and `./x selfhost` build this tree's compiler with (the module doc gives the order)."""
     pinned = pinned_stage0()
     if pinned:
         return Stage0(pinned, CHARMI, f"pinned [{pin_entry()}]")
-    return Stage0(boot_compiler(old_compiler()), CHARMI, "the bootstrap chain's charmi")
+    return Stage0(chain_compiler(boot_compiler(old_compiler())), CHARMI, "the bootstrap chain's charmi")
 
 
 def build_argv(stage0: Stage0, out: str, backend: str = "native") -> list[str]:

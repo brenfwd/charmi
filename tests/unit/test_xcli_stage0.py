@@ -123,11 +123,70 @@ class OldCompilerTest(TmpCase):
         self.assertEqual(len({a, other_commit, other_stage1}), 3)
 
 
+# A stand-in for a `charmi`: `build ENTRY -o OUT` writes the std it was given and its own path to OUT, and counts itself.
+FAKE_CHARMI = """#!/bin/sh
+echo built >> "@COUNT@"
+{ echo "std $CHARMI_STDLIB"; echo "built by $0"; } > "$4"
+"""
+
+
+class StepTest(TmpCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.count = os.path.join(self.tmp, "count")
+        self.source = os.path.join(self.tmp, "src")
+        for part in stage0.STEP_PATHS:
+            os.makedirs(os.path.join(self.source, part))
+
+        def argv(compiler: stage0.Stage0, out: str) -> list[str]:
+            return [compiler.path, "build", "src/main.charmi", "-o", out]
+
+        for patch in (mock.patch.object(stage0, "pinned_sources", return_value=self.source),
+                      mock.patch.object(stage0, "std_stamp", return_value="stamp"),
+                      mock.patch.object(stage0, "embed_std"),
+                      mock.patch.object(stage0, "build_argv", side_effect=argv)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def fake_charmi(self, name: str, body: str) -> str:
+        return self.write(name, body.replace("@COUNT@", self.count).encode(), 0o755)
+
+    def test_a_step_is_built_once_by_the_compiler_before_it_with_its_own_std(self) -> None:
+        boot = self.fake_charmi("boot", FAKE_CHARMI)
+        with contextlib.redirect_stderr(io.StringIO()):
+            first = stage0.step_compiler("c" * 40, boot)
+            second = stage0.step_compiler("c" * 40, boot)
+        self.assertEqual(first, second)
+        with open(first, encoding="utf-8") as f:
+            self.assertEqual(f.read(), f"std {self.source}/std\nbuilt by {boot}\n")
+        with open(self.count, encoding="utf-8") as f:
+            self.assertEqual(f.read().count("built"), 1, "the second call is the cache's")
+
+    def test_another_builder_builds_the_step_again(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            one = stage0.step_compiler("c" * 40, self.fake_charmi("one", FAKE_CHARMI))
+            two = stage0.step_compiler("c" * 40, self.fake_charmi("two", FAKE_CHARMI + "# another\n"))
+        self.assertNotEqual(one, two)
+
+    def test_a_step_that_does_not_build_stops_the_chain(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
+            stage0.step_compiler("c" * 40, self.fake_charmi("bad", "#!/bin/sh\nexit 3\n"))
+        self.assertIn("exit 3", str(stop.exception))
+
+    def test_the_steps_run_in_number_order_each_on_the_one_before(self) -> None:
+        pins = {"bootstrap": {"commit": "a"}, "bootstrap-step-10": {"commit": "d"},
+                "bootstrap-step-2": {"commit": "c"}, "bootstrap-step-1": {"commit": "b"}}
+        with mock.patch.object(stage0, "manifest", return_value=pins), \
+                mock.patch.object(stage0, "step_compiler", side_effect=lambda commit, builder: f"{builder}>{commit}"):
+            self.assertEqual(stage0.chain_compiler("boot"), "boot>b>c>d")
+
+
 class FindTest(TmpCase):
     def pick(self, pinned: str | None) -> stage0.Stage0:
         with mock.patch.object(stage0, "pinned_stage0", return_value=pinned), \
                 mock.patch.object(stage0, "old_compiler", return_value="/chain/charmc"), \
-                mock.patch.object(stage0, "boot_compiler", return_value="/chain/charmi") as boot:
+                mock.patch.object(stage0, "boot_compiler", return_value="/chain/boot") as boot, \
+                mock.patch.object(stage0, "chain_compiler", return_value="/chain/charmi"):
             got = stage0.find()
             self.assertEqual(boot.called, pinned is None)
             return got
