@@ -55,6 +55,9 @@ import sema.body.opaque.opaque_operand
 import sema.body.opaque.opaque_receiver
 import sema.body.opdiag.Operation
 import sema.body.opdiag.report_invalid
+import sema.body.opdiag.report_min_by_minus_one
+import sema.body.opdiag.report_shift_amount
+import sema.body.opdiag.report_zero_divisor
 import sema.body.opdiag.report_not_applicable
 import sema.body.opdiag.report_overflow
 import sema.body.opdiag.symbol
@@ -104,6 +107,7 @@ import types.key.I32
 import types.key.I64
 import types.key.I8
 import types.key.ISIZE
+import types.key.IntKind
 import types.key.IntValue
 import types.key.TYPE
 import types.key.TypeId
@@ -560,6 +564,7 @@ fn typed(
         return cx.node(ty, o.at, .Binary(Binary { op: o.op, lhs, rhs }))
     }
     let Some(ty) = typed_result(cx, o, operands, lhs, rhs)? else { return cx.error_node(o.at) }
+    if constant_trap(cx, o, lhs, rhs)? { return cx.error_node(o.at) }
     if fold_sized(cx, o, lhs, rhs, ty)? is Some(folded) { return Ok(folded) }
     if fold_types(cx, o, lhs, rhs)? is Some(folded) { return Ok(folded) }
     if exact_equality(cx, o, lhs, rhs)? is Some(exact) { return Ok(exact) }
@@ -702,6 +707,7 @@ fn constants(
         return cx.convert(made, want)
     }
     if lt == COMPTIME_FLOAT { return float_constants(cx, o, lhs, rhs, want) }
+    if constant_trap(cx, o, lhs, rhs)? { return cx.error_node(o.at) }
     let (Some(a), Some(b)) = (constant_int(cx, lhs), constant_int(cx, rhs)) else {
         return wide_constants(cx, o, lhs, rhs, want)
     }
@@ -717,6 +723,44 @@ fn constants(
         .TooWide => wide_constants(cx, o, lhs, rhs, want),
         .Runtime => at_run_time(cx, o, lhs, rhs, want),
     }
+}
+
+// Outside a region, a constant operand that would trap the run is the operation's no-panic error
+// (5.2): a zero divisor P0102, `MIN / -1` P0103, a shift by the width or more P0104.
+fn constant_trap(@noescape cx: &mut Cx, o: Operation, lhs: NodeId, rhs: NodeId) Stop!bool {
+    if cx.in_region() { return Ok(false) }
+    let Some(b) = constant_int(cx, rhs) else { return Ok(false) }
+    let kind = match cx.pool().type_key(cx.tree().ty(lhs)) {
+        .Int(kind) => Some(kind),
+        .ComptimeInt => None,
+        _ => return Ok(false),
+    }
+    match o.op {
+        .Div | .Rem => {
+            if b == 0 {
+                report_zero_divisor(cx, o.at, o.op)?
+                return Ok(true)
+            }
+            let Some(signed) = kind else { return Ok(false) }
+            let Some(a) = constant_int(cx, lhs) else { return Ok(false) }
+            if b != -1 or not signed.signed() or a != signed_min(signed) { return Ok(false) }
+            report_min_by_minus_one(cx, o.at, o.op, signed)?
+            Ok(true)
+        },
+        .Shl | .Shr => {
+            let Some(sized) = kind else { return Ok(false) }
+            if b >= 0 and b < sized.bits() as i128 { return Ok(false) }
+            report_shift_amount(cx, o.at, sized, b)?
+            Ok(true)
+        },
+        _ => Ok(false),
+    }
+}
+
+fn signed_min(kind: IntKind) i128 {
+    let bits = kind.bits()
+    if bits >= i128.BITS or bits == 0 { return i128.MIN }
+    -(1i128 << (bits - 1))
 }
 
 // Two `comptime_float`s: the float operators fold; the others are T0006 as on a float.
