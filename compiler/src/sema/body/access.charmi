@@ -23,6 +23,7 @@
 
 import base.decl.DeclId
 import base.stop.Stop
+import base.sym.Sym
 import diag.codes.Code
 import diag.diagnostic.Pos
 import diag.diagnostic.formatted_message
@@ -364,13 +365,18 @@ fn points_mutably(cx: &Cx, ty: TypeId) bool {
 
 // True for a field of a linear struct of another module that this module may not write.
 fn read_only_field(@noescape cx: &mut Cx, field: Field) Stop!bool {
-    let owner = cx.tree().ty(field.base)
+    is_read_only_field(cx, cx.tree().ty(field.base), field.index)
+}
+
+/// True when field `index` of `owner` is one of another module's linear struct that this module may
+/// not write.
+pub fn is_read_only_field(@noescape cx: &mut Cx, owner: TypeId, index: u32) Stop!bool {
     let .Nominal(nominal) = cx.pool().type_key(owner) else { return Ok(false) }
     if nominal.kind != .Struct { return Ok(false) }
     let module = module_of(cx.host(), nominal.decl)
     if module == cx.module() or not cx.is_linear(owner)? { return Ok(false) }
     let decl = cx.db().get(TypeOfDecl, QueryType.from(owner))?
-    let Some(info) = decl.fields.get(field.index as usize) else { return Ok(false) }
+    let Some(info) = decl.fields.get(index as usize) else { return Ok(false) }
     let site = use_site(cx)
     Ok(field_visible(cx.host(), info.write_vis, module, &site) != .Allowed)
 }
@@ -436,6 +442,39 @@ fn binding_refused(@noescape cx: &mut Cx, alloc: Allocator, local: LocalId) Stop
 }
 
 // What a `&T` or `*T` points to.
+fn read_only_binding(@noescape cx: &mut Cx, holder: NodeId) ?(TypeId, Sym) {
+    var place = holder
+    if cx.tree().node(holder) is .Load(load) { place = load.place }
+    let .Local(local) = cx.tree().node(place) else { return None }
+    for bound in cx.field_reads.as_slice() {
+        if bound.0 == local { return Some((bound.1, bound.2)) }
+    }
+    None
+}
+
+fn field_read_refused(
+    @noescape cx: &mut Cx,
+    alloc: Allocator,
+    holder: []u8,
+    owner: TypeId,
+    field: Sym,
+) Stop!Refused {
+    let shown = cx.type_text(alloc, owner)?
+    let name = cx.ctx().symbols.text(field)
+    Ok(Refused {
+        label: formatted_message(alloc, fmt("`{}` is bound `&`", holder)),
+        help: formatted_message(
+            alloc,
+            fmt(
+                "`{}` is bound `&`: it is part of a field of `{}` that only its module can change; declare it `pub mut {}`",
+                holder,
+                shown,
+                name
+            )
+        ),
+    })
+}
+
 fn behind_refused(@noescape cx: &mut Cx, alloc: Allocator, deref: NodeId) Stop!Refused {
     let .Deref(made) = cx.tree().node(deref) else {
         return Err(cx.ctx().bug("body: a refusal behind a node that is no dereference"))
@@ -446,6 +485,9 @@ fn behind_refused(@noescape cx: &mut Cx, alloc: Allocator, deref: NodeId) Stop!R
         .Ptr(p) => (cx.pool().ptr_to(p.to, true)?, true),
         .Ref(r) => (cx.pool().ref_to(r.to, true)?, false),
         _ => (ty, false),
+    }
+    if read_only_binding(cx, made.base) is Some((owner, field)) {
+        return field_read_refused(cx, alloc, holder, owner, field)
     }
     let have = cx.type_text(alloc, ty)?
     let need = cx.type_text(alloc, writable)?
