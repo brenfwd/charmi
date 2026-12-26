@@ -98,6 +98,7 @@ import types.facts.InterfaceShape
 import types.facts.Method
 import types.facts.Shape
 import types.facts.StructShape
+import types.classify.Types as ClassTypes
 import types.facts.Table as FactTable
 import types.facts.push_payloads
 import types.key.ERROR
@@ -370,6 +371,7 @@ fn assemble(
     let table: Table = member_table(db, written, site, kind, is_linear, &parts.shape, said, out)?
     hold_by_value(db, &parts.shape)?
     linear_defaults(db, written, &parts, out)?
+    check_union_members(db, written, &parts, out)?
     let destructure = if inner.vis() is Some(vis) and vis.is_destructure() {
         vis_of(&vis)
     } else {
@@ -632,6 +634,25 @@ fn method_type(db: &Db(Host), sig: &FnSig) Stop!TypeId {
     db.host().pool.intern_type(db.ctx(), db.host().decls, .Fn(key))
 }
 
+// T0506: a call through a view could not know the implementer's default.
+fn interface_defaults(db: &Db(Host), written: &Written, view: &FnView, out: &mut Buf) void {
+    let Some(params) = view.params() else { return }
+    let syn = written.syn()
+    for node in params.iter() {
+        let Some(param) = ParamView.from(syn, Decl.from(syn, node).core) else { continue }
+        let Some(value) = param.default() else { continue }
+        var b = Builder.init(
+            db.ctx().alloc(),
+            Code.DefaultNotAllowed,
+            written.at(value),
+            "a default where none is allowed",
+            "an interface method's parameter cannot have a default",
+        )
+        b.help("remove `= ...`: only a plain parameter of a Charmi function may leave its argument out")
+        out.report(b.finish())
+    }
+}
+
 // One member of an interface's body.
 fn interface_member(
     db: &Db(Host),
@@ -652,6 +673,7 @@ fn interface_member(
         let sig = db.get(Signature, DeclKey.from(member))?
         // A macro member is expanded where it is called: no slot of a view, nothing to fill.
         if sig.is_macro { return Ok() }
+        interface_defaults(db, written, &view, out)
         var has_own_comptime = false
         for param in sig.params { if param.is_comptime { has_own_comptime = true } }
         let ty = if site.env is .Instance(inst) and not has_own_comptime {
@@ -716,6 +738,57 @@ fn hold_by_value(db: &Db(Host), shape: &Shape) Stop!void {
         }
     }
     Ok()
+}
+
+// T0503 for a union member that owns or borrows: nothing knows which member a union holds, so
+// it can neither be released nor keep a loan alive.
+fn check_union_members(db: &Db(Host), written: &Written, parts: &Parts, out: &mut Buf) Stop!void {
+    let .Union(fields) = parts.shape else { return Ok() }
+    let alloc = db.ctx().alloc()
+    var facts = FactTable.init(alloc)
+    defer facts.deinit()
+    for field in fields {
+        if field.ty == ERROR { continue }
+        ensure_held_facts(db, &mut facts, field.ty, alloc)?
+        let types = ClassTypes.init(db.host().pool, &facts)
+        let held = if types.is_linear(db.ctx(), field.ty)? {
+            "linear"
+        } else if types.holds_borrow(db.ctx(), field.ty)? {
+            "borrowing"
+        } else {
+            continue
+        }
+        let Some(node) = field_type_node(written, field.name) else { continue }
+        let message = formatted_message(
+            alloc,
+            fmt(
+                "a union member cannot have the {} type `{}`",
+                held,
+                type_words(db, field.ty, written.module)?,
+            ),
+        )
+        var b = Builder.init(
+            alloc,
+            Code.InvalidFieldType,
+            written.at(node),
+            "not a union member type",
+            message,
+        )
+        b.help("use an `enum` with a payload, which knows what it holds")
+        out.report(b.finish())
+    }
+    Ok()
+}
+
+// The written type of the field `name`.
+fn field_type_node(written: &Written, name: Sym) ?Node {
+    let (body, _) = written.body()?
+    for member in written.index.members() {
+        if member.body != body or member.duplicate or member.name != name { continue }
+        let core = Decl.from(written.syn(), written.member_node(&member)?).core
+        return (MemberView.from(written.syn(), core)?).ty()
+    }
+    None
 }
 
 // T0506 for a default on a field of a linear type: a default is a constant copied into every

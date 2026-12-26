@@ -1,0 +1,118 @@
+// The types a `comptime` parameter may have (6.1): its argument is frozen into read-only static
+// data, so nothing inside it is written through, released or addressed by hand.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.formatted_message
+import sema.decl.written.Written
+import sema.queries.facts.ensure_held_facts
+import sema.queries.host.Host
+import sema.query.db.Db
+import sema.tyexpr.spelled.type_words
+import std.collections.Set
+import std.str.fmt
+import syntax.tree.Node
+import types.classify.Types
+import types.facts.Table as FactTable
+import types.facts.push_payloads
+import types.key.ERROR
+import types.key.TypeId
+
+const Flaw = enum { RawPointer, ExclusiveRef, Linear, Never, Interior }
+
+// The help of each flaw: what to write instead.
+fn words(flaw: Flaw) ([]u8, []u8) {
+    const frozen = "comptime arguments are frozen values: integers, bools, floats, aggregates, shared references and slices of them, and functions"
+    match flaw {
+        .RawPointer => ("a raw pointer", frozen),
+        .ExclusiveRef => (
+            "a `&mut` reference",
+            "drop `comptime`: a function taking `st: &mut St` is called from comptime code with `&mut` of its local (`step(&mut st)`), and its body runs at compile time when `St` is comptime-only",
+        ),
+        .Linear => ("a linear value, a run-time resource that cannot be a comptime value", frozen),
+        .Never => ("`never`", frozen),
+        .Interior => (
+            "a value updated through shared references, but comptime values are read-only static data",
+            "drop `comptime` and take a reference (`g: &metrics.Gauge`): the caller makes the value at run time and passes `&g`",
+        ),
+    }
+}
+
+/// T0001 at `at` when `ty` cannot be the type of a `comptime` parameter.
+pub fn check_comptime_param(
+    db: &Db(Host),
+    written: &Written,
+    ty: TypeId,
+    at: Node,
+    out: &mut Buf,
+) Stop!void {
+    let alloc = db.ctx().alloc()
+    var facts = FactTable.init(alloc)
+    defer facts.deinit()
+    let Some(found) = flaw_of(db, &mut facts, ty)? else { return Ok() }
+    let types = Types.init(db.host().pool, &facts)
+    let nominal = db.host().pool.type_key(ty) is .Nominal(_)
+    let flaw: Flaw = if nominal and types.is_linear(db.ctx(), ty)? { .Linear } else { found }
+    let (why, help) = words(flaw)
+    let message = formatted_message(
+        alloc,
+        fmt(
+            "a comptime parameter cannot have the type `{}`: it holds {}",
+            type_words(db, ty, written.module)?,
+            why,
+        ),
+    )
+    var b = Builder.init(
+        alloc,
+        Code.TypeMismatch,
+        written.at(at),
+        "not a comptime parameter type",
+        message,
+    )
+    b.help(help)
+    out.report(b.finish())
+    Ok()
+}
+
+// The first thing `ty` holds, at any depth, that a frozen value cannot.
+fn flaw_of(db: &Db(Host), facts: &mut FactTable, ty: TypeId) Stop!?Flaw {
+    let alloc = db.ctx().alloc()
+    var pending = List(TypeId).init(alloc)
+    defer pending.deinit()
+    var seen = Set(TypeId).init(alloc)
+    defer seen.deinit()
+    pending.push(ty)?
+    while pending.pop() is Some(next) {
+        if next == ERROR or seen.contains(&next) { continue }
+        seen.insert(next)?
+        match db.host().pool.type_key(next) {
+            .Ptr(_) => return Ok(Some(.RawPointer)),
+            .Never => return Ok(Some(.Never)),
+            .Ref(made) => {
+                if made.exclusive { return Ok(Some(.ExclusiveRef)) }
+                pending.push(made.to)?
+            },
+            .Slice(made) => {
+                if made.mutable { return Ok(Some(.ExclusiveRef)) }
+                pending.push(made.of)?
+            },
+            .Array(made) => pending.push(made.of)?,
+            .Option(inner) => pending.push(inner)?,
+            .Tuple(parts) => { for part in parts { pending.push(part)? } },
+            .Nominal(_) => {
+                ensure_held_facts(db, facts, next, alloc)?
+                if facts.marks(db.ctx(), next)?.interior_mut { return Ok(Some(.Interior)) }
+                match facts.shape(db.ctx(), next)? {
+                    .Struct(made) => { for field in made.fields { pending.push(field.ty)? } },
+                    .Enum(made) => push_payloads(made.cases, &mut pending)?,
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok(None)
+}
