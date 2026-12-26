@@ -26,7 +26,7 @@ from tests import compiler
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 EXAMPLE = os.path.join(ROOT, "examples", "raft_kv")
 BUILD_TIMEOUT = 900
-CLIENT_TIMEOUT = 60
+CLIENT_TIMEOUT = 300
 LINE_TIMEOUT = 30
 
 
@@ -90,7 +90,9 @@ class RaftKvProcesses(unittest.TestCase):
         cls.tmp.cleanup()
 
     def client(self, ports: str, *ops: str) -> list[str]:
-        proc = subprocess.run([self.exe, "client", ports, *ops], capture_output=True, text=True,
+        # The client retries until this test's own timeout: a slow machine is no failure.
+        patience = str(CLIENT_TIMEOUT * 1000)
+        proc = subprocess.run([self.exe, "client", "--deadline-ms", patience, ports, *ops], capture_output=True, text=True,
                               stdin=subprocess.DEVNULL, timeout=CLIENT_TIMEOUT)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return proc.stdout.splitlines()

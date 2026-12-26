@@ -160,11 +160,10 @@ class LandTest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual([s["name"] for s in verdict["attempts"][0]["stages"]], ["check"])
 
-    def test_the_real_stages_prepare_first_and_run_the_own_tests_beside_the_self_build(self):
+    def test_the_real_stages_prepare_first_and_never_run_the_own_tests_beside_the_self_build(self):
         self.assertEqual([name for name, _ in compiler_land.FIRST], ["prepare"])
         self.assertIn(("test", ["./x", "test"]), compiler_land.BESIDE)
-        self.assertIn(("selfbuild", ["./x", "selfbuild"]), compiler_land.BESIDE)
-        self.assertEqual([name for name, _ in compiler_land.AFTER], ["smoke", "corpus"])
+        self.assertEqual([name for name, _ in compiler_land.AFTER], ["selfbuild", "smoke", "corpus"])
 
     def test_after_stages_run_in_order_only_when_every_beside_stage_passed(self):
         self.lane_bookmark("a", {"a.txt": "a\n"})
@@ -270,6 +269,25 @@ class LandTest(unittest.TestCase):
         status, verdict = compiler_land.land(repo, ["a"], False, lander)
         self.assertEqual(status, 1)
         self.assertEqual(verdict["attempts"][0]["stages"][-1]["name"], "selftest-summary")
+
+    def test_a_bookmark_already_in_rewrite_is_refused(self):
+        self.lane_bookmark("a", {"a.txt": "a\n"})
+        self.assertEqual(self.land("a")[0], 0)
+        tip = self.remote_rewrite()
+        with self.assertRaisesRegex(compiler_land.LandError, "already in rewrite: nothing to land"):
+            self.land("a")
+        self.assertEqual(self.remote_rewrite(), tip)
+
+    def test_a_bookmark_that_is_not_what_origin_has_is_refused(self):
+        self.lane_bookmark("a", {"a.txt": "a\n"})
+        self.jj("new", "a")
+        self.write("more.txt", "more\n")
+        self.jj("commit", "-m", "not pushed")
+        self.jj("bookmark", "set", "a", "-r", "@-")
+        tip = self.remote_rewrite()
+        with self.assertRaisesRegex(compiler_land.LandError, "push it"):
+            self.land("a")
+        self.assertEqual(self.remote_rewrite(), tip)
 
     def test_a_dirty_working_copy_is_refused(self):
         self.lane_bookmark("a", {"a.txt": "a\n"})

@@ -315,7 +315,7 @@ pub fn named_field(
     name: FieldName,
     access: Access,
 ) Stop!Projected {
-    let base = cx.place(base_at, .Read)?
+    let base = cx.place(base_at, base_access(access))?
     let base_ty = cx.tree().ty(base)
     if base_ty == ERROR { return Ok(.Value(cx.unknown_of(at, &[])?)) }
     if base_ty == NEVER { return Ok(.Value(load(cx, at, base)?)) }
@@ -815,15 +815,28 @@ fn is_slicing(cx: &Cx, at: Node) bool {
     syn.kind(index) == .Range
 }
 
+// How the base of `x.f` or `x[i]` is evaluated: writing through it needs `x` itself mutably
+// (a `List` element is then in its `as_mut_slice()`).
+fn base_access(access: Access) Access {
+    if access.needs_mut() or access is .Through { Access.Through } else { Access.Read }
+}
+
 // The element `a[i]`.
 fn element_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId {
     let Some((base_at, index_at)) = cx.two_children(at) else { return cx.error_node(at) }
-    let base = cx.place(base_at, .Read)?
+    let base = cx.place(base_at, base_access(access))?
     // A base that never finishes (`(return k)[0]`) is the place read, as for a field.
     if cx.tree().ty(base) == NEVER { return Ok(base) }
     let index = index_operand(cx, index_at)?
     if cx.tree().ty(base) == ERROR { return cx.unknown_of(at, &[index]) }
-    let Some(sequence) = sequence_of(cx, at, base_at, base, access.needs_mut(), true)? else {
+    let Some(sequence) = sequence_of(
+        cx,
+        at,
+        base_at,
+        base,
+        access.needs_mut() or access is .Through,
+        true,
+    )? else {
         return cx.error_node(at)
     }
     if access is .Borrow(_) and cx.pool().type_key(cx.tree().ty(sequence.place)) is .Vector(_) {
@@ -886,7 +899,12 @@ fn slice_value(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
     }
     let ty = cx.pool().slice_of(sequence.element, sequence.exclusive)?
     let kind = if sequence.exclusive { BorrowKind.Exclusive } else { BorrowKind.Shared }
-    let target = if sequence.exclusive { sequence.place } else { frozen(cx, sequence.place)? }
+    let held = cx.pool().type_key(cx.tree().ty(sequence.place))
+    let target = if sequence.exclusive or held is .Slice(_) {
+        sequence.place
+    } else {
+        frozen(cx, sequence.place)?
+    }
     cx.node(ty, at, .SliceOf(SliceOf { place: target, lo, hi, kind, inclusive }))
 }
 
@@ -1088,9 +1106,11 @@ pub fn borrow_value(@noescape cx: &mut Cx, at: Node, want: Expect, exclusive: bo
     if cx.source().syntax.kind(operand) == .ArrayLit {
         return array_ref(cx, at, operand, want, exclusive)
     }
-    let place = borrowed_place(cx, operand, want)?
-    if cx.tree().ty(place) == ERROR { return cx.error_node(at) }
     let kind = if exclusive { BorrowKind.Exclusive } else { BorrowKind.Shared }
+    // `&mut xs[i]` of a `List` goes through `as_mut_slice`, so the place knows it is borrowed.
+    let access = if exclusive { Access.Through } else { Access.Read }
+    let place = borrowed_place(cx, operand, want, access)?
+    if cx.tree().ty(place) == ERROR { return cx.error_node(at) }
     let made = borrow_of(cx, at, place, kind, false)?
     cx.convert(made, want)
 }
@@ -1098,10 +1118,10 @@ pub fn borrow_value(@noescape cx: &mut Cx, at: Node, want: Expect, exclusive: bo
 // The place `&operand` borrows.  A number written there takes the type the reference is wanted to
 // point to (`&0` where a `&u8` is wanted is a `u8`), as an initializer does; so does code that takes its
 // type from where it stands (`&(2 * 8)`, `&-1`, `&Some(3)`, `&None`, `&.Red`, `&Some("abc")` for a `&?[]u8`).
-fn borrowed_place(@noescape cx: &mut Cx, operand: Node, want: Expect) Stop!NodeId {
-    if not takes_context_type(cx, operand)? { return cx.place(operand, .Read) }
-    let Some(wanted) = want.ty else { return cx.place(operand, .Read) }
-    let .Ref(target) = cx.pool().type_key(wanted) else { return cx.place(operand, .Read) }
+fn borrowed_place(@noescape cx: &mut Cx, operand: Node, want: Expect, access: Access) Stop!NodeId {
+    if not takes_context_type(cx, operand)? { return cx.place(operand, access) }
+    let Some(wanted) = want.ty else { return cx.place(operand, access) }
+    let .Ref(target) = cx.pool().type_key(wanted) else { return cx.place(operand, access) }
     let value = cx.value(operand, Expect.init(target.to, want.why))?
     temp(cx, operand, value)
 }
@@ -1208,6 +1228,13 @@ fn frozen(@noescape cx: &mut Cx, place: NodeId) Stop!NodeId {
             },
             _ => break,
         }
+    }
+    // The elements of a constant slice are frozen already: index it as it is, so the range
+    // analysis still knows its length.
+    if chain.as_slice().get(chain.len().saturating_sub(1)) is Some(first) and
+        cx.tree().node(*first) is .Index(_) and
+        cx.pool().type_key(cx.tree().ty(cur)) is .Slice(_) {
+        return Ok(place)
     }
     let root = freeze_temp(cx, cur)?
     if root == cur { return Ok(place) }

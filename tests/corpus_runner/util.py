@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 
 
@@ -21,3 +22,11 @@ def read_file(path: str) -> str | None:
 
 def command_line(argv: list[str]) -> str:
     return " ".join(shlex.quote(a) for a in argv)
+
+
+SHARED_MEMORY = "/dev/shm"
+
+
+def memory_folder() -> str | None:
+    """A folder kept in memory, where a forced write costs nothing; None (the default TMPDIR) without one."""
+    return SHARED_MEMORY if os.access(SHARED_MEMORY, os.W_OK) else None

@@ -21,7 +21,7 @@ from .diagnostics import (
     parse_short_diagnostics,
     rel_file,
 )
-from .util import command_line
+from .util import command_line, memory_folder
 from .expectations import describe_error
 from .stdloc import normalize_location
 
@@ -101,7 +101,9 @@ def judge_run_variant(case: TestCase, spec: CaseSpec, opts: Options, b: Build) -
     run_timeout = opts.run_timeout
     if exp.run_timeout is not None:
         run_timeout = max(run_timeout, exp.run_timeout * TIMEOUT_SCALE)
-    prog = run_process([exe] + exp.run_args, run_timeout, b.run_dir, exp.stdin, penv)
+    # In memory: a program that forces its files to disk waits seconds for a busy one, and its timeout is for hangs.
+    with tempfile.TemporaryDirectory(prefix="charmi-run-", dir=memory_folder()) as run_dir:
+        prog = run_process([exe] + exp.run_args, run_timeout, run_dir, exp.stdin, penv)
     if prog.start_error != "":
         return Result(case, FAIL, prog.start_error)
     if prog.timed_out:

@@ -7,7 +7,7 @@ consensus core is a deterministic state machine, so the same code runs in two wo
 ```
 raft_kv                                  # the deterministic simulation, three seeds (what examples/check.py runs)
 raft_kv serve 7001,7002,7003 0 n0.wal    # node 0 of a real cluster over TCP; its write-ahead log in n0.wal
-raft_kv client 7001,7002,7003 put a 1 get a cas a 1 2 get a
+raft_kv client 7001,7002,7003 put a 1 get a cas a 1 2 get a   # each retried for 15 s (--deadline-ms)
 ```
 
 Why Raft and not Multi-Paxos: Raft's single strong leader and its log-matching rules make the safety invariants
