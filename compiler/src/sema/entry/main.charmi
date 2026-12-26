@@ -31,6 +31,7 @@ import sema.entry.boot.fill_boot
 import sema.entry.start.Arguments
 import sema.entry.start.fill_env
 import sema.entry.tests.Tests
+import sema.entry.start.fn_value
 import sema.entry.tests.fill_tests
 import sema.queries.entry.Entry
 import sema.queries.entry.MainFn
@@ -49,9 +50,6 @@ import types.key.ValueId
 
 /// The symbol of the C entry.
 pub const ENTRY_NAME: []u8 = "main"
-// The path the entry function is named by: the start-up module's package and module.
-const PACKAGE: []u8 = "charmi"
-const MODULE: []u8 = "start"
 // The name of the thread body `run` the start-up module runs on the main stack.
 const RUN_NAME: []u8 = "run"
 
@@ -89,25 +87,40 @@ pub const CEntry = linear struct {
     pub c_main: Function,
     /// With the start-up module, `run(arg: usize) usize`, the program on its main stack.
     pub run: ?Function,
-    run_decl: ?DeclId,
+    /// The functions `run` (or `main`) calls to run the tests, a chunk of the table each.
+    chunks: List(Function),
 
     /// Frees the functions.
     pub fn deinit(self: CEntry) void {
-        let CEntry { c_main, run, run_decl: _ } = self
+        let CEntry { c_main, run, chunks } = self
         c_main.deinit()
         if run is Some(function) { function.deinit() }
+        free_functions(chunks)
     }
 
     /// Appends the functions, `main` first.
     pub fn parts(self: &CEntry, out: &mut List(&Function)) Stop!void {
         out.push(&self.c_main)?
         if &self.run is Some(function) { out.push(function)? }
+        for function in self.chunks.as_slice() { out.push(function)? }
         Ok()
     }
 
-    /// True when `decl` names a function the entry itself defines: it is no declaration of the
+    /// True when `callee` is a function the entry itself defines: it is no declaration of the
     /// program and has no signature to ask for.
-    pub fn defines(self: &CEntry, decl: DeclId) bool { self.run_decl == Some(decl) }
+    pub fn defines(self: &CEntry, callee: ValueId) bool {
+        if &self.run is Some(function) and function.name == callee { return true }
+        for function in self.chunks.as_slice() {
+            if function.name == callee { return true }
+        }
+        false
+    }
+}
+
+fn free_functions(functions: List(Function)) void {
+    var list = functions
+    let rest = for function in list.drain() { function.deinit() }
+    rest.free_empty()
 }
 
 /// The C entry of `main`.  With `start_up` (the program has the start-up module, rule 11) `main`
@@ -121,8 +134,10 @@ fn direct_entry(db: &Db(Host), types: &Types, program: Program) Stop!CEntry {
     let ctx = db.ctx()
     let host = db.host()
     let name = fn_value(ctx, host, ENTRY_NAME, entry_type(ctx, host)?)?
-    let direct = function_of(db, types, program, name, .Direct)?
-    Ok(CEntry { c_main: direct, run: None, run_decl: None })
+    var chunks = List(Function).init(ctx.alloc())
+    errdefer free_functions(chunks)
+    let direct = function_of(db, types, program, name, .Direct, &mut chunks)?
+    Ok(CEntry { c_main: direct, run: None, chunks })
 }
 
 // The entry that starts `run` on the main stack.
@@ -132,15 +147,17 @@ fn booted_entry(db: &Db(Host), types: &Types, program: Program) Stop!CEntry {
     let run_ty = run_type(ctx, host)?
     let run_name = fn_value(ctx, host, RUN_NAME, run_ty)?
     let boot_name = fn_value(ctx, host, ENTRY_NAME, entry_type(ctx, host)?)?
-    let run = function_of(db, types, program, run_name, .Thread)?
-    let boot = match function_of(db, types, program, boot_name, .Boot(run_name)) {
+    var chunks = List(Function).init(ctx.alloc())
+    errdefer free_functions(chunks)
+    let run = function_of(db, types, program, run_name, .Thread, &mut chunks)?
+    let boot = match function_of(db, types, program, boot_name, .Boot(run_name), &mut chunks) {
         Ok(function) => function,
         Err(stop) => {
             run.deinit()
             return Err(stop)
         },
     }
-    Ok(CEntry { c_main: boot, run: Some(run), run_decl: Some(fn_decl(host, run_name)) })
+    Ok(CEntry { c_main: boot, run: Some(run), chunks })
 }
 
 // What a generated function does.
@@ -160,6 +177,7 @@ fn function_of(
     program: Program,
     name: ValueId,
     role: Role,
+    chunks: &mut List(Function),
 ) Stop!Function {
     let ctx = db.ctx()
     var attrs = Attrs.plain()
@@ -171,32 +189,15 @@ fn function_of(
     if exported { attrs.export_name = Some(ctx.symbols.intern(ENTRY_NAME)?) }
     var b = Builder.init(ctx, name, attrs)
     let filled = match role {
-        .Direct => fill(db, types, &mut b, program),
+        .Direct => fill(db, types, &mut b, program, chunks),
         .Boot(run) => fill_boot(db, &mut b, run),
-        .Thread => fill_thread(db, types, &mut b, program),
+        .Thread => fill_thread(db, types, &mut b, program, chunks),
     }
     if filled is Err(stop) {
         b.abandon()
         return Err(stop)
     }
     b.finish(types)
-}
-
-// The decl of the function value `name`.
-fn fn_decl(host: &Host, name: ValueId) DeclId {
-    match host.pool.value_key(name) {
-        .Fn(FnValue { ty: _, target: .Decl(decl) }) => decl,
-        _ => fatal_bug("entry: a function that is no declaration"),
-    }
-}
-
-// The function reference of the entry's own function `item` of the start-up module, of type `ty`.
-fn fn_value(ctx: &Ctx, host: &Host, item: []u8, ty: TypeId) Stop!ValueId {
-    let symbols = ctx.symbols
-    let root = host.decls.intern(symbols, None, Segment.root(symbols.intern(PACKAGE)?))?
-    let module = host.decls.intern(symbols, Some(root), Segment.module(symbols.intern(MODULE)?))?
-    let decl = host.decls.intern(symbols, Some(module), Segment.item(symbols.intern(item)?))?
-    host.pool.intern_value(ctx, host.decls, .Fn(FnValue { ty, target: .Decl(decl) }))
 }
 
 // `extern "c" fn(i32, usize, usize) i32`.
@@ -226,14 +227,26 @@ fn run_type(ctx: &Ctx, host: &Host) Stop!TypeId {
 }
 
 // `run`: the words, the program's body, the status as the result.
-fn fill_thread(db: &Db(Host), types: &Types, b: &mut Builder, program: Program) Stop!void {
+fn fill_thread(
+    db: &Db(Host),
+    types: &Types,
+    b: &mut Builder,
+    program: Program,
+    chunks: &mut List(Function),
+) Stop!void {
     let run = begin_run(db, b)?
-    fill_body(db, types, b, program, run.args)?
+    fill_body(db, types, b, program, run.args, chunks)?
     end_run(b, run)
 }
 
 // The entry's body: the call of `main`, and the status in the result.
-fn fill(db: &Db(Host), types: &Types, b: &mut Builder, program: Program) Stop!void {
+fn fill(
+    db: &Db(Host),
+    types: &Types,
+    b: &mut Builder,
+    program: Program,
+    chunks: &mut List(Function),
+) Stop!void {
     let argc = b.param(I32, None, false, None)?
     let argv = b.param(USIZE, None, false, None)?
     let envp = b.param(USIZE, None, false, None)?
@@ -241,7 +254,8 @@ fn fill(db: &Db(Host), types: &Types, b: &mut Builder, program: Program) Stop!vo
     let status = b.place(result)?
     let block = b.block()?
     b.switch_to(block)?
-    fill_body(db, types, b, program, Arguments { argc, argv, envp, status, exit: None })
+    let args = Arguments { argc, argv, envp, status, exit: None }
+    fill_body(db, types, b, program, args, chunks)
 }
 
 // The program's body: the call of `main` or the run of the asked test, and the status in
@@ -252,10 +266,11 @@ fn fill_body(
     b: &mut Builder,
     program: Program,
     args: Arguments,
+    chunks: &mut List(Function),
 ) Stop!void {
     match program {
         .Run(main) => fill_main(db, types, b, main, args),
-        .Tests(tests) => fill_tests(db, types, b, tests, args),
+        .Tests(tests) => fill_tests(db, types, b, tests, args, chunks),
     }
 }
 
