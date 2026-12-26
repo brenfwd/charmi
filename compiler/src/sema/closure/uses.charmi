@@ -11,14 +11,12 @@
 // a reference that every use reads through (`Deref`), so that the body writes `x`, not `*x`.
 
 import base.stop.Stop
-import cir.inst.BorrowKind
 import diag.diagnostic.formatted_message
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.frames.FrameCapture
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
-import sema.tt.node.Borrow
 import sema.tt.node.Deref
 import sema.tt.node.Load
 import sema.tt.node.Use
@@ -37,31 +35,28 @@ pub fn capture_place(@noescape cx: &mut Cx, at: Node, n: u32) Stop!NodeId {
     cx.node(through.to, at, .Deref(Deref { base: field, implicit: true }))
 }
 
-/// The capture `n` read as a value of `at`, converted to `want`.
-pub fn capture_value(@noescape cx: &mut Cx, at: Node, n: u32, want: Expect) Stop!NodeId {
-    let place = capture_place(cx, at, n)?
+/// The capture at `place` (`capture_place`) read as a value of `at`, converted to `want`, where it is
+/// not lent on: L0106 for an exclusive borrow, which the closure needs when it is called again.
+pub fn capture_value(@noescape cx: &mut Cx, at: Node, place: NodeId, want: Expect) Stop!NodeId {
     let ty = cx.tree().ty(place)
-    if cx.pool().type_key(ty) is .Ref(held) and held.exclusive {
-        // As an argument a captured `&mut` is borrowed through, like a local one (4.4).
-        if want.ty is Some(wanted) and cx.pool().type_key(wanted) is .Ref(to) {
-            let through = cx.node(held.to, at, .Deref(Deref { base: place, implicit: true }))?
-            let kind = if to.exclusive { BorrowKind.Reserved } else { BorrowKind.Shared }
-            let again = cx.pool().ref_to(held.to, to.exclusive)?
-            let borrow = cx.node(again, at, .Borrow(Borrow {
-                place: through,
-                kind,
-                implicit: true
-            }))?
-            return cx.convert(borrow, want)
-        }
-        if not takes_captures(cx)? {
-            report_moved_capture(cx, at, ty)?
-            return cx.error_node(at)
-        }
+    if is_exclusive(cx, ty) and not takes_captures(cx)? {
+        report_moved_capture(cx, at, ty)?
+        return cx.error_node(at)
     }
     let mode = if cx.is_copyable(ty)? { Use.Copy } else { Use.Move }
     let read = cx.node(ty, at, .Load(Load { place, mode }))?
     cx.convert(read, want)
+}
+
+// Whether a value of `ty` is the only access to what it borrows: a `&mut T`, a `[]mut T` or a view
+// that writes.
+fn is_exclusive(cx: &Cx, ty: TypeId) bool {
+    match cx.pool().type_key(ty) {
+        .Ref(r) => r.exclusive,
+        .Slice(slice) => slice.mutable,
+        .Dyn(view) => view.mode == .Exclusive,
+        _ => false,
+    }
 }
 
 // Whether a call of the running closure takes the closure, so that its body may move a capture out:
@@ -72,11 +67,18 @@ fn takes_captures(@noescape cx: &mut Cx) Stop!bool {
     Ok(false)
 }
 
-// L0106: the body moves out the capture named at `at`, a `&mut` of type `ty`.
+// L0106: the body moves out the capture named at `at`, an exclusive borrow of type `ty`.
 fn report_moved_capture(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
     let alloc = cx.scratch()
     let syn = cx.source().syntax
     let name = syn.token_text(syn.main_token(at))
+    let help = match cx.pool().type_key(ty) {
+        .Slice(_) => formatted_message(alloc, fmt("borrow its elements instead: `{}[0..]`", name)),
+        .Dyn(_) => {
+            formatted_message(alloc, fmt("pass `{}` to a call instead, which borrows it", name))
+        },
+        _ => formatted_message(alloc, fmt("borrow through it instead: `&mut *{}`", name)),
+    }
     cx.report_node(
         .CannotMoveOut,
         at,
@@ -89,7 +91,7 @@ fn report_moved_capture(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
                 cx.type_text(alloc, ty)?,
             ),
         ),
-        Some(formatted_message(alloc, fmt("borrow through it instead: `&mut *{}`", name))),
+        Some(help),
     )
 }
 

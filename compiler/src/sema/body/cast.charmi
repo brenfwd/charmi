@@ -33,9 +33,12 @@ import sema.body.convert.IntWords
 import sema.body.convert.float_of
 import sema.body.convert.fold_float
 import sema.body.convert.fold_int
-import sema.body.convert.is_char_literal
+import sema.body.convert.literal_words
+import sema.body.convert.num_of
 import sema.body.convert.push_text
 import sema.body.fold.wrap_into
+import sema.body.numbers.fits
+import sema.body.numbers.write_decimal
 import sema.body.opdiag.report_secret
 import sema.body.operand.Class
 import sema.body.operand.base_class
@@ -58,6 +61,8 @@ import types.key.NEVER
 import types.key.RangeKey
 import types.key.TypeId
 import types.key.ValueId
+import types.key.int_type
+import types.pool.Pool
 
 /// `x as T`.
 pub fn cast(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
@@ -80,11 +85,12 @@ pub fn cast(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     if cx.is_duck(have) or cx.is_duck(to) { return cx.unknown_of(at, &[operand]) }
     let made = if have == COMPTIME_INT or have == COMPTIME_FLOAT {
         constant_cast(cx, at, operand, have, to)?
-    } else if is_char_literal(cx, operand, have) and cx.pool().type_key(to) is .Int(kind) {
+    } else if literal_words(cx, operand, have) is Some(words) and
+        cx.pool().type_key(to) is .Int(kind) {
         let .Const(c) = cx.tree().node(operand) else {
-            return Err(cx.ctx().bug("body: a char literal that is not a constant"))
+            return Err(cx.ctx().bug("body: a literal that is not a constant"))
         }
-        fold_int(cx, at, c.value, kind, None, .Char)?
+        fold_int(cx, at, c.value, kind, None, words)?
     } else {
         typed_cast(cx, at, operand, have, to)?
     }
@@ -131,7 +137,7 @@ fn constant_cast(
 ) Stop!NodeId {
     if cx.tree().node(operand) is .Const(c) {
         return match (cx.pool().type_key(to), have == COMPTIME_FLOAT) {
-            (.Int(kind), false) => fold_int(cx, at, c.value, kind, None, .Cast),
+            (.Int(kind), false) => constant_to_int(cx, at, c.value, kind),
             (.Float(kind), true) => fold_float(
                 cx,
                 at,
@@ -142,6 +148,10 @@ fn constant_cast(
             (.Float(kind), false) => {
                 let Some(number) = constant_number(cx, c.value) else {
                     return Err(cx.unimplemented("compile-time integers wider than 128 bits"))
+                }
+                if cx.unreached == 0 and not exact_in(cx.pool(), c.value, kind) {
+                    report_inexact(cx, at, c.value, to)?
+                    return cx.error_node(at)
                 }
                 fold_float(cx, at, number, kind, None)
             },
@@ -162,10 +172,56 @@ fn constant_cast(
     }
 }
 
+// The integer constant `value` as one of `kind`, T0401 when it does not fit.  In an arm no run takes (5.2)
+// it wraps instead, as the cast of a run-time value would.
+fn constant_to_int(@noescape cx: &mut Cx, at: Node, value: ValueId, kind: IntKind) Stop!NodeId {
+    let num = num_of(cx.pool(), value)
+    if cx.unreached == 0 or fits(&num, kind) { return fold_int(cx, at, value, kind, None, .Cast) }
+    let bits = wrap_into(num.bits().bit_cast(i128), kind).bit_cast(u128)
+    let host = cx.host()
+    let wrapped = host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue {
+        ty: int_type(kind),
+        bits
+    }))?
+    fold_int(cx, at, wrapped, kind, None, .Cast)
+}
+
 // The `comptime_int` `value` as a binary64, rounded to nearest.
 fn constant_number(cx: &Cx, value: ValueId) ?f64 {
     let .Int(int) = cx.pool().value_key(value) else { return None }
     Some(f64.round_from(int.bits.bit_cast(i128)))
+}
+
+// Whether the integer `value` has no more significant bits than a float of `kind` holds.
+fn exact_in(pool: &Pool, value: ValueId, kind: FloatKind) bool {
+    let .Int(int) = pool.value_key(value) else { return true }
+    let negative = int.bits.bit_cast(i128) < 0
+    var magnitude = if negative { 0 -% int.bits } else { int.bits }
+    while magnitude != 0 and magnitude & 1 == 0 { magnitude >>= 1 }
+    magnitude.shr_wrapping(mantissa_bits(kind)) == 0
+}
+
+// T0401 for an integer constant cast to a float type that would round it.
+fn report_inexact(@noescape cx: &mut Cx, at: Node, value: ValueId, to: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let num = num_of(cx.pool(), value)
+    let shown = cx.type_text(alloc, to)?
+    defer var message = List(u8).init(alloc)
+    message.extend_from_slice("integer ")?
+    write_decimal(alloc, &mut message, &num)?
+    message.extend_from_slice(" cannot be represented exactly in `")?
+    message.extend_from_slice(shown)?
+    message.push(b'`')?
+    defer var label = List(u8).init(alloc)
+    label.extend_from_slice("not exact in `")?
+    label.extend_from_slice(shown)?
+    label.push(b'`')?
+    var made = cx.diag(.IntLiteralOutOfRange, at, label.as_slice(), message.as_slice())?
+    made.help(
+        "use a smaller integer the float type can hold exactly, or a wider float type such as `f64`",
+    )
+    cx.report(made.finish())
+    Ok()
 }
 
 // The refusal for a constant number that no row converts.

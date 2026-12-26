@@ -1272,6 +1272,28 @@ class CheckCacheBuildTests(unittest.TestCase):
             self.assertEqual((t_warm.rc, t_warm.out, t_warm.err), (t_off.rc, t_off.out, t_off.err), e)
 
 
+class MovedPositionTests(unittest.TestCase):
+    """A body that holds a line of its own source (`expect` writes it into its failure message) is computed
+    again when it moves, whatever else of it stays the same."""
+
+    TEST = 'test "t" {\n    let a = 1\n    expect a == 2\n}\n\npub fn main() void {}\n'
+
+    def test_a_line_added_above_an_expect(self) -> None:
+        lab = Lab(self, {"m.charmi": self.TEST})
+
+        def run(command: str) -> subprocess.CompletedProcess:
+            return subprocess.run(compiler.command() + [command, lab.path("m.charmi")], cwd=lab.root,
+                                  env=lab.env(True, None, lab.path("times")), capture_output=True, text=True,
+                                  timeout=600)
+
+        first = run("check")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        lab.write({"m.charmi": "// moved\n" + self.TEST})
+        warm = run("check")
+        self.assertEqual(warm.returncode, 0, warm.stderr)
+        self.assertIn("line 4", run("test").stdout)
+
+
 def children_cpu(args: list[str], cwd: str, env: dict[str, str]) -> float:
     import resource
     before = resource.getrusage(resource.RUSAGE_CHILDREN)

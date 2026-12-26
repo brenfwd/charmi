@@ -39,8 +39,10 @@ import sema.body.access.check_move
 import sema.body.access.declared_here
 import sema.body.access.field_home
 import sema.body.access.is_mutable_place
+import sema.body.access.is_unique_view
 import sema.body.access.module_text
 import sema.body.access.require_mutable
+import sema.body.access.require_unique_view
 import sema.body.access.require_unsafe
 import sema.body.access.require_unsafe_at
 import sema.body.block.never_ends
@@ -180,16 +182,27 @@ fn field_type_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!?NodeId 
     Ok(Some(cx.convert(made, want)?))
 }
 
-// The place `place` of expression `at` read as a value converted to `want`: a `&mut` read where a
-// `&mut` is wanted is reborrowed, a borrowed `dyn` view read where a borrowed `dyn` view is wanted
-// is reborrowed, and anything else is loaded.
-fn place_value(@noescape cx: &mut Cx, at: Node, place: NodeId, want: Expect) Stop!NodeId {
+/// Whether a read of `place` where `want` is wanted lends what it holds on, rather than loading it.
+pub fn lends(@noescape cx: &Cx, place: NodeId, want: Expect) bool {
+    reborrows(cx, place, want) is Some(_) or view_reborrow(cx, place, want) is Some(_)
+}
+
+/// The place `place` of expression `at` read as a value converted to `want`: a `&mut` read where a
+/// `&mut` is wanted is reborrowed, a borrowed `dyn` view read where a borrowed `dyn` view is wanted
+/// is reborrowed, and anything else is loaded.
+pub fn place_value(@noescape cx: &mut Cx, at: Node, place: NodeId, want: Expect) Stop!NodeId {
     if reborrows(cx, place, want) is Some((kind, exclusive)) {
         let pointee = through_derefs(cx, at, place, 1)?
+        if exclusive and not require_mutable(cx, at, pointee, Access.Borrow(kind))? {
+            return cx.error_node(at)
+        }
         let borrow = borrow_of(cx, at, pointee, kind, exclusive)?
         return cx.convert(borrow, want)
     }
-    if reborrows_view(cx, place, want) { return cx.convert(reborrow_view(cx, at, place)?, want) }
+    if view_reborrow(cx, place, want) is Some(writes) {
+        if writes and not require_unique_view(cx, at, place, None)? { return cx.error_node(at) }
+        return cx.convert(reborrow_view(cx, at, place)?, want)
+    }
     let read = load(cx, at, place)?
     cx.convert(read, want)
 }
@@ -199,13 +212,18 @@ fn place_expect_keys(cx: &Cx, place: NodeId, want: Expect) ?(TypeKey, TypeKey) {
     Some((cx.pool().type_key(cx.tree().ty(place)), cx.pool().type_key(target)))
 }
 
-// Whether `place` is a borrowed `dyn` view or `[]mut T` slice read where a matching view/slice is
-// wanted (reborrowed rather than moved out from behind a reference).
-fn reborrows_view(@noescape cx: &Cx, place: NodeId, want: Expect) bool {
-    let Some((held, wanted)) = place_expect_keys(cx, place, want) else { return false }
-    if held is .Dyn(h) and wanted is .Dyn(w) { return h.mode != .Linear and w.mode != .Linear }
-    if held is .Slice(h) and wanted is .Slice(w) { return h.mutable and h.of == w.of }
-    false
+// Whether the borrowed `dyn` view or `[]mut T` slice at `place` is reborrowed for a matching wanted
+// view or slice, rather than moved out from behind a reference; and whether the wanted one writes.
+fn view_reborrow(@noescape cx: &Cx, place: NodeId, want: Expect) ?bool {
+    let (held, wanted) = place_expect_keys(cx, place, want)?
+    if held is .Dyn(h) and wanted is .Dyn(w) {
+        if h.mode == .Linear or w.mode == .Linear { return None }
+        return Some(w.mode == .Exclusive)
+    }
+    if held is .Slice(h) and wanted is .Slice(w) and h.mutable and h.of == w.of {
+        return Some(w.mutable)
+    }
+    None
 }
 
 // How the `&mut` held by the field or element `place` is reborrowed for a wanted reference
@@ -897,10 +915,12 @@ fn slice_value(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
             is_unsafe: false
         }))
     }
-    let ty = cx.pool().slice_of(sequence.element, sequence.exclusive)?
-    let kind = if sequence.exclusive { BorrowKind.Exclusive } else { BorrowKind.Shared }
+    // Part of a `[]mut T` that is reached through a shared borrow can only be read.
+    let exclusive = sequence.exclusive and is_unique_view(cx, sequence.place)
+    let ty = cx.pool().slice_of(sequence.element, exclusive)?
+    let kind = if exclusive { BorrowKind.Exclusive } else { BorrowKind.Shared }
     let held = cx.pool().type_key(cx.tree().ty(sequence.place))
-    let target = if sequence.exclusive or held is .Slice(_) {
+    let target = if exclusive or held is .Slice(_) {
         sequence.place
     } else {
         frozen(cx, sequence.place)?
