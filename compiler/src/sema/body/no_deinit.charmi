@@ -1,0 +1,114 @@
+// N0004 for `x.deinit()` on a struct that derives no release (4.9): the help says which field, or
+// which opt-out, stops it.
+//
+// Exports, each imported by name (`import sema.body.no_deinit.report_no_deinit`):
+// `report_no_deinit`.
+
+import base.stop.Stop
+import base.sym.Sym
+import diag.diagnostic.formatted_message
+import sema.body.words.Report
+import sema.body.words.token_pos
+import sema.ctx.cx.Cx
+import sema.decl.members.releases_plainly
+import sema.queries.key.TypeKey
+import sema.queries.member.MemberKey
+import sema.queries.type_of_decl.TypeOfDecl
+import std.mem.Allocator
+import syntax.token.Tok
+import types.facts.Field
+import types.key.TypeId
+
+/// Reports the missing `deinit` at `name`, when `level` is a struct whose own declaration says
+/// why there is none; false when it is not.
+pub fn report_no_deinit(@noescape cx: &mut Cx, name: Tok, level: TypeId) Stop!bool {
+    let .Nominal(nominal) = cx.pool().type_key(level) else { return Ok(false) }
+    if nominal.kind != .Struct { return Ok(false) }
+    cx.ensure_facts(level)?
+    let parts = cx.db().get(TypeOfDecl, TypeKey.from(level))?
+    if parts.release is Some(_) { return Ok(false) }
+    let .Struct(shape) = parts.shape else { return Ok(false) }
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, level)?
+    let help = help_of(cx, alloc, level, shape.fields, shown)?
+    let report = Report {
+        code: .UnknownMember,
+        at: token_pos(cx, name),
+        label: "method not found",
+        message: formatted_message(alloc, fmt("no method named `deinit` on type `{}`", shown)),
+        help: Some(help),
+    }
+    report.send(cx)
+    Ok(true)
+}
+
+fn help_of(
+    @noescape cx: &mut Cx,
+    alloc: Allocator,
+    level: TypeId,
+    fields: []Field,
+    shown: []u8,
+) Stop![]u8 {
+    if not cx.is_linear(level)? {
+        return Ok(
+            formatted_message(
+                alloc,
+                fmt(
+                    "`{}` has no linear field, so there is nothing to release: delete the call (spec 4.9)",
+                    shown,
+                ),
+            ),
+        )
+    }
+    var owns = false
+    for field in fields {
+        if not cx.is_linear(field.ty)? { continue }
+        owns = true
+        if releases_plainly(cx.db(), field.ty)? { continue }
+        return blocked_by(cx, alloc, shown, &field)
+    }
+    if not owns {
+        return Ok(
+            formatted_message(
+                alloc,
+                fmt(
+                    "`{}` is a `linear struct` with no linear field, a token: consume it by destructuring, `let T {{ .. }} = x`, where dropping it is intended (spec 4.9)",
+                    shown,
+                ),
+            ),
+        )
+    }
+    Ok(
+        formatted_message(
+            alloc,
+            fmt(
+                "`{}` opts out of the derived `deinit` (`@linear(manual)`): release it by destructuring, `let T {{ a, b }} = x`, or remove `@linear(manual)` (spec 4.9)",
+                shown,
+            ),
+        ),
+    )
+}
+
+fn blocked_by(@noescape cx: &mut Cx, alloc: Allocator, shown: []u8, field: &Field) Stop![]u8 {
+    let deinit = cx.host().symbols.intern("deinit")?
+    let key = MemberKey { ty: field.ty, name: deinit, on_type: false, called: false }
+    let why = if cx.member(key)?.found is .Method(_) {
+        "declares `DISPOSABLE = false`: its elements need a decision"
+    } else {
+        "is linear and has no `deinit(self: Self) void` (releasing it can fail or needs a decision)"
+    }
+    let typed = cx.type_text(alloc, field.ty)?
+    let name = cx.host().symbols.text(field.name)
+    Ok(
+        formatted_message(
+            alloc,
+            fmt(
+                "`{}` gets no derived `deinit`: its field `{}: {}` {}; write `pub fn deinit(self: Self) void` (spec 4.9)",
+                shown,
+                name,
+                typed,
+                why,
+            ),
+        ),
+    )
+}
