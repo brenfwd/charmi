@@ -27,6 +27,8 @@ import sema.queries.key.TypeKey
 import sema.queries.lookup.Lookup
 import sema.queries.lookup.Meaning
 import sema.queries.lookup.Named
+import sema.queries.member.Member
+import sema.queries.member.MemberKey
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
 import sema.resolve.path.Reached
@@ -46,6 +48,7 @@ import sema.tyexpr.declared.written_type
 import sema.tyexpr.site.Deep
 import sema.tyexpr.site.Out
 import sema.tyexpr.site.Typed
+import sema.tyexpr.spelled.type_words
 import sema.tyexpr.walk.Walk
 import std.collections.map.StaticMap
 import std.str.fmt
@@ -53,6 +56,7 @@ import syntax.tree.Node
 import syntax.view.ConstView
 import syntax.view.Decl
 import syntax.view.FieldView
+import syntax.view.LetView
 import syntax.view.ParamView
 import types.key.BOOL
 import types.key.COMPTIME_FLOAT
@@ -322,9 +326,85 @@ pub fn field_type(w: &Walk, out: &mut Out, node: Node) Deep!Typed {
         .Broken => return Ok(.Known(ERROR)),
     }
     let head = written.head() ?? return Ok(.Known(ERROR))
-    // `f.ty`, `f` a local of the body: the body's checker evaluates it (a field of a value).
-    if w.leaves is Some(_) and is_value_local(w, out, head)? { return w.evaluated(out, node) }
-    path_type(w, out, node, written.names.as_slice(), written.nodes.as_slice(), head)
+    let names = written.names.as_slice()
+    let nodes = written.nodes.as_slice()
+    if value_index_type(w, out, node, names, nodes, head)? is Some(index) { return Ok(index) }
+    // `f.ty`, `f` a local of the body or a compile-time parameter: it is evaluated (a field of a
+    // value).
+    if (w.leaves is Some(_) or is_comptime_param(w, out, head)) and is_value_local(w, out, head)? {
+        return w.evaluated(out, node)
+    }
+    path_type(w, out, node, names, nodes, head)
+}
+
+fn is_comptime_param(w: &Walk, out: &mut Out, node: Node) bool {
+    let Some(id) = bound_local(w, out, node) else { return false }
+    let Some(uses) = w.site.uses else { return false }
+    uses.local(id).kind == LocalKind.ComptimeParam
+}
+
+// `bb.data.Index`: the index type of an array reached by a field path from a local that holds a
+// value.  Only a local with a written type is followed; `None` for any other path.
+fn value_index_type(
+    w: &Walk,
+    out: &mut Out,
+    node: Node,
+    names: []Sym,
+    nodes: []Node,
+    head: Node,
+) Deep!?Typed {
+    let host = w.db.host()
+    let last = names.get(names.len - 1) ?? return Ok(None)
+    if names.len < 2 or host.symbols.text(*last) != "Index" { return Ok(None) }
+    let written = written_local_type(w, out, head) ?? return Ok(None)
+    let .Known(declared) = w.ty(out, written)? else { return Ok(Some(.Generic)) }
+    if declared == TYPE { return Ok(None) }
+    if declared == ERROR { return Ok(Some(.Known(ERROR))) }
+    var held = declared
+    var at: usize = 1
+    for name in names.slice(1, names.len - 1) ?? return Ok(None) {
+        let key = MemberKey { ty: held, name, on_type: false, called: false }
+        let found = w.db.get(Member, key)?
+        let Some(next) = found.ty else {
+            report_no_field(w, out, nodes, at, name, held)?
+            return Ok(Some(.Known(ERROR)))
+        }
+        held = next
+        at = at +% 1
+    }
+    while host.pool.type_key(held) is .Ref(reference) { held = reference.to }
+    if index_type(w, held, names)? is Some(index) { return Ok(Some(.Known(index))) }
+    let reached = Reached.Stuck(at.truncate(u32), .NoMember(held))
+    Ok(Some(reached_type(w, out, node, names, nodes, &reached)?))
+}
+
+fn report_no_field(
+    w: &Walk,
+    out: &mut Out,
+    nodes: []Node,
+    at: usize,
+    name: Sym,
+    base: TypeId,
+) Stop!void {
+    let place = *(nodes.get(at) ?? return Ok())
+    let alloc = w.db.ctx().alloc()
+    var plain = base
+    while w.db.host().pool.type_key(plain) is .Ref(reference) { plain = reference.to }
+    let shown = type_words(w.db, plain, w.site.module)?
+    let text = w.db.host().symbols.text(name)
+    let message = formatted_message(alloc, fmt("no field `{}` on type `{}`", text, shown))
+    w.report(out, Code.UnknownField, place, "not a field", message, None)
+    Ok()
+}
+
+// The type written on the local that the name at `node` is bound to.
+fn written_local_type(w: &Walk, out: &mut Out, node: Node) ?Node {
+    let id = bound_local(w, out, node)?
+    let local = w.site.uses?.local(id)
+    let syn = w.syn()
+    let declared = syn.node_in_item(w.site.syntax.item, local.node)?
+    if ParamView.from(syn, declared) is Some(param) { return param.ty() }
+    LetView.from(syn, declared)?.ty()
 }
 
 // Whether the name at `node` is a local of the body that stands for no type (not a type-valued
@@ -494,6 +574,8 @@ fn path_type(
         Some(.Generic) => return Ok(.Generic),
         None => module_path(w, &site, names)?,
     }
+    // `C.t`, `C` a constant that holds a value: the path is evaluated (6.1).
+    if reached is .Stuck(_, _) and is_value_const(w, head)? { return w.evaluated(out, node) }
     // `A.Index` of an array or vector type: the indices proven in range (3.6, 5.3).
     if reached is .Stuck(at, .NoMember(on)) and at as usize + 1 == names.len {
         if index_type(w, on, names)? is Some(index) { return Ok(.Known(index)) }
@@ -539,6 +621,15 @@ fn module_path(w: &Walk, site: &UseSite, names: []Sym) Deep!Reached {
     let reached = path(w.db, site, head)?
     if reached is .Stuck(_, _) { return Ok(path(w.db, site, names)?) }
     Ok(follow(w.db, site, reached, names, 1)?)
+}
+
+fn is_value_const(w: &Walk, head: Node) Stop!bool {
+    let syn = w.syn()
+    let name = w.db.host().symbols.intern(syn.token_text(syn.main_token(head)))?
+    let meaning = *w.db.get(Lookup, Named { scope: module_at(w, head), name })?
+    let .Decl(decl) = meaning else { return Ok(false) }
+    if w.db.host().decl_kind(decl) != Some(.Const) { return Ok(false) }
+    Ok(declared_type(w.db, decl)? is None and not is_failed_const(w.db, decl)?)
 }
 
 // Whether `ty` is a type parameter of a definition check with no interface bound: its members are
