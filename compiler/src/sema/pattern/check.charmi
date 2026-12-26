@@ -44,6 +44,15 @@ import sema.pattern.errset.is_error_set
 import sema.pattern.errset.match_bare_error_set
 import sema.pattern.errset.match_qualified_error_set
 import sema.pattern.errset.names_nominal_type
+import sema.pattern.literal.bool_literal
+import sema.pattern.literal.float_literal
+import sema.pattern.literal.int_kind
+import sema.pattern.literal.is_scalar
+import sema.pattern.literal.literal
+import sema.pattern.literal.path_constant
+import sema.pattern.literal.range_pattern
+import sema.pattern.literal.string_literal
+import sema.pattern.literal.value_of_type
 import sema.pattern.opaque.fail_names
 import sema.pattern.usefulness.Deep
 import sema.pattern.words.Report
@@ -53,7 +62,6 @@ import sema.queries.const_value.ConstKey
 import sema.queries.const_value.ConstValue
 import sema.queries.items.collect_call_args
 import sema.queries.member.MemberKey
-import sema.resolve.lookup.prelude_decl
 import sema.resolve.report.Scene
 import sema.resolve.report.report_unfound
 import sema.tt.ids.LocalId
@@ -63,7 +71,6 @@ import sema.tt.pat.BindMode
 import sema.tt.pat.CasePat
 import sema.tt.pat.FieldPat
 import sema.tt.pat.Pat
-import sema.tt.pat.RangePat
 import sema.tt.pat.StructPat
 import sema.tt.pat.ValuePat
 import sema.tt.tree.Local
@@ -79,15 +86,13 @@ import types.key.BOOL
 import types.key.COMPTIME_INT
 import types.key.ERROR
 import types.key.ERR_CASE
-import types.key.IntKind
-import types.key.IntValue
 import types.key.NONE_CASE
 import types.key.NominalKind
 import types.key.OK_CASE
 import types.key.RefKey
 import types.key.SOME_CASE
 import types.key.TypeId
-import types.key.U8
+import types.key.VOID
 import types.key.ValueId
 
 /// The most nested activations of each of the checker's recursive functions on one stack segment.
@@ -280,17 +285,21 @@ fn through_references(
         return Ok(cx.pat(ty, node, Pat.Deref(inner))?)
     }
     match cx.source().syntax.kind(node) {
-        .IntLit | .HexLit | .CharLit | .ByteLit | .Neg => Ok(literal(cx, node, ty)?),
+        .IntLit | .CharLit | .ByteLit | .Neg => Ok(literal(cx, node, ty)?),
         .BoolLit => Ok(bool_literal(cx, node, ty)?),
         .FloatLit => Ok(float_literal(cx, node, ty)?),
         .Range => Ok(range_pattern(cx, node, ty)?),
         .Tuple => tuple_pattern(cx, names, node, ty, mode),
         .DotName => dot_pattern(cx, names, node, ty, mode),
-        .Field => path_pattern(cx, names, node, ty, mode),
+        .Field => if is_scalar(cx, ty) {
+            Ok(path_constant(cx, node, ty)?)
+        } else {
+            path_pattern(cx, names, node, ty, mode)
+        },
         .Call => call_pattern(cx, names, node, ty, mode),
         .StructPat => struct_pattern(cx, names, node, ty, mode),
         .Name => builtin_case(cx, names, node, ty, mode),
-        .StrLit | .RawStrLit => Ok(string_literal(cx, node, ty)?),
+        .StrLit | .RawStrLit | .HexLit => Ok(string_literal(cx, node, ty)?),
         .NullLit => Ok(null_pattern(cx, node, ty)?),
         _ => Ok(type_form(cx, node, ty)?),
     }
@@ -646,227 +655,6 @@ pub fn flatten(@noescape cx: &mut Cx, node: Node, out: &mut List(Node)) Deep!voi
     Ok()
 }
 
-// ---- literals and ranges
-
-// The compile-time integer the literal `node` is, with its type `ty` an integer type of the
-// scrutinee; T0001 or T0401 when it is not one.
-fn literal(@noescape cx: &mut Cx, node: Node, ty: TypeId) Stop!PatId {
-    if ty == COMPTIME_INT { return comptime_literal(cx, node, ty) }
-    let Some(kind) = int_kind(cx, ty) else {
-        mismatch(cx, node, ty, "an integer pattern", None)?
-        return cx.pat(ty, node, Pat.Error)
-    }
-    let Some(value) = integer_value(cx, node, ty, kind)? else { return cx.pat(ty, node, Pat.Error) }
-    cx.pat(ty, node, Pat.Value(ValuePat { value, decl: None }))
-}
-
-// An integer literal against a `comptime_int` scrutinee (`A is Some(5)` with `A: ?comptime_int`, in
-// comptime code): any integer is a value of it, so the literal's own constant is the pattern, as
-// `==` compares two `comptime_int`s.
-fn comptime_literal(@noescape cx: &mut Cx, node: Node, ty: TypeId) Stop!PatId {
-    let made = cx.infer(node)?
-    let .Const(c) = cx.tree().node(made) else { return cx.pat(ty, node, Pat.Error) }
-    if not (cx.pool().value_key(c.value) is .Int(_)) {
-        mismatch(cx, node, ty, "an integer pattern", None)?
-        return cx.pat(ty, node, Pat.Error)
-    }
-    cx.pat(ty, node, Pat.Value(ValuePat { value: c.value, decl: None }))
-}
-
-// The integer kind of `ty`, through a range type.
-fn int_kind(cx: &Cx, ty: TypeId) ?IntKind {
-    var at = ty
-    loop {
-        match cx.pool().type_key(at) {
-            .Int(kind) => return Some(kind),
-            .Range(range) => { at = range.of },
-            _ => return None,
-        }
-    }
-}
-
-// The value of the integer literal at `node` as a value of `ty`, or `None` after the report.
-fn integer_value(@noescape cx: &mut Cx, node: Node, ty: TypeId, kind: IntKind) Stop!?ValueId {
-    let made = cx.infer(node)?
-    let .Const(c) = cx.tree().node(made) else { return Ok(None) }
-    match cx.pool().value_key(c.value) {
-        .Int(found) => value_of_type(cx, node, ty, kind, found.bits),
-        // A literal past `i128.MAX` fits only an unsigned 128-bit type.
-        .Big(big) => {
-            if big.as_u128() is Some(bits) and not kind.signed() {
-                return value_of_type(cx, node, ty, kind, bits)
-            }
-            out_of_range(cx, node, ty, None)?
-            Ok(None)
-        },
-        _ => Ok(None),
-    }
-}
-
-// The integer `bits` as a value of `ty`, or `None` after reporting that it is out of range.
-fn value_of_type(
-    @noescape cx: &mut Cx,
-    node: Node,
-    ty: TypeId,
-    kind: IntKind,
-    bits: u128,
-) Stop!?ValueId {
-    let negative = bits > i128.MAX as u128 and kind.signed()
-    let fits = if kind.signed() {
-        fits_signed(bits, kind.bits())
-    } else {
-        fits_unsigned(bits, kind.bits())
-    }
-    if not fits and not (negative and kind.signed()) {
-        out_of_range(cx, node, ty, Some(bits))?
-        return Ok(None)
-    }
-    let host = cx.host()
-    let stored = IntValue { ty: stored_type(cx, ty), bits }
-    Ok(Some(host.pool.intern_value(cx.ctx(), host.decls, .Int(stored))?))
-}
-
-// The type a value of `ty` is stored as: a `Range`'s integer type (the pool keeps no range values).
-fn stored_type(cx: &Cx, ty: TypeId) TypeId {
-    var base = ty
-    while cx.pool().type_key(base) is .Range(range) { base = range.of }
-    base
-}
-
-// True when the sign-extended `bits` is a value of a signed type of `width` bits.
-fn fits_signed(bits: u128, width: u32) bool {
-    let top = (1 as u128).shl_wrapping(width - 1)
-    let negative = bits > (u128.MAX / 2)
-    if negative { u128.MAX - bits < top } else { bits < top }
-}
-
-const U128_BITS: u32 = 128
-const U128_SIGN_BIT: u32 = 127
-
-fn fits_unsigned(bits: u128, width: u32) bool {
-    if width >= U128_BITS { true } else { bits < (1 as u128).shl_wrapping(width) }
-}
-
-// T0401: the literal at `node` is outside the type; `bits` is its value when it has 128 bits.
-fn out_of_range(@noescape cx: &mut Cx, node: Node, ty: TypeId, bits: ?u128) Stop!void {
-    let alloc = cx.scratch()
-    let shown = cx.type_text(alloc, ty)?
-    let message = match bits {
-        Some(value) => formatted_message(
-            alloc,
-            fmt("integer {} does not fit in `{}`", value, shown),
-        ),
-        None => formatted_message(alloc, fmt("this integer does not fit in `{}`", shown)),
-    }
-    let label = formatted_message(alloc, fmt("out of range for `{}`", shown))
-    Report {
-        code: .IntLiteralOutOfRange,
-        at: node,
-        label,
-        message,
-        help: Some(
-            "use a literal inside the type, or bind the value with a name and compare it in a guard"
-        ),
-    }.send(cx)
-}
-
-fn bool_literal(@noescape cx: &mut Cx, node: Node, ty: TypeId) Stop!PatId {
-    if cx.pool().type_key(ty) is .Bool {
-        let made = cx.infer(node)?
-        let .Const(c) = cx.tree().node(made) else { return cx.pat(ty, node, Pat.Error) }
-        return cx.pat(ty, node, Pat.Value(ValuePat { value: c.value, decl: None }))
-    }
-    mismatch(cx, node, ty, "a `bool` pattern", None)?
-    cx.pat(ty, node, Pat.Error)
-}
-
-// A string literal matches a `[]u8`, `[N]u8`, `Str`, or `String` by its bytes.
-fn string_literal(@noescape cx: &mut Cx, node: Node, ty: TypeId) Stop!PatId {
-    let is_bytes = match cx.pool().type_key(ty) {
-        .Slice(slice) => slice.of == U8,
-        .Array(arr) => arr.of == U8,
-        .Nominal(owner) => prelude_decl(cx.db(), "Str")? == Some(owner.decl) or
-            prelude_decl(cx.db(), "String")? == Some(owner.decl),
-        _ => false,
-    }
-    if is_bytes {
-        let made = cx.infer(node)?
-        let .Const(c) = cx.tree().node(made) else { return cx.pat(ty, node, Pat.Error) }
-        return cx.pat(ty, node, Pat.Bytes(c.value))
-    }
-    mismatch(cx, node, ty, "a string pattern", None)?
-    cx.pat(ty, node, Pat.Error)
-}
-
-fn float_literal(@noescape cx: &mut Cx, node: Node, ty: TypeId) Stop!PatId {
-    invalid(
-        cx,
-        node,
-        "float literals cannot be patterns",
-        "not a pattern",
-        Some("compare floats with `==` / `<` in an `if`"),
-    )?
-    cx.pat(ty, node, Pat.Error)
-}
-
-// `lo..hi` and `lo..=hi`: the ends are integer literals; an exclusive end may be one past the
-// largest value.
-fn range_pattern(@noescape cx: &mut Cx, node: Node, ty: TypeId) Stop!PatId {
-    let syn = cx.source().syntax
-    let Some(kind) = int_kind(cx, ty) else {
-        mismatch(cx, node, ty, "a range pattern", None)?
-        return cx.pat(ty, node, Pat.Error)
-    }
-    let (Some(lo_at), Some(hi_at)) = (syn.child(node, 0), syn.child(node, 1)) else {
-        return cx.pat(ty, node, Pat.Error)
-    }
-    let inclusive = syn.token_kind(syn.main_token(node)) == .DotDotEq
-    let Some(lo) = integer_value(cx, lo_at, ty, kind)? else { return cx.pat(ty, node, Pat.Error) }
-    let Some(hi) = integer_value(cx, hi_at, ty, kind)? else { return cx.pat(ty, node, Pat.Error) }
-    let (a, b) = (int_bits(cx, lo), int_bits(cx, hi))
-    let last = if inclusive { b } else { b -% 1 }
-    let host = cx.host()
-    if compare(kind, a, last) > 0 or (not inclusive and a == b) {
-        empty_range(cx, node, a, b)?
-        return cx.pat(ty, node, Pat.Error)
-    }
-    let stored = IntValue { ty: stored_type(cx, ty), bits: last }
-    let top = host.pool.intern_value(cx.ctx(), host.decls, .Int(stored))?
-    cx.pat(ty, node, Pat.Range(RangePat { lo, hi: top }))
-}
-
-fn int_bits(cx: &Cx, value: ValueId) u128 {
-    match cx.pool().value_key(value) {
-        .Int(v) => v.bits,
-        _ => 0,
-    }
-}
-
-// Orders two values of the kind as the type orders them: -1, 0, 1.
-fn compare(kind: IntKind, a: u128, b: u128) i32 {
-    let zero: u128 = if kind.signed() { (1 as u128).shl_wrapping(U128_SIGN_BIT) } else { 0 }
-    let (x, y) = (a +% zero, b +% zero)
-    if x < y { -1 } else if x > y { 1 } else { 0 }
-}
-
-// T0201: a range that matches nothing.
-fn empty_range(@noescape cx: &mut Cx, node: Node, a: u128, b: u128) Stop!void {
-    let alloc = cx.scratch()
-    if a == b {
-        let message = formatted_message(
-            alloc,
-            fmt("empty range pattern: `{}..{}` matches no value", a, b),
-        )
-        let help = "`a..b` stops before `b`; write `a..=b` to include `b`, or the single value `a`"
-        return invalid(cx, node, message, "this range is empty", Some(help))
-    }
-    let message = formatted_message(
-        alloc,
-        fmt("reversed range pattern: its start {} is above its end {}", a, b),
-    )
-    invalid(cx, node, message, "this range matches no value", Some("write the smaller bound first"))
-}
-
 // ---- tuples and structs
 
 @recursive(max_depth = NESTING)
@@ -1192,6 +980,11 @@ fn case_with(
     defer var values = List(TypeId).init(cx.scratch())
     payload_values(cx, found.payload, &mut values)?
     let spread = spreads(cx, args, values.len())
+    // `.Done()` for a `void` payload, as `Ok()` (specification 2).
+    if args.len == 0 and values.len() == 1 and values[0] == VOID {
+        let part = cx.pat(VOID, node, Pat.Wild)?
+        return Ok(cx.pat(ty, node, Pat.Case(CasePat { variant: found.index, pats: &[part] }))?)
+    }
     if args.len == 1 and not spread and values.len() > 1 {
         // `V(r)` or `V(_)` over a tuple payload matches the tuple whole.
         values.clear()
