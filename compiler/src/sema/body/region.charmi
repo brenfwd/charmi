@@ -388,11 +388,52 @@ fn comptime_match(@noescape cx: &mut Cx, at: Node, inner: Node, want: Expect) St
     let Some(scrutinee) = child_of(cx, inner, 0) else { return cx.error_node(at) }
     let Some(subject) = type_value_of(cx, scrutinee)? else { return cx.error_node(at) }
     if subject == ERROR { return cx.error_node(at) }
+    report_repeated_arms(cx, inner)?
     let Some(body) = taken_arm(cx, inner, subject)? else {
         report_no_arm(cx, scrutinee, subject)?
         return cx.error_node(at)
     }
     cx.value(body, want)
+}
+
+// T0203: a type an earlier arm already names never matches the later one.
+fn report_repeated_arms(@noescape cx: &mut Cx, inner: Node) Stop!void {
+    defer var arms = List(Node).init(cx.scratch())
+    for arm in cx.source().syntax.list(inner) { arms.push(arm)? }
+    defer var seen = List(TypeId).init(cx.scratch())
+    defer var pending = List(Node).init(cx.scratch())
+    for arm in arms.as_slice() {
+        let Some(pattern) = child_of(cx, arm, 0) else { continue }
+        pending.push(pattern)?
+        while pending.pop() is Some(next) {
+            let kind = cx.source().syntax.kind(next)
+            if kind == .Underscore { continue }
+            if kind == .OrPat {
+                // The right side first, so that the left one is popped and seen before it.
+                for index in [1u32, 0] {
+                    if child_of(cx, next, index) is Some(side) { pending.push(side)? }
+                }
+                continue
+            }
+            let ty = type_of(cx, next)?
+            if ty == ERROR { continue }
+            if seen.contains(&ty) { report_repeated_arm(cx, next, ty)? } else { seen.push(ty)? }
+        }
+    }
+    Ok()
+}
+
+fn report_repeated_arm(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let message = formatted_message(
+        alloc,
+        fmt(
+            "unreachable `comptime match` arm type: `{}` is already matched by an earlier arm",
+            shown,
+        ),
+    )
+    cx.report_node(.UnreachableArm, at, "never matches", message, None)
 }
 
 // The body of the first arm of the `match` at `inner` that names `subject`.
@@ -467,12 +508,10 @@ pub fn comptime_for(@noescape cx: &mut Cx, at: Node, inner: Node, want: Expect) 
     }
     let Some(items) = known_value(cx, source.items)? else { return cx.error_node(at) }
     defer var elements = List(ValueId).init(cx.scratch())
-    if not elements_of(cx, items, &mut elements)? {
-        return Err(cx.unimplemented("`comptime for` over a value that is not a constant array"))
-    }
+    if not elements_of(cx, items, &mut elements)? { return report_not_iterable(cx, source.items) }
     if elements.len() == 0 { resolve_names(cx, body)? }
     let names = round_names(cx, pattern, source.counted)?
-    let label = cx.enter_loop(.For, at, Expect.infer())?
+    let label = cx.enter_loop(.For, at, Expect.init(VOID, Why.rule(.Default)))?
     defer var rounds = List(NodeId).init(cx.scratch())
     var outcome: Stop!void = Ok()
     for (i, element) in elements.as_slice().enumerate() {
@@ -501,6 +540,17 @@ pub fn comptime_for(@noescape cx: &mut Cx, at: Node, inner: Node, want: Expect) 
     _ = cx.leave_loop()?
     outcome?
     finish_comptime_for(cx, at, rounds.as_slice(), want)
+}
+
+fn report_not_iterable(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+    cx.report_node(
+        .TypeMismatch,
+        at,
+        "not iterable at compile time",
+        "`comptime for` iterates an array, a slice or a range",
+        None,
+    )?
+    cx.error_node(at)
 }
 
 fn finish_comptime_for(
@@ -767,7 +817,7 @@ fn comptime_for_range(
     let Some(bounds) = resolve_range_bounds(cx, at, range, lo_syntax, hi_syntax, indexes)? else {
         return cx.error_node(at)
     }
-    let label = cx.enter_loop(.For, at, Expect.infer())?
+    let label = cx.enter_loop(.For, at, Expect.init(VOID, Why.rule(.Default)))?
     defer var rounds = List(NodeId).init(cx.scratch())
     let outcome = if bounds.kind.signed() {
         unroll_signed_range(cx, at, body, label, &names, &bounds, inclusive, &mut rounds)
