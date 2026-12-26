@@ -38,10 +38,11 @@ import sema.closure.apart.use_site
 import sema.closure.written.code_decl
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Access
+import sema.pattern.apart.is_read_only_field
 import sema.queries.items.member_name_tok
-import sema.queries.layout_of.LayoutOf
 import sema.queries.key.DeclKey
 import sema.queries.key.TypeKey as QueryType
+import sema.queries.layout_of.LayoutOf
 import sema.queries.signature.Signature
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.resolve.visible.field_visible
@@ -155,7 +156,9 @@ pub fn require_aligned(@noescape cx: &mut Cx, at: Node, place: NodeId) Stop!bool
 fn is_misaligned(@noescape cx: &mut Cx, field: Field, node: NodeId) Stop!bool {
     let owner = cx.tree().ty(field.base)
     if not (cx.pool().type_key(owner) is .Nominal(_)) { return Ok(false) }
-    let .Struct(shape) = cx.db().get(TypeOfDecl, QueryType.from(owner))?.shape else { return Ok(false) }
+    let .Struct(shape) = cx.db().get(TypeOfDecl, QueryType.from(owner))?.shape else {
+        return Ok(false)
+    }
     if shape.repr != Repr.Packed { return Ok(false) }
     let held = cx.tree().ty(node)
     let .Fits(layout) = cx.db().get(LayoutOf, QueryType.from(held))? else { return Ok(false) }
@@ -173,11 +176,16 @@ pub fn require_mutable_elements(
     let access = Access.Borrow(.Exclusive)
     let Some(refusal) = refusal_of(cx, list, access)? else { return Ok(true) }
     let alloc = cx.scratch()
-    let shown = node_text(cx, alloc, list)
+    let written = node_text(cx, alloc, list)
+    let shown = if refusal is .Behind(_) {
+        formatted_message(alloc, fmt("*{}", written))
+    } else {
+        written
+    }
     let message = if method is Some(name) {
         formatted_message(
             alloc,
-            fmt("cannot borrow `{}` as mutable for method `{}` on its element", shown, name)
+            fmt("cannot borrow `{}` as mutable for method `{}` on its element", shown, name),
         )
     } else {
         formatted_message(alloc, fmt("cannot modify an element of `{}`", shown))
@@ -368,19 +376,6 @@ fn read_only_field(@noescape cx: &mut Cx, field: Field) Stop!bool {
     is_read_only_field(cx, cx.tree().ty(field.base), field.index)
 }
 
-/// True when field `index` of `owner` is one of another module's linear struct that this module may
-/// not write.
-pub fn is_read_only_field(@noescape cx: &mut Cx, owner: TypeId, index: u32) Stop!bool {
-    let .Nominal(nominal) = cx.pool().type_key(owner) else { return Ok(false) }
-    if nominal.kind != .Struct { return Ok(false) }
-    let module = module_of(cx.host(), nominal.decl)
-    if module == cx.module() or not cx.is_linear(owner)? { return Ok(false) }
-    let decl = cx.db().get(TypeOfDecl, QueryType.from(owner))?
-    let Some(info) = decl.fields.get(index as usize) else { return Ok(false) }
-    let site = use_site(cx)
-    Ok(field_visible(cx.host(), info.write_vis, module, &site) != .Allowed)
-}
-
 // The label, help and second label of a refusal other than `NotAPlace`.
 fn refused(@noescape cx: &mut Cx, alloc: Allocator, refusal: Refusal) Stop!Refused {
     match refusal {
@@ -442,7 +437,7 @@ fn binding_refused(@noescape cx: &mut Cx, alloc: Allocator, local: LocalId) Stop
 }
 
 // What a `&T` or `*T` points to.
-fn read_only_binding(@noescape cx: &mut Cx, holder: NodeId) ?(TypeId, Sym) {
+fn read_only_binding(@noescape cx: &mut Cx, holder: NodeId) ?(TypeId, u32) {
     var place = holder
     if cx.tree().node(holder) is .Load(load) { place = load.place }
     let .Local(local) = cx.tree().node(place) else { return None }
@@ -457,19 +452,20 @@ fn field_read_refused(
     alloc: Allocator,
     holder: []u8,
     owner: TypeId,
-    field: Sym,
+    index: u32,
 ) Stop!Refused {
     let shown = cx.type_text(alloc, owner)?
-    let name = cx.ctx().symbols.text(field)
+    let (name, file) = field_home(cx, alloc, owner, index)?
     Ok(Refused {
         label: formatted_message(alloc, fmt("`{}` is bound `&`", holder)),
         help: formatted_message(
             alloc,
             fmt(
-                "`{}` is bound `&`: it is part of a field of `{}` that only its module can change; declare it `pub mut {}`",
+                "`{}` is bound `&`: it is part of a field of `{}` that only its module can change; declare it `pub mut {}` in `{}`",
                 holder,
                 shown,
-                name
+                name,
+                file
             )
         ),
     })
