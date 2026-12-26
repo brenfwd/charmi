@@ -222,7 +222,10 @@ fn each(@noescape cx: &mut Cx, at: Node, p: &Parts) Stop!NodeId {
                 sequence(cx, at, &items, holder, array.of, &mut stmts)?
             }
         },
-        .Slice(slice) => {
+        // `&s` of a slice names no form a `for` has: `for x in s` reads it.
+        .Slice(slice) => if p.lends and derefs == 0 {
+            not_iterable(cx, at, p, ty)?
+        } else {
             let holder = anchor_slice(cx, p.source, place, derefs, slice.mutable, &mut stmts)?
             sequence(cx, at, p, holder, slice.of, &mut stmts)?
         },
@@ -846,15 +849,31 @@ fn bind_round(
     if not p.counted { return bind_item(cx, at, p.pattern, r.item_ty, r.item, round) }
     let syn = cx.source().syntax
     let (Some(first), Some(second)) = (syn.child(p.pattern, 0), syn.child(p.pattern, 1)) else {
-        return Err(cx.unimplemented("an enumerated `for` whose pattern is no pair"))
+        return unpaired_round(cx, p, r, round)
     }
     if syn.kind(p.pattern) != .Tuple or syn.child(p.pattern, 2) is Some(_) {
-        return Err(cx.unimplemented("an enumerated `for` whose pattern is no pair"))
+        return unpaired_round(cx, p, r, round)
     }
     let number = r.number
         ?? return Err(cx.ctx().bug("foreach: a counted loop without a round number"))
     bind_item(cx, at, first, USIZE, number, round)?
     bind_item(cx, at, second, r.item_ty, r.item, round)
+}
+
+// T0201: `enumerate()` yields `(index, item)`, and the pattern is no pair.
+fn unpaired_round(@noescape cx: &mut Cx, p: &Parts, r: Round, round: &mut List(NodeId)) Stop!void {
+    let report = Report {
+        code: .InvalidPattern,
+        at: cx.pos(p.pattern),
+        label: "not a pair",
+        message: "`enumerate()` yields pairs: its pattern is `(index, item)`",
+        help: Some("write `for (i, x) in xs.enumerate()`"),
+    }
+    report.send(cx)
+    let unknown = cx.error_node(p.pattern)?
+    round.push(bind_irrefutable(cx, p.pattern, unknown)?)?
+    round.push(r.item)?
+    Ok()
 }
 
 // Binds `pattern` to `value`, a node of type `ty` read once.
@@ -904,7 +923,15 @@ fn bind_tuple(
 ) Stop!void {
     let (tuple_ty, depth) = peel(cx, ty)
     let .Tuple(parts) = cx.pool().type_key(tuple_ty) else {
-        return Err(cx.unimplemented("a tuple pattern over an item that is no tuple"))
+        round.push(bind_irrefutable(cx, pattern, value)?)?
+        return Ok()
+    }
+    // `bind_irrefutable` reports a tuple of another length.
+    var written: u32 = 0
+    for _ in cx.source().syntax.children(pattern) { written += 1 }
+    if written as usize != parts.len {
+        round.push(bind_irrefutable(cx, pattern, value)?)?
+        return Ok()
     }
     let borrow: ?BorrowKind = if depth == 0 { None } else { Some(field_borrow(cx, ty)) }
     defer var kids = List(Node).init(cx.scratch())
@@ -914,7 +941,7 @@ fn bind_tuple(
     var at_field: u32 = 0
     for child in kids.as_slice() {
         let field_ty = *(parts.get(at_field as usize)
-            ?? return Err(cx.unimplemented("a tuple pattern of another length")))
+            ?? return Err(cx.ctx().bug("foreach: a tuple pattern of another length")))
         let holder = cx.node(ty, at, .Local(whole))?
         let base = through_derefs(cx, at, holder, depth)?
         let place = cx.node(field_ty, at, .Field(Field { base, index: at_field }))?
