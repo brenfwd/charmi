@@ -26,6 +26,7 @@ import diag.place.DeclStart
 import diag.place.Locator
 import diag.sink.Sink
 import index.resolved.ModuleId
+import sema.body.spawn.SPAWN_CHECK_LABEL
 import sema.consteval.builtin_ops.CALLER_FILE_SPAN_LABEL
 import sema.consteval.builtin_ops.CALLER_SPAN_LABEL
 import sema.queries.body.Body
@@ -57,6 +58,8 @@ const Remapped = struct {
     message: []u8,
     user: Span,
     diag: Diagnostic,
+    /// One per site: not collapsed with the other instances of the same guard.
+    alone: bool,
 }
 
 /// Attributes C0005/C0006 diagnostics from engine query nodes to their user call sites.
@@ -67,6 +70,8 @@ pub const Attributor = linear struct {
     rank: []FileId,
     std_files: Set(FileId),
     remapped: List(Remapped),
+    /// Where the compiler's own spawn check reported: a `std` guard there says it again.
+    checked: List(Span),
     /// True when at least one diagnostic was attributed via `Host.pending` call sites.
     pub attributed: bool,
 
@@ -94,6 +99,7 @@ pub const Attributor = linear struct {
             rank,
             std_files,
             remapped: List(Remapped).init(alloc),
+            checked: List(Span).init(alloc),
             attributed: false,
         })
     }
@@ -107,10 +113,12 @@ pub const Attributor = linear struct {
             rank: _,
             std_files,
             remapped,
+            checked,
             attributed: _,
         } = self
         std_files.deinit()
         remapped.deinit()
+        checked.deinit()
     }
 
     /// Merges one engine query node's diagnostic buffer into `sink`, remapping any C0005/C0006
@@ -124,6 +132,10 @@ pub const Attributor = linear struct {
         places: dyn &Locator,
     ) Stop!void {
         if not has_user_compile_diag(&buf) { return sink.merge(buf, places) }
+        if self.note_spawn_checks(&buf, places) is Err(stop) {
+            buf.deinit()
+            return Err(stop)
+        }
         let owner = owner_of(self.engine, slot, key_num)
         if owner is .None {
             if not has_std_primary(self, &buf, places) { return sink.merge(buf, places) }
@@ -190,11 +202,33 @@ pub const Attributor = linear struct {
         var merged = Buf.for_file(self.alloc)
         for i in 0..items.len {
             if emitted.get(i) is Some(done) and *done { continue }
+            if self.was_checked(items[i].user) { continue }
             let first = items[i]
             let extras = mark_duplicates(items, i, &first, &mut emitted)
             merged.report(annotated_group(self.alloc, &first.diag, extras))
         }
         sink.merge(merged, places)
+    }
+
+    fn note_spawn_checks(self: &mut Attributor, buf: &Buf, places: dyn &Locator) Stop!void {
+        let anchor = match buf.key() {
+            Some(key) => places.anchor(key),
+            None => None,
+        }
+        for d in buf.as_slice() {
+            let Some(primary) = d.primary else { continue }
+            if primary.text != SPAWN_CHECK_LABEL { continue }
+            let Some(span) = resolve_pos(&primary.at, anchor) else { continue }
+            self.checked.push(span)?
+        }
+        Ok()
+    }
+
+    fn was_checked(self: &Attributor, user: Span) bool {
+        for span in self.checked.as_slice() {
+            if span.file == user.file and span.lo < user.hi and user.lo < span.hi { return true }
+        }
+        false
     }
 
     // Attempts to remap one C0005/C0006 diagnostic.
@@ -296,6 +330,7 @@ pub const Attributor = linear struct {
             message: rebuilt.message,
             user: user_span,
             diag: rebuilt,
+            alone: false,
         }))
     }
 
@@ -321,13 +356,14 @@ pub const Attributor = linear struct {
         let Some(target) = user_span else { return Ok(.Pass) }
         let note = if in_std { self.std_origin_note(orig, Some(inst))? } else { None }
         let rebuilt = rebuild_at_call(self.alloc, d, target, orig, anchor, places, note)
-        if in_std and not has_closure_arg(self.host, inst) {
+        if in_std {
             return Ok(.StdGuard(Remapped {
                 code: d.code,
                 orig,
                 message: rebuilt.message,
                 user: target,
                 diag: rebuilt,
+                alone: has_closure_arg(self.host, inst),
             }))
         }
         Ok(.Direct(rebuilt))
@@ -763,7 +799,9 @@ fn mark_duplicates(
     for j in (start + 1)..items.len {
         if emitted.get(j) is Some(done) and *done { continue }
         let other = items[j]
-        if other.code == first.code and
+        if not first.alone and
+            not other.alone and
+            other.code == first.code and
             other.orig == first.orig and
             other.message == first.message {
             if emitted.get_mut(j) is Some(flag) { *flag = true }
