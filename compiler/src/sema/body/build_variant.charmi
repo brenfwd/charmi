@@ -15,6 +15,7 @@ import diag.diagnostic.Builder
 import index.scope.LocalId as ScopeLocal
 import sema.body.block.type_of
 import sema.body.builtin_calls.frozen_text
+import sema.body.early.release_node
 import sema.body.reflect_rows.fields_of
 import sema.body.tuple_payload.case_aggregate
 import sema.body.tuple_payload.single_tuple_case
@@ -30,10 +31,15 @@ import sema.tt.ids.NodeId
 import sema.tt.node.Agg
 import sema.tt.node.Aggregate
 import sema.tt.node.Block
+import sema.tt.node.Defer
+import sema.tt.node.Let
+import sema.tt.node.Load
 import sema.tt.node.Part
+import sema.tt.tree.Local
 import syntax.tree.Node
 import syntax.view.ClosureView
 import types.key.ERROR
+import types.key.NEVER
 import types.key.TypeId
 import types.key.VOID
 import types.key.ValueId
@@ -156,14 +162,49 @@ pub fn build_struct(@noescape cx: &mut Cx, at: Node, args: []Node, want: Expect)
     defer var rows = List(ValueId).init(cx.scratch())
     if not field_rows(cx, ty, &mut rows)? { return cx.error_node(at) }
     defer var parts = List(Part).init(cx.scratch())
+    defer var held = List(NodeId).init(cx.scratch())
     for (slot, field_ty) in field_types.as_slice().enumerate() {
         let row = *(rows.get(slot) ?? return cx.error_node(at))
         cx.bind(param, .Const(row))?
-        let value = cx.value(body, Expect.init(field_ty, Why.rule(.Field)))?
+        var value = cx.value(body, Expect.init(field_ty, Why.rule(.Field)))?
+        // A later field's `?` may leave: a linear field built before it is released then.
+        if slot + 1 < field_types.len() and cx.is_linear(field_ty)? {
+            value = held_until_built(cx, at, value, &mut held)?
+        }
         parts.push(Part { slot: slot.truncate(u32), value })?
     }
-    let made = cx.node(ty, at, .Aggregate(Aggregate { kind, parts: parts.as_slice() }))?
+    var made = cx.node(ty, at, .Aggregate(Aggregate { kind, parts: parts.as_slice() }))?
+    if held.len() > 0 {
+        let block = Block { stmts: held.as_slice(), tail: Some(made), is_unsafe: false }
+        made = cx.node(ty, at, .Block(block))?
+    }
     cx.convert(made, want)
+}
+
+// `let h = value` and `errdefer <release h>` into `stmts`, and `h` moved out: the value of a field
+// that must not be lost when a later one fails.  `value` as it is when its type has no release.
+fn held_until_built(
+    @noescape cx: &mut Cx,
+    at: Node,
+    value: NodeId,
+    stmts: &mut List(NodeId),
+) Stop!NodeId {
+    let ty = cx.tree().ty(value)
+    if ty == ERROR or ty == NEVER { return Ok(value) }
+    let origin = cx.origin(at)
+    let local = cx.local(Local {
+        name: None,
+        ty,
+        syntax: None,
+        source: origin.source,
+        kind: .Hidden,
+        mutable: true
+    })?
+    let Some(release) = release_node(cx, at, local, ty)? else { return Ok(value) }
+    stmts.push(cx.node(VOID, at, .Let(Let { local, init: value }))?)?
+    stmts.push(cx.node(VOID, at, .Defer(Defer { body: release, on_error: true }))?)?
+    let place = cx.node(ty, at, .Local(local))?
+    cx.node(ty, at, .Load(Load { place, mode: .Move }))
 }
 
 // The types of the fields of struct `ty`, or the elements of tuple `ty`, into `out`, and the
