@@ -18,6 +18,8 @@ import analysis.linearity.forward.Disagreement
 import analysis.linearity.forward.Forward
 import analysis.linearity.naming.Subject
 import analysis.linearity.report.Consumption
+import analysis.linearity.report.DeferUse
+import analysis.linearity.report.DeferredRelease
 import analysis.linearity.report.Reporter
 import analysis.linearity.walk.Group
 import analysis.linearity.walk.Moved
@@ -33,6 +35,24 @@ import cir.inst.IntrinsicOp
 import cir.inst.Operand
 import diag.diagnostic.Pos
 
+fn offset_of(at: Pos) u32 { if at is .Rel(offsets) { offsets.lo } else { 0 } }
+
+// Whether `to` can run after `from`.
+fn reaches(walk: &Walk, from: BlockId, to: BlockId) Stop!bool {
+    let graph = walk.flow.graph()
+    let alloc = walk.ctx.alloc()
+    defer var seen = BitSet.init(alloc, graph.block_count() as usize)?
+    defer var work = List(BlockId).init(alloc)
+    work.push(from)?
+    while work.pop() is Some(block) {
+        if block == to { return Ok(true) }
+        for next in graph.succs(block) {
+            if seen.insert(next.raw() as usize) { work.push(next)? }
+        }
+    }
+    Ok(false)
+}
+
 /// The checks of one function.
 pub const Checker = linear struct {
     reporter: Reporter,
@@ -43,6 +63,8 @@ pub const Checker = linear struct {
     // Every exit a local leaves live, reported together once the walk is done: one report per
     // local, at its first exit in the source, the others labelled.
     leaks: List(Leak),
+    // The locals a `defer` releases, for the diagnostics that would else suggest the wrong fix.
+    deferred: List(DeferredRelease),
 
     /// A checker that reports through `reporter`.
     pub fn init(reporter: Reporter, locals: usize) Stop!Checker {
@@ -50,12 +72,19 @@ pub const Checker = linear struct {
         var used = BitSet.init(alloc, locals)?
         errdefer used.deinit()
         let written = BitSet.init(alloc, locals)?
-        Ok(Checker { reporter, used, written, leaks: List(Leak).init(alloc) })
+        Ok(Checker {
+            reporter,
+            used,
+            written,
+            leaks: List(Leak).init(alloc),
+            deferred: List(DeferredRelease).init(alloc),
+        })
     }
 
     /// Frees the checker.
     pub fn deinit(self: Checker) void {
-        let Checker { reporter: _, used, written, leaks } = self
+        let Checker { reporter: _, used, written, leaks, deferred } = self
+        deferred.deinit()
         used.deinit()
         written.deinit()
         leaks.deinit()
@@ -72,6 +101,7 @@ pub const Checker = linear struct {
         walk: &Walk,
         consumed: &mut List(Consumption),
     ) Stop!void {
+        self.find_deferred(E, env, walk)?
         let graph = walk.flow.graph()
         for position in 0..graph.reachable_count() {
             walk.ctx.check()?
@@ -80,6 +110,72 @@ pub const Checker = linear struct {
         }
         if walk.has_mixed() { self.joins(E, env, walk)? }
         self.report_leaks(E, env, walk)
+    }
+
+    fn find_deferred(self: &mut Checker, comptime E: LinearEnv, env: &E, walk: &Walk) Stop!void {
+        let paths = walk.flow.paths()
+        for group in walk.groups.as_slice() {
+            let Inst.Call(v) = walk.function.inst(group.call) else { continue }
+            let Callee.Direct(callee) = v.callee else { continue }
+            let namer = self.reporter.namer_ref()
+            let call = namer.call(E, env, callee, v.args)? ?? continue
+            for path in walk.named_of(&group) {
+                if paths.parent(path) is Some(_) { continue }
+                self.deferred.push(DeferredRelease {
+                    local: paths.local(path),
+                    call,
+                    group: group.call,
+                    block: group.block,
+                })?
+            }
+        }
+        Ok()
+    }
+
+    fn deferred_of(self: &Checker, path: PathId, walk: &Walk) ?DeferredRelease {
+        let paths = walk.flow.paths()
+        if paths.parent(path) is Some(_) { return None }
+        for each in self.deferred.as_slice() {
+            if each.local == paths.local(path) { return Some(each) }
+        }
+        None
+    }
+
+    // The `defer` releasing `path` that is armed where `at` assigns: written before it, and on a
+    // path from it.
+    fn pending_defer(self: &Checker, path: PathId, at: &Point, walk: &Walk) Stop!?DeferredRelease {
+        let release = self.deferred_of(path, walk) ?? return Ok(None)
+        let written = offset_of(self.reporter.pos(walk.function.inst_span(at.id)))
+        if offset_of(self.reporter.pos(walk.function.inst_span(release.group))) > written {
+            return Ok(None)
+        }
+        if not reaches(walk, at.block, release.block)? { return Ok(None) }
+        Ok(Some(release))
+    }
+
+    fn defer_use(self: &Checker, path: PathId, at: &Point, inst: &Inst, walk: &Walk) ?DeferUse {
+        if walk.in_group(at.id) is Some(marker) {
+            return Some(.AtExit(self.reporter.pos(walk.function.inst_span(marker))))
+        }
+        let release = self.deferred_of(path, walk)?
+        let Inst.Call(written) = inst else { return None }
+        let Inst.Call(promised) = walk.function.inst(release.group) else { return None }
+        let (Callee.Direct(a), Callee.Direct(b)) = (written.callee, promised.callee) else {
+            return None
+        }
+        if a == b { Some(.ByHand(release)) } else { None }
+    }
+
+    // Whether the value was moved by a hand-written copy of its `defer`'s call.
+    fn moved_by_hand(self: &Checker, moved: ?Moved, release: ?DeferredRelease, walk: &Walk) bool {
+        let (Some(site), Some(deferred)) = (moved, release) else { return false }
+        if walk.in_group(site.at) is Some(_) { return false }
+        let Inst.Call(written) = walk.function.inst(site.at) else { return false }
+        let Inst.Call(promised) = walk.function.inst(deferred.group) else { return false }
+        let (Callee.Direct(a), Callee.Direct(b)) = (written.callee, promised.callee) else {
+            return false
+        }
+        a == b
     }
 
     // L0001 / L0004 for the leaks found: one per local, at its first exit; the others are
@@ -238,6 +334,7 @@ pub const Checker = linear struct {
             self.operand_pos(path, at, inst, walk),
             moved,
             false,
+            None,
         )
     }
 
@@ -296,11 +393,13 @@ pub const Checker = linear struct {
         let slot = dead ?? return Ok()
         if not self.used.insert(paths.local(path).raw() as usize) { return Ok() }
         let moved = walk.find_move(slot, at.block, at.index)?
+        let by_defer = self.defer_use(path, at, inst, walk)
         self.reporter.used_after_move(
             &subject(walk, path),
             self.operand_pos(path, at, inst, walk),
             moved,
             call,
+            by_defer,
         )
     }
 
@@ -315,9 +414,11 @@ pub const Checker = linear struct {
         if paths.owned(path) {
             if fact.any(slots, .Mixed) or not fact.any(slots, .Live) { return Ok() }
         }
+        let deferred = self.pending_defer(path, at, walk)?
         self.reporter.overwrite(
             &subject(walk, path),
             self.reporter.pos(walk.function.inst_span(at.id)),
+            deferred,
         )
     }
 
@@ -344,6 +445,7 @@ pub const Checker = linear struct {
                                 self.reporter.pos(walk.function.inst_span(at.id)),
                                 moved,
                                 false,
+                                None,
                             )?
                         }
                         return Ok(true)
@@ -411,13 +513,30 @@ pub const Checker = linear struct {
         let moved = walk.find_move(slot, dead, walk.function.block_insts(dead).len)?
         let opener = walk.flow.doms().idom(walk.flow.graph(), found.block) ?? found.block
         let at = walk.function.term_span(opener) ?? walk.function.term_span(dead)
+        let root = walk.flow.paths().root(walk.flow.paths().local(found.path))
+        let deferred = self.deferred_of(root, walk)
+        // In a loop, a `defer` matters when it is what consumes the value.
+        let in_defer = if moved is Some(site) {
+            walk.in_group(site.at) is Some(_)
+        } else {
+            // A consumption the next round finds: the `defer` closing the loop body.
+            found.looped and if deferred is Some(release) {
+                reaches(walk, release.block, dead)?
+            } else {
+                false
+            }
+        }
+        let shown = if found.looped and not in_defer { None } else { deferred }
+        let by_hand = self.moved_by_hand(moved, shown, walk)
         self.reporter.disagree(
             E,
             env,
-            &subject(walk, walk.flow.paths().root(walk.flow.paths().local(found.path))),
+            &subject(walk, root),
             self.reporter.pos(at),
             moved,
             found.looped,
+            shown,
+            by_hand,
         )
     }
 

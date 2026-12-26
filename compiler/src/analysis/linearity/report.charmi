@@ -1,7 +1,7 @@
 // analysis.linearity.report: the diagnostics of linearity, built from the walk.
 //
 // Exports, each imported by name (`import analysis.linearity.report.Reporter`): `Reporter`, `Options`,
-// `Consumption`.
+// `Consumption`, `DeferredRelease`, `DeferUse`.
 //
 // Every message, label and help is the installed compiler's, probed (the module doc comment of
 // `analysis.linearity.linearity` lists the rules and where each is reported).  A value is named as the
@@ -19,6 +19,7 @@ import base.ctx.Ctx
 import base.stop.Stop
 import cir.func.Function
 import cir.func.LocalKind
+import cir.ids.BlockId
 import cir.ids.InstId
 import cir.ids.LocalId
 import cir.ids.SpanId
@@ -38,6 +39,24 @@ const CONSUMERS_SHOWN: usize = 4
 pub const Options = struct {
     /// The linear pre-check of a generic body (6.2): every error is reported as `L0006`.
     pub precheck: bool = false,
+}
+
+/// A deferred call that releases the whole of a local at its scope's exits.
+pub const DeferredRelease = struct {
+    pub local: LocalId,
+    /// The call as written, `key.deinit()`.
+    pub call: []u8,
+    pub group: InstId,
+    /// The block the deferred call runs in at this exit.
+    pub block: BlockId,
+}
+
+/// How a `defer` bears on a use after a move.
+pub const DeferUse = enum {
+    /// The use writes out the call the `defer` makes at every exit.
+    ByHand(DeferredRelease),
+    /// The use is the `defer`'s own call, at the exit at this position.
+    AtExit(Pos),
 }
 
 /// Where a linear local was consumed, for tools.
@@ -236,6 +255,21 @@ pub const Reporter = struct {
         for each in found {
             if not each.releases { continue }
             let call = self.namer.consumer(&each, name)?
+            if each.fallible {
+                return Ok(
+                    formatted_message(
+                        alloc,
+                        fmt(
+                            "release `{}` with `{}`, or write `errdefer {}` {} and `{}?` on the success path: the `errdefer` covers the error exits",
+                            name,
+                            call,
+                            call,
+                            place,
+                            call,
+                        ),
+                    ),
+                )
+            }
             return Ok(
                 formatted_message(
                     alloc,
@@ -379,6 +413,7 @@ pub const Reporter = struct {
         at: Pos,
         moved: ?Moved,
         call: bool,
+        by_defer: ?DeferUse,
     ) Stop!void {
         if self.unfollowed(subject) { return Ok() }
         let name = self.namer.value(subject)?
@@ -408,7 +443,7 @@ pub const Reporter = struct {
         if moved is Some(site) {
             let where = self.moved_pos(&site)
             b.label(where, formatted_message(self.alloc(), fmt("`{}` consumed here", name)))
-            if not closure {
+            if not closure and not (by_defer is Some(.ByHand(_))) {
                 let line = b.line(self.line_at(&where))
                 b.help(
                     formatted_message(
@@ -421,6 +456,20 @@ pub const Reporter = struct {
                     ),
                 )
             }
+        }
+        match by_defer {
+            Some(.ByHand(release)) => b.help(
+                formatted_message(
+                    self.alloc(),
+                    fmt(
+                        "the `defer` already releases `{}` at every exit: delete the explicit `{}` here",
+                        name,
+                        release.call,
+                    ),
+                ),
+            ),
+            Some(.AtExit(exit)) => b.label(exit, "the `defer` runs at this exit"),
+            None => {},
         }
         if closure {
             b.help(
@@ -518,7 +567,12 @@ pub const Reporter = struct {
     }
 
     /// L0003: an assignment at `at` overwrites the live value at `path`.
-    pub fn overwrite(self: &mut Reporter, subject: &Subject, at: Pos) Stop!void {
+    pub fn overwrite(
+        self: &mut Reporter,
+        subject: &Subject,
+        at: Pos,
+        deferred: ?DeferredRelease,
+    ) Stop!void {
         if self.unfollowed(subject) { return Ok() }
         let name = self.namer.value(subject)?
         var b = self.start(
@@ -531,9 +585,26 @@ pub const Reporter = struct {
             ),
         )
         self.created(&mut b, subject, name)
-        b.help(
-            formatted_message(self.alloc(), fmt("consume `{}` before assigning a new value", name)),
-        )
+        if deferred is Some(release) {
+            self.exits_only_label(&mut b, &release)
+            b.help(
+                formatted_message(
+                    self.alloc(),
+                    fmt(
+                        "the `defer` releases `{}` only at the exits, not before an assignment: release the old value first with `{}`",
+                        name,
+                        release.call,
+                    ),
+                ),
+            )
+        } else {
+            b.help(
+                formatted_message(
+                    self.alloc(),
+                    fmt("consume `{}` before assigning a new value", name),
+                ),
+            )
+        }
         self.emit(b)
         Ok()
     }
@@ -581,10 +652,16 @@ pub const Reporter = struct {
         at: Pos,
         moved: ?Moved,
         looped: bool,
+        deferred: ?DeferredRelease,
+        by_hand: bool,
     ) Stop!void {
         if self.unfollowed(subject) { return Ok() }
         let name = self.namer.value(subject)?
-        let help = self.join_help(E, env, subject, name, looped)?
+        let help = if deferred is Some(release) {
+            self.deferred_join_help(&release, name, looped, by_hand)
+        } else {
+            self.join_help(E, env, subject, name, looped)?
+        }
         var b = if looped {
             self.start(
                 .LoopConsumesOuterValue,
@@ -616,9 +693,65 @@ pub const Reporter = struct {
                 formatted_message(self.alloc(), fmt("`{}` consumed here", name)),
             )
         }
+        if deferred is Some(release) {
+            if looped {
+                b.label(
+                    self.pos(self.function.inst_span(release.group)),
+                    "this `defer` consumes it at the end of every iteration",
+                )
+            } else if moved is None {
+                self.exits_only_label(&mut b, &release)
+            }
+        }
         b.help(help)
         self.emit(b)
         Ok()
+    }
+
+    fn exits_only_label(self: &Reporter, b: &mut Builder, release: &DeferredRelease) {
+        b.label(
+            self.pos(self.function.inst_span(release.group)),
+            "this `defer` runs only at the exits",
+        )
+    }
+
+    // The help of an L0002 or L0102 for a value a `defer` releases.
+    fn deferred_join_help(
+        self: &Reporter,
+        release: &DeferredRelease,
+        name: []u8,
+        looped: bool,
+        by_hand: bool,
+    ) []u8 {
+        let alloc = self.alloc()
+        if looped {
+            return formatted_message(
+                alloc,
+                fmt(
+                    "a `defer` in a loop body runs at the end of every iteration: declare `{}` inside the loop, or move the `defer` out of it",
+                    name,
+                ),
+            )
+        }
+        if by_hand {
+            return formatted_message(
+                alloc,
+                fmt(
+                    "the `defer` already releases `{}` at every exit: delete the explicit `{}` here",
+                    name,
+                    release.call,
+                ),
+            )
+        }
+        formatted_message(
+            alloc,
+            fmt(
+                "the `defer` releases `{}` only at the exits, not where the paths join: release it with `{}` on the path that does not hand it off (`else {{ {} }}` when the hand-off is in the `then` branch), or consume it on every path",
+                name,
+                release.call,
+                release.call,
+            ),
+        )
     }
 
     /// L0202: at the exit of `group`, `consumed` is consumed and `kept` is not; `by_defer` when
