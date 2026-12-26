@@ -71,12 +71,15 @@ import driver.build.debug_types.Source
 import driver.build.debug_types.TypeDescriber
 import driver.build.places.record_place
 import driver.build.reuse.Reuse
+import driver.build.summaries.MemberPromise
 import driver.build.summaries.Summaries
 import driver.build.traps.define_messages
 import driver.build.traps.trap_routine
 import driver.build.waves.analyze_in_waves
 import index.written.WrittenPaths
 import jobs.arenas.Arenas
+import sema.iface.slots.Slot
+import sema.iface.slots.slots_of
 import sema.queries.host.Host
 import sema.query.db.Db
 import std.heap
@@ -518,6 +521,59 @@ pub fn analyze_program(
     Ok(facts)
 }
 
+// What each method of `table` may not keep, because the interface's member promises it.
+fn promise_members(
+    db: &Db(Host),
+    table: &TableDef,
+    by_decl: &Map(DeclId, ValueId),
+    by_inst: &Map(InstanceId, ValueId),
+    summaries: &mut Summaries,
+) Stop!void {
+    var slots = List(Slot).init(db.ctx().alloc())
+    defer slots.deinit()
+    slots_of(db, table.iface, &mut slots)?
+    for slot in slots.as_slice() {
+        if slot.kind != .Method { continue }
+        let method = table.methods.get(slot.ordinal as usize) ?? continue
+        let found = match *method {
+            .Decl(d) => by_decl.get(&d),
+            .Instance(inst) => by_inst.get(&inst),
+        }
+        let func = found ?? continue
+        promise_slot(db, &slot, *func, summaries)?
+    }
+    Ok()
+}
+
+fn promise_slot(db: &Db(Host), slot: &Slot, func: ValueId, summaries: &mut Summaries) Stop!void {
+    let .Fn(sig) = db.host().pool.type_key(slot.sig) else { return Ok() }
+    var via: ?Sym = None
+    for (index, param) in sig.params.enumerate() {
+        if param.escape != .Never { continue }
+        if via is None { via = Some(member_name(db, slot)?) }
+        let name = via ?? continue
+        let promise = MemberPromise { func, param: index.truncate(u32), via: name }
+        summaries.register_promise(promise)?
+    }
+    Ok()
+}
+
+// The symbol of the clause "implements `Sink.put`".
+fn member_name(db: &Db(Host), slot: &Slot) Stop!Sym {
+    let ctx = db.ctx()
+    var out = List(u8).init(ctx.alloc())
+    defer out.deinit()
+    let .Nominal(owner) = db.host().pool.type_key(slot.owner) else {
+        return Err(ctx.bug("driver.build.object: an interface member's owner is no nominal type"))
+    }
+    out.extend_from_slice("implements `")?
+    db.host().decls.write_items(owner.decl, ctx.symbols, &mut out)?
+    out.push(b'.')?
+    out.extend_from_slice(ctx.symbols.text(slot.name))?
+    out.push(b'`')?
+    Ok(ctx.symbols.intern(out.as_slice())?)
+}
+
 fn register_tables(
     db: &Db(Host),
     functions: []&Function,
@@ -537,6 +593,7 @@ fn register_tables(
         }
     }
     for table in tables {
+        promise_members(db, &table, &by_decl, &by_inst, summaries)?
         summaries.register_iface_impl(table.concrete, table.iface)?
         for embed in table.embeds { summaries.register_iface_impl(table.concrete, embed)? }
         for (slot, method) in table.methods.enumerate() {
