@@ -28,15 +28,10 @@
 
 import base.decl.DeclId
 import base.stop.Stop
-import std.str.StrBuf
-import std.io
-import types.key.Param
-import types.key.FnKey
-import sema.entry.start.fn_value
-import cir.ids.BlockId
-import cir.func.Function
 import cir.func.Attrs
 import cir.func.Builder
+import cir.func.Function
+import cir.ids.BlockId
 import cir.ids.PlaceId
 import cir.inst.Assign
 import cir.inst.CaseArm
@@ -53,6 +48,7 @@ import sema.decl.test_fixture.fixture_of
 import sema.entry.start.Arguments
 import sema.entry.start.Writer
 import sema.entry.start.call_env_from_os
+import sema.entry.start.fn_value
 import sema.entry.start.format_member
 import sema.entry.start.prepare_error_formats
 import sema.entry.start.startup_of
@@ -66,13 +62,17 @@ import sema.queries.signature.FnSig
 import sema.queries.signature.Signature
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
+import std.io
+import std.str.StrBuf
 import syntax.view.Decl
 import syntax.view.TestView
 import types.key.ERR_CASE
+import types.key.FnKey
 import types.key.FnValue
 import types.key.I32
 import types.key.IntValue
 import types.key.OK_CASE
+import types.key.Param
 import types.key.TypeId
 import types.key.TypeKey
 import types.key.USIZE
@@ -140,21 +140,16 @@ pub fn fill_tests(
     var w = Writer { db, types, b, status: args.status, exit: args.exit }
     let (env, env_ty) = call_env_from_os(&mut w, args)?
     let index = select(&mut w, env, env_ty)?
-    var arms = List(IntArm).init(ctx.alloc())
-    defer arms.deinit()
     var blocks = List(BlockId).init(ctx.alloc())
     defer blocks.deinit()
-    let none = w.b.block()?
+    var targets = List(BlockId).init(ctx.alloc())
+    defer targets.deinit()
     for at in 0..tests.decls.len {
         if at % CHUNK_TESTS == 0 { blocks.push(w.b.block()?)? }
-        let target = *(blocks.get(at / CHUNK_TESTS) ?? return Err(ctx.bug("tests: no chunk")))
-        arms.push(IntArm { value: int_value(&w, USIZE, at as u128)?, target })?
+        let block = blocks.get(at / CHUNK_TESTS) ?? return Err(ctx.bug("tests: no chunk"))
+        targets.push(*block)?
     }
-    let jump = SwitchInt { value: Operand.Copy(index), arms: arms.as_slice(), default: none }
-    w.b.end(.SwitchInt(jump), None)?
-    w.b.switch_to(none)?
-    finish_env(&mut w, env)?
-    end_with(&mut w, USAGE_STATUS)?
+    switch_table(&mut w, env, index, 0, targets.as_slice())?
     for (number, block) in blocks.as_slice().enumerate() {
         let chunk = chunk_function(db, types, tests, number, env_ty)?
         let callee = chunk.name
@@ -217,25 +212,44 @@ fn fill_chunk(
     b.switch_to(block)?
     var w = Writer { db, types, b, status, exit: None }
     let first = number * CHUNK_TESTS
-    let end = if tests.decls.len - first > CHUNK_TESTS { first + CHUNK_TESTS } else { tests.decls.len }
+    let end = if tests.decls.len - first > CHUNK_TESTS {
+        first + CHUNK_TESTS
+    } else {
+        tests.decls.len
+    }
     let decls = tests.decls.slice(first, end) ?? return Err(ctx.bug("tests: no such chunk"))
-    var arms = List(IntArm).init(ctx.alloc())
+    var targets = List(BlockId).init(ctx.alloc())
+    defer targets.deinit()
+    for _ in decls { targets.push(w.b.block()?)? }
+    switch_table(&mut w, env, index, first, targets.as_slice())?
+    for (at, decl) in decls.enumerate() {
+        let target = targets.get(at) ?? return Err(ctx.bug("tests: a missing arm"))
+        w.b.switch_to(*target)?
+        run_test(&mut w, decl, env, env_ty)?
+    }
+    Ok()
+}
+
+// Ends the block with a jump to `targets[index - first]`; an index outside them is the usage
+// status.
+fn switch_table(
+    w: &mut Writer,
+    env: PlaceId,
+    index: PlaceId,
+    first: usize,
+    targets: []BlockId,
+) Stop!void {
+    var arms = List(IntArm).init(w.db.ctx().alloc())
     defer arms.deinit()
     let none = w.b.block()?
-    for at in first..end {
-        arms.push(IntArm { value: int_value(&w, USIZE, at as u128)?, target: w.b.block()? })?
+    for (at, target) in targets.enumerate() {
+        arms.push(IntArm { value: int_value(w, USIZE, (first + at) as u128)?, target })?
     }
     let jump = SwitchInt { value: Operand.Copy(index), arms: arms.as_slice(), default: none }
     w.b.end(.SwitchInt(jump), None)?
     w.b.switch_to(none)?
-    finish_env(&mut w, env)?
-    end_with(&mut w, USAGE_STATUS)?
-    for (at, decl) in decls.enumerate() {
-        let arm = arms.get(at) ?? return Err(ctx.bug("tests: a missing arm"))
-        w.b.switch_to(arm.target)?
-        run_test(&mut w, decl, env, env_ty)?
-    }
-    Ok()
+    finish_env(w, env)?
+    end_with(w, USAGE_STATUS)
 }
 
 // A fresh mutable local of `ty`.
