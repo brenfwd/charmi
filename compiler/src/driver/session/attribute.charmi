@@ -29,6 +29,7 @@ import index.resolved.ModuleId
 import sema.body.spawn.SPAWN_CHECK_LABEL
 import sema.consteval.builtin_ops.CALLER_FILE_SPAN_LABEL
 import sema.consteval.builtin_ops.CALLER_SPAN_LABEL
+import sema.consteval.builtin_ops.ELEMENT_SPAN_LABEL
 import sema.queries.body.Body
 import sema.queries.checked.Checked
 import sema.queries.const_value.ConstValue
@@ -60,6 +61,16 @@ const Remapped = struct {
     diag: Diagnostic,
     /// One per site: not collapsed with the other instances of the same guard.
     alone: bool,
+}
+
+// How far up the callers of an instance the site of a diagnostic is looked for.
+const Climb = enum {
+    /// The direct callers: `@caller_span()` in user code.
+    Once,
+    /// The first callers outside `std`: a failure inside the library.
+    OutOfStd,
+    /// The first callers that are no instances: a literal handed down through generics.
+    OutOfInstances,
 }
 
 /// Attributes C0005/C0006 diagnostics from engine query nodes to their user call sites.
@@ -347,12 +358,16 @@ pub const Attributor = linear struct {
         let Some(orig) = resolve_pos(primary_pos, anchor) else { return Ok(.Pass) }
         let is_caller_span = primary_text == CALLER_SPAN_LABEL
         let in_std = self.std_files.contains(&orig.file)
-        if not is_caller_span and not in_std { return Ok(.Pass) }
-        let user_span = if in_std {
-            self.user_span_for_instance(inst, true, places)?
+        let is_element = primary_text == ELEMENT_SPAN_LABEL
+        if not is_caller_span and not is_element and not in_std { return Ok(.Pass) }
+        let climb = if in_std {
+            Climb.OutOfStd
+        } else if is_element {
+            Climb.OutOfInstances
         } else {
-            self.user_span_for_instance(inst, false, places)?
+            Climb.Once
         }
+        let user_span = self.user_span_for_instance(inst, climb, places)?
         let Some(target) = user_span else { return Ok(.Pass) }
         let note = if in_std { self.std_origin_note(orig, Some(inst))? } else { None }
         let rebuilt = rebuild_at_call(self.alloc, d, target, orig, anchor, places, note)
@@ -369,12 +384,11 @@ pub const Attributor = linear struct {
         Ok(.Direct(rebuilt))
     }
 
-    // The earliest call site reaching `inst`: outside `std` when `leave_std` is true, or the
-    // direct caller when false (for user `@caller_span()`).
+    // The earliest call site reaching `inst`, after going up the callers as `climb` says.
     fn user_span_for_instance(
         self: &Attributor,
         start: InstanceId,
-        leave_std: bool,
+        climb: Climb,
         places: dyn &Locator,
     ) Stop!?Span {
         var queue = List(InstanceId).init(self.alloc)
@@ -395,7 +409,8 @@ pub const Attributor = linear struct {
             for site in sites.as_slice() {
                 let caller_decl = decl_of_item(self.host, site.caller)
                 let caller_in_std = self.host.decls.is_std(self.host.symbols, caller_decl)
-                if leave_std and caller_in_std {
+                if (climb == .OutOfStd and caller_in_std) or
+                    (climb == .OutOfInstances and site.caller is .Instance(_)) {
                     if site.caller is .Instance(parent) and visited.insert(parent)? {
                         queue.push(parent)?
                     }
@@ -405,8 +420,7 @@ pub const Attributor = linear struct {
                     best = pick_earlier(self.host, self.rank, best, span)
                 }
             }
-            // For user `@caller_span()`, stop after direct callers.
-            if not leave_std { break }
+            if climb == .Once { break }
         }
         Ok(best)
     }
@@ -418,7 +432,7 @@ pub const Attributor = linear struct {
             let caller_decl = decl_of_item(self.host, site.caller)
             if self.host.decls.is_std(self.host.symbols, caller_decl) {
                 if site.caller is .Instance(parent) {
-                    if self.user_span_for_instance(parent, true, places)? is Some(span) {
+                    if self.user_span_for_instance(parent, .OutOfStd, places)? is Some(span) {
                         best = pick_earlier(self.host, self.rank, best, span)
                     }
                 }
