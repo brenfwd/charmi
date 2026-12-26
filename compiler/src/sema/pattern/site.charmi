@@ -46,6 +46,7 @@ import sema.pattern.usefulness.Dp
 import sema.pattern.usefulness.Env
 import sema.pattern.usefulness.Pile
 import sema.pattern.usefulness.Unreachable
+import sema.pattern.usefulness.VariantInfo
 import sema.pattern.usefulness.exhaustive
 import sema.pattern.usefulness.show
 import sema.tt.ids.DecId
@@ -863,6 +864,7 @@ fn test(@noescape cx: &mut Cx, at: Node, may_bind: bool) Stop!NodeId {
     // A test that binds nothing only reads its scrutinee (4.1 rule 4).
     let takes = subject.owned and checked.binds > 0
     let decision = decide(cx, at, subject, &[checked.pat], takes)?
+    if takes { check_drops(cx, at, operand, subject.ty, checked.pat, .Test)? }
     cx.node(BOOL, at, .Test(Test {
         scrutinee: subject.scrutinee,
         subject: subject.local,
@@ -881,6 +883,127 @@ fn binds_outside_condition(@noescape cx: &mut Cx, pat_at: Node) Stop!void {
         Some(
             "use `_` for the part you do not need, or test in a condition: `if e is Some(x) and x > 3 { .. }`; `or` and `not` cannot bind (write `.A(x) | .B(x)` for alternatives); to keep the name afterwards: `let Some(x) = e else { return .. }`",
         ),
+    )
+}
+
+// ---- L0005: what a failed test would drop
+
+// The construct that takes the scrutinee apart and has a path for what does not match.
+const Dropping = enum {
+    Test,
+    LetElse,
+    // `let .. else |_|`
+    LetElseIgnored,
+}
+
+// Whether `pat` matches every value of its type.
+fn matches_all(@noescape cx: &mut Cx, pat: PatId) Stop!bool {
+    var work = List(PatId).init(cx.scratch())
+    defer work.deinit()
+    work.push(pat)?
+    while work.pop() is Some(id) {
+        match cx.tree().pat(id) {
+            .Wild | .Bind(_) => {},
+            .Tuple(parts) => for part in parts { work.push(part)? },
+            .Struct(made) => for field in made.fields { work.push(field.pat)? },
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+// Marks the variants `pat` takes whole; false when some part of `pat` is not about variants.
+fn mark_named(@noescape cx: &mut Cx, pat: PatId, named: &mut List(bool)) Stop!bool {
+    var work = List(PatId).init(cx.scratch())
+    defer work.deinit()
+    work.push(pat)?
+    while work.pop() is Some(id) {
+        match cx.tree().pat(id) {
+            .Case(made) => {
+                var whole = true
+                for part in made.pats { if not matches_all(cx, part)? { whole = false } }
+                if whole and named.get_mut(made.variant as usize) is Some(flag) { *flag = true }
+            },
+            .Or(alternatives) => for each in alternatives { work.push(each)? },
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+// The first variant of `items` that `pat` leaves out and that carries a linear value.
+fn dropped_variant(@noescape cx: &mut Cx, items: []VariantInfo, pat: PatId) Stop!?[]u8 {
+    var named = List(bool).init(cx.scratch())
+    defer named.deinit()
+    for _ in 0..items.len { named.push(false)? }
+    if not mark_named(cx, pat, &mut named)? { return Ok(None) }
+    for (k, item) in items.enumerate() {
+        if named.get(k) is Some(taken) and *taken { continue }
+        for field in item.fields { if cx.is_linear(field)? { return Ok(Some(item.name)) } }
+    }
+    Ok(None)
+}
+
+// L0005: `operand` is consumed to bind `pat`'s names, and what does not match it holds a linear value.
+fn check_drops(
+    @noescape cx: &mut Cx,
+    at: Node,
+    operand: Node,
+    ty: TypeId,
+    pat: PatId,
+    how: Dropping,
+) Stop!void {
+    if not cx.is_linear(ty)? { return Ok() }
+    let alloc = cx.scratch()
+    let dropped = match describe(cx, alloc, ty)? {
+        .Variants(made) => dropped_variant(cx, made.items, pat)? ?? return Ok(),
+        .Single(_) => {
+            if matches_all(cx, pat)? { return Ok() }
+            ""
+        },
+        .Int(_) | .Opaque => return Ok(),
+    }
+    let syn = cx.source().syntax
+    let span = syn.span(operand)
+    let scrutinee = syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+    let construct: []u8 = if how == .Test { "`is` test" } else { "`let .. else`" }
+    let message = if dropped.len == 0 {
+        formatted_message(
+            alloc,
+            fmt(
+                "`{}` is consumed by this {}, but its linear parts would be dropped when it does not match",
+                scrutinee,
+                construct,
+            ),
+        )
+    } else {
+        formatted_message(
+            alloc,
+            fmt(
+                "`{}` is consumed by this {}, but `{}(..)` would be dropped when it does not match",
+                scrutinee,
+                construct,
+                dropped,
+            ),
+        )
+    }
+    let help: []u8 = match how {
+        .Test => formatted_message(
+            alloc,
+            fmt(
+                "use `match` to handle every variant, or test a reference: `if &{} is ..` (the names it binds are then references)",
+                scrutinee,
+            ),
+        ),
+        .LetElse => "name the other value and consume it: `else |other| { .. }`, or use `match` to handle every variant",
+        .LetElseIgnored => "`|_|` drops the other value without consuming it: name it and consume it, `else |other| { .. }`, or use `match` to handle every variant",
+    }
+    cx.report_at(
+        .TestDropsLinearPayload,
+        cx.pos(at),
+        "the value that does not match is dropped",
+        message,
+        Some(help),
     )
 }
 
@@ -922,6 +1045,15 @@ pub fn let_pattern(@noescape cx: &mut Cx, at: Node, written: ?TypeId) Stop!NodeI
     let need = if has_else { Need.Nothing } else { Need.Irrefutable }
     cover(cx, at, subject.ty, &[checked.pat], &[parts.pat], need)?
     let decision = decide(cx, at, subject, &[checked.pat], subject.owned)?
+    if has_else and subject.owned and checked.binds > 0 {
+        let named = if parts.capture is Some(tok) {
+            cx.source().syntax.token_text(tok) != "_"
+        } else {
+            false
+        }
+        let how: Dropping = if parts.capture is Some(_) { .LetElseIgnored } else { .LetElse }
+        if not named { check_drops(cx, at, parts.value, subject.ty, checked.pat, how)? }
+    }
     let (block, other) = match parts.block {
         Some(written) => {
             let made = else_part(cx, parts, written, subject)?
@@ -977,6 +1109,10 @@ const Else = struct {
 // of an unwrapped result, the whole value that did not match for any other pattern.
 fn else_part(@noescape cx: &mut Cx, parts: LetParts, block_at: Node, subject: Subject) Stop!Else {
     let (Some(tok), Some(else_at)) = (parts.capture, parts.otherwise) else {
+        return Ok(Else { block: else_block(cx, block_at)?, other: None })
+    }
+    // `|_|` names nothing to consume.
+    if cx.source().syntax.token_text(tok) == "_" {
         return Ok(Else { block: else_block(cx, block_at)?, other: None })
     }
     if not unwraps(cx, parts, subject.ty) {
