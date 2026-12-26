@@ -81,6 +81,7 @@ import sema.ctx.expect.Mode
 import sema.ctx.expect.Why
 import sema.ctx.frames.Topic
 import sema.errset.or_else.or_else
+import sema.pattern.awaiting.is_untyped_number
 import sema.queries.items.is_or_wrapped
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
@@ -185,6 +186,9 @@ fn operands_of(@noescape cx: &mut Cx, op: BinaryOp, left: Node, right: Node, wan
         return Ok((cx.value(left, want)?, rhs))
     }
     let lhs = operand_of(cx, left)?
+    if left_how is Some(.Tuple) and right_how is Some(.Tuple) {
+        return tuple_peers(cx, lhs, left, right)
+    }
     let rhs = if right_how is Some(how) {
         let want = peer_expect(cx, how, lhs, right)?
         cx.value(right, want)?
@@ -192,6 +196,88 @@ fn operands_of(@noescape cx: &mut Cx, op: BinaryOp, left: Node, right: Node, wan
         operand_of(cx, right)?
     }
     Ok(str_peers(cx, lhs, rhs)?)
+}
+
+// Two tuple literals take their element types from each other, part by part
+// (`(1, 3) != (1u8, 3i64)`).
+fn tuple_peers(@noescape cx: &mut Cx, lhs: NodeId, left: Node, right: Node) Stop!(NodeId, NodeId) {
+    let rhs = operand_of(cx, right)?
+    let (lt, rt) = (cx.tree().ty(lhs), cx.tree().ty(rhs))
+    if lt == rt or lt == ERROR or rt == ERROR { return Ok((lhs, rhs)) }
+    let want = operand_as(peer_type(cx, PeerPair { left, lt, right, rt })?)
+    Ok((cx.value(left, want)?, cx.value(right, want)?))
+}
+
+// Two operands at one position of the two literals, each with the type it was checked to alone.
+const PeerPair = struct {
+    left: Node,
+    lt: TypeId,
+    right: Node,
+    rt: TypeId,
+}
+
+// The type the operands of `top` share: a side whose type is its own names it, and a literal takes
+// the other's.
+fn peer_type(@noescape cx: &mut Cx, top: PeerPair) Stop!TypeId {
+    defer var order = List(PeerPair).init(cx.scratch())
+    defer var pending = List(PeerPair).init(cx.scratch())
+    pending.push(top)?
+    while pending.pop() is Some(pair) {
+        order.push(pair)?
+        _ = push_parts(cx, pair, &mut pending)?
+    }
+    defer var made = List(TypeId).init(cx.scratch())
+    defer var parts = List(TypeId).init(cx.scratch())
+    defer var children = List(PeerPair).init(cx.scratch())
+    var i = order.len()
+    while i > 0 {
+        i -= 1
+        let pair = order.as_slice()[i]
+        children.clear()
+        let count = push_parts(cx, pair, &mut children)?
+        if count == 0 {
+            made.push(leaf_peer(cx, pair))?
+            continue
+        }
+        parts.clear()
+        for _ in 0..count {
+            let Some(part) = made.pop() else {
+                return Err(cx.ctx().bug("ops: a tuple with fewer types than parts"))
+            }
+            parts.push(part)?
+        }
+        parts.reverse()
+        let host = cx.host()
+        made.push(host.pool.intern_type(cx.ctx(), host.decls, .Tuple(parts.as_slice()))?)?
+    }
+    Ok(made.pop() ?? ERROR)
+}
+
+// The pairs inside `pair`, when both sides are tuple literals of one length; their number.
+fn push_parts(@noescape cx: &mut Cx, pair: PeerPair, out: &mut List(PeerPair)) Stop!usize {
+    let syn = cx.source().syntax
+    if syn.kind(pair.left) != .Tuple or syn.kind(pair.right) != .Tuple { return Ok(0) }
+    let (.Tuple(ls), .Tuple(rs)) = (cx.pool().type_key(pair.lt), cx.pool().type_key(pair.rt)) else {
+        return Ok(0)
+    }
+    defer var lefts = List(Node).init(cx.scratch())
+    for part in syn.list(pair.left) { lefts.push(part)? }
+    defer var rights = List(Node).init(cx.scratch())
+    for part in syn.list(pair.right) { rights.push(part)? }
+    if lefts.len() != ls.len or rights.len() != rs.len or ls.len != rs.len { return Ok(0) }
+    for (i, left) in lefts.as_slice().enumerate() {
+        out.push(PeerPair { left, lt: ls[i], right: rights.as_slice()[i], rt: rs[i] })?
+    }
+    Ok(ls.len)
+}
+
+// The shared type of a pair that is not two tuple literals.
+fn leaf_peer(@noescape cx: &Cx, pair: PeerPair) TypeId {
+    let syn = cx.source().syntax
+    let gives_way = syn.kind(pair.left) == .Tuple or
+        syn.kind(pair.left) == .CharLit or
+        is_untyped_number(syn, pair.left)
+    if gives_way { pair.rt } else { pair.lt }
 }
 
 // What both operands of `op` are expected to be when the result is wanted as a number: that type,

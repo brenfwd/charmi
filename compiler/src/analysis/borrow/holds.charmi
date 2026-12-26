@@ -16,6 +16,7 @@ import analysis.borrow.lent.Lent
 import analysis.borrow.loans.LoanId
 import analysis.borrow.loans.Loans
 import analysis.borrow.loans.Places
+import analysis.borrow.loans.skipped_by
 import analysis.borrow.shapes.Room
 import analysis.borrow.shapes.Shapes
 import analysis.borrow.shapes.fits_own
@@ -34,6 +35,8 @@ import analysis.borrow.summary.Stored
 import analysis.borrow.summary.Summary
 import analysis.borrow.tables.Loanset
 import analysis.borrow.tables.Tables
+import analysis.borrow.tables.is_borrowed_view
+import analysis.borrow.tables.is_exclusive
 import analysis.borrow.tables.normalize
 import base.bitset.BitSet
 import base.ctx.Ctx
@@ -199,24 +202,6 @@ pub const Setup = linear struct {
     pub fn place_type(self: &Setup, place: PlaceId) ?TypeId {
         *(self.place_types.get(place.raw() as usize) ?? return None)
     }
-}
-
-// The instructions of the deferred groups decided `Skip`.
-fn skipped_by(alloc: Allocator, function: &Function, defers: &Defers) Stop!BitSet {
-    var skipped = BitSet.init(alloc, function.insts().len as usize)?
-    errdefer skipped.deinit()
-    for block in function.blocks().iter() {
-        var left: u32 = 0
-        for id in function.block_insts(block).iter() {
-            if left > 0 {
-                _ = skipped.insert(id.raw() as usize)
-                left -= 1
-            } else if function.inst(id) is .Deferred(group) and defers.get(id) == .Skip {
-                left = group.len
-            }
-        }
-    }
-    Ok(skipped)
 }
 
 /// The problem of one function.
@@ -409,6 +394,12 @@ pub fn Holds(comptime E: BorrowEnv) type {
                     value.extend_from_slice(filtered.as_slice())?
                 }
             }
+            // A `&mut` read out of memory behind a pointer is a reborrow through that pointer.
+            if operand.place() is Some(place) and
+                self.place_type(place) is Some(read) and
+                is_exclusive(self.types, read) {
+                self.tables().through(fact, place, &mut value)?
+            }
             self.moved(fact, operand)?
             Ok(value)
         }
@@ -594,13 +585,20 @@ pub fn Holds(comptime E: BorrowEnv) type {
             }
         }
 
-        // A `move` of a whole local leaves it holding nothing.
+        // A `move` of a whole local leaves it holding nothing.  A `dyn` view is reborrowed where a
+        // call takes it, without a `Ref` to say so, and so keeps what it holds.
         fn moved(self: &mut Self, fact: &mut Fact, operand: &Operand) Stop!void {
             if *operand is .Move(place) {
                 let view = self.function.place(place)
-                if view.path.len == 0 { fact.clear(self.holders.local(view.local))? }
+                if view.path.len == 0 and not self.holds_reborrowed_view(place) {
+                    fact.clear(self.holders.local(view.local))?
+                }
             }
             Ok()
+        }
+
+        fn holds_reborrowed_view(self: &Self, place: PlaceId) bool {
+            is_borrowed_view(self.types, self.place_type(place) ?? return false)
         }
 
         // `Ref` and `Slice`: the loan of instruction `at` and what the path goes through.
@@ -862,6 +860,8 @@ pub fn Holds(comptime E: BorrowEnv) type {
         // True unless `target` is known to borrow memory that cannot hold a `pointee` inline.
         fn target_holds(self: &mut Self, target: LoanId, pointee: ?TypeId) Stop!bool {
             let Some(written) = pointee else { return Ok(true) }
+            // What a view writes is its implementation's, which no type here names.
+            if self.types.key(written) is .Dyn(_) { return Ok(true) }
             let Some(memory) = self.target_type(target)? else { return Ok(true) }
             reaches_inline(self.ctx, self.types, self.ctx.alloc(), &[memory], written)
         }
