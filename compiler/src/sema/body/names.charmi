@@ -29,6 +29,8 @@ import sema.body.runtime.is_runtime_local
 import sema.body.runtime.report_runtime_value
 import sema.body.typevalue.builtin_value
 import sema.body.typevalue.type_value
+import sema.body.words.Report
+import sema.body.words.source_text
 import sema.closure.uses.capture_place
 import sema.closure.uses.capture_value
 import sema.closure.uses.is_foreign_capture
@@ -52,6 +54,7 @@ import sema.queries.key.InstanceKey as QueryInstance
 import sema.queries.key.Item
 import sema.queries.lookup.Meaning
 import sema.queries.module_items.items_of
+import sema.queries.root_module.root_module
 import sema.queries.signature.FnSig
 import sema.queries.signature.Signature
 import sema.query.db.Db
@@ -74,6 +77,7 @@ import sema.tt.tree.Local
 import sema.tyexpr.captures.is_made_per_instance
 import sema.tyexpr.declared.written_type
 import sema.tyexpr.names.primitive
+import std.mem
 import std.str.fmt
 import syntax.tree.Node
 import types.key.ERROR
@@ -249,6 +253,7 @@ pub fn decl_value(
     }
     let (ty, value) = match kind {
         .Fn | .ExternFn => {
+            if no_fn_value(cx, at, decl)? { return cx.error_node(at) }
             let Some(constant) = member_value(cx, at, decl, owner)?
                 ?? function_value(cx, decl)? else {
                 return Err(cx.unimplemented("generic functions as values"))
@@ -265,12 +270,93 @@ pub fn decl_value(
             return Err(cx.unimplemented("this kind of item as a value"))
         },
     }
+    if points_at_fn(cx, ty) {
+        report_frozen_fn(cx, at, ty)?
+        return cx.error_node(at)
+    }
     let made = cx.node(ty, at, .Const(Const { value, decl: Some(decl) }))?
     cx.convert(made, want)
 }
 
-/// The function reference of `decl` and its type; `None` when its type needs compile-time
-/// arguments.
+// Whether `ty` reads `fn` values through a reference or a slice, which static data cannot hold yet.
+fn points_at_fn(cx: &Cx, ty: TypeId) bool {
+    var held = ty
+    var behind = false
+    loop {
+        match cx.pool().type_key(held) {
+            .Ref(reference) => {
+                held = reference.to
+                behind = true
+            },
+            .Slice(slice) => {
+                held = slice.of
+                behind = true
+            },
+            .Array(array) => { held = array.of },
+            .Fn(_) => return behind,
+            _ => return false,
+        }
+    }
+}
+
+fn report_frozen_fn(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let report = Report {
+        code: .NotImplemented,
+        at: cx.pos(at),
+        label: "static data with a function value",
+        message: formatted_message(
+            alloc,
+            fmt(
+                "a `{}` pointing to data that holds a function value cannot be used at run time yet",
+                shown
+            )
+        ),
+        help: Some("read the functions from the array by value: `const FS: [N]fn(..) R = [..]`"),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// I0002, for a function no `fn` value can hold: an `unsafe fn` and the program's `main`.
+fn no_fn_value(@noescape cx: &mut Cx, at: Node, decl: DeclId) Stop!bool {
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    let is_main = mem.eql(
+        u8,
+        cx.host().symbols.text(cx.host().decls.segment(decl).name),
+        "main",
+    ) and
+        cx.host().decls.parent(decl) == root_module(cx.db())?
+    if not is_main and not (sig.is_unsafe and not sig.is_extern) { return Ok(false) }
+    let alloc = cx.scratch()
+    let report = Report {
+        code: .NotImplemented,
+        at: cx.pos(at),
+        label: if is_main { "the program's entry point" } else { "an `unsafe fn`" },
+        message: if is_main {
+            "the entry point `main` cannot be used as a function value"
+        } else {
+            formatted_message(
+                alloc,
+                fmt(
+                    "the `unsafe fn` `{}` cannot be used as a function value",
+                    source_text(cx, alloc, at)
+                )
+            )
+        },
+        help: Some(
+            if is_main {
+                "move the code into a function that `main` calls, and pass that one"
+            } else {
+                "calling a `fn` value is safe, so it cannot hold an `unsafe fn`; pass a safe function that calls it inside `unsafe`"
+            },
+        ),
+    }
+    report.send(cx)
+    Ok(true)
+}
+
 /// Whether `decl` is declared in the body of a type function (a member of the types it makes).
 pub fn is_type_function_member(db: &Db(Host), decl: DeclId) Stop!bool {
     Ok(type_body_holder(db, decl)? is Some(_))
@@ -350,6 +436,8 @@ fn takes_values_apart(@noescape cx: &mut Cx, ty: TypeId, index: u32, want: Expec
     Ok(expected.params.len != 1)
 }
 
+/// The function reference of `decl` and its type; `None` when its type needs compile-time
+/// arguments.
 pub fn function_value(cx: &Cx, decl: DeclId) Stop!?(TypeId, ValueId) {
     let sig = cx.db().get(Signature, DeclKey.from(decl))?
     let host = cx.host()
