@@ -35,6 +35,7 @@ import sema.body.annotations.annotation_call
 import sema.body.block.type_of
 import sema.body.builtins.builtin_associated
 import sema.body.builtins.builtin_method
+import sema.body.builtins.writes_builtin
 import sema.body.callee.check_loosely
 import sema.body.callee.direct_call
 import sema.body.callee.function_label
@@ -166,11 +167,16 @@ pub fn method_call(
     }
     match found.found {
         .Method(decl) => {
-            let Some(held) = mutable_receiver(cx, &call, decl)? else { return cx.error_node(at) }
+            let writes = writes_receiver(cx, decl)?
+            let Some(held) = mutable_receiver(cx, &call, writes)? else { return cx.error_node(at) }
             declared_method(cx, &held, decl, found.steps, want)
         },
         .Field(_) => value_call(cx, at, callee, args, want),
-        .Builtin(id) => builtin_method(cx, &call, id, found.steps, want),
+        .Builtin(id) => {
+            let writes = writes_builtin(cx, id)?
+            let Some(held) = mutable_receiver(cx, &call, writes)? else { return cx.error_node(at) }
+            builtin_method(cx, &held, id, found.steps, want)
+        },
         .Slot(number) => view_call(cx, &call, number, found.steps, want),
         .Macro(decl) => member_macro_call(cx, &call, decl, base_ty, want),
         .Variant(_) | .Assoc(_) => Err(
@@ -317,12 +323,13 @@ fn writes_receiver(@noescape cx: &mut Cx, decl: DeclId) Stop!bool {
 }
 
 // A receiver reached through an index of a `List` was checked as a read, which borrows the list
-// shared; a `&mut self` method needs the element's mutable place.  `None` after T0602.
-fn mutable_receiver(@noescape cx: &mut Cx, call: &Invocation, decl: DeclId) Stop!?Invocation {
+// shared; a method that `writes` its receiver needs the element's mutable place.  `None` after
+// T0602.
+fn mutable_receiver(@noescape cx: &mut Cx, call: &Invocation, writes: bool) Stop!?Invocation {
     let Some(list_at) = indexed_list(cx.source().syntax, call.base_at) else {
         return Ok(Some(*call))
     }
-    if not writes_receiver(cx, decl)? { return Ok(Some(*call)) }
+    if not writes { return Ok(Some(*call)) }
     var list = cx.place(list_at, .Read)?
     while cx.pool().type_key(cx.tree().ty(list)) is .Ref(reference) {
         list = cx.node(reference.to, list_at, .Deref(Deref { base: list, implicit: true }))?
@@ -773,6 +780,22 @@ pub fn receiver_node(
     adjusted(cx, at, owner, *form, method)
 }
 
+// Whether the place `owner` is (part of) an element of a slice kept in a temporary.
+fn of_temporary_slice(cx: &Cx, owner: NodeId) bool {
+    var node = owner
+    loop {
+        match cx.tree().node(node) {
+            .Index(index) => {
+                if cx.tree().node(index.base) is .Temp(_) { return true }
+                node = index.base
+            },
+            .Field(field) => { node = field.base },
+            .Deref(deref) => { node = deref.base },
+            _ => return false,
+        }
+    }
+}
+
 /// The receiver `owner` (already dereferenced) of a method named `method` borrowed as `form` says:
 /// `Borrow`, `BorrowMut`; the `Error` node after a report.
 pub fn adjusted(
@@ -785,11 +808,17 @@ pub fn adjusted(
     match form {
         .Borrow => borrow_of(cx, at, owner, BorrowKind.Shared, true),
         .BorrowMut => {
-            let access = Access.Borrow(BorrowKind.Reserved)
-            if not require_mutable_for(cx, at, owner, access, Some(method))? {
+            // An element of a temporary slice (`rows[0]` of a `List`, through `as_mut_slice()`)
+            // is borrowed before the arguments run: they could free it.
+            let kind = if of_temporary_slice(cx, owner) {
+                BorrowKind.Exclusive
+            } else {
+                BorrowKind.Reserved
+            }
+            if not require_mutable_for(cx, at, owner, Access.Borrow(kind), Some(method))? {
                 return cx.error_node(at)
             }
-            borrow_of(cx, at, owner, BorrowKind.Reserved, true)
+            borrow_of(cx, at, owner, kind, true)
         },
         .Deref => Err(cx.ctx().bug("body: a dereference step after the receiver's form")),
     }
