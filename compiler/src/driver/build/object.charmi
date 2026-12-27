@@ -78,6 +78,8 @@ import driver.build.traps.trap_routine
 import driver.build.waves.analyze_in_waves
 import index.written.WrittenPaths
 import jobs.arenas.Arenas
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.type_of_decl.TypeOfDecl
 import sema.iface.slots.Slot
 import sema.iface.slots.slots_of
 import sema.queries.host.Host
@@ -94,6 +96,7 @@ import types.key.TypeKey
 import types.key.ValueId
 import types.layout.Layouts
 import types.mangle.Mangler
+import types.text.Printer
 
 // The size of a word of a method table: a pointer of x86-64.
 const TABLE_WORD: usize = 8
@@ -522,6 +525,103 @@ pub fn analyze_program(
     Ok(facts)
 }
 
+// The methods of a `@satisfies` type are held to the promises of the interfaces it lists, whether
+// or not a `dyn` view of it is ever made.
+fn promise_listed(db: &Db(Host), functions: []&Function, summaries: &mut Summaries) Stop!void {
+    for function in functions {
+        db.ctx().check()?
+        let decl = db.host().pool.fn_decl(fn_target(db.host(), function.name))
+        let owner = method_owner(db, function.name, decl) ?? continue
+        let listed = db.get(TypeOfDecl, QueryType.from(owner))?.satisfies
+        if listed.len == 0 { continue }
+        let name = db.host().decls.segment(decl).name
+        for iface in listed { promise_named(db, iface, name, function.name, summaries)? }
+    }
+    Ok()
+}
+
+// The type whose body declares the method `func`, read off its receiver.
+fn method_owner(db: &Db(Host), func: ValueId, decl: DeclId) ?TypeId {
+    let pool = db.host().pool
+    let .Fn(sig) = pool.type_key(pool.type_of(func)) else { return None }
+    let first = sig.params.get(0) ?? return None
+    var owner = first.ty
+    if pool.type_key(owner) is .Ref(r) { owner = r.to }
+    let .Nominal(nom) = pool.type_key(owner) else { return None }
+    if db.host().decls.parent(decl) != Some(nom.decl) { return None }
+    Some(owner)
+}
+
+// The promises of the member `name` of interface `iface`, made to `func`.
+fn promise_named(
+    db: &Db(Host),
+    iface: TypeId,
+    name: Sym,
+    func: ValueId,
+    summaries: &mut Summaries,
+) Stop!void {
+    var slots = List(Slot).init(db.ctx().alloc())
+    defer slots.deinit()
+    slots_of(db, iface, &mut slots)?
+    for slot in slots.as_slice() {
+        if slot.kind == .Method and slot.name == name { promise_slot(db, &slot, func, summaries)? }
+    }
+    Ok()
+}
+
+// A function used as a `fn` type that promises `@noescape` where the function itself does not
+// (`cir.inst.CastKind.DropPromise`, whose constant operand names it).
+fn promise_coerced(
+    db: &Db(Host),
+    functions: []&Function,
+    by_decl: &Map(DeclId, ValueId),
+    by_inst: &Map(InstanceId, ValueId),
+    summaries: &mut Summaries,
+) Stop!void {
+    for function in functions {
+        db.ctx().check()?
+        for id in function.insts().iter() {
+            let .Cast(cast) = function.inst(id) else { continue }
+            if cast.kind != .DropPromise { continue }
+            let .Const(value) = cast.arg else { continue }
+            let target = fn_target(db.host(), value)
+            let found = match target {
+                .Decl(d) => by_decl.get(&d),
+                .Instance(inst) => by_inst.get(&inst),
+            }
+            let func = found ?? continue
+            let place = function.place(cast.dst)
+            if place.path.len > 0 { continue }
+            promise_type(db, function.local(place.local).ty, *func, summaries)?
+        }
+    }
+    Ok()
+}
+
+fn promise_type(db: &Db(Host), ty: TypeId, func: ValueId, summaries: &mut Summaries) Stop!void {
+    let pool = db.host().pool
+    let .Fn(sig) = pool.type_key(ty) else { return Ok() }
+    var via: ?Sym = None
+    for (index, param) in sig.params.enumerate() {
+        if param.escape != .Never { continue }
+        if via is None { via = Some(fn_type_name(db, ty)?) }
+        let name = via ?? continue
+        summaries.register_promise(MemberPromise { func, param: index.truncate(u32), via: name })?
+    }
+    Ok()
+}
+
+// The symbol of the clause "is used as `fn(..)`".
+fn fn_type_name(db: &Db(Host), ty: TypeId) Stop!Sym {
+    let ctx = db.ctx()
+    var out = List(u8).init(ctx.alloc())
+    defer out.deinit()
+    out.extend_from_slice("is used as `")?
+    Printer.init(ctx, db.host().pool, db.host().decls).write_type(&mut out, ty)?
+    out.push(b'`')?
+    Ok(ctx.symbols.intern(out.as_slice())?)
+}
+
 // What each method of `table` may not keep, because the interface's member promises it.
 fn promise_members(
     db: &Db(Host),
@@ -593,6 +693,8 @@ fn register_tables(
             .Instance(inst) => { _ = by_inst.insert(inst, function.name)? },
         }
     }
+    promise_listed(db, functions, summaries)?
+    promise_coerced(db, functions, &by_decl, &by_inst, summaries)?
     for table in tables {
         promise_members(db, &table, &by_decl, &by_inst, summaries)?
         summaries.register_iface_impl(table.concrete, table.iface)?
