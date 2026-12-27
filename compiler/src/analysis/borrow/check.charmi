@@ -47,6 +47,7 @@ import cir.ids.PlaceId
 import cir.ids.SpanId
 import cir.inst.Call
 import cir.inst.Inst
+import cir.typing
 import cir.inst.Operand
 import cir.inst.Spawn
 import cir.inst.SpawnKind
@@ -469,7 +470,7 @@ pub fn check_changes(
     after: &Fact,
 ) Stop!void {
     let scope = pass.scope
-    kept_promises(pass, before, after, pass.reporter.inst_pos(id))?
+    kept_promises(pass, id, inst, before, after)?
     cell_stores(E, env, pass, id, inst, before, after)
 }
 
@@ -765,7 +766,8 @@ fn check_loan(
         return Ok(false)
     }
     if what == .Assign and
-        not scope.setup.places.write_touches(scope.function, place, borrowed.place, loan.through) {
+        not scope.setup.places.write_touches(scope.function, place, borrowed.place, loan.through) and
+        not (state == .ReadReserved and hides_reservation(scope, place, id, borrowed.place, alive)) {
         return Ok(false)
     }
     if not conflicts(what, state) { return Ok(false) }
@@ -783,6 +785,24 @@ fn check_loan(
     }
     report_conflict(pass, &conflict)?
     Ok(true)
+}
+
+// Assigning the pointer a reserved `&mut *p` goes through would hide the reservation from its
+// activation: a conflict when another borrow of the same memory is in use.
+fn hides_reservation(
+    scope: &Scope,
+    place: PlaceId,
+    reserved: LoanId,
+    of: PlaceId,
+    alive: &Alive,
+) bool {
+    if place == of or not scope.function.is_prefix(place, of) { return false }
+    for other in scope.setup.loans.of_local(scope.function.place(place).local) {
+        if other == reserved or not alive.in_use(other) { continue }
+        let theirs = scope.setup.loans.get(other).borrowed() ?? continue
+        if overlap(scope.function, of, theirs.place) { return true }
+    }
+    false
 }
 
 // True when an access of kind `what` conflicts with a loan in state `state`.
@@ -1025,7 +1045,13 @@ fn same_base(scope: &Scope, a: PlaceId, b: PlaceId) bool {
 }
 
 // `B0103` where a promised parameter's loans first reach a holder that outlives the call.
-fn kept_promises(pass: &mut Pass, before: &Fact, after: &Fact, pos: Pos) Stop!void {
+fn kept_promises(
+    pass: &mut Pass,
+    id: InstId,
+    inst: &Inst,
+    before: &Fact,
+    after: &Fact,
+) Stop!void {
     let scope = pass.scope
     let holders = Holders.from(scope.function)
     for promise in scope.promises {
@@ -1039,9 +1065,38 @@ fn kept_promises(pass: &mut Pass, before: &Fact, after: &Fact, pos: Pos) Stop!vo
                 }
             }
         }
-        if keeps { broke(pass, &promise, pos, false) }
+        if keeps { broke(pass, &promise, kept_pos(pass, &promise, id, inst)?, false) }
     }
     Ok()
+}
+
+// Where a kept promise is reported: at the instruction that keeps it, but at the parameter when
+// the instruction hands on a raw pointer made from it, which the signature's promise is about.
+fn kept_pos(pass: &mut Pass, promise: &Promise, id: InstId, inst: &Inst) Stop!Pos {
+    let scope = pass.scope
+    if not hands_raw_pointer(scope, inst)? { return Ok(pass.reporter.inst_pos(id)) }
+    let param = LocalId.try_from(promise.param) ?? return Ok(pass.reporter.inst_pos(id))
+    Ok(pass.reporter.local_pos(param))
+}
+
+// True when `inst` passes or writes a raw pointer, also one inside an option.
+fn hands_raw_pointer(scope: &Scope, inst: &Inst) Stop!bool {
+    if *inst is .Call(call) {
+        for arg in call.args {
+            let place = arg.place() ?? continue
+            if is_raw_pointer(scope, place)? { return Ok(true) }
+        }
+        return Ok(false)
+    }
+    let dst = inst.dst() ?? return Ok(false)
+    is_raw_pointer(scope, dst)
+}
+
+fn is_raw_pointer(scope: &Scope, place: PlaceId) Stop!bool {
+    var ty = typing.place_type(scope.ctx, scope.function, scope.types, place)?
+        ?? return Ok(false)
+    while scope.types.key(ty) is .Option(payload) { ty = payload }
+    Ok(scope.types.key(ty) is .Ptr(_))
 }
 
 // The loans a promise covers, its parameter's own and deep ones; `None` for a parameter
