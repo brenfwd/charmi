@@ -1,0 +1,215 @@
+// sema.body.closure_bounds: what a closure bound `comptime F: fn(..) R` beside `f: F` asks of a generic
+// call, and which type parameters such a call writes (3.3, 6.1).
+//
+// Exports, each imported by name: `mark_written_types`, `fits_bounds`, `closure_given_for_bound`.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.codes.Code
+import diag.diagnostic.formatted_message
+import sema.body.callee.argument
+import sema.body.derived.template_fn_of
+import sema.body.generic_args.Kind
+import sema.body.generic_args.Site
+import sema.body.generic_args.param_name
+import sema.body.generic_call.Planned
+import sema.body.generic_call.Site
+import sema.body.generic_call.comptime_before
+import sema.body.generic_call.is_bound_param
+import sema.body.template.closure_bound_of
+import sema.body.template.is_closure_bound
+import sema.closure.identity.call_shape
+import sema.closure.identity.is_closure_type
+import sema.ctx.cx.Cx
+import sema.tyexpr.param_type.comptime_param_type
+import std.str.fmt
+import syntax.tree.Node
+import syntax.tree.Syntax
+import syntax.view.Decl
+import syntax.view.ParamView
+import types.key.ERROR
+import types.key.FnKey
+import types.key.NEVER
+import types.key.TypeId
+
+// A call that leaves type parameters to its arguments writes the ones no parameter's type names, in
+// their places (`sort_by_key(&mut ys, u32, key)`: only `key`'s bound names `K`).
+pub fn mark_written_types(
+    @noescape cx: &mut Cx,
+    decl: DeclId,
+    skip: usize,
+    kinds: &mut List(Kind),
+) Stop!void {
+    let db = cx.db()
+    let fn_info = template_fn_of(db, decl)?
+    let syn = fn_info.found.syntax
+    let Some(list) = fn_info.view.params() else { return Ok() }
+    defer var names = List(?[]u8).init(cx.scratch())
+    defer var types = List(Node).init(cx.scratch())
+    var passed: usize = 0
+    var each = list.iter()
+    while each.next() is Some(node) {
+        passed += 1
+        if passed <= skip { continue }
+        let Some(param) = ParamView.from(syn, Decl.from(syn, node).core) else { continue }
+        let kind = kinds.get(names.len())
+            ?? return Err(cx.ctx().bug("sema.body.generic_call: a parameter without a kind"))
+        let generic = *kind is .Type or *kind is .Bounded(_)
+        names.push(if generic { Some(syn.token_text(param.name())) } else { None })?
+        if is_closure_bound(cx.db(), decl, passed - 1)? { continue }
+        if param.ty() is Some(written) { types.push(written)? }
+    }
+    defer var unnamed = List(usize).init(cx.scratch())
+    var named: usize = 0
+    for (i, entry) in names.as_slice().enumerate() {
+        let Some(name) = entry else { continue }
+        if is_closure_bound(cx.db(), decl, i + skip)? { continue }
+        if mentioned(cx, syn, types.as_slice(), name)? { named += 1 } else { unnamed.push(i)? }
+    }
+    if named == 0 { return Ok() }
+    for slot in unnamed.as_slice() {
+        let i = slot
+        if kinds.get_mut(i) is Some(kind) and *kind is .Type { *kind = .Written }
+    }
+    Ok()
+}
+
+// Whether one of the written types `types` of a template's parameters names `name`.
+fn mentioned(cx: &Cx, syn: Syntax, types: []Node, name: []u8) Stop!bool {
+    defer var pending = List(Node).init(cx.scratch())
+    pending.extend_from_slice(types)?
+    while pending.pop() is Some(node) {
+        if syn.kind(node) == .Name and syn.token_text(syn.main_token(node)) == name {
+            return Ok(true)
+        }
+        for child in syn.children(node) { pending.push(child)? }
+    }
+    Ok(false)
+}
+
+// T0001 for each closure or function whose signature is not the one its bound `F: fn(..) R` says.
+pub fn fits_bounds(@noescape cx: &mut Cx, site: &Site, plan: &Planned) Stop!bool {
+    var fits = true
+    for i in 0..site.kinds.len {
+        if not is_bound_param(cx, site, i)? { continue }
+        let at = plan.enclosing + comptime_before(site, i)
+        if plan.values.len() <= at { continue }
+        let Some(given) = plan.values.as_slice().get(at) else { continue }
+        let .Type(ty) = cx.pool().value_key(*given) else { continue }
+        let before = plan.values.as_slice().slice(0, at) ?? continue
+        let bound = comptime_param_type(cx.db(), site.decl, before, i + site.skip)?
+        let .Fn(wanted) = cx.pool().type_key(bound) else { continue }
+        let Some(called) = signature_of(cx, ty)? else { continue }
+        let .Fn(had) = cx.pool().type_key(called) else { continue }
+        if same_call(cx, &had, &wanted) { continue }
+        let Some(arg) = bounded_argument_node(cx, site, plan, i)? else { continue }
+        report_bound_mismatch(cx, arg, param_name(cx, site, i), ty, called, bound)?
+        fits = false
+    }
+    Ok(fits)
+}
+
+// The `fn` type a value of type `ty` is called as; `None` for a type that is no function.
+fn signature_of(@noescape cx: &mut Cx, ty: TypeId) Stop!?TypeId {
+    var ty = ty
+    while cx.pool().type_key(ty) is .Ref(held) { ty = held.to }
+    if call_shape(cx, ty)? is Some(shape) { return Ok(Some(shape.call)) }
+    if cx.pool().type_key(ty) is .Fn(_) { return Ok(Some(ty)) }
+    Ok(None)
+}
+
+// A `_` result is the closure's own, a `never` result fits any, and an inferred error set is
+// widened into the bound's.
+fn same_call(cx: &Cx, had: &FnKey, wanted: &FnKey) bool {
+    if had.params.len != wanted.params.len { return false }
+    for (i, param) in had.params.enumerate() {
+        let Some(other) = wanted.params.get(i) else { return false }
+        if param.ty != other.ty and other.ty != ERROR and param.ty != ERROR { return false }
+    }
+    let (have, want) = (had.result, wanted.result)
+    if have == want or want == ERROR or have == ERROR or have == NEVER { return true }
+    let .ErrorUnion(left) = cx.pool().type_key(have) else { return false }
+    let .ErrorUnion(right) = cx.pool().type_key(want) else { return false }
+    left.ok == right.ok
+}
+
+// The argument written for the run-time parameter typed by the bound `bound`.
+fn bounded_argument_node(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    plan: &Planned,
+    bound: usize,
+) Stop!?Node {
+    var runtime: usize = 0
+    for (j, kind) in site.kinds.enumerate() {
+        if not (kind is .Runtime) { continue }
+        if closure_bound_of(cx.db(), site.decl, j + site.skip)? == Some(bound + site.skip) {
+            let Some(arg) = plan.runtime.as_slice().get(runtime) else { return Ok(None) }
+            return Ok(Some(*arg))
+        }
+        runtime += 1
+    }
+    Ok(None)
+}
+
+fn report_bound_mismatch(
+    @noescape cx: &mut Cx,
+    arg: Node,
+    name: []u8,
+    ty: TypeId,
+    called: TypeId,
+    bound: TypeId,
+) Stop!void {
+    let alloc = cx.scratch()
+    let wanted = cx.type_text(alloc, bound)?
+    let message = if is_closure_type(cx, ty) and cx.source().syntax.kind(arg) == .Closure {
+        let had = cx.type_text(alloc, called)?
+        formatted_message(
+            alloc,
+            fmt("this closure's signature `{}` does not match the bound of `{}`", had, name),
+        )
+    } else {
+        let shown = cx.type_text(alloc, ty)?
+        formatted_message(alloc, fmt("the type `{}` does not match the bound of `{}`", shown, name))
+    }
+    let help = formatted_message(
+        alloc,
+        fmt(
+            "`{}: {}` takes a closure or function with exactly these parameter and result types; leave the closure's types out",
+            name,
+            wanted,
+        ),
+    )
+    cx.report_at(Code.TypeMismatch, cx.pos(arg), "does not match the bound", message, Some(help))
+}
+
+// T0001 for a closure literal written for a closure bound itself: the bound is left out, and its
+// type is the closure passed for the parameter it types.
+pub fn closure_given_for_bound(@noescape cx: &mut Cx, site: &Site, plan: &Planned) Stop!bool {
+    for i in 0..site.kinds.len {
+        if not is_bound_param(cx, site, i)? { continue }
+        let Some(arg) = site.args.get(i) else { continue }
+        if cx.source().syntax.kind(*arg) != .Closure { continue }
+        let name = param_name(cx, site, i)
+        let alloc = cx.scratch()
+        let bound = comptime_param_type(cx.db(), site.decl, plan.values.as_slice(), i + site.skip)?
+        let wanted = cx.type_text(alloc, bound)?
+        let message = formatted_message(
+            alloc,
+            fmt("a closure is given for the closure bound `{}`", name),
+        )
+        let help = formatted_message(
+            alloc,
+            fmt(
+                "`{}: {}` is a closure bound: remove this argument; `{}` is taken from the closure passed for the parameter of type `{}`",
+                name,
+                wanted,
+                name,
+                name,
+            ),
+        )
+        cx.report_at(Code.TypeMismatch, cx.pos(*arg), "remove this argument", message, Some(help))?
+        return Ok(true)
+    }
+    Ok(false)
+}

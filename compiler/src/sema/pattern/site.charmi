@@ -26,6 +26,7 @@ import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
 import sema.ctx.frames.Binding
+import sema.pattern.errset.resolve_pattern_type
 import sema.pattern.apart.check_by_value
 import sema.pattern.awaiting.awaits_match_arm
 import sema.pattern.awaiting.is_untyped_number
@@ -58,6 +59,7 @@ import sema.tt.node.Agg
 import sema.tt.node.Aggregate
 import sema.tt.node.Arm
 import sema.tt.node.Both
+import sema.tt.node.Convert
 import sema.tt.node.Let
 import sema.tt.node.LetPat
 import sema.tt.node.Match
@@ -73,6 +75,8 @@ import syntax.token.Tok
 import syntax.tree.Node
 import syntax.tree.Syntax
 import syntax.view.BinOp
+import syntax.view.CallView
+import syntax.view.FieldView
 import syntax.view.LetView
 import types.key.BOOL
 import types.key.COMPTIME_FLOAT
@@ -82,10 +86,6 @@ import types.key.F64
 import types.key.I32
 import types.key.IntKind
 import types.key.IntValue
-import sema.body.block.type_of
-import sema.tt.node.Convert
-import syntax.view.CallView
-import syntax.view.FieldView
 import types.key.NEVER
 import types.key.OK_CASE
 import types.key.SOME_CASE
@@ -991,6 +991,10 @@ fn test(@noescape cx: &mut Cx, at: Node, may_bind: bool) Stop!NodeId {
     let checked = check_pattern(cx, pat_at, subject.ty, .Move)?
     if checked.binds > 0 and not may_bind { binds_outside_condition(cx, pat_at)? }
     // A test that binds nothing only reads its scrutinee (4.1 rule 4).
+    if is_call(cx, operand) and subject.owned and checked.binds == 0 and cx.is_linear(subject.ty)? {
+        report_dropped_test(cx, at, operand, subject.ty, checked.pat)?
+        return cx.error_node(at)
+    }
     let takes = subject.owned and checked.binds > 0
     let decision = decide(cx, at, subject, &[checked.pat], takes)?
     if takes { check_drops(cx, at, operand, subject.ty, checked.pat, .Test)? }
@@ -1000,6 +1004,58 @@ fn test(@noescape cx: &mut Cx, at: Node, may_bind: bool) Stop!NodeId {
         pat: checked.pat,
         decision
     }))
+}
+
+// The source text of `at`.
+fn written(cx: &Cx, at: Node) []u8 {
+    let syn = cx.source().syntax
+    let span = syn.span(at)
+    syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+}
+
+// Whether `at` is written as a call, so its value has no name to be consumed by.
+fn is_call(cx: &Cx, at: Node) bool {
+    let syn = cx.source().syntax
+    var node = at
+    while syn.kind(node) == .Paren { node = syn.child(node, 0) ?? return false }
+    syn.kind(node) == .Call
+}
+
+// A linear temporary that `is` tests without binding it has no other chance to be consumed: L0004
+// when the pattern has a `_`, which discards, else L0001.
+fn report_dropped_test(
+    @noescape cx: &mut Cx,
+    at: Node,
+    operand: Node,
+    ty: TypeId,
+    pat: PatId,
+) Stop!void {
+    let help = formatted_message(
+        cx.scratch(),
+        fmt(
+            "bind it first, then test the name: `let v = {}`, `if v is ...`, and consume `v`",
+            written(cx, operand),
+        ),
+    )
+    if not discards_payload(cx, pat) {
+        let message = "the linear value tested by `is` is never consumed"
+        cx.report_at(.ValueNotReleased, cx.pos(at), "never consumed", message, Some(help))?
+        return Ok()
+    }
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let message = formatted_message(
+        alloc,
+        fmt("linear temporary of type `{}` is discarded by this `is` test", shown),
+    )
+    cx.report_at(.LinearValueDiscarded, cx.pos(at), "discarded", message, Some(help))
+}
+
+// Whether `pat` is a variant pattern that leaves a payload to `_`.
+fn discards_payload(@noescape cx: &mut Cx, pat: PatId) bool {
+    let .Case(made) = cx.tree().pat(pat) else { return false }
+    for part in made.pats { if cx.tree().pat(part) is .Wild { return true } }
+    false
 }
 
 // T0204.
@@ -1092,9 +1148,7 @@ fn check_drops(
         },
         .Int(_) | .Opaque => return Ok(),
     }
-    let syn = cx.source().syntax
-    let span = syn.span(operand)
-    let scrutinee = syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+    let scrutinee = written(cx, operand)
     let construct: []u8 = if how == .Test { "`is` test" } else { "`let .. else`" }
     let message = if dropped.len == 0 {
         formatted_message(
@@ -1156,8 +1210,8 @@ fn never_subject(@noescape cx: &mut Cx, at: Node, pattern: Node, found: Subject)
     let path = if CallView.from(syn, pattern) is Some(call) { call.callee() } else { Some(pattern) }
     let Some(field) = FieldView.from(syn, path ?? pattern) else { return Ok(found) }
     let Some(base) = field.base() else { return Ok(found) }
-    let ty = type_of(cx, base)?
-    if ty == ERROR { return Ok(found) }
+    let Some(named) = resolve_pattern_type(cx, Some(base))? else { return Ok(found) }
+    let .Type(ty) = named else { return Ok(found) }
     let made = Convert { conv: .Never, operand: found.scrutinee, implicit: true }
     let node = cx.made(ty, .Convert(made))?
     subject_from(cx, at, node)
