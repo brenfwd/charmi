@@ -108,6 +108,7 @@ import sema.tt.node.Const
 import sema.tyexpr.declared.declared_type
 import sema.tyexpr.param_type.comptime_param_type
 import std.str.fmt
+import syntax.tree.Syntax
 import syntax.tree.Node
 import syntax.view.Decl
 import syntax.view.ParamView
@@ -225,6 +226,7 @@ fn run_generic_call(
     let params = sig.params.slice(skip, sig.params.len) ?? &[]
     defer var kinds = List(Kind).init(cx.scratch())
     classify(cx, decl, skip, params, sig, &mut kinds)?
+    mark_written_types(cx, decl, skip, &mut kinds)?
     let Some((passed, own)) = split_self(cx, at, receiver, sig)? else { return cx.error_node(at) }
     let shown = function_label(cx, cx.scratch(), decl)?
     let site = Site {
@@ -341,6 +343,61 @@ fn classify(
     Ok()
 }
 
+// A call that leaves type parameters to its arguments writes the ones no parameter's type names, in
+// their places (`sort_by_key(&mut ys, u32, key)`: only `key`'s bound names `K`).
+fn mark_written_types(
+    @noescape cx: &mut Cx,
+    decl: DeclId,
+    skip: usize,
+    kinds: &mut List(Kind),
+) Stop!void {
+    let db = cx.db()
+    let fn_info = template_fn_of(db, decl)?
+    let syn = fn_info.found.syntax
+    let Some(list) = fn_info.view.params() else { return Ok() }
+    defer var names = List(?[]u8).init(cx.scratch())
+    defer var types = List(Node).init(cx.scratch())
+    var passed: usize = 0
+    var each = list.iter()
+    while each.next() is Some(node) {
+        passed += 1
+        if passed <= skip { continue }
+        let Some(param) = ParamView.from(syn, Decl.from(syn, node).core) else { continue }
+        let kind = kinds.get(names.len())
+            ?? return Err(cx.ctx().bug("sema.body.generic_call: a parameter without a kind"))
+        let generic = *kind is .Type or *kind is .Bounded(_)
+        names.push(if generic { Some(syn.token_text(param.name())) } else { None })?
+        if is_closure_bound(cx.db(), decl, passed - 1)? { continue }
+        if param.ty() is Some(written) { types.push(written)? }
+    }
+    defer var unnamed = List(usize).init(cx.scratch())
+    var named: usize = 0
+    for (i, entry) in names.as_slice().enumerate() {
+        let Some(name) = entry else { continue }
+        if is_closure_bound(cx.db(), decl, i + skip)? { continue }
+        if mentioned(cx, syn, types.as_slice(), name)? { named += 1 } else { unnamed.push(i)? }
+    }
+    if named == 0 { return Ok() }
+    for slot in unnamed.as_slice() {
+        let i = slot
+        if kinds.get_mut(i) is Some(kind) and *kind is .Type { *kind = .Written }
+    }
+    Ok()
+}
+
+// Whether one of the written types `types` of a template's parameters names `name`.
+fn mentioned(cx: &Cx, syn: Syntax, types: []Node, name: []u8) Stop!bool {
+    defer var pending = List(Node).init(cx.scratch())
+    pending.extend_from_slice(types)?
+    while pending.pop() is Some(node) {
+        if syn.kind(node) == .Name and syn.token_text(syn.main_token(node)) == name {
+            return Ok(true)
+        }
+        for child in syn.children(node) { pending.push(child)? }
+    }
+    Ok(false)
+}
+
 // Whether the call writes the comptime arguments.  Any `Value` parameters before the first `Type`
 // or `Bounded` parameter occupy the same argument positions in both explicit and omitted calls, so
 // the first `Type` / `Bounded` position (before any `Runtime` parameter) decides when argument count
@@ -349,7 +406,7 @@ fn is_explicit(@noescape cx: &mut Cx, site: &Site) Stop!bool {
     if site.args.len > written_count(site) { return Ok(true) }
     for (i, kind) in site.kinds.enumerate() {
         match kind {
-            .Value(_) => continue,
+            .Value(_) | .Written => continue,
             .Type | .Bounded(_) => {
                 let Some(arg) = site.args.get(i) else { return Ok(false) }
                 return names_a_type(cx, *arg)
@@ -360,12 +417,17 @@ fn is_explicit(@noescape cx: &mut Cx, site: &Site) Stop!bool {
     Ok(false)
 }
 
+// Whether the omitted form writes an argument for a parameter of this kind.
+fn is_written(kind: Kind) bool {
+    kind is .Runtime or kind is .Value(_) or kind is .Dependent or kind is .Written
+}
+
 // The number of arguments the omitted form writes: those of the run-time parameters and of the compile-time
 // parameters that are values (the type parameters are the ones left out).
 fn written_count(site: &Site) usize {
     var count: usize = 0
     for kind in site.kinds {
-        if kind is .Runtime or kind is .Value(_) or kind is .Dependent { count += 1 }
+        if is_written(kind) { count += 1 }
     }
     count
 }
@@ -375,7 +437,7 @@ fn written_count(site: &Site) usize {
 // of them out).
 fn needs_written(site: &Site) bool {
     for (i, kind) in site.kinds.enumerate() {
-        if not (kind is .Runtime or kind is .Value(_) or kind is .Dependent) { continue }
+        if not (is_written(kind)) { continue }
         let Some(param) = site.params.get(i) else { return true }
         if not param.has_default { return true }
     }
@@ -386,7 +448,7 @@ fn needs_written(site: &Site) bool {
 fn written_kind(site: &Site, n: usize) ?Kind {
     var seen: usize = 0
     for kind in site.kinds {
-        if not (kind is .Runtime or kind is .Value(_) or kind is .Dependent) { continue }
+        if not (is_written(kind)) { continue }
         if seen == n { return Some(kind) }
         seen += 1
     }
@@ -633,7 +695,7 @@ fn argument_value(
 ) Stop!Given {
     let host = cx.host()
     match kind {
-        .Type => {
+        .Type | .Written => {
             if is_type_body(cx, arg) or (later and uses_local(cx, arg)?) {
                 return value_argument(cx, arg, TYPE, later)
             }
@@ -943,6 +1005,10 @@ fn omitted_from(
             fixed.push(value_argument(cx, arg, ty, later)?)?
             continue
         }
+        if written_kind(site, at) is Some(.Written) {
+            fixed.push(argument_value(cx, site, at, .Written, arg, later, plan)?)?
+            continue
+        }
         if written_kind(site, at) is Some(.Dependent) {
             dep_args.push(arg)?
             // With nothing to infer, its parameter's type is known where it is checked.
@@ -1141,7 +1207,7 @@ fn closure_known_values(
         if k >= target { break }
         if kind is .Runtime { continue }
         if k < explicit_prefix {
-            if kind is .Value(_) { val_idx += 1 }
+            if kind is .Value(_) or kind is .Written { val_idx += 1 }
             ct_idx += 1
             continue
         }
@@ -1151,7 +1217,7 @@ fn closure_known_values(
                 let Some(ty) = *slot else { return Ok(false) }
                 out.push(host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?)?
             },
-            .Value(_) => {
+            .Value(_) | .Written => {
                 let Some(given) = fixed.get(val_idx) else { return Ok(false) }
                 val_idx += 1
                 let .Known(val) = *given else { return Ok(false) }
@@ -1187,7 +1253,7 @@ fn run_inference(@noescape cx: &mut Cx, site: &Site, types: []?TypeId) Stop!Infe
             at += 1
             match kind {
                 .Type | .Bounded(_) => names.push(Some(syn.token_text(param.name())))?,
-                .Value(_) => names.push(None)?,
+                .Value(_) | .Written => names.push(None)?,
                 .Dependent => {
                     names.push(None)?
                     written.push(param.ty())?
@@ -1244,7 +1310,7 @@ fn plan_omitted(
             continue
         }
         // A value parameter takes the argument written for it.
-        if kind is .Value(_) and fixed.get(written) is Some(given) {
+        if (kind is .Value(_) or kind is .Written) and fixed.get(written) is Some(given) {
             written += 1
             seen += 1
             if not plan.record(cx, i, *given)? { return Ok(false) }
