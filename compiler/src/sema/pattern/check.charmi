@@ -37,6 +37,7 @@ import sema.ctx.cx.CHECK_STACK
 import sema.ctx.cx.Cx
 import sema.ctx.frames.Binding
 import sema.pattern.apart.check_field
+import sema.pattern.apart.is_read_only_field
 import sema.pattern.deconstruct.copy
 import sema.pattern.deconstruct.declared_fields
 import sema.pattern.errset.ErrorSetMatch
@@ -321,7 +322,7 @@ fn name_pattern(
 ) Deep!PatId {
     if cx.declared(node) is None {
         if again_in_alternative(cx, node)? is Some((index_local, local)) {
-            return rebind(cx, names, node, index_local, local, ty, mode)
+            return rebind(cx, names, node, index_local, local, ty, mode, false)
         }
         // `None` and its kin are uses of a built-in, not bindings.
         return through_references(cx, names, node, ty, mode)
@@ -350,7 +351,11 @@ fn rebind(
     local: LocalId,
     ty: TypeId,
     mode: BindMode,
+    is_var: bool,
 ) Deep!PatId {
+    if cx.tree().local(local).mutable != is_var {
+        report_var_in_one_alternative(cx, node, cx.source().scopes.local(index_local).name)?
+    }
     if names.contains(&index_local) {
         duplicate_binding(cx, node, cx.source().scopes.local(index_local).name)?
         return Ok(cx.pat(ty, node, Pat.Error)?)
@@ -522,6 +527,57 @@ fn duplicate_binding(@noescape cx: &mut Cx, node: Node, name: Sym) Stop!void {
     )
 }
 
+// T0201.
+fn report_var_through_reference(
+    @noescape cx: &mut Cx,
+    node: Node,
+    name: Sym,
+    mode: BindMode,
+) Stop!void {
+    let shown = cx.ctx().symbols.text(name)
+    let message = formatted_message(
+        cx.scratch(),
+        fmt(
+            "`var {}` binds a copy of the part, but this pattern matches through a reference",
+            shown,
+        ),
+    )
+    let held = if mode == .RefMut {
+        formatted_message(
+            cx.scratch(),
+            fmt("a `&mut` to the part, and `*{} = ..` changes it in place", shown),
+        )
+    } else {
+        "a `&` to the part"
+    }
+    let help = formatted_message(
+        cx.scratch(),
+        fmt(
+            "drop the `var`: `{}` is then {}; or bind it without `var` and copy it: `var c = *{}`",
+            shown,
+            held,
+            shown,
+        ),
+    )
+    invalid(cx, node, message, "`var` through a reference", Some(help))
+}
+
+// T0201.
+fn report_var_in_one_alternative(@noescape cx: &mut Cx, node: Node, name: Sym) Stop!void {
+    let shown = cx.ctx().symbols.text(name)
+    let message = formatted_message(
+        cx.scratch(),
+        fmt("`{}` is `var` in one alternative of this `|` pattern but not in another", shown),
+    )
+    invalid(
+        cx,
+        node,
+        message,
+        "`var` differs",
+        Some("write `var` in every alternative, or in none"),
+    )
+}
+
 // The binding of the name at `node`.
 fn bind_name(
     @noescape cx: &mut Cx,
@@ -536,7 +592,7 @@ fn bind_name(
     let Some(index_local) = cx.declared(node) else {
         // `.Sq(var a) | .Line(var a)`: a later alternative names the first one's local again.
         if again_in_alternative(cx, node)? is Some((index_local, local)) {
-            return rebind(cx, names, node, index_local, local, ty, mode)
+            return rebind(cx, names, node, index_local, local, ty, mode, is_var)
         }
         return Err(Deep.Stop(cx.ctx().bug("pattern: a name the index did not declare")))
     }
@@ -546,7 +602,12 @@ fn bind_name(
         return Ok(cx.pat(ty, node, Pat.Error)?)
     }
     names.push(index_local)?
-    let effective = effective_mode(cx, ty, mode)?
+    var taken = mode
+    if is_var and (mode == .Ref or mode == .RefMut) {
+        report_var_through_reference(cx, node, declared.name, mode)?
+        taken = .Move
+    }
+    let effective = effective_mode(cx, ty, taken)?
     let local = match cx.binding(node) {
         Some(.Local(existing)) => existing,
         _ => new_local(
@@ -1203,9 +1264,15 @@ fn field_pattern(
     }
     check_field(cx, item, ty, index.truncate(u32))?
     let field_ty = (declared.get(index) ?? return Ok(None)).ty
+    // Per field: a `&mut` match binds `&` what only the struct's module may change (7.6).
+    let read_only = mode == .RefMut and is_read_only_field(cx, ty, index.truncate(u32))?
+    let mode = if read_only { BindMode.Ref } else { mode }
     let pat = match view.value() {
         Some(inner) => pattern(cx, names, inner, field_ty, mode)?,
         None => bind_name(cx, names, item, field_ty, mode, view.is_var())?,
+    }
+    if read_only and cx.tree().pat(pat) is .Bind(bound) {
+        cx.field_reads.push((bound.local, ty, index.truncate(u32)))?
     }
     Ok(Some(FieldPat { field: index.truncate(u32), pat }))
 }

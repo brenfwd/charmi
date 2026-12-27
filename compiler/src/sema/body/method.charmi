@@ -29,6 +29,7 @@ import cir.inst.BorrowKind
 import diag.buf.Buf
 import diag.diagnostic.formatted_message
 import sema.body.access.check_receiver
+import sema.body.access.require_mutable_elements
 import sema.body.access.require_mutable_for
 import sema.body.annotations.annotation_call
 import sema.body.block.type_of
@@ -91,14 +92,17 @@ import sema.queries.signature.Param
 import sema.queries.signature.Signature
 import sema.queries.type_of_decl.MemberRow
 import sema.queries.type_of_decl.TypeOfDecl
+import sema.resolve.lookup.prelude_decl
 import sema.resolve.member.view_order
 import sema.resolve.path.path
 import sema.resolve.report.report_no_member
 import sema.resolve.visible.visible
 import sema.tt.ids.NodeId
+import sema.tt.node.Deref
 import sema.tyexpr.declared.written_type
 import syntax.token.Tok
 import syntax.tree.Node
+import syntax.tree.Syntax
 import syntax.view.FieldView
 import types.facts.Ops
 import types.key.ERROR
@@ -161,7 +165,10 @@ pub fn method_call(
         return cx.error_node(at)
     }
     match found.found {
-        .Method(decl) => declared_method(cx, &call, decl, found.steps, want),
+        .Method(decl) => {
+            let Some(held) = mutable_receiver(cx, &call, decl)? else { return cx.error_node(at) }
+            declared_method(cx, &held, decl, found.steps, want)
+        },
         .Field(_) => value_call(cx, at, callee, args, want),
         .Builtin(id) => builtin_method(cx, &call, id, found.steps, want),
         .Slot(number) => view_call(cx, &call, number, found.steps, want),
@@ -307,6 +314,34 @@ fn writes_receiver(@noescape cx: &mut Cx, decl: DeclId) Stop!bool {
     let Some(ty) = receiver.ty else { return Ok(false) }
     if cx.pool().type_key(ty) is .Ref(reference) and reference.exclusive { return Ok(true) }
     Ok(false)
+}
+
+// A receiver reached through an index of a `List` was checked as a read, which borrows the list
+// shared; a `&mut self` method needs the element's mutable place.  `None` after T0602.
+fn mutable_receiver(@noescape cx: &mut Cx, call: &Invocation, decl: DeclId) Stop!?Invocation {
+    let Some(list_at) = indexed_list(cx.source().syntax, call.base_at) else {
+        return Ok(Some(*call))
+    }
+    if not writes_receiver(cx, decl)? { return Ok(Some(*call)) }
+    var list = cx.place(list_at, .Read)?
+    while cx.pool().type_key(cx.tree().ty(list)) is .Ref(reference) {
+        list = cx.node(reference.to, list_at, .Deref(Deref { base: list, implicit: true }))?
+    }
+    let .Nominal(owner) = cx.pool().type_key(cx.tree().ty(list)) else { return Ok(Some(*call)) }
+    if prelude_decl(cx.db(), "List")? != Some(owner.decl) { return Ok(Some(*call)) }
+    let name = cx.source().syntax.token_text(call.name)
+    if not require_mutable_elements(cx, list_at, list, Some(name))? { return Ok(None) }
+    var held = *call
+    held.base = cx.place(call.base_at, .Borrow(.Reserved))?
+    Ok(Some(held))
+}
+
+// What is indexed in the receiver written `xs[i]` or `xs[i].field`.
+fn indexed_list(syn: Syntax, base_at: Node) ?Node {
+    var at = base_at
+    while syn.kind(at) == .Field { at = syn.child(at, 0)? }
+    if syn.kind(at) != .Index { return None }
+    syn.child(at, 0)
 }
 
 // A call whose method the value's type does not list: a default method of the interface being
