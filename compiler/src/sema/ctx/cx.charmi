@@ -41,6 +41,7 @@ import diag.buf.Buf
 import diag.codes.Code
 import diag.diagnostic
 import diag.diagnostic.Diagnostic
+import diag.diagnostic.formatted_message
 import diag.diagnostic.message_of
 import index.hygiene.Mark
 import index.hygiene.Marks as TokenMarks
@@ -104,6 +105,7 @@ import types.facts.EnumShape
 import types.facts.Marks
 import types.facts.Shape
 import types.facts.Table
+import types.key.BOOL
 import types.key.ERROR
 import types.key.TypeId
 import types.key.ValueId
@@ -238,6 +240,8 @@ pub const Cx = linear struct {
     // The pipelines around the code being checked, the innermost last; those below
     // `topic_floor` are outside the closure being checked.
     topics: List(Topic),
+    /// The types a reflection has reported as too large (T0504): each is reported once.
+    pub mut oversized: List(TypeId),
     pub mut topic_floor: usize,
     /// The levels of nested patterns `sema.pattern.check` follows on this stack segment: it
     /// continues on a fresh segment past its share, as `run` does for steps.
@@ -313,6 +317,7 @@ pub const Cx = linear struct {
             guarded: 0,
             impl_result: None,
             topics: List(Topic).init(scratch),
+            oversized: List(TypeId).init(scratch),
             topic_floor: 0,
             pattern_levels: 0,
             comptime_blocks: 0,
@@ -390,6 +395,7 @@ pub const Cx = linear struct {
             typing: _,
             narrowed,
             field_reads,
+            oversized,
         } = self
         narrowed.deinit()
         field_reads.deinit()
@@ -399,6 +405,7 @@ pub const Cx = linear struct {
         sources.deinit()
         frames.deinit()
         topics.deinit()
+        oversized.deinit()
         errors.deinit()
         memo.deinit()
         (main, buf)
@@ -1138,6 +1145,26 @@ pub const Cx = linear struct {
         self.report_at(code, self.pos(at), label, message, help)
     }
 
+    /// Whether `ty` is a vector of `bool` lanes.
+    fn is_mask(self: &Cx, ty: TypeId) bool {
+        let .Vector(vector) = self.pool().type_key(ty) else { return false }
+        vector.of == BOOL
+    }
+
+    /// T1004 at `at` when `ty`, behind any references, is a vector, which `for` and `match` do not
+    /// walk (spec 3.6).  `what` is the verb of the message.
+    pub fn refuse_vector_walk(@noescape self: &mut Cx, at: Node, ty: TypeId, what: []u8) Stop!bool {
+        var behind = ty
+        while self.pool().type_key(behind) is .Ref(reference) { behind = reference.to }
+        let .Vector(_) = self.pool().type_key(behind) else { return Ok(false) }
+        let shown = self.type_text(self.temp, behind)?
+        let message = formatted_message(self.temp, fmt("cannot {} the vector `{}`", what, shown))
+        let help =
+            "convert it with `v.to_array()`, or walk its lanes with `comptime for i in 0..N { .. v[i] .. }` (spec 3.6)"
+        self.report_node(.ForOrMatchOverVector, at, "a vector", message, Some(help))?
+        Ok(true)
+    }
+
     /// Reports `diagnostic` without halting the rest of the body (for call-site C0005 checks).
     pub fn report_continuing(self: &mut Cx, made: Diagnostic) void { self.buf.report(made) }
 
@@ -1168,6 +1195,15 @@ pub const Cx = linear struct {
         if have is .Type(ty) and ty == ERROR { return self.error_node(at) }
         if expected == ERROR { return self.error_node(at) }
         let note = self.expansion_note()?
+        if have is .Type(found) and
+            expected == BOOL and
+            want.why.site != .Let and
+            self.is_mask(found) {
+            let text = self.type_text(self.temp, found)?
+            let made = diag.finish_mask(self.temp, self.pos(at), text, want)
+            self.report(made)
+            return self.error_node(at)
+        }
         let shown = self.type_text(self.temp, expected)?
         let found_text = match have {
             .Type(ty) => {

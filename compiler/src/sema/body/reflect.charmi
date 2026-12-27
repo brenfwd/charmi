@@ -33,6 +33,7 @@ import sema.body.reflect_rows.variants_of
 import sema.body.region.leaf_value
 import sema.body.runtime.report_runtime_value
 import sema.body.scalars.plain_string
+import sema.body.value_size.reflected_too_large
 import sema.body.words.FieldName
 import sema.closure.apart.use_site_at
 import sema.closure.identity.call_shape
@@ -41,6 +42,7 @@ import sema.consteval.frozen.freeze_text
 import sema.consteval.reflect.holds_compile_time
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
 import sema.decl.members.writes_member
 import sema.queries.items.field_chain_syms
 import sema.queries.key.TypeKey as QueryType
@@ -97,6 +99,16 @@ pub fn reflect_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!?NodeId
 
 /// Lowers `base.<member>` on a dynamic `type` value inside compile-time code to `HostBuiltin.Reflect`.
 pub fn dynamic_reflect(@noescape cx: &mut Cx, at: Node, base: NodeId, member: []u8) Stop!?NodeId {
+    if member == "niche" {
+        cx.report_node(
+            .UnknownMember,
+            at,
+            "not known here",
+            "`niche` is not read from a `type` value: read `T.niche` of a named type or a `comptime T: type` parameter",
+            None,
+        )?
+        return Ok(Some(cx.error_node(at)?))
+    }
     let Some(result_ty) = dynamic_reflect_type(cx, member)? else { return Ok(None) }
     let host = cx.host()
     let name_val = freeze_text(host.pool, host.decls, cx.ctx(), member)?
@@ -160,6 +172,12 @@ pub fn reflect_member(
     let sized = member == "size" or member == "align"
     if sized and holds_compile_time(cx.db(), ty)? { return Ok(None) }
     if sized and *cx.db().get(LayoutOf, QueryType.from(ty))? is .Endless {
+        return Ok(Some(cx.error_node(at)?))
+    }
+    if (sized or member == "fields") and
+        not holds_compile_time(cx.db(), ty)? and
+        *cx.db().get(LayoutOf, QueryType.from(ty))? is .TooLarge(_) and
+        reflected_too_large(cx, ty, at)? {
         return Ok(Some(cx.error_node(at)?))
     }
     // Code an expansion took from its call sees what its call site sees.
@@ -303,6 +321,10 @@ fn declares(@noescape cx: &mut Cx, ty: TypeId, arg: Node) Stop!Declares {
     defer var text = List(u8).init(cx.scratch())
     if cx.source().syntax.kind(arg) == .StrLit {
         if not plain_string(cx, arg, &mut text)? { return Ok(.Failed) }
+    } else if cx.source().syntax.kind(arg) == .IntLit or cx.source().syntax.kind(arg) == .BoolLit {
+        let bytes = cx.pool().slice_of(U8, false)?
+        _ = cx.value(arg, Expect.init(bytes, Why.rule(.Arg)))?
+        return Ok(.Failed)
     } else if cx.binding(arg) is Some(.Local(_)) {
         report_runtime_value(cx, arg)?
         return Ok(.Failed)
@@ -599,6 +621,7 @@ fn member_value(@noescape cx: &mut Cx, ty: TypeId, name: []u8, site: &UseSite) S
     if name == "decls" { return decls_of(cx, ty, site) }
     if name == "params" or name == "result" { return fn_member(cx, ty, name) }
     if name == "private_fields" {
+        if is_enum_type(cx, ty)? { return Ok(None) }
         return Ok(Some(number(cx, USIZE, private_fields_of(cx, ty, site)?)?))
     }
     if name == "child" { return child_of(cx, ty) }
@@ -607,6 +630,11 @@ fn member_value(@noescape cx: &mut Cx, ty: TypeId, name: []u8, site: &UseSite) S
     if is_trait(name) { return Ok(Some(trait_flag(cx, ty, name)?)) }
     if name == "size" or name == "align" { return layout_member(cx, ty, name == "size") }
     kind_member(cx, ty, name)
+}
+
+fn is_enum_type(@noescape cx: &mut Cx, ty: TypeId) Stop!bool {
+    let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(false) }
+    Ok(nominal.kind == .Enum)
 }
 
 // The members only some kinds of type have: of numbers, ranges, `distinct` types and vectors.
@@ -820,13 +848,14 @@ fn distinct_limit(
     kind: IntKind,
     largest: bool,
 ) Stop!?Typed {
-    if kind.signed() or kind.bits() >= u128.BITS { return Ok(None) }
-    let bound: u128 = if largest { (1 as u128).shl_wrapping(kind.bits()) - 1 } else { 0 }
+    if kind.bits() >= u128.BITS { return Ok(None) }
+    let (bottom, top) = int_bounds(kind)
+    let bound = if largest { top } else { bottom }
     var at = bound
     if shape.niche is Some(niche) and
         cx.pool().value_key(niche) is .Int(held) and
         held.bits == bound {
-        at = if largest { bound - 1 } else { bound + 1 }
+        at = if largest { bound -% 1 } else { bound +% 1 }
     }
     // The value is stored as the base's integer; the type says it is the distinct one.
     let held = number(cx, shape.base, at)?
@@ -840,6 +869,14 @@ fn int_member(@noescape cx: &mut Cx, ty: TypeId, kind: IntKind, name: []u8) Stop
     if name == "signed" { return Ok(Some(flag(cx, kind.signed())?)) }
     if name == "MAX" or name == "MIN" { return Ok(Some(limit(cx, kind, name == "MAX")?)) }
     Ok(None)
+}
+
+// The smallest and largest values of an integer type narrower than 128 bits, as the two's
+// complement bits an `IntValue` holds.
+fn int_bounds(kind: IntKind) (u128, u128) {
+    if not kind.signed() { return (0, (1 as u128).shl_wrapping(kind.bits()) - 1) }
+    let half = (1 as u128).shl_wrapping(kind.bits() - 1)
+    ((0 as u128) -% half, half - 1)
 }
 
 // The largest or smallest value of an integer type, as a `comptime_int`.

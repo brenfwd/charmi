@@ -13,6 +13,7 @@ import base.decl.DeclId
 import base.stop.Stop
 import diag.diagnostic.Pos
 import diag.diagnostic.message_of
+import sema.body.job.check_default_expression
 import sema.body.job.check_expression
 import sema.consteval.eval.Subject
 import sema.consteval.eval.result_type
@@ -31,9 +32,11 @@ import sema.query.db.Db
 import sema.query.engine.Engine
 import sema.tyexpr.declared.const_value_node
 import sema.tyexpr.declared.written_type
+import sema.wire.default_note.default_note
 import sema.wire.meta_eval.evaluate_in_session
 import sema.wire.regions.Regions
 import std.str.fmt
+import syntax.token.Tok
 import syntax.tree.Node
 import syntax.tree.Syntax
 import syntax.view.BodyView
@@ -93,14 +96,19 @@ fn value_of(db: &Db(Host), item: Item) Stop!Constant {
     Ok(Constant { ty: result_type(db, entry.name)?, value: Some(value) })
 }
 
+fn ask_for_text(db: &Db(Host), item: Item) Stop!void {
+    let home = DeclKey.from(home_of(db, item))
+    _ = db.get(ItemHead, home)?
+    _ = db.get(ItemBody, home)?
+    Ok()
+}
+
 // The value of the expression at `offset` of `item`, converted to the type written at `typed`.
 //
 // The expression is read off the item's text, which no query of the check reads: the inputs (a
 // parameter's default is in the head, a field's in the body) make a saved value stale when it changes.
 fn expression_value(db: &Db(Host), item: Item, offset: u32, typed: ?u32) Stop!Constant {
-    let home = DeclKey.from(home_of(db, item))
-    _ = db.get(ItemHead, home)?
-    _ = db.get(ItemBody, home)?
+    ask_for_text(db, item)?
     let regions = Regions.init(db)
     let done = check_expression(db, item, offset, typed, dyn Evaluator(&regions))?
     Ok(Constant { ty: done.ty, value: done.value })
@@ -113,10 +121,31 @@ fn default_value(db: &Db(Host), item: Item, n: u32, param_only: bool) Stop!Const
         ?? return Err(db.ctx().bug("const_value: a default of an item without syntax"))
     let syn = found.syntax
     let core = Decl.from(syn, found.node).core
-    let (value, typed) = default_of(syn, core, item is .Instance(_) and not param_only, n)
+    let is_field = item is .Instance(_) and not param_only
+    let found_default = default_of(syn, core, is_field, n)
         ?? return Err(db.ctx().bug("const_value: a default the declaration does not have"))
-    let typed_at = if typed is Some(node) { Some(offset_of(db, syn, node)?) } else { None }
-    expression_value(db, item, offset_of(db, syn, value)?, typed_at)
+    let typed_at = if found_default.typed is Some(node) {
+        Some(offset_of(db, syn, node)?)
+    } else {
+        None
+    }
+    let name = syn.token_text(found_default.name)
+    let note = default_note(db, item, found_default.is_field, name)?
+    default_expression(db, item, offset_of(db, syn, found_default.value)?, typed_at, note)
+}
+
+// `expression_value`, its diagnostics saying which default they are in.
+fn default_expression(
+    db: &Db(Host),
+    item: Item,
+    offset: u32,
+    typed: ?u32,
+    note: []u8,
+) Stop!Constant {
+    ask_for_text(db, item)?
+    let regions = Regions.init(db)
+    let done = check_default_expression(db, item, offset, typed, dyn Evaluator(&regions), note)?
+    Ok(Constant { ty: done.ty, value: done.value })
 }
 
 // The offset of `node` from its item's first node.
@@ -149,16 +178,30 @@ fn variant_discriminant(syn: Syntax, core: Node, n: u32) ?Node {
     None
 }
 
-// The default and the written type of parameter `n` of a function, or of field `n` of a struct.
-fn default_of(syn: Syntax, core: Node, is_instance: bool, n: u32) ?(Node, ?Node) {
+// A default: its expression, the written type and the parameter's or field's name.
+const Written = struct {
+    value: Node,
+    typed: ?Node,
+    name: Tok,
+    is_field: bool,
+}
+
+// The default of parameter `n` of a function, or of field `n` of a struct.
+fn default_of(syn: Syntax, core: Node, is_instance: bool, n: u32) ?Written {
     if FnView.from(syn, core) is Some(view) {
         if not is_instance {
             var seen: u32 = 0
             for each in (view.params()?).iter() {
                 if seen == n {
                     let param = ParamView.from(syn, each)?
-                    if param.default() is Some(def) { return Some((def, param.ty())) }
-                    break
+                    let Some(value) = param.default() else { break }
+                    let written = Written {
+                        value,
+                        typed: param.ty(),
+                        name: param.name(),
+                        is_field: false
+                    }
+                    return Some(written)
                 }
                 seen += 1
             }
@@ -176,13 +219,20 @@ fn default_of(syn: Syntax, core: Node, is_instance: bool, n: u32) ?(Node, ?Node)
     field_default_in(syn, body, n)
 }
 
-fn field_default_in(syn: Syntax, body: Node, n: u32) ?(Node, ?Node) {
+fn field_default_in(syn: Syntax, body: Node, n: u32) ?Written {
     let members = (BodyView.from(syn, body)?).members()
     var seen: u32 = 0
     for each in members {
         let field = MemberView.from(syn, Decl.from(syn, each).core) ?? continue
         let ty = field.ty() ?? continue
-        if seen == n { return Some((field.value()?, Some(ty))) }
+        if seen == n {
+            return Some(Written {
+                value: field.value()?,
+                typed: Some(ty),
+                name: field.name(),
+                is_field: true
+            })
+        }
         seen += 1
     }
     None
