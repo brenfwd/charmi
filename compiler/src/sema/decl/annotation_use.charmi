@@ -1,0 +1,433 @@
+// sema.decl.annotation_use: the annotations written on a type, its fields and variants, checked
+// against their annotation types.  That a name's first part is in scope is `sema.decl.attrs`'.
+// Only an argument's literal kind is compared with its field; other arguments are not typed here.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.message_of
+import sema.builtin.attributes.find
+import sema.consteval.meta_text.Namer
+import sema.decl.parts.member_attrs
+import sema.decl.written.Written
+import sema.queries.host.Host
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.lookup.Lookup
+import sema.queries.lookup.Named
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.resolve.near.Nearest
+import sema.tyexpr.declared.declared_type
+import std.mem
+import std.str.fmt
+import std.str.format.FormatError
+import syntax.tree.Node
+import syntax.view.AttrView
+import syntax.view.Attrs
+import syntax.view.ConstView
+import syntax.view.Decl
+import syntax.view.PairView
+import types.facts.Field
+import types.key.TypeId
+
+/// Checks every annotation of the type `written` declares, whose outer expression has `inner`.
+pub fn check_annotations(db: &Db(Host), written: &Written, inner: ?Attrs, out: &mut Buf) Stop!void {
+    check_run(db, written, written.view.attrs(), inner, out)?
+    let Some((body, _)) = written.body() else { return Ok() }
+    for member in written.index.members() {
+        if member.body != body or member.duplicate { continue }
+        check_run(db, written, member_attrs(written, &member), None, out)?
+    }
+    Ok()
+}
+
+// The annotations before one place; `more` is a second run before the same place.
+fn check_run(
+    db: &Db(Host),
+    written: &Written,
+    attrs: Attrs,
+    more: ?Attrs,
+    out: &mut Buf,
+) Stop!void {
+    defer var seen = List(TypeId).init(db.ctx().alloc())
+    var each = attrs
+    while each.next() is Some(view) {
+        check_use(db, written, &view, &mut seen, out)?
+    }
+    let Some(rest) = more else { return Ok() }
+    var again = rest
+    while again.next() is Some(view) {
+        check_use(db, written, &view, &mut seen, out)?
+    }
+    Ok()
+}
+
+fn check_use(
+    db: &Db(Host),
+    written: &Written,
+    view: &AttrView,
+    seen: &mut List(TypeId),
+    out: &mut Buf,
+) Stop!void {
+    let name = view.name().slice(1, view.name().len) ?? ""
+    if find(name) is Some(_) { return Ok() }
+    let Some(decl) = resolve(db, written, view, name, out)? else { return Ok() }
+    let Some(ty) = declared_type(db, decl)? else { return Ok() }
+    let shape = db.get_off_cycle(TypeOfDecl, QueryType.from(ty))? ?? return Ok()
+    let .Struct(struct_shape) = shape.shape else {
+        report(
+            db,
+            written,
+            out,
+            view.node,
+            .MalformedAnnotation,
+            "not a struct type",
+            text(db, fmt("`@{}` is not an annotation: `{}` is `{}`, not a struct type", name, name, spelled(db, written, ty)?).to_string(db.ctx().alloc())),
+            "an annotation is a value of a struct type: `pub const name = struct { .. }`",
+        )
+        return Ok()
+    }
+    let Some(declared) = Written.of_type(db, decl)? else { return Ok() }
+    if not is_marked(&declared) {
+        return unmarked(db, written, view, name, &declared, ty, out)
+    }
+    for earlier in seen.as_slice() {
+        if earlier != ty { continue }
+        report(
+            db,
+            written,
+            out,
+            view.node,
+            .MalformedAnnotation,
+            "a second annotation of the same type",
+            text(db, fmt("`@{}` is written twice here", name).to_string(db.ctx().alloc())),
+            "merge the two into one: `@name(a = .., b = ..)`",
+        )
+        return Ok()
+    }
+    seen.push(ty)?
+    check_arguments(db, written, view, name, ty, struct_shape.fields, out)
+}
+
+// The declaration `name` reaches, part by part; a part a module does not declare is N0001.
+fn resolve(
+    db: &Db(Host),
+    written: &Written,
+    view: &AttrView,
+    name: []u8,
+    out: &mut Buf,
+) Stop!?DeclId {
+    var scope = written.module
+    var rest = name
+    var first = true
+    loop {
+        let dot = mem.index_of(u8, rest, b'.')
+        let part = rest.slice(0, dot ?? rest.len) ?? ""
+        let sym = db.ctx().symbols.intern(part)?
+        match *db.get(Lookup, Named { scope, name: sym })? {
+            .Module(module) => { scope = module },
+            .Decl(decl) => { return Ok(if dot is None { Some(decl) } else { None }) },
+            .Builtin(_) => return Ok(None),
+            .None(_, _) => {
+                if not first {
+                    let module = module_path(db, scope)?
+                    report(
+                        db,
+                        written,
+                        out,
+                        view.node,
+                        .UnknownName,
+                        "not found",
+                        text(db, fmt("cannot find `{}` in module `{}`", part, module).to_string(db.ctx().alloc())),
+                        "check the spelling (std.json's annotation is `@json.field(..)`, std.cli's `@cli.arg(..)`)",
+                    )
+                }
+                return Ok(None)
+            },
+        }
+        let Some(at) = dot else { return Ok(None) }
+        rest = rest.slice(at + 1, rest.len) ?? ""
+        first = false
+    }
+}
+
+fn module_path(db: &Db(Host), module: DeclId) Stop![]u8 {
+    let host = db.host()
+    defer var parts = List([]u8).init(db.ctx().alloc())
+    var at: ?DeclId = Some(module)
+    while at is Some(decl) {
+        parts.push(host.symbols.text(host.decls.segment(decl).name))?
+        at = host.decls.parent(decl)
+    }
+    var path = List(u8).init(db.ctx().alloc())
+    errdefer path.deinit()
+    while parts.pop() is Some(part) {
+        if path.len() > 0 { path.push(b'.')? }
+        path.extend_from_slice(part)?
+    }
+    Ok(path.leak())
+}
+
+/// Whether `declared` is an annotation type: `@annotation` before the constant, its struct written
+/// without parentheses.
+pub fn is_marked(declared: &Written) bool {
+    var attrs = declared.view.attrs()
+    while attrs.next() is Some(view) {
+        if view.name() == "@annotation" { return not is_parenthesised(declared) }
+    }
+    false
+}
+
+fn is_parenthesised(declared: &Written) bool {
+    let syn = declared.syn()
+    let Some(constant) = ConstView.from(syn, declared.view.core) else { return false }
+    let Some(value) = constant.value() else { return false }
+    syn.kind(Decl.from(syn, value).core) == .Paren
+}
+
+fn unmarked(
+    db: &Db(Host),
+    written: &Written,
+    view: &AttrView,
+    name: []u8,
+    declared: &Written,
+    ty: TypeId,
+    out: &mut Buf,
+) Stop!void {
+    let type_name = spelled(db, written, ty)?
+    var b = Builder.init(
+        db.ctx().alloc(),
+        Code.MalformedAnnotation,
+        written.at(view.node),
+        "not an annotation type",
+        text(db, fmt("`@{}` is not an annotation: the struct `{}` is not marked `@annotation`", name, type_name).to_string(db.ctx().alloc())),
+    )
+    if declared.module == written.module {
+        b.label(declared.at(declared.view.core), "declared here; add `@annotation`")
+    }
+    b.help(text(db, fmt("mark the struct to use its values as annotations: `@annotation pub const {} = struct {{ .. }}`", type_name).to_string(db.ctx().alloc())))
+    out.report(b.finish())
+    Ok()
+}
+
+fn check_arguments(
+    db: &Db(Host),
+    written: &Written,
+    view: &AttrView,
+    name: []u8,
+    ty: TypeId,
+    fields: []Field,
+    out: &mut Buf,
+) Stop!void {
+    let Some(list) = view.args() else { return Ok() }
+    let syn = written.syn()
+    var each = list
+    var positional: usize = 0
+    while each.next() is Some(node) {
+        var value = node
+        var field: ?Field = None
+        if PairView.from(syn, node, .Assign) is Some(pair) {
+            let (Some(left), Some(right)) = (pair.left(), pair.right()) else { continue }
+            let key = syn.token_text(syn.main_token(left))
+            field = field_named(db, fields, key)
+            value = right
+            if field is None {
+                unknown_field(db, written, view, name, ty, fields, key, out)?
+                continue
+            }
+        } else if flag_named(db, written, fields, node) {
+            continue
+        } else if misspelled_flag(db, written, name, fields, node, out)? {
+            continue
+        } else {
+            positional += 1
+            field = if fields.get(0) is Some(head) { Some(*head) } else { None }
+            if positional > 1 or field is None {
+                return too_many(db, written, view, name, ty, fields.len, out)
+            }
+        }
+        if field is Some(wanted) {
+            check_literal(db, written, value, name, wanted.ty, fields, out)?
+        }
+    }
+    Ok()
+}
+
+fn field_named(db: &Db(Host), fields: []Field, key: []u8) ?Field {
+    for field in fields {
+        if db.host().symbols.text(field.name) == key { return Some(field) }
+    }
+    None
+}
+
+// A bare name that spells a `bool` field sets it.
+fn flag_named(db: &Db(Host), written: &Written, fields: []Field, node: Node) bool {
+    let syn = written.syn()
+    if syn.kind(node) != .Name { return false }
+    let Some(field) = field_named(db, fields, syn.token_text(syn.main_token(node))) else {
+        return false
+    }
+    db.host().pool.type_key(field.ty) is .Bool
+}
+
+fn misspelled_flag(
+    db: &Db(Host),
+    written: &Written,
+    name: []u8,
+    fields: []Field,
+    node: Node,
+    out: &mut Buf,
+) Stop!bool {
+    let syn = written.syn()
+    if syn.kind(node) != .Name { return Ok(false) }
+    let spelt = syn.token_text(syn.main_token(node))
+    var near = Nearest.init(spelt)
+    let symbols = db.ctx().symbols
+    for field in fields {
+        if db.host().pool.type_key(field.ty) is .Bool {
+            near.offer(field.name, symbols.text(field.name))
+        }
+    }
+    let Some(found) = near.found() else { return Ok(false) }
+    report(
+        db,
+        written,
+        out,
+        node,
+        .MalformedAnnotation,
+        "not a field",
+        text(db, fmt("`{}` is not a flag of `@{}`", spelt, name).to_string(db.ctx().alloc())),
+        text(db, fmt("did you mean `{}`? A bare name sets the `bool` field of the annotation that it spells", symbols.text(found)).to_string(db.ctx().alloc())),
+    )
+    Ok(true)
+}
+
+fn too_many(
+    db: &Db(Host),
+    written: &Written,
+    view: &AttrView,
+    name: []u8,
+    ty: TypeId,
+    count: usize,
+    out: &mut Buf,
+) Stop!void {
+    let message = if count == 0 {
+        text(db, fmt("`@{}` takes no positional argument: `{}` has no fields", name, spelled(db, written, ty)?).to_string(db.ctx().alloc()))
+    } else {
+        text(db, fmt("`@{}` takes at most one positional argument", name).to_string(db.ctx().alloc()))
+    }
+    report(
+        db,
+        written,
+        out,
+        view.node,
+        .MalformedAnnotation,
+        "unexpected argument",
+        message,
+        "one positional argument fills the first field; name the others: `@name(first, field = value)`",
+    )
+    Ok()
+}
+
+fn unknown_field(
+    db: &Db(Host),
+    written: &Written,
+    view: &AttrView,
+    name: []u8,
+    ty: TypeId,
+    fields: []Field,
+    key: []u8,
+    out: &mut Buf,
+) Stop!void {
+    let symbols = db.ctx().symbols
+    var near = Nearest.init(key)
+    for field in fields { near.offer(field.name, symbols.text(field.name)) }
+    let takes = takes_help(db, written, name, fields)?
+    let help = if near.found() is Some(found) {
+        text(db, fmt("did you mean `{}`? {}", symbols.text(found), takes).to_string(db.ctx().alloc()))
+    } else {
+        takes
+    }
+    report(
+        db,
+        written,
+        out,
+        view.node,
+        .StructLiteralFields,
+        "unknown field",
+        text(db, fmt("struct `{}` has no field named `{}`", spelled(db, written, ty)?, key).to_string(db.ctx().alloc())),
+        help,
+    )
+    Ok()
+}
+
+// A literal of a kind its field cannot hold is T0001.
+fn check_literal(
+    db: &Db(Host),
+    written: &Written,
+    value: Node,
+    name: []u8,
+    wanted: TypeId,
+    fields: []Field,
+    out: &mut Buf,
+) Stop!void {
+    let pool = db.host().pool
+    let held = if pool.type_key(wanted) is .Option(inner) { inner } else { wanted }
+    let (fits, found): (bool, []u8) = match written.syn().kind(value) {
+        .IntLit => (not (pool.type_key(held) is .Bool | .Slice(_)), "integer constant"),
+        .StrLit => (not (pool.type_key(held) is .Bool | .Int(_)), "string literal"),
+        .BoolLit => (not (pool.type_key(held) is .Int(_) | .Slice(_)), "`bool`"),
+        _ => return Ok(),
+    }
+    if fits { return Ok() }
+    let expected = spelled(db, written, wanted)?
+    report(
+        db,
+        written,
+        out,
+        value,
+        .TypeMismatch,
+        text(db, fmt("expected `{}`", expected).to_string(db.ctx().alloc())),
+        text(db, fmt("mismatched types: expected `{}`, found {}", expected, found).to_string(db.ctx().alloc())),
+        takes_help(db, written, name, fields)?,
+    )
+    Ok()
+}
+
+fn takes_help(db: &Db(Host), written: &Written, name: []u8, fields: []Field) Stop![]u8 {
+    var out = List(u8).init(db.ctx().alloc())
+    errdefer out.deinit()
+    out.extend_from_slice(text(db, fmt("`@{}` takes ", name).to_string(db.ctx().alloc())))?
+    for (i, field) in fields.enumerate() {
+        if i > 0 { out.extend_from_slice(if i + 1 == fields.len { " and " } else { ", " })? }
+        let field_name = db.host().symbols.text(field.name)
+        out.extend_from_slice(text(db, fmt("`{}: {}`", field_name, spelled(db, written, field.ty)?).to_string(db.ctx().alloc())))?
+    }
+    Ok(out.leak())
+}
+
+fn spelled(db: &Db(Host), written: &Written, ty: TypeId) Stop![]u8 {
+    let namer = Namer { db, home: written.module }
+    namer.type_text(db.ctx(), ty)
+}
+
+fn text(db: &Db(Host), made: FormatError!String) []u8 {
+    message_of(db.ctx().alloc(), made)
+}
+
+fn report(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    node: Node,
+    code: Code,
+    label: []u8,
+    message: []u8,
+    help: []u8,
+) void {
+    var b = Builder.init(db.ctx().alloc(), code, written.at(node), label, message)
+    b.help(help)
+    out.report(b.finish())
+}

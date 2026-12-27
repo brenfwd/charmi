@@ -15,6 +15,7 @@
 import base.decl.DeclId
 import base.stop.Stop
 import base.sym.Sym
+import diag.diagnostic.formatted_message
 import sema.body.block.type_of
 import sema.body.code_ops.op_call
 import sema.body.generic_call.compile_time_argument
@@ -28,6 +29,7 @@ import sema.body.static_slice.element_count
 import sema.body.static_slice.is_slice_literal
 import sema.body.static_slice.slice_literals
 import sema.body.typevalue.uses_local
+import sema.body.words.Report
 import sema.body.words.const_node
 import sema.builtin.attributes.find
 import sema.consteval.annotations.body_tail_node
@@ -36,6 +38,7 @@ import sema.consteval.frozen.text_of
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
+import sema.decl.annotation_use.is_marked
 import sema.decl.parts.Given
 import sema.decl.parts.member_attrs
 import sema.decl.parts.place_attr_args
@@ -49,6 +52,7 @@ import sema.tt.ids.NodeId
 import sema.tt.node.Const
 import sema.tyexpr.declared.declared_type
 import std.mem
+import std.str.fmt
 import syntax.literal.int_value
 import syntax.tree.Node
 import syntax.tree.Syntax
@@ -87,6 +91,46 @@ const Found = enum {
     Failed,
 }
 
+// T0701 at `written` when it names a struct that is not marked `@annotation`: false then.
+fn check_marked(@noescape cx: &mut Cx, written: Node) Stop!bool {
+    let ty = type_of(cx, written)?
+    let .Nominal(nominal) = cx.pool().type_key(ty) else { return Ok(true) }
+    let Some(declared) = Written.of_type(cx.db(), nominal.decl)? else { return Ok(true) }
+    if is_marked(&declared) { return Ok(true) }
+    let spelled = cx.type_text(cx.scratch(), ty)?
+    let report = Report {
+        code: .MalformedAnnotation,
+        at: cx.pos(written),
+        label: "not an annotation type",
+        message: formatted_message(cx.scratch(), fmt("`{}` is not an annotation type: it is not marked `@annotation`", spelled)),
+        help: Some("pass the annotation type written `@name(..)` on the field, or mark it with `@annotation`"),
+    }
+    report.send(cx)
+    Ok(false)
+}
+
+// N0003 at `written` when the type declares no field or variant of that name: false then.
+fn check_member(@noescape cx: &mut Cx, written: Node, member: &Member) Stop!bool {
+    let .Nominal(nominal) = cx.pool().type_key(member.owner) else { return Ok(true) }
+    let Some(declared) = Written.of_type(cx.db(), nominal.decl)? else { return Ok(true) }
+    let Some((body, _)) = declared.body() else { return Ok(true) }
+    for entry in declared.index.members() {
+        if entry.body == body and entry.name == member.name { return Ok(true) }
+    }
+    let kind = if nominal.kind == .Enum { "variant" } else { "field" }
+    let owner = cx.type_text(cx.scratch(), member.owner)?
+    let name = cx.ctx().symbols.text(member.name)
+    let report = Report {
+        code: .UnknownMember,
+        at: cx.pos(written),
+        label: "not found",
+        message: formatted_message(cx.scratch(), fmt("`{}` has no {} `{}`", owner, kind, name)),
+        help: None,
+    }
+    report.send(cx)
+    Ok(false)
+}
+
 /// `row.annotation(A)` at `at` (`callee` is `row.annotation`, `args` is `A`), converted to `want`,
 /// when `base` is a `Field` or `Variant` row known now; `None` when the call is not that.  In a
 /// definition check the row is not known: the answer is unknown.
@@ -102,6 +146,7 @@ pub fn annotation_call(
     let Some(view) = FieldView.from(syn, callee) else { return Ok(None) }
     if args.len != 1 or syn.token_text(view.name()) != "annotation" { return Ok(None) }
     if not is_row_type(cx, cx.tree().ty(base))? { return Ok(None) }
+    if not check_marked(cx, args[0])? { return Ok(Some(cx.error_node(at)?)) }
     if cx.mode().is_template() { return Ok(Some(cx.unknown_of(at, &[])?)) }
     let Some(member) = member_of(cx, base)? else { return Ok(None) }
     let wanted = type_of(cx, args[0])?
@@ -121,7 +166,7 @@ pub fn annotation_of_type(@noescape cx: &mut Cx, at: Node, args: []Node, want: E
         return cx.error_node(at)
     }
     let wanted = type_of(cx, *wanted_arg)?
-    if wanted == ERROR { return cx.error_node(at) }
+    if wanted == ERROR or not check_marked(cx, *wanted_arg)? { return cx.error_node(at) }
     if is_comptime_ctx(cx)? and uses_local(cx, *owner_arg)? {
         let owner_node = cx.value(*owner_arg, Expect.init(TYPE, Why.rule(.Arg)))?
         if cx.tree().ty(owner_node) == ERROR { return cx.error_node(at) }
@@ -156,7 +201,7 @@ pub fn annotation_of_field(
         return cx.error_node(at)
     }
     let wanted = type_of(cx, *wanted_arg)?
-    if wanted == ERROR { return cx.error_node(at) }
+    if wanted == ERROR or not check_marked(cx, *wanted_arg)? { return cx.error_node(at) }
     let bytes = cx.pool().slice_of(U8, false)?
     let field_node = cx.value(*field_arg, Expect.init(bytes, Why.rule(.Arg)))?
     if cx.tree().ty(field_node) == ERROR { return cx.error_node(at) }
@@ -190,6 +235,7 @@ pub fn annotation_of_field(
     }
     let text = text_of(cx.pool(), cx.ctx(), field_val)?
     let member = Member { owner, name: cx.ctx().symbols.intern(text)? }
+    if not check_member(cx, *field_arg, &member)? { return cx.error_node(at) }
     let found = match annotation_value(cx, &member, wanted)? {
         .Absent => None,
         .Built(v) => Some(v),
