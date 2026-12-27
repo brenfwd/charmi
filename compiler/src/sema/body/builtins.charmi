@@ -96,6 +96,7 @@ import types.key.COMPTIME_INT
 import types.key.ERROR
 import types.key.IntValue
 import types.key.NEVER
+import types.key.OK_CASE
 import types.key.RangeKey
 import types.key.TypeId
 import types.key.U16
@@ -416,6 +417,9 @@ fn inline_node(
     form: Form,
     nodes: []NodeId,
 ) Stop!NodeId {
+    if form is .ResultSide(case) and drops_linear_side(cx, made, case)? {
+        return cx.error_node(made.at)
+    }
     if form != Form.OrDispose {
         return cx.node(result, made.at, .Call(Call {
             callee: .Inline(made.id),
@@ -432,6 +436,28 @@ fn inline_node(
         args: args.as_slice(),
         spawn: None
     }))
+}
+
+// L0004: `ok()` and `err()` drop the payload of the other case.
+fn drops_linear_side(@noescape cx: &mut Cx, made: &Row, case: u32) Stop!bool {
+    let .ErrorUnion(sides) = cx.pool().type_key(made.subject) else { return Ok(false) }
+    let dropped = if case == OK_CASE { sides.err } else { sides.ok }
+    if not cx.is_linear(dropped)? { return Ok(false) }
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, dropped)?
+    let payload = if case == OK_CASE { "Err" } else { "Ok" }
+    let report = Report {
+        code: .LinearValueDiscarded,
+        at: cx.pos(made.at),
+        label: "linear payload dropped",
+        message: formatted_message(
+            alloc,
+            fmt("`{}()` drops the `{}` payload, but `{}` is linear", made.row.name, payload, shown)
+        ),
+        help: Some("`match` the result, and consume the payload of each case")
+    }
+    report.send(cx)
+    Ok(true)
 }
 
 // The function value that releases the part `B` of the hand-back `(E, B)!T` being disposed of:
@@ -601,20 +627,45 @@ fn value_argument(@noescape cx: &mut Cx, made: &Row, arg: Node, want: Expect) St
 }
 
 fn ok_or_argument(@noescape cx: &mut Cx, arg: Node, want: Expect) Stop!NodeId {
+    let value = if ok_or_error_type(cx, arg, want)? is Some(error) {
+        cx.value(arg, Expect.init(error, Why.rule(.Arg)))?
+    } else {
+        let inferred = cx.value(arg, Expect.infer())?
+        with_default(cx, inferred)?
+    }
+    free_error(cx, arg, value)
+}
+
+// The error type `ok_or(e)` is expected to take: the wanted result's, or for `.Variant` the running
+// function's.
+fn ok_or_error_type(@noescape cx: &mut Cx, arg: Node, want: Expect) Stop!?TypeId {
     if want.ty is Some(target) {
-        if cx.pool().type_key(target) is .ErrorUnion(sides) {
-            return cx.value(arg, Expect.init(sides.err, Why.rule(.Arg)))
-        }
+        if cx.pool().type_key(target) is .ErrorUnion(sides) { return Ok(Some(sides.err)) }
     }
-    if cx.source().syntax.kind(arg) == .DotName {
-        if body_result(cx)? is Some(res) {
-            if result_of(cx, res) is Some(sides) {
-                return cx.value(arg, Expect.init(sides.err, Why.rule(.Arg)))
-            }
-        }
+    if cx.source().syntax.kind(arg) != .DotName { return Ok(None) }
+    let Some(res) = body_result(cx)? else { return Ok(None) }
+    let Some(sides) = result_of(cx, res) else { return Ok(None) }
+    Ok(Some(sides.err))
+}
+
+// T0001: `ok_or(e)` keeps `e` only for `None`, so a linear one would be dropped on `Some`.
+fn free_error(@noescape cx: &mut Cx, arg: Node, value: NodeId) Stop!NodeId {
+    let ty = cx.tree().ty(value)
+    if ty == ERROR or not cx.is_linear(ty)? { return Ok(value) }
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(arg),
+        label: "linear error value",
+        message: formatted_message(
+            alloc,
+            fmt("`ok_or` takes a free error value; `{}` is linear", shown)
+        ),
+        help: Some("use `ok_or_else(fn () { .. })`, or `match` the option")
     }
-    let value = cx.value(arg, Expect.infer())?
-    with_default(cx, value)
+    report.send(cx)
+    cx.error_node(arg)
 }
 
 // Whether `ty` is an enum type.

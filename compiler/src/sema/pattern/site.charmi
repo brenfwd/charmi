@@ -516,6 +516,9 @@ pub fn match_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
         if child_of(cx, arm, 0) is Some(head) { heads.push(head)? }
     }
     let subject = text_view(cx, at, operand, heads.as_slice())?
+    // At the first arm: the comparison is what reveals the value.
+    let compared = heads.as_slice().get(0) ?? &operand
+    if cx.refuse_secret_pattern(cx.pos(*compared), subject.ty)? { return cx.error_node(at) }
     if cx.refuse_vector_walk(operand, subject.ty, "match on")? { return cx.error_node(at) }
     if is_opaque(cx, subject.ty) {
         return opaque_match(cx, at, subject.scrutinee, subject.ty, want)
@@ -985,9 +988,14 @@ fn conjuncts(@noescape cx: &mut Cx, at: Node) Deep!NodeId {
 fn test(@noescape cx: &mut Cx, at: Node, may_bind: bool) Stop!NodeId {
     let Some((operand, pat_at)) = cx.two_children(at) else { return cx.error_node(at) }
     let subject = text_view(cx, at, operand, &[pat_at])?
+    if cx.refuse_secret_pattern(cx.pos(operand), subject.ty)? { return cx.error_node(at) }
     let checked = check_pattern(cx, pat_at, subject.ty, .Move)?
     if checked.binds > 0 and not may_bind { binds_outside_condition(cx, pat_at)? }
     // A test that binds nothing only reads its scrutinee (4.1 rule 4).
+    if is_call(cx, operand) and subject.owned and checked.binds == 0 and cx.is_linear(subject.ty)? {
+        report_dropped_test(cx, at, operand, subject.ty, checked.pat)?
+        return cx.error_node(at)
+    }
     let takes = subject.owned and checked.binds > 0
     let decision = decide(cx, at, subject, &[checked.pat], takes)?
     if takes { check_drops(cx, at, operand, subject.ty, checked.pat, .Test)? }
@@ -997,6 +1005,58 @@ fn test(@noescape cx: &mut Cx, at: Node, may_bind: bool) Stop!NodeId {
         pat: checked.pat,
         decision
     }))
+}
+
+// The source text of `at`.
+fn written(cx: &Cx, at: Node) []u8 {
+    let syn = cx.source().syntax
+    let span = syn.span(at)
+    syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+}
+
+// Whether `at` is written as a call, so its value has no name to be consumed by.
+fn is_call(cx: &Cx, at: Node) bool {
+    let syn = cx.source().syntax
+    var node = at
+    while syn.kind(node) == .Paren { node = syn.child(node, 0) ?? return false }
+    syn.kind(node) == .Call
+}
+
+// A linear temporary that `is` tests without binding it has no other chance to be consumed: L0004
+// when the pattern has a `_`, which discards, else L0001.
+fn report_dropped_test(
+    @noescape cx: &mut Cx,
+    at: Node,
+    operand: Node,
+    ty: TypeId,
+    pat: PatId,
+) Stop!void {
+    let help = formatted_message(
+        cx.scratch(),
+        fmt(
+            "bind it first, then test the name: `let v = {}`, `if v is ...`, and consume `v`",
+            written(cx, operand),
+        ),
+    )
+    if not discards_payload(cx, pat) {
+        let message = "the linear value tested by `is` is never consumed"
+        cx.report_at(.ValueNotReleased, cx.pos(at), "never consumed", message, Some(help))?
+        return Ok()
+    }
+    let alloc = cx.scratch()
+    let shown = cx.type_text(alloc, ty)?
+    let message = formatted_message(
+        alloc,
+        fmt("linear temporary of type `{}` is discarded by this `is` test", shown),
+    )
+    cx.report_at(.LinearValueDiscarded, cx.pos(at), "discarded", message, Some(help))
+}
+
+// Whether `pat` is a variant pattern that leaves a payload to `_`.
+fn discards_payload(@noescape cx: &mut Cx, pat: PatId) bool {
+    let .Case(made) = cx.tree().pat(pat) else { return false }
+    for part in made.pats { if cx.tree().pat(part) is .Wild { return true } }
+    false
 }
 
 // T0204.
@@ -1089,9 +1149,7 @@ fn check_drops(
         },
         .Int(_) | .Opaque => return Ok(),
     }
-    let syn = cx.source().syntax
-    let span = syn.span(operand)
-    let scrutinee = syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+    let scrutinee = written(cx, operand)
     let construct: []u8 = if how == .Test { "`is` test" } else { "`let .. else`" }
     let message = if dropped.len == 0 {
         formatted_message(

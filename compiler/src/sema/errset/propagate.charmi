@@ -22,6 +22,7 @@ import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.errset.lift.Lifting
 import sema.errset.lift.find_lift
+import sema.errset.lift.holding_help
 import sema.errset.lift.lift_node
 import sema.errset.narrow.narrows_into
 import sema.errset.shape.body_result
@@ -54,6 +55,7 @@ import sema.tt.node.Use
 import sema.tt.tree.Local
 import source.lines.ColUnit
 import std.str.fmt
+import syntax.token.Tok
 import syntax.tree.Node
 import types.key.BOOL
 import types.key.BytesValue
@@ -71,8 +73,39 @@ import types.key.VOID
 pub fn propagate(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     let Some(operand_at) = cx.source().syntax.child(at, 0) else { return cx.error_node(at) }
     let operand = defaulted(cx, cx.value(operand_at, Expect.infer())?)?
+    warn_chained_option(cx, at, operand)?
     let made = propagate_checked(cx, at, operand)?
     cx.convert(made, want)
+}
+
+// T0909: `x?.f` or `x?[i]` on an option returns `None` from the function today and will short-circuit
+// the chain; `(x?).f` keeps the meaning.
+fn warn_chained_option(@noescape cx: &mut Cx, at: Node, operand: NodeId) Stop!void {
+    let ty = cx.tree().ty(operand)
+    if ty == ERROR or not (cx.pool().type_key(ty) is .Option(_)) { return Ok() }
+    let syn = cx.source().syntax
+    let Some(next) = Tok.try_from(syn.main_token(at).raw() + 1) else { return Ok() }
+    let kind = syn.token_kind(next)
+    let chained = kind == .Dot or kind == .LBracket
+    if not chained { return Ok() }
+    let shown = cx.type_text(cx.scratch(), ty)?
+    let report = Report {
+        code: .OptionChainWillShortCircuit,
+        at,
+        label: "`?` here, followed by `.` or `[`",
+        message: formatted_message(
+            cx.scratch(),
+            fmt(
+                "`?.` on `{}` will short-circuit the chain instead of returning `None` from the function",
+                shown,
+            ),
+        ),
+        help: Some(
+            "write `(x?).f` to keep returning `None` from the function; the postfix chain after `?` changes meaning (spec section 3)",
+        ),
+    }
+    report.send(cx)?
+    Ok()
 }
 
 /// `try operand` for the checked `operand`, written at `at`: the `Try` node `?` makes, of the
@@ -453,7 +486,7 @@ fn report_cannot_leave(
         },
         .None => {
             let text = fmt("`?` on `{}` returns `None`, but `{}` returns `{}`", from, name, to)
-            let help = none_help(cx, alloc, result)?
+            let help = none_help(cx, alloc, at, result)?
             cx.report_at(
                 .TypeMismatch,
                 at_token,
@@ -470,6 +503,7 @@ fn error_help(@noescape cx: &mut Cx, alloc: Allocator, error: TypeId, result: Ty
     let Some(sides) = result_of(cx, result) else {
         return Ok("the function must return `A!U`, or `!U` to infer its error set")
     }
+    if holding_help(cx, alloc, sides.err, error)? is Some(help) { return Ok(help) }
     let (to, from) = (cx.type_text(alloc, sides.err)?, cx.type_text(alloc, error)?)
     Ok(
         formatted_message(
@@ -484,19 +518,46 @@ fn error_help(@noescape cx: &mut Cx, alloc: Allocator, error: TypeId, result: Ty
 }
 
 // The help for a `None` that cannot leave a body returning `result`.
-fn none_help(@noescape cx: &mut Cx, alloc: Allocator, result: TypeId) Stop![]u8 {
+fn none_help(@noescape cx: &mut Cx, alloc: Allocator, at: Node, result: TypeId) Stop![]u8 {
     let Some(sides) = result_of(cx, result) else {
         return Ok(
             "`?` on a `?T` value needs a function that returns `?U` or an error union whose error type has a `@from(None)` variant",
         )
     }
+    let syn = cx.source().syntax
+    let operand = if syn.child(at, 0) is Some(child) {
+        let span = syn.span(child)
+        syn.bytes.slice(span.lo as usize, span.hi as usize) ?? "o"
+    } else {
+        "o"
+    }
+    let Some(shape) = cx.enum_shape(sides.err)? else {
+        return Ok(
+            formatted_message(
+                alloc,
+                fmt(
+                    "an inferred error set has no variant to mark: name the error type in the return type and mark one of its variants `@from(None)`, or write `{}.ok_or(MyError.Missing)?` when the absence is the error, or `?? return Err(..)`",
+                    operand,
+                ),
+            ),
+        )
+    }
     let to = cx.type_text(alloc, sides.err)?
+    let first = if shape.cases.get(0) is Some(case) {
+        cx.ctx().symbols.text(case.name)
+    } else {
+        "Missing"
+    }
     Ok(
         formatted_message(
             alloc,
             fmt(
-                "mark one variant of `{}` with `@from(None)` (`@from(None) Internal`), or write `o.ok_or(..)?` when the absence is the error, or `?? return Err(..)`",
+                "mark one variant of `{}` with `@from(None)` (`@from(None) {}`), or write `{}.ok_or({}.{})?` when the absence is the error, or `?? return Err(..)`",
                 to,
+                first,
+                operand,
+                to,
+                first,
             ),
         ),
     )

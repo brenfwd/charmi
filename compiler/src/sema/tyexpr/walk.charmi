@@ -73,7 +73,14 @@ import types.parts.too_large_type
 /// The type the expression `node` of `site` stands for; its problems are reported into `out`.
 /// A type written in a run-time body is read by `walk_type`.
 pub fn type_of_syntax(db: &Db(Host), site: Site, node: Node, out: &mut Buf) Stop!Typed {
-    let walk = Walk { db, site, counted: None, leaves: None }
+    let walk = Walk { db, site, counted: None, leaves: None, open_result: None }
+    only_typed(db, walked(&walk, node, out)?)
+}
+
+/// `type_of_syntax` of a closure bound `comptime F: fn(..) _`, the one `fn` type whose result may be
+/// left out: the closure given decides it.
+pub fn type_of_bound(db: &Db(Host), site: Site, node: Node, out: &mut Buf) Stop!Typed {
+    let walk = Walk { db, site, counted: None, leaves: None, open_result: Some(node) }
     only_typed(db, walked(&walk, node, out)?)
 }
 
@@ -85,8 +92,8 @@ fn only_typed(db: &Db(Host), walked: Walked) Stop!Typed {
     }
 }
 
-/// `type_of_syntax` where the array type `counted.node` may write its length as `_`: the length is
-/// `counted.len`, the elements of the literal that initialises the declaration (3.4).
+/// `type_of_syntax` where the array type `counted.node` and those it nests may write their length
+/// as `_`, counted in the literal that initialises the declaration (3.4).
 pub fn type_of_counted(
     db: &Db(Host),
     site: Site,
@@ -94,7 +101,7 @@ pub fn type_of_counted(
     counted: ?Counted,
     out: &mut Buf,
 ) Stop!Typed {
-    let walk = Walk { db, site, counted, leaves: None }
+    let walk = Walk { db, site, counted, leaves: None, open_result: None }
     only_typed(db, walked(&walk, node, out)?)
 }
 
@@ -119,7 +126,7 @@ pub fn walk_type(
     leaves: ?[]Leaf,
     out: &mut Buf,
 ) Stop!Walked {
-    let walk = Walk { db, site, counted, leaves }
+    let walk = Walk { db, site, counted, leaves, open_result: None }
     walked(&walk, node, out)
 }
 
@@ -140,10 +147,10 @@ fn walked(walk: &Walk, node: Node, out: &mut Buf) Stop!Walked {
     }
 }
 
-/// The array type whose `_` length is counted, and the count.
+/// The array type whose `_` lengths are counted, and the array literal they are counted in.
 pub const Counted = struct {
     pub node: Node,
-    pub len: u64,
+    pub init: Node,
 }
 
 /// One walk over a type expression: what every form reads.
@@ -155,6 +162,8 @@ pub const Walk = struct {
     /// For a type in a run-time body: the expressions the body's checker has evaluated so far
     /// (`walk_type`).  `None` elsewhere, where an expression is `const_value(env, .Expr(offset))`.
     pub leaves: ?[]Leaf,
+    /// The `fn` type that may write `_` as its result: a closure bound.
+    pub open_result: ?Node,
 
     /// The item's syntax.
     pub fn syn(self: &Walk) Syntax { self.site.syntax.syntax }
@@ -288,11 +297,19 @@ pub const Walk = struct {
     // The counted length of the array type `node` whose written length is `length`, when that is `_`.
     fn count_for(self: &Walk, node: Node, length: Node) ?u64 {
         let counted = self.counted?
-        if counted.node == node and self.syn().kind(length) == .Underscore {
-            Some(counted.len)
-        } else {
-            None
+        let syn = self.syn()
+        if syn.kind(length) != .Underscore { return None }
+        // Nested arrays count the first element (3.4): descend the type and the literal together.
+        var array = counted.node
+        var literal = counted.init
+        while array != node {
+            array = ArrayTypeView.from(syn, array)?.element()?
+            literal = syn.child(literal, 0)?
         }
+        if syn.kind(literal) != .ArrayLit { return None }
+        var len: u64 = 0
+        for _ in syn.list(literal) { len += 1 }
+        Some(len)
     }
 
     // The type of child `i` of `node`; the error type when it is missing (the parser reported).
@@ -466,6 +483,10 @@ pub const Walk = struct {
         // the closure's body is checked against without a report.
         let written = view.result()
         let inferred = if written is Some(found) { self.is_inferred(found) } else { false }
+        if inferred and self.open_result != Some(node) {
+            self.report_left_out(out, node)
+            return Ok(.Known(ERROR))
+        }
         let result = match written {
             Some(found) => if inferred { Typed.Known(ERROR) } else { self.ty(out, found)? },
             None => .Known(VOID),
@@ -482,6 +503,19 @@ pub const Walk = struct {
         }
         if not self.is_callable_by_c(out, node, &view, &key, variadic)? { return Ok(.Known(ERROR)) }
         Ok(.Known(self.intern(.Fn(key))?))
+    }
+
+    fn report_left_out(self: &Walk, out: &mut Out, node: Node) void {
+        self.report(
+            out,
+            Code.NotImplemented,
+            node,
+            "result left out",
+            "a `fn` type's result may be left out (`_`) only in a closure bound",
+            Some(
+                "write the result type (`fn(u32) u32`); in `comptime F: fn(&T) _, f: F` the result is the closure's, named `F.result` in the body",
+            ),
+        )
     }
 
     // False after reporting that `key`, the `fn` type at `node`, is no type of C although it says so:

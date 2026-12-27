@@ -41,6 +41,7 @@ import diag.buf.Buf
 import diag.codes.Code
 import diag.diagnostic
 import diag.diagnostic.Diagnostic
+import diag.diagnostic.Pos
 import diag.diagnostic.formatted_message
 import diag.diagnostic.message_of
 import index.hygiene.Mark
@@ -259,6 +260,9 @@ pub const Cx = linear struct {
     /// The `|other|` bindings of `let .. else` with the pattern that did not match each: what
     /// `other` holds is never a value of it.
     pub mut narrowed: List((LocalId, PatId)),
+    /// The bindings a pattern made `&` because the field is another module's to change (7.6), with
+    /// the field's name, for the T0601 of a write through one.
+    pub mut field_reads: List((LocalId, TypeId, u32)),
     /// How many arms the check is inside of that a constant condition never takes: no run reaches
     /// their code, so it carries no proof obligation (5.2).
     pub mut unreached: u32,
@@ -322,6 +326,7 @@ pub const Cx = linear struct {
             statement: None,
             typing: 0,
             narrowed: List((LocalId, PatId)).init(scratch),
+            field_reads: List((LocalId, TypeId, u32)).init(scratch),
             unreached: 0,
         })
     }
@@ -391,8 +396,10 @@ pub const Cx = linear struct {
             typing: _,
             narrowed,
             oversized,
+            field_reads,
         } = self
         narrowed.deinit()
+        field_reads.deinit()
         regions.abandon()
         nominal.deinit()
         shapes.deinit()
@@ -430,6 +437,9 @@ pub const Cx = linear struct {
 
     /// True when a diagnostic of severity error was reported or a failure was recorded.
     pub fn failed(self: &Cx) bool { self.failure or self.buf.error_count() > 0 }
+
+    /// How many errors were reported so far: whether a step reported one of its own.
+    pub fn error_total(self: &Cx) u32 { self.buf.error_count() }
 
     // ---- the dispatch, behind the recursion guard
 
@@ -1236,6 +1246,26 @@ pub const Cx = linear struct {
 
     /// The questions about types, over the nominal facts ensured so far.
     pub fn types(self: &Cx) Types { Types.init(self.queries.host().pool, &self.nominal) }
+
+    /// T1104 at `at` when `ty` is a secret type, which `match` and `is` would branch on (3.2).
+    pub fn refuse_secret_pattern(@noescape self: &mut Cx, at: Pos, ty: TypeId) Stop!bool {
+        let .Nominal(nominal) = self.pool().type_key(ty) else { return Ok(false) }
+        if nominal.kind != .Distinct { return Ok(false) }
+        self.ensure_facts(ty)?
+        let .Distinct(shape) = self.types().facts.shape(self.ctx(), ty)? else { return Ok(false) }
+        if shape.ops != .Secret { return Ok(false) }
+        let shown = self.type_text(self.temp, ty)?
+        let message = formatted_message(
+            self.temp,
+            fmt(
+                "cannot match a secret against a pattern: `match` and `is` branch on the value (`{}` is secret)",
+                shown,
+            ),
+        )
+        let help = "compute the result for each case and pick it with `ct.eq_mask` and `ct.select` (std.ct), or match `x.declassify(\"why\")` once the value may be public"
+        self.report_at(.SecretValueRevealed, at, "pattern on a secret", message, Some(help))?
+        Ok(true)
+    }
 
     /// Records the facts of a nominal type this check made itself (a closure's type), so that no
     /// query is asked for it.
